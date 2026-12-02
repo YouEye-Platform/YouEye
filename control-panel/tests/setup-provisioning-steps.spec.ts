@@ -1,5 +1,5 @@
 // Run: node --import tsx --test tests/setup-provisioning-steps.spec.ts
-// Parallel provisioning (Plan 8 item 13): independent steps run together, each
+// Parallel provisioning: independent steps run together, each
 // keeps its own record, reason and times, and one failure stops none of the others.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -13,7 +13,7 @@ import {
 } from '../src/lib/setup/provisioning-steps';
 
 function fakeConfig(initial: Record<string, unknown> = {}) {
-  let config: Record<string, unknown> = structuredClone(initial);
+  const config: Record<string, unknown> = structuredClone(initial);
   const tick = () => new Promise((resolve) => setImmediate(resolve));
   return {
     get value() { return config; },

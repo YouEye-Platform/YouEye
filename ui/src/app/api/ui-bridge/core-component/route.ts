@@ -1,18 +1,13 @@
 import { readCoreComponentJSON } from '../../../../../../shared/core-component-http';
 import { sql } from 'drizzle-orm';
-import { timingSafeEqual } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
-import { getBridgeToken } from '@/lib/admin/bridge-client';
+import { verifyBridgeToken } from '@/lib/admin/bridge-client';
 import { db, ensureSchema } from '@/db';
 import { coreSchemaComponent, coreSchemaStatus } from '@/lib/core-schema';
 
 export const dynamic = 'force-dynamic';
 function nativeAccess(request: NextRequest) {
-  const expected = getBridgeToken();
-  const provided = request.headers.get('X-UI-Bridge-Token');
-  if (!expected || !provided) return false;
-  const a = Buffer.from(expected), b = Buffer.from(provided);
-  return a.length === b.length && timingSafeEqual(a, b);
+  return verifyBridgeToken(request);
 }
 export async function GET(request: NextRequest) {
   if (!nativeAccess(request)) return NextResponse.json({ error: 'Native core authority required' }, { status: 403 });

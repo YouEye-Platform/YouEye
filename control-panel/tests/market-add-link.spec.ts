@@ -1,5 +1,5 @@
 /**
- * Plan 11 D1, D2, D5: "Add to YouEye" links. The page `/market/add?market=…|app=…` shows what a link would add; the
+ * "Add to YouEye" links. The page `/market/add?market=…|app=…` shows what a link would add; the
  * admin API behind it (`POST /api/market/add/preview`, CSRF-guarded) checks the link, reads the market or app with the Market's
  * fetchers and writes nothing. Adding is the existing guarded calls, and a signed-out owner comes back to the same
  * link after signing in.
@@ -16,6 +16,8 @@ import * as compile from '../src/lib/market/app-format/compile';
 import { OFFICIAL_MARKET_ADDRESSES } from '../src/lib/market/source';
 import { safeOAuthReturn, oauthTransactionValue, readOAuthTransaction } from '../../shared/oauth-transaction';
 import * as settingsPublicPath from '../src/lib/settings-public-path';
+import * as homeNetwork from '../src/lib/market/home-network';
+import * as usbDevices from '../src/lib/market/usb-devices';
 import { appYAML } from './fixtures/app-format';
 import { buildFixtureMarket } from './fixtures/market';
 import { load, marketWorld, root, withMarketState } from './fixtures/market-world';
@@ -105,6 +107,8 @@ function fixture(directory: string, homepage?: string): Fixture {
     '@/lib/market/market-store': world.store,
     '@/lib/market/source': world.sources,
     '@/lib/market/url-app': { ...urlApp, fetchUrlApp },
+    '@/lib/market/home-network': homeNetwork,
+    '@/lib/market/usb-devices': usbDevices,
     '../link-parameter': linkParameter,
   });
   return {
@@ -240,7 +244,7 @@ test('a market preview shows the market’s own words and counts, and writes not
   assert.deepEqual(await answer.json(), {
     kind: 'market', address: MARKET, name: 'Friend’s <b>Market</b>', publisher: 'Friend',
     homepage: 'https://friend.example.org/about', apps: 3, apps_with_setup: 1, native: 1, already_added: null,
-  }, 'every app, its native one too (any market may offer native apps, YE-142); the old native ids are not counted');
+  }, 'every app, its native one too (any market may offer native apps); the old native ids are not counted');
   assert.deepEqual(snapshot(directory), before, 'no source list, no market store');
   assert.equal(existsSync(path.join(directory, 'market-sources.json')), false);
   assert.equal(existsSync(path.join(directory, 'markets')), false);
@@ -295,6 +299,9 @@ test('an app preview reads the manifest and its setup files and adds nothing', w
   assert.equal(body.images.length, 1);
   assert.match(body.images[0], /^ghcr\.io\/example\/demo@sha256:/);
   assert.deepEqual(body.setups, ['setup/install.yaml']);
+  // What it asks of the box; this app asks for neither.
+  assert.equal(body.home_network, null);
+  assert.deepEqual(body.usb, []);
   assert.equal(body.already_added, null);
   assert.equal(f.saves, 0, 'saveDirectMarketApp is never called by a preview');
   assert.deepEqual(snapshot(f.directDirectory), {}, 'the Added-app store is untouched');
@@ -383,7 +390,7 @@ test('the preview route only reads: it exports POST alone (GET is 405), and addi
   assert.match(readFileSync(path.join(root, 'src/app/api/market/source/route.ts'), 'utf8'), /export async function POST\(request: NextRequest\) \{\s*const auth = await requireAdminCsrf\(request\);/);
 });
 
-// ─── D2: a signed-out owner comes back to the same link ──────────────────────
+// ─── A signed-out owner comes back to the same link ──────────────────────
 
 test('the longest link the preview accepts survives the sign-in round trip', () => {
   const { addLinkParameter, addLinkReturnPath } = load('src/app/api/market/add/link-parameter.ts', {

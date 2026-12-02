@@ -1,5 +1,5 @@
 /**
- * YE-168, follow-ups to YE-154 found in the 0.6.19 gate review:
+ * Follow-ups to the "Only <site> users" switch, found in the 0.6.19 gate review:
  * 1. "Try again" in Access settings reads the policy again, so a revision conflict resolves on the next try.
  * 2. A reinstall (by the dialog or by URL) keeps the policy the app kept unless the switch was changed.
  */
@@ -42,7 +42,7 @@ test('"Try again" reads the policy again: a revision conflict resolves on the ne
   const page = { policy: policy(3) };
 
   await assert.rejects(putOnlyUsers(server, page, false, false), /Policy conflict/);
-  // Before YE-168 every retry sent revision 3 again and failed the same way until a reload.
+  // Before 0.6.20 every retry sent revision 3 again and failed the same way until a reload.
   await assert.rejects(putOnlyUsers(server, page, false, false), /Policy conflict/);
   const retried = await putOnlyUsers(server, page, false, true);
   assert.equal(retried.policy!.publicAccess, true);
@@ -61,7 +61,7 @@ test('a reinstall starts from the kept policy and sends what the dialog showed',
   const opened = { publicAccess: true };
   const closed = { publicAccess: false };
 
-  // Nextcloud on byka: opened by the owner, then reinstalled. The switch starts off, and left alone it sends the
+  // Nextcloud on a real box: opened by the owner, then reinstalled. The switch starts off, and left alone it sends the
   // open state, which the install applies as no change (applyInstallPublicAccess finds nothing to change).
   assert.equal(defaultOnlyUsers({}, opened), false);
   assert.deepEqual(installAccessFields(nextcloud, { onlyUsers: defaultOnlyUsers({}, opened), youEyeSignIn: true, existing: opened }),
@@ -96,11 +96,13 @@ test('the install applies no choice when none was sent (a URL reinstall without 
 });
 
 test('the dialog takes the kept policy from the retained route and waits for it', () => {
-  const route = read('src/app/api/market/app/[appId]/retained/route.ts');
-  // Its mode too (YE-232): the dialog says who keeps access and hides its household choice.
+  // The route's answer is `retainedDataAnswer` (its behaviour in retained-adoption.spec.ts).
+  assert.match(read('src/app/api/market/app/[appId]/retained/route.ts'), /NextResponse\.json\(await retainedDataAnswer\(appId, auth\.session\)\)/);
+  const route = read('src/lib/admission/retained-answer.ts');
+  // Its mode too: the dialog says who keeps access and hides its household choice.
   assert.match(route, /const existingAccess = policy \? \{ publicAccess: policy\.publicAccess === true, mode: policy\.mode \} : null;/);
-  assert.match(route, /return NextResponse\.json\(\{ retained: false, existingAccess \}\)/);
-  assert.match(route, /retained: true, version: retained\.installedVersion, existingAccess,/);
+  assert.match(route, /return \{ retained: false as const, existingAccess \};/);
+  assert.match(route, /retained: true as const, version: retained\.installedVersion, existingAccess,/);
   const dialog = read('src/components/market/install-dialog.tsx');
   assert.match(dialog, /if \(existingAccess\) setOnlyUsers\(defaultOnlyUsers\(app, existingAccess\)\);/);
   assert.match(dialog, /installAccessFields\(app, \{ onlyUsers, youEyeSignIn: protectWithAccountLogin, existing: existingAccess \}\)/);

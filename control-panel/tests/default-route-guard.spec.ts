@@ -102,7 +102,7 @@ function runRepair(routes: string[], sides: string[], gateway = '10.76.0.33', op
   }
 }
 
-test('repair leaves the routes alone when the gateway is not reached through eth0 (a recreated subnet, YE-211)', () => {
+test('repair leaves the routes alone when the gateway is not reached through eth0 (a recreated subnet)', () => {
   const routes = [`default via 10.76.0.1 dev ${peerNic} `, '10.76.0.32/27 dev eth0 scope link  src 10.76.0.34 '];
   const off = runRepair(routes, [peerNic], '10.77.0.1', { gatewayOnEth0: false });
   assert.deepEqual([off.exit, off.stdout], [GATEWAY_OFF_ETH0, '']);
@@ -151,7 +151,7 @@ test('repair never leaves a container without the default route it had; without 
   assert.deepEqual(noIp.routes, [`default via 10.76.0.1 dev ${peerNic}`]);
 });
 
-test('two repairs of one start racing to add the eth0 default end without a false failure (YE-223)', () => {
+test('two repairs of one start racing to add the eth0 default end without a false failure', () => {
   // The late check and the guard's own repair both removed the side default; the other one added eth0's first.
   const raced = runRepair([`default via 10.76.0.1 dev ${peerNic} `], [peerNic], '10.76.0.33', { addRaced: true });
   assert.equal(raced.exit, 0);
@@ -159,7 +159,7 @@ test('two repairs of one start racing to add the eth0 default end without a fals
   assert.deepEqual(raced.routes, ['default via 10.76.0.33 dev eth0']);
 });
 
-test('the race tolerance accepts only a default through eth0, never a side default that came meanwhile (YE-224)', () => {
+test('the race tolerance accepts only a default through eth0, never a side default that came meanwhile', () => {
   const side = runRepair([`default via 10.76.0.1 dev ${peerNic} `], [peerNic], '10.76.0.33',
     { addRaced: true, racedRoute: `default via 10.76.0.1 dev ${peerNic}` });
   assert.equal(side.exit, RESTORE_FAILED, 'a late side default is reported, and the late check repairs it');
@@ -257,7 +257,7 @@ test('a container whose app an operation holds is left alone until the operation
   assert.equal(taken.execs.length, 1);
 });
 
-test('a gateway off eth0 is left as it is: said once, not retried, tried again at the next start (YE-211)', async () => {
+test('a gateway off eth0 is left as it is: said once, not retried, tried again at the next start', async () => {
   const incus = fakeIncus({ exit: GATEWAY_OFF_ETH0 });
   const guard = createDefaultRouteGuard(incus.deps);
   assert.equal(await guard.settleAndRepair('app-sonarr', 'instance-started'), 'left');
@@ -275,7 +275,7 @@ test('a gateway off eth0 is left as it is: said once, not retried, tried again a
   assert.equal(incus.execs.length, before + 1);
 });
 
-test("an operation's own start is repaired at once, even while the app is held (YE-220)", async () => {
+test("an operation's own start is repaired at once, even while the app is held", async () => {
   const incus = fakeIncus({ addressedAfter: 2, stdout: `removed the default route through ${peerNic}` });
   incus.deps.busy = () => true; // the update holds the app: the event-driven repair would wait for the hold to end
   const guard = createDefaultRouteGuard(incus.deps);
@@ -292,7 +292,7 @@ test("an operation's own start is repaired at once, even while the app is held (
   assert.equal(incus.execs.length, 2);
 });
 
-test('a side NIC that gets no lease is waited for 10 s after eth0, not 40 s (YE-223)', async () => {
+test('a side NIC that gets no lease is waited for 10 s after eth0, not 40 s', async () => {
   // eth0 has its lease at once; the side NIC never gets one (it carries no default route then).
   const incus = fakeIncus({ addressedAfter: 1_000 });
   const guard = createDefaultRouteGuard(incus.deps);
@@ -303,7 +303,7 @@ test('a side NIC that gets no lease is waited for 10 s after eth0, not 40 s (YE-
   assert.equal(incus.execs.length, 1, 'the repair still runs');
 });
 
-test('a side NIC still without a lease gets one more check 30 s after the late one, past DHCP\'s 30 s (YE-224)', async () => {
+test('a side NIC still without a lease gets one more check 30 s after the late one, past DHCP\'s 30 s', async () => {
   // No lease on the side NIC: the start's repair, the late check at 15 s, and one more at 45 s.
   const noLease = fakeIncus({ addressedAfter: 1_000 });
   assert.equal(await createDefaultRouteGuard(noLease.deps).settleAndRepair('app-sonarr', 'instance-started'), 'unchanged');
@@ -322,7 +322,7 @@ test('a side NIC still without a lease gets one more check 30 s after the late o
   assert.equal(op.execs.length, 3);
 });
 
-test('the late check never touches a container the operation restarted meanwhile (YE-220)', async () => {
+test('the late check never touches a container the operation restarted meanwhile', async () => {
   const incus = fakeIncus();
   const guard = createDefaultRouteGuard(incus.deps);
   let restart!: () => void;
@@ -337,7 +337,7 @@ test('the late check never touches a container the operation restarted meanwhile
   assert.equal(incus.execs.length, 1, 'another start: left to its own repair');
 });
 
-test('an operation start without side NICs costs one read; a failed repair is not recorded (YE-220)', async () => {
+test('an operation start without side NICs costs one read; a failed repair is not recorded', async () => {
   const plain = fakeIncus({ instances: [{ name: 'app-sonarr', type: 'container', status: 'Running', devices: { eth0: { type: 'nic', name: 'eth0' } } }] });
   assert.equal(await createDefaultRouteGuard(plain.deps).repairAfterOperationStart('app-sonarr', 'app update start'), 'skipped');
   assert.deepEqual([plain.execs.length, plain.sleeps.length], [0, 0]);
@@ -486,6 +486,31 @@ test('the watch falls back to sweeping while the event stream is refused', { tim
   }
 });
 
+test('each sweep first checks the home network; a failing check is said once and never stops the sweep', { timeout: 10_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ye296-ws-'));
+  const path = join(dir, 'incus.sock');
+  const server = await fakeEventServer(path, 'refuse');
+  const incus = fakeIncus();
+  const stop = new AbortController();
+  let sweeps = 0;
+  let checks = 0;
+  incus.deps.sleep = async (ms) => {
+    if (ms === 30_000 && ++sweeps === 3) stop.abort();
+  };
+  try {
+    await runDefaultRouteWatch({
+      ...incus.deps, open: (onReady) => connect(path, onReady), waitForIncus: async () => {},
+      homeNetwork: async () => { checks++; throw new Error('Incus refused'); },
+    }, undefined, stop.signal);
+    assert.equal(checks, 3);
+    assert.equal(incus.execs.length, 2, 'the sweeps ran');
+    assert.equal(incus.logs.filter((line) => line.startsWith('home network check failed: Incus refused')).length, 1);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('the hot-plug path repairs right away', async () => {
   const incus = fakeIncus();
   assert.equal(await createDefaultRouteGuard(incus.deps).repairNow('app-sonarr', 'connection activated'), 'unchanged');
@@ -564,7 +589,7 @@ test('a quiet stream is pinged, and one that does not answer ends so the watch r
   }
 });
 
-// YE-214: with Incus listening at the first try (YE-207) the stream opens while Incus is still starting the apps.
+// With Incus listening at the first try the stream opens while Incus is still starting the apps.
 // A stream that delivers no events at all stands for a start event sent before the subscription was live.
 async function missedStart(runningFromListCall: number) {
   const dir = mkdtempSync(join(tmpdir(), 'ye214-ws-'));
@@ -598,14 +623,14 @@ async function missedStart(runningFromListCall: number) {
   }
 }
 
-test('an app not yet Running at the opening sweep is repaired by the sweep 5 s later (YE-214)', { timeout: 10_000 }, async () => {
+test('an app not yet Running at the opening sweep is repaired by the sweep 5 s later', { timeout: 10_000 }, async () => {
   const { repairs, sleeps, execs } = await missedStart(2);
   assert.deepEqual(sleeps.slice(0, 3), [5_000, 15_000, 30_000], 'follow-up sweeps at +5, +15 and +30 s from the opening');
   assert.deepEqual(repairs, [`app-sonarr (after the stream opened): removed the default route through ${peerNic}`]);
   assert.equal(execs, 2, 'the repair and its late check, once');
 });
 
-test('a start whose event came before the subscription was live is repaired by the periodic sweep (YE-214)', { timeout: 10_000 }, async () => {
+test('a start whose event came before the subscription was live is repaired by the periodic sweep', { timeout: 10_000 }, async () => {
   // Not Running through the opening sweep and the three follow-ups: only the minute sweep can find it.
   const { repairs, sleeps, execs } = await missedStart(5);
   assert.ok(sleeps.includes(60_000));
@@ -613,7 +638,7 @@ test('a start whose event came before the subscription was live is repaired by t
   assert.equal(execs, 2);
 });
 
-test('close() before a socket exists (open threw) does not throw; the stream reports the error (YE-211)', async () => {
+test('close() before a socket exists (open threw) does not throw; the stream reports the error', async () => {
   const stream = watchLifecycleEvents(() => { throw new Error('no Incus socket'); }, () => {}, () => {});
   assert.doesNotThrow(() => stream.close());
   await assert.rejects(stream.closed, /no Incus socket/);

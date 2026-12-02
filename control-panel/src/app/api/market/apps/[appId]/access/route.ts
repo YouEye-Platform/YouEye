@@ -36,7 +36,7 @@ export async function PUT(request: NextRequest, context: Context) {
       await withUserOperationLockWait(() => quarantineAdmissionData({ appId, actorId, principalId: body.principalId, expectedRevision: body.expectedRevision }));
     } else {
       if (body.policy?.appId !== appId) return NextResponse.json({ error: 'Application mismatch' }, { status: 400 });
-      // "Only <site> users" stays on for an app without a sign-in of its own (YE-154): opening it is refused.
+      // "Only <site> users" stays on for an app without a sign-in of its own: opening it is refused.
       const gateOnly = body.policy?.publicAccess === true && !(await getAdmissionPolicy(appId))?.publicAccess
         ? await installedGateOnlyReason(appId) : null;
       if (gateOnly) {

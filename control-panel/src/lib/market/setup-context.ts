@@ -7,6 +7,7 @@
 import { readAppSecret } from '@/lib/infrastructure/secrets';
 import { getClient } from '@/lib/identity/store';
 import { buildCanonicalContext, clearPlatformContextCache } from './platform-env';
+import { readAppInputs } from './app-inputs';
 import type { AppManifest, InstallMetadata, VariableContext } from './types';
 
 export type SsoClient = { clientId: string; clientSecret: string; slug: string };
@@ -65,5 +66,6 @@ export async function installedSetupVariables(
     ctx.app.url = `https://${ctx.app.fqdn}`;
   }
   ctx.secret = secrets;
+  ctx.input = await readAppInputs(meta.appId, manifest);
   return ctx;
 }

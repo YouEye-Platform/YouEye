@@ -16,6 +16,7 @@ import {
 } from '@/lib/auth';
 import { requestClientAddress } from '@/lib/auth/client-address';
 import { beginSignInAttempt, signInNotCounted, signInRetryAfterSeconds, signInSucceeded, type SignInAttempt } from '@/lib/identity/sign-in-limit';
+import { who, addr } from "@/lib/log";
 
 export async function POST(request: NextRequest) {
   let attempt: SignInAttempt | null = null;
@@ -39,13 +40,13 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // No account can have such a name (YE-169: at most 32 characters, no leading `-`): a form error, counted nowhere.
+    // No account can have such a name (at most 32 characters, no leading `-`): a form error, counted nowhere.
     if (!isValidPAMUsername(username)) {
       return NextResponse.json({ error: 'Invalid username format' }, { status: 400 });
     }
 
     // Failures per (username, client address) and per client address lock; per username they only slow down
-    // (`sign-in-limit.ts`, YE-149). The client address is the TCP peer, Caddy's X-Forwarded-For only from Caddy.
+    // (`sign-in-limit.ts`). The client address is the TCP peer, Caddy's X-Forwarded-For only from Caddy.
     const ip = await requestClientAddress(request.headers);
     attempt = beginSignInAttempt(username, ip, 'cp-login');
 
@@ -70,7 +71,7 @@ export async function POST(request: NextRequest) {
     // Authenticate with PAM
     const authResult = await authenticatePAM(username, password);
 
-    // Spine refused to check the password (YE-164): its own limit (429) or a full PAM queue (503). That is no guess
+    // Spine refused to check the password: its own limit (429) or a full PAM queue (503). That is no guess
     // and no answer about the password, so it counts nothing here and says when to try again, never "Invalid
     // credentials".
     if (authResult.rateLimited) {
@@ -84,7 +85,7 @@ export async function POST(request: NextRequest) {
 
     if (!authResult.success) {
       // Log failed attempt (in production, send to audit log)
-      console.warn(`Failed login attempt for user "${username}" from ${ip ?? 'a local or unknown address'}`);
+      console.warn(`Failed login attempt for ${who(username)} from ${addr(ip)}`);
 
       return NextResponse.json(
         {
@@ -110,7 +111,7 @@ export async function POST(request: NextRequest) {
     await setSessionCookies(sessionToken, csrfToken, { request, maxAge: 86400 });
 
     // Log successful login
-    console.log(`Successful login for user "${username}" from ${ip ?? 'a local or unknown address'}`);
+    console.log(`Successful login for ${who(username)} from ${addr(ip)}`);
 
     return NextResponse.json({
       success: true,

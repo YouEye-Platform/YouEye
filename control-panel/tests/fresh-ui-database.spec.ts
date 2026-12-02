@@ -87,7 +87,7 @@ test('changed marker, unverified environment and invalid bindings never start UI
   assert.equal(bad.state.created + bad.state.written + bad.state.started, 0);
 });
 
-test('the fresh UI identity comes from the selection, also after a promotion or a reused Control Panel (YE-42)', async () => {
+test('the fresh UI identity comes from the selection, also after a promotion or a reused Control Panel', async () => {
   const installed = 'c'.repeat(64), promoted = 'd'.repeat(64), cpArtifact = 'e'.repeat(64), uiArtifact = 'f'.repeat(64);
   // The CP marker of the document the box was installed from (an earlier request), before setup.
   const cp = { schema: 'youeye.core-component.v1', role: 'cp', requestId: `install-${installed}`, manifestSHA256: installed, artifactSHA256: cpArtifact };

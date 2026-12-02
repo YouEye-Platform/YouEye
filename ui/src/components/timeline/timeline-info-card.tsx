@@ -13,6 +13,7 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { UnifiedEmbed } from "@/components/embeds/unified-embed";
 import { cn } from "@/lib/utils";
+import { surfaceEmbedUrl } from "@/lib/surfaces/embed-url";
 
 type InfoCardSize = "compact" | "default" | "expanded";
 
@@ -100,16 +101,10 @@ function findMatch(surfaces: InfoCardSurface[], targetUrl: string): InfoCardMatc
   return null;
 }
 
+/** The card's address: its `embed_path` on the app's own https origin (`surfaceEmbedUrl`), else null. */
 function buildEmbedUrl(match: InfoCardMatch, size: InfoCardSize): string | null {
-  if (!match.surface.app_url || !match.surface.embed_path) return null;
-  try {
-    const url = new URL(match.surface.embed_path, match.surface.app_url);
-    url.searchParams.set("url", match.targetUrl);
-    url.searchParams.set("w", size === "expanded" ? "640" : "480");
-    return url.toString();
-  } catch {
-    return null;
-  }
+  return surfaceEmbedUrl(match.surface.app_url, match.surface.embed_path,
+    { url: match.targetUrl, w: size === "expanded" ? "640" : "480" });
 }
 
 function embedSize(size: InfoCardSize): { default: number; min: number; max: number } {

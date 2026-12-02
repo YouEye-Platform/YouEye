@@ -18,11 +18,14 @@ import (
 	"time"
 
 	"github.com/youeye-platform/YouEye/releasecache"
+	"github.com/youeye-platform/YouEye/spine/internal/appexec"
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
 	"github.com/youeye-platform/YouEye/spine/internal/backup"
 	"github.com/youeye-platform/YouEye/spine/internal/config"
 	"github.com/youeye-platform/YouEye/spine/internal/consoleaccess"
 	"github.com/youeye-platform/YouEye/spine/internal/container"
+	"github.com/youeye-platform/YouEye/spine/internal/hostdevices"
+	"github.com/youeye-platform/YouEye/spine/internal/logging"
 	"github.com/youeye-platform/YouEye/spine/internal/networkstatus"
 	"github.com/youeye-platform/YouEye/spine/internal/remoteaccess"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
@@ -49,7 +52,13 @@ type Server struct {
 	remoteAccess            remoteAccessService
 	consoleAccess           consoleAccessService
 	networkStatus           networkStatusService
+	hostDevices             hostDevicesService
+	dnsCheck                dnsCheckService
 	controlRestart          *controlRestarter
+	supportReportBuild      SupportReportBuilder
+	supportReport           supportReportStore
+	appExec                 appExecService
+	appExecManager          *appexec.Manager
 
 	// Status cache — avoids shelling out on every request
 	statusMu     sync.Mutex
@@ -79,8 +88,12 @@ func NewServer(version string, cfg *config.Config) *Server {
 		remoteAccess:  remoteaccess.NewDefault(),
 		consoleAccess: consoleaccess.Default(),
 		networkStatus: networkstatus.NewDefault(),
+		hostDevices:   hostdevices.NewDefault(),
+		dnsCheck:      NewBoxDNSCheck(),
 	}
 	s.controlRestart = newControlRestarter(cfg.Deployment.Container.Name)
+	s.appExecManager = appexec.NewManager(appexec.CLIRuntime{}, appexec.DefaultStatePath)
+	s.appExec = s.appExecManager
 	s.setupRoutes()
 	return s
 }
@@ -178,6 +191,9 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api/console", s.handleConsoleAccess)
 	s.mux.HandleFunc("/api/console/", s.handleConsoleAccess)
 	s.mux.HandleFunc("/api/appliance/network", s.handleNetworkStatus)
+	s.mux.HandleFunc("/api/appliance/usb", s.handleHostUSB)
+	s.mux.HandleFunc("/api/appliance/lan", s.handleHostLAN)
+	s.mux.HandleFunc("/api/appliance/dns-check", s.handleDNSCheck)
 	s.mux.HandleFunc("/api/backup/run", s.handleBackupRun)
 	s.mux.HandleFunc("/api/backup/status", s.handleBackupStatus)
 	s.mux.HandleFunc("/api/backup/storage-driver", s.handleStorageDriver)
@@ -194,6 +210,10 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api/backup/repository/catalog", s.handleBackupRepositoryCatalog)
 	s.mux.HandleFunc("/api/backup/recovery-key", s.handleBackupRecoveryKey)
 	s.mux.HandleFunc("/api/metrics", s.handleMetrics)
+	s.mux.HandleFunc("/api/support/report", s.handleSupportReport)
+	s.mux.HandleFunc("/api/support/report/", s.handleSupportReportFile)
+	s.mux.HandleFunc("/api/app-exec", s.handleAppExec)
+	s.mux.HandleFunc("/api/app-exec/", s.handleAppExec)
 }
 
 func (s *Server) ListenAndServe() error {
@@ -215,10 +235,10 @@ func (s *Server) ListenAndServe() error {
 
 	// Set socket permissions (readable by all - access controlled by proxy device)
 	if err := os.Chmod(s.socketPath, os.FileMode(s.cfg.API.SocketPermissions)); err != nil {
-		fmt.Printf("Warning: could not set socket permissions: %v\n", err)
+		logging.Linef("api", "", "Warning: could not set socket permissions: %v", err)
 	}
 
-	// Forget sign-in failures past their window (YE-164: memory only)
+	// Forget sign-in failures past their window (memory only)
 	cleanupInterval := time.Duration(s.cfg.API.Auth.CleanupIntervalMinutes) * time.Minute
 	go func() {
 		ticker := time.NewTicker(cleanupInterval)
@@ -230,6 +250,17 @@ func (s *Server) ListenAndServe() error {
 
 	fmt.Printf("API server listening on %s\n", s.socketPath)
 	s.controlRestart.resume()
+	// The apps' Docker API stand-ins serve again what the Control Panel registered before this start.
+	go func() {
+		if s.appExecManager == nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := s.appExecManager.Restore(ctx); err != nil {
+			logging.Linef("app-exec", "", "could not restore registrations: %v", err)
+		}
+	}()
 
 	return http.Serve(listener, s.mux)
 }
@@ -383,7 +414,7 @@ func getAppContainerStatus(containerName string) string {
 	return strings.ToLower(status)
 }
 
-// usernamePattern is a sign-in username (YE-169), the Control Panel's rule (`PAM_USERNAME`): at most 32 characters
+// usernamePattern is a sign-in username, the Control Panel's rule (`PAM_USERNAME`): at most 32 characters
 // (the Linux limit) and never a leading `-`, which pamtester and id would read as an option. Console access makes
 // host accounts with a narrower rule (consoleaccess, `^[a-z_][a-z0-9_-]{0,31}$`).
 var usernamePattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$`)
@@ -417,7 +448,7 @@ func (s *Server) handleAuthVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The backstop behind the Control Panel's sign-in limits (YE-164): never a username lock, never 429. A full
+	// The backstop behind the Control Panel's sign-in limits: never a username lock, never 429. A full
 	// queue or a long wait answers 503 with Retry-After; wrong passwords past the threshold are answered slowly.
 	authenticated, remaining, err := s.pamGate.verify(r.Context(), req.Username, req.Password)
 	if err != nil {
@@ -1069,7 +1100,6 @@ IDENTITY_CLIENT_SECRET=%s
 JWT_SECRET=%s
 DATABASE_URL=%s
 UI_EXTERNAL_URL=%s
-SECURE_COOKIES=false
 NODE_ENV=production
 PORT=3000
 HOSTNAME=0.0.0.0
@@ -1108,7 +1138,7 @@ HOSTNAME=0.0.0.0
 			fmt.Println("Creating youeye_ui database...")
 			if out, err := exec.Command("incus", "exec", postgresContainer, "--",
 				"psql", "-U", "youeye", "-c", "CREATE DATABASE youeye_ui OWNER youeye").CombinedOutput(); err != nil {
-				fmt.Printf("Warning: failed to create youeye_ui database: %s %v\n", string(out), err)
+				logging.Linef("api", "", "Warning: failed to create youeye_ui database: %s %v", strings.TrimSpace(string(out)), err)
 			}
 		}
 

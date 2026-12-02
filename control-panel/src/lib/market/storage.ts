@@ -319,7 +319,7 @@ async function ensureAppStorageLocked(
 /**
  * This app's own volumes in every app storage location: kind `app` with `user.youeye.app_id` = `appId`, with the
  * ownership tags they carry. Shared volumes are never listed. For finishing a removal whose install record is gone
- * (YE-222) and for refusing a fresh install over an earlier installation's data.
+ * and for refusing a fresh install over an earlier installation's data.
  */
 export async function findAppOwnedVolumes(appId: string): Promise<StorageVolumeMeta[]> {
   const found: StorageVolumeMeta[] = [];

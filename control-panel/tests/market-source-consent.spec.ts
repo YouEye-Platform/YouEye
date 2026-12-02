@@ -1,5 +1,5 @@
 /**
- * Plan 10 Part D, on markets read by address (Plan 11): nothing from a custom market or a URL installs, updates or
+ * Consent, on markets read by address: nothing from a custom market or a URL installs, updates or
  * takes over an app without the owner's consent, the official Market is the default wherever no source is named,
  * and an app follows the market address it was installed from, never just a source id.
  */
@@ -94,7 +94,7 @@ function sourceRoutes(sources: Record<string, any>, world = worldOf(sources)) {
   return { route, accept, refresh, world, patch };
 }
 
-// ─── D1: consent is recorded by the server only ──────────────────────────────
+// ─── Consent is recorded by the server only ──────────────────────────────
 
 test('a market is added only with acceptRisk and only when it is a market; the list edit cannot add, accept or keep an accepted market re-pointed',
   withDirectory(async () => {
@@ -119,7 +119,7 @@ test('a market is added only with acceptRisk and only when it is a market; the l
     assert.deepEqual((await list()).map((source) => source.id), ['official']);
 
     // Added by its market.json or its folder: one address either way, accepted at once, its apps in the store.
-    const added = await route.POST(request({ url: `${TRUSTED}market.json`, id: 'andrew-test', acceptRisk: true }));
+    const added = await route.POST(request({ url: `${TRUSTED}market.json`, id: 'example-source', acceptRisk: true }));
     assert.equal(added.status, 200);
     const answer = await added.json();
     assert.equal(answer.source.url, TRUSTED);
@@ -128,17 +128,17 @@ test('a market is added only with acceptRisk and only when it is a market; the l
     assert.equal(answer.source.market.apps, 1);
     assert.equal(answer.source.market.commit, 'demo-2.0.0');
     assert.equal(answer.source.refresh_error, undefined);
-    const [, andrew] = await list();
-    assert.equal(andrew.id, 'andrew-test');
-    assert.equal(andrew.kind, 'url');
-    assert.match(andrew.accepted_at, /^\d{4}-\d\d-\d\dT/);
+    const [, example] = await list();
+    assert.equal(example.id, 'example-source');
+    assert.equal(example.kind, 'url');
+    assert.match(example.accepted_at, /^\d{4}-\d\d-\d\dT/);
     assert.equal((await route.POST(request({ url: TRUSTED.slice(0, -1), acceptRisk: true }))).status, 400, 'the same market twice');
 
     // The PATCH cannot create a source, accepted or not.
     const create = await patch({ active_sources: [...await list(), { id: 'evil', url: LEGACY, accepted_at: '2026-01-01T00:00:00Z' }] });
     assert.equal(create.status, 400);
     assert.match((await create.json()).error, /does not exist/);
-    assert.deepEqual((await list()).map((source) => source.id), ['official', 'andrew-test']);
+    assert.deepEqual((await list()).map((source) => source.id), ['official', 'example-source']);
 
     // A market from before consent existed: the PATCH cannot accept it; the accept call can.
     writeFileSync(path.join(process.env.YOUEYE_MARKET_STATE_DIR!, 'market-sources.json'), JSON.stringify({ active_sources: [
@@ -152,17 +152,17 @@ test('a market is added only with acceptRisk and only when it is a market; the l
     const toggled = await patch({ active_sources: (await list()).map((source) => ({ ...source, enabled: source.id !== 'official' })) });
     assert.equal(toggled.status, 200);
     assert.equal((await list()).find((source) => source.id === 'official')!.enabled, false);
-    assert.ok((await list()).find((source) => source.id === 'andrew-test')!.accepted_at);
-    await patch({ active_sources: (await list()).map((source) => source.id === 'andrew-test' ? { ...source, url: FOREIGN } : source) });
-    const retargeted = (await list()).find((source) => source.id === 'andrew-test')!;
+    assert.ok((await list()).find((source) => source.id === 'example-source')!.accepted_at);
+    await patch({ active_sources: (await list()).map((source) => source.id === 'example-source' ? { ...source, url: FOREIGN } : source) });
+    const retargeted = (await list()).find((source) => source.id === 'example-source')!;
     assert.equal(retargeted.url, FOREIGN);
     assert.equal(retargeted.accepted_at, undefined, 'address change');
-    assert.equal((await patch({ active_sources: (await list()).map((source) => source.id === 'andrew-test' ? { ...source, url: LEGACY } : source) })).status, 400,
+    assert.equal((await patch({ active_sources: (await list()).map((source) => source.id === 'example-source' ? { ...source, url: LEGACY } : source) })).status, 400,
       'two sources cannot share an address');
     // Removing works; the official source is always kept; the removed market's copy goes with it.
     await patch({ active_sources: (await list()).filter((source) => source.id === 'legacy') });
     assert.deepEqual((await list()).map((source) => source.id).sort(), ['legacy', 'official']);
-    assert.equal(await world.store.readAcceptedMarket({ id: 'andrew-test', kind: 'url', url: TRUSTED }), null);
+    assert.equal(await world.store.readAcceptedMarket({ id: 'example-source', kind: 'url', url: TRUSTED }), null);
 
     assert.equal((await accept.POST(request({ id: 'legacy' }))).status, 200);
     assert.ok((await list()).find((source) => source.id === 'legacy')!.accepted_at);
@@ -170,7 +170,7 @@ test('a market is added only with acceptRisk and only when it is a market; the l
     assert.equal((await accept.POST(request({ id: 'nope' }))).status, 404);
   }));
 
-// ─── D2/D3: one rule, official by default ────────────────────────────────────
+// ─── One rule, official by default ────────────────────────────────────
 
 test('installs resolve the official Market by default and never an unaccepted source', withDirectory(async (directory) => {
   seedSources(directory);
@@ -281,6 +281,26 @@ test('an app added by URL installs only with its own flags', withDirectory(async
   assert.equal(installs[0].sourceName, 'Added');
 }));
 
+test('the install route refuses until every required input has a value, and passes the values on', withDirectory(async () => {
+  const sources = sourceModule();
+  const manifest = appFixture({ requires: { youeye: '>=0.6.21' }, env: { API_KEY: '${input.api_key}' },
+    inputs: { api_key: { label: 'API key', secret: true, required: true }, region: { label: 'Region', default: 'eu' } } });
+  const direct = { sourceId: 'direct:abc', manifestUrl: 'https://apps.example.test/demo/youeye-app.yaml', manifestDigest: 'sha256:x', manifest };
+  const { installs, post } = installRoute({}, sources, direct);
+  const base = { appId: 'demo', sourceId: 'direct:abc', acceptUnverifiedPublisher: true };
+  const missing = await post(base);
+  assert.equal(missing.status, 400);
+  const body = await missing.json();
+  assert.equal(body.code, 'input-required');
+  assert.deepEqual(body.inputs, [{ name: 'api_key', label: 'API key', secret: true, required: true }]);
+  assert.equal((await (await post({ ...base, inputs: { api_key: 'k\nX=1' } })).json()).code, 'input-invalid');
+  assert.equal((await (await post({ ...base, inputs: { api_key: 'k', other: 'x' } })).json()).code, 'input-invalid');
+  assert.equal((await post({ ...base, inputs: 'k' })).status, 400);
+  assert.equal(installs.length, 0, 'nothing is installed without the value');
+  assert.equal((await post({ ...base, inputs: { api_key: ' the-key ' } })).status, 200);
+  assert.deepEqual(installs[0].inputs, { api_key: 'the-key' });
+}));
+
 // ─── Bundles ─────────────────────────────────────────────────────────────────
 
 test('a bundle installs its members from its own accepted source and records it', withDirectory(async (directory) => {
@@ -320,7 +340,7 @@ test('a bundle installs its members from its own accepted source and records it'
   assert.equal((await response.json()).code, 'source-not-accepted');
 }));
 
-// ─── D4: the source switch ───────────────────────────────────────────────────
+// ─── The source switch ───────────────────────────────────────────────────
 
 const lifecycleBusy = load('src/lib/http/lifecycle-busy.ts', {
   'next/server': next,
@@ -460,7 +480,7 @@ function addressScenario(directory: string, installedFrom: { sourceId: string; s
     './frozen-manifest': {},
     './source': sources,
     '@/lib/version': version,
-    // Container apps here: none is native, so none takes a market manifest record-only (YE-142, YE-194).
+    // Container apps here: none is native, so none takes a market manifest record-only.
     './update-release-metadata': { nativeManifestChanged: () => false },
     // The first step after the source checks; reaching it means the update was allowed to go on.
     './platform-env': { assertYouEyeRequirement: async () => { throw new Error('past the source checks'); } },
@@ -584,11 +604,11 @@ test('git sources are removed with a note; their apps keep running with "no upda
     // The source list of a 0.6.10 box: the official source and two git repositories.
     writeFileSync(path.join(directory, 'market-sources.json'), JSON.stringify({ active_sources: [
       { id: 'official', enabled: true, trust: 'official', resolved_at: '2026-11-18T09:00:00.000Z' },
-      { id: 'andrew-test', name: 'Andrew', repo_url: OLD_REPO, branch: 'dev', enabled: true, priority: 1, trust: 'custom', accepted_at: '2026-11-18T10:00:00.000Z' },
+      { id: 'example-source', name: 'Example', repo_url: OLD_REPO, branch: 'dev', enabled: true, priority: 1, trust: 'custom', accepted_at: '2026-11-18T10:00:00.000Z' },
       { id: 'custom-1', name: 'Old', repo_url: 'https://github.com/someone/market', branch: 'main', enabled: false, priority: 2, trust: 'custom' },
     ] }));
     // "demo" was installed from the git source, and the last check before the update offered 2.0.0.
-    const scenario = addressScenario(directory, { sourceId: 'andrew-test', sourceName: 'Andrew', address: OLD_REPO });
+    const scenario = addressScenario(directory, { sourceId: 'example-source', sourceName: 'Example', address: OLD_REPO });
     await scenario.install();
     const stale = await scenario.stored();
     Object.assign(stale, { catalogVersion: '2.0.0', updateAvailable: true, candidateVersion: '2.0.0', updatePath: '1.0.0 -> 2.0.0' });
@@ -599,11 +619,11 @@ test('git sources are removed with a note; their apps keep running with "no upda
     const listed = await (await scenario.routes.route.GET()).json();
     assert.deepEqual(listed.sources.map((source: any) => [source.id, source.kind]), [['official', 'official']]);
     assert.deepEqual(listed.removed_sources.map((source: any) => [source.id, source.name, source.address, source.branch]),
-      [['andrew-test', 'Andrew', OLD_REPO, 'dev'], ['custom-1', 'Old', 'https://github.com/someone/market', 'main']]);
+      [['example-source', 'Example', OLD_REPO, 'dev'], ['custom-1', 'Old', 'https://github.com/someone/market', 'main']]);
     const file = JSON.parse(readFileSync(path.join(directory, 'market-sources.json'), 'utf8'));
     assert.deepEqual(file.active_sources, [{ id: 'official', enabled: true }]);
     assert.equal(file.removed_sources.length, 2);
-    assert.deepEqual((await scenario.sources.getRemovedMarketSources()).map((source: any) => source.id), ['andrew-test', 'custom-1'], 'the note stays until it is dismissed');
+    assert.deepEqual((await scenario.sources.getRemovedMarketSources()).map((source: any) => source.id), ['example-source', 'custom-1'], 'the note stays until it is dismissed');
 
     // The app keeps running; the check clears what was on offer and says there is no update source.
     const blocked = await scenario.check();
@@ -612,19 +632,19 @@ test('git sources are removed with a note; their apps keep running with "no upda
     assert.equal(blocked.candidateVersion, null);
     assert.equal(blocked.updatePath, null);
     assert.equal(blocked.updateBlocked.code, 'source-unavailable');
-    assert.match(blocked.updateBlocked.message, /Market source "andrew-test" is not configured: this app has no update source/);
-    assert.equal(blocked.sourceId, 'andrew-test', 'the check never moves an app to another source');
+    assert.match(blocked.updateBlocked.message, /Market source "example-source" is not configured: this app has no update source/);
+    assert.equal(blocked.sourceId, 'example-source', 'the check never moves an app to another source');
     assert.equal(blocked.sourceRepoUrl, OLD_REPO);
     await assert.rejects(scenario.update(), (error: any) => error.code === 'source-unavailable');
     assert.equal(scenario.metadata().installedVersion, '1.0.0');
 
     // Adding the market again (now by its address) gives it a new id: the app is not attached by itself.
-    const taken = await scenario.addSource({ url: TRUSTED, id: 'andrew-test' });
+    const taken = await scenario.addSource({ url: TRUSTED, id: 'example-source' });
     assert.equal(taken.status, 400);
-    assert.match((await taken.json()).error, /still records Market source "andrew-test" for https:\/\/git\.example\.test\/friend\/market/);
+    assert.match((await taken.json()).error, /still records Market source "example-source" for https:\/\/git\.example\.test\/friend\/market/);
     const added = await scenario.addSource({ url: TRUSTED });
     assert.equal(added.status, 200);
-    assert.equal((await added.json()).source.id, 'custom-1', 'a new id (no installed app records custom-1), never "andrew-test"');
+    assert.equal((await added.json()).source.id, 'custom-1', 'a new id (no installed app records custom-1), never "example-source"');
     assert.equal((await scenario.check()).updateBlocked.code, 'source-unavailable');
 
     // The owner re-attaches the app with the switch: updates come from the market again.
@@ -762,7 +782,7 @@ test('two copies of the source module share one write chain; reading and refresh
     assert.equal(JSON.parse(readFileSync(path.join(directory, 'market-sources.json'), 'utf8')).active_sources.some((entry: any) => 'refresh_error' in entry || 'resolved_at' in entry), false);
   }));
 
-// ─── D3: the update check never re-points an app ─────────────────────────────
+// ─── The update check never re-points an app ─────────────────────────────
 
 test('the update check asks only the recorded source (else the official one) and never moves an app', withDirectory(async (directory) => {
   const previous = process.env.YOUEYE_INSTALLED_APPS_PATH;
@@ -822,11 +842,11 @@ test('the update check asks only the recorded source (else the official one) and
   }
 }));
 
-// ─── D7: a URL app's update with changed setup files asks again ──────────────
+// ─── A URL app's update with changed setup files asks again ──────────────
 
 function updater(installed: ReturnType<typeof appFixture>, refreshed: ReturnType<typeof appFixture>, sources: Record<string, any>) {
   const saved: unknown[] = [];
-  const module = load('src/lib/market/updater.ts', {
+  const mod = load('src/lib/market/updater.ts', {
     './update-admission': { withAppLifecycle: (_appId: string, work: () => unknown) => work(), appUpdateJournalStore: () => ({}) },
     '../incus/app-network': { withAppNetworkOperationLock: (_appId: string, _operation: string, work: () => unknown) => work() },
     './installed-apps': { getInstalledApp: async () => ({ appId: 'demo', installedVersion: '1.0.0', sourceId: 'direct:abc' }) },
@@ -845,7 +865,7 @@ function updater(installed: ReturnType<typeof appFixture>, refreshed: ReturnType
     // The first step after the consent check; reaching it means the update was allowed to go on.
     './platform-env': { assertYouEyeRequirement: async () => { throw new Error('past the consent check'); } },
   });
-  return { saved, update: (config: Record<string, unknown>) => module.updateMarketApp({ appId: 'demo', ...config }, () => {}) };
+  return { saved, update: (config: Record<string, unknown>) => mod.updateMarketApp({ appId: 'demo', ...config }, () => {}) };
 }
 
 test('an update of an app added by URL whose setup files changed needs allowSetup and saves nothing before it',

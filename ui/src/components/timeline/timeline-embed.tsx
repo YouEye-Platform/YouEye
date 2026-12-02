@@ -1,5 +1,5 @@
 /**
- * Timeline Embed — Plan 1 Workstream E2.
+ * Timeline Embed.
  *
  * Renders a timeline entry as the source app's own embed via the ONE
  * <UnifiedEmbed> wrapper (kind="timeline-card"): lazy IntersectionObserver
@@ -138,7 +138,7 @@ function StandardCard({
 
 const EMBED_TIMEOUT_MS = 5000;
 const EMBED_MIN_HEIGHT = 48;
-const EMBED_MAX_HEIGHT = 480; // E2: the old 200px cap is gone — generous guard.
+const EMBED_MAX_HEIGHT = 480; // The old 200px cap is gone — generous guard.
 
 interface TimelineEmbedProps {
   entry: {

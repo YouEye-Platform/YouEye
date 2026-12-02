@@ -2,7 +2,7 @@
 // with a configuration Spine writes at every start, limited to the wired LAN
 // adapter (never incusbr0, app bridges or veths). systemd-resolved stays off
 // for mDNS: it can't be kept off the container bridges, and on a name
-// conflict it renames to "youeye11" instead of "youeye-2" (spike, Plan 8).
+// conflict it renames to "youeye11" instead of "youeye-2".
 package mdns
 
 import (

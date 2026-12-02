@@ -1,0 +1,199 @@
+[
+ {
+  "app": "changedetection",
+  "field": "command",
+  "argv": [
+   "/bin/bash",
+   "/datastore/youeye-start.sh"
+  ],
+  "entrypoint": "/bin/bash /datastore/youeye-start.sh"
+ },
+ {
+  "app": "firefly-iii",
+  "field": "command",
+  "argv": [
+   "/init",
+   "/bin/sh",
+   "-c",
+   "while true; do php /var/www/html/artisan firefly-iii:cron; sleep 3600; done"
+  ],
+  "entrypoint": "/init /bin/sh -c 'while true; do php /var/www/html/artisan firefly-iii:cron; sleep 3600; done'"
+ },
+ {
+  "app": "gramps-web",
+  "field": "sidecars.worker.command",
+  "argv": [
+   "celery",
+   "-A",
+   "gramps_webapi.celery",
+   "worker",
+   "--loglevel=INFO",
+   "--concurrency=2"
+  ],
+  "entrypoint": "celery -A gramps_webapi.celery worker --loglevel=INFO --concurrency=2"
+ },
+ {
+  "app": "karakeep",
+  "field": "sidecars.chrome.command",
+  "argv": [
+   "/usr/local/bin/chrome-entrypoint.sh",
+   "--disable-gpu",
+   "--disable-dev-shm-usage",
+   "--hide-scrollbars",
+   "--disable-blink-features=AutomationControlled",
+   "--window-size=1440,900"
+  ],
+  "entrypoint": "/usr/local/bin/chrome-entrypoint.sh --disable-gpu --disable-dev-shm-usage --hide-scrollbars --disable-blink-features=AutomationControlled --window-size=1440,900"
+ },
+ {
+  "app": "kavita",
+  "field": "sidecars.kavita.command",
+  "argv": [
+   "/bin/bash",
+   "/kavita/config/youeye-entrypoint.sh"
+  ],
+  "entrypoint": "/bin/bash /kavita/config/youeye-entrypoint.sh"
+ },
+ {
+  "app": "kiwix",
+  "field": "command",
+  "argv": [
+   "/usr/bin/dumb-init",
+   "--",
+   "/bin/sh",
+   "/kiwix/youeye-start.sh"
+  ],
+  "entrypoint": "/usr/bin/dumb-init -- /bin/sh /kiwix/youeye-start.sh"
+ },
+ {
+  "app": "mealie",
+  "field": "command",
+  "argv": [
+   "/bin/sh",
+   "-c",
+   "cd /app && (python3 /app/data/youeye-lock-seeded-admin.py &) ; exec /app/run.sh"
+  ],
+  "entrypoint": "/bin/sh -c 'cd /app && (python3 /app/data/youeye-lock-seeded-admin.py &) ; exec /app/run.sh'"
+ },
+ {
+  "app": "mosquitto",
+  "field": "command",
+  "argv": [
+   "/bin/sh",
+   "-c",
+   "mkdir -p /run/mosquitto && rm -f /run/mosquitto/passwd && cp /mosquitto/config/users.txt /run/mosquitto/passwd && mosquitto_passwd -U /run/mosquitto/passwd && chown -R 1883:1883 /run/mosquitto /mosquitto/data && chmod 700 /run/mosquitto && chmod 600 /run/mosquitto/passwd && exec /usr/sbin/mosquitto -c /mosquitto/config/mosquitto.conf"
+  ],
+  "entrypoint": "/bin/sh -c 'mkdir -p /run/mosquitto && rm -f /run/mosquitto/passwd && cp /mosquitto/config/users.txt /run/mosquitto/passwd && mosquitto_passwd -U /run/mosquitto/passwd && chown -R 1883:1883 /run/mosquitto /mosquitto/data && chmod 700 /run/mosquitto && chmod 600 /run/mosquitto/passwd && exec /usr/sbin/mosquitto -c /mosquitto/config/mosquitto.conf'"
+ },
+ {
+  "app": "navidrome",
+  "field": "command",
+  "argv": [
+   "/bin/sh",
+   "/data/youeye-start.sh"
+  ],
+  "entrypoint": "/bin/sh /data/youeye-start.sh"
+ },
+ {
+  "app": "nextcloud",
+  "field": "command",
+  "argv": [
+   "/bin/sh",
+   "-c",
+   "busybox crond -b -L /dev/null; ln -sf /usr/bin/busybox /usr/local/bin/ip; ln -sf /usr/bin/busybox /usr/local/bin/udhcpc; printf \"Header always set Strict-Transport-Security \\\"max-age=15552000\\\"\\n\" > /etc/apache2/conf-enabled/youeye-hsts.conf; o() { runuser -u www-data -- php /var/www/html/occ \"$@\"; }; (until o status --output=json 2>/dev/null | grep -q \"\\\"installed\\\":true,.*\\\"maintenance\\\":false,\\\"needsDbUpgrade\\\":false\"; do sleep 10; done; o config:system:set circles.force_nc_base --value=http://localhost >/dev/null; o config:system:get maintenance_window_start >/dev/null || o config:system:set maintenance_window_start --type=integer --value=1 >/dev/null; o db:add-missing-indices >/dev/null 2>&1; v=$(o config:system:get version); [ \"$(cat /var/www/html/data/.youeye-expensive-repair 2>/dev/null)\" = \"$v\" ] || { o maintenance:repair --include-expensive >/dev/null 2>&1 && echo \"$v\" > /var/www/html/data/.youeye-expensive-repair; }) & exec /entrypoint.sh apache2-foreground"
+  ],
+  "entrypoint": "/bin/sh -c 'busybox crond -b -L /dev/null; ln -sf /usr/bin/busybox /usr/local/bin/ip; ln -sf /usr/bin/busybox /usr/local/bin/udhcpc; printf \"Header always set Strict-Transport-Security \\\"max-age=15552000\\\"\\n\" > /etc/apache2/conf-enabled/youeye-hsts.conf; o() { runuser -u www-data -- php /var/www/html/occ \"$@\"; }; (until o status --output=json 2>/dev/null | grep -q \"\\\"installed\\\":true,.*\\\"maintenance\\\":false,\\\"needsDbUpgrade\\\":false\"; do sleep 10; done; o config:system:set circles.force_nc_base --value=http://localhost >/dev/null; o config:system:get maintenance_window_start >/dev/null || o config:system:set maintenance_window_start --type=integer --value=1 >/dev/null; o db:add-missing-indices >/dev/null 2>&1; v=$(o config:system:get version); [ \"$(cat /var/www/html/data/.youeye-expensive-repair 2>/dev/null)\" = \"$v\" ] || { o maintenance:repair --include-expensive >/dev/null 2>&1 && echo \"$v\" > /var/www/html/data/.youeye-expensive-repair; }) & exec /entrypoint.sh apache2-foreground'"
+ },
+ {
+  "app": "pingvin-share",
+  "field": "command",
+  "argv": [
+   "/bin/sh",
+   "-lc",
+   "chown 100:1000 /opt/app/config/config.yaml && exec sh /opt/app/scripts/docker/create-user.sh sh /opt/app/scripts/docker/entrypoint.sh"
+  ],
+  "entrypoint": "/bin/sh -lc 'chown 100:1000 /opt/app/config/config.yaml && exec sh /opt/app/scripts/docker/create-user.sh sh /opt/app/scripts/docker/entrypoint.sh'"
+ },
+ {
+  "app": "prowlarr",
+  "field": "command",
+  "argv": [
+   "/init",
+   "/bin/bash",
+   "/config/youeye-start.sh"
+  ],
+  "entrypoint": "/init /bin/bash /config/youeye-start.sh"
+ },
+ {
+  "app": "radicale",
+  "field": "command",
+  "argv": [
+   "/bin/sh",
+   "-c",
+   "test -s /var/lib/radicale/users || (umask 077 && printf %s \"$YOUEYE_FAMILY_PASSWORD\" | htpasswd -i -B -c /var/lib/radicale/users family); exec /app/bin/python /app/bin/radicale"
+  ],
+  "entrypoint": "/bin/sh -c 'test -s /var/lib/radicale/users || (umask 077 && printf %s \"$YOUEYE_FAMILY_PASSWORD\" | htpasswd -i -B -c /var/lib/radicale/users family); exec /app/bin/python /app/bin/radicale'"
+ },
+ {
+  "app": "rallly",
+  "field": "command",
+  "argv": [
+   "/bin/sh",
+   "-c",
+   "if [ -n \"$YOUEYE_SMTP_FROM\" ]; then export SUPPORT_EMAIL=\"$YOUEYE_SMTP_FROM\" NOREPLY_EMAIL=\"$YOUEYE_SMTP_FROM\"; fi; npx prisma migrate deploy --config=./prisma.config.ts || exit 1; ( sleep 20; until printf %s \"$YOUEYE_FIRST_ADMIN_SQL\" | npx prisma db execute --stdin --config=./prisma.config.ts >/dev/null 2>&1; do sleep 60; done ) & exec node apps/web/server.js"
+  ],
+  "entrypoint": "/bin/sh -c 'if [ -n \"$YOUEYE_SMTP_FROM\" ]; then export SUPPORT_EMAIL=\"$YOUEYE_SMTP_FROM\" NOREPLY_EMAIL=\"$YOUEYE_SMTP_FROM\"; fi; npx prisma migrate deploy --config=./prisma.config.ts || exit 1; ( sleep 20; until printf %s \"$YOUEYE_FIRST_ADMIN_SQL\" | npx prisma db execute --stdin --config=./prisma.config.ts >/dev/null 2>&1; do sleep 60; done ) & exec node apps/web/server.js'"
+ },
+ {
+  "app": "rallly",
+  "field": "sidecars.s3.command",
+  "argv": [
+   "/bin/sh",
+   "-c",
+   "mkdir -p /data/rallly && exec rclone serve s3 --addr 0.0.0.0:9000 /data"
+  ],
+  "entrypoint": "/bin/sh -c 'mkdir -p /data/rallly && exec rclone serve s3 --addr 0.0.0.0:9000 /data'"
+ },
+ {
+  "app": "razzia",
+  "field": "command",
+  "argv": [
+   "/bin/sh",
+   "-c",
+   "mkdir -p /run/nginx && exec s6-svscan /etc/s6"
+  ],
+  "entrypoint": "/bin/sh -c 'mkdir -p /run/nginx && exec s6-svscan /etc/s6'"
+ },
+ {
+  "app": "romm",
+  "field": "command",
+  "argv": [
+   "/usr/bin/env",
+   "-u",
+   "SSL_CERT_FILE",
+   "/docker-entrypoint.sh",
+   "/init"
+  ],
+  "entrypoint": "/usr/bin/env -u SSL_CERT_FILE /docker-entrypoint.sh /init"
+ },
+ {
+  "app": "zigbee2mqtt",
+  "field": "command",
+  "argv": [
+   "/bin/sh",
+   "-c",
+   "cd /app; if [ -f /app/data/youeye-mqtt.env ]; then . /app/data/youeye-mqtt.env; fi; if [ -e /dev/ttyZigbee ]; then export ZIGBEE2MQTT_CONFIG_SERIAL_PORT=/dev/ttyZigbee; elif grep -qs /dev/ttyZigbee /app/data/configuration.yaml; then export Z2M_ONBOARD_FORCE_RUN=1; fi; exec node index.js"
+  ],
+  "entrypoint": "/bin/sh -c 'cd /app; if [ -f /app/data/youeye-mqtt.env ]; then . /app/data/youeye-mqtt.env; fi; if [ -e /dev/ttyZigbee ]; then export ZIGBEE2MQTT_CONFIG_SERIAL_PORT=/dev/ttyZigbee; elif grep -qs /dev/ttyZigbee /app/data/configuration.yaml; then export Z2M_ONBOARD_FORCE_RUN=1; fi; exec node index.js'"
+ },
+ {
+  "app": "zigbee2mqtt",
+  "field": "command",
+  "argv": [
+   "/bin/sh",
+   "-c",
+   "cd /app; if [ -f /app/data/youeye-mqtt.env ]; then . /app/data/youeye-mqtt.env; fi; if [ -e /dev/ttyZigbee ]; then export ZIGBEE2MQTT_CONFIG_SERIAL_PORT=/dev/ttyZigbee; elif grep -qs /dev/ttyZigbee /app/data/configuration.yaml; then export Z2M_ONBOARD_FORCE_RUN=1; fi; exec /sbin/tini -- node index.js"
+  ],
+  "entrypoint": "/bin/sh -c 'cd /app; if [ -f /app/data/youeye-mqtt.env ]; then . /app/data/youeye-mqtt.env; fi; if [ -e /dev/ttyZigbee ]; then export ZIGBEE2MQTT_CONFIG_SERIAL_PORT=/dev/ttyZigbee; elif grep -qs /dev/ttyZigbee /app/data/configuration.yaml; then export Z2M_ONBOARD_FORCE_RUN=1; fi; exec /sbin/tini -- node index.js'"
+ }
+]

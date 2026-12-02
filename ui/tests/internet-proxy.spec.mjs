@@ -29,8 +29,10 @@ test("internet proxy validates app token, user permission, scope, and SSRF guard
   assert.match(route, /resolveServiceAuth\(request\)/);
   assert.match(route, /findInternetScope\(manifest, targetUrl, request\.method\)/);
   assert.match(route, /checkPermission\(serviceUser\.id, sourceAppId, permissionForInternetHost\(scope\.host\)\)/);
-  assert.match(route, /assertPublicHost\(targetUrl\.hostname\)/);
-  assert.match(route, /redirect: "manual"/);
+  assert.match(route, /const pinned = await resolvePublicTarget\(targetUrl\.hostname\)/);
+  assert.match(route, /pinnedProxyRequest\(targetUrl, pinned, /);
+  assert.doesNotMatch(route, /\bfetch\(/, "no second DNS lookup: the request connects to the checked address");
+  assert.match(route, /resolvePublicTarget\(redirectUrl\.hostname\)/);
   assert.match(route, /Upstream redirect leaves allowed internet scope/);
   assert.doesNotMatch(route, /http:\/\/youeye-ui\.youeye/);
 });

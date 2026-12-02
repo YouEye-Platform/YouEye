@@ -18,6 +18,7 @@ import {
   real,
   boolean,
   jsonb,
+  customType,
 } from "drizzle-orm/pg-core";
 import type { AppCredentialProjection } from "../../../shared/app-service-credential";
 
@@ -185,7 +186,7 @@ export const userAppConfig = pgTable("user_app_config", {
   displayOrder: integer("display_order").default(0),
   /** Section this app belongs to (references user_drawer_sections) */
   sectionId: text("section_id"),
-  /** Launcher folder this app belongs to (references user_launcher_folders) — Plan 5 */
+  /** Launcher folder this app belongs to (references user_launcher_folders). */
   folderId: text("folder_id"),
   /** User's per-app WordArt branding override */
   brandingWordart: jsonb("branding_wordart").$type<Record<string, unknown>>(),
@@ -213,7 +214,7 @@ export const userDrawerSections = pgTable("user_drawer_sections", {
 });
 
 /**
- * User-created launcher folders (iOS-style) — Plan 5.
+ * User-created launcher folders (iOS-style).
  * Independent of drawer sections: the drawer groups *pinned* apps via
  * `sectionId`; the launcher groups *all* apps via `folderId`. An app's drawer
  * section and its launcher folder are unrelated.
@@ -491,11 +492,23 @@ export const userSettings = pgTable("user_settings", {
  * System settings — global configuration for the YouEye instance.
  * Key-value store for domain, instance name, etc.
  */
+/**
+ * A setting's jsonb value, decoded once. postgres.js already decodes jsonb, and drizzle's `jsonb()` runs JSON.parse
+ * again on a value that came back as a string: a server name that is itself JSON text lost its meaning (`"Quoted"`
+ * came back without its quotes, `2024` as a number). Settings are the one table here with bare strings as values.
+ * Writes go as JSON text, as `jsonb()` sends them.
+ */
+export const settingValue = customType<{ data: unknown; driverData: unknown }>({
+  dataType: () => "jsonb",
+  toDriver: (value) => JSON.stringify(value),
+  fromDriver: (value) => value,
+});
+
 export const systemSettings = pgTable("system_settings", {
   /** Setting key (e.g., "domain", "instance_name") */
   key: text("key").primaryKey(),
   /** Setting value as JSON */
-  value: jsonb("value").$type<unknown>(),
+  value: settingValue("value").$type<unknown>(),
   updatedAt: timestamp("updated_at", { mode: "date" }).defaultNow(),
 });
 

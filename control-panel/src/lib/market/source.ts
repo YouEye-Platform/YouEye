@@ -17,7 +17,7 @@ const sourcesPath = () => path.join(marketStateDir(), 'market-sources.json');
  * A market is a folder of static files at an HTTPS address (`youeye.market.v1`, market-format.ts).
  *
  * - The official Market (`kind: 'official'`) always exists and can only be turned off. Its address is not stored: it is
- *   its lane's (`officialMarketAddress`): `main` unless the owner chose `dev` (`lane` on its entry; YE-142, 0.6.20).
+ *   its lane's (`officialMarketAddress`): `main` unless the owner chose `dev` (`lane` on its entry; 0.6.20).
  *   Before 0.6.20 the lane followed the box's release channel.
  * - Custom markets (`kind: 'url'`) are addresses the owner added. Their ids are the box's (`custom-N`); a market never
  *   names its own id.
@@ -77,7 +77,7 @@ export const OFFICIAL_MARKET_NAME = 'Official YouEye Market';
 
 /**
  * The official Market's two lanes. Every box reads `main` unless its owner chose `dev` (`youeye market official-lane
- * dev`, Settings → Market); the lane no longer follows the release channel (owner, 2026-11-23, YE-142).
+ * dev`, "Change…" on Market → Sources); the lane no longer follows the release channel (owner, 2026-11-23).
  */
 export const OFFICIAL_MARKET_ADDRESSES = {
   main: 'https://market.youeye.me/',
@@ -112,7 +112,7 @@ export function isOfficialMarketLane(address: string | null | undefined): boolea
 
 /**
  * The official Market's address now: its lane's (`lane` on the official entry of market-sources.json), `main` when
- * none is set. Nothing is asked of Spine: the lane is the box's own setting, not its release channel (YE-142).
+ * none is set. Nothing is asked of Spine: the lane is the box's own setting, not its release channel.
  */
 export function officialMarketAddress(source?: Pick<MarketSource, 'lane'> | null): { address: string; lane: OfficialMarketLane; from: 'setting' | 'default' } {
   const lane = source?.lane;
@@ -437,6 +437,17 @@ export async function acceptMarketSource(id: string): Promise<MarketSource> {
 }
 
 // ─── Consent ─────────────────────────────────────────────
+
+/**
+ * Whether a manifest's `public_access: true` counts for an app from this source. Every market counts alike, the
+ * official Market and a market the owner added (an added market's apps install only once the owner trusted it,
+ * `marketSourceRefusal`): markets differ only in system updates. An app added by URL (`direct:` source ids) never
+ * takes the default; the owner chooses. An empty id takes none either: callers that read an install record from
+ * before sources were recorded pass the official Market's id, where those apps came from.
+ */
+export function sourceTakesPublicAccess(sourceId: string | null | undefined): boolean {
+  return typeof sourceId === 'string' && sourceId.trim() !== '' && !sourceId.startsWith('direct:');
+}
 
 /**
  * Why an app may not be installed, updated or re-pointed from this source; null when it may.

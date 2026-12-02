@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-// Source-regression checks for Plan 1 Workstream C2 — Network page (DNS / Routes / Domain & HTTPS).
+// Source-regression checks for the Settings Network page (DNS / Routes / Domain & HTTPS).
 // Run: CONTROL_PANEL_ROOT="$PWD" pnpm exec node --import tsx --test tests/settings-network.spec.ts
 const repoRoot = process.env.CONTROL_PANEL_ROOT || join(import.meta.dirname, '..');
 const read = (p: string) => englishInterfaceSource(readFileSync(join(repoRoot, p), 'utf8'));
@@ -24,7 +24,7 @@ test('Network page has three tabs, the address first: Address & HTTPS / DNS & ad
   const c = read('src/components/settings-shell/network-client.tsx');
   assert.match(read('src/components/settings-shell/network-tabs.ts'), /"address"\s*\|\s*"dns"\s*\|\s*"routes"/);
   assert.match(c, /\{ id: "address", label: t\("tabs\.address"\) \},\s*\{ id: "dns", label: t\("tabs\.dns"\) \},\s*\{ id: "routes"/);
-  // tab initial state derived synchronously (no flash — pitfall #21)
+  // tab initial state derived synchronously (no flash)
   assert.match(c, /useState<NetworkTab>\(\(\)\s*=>/);
 });
 

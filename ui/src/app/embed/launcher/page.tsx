@@ -1,5 +1,5 @@
 /**
- * /embed/launcher — Plan 1 Workstream E1.
+ * /embed/launcher.
  *
  * The UI-served app launcher (UI origin). Platform hosts mount this as a
  * fullscreen transparent iframe; this route owns the panel chrome, sizing,

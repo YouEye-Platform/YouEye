@@ -56,7 +56,7 @@ for vendored in LICENSE go.mod yescrypt.go yescrypt_wrapper.go; do
         fail "source-owned yescrypt dependency is missing: $vendored"
 done
 require_text "$build" 'e2fsprogs,restic,zstd'
-# YE-130: microcode, firmware and a locale in the image; early microcode for
+# Microcode, firmware and a locale in the image; early microcode for
 # both vendors whatever CPU builds it, checked in the built initrd.
 require_text "$build" 'hardware_packages="amd64-microcode,intel-microcode,firmware-amd-graphics,firmware-intel-graphics,firmware-misc-nonfree,firmware-realtek,'
 require_text "$build" '--include="$base_packages,$hardware_packages"'
@@ -111,7 +111,7 @@ for retired in release_source release_branch market_source release_channels youe
     fi
 done
 require_text "$build" 'spine_sha256 != "$spine_expected_sha256"'
-# Built files name the line and the tree, never the build name (Plan 12 E1). The
+# Built files name the line and the tree, never the build name. The
 # seed Spine rebuilt here must equal the Spine artifact byte for byte, so both
 # builds use the same ldflags: the line, the build date and the tree.
 for text in 'spine_version="$line"' 'cp_version="$line"' 'ui_version="$line"' 'image_version="${YOUEYE_VERSION:-}"' \
@@ -144,7 +144,7 @@ if grep -Fq "youeye-live-installer <<'EOF'" "$build"; then
     fail 'the live installer launcher must come from appliance/live, not a second inline copy'
 fi
 # The installers must turn the machine off when they return, not leave a blank console.
-[[ "$(tail -n 4 "$live_installer")" == *$'    systemctl poweroff\n}\n\nmain "$@"' ]] ||
+[[ "$(tail -n 4 "$live_installer")" == *$'    power_off\n}\n\nmain "$@"' ]] ||
     fail 'live installer must power off after the interactive installer exits'
 for text in 'chvt 1' 'tee "$serial"' 'sleep 2' 'serve --listen "$listen"' 'cage -s -- cog -P wl "$url"' 'youeye.text=1' \
     '"$installer" install || true' 'listen=127.0.0.1:8090'; do
@@ -164,7 +164,7 @@ if grep -q 'LINUX_LIVE' <<<"$grub_menu"; then
 fi
 live_packages="$(awk '/youeye.list.chroot.*<</ { capture=1; next } capture && /^EOF$/ { exit } capture' "$build")"
 # The graphical installer: cog on DRM with WPE and Mesa, plus GPU firmware (non-free-firmware), listed explicitly.
-# WebKit's renderer crash-loops without libGLESv2 (libgles2), leaving a black screen (Plan 8 live test).
+# WebKit's renderer crash-loops without libGLESv2 (libgles2), leaving a black screen.
 for package in cage cog libwpewebkit-2.0-1 libegl1 libgles2 libegl-mesa0 libgbm1 mesa-libgallium fonts-dejavu-core \
     firmware-amd-graphics firmware-intel-graphics firmware-misc-nonfree firmware-nvidia-graphics; do
     grep -qx "$package" <<<"$live_packages" || fail "live installer is missing $package"

@@ -19,9 +19,14 @@ import {
   isSSOConfigured,
   createSession,
   generateCSRFToken,
+  ID_TOKEN_COOKIE,
+  ID_TOKEN_COOKIE_PATH,
+  ID_TOKEN_COOKIE_MAX_VALUE,
 } from "@/lib/auth";
 import { upsertUser } from "@/lib/db/queries/users";
 import { verifyIdentityToken } from "@/lib/auth/id-token";
+import { secureCookieFor } from "@/lib/auth/secure-cookie";
+import { who } from "@/lib/log-levels";
 
 const SESSION_DURATION = 60 * 60 * 24 * 30; // ID session sets the earlier idle limit
 
@@ -45,8 +50,8 @@ export async function GET(request: NextRequest) {
     baseUrl = `${proto}://${host}`;
   }
 
-  // Respect SECURE_COOKIES env var (consistent with sso/route.ts)
-  const useSecure = process.env.SECURE_COOKIES !== "false";
+  // Secure on the box's name; on an address over plain http not (as sso/route.ts).
+  const useSecure = secureCookieFor(request);
 
   const code = request.nextUrl.searchParams.get("code");
   const state = request.nextUrl.searchParams.get("state");
@@ -140,7 +145,7 @@ export async function GET(request: NextRequest) {
 
     const csrfToken = generateCSRFToken();
 
-    console.log(`SSO login: "${username}" (admin: ${user.isAdmin})`);
+    console.log(`SSO login: ${who(username)} (admin: ${user.isAdmin})`);
 
     // Set ALL cookies directly on the redirect response.
     // Do NOT use setSessionCookies() — it writes to the implicit response
@@ -162,6 +167,20 @@ export async function GET(request: NextRequest) {
       maxAge: SESSION_DURATION,
       path: "/",
     });
+
+    // The verified ID token, for one-click sign-out: only the logout route gets it, as id_token_hint.
+    // One too big for a cookie is not kept; that sign-out asks first, as one without a hint does.
+    if (tokenData.id_token.length <= ID_TOKEN_COOKIE_MAX_VALUE) {
+      response.cookies.set(ID_TOKEN_COOKIE, tokenData.id_token, {
+        httpOnly: true,
+        secure: useSecure,
+        sameSite: "lax",
+        maxAge: SESSION_DURATION,
+        path: ID_TOKEN_COOKIE_PATH,
+      });
+    } else {
+      response.cookies.delete({ name: ID_TOKEN_COOKIE, httpOnly: true, secure: useSecure, sameSite: "lax", path: ID_TOKEN_COOKIE_PATH });
+    }
 
     // Consume only this login attempt; parallel client transactions remain valid.
     if (transactionName) response.cookies.delete(transactionName);

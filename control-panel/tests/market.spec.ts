@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-// Source-regression checks for Plan 1 Workstream D — Market Browse + Sources.
+// Source-regression checks for the Market: Browse and Sources.
 // Run: CONTROL_PANEL_ROOT="$PWD" pnpm exec node --import tsx --test tests/market.spec.ts
 const repoRoot = process.env.CONTROL_PANEL_ROOT || join(import.meta.dirname, '..');
 const read = (p: string) => englishInterfaceSource(readFileSync(join(repoRoot, p), 'utf8'));
@@ -40,7 +40,7 @@ test('Browse uses real catalog/status data + category-coloured icon tiles', () =
   assert.match(parts, /<Link href=\{appHref\(app\)\}/);
 });
 
-test('Browse is token-styled, not hardcoded grays/blues (Workstream A)', () => {
+test('Browse is token-styled, not hardcoded grays/blues', () => {
   const m = read('src/app/market/page.tsx');
   assert.doesNotMatch(m, /text-gray-\d/);
   assert.doesNotMatch(m, /bg-gray-\d/);
@@ -50,7 +50,7 @@ test('Browse is token-styled, not hardcoded grays/blues (Workstream A)', () => {
   assert.doesNotMatch(m, /saveMarketSources/);
 });
 
-test('Sources page exists: connected sources w/ switches + Add + Install from address (D9)', () => {
+test('Sources page exists: connected sources w/ switches + Add + Install from address', () => {
   assert.ok(has('src/app/market/sources/page.tsx'), 'market/sources page must exist');
   const s = read('src/app/market/sources/page.tsx');
   assert.match(s, /Connected sources/);
@@ -93,7 +93,7 @@ test('App detail keeps the install machinery; uninstall lives in Settings; no fa
   assert.match(manage, /<UninstallDialog app=\{app\} onUninstall=\{uninstall\}/);
   assert.match(manage, /authenticatedFetch\('\/api\/market\/uninstall'/);
   assert.match(read('src/components/settings-shell/apps-client.tsx'), /<AppUninstall appId=\{appId\} appName=\{title\} \/>/);
-  assert.doesNotMatch(d, /youeye\.local/);     // pitfall #13
+  assert.doesNotMatch(d, /youeye\.local/);
 });
 
 test('App detail is token-styled (dark-mode-correct), no hardcoded gray/blue/white', () => {

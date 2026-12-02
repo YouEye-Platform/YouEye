@@ -18,7 +18,7 @@ import { variableReferences } from './variables';
 export const FIRST_FORMAT_VERSION = '0.6.3';
 
 /**
- * The oldest YouEye that reads the static market format (market.json, the index and app bundles; Plan 11) at all.
+ * The oldest YouEye that reads the static market format (market.json, the index and app bundles) at all.
  * A market built by scripts/market-build.ts reaches no older box, so the generator enforces only rows newer than this.
  */
 export const OLDEST_MARKET_READER = '0.6.11';
@@ -38,8 +38,22 @@ export const FIELDS_SINCE: readonly FieldSince[] = [
   { document: 'setup', field: 'steps[].http.form', since: '0.6.9' },
   { document: 'setup', field: 'remove[].http.form', since: '0.6.9' },
   { document: 'app', field: 'sidecars[].data[].from', since: '0.6.9' },
-  // Native apps are Market apps from 0.6.20 (YE-142): an older box reads native apps from its channel index only.
+  // Native apps are Market apps from 0.6.20: an older box reads native apps from its channel index only.
   { document: 'app', field: 'source.package', since: '0.6.20' },
+  // Apps on the home network and USB devices.
+  { document: 'app', field: 'lan', since: '0.6.21' },
+  { document: 'app', field: 'usb', since: '0.6.21' },
+  { document: 'app', field: 'sidecars[].usb', since: '0.6.21' },
+  // Commands in the app's own sidecars through Spine's Docker API stand-in.
+  { document: 'app', field: 'exec', since: '0.6.21' },
+  // Values the owner types at install (`inputs:`); the row covers `${input.<name>}`, which needs a declared input.
+  { document: 'app', field: 'inputs', since: '0.6.21' },
+  // Ports on the box's address and apps with no web page.
+  { document: 'app', field: 'ports', since: '0.6.21' },
+  { document: 'app', field: 'sidecars[].ports', since: '0.6.21' },
+  { document: 'app', field: 'health.tcp', since: '0.6.21' },
+  { document: 'app', field: 'listing.web_page', since: '0.6.21' },
+  { document: 'app', field: 'listing.how_to_connect', since: '0.6.21' },
 ];
 
 /**
@@ -49,6 +63,7 @@ export const FIELDS_SINCE: readonly FieldSince[] = [
  */
 export const VARIABLES_SINCE: readonly { variable: string; since: string }[] = [
   { variable: 'app.network_cidr', since: '0.6.15' },
+  { variable: 'exec.docker_host', since: '0.6.21' },
 ];
 
 export interface FieldUse extends FieldSince {

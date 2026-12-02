@@ -77,7 +77,7 @@ function asSize(value: unknown): Size | undefined {
 }
 
 /**
- * E5: clamp a widget to its app-declared min/max (viewport-percentage units).
+ * Clamp a widget to its app-declared min/max (viewport-percentage units).
  * Built-in widgets read min/max from the catalog meta; app widgets carry their
  * declared bounds in settings (`_minSize`/`_maxSize`, stored on add).
  */
@@ -223,7 +223,7 @@ export function WidgetGrid({ widgets, username, initialBackground }: WidgetGridP
       setLocalWidgets((prev) => {
         const next = prev.map((w) => {
           if (w.id !== id) return w;
-          // E5: honor the widget's declared min/max bounds on every resize.
+          // Honor the widget's declared min/max bounds on every resize.
           const clamped = clampWidgetSize(w, width, height);
           return { ...w, width: clamped.width, height: clamped.height };
         });
@@ -261,7 +261,7 @@ export function WidgetGrid({ widgets, username, initialBackground }: WidgetGridP
           ? {
               appId: appWidgetDef.app_id,
               widgetId: appWidgetDef.widget_id,
-              // E5: persist the app's declared bounds so resize can clamp later.
+              // Persist the app's declared bounds so resize can clamp later.
               ...(appWidgetDef.min_size ? { _minSize: appWidgetDef.min_size } : {}),
               ...(appWidgetDef.max_size ? { _maxSize: appWidgetDef.max_size } : {}),
             }
@@ -276,7 +276,7 @@ export function WidgetGrid({ widgets, username, initialBackground }: WidgetGridP
         order: localWidgets.length,
         settings,
       };
-      // E5: arrive at the declared default, but never outside the declared bounds.
+      // Arrive at the declared default, but never outside the declared bounds.
       const clampedDefault = clampWidgetSize(newWidget, defaultW, defaultH);
       newWidget.width = clampedDefault.width;
       newWidget.height = clampedDefault.height;

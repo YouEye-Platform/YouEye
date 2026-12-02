@@ -1,7 +1,12 @@
 // Package util provides common utilities for Spine commands.
 package util
 
-import "fmt"
+import (
+	"fmt"
+	"log/slog"
+
+	"github.com/youeye-platform/YouEye/spine/internal/logging"
+)
 
 // LogStep prints a numbered step in the installation process.
 func LogStep(step int, total int, msg string) {
@@ -19,8 +24,9 @@ func LogSuccess(msg string) {
 }
 
 // LogError prints an error message with an X indicator.
+// Under the journal it is an error line (logging.Prefix).
 func LogError(msg string) {
-	fmt.Printf("  ✗ %s\n", msg)
+	fmt.Printf("%s  ✗ %s\n", logging.Prefix(slog.LevelError), msg)
 }
 
 // LogDebug prints a debug message.

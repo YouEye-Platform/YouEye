@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { acceptProductSequence, productReceipt, verifyProductRelease } from '../src/lib/releases/product-release';
 import { installPointerRelease, type PointerInitialInstallIO } from '../src/lib/pointer/initial-install';
@@ -167,7 +168,6 @@ test('first boot builds Pointer with its service disabled; setup moves built →
 });
 
 test('first deployment builds Pointer without a domain and never fails on that build', () => {
-  const { readFileSync } = require('node:fs') as typeof import('node:fs');
   const deployer = readFileSync(new URL('../src/lib/infrastructure/deployer.ts', import.meta.url), 'utf8');
   const step5 = deployer.slice(deployer.indexOf('// ─── Step 5: Pointer AI service'), deployer.indexOf('export async function reconcileInfrastructure'));
   assert.match(step5, /if \(!hasPointerIdentitySettings\(settings\)\) \{[\s\S]*await buildPointerForSetup\(\)[\s\S]*catch \(err\) \{[\s\S]*emit\(onEvent, 5, 'skipped', 'YouEye AI service build deferred until setup configures the platform domain'/);

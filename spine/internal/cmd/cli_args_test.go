@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -17,7 +18,7 @@ func TestValidateAppInstallArgs(t *testing.T) {
 		source              string
 	}{
 		{[]string{"notes"}, "", false, false, ""},
-		{[]string{"notes"}, "", false, false, "andrew-test"},
+		{[]string{"notes"}, "", false, false, "example-source"},
 		{nil, "https://example.com/youeye-app.yaml", true, false, ""},
 		{nil, "https://example.com/youeye-app.yaml", true, true, ""},
 	}
@@ -36,7 +37,7 @@ func TestValidateAppInstallArgs(t *testing.T) {
 		{[]string{"notes"}, "", false, true, ""},
 		{[]string{"notes"}, "", true, false, ""},
 		{[]string{"notes"}, "https://example.com/youeye-app.yaml", true, false, ""},
-		{nil, "https://example.com/youeye-app.yaml", true, false, "andrew-test"},
+		{nil, "https://example.com/youeye-app.yaml", true, false, "example-source"},
 	}
 	for _, c := range bad {
 		if err := validateAppInstallArgs(c.args, c.url, c.trusted, c.allowSetup, c.source); err == nil {
@@ -52,31 +53,65 @@ func TestInstallRequestSource(t *testing.T) {
 	if body := installRequest(cmd, "notes", ""); body["sourceId"] != nil || body["appId"] != "notes" {
 		t.Fatalf("no --source must leave the source to the Control Panel: %v", body)
 	}
-	if body := installRequest(cmd, "notes", "andrew-test"); body["sourceId"] != "andrew-test" {
+	if body := installRequest(cmd, "notes", "example-source"); body["sourceId"] != "example-source" {
 		t.Fatalf("--source must be sent: %v", body)
 	}
 }
 
 func TestAppUpdateArgsAndPayload(t *testing.T) {
-	if err := validateAppUpdateArgs(nil, true, true); err == nil {
+	if err := validateAppUpdateArgs(nil, true, true, 0); err == nil {
 		t.Error("--all --allow-setup accepted")
 	}
-	if err := validateAppUpdateArgs(nil, false, false); err == nil {
+	if err := validateAppUpdateArgs(nil, true, false, 1); err == nil {
+		t.Error("--all --set accepted")
+	}
+	if err := validateAppUpdateArgs(nil, false, false, 0); err == nil {
 		t.Error("no app and no --all accepted")
 	}
-	if err := validateAppUpdateArgs([]string{"notes"}, false, true); err != nil {
-		t.Errorf("update notes --allow-setup refused: %v", err)
+	if err := validateAppUpdateArgs([]string{"notes"}, false, true, 1); err != nil {
+		t.Errorf("update notes --allow-setup --set refused: %v", err)
 	}
-	if appUpdatePayload(false, false) != nil {
+	if appUpdatePayload(false, false, nil) != nil {
 		t.Error("a plain update sends no body")
 	}
-	payload, _ := appUpdatePayload(false, true).(map[string]bool)
-	if !payload["allowSetup"] || payload["confirm_switch"] {
+	payload, _ := appUpdatePayload(false, true, nil).(map[string]interface{})
+	if payload["allowSetup"] != true || payload["confirm_switch"] != nil || payload["inputs"] != nil {
 		t.Errorf("--allow-setup payload: %v", payload)
 	}
-	payload, _ = appUpdatePayload(true, true).(map[string]bool)
-	if !payload["allowSetup"] || !payload["confirm_switch"] {
+	payload, _ = appUpdatePayload(true, true, nil).(map[string]interface{})
+	if payload["allowSetup"] != true || payload["confirm_switch"] != true {
 		t.Errorf("-y --allow-setup payload: %v", payload)
+	}
+	payload, _ = appUpdatePayload(false, false, map[string]interface{}{"api_key": "k"}).(map[string]interface{})
+	if inputs, _ := payload["inputs"].(map[string]interface{}); inputs["api_key"] != "k" || payload["allowSetup"] != nil {
+		t.Errorf("--set payload: %v", payload)
+	}
+}
+
+func TestParseInputSets(t *testing.T) {
+	old := inputReader
+	t.Cleanup(func() { inputReader = old })
+	inputReader = strings.NewReader("from-stdin\nsecond line\n")
+	values, err := parseInputSets([]string{"client_id=a=b=c", "client_secret=-", "region= eu "}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if values["client_id"] != "a=b=c" || values["client_secret"] != "from-stdin" || values["region"] != "eu" {
+		t.Errorf("values: %v", values)
+	}
+	if values, err := parseInputSets([]string{"note="}, true); err != nil || values["note"] != nil {
+		t.Errorf("name= with allowEmpty: %v %v", values, err)
+	} else if _, present := values["note"]; !present {
+		t.Error("name= must clear (null), not be left out")
+	}
+	inputReader = strings.NewReader("x\ny\n")
+	for _, bad := range [][]string{
+		{"Bad-Name=x"}, {"novalue"}, {"=x"}, {"a=1", "a=2"}, {"a="}, {"a=-", "b=-"},
+		{"a=" + strings.Repeat("x", 4097)}, {"a=x\ty"}, {`a=x\y`}, {`a="x"`}, {"a='x"},
+	} {
+		if _, err := parseInputSets(bad, false); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
 	}
 }
 
@@ -135,5 +170,27 @@ func TestAppCredentialsPathAndEntries(t *testing.T) {
 	}
 	if len(appCredentialEntries(map[string]interface{}{"credentials": []interface{}{}})) != 0 {
 		t.Fatal("an empty list must give no entries")
+	}
+}
+
+func TestInputRefusal(t *testing.T) {
+	body := `{"error":"Demo needs these values before it can be installed: Client ID (client_id), API key (api_key).","code":"input-required",` +
+		`"inputs":[{"name":"client_id","label":"Client ID","help":"Use https://demo.box.example.test/callback.","link":"https://example.com/dev","secret":false},` +
+		`{"name":"api_key","label":"API key","secret":true}]}`
+	err := inputRefusal(&controlapi.HTTPError{StatusCode: 400, Body: []byte(body)})
+	if err == nil {
+		t.Fatal("an input-required answer is shown")
+	}
+	want := "Demo needs these values before it can be installed: Client ID (client_id), API key (api_key).\n" +
+		"  client_id: Client ID. Use https://demo.box.example.test/callback. Where to get it: https://example.com/dev\n" +
+		"  api_key: API key (secret: --set api_key=- types it without echo)"
+	if err.Error() != want {
+		t.Fatalf("got %q", err.Error())
+	}
+	if inputRefusal(&controlapi.HTTPError{StatusCode: 409, Body: []byte(`{"error":"busy","code":"app-busy"}`)}) != nil {
+		t.Fatal("other answers are left to the caller")
+	}
+	if inputRefusal(errors.New("plain")) != nil || inputRefusal(nil) != nil {
+		t.Fatal("not an HTTP answer")
 	}
 }

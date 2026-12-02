@@ -8,8 +8,8 @@ import (
 	"github.com/youeye-platform/YouEye/spine/internal/config"
 )
 
-// pamGate is the backstop in front of PAM password checks (`/api/auth/verify`, YE-164). The Control Panel's sign-in
-// limits (YE-149) are the front door; this one never locks a username and never refuses the right password:
+// pamGate is the backstop in front of PAM password checks (`/api/auth/verify`). The Control Panel's sign-in
+// limits are the front door; this one never locks a username and never refuses the right password:
 //   - only failures count, per username, within the window; a success clears them;
 //   - past `max_attempts` failures, the answer to a wrong password is held (1 s per further failure, at most 5 s),
 //     after the check has given back its slot;

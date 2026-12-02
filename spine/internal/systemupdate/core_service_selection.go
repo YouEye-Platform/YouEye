@@ -231,7 +231,7 @@ func writeCoreContainerFileAt(dir *os.File, name, temp string, data []byte, limi
 // them, holding the step's child lock (`.child-lock`, core_runner.go); nothing reads them. So a temp found here was
 // left by an earlier attempt of this same step, cut short by a failed write or a power loss. A complete one (matches)
 // is kept and renamed. Any other is removed and written again, never trusted, and never a reason to ask for
-// a paired recovery (YE-42). A write that fails removes its own temp.
+// a paired recovery. A write that fails removes its own temp.
 func placeCoreTempAt(dir *os.File, temp string, limit int64, data []byte, matches func([]byte) bool) error {
 	var owner unix.Stat_t
 	if unix.Fstat(int(dir.Fd()), &owner) != nil || owner.Mode&0022 != 0 {

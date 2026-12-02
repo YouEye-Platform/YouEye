@@ -1,0 +1,135 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fakeIncus, loadSource, loadUpdateProvider } from './fixtures/update-provider-harness';
+
+// Every app container holds the platform variables from its first start, not only after the next settings change:
+// a fresh install, a reinstall (from kept data or a backup: the same container loop) and an update.
+
+const PLATFORM = {
+  YOUEYE_SITE_NAME: 'Cabin', YOUEYE_TIMEZONE: 'Europe/Berlin', YOUEYE_LOCALE: 'de', YOUEYE_PLATFORM_VERSION: '0.6.21',
+};
+const KEYS = Object.keys(PLATFORM).sort();
+
+const platformEnv = () => loadSource('lib/market/platform-env.ts', () => ({}));
+
+test('the platform variables are added to an environment; a key the app declares keeps its value', () => {
+  const { withPlatformVariables } = platformEnv();
+  assert.deepEqual(withPlatformVariables({ PORT: '80' }, PLATFORM, ['PORT']), { PORT: '80', ...PLATFORM });
+  // The app's own value wins; an older platform value the container held does not.
+  const env = withPlatformVariables({ YOUEYE_LOCALE: 'fr', YOUEYE_SITE_NAME: 'Old name' }, PLATFORM, ['YOUEYE_LOCALE']);
+  assert.equal(env.YOUEYE_LOCALE, 'fr');
+  assert.equal(env.YOUEYE_SITE_NAME, 'Cabin');
+  // The environment it is given is left as it was.
+  const given = { A: '1' };
+  withPlatformVariables(given, PLATFORM, ['A']);
+  assert.deepEqual(given, { A: '1' });
+});
+
+test('the settings propagation writes the same four keys the install sets', async () => {
+  const propagation = loadSource('lib/market/propagation.ts', (name) =>
+    name === './platform-env' ? { platformVariables: async () => PLATFORM } : {});
+  assert.deepEqual(await propagation.platformEnvironment(), Object.fromEntries(
+    Object.entries(PLATFORM).map(([key, value]) => [`environment.${key}`, value])));
+});
+
+test('install: every container the engine creates, OCI or native, fresh or from kept data, gets the platform variables', () => {
+  const engine = readFileSync(join(import.meta.dirname, '../src/lib/market/engine.ts'), 'utf8');
+  const install = engine.slice(engine.indexOf('export async function installApp('));
+  const loop = install.slice(install.indexOf('for (const containerSpec of installStartOrder(manifest))'));
+  assert.ok(install.indexOf('const platform = await platformVariables();') < install.indexOf(
+    'for (const containerSpec of installStartOrder(manifest))'), 'read once, before the first container');
+  // Native: after the instance exists (deployed, imported or copied back from kept data), before its service restarts.
+  const native = loop.slice(loop.indexOf("if (containerSpec.type === 'lxd')"), loop.indexOf('// ── OCI container deployment'));
+  assert.match(native, /await setPlatformConfig\(containerName, platform, Object\.keys\(fullEnv\)\);\s*\n\s*\/\/ Restart service/);
+  assert.ok(native.indexOf('adoptRestoredLXDContainer') < native.indexOf('setPlatformConfig'));
+  // OCI: the environment the container is created with (fresh, recovered or a kept runtime all take ociManifest).
+  const oci = loop.slice(loop.indexOf('// ── OCI container deployment'));
+  assert.match(oci, /const fullEnv = withPlatformVariables\(manifestEnv, platform, Object\.keys\(manifestEnv\)\);/);
+  assert.ok(oci.indexOf('const fullEnv = withPlatformVariables') < oci.indexOf('buildOCIManifest('));
+  assert.match(oci.slice(oci.indexOf('buildOCIManifest(')), /^buildOCIManifest\([\s\S]*?\n\s*fullEnv,/);
+  assert.ok(oci.indexOf('ociManifest') < oci.indexOf('await deployOCIContainer(ociManifest'));
+});
+
+test('install: a native container gets the keys in its instance environment, the app\'s own keys left out', async () => {
+  const incus = fakeIncus();
+  incus.addInstance('app-notes', 'Running');
+  const engine = readFileSync(join(import.meta.dirname, '../src/lib/market/engine.ts'), 'utf8');
+  const start = engine.indexOf('async function setPlatformConfig(');
+  const source = engine.slice(start, engine.indexOf('\n}\n', start) + 3);
+  const { withPlatformVariables } = platformEnv();
+  const setPlatformConfig = new Function('incusRequest', 'withPlatformVariables',
+    `${(await import('typescript')).default.transpile(source)}; return setPlatformConfig;`)(incus.incusRequest, withPlatformVariables);
+  await setPlatformConfig('app-notes', PLATFORM, ['YOUEYE_LOCALE', 'PORT']);
+  const config = incus.instances.get('app-notes')!.config;
+  assert.deepEqual(Object.keys(config).filter(k => k.startsWith('environment.')).sort(),
+    ['environment.YOUEYE_PLATFORM_VERSION', 'environment.YOUEYE_SITE_NAME', 'environment.YOUEYE_TIMEZONE']);
+  assert.equal(config['environment.YOUEYE_SITE_NAME'], 'Cabin');
+});
+
+/** The real update provider's configuration step over a fake Incus, for one OCI app and one native app. */
+function updateProvider() {
+  const incus = fakeIncus();
+  // Installed before it got the platform variables, with one stale value and one of its own.
+  incus.addInstance('app-memos', 'Stopped', { config: { 'environment.MEMOS_PORT': '5230',
+    'environment.YOUEYE_SITE_NAME': 'Old name' } });
+  incus.addInstance('app-memos-worker', 'Stopped', { config: { 'environment.QUEUE': 'on' } });
+  incus.addInstance('app-notes', 'Stopped');
+  const uploads = new Map<string, string>();
+  const containers = (id: string, specs: { name: string; type: string; primary?: boolean; environment: Record<string, string> }[]) => ({
+    metadata: { appId: id, containers: specs.map(s => ({ name: s.name, type: s.type,
+      containerName: s.name === 'main' ? `app-${id}` : `app-${id}-${s.name}` })) },
+    manifest: { metadata: { id }, containers: specs, env_mapping: {}, configFiles: [] },
+  });
+  const memos = containers('memos', [
+    { name: 'main', type: 'oci', primary: true, environment: { MEMOS_PORT: '5230' } },
+    { name: 'worker', type: 'oci', environment: { QUEUE: 'on', YOUEYE_LOCALE: 'en' } },
+  ]);
+  const notes = containers('notes', [{ name: 'main', type: 'lxd', primary: true, environment: { PORT: '3000' } }]);
+  const plans: Record<string, unknown> = {};
+  for (const [id, app] of Object.entries({ memos, notes })) {
+    plans[id] = { ...app, inventory: { resources: [] },
+      instances: [...incus.instances.values()].filter(i => i.name.startsWith(`app-${id}`)) };
+  }
+  const variables = loadSource('lib/market/variables.ts', () => ({}));
+  const provider = loadUpdateProvider(incus, {
+    './update-workspace': { updateDigest: () => 'digest', AppUpdateWorkspace: class {
+      constructor(_root: unknown, private readonly id: string) {}
+      get() { return Buffer.from(JSON.stringify(plans[this.id])); }
+    } },
+    './platform-env': { ...platformEnv(), platformVariables: async () => PLATFORM },
+    './update-configuration': loadSource('lib/market/update-configuration.ts', (name) => name === './variables' ? variables : {}),
+    './config-writer': { writeAllConfigFiles: async () => undefined },
+    '@/lib/incus/server': { incusRequest: incus.incusRequest,
+      incusDownloadFile: async () => Buffer.from('PORT=3000\n'),
+      incusUploadFile: async (name: string, path: string, bytes: Buffer) => { uploads.set(`${name}:${path}`, bytes.toString()); } },
+  });
+  const record = (appId: string) => ({ id: appId, appId, metadataBeforeSHA256: 'digest', resources: [] });
+  return { incus, uploads, provider: new provider.IncusAppUpdateProvider(), record, memos, notes };
+}
+
+test('update: every container starts with the platform variables as they are now; the app\'s own keys win', async () => {
+  const f = updateProvider();
+  await f.provider.applyConfiguration(f.record('memos'), f.memos.manifest, {});
+  const main = f.incus.instances.get('app-memos')!.config;
+  assert.equal(main['environment.MEMOS_PORT'], '5230');
+  for (const [key, value] of Object.entries(PLATFORM)) assert.equal(main[`environment.${key}`], value, key);
+  const worker = f.incus.instances.get('app-memos-worker')!.config;
+  assert.equal(worker['environment.QUEUE'], 'on');
+  assert.equal(worker['environment.YOUEYE_LOCALE'], 'en', 'a key the manifest declares keeps the manifest\'s value');
+  assert.equal(worker['environment.YOUEYE_SITE_NAME'], 'Cabin');
+});
+
+test('update: a native runtime gets them in its instance environment, its env file stays the app\'s own', async () => {
+  const f = updateProvider();
+  await f.provider.applyConfiguration(f.record('notes'), f.notes.manifest, {});
+  assert.deepEqual(Object.keys(f.incus.instances.get('app-notes')!.config).filter(k => k.startsWith('environment.'))
+    .map(k => k.slice(12)).sort(), KEYS);
+  assert.equal(f.uploads.get('app-notes:/etc/app-notes.env'), 'PORT=3000\n');
+  // Once it holds them, a second update writes nothing more to the instance.
+  const puts: string[] = [];
+  f.incus.faults.put = (name) => { puts.push(name); return false; };
+  await f.provider.applyConfiguration(f.record('notes'), f.notes.manifest, {});
+  assert.deepEqual(puts, []);
+});

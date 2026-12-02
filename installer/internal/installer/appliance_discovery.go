@@ -169,3 +169,112 @@ func applianceNodeSignatures(node applianceLSBLKDevice) []string {
 	}
 	return signatures
 }
+
+// youeyePartitionLabels are the labels YouEye's installer gives its own
+// partitions and file systems.
+var youeyePartitionLabels = map[string]bool{
+	"YE-ESP": true, "YE-RECOVERY": true, "YE-SYSTEM-A": true, "YE-SYSTEM-B": true, "YE-STATE": true, "YE-DATA": true,
+}
+
+// describeDiskContents says in words what is on a drive, for the drive cards
+// only. It reads the signatures applianceNodeSignatures builds, in their order:
+// the drive's own file system and label, then for each partition
+// "partition:<name>" followed by that partition's file system and label. The
+// blank-disk checks keep using the signatures themselves. A drive with any
+// signature gets at least one phrase, so "not empty" stays visible.
+func describeDiskContents(signatures []string) []string {
+	type part struct{ fsType, label string }
+	parts := []part{{}}
+	partitions := 0
+	for _, signature := range signatures {
+		kind, value, _ := strings.Cut(strings.TrimSpace(signature), ":")
+		value = strings.TrimSpace(value)
+		current := &parts[len(parts)-1]
+		switch kind {
+		case "partition":
+			partitions++
+			parts = append(parts, part{})
+		case "fstype":
+			if current.fsType == "" {
+				current.fsType = value
+			}
+		case "label":
+			if current.label == "" {
+				current.label = value
+			}
+		}
+	}
+	var phrases []string
+	seen := map[string]bool{}
+	add := func(phrase string) {
+		if phrase != "" && !seen[phrase] {
+			seen[phrase] = true
+			phrases = append(phrases, phrase)
+		}
+	}
+	youeye := false
+	for _, p := range parts {
+		if youeyePartitionLabels[strings.ToUpper(p.label)] {
+			youeye = true
+		}
+	}
+	if youeye {
+		// Its partitions and file systems are YouEye's own: one phrase says it all.
+		add("a YouEye installation")
+	} else {
+		for _, p := range parts {
+			phrase := describeFileSystem(p.fsType)
+			if p.label != "" {
+				if phrase == "" {
+					phrase = "a file system"
+				}
+				phrase += ` labelled "` + p.label + `"`
+			}
+			add(phrase)
+		}
+		switch {
+		case partitions == 1:
+			add("1 partition")
+		case partitions > 1:
+			add(strconv.Itoa(partitions) + " partitions")
+		}
+	}
+	if len(phrases) == 0 && len(nonBlankSignatures(signatures)) > 0 {
+		add("data of an unknown kind")
+	}
+	return phrases
+}
+
+// describeFileSystem names a file system type (lsblk FSTYPE) in words.
+func describeFileSystem(fsType string) string {
+	switch value := strings.ToLower(strings.TrimSpace(fsType)); value {
+	case "":
+		return ""
+	case "ntfs":
+		return "Windows (NTFS)"
+	case "bitlocker":
+		return "Windows, encrypted (BitLocker)"
+	case "vfat", "msdos", "fat", "fat12", "fat16", "fat32":
+		return "a FAT file system"
+	case "exfat":
+		return "an exFAT file system"
+	case "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "jfs", "reiserfs":
+		return "a Linux file system (" + value + ")"
+	case "swap":
+		return "Linux swap space"
+	case "zfs_member":
+		return "a ZFS pool"
+	case "lvm2_member":
+		return "Linux volumes (LVM)"
+	case "linux_raid_member":
+		return "part of a Linux RAID"
+	case "crypto_luks":
+		return "an encrypted volume (LUKS)"
+	case "apfs", "hfs", "hfsplus":
+		return "a Mac file system (" + value + ")"
+	case "iso9660", "udf":
+		return "a disc image (" + value + ")"
+	default:
+		return "a " + value + " file system"
+	}
+}

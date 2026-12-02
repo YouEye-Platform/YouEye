@@ -37,6 +37,12 @@ func Init(level string, format string) {
 
 	var handler slog.Handler
 	switch strings.ToLower(format) {
+	case "text", "":
+		if streamIsJournal(os.Stderr) {
+			handler = &journalHandler{w: os.Stderr, level: slogLevel}
+		} else {
+			handler = slog.NewTextHandler(os.Stderr, opts)
+		}
 	case "json":
 		handler = slog.NewJSONHandler(os.Stderr, opts)
 	default:

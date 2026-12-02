@@ -97,7 +97,7 @@ const publisher = publisherHolder[PUBLISHER] ??= { failures: 0, timer: null };
 
 /**
  * Tell the UI which release the box runs, so it reports the release version
- * (platform API, telemetry export). Reads the UI's copy first and writes only
+ * (platform API). Reads the UI's copy first and writes only
  * when it differs; the UI falls back to its own version.json without it.
  * Throws when the UI cannot be read and written (the caller retries).
  */

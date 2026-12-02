@@ -27,7 +27,7 @@ export interface FixtureApp {
   entry?: Record<string, unknown>;
   /** Replace the whole bundle document (a bundle this reader may not understand). */
   bundle?: unknown;
-  /** A native app (kind `native`, `source.package`, `requires.youeye: ">=0.6.20"`; YE-142). */
+  /** A native app (kind `native`, `source.package`, `requires.youeye: ">=0.6.20"`). */
   native?: boolean;
 }
 

@@ -15,14 +15,18 @@ import {
   ensurePingRoute,
   ensureScopedAppGrantDenyRoute,
   ensureSetupHttpServer,
+  getConfig,
   getRoutes,
   loadExternalCert,
   reconcileManagedRoutes,
   removeExternalCert,
   removeRoute,
   setDefaultRoute,
+  setConfig,
   setDomain,
 } from '../src/lib/caddy/client';
+import { withCaddyMutation } from '../src/lib/caddy/serial';
+import { repairStartupRoutes } from '../src/lib/incus/startup-reconciliation';
 import { controlPanelCaddyfile } from '../src/lib/caddy/caddyfile';
 import {
   applySetupHttpServer,
@@ -35,9 +39,11 @@ import {
   routeServers,
   SETUP_HTTP_SERVER,
   setupHttpServer,
+  STRIPPED_REQUEST_HEADERS,
 } from '../src/lib/caddy/servers';
 import type { CaddyConfig } from '../src/lib/caddy/types';
 import { startSetupHttpServerConvergence } from '../src/lib/caddy/setup-http-startup';
+import { tlsPermissionEndpoint } from '../src/lib/caddy/tls-permission';
 
 const CONTROL_DIAL = '10.45.18.16:3000';
 
@@ -53,7 +59,7 @@ function adaptedCaddyfile(): CaddyConfig {
         servers: {
           srv0: {
             listen: [':443'],
-            // YE-134: checked with `caddy adapt` on a box (Caddy 2.11.4).
+            // Checked with `caddy adapt` on a box (Caddy 2.11.4).
             listener_wrappers: [{ wrapper: 'proxy_protocol', allow: ['127.0.0.1/32'] }, { wrapper: 'tls' }],
             routes: [{ handle: [{ handler: 'reverse_proxy', upstreams: [{ dial: CONTROL_DIAL }] }] }],
             tls_connection_policies: [{}],
@@ -139,7 +145,7 @@ function assertLayout(config: CaddyConfig, step: string): void {
   assert.deepEqual(servers[SETUP_HTTP_SERVER], setupHttpServer(CONTROL_DIAL), `${step}: :80 setup server is canonical`);
   assert.deepEqual(servers.srv0.listen, [':443'], `${step}: main server stays on :443`);
   assert.equal(servers.srv0.automatic_https?.disable_redirects, true, `${step}: Caddy adds no redirects of its own`);
-  assert.ok(hasClientAddressListenerWrappers(servers.srv0), `${step}: :443 reads a PROXY header first (YE-134)`);
+  assert.ok(hasClientAddressListenerWrappers(servers.srv0), `${step}: :443 reads a PROXY header first`);
   assert.ok(hasClientAddressListenerWrappers(servers[SETUP_HTTP_SERVER]), `${step}: :80 reads a PROXY header first`);
   for (const policy of config.apps?.tls?.automation?.policies ?? []) {
     for (const issuer of policy.issuers ?? []) {
@@ -147,6 +153,8 @@ function assertLayout(config: CaddyConfig, step: string): void {
     }
   }
   assert.ok((config.apps as Record<string, unknown>).pki, `${step}: pki app (30-day intermediate) kept`);
+  assert.deepEqual(config.apps?.tls?.automation?.on_demand?.permission,
+    { module: 'http', endpoint: tlsPermissionEndpoint(CONTROL_DIAL) }, `${step}: certificates only for the box's names`);
 }
 
 test('the Caddyfile uses permission http, 7-day leaves, a 30-day intermediate and no automatic redirects', () => {
@@ -172,7 +180,7 @@ test('the :80 setup server proxies the IP and youeye(-N).local to the Control Pa
     { header_regexp: { Host: { pattern: MDNS_HOST_PATTERN } } },
     { header_regexp: { Host: { pattern: IPV4_HOST_PATTERN } } },
   ]);
-  // A Control Panel restart is ridden out, not answered with 502 (YE-138).
+  // A Control Panel restart is ridden out, not answered with 502.
   assert.deepEqual(local.handle, [{
     handler: 'reverse_proxy', upstreams: [{ dial: CONTROL_DIAL }], load_balancing: { try_duration: '10s', try_interval: '250ms' },
   }]);
@@ -233,6 +241,8 @@ test('every Caddy writer keeps the :80 setup server and the :443 main server apa
     assertLayout(current(), 'ensureIdentityRoute');
     const { route } = await addRoute({ hostname: 'notes.box.example.test', path: '/*', upstream: '10.45.18.40', port: 3000 });
     assertLayout(current(), 'addRoute');
+    // Before 0.6.21 an app install's addRoute dropped the global header strip (no matcher, no proxy).
+    assert.equal(current().apps!.http!.servers!.srv0.routes[0]['@id'], 'security-header-strip', 'addRoute keeps the strip');
     await addForwardAuthToRoute('notes.box.example.test', { upstreamDial: CONTROL_DIAL, uri: '/forward-auth/caddy', copyHeaders: ['X-Youeye-User'] });
     assertLayout(current(), 'addForwardAuthToRoute');
     await addScopedAppGrantRoute({ id: 'app-grant-notes', hostname: 'notes.box.example.test', upstreamDial: '10.45.18.40:3000', paths: ['/api/*'], appToken: 'token' });
@@ -261,6 +271,34 @@ test('every Caddy writer keeps the :80 setup server and the :443 main server apa
   });
 });
 
+test('the Control Panel start keeps the permission every release answers, and writes back the 0.6.21 development one', async () => {
+  // A box on 0.6.20 or earlier asks /api/setup/config: nothing to write, so an update that fails after the new Control
+  // Panel started and recovers leaves Caddy asking what the old release answers.
+  await withFixtures(adaptedCaddyfile(), async (current) => {
+    assert.equal(current().apps!.tls!.automation!.on_demand!.permission!.endpoint, 'http://10.45.18.16:3000/api/setup/config');
+    await ensureSetupHttpServer();
+    assert.equal(current().apps!.tls!.automation!.on_demand!.permission!.endpoint, 'http://10.45.18.16:3000/api/setup/config');
+  });
+  // A 0.6.21 development build wrote /api/internal/tls-permission, which 0.6.20 answers 401.
+  const dev = adaptedCaddyfile();
+  dev.apps!.tls!.automation!.on_demand = { permission: { module: 'http', endpoint: 'http://10.45.18.16:3000/api/internal/tls-permission' } };
+  await withFixtures(dev, async (current, writes) => {
+    await ensureSetupHttpServer();
+    assert.equal(current().apps!.tls!.automation!.on_demand!.permission!.endpoint, 'http://10.45.18.16:3000/api/setup/config');
+    const count = writes();
+    await ensureSetupHttpServer();
+    assert.equal(writes(), count, 'no write when already converged');
+  });
+  // An endpoint the owner set themself is left as it is.
+  const own = adaptedCaddyfile();
+  own.apps!.tls!.automation!.on_demand = { permission: { module: 'http', endpoint: 'http://10.45.18.50:8080/ask' } };
+  await withFixtures(own, async (current) => {
+    await ensureSetupHttpServer();
+    await setDomain('box.example.test');
+    assert.equal(current().apps!.tls!.automation!.on_demand!.permission!.endpoint, 'http://10.45.18.50:8080/ask');
+  });
+});
+
 /** A box set up before the setup server existed: Caddy's autosave has srv0 on :443 and its own redirects. */
 function preSetupServerConfig(disableRedirects: boolean): CaddyConfig {
   const config = adaptedCaddyfile();
@@ -270,6 +308,108 @@ function preSetupServerConfig(disableRedirects: boolean): CaddyConfig {
   else delete srv0.automatic_https;
   return config;
 }
+
+test('app-to-app grant routes strip every service-auth header, and a grant written before 0.6.21 is fixed', async () => {
+  const wanted = ['X-Youeye-App-Token', ...STRIPPED_REQUEST_HEADERS];
+  const grantDeletes = (config: CaddyConfig, id: string) => {
+    const route = config.apps!.http!.servers!.srv0.routes!.find((r) => r['@id'] === id)!;
+    return (route.handle as any[]).find((h) => h.handler === 'reverse_proxy').headers.request.delete;
+  };
+  await withFixtures(adaptedCaddyfile(), async (current) => {
+    await ensureHeaderStrippingRoute();
+    await addScopedAppGrantRoute({ id: 'app-grant-notes-to-wiki', hostname: 'wiki.box.example.test', upstreamDial: '10.45.18.41:3000', paths: ['/api/*'], appToken: 'token' });
+    assert.deepEqual(grantDeletes(current(), 'app-grant-notes-to-wiki'), wanted);
+    assert.ok(grantDeletes(current(), 'app-grant-notes-to-wiki').includes('X-Youeye-User'));
+
+    // The shape a box holds from before: only the token deleted. The start-up repair gives it the full list.
+    const old = current();
+    const route = old.apps!.http!.servers!.srv0.routes!.find((r) => r['@id'] === 'app-grant-notes-to-wiki')!;
+    (route.handle as any[]).find((h) => h.handler === 'reverse_proxy').headers.request.delete = ['X-Youeye-App-Token'];
+    await withFixtures(old, async (fixed, writes) => {
+      await ensureScopedAppGrantDenyRoute();
+      assert.deepEqual(grantDeletes(fixed(), 'app-grant-notes-to-wiki'), wanted);
+      assert.equal(writes(), 1);
+      await ensureScopedAppGrantDenyRoute();
+      assert.equal(writes(), 1, 'no write when already converged');
+      const deny = fixed().apps!.http!.servers!.srv0.routes!.find((r) => r['@id'] === 'app-grant-token-deny')!;
+      assert.equal((deny.handle as any[])[0].handler, 'static_response', 'the deny route is left as it is');
+    });
+  });
+});
+
+test('the grant routes and their deny route stay in front of every app route after an app install', async () => {
+  const order = (config: CaddyConfig) => config.apps!.http!.servers!.srv0.routes!.map((route) => route['@id'] ?? '');
+  const assertLeading = (config: CaddyConfig, label: string) => {
+    const ids = order(config);
+    const deny = ids.indexOf('app-grant-token-deny');
+    assert.ok(deny >= 0, `${label}: the deny route is there`);
+    assert.equal(ids[0], 'security-header-strip', `${label}: the strip first`);
+    for (const [index, id] of ids.entries()) {
+      if (id.startsWith('app-grant-') && id !== 'app-grant-token-deny') assert.ok(index < deny, `${label}: grant ${id} before the deny`);
+      else if (!['security-header-strip', 'api-ping-route', 'app-grant-token-deny'].includes(id)) {
+        assert.ok(index > deny, `${label}: ${id || 'a route'} behind the deny (${ids.join(', ')})`);
+      }
+    }
+  };
+  await withFixtures(adaptedCaddyfile(), async (current) => {
+    await setDefaultRoute('youeye-control', 3000);
+    await ensurePingRoute('youeye-control', 3000);
+    await ensureHeaderStrippingRoute();
+    await setDomain('box.example.test');
+    await addRoute({ hostname: 'wiki.box.example.test', path: '/*', upstream: '10.45.18.41', port: 3000 });
+    await addScopedAppGrantRoute({ id: 'app-grant-notes-to-wiki', hostname: 'wiki.box.example.test', upstreamDial: '10.45.18.41:3000', paths: ['/api/*'], appToken: 'token' });
+    assertLeading(current(), 'after the grant');
+    // The next app install sorted the host-less deny route behind every host route: a grant token then reached the
+    // other apps' routes, and a public-access app let it through.
+    await addRoute({ hostname: 'notes.box.example.test', path: '/*', upstream: '10.45.18.40', port: 3000 });
+    assertLeading(current(), 'after the next app install');
+    await ensureIdentityRoute('id.box.example.test');
+    await reconcileManagedRoutes('box.example.test', {
+      ready: async () => {}, verify: async () => {}, pointerDeployed: async () => false,
+    });
+    await ensurePingRoute('youeye-control', 3000);
+    await ensureScopedAppGrantDenyRoute();
+    assertLeading(current(), 'after the start-up writers');
+  });
+  // A box that already holds the misordered list: the start-up repair puts the deny route back in front.
+  const broken = adaptedCaddyfile();
+  broken.apps!.http!.servers!.srv0.routes = [
+    { '@id': 'security-header-strip', handle: [{ handler: 'headers', request: { delete: [...STRIPPED_REQUEST_HEADERS] } } as never] },
+    { '@id': 'app-grant-notes-to-wiki', match: [{ host: ['wiki.box.example.test'], path: ['/api/*'] }], handle: [{ handler: 'reverse_proxy', upstreams: [{ dial: '10.45.18.41:3000' }], headers: { request: { delete: ['X-Youeye-App-Token', ...STRIPPED_REQUEST_HEADERS] } } } as never], terminal: true },
+    { '@id': 'app-route-notes-1', match: [{ host: ['notes.box.example.test'] }], handle: [{ handler: 'reverse_proxy', upstreams: [{ dial: '10.45.18.40:3000' }] }], terminal: true },
+    { '@id': 'app-grant-token-deny', match: [{ header: { 'X-Youeye-App-Token': ['*'] } } as never], handle: [{ handler: 'static_response', status_code: 403, body: 'App token is not allowed for this route' } as never], terminal: true },
+  ];
+  await withFixtures(broken, async (current) => {
+    await ensureScopedAppGrantDenyRoute();
+    assert.deepEqual(order(current()), ['security-header-strip', 'app-grant-notes-to-wiki', 'app-grant-token-deny', 'app-route-notes-1']);
+  });
+});
+
+test('the start-up route repairs wait for a Caddy writer that is under way, instead of getting a 412', async () => {
+  const misordered = adaptedCaddyfile();
+  await withFixtures(misordered, async (current, writes) => {
+    // A writer in the middle of its read-modify-write: a setup step, a Names certificate load.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const writer = withCaddyMutation(async () => {
+      const config = await getConfig();
+      config.apps!.http!.servers!.srv0.routes!.push({ '@id': 'app-route-notes-1', match: [{ host: ['notes.box.example.test'] }], handle: [{ handler: 'reverse_proxy', upstreams: [{ dial: '10.45.18.40:3000' }] }], terminal: true });
+      await held;
+      await setConfig(config);
+    });
+    const repairs = repairStartupRoutes('box.example.test', {
+      ready: async () => {}, resolve: async (_name: string, port: number) => `10.45.18.16:${port}`, verify: async () => {}, pointerDeployed: async () => false,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(writes(), 0, 'the repairs wait for the writer');
+    release();
+    await Promise.all([writer, repairs]);
+    const ids = current().apps!.http!.servers!.srv0.routes!.map((route) => route['@id']);
+    assert.ok(ids.includes('app-route-notes-1'), 'the writer\'s route kept');
+    assert.equal(ids[0], 'security-header-strip');
+    assert.ok(ids.indexOf('app-grant-token-deny') < ids.indexOf('app-route-notes-1'));
+  });
+});
 
 test('without the setup server, route writers keep Caddy\'s own HTTP->HTTPS redirects', async () => {
   for (const disableRedirects of [false, true]) {

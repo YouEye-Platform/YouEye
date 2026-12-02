@@ -1,8 +1,8 @@
 /**
  * Logout API Route
  * 
- * POST /api/auth/logout
- * Clears the session cookies
+ * POST /api/auth/logout (and /settings/api/auth/logout)
+ * Clears the session cookies; same-origin requests only
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -13,14 +13,21 @@ import { getIdentityConfig } from '@/lib/identity/config';
 import { SESSION_COOKIE as ID_SESSION_COOKIE } from '@/lib/identity/tokens';
 import { queueSessionLogout } from '@/lib/identity/backchannel-logout';
 import { secureCookieFor } from '@/lib/auth/mode';
+import { isSameOriginRequest } from '@/lib/identity/same-origin';
+import { who } from "@/lib/log";
 
 export async function POST(request: NextRequest) {
+  // A public route (the proxy's same-origin check runs only for routes behind a session), so it checks itself: a
+  // page elsewhere must not sign the admin out, nor end their YouEye ID session.
+  if (!isSameOriginRequest(request)) {
+    return NextResponse.json({ error: 'Cross-site request refused' }, { status: 403 });
+  }
   try {
     // Get current session for logging
     const session = await getSession();
     
     if (session) {
-      console.log(`User "${session.username}" logged out`);
+      console.log(`${who(session.username)} logged out`);
     }
     const identitySessionId = await getIdentitySessionId(request);
     if (identitySessionId && session?.authMethod === 'sso' && session.identitySessionId === identitySessionId) {

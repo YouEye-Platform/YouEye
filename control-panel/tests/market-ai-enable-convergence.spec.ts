@@ -26,6 +26,7 @@ function fixture(credential: string | null = 'protected-existing-key', failEnvir
     }, resolveEnvMapping: () => ({ OPENAI_API_KEY: credential, TASK_MODEL_EXTERNAL: 'utility' }) },
     './update-admission': { withAppLifecycle: async (_id: string, run: () => any) => run() },
     '@/lib/infrastructure/secrets': { readAppSecret: async () => credential },
+    './app-inputs': { readAppInputs: async () => ({}) },
     '@/lib/pointer/managed-apps': { readPointerManagedApp: async () => installation,
       setPointerManagedAppEnabled: async (id: string, enabled: boolean) => {
         assert.equal(id, 'original-install'); assert.equal(enabled, true);

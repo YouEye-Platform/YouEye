@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { secretEquals } from '../../../../shared/secret-equals';
 import { isCanonicalAppId } from '../../../../shared/app-service-credential';
 import { AppCredentialPublicationConflict } from './app-credential-publication';
 
@@ -15,9 +15,7 @@ export function authorizeCredentialBridge(request: Request, expected: string | n
   if (!provided || !expected || request.headers.has('authorization')
     || request.headers.has('x-youeye-app') || request.headers.has('x-youeye-user')
     || request.headers.has('x-app-slug')) return false;
-  const actual = Buffer.from(provided);
-  const stored = Buffer.from(expected);
-  return actual.length === stored.length && timingSafeEqual(actual, stored);
+  return secretEquals(provided, expected);
 }
 
 export async function handleAppCredentialReadiness(

@@ -22,6 +22,11 @@ const certificate = {
 };
 const terms = { version: 'terms-2026', summary: 'Certificate disclosure', certificateTransparencyRequired: true };
 const readiness = { installation: { canProceedNow: true, state: 'ready', reasonCodes: [] } };
+// What the home network's DNS said about the name (the last heartbeat's check).
+const dnsCheck = {
+  result: 'private-answer-dropped', reason: null, domain: 'quiet-forest.example.test', expectedAddress: '192.168.1.10',
+  resolvers: ['192.168.1.1'], names: [], checkedAt: now,
+};
 
 type FixtureState = NamesLifecycleState & { futurePrivateField: string };
 
@@ -57,7 +62,7 @@ function fixture(options: {
 } = {}) {
   const state = options.state === undefined ? lifecycle() : options.state;
   const session = options.session === undefined ? { isAdmin: true } : options.session;
-  const calls = { state: 0, certificate: 0, readiness: 0, terms: 0 };
+  const calls = { state: 0, certificate: 0, readiness: 0, terms: 0, dnsCheck: 0 };
   const api: { GET?: () => Promise<Response> } = {};
   runInNewContext(code, {
     exports: api,
@@ -81,6 +86,7 @@ function fixture(options: {
         },
       };
       if (id === '@/lib/youeye-names/maintenance') return {};
+      if (id === '@/lib/setup/dns-check') return { peekDnsCheck: () => { calls.dnsCheck++; return dnsCheck; }, refreshDnsCheck: async () => dnsCheck };
       if (id === '@/lib/youeye-names/state') return { readNamesLifecycleState: async () => {
         calls.state++;
         if (options.stateFailure) throw new Error(privateKeySentinel);
@@ -111,7 +117,7 @@ test('Names status excludes provisioning credentials', async () => {
         lastBrokerContactAt: now, lastHeartbeatAt: null, nextCheckAt: now,
         lastError: { code: 'certificate_pending', requestId: 'request-id', at: now, retryAfterSeconds: 30 },
       },
-      certificateMatches: true, currentTerms: terms, serviceReachable: true, readiness,
+      certificateMatches: true, currentTerms: terms, serviceReachable: true, readiness, dnsCheck,
     });
     assert.deepEqual(f.state, protectedBefore, 'status must preserve server-side resumption material');
 });
@@ -123,7 +129,7 @@ test('Names status refuses a standard user and an absent session before reading 
     const response = await f.get();
     assert.equal(response.status, 403);
     assert.deepEqual(await response.json(), { error: 'Admin access required' });
-    assert.deepEqual(f.calls, { state: 0, certificate: 0, readiness: 0, terms: 0 });
+    assert.deepEqual(f.calls, { state: 0, certificate: 0, readiness: 0, terms: 0, dnsCheck: 0 });
   }
 });
 
@@ -133,9 +139,10 @@ test('Names status retains inactive state and certificate mismatch behavior', as
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), {
     active: false, state: null, certificateMatches: false,
-    currentTerms: null, serviceReachable: true, readiness,
+    currentTerms: null, serviceReachable: true, readiness, dnsCheck: null,
   });
   assert.equal(f.calls.terms, 0);
+  assert.equal(f.calls.dnsCheck, 0, 'no name, no DNS check');
   const mismatch = await fixture({ certificateDomains: ['other.example.test'] }).get();
   assert.equal((await mismatch.json()).certificateMatches, false);
 });
@@ -152,6 +159,7 @@ test('Names status preserves every lifecycle status and accepted terms without f
     assert.equal(body.state.termsVersion, 'accepted-terms');
     assert.equal(body.currentTerms, null);
     assert.equal(f.calls.terms, 0);
+    assert.deepEqual(body.dnsCheck, status === 'released' ? null : dnsCheck);
   }
 });
 

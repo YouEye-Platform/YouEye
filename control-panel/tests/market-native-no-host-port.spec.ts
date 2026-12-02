@@ -1,5 +1,5 @@
 // Run: node --import tsx --test tests/market-native-no-host-port.spec.ts
-// YE-189: a native app (and any container the LXD deployer makes) gets no host port: it is reached through Caddy
+// A native app (and any container the LXD deployer makes) gets no host port: it is reached through Caddy
 // and the YouEye gate on its own network, never on tcp:0.0.0.0:<port> of the box.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

@@ -11,6 +11,7 @@ import { getAppUpdateOperation } from '@/lib/market/update-operations';
 import { withUserOperationLockWait } from '@/lib/market/update-admission';
 import { logOperationFailure } from '@/lib/market/install-tracker';
 import { isLifecycleBusy } from '@/lib/http/lifecycle-busy';
+import { readInputValues } from '@/lib/market/app-format/inputs';
 
 const COMMITTED_PENDING = 'The new version is installed, but the app is still in maintenance: reopening it did not '
   + 'finish. Retry recovery (youeye app recover <app>); the cause is in the Control Panel journal.';
@@ -195,7 +196,14 @@ export async function handleMarketUpdate(req: NextRequest, routeAppId?: string, 
   if (body.allowSetup !== undefined && typeof body.allowSetup !== 'boolean') {
     return NextResponse.json({ error: 'Invalid update request' }, { status: 400 });
   }
-  const config = { appId, allowSetup: body.allowSetup === true };
+  // The values the owner gives for inputs the new version adds (`inputs:`); checked against the manifest by the update.
+  let inputs: Record<string, string> | undefined;
+  try {
+    inputs = body.inputs === undefined ? undefined : readInputValues(body.inputs) as Record<string, string>;
+  } catch (error) {
+    return NextResponse.json({ error: error instanceof Error ? error.message : 'Invalid values', code: 'input-invalid' }, { status: 400 });
+  }
+  const config = { appId, allowSetup: body.allowSetup === true, ...(inputs && Object.keys(inputs).length ? { inputs } : {}) };
   try {
     if (getAppUpdateOperation(appId)?.pending) {
       return NextResponse.json({
@@ -229,6 +237,13 @@ export async function handleMarketUpdate(req: NextRequest, routeAppId?: string, 
         return NextResponse.json({ status: 'error', code: 'setup-changed', error: forApp(SETUP_CHANGED, appId),
           message: forApp(SETUP_CHANGED, appId),
           setups: result.setups ?? [] }, { status: 409 });
+      }
+      if (result.errorCode === 'input-required' || result.errorCode === 'input-invalid') {
+        // Nothing was changed: the app waits for the values. The message names inputs, never a value.
+        const message = result.error ?? 'This version needs values from you';
+        finish({ operationId, success: false, errorCode: result.errorCode, message });
+        return NextResponse.json({ status: 'error', code: result.errorCode, error: message, message, inputs: result.inputs ?? [] },
+          { status: result.errorCode === 'input-required' ? 409 : 400 });
       }
       const message = result.success ? completedMessage(result) : resultFailureMessage(result, operation);
       finish({ operationId, success: result.success, errorCode: result.errorCode ?? null, message });
@@ -288,6 +303,12 @@ export async function handleMarketUpdate(req: NextRequest, routeAppId?: string, 
           if (result.errorCode === 'setup-changed') {
             finish({ operationId, success: false, errorCode: 'setup-changed', message: SETUP_CHANGED });
             emit('failed', SETUP_CHANGED, 100, { code: 'setup-changed', setups: result.setups ?? [] });
+            return;
+          }
+          if (result.errorCode === 'input-required' || result.errorCode === 'input-invalid') {
+            const message = result.error ?? 'This version needs values from you';
+            finish({ operationId, success: false, errorCode: result.errorCode, message });
+            emit('failed', message, 100, { code: result.errorCode, inputs: result.inputs ?? [] });
             return;
           }
           const message = result.success ? completedMessage(result) : resultFailureMessage(result, operation);

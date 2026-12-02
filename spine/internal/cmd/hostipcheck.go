@@ -10,12 +10,14 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/youeye-platform/YouEye/spine/internal/config"
 	"github.com/youeye-platform/YouEye/spine/internal/container"
 	incusutil "github.com/youeye-platform/YouEye/spine/internal/incus"
+	"github.com/youeye-platform/YouEye/spine/internal/logging"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 	"github.com/youeye-platform/YouEye/spine/internal/util"
 )
@@ -69,9 +71,15 @@ import (
 
 // hostIPLog is the prefix used by every line emitted by this routine.
 // Filter with `journalctl -u spine -b | grep host-ip`.
+// Each line carries the journal level its words give it (logging.LevelOf: "ERROR", "WARNING", "failed") and the
+// op id of the convergence it belongs to (op=boot-…, op=repair-…).
 func hostIPLog(format string, args ...interface{}) {
-	fmt.Printf("[host-ip-check] "+format+"\n", args...)
+	op, _ := hostIPOp.Load().(string)
+	logging.Linef("host-ip-check", op, format, args...)
 }
+
+// hostIPOp is the convergence running now: the boot's, then each steady-state repair's.
+var hostIPOp atomic.Value
 
 const (
 	hostIPMigrationLockPath = "/var/run/youeye/host-ip-migration.lock"
@@ -130,6 +138,7 @@ func runHostIPCheck(_ *config.Config) {
 	// Small delay so the first lines of "spine api serve" output are not
 	// interleaved with our startup banner.
 	time.Sleep(500 * time.Millisecond)
+	hostIPOp.Store(logging.NewOpID("boot"))
 
 	for attempt := 1; ; attempt++ {
 		reason := "startup"
@@ -199,6 +208,7 @@ func runSteadyStateGuard() {
 		if len(issues) == 0 {
 			continue
 		}
+		hostIPOp.Store(logging.NewOpID("repair"))
 		hostIPLog("steady-state: detected %s; confirming in %s", strings.Join(issues, "; "), steadyStateConfirmDelay)
 		time.Sleep(steadyStateConfirmDelay)
 		issues = checkSteadyState()

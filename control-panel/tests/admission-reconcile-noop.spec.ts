@@ -1,7 +1,7 @@
 /**
  * The installed-app admission reconcile (`reconcileInstalledAdmission`, every Control Panel start) writes Caddy only
  * when an app's gate differs. It compared the handlers as built with the ones Caddy returns (keys sorted, and since
- * YE-138 the forward-auth check carries the Control Panel retry), so they never matched and every start rewrote Caddy.
+ * 0.6.18 the forward-auth check carries the Control Panel retry), so they never matched and every start rewrote Caddy.
  */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -63,7 +63,7 @@ async function reconcile(config: Record<string, any>) {
     '@/lib/caddy/client': {
       getConfig: async () => structuredClone(config),
       setConfig: async (value: Record<string, any>) => {
-        // What the real setConfig does to every write (YE-138).
+        // What the real setConfig does to every write.
         servers.applyControlPanelRetry(value, controlPanelDials(CONTROL_IP));
         writes.push(structuredClone(value));
         config = JSON.parse(servers.canonicalJSON(value));
@@ -87,7 +87,7 @@ test('a converged box: the app gate as Caddy keeps it is not rewritten at start'
   assert.equal(writes.length, 0);
 });
 
-test('a box from before YE-138: one write gives the gate the retry, and the next start writes nothing', async () => {
+test('a box from before 0.6.18: one write gives the gate the retry, and the next start writes nothing', async () => {
   const first = await reconcile(caddyConfig(false));
   assert.equal(first.writes.length, 1);
   const gate = first.config().apps.http.servers.srv0.routes[0].handle[1];

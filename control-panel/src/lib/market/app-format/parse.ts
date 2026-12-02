@@ -92,10 +92,20 @@ function* strings(value: unknown, path: string): Generator<[string, string]> {
   }
 }
 
+/**
+ * Where an app document may use `${input.<name>}`: what a change in Settings renders again (env, `command`, file
+ * templates). Setup files may use it anywhere; connect files never (variables.ts).
+ */
+const INPUT_PLACES = /^(?:(?:sso|ai|smtp)\.)?env\.[^.[]+$|^(?:sidecars\[\d+\]\.)?(?:env\.[^.[]+|command\[\d+\])$|^files\[\d+\]\.template$/;
+
 function checkVariables(value: unknown, scope: VariableScope): string[] {
   const issues: string[] = [];
   for (const [path, text] of strings(value, '')) {
     for (const name of variableReferences(text)) {
+      if (scope.setupFor === undefined && /^input\./.test(name) && !INPUT_PLACES.test(path)) {
+        issues.push(`${path || '<root>'}: \${${name}} works only in env, command and files[].template`);
+        continue;
+      }
       const problem = checkVariable(name, scope);
       if (problem) issues.push(`${path || '<root>'}: ${problem}`);
     }
@@ -110,6 +120,8 @@ export function variableScope(app: AppDocument, setupFor?: string): VariableScop
     sso: Boolean(app.sso),
     smtp: Boolean(app.smtp),
     ai: Boolean(app.ai),
+    exec: Boolean(app.exec?.length),
+    inputs: new Set(Object.keys(app.inputs ?? {})),
     setupFor,
   };
 }

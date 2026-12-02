@@ -16,7 +16,7 @@ for forbidden in AGENTS.md CLAUDE.md CLAUDE.local.md; do
     fi
 done
 
-patterns='git\.potemk\.in|/workspace/\.anyagent|@workers\.anyagent\.local|@youeye\.local|alloc-app-network-isolation-ipam-[0-9]+'
+patterns='/workspace/\.anyagent|@workers\.anyagent\.local|@youeye\.local|alloc-app-network-isolation-ipam-[0-9]+'
 files=$(git ls-files | grep -Ev '^(scripts/check-public-release-hygiene(_test)?\.sh|pnpm-lock\.yaml|control-panel/pnpm-lock\.yaml|ui/pnpm-lock\.yaml)$' || true)
 if [ -n "$files" ]; then
     matches=$(printf '%s\n' "$files" | while IFS= read -r file; do [ ! -f "$file" ] || grep -nEI "$patterns" "$file" || true; done)

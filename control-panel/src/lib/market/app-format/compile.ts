@@ -5,33 +5,56 @@
 
 import { getContainerName } from '../engine-helpers';
 import type {
-  AppManifest, ConfigFileSpec, ContainerSpec, FrozenAppSource, HealthCheckSpec, SecretSpec, SetupFile,
-  SurfaceSpec, VolumeSpec,
+  AppManifest, ConfigFileSpec, ContainerSpec, FrozenAppSource, HealthCheckSpec, InputSpec, PortSpec, SecretSpec, SetupFile,
+  SurfaceSpec, UsbDeviceSpec, VolumeSpec,
 } from '../types';
 import { manifestDigest } from './digest';
 import { AppFormatError, parseAppSource, readAppSource, type AppSource, type ParseOptions, type ParsedApp } from './parse';
 import type { AppDocument } from './schema';
 import { variableReferences } from './variables';
+import { quoteArgv } from './command';
+
+export { quoteArgv };
 
 /** The LXD base image of native app runtimes. */
 export const NATIVE_BASE_IMAGE = 'debian/12';
 const DEFAULT_SECRET_LENGTH = 32;
 const DEFAULT_HEALTH_TIMEOUT_SECONDS = 120;
 
-/** Shell-quote argv for Incus `oci.entrypoint`. */
-export function quoteArgv(argv: readonly string[]): string {
-  return argv.map((arg) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`)).join(' ');
-}
-
 type SidecarHealthDocument = NonNullable<NonNullable<AppDocument['sidecars']>[number]['health']>;
+type HealthDocument = SidecarHealthDocument | NonNullable<AppDocument['health']>;
 
-function health(value: SidecarHealthDocument | undefined): HealthCheckSpec | undefined {
+function health(value: HealthDocument | undefined): HealthCheckSpec | undefined {
   if (!value) return undefined;
   const common = { retries: 3, startPeriod: 0, autoRestart: true };
   if (typeof value === 'string') return { type: 'http', path: value, timeout: DEFAULT_HEALTH_TIMEOUT_SECONDS * 1000, ...common };
   const timeout = ((value.timeout as number | undefined) ?? DEFAULT_HEALTH_TIMEOUT_SECONDS) * 1000;
   if ('postgres' in value) return { type: 'postgres', user: String(value.postgres), timeout, ...common };
+  if ('tcp' in value) return { type: 'tcp', port: Number(value.tcp), timeout, ...common };
   return { type: 'http', path: String(value.path), timeout, ...common };
+}
+
+/**
+ * The health of the app's own container. An app with no web page (no `port`) and no `health:` is checked by a TCP
+ * connect to its first TCP port; one with only UDP ports has no check (its container running is enough).
+ */
+function mainHealth(app: AppDocument): HealthCheckSpec | undefined {
+  if (app.health || app.port !== undefined) return health(app.health);
+  const first = (app.ports ?? []).find((port) => port.protocol !== 'udp');
+  return first ? health({ tcp: first.container }) : undefined;
+}
+
+type PortsDocument = NonNullable<AppDocument['ports']>;
+function ports(list: PortsDocument | undefined): PortSpec[] | undefined {
+  if (!list?.length) return undefined;
+  return list.map((port) => ({
+    name: port.name,
+    protocol: port.protocol,
+    containerPort: port.container,
+    host: port.host,
+    flexible: port.flexible === true,
+    ...(port.description ? { description: port.description } : {}),
+  }));
 }
 
 /** A volume name from its mount path: the last path segment, made unique per container. */
@@ -75,6 +98,18 @@ function sidecarVolumes(sidecar: string, data: NonNullable<AppDocument['sidecars
       sourceVolume: source.name, sourceContainer: 'main' });
   }
   return result;
+}
+
+type UsbDocument = NonNullable<AppDocument['usb']>;
+function usb(list: UsbDocument | undefined): UsbDeviceSpec[] | undefined {
+  if (!list?.length) return undefined;
+  return list.map((device) => ({
+    name: device.name,
+    kind: device.kind,
+    label: device.label,
+    match: (device.match ?? []).map((item) => ({ vendorid: item.vendorid, ...(item.productid ? { productid: item.productid } : {}) })),
+    ...(device.path ? { path: device.path } : {}),
+  }));
 }
 
 function env(map: Record<string, string> | undefined): Record<string, string> {
@@ -141,6 +176,18 @@ function secrets(parsed: ParsedApp, database: boolean): SecretSpec[] {
   });
 }
 
+function inputs(declared: NonNullable<AppDocument['inputs']>): InputSpec[] {
+  return Object.entries(declared).map(([name, input]) => ({
+    name,
+    label: input.label,
+    ...(input.help ? { help: input.help } : {}),
+    ...(input.link ? { link: input.link } : {}),
+    secret: input.secret === true,
+    required: input.required === true,
+    ...(input.default !== undefined ? { default: input.default.trim() } : {}),
+  }));
+}
+
 export function compileApp(parsed: ParsedApp): AppManifest {
   const { app } = parsed;
   const native = Boolean(app.source);
@@ -157,7 +204,7 @@ export function compileApp(parsed: ParsedApp): AppManifest {
     command: app.command ? quoteArgv(app.command) : undefined,
     environment: {},
     volumes: volumes(app.data, app.shared),
-    healthCheck: health(app.health),
+    healthCheck: mainHealth(app),
     source: app.source ? {
       node: app.source.node,
       ...(app.source.package ? {
@@ -166,6 +213,8 @@ export function compileApp(parsed: ParsedApp): AppManifest {
       } : {}),
     } : undefined,
     network,
+    ...(app.usb ? { usb: usb(app.usb) } : {}),
+    ...(app.ports ? { ports: ports(app.ports) } : {}),
   };
   // Sidecars (database, cache, workers) come first, in their declared order, and
   // `main` last: the engine creates, starts and health-checks containers in this
@@ -182,6 +231,8 @@ export function compileApp(parsed: ParsedApp): AppManifest {
     volumes: sidecarVolumes(sidecar.name, sidecar.data, main.volumes),
     healthCheck: health(sidecar.health),
     network,
+    ...(sidecar.usb ? { usb: usb(sidecar.usb) } : {}),
+    ...(sidecar.ports ? { ports: ports(sidecar.ports) } : {}),
   })), main];
 
   const database = (() => {
@@ -251,6 +302,7 @@ export function compileApp(parsed: ParsedApp): AppManifest {
       username: credential.username,
       passwordSecret: credential.password,
     })),
+    ...(app.inputs && Object.keys(app.inputs).length ? { inputs: inputs(app.inputs) } : {}),
     configFiles,
     capabilities: {
       widgets: app.capabilities?.widgets,
@@ -280,6 +332,11 @@ export function compileApp(parsed: ParsedApp): AppManifest {
       setup: item.setup,
     })),
     apiKey: app.api_key ? { secret: app.api_key.secret } : undefined,
+    ...(app.lan ? { lan: { reason: app.lan.reason, discovery: [...(app.lan.discovery ?? [])] } } : {}),
+    ...(app.port === undefined ? { noWebAddress: true as const } : {}),
+    ...(listing.web_page === false ? { webPage: false as const } : {}),
+    ...(listing.how_to_connect ? { howToConnect: listing.how_to_connect } : {}),
+    exec: app.exec?.length ? [...app.exec] : undefined,
     internet: {
       proxy: (app.proxy ?? []).map((item) => ({
         host: item.host,

@@ -6,7 +6,7 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 youeye_prepare_contract
 for command in go date sha256sum; do youeye_require_command "$command"; done
 
-# The binary names its line and git tree, never the build name (Plan 12):
+# The binary names its line and git tree, never the build name:
 # a release document names the build, on each channel under its own name.
 version="$YOUEYE_LINE"
 build_date="$(date -u -d "@$SOURCE_DATE_EPOCH" +%F)"

@@ -4,8 +4,8 @@
 #
 # build-inputs.json names the Debian snapshot and the Spine, Control Panel and
 # UI artifacts the image embeds or pins. Every component is identified by its
-# source tree, artifact sha256 and source epoch. It names no version (Plan 12,
-# from 0.6.13): the image's internal identity comes from YOUEYE_VERSION, the
+# source tree, artifact sha256 and source epoch. It names no version (since
+# 0.6.13): the image's internal identity comes from YOUEYE_VERSION, the
 # line from YOUEYE_LINE and the image floor from appliance/recipe.json. No
 # repository, branch or channel is an input: a build is promoted unchanged
 # through every channel. There is no signing or provenance input.

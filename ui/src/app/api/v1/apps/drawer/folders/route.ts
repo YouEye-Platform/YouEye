@@ -1,5 +1,5 @@
 /**
- * Launcher Folders API — Plan 5.
+ * Launcher Folders API.
  *
  * PUT /api/v1/apps/drawer/folders — replace the user's launcher folder set.
  * The client sends the full desired list (create/rename/delete in one call),

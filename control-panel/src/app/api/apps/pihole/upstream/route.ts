@@ -8,6 +8,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { getUpstreamDNS, setUpstreamDNS } from '@/lib/apps/pihole-api';
+import { who } from "@/lib/log";
 
 /**
  * GET - List current upstream DNS servers
@@ -91,7 +92,7 @@ export async function PUT(request: NextRequest) {
 
     const result = await setUpstreamDNS(unique);
 
-    console.log(`[Pi-Hole] Upstream DNS servers updated to [${unique.join(', ')}] by ${session.username}`);
+    console.log(`[Pi-Hole] Upstream DNS servers updated to [${unique.join(', ')}] by ${who(session.username)}`);
     return NextResponse.json({
       success: true,
       upstreams: result,

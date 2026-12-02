@@ -1,25 +1,68 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getIdentityConfig } from '@/lib/identity/config';
-import { getClient, revokeIdentitySession } from '@/lib/identity/store';
+import { getClient, revokeIdentitySession, type IdentityClient } from '@/lib/identity/store';
 import { getIdentitySession, getIdentitySessionId } from '@/lib/identity/http';
 import { SESSION_COOKIE, verifyClientIdToken } from '@/lib/identity/tokens';
 import { queueSessionLogout } from '@/lib/identity/backchannel-logout';
 import { identitySearchParams } from '@/lib/identity/authorize-query';
 import { secureCookieFor } from '@/lib/auth/mode';
+import { isSameOriginFormPost } from '@/lib/identity/same-origin';
+import { renderEndSessionConfirmation } from '@/lib/identity/end-session-confirm';
 
-export async function GET(request: NextRequest, { params }: { params: Promise<{ clientId: string }> }) {
-  const { clientId } = await params;
+type Context = { params: Promise<{ clientId: string }> };
+
+interface EndSessionRequest {
+  client: IdentityClient;
+  clientId: string;
+  query: URLSearchParams;
+  requestedRedirect: string | null;
+}
+
+/** The client and its post-logout redirect, checked; or the error answer. */
+async function readEndSession(request: NextRequest, context: Context): Promise<EndSessionRequest | NextResponse> {
+  const { clientId } = await context.params;
   const client = await getClient(clientId);
   if (!client) return NextResponse.json({ error: 'unknown_client' }, { status: 404 });
-  const config = await getIdentityConfig();
   const query = identitySearchParams(request);
   const requestedRedirect = query.get('post_logout_redirect_uri');
   if (requestedRedirect && !client.post_logout_redirect_uris.includes(requestedRedirect)) {
     return NextResponse.json({ error: 'invalid_post_logout_redirect_uri' }, { status: 400 });
   }
-  const hint = query.get('id_token_hint');
-  const hinted = hint ? await verifyClientIdToken(hint, clientId) : null;
-  if (hint && !hinted) return NextResponse.json({ error: 'invalid_id_token_hint' }, { status: 400 });
+  return { client, clientId, query, requestedRedirect };
+}
+
+/** End the current YouEye ID session (if any) and send the browser on. */
+async function endSession(request: NextRequest, { query, requestedRedirect }: EndSessionRequest, currentSessionId: string | null) {
+  const config = await getIdentityConfig();
+  if (currentSessionId) {
+    await queueSessionLogout(currentSessionId);
+    await revokeIdentitySession(currentSessionId);
+  }
+  const redirect = new URL(requestedRedirect || config.externalUrl);
+  const state = query.get('state');
+  if (state && requestedRedirect) redirect.searchParams.set('state', state);
+  // 303: after the confirmation's POST the browser follows with a GET.
+  const response = NextResponse.redirect(redirect, 303);
+  response.cookies.set(SESSION_COOKIE, '', {
+    domain: config.cookieDomain, path: '/', maxAge: 0,
+    httpOnly: true, secure: secureCookieFor(request), sameSite: 'lax',
+  });
+  return response;
+}
+
+/**
+ * RP-initiated logout. With a valid `id_token_hint` for the current session (expired is fine) it signs out at once
+ * (the client proved it holds that session's token). Without one, while someone is signed in, it asks first:
+ * signing out on a bare GET let any page end the user's session with a link or an image.
+ */
+export async function GET(request: NextRequest, context: Context) {
+  const checked = await readEndSession(request, context);
+  if (checked instanceof NextResponse) return checked;
+  const hint = checked.query.get('id_token_hint');
+  // An expired hint still names its session (the dashboard keeps its ID token as long as its session). One
+  // that does not verify (another client's, a key retired since) proves nothing: it is treated as no hint, so a
+  // signed-in person is asked rather than shown an error.
+  const hinted = hint ? await verifyClientIdToken(hint, checked.clientId, { acceptExpired: true }) : null;
   const currentUser = await getIdentitySession(request);
   const currentSessionId = await getIdentitySessionId(request);
   if (hinted && currentUser && hinted.sub !== currentUser.id) {
@@ -31,17 +74,31 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   if (hinted && !currentSessionId) {
     return NextResponse.json({ error: 'session_mismatch' }, { status: 400 });
   }
-  if (currentSessionId) {
-    await queueSessionLogout(currentSessionId);
-    await revokeIdentitySession(currentSessionId);
+  // Ask only for a live session (`currentUser` is the verified one): a revoked or expired cookie has nothing to end.
+  if (!hinted && currentUser && currentSessionId) {
+    const config = await getIdentityConfig();
+    const confirmQuery = new URLSearchParams();
+    for (const key of ['post_logout_redirect_uri', 'state']) {
+      const value = checked.query.get(key);
+      if (value) confirmQuery.set(key, value);
+    }
+    return renderEndSessionConfirmation({
+      clientId: checked.clientId,
+      query: confirmQuery.toString(),
+      stayUrl: config.dashboardUrl || config.externalUrl,
+      appName: checked.client.name || checked.clientId,
+      userId: currentUser.id,
+    });
   }
-  const redirect = new URL(requestedRedirect || config.externalUrl);
-  const state = query.get('state');
-  if (state && requestedRedirect) redirect.searchParams.set('state', state);
-  const response = NextResponse.redirect(redirect);
-  response.cookies.set(SESSION_COOKIE, '', {
-    domain: config.cookieDomain, path: '/', maxAge: 0,
-    httpOnly: true, secure: secureCookieFor(request), sameSite: 'lax',
-  });
-  return response;
+  return endSession(request, checked, currentSessionId);
+}
+
+/** The confirmation's "Sign out": only from YouEye ID's own page. */
+export async function POST(request: NextRequest, context: Context) {
+  if (!isSameOriginFormPost(request)) {
+    return NextResponse.json({ error: 'cross_site_request' }, { status: 403 });
+  }
+  const checked = await readEndSession(request, context);
+  if (checked instanceof NextResponse) return checked;
+  return endSession(request, checked, await getIdentitySessionId(request));
 }

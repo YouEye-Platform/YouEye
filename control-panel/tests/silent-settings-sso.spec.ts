@@ -12,7 +12,7 @@ function read(path: string): string {
 test('Settings login redirects to SSO on the server when subdomain auth is active', () => {
   const settingsLoginPage = read('src/app/settings/login/page.tsx');
 
-  assert.match(settingsLoginPage, /getAuthModeForHost\(host\) === 'sso'/);
+  assert.match(settingsLoginPage, /getAuthModeForRequest\(headerStore\) === 'sso'/);
   assert.match(settingsLoginPage, /redirect\(`\/settings\/api\/auth\/sso\?redirect=\$\{encodeURIComponent\(returnTo\)\}`\)/);
   assert.doesNotMatch(settingsLoginPage, /useEffect/);
   assert.doesNotMatch(settingsLoginPage, /window\.location/);
@@ -24,10 +24,10 @@ test('Control login shares the server-side SSO auth mode helper', () => {
   const authModeRoute = read('src/app/api/auth/mode/route.ts');
   const authModeHelper = read('src/lib/auth/mode.ts');
 
-  assert.match(loginPage, /getAuthModeForHost\(host\) === 'sso'/);
+  assert.match(loginPage, /getAuthModeForRequest\(headerStore\) === 'sso'/);
   assert.match(loginPage, /redirect\(`\/api\/auth\/sso\?redirect=\$\{encodeURIComponent\(returnTo\)\}`\)/);
-  assert.match(authModeRoute, /getAuthModeForHost\(host\)/);
-  assert.match(authModeHelper, /isPasswordSignInHost\(host\)/);
+  assert.match(authModeRoute, /getAuthModeForRequest\(request\.headers\)/);
+  assert.match(authModeHelper, /isPasswordSignInRequest\(headers\) \|\| !isSSOConfigured\(\)/);
   assert.match(authModeHelper, /isSSOConfigured\(\)/);
 });
 

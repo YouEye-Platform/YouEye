@@ -2,11 +2,11 @@ import { readInstalledAppManifest } from './frozen-manifest';
 import { updateForwardAuthEnabled } from './installed-apps';
 import { readInstallMetadata, saveInstallMetadata } from './metadata';
 import { gateOnlyReason, type GateOnlyReason } from './public-access';
-import { OFFICIAL_MARKET_SOURCE_ID } from './source';
+import { OFFICIAL_MARKET_SOURCE_ID, sourceTakesPublicAccess } from './source';
 import { withAppLifecycle } from './update-admission';
 
 /**
- * The installed side of the "Only <site> users" switch (YE-154): why an installed app must stay for users only
+ * The installed side of the "Only <site> users" switch: why an installed app must stay for users only
  * (from its frozen manifest and the source it was installed from), and the install record's `forwardAuthEnabled`,
  * written with every change of the switch for older readers.
  */
@@ -16,7 +16,7 @@ export async function installedGateOnlyReason(appId: string): Promise<GateOnlyRe
   // Without a readable model the lock cannot be decided: refuse opening (the safe side).
   const manifest = await readInstalledAppManifest(appId).catch(() => null);
   if (!manifest) return 'no-sign-in';
-  return gateOnlyReason(manifest, (metadata.sourceId ?? OFFICIAL_MARKET_SOURCE_ID) === OFFICIAL_MARKET_SOURCE_ID);
+  return gateOnlyReason(manifest, sourceTakesPublicAccess(metadata.sourceId ?? OFFICIAL_MARKET_SOURCE_ID));
 }
 
 /** What the Access settings say next to the switch: the lock, the app's address, and whether YouEye ID signs in. */

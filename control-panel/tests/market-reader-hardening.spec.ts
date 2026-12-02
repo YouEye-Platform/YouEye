@@ -25,6 +25,32 @@ const FRIEND = 'https://markets.example.org/friend/';
 const SLOW = 'https://markets.example.org/slow/';
 const ACCEPTED_AT = '2026-11-18T10:00:00.000Z';
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** A generous bound that only catches a hang; what a test stands for is counted, never timed (a loaded builder). */
+const HANG_MS = 5000;
+
+/**
+ * The reader's waits that ran out: timers of at most `waitMs` (the store's reader wait, `within`) whose callback ran.
+ * A wait that its answer ended first is cleared and never counts. `count()` reads the total so far.
+ */
+function expiredWaits(waitMs: number) {
+  const real = globalThis.setTimeout;
+  let expired = 0;
+  const spy = ((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => real((...given: unknown[]) => {
+    if (typeof ms === 'number' && ms > 0 && ms <= waitMs) expired += 1;
+    callback(...given);
+  }, ms, ...args)) as typeof setTimeout;
+  globalThis.setTimeout = spy;
+  return { count: () => expired, restore: () => { globalThis.setTimeout = real; } };
+}
+
+/** Wait until `check` holds, at most `HANG_MS`. */
+async function eventually(check: () => Promise<boolean>, what: string) {
+  const until = Date.now() + HANG_MS;
+  while (!await check()) {
+    if (Date.now() > until) assert.fail(`${what}: not within ${HANG_MS} ms`);
+    await pause(20);
+  }
+}
 
 const json = (body: unknown, init?: ResponseInit) => Response.json(body, init);
 const session = async () => ({ session: { username: 'cli', isAdmin: true, authMethod: 'cli' } });
@@ -76,7 +102,7 @@ test('an entry that carries another app\'s bundle never resolves to that app, co
   assert.equal((await world.catalog.fetchManifest('foo')).metadata.id, 'foo');
 }));
 
-// ─── H: native apps come from any market (YE-142) ─────────
+// ─── H: native apps come from any market ─────────
 
 test('a `native` id list is ignored; native apps are index entries, and a custom market may offer them as it offers any app', withMarketState(async (directory) => {
   seed(directory, [friendEntry]);
@@ -123,57 +149,74 @@ test('a market that never finishes answering delays a listing by the reader\'s w
   const slow = buildFixtureMarket({ sequence: 1795000000, apps: [{ id: 'beta' }] });
   let open!: () => void;
   const held = new Promise<void>((resolve) => { open = resolve; });
+  // A reader's wait long enough for the official Market's fake host on a loaded machine; the waits are counted.
+  const READER_WAIT_MS = 1000;
   const world = marketWorld({ [OFFICIAL]: official.files, [SLOW]: slow.files },
-    { hosts: { before: (url) => (url.startsWith(SLOW) && /h\/apps\//.test(url) ? held : undefined) }, store: { readerWaitMs: 150, refreshDeadlineMs: 5000 } });
+    { hosts: { before: (url) => (url.startsWith(SLOW) && /h\/apps\//.test(url) ? held : undefined) }, store: { readerWaitMs: READER_WAIT_MS, refreshDeadlineMs: 20_000 } });
+  const waits = expiredWaits(READER_WAIT_MS);
+  try {
+    const warnings: Array<{ sourceId?: string; message: string }> = [];
+    const started = Date.now();
+    const apps = await world.catalog.fetchAvailableApps((warning: { sourceId?: string; message: string }) => warnings.push(warning));
+    assert.deepEqual(apps.map((app: any) => `${app.sourceId}/${app.id}`), ['official/alpha'], 'the other market is listed');
+    assert.equal(waits.count(), 1, 'the listing waited for the slow market once, the reader\'s wait');
+    assert.ok(Date.now() - started < HANG_MS, `the listing took ${Date.now() - started} ms`);
+    assert.deepEqual(warnings.map((warning) => warning.sourceId), ['custom-1']);
+    assert.match(warnings[0].message, /Slow: could not load its catalog: The market is still being read/);
 
-  const warnings: Array<{ sourceId?: string; message: string }> = [];
-  const started = Date.now();
-  const apps = await world.catalog.fetchAvailableApps((warning: { sourceId?: string; message: string }) => warnings.push(warning));
-  const first = Date.now() - started;
-  assert.deepEqual(apps.map((app: any) => `${app.sourceId}/${app.id}`), ['official/alpha'], 'the other market is listed');
-  assert.ok(first < 1000, `the listing took ${first} ms`);
-  assert.deepEqual(warnings.map((warning) => warning.sourceId), ['custom-1']);
-  assert.match(warnings[0].message, /Slow: could not load its catalog: The market is still being read/);
-
-  // Everything else a Market page reads, while the slow market is still held open: no further wait.
-  const again = Date.now();
-  await world.catalog.fetchAvailableApps();
-  assert.deepEqual((await world.catalog.fetchCategories()).map((category: any) => category.id), ['utilities']);
-  assert.deepEqual((await world.catalog.fetchBundles()).map((bundle: any) => bundle.id), ['pair']);
-  await world.catalog.fetchCuration();
-  assert.equal((await world.catalog.resolveCatalogApp('alpha')).source.id, 'official');
-  assert.ok(Date.now() - again < 120, `the next reads took ${Date.now() - again} ms`);
+    // Everything else a Market page reads, while the slow market is still held open: no further wait.
+    const again = Date.now();
+    await world.catalog.fetchAvailableApps();
+    assert.deepEqual((await world.catalog.fetchCategories()).map((category: any) => category.id), ['utilities']);
+    assert.deepEqual((await world.catalog.fetchBundles()).map((bundle: any) => bundle.id), ['pair']);
+    await world.catalog.fetchCuration();
+    assert.equal((await world.catalog.resolveCatalogApp('alpha')).source.id, 'official');
+    assert.equal(waits.count(), 1, 'the next reads did not wait at all');
+    assert.ok(Date.now() - again < HANG_MS, `the next reads took ${Date.now() - again} ms`);
+  } finally {
+    waits.restore();
+  }
 
   // The slow market was not given up: once it answers, it is listed.
   open();
-  await pause(60);
+  await eventually(async () => (await world.catalog.fetchAvailableApps()).length === 2, 'the slow market listed once it answers');
   assert.deepEqual((await world.catalog.fetchAvailableApps()).map((app: any) => `${app.sourceId}/${app.id}`).sort(), ['custom-1/beta', 'official/alpha']);
 }));
 
 test('adding a market and "refresh now" answer within the reader\'s wait; the box reads on', withMarketState(async () => {
   const official = buildFixtureMarket({ sequence: 1795000000, apps: [{ id: 'alpha' }] });
   const slow = buildFixtureMarket({ sequence: 1795000000, commit: 'slow-one', apps: [{ id: 'beta' }] });
+  const READER_WAIT_MS = 1000;
   let open!: () => void;
   const held = new Promise<void>((resolve) => { open = resolve; });
   const { world, route, refresh } = routesOf({ [OFFICIAL]: official.files, [SLOW]: slow.files },
-    { hosts: { before: (url) => (url.startsWith(SLOW) && /h\/apps\//.test(url) ? held : undefined) }, store: { readerWaitMs: 150, refreshDeadlineMs: 5000 } });
+    { hosts: { before: (url) => (url.startsWith(SLOW) && /h\/apps\//.test(url) ? held : undefined) }, store: { readerWaitMs: READER_WAIT_MS, refreshDeadlineMs: 20_000 } });
 
-  const started = Date.now();
-  const added = await route.POST(post({ url: SLOW, acceptRisk: true })) as Response;
-  assert.equal(added.status, 200);
-  assert.ok(Date.now() - started < 1000, `adding took ${Date.now() - started} ms`);
-  const answer = await added.json();
-  assert.equal(answer.source.id, 'custom-1');
-  assert.equal(answer.source.market, null, 'its first copy is not there yet');
+  const waits = expiredWaits(READER_WAIT_MS);
+  let refreshed: any;
+  try {
+    const started = Date.now();
+    const added = await route.POST(post({ url: SLOW, acceptRisk: true })) as Response;
+    assert.equal(added.status, 200);
+    assert.equal(waits.count(), 1, 'adding waited for the slow market once, the reader\'s wait');
+    assert.ok(Date.now() - started < HANG_MS, `adding took ${Date.now() - started} ms`);
+    const answer = await added.json();
+    assert.equal(answer.source.id, 'custom-1');
+    assert.equal(answer.source.market, null, 'its first copy is not there yet');
 
-  const asked = Date.now();
-  const refreshed = await (await refresh.POST(post({}))).json();
-  assert.ok(Date.now() - asked < 1000, `refresh took ${Date.now() - asked} ms`);
+    const asked = Date.now();
+    refreshed = await (await refresh.POST(post({}))).json();
+    assert.equal(waits.count(), 2, '"refresh now" waited for it once more, the reader\'s wait');
+    assert.ok(Date.now() - asked < HANG_MS, `refresh took ${Date.now() - asked} ms`);
+  } finally {
+    waits.restore();
+  }
   assert.deepEqual(refreshed.results.map((result: any) => [result.id, result.ok]), [['official', true], ['custom-1', false]]);
   assert.match(refreshed.results[1].error, /still being read; this box keeps reading it in the background/);
 
   open();
-  await pause(60);
+  await eventually(async () => (await (await route.GET()).json()).sources.find((source: any) => source.id === 'custom-1').market !== null,
+    'the market read on in the background');
   const sources = (await (await route.GET()).json()).sources;
   assert.equal(sources.find((source: any) => source.id === 'custom-1').market.commit, 'slow-one');
   assert.equal(world.hosts.requests.filter((request) => request.address === SLOW && request.path === MARKET_POINTER_FILE).length, 2, 'the preview and one refresh');
@@ -226,7 +269,7 @@ test('a store with a sequence that is no time does not take the source list, its
 test('an official lane cannot be added as a custom market or be the new address of one; test markets of the same host can', withMarketState(async (directory) => {
   seed(directory, [friendEntry]);
   const built = buildFixtureMarket({ sequence: 1795000000, apps: [{ id: 'alpha' }] });
-  const test = 'https://market.youeye.me/test/andrew/';
+  const test = 'https://market.youeye.me/test/example/';
   const { world, route, patch } = routesOf({ [OFFICIAL]: built.files, [DEV]: built.files, [FRIEND]: built.files, [test]: built.files }, { lane: 'dev' });
   const ids = async () => (await world.sources.getConfiguredMarketSources()).map((source: any) => source.id);
 
@@ -263,14 +306,14 @@ test('an official lane cannot be added as a custom market or be the new address 
   assert.equal((await added.json()).source.url, test);
   assert.deepEqual(await ids(), ['official', 'custom-1', 'custom-2']);
 
-  // The lane is the box's own setting (YE-142): PATCH { official_lane }; nothing else of the list changes.
+  // The lane is the box's own setting: PATCH { official_lane }; nothing else of the list changes.
   const toMain = await patch({ official_lane: 'main' });
   assert.equal(toMain.status, 200);
   const listed = (await toMain.json()).sources;
   assert.deepEqual(listed.map((source: any) => [source.id, source.lane ?? null]), [['official', 'main'], ['custom-1', null], ['custom-2', null]]);
   assert.equal((await world.store.previewMarket(OFFICIAL)).address, OFFICIAL, 'main is now the lane this box follows');
   await assert.rejects(world.store.previewMarket(DEV), (error: any) => world.store.isOfficialMarketRefusal(error));
-  for (const lane of ['stable', 'alpha', '', null, 'test/andrew']) {
+  for (const lane of ['stable', 'alpha', '', null, 'test/example']) {
     const refused = await patch({ official_lane: lane });
     assert.equal(refused.status, 400, String(lane));
     assert.match((await refused.json()).error, /The official Market lane is main or dev/);
@@ -299,7 +342,7 @@ test('requests for many pictures the box does not hold yet: four fetches at a ti
 
   hold = true;
   const first = [get('official', icons[0]), get('official', icons[1]), get('official', icons[2]), get('custom-1', friends[0])];
-  await pause(30);
+  await eventually(async () => world.hosts.requests.length >= 4, 'the four fetches went out');
   assert.equal(world.hosts.requests.length, 4);
   // Beyond the limit: no fetch; the answer is 503, inert, not cached, with Retry-After.
   const turnedAway = [get('official', icons[3]), get('custom-1', friends[1]), get('custom-1', friends[2])];
@@ -355,7 +398,7 @@ test('an app added by URL: each file has a deadline, and so has the whole app', 
   let started = Date.now();
   await assert.rejects(fetchUrlApp('https://apps.example.com/demo/youeye-app.yaml', { resolve, get: never, fileDeadlineMs: 80 }),
     (error: unknown) => error instanceof UrlAppError && /could not be read in time/.test(error.message));
-  assert.ok(Date.now() - started < 1000);
+  assert.ok(Date.now() - started < HANG_MS);
   // A resolver that never answers is no way around it.
   await assert.rejects(fetchUrlApp('https://apps.example.com/demo/youeye-app.yaml', { resolve: () => new Promise(() => {}), get: serve, fileDeadlineMs: 80 }), /could not be read in time/);
 
@@ -368,7 +411,7 @@ test('an app added by URL: each file has a deadline, and so has the whole app', 
   };
   started = Date.now();
   await assert.rejects(fetchUrlApp('https://apps.example.com/demo/youeye-app.yaml', { resolve, get: drip, fileDeadlineMs: 5000, deadlineMs: 250 }), /could not be read in time/);
-  assert.ok(Date.now() - started < 1000, `the app ended after ${Date.now() - started} ms`);
+  assert.ok(Date.now() - started < HANG_MS, `the app ended after ${Date.now() - started} ms`);
   assert.ok(calls[1] > 0 && calls[1] <= 140, `the setup file got what was left of the app's time (${calls[1]} ms)`);
 });
 

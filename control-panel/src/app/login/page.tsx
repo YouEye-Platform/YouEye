@@ -2,7 +2,8 @@ import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { LoginForm } from '@/components/auth/login-form';
 import { ApplianceClaim } from '@/components/auth/appliance-claim';
-import { getAuthModeForHost, isLocalSetupHost } from '@/lib/auth/mode';
+import { PasswordSignInUnavailable } from '@/components/auth/password-sign-in-unavailable';
+import { getAuthModeForRequest, isLocalSetupHost, passwordSignInRefusal } from '@/lib/auth/mode';
 
 interface LoginPageProps {
   searchParams: Promise<{ error?: string; redirect?: string }>;
@@ -22,10 +23,15 @@ export default async function LoginPage({ searchParams }: LoginPageProps) {
     return <ApplianceClaim />;
   }
 
-  if (!params.error && getAuthModeForHost(host) === 'sso') {
+  if (!params.error && getAuthModeForRequest(headerStore) === 'sso') {
     const returnTo = safeRelativeRedirect(params.redirect, '/');
     redirect(`/api/auth/sso?redirect=${encodeURIComponent(returnTo)}`);
   }
+
+  // Before YouEye ID is set up, a loopback Host through Caddy or a named Host: the password form would be refused;
+  // the notice says why.
+  const refusal = passwordSignInRefusal(headerStore);
+  if (refusal) return <PasswordSignInUnavailable reason={refusal} />;
 
   return <LoginForm initialError={params.error ?? null} />;
 }

@@ -15,7 +15,7 @@ beforeAll(async()=>{
  mock.module('../../src/lib/incus/server',()=>({execCommand:async(_container:string,args:string[],options:any)=>{
   // Only transport is substituted: execute the actual native SQL with a real
   // disposable PostgreSQL server and SCRAM-authenticated role connection.
-  const argv=[...args];const user=argv.indexOf('-U');if(argv[user+1]==='youeye')argv[user+1]=process.env.USER||'alex';
+  const argv=[...args];const user=argv.indexOf('-U');if(argv[user+1]==='youeye')argv[user+1]=process.env.USER||'sam';
   if(!argv.includes('-h'))argv.push('-h',process.env.COPY_FIXTURE_SOCKET!);
   argv.push('-p','55439');
   const proc=Bun.spawn(argv,{env:{...process.env,...options?.environment},stdout:'pipe',stderr:'pipe'});

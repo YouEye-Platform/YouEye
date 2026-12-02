@@ -1,5 +1,6 @@
 import { readFileSync } from 'fs';
 import { getContainerIP } from '@/lib/incus/container-ip';
+import { bodyExcerpt } from "@/lib/log";
 
 const UI_CONTAINER = 'youeye-ui';
 const BRIDGE_TOKEN_PATH = '/etc/youeye/ui-bridge-token';
@@ -38,7 +39,7 @@ export async function pushAppRuntimeStatusToUI(
 
     if (!response.ok) {
       const body = await response.text().catch(() => '');
-      console.warn(`[ui-app-status] UI status push failed for ${appId}: ${response.status} ${body}`);
+      console.warn(`[ui-app-status] UI status push failed for ${appId}: ${response.status} ${bodyExcerpt(body)}`);
       return false;
     }
     return true;

@@ -16,9 +16,11 @@ The Control Panel and the dashboard use Next.js 16.4.6; Wiki, Search, Translate,
 Weather, Cinema and Canvas are still on 16.4.2 (Pointer has its own stack: Next.js 15.5), and Notes is on 16.4.6.
 Next's own build refuses 16.4.2 (two moderate advisories about `'use cache'` with
 root params, which none of these apps uses), so each moves to 16.4.6 before its
-next build. All use React/React DOM 19.3.1, Serwist 9.5.13, next-intl 4.14.9,
-TypeScript 5.9.3 and pnpm 10.6.2. Node is pinned to the public Linux x64 24.22.0
-LTS distribution. The six native Web apps and Canvas share this framework baseline. Canvas is a source template, so its
+next build. All use React/React DOM 19.3.1, next-intl 4.14.9, TypeScript 5.9.3
+and pnpm 10.6.2, and each pins Node to a public Linux x64 LTS distribution in its
+`.node-version`. The Control Panel and the dashboard are on Serwist 9.6.0 and Node
+24.22.3; the six native Web apps and Canvas are still on Serwist 9.5.13 and Node
+24.22.0, and move with their next update. Canvas is a source template, so its
 generated host must provide the declared Node version.
 
 Install CP/UI from the repository root using the root lockfile. Native apps

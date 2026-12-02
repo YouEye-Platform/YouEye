@@ -20,7 +20,7 @@ const MAX_ARCHIVE_OUTPUT_BYTES = 16 * 1024 * 1024;
 const MAX_EXPANDED_BYTES = 2 * 1024 * 1024 * 1024;
 
 /**
- * What binds a staged package. A native Market app (0.6.20, YE-142): `manifest`, its manifest's `source.package`
+ * What binds a staged package. A native Market app (0.6.20): `manifest`, its manifest's `source.package`
  * (SHA-256 and size). Pointer, and native apps installed before 0.6.20: `product-release`, the digests of a product
  * release document from the box's channel index.
  */
@@ -231,7 +231,7 @@ export async function stageMarketNativeArtifacts(
  * package as an update. Two kinds are kept for this app, its manifest version and a recovered container:
  * - `manifest` (a native Market app, 0.6.20 on): its package SHA-256 and size, as recorded;
  * - `product-release` (installed from the channel before 0.6.20): only when its release receipt still verifies; the
- *   digest and size come from the receipt. Such a record moves to its market at the next update check (YE-142).
+ *   digest and size come from the receipt. Such a record moves to its market at the next update check.
  * Anything else is dropped. `runtimeUUID` is left out: the recovered instance is a new runtime.
  */
 export function recoveredNativeArtifacts(

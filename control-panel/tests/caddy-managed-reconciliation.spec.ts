@@ -219,7 +219,7 @@ test('DNS-name dial repair is atomic, preserves unrelated routes and security or
   });
   const assets = routes.find((route) => route['@id'] === 'control-pointer-assets-route')!;
   assert.deepEqual(assets.match, [{ host: ['example.test'], path: ['/api/pointer-ui/*'] }]);
-  // Every route to the Control Panel's container rides out its restarts (YE-138); app and Pointer routes do not.
+  // Every route to the Control Panel's container rides out its restarts; app and Pointer routes do not.
   const retry = { try_duration: '10s', try_interval: '250ms' };
   assert.deepEqual(assets.handle, [{ handler: 'reverse_proxy', upstreams: [{ dial: '10.45.18.16:3000' }], load_balancing: retry }]);
   assert.deepEqual(routes[1].handle, [{ handler: 'reverse_proxy', upstreams: [{ dial: '10.45.18.16:3000' }], load_balancing: retry }],

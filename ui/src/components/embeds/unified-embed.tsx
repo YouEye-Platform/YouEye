@@ -5,7 +5,7 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 /**
- * UnifiedEmbed — Plan 1 Workstream E0: the ONE embed wrapper + protocol.
+ * UnifiedEmbed: the ONE embed wrapper + protocol.
  *
  * Replaces the divergent app-surface embed mechanisms. Every app surface —
  * widgets, info-cards, timeline-cards, notifications, and settings-panels —
@@ -34,7 +34,7 @@ export interface UnifiedEmbedProps {
   timeout?: number;
   /**
    * Fill the parent instead of content-sizing. For fixed-size surfaces — dashboard
-   * widgets (E5) — where the host card owns the box and the embed must be 100% tall;
+   * widgets — where the host card owns the box and the embed must be 100% tall;
    * `youeye:resize` height messages are ignored. Default false (content-height).
    */
   fill?: boolean;

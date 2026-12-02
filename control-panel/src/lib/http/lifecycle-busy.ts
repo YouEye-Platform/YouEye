@@ -20,6 +20,24 @@ export function lifecycleBusyResponse(error: unknown): NextResponse | null {
 }
 
 /**
+ * The busy answer to a removal: a keep-data request says whether its keep was recorded before it waited
+ * (`keepRecorded`; undefined for a delete-data request). Recorded, a removal of the app already running keeps the
+ * data it has not deleted yet, and the reconcile pass or the next `youeye app remove` finishes it keeping the data.
+ */
+export function removalBusyMessage(keepRecorded: boolean | undefined): string {
+  if (keepRecorded === true) {
+    return 'Another operation on this app is in progress, so this removal did not start. Your choice to keep the data '
+      + 'is recorded: a removal of this app that is already running keeps the data it has not deleted yet. Run the '
+      + 'removal again in a moment to finish it.';
+  }
+  if (keepRecorded === false) {
+    return 'Another operation on this app is in progress, so this removal did not start, and your choice to keep the '
+      + 'data could not be recorded. Try again in a moment.';
+  }
+  return 'Another operation on this app is in progress; try again in a moment.';
+}
+
+/**
  * Run a user-facing route's work as a user operation: lifecycle and network locks wait up to 30 s; a lock still busy
  * becomes 409; any other failure is logged with its cause and answered with a plain 500 (never the raw error).
  */
@@ -29,9 +47,9 @@ export async function userOperationResponse(label: string, work: () => Promise<N
   try {
     return await withUserOperationLockWait(work);
   } catch (error) {
-    logOperationFailure(label, error);
+    const rid = logOperationFailure(label, error);
     return lifecycleBusyResponse(error)
-      ?? NextResponse.json({ error: `${label} failed; the cause is in the Control Panel journal.` }, { status: 500 });
+      ?? NextResponse.json({ error: `${label} failed; the cause is in the Control Panel journal.`, request_id: rid }, { status: 500 });
   }
 }
 

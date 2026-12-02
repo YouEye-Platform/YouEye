@@ -5,7 +5,7 @@ import { instanceOfSource, watchLifecycleEvents, type LifecycleEvent } from './i
 const STARTED = new Set(['instance-started', 'instance-restarted']);
 const SWEEP_MS = 30_000;
 /**
- * Sweeps after the stream opens, from the moment it opened (YE-214). With Incus listening at the first try (YE-207)
+ * Sweeps after the stream opens, from the moment it opened. With Incus listening at the first try
  * the stream opens while Incus is still starting the apps: one that is not Running at the opening sweep, and whose
  * start event came before the subscription was live, is caught by one of these.
  */
@@ -16,14 +16,16 @@ const PERIODIC_MS = 60_000;
 export interface WatchDeps extends GuardDeps {
   open(onReady: () => void): Duplex;
   waitForIncus(): Promise<void>;
+  /** Before each sweep: `yelan` back on the box's wired interface when its own is gone. */
+  homeNetwork?(): Promise<void>;
 }
 
 /**
- * Run the default-route guard for the life of the process (YE-198). Incus lifecycle events trigger a repair after
+ * Run the default-route guard for the life of the process. Incus lifecycle events trigger a repair after
  * each container start, about as soon as its DHCP leases are in. Each time the event stream (re)connects, a sweep
  * repairs every running container that started since its last repair (at Control Panel start: all of them, which
  * covers a box reboot, where Incus starts the apps before the Control Panel), again 5, 15 and 30 s later, and then
- * every minute while the stream is up (YE-214: an app that starts while the stream connects sends its start event
+ * every minute while the stream is up (an app that starts while the stream connects sends its start event
  * before the subscription is live). While the stream is down, the sweep runs every 30 s instead.
  */
 export function runDefaultRouteWatch(
@@ -33,7 +35,12 @@ export function runDefaultRouteWatch(
 ): Promise<void> {
   // A failing sweep is logged once until one succeeds (Incus down for a while must not fill the log).
   let sweepFailing = false;
-  const sweep = (why: string) => guard.sweep(why).then(() => { sweepFailing = false; }, (error) => {
+  let homeFailing = false;
+  const home = () => (deps.homeNetwork ? deps.homeNetwork() : Promise.resolve()).then(() => { homeFailing = false; }, (error) => {
+    if (!homeFailing) deps.log(`home network check failed: ${error instanceof Error ? error.message : String(error)}`);
+    homeFailing = true;
+  });
+  const sweep = (why: string) => home().then(() => guard.sweep(why)).then(() => { sweepFailing = false; }, (error) => {
     if (!sweepFailing) deps.log(`default route sweep (${why}) failed: ${error instanceof Error ? error.message : String(error)}`);
     sweepFailing = true;
   });
@@ -86,6 +93,43 @@ export function runDefaultRouteWatch(
 /** The process-wide guard, also used right after a connection NIC is hot-plugged. */
 let shared: Promise<{ deps: WatchDeps; guard: ReturnType<typeof createDefaultRouteGuard> }> | undefined;
 
+let lanParentCache: { at: number; value: { address: string; gateway?: string } } | undefined;
+
+/**
+ * `yelan` follows the box's wired interface when the one it was made on is gone (`home-network.ts`); on a box
+ * with `yelan`, every app on it lists only its app network's DNS server (`home-network-dns.ts`).
+ */
+function homeNetworkCheck(): () => Promise<void> {
+  let check: Promise<() => Promise<unknown>> | undefined;
+  return async () => {
+    check ??= (async () => {
+      const { createHomeNetworkRepair, readLanParent } = await import('@/lib/market/home-network');
+      const { createLanDnsKeeper } = await import('@/lib/market/home-network-dns');
+      const { isAppHeld } = await import('@/lib/market/update-admission');
+      const { incusRequest } = await import('./server');
+      const { appReconciler } = await import('@/lib/apps/app-reconciler');
+      const dns = createLanDnsKeeper({
+        incus: (method, path, body) => incusRequest(method, path, body) as never,
+        log: (message) => console.log(`[home-network] ${message}`),
+        busy: isAppHeld,
+      });
+      const repair = createHomeNetworkRepair({
+        incus: (method, path, body) => incusRequest(method, path, body) as never,
+        lanParent: () => readLanParent(),
+        log: (message) => console.log(`[home-network] ${message}`),
+        startApp: (appId) => {
+          appReconciler().resetCrashLoop(appId);
+          appReconciler().request(appId, 'start', 'the home network moved to the wired interface');
+        },
+      });
+      return async () => {
+        if (await repair.check() !== 'none') await dns.check();
+      };
+    })();
+    await (await check)();
+  };
+}
+
 async function serverDeps(): Promise<WatchDeps> {
   const { incusRequest, execShell, openIncusConnection } = await import('./server');
   const { waitForIncusReady } = await import('./readiness');
@@ -101,6 +145,17 @@ async function serverDeps(): Promise<WatchDeps> {
       const appId = instance.config?.['user.youeye.app_id'];
       return Boolean(appId && isAppHeld(appId));
     },
+    lanParent: async () => {
+      // An answer with the box's address is kept a minute (it changes rarely, and every LAN app's start asks); a
+      // failed read or one without the address is not kept: the guard tries again and must not wait a minute more.
+      if (lanParentCache && Date.now() - lanParentCache.at <= 60_000) return lanParentCache.value;
+      const { readLanParent } = await import('@/lib/market/home-network');
+      const parent = await readLanParent();
+      if (parent.kind !== 'wired' || !parent.address) return undefined;
+      lanParentCache = { at: Date.now(), value: { address: parent.address, gateway: parent.gateway } };
+      return lanParentCache.value;
+    },
+    homeNetwork: homeNetworkCheck(),
   };
 }
 

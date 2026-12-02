@@ -1,6 +1,6 @@
 'use client';
 
-import { useTranslations as useInterfaceTranslations } from "next-intl";
+import { useLocale, useTranslations as useInterfaceTranslations } from "next-intl";
 import { useState, useEffect, useCallback, useMemo, type CSSProperties } from 'react';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
@@ -31,8 +31,10 @@ import {
 import { Button } from '@/components/ui/button';
 import { InstallDialog } from '@/components/market/install-dialog';
 import { InstallBlockedNotice } from '@/components/market/update-blocked';
+import { useHomeNetworkError } from '@/components/market/app-devices';
 import { AppTile, MarketIcon, MarketPicture, categoryLookup } from '@/components/market/market-parts';
 import { authenticatedFetch } from '@/lib/api-client';
+import { byPopularity, popularityLine } from '@/lib/market/popularity-view';
 import type { MarketApp, AppStatusInfo, InstallConfig, InstallEvent, MarketAppVariant, MarketCategory } from '@/lib/market/types';
 
 /**
@@ -46,6 +48,10 @@ import type { MarketApp, AppStatusInfo, InstallConfig, InstallEvent, MarketAppVa
 export default function AppDetailPage() {
   const translateInterface = useInterfaceTranslations("interface");
   const market = useInterfaceTranslations("marketStore");
+  const locale = useLocale();
+  // "last release 3 days ago" counts from when the page opened.
+  const [openedAt] = useState(() => Date.now());
+  const homeNetworkError = useHomeNetworkError();
   const preparingInstallEvent: InstallEvent = { step: 0, totalSteps: 0, status: 'running', message: translateInterface("mb7b55c7307a4") };
 
   const params = useParams();
@@ -305,7 +311,7 @@ export default function AppDetailPage() {
   // may use it, are on its page in Settings).
   const ownAccountSignIn = app.supportsSSO || !!app.integrations?.some((integration) => integration.type === 'identity');
   const gate = app.forwardAuth !== 'disabled';
-  // Admission applies to every app; only public access (the "Only <site> users" switch off) opens one (YE-154).
+  // Admission applies to every app; only public access (the "Only <site> users" switch off) opens one.
   const everyone = !!app.publicAccess && !app.gateOnly;
   const signIn = ownAccountSignIn ? market("facts.signInAccount", { site: siteName }) : gate ? market("facts.signInGate", { site: siteName }) : market("facts.signInOwn");
   const access = everyone ? market("facts.accessAnyone") : market("facts.accessUsers", { site: siteName });
@@ -339,15 +345,22 @@ export default function AppDetailPage() {
     app.sourceCode ? { icon: Code2, label: market("links.source"), url: app.sourceCode } : null,
   ].filter((link): link is { icon: typeof Globe; label: string; url: string } => !!link);
 
+  // The market's public numbers in words ("93K stars on GitHub · 810M downloads · last release 3 days ago"), never the
+  // score itself.
+  const factsLine = popularityLine(app.popularity, openedAt, locale, (key, values) => market(key, values));
+
   const related = (() => {
     const seen = new Set<string>([app.id]);
     return catalog.apps
       .filter((other) => other.category === app.category && !other.installBlocked)
       .filter((other) => (seen.has(other.id) ? false : (seen.add(other.id), true)))
+      .sort(byPopularity)
       .slice(0, 6);
   })();
 
   const latestInstallEvent = installEvents[installEvents.length - 1];
+  // A refusal with a code (the home network) in the owner's language, in place of the API's English.
+  const eventText = (event: InstallEvent) => (app && homeNetworkError(event.code, app.name)) || event.message;
   const installPercent = latestInstallEvent?.totalSteps ? Math.round((latestInstallEvent.step / latestInstallEvent.totalSteps) * 100) : 0;
   const thisInstall = installing && installOperationAppId === appId && installEvents.length > 0;
   const installFailed = installOperationAppId === appId && installDone && (!!installError || latestInstallEvent?.status === 'error');
@@ -390,6 +403,7 @@ export default function AppDetailPage() {
             <p className="mt-1.5 text-[13px] text-muted-foreground">
               {[app.developer && market("by", { developer: app.developer }), app.category && categories.label(app.category), app.sourceId && app.sourceId !== 'official' ? (app.sourceName || app.sourceId) : null].filter(Boolean).join(' · ')}
             </p>
+            {factsLine && <p className="mt-1 text-[13px] text-muted-foreground">{factsLine.charAt(0).toLocaleUpperCase(locale) + factsLine.slice(1)}</p>}
             {isInstalled && <p className="mt-2 inline-flex items-center gap-1.5 text-[13px] font-medium text-foreground"><CheckCircle2 className="h-4 w-4 text-primary" aria-hidden />{translateInterface("mf8b32f4e92bd")}</p>}
           </div>
         </div>
@@ -410,8 +424,8 @@ export default function AppDetailPage() {
           <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-muted">
             <div className={`h-full rounded-full transition-all duration-500 ${installFailed ? 'bg-destructive' : 'bg-primary'}`} style={{ width: `${installDone ? 100 : installPercent}%` }} />
           </div>
-          {latestInstallEvent?.message && <p className="mt-2.5 text-[13px] text-muted-foreground">{latestInstallEvent.message}</p>}
-          {installFailed && latestInstallEvent?.detail && <p className="mt-1 text-[13px] text-destructive [overflow-wrap:anywhere]">{latestInstallEvent.detail}</p>}
+          {latestInstallEvent?.message && <p className="mt-2.5 text-[13px] text-muted-foreground">{eventText(latestInstallEvent)}</p>}
+          {installFailed && latestInstallEvent?.detail && !latestInstallEvent.code && <p className="mt-1 text-[13px] text-destructive [overflow-wrap:anywhere]">{latestInstallEvent.detail}</p>}
           {installEvents.length > 1 && (
             <details className="settings-details mt-2">
               <summary>{market("installSteps")}</summary>
@@ -421,7 +435,7 @@ export default function AppDetailPage() {
                     {event.status === 'running' ? <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-primary" />
                       : event.status === 'error' ? <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-destructive" />
                       : <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />}
-                    <span className="min-w-0 [overflow-wrap:anywhere]">{event.message}{event.detail ? <span className="text-muted-foreground"> · {event.detail}</span> : null}</span>
+                    <span className="min-w-0 [overflow-wrap:anywhere]">{eventText(event)}{event.detail && !event.code ? <span className="text-muted-foreground"> · {event.detail}</span> : null}</span>
                   </li>
                 ))}
               </ol>

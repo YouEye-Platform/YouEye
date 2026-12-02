@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/youeye-platform/YouEye/spine/internal/logging"
 	"github.com/youeye-platform/YouEye/spine/internal/spineselect"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 )
@@ -67,7 +68,7 @@ const (
 // journal (`journalctl -u 'youeye-core-control-*' -u youeye-core-update`). It
 // is for decisions only, never for progress: while a step runs the coordinator
 // looks about once a second. Tests replace it.
-var coreNotice = func(line string) { fmt.Fprintln(os.Stderr, "core update: "+line) }
+var coreNotice = func(line string) { logging.Notef("core update", logging.ProcessOp(), "%s", line) }
 
 // Tests replace these.
 var (

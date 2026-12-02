@@ -69,7 +69,7 @@ function dhcpPidFile(ifName: string, runDir: string): string {
 /**
  * Stop the DHCP client named in "$PID" for "$IF", only if that process still is our udhcpc for that interface. The
  * PID file can outlive a restart of the container (`/tmp` on its root file system), and the number may then belong
- * to one of the app's own processes (YE-198 review).
+ * to one of the app's own processes.
  */
 const KILL_OUR_DHCP_CLIENT =
   '[ -f "$PID" ] && pid=$(cat "$PID") && tr \'\\000\' \' \' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "udhcpc -i $IF " && kill "$pid" 2>/dev/null';
@@ -105,6 +105,96 @@ export function caddyAppNICActivationScript(ifName: string, runDir = RUN_DIR): s
     'udhcpc -i "$IF" -s "$HOOK" -p "$PID" -R -n -t 5 -T 2 >/dev/null 2>&1 || exit 6',
     'ip -4 addr show dev "$IF" | grep -q inet || exit 7',
   ].join('\n');
+}
+
+/** A NIC whose interface this module or a connection names (`eth-` and 11 hex digits of a sha256). */
+const APP_NIC_INTERFACE = /^eth-[0-9a-f]{11}$/;
+
+/** The app NICs and connection NICs of an instance, from its Incus record. */
+export function appNICInterfaces(instance: {
+  devices?: Record<string, Record<string, string>> | null;
+  expanded_devices?: Record<string, Record<string, string>> | null;
+}): string[] {
+  const devices = { ...instance.expanded_devices, ...instance.devices };
+  return [...new Set(Object.values(devices)
+    .filter(device => device?.type === 'nic' && APP_NIC_INTERFACE.test(device.name ?? ''))
+    .map(device => device.name))].sort();
+}
+
+/**
+ * Stop the DHCP clients this platform started in a running container for its hot-plugged NICs: busybox udhcpc with
+ * our address-only hook and dhclient (images without udhcpc), for the interfaces `ifNames`. With `anyInterface`,
+ * every udhcpc with our hook and every `dhclient eth-<11 characters>` goes, whatever its interface: one left behind
+ * by a NIC that was removed since too.
+ * Such a client is a child of no service in the app; on an image whose PID 1 is Incus's own init it keeps the
+ * container Running after a clean stop until the stop times out. udhcpc runs with `-R`, so SIGTERM releases its
+ * lease. Whatever is still there after 5 s is killed. Prints how many it stopped; always exits 0.
+ */
+export function appNICDhcpStopScript(ifNames: string[], options: { anyInterface?: boolean; runDir?: string } = {}): string {
+  ifNames.forEach(assertInterfaceName);
+  const runDir = options.runDir ?? RUN_DIR;
+  const pidFiles = options.anyInterface
+    ? `'${runDir}'/youeye-udhcpc-eth-*.pid`
+    : ifNames.map(ifName => `'${dhcpPidFile(ifName, runDir)}'`).join(' ');
+  // The names are read from variables, so this script's own command line never matches a pattern.
+  return [
+    `HOOK='${runDir}/youeye-app-nic.udhcpc'; NICS='${ifNames.join(' ')}'; ANY='${options.anyInterface ? 1 : ''}'; DH=dhclient`,
+    "pids=''",
+    'for d in /proc/[0-9]*; do',
+    '  p=${d#/proc/}; [ "$p" = "$$" ] && continue',
+    '  cmd=$(tr \'\\000\' \' \' 2>/dev/null < "$d/cmdline") || continue',
+    "  hit=''",
+    '  [ -n "$ANY" ] && case "$cmd" in "udhcpc -i eth-"*" -s $HOOK "*|"$DH eth-"???????????" "*|/*"/$DH eth-"???????????" "*) hit=1 ;; esac',
+    '  for IF in $NICS; do',
+    '    case "$cmd" in "udhcpc -i $IF -s $HOOK "*|"$DH $IF "*|/*"/$DH $IF "*) hit=1 ;; esac',
+    '  done',
+    '  [ -n "$hit" ] && kill "$p" 2>/dev/null && pids="$pids $p"',
+    'done',
+    `rm -f ${pidFiles}`,
+    'alive() { for p in $pids; do [ -n "$(tr -d \'\\000\' 2>/dev/null < "/proc/$p/cmdline")" ] && return 0; done; return 1; }',
+    'i=0; while alive && [ "$i" -lt 5 ]; do sleep 1; i=$((i+1)); done',
+    'alive && for p in $pids; do kill -9 "$p" 2>/dev/null; done',
+    'set -- $pids; echo "stopped $#"',
+    'exit 0',
+  ].join('\n');
+}
+
+/** What `stopConnectionDhcpClients` needs from Incus (`./server`), passed in so this module stays free of I/O. */
+export interface AppNICDhcpStopIO {
+  incusRequest(method: string, path: string): Promise<{ type?: string; metadata?: unknown }>;
+  execShell(container: string, script: string, options: { timeout: number }): Promise<{ exitCode: number; stdout: string }>;
+}
+
+/**
+ * End the DHCP clients of a running container's hot-plugged NICs (`appNICDhcpStopScript`): before a stop or a restart
+ * every one of them, so the clean stop is not held up (a stop of a connected app timed out after 60 s, failing its
+ * update and its rollback), boxes where an older release started the client included; with `only`, those of these
+ * interfaces (a connection that is removed while the app runs). No exec when the instance has no such NIC or does
+ * not run; a container without a shell, an exec that fails or Incus not answering is no error: the stop goes ahead
+ * as before. Never throws.
+ */
+export async function stopConnectionDhcpClients(container: string, io: AppNICDhcpStopIO, only?: string[]): Promise<void> {
+  try {
+    const instance = await io.incusRequest('GET', `/1.0/instances/${encodeURIComponent(container)}`);
+    const metadata = instance.type === 'error' ? undefined : instance.metadata as {
+      status?: string;
+      devices?: Record<string, Record<string, string>>;
+      expanded_devices?: Record<string, Record<string, string>>;
+    } | undefined;
+    if (metadata?.status !== 'Running') return;
+    const ifNames = appNICInterfaces(metadata).filter(ifName => !only || only.includes(ifName));
+    if (ifNames.length === 0) return;
+    const script = appNICDhcpStopScript(ifNames, { anyInterface: !only });
+    // The script takes 6 s at most (5 s for the clients to go, then the kill): 8 s keeps a stop's whole wait known.
+    const result = await io.execShell(container, script, { timeout: 8_000 });
+    const stopped = Number(/stopped (\d+)/.exec(result.stdout ?? '')?.[1] ?? 0);
+    if (result.exitCode === 0 && stopped > 0) {
+      console.log(`[incus] ${container}: stopped ${stopped} DHCP client(s) of its hot-plugged NICs`);
+    }
+  } catch (error) {
+    console.warn(`[incus] ${container}: could not stop the DHCP clients of its hot-plugged NICs:`,
+      error instanceof Error ? error.message : error);
+  }
 }
 
 /** Stop the background DHCP client started for an app interface (releasing its lease). */

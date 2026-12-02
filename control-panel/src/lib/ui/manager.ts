@@ -207,19 +207,11 @@ async function configureCaddyUIRoute(
     }],
   };
 
-  // The main (:443) server, never a new one on :80 (the setup server owns it).
+  // The main (:443) server, never a new one on :80 (the setup server owns it). The dashboard's route replaces the
+  // host's earlier catch-all, behind the header strip, `/api/ping` and the grant routes and behind the host's
+  // other routes: on the platform domain Settings, the Market and their support routes stay.
   const server = mainServer(config);
-  const routes = server.routes || [];
-
-  // Remove existing UI route if any
-  const filteredRoutes = routes.filter((r: { match?: Array<{ host?: string[] }> }) => {
-    const hosts = r.match?.[0]?.host || [];
-    return !hosts.includes(uiSubdomain);
-  });
-
-  // Add the new route at the beginning
-  filteredRoutes.unshift(uiRoute);
-  server.routes = filteredRoutes;
+  server.routes = caddy.withHostRouteFirst(server.routes || [], uiRoute, uiSubdomain);
 
   // Ensure the UI domain is in the TLS automation subjects
   const tls = ((config.apps ??= {}).tls ??= {});

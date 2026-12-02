@@ -46,7 +46,7 @@ test('connection failures cannot pass declared HTTP health', async () => {
   assert.ok(f.count() > 1);
 });
 
-test('every probe lets go of its response body, whatever the status (YE-213)', async () => {
+test('every probe lets go of its response body, whatever the status', async () => {
   for (const status of [200, 404, 503]) {
     const f = fixture(status);
     await f.probe();

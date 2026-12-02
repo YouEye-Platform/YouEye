@@ -25,12 +25,12 @@ a product of the channel index.
 
 - **The official Market** (source id `official`) reads its lane: `https://market.youeye.me/` (`main`, branch `main` of
   the catalog) on every box, or `https://market.youeye.me/dev/` (branch `dev`) when the owner chose it. The lane is the
-  box's own setting since 0.6.20 (YE-142): `lane` on the official entry of `market-sources.json`, missing means `main`
+  box's own setting since 0.6.20: `lane` on the official entry of `market-sources.json`, missing means `main`
   whatever the release channel. Set it with `youeye market official-lane main|dev`, `PATCH /api/market/source`
   `{official_lane}` or "Change…" on the sources page. Before 0.6.20 the lane followed the channel (dev and alpha read
   `/dev/`). Test boxes that test `/dev/` set the lane after updating to 0.6.20.
 - **Custom markets** (`kind: url`) are addresses the owner added (see [Markets and consent](#markets-and-consent)).
-- **Native apps** are Market apps (0.6.20, YE-142): index entries of kind `native` whose manifest pins the app's
+- **Native apps** are Market apps (0.6.20): index entries of kind `native` whose manifest pins the app's
   `standalone.tar` (`source.package`), in any market, official or custom ([native-apps.md](native-apps.md)). A
   `native` id list an older index still carries is ignored. Pointer is not a Market app: it stays on the box's release
   channel.
@@ -124,6 +124,15 @@ official Market).
   an entry whose bundle holds another app's manifest (the id is checked on every read, also of a cached manifest).
 - **Listing.** Cards of apps that are not from the official Market show the source's name ("Added" for an app added
   by URL). A bundle id found in several markets is shown once, the official Market's first.
+- **Popularity.** A market may give each app a popularity score and trend and the public numbers behind them
+  ([market-format.md](market-format.md#popularity)); the catalog APIs pass them on as `MarketApp.popularity`
+  (`score`, `trend`, `stars`, `forge`, `starsGained90d`, `pulls`, `pullsSource`, `lastRelease`, `archived`). The
+  category shelves, a category, the whole list without a search and an app page's "More in …" are in score order,
+  highest first: the official Market's apps, then other markets' apps (a score ranks an app among its own market's
+  apps only, so two markets' scores are not one scale); apps without a score (native apps, apps added by URL, markets
+  without popularity) follow by name, and equal scores go by name. Search results stay in name order. An app page states the numbers in words under its name
+  ("93K stars on GitHub · 810M downloads · last release 3 days ago", "repository archived"), never the score. The box
+  never asks a forge or a registry: everything comes from the market's index.
 - **Who may read it.** Any signed-in user, standard users included, may read the Market APIs: `GET /api/market`,
   `/api/market/catalog`, `/api/market/app/<id>` (and its `connections`), `/api/market/status`,
   `/api/market/install-status`, `/api/market/providers`, `/api/market/updates` and `/api/market/validate-subdomain`.
@@ -172,7 +181,7 @@ take updates again, add the market's address (if its publisher has one), which g
 |---|---|
 | `GET /api/market/source` | `{ sources, removed_sources }`. Each source: `id, name, kind, url, enabled, priority, accepted_at`, `lane` (the official Market only: `main` or `dev`; absent means `main`), `address` (where its copy was read from; the official Market's lane), `market` (`{address, name, publisher, homepage?, commit?, sequence, sequence_date, apps, apps_with_setup, native, bundles}`, null while the box has no copy or cannot read it), `accepted_market_at`, `refreshed_at`, `checked_at`, `refresh_error`. `apps` counts every app; `native` counts those of kind `native`, in any market; `sequence_date` is an empty string when `sequence` is no time |
 | `POST /api/market/source` | `{ url, name?, id?, acceptRisk: true }` reads the market first (20 s at most; an address that is not a market adds nothing, 400), then adds it, accepted, and waits up to 20 s for its first copy; a larger or slower market is read on in the background, so the new source may answer with `market: null`. Without `acceptRisk: true` the answer is 400 `source-not-accepted` |
-| `PATCH /api/market/source` | `{ active_sources: [{id, name?, url?, enabled?, priority?}] }` turns markets on or off, renames, reorders, re-points and removes them; it cannot add one or set `accepted_at`, and a changed `url` clears it. `{ dismiss_removed_sources: true }` clears the note about removed git sources; `{ official_lane: "main" | "dev" }` sets the official Market's lane (YE-142, `youeye market official-lane`) |
+| `PATCH /api/market/source` | `{ active_sources: [{id, name?, url?, enabled?, priority?}] }` turns markets on or off, renames, reorders, re-points and removes them; it cannot add one or set `accepted_at`, and a changed `url` clears it. `{ dismiss_removed_sources: true }` clears the note about removed git sources; `{ official_lane: "main" | "dev" }` sets the official Market's lane (`youeye market official-lane`) |
 | `POST /api/market/source/accept` | `{ id }` accepts an existing custom market (404 when there is none) |
 | `POST /api/market/source/refresh` | `{ id? }` asks that market (or every enabled one) now and waits up to 20 s: `{ results: [{id, ok, sequence?, commit?, error?}], sources, removed_sources }`. A market not done by then is `ok: false` with "The market is still being read; …", and the box reads on in the background |
 | `POST /api/market/add/preview` | `?market=<address>` or `?app=<manifest URL>`, no body: what an "Add to YouEye" link would add; writes nothing; at most two at once (429 otherwise) ([market-format.md](market-format.md#add-to-youeye-links)) |
@@ -300,14 +309,16 @@ gate held by a waiting System update is waited for up to 30 s (then 409 `operati
 
 - **`POST /api/market/install`** with `{ appId }`. Optional: `sourceId`, `subdomain`, `selectedIntegrations`
   (`["youeye-id"]` turns YouEye ID sign-in on for an app with `setup/sso.yaml`; on by default), `aiSettings`,
-  `allowInternet`, `publicAccess`, `adoptRetainedData`, and for an "Added" (`direct:`) app
+  `allowInternet`, `publicAccess`, `adoptRetainedData`, `ports` (`{ <name>: <number> | "closed" }` for an app with
+  ports on the box: a port another app holds or the box keeps is refused with 409 before anything is created,
+  [app-manifest.md](app-manifest.md#ports-on-the-box-and-apps-with-no-web-page)), and for an "Added" (`direct:`) app
   `acceptUnverifiedPublisher` and `allowSetup`. Without `sourceId` the app comes from the official Market; a named
   custom market must be accepted (see [Markets and consent](#markets-and-consent)). The CP sets the
   record's source, catalog key and manifest fields itself, and fills in the subdomain (the manifest's `subdomain:`,
   else the id). The domain is always the box's own; a client value is ignored. An install is refused (HTTP 423) while Health has a critical issue about that app (or about the box,
   such as the app-network or install-state issues); another app's critical issue doesn't block it, and neither does
   "YouEye AI is down" (`service.pointer.down`, e.g. while Pointer is still starting after a fresh install): an app
-  that uses AI asks Pointer before anything is created and is refused there (YE-219). Each critical
+  that uses AI asks Pointer before anything is created and is refused there. Each critical
   issue names its cause and the command or Fix for it (`youeye doctor` lists them).
 - **A failed install** whose rollback couldn't finish is cleaned up by the reconciler (back-off between tries), or
   by `youeye app remove <id>`. `youeye app remove <id> --force` is for a broken or unfinished install only (still
@@ -315,15 +326,15 @@ gate held by a waiting System update is waited for up to 30 s (then 409 `operati
   data-ownership check, removes what carries the app's id and installation id, and never deletes a shared folder.
   Without an install record (a removal that half finished on 0.6.20-alpha.4 or earlier) it rebuilds the map from
   what Incus holds with the app's tags, its instances (never a `ye-retained-*` kept copy) and its own volumes, all of
-  one installation, else it refuses (YE-222). It refuses an app still listed as installed.
-- **Kept data is never deleted by a forced or delete-data removal** (YE-222), with or without an install record: when
+  one installation, else it refuses. It refuses an app still listed as installed.
+- **Kept data is never deleted by a forced or delete-data removal**, with or without an install record: when
   the app has `retained.json`, or its admission policy is `retained` or `quarantined` (or either cannot be read), every
   `--force`, every delete-data uninstall and every delete-data cleanup (also the reconcile pass) refuses before it
   changes anything: "its data is kept (a removal with keep-data started or finished) … Finish that removal with
   youeye app remove <id> --keep-data, or install <id> again to take the data back". Before 0.6.20 a keep-data removal
   that stopped partway, followed by `--force`, deleted the kept data. An `adopted` `retained.json` (left when the
   cleanup after an adoption failed) is not kept data: its data lives in the installed app.
-- **A keep-data removal deletes a container only with its verified kept copy** (YE-222): when the scan cleanup (the
+- **A keep-data removal deletes a container only with its verified kept copy**: when the scan cleanup (the
   reconcile pass, `--force --keep-data`) finishes a keep-data removal, each container goes only after its
   `ye-retained-*` copy is verified at that moment (`retained.json` ready, the copy present, tagged, stopped and
   isolated); otherwise the container is kept and the cleanup reports it. Since 0.6.18 a keep-data finish could delete
@@ -332,15 +343,22 @@ gate held by a waiting System update is waited for up to 30 s (then 409 `operati
   removal pending, a container gone, no record) is decided inside the app's lifecycle lock, after its mode is written
   on a pending lease.
 - **A URL install that adopted kept data rolls back keeping it** (before 0.6.20 the rollback deleted it). `youeye app recover <id>` finishes an interrupted app update.
-- **`youeye app install <id> [--source <id>] [--public-access[=false]]`** sends `{ appId }` (plus `sourceId` with
-  `--source`, and `publicAccess` when that flag is given) to the same endpoint. Without `--source` the app comes
+- **`youeye app install <id> [--source <id>] [--public-access[=false]] [--set name=value …]`** sends `{ appId }`
+  (plus `sourceId` with `--source`, `publicAccess` when that flag is given, and `inputs` with `--set`) to the same
+  endpoint. Without `--source` the app comes
   from the official Market; the ids are in `youeye market list`. The CLI has no YouEye ID user, so AI
   Settings are off for CLI installs.
 - **`youeye app install --url <https-url> --i-trust-this-publisher [--allow-setup]`** calls
   `POST /api/market/install-url`. The manifest and its setup files are fetched from a public HTTPS server only (rules
   in [app-manifest.md](app-manifest.md)). Without `--i-trust-this-publisher` the CLI refuses (the API answers 400); an
   app with setup files also needs `--allow-setup` (`allowSetup` in the API), otherwise the CP answers 400
-  `setup-not-allowed` and lists them. `--source` cannot be combined with `--url`. A URL install that fails after the
+  `setup-not-allowed` and lists them. `--source` cannot be combined with `--url`. `--set name=value` gives the
+  values the app asks for (`inputs` in the API), as for a Market app.
+- **Values the owner types** (`inputs:`, [app-manifest.md](app-manifest.md#values-the-owner-types-inputs)): both
+  install routes take `inputs: { <name>: <value> }`. A value this app cannot take answers 400 `input-invalid`; a
+  required input without a value answers 400 `input-required` with `inputs` (name, label, help, link, secret,
+  required) before anything is saved or installed. Listings (`MarketApp.inputs`, `validate-url`, the add preview)
+  carry the declarations, never a value. A URL install that fails after the
   base install is uninstalled again with delete-data.
 - **By URL in the Market page:** "Install from URL" calls `POST /api/market/validate-url` with `manifestUrl` and `addToMarket` (and
   `allowSetup` when the app has setup files), which adds the app as an "Added" entry; its install dialog then shows
@@ -383,7 +401,10 @@ on, a failure rolls the install back (`rollbackInstall`).
    `files:`, starts, and must pass its health check (an HTTP GET answering 2xx, 3xx, 401 or 403 within the
    manifest's timeout; `market/health.ts`). Container names are `app-<id>` or `app-<id>-<container>`.
 10. **Network wiring.** Incus proxy devices let the app reach the system services it needs: the UI gateway, and
-    PostgreSQL, YouEye ID or Pointer inference when it uses them. Caddy joins the app bridge.
+    PostgreSQL, YouEye ID or Pointer inference when it uses them. Caddy joins the app bridge. An app with `exec:`
+    gets its Docker API stand-in: the Control Panel registers it with Spine, which listens on the gateway's `:2375`
+    for main only ([app-manifest.md](app-manifest.md#commands-in-the-apps-own-sidecars-exec)); a failed install
+    removes it.
 11. **Setup files.** The OCI containers of an SSO app get the box's Caddy root CA. Then `setup/install.yaml` runs,
     then `setup/sso.yaml` when sign-in is on (see [app-manifest.md](app-manifest.md) for the step rules). When the
     app's data came back (a restore, or kept data taken over) `install.yaml` is not run.
@@ -422,7 +443,7 @@ admins and `default_value` to everyone else, in both the ID token and userinfo.
 
 ## Who may open an app
 
-Every new app is for **all active household users** (since 0.6.20, YE-232); the installing admin can choose
+Every new app is for **all active household users** (since 0.6.20); the installing admin can choose
 "Only me" under the install dialog's "Name, address and more" (`accessMode: "owner"`), and then only the admission
 owner is admitted. Being a YouEye admin alone does not admit anyone. A reinstall keeps the policy it had; apps
 installed before 0.6.20 stay owner-only until an admin changes them. An admin can change the policy to owner only,
@@ -431,17 +452,20 @@ all users, selected users or selected groups (in the app's Market settings, or `
 forward-auth; see [app-admission.md](app-admission.md).
 
 **Public access.** The "Only <site> users" switch (install dialog and Access settings) is the one control: off is
-public access (YE-154, [app-admission.md](app-admission.md)). An app whose manifest sets `public_access: true`
-protects itself (its own password, PINs or accounts). Installed from the official catalog, it starts with the switch
-off (the installer can turn it on; `--public-access=false` on the CLI). Apps without a sign-in of their own, or that
+public access ([app-admission.md](app-admission.md)). An app whose manifest sets `public_access: true`
+protects itself (its own password, PINs or accounts). Installed from a market, the official one or one the owner
+added and trusted, it starts with the switch off (the installer can turn it on; `--public-access=false` on the CLI):
+markets differ only in system updates, never in what an app starts with. Apps without a sign-in of their own, or that
 trust the YouEye sign-in header, stay locked on. Then Caddy's forward-auth check lets every request
-through to the app (`src/lib/identity/forward-auth.ts`). Added sources and URL installs never take this default
-from the manifest. It is applied after the app is installed and healthy; if that fails, the app stays
+through to the app (`src/lib/identity/forward-auth.ts`). Apps added by URL never take this default from the
+manifest (`sourceTakesPublicAccess` in `lib/market/source.ts`). A reinstall, from any source, never reopens an app an
+administrator closed: the manifest's default does not override an administrator's earlier change. It is applied after the app is installed and healthy; if that fails, the app stays
 household-only. An admin can change it later in the app's access settings.
 
 The first time a user signs in to an app, YouEye ID shows a consent screen with the requested scopes and any
 runtime permissions. Approval is stored per user and client and asked again only when the app requests new scopes or
-permissions.
+permissions. After Continue the screen says it is opening the app and takes no second press while the app's first
+sign-in runs ([youeye-id.md](youeye-id.md#endpoints)).
 
 ## Connections and bundles
 
@@ -452,7 +476,8 @@ permissions.
   `GET /api/suggestions` lists them; `POST /api/suggestions` with `{ action: approve | dismiss | remove, id }` acts.
   An admin approves or dismisses them in Settings → Apps → either app → Connections (the app's row in the list
   says how many wait); from the box, `youeye app suggestions` lists them and `youeye app connect <from> <to>`
-  approves one.
+  approves one. It waits for the answer, which comes once the consumer's connect setup has run (up to 30 minutes;
+  before 0.6.21 it gave up after 2, while Nextcloud's ONLYOFFICE step can retry for 8).
   Uninstalling an app drops its suggestions and marks suggestions pointing at it as waiting again.
   An update drops the suggestions its new release no longer asks for and adds the new ones, and each start of
   the CP drops what installed apps no longer ask for (`dropSuggestionsOfDroppedWants`; an update before 0.6.15
@@ -462,11 +487,31 @@ permissions.
   store (`/var/lib/youeye/bridges/suggestions.json`) is a read, an edit and a write, and they run one at a time
   (a queue in the CP process, `lib/bridges/suggestions.ts`), so the cleanup at start and an install or a
   dismissal at the same moment do not undo each other.
+- **Internet grants.** An internet grant (`/var/lib/youeye/bridges/internet-grants.json`) turned NAT on for an app's
+  bridge. Nothing has made one since 0.6.21 (only a hand-made `POST /api/internet-grants` ever did; it is gone): an
+  app's internet access is its manifest's `internet:`, set at install. A grant a box still holds is listed in the
+  app's Connections section with its hosts and a Revoke button (`DELETE /api/internet-grants/<id>`). Revoking turns
+  NAT off unless the app's installed containers ask for the internet themselves, then deletes the grant.
 - **Disconnecting** (Disconnect in the Connections section, `DELETE /api/bridges/<id>`) unwires the connection and
   removes its record; while the consumer still asks for the target and both are installed, its suggestion comes back
-  (`suggestAgainAfterDisconnect`, also when it had been dismissed earlier), so it can be approved again. Otherwise
-  a dismissed suggestion stays dismissed.
-- **Approval** creates a connection record and activates it: the consumer gets a second network interface on the
+  (`suggestAgainAfterDisconnect`), so it can be approved again. A suggestion the admin dismissed stays dismissed,
+  also when the pair was connected without approving it (a bundle) and then disconnected.
+- **Switching a provider.** A want by type (`wants: - type: …`) can be filled by any installed app that `provides`
+  the type, and each of them is suggested. When the consumer is connected to one and another is installed, the
+  consumer's Connections section offers "Use <other>" on that connection (`GET /api/bridges/providers?appId=` lists
+  the app's wants by type, their installed providers and the ones it is connected to). `POST /api/bridges/switch`
+  `{ from, replaces, to }` switches in one request (`switchProvider`, `lib/bridges/providers.ts`): the new connection
+  is made and activated first (`connectApps`), and only then is the old one deleted and suggested again, like after
+  a Disconnect. A new connection that fails is deleted again (unless the pair had one before), so the app keeps the
+  provider it had (`code: not_connected`); an old one that cannot be removed is answered
+  `code: previous_still_connected`, both connections stay and the old one can be disconnected by hand. The new
+  provider must fill every want the old one filled (a provider can fill a want by type and one naming it, or two
+  types); otherwise the switch is refused, and the section offers only providers that do. A want naming an app
+  (`appId`) has one provider and no switch. Connect files (`setup:`, `for: connect:<app>`) run only for a want naming
+  the app, so a switch by type runs none. No catalog app has a want by type today; the switch is there
+  for those that add one.
+- **Approval** (a suggestion, `youeye app connect`, a bundle: `connectApps` in `lib/bridges/manager.ts`) creates a
+  connection record, or reuses the pair's, and activates it when the target is installed: the consumer gets a second network interface on the
   peer's app bridge, or, for a `proxy:` connection, a scoped grant through the UI gateway. That interface's ACL
   allows traffic only to and from the peer's main container address (so the peer can call the consumer back on
   it); anything else on the peer's network, other connected apps included, is rejected both ways. Every app
@@ -476,7 +521,27 @@ permissions.
   network, not its gateway. A connection to a stopped peer uses the peer's reserved address. Incus keeps that
   address while the peer's NIC exists; when the peer is recreated, its connections are pointed at the new address
   when it starts and on every reconcile pass (and when the connection is activated again).
-- **The default route stays on the app's own network** (`lib/incus/default-route-guard.ts`, YE-198). A connection
+- **A connection NIC added to a running consumer** (`grantBridgeAccess` in `lib/incus/app-network.ts`). Incus runs
+  its DHCP client for an OCI container only for the NICs present at its start, so a NIC hot-plugged into a running
+  consumer is brought up by YouEye: busybox `udhcpc` with an address-only hook (`app-network-caddy-nic.ts`, as for
+  Caddy's app NICs), else `dhclient`. That client stays in the container to renew the lease, as Incus's own does,
+  and no stop of the app ends it: on an image whose PID 1 is Incus's own init it kept the container Running after a
+  clean stop until the stop timed out (60 s), so an update of an app connected while it ran failed, and its rollback
+  too. So **every clean stop and restart of a container ends these DHCP clients first** (`stopConnectionDhcpClients`):
+  `stopContainer` and `restartContainer` in `lib/incus/snapshot.ts` (updates, rollbacks, recovery, the owner's Stop
+  and Restart, automatic restarts and setup `restart:` steps), `updateInstanceState` in `lib/incus/server.ts`
+  (Caddy's restart from Health and its repair), a connection's own restart of the consumer, the retained copy of a
+  reinstall and the restart that gives an app a new UI language. It is one exec (at most 8 s), only when the
+  running instance has a connection or app NIC (`eth-` and 11 hex digits): it stops every `udhcpc` with YouEye's
+  hook and every `dhclient eth-…` (a client left behind by an older release, or by a NIC removed since, too), waits
+  up to 5 s (SIGTERM: `udhcpc -R` releases its lease) and kills what is still
+  there. An image without a shell, or an exec that fails, only leaves the stop as it was. A forced stop (a kill)
+  is never held up by such a client and ends none first. Removing a connection from a running consumer ends that
+  NIC's client before the NIC goes. At the next start Incus's own DHCP client brings the NIC up with the others.
+  Before 0.6.21 a connect file ended with `restart: main` so that Incus's client brought the NIC up, and that
+  restart's own stop waited out its 60 s before it was forced; from 0.6.21 on a connect file needs none (a catalog
+  file keeps it while boxes on older releases install it).
+- **The default route stays on the app's own network** (`lib/incus/default-route-guard.ts`). A connection
   interface sits on the peer's bridge, and Caddy has one interface on each app's bridge. Each of those bridges' DHCP
   leases carries its own gateway.
   - When an OCI container starts, Incus runs its DHCP client on every interface at once. Each client lists the
@@ -490,15 +555,15 @@ permissions.
   - The Control Panel watches Incus's lifecycle events (`lib/incus/incus-events.ts`, `default-route-watch.ts`).
     After each `instance-started` or `instance-restarted` of a container with side interfaces, it waits until
     `eth0` and each side interface hold an address, at most 40 s, and a side interface at most 10 s after `eth0`
-    (one that gets no lease carries no default route; the later repair covers a late lease, YE-223). Then it repairs
+    (one that gets no lease carries no default route; the later repair covers a late lease). Then it repairs
     the routes, and once more 15 s later; when a side interface still had no lease, once more 30 s after that,
-    past the 30 s Incus's DHCP clients try (YE-224). Two repairs of one start racing to add the `eth0` default are
+    past the 30 s Incus's DHCP clients try. Two repairs of one start racing to add the `eth0` default are
     not a failure (only a default through `eth0` counts as added). Side interfaces are connection NICs with their grant's ACL, and Caddy's app NICs (`CADDY_APP_ACL`).
   - The repair removes any default route through a side interface. When none is left, it adds one through `eth0`, via
     the gateway of the container's own bridge. It never touches a route through `eth0`, and on a container whose routes
     are right it changes nothing. It acts only while `eth0` holds an address and the gateway is reached through `eth0`
     (`ip route get`: not so when the app's bridge was recreated on another subnet while the container keeps an old
-    lease; then it changes nothing, says so once and tries again at the next start, YE-211), so it never leaves a
+    lease; then it changes nothing, says so once and tries again at the next start), so it never leaves a
     container without the default route it had; a repair that fails is tried again three times, 30 s apart, and at the
     next sweep. A container without `ip` (or a shell) is skipped with one log line. While an operation of the Control
     Panel holds the container's app (an install, a restart, an update finished or rolled back at start), the guard
@@ -506,13 +571,13 @@ permissions.
   - Incus's DHCP renewals never touch routes again, so one repair holds until the next start.
   - Each time the event stream opens (at every Control Panel start, and after a reboot, where Incus starts the apps
     first), a sweep repairs every running container that started since its last repair, and so do sweeps 5, 15 and 30 s
-    later and then one every minute while the stream is up (YE-214). Since YE-207 the stream opens while Incus is still
+    later and then one every minute while the stream is up. Since 0.6.20 the stream opens while Incus is still
     starting the apps: one that is not running yet at the first sweep, and whose start event came before the
     subscription was live, is caught by a later sweep, within a minute at most. A sweep acts only on a container whose
     start it has not repaired yet, so the later sweeps cost a list and a state read. The watch is the first thing the
     Control Panel starts. While the stream is down, the sweep runs every 30 s. A stream quiet for 5 minutes is pinged,
     and one that doesn't answer is reopened. A newly connected interface is checked right after it comes up.
-  - An app operation's own starts are repaired by the operation itself (YE-220): an update's first start, a rollback's
+  - An app operation's own starts are repaired by the operation itself: an update's first start, a rollback's
     and a recovery's restart (`update-provider.ts` `startRuntime`, `verifyRestored`) call `repairAfterOperationStart`
     right after the container starts and before any readiness or health wait. The operation holds the app, and the
     event-driven repair waits for that hold to end, so before 0.6.20 a connected app whose start needs the internet
@@ -522,6 +587,36 @@ permissions.
     an update (`youeye app start|restart`) return right after the start, and the event-driven repair follows when the
     lock is released.
   - Installed boxes heal with the update alone: at the first start of the new Control Panel. No device changes.
+- **DNS stays on the app's own network** (`connectionDnsConfig` in `lib/incus/connection-nic.ts`). The same
+  DHCP client of Incus puts the DNS servers of all of a container's leases into one set and writes `/etc/resolv.conf`
+  from it in random order, at every start (`dhcpApplyDNS` in `forknet`; renewals never rewrite it). Each app network's
+  dnsmasq answers only for its own containers' names, and maps `id.youeye` to its own gateway. Until 0.6.20, about half
+  the starts of a connected app put the peer's server first: the app could not find its own sidecars (Nextcloud lost
+  Valkey, so every page gave 500 after Nextcloud restarted with ONLYOFFICE Docs connected) and `id.youeye` pointed at
+  the peer's gateway.
+  - So an app network hands out no DNS server to the containers that are not its own. Its `raw.dnsmasq` tags each
+    consumer of a connection to it, and Caddy, by the container name their DHCP requests carry
+    (`dhcp-name-match=set:ye-connection,<container>`), and sends tagged clients an empty option 6
+    (`dhcp-option=tag:ye-connection,6`, as Incus does for `dns.nameservers` without IPv4 servers). They still get
+    their address and router (Incus's client refuses a lease without a router); their `resolv.conf` lists only their
+    own network's server. Connections use addresses, so the peer's names are not needed: a grant brings the NIC
+    up and sets no DNS on it for any resolver (before 0.6.21 it gave a systemd-resolved consumer the peer's gateway as
+    that link's DNS server, until that consumer's next start).
+  - A grant adds the consumer's rule before its NIC exists, a revoke removes it (best effort: a rule left behind only
+    withholds DNS from a container that is not the network's own). A new app network has Caddy's rule from the start;
+    the reconcile pass adds it to older ones, and the connection refresh pass (after an app starts and on every
+    reconcile pass) adds the consumer's rule to connections made before. Changing `raw.dnsmasq` restarts that
+    network's dnsmasq once (leases are kept). The Control Panel changes one network's `raw.dnsmasq` one write at a
+    time (read, change, write, read back), in one queue per process however many copies of the module Next.js loads
+    (before 0.6.21 two writers could drop each other's line until the next refresh pass put it back). A NIC hot-plugged into a running container is brought up by YouEye's
+    own DHCP client, which never touches DNS; a running container keeps the `resolv.conf` of its last start (the
+    Incus file API cannot write it), so the fix takes effect at its next start.
+  - One restart after the update (`lib/bridges/dns-repair.ts`): when the refresh pass adds a consumer's rule
+    (a connection made before), the Control Panel restarts that consumer once, in the background, whether its
+    `resolv.conf` is wrong now or only would be at a later start, so every connected app runs the fixed setup right
+    away. It waits until no operation holds the app, then restarts it like the owner's Restart; it skips a container
+    that is not running or has restarted since (its init PID changed: that start already had the rule). One repair
+    per app at a time, in the whole process.
 - **What each side's dashboard row lists** (`pushConnectionsToUI`, `lib/bridges/manager.ts`; the UI keeps it in
   `apps.connections`, read by the gateway's proxy route and `my-connections`). A connection appears on its consumer's
   row (the `from` app), with the managed-proxy transport for a `proxy:` connection. It appears on the provider's row
@@ -530,23 +625,85 @@ permissions.
   lists nothing for them. Activation, deactivation, deletion and the 30-second reconcile all use this rule (since
   0.6.16; before, the reconcile also projected every connection onto its provider: for a `proxy:` connection that
   failed every 30 s, for a one-way network connection it wrote a reverse entry, which the next pass removes).
-  Changing a connection's direction (`PATCH /api/bridges/<id>` with `direction`) adds or revokes the provider's
-  grant to call the consumer back on an active network connection and pushes both rows (before 0.6.16 it changed
-  only the record).
+  Every new connection is one-way. Nothing makes a both-ways one any more: changing a direction
+  (`PATCH /api/bridges/<id>` with `direction`, reachable only from a Settings page of 0.4/0.5) and `direction` in
+  `POST /api/bridges` went in 0.6.21. A both-ways connection a box still holds keeps working as described here.
 - **Connect setup files.** Every time a connection is activated (suggestion, bundle, the target of a waiting bundle
   connection installed later, or `/api/bridges`), the consumer's `connects[].setup` file (`for: connect:<app>`) runs
   with `${peer.*}` and `${self.*}` values. Its `target: peer` steps call the peer's main container. A failure is
-  logged and does not undo the approval. Deactivating or deleting a connection first runs the file's `remove:`
-  steps; a failure there is logged as well. Uninstalling an app runs the `remove:` steps of all its connections
+  logged and does not undo the approval. **A connection to a stopped app** (or from one) is approved and its grant
+  made (a stopped consumer gets its connection NIC, ACL and DNS rule in its config, and Incus brings the NIC up when
+  it starts), but its file needs both apps' addresses and cannot run (before, `youeye app connect` said
+  "Connected" and nothing ever ran the file): the connection is marked `rewirePending` + `wiringDeferred`,
+  the approval answers `state: "waiting-start"` with `waitingFor: <app>` (`waiting-install` when the target is not
+  installed), `youeye app connect` prints "Connection approved; it is set up when <app> starts" and exits 0, and
+  Settings → the app → Connections shows "Waiting for <app name> to start" (`GET /api/bridges` adds `waitingFor`,
+  the stopped app, to a marked connection). The app's start (or the periodic pass, after an Incus autostart) runs
+  the file whole, as activation does: outside the apps' locks and within the file's own limits (Nextcloud's
+  ONLYOFFICE file waits minutes for the suite's health check), started by the re-wire pass and not awaited, one at
+  a time per connection; then both marks are cleared (Settings shows "Being set up now that both apps run." while
+  it runs). A failure keeps them and backs off as below. Disconnecting, switching or deactivating the connection, or
+  uninstalling either app, waits for a deferred wiring that runs, then runs the `remove:` steps, so they undo what it
+  wrote; meanwhile, and while another operation holds either app, no deferred wiring starts, and one that was about
+  to start (the pass had reached the connection) does not run its file. A wiring that
+  fails while both apps run is not deferred: see the next point.
+- **Connected, but setup failed.** A connect file that fails while both apps run (a step's command exits non-zero,
+  an `http` step gets an unexpected status, an address is missing) keeps the connection approved and active, and
+  says so. The connection record gains `lastWiring: { state: "ok" | "failed", at, startedAt?, step?, reason? }`: how the file
+  went the last time it ran (an activation, Try again, the approval of a suggestion, a bundle, a restore, or the
+  re-wiring at an app's start). `step` names the failed step (`<file> step <n> (<kind>)`), `reason` says why on
+  one line: the step's own message with the end of the response or of the command's output, at most about 800
+  characters, with every secret the file could see (`${secret.*}`, both apps' API keys) and every secret shape
+  (passwords, tokens, keys, credentials in URLs) replaced by `<redacted>`. A later success stores `ok`; a wiring
+  that waits for a stopped app, the uninstall's re-wiring mark and deactivation clear it. A record without the field
+  (written by an earlier release, or a connection without a connect file) reads as "not known"; an earlier release
+  ignores the field. `GET /api/bridges` includes `lastWiring`. `PATCH /api/bridges/<id>` with
+  `{"action":"activate"}` still answers 200 with the active connection and adds `wiring`: how the file went in that
+  run (`{ state: "ok" }`, `{ state: "failed", step, reason }`, or `{ state: "waiting-start", waitingFor }`);
+  `POST /api/bridges` with `activate` adds it too. Approving a suggestion answers `state: "setup-failed"` with
+  `step` and `reason`; approving a pair that is already connected (`youeye app connect <from> <to>` again) runs the
+  activation and its file again. `youeye app connect` prints `connected <from> → <to>, but setup failed at <step>:
+  <reason>` and exits non-zero. A bundle install reports such a connection `setup-failed` (its `error` is the
+  reason), never `wired`, and finishes "with failures"; the Market keeps "<app> is connected to <other>, but setup
+  failed: <reason>" under the bundle instead of "Done — wired and ready.". A restore's progress says "Connected
+  <from> → <to>, but setup failed: <reason>". Settings → the app → Connections shows "Connected, but setup
+  failed" with the reason, when it last ran ("Last tried <time>.") and a **Try again** button, which runs the same
+  activation and shows the new result. A JSON response in the reason reads as one value (`HTTP 400: [ { …
+  "errorMessage": "API Key is invalid" … } ]`); other output lines are joined with ` | `. A result is written only
+  while it still applies, under the store's lock: to the same connection (not one disconnected and approved again
+  while the file ran: its `approvedAt` and `activatedAt` differ), when no run that started later has recorded
+  already (by `startedAt`: of two runs that overlap, a pass's slow file and a Try again or `youeye app connect`,
+  the one started later is kept, whichever ends first), and not after an uninstall marked the connection meanwhile (its wiring was undone: it runs again). A run
+  that could not read the consumer's installed manifest leaves the result as it was. A Try again that works also
+  clears an uninstall's re-wiring mark and its back-off. `youeye app connect` sends `from` and `to` with the id:
+  app ids hold dashes, so `bridge-<from>-<to>` alone can name two pairs; without them a connected pair is set up
+  again only when one connection has that id. Switching a provider whose new connect file fails is a failed switch:
+  the new connection is removed again (unless it was there before) and the app keeps the provider it had; the
+  answer ends with "Its setup failed: <reason>". After a rollback to an earlier release `lastWiring` stays as it
+  was (an earlier release neither writes nor clears it) until the file runs again on a release that records it.
+  The journal's `[wire] Failed to wire <from> → <to>: <step>: <reason>` line carries the same redacted reason. On a box updated from an earlier release, a
+  connection approved while its target was stopped was never wired: with both apps running, Disconnect it and
+  approve the suggestion that comes back (Connect, or `youeye app connect`). Deactivating or deleting a connection
+  first runs the file's `remove:` steps; a failure there is logged as well. Uninstalling an app runs the `remove:` steps of all its connections
   (the app as the consumer, and as the app another one connects to) before it stops the app, so they can reach
   both apps and read both apps' secrets; it then deletes the connections before the containers. Before 0.6.20
-  the app was stopped first, so the steps failed (SABnzbd stayed in Sonarr's download clients, YE-199).
+  the app was stopped first, so the steps failed (SABnzbd stayed in Sonarr's download clients).
 - **Bundles.** `POST /api/market/bundles/<id>/install[?source=<id>]` installs the missing members in the listed
   order, then approves and wires the bundle's `connections`. The bundle comes from the named source, else the
   official Market; a custom source must be accepted. Every member installs from the bundle's source and is recorded
   with it, household-only (no public access). It is safe to run again. A connection whose member is not
   installed (its install failed) is reported as pending and not recorded; running the bundle install again
-  wires it.
+  wires it. A connection the bundle approves is no longer listed among the suggestions (`youeye app
+  suggestions`; before 0.6.21 it stayed there as "ready").
+  Members install as the signed-in administrator, as a single install does: a member removed before installs
+  again for its owner (since 0.6.21; before, a member uninstalled from the box failed with "Retained
+  application data requires explicit owner adoption"). A member whose data was kept asks the install dialog's
+  question first: the Market reads each member's `GET /api/market/app/<id>/retained` and installs the bundle only
+  when every such member is adoptable and adopted; the body `{ "adoptRetainedData": ["<member>", …] }` names
+  them (an invalid body is refused with 400, a session without an active administrator with 403).
+  A member that is not installed and asks for a required value (`inputs:`) stops the bundle before any member
+  installs: the stream ends with "Bundle install failed: <app> asks for values only you have …", naming it. Install
+  that app on its own first (where the dialog asks), then the bundle again.
 
 `${peer.api_key}` and `${self.api_key}` are each app's secret named by its `api_key:`, read from its own secret
 store. Both manifests come from the frozen installed copies.
@@ -554,9 +711,9 @@ store. Both manifests come from the frozen installed copies.
 ## Updates
 
 `GET /api/market/updates` lists apps with a newer version.
-`youeye app update <id> [-y] [--allow-setup]` calls `POST /api/apps/<id>/update`; `--all` reads
-`GET /api/market/updates` and calls the same route for each app with an update (without `--allow-setup`, which is
-only for one named app). `youeye app check-updates` calls `POST /api/apps/check-updates`. `POST /api/market/update`
+`youeye app update <id> [-y] [--allow-setup] [--set name=value …]` calls `POST /api/apps/<id>/update`; `--all`
+reads `GET /api/market/updates` and calls the same route for each app with an update (without `--allow-setup` or
+`--set`, which are only for one named app). `youeye app check-updates` calls `POST /api/apps/check-updates`. `POST /api/market/update`
 (SSE, used by Settings → Apps) and `POST /settings/api/apps/<id>/update` (JSON for a Market app, used by the
 dashboard's Apps panel) end in the same `updateMarketApp`.
 
@@ -595,6 +752,11 @@ Control Panel reads).
   update panel says "Setup steps changed" and asks). Nothing is changed before that: the answer is 409
   `setup-changed` (JSON) or an SSE `failed` event with `code: "setup-changed"`, both listing `setups`. The Added
   entry's stored manifest is replaced only after a successful update.
+- **A new version that adds a required input** (`inputs:`) waits for its value: nothing is changed, and the answer
+  is 409 `input-required` (JSON) or an SSE `failed` event with `code: "input-required"`, both with `inputs` (help
+  filled in with the app's address). Settings → Apps asks for them and updates again with `inputs`; the dashboard's
+  Apps panel says to update it in Settings. A value given for an input that already has one is refused
+  (`input-invalid`): it is changed in Settings → Apps → the app.
 - Only a newer `version` is installed (`src/lib/version.ts`): a new image digest under the same version is never
   offered. An update that needs a newer YouEye is refused (`requires-newer-youeye`) and waits. Checks run 45 s after
   the CP starts and then every 6 hours (plus up to 10 % jitter), and ask the markets first; nothing is applied
@@ -608,11 +770,11 @@ Control Panel reads).
   needs something the install never created: a new `${database|sso|identity|youeye|ai}.*` mapping that resolves
   empty (`update-configuration.ts`).
 - **A secret new in the release** (in its `secrets:`, never declared by the installed version) is generated during
-  the update (since 0.6.20, YE-208), per its spec, just before the configuration is written, so a new
+  the update (since 0.6.20), per its spec, just before the configuration is written, so a new
   `${secret.<name>}` (say the admin password of an app moving to its own login) resolves. Each is one journal step
   (`generate-secret-<name>`); a rollback, also one resumed after a restart, deletes exactly those, never a secret the
   app had.
-- **A secret the installed version already declared is never made again** (YE-217), also when it reads as missing,
+- **A secret the installed version already declared is never made again**, also when it reads as missing,
   empty, whitespace only or unreadable: the app's data (an encryption key, a session secret) was made with the old
   value. An app installed before 0.6.3 kept its secrets at `app-<id>/<file>`, which the store
   (`app-<id>/secrets/<name>`) does not read. The update stops before changing anything:
@@ -620,6 +782,9 @@ Control Panel reads).
 - **The shown credentials are the new release's:** the install record's `credentials` is written from the new
   manifest's `credentials:` (Settings → Apps → Credentials, `GET /api/market/credentials`), and cleared when it has
   none; a rollback puts the previous ones back.
+- **`exec:` follows the release**: the record's `execSidecars` is the new manifest's, and the reopen after
+  the update (or after its rollback, with the restored record) registers the Docker API stand-in again, or removes it
+  when the record no longer has `exec:`.
 - Setup files do not run. Existing secrets, volumes, the YouEye ID client and the Pointer key are kept. A database
   sidecar keeps its running PostgreSQL (it is not rebuilt). The new manifest becomes the frozen copy, so changed
   setup files run later, from that copy: when sign-in is turned on or off, after an address change, and when a
@@ -627,8 +792,8 @@ Control Panel reads).
 - A native app is updated by version like any app, and by package: with the same `source.package.sha256` as the
   installed `standalone.tar` its manifest decides, not the version name. The same manifest is no update ("already up
   to date"); a new one that configures the app the same way (a new version name or `requires`) is taken record only,
-  no download or restart (YE-194), once this box meets its `requires.youeye` and unless its version name is lower
-  than the installed one (YE-212); one that configures it differently is an ordinary update of the same package. A
+  no download or restart, once this box meets its `requires.youeye` and unless its version name is lower
+  than the installed one; one that configures it differently is an ordinary update of the same package. A
   new `standalone.tar` replaces `/opt/app` (see [native-apps.md](native-apps.md)). A native app installed from the
   channel before 0.6.20 first moves to its market the same way, record only, when the market pins the package it runs
   (the update check, 45 s after every start, and `youeye app update` do both).
@@ -649,7 +814,7 @@ still runs (see above; a failure never blocks the uninstall, also one of a step 
 other app, e.g. Sonarr stopped: it is returned in `warnings`, and `connectionsLeft`
 `[{appId, name}]` names the apps that may still list it; Settings → Apps shows them after the uninstall, e.g.
 "Sonarr may still list SABnzbd: remove it in Sonarr's settings.", and `youeye app remove` prints the same lines
-after its success line, with the app's id for the removed app; YE-200), then stops the app's
+after its success line, with the app's id for the removed app), then stops the app's
 containers, deletes its connections, then deletes containers by their recorded names and only when they carry this
 installation's tag, routes
 by exact host name, the OAuth client, DNS entries,
@@ -658,17 +823,19 @@ An uninstall that does not complete after the `remove:` steps ran (for example t
 the app stays installed and stopped) marks its remaining active network connections `rewirePending` in the
 connection record: they are still recorded active, but their wiring was undone. The periodic reconcile pass
 (every 30 s, started and not awaited, one at a time) runs their connect files again and clears the mark once both
-apps of a connection run, which also covers an app that came up by Incus autostart or kept running (YE-218). Each
+apps of a connection run, which also covers an app that came up by Incus autostart or kept running. Each
 re-wiring holds both apps' lifecycle locks and the bridge lock, like activation, so it never runs beside the peer's
 uninstall or update; inside them it checks again that both apps run, reads the mark again and clears it only while
 it is still set. The connect file gets at most 20 s there (its `wait:` steps included), so an app that runs but
-doesn't answer holds the two apps for 20 s at most (YE-223). A busy app keeps the mark for the next pass; a wiring
+doesn't answer holds the two apps for 20 s at most. A busy app keeps the mark for the next pass; a wiring
 that fails keeps it and is tried again after 30 s, then 1, 2, 4, 8, 16 min, then every 30 min. An app's start or
 restart doesn't wire inline: it clears its connections' back-off and asks the re-wire watch (every 5 s, started at
 Control Panel start apart from the reconcile round, which can return early) to start a pass, so they are wired within
-seconds. The back-off and the requests are one state per process (`Symbol.for('youeye.bridge-rewire')` on
-`globalThis`: Next bundles the module more than once), and a start during a failing try wins over that try's back-off
-(YE-224). Retrying the uninstall deletes them as usual.
+seconds. A connection whose wiring was deferred at its approval (above) is wired the same way, but outside the
+locks and without the 20 s limit; an uninstall that does not complete turns its mark into the uninstall's own.
+The back-off and the requests are one state per process (`Symbol.for('youeye.bridge-rewire')` on
+`globalThis`: Next bundles the module more than once), and a start during a failing try wins over that try's back-off.
+Retrying the uninstall deletes them as usual.
 
 - **Delete data:** also removes the volumes, the secrets and `/var/lib/youeye/app-<id>/`, and drops the shared
   database and role, but only if this installation created them.
@@ -680,7 +847,7 @@ Left behind on purpose: the app's revoked gateway credential in `/var/lib/youeye
 `/var/lib/youeye/networks/operations/<id>.json` (pruned 24 hours after the operation ends).
 
 If any step fails, `install.json` stays with `cleanupPending: true`, the network lease is kept, and the next uninstall
-or cleanup retries. Since 0.6.20 (YE-222):
+or cleanup retries. Since 0.6.20:
 - each container delete waits for the delete operation's own result (`metadata.status`, not just the reply), tries a
   failed attempt again (3 attempts in all) and gives a finished delete a few seconds to read back absent;
 - the data (volumes), and with them the secrets, and the app's own shared database go only after every container is
@@ -690,20 +857,37 @@ or cleanup retries. Since 0.6.20 (YE-222):
   pending and again when an attempt fails; the background network cleanup and Health's Fix finish the removal in
   that mode (a delete-data finish still refuses kept data). A `--keep-data` request records keep before it waits for
   the app's locks, and every mode write reads the lease inside the network write lock, so a keep asked last is never
-  turned back into delete. The background cleanup reads the mode only once it holds the locks, and leaves the app
+  turned back into delete. A keep asked while a first attempt still runs (its lease still active) is stored on the
+  lease too (`keepRequestedAt`). A delete-data attempt checks, right before its container step and before
+  each data step (the database, the volumes and secrets, the adopted copies), whether a keep was asked after the
+  attempt itself was asked (its time is taken before it waits for the locks; a keep's time is that of its request:
+  `keepRequestedAt`, or the keep-data stage's `observedAt`, which an attempt's end mark carries over unchanged). If
+  so it leaves the containers and the data, the attempt ends pending with keep-data, and the background cleanup (or
+  `youeye app remove <id> --keep-data`) finishes it keeping the data; the attempt answers 409 with
+  `code: kept_during_removal`, and the CLI names that command (never `--force`). A keep request that waited for the
+  locks meanwhile finishes it itself once the attempt ends (seen live: retained copy `ready`, volumes kept). What a step deleted before the keep came in is
+  gone: a keep that came in after the containers were deleted finishes as a missing-containers keep (below). A delete
+  asked after a keep is the latest request and replaces it. A `--keep-data` request answered busy (409
+  `operation_in_progress`) says whether its keep was recorded (`keepRecorded`); a restore replacing the app and an
+  install's own rollback do not check for a keep. The background cleanup reads the mode only once it holds the locks, and leaves the app
   alone while a removal request for it is running or waiting. A delete-data finish also removes the leftover
-  `ye-retained-*` copies of an adopted keep-data reinstall. A container delete still running after its bounded waits
-  is not sent again: the attempt ends unconfirmed and the next attempt retries. A `--keep-data` retry after a
-  delete-data attempt that already deleted the containers has no copy of them to keep: it keeps the volumes and
-  answers "The containers of <id> are already gone …; finish the removal with: youeye app remove <id> --force
-  --keep-data" (the background cleanup leaves it the same way). One without a recorded mode (failed before this) is never finished on its own: it is left
+  `ye-retained-*` copies of an adopted keep-data reinstall; one that does not match its record (started, or changed) is
+  left on disk and named in a journal warning for deletion by hand, and never blocks the removal; one that fails for
+  another reason (Incus unreachable) fails the step and keeps the record, so the next attempt tries it again. A container delete still running after its bounded waits
+  is not sent again within that call: the attempt ends unconfirmed, and the next attempt (or the background cleanup)
+  sends it again, which is harmless. A `--keep-data` retry whose
+  containers are missing (a delete-data attempt deleted them, or they were lost) has no copy of them to keep: it keeps
+  the volumes and answers "The containers of <id> are missing …; finish the removal with: youeye app remove <id>
+  --force --keep-data" (the background cleanup leaves it the same way). That keeps the volumes for manual recovery
+  only: no record of them is kept (no `retained.json`, no install record), so a later install does not adopt them and
+  is refused while they are there. One without a recorded mode (failed before this) is never finished on its own: it is left
   for `youeye app remove <id>` (with `--keep-data` to keep its data). Until it finishes, an install of that app is
   refused ("The removal of <id> did not finish; finish it first: …", the command following the mode);
 - a fresh install refuses when this app's own volumes of an earlier installation are still there (and it is not a
   retained, keep-data app): "Data of an earlier <id> installation is still on this box (…); finish its removal
   first: youeye app remove <id> --force (deletes it)". It never takes such data over.
 
-**A removal that stops after the revocation** (YE-225): the uninstall marks the record's service credential pending,
+**A removal that stops after the revocation**: the uninstall marks the record's service credential pending,
 stops the app and revokes its credential before it deletes anything, so a failure from there on (the dashboard down, so
 the revocation can't be published; a connection or container that won't go) leaves the app installed, stopped, with a
 revoked credential. Revocation is final: a credential reconcile can't bring it back, and a new generation would need the
@@ -761,7 +945,9 @@ app archive, as before.
   - `market-store.spec.ts` (accepting: hash mismatch refused at each level, a lower `sequence` refused for the same
     address and accepted after an address change, an unreachable market keeps its state, a changed app fetches one
     bundle, refresh timing), `pinned-https.spec.ts` (public addresses, pinned DNS, no redirects, size limits);
-  - `market-catalog.spec.ts` (the reader: too-new and unknown-kind entries listed, strict parse errors),
+  - `market-catalog.spec.ts` (the reader: too-new and unknown-kind entries listed, strict parse errors, popularity
+    passed on), `market-popularity.spec.ts` (score and trend, the popularity file, the index field, the Market's order
+    and the facts line),
     `market-native-package.spec.ts` (a native app's package: size, SHA-256, archive), `update-native-move.spec.ts`
     (the move of 0.6.15/0.6.17 records), `channel-index.spec.ts`, `product-release.spec.ts`;
   - `market-image-proxy.spec.ts` (only named pictures, no fetch for anything else, headers and types);

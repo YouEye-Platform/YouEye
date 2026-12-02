@@ -66,7 +66,7 @@ export async function reconcileAppUpdateOperations(): Promise<void> {
   if (damaged.some(d => !d.appId)) throw new Error('An app update receipt that names no app is damaged');
   // Closing an earlier alarm is not part of reading the journal. The health registry lives in PostgreSQL, which a
   // fresh box gets only during its first deploy (the Control Panel starts before it): this start then goes on, and an
-  // alarm that stays open keeps refusing app updates, which is the safe side (YE-42). A damaged receipt above is still
+  // alarm that stays open keeps refusing app updates, which is the safe side. A damaged receipt above is still
   // recorded or fails the start.
   try {
     await resolveIssue('market.update-journal.damaged');

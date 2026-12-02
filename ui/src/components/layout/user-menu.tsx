@@ -2,7 +2,7 @@
 
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 /**
- * User Menu — Plan 1 Workstream E4 (D14-revised, toned down 2026-06-15).
+ * User Menu.
  *
  * Account panel: centered email, large avatar (display only — no pencil-edit),
  * "Hi, <first name>!", grouped card (Timeline / Settings / Theme as a
@@ -117,7 +117,7 @@ export function UserMenu({ username, email, isAdmin }: UserMenuProps) {
         {/* Email, centered */}
         <p className="pt-4 pb-3 text-center text-xs text-muted-foreground truncate px-6">{email}</p>
 
-        {/* Big avatar + greeting — display only (no pencil-edit), toned down per D14-revised */}
+        {/* Big avatar + greeting — display only (no pencil-edit) */}
         <div className="flex flex-col items-center gap-2 px-5">
           <Avatar className="size-[76px]">
             {avatarUrl && <AvatarImage src={avatarUrl} alt={displayName} />}

@@ -8,17 +8,22 @@
  *
  * `?source=<id>` names the bundle's Market source; without it the official Market's bundle is used. A custom source
  * must be accepted by the owner (403 otherwise); every member installs from that source.
+ *
+ * The body is optional: `{ "adoptRetainedData": ["<member>", …] }` names the members the owner chose to reinstall with
+ * the data they kept, the single install's adoption question. Every member installs as the signed-in
+ * administrator, so a member removed before reopens for its owner as a single install does.
  */
 
 import { holdPlatformLifecycle, withUserOperationLockWait, type PlatformLifecycleHold } from '@/lib/market/update-admission';
 import { lifecycleRefusalResponse } from '@/lib/http/lifecycle-busy';
 import { NextRequest } from 'next/server';
 import { fetchBundle } from '@/lib/market/catalog';
-import { installBundle } from '@/lib/market/bundle-installer';
+import { installBundle, type BundleInstallOptions } from '@/lib/market/bundle-installer';
 import { requireAdmin } from '@/lib/auth/rbac';
 import { isMarketSourceConsentError, usableMarketSource } from '@/lib/market/source';
 import type { InstallEvent } from '@/lib/market/types';
 import { logOperationFailure, sensitivitySafeInstallError } from '@/lib/market/install-tracker';
+import { admissionAdministrator } from '@/lib/admission/management';
 
 export const dynamic = 'force-dynamic';
 
@@ -37,19 +42,40 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     throw err;
   }
 
+  let adoptRetainedData: string[] = [];
+  const text = await request.text().catch(() => '');
+  if (text.trim()) {
+    let body: { adoptRetainedData?: unknown };
+    try {
+      body = JSON.parse(text);
+    } catch {
+      return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+    const adopt = body?.adoptRetainedData;
+    if (adopt !== undefined && (!Array.isArray(adopt) || adopt.length > 32
+      || adopt.some((member) => typeof member !== 'string' || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(member)))) {
+      return Response.json({ error: 'Invalid adoption request' }, { status: 400 });
+    }
+    adoptRetainedData = (adopt as string[] | undefined) ?? [];
+  }
+  // As the single install route: the members install as the signed-in administrator.
+  const admissionActorId = await admissionAdministrator(auth.session);
+  if (!admissionActorId) return Response.json({ error: 'Active administrator required' }, { status: 403 });
+
   // Held from here until every member has been installed: the bundle and its members are read from the market
   // between the members' installs, and Spine's Control Panel restart must wait for those reads as for the installs.
   let hold: PlatformLifecycleHold;
   try {
     hold = await withUserOperationLockWait(() => holdPlatformLifecycle());
   } catch (err) {
-    logOperationFailure(`Admitting bundle ${id}`, err);
+    const rid = logOperationFailure(`Admitting bundle ${id}`, err);
     return lifecycleRefusalResponse(err)
-      ?? Response.json({ error: 'The bundle install could not start; the cause is in the Control Panel journal.' }, { status: 500 });
+      ?? Response.json({ error: 'The bundle install could not start; the cause is in the Control Panel journal.', request_id: rid }, { status: 500 });
   }
   let streaming = false;
   try {
-    return await hold.run(() => admittedBundleInstall(id, sourceId, hold, () => { streaming = true; }));
+    return await hold.run(() => admittedBundleInstall(id, sourceId, { admissionActorId, adoptRetainedData }, hold,
+      () => { streaming = true; }));
   } finally {
     if (!streaming) hold.release();
   }
@@ -57,7 +83,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
 /** The bundle install under its platform lifecycle hold; `streaming` hands the hold to the install's stream. */
 async function admittedBundleInstall(
-  id: string, sourceId: string | undefined, hold: PlatformLifecycleHold, streaming: () => void,
+  id: string, sourceId: string | undefined, options: BundleInstallOptions, hold: PlatformLifecycleHold,
+  streaming: () => void,
 ): Promise<Response> {
   let bundle;
   try {
@@ -90,8 +117,9 @@ async function admittedBundleInstall(
       };
       try {
         // A user operation: members' lifecycle and network locks wait for a busy holder instead of failing.
-        const result = await hold.run(() => withUserOperationLockWait(() => installBundle(theBundle, (e) => send(e), abortController.signal)));
-        const failed = result.members.some((m) => m.status === 'failed') || result.connections.some((c) => c.status === 'failed');
+        const result = await hold.run(() => withUserOperationLockWait(() => installBundle(theBundle, (e) => send(e), abortController.signal, options)));
+        const failed = result.members.some((m) => m.status === 'failed')
+          || result.connections.some((c) => c.status === 'failed' || c.status === 'setup-failed');
         send({ step: 0, totalSteps: 0, status: failed ? 'error' : 'success', message: failed ? 'done with failures' : 'done', detail: JSON.stringify(result) });
       } catch (err) {
         logOperationFailure(`Bundle ${theBundle.id} install`, err);

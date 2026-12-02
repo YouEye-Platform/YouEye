@@ -20,8 +20,12 @@ import type { InstallMetadata } from '../market/types';
 import { containerRole, containerTargets, orderContainers, type ContainerTarget } from './container-order';
 import { readinessCheck } from './container-readiness';
 import { containerState, restartContainer, stopTimeoutSec } from '../incus/snapshot';
+import { isIntendedRestart } from './intended-restarts';
 
-/** Clean-stop window of an automatic restart: below the 30 s a user waits for the app's lock. */
+/**
+ * Clean-stop window of an automatic restart: with the few seconds before it that ending a hot-plugged NIC's DHCP
+ * clients takes (at most 8, `stopConnectionDhcpClients`), below the 30 s a user waits for the app's lock.
+ */
 export const AUTOMATIC_RESTART_STOP_SEC = 20;
 
 export type ReconcileKind = 'start' | 'restart';
@@ -80,6 +84,11 @@ export interface ReconcilerDeps {
   startContainer(name: string, appId: string, yieldNow: () => boolean): Promise<boolean>;
   /** Under the lock: re-check, then start the dependencies and restart the main container. */
   restartApp(appId: string, options: RestartOptions): Promise<RestartResult>;
+  /**
+   * The app restarts because its setup file asked for it (`intended-restarts.ts`), or did a moment ago: the app's own
+   * restart, not a crash. Nothing is started or restarted for it, and nothing is counted.
+   */
+  intendedRestart?(appId: string): boolean;
   report(event: ReconcileEvent): void | Promise<void>;
 }
 
@@ -234,6 +243,9 @@ export function createAppReconciler(
     asked: Asked,
     entry: AppQueue,
   ): Promise<'done' | 'user'> {
+    // A stopped main container or a failed probe seen while the app's setup restarts it: the restart brings it back.
+    // Dropped, not retried: if the app is still down after it, the watchdog and the prober see it again.
+    if (deps.intendedRestart?.(appId)) return 'done';
     const stopped = await deps.stoppedContainers(appId);
     if (!stopped) return 'done';
     const startable = stopped.filter(name => !startsPaused(name));
@@ -556,6 +568,7 @@ export function appReconciler(): AppReconciler {
     stoppedContainers,
     startContainer: startAppContainer,
     restartApp,
+    intendedRestart: appId => isIntendedRestart(appId),
     report,
   });
 }

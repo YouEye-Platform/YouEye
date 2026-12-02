@@ -6,6 +6,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  appNICDhcpStopScript,
+  appNICInterfaces,
+  stopConnectionDhcpClients,
   caddyAppNICActivationScript,
   caddyAppNICIsActive,
   caddyAppNICReleaseScript,
@@ -191,4 +194,168 @@ test('attaching Caddy activates the NIC and removing it stops the DHCP client fi
   assert.match(activate, /readOnlyAudit\.getStore\(\)\) throw/);
   const remove = source.slice(source.indexOf('export async function removeCaddyFromAppNetwork'), source.indexOf('// ─── Proxy Device Management'));
   assert.ok(remove.indexOf('caddyAppNICReleaseScript(ifName)') < remove.indexOf('applyInstanceDeviceMergePatch('));
+});
+
+// A process whose command line (/proc/<pid>/cmdline) reads `title`, as a DHCP client's would. `stubborn` ignores SIGTERM.
+async function standIn(title: string, stubborn = false) {
+  const { spawn } = await import('node:child_process');
+  const child = spawn(process.execPath, ['-e', `process.title = ${JSON.stringify(title)};${stubborn ? " process.on('SIGTERM', () => {});" : ''} setInterval(() => {}, 1000); // ${'x'.repeat(title.length)}`], { stdio: 'ignore' });
+  const deadline = Date.now() + 5000;
+  while (!readFileSync(`/proc/${child.pid}/cmdline`, 'utf8').startsWith(title.split(' ')[0])) {
+    if (Date.now() > deadline) throw new Error('stand-in did not set its title');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const exited = new Promise<string | null>((resolve) => child.once('exit', (_code, signal) => resolve(signal)));
+  return { child, exited, running: () => child.exitCode === null && child.signalCode === null };
+}
+
+test('before a stop, every DHCP client of the app NICs ends: udhcpc with our hook, dhclient, and nothing else', async () => {
+  const box = sandbox();
+  const hook = path.join(box.dir, 'youeye-app-nic.udhcpc');
+  const [a, b, gone] = ['seerr-to-jellyfin', 'seerr-to-sonarr', 'removed-peer'].map(id => planCaddyAppNIC(id, 'yeapp1', {}).device.name);
+  const ours = await standIn(`udhcpc -i ${a} -s ${hook} -p ${box.dir}/youeye-udhcpc-${a}.pid -R -n -t 5 -T 2`);
+  // Left behind by a NIC that was removed since: still ours (our hook), so it goes too.
+  const orphan = await standIn(`udhcpc -i ${gone} -s ${hook} -p ${box.dir}/youeye-udhcpc-${gone}.pid -R -n -t 5 -T 2`);
+  const dhclient = await standIn(`/sbin/dhclient ${b}`);
+  const orphanDhclient = await standIn(`dhclient ${gone}`);
+  // Not ours: the app's own DHCP client with its own script, and app processes that only name one.
+  const foreign = await standIn(`udhcpc -i ${a} -s /usr/share/udhcpc/default.script`);
+  const app = await standIn(`seerr --listen ${a} -s ${hook}`);
+  const appNamingDhclient = await standIn(`seerr dhclient ${b} --watch`);
+  writeFileSync(path.join(box.dir, `youeye-udhcpc-${a}.pid`), `${ours.child.pid}\n`);
+  try {
+    const output = execFileSync('sh', ['-c', appNICDhcpStopScript([a, b], { anyInterface: true, runDir: box.dir })], { encoding: 'utf8' });
+    assert.equal(output.trim(), 'stopped 4');
+    assert.equal(await ours.exited, 'SIGTERM', 'SIGTERM: udhcpc -R releases its lease');
+    assert.equal(await orphan.exited, 'SIGTERM');
+    assert.equal(await dhclient.exited, 'SIGTERM');
+    assert.equal(await orphanDhclient.exited, 'SIGTERM');
+    assert.ok(foreign.running() && app.running() && appNamingDhclient.running(), 'nothing else is touched');
+    assert.ok(!existsSync(path.join(box.dir, `youeye-udhcpc-${a}.pid`)));
+  } finally {
+    for (const stand of [ours, orphan, dhclient, orphanDhclient, foreign, app, appNamingDhclient]) stand.child.kill('SIGKILL');
+    box.cleanup();
+  }
+});
+
+test('a removed connection ends only its own NIC\'s client; one that ignores SIGTERM is killed after 5 s', async () => {
+  const box = sandbox();
+  const hook = path.join(box.dir, 'youeye-app-nic.udhcpc');
+  const [a, b] = ['sonarr-to-prowlarr', 'sonarr-to-qbittorrent'].map(id => planCaddyAppNIC(id, 'yeapp1', {}).device.name);
+  const stubborn = await standIn(`udhcpc -i ${a} -s ${hook} -R`, true);
+  const other = await standIn(`udhcpc -i ${b} -s ${hook} -R`);
+  try {
+    const started = Date.now();
+    const output = execFileSync('sh', ['-c', appNICDhcpStopScript([a], { runDir: box.dir })], { encoding: 'utf8' });
+    assert.equal(output.trim(), 'stopped 1');
+    assert.equal(await stubborn.exited, 'SIGKILL');
+    assert.ok(Date.now() - started >= 4000, 'it had its time to release the lease');
+    assert.ok(other.running(), 'the other connection keeps its client');
+  } finally {
+    stubborn.child.kill('SIGKILL'); other.child.kill('SIGKILL');
+    box.cleanup();
+  }
+});
+
+test('with no client running the stop script says so and succeeds; it accepts only planned interface names', () => {
+  const box = sandbox();
+  try {
+    const output = execFileSync('sh', ['-c', appNICDhcpStopScript(['eth-0123456789a'], { anyInterface: true, runDir: box.dir })], { encoding: 'utf8' });
+    assert.equal(output.trim(), 'stopped 0');
+  } finally {
+    box.cleanup();
+  }
+  for (const bad of ['eth0; reboot', "eth-x'y", '']) assert.throws(() => appNICDhcpStopScript([bad]), /Invalid/);
+});
+
+test('app NIC interfaces: connection and Caddy NICs only', () => {
+  const nic = planCaddyAppNIC('jellyfin', 'yeapp1', {});
+  assert.deepEqual(appNICInterfaces({
+    devices: { [nic.deviceName]: nic.device, root: { type: 'disk', path: '/' } },
+    expanded_devices: { eth0: { type: 'nic', network: 'yeapp2', name: 'eth0' }, [nic.deviceName]: nic.device },
+  }), [nic.device.name]);
+  assert.deepEqual(appNICInterfaces({ devices: { eth0: { type: 'nic', network: 'yeapp2' } } }), []);
+  assert.deepEqual(appNICInterfaces({ devices: null }), []);
+});
+
+function stopIO(instance: unknown, exec: (script: string) => Promise<{ exitCode: number; stdout: string }> = async () => ({ exitCode: 0, stdout: 'stopped 1\n' })) {
+  const calls: string[] = [];
+  return {
+    calls,
+    io: {
+      incusRequest: async (method: string, route: string) => {
+        calls.push(`${method} ${route}`);
+        if (instance instanceof Error) throw instance;
+        return instance as { type?: string; metadata?: unknown };
+      },
+      execShell: async (container: string, script: string, options: { timeout: number }) => {
+        calls.push(`exec ${container} ${options.timeout}`);
+        calls.push(script);
+        return exec(script);
+      },
+    },
+  };
+}
+
+test('the stop helper execs only in a running instance with an app NIC, and never fails the stop', async (t) => {
+  t.mock.method(console, 'log', () => undefined);
+  const warn = t.mock.method(console, 'warn', () => undefined);
+  const nic = planCaddyAppNIC('jellyfin', 'yeapp1', {});
+  const running = { type: 'sync', metadata: { status: 'Running', devices: { [nic.deviceName]: nic.device } } };
+
+  const plain = stopIO({ type: 'sync', metadata: { status: 'Running', devices: { eth0: { type: 'nic', network: 'yeapp2' } } } });
+  await stopConnectionDhcpClients('app-seerr', plain.io);
+  assert.deepEqual(plain.calls, ['GET /1.0/instances/app-seerr'], 'no NIC: no exec');
+
+  const stopped = stopIO({ type: 'sync', metadata: { ...running.metadata, status: 'Stopped' } });
+  await stopConnectionDhcpClients('app-seerr', stopped.io);
+  assert.deepEqual(stopped.calls, ['GET /1.0/instances/app-seerr'], 'a stopped instance: no exec');
+
+  const connected = stopIO(running);
+  await stopConnectionDhcpClients('app-seerr', connected.io);
+  assert.equal(connected.calls[1], 'exec app-seerr 8000');
+  assert.match(connected.calls[2], new RegExp(`NICS='${nic.device.name}'; ANY='1'`));
+
+  const only = stopIO(running);
+  await stopConnectionDhcpClients('app-seerr', only.io, ['eth-0123456789a']);
+  assert.equal(only.calls.length, 1, 'the named NIC is not on the instance: no exec');
+  await stopConnectionDhcpClients('app-seerr', only.io, [nic.device.name]);
+  assert.match(only.calls[3], new RegExp(`NICS='${nic.device.name}'; ANY=''`));
+
+  // No shell (127), an exec that throws, Incus down, an error answer: the stop goes ahead.
+  await stopConnectionDhcpClients('app-garage', stopIO(running, async () => ({ exitCode: 127, stdout: '' })).io);
+  await stopConnectionDhcpClients('app-seerr', stopIO(running, async () => { throw new Error('exec failed'); }).io);
+  await stopConnectionDhcpClients('app-seerr', stopIO(new Error('socket closed')).io);
+  await stopConnectionDhcpClients('app-seerr', stopIO({ type: 'error', error: 'not found' }).io);
+  assert.equal(warn.mock.callCount(), 2);
+});
+
+test('a removed connection ends its NIC\'s DHCP client before the NIC goes', async () => {
+  const source = await readFile(path.join(process.cwd(), 'src/lib/incus/app-network.ts'), 'utf8');
+  const revoke = source.slice(source.indexOf('export async function revokeBridgeAccess'));
+  assert.ok(revoke.indexOf('stopConnectionDhcpClients(containerName, { incusRequest, execShell }, [devices[deviceName].name ?? connectionInterface(targetAppId)])')
+    < revoke.indexOf("incusRequest('PUT', `/1.0/instances/${containerName}`"));
+});
+
+test('the other clean stops and restarts end the clients before they ask Incus', async () => {
+  const read = (file: string) => readFile(path.join(process.cwd(), file), 'utf8');
+  const before = (source: string, from: string, first: string, then: string) => {
+    const body = source.slice(source.indexOf(from));
+    assert.ok(body.indexOf(first) >= 0 && body.indexOf(then) >= 0, `${from}: ${first} and ${then}`);
+    assert.ok(body.indexOf(first) < body.indexOf(then), `${from}: ${first} before ${then}`);
+  };
+  // A reinstall's retained copy of a running app, and a connection's restart of its consumer.
+  before(await read('src/lib/admission/retained-runtime.ts'), "if (source.status !== 'Stopped')",
+    'await endConnectionDhcpClients(binding.sourceName)', "action: 'stop'");
+  before(await read('src/lib/bridges/manager.ts'), 'async function restartInstanceExact',
+    'await endConnectionDhcpClients(containerName)', "action: 'restart'");
+  // The UI language reaching an app's environment.
+  before(await read('src/lib/language/service.ts'), 'Restart the container so the new env var takes effect',
+    'await endConnectionDhcpClients(containerName)', "action: 'restart'");
+  // Caddy's restart from Health and its repair (both through updateInstanceState): a clean stop or restart only.
+  const server = await read('src/lib/incus/server.ts');
+  before(server, 'export async function updateInstanceState',
+    "if (!force && (action === 'stop' || action === 'restart'))", "return incusRequest('PUT'");
+  before(server, 'export async function updateInstanceState',
+    'await stopConnectionDhcpClients(name, { incusRequest, execShell })', "return incusRequest('PUT'");
 });

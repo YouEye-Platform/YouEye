@@ -21,6 +21,32 @@ test('a stop is clean, with a 60 s default and 120 s for a database, and does no
   assert.deepEqual(incus.log, ['stop:app-a:60', 'stop:app-a:120']);
 });
 
+test('the DHCP clients of a running container\'s connection NICs end before its stop and its restart, not before a kill', async () => {
+  const incus = fakeIncus();
+  const devices = {
+    eth0: { type: 'nic', network: 'yeapp1' },
+    'net-jellyfin': { type: 'nic', network: 'yeapp2', name: 'eth-0123456789a' },
+    root: { type: 'disk', path: '/', pool: 'default' },
+  };
+  incus.addInstance('app-seerr', 'Running', { devices });
+  incus.addInstance('app-plain', 'Running');
+  incus.addInstance('app-stopped', 'Stopped', { devices });
+  const snapshot = loadSnapshot(incus);
+  await snapshot.stopContainer('app-seerr');
+  await snapshot.stopContainer('app-plain');
+  await snapshot.stopContainer('app-stopped');
+  assert.deepEqual(incus.log, ['dhcp-stop:app-seerr', 'stop:app-seerr:60', 'stop:app-plain:60'],
+    'before the stop request; no exec without a connection NIC or in a stopped container');
+
+  incus.log.length = 0;
+  incus.instances.get('app-seerr')!.status = 'Running';
+  await snapshot.forceStopContainer('app-seerr');
+  incus.instances.get('app-seerr')!.status = 'Running';
+  await snapshot.restartContainer('app-seerr');
+  assert.deepEqual(incus.log, ['kill:app-seerr', 'dhcp-stop:app-seerr', 'stop:app-seerr:60', 'start:app-seerr'],
+    'a kill is never held up by the client: nothing is ended first');
+});
+
 test('a clean stop that times out throws and never kills', async () => {
   const incus = fakeIncus();
   incus.addInstance('app-a', 'Running');

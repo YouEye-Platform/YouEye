@@ -315,7 +315,7 @@ export type NotificationSurfaceEntry = {
   embed_path: string;
   name: string | null;
   description: string | null;
-  /** The app's subdomain (its public address is built from it by the route, YE-151). */
+  /** The app's subdomain (its public address is built from it by the route). */
   subdomain: string | null;
 };
 

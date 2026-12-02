@@ -16,7 +16,7 @@ test('source history survives archival and a lost acknowledgement outside live d
   writeFileSync(join(root,'copy-reservation.json'),JSON.stringify({schema:'youeye.copy-lifecycle.v1',role:'destination',request}),{mode:0o600});
   await expect(withIndependentCopyLifecycle(request,async()=>retainIndependentSourceHistory(request))).rejects.toThrow('settle');
   const recovered=store.recover(id);recovered.transition('recovering');recovered.rolledBack();recovered.transition('cleanup');recovered.finishCleanup();recovered.release();
-  // The receipt is named <app>_<id>.json (Plan 9).
+  // The receipt is named <app>_<id>.json.
   const receipt=readdirSync(join(root,'operations')).find(name=>name.endsWith(`_${id}.json`)||name===`${id}.json`)!;
   const original=readFileSync(join(root,'operations',receipt),'utf8');
   // Simulate process loss after the durable rename and before mkdir/fsync.

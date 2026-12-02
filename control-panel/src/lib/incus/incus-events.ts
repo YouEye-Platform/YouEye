@@ -179,6 +179,6 @@ export function watchLifecycleEvents(
       if (opened) resolve(); else reject(new Error('Incus closed the event stream before it opened'));
     });
   });
-  // `open` may throw before it returns a socket (then `closed` rejects): close() has nothing to destroy (YE-211).
+  // `open` may throw before it returns a socket (then `closed` rejects): close() has nothing to destroy.
   return { close: () => { stopTimers(); (socket as Duplex | undefined)?.destroy(); }, closed };
 }

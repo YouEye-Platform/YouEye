@@ -490,7 +490,7 @@ test('registration and exact-name claim use separate bound human-verification ch
         claimSigned = true;
         assert.equal(headers.get('x-youeye-service-id'), 'youeye-names-official');
         assert.equal(body.name, 'quiet-forest');
-        assert.equal(body.currentIp, '192.168.31.10');
+        assert.equal(body.currentIp, '192.168.10.10');
       } else {
         assert.equal(headers.get('x-youeye-signature'), null);
       }
@@ -508,7 +508,7 @@ test('registration and exact-name claim use separate bound human-verification ch
     const registration = await clientModule.createHumanVerificationChallenge('install_register');
     assert.equal(registration.purpose, 'install_register');
     await clientModule.registerInstall('registration-proof-value-123456789');
-    const claim = await clientModule.createHumanVerificationChallenge('lease_claim', { name: 'quiet-forest', currentIp: '192.168.31.10' });
+    const claim = await clientModule.createHumanVerificationChallenge('lease_claim', { name: 'quiet-forest', currentIp: '192.168.10.10' });
     assert.equal(claim.name, 'quiet-forest');
     assert.equal('currentIp' in claim, false);
     assert.equal(claimSigned, true);

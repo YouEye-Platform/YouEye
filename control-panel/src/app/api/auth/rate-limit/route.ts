@@ -10,6 +10,7 @@
 import { NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken, resetAllRateLimits } from '@/lib/auth';
 import { resetSignInLimits } from '@/lib/identity/sign-in-limit';
+import { who } from "@/lib/log";
 
 export async function DELETE(request: Request) {
   const session = await getSession();
@@ -22,11 +23,11 @@ export async function DELETE(request: Request) {
     return NextResponse.json({ error: 'Invalid CSRF token' }, { status: 403 });
   }
 
-  // This process's limits: the sign-in limits (YE-149) live beside the other attempt limits.
+  // This process's limits: the sign-in limits live beside the other attempt limits.
   const cleared = resetAllRateLimits() + resetSignInLimits();
 
   // YouEye ID's sign-in limits live in its own process (port 3001) and are not cleared here.
-  console.log(`[rate-limit] Admin "${session.username}" reset this Control Panel process's attempt limits (${cleared} entries cleared)`);
+  console.log(`[rate-limit] Admin ${who(session.username)} reset this Control Panel process's attempt limits (${cleared} entries cleared)`);
 
   return NextResponse.json({
     success: true,

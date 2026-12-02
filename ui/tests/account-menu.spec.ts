@@ -8,7 +8,7 @@ function read(path: string): string {
   return readFileSync(join(uiRoot, path), 'utf8');
 }
 
-test('E4: account menu is the owner-approved structured panel', () => {
+test('account menu is the owner-approved structured panel', () => {
   const src = read('src/components/layout/user-menu.tsx');
   assert.match(src, /translateInterface\("m48e1645a3bf4", \{ name: firstName \}\)/);
   assert.doesNotMatch(src, />Manage your account</);
@@ -17,7 +17,7 @@ test('E4: account menu is the owner-approved structured panel', () => {
   assert.match(src, /w-\[340px\]/); // wide panel
 });
 
-test('E4: theme is a Light/Dark/Auto segmented control, not a cycle button', () => {
+test('theme is a Light/Dark/Auto segmented control, not a cycle button', () => {
   const src = read('src/components/layout/user-menu.tsx');
   assert.match(src, /aria-pressed=\{active\}/);
   assert.match(src, /applyTheme\(mode\)/);

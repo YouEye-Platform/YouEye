@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import ts from 'typescript';
@@ -140,9 +141,19 @@ export function fakeIncus() {
 export function loadSnapshot(incus: ReturnType<typeof fakeIncus>) {
   // Waiting costs no real time: a wait moves the fake's clock and resumes at once.
   const setTimeout = (run: () => void, ms = 0) => { incus.clock.t += ms; return setImmediate(run); };
+  // The DHCP clients of a container's connection NICs end before its stop: logged as `dhcp-stop:<name>`.
+  const execShell = async (name: string, script: string) => {
+    if (script.includes('DH=dhclient')) {
+      incus.log.push(`dhcp-stop:${name}`);
+      return { exitCode: 0, stdout: 'stopped 1\n' };
+    }
+    return { exitCode: 0, stdout: 'ready' };
+  };
+  const caddyNic = loadSource('lib/incus/app-network-caddy-nic.ts', (name) => name === 'node:crypto' ? crypto : {});
   return loadSource('lib/incus/snapshot.ts', (name) => name === './server'
-    ? { incusRequest: incus.incusRequest, execShell: async () => ({ stdout: 'ready' }) } : {},
-  { Date: { now: () => incus.clock.t }, setTimeout });
+    ? { incusRequest: incus.incusRequest, execShell }
+    : name === './app-network-caddy-nic' ? caddyNic : {},
+  { Date: { now: () => incus.clock.t }, setTimeout, console: { ...console, log: () => undefined } });
 }
 
 /**
@@ -158,8 +169,10 @@ export function loadUpdateProvider(incus: ReturnType<typeof fakeIncus>, stubs: R
     '@/lib/apps/container-readiness': loadSource('lib/apps/container-readiness.ts', () => ({})),
     './update-journal': journal,
     './update-inventory': loadSource('lib/market/update-inventory.ts', () => journal),
-    // A rollback deletes the secrets its update generated (YE-208); none here unless a test stubs it.
+    // A rollback deletes the secrets its update generated; none here unless a test stubs it.
     './manifest-secrets': { removeGeneratedSecrets: async () => [] },
+    // So does it the values given with the update for new inputs; none here unless a test stubs it.
+    './app-inputs': { removeSetInputs: async () => [] },
   };
   return loadSource('lib/market/update-provider.ts', (name) => stubs[name] ?? real[name] ?? {});
 }

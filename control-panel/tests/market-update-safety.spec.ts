@@ -139,7 +139,7 @@ test('Market OCI updater delegates recovery and commit to the durable transactio
   const updater = await readFile(join(process.cwd(), 'src/lib/market/updater.ts'), 'utf8');
   const transaction = updater.indexOf('runAppUpdateTransaction(appUpdateJournalStore()');
   const rebuild = updater.indexOf('rebuildContainer(name, artifact.image)');
-  const health = updater.indexOf('await waitForAppHealth', rebuild);
+  const health = updater.indexOf('await waitForHealthCheck(', rebuild);
   const metadata = updater.indexOf("transaction.mutate('publish-install-metadata'", rebuild);
 
   assert.ok(transaction >= 0 && rebuild > transaction);

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { createTranslator } from "next-intl";
 
-// YE-152: a translated label rendered right next to a value ("Restart and install0.6.18-alpha.1") loses the space,
+// A translated label rendered right next to a value ("Restart and install0.6.18-alpha.1") loses the space,
 // and other languages may need the value elsewhere in the sentence. Such text is one message with a placeholder.
 const locales = ["en", "ru", "es", "de", "fr"];
 const catalogue = (locale: string) => JSON.parse(readFileSync(new URL(`../messages/${locale}.json`, import.meta.url), "utf8"));

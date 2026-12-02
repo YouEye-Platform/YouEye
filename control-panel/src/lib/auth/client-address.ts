@@ -1,5 +1,5 @@
 /**
- * The client's address for attempt limits (YE-136): taken from the TCP peer, never from a header a client wrote.
+ * The client's address for attempt limits: taken from the TCP peer, never from a header a client wrote.
  *
  * Requests reach youeye-control's two processes (3000 the Control Panel, 3001 YouEye ID) these ways:
  * - through Caddy, from one of youeye-caddy's own addresses. Caddy's `reverse_proxy` has no trusted proxies, so it
@@ -27,10 +27,8 @@
 
 import { incusRequest } from '@/lib/incus/server';
 
-/** Set by the launcher from the TCP socket on every request; a client's own value never survives it. */
-export const PEER_HEADER = 'x-youeye-peer';
-/** The launcher sets this in the server's environment; without it (`next dev`) the header is a client's and is ignored. */
-export const PEER_HEADER_FLAG = 'YOUEYE_PEER_HEADER';
+export { PEER_HEADER, PEER_HEADER_FLAG, normalizeAddress, isLoopbackAddress } from './peer';
+import { PEER_HEADER, PEER_HEADER_FLAG, normalizeAddress, isLoopbackAddress } from './peer';
 
 /** Who a peer address is, as far as the limits care. */
 export interface PeerRoles {
@@ -38,17 +36,6 @@ export interface PeerRoles {
   caddy: ReadonlySet<string>;
   /** The host's own bridge addresses: shared by every NATing app and the UI, never one client. */
   shared: ReadonlySet<string>;
-}
-
-/** A lowercased IPv4 or IPv6 address without the IPv4-mapped prefix, or null when it is not one. */
-export function normalizeAddress(raw: string | null | undefined): string | null {
-  const address = (raw || '').trim().toLowerCase().replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/, '');
-  if (!address || address.length > 45 || !/^[0-9a-f:.]+$/.test(address) || !/[.:]/.test(address)) return null;
-  return address;
-}
-
-export function isLoopbackAddress(address: string): boolean {
-  return address === '::1' || /^127\./.test(address);
 }
 
 /** The client's address, given the request's headers and the peer roles (null: unknown); null for no client. */

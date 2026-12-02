@@ -110,14 +110,14 @@ test('mixed bridge and app credentials cannot use an administrator browser sessi
   assert.deepEqual(calls, []);
 });
 
-test('each notification surface carries its app\'s address on the box\'s domain, by its own subdomain (YE-151)', async () => {
+test('each notification surface carries its app\'s address on the box\'s domain, by its own subdomain', async () => {
   const surface = { surface_id: 'n', embed_path: '/embed/notification', name: null, description: null };
   const { handlers } = notifications({
     session: { userId: 'browser-user' },
     inbox: [{ id: '1', appId: 'ye-notes' }, { id: '2', appId: 'wiki' }, { id: '3', appId: null }],
     surfaces: { notes: { ...surface, subdomain: 'my-notes' }, wiki: { ...surface, subdomain: null } },
   });
-  for (const [host, notes] of [['azure-delta.ui.bingo', 'https://my-notes.azure-delta.ui.bingo'], ['byka.wtf:443', 'https://my-notes.byka.wtf'], ['192.168.31.40', null]]) {
+  for (const [host, notes] of [['azure-delta.ui.bingo', 'https://my-notes.azure-delta.ui.bingo'], ['home.example:443', 'https://my-notes.home.example'], ['192.168.1.40', null]]) {
     const body = await (await handlers.GET(request('GET', undefined, { host }, false))).json();
     assert.equal(body.notifications[0].surface.app_url, notes, host);
     assert.equal(body.notifications[1].surface.app_url, null, 'an app with no subdomain has no address: its standard row shows');

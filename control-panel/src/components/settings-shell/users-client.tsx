@@ -43,7 +43,7 @@ function initialsOf(user: IdentityUser) {
 
 
 
-/** Seconds from now to `date`, negative in the past. The clock is read outside the component body (YE-205). */
+/** Seconds from now to `date`, negative in the past. The clock is read outside the component body. */
 function secondsFromNow(date: Date): number {
   return (date.getTime() - Date.now()) / 1000;
 }

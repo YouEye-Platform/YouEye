@@ -6,15 +6,16 @@ import { designSchema, type Design } from "@youeye/branding";
 import { Button } from "@/components/ui/button";
 import { DEFAULT_STYLE, type SiteNameStyle } from "@/lib/wordart-presets";
 import { notifyAppearanceSaved } from "@youeye/branding/appearance-events";
-import { useTranslations as useInterfaceTranslations } from "next-intl";
+import { useTranslations } from "next-intl";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { authenticatedFetch } from "@/lib/api-client";
 
 type Branding = { site_name: string; site_name_style: SiteNameStyle | null; accent_color: string };
 
 export function BrandingEmbedClient() {
-  const translateInterface = useInterfaceTranslations("interface");
+  const translateInterface = useTranslations("interface");
   const interfaceTranslationRef = useLatestRef(translateInterface);
+  const t = useTranslations("settingsYou.title");
 
   const [branding, setBranding] = useState<Branding | null>(null);
   const [design, setDesign] = useState<Design | null>(null);
@@ -53,6 +54,7 @@ export function BrandingEmbedClient() {
     {design ? <TitleStudio design={design} onChange={setDesign} /> : <p role="status">{status || translateInterface("m46d225580e5b")}</p>}
     <div className="studio-save-bar mt-4 flex items-center gap-3">
       <Button onClick={() => void save()} disabled={!design || saving}>{saving ? translateInterface("m23e39291d613") : translateInterface("mdec2db9309ac")}</Button>
+      {design && branding && design.name !== branding.site_name && <p className="text-sm text-muted-foreground">{t("renameRestartsApps")}</p>}
       {design && <p role="status">{status}</p>}
     </div>
   </main>;

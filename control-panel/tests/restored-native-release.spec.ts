@@ -48,11 +48,11 @@ test('restores and retained-data adoption hand the earlier record to the install
   assert.match(read('admission/retained-data.ts'), /recoveredNativeArtifacts: metadata\.nativeArtifacts/);
   const engine = read('market/engine.ts');
   assert.match(engine, /recoveredNativeArtifacts\(\s*appId, manifest\.version, restoreOptions\?\.recoveredNativeArtifacts, recoveredNativeContainers\)/);
-  assert.doesNotMatch(engine, /publishRecoveredProjection|publishProductProjection/, 'native apps have no release projection since 0.6.20 (YE-142)');
+  assert.doesNotMatch(engine, /publishRecoveredProjection|publishProductProjection/, 'native apps have no release projection since 0.6.20');
   assert.equal(engine.match(/describeNativeArtifacts\(stagedNativeArtifacts, recoveredArtifacts\)/g)?.length, 2);
 });
 
-// ─── YE-142: native apps are Market apps ──────────────────
+// ─── native apps are Market apps ──────────────────
 
 const MOVED = (version = '0.6.4', containerName = 'main') => [{
   containerName, sourceRepo: 'https://github.com/YouEye-Platform/Notes/releases/download/v0.6.4/standalone.tar', releaseTag: version,

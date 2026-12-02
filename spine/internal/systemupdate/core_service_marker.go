@@ -95,7 +95,7 @@ func installCoreComponentMarker(root *os.File, j CoreJournal, r *CoreServiceStag
 		return err
 	}
 	temp := r.StageName + ".marker"
-	// A temp left by an earlier attempt of this stage is kept when it holds this marker, else written again (YE-42).
+	// A temp left by an earlier attempt of this stage is kept when it holds this marker, else written again.
 	if err = placeCoreTempAt(dir, temp, 16384, encoded, func(existing []byte) bool {
 		var retained coreComponentMarker
 		return json.Unmarshal(existing, &retained) == nil && retained == target

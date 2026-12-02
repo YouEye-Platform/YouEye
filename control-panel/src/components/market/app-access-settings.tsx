@@ -15,7 +15,7 @@ import type { AdmissionPolicy, ResourceOwnership } from '../../../../shared/admi
 interface AccessData {
   policy: AdmissionPolicy | null;
   reconciliation: 'applied' | 'pending';
-  /** Set when "Only <site> users" must stay on, with the reason (YE-154). */
+  /** Set when "Only <site> users" must stay on, with the reason. */
   gateOnly?: 'no-sign-in' | 'login-header' | null;
   host?: string | null;
   youEyeSignIn?: boolean;
@@ -92,7 +92,7 @@ export function AppAccessSettings({ appId, appName }: { appId: string; appName?:
     finally { setSaving(false); }
   };
   // The switch saves at once: off asks for public access, on closes the app to the policy's people again. A retry
-  // reads the policy again first, so a revision conflict resolves instead of repeating (YE-168).
+  // reads the policy again first, so a revision conflict resolves instead of repeating.
   const setOnlyUsers = async (onlyUsers: boolean, retry = false) => {
     if (!data?.policy) return;
     setPendingPublic(!onlyUsers); setSwitchError(''); setLastOnlyUsers(onlyUsers); setAttempt(count => count + 1);

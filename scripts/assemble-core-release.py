@@ -10,7 +10,7 @@ Usage:
       --minimum-release 0.6.12 --artifacts DIR [--sequence N] [--output DIR] \
       [--reuse PREVIOUS-core-release.json=ROLE[,ROLE…]]…
 
-The document has the clean shape (Plan 12, from 0.6.13): it names the build
+The document has the clean shape (from 0.6.13): it names the build
 only by its `version` (the build name X.Y.Z-dev.N on dev; promotion writes a new
 document with the channel's name for the same payload) and `sequence`. There is
 no `build` field and no member `build_version`; members are identified by git

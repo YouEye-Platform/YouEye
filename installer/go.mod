@@ -1,8 +1,8 @@
 module github.com/youeye-platform/YouEye/installer
 
-go 1.23.0
+go 1.26.0
 
-toolchain go1.24.4
+toolchain go1.26.11
 
 require (
 	github.com/charmbracelet/bubbles v0.20.0
@@ -11,7 +11,7 @@ require (
 	github.com/kdomanski/iso9660 v0.4.0
 	github.com/openwall/yescrypt-go v1.0.0
 	github.com/youeye-platform/YouEye/appliance/ordering v0.0.0
-	golang.org/x/crypto v0.41.0
+	golang.org/x/crypto v0.59.0
 )
 
 replace github.com/youeye-platform/YouEye/appliance/ordering => ../appliance/ordering
@@ -33,9 +33,9 @@ require (
 	github.com/muesli/cancelreader v0.2.2 // indirect
 	github.com/muesli/termenv v0.15.2 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
-	golang.org/x/sync v0.16.0 // indirect
-	golang.org/x/sys v0.35.0 // indirect
-	golang.org/x/text v0.28.0 // indirect
+	golang.org/x/sync v0.25.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 )
 
 require (

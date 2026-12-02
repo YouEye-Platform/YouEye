@@ -1,5 +1,5 @@
 /**
- * Plan 12 Part C: a box shows and reports its installed release's version (the accepted document's `version`), never a
+ * A box shows and reports its installed release's version (the accepted document's `version`), never a
  * build name baked into a file; the details line adds the short git tree.
  */
 import assert from 'node:assert/strict';
@@ -42,7 +42,7 @@ test('what the box reports outside uses the installed release, never version.jso
   const ui = read('../ui/src/lib/build-version.ts');
   assert.match(ui, /\/etc\/youeye\/release\.json/);
   assert.match(read('src/lib/releases/installed-release.ts'), /UI_RELEASE_PATH = '\/etc\/youeye\/release\.json'/);
-  for (const route of ['../ui/src/app/api/apps/v1/platform/route.ts', '../ui/src/app/api/v1/telemetry/export/route.ts']) {
+  for (const route of ['../ui/src/app/api/apps/v1/platform/route.ts']) {
     assert.match(read(route), /youeyeVersion\(\)/, route);
   }
 });

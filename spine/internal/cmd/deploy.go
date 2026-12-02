@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/youeye-platform/YouEye/spine/internal/boxca"
+	"github.com/youeye-platform/YouEye/spine/internal/logging"
 	hoststorage "github.com/youeye-platform/YouEye/spine/internal/storage"
 	"github.com/youeye-platform/YouEye/spine/internal/util"
 )
@@ -184,14 +186,14 @@ func runDeploy() error {
 	apiCmd.Stderr = nil
 	apiCmd.Stdin = nil
 	if err := apiCmd.Start(); err != nil {
-		fmt.Printf("Warning: could not start API server: %v\n", err)
+		logging.Linef("", logging.ProcessOp(), "Warning: could not start API server: %v", err)
 	} else {
 		// Start() leaves the API server as our child even though Setsid gives it
 		// an independent session. Always Wait in the background so a SIGTERM'd
 		// server is reaped instead of remaining a zombie until deploy exits.
 		reapDetachedProcess(apiCmd)
 		if err := waitForSocket(cfg.API.SocketPath, 5*time.Second); err != nil {
-			fmt.Printf("Warning: API socket not ready: %v\n", err)
+			logging.Linef("", logging.ProcessOp(), "Warning: API socket not ready: %v", err)
 		}
 	}
 	fmt.Println("✓ API server started")
@@ -640,7 +642,7 @@ func createDataDirectories() {
 	fmt.Println("Creating YouEye data directories...")
 	for _, dir := range dirs {
 		if err := os.MkdirAll(dir, 0755); err != nil {
-			fmt.Printf("Warning: could not create %s: %v\n", dir, err)
+			fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: could not create %s: %v\n", dir, err)
 		}
 	}
 	fmt.Println("✓ Data directories created at /var/lib/youeye/")
@@ -680,7 +682,7 @@ func ensureSwapFile() {
 	// Read total RAM in MB
 	meminfo, err := os.ReadFile("/proc/meminfo")
 	if err != nil {
-		fmt.Printf("Warning: could not read /proc/meminfo: %v\n", err)
+		fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: could not read /proc/meminfo: %v\n", err)
 		return
 	}
 	totalRAM := 0
@@ -701,7 +703,7 @@ func ensureSwapFile() {
 	// Read available disk space in MB
 	dfOut, err := exec.Command("df", "/", "--output=avail", "-BM").Output()
 	if err != nil {
-		fmt.Printf("Warning: could not check disk space: %v\n", err)
+		fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: could not check disk space: %v\n", err)
 		return
 	}
 	dfLines := strings.Split(strings.TrimSpace(string(dfOut)), "\n")
@@ -729,19 +731,19 @@ func ensureSwapFile() {
 	fmt.Printf("Creating %d MB swap file at %s...\n", swapMB, swapPath)
 
 	if err := exec.Command("fallocate", "-l", fmt.Sprintf("%dM", swapMB), swapPath).Run(); err != nil {
-		fmt.Printf("Warning: fallocate failed: %v\n", err)
+		fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: fallocate failed: %v\n", err)
 		return
 	}
 	if err := os.Chmod(swapPath, 0600); err != nil {
-		fmt.Printf("Warning: chmod failed: %v\n", err)
+		fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: chmod failed: %v\n", err)
 		return
 	}
 	if err := exec.Command("mkswap", swapPath).Run(); err != nil {
-		fmt.Printf("Warning: mkswap failed: %v\n", err)
+		fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: mkswap failed: %v\n", err)
 		return
 	}
 	if err := exec.Command("swapon", swapPath).Run(); err != nil {
-		fmt.Printf("Warning: swapon failed: %v\n", err)
+		fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: swapon failed: %v\n", err)
 		return
 	}
 
@@ -777,7 +779,7 @@ func placeBoxCAForCaddy() {
 	placed, err := boxca.PlaceForCaddy(boxca.DefaultDir, "/var/lib/youeye/caddy/data", time.Now())
 	switch {
 	case err != nil:
-		fmt.Printf("Warning: could not give Caddy the box CA: %v\n", err)
+		fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: could not give Caddy the box CA: %v\n", err)
 	case placed:
 		fmt.Println("✓ Caddy uses the box CA")
 	}

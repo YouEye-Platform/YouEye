@@ -2,7 +2,7 @@ import { CADDY_APP_ACL } from './app-network-caddy-nic';
 import { integrationAclName } from './connection-nic';
 
 /**
- * Keep every container's default route on its own network (`eth0`), never on a side NIC (YE-198).
+ * Keep every container's default route on its own network (`eth0`), never on a side NIC.
  *
  * Side NICs are a consumer's connection NICs (`net-<peer>` with its grant's ACL, `grantBridgeAccess`) and Caddy's
  * app NICs (`net-<app>` with `CADDY_APP_ACL`, `planCaddyAppNIC`). Each sits on another app's bridge, whose DHCP
@@ -21,6 +21,18 @@ import { integrationAclName } from './connection-nic';
  * `eth0` via the gateway of the container's own bridge. The repair never touches a route through `eth0`, never
  * leaves a container without a default route it had (it acts only while `eth0` holds an address and its gateway is
  * known), and is idempotent: run on a container whose routes are right, it changes nothing.
+ */
+
+/**
+ * An app on the home network is the exception: its `lan0` (on `yelan`, the box's macvlan network) holds the
+ * default route, as for any device on the home network, so the app finds the household's devices and they find it.
+ * The guard moves the default to `lan0` when Incus's clients left it on `eth0`, and adds a route to the box's own LAN
+ * address through `eth0`: a macvlan child cannot reach its host, so without it the app could not reach the box (its
+ * YouEye ID, its own name) at all. Without a lease on `lan0` it is the usual repair: the default goes back to `eth0`.
+ * With a lease on `lan0` and the box's address unknown (Spine restarting, the box's own lease not in yet), the repair
+ * fails (`BOX_ADDRESS_UNKNOWN`): it is tried again and the start is not recorded, so a sweep adds the route once the
+ * address is known. When the box's address changes while the app runs, the sweep repairs it again: the old route
+ * goes, the new one comes.
  */
 
 type Device = Record<string, string>;
@@ -46,6 +58,17 @@ export interface GuardDeps {
    * start, an install, a connection): the guard waits instead of acting on a container that may be replaced.
    */
   busy?(instance: GuardInstance): boolean;
+  /**
+   * The box's own LAN address and the household gateway (Spine), for containers on the home network. Undefined, or
+   * a throw, while Spine can't tell: never cache that.
+   */
+  lanParent?(): Promise<{ address?: string; gateway?: string } | undefined>;
+}
+
+/** The home network NIC (`home-network.ts`): device `lan0`, interface `lan0`, on `yelan`. */
+export function hasLanInterface(instance: GuardInstance): boolean {
+  const device = (instance.expanded_devices ?? instance.devices ?? {}).lan0;
+  return device?.type === 'nic' && device.network === 'yelan' && device.name === 'lan0';
 }
 
 /** Side NIC names safe to put in a shell script: `eth-` and hex (never `eth0`, which has no dash). */
@@ -57,14 +80,16 @@ export const ETH0_UNADDRESSED = 4;
 export const RESTORE_FAILED = 5;
 /**
  * The gateway of eth0's network is not reached through eth0: its bridge was recreated on another subnet while the
- * container still holds a lease from the old one (YE-211). Nothing is changed: removing the side default would leave
+ * container still holds a lease from the old one. Nothing is changed: removing the side default would leave
  * no default route at all, since the eth0 one could not be added.
  */
 export const GATEWAY_OFF_ETH0 = 6;
-/** How long a start's repair waits for the side NICs' leases once `eth0` has its own (YE-223). */
+/** `lan0` has a lease but the box's own LAN address is unknown: nothing on lan0's side changed; tried again. */
+export const BOX_ADDRESS_UNKNOWN = 7;
+/** How long a start's repair waits for the side NICs' leases once `eth0` has its own. */
 export const SIDE_LEASE_WAIT_MS = 10_000;
 /**
- * When a side NIC still had no lease after that wait, one more check this long after the late one (YE-224): Incus's
+ * When a side NIC still had no lease after that wait, one more check this long after the late one: Incus's
  * DHCP clients try for 30 s, so the last repair comes after a very late lease could have set a side default.
  */
 export const LATE_LEASE_CHECK_MS = 30_000;
@@ -96,17 +121,22 @@ export function sideInterfaces(instance: GuardInstance): string[] {
  * IPv4 address, `GATEWAY_OFF_ETH0` (changing nothing) when the gateway is not reached through `eth0`, and
  * `RESTORE_FAILED` when no default route is left and the one through `eth0` could not be added.
  */
-export function defaultRouteRepairScript(sideNames: string[], eth0Gateway: string): string {
+export function defaultRouteRepairScript(
+  sideNames: string[], eth0Gateway: string, lan?: { boxAddress?: string; gateway?: string; previousBoxAddress?: string },
+): string {
   for (const name of sideNames) {
     if (!SIDE_NAME.test(name)) throw new Error('Invalid side interface name');
   }
   if (!IPV4.test(eth0Gateway)) throw new Error('Invalid gateway address');
+  if (lan?.boxAddress !== undefined && !IPV4.test(lan.boxAddress)) throw new Error('Invalid box address');
+  if (lan?.gateway !== undefined && !IPV4.test(lan.gateway)) throw new Error('Invalid gateway address');
+  if (lan?.previousBoxAddress !== undefined && !IPV4.test(lan.previousBoxAddress)) throw new Error('Invalid box address');
   const lines = [
     `command -v ip >/dev/null 2>&1 || exit ${NO_IP_TOOL}`,
     // Without its own address eth0 can't carry the default: leave a side default (better than none) for the retry.
     `ip -4 addr show dev eth0 2>/dev/null | grep -q 'inet ' || exit ${ETH0_UNADDRESSED}`,
-    // Remove nothing unless the gateway is reached through eth0, so its default can be added afterwards (YE-211;
-    // busybox and iproute2 both have `route get`).
+    // Remove nothing unless the gateway is reached through eth0, so its default can be added afterwards
+    // (busybox and iproute2 both have `route get`).
     `ip -4 route get '${eth0Gateway}' 2>/dev/null | grep -qE ' dev eth0( |$)' || exit ${GATEWAY_OFF_ETH0}`,
   ];
   for (const name of sideNames) {
@@ -116,10 +146,44 @@ export function defaultRouteRepairScript(sideNames: string[], eth0Gateway: strin
       `ip -4 route del default dev '${name}' 2>/dev/null || break; echo 'removed the default route through ${name}'; done`,
     );
   }
+  if (lan) {
+    const escaped = (address: string) => address.replaceAll('.', '\\.');
+    // With a lease on lan0: the box's own LAN address through eth0, then the default through lan0.
+    const lanLines: string[] = [];
+    // Without the box's address the app could not reach the box through lan0's default: change nothing, try again.
+    if (!lan.boxAddress) lanLines.push(`exit ${BOX_ADDRESS_UNKNOWN}`);
+    const previous = lan.previousBoxAddress;
+    if (lan.boxAddress && previous && previous !== lan.boxAddress) {
+      // The box's address changed while the app ran: its old route goes (that address may be another device's now).
+      lanLines.push(
+        `ip -4 route show 2>/dev/null | grep -qE '^${escaped(previous)} via ${escaped(eth0Gateway)} dev eth0( |$)' && ` +
+        `ip -4 route del '${previous}' via '${eth0Gateway}' dev eth0 2>/dev/null && echo 'removed the old route to the box (${previous})'`,
+      );
+    }
+    if (lan.boxAddress) {
+      lanLines.push(
+        `ip -4 route show 2>/dev/null | grep -qE '^${escaped(lan.boxAddress)} via ${escaped(eth0Gateway)} dev eth0( |$)' || ` +
+        `{ ip -4 route replace '${lan.boxAddress}' via '${eth0Gateway}' dev eth0 2>/dev/null && echo 'added the route to the box through eth0'; }`,
+      );
+    }
+    if (lan.gateway) {
+      lanLines.push(
+        `if ip -4 route get '${lan.gateway}' 2>/dev/null | grep -qE ' dev lan0( |$)' && ` +
+        `! ip -4 route show 2>/dev/null | grep -qE '^default .*dev lan0( |$)'; then ` +
+        `ip -4 route replace default via '${lan.gateway}' dev lan0 2>/dev/null && echo 'moved the default route to lan0'; fi`,
+      );
+    }
+    lines.push(
+      `if ip -4 addr show dev lan0 2>/dev/null | grep -q 'inet '; then`,
+      ...lanLines,
+      `ip -4 route show 2>/dev/null | grep -q '^default ' && exit 0`,
+      'fi',
+    );
+  }
   lines.push(
     `ip -4 route show 2>/dev/null | grep -q '^default ' || ` +
     `{ ip -4 route add default via '${eth0Gateway}' dev eth0 2>/dev/null && echo 'restored the default route through eth0' || ` +
-    // Another repair of the same start may have added it meanwhile (YE-223: the late check and the guard's own one).
+    // Another repair of the same start may have added it meanwhile (the late check and the guard's own one).
     `ip -4 route show 2>/dev/null | grep -qE '^default .*dev eth0( |$)' || ` +
     `{ echo 'could not restore the default route through eth0'; exit ${RESTORE_FAILED}; }; }`,
     'exit 0',
@@ -130,6 +194,15 @@ export function defaultRouteRepairScript(sideNames: string[], eth0Gateway: strin
 /** `left`: the routes were left as they are on purpose (`GATEWAY_OFF_ETH0`); tried again at the next start. */
 export type RepairOutcome = 'unchanged' | 'repaired' | 'no-ip' | 'left' | 'failed' | 'skipped';
 
+/** The box's LAN address from `lanParent`, or undefined when Spine can't tell (or the call failed). */
+async function readBoxLan(deps: GuardDeps): Promise<{ boxAddress?: string; gateway?: string }> {
+  const parent = await deps.lanParent?.().catch(() => undefined);
+  return {
+    ...(parent?.address && IPV4.test(parent.address) ? { boxAddress: parent.address } : {}),
+    ...(parent?.gateway && IPV4.test(parent.gateway) ? { gateway: parent.gateway } : {}),
+  };
+}
+
 export function createDefaultRouteGuard(deps: GuardDeps) {
   const pending = new Map<string, { again: boolean; done: Promise<void> }>();
   /** Init pid per container at its last finished repair: a different pid means it started again. */
@@ -137,6 +210,10 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
   const unsupportedLogged = new Set<string>();
   /** Container and gateway already reported as off eth0's network (one line until either changes). */
   const offNetworkLogged = new Set<string>();
+  /** Per container on the home network: the box address its last repair that went through routed to. */
+  const boxApplied = new Map<string, string>();
+  /** Containers already reported as waiting for the box's address (one line until it is known). */
+  const boxUnknownLogged = new Set<string>();
 
   async function readInstance(name: string): Promise<GuardInstance | undefined> {
     const read = await deps.incus<GuardInstance>('GET', `/1.0/instances/${encodeURIComponent(name)}`);
@@ -159,7 +236,10 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
     try {
       const gateway = await eth0Gateway(instance);
       if (!gateway) throw new Error("no IPv4 gateway for eth0's network");
-      const result = await deps.exec(instance.name, defaultRouteRepairScript(sides, gateway));
+      const onLan = hasLanInterface(instance);
+      const previous = boxApplied.get(instance.name);
+      const lan = onLan ? { ...await readBoxLan(deps), ...(previous ? { previousBoxAddress: previous } : {}) } : undefined;
+      const result = await deps.exec(instance.name, defaultRouteRepairScript(sides, gateway, lan));
       // 126/127: the shell itself is missing or not runnable (a distroless image).
       if (result.exitCode === NO_IP_TOOL || result.exitCode === 126 || result.exitCode === 127) {
         if (!unsupportedLogged.has(instance.name)) {
@@ -179,8 +259,20 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
       }
       const changes = result.stdout.trim();
       if (changes) deps.log(`${instance.name} (${reason}): ${changes.split('\n').join('; ')}`);
+      if (result.exitCode === BOX_ADDRESS_UNKNOWN) {
+        if (!boxUnknownLogged.has(instance.name)) {
+          boxUnknownLogged.add(instance.name);
+          deps.log(`${instance.name} is on the home network but the box's own address there is not known yet; `
+            + 'its route to the box is added once it is (tried again)');
+        }
+        return 'failed';
+      }
       if (result.exitCode === ETH0_UNADDRESSED) throw new Error('eth0 has no IPv4 address yet');
       if (result.exitCode !== 0) throw new Error(`exit ${result.exitCode}`);
+      if (lan?.boxAddress) {
+        boxApplied.set(instance.name, lan.boxAddress);
+        if (boxUnknownLogged.delete(instance.name)) deps.log(`${instance.name}: the box's address is known again (${lan.boxAddress})`);
+      }
       return changes ? 'repaired' : 'unchanged';
     } catch (error) {
       deps.log(`could not check the default route of ${instance.name}: ${error instanceof Error ? error.message : String(error)}`);
@@ -216,8 +308,8 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
     }
     if (!instance || instance.type !== 'container' || instance.status !== 'Running') return 'skipped';
     const sides = sideInterfaces(instance);
-    if (!sides.length) return 'skipped';
-    const { pid, leased } = await waitForLeases(name, sides);
+    if (!sides.length && !hasLanInterface(instance)) return 'skipped';
+    const { pid, leased } = await waitForLeases(name, hasLanInterface(instance) ? [...sides, 'lan0'] : sides);
     let repaired = false;
     let outcome: RepairOutcome = 'failed';
     for (let attempt = 0; attempt <= RETRIES; attempt++) {
@@ -255,7 +347,7 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
       pid = state.pid;
       leased = ['eth0', ...sides].every((ifName) => state.addressed.has(ifName));
       if (leased || waited >= 40_000) break;
-      // A side NIC that gets no lease soon after eth0 (YE-223) is not waited for longer: it carries no default route
+      // A side NIC that gets no lease soon after eth0 is not waited for longer: it carries no default route
       // yet, and the late check (or the next start's repair) handles a lease it gets later.
       if (state.addressed.has('eth0')) {
         eth0At ??= waited;
@@ -268,7 +360,7 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
   }
 
   /**
-   * The repair for an app operation's own start (YE-220): an update's first start, a rollback's and a recovery's
+   * The repair for an app operation's own start: an update's first start, a rollback's and a recovery's
    * restart. The operation holds the app, so the guard's own repair after the start event waits for the hold to end,
    * which is after the operation's health check: a connected app whose start needs the internet (Bazarr) failed its
    * health on the connection NIC's default route and rolled back. The holder calls this right after the start and
@@ -281,8 +373,8 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
     const instance = await readInstance(name);
     if (!instance || instance.type !== 'container' || instance.status !== 'Running') return 'skipped';
     const sides = sideInterfaces(instance);
-    if (!sides.length) return 'skipped';
-    const { pid, leased } = await waitForLeases(name, sides);
+    if (!sides.length && !hasLanInterface(instance)) return 'skipped';
+    const { pid, leased } = await waitForLeases(name, hasLanInterface(instance) ? [...sides, 'lan0'] : sides);
     const outcome = await repairOnce(instance, sides, reason);
     if (outcome === 'failed') return outcome;
     if (pid) lastPid.set(name, pid);
@@ -325,18 +417,30 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
 
   /**
    * Every running container with side NICs whose init pid changed since its last repair (all of them the first
-   * time): run when the event stream (re)connects and, while it is down, every 30 s.
+   * time), and every container on the home network whose route to the box goes to an address the box no longer has:
+   * run when the event stream (re)connects, a few times after, every minute while it is up and every 30 s while it is
+   * down.
    */
   async function sweep(reason = 'sweep'): Promise<void> {
     const list = await deps.incus<GuardInstance[]>('GET', '/1.0/instances?recursion=1');
     if (list.type === 'error' || !Array.isArray(list.metadata)) throw new Error(list.error || 'could not list instances');
     const due: Promise<void>[] = [];
+    let box: Promise<string | undefined> | undefined;
     for (const instance of list.metadata) {
-      if (instance.type !== 'container' || instance.status !== 'Running' || !sideInterfaces(instance).length) continue;
+      if (instance.type !== 'container' || instance.status !== 'Running'
+        || (!sideInterfaces(instance).length && !hasLanInterface(instance))) continue;
       // A repair already under way (an event, or an earlier sweep) covers this start.
       if (pending.has(instance.name)) continue;
       const { pid } = await startState(instance.name);
-      if (pid && lastPid.get(instance.name) === pid) continue;
+      if (pid && lastPid.get(instance.name) === pid) {
+        const applied = boxApplied.get(instance.name);
+        if (!applied || !hasLanInterface(instance)) continue;
+        box ??= readBoxLan(deps).then((lan) => lan.boxAddress);
+        const now = await box;
+        if (!now || now === applied) continue;
+        due.push(schedule(instance.name, `${reason}: the box's address changed from ${applied} to ${now}`));
+        continue;
+      }
       due.push(schedule(instance.name, reason));
     }
     await Promise.all(due);
@@ -347,7 +451,7 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
     const instance = await readInstance(name);
     if (!instance || instance.status !== 'Running') return 'skipped';
     const sides = sideInterfaces(instance);
-    return sides.length ? repairOnce(instance, sides, reason) : 'skipped';
+    return sides.length || hasLanInterface(instance) ? repairOnce(instance, sides, reason) : 'skipped';
   }
 
   return { schedule, sweep, repairNow, repairAfterOperationStart, settleAndRepair };

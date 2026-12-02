@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-// Plan 1 E2 — timeline is an embeds-first, single centered column, date-grouped feed.
+// Timeline is an embeds-first, single centered column, date-grouped feed.
 // Run: node --test tests/timeline-feed.test.mjs
 const root = process.env.UI_ROOT || join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => readFileSync(join(root, p), 'utf8');

@@ -14,6 +14,7 @@ import { getSession } from "@/lib/auth/session";
 import { listUsers, updateUser } from "@/lib/identity/provider";
 import { getContainerIP } from "@/lib/incus/container-ip";
 import { readFile } from "fs/promises";
+import { bodyExcerpt } from "@/lib/log";
 
 const BRIDGE_TOKEN_PATH = "/etc/youeye/ui-bridge-token";
 
@@ -128,6 +129,6 @@ async function pushNameToUI(
 
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    console.warn(`[Profile] Bridge push failed: ${res.status} ${text}`);
+    console.warn(`[Profile] Bridge push failed: ${res.status} ${bodyExcerpt(text)}`);
   }
 }

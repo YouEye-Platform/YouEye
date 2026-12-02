@@ -127,7 +127,7 @@ func TestProviderRestartsConfirmedReinstallWhenTransactionDiffers(t *testing.T) 
 	var restarted bool
 	for msg := range ch {
 		final = msg
-		if msg.StepName == "Restart appliance install" && strings.Contains(msg.LogLine, "confirmed full erase") {
+		if msg.StepName == "Starting the installation again" && strings.Contains(msg.LogLine, "erased completely") {
 			restarted = true
 		}
 	}

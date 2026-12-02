@@ -242,6 +242,14 @@ async function restoreAppOnce(
       await validateOwnPostgresStorageContract(manifest, appId, ownPostgres.container);
     }
 
+    // The connections to put back once the app is restored: the backup's, and the ones the box has now.
+    const { approvedConnectionsOf, mergeConnections, readBackupConnections, restoreAppConnections } = await import('./app-connections');
+    const connectionsPath = path.join(stagingDir, 'connections.json');
+    const connections = mergeConnections(
+      readBackupConnections(existsSync(connectionsPath) ? JSON.parse(await readFile(connectionsPath, 'utf8')) : undefined, appId),
+      await approvedConnectionsOf(appId),
+    );
+
     // ── Step 3: Uninstall current app if exists ────────────
     emit('uninstall', `Removing existing installation of ${appId}...`);
     const currentMeta = await readInstallMetadata(appId);
@@ -338,7 +346,7 @@ async function restoreAppOnce(
     // ── Step 6: Reinstall app ──────────────────────────────
     emit('reinstall', `Reinstalling ${appId} from manifest...`);
     // A native runtime the backup does not carry is installed again from the package its manifest pins. A manifest
-    // from before 0.6.20 (installed from the channel) pins none, and the channel is no source any more (YE-142).
+    // from before 0.6.20 (installed from the channel) pins none, and the channel is no source any more.
     assertNativeRestorable(manifest, appId, runtimeInstances);
 
     // Build install config from backed-up metadata
@@ -347,6 +355,8 @@ async function restoreAppOnce(
     const selectedIntegrations = Array.isArray(backedUpInstallMeta?.selectedIntegrations)
       ? backedUpInstallMeta.selectedIntegrations.filter((value): value is string => typeof value === 'string')
       : undefined;
+    const backedUpLan = backedUpInstallMeta?.lan && typeof backedUpInstallMeta.lan === 'object'
+      ? backedUpInstallMeta.lan as { enabled?: unknown; hwaddr?: unknown } : undefined;
     const installConfig: InstallConfig = {
       appId,
       subdomain,
@@ -364,10 +374,18 @@ async function restoreAppOnce(
         ? { protectWithAccountLogin: backedUpInstallMeta.protectWithAccountLogin }
         : {}),
       // Only apps with their own YouEye ID login recorded the optional extra gate here; for the others the flag was
-      // the gate itself, which the restored admission policy (or the manifest default) decides (YE-154).
+      // the gate itself, which the restored admission policy (or the manifest default) decides.
       ...(typeof backedUpInstallMeta?.forwardAuthEnabled === 'boolean' && backedUpInstallMeta?.enableSSO === true
         ? { forwardAuthGate: backedUpInstallMeta.forwardAuthEnabled }
         : {}),
+      // The home network and USB devices come back as they were: the same `lan0` MAC address, so the
+      // household router gives the app its address again; a USB device not plugged in here is a warning.
+      ...(backedUpLan && typeof backedUpLan.enabled === 'boolean' ? { joinHomeNetwork: backedUpLan.enabled } : {}),
+      ...(backedUpLan && typeof backedUpLan.hwaddr === 'string' ? { restoredLanHwaddr: backedUpLan.hwaddr } : {}),
+      restoredUsbDevices: Array.isArray(backedUpInstallMeta?.usbDevices) ? backedUpInstallMeta.usbDevices : [],
+      // The host ports open when the backup was taken open again (none when it held none); one another app holds now
+      // stays closed, with a warning.
+      restoredPorts: Array.isArray(backedUpInstallMeta?.ports) ? backedUpInstallMeta.ports : [],
       ...(typeof backedUpAI?.modelGroupId === 'string'
         ? { aiSettings: { enabled: true, modelGroupId: backedUpAI.modelGroupId,
           ownerUserId: backedUpAI.ownerUserId, externalInstallationId: backedUpAI.externalInstallationId } }
@@ -551,6 +569,20 @@ async function restoreAppOnce(
       if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 3000));
     }
     if (!healthy) throw new Error(`${appId} did not pass its post-restore health check`);
+
+    // Its connections come back approved and active, as they were. A failure does not undo the restore.
+    for (const connection of await restoreAppConnections(appId, connections)) {
+      if (connection.status === 'wired' || connection.status === 'left') continue;
+      onEvent({ step, totalSteps, status: 'progress', stage: 'restore-connections',
+        message: connection.status === 'waiting-start'
+          ? `Connection ${connection.from} → ${connection.to} is approved; it is set up when ${connection.waitingFor} starts`
+          : connection.status === 'setup-failed'
+          ? `Connected ${connection.from} → ${connection.to}, but setup failed: ${connection.reason}`
+          : connection.status === 'waiting'
+          ? `Connection ${connection.from} → ${connection.to} waits for ${connection.to} to be installed`
+          : `Connection ${connection.from} → ${connection.to} could not be restored; connect the two apps again`,
+        progress: Math.round((step / totalSteps) * 100) });
+    }
 
     // Final completion event
     onEvent({

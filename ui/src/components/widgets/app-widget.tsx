@@ -4,7 +4,7 @@
 
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 /**
- * App Widget — Plan 1 Workstream E5.
+ * App Widget.
  *
  * Renders an app-provided dashboard widget through the ONE
  * <UnifiedEmbed kind="widget" fill> (origin-validated `youeye:ready/resize/action`,
@@ -18,6 +18,7 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 import { useEffect, useState } from "react";
 import { Loader2, AlertCircle } from "lucide-react";
 import { UnifiedEmbed } from "@/components/embeds/unified-embed";
+import { surfaceEmbedUrl } from "@/lib/surfaces/embed-url";
 
 interface AppWidgetProps {
   settings?: Record<string, unknown>;
@@ -68,8 +69,10 @@ export function AppWidget({ settings }: AppWidgetProps) {
           return;
         }
 
-        const url = new URL(surface.embed_path, surface.app_url).toString();
-        if (!url.startsWith("https://") && !url.startsWith("http://")) {
+        // Only an https address on the app's own origin is framed: an absolute or `//host` embed path, or
+        // the internal address a dashboard reached by IP gets, shows the message instead.
+        const url = surfaceEmbedUrl(surface.app_url, surface.embed_path);
+        if (!url) {
           setError(translateInterface("m4ef86e93324a"));
           return;
         }

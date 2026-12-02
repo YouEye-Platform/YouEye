@@ -175,7 +175,7 @@ test('a lower sequence is refused for the same address and accepted after the ad
   await assert.rejects(refreshMarket(moved, { deps: hosts.deps }), refused(/lower than the 1795000100/));
 }));
 
-test('the official Market reads its lane, main by default: a lane change starts a new floor (YE-142)', withStore(async (directory) => {
+test('the official Market reads its lane, main by default: a lane change starts a new floor', withStore(async (directory) => {
   const dev = buildFixtureMarket(one({ sequence: 1795009999, commit: 'dev' }));
   const main = buildFixtureMarket(one({ sequence: 1795000001, commit: 'main', apps: [{ id: 'alpha' }] }));
   const hosts = fakeMarketHosts({ [OFFICIAL_MARKET_ADDRESSES.dev]: dev.files, [OFFICIAL_MARKET_ADDRESSES.main]: main.files });
@@ -191,7 +191,7 @@ test('the official Market reads its lane, main by default: a lane change starts 
   const stored = JSON.parse(readFileSync(path.join(directory, 'market-sources.json'), 'utf8'));
   assert.deepEqual(stored.active_sources.find((entry: { id: string }) => entry.id === 'official'), { id: 'official', enabled: true, lane: 'main' });
   await assert.rejects(setOfficialMarketLane('stable'), /The official Market lane is main or dev/);
-  await assert.rejects(setOfficialMarketLane('test/andrew'), /main or dev/);
+  await assert.rejects(setOfficialMarketLane('test/example'), /main or dev/);
 }));
 
 test('the official lane: the setting, else main; a lane this reader does not know reads as main', withStore(async (directory) => {

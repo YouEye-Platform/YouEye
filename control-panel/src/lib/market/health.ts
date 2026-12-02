@@ -3,7 +3,9 @@
  * Waits for containers to become responsive after deployment.
  */
 
+import { connect } from 'node:net';
 import { getContainerIP } from '../infrastructure/oci-deployer';
+import type { HealthCheckSpec } from './types';
 
 /**
  * Wait for an app to respond on its HTTP port.
@@ -83,4 +85,53 @@ export async function waitForPostgresHealth(
 
   console.warn(`[market] PostgreSQL health probe timed out for ${containerName}: ${lastFailure}`);
   return false;
+}
+
+/**
+ * Wait for an app with no web page to accept a TCP connection on `port` (manifest `health.tcp`, or its first TCP
+ * port). The connection is closed at once; nothing is sent.
+ */
+export async function waitForTcpHealth(
+  containerName: string,
+  port: number,
+  timeoutMs = 120_000,
+  giveUp?: () => boolean,
+  deps: { address?: (containerName: string) => Promise<string | null>; firstWait?: number; interval?: number } = {},
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  const address = deps.address ?? getContainerIP;
+  await new Promise((r) => setTimeout(r, deps.firstWait ?? 3000));
+  while (Date.now() < deadline) {
+    if (giveUp?.()) return false;
+    const ip = await address(containerName).catch(() => null);
+    if (ip && await tcpAccepts(ip, port, 3000)) return true;
+    await new Promise((r) => setTimeout(r, deps.interval ?? 2000));
+  }
+  return false;
+}
+
+/** True when `host:port` accepts a TCP connection within `timeoutMs`. */
+export function tcpAccepts(host: string, port: number, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect({ host, port });
+    const done = (ok: boolean) => { socket.destroy(); resolve(ok); };
+    socket.setTimeout(timeoutMs, () => done(false));
+    socket.once('connect', () => done(true));
+    socket.once('error', () => done(false));
+  });
+}
+
+/**
+ * Wait for a container's health check, whatever its kind: an HTTP path on `httpPort`, a TCP connect, or
+ * `pg_isready`.
+ */
+export function waitForHealthCheck(
+  containerName: string,
+  check: HealthCheckSpec,
+  httpPort: number | undefined,
+  giveUp?: () => boolean,
+): Promise<boolean> {
+  if (check.type === 'postgres') return waitForPostgresHealth(containerName, check.user, check.timeout, giveUp);
+  if (check.type === 'tcp') return waitForTcpHealth(containerName, check.port, check.timeout, giveUp);
+  return waitForAppHealth(containerName, httpPort || 80, check.path, check.timeout, giveUp);
 }

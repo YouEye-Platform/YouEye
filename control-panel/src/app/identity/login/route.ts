@@ -14,7 +14,10 @@ import type { IdentityConfig } from '@/lib/identity/config';
 import { identitySearchParams } from '@/lib/identity/authorize-query';
 import { listReadableInstalledApps } from '@/lib/market/metadata';
 import { identityFaviconLinks } from '@/lib/identity/favicon';
+import { submitOnceScript } from '@/lib/identity/submit-once';
+import { isSameOriginFormPost } from '@/lib/identity/same-origin';
 import { settingsService } from '@/lib/settings';
+import { identityPageLanguage } from '@/lib/identity/page-language';
 import { CONTAINER_DOMAIN } from '@/lib/market/constants';
 import { CHARACTER_SHAPE_PRESETS, DEFAULT_STYLE, type SiteNameStyle } from '@/lib/wordart-presets';
 
@@ -260,20 +263,30 @@ async function resolveLoginContext(returnTo: string, serverName: string): Promis
   }
 }
 
-/** The sign-in page; `retryAfter` (seconds) answers a refused attempt with 429 and Retry-After. */
-async function html(returnTo: string, error = '', retryAfter?: number): Promise<Response> {
-  const [provider, branding] = await Promise.all([
+/** A message the sign-in page shows under the form: a catalogue key and its values. */
+type LoginError = { key: string; values?: Record<string, string | number> };
+
+const INVALID_CREDENTIALS: LoginError = { key: 'm45b71fe98efe' };
+
+/**
+ * The sign-in page; `retryAfter` (seconds) answers a refused attempt with 429 and Retry-After. Nobody is signed in
+ * here, so it is in the box's language (as the consent page and the sign-out confirmation), else English.
+ */
+async function html(returnTo: string, error?: LoginError, retryAfter?: number, status?: number): Promise<Response> {
+  const [provider, branding, { locale, direction, t }] = await Promise.all([
     getIdentityProviderConfig(),
     identityBranding(),
+    identityPageLanguage(null),
   ]);
   const wordmark = await wordmarkMarkup(branding.siteName, branding.siteNameStyle);
   const appName = await resolveLoginContext(returnTo, branding.siteName);
-  const contextTitle = appName ? `Continue to ${appName}` : `Continue with ${provider.name}`;
+  const contextTitle = appName ? t('mce12989b81e1', { app: appName }) : t('m9fa94be7fa6a', { provider: provider.name });
   const contextDescription = appName
-    ? `Sign in with ${provider.name} to keep going.`
-    : `Sign in with your ${provider.name} account.`;
+    ? t('mad0d1853dc98', { provider: provider.name })
+    : t('m9d73d315a705', { provider: provider.name });
+  const errorText = error ? t(error.key, error.values) : '';
   return new Response(`<!doctype html>
-<html lang="en">
+<html lang="${escapeHtml(locale)}" dir="${direction}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -335,7 +348,7 @@ async function html(returnTo: string, error = '', retryAfter?: number): Promise<
     }
     .wordmark {
       max-width: min(560px, calc(100vw - 28px));
-      font-size: 38px !important; /* D3: size-cap the login wordmark (~30px line) so wordart never clips */
+      font-size: 38px !important; /* Size-cap the login wordmark (~30px line) so wordart never clips */
       overflow: visible;
       overflow-wrap: normal;
       filter: drop-shadow(0 3px 8px rgba(16, 42, 67, .12));
@@ -400,30 +413,22 @@ async function html(returnTo: string, error = '', retryAfter?: number): Promise<
       </div>
       <form method="post" id="login-form">
         <input type="hidden" name="return_to" value="${escapeHtml(returnTo)}" />
-        <label for="username">Username
+        <label for="username">${escapeHtml(t('me3b89e9d33f8'))}
           <input id="username" name="username" autocomplete="username" required autofocus />
         </label>
-        <label for="password">Password
+        <label for="password">${escapeHtml(t('me7cf3ef4f17c'))}
           <input id="password" name="password" type="password" autocomplete="current-password" required />
         </label>
-        <button type="submit" id="continue-button" data-loading-text="Continuing...">Continue</button>
-        <div class="error">${escapeHtml(error)}</div>
+        <button type="submit" id="continue-button" data-pending-text="${escapeHtml(t('mcb9ddf09e470'))}">${escapeHtml(t('m31fbef162594'))}</button>
+        <div class="error">${escapeHtml(errorText)}</div>
       </form>
     </section>
-    <p class="foot">${escapeHtml(provider.name)} — your account on this server</p>
+    <p class="foot">${escapeHtml(t('mb86e6339a097', { provider: provider.name }))}</p>
   </main>
-  <script>
-    const form = document.getElementById('login-form');
-    const button = document.getElementById('continue-button');
-    form?.addEventListener('submit', () => {
-      if (!button) return;
-      button.textContent = button.dataset.loadingText || 'Continuing...';
-      button.setAttribute('disabled', 'true');
-    });
-  </script>
+  <script>${submitOnceScript('login-form')}</script>
 </body>
 </html>`, {
-    status: retryAfter ? 429 : 200,
+    status: status ?? (retryAfter ? 429 : 200),
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
@@ -462,26 +467,32 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   const config = await getIdentityConfig();
+  // Only this page's own form: the proxy lets identity paths through before its write check, and a form on
+  // any other site could otherwise sign the browser in to the sender's account (login CSRF). No cookie is set.
+  if (!isSameOriginFormPost(request)) {
+    const returnTo = await safeReturnTo(null, identitySearchParams(request).get('return_to'), config);
+    return html(returnTo, { key: 'm3082c20c50d3' }, undefined, 403);
+  }
   const form = await request.formData();
   const returnTo = await safeReturnTo(String(form.get('return_to') || ''), identitySearchParams(request).get('return_to'), config);
   const username = String(form.get('username') || '');
   const password = String(form.get('password') || '');
   // An empty form is no guess: it counts against nothing, and the answer is the same as for a wrong password.
-  if (!username || !password) return html(returnTo, 'Invalid username or password.');
-  // Per (username, client address) and per client address a lock, per username a slow-down (`sign-in-limit.ts`,
-  // YE-149); the same answer for real and unknown usernames. The address is the TCP peer (Caddy's X-Forwarded-For
+  if (!username || !password) return html(returnTo, INVALID_CREDENTIALS);
+  // Per (username, client address) and per client address a lock, per username a slow-down (`sign-in-limit.ts`);
+  // the same answer for real and unknown usernames. The address is the TCP peer (Caddy's X-Forwarded-For
   // only from Caddy), so an app's doorway cannot forge it.
   const attempt = beginSignInAttempt(username, await requestClientAddress(request.headers));
   if (!attempt.allowed) {
     const retryAfter = signInRetryAfterSeconds(attempt);
     return html(returnTo, attempt.refusal === 'wait'
-      ? `Too many sign-in attempts. Try again in ${retryAfter} seconds.`
-      : 'Too many sign-in attempts. Try again later.', retryAfter);
+      ? { key: 'm499cbe9b6e0a', values: { seconds: retryAfter } }
+      : { key: 'm707923c60ecb' }, retryAfter);
   }
   const user = await verifyUser(username, password);
 
   if (!user) {
-    return html(returnTo, 'Invalid username or password.');
+    return html(returnTo, INVALID_CREDENTIALS);
   }
   signInSucceeded(attempt);
 

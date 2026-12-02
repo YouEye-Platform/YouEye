@@ -38,7 +38,7 @@ test('install-time public access: manifest default only until an administrator d
     assert.equal(await applyInstallPublicAccess({ appId: 'quiz', actorId: owner, explicit: false }), true);
     const quiz = (await getAdmissionPolicy('quiz'))!;
     assert.equal(quiz.publicAccess, true);
-    assert.equal(quiz.mode, 'all_users', 'a new install is for the whole household (YE-232)');
+    assert.equal(quiz.mode, 'all_users', 'a new install is for the whole household');
     const audit = await identityRows<{ action: string; source: string }>(`SELECT action, details->>'source' AS source
       FROM admission_audit a JOIN admission_policies p USING (installation_id) WHERE p.app_id = 'quiz' ORDER BY a.id`);
     assert.deepEqual(audit.map((row) => row.action), ['install_baseline', 'public_access_at_install']);
@@ -58,6 +58,23 @@ test('install-time public access: manifest default only until an administrator d
     const reopened = (await getAdmissionPolicy('game'))!;
     assert.equal(reopened.publicAccess, true);
     assert.deepEqual(reopened.userIds, [member], 'public access leaves the chosen users in place');
+
+    // An administrator installed it closed while the policy was closed already (nothing to change): the choice is
+    // still recorded, so a reinstall that takes the manifest's open default keeps it closed.
+    await ensureAppAdmission({ appId: 'vault', actorId: owner, routes: [{ host: 'vault.example.test' }] });
+    const vault = (await getAdmissionPolicy('vault'))!;
+    assert.equal(vault.publicAccess, false);
+    assert.equal(await applyInstallPublicAccess({ appId: 'vault', actorId: owner, explicit: true, publicAccess: false }), false);
+    assert.equal((await getAdmissionPolicy('vault'))!.revision, vault.revision, 'an unchanged policy keeps its revision');
+    const vaultAudit = await identityRows<{ action: string; source: string; public: string }>(`SELECT action,
+      details->>'source' AS source, details->>'publicAccess' AS public FROM admission_audit
+      WHERE installation_id = '${vault.installationId}' ORDER BY id`);
+    assert.deepEqual(vaultAudit.map((row) => [row.action, row.source, row.public]), [
+      ['install_baseline', null, null], ['public_access_at_install', 'administrator', 'false']]);
+    assert.equal(await applyInstallPublicAccess({ appId: 'vault', actorId: owner, explicit: false }), false);
+    assert.equal((await getAdmissionPolicy('vault'))!.publicAccess, false);
+    // An administrator's later explicit choice still applies.
+    assert.equal(await applyInstallPublicAccess({ appId: 'vault', actorId: owner, explicit: true }), true);
 
     // "Only me": owner-only; a reinstall keeps the policy it had, whatever the new choice says.
     await ensureAppAdmission({ appId: 'diary', actorId: owner, mode: 'owner', routes: [{ host: 'diary.example.test' }] });

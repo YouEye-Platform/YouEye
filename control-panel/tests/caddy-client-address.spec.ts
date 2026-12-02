@@ -1,5 +1,5 @@
 /**
- * Real client addresses behind Caddy (YE-134): the PROXY protocol listener wrappers on every :80 and :443 server,
+ * Real client addresses behind Caddy: the PROXY protocol listener wrappers on every :80 and :443 server,
  * and `youeye-caddy`'s proxy devices only ever sending headers to servers that read them.
  */
 import assert from 'node:assert/strict';
@@ -38,7 +38,7 @@ import type { CaddyConfig } from '../src/lib/caddy/types';
 const CONTROL_DIAL = '10.45.18.16:3000';
 const WRAPPERS = [{ wrapper: 'proxy_protocol', allow: ['127.0.0.1/32'] }, { wrapper: 'tls' }];
 
-/** A box's autosaved config from before YE-134: :443 and the :80 setup server, no listener wrappers. */
+/** A box's autosaved config from before 0.6.17: :443 and the :80 setup server, no listener wrappers. */
 function configWithoutWrappers(): CaddyConfig {
   const setup = setupHttpServer(CONTROL_DIAL);
   delete setup.listener_wrappers;
@@ -158,7 +158,7 @@ const caddyfileBefore0616 = (adminAddress: string, controlIP: string) => [
   `    reverse_proxy ${controlIP}:3000`, '}', '',
 ].join('\n');
 
-test('a Caddyfile reads client addresses only with proxy_protocol from the devices\' source before tls (YE-140)', () => {
+test('a Caddyfile reads client addresses only with proxy_protocol from the devices\' source before tls', () => {
   assert.equal(caddyfileReadsClientAddresses(controlPanelCaddyfile('10.45.18.13:2019', '10.45.18.16')), true);
   assert.equal(caddyfileReadsClientAddresses(caddyfileBefore0616('10.45.18.13:2019', '10.45.18.16')), false);
   // The image's stock Caddyfile.
@@ -186,7 +186,7 @@ function containerCaddyfile(state: { exists?: boolean; file: string | null; cont
   return { io, writes, state };
 }
 
-test('every Control Panel start gives a Caddyfile without the wrappers the deploy\'s Caddyfile, once (YE-140)', async () => {
+test('every Control Panel start gives a Caddyfile without the wrappers the deploy\'s Caddyfile, once', async () => {
   // A box deployed before 0.6.16: its first Caddyfile is replaced with what a deploy writes now.
   const old = containerCaddyfile({ file: caddyfileBefore0616('10.45.18.13:2019', '10.45.18.16') });
   assert.equal(await ensureContainerCaddyfile(old.io), true);
@@ -198,6 +198,14 @@ test('every Control Panel start gives a Caddyfile without the wrappers the deplo
   const current = containerCaddyfile({ file: controlPanelCaddyfile('10.45.18.13:2019', '10.45.18.99') });
   assert.equal(await ensureContainerCaddyfile(current.io), false);
   assert.deepEqual(current.writes, []);
+  // A Caddyfile with the wrappers but the certificate permission a 0.6.21 development build wrote (a release before
+  // 0.6.21 answers it 401): rewritten once.
+  const oldPermission = containerCaddyfile({ file: controlPanelCaddyfile('10.45.18.13:2019', '10.45.18.16')
+    .replace('/api/setup/config', '/api/internal/tls-permission') });
+  assert.match(oldPermission.state.file!, /permission http http:\/\/10\.45\.18\.16:3000\/api\/internal\/tls-permission\n/);
+  assert.equal(await ensureContainerCaddyfile(oldPermission.io), true);
+  assert.deepEqual(oldPermission.writes, [controlPanelCaddyfile('10.45.18.13:2019', '10.45.18.16')]);
+  assert.equal(await ensureContainerCaddyfile(oldPermission.io), false);
   // No Caddyfile at all: written.
   const missing = containerCaddyfile({ file: null });
   assert.equal(await ensureContainerCaddyfile(missing.io), true);
@@ -392,10 +400,10 @@ test('every Control Panel start, the infrastructure reconcile and the health mon
   const root = process.env.CONTROL_PANEL_ROOT ?? process.cwd();
   const startup = readFileSync(join(root, 'src/lib/incus/startup-reconciliation.ts'), 'utf8');
   assert.match(startup, /await \(await import\('@\/lib\/caddy\/client-address'\)\)\.ensureClientAddresses\(\)\n\s+\.catch/);
-  // The container Caddyfile at every start too (YE-140); its failure is only logged.
+  // The container Caddyfile at every start too; its failure is only logged.
   assert.match(startup, /await \(await import\('@\/lib\/caddy\/caddyfile'\)\)\.ensureContainerCaddyfile\(\)\n\s+\.then\([^\n]*\)\n\s+\.catch\(\(error: unknown\) => console\.warn/);
-  assert.ok(startup.indexOf('ensureClientAddresses()') < startup.indexOf('reconcileManagedRoutes(raw.domain)')
-    && startup.indexOf('reconcileManagedRoutes(raw.domain)') < startup.indexOf('if (clientAddressFailure) throw'),
+  assert.ok(startup.indexOf('ensureClientAddresses()') < startup.indexOf('repairStartupRoutes(raw.setup_completed')
+    && startup.indexOf('repairStartupRoutes(raw.setup_completed') < startup.indexOf('if (clientAddressFailure) throw'),
   'the managed routes are repaired before a client address failure is thrown');
   const monitor = readFileSync(join(root, 'src/lib/health/monitor.ts'), 'utf8');
   assert.match(monitor, /checkClientAddressDevices\(\);/);

@@ -55,9 +55,11 @@ export interface UnifiedApp {
   enabled?: boolean;
   desiredState?: 'running' | 'stopped';
   serviceCredentialState?: 'pending' | 'ready' | 'revoked';
-  /** Its removal stopped after the credential was revoked: removing it again finishes it (YE-225) */
+  /** Its removal stopped after the credential was revoked: removing it again finishes it */
   removalUnfinished?: boolean;
   databaseMode?: 'shared' | 'own' | 'none';
+  /** The app has no web page (devices connect to its ports): no address to open, no sign-in or gate settings. */
+  noWebAddress?: true;
   /** An update is available */
   updateAvailable: boolean;
   /** Human-readable update info */
@@ -330,7 +332,7 @@ export async function GET() {
       filteredMarket.map((meta) => fetchManifest(meta.appId))
     );
 
-    // An app whose removal stopped after its credential was revoked (YE-225): Settings offers to finish the removal.
+    // An app whose removal stopped after its credential was revoked: Settings offers to finish the removal.
     const { removalUnfinished } = await import('@/lib/apps/unfinished-removal');
     const unfinishedRemovals = new Set((await Promise.all(filteredMarket
       .filter((meta) => meta.serviceCredentialState === 'pending')
@@ -380,6 +382,7 @@ export async function GET() {
         serviceCredentialState: meta.serviceCredentialState,
         ...(unfinishedRemovals.has(meta.appId) ? { removalUnfinished: true } : {}),
         databaseMode: meta.databaseMode ?? 'none',
+        ...(meta.noWebAddress ? { noWebAddress: true as const } : {}),
         updateAvailable: marketUpdate,
         updateInfo: marketUpdate && catV ? `${insV} → ${catV}` : undefined,
         updateBlocked: dbEntry?.updateBlocked ?? null,

@@ -20,6 +20,7 @@ import type { AppManifest, MarketApp } from '@/lib/market/types';
 import { fetchUrlApp, resolveAppManifestUrl, UrlAppError, validateAppUrl } from '@/lib/market/url-app';
 import { requireAdmin } from '@/lib/auth/rbac';
 import { saveDirectMarketApp } from '@/lib/market/direct-apps';
+import { inputPrompt } from '@/lib/market/app-format/inputs';
 
 export const dynamic = 'force-dynamic';
 
@@ -38,6 +39,8 @@ function manifestToPreview(manifest: AppManifest): MarketApp {
     version: manifest.version,
     defaultSubdomain: manifest.metadata.defaultSubdomain,
     supportsSSO: !!manifest.sso,
+    // The values the owner types at install (`inputs:`), for the dialog.
+    ...(manifest.inputs?.length ? { inputs: manifest.inputs.map(inputPrompt) } : {}),
     website: manifest.metadata.website,
     tags: manifest.metadata.tags,
     detail: manifest.detail ? {

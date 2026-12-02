@@ -177,7 +177,7 @@ func TestTopLevelInstallerStartsInstallerMediaWizard(t *testing.T) {
 
 func TestApplianceCompleteViewSaysEnterTurnsOff(t *testing.T) {
 	view := newCompleteModel().View()
-	for _, text := range []string{"YouEye installed", "Press Enter to turn the machine off", "When it is off, remove the USB stick", "System A"} {
+	for _, text := range []string{"YouEye installed", "Remove the USB stick or press Enter:", "the machine turns off.", "Recovery system"} {
 		if !strings.Contains(view, text) {
 			t.Fatalf("complete view missing %q: %s", text, view)
 		}

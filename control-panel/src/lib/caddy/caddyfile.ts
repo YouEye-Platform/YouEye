@@ -1,4 +1,5 @@
 import { PROXY_DEVICE_SOURCE } from './servers';
+import { INTERNAL_TLS_PERMISSION_PATH, tlsPermissionEndpoint } from './tls-permission';
 
 /**
  * The Caddyfile the Control Panel loads when it deploys Caddy. The Control Panel then edits the live config through
@@ -11,7 +12,8 @@ import { PROXY_DEVICE_SOURCE } from './servers';
  * - Internal CA: Spine places the box root (`root.crt`/`root.key`) in `/data/caddy/pki/authorities/local/` before
  *   Caddy starts; Caddy makes and renews its own intermediate (30 days) and issues 7-day leaves on demand (Caddy's
  *   defaults are 7 days and 12 hours), so an owner who clicked through the warning doesn't see it every few hours.
- * - On-demand certificates ask the Control Panel first (`permission http`; Caddy 2.10 deprecated `ask`).
+ * - On-demand certificates ask the Control Panel first (`permission http`; Caddy 2.10 deprecated `ask`) at
+ *   `/api/setup/config`, which allows only the box's own names (`tls-permission.ts`).
  * - Every server reads a PROXY header from 127.0.0.1 before TLS, like every config the Control Panel writes
  *   (`clientAddressListenerWrappers` in `servers.ts`).
  */
@@ -36,7 +38,7 @@ export function controlPanelCaddyfile(adminAddress: string, controlIP: string): 
     '        }',
     '    }',
     '    on_demand_tls {',
-    `        permission http http://${controlIP}:3000/api/setup/config`,
+    `        permission http ${tlsPermissionEndpoint(`${controlIP}:3000`)}`,
     '    }',
     '}',
     '',
@@ -65,6 +67,14 @@ const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 export function caddyfileReadsClientAddresses(caddyfile: string): boolean {
   return new RegExp('(^|\\s)servers\\s*\\{\\s*listener_wrappers\\s*\\{\\s*proxy_protocol\\s*\\{[^}]*\\ballow\\s[^}\\n]*'
     + `${escaped(PROXY_DEVICE_SOURCE)}(\\s[^}]*)?\\}\\s*tls\\s*\\}`).test(caddyfile);
+}
+
+/**
+ * Whether a Caddyfile's on-demand permission is the one the 0.6.21 development builds wrote
+ * (`/api/internal/tls-permission`), which a release before 0.6.21 answers 401 (`tls-permission.ts`).
+ */
+export function caddyfileAsksInternalPermission(caddyfile: string): boolean {
+  return new RegExp(`\\bpermission\\s+http\\s+\\S*${escaped(INTERNAL_TLS_PERMISSION_PATH)}(\\s|$)`).test(caddyfile);
 }
 
 export interface ContainerCaddyfileIO {
@@ -104,8 +114,9 @@ const runtimeIO: ContainerCaddyfileIO = {
 };
 
 /**
- * At every Control Panel start (YE-140): the container's Caddyfile gets the PROXY protocol listener wrappers when it
- * lacks them (a box deployed before 0.6.16; only a deploy wrote it). Caddy runs its saved config (`--resume`,
+ * At every Control Panel start: the container's Caddyfile gets the PROXY protocol listener wrappers when it
+ * lacks them (a box deployed before 0.6.16; only a deploy wrote it), and the permission every release answers when it
+ * asks `/api/internal/tls-permission` (a 0.6.21 development build wrote it). Caddy runs its saved config (`--resume`,
  * `autosave.json`), which the Control Panel keeps with the wrappers; the Caddyfile is what Caddy loads when that is
  * lost or unreadable, and without the wrappers :443 and :80 would not answer the proxy devices' PROXY headers until
  * the health monitor's next check turned them off. The file is replaced with the deploy's Caddyfile
@@ -116,7 +127,7 @@ const runtimeIO: ContainerCaddyfileIO = {
 export async function ensureContainerCaddyfile(io: ContainerCaddyfileIO = runtimeIO): Promise<boolean> {
   if (!await io.exists()) return false;
   const current = await io.read();
-  if (current !== null && caddyfileReadsClientAddresses(current)) return false;
+  if (current !== null && caddyfileReadsClientAddresses(current) && !caddyfileAsksInternalPermission(current)) return false;
   const { adminAddress, controlIP } = await io.addresses();
   if (!controlIP) throw new Error('The Control Panel has no static address; the Caddyfile was left as it is');
   await io.write(controlPanelCaddyfile(adminAddress, controlIP));

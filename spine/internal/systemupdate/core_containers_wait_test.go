@@ -25,7 +25,7 @@ func shortSettledHealthWait(t *testing.T, wait time.Duration) {
 	t.Cleanup(func() { coreSettledHealthWait, coreSettledHealthPoll = oldWait, oldPoll })
 }
 
-// bootingBox is the box of 2026-11-19 (bykapc 360): a promotion of the installed build (verify-members, then
+// bootingBox is a test box of 2026-11-19: a promotion of the installed build (verify-members, then
 // authenticated-health) requested through the real native runtime while Incus is still starting the core
 // containers. running answers what Incus says about them; the children are simulated and succeed.
 type bootingBox struct {

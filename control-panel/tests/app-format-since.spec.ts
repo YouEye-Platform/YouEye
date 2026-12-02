@@ -25,6 +25,32 @@ const EXAMPLES: Record<string, { manifest: Record<string, unknown>; setups?: Rec
       sidecars: [{ name: 'worker', image: `ghcr.io/example/worker${PIN}`, data: ['/cache', { path: '/data', from: 'main' }] }],
     }),
   },
+  'app:lan': { manifest: appDocument({ lan: { reason: 'Finds devices on your network', discovery: ['mdns'] } }) },
+  'app:usb': { manifest: appDocument({ usb: [{ name: 'zigbee', kind: 'serial', label: 'Zigbee stick', path: '/dev/ttyUSB0' }] }) },
+  'app:sidecars[].usb': {
+    manifest: appDocument({ sidecars: [{ name: 'radio', image: `ghcr.io/example/radio${PIN}`, usb: [{ name: 'sdr', kind: 'raw', label: 'Radio' }] }] }),
+  },
+  'app:ports': { manifest: appDocument({ ports: [{ name: 'peers', protocol: 'both', container: 6881, host: 6881 }] }) },
+  'app:sidecars[].ports': {
+    manifest: appDocument({ sidecars: [{ name: 'broker', image: `ghcr.io/example/broker${PIN}`, ports: [{ name: 'mqtt', protocol: 'tcp', container: 1883, host: 1883 }] }] }),
+  },
+  'app:health.tcp': {
+    manifest: appDocument({ port: undefined, health: { tcp: 64738 }, ports: [{ name: 'voice', protocol: 'both', container: 64738, host: 64738 }] }),
+  },
+  'app:listing.web_page': {
+    manifest: appDocument({ port: undefined, health: undefined, ports: [{ name: 'voice', protocol: 'both', container: 64738, host: 64738 }],
+      listing: { description: 'Voice chat', category: 'social', icon: 'mic', web_page: false } }),
+  },
+  'app:listing.how_to_connect': {
+    manifest: appDocument({ listing: { description: 'Demo app', category: 'utilities', icon: 'box', how_to_connect: 'Open the app on your phone.' } }),
+  },
+  'app:exec': {
+    manifest: appDocument({
+      sidecars: [{ name: 'nod-workspace', image: `ghcr.io/example/workspace${PIN}` }],
+      exec: ['nod-workspace'],
+    }),
+  },
+  'app:inputs': { manifest: appDocument({ inputs: { api_key: { label: 'API key', secret: true, required: true } }, env: { KEY: '${input.api_key}' } }) },
   'app:source.package': {
     manifest: appDocument({ image: undefined, source: { node: '24', package: {
       url: 'https://github.com/YouEye-Platform/Notes/releases/download/v0.6.4/standalone.tar', sha256: 'b'.repeat(64), size: 1000,
@@ -126,7 +152,10 @@ test('the walker reads only keys of objects, through lists', () => {
 test('a variable newer than the first format needs its YouEye version, like a field', async () => {
   const { VARIABLES_SINCE } = await import('../src/lib/market/app-format/since');
   const { findVariable } = await import('../src/lib/market/app-format/variables');
-  assert.deepEqual(VARIABLES_SINCE, [{ variable: 'app.network_cidr', since: '0.6.15' }]);
+  assert.deepEqual(VARIABLES_SINCE, [
+    { variable: 'app.network_cidr', since: '0.6.15' },
+    { variable: 'exec.docker_host', since: '0.6.21' },
+  ]);
   for (const row of VARIABLES_SINCE) assert.ok(findVariable(row.variable), row.variable);
   const example = { manifest: appDocument({ env: { ND_REVERSEPROXYWHITELIST: '${app.network_cidr}' } }) };
   assert.deepEqual(requiresProblems(parse(example), OLDEST_MARKET_READER), [
@@ -184,6 +213,6 @@ test('the app network variable is the lease of the app; without a lease a templa
       /Unresolved variable: \$\{app\.network_cidr\}: the app network lease was not found/);
   }
   const reconfigure = readFileSync('src/lib/reconfigure/index.ts', 'utf8');
-  assert.match(reconfigure, /lease\?\.cidr \|\| undefined, \(\) => undefined\)/);
+  assert.match(reconfigure, /getAppNetworkLease\(meta\.appId\)\)\.catch\(\(\) => null\);\n\s+const networkCidr = lease\?\.cidr \|\| undefined;/);
   assert.match(reconfigure, /\.\.\.\(networkCidr \? \{ network_cidr: networkCidr \} : \{\}\)/);
 });

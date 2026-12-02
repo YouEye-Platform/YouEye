@@ -51,11 +51,11 @@ test("production-compiled Title Studio and Sticker Machine render with real Reac
       },
     }],
   });
-  const module = new Module(import.meta.filename);
-  module.filename = import.meta.filename;
-  module.paths = require.resolve.paths("react");
-  module._compile(result.outputFiles[0].text, import.meta.filename);
-  const html = module.exports.render();
+  const mod = new Module(import.meta.filename);
+  mod.filename = import.meta.filename;
+  mod.paths = require.resolve.paths("react");
+  mod._compile(result.outputFiles[0].text, import.meta.filename);
+  const html = mod.exports.render();
   assert.ok(compiledFiles.some((file) => file.endsWith("/StickerMachine.tsx")));
   assert.match(html, /Make a name for yourself/);
   assert.match(html, /STICKER MACHINE/);

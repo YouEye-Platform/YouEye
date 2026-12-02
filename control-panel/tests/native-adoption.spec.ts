@@ -1,4 +1,4 @@
-// YE-210: the update check compares a native app's record with its market's manifest before it takes any lock. An
+// The update check compares a native app's record with its market's manifest before it takes any lock. An
 // app that is up to date takes no lock, so it never waits behind a user's operation and never announces one (the
 // reconcile queue is not re-run, the route guard never sees it held); a changed one takes the locks as before.
 import assert from 'node:assert/strict';
@@ -99,7 +99,7 @@ test('a manifest the record already took while the check waited for the locks is
   assert.deepEqual(calls, ['plan wiki free', 'plan wiki held']);
 }));
 
-test('an app that stops being eligible while the check waits for the locks is not adopted (YE-218)', () => withStore(async (store) => {
+test('an app that stops being eligible while the check waits for the locks is not adopted', () => withStore(async (store) => {
   const apps: Record<string, { recorded: string; market: string; native?: boolean }> = { wiki: { recorded: 'b', market: 'c' } };
   const { deps, calls } = fixture(apps, store);
   const locked = deps.locked;
@@ -139,13 +139,13 @@ test('the update check wires the real plan outside the locks and the exclusion, 
   assert.match(body, /adoptChangedNativeManifests\(\{/);
   assert.match(body, /plan: nativeAdoptionPlan,/);
   assert.match(body, /locked: \(appId, work\) => oneUpdateAtATime\(\(\) => withAppLifecycle\(appId, \(\) => withAppNetworkOperationLock\(appId, 'update', work\)\)\)/);
-  // The plan itself takes no lock (YE-210) and still compares the digests (YE-194).
+  // The plan itself takes no lock and still compares the digests.
   const plan = source.slice(source.indexOf('async function nativeAdoptionPlan'), source.indexOf('/** The last adoption tried per app'));
   assert.doesNotMatch(plan, /withAppLifecycle|withAppNetworkOperationLock|oneUpdateAtATime/);
   assert.match(plan, /nativeManifestChanged\(before, resolved\.reference\.digest\)/);
 });
 
-test('YE-212: a manifest the box cannot honour yet (needs-youeye, older-version) is reported and left; the record stays', () => withStore(async (store) => {
+test('a manifest the box cannot honour yet (needs-youeye, older-version) is reported and left; the record stays', () => withStore(async (store) => {
   const apps = { notes: { recorded: 'a', market: 'b' }, wiki: { recorded: 'c', market: 'd' } };
   const { deps, calls } = fixture(apps, store);
   let platform = '0.6.20';
@@ -168,7 +168,7 @@ test('YE-212: a manifest the box cannot honour yet (needs-youeye, older-version)
   assert.equal(apps.notes.recorded, 'b');
 }));
 
-test('YE-212: the real pass remembers a refusal (but a stopped app\'s) until the record, the market or the box\'s YouEye version changes', () => {
+test('the real pass remembers a refusal (but a stopped app\'s) until the record, the market or the box\'s YouEye version changes', () => {
   const source = readFileSync(path.join(__dirname, '../src/lib/market/updater.ts'), 'utf8');
   const body = source.slice(source.indexOf('export async function adoptNativeMarketManifests'), source.indexOf('async function nativeAdoptionPlan'));
   // needs-youeye and older-version are remembered like contract-differs; the attempt names the box's YouEye version,

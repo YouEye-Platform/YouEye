@@ -1,12 +1,13 @@
 import { getUserTranslator } from "@/i18n/user-translator";
 import { NextRequest, NextResponse } from "next/server";
-import { getBridgeToken } from "@/lib/admin/bridge-client";
+import { verifyBridgeToken } from "@/lib/admin/bridge-client";
 import { ensureBridgeUser, hasCompletedOnboarding, updateUserProfile } from "@/lib/db/queries/users";
 import { getTimelineCollection, setTimelineCollection, TimelineCollectionError } from "@/lib/db/queries/timeline-collection";
 import { getUserSettings, getSystemLanguage } from "@/lib/db/queries/settings";
 import { listThemes, createTheme, getUserActiveTheme, setUserActiveTheme, getDefaultTheme } from "@/lib/db/queries/themes";
 import { generateCSSVariables } from "@/lib/themes/css-generator";
 import { getUserAppsWithConfig, updateAppBranding, updateAppConfig, updateDrawerSections, updateUserAppBranding } from "@/lib/db/queries/apps";
+import { connectPageUrl, opensConnectPage } from "@/lib/apps/connect";
 import { hasSettingsPanel } from "@/lib/surfaces/normalize";
 import { getDrawerPrefs, saveDrawerPrefs, saveUserWordartOverride, getUserWordartOverride, deleteUserWordartOverride } from "@/lib/db/queries/settings";
 import { getBranding } from "@/lib/db/queries/branding";
@@ -22,9 +23,7 @@ import { resolveTitle } from "@youeye/branding/appearance";
 import { locales as SUPPORTED_LOCALES, resolvePreferredLocale } from "@/i18n/config";
 
 function validateToken(request: NextRequest): boolean {
-  const provided = request.headers.get("X-UI-Bridge-Token");
-  const expected = getBridgeToken();
-  return !!provided && expected !== null && provided === expected;
+  return verifyBridgeToken(request);
 }
 
 async function getBridgeUser(request: NextRequest) {
@@ -185,7 +184,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
           order: a.displayOrder,
           section_id: a.sectionId,
           status: a.status,
-          url: buildAppUrl(a.subdomain, a.containerUrl, a.id, host, a.ssoEntryUrl, proto),
+          url: opensConnectPage(a.manifest) ? connectPageUrl(a.id, `${proto}://${host.replace(/:\d+$/, "")}`) : buildAppUrl(a.subdomain, a.containerUrl, a.id, host, a.ssoEntryUrl, proto),
           subdomain: a.subdomain ?? null,
           containerUrl: a.containerUrl ?? null,
           hasSettingsPanel: hasSettingsPanel(a.manifest),
@@ -285,7 +284,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
         section_id: a.sectionId,
         folder_id: a.folderId,
         status: a.status,
-        url: buildAppUrl(a.subdomain, a.containerUrl, a.id, host, a.ssoEntryUrl, proto),
+        url: opensConnectPage(a.manifest) ? connectPageUrl(a.id, `${proto}://${host.replace(/:\d+$/, "")}`) : buildAppUrl(a.subdomain, a.containerUrl, a.id, host, a.ssoEntryUrl, proto),
         subdomain: a.subdomain ?? null,
         containerUrl: a.containerUrl ?? null,
         hasSettingsPanel: hasSettingsPanel(a.manifest),

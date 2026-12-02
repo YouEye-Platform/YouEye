@@ -12,10 +12,10 @@ export interface MarketPreviewData {
   publisher: string;
   /** Only an https address. */
   homepage?: string;
-  /** Its apps (the count `youeye market list` shows), native ones included; `native` says how many are native apps (YE-142). */
+  /** Its apps (the count `youeye market list` shows), native ones included; `native` says how many are native apps. */
   apps: number;
   apps_with_setup: number;
-  /** How many of its apps are native apps (they join the dashboard; any market may offer them, YE-142). */
+  /** How many of its apps are native apps (they join the dashboard; any market may offer them). */
   native?: number;
   /** The id of the source this box already has for this address, or null. */
   already_added: string | null;

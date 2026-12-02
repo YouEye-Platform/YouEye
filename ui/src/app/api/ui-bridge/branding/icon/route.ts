@@ -8,16 +8,13 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
-import { getBridgeToken } from "@/lib/admin/bridge-client";
+import { verifyBridgeToken } from "@/lib/admin/bridge-client";
 import { getBranding, updateBranding } from "@/lib/db/queries/branding";
 import { renderIconPNGs } from "@/lib/icon-renderer";
 import type { IconConfig } from "@/lib/icon-config";
 
 function validateToken(request: NextRequest): boolean {
-  const provided = request.headers.get("X-UI-Bridge-Token");
-  if (!provided) return false;
-  const expected = getBridgeToken();
-  return expected !== null && provided === expected;
+  return verifyBridgeToken(request);
 }
 
 export async function POST(request: NextRequest) {

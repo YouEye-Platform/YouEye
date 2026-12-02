@@ -1,7 +1,9 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -9,6 +11,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/youeye-platform/YouEye/spine/internal/api"
+	"github.com/youeye-platform/YouEye/spine/internal/logging"
+	"github.com/youeye-platform/YouEye/spine/internal/supportreport"
 )
 
 var apiCmd = &cobra.Command{
@@ -67,7 +71,7 @@ func startAPIServer() error {
 	// Write PID file
 	pidFile := socketDir + "/youeye.pid"
 	if err := os.WriteFile(pidFile, []byte(fmt.Sprintf("%d", os.Getpid())), 0644); err != nil {
-		fmt.Printf("Warning: could not write PID file: %v\n", err)
+		fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: could not write PID file: %v\n", err)
 	}
 
 	// Handle shutdown
@@ -93,6 +97,7 @@ func startAPIServer() error {
 	server := api.NewServer(Version, cfg)
 	server.SetSourceTree(SourceTree)
 	server.SetCoreUpdateOperations(coreAPIOperations{})
+	server.SetSupportReport(func(ctx context.Context) (*supportreport.Report, error) { return buildSupportReport(ctx, "api") })
 	return server.ListenAndServe()
 }
 

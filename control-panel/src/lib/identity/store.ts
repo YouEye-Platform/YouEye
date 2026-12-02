@@ -1250,7 +1250,7 @@ export async function rotateOAuthSigningKey(oldPem: string, newPem: string, oldK
  * User, group and password writes take the identity gate only, and wait for it (up to 30 s) instead of failing at
  * once. They need no app's lock: the admission triggers apply the change to every affected app in the same
  * transaction (revision bump, grant revocation), and app updates no longer fingerprint the user list. Taking every
- * app's lock made one stuck app update block all user management (Plan 9 item 15).
+ * app's lock made one stuck app update block all user management.
  */
 export async function withIdentityLifecycle<T>(work: () => Promise<T>): Promise<T> {
   await ensureIdentitySchema();

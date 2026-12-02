@@ -11,8 +11,7 @@ for (const locale of ["en", "ru", "es", "de", "fr"]) {
     const messages = JSON.parse(readFileSync(new URL(`../messages/${locale}.json`, import.meta.url), "utf8"));
     const html = renderToStaticMarkup(createElement(NextIntlClientProvider, {
       locale, messages, timeZone: "UTC", now: new Date("2026-01-01T00:00:00Z"),
-      children: createElement(LanguageClient),
-    }));
+    }, createElement(LanguageClient)));
     assert.ok(html.includes(messages.languageSettings.personal));
     assert.ok(html.includes(messages.settingsYou.language.timezone));
     assert.ok(html.includes(messages.settingsYou.language.region));

@@ -87,7 +87,7 @@ test('actual store SQL preserves grants, enforces administration and restores im
     await ensureClient({ clientId: 'youeye-ui', clientSecret: '', name: 'UI', scopes: ['openid'], redirectUris: [] });
     assert.equal((await evaluateClientAdmission('youeye-ui', household)).allowed, true, 'fresh core client preserves platform access');
     await ensureClient({ clientId: 'client-a', clientSecret: '', name: 'App A', scopes: ['openid'], redirectUris: [] });
-    // "Only me" at install (a new install defaults to the household since YE-232): the grants below start from owner-only.
+    // "Only me" at install (a new install defaults to the household since 0.6.20): the grants below start from owner-only.
     const first = await ensureAppAdmission({ appId: 'app-a', clientId: 'client-a', mode: 'owner',
       routes: [{ host: 'a.example.test' }] });
     assert.equal(first.ownerId, owner);

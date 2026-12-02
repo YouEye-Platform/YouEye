@@ -6,7 +6,7 @@ import ts from 'typescript';
 import { OFFICIAL_RELEASE_REPOSITORY, isSameRepository, repositoryAddress } from '../src/lib/releases/release-source';
 import { englishInterfaceSource } from './helpers/localized-source.mjs';
 
-// YE-130: Settings → System can switch the repository the box follows (owner, 2026-11-23). Spine checks the target
+// Settings → System can switch the repository the box follows (owner, 2026-11-23). Spine checks the target
 // (systemupdate.SetReleaseSource); the route lets only admins ask, and the form suggests no host but the official one.
 const root = process.env.CONTROL_PANEL_ROOT || join(import.meta.dirname, '..');
 

@@ -10,6 +10,7 @@ import {
   CRASH_LOOP_CLEAR_MS, USERS_FIRST_MS, createAppReconciler, type ReconcileEvent,
 } from '../src/lib/apps/app-reconciler';
 import { FIRST_DELAY_MS, jitteredDelay, startJitteredLoop } from '../src/lib/health/jittered-timer';
+import { INTENDED_RESTART_GRACE_MS, isIntendedRestart, withIntendedRestart } from '../src/lib/apps/intended-restarts';
 import { AppUpdateJournalStore } from '../src/lib/market/update-journal';
 import {
   isAppHeld, isAppHeldByCaller, isUserOperationWaiting, setAppOperationListener, withAppLifecycle,
@@ -116,6 +117,7 @@ function box() {
       world.restarts.push(clock.t);
       return { started, restarted: 'app-memos' };
     },
+    intendedRestart: appId => isIntendedRestart(appId, clock.now()),
     report: event => { world.events.push(event); },
   });
   /** What a watchdog tick does for this app. */
@@ -178,8 +180,11 @@ function prober(f: ReturnType<typeof box>, options: { httpMs?: number; httpOk?: 
         async execShell() { return { exitCode: 0, stdout: '' }; },
       };
       if (id.endsWith('health/issues')) return { async observeIssue() {}, async resolveIssue() {} };
+      // Apps with no web page are checked by a TCP connect (app-ports spec); this app has an HTTP check.
+      if (id === './health') return { tcpAccepts: async () => assert.fail('an app with an HTTP check is not checked by TCP') };
       if (id.endsWith('container-maintenance')) return { isContainerMaintenanceActive: () => false };
       if (id.endsWith('storage')) return { inspectAppStorage: async () => ({ available: true }) };
+      if (id.endsWith('intended-restarts')) return { isIntendedRestart: (appId: string) => isIntendedRestart(appId, f.clock.now()) };
       throw new Error(`Unexpected dependency ${id}`);
     },
   });
@@ -206,6 +211,51 @@ test('prober and watchdog in step, the probe running while the container stops: 
   assert.deepEqual(f.events.filter(event => event.type === 'retry'), [], 'never busy');
   await probing;
   assert.equal(p.calls.lifecycle, 0, 'the prober never takes the lifecycle lock');
+});
+
+test('three setup restarts in a row are no crash loop: no failure, no automatic start or restart, no pause', async () => {
+  // A bundle wires three connections; each connect file ends with `restart: main`. While each runs, the prober sees
+  // the main container stopped (L1) and the watchdog sees it Stopped.
+  const setupRestarts = async (f: ReturnType<typeof box>, p: ReturnType<typeof prober>, intended: boolean) => {
+    for (let i = 0; i < 3; i++) {
+      const restart = async () => {
+        f.containers.set('app-memos', 'Stopped');
+        const [result] = await p.probe();
+        f.watchdogTick();
+        await f.clock.advance(20_000);
+        f.containers.set('app-memos', 'Running');
+        return result;
+      };
+      const result = intended ? await withIntendedRestart('memos', restart, f.clock.now) : await restart();
+      if (intended) assert.equal(result.detail, 'Busy with another operation on this app');
+      await f.clock.advance(10_000);
+    }
+  };
+  try {
+    const f = box();
+    const p = prober(f);
+    f.clock.t = 60_000;
+    await setupRestarts(f, p, true);
+    assert.deepEqual(p.calls.requests, [], 'the prober asks for no restart');
+    assert.deepEqual(f.starts, [], 'the reconciler starts nothing');
+    assert.deepEqual(f.restarts, []);
+    assert.equal(f.events.filter(event => event.type === 'crash-loop').length, 0, 'no "keeps crashing", no pause');
+
+    // After the grace the app is watched as before: a crash is started again.
+    await f.clock.advance(INTENDED_RESTART_GRACE_MS);
+    f.containers.set('app-memos', 'Stopped');
+    f.watchdogTick();
+    await f.clock.advance(0);
+    assert.equal(f.containers.get('app-memos'), 'Running');
+    assert.equal(f.starts.length, 1);
+
+    // The same three restarts unmarked (before): each is an automatic start, and the third pauses the app.
+    const before = box();
+    await setupRestarts(before, prober(before), false);
+    assert.equal(before.events.filter(event => event.type === 'crash-loop').length, 1);
+  } finally {
+    isIntendedRestart('memos', Number.MAX_SAFE_INTEGER); // forgets the mark for the tests after
+  }
 });
 
 test('the prober never takes the lock, never changes a container, and hands a restart to the queue', async () => {

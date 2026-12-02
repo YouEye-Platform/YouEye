@@ -353,7 +353,7 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true }: Cont
     window.location.href = "/";
   }
 
-  // E4 (D14-revised): direct Light/Dark/Auto setter for the segmented control.
+  // Direct Light/Dark/Auto setter for the segmented control.
   function applyTheme(mode: ThemeMode) {
     if (!hasUserContext) return;
     setConfig((current) => ({ ...(current ?? {}), theme: { ...(current?.theme ?? {}), mode } }));
@@ -465,7 +465,7 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true }: Cont
                 </Avatar>
               </button>
             </DropdownMenuTrigger>
-            {/* E4 (D14-revised) — the same toned-down account panel mirrored from the UI:
+            {/* The same toned-down account panel mirrored from the UI:
                 email, big avatar (no pencil-edit), greeting, grouped Timeline/Settings/Theme, Sign out.
                 No "Manage your account" pill and no Privacy · About footer. */}
             <DropdownMenuContent

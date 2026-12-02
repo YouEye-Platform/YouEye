@@ -424,8 +424,21 @@ func TestCoreInstallerFreezesChannelSelectionAndExactAnswerBytes(t *testing.T) {
 	}
 	wrong := bundle
 	wrong.ManifestSHA256 = strings.Repeat("e", 64)
-	if _, err := prepareCoreInstallInput(t.Context(), saved, wrong, nil, true); err == nil {
+	// Media of another build is refused before any disk change, and the
+	// message names both builds and the fix.
+	_, err = prepareCoreInstallInput(t.Context(), saved, wrong, nil, true)
+	if err == nil {
 		t.Fatal("foreign media accepted")
+	}
+	if want := "This ISO holds YouEye 0.6.0-dev.7; the selected release is YouEye " + testFixtureVersion + ", another build. Nothing on the drive was changed."; !strings.HasPrefix(err.Error(), want) {
+		t.Fatalf("exact-selection mismatch = %q, want prefix %q", err, want)
+	}
+	_, err = prepareCoreInstallInput(t.Context(), input, wrong, hosts.Client, true)
+	if err == nil {
+		t.Fatal("foreign media accepted from the channel")
+	}
+	if want := "This ISO holds YouEye 0.6.0-dev.7; the Dev channel of " + testForgeRepository + " offers YouEye " + testFixtureVersion + ", another build. Nothing on the drive was changed. Turn off, start the installer again and choose the channel this ISO came from (for a build named like this one, usually Dev), or download the Dev ISO."; err.Error() != want {
+		t.Fatalf("channel mismatch = %q, want %q", err, want)
 	}
 	// The image's seed Spine may differ from the release's Spine: first boot
 	// adopts the release's Spine onto State.
@@ -541,15 +554,16 @@ func TestCoreInstallBundleIsBoundByDigest(t *testing.T) {
 		if err := bindCoreInstallBundle(release, bundle); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
+		var mismatch *coreMediaMismatchError
 		other := bundle
 		other.ManifestSHA256 = strings.Repeat("e", 64)
-		if err := bindCoreInstallBundle(release, other); err == nil {
-			t.Fatalf("%s: another bundle manifest was accepted", name)
+		if err := bindCoreInstallBundle(release, other); !errors.As(err, &mismatch) {
+			t.Fatalf("%s: another bundle manifest was not refused as other media: %v", name, err)
 		}
 		other = bundle
 		other.Manifest.SourceTree = strings.Repeat("9", 40)
-		if err := bindCoreInstallBundle(release, other); err == nil {
-			t.Fatalf("%s: a bundle of another tree was accepted", name)
+		if err := bindCoreInstallBundle(release, other); !errors.As(err, &mismatch) {
+			t.Fatalf("%s: a bundle of another tree was not refused as other media: %v", name, err)
 		}
 		other = bundle
 		other.Assets = map[string]verifiedApplianceAsset{"system-root": {Manifest: applianceManifestAsset{SHA256: strings.Repeat("e", 64), SizeBytes: root.Artifact.SizeBytes}}}

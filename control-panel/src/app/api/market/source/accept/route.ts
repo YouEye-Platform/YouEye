@@ -7,6 +7,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminCsrf } from '@/lib/auth/rbac';
 import { clearCatalogCache } from '@/lib/market/catalog';
 import { acceptMarketSource } from '@/lib/market/source';
+import { who, safeUrl } from "@/lib/log";
 
 export const dynamic = 'force-dynamic';
 
@@ -21,7 +22,7 @@ export async function POST(request: NextRequest) {
   try {
     const source = await acceptMarketSource(id);
     clearCatalogCache();
-    console.log(`[Market] Source ${source.id} (${source.url}) accepted by ${auth.session.username}`);
+    console.log(`[Market] Source ${source.id} (${safeUrl(source.url)}) accepted by ${who(auth.session.username)}`);
     return NextResponse.json({ status: 'ok', source });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to accept Market source';

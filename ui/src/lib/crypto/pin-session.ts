@@ -12,6 +12,7 @@ import { db, ensureSchema } from "@/db";
 import { userEncryptionKeys, pinSessions } from "@/db/schema";
 import { eq, and, gt } from "drizzle-orm";
 import { cookies } from "next/headers";
+import { secureCookieForCurrentRequest } from "@/lib/auth/secure-cookie";
 import {
   deriveKey,
   hashKey,
@@ -161,7 +162,7 @@ async function startPINSession(
 
   // Store session key in HTTP-only cookie
   const cookieStore = await cookies();
-  const useSecure = process.env.SECURE_COOKIES !== "false";
+  const useSecure = await secureCookieForCurrentRequest();
 
   cookieStore.set(PIN_SESSION_COOKIE, `${session.id}:${uint8ToBase64(sessionKey)}`, {
     httpOnly: true,

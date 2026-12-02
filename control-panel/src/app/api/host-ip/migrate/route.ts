@@ -23,6 +23,7 @@
 
 import { access } from 'node:fs/promises';
 import { NextRequest } from 'next/server';
+import { secretEquals } from '@/lib/auth/secret-equals';
 import { settingsService } from '@/lib/settings';
 import { setDomainDNS, setIdentityHostDNS } from '@/lib/apps/pihole-api';
 import { getIdentityIssuerOrigin } from '@/lib/identity/config';
@@ -68,7 +69,7 @@ export async function POST(request: NextRequest) {
   // ─── Auth ───────────────────────────────────────────────
   const secret = request.headers.get('X-Deploy-Secret');
   const expectedSecret = process.env.TEST_ADMIN_SECRET;
-  if (!expectedSecret || secret !== expectedSecret) {
+  if (!secretEquals(secret, expectedSecret)) {
     return new Response(JSON.stringify({ error: 'Unauthorized' }), {
       status: 401,
       headers: { 'Content-Type': 'application/json' },

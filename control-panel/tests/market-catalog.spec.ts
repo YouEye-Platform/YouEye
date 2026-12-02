@@ -26,7 +26,7 @@ test('an app is listed from its bundle, with pictures on this box and the record
     sequence: 1795000000, commit: '60f999c4',
     apps: [{ id: 'trek', version: '5.1.4', setups: { 'install.yaml': SETUP }, pictures: { 'icon.svg': ICON, 'screenshots/a.webp': SHOT } }, { id: 'plain' },
       { id: 'notes', native: true, version: '0.6.4', changes: { proxy: [{ host: '*.wikipedia.org', paths: ['/w/*'] }] } }],
-    // An index from before 0.6.20 named native apps of the channel; that list is ignored now (YE-142).
+    // An index from before 0.6.20 named native apps of the channel; that list is ignored now.
     legacyNative: ['wiki'], bundles: [{ id: 'pair', members: ['trek', 'plain'] }],
   });
   const world = marketWorld({ [OFFICIAL]: built.files }, { boxVersion: '0.6.20' });
@@ -175,6 +175,29 @@ test('an app that needs a newer YouEye, or is of an unknown kind, is listed and 
   assert.equal((await unknown.catalog.resolveCatalogApp('fine')).manifest.version, '1.0.0');
 }));
 
+test('the catalog passes on each app\'s popularity from its index entry; a value it cannot use is left out, never the app', withMarketState(async () => {
+  const built = buildFixtureMarket({
+    sequence: 1795000000,
+    apps: [
+      { id: 'liked', entry: { popularity: { score: 0.8, trend: 0.6, stars: 93000, forge: 'github', stars_90d: 1200, pulls: 810000000, pulls_source: 'dockerhub', last_release: '2026-11-29' } } },
+      { id: 'future', entry: { requires: { youeye: '>=0.7.0' }, popularity: { score: 0.4, archived: true } } },
+      { id: 'odd', entry: { popularity: { score: 'high' } } },
+      { id: 'plain' },
+    ],
+  });
+  const world = marketWorld({ [OFFICIAL]: built.files }, { boxVersion: '0.6.21' });
+  const warnings: unknown[] = [];
+  const apps = await world.catalog.fetchAvailableApps((warning: unknown) => warnings.push(warning));
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(apps.map((app: any) => [app.id, app.popularity]), [
+    ['future', { score: 0.4, archived: true }],
+    ['liked', { score: 0.8, trend: 0.6, stars: 93000, forge: 'github', starsGained90d: 1200, pulls: 810000000, pullsSource: 'dockerhub', lastRelease: '2026-11-29' }],
+    ['odd', undefined],
+    ['plain', undefined],
+  ]);
+  assert.equal(apps.find((app: any) => app.id === 'future').installBlocked.code, 'requires-newer-youeye', 'listed from its entry alone, popularity included');
+}));
+
 test('the install route refuses an app that needs a newer YouEye, with the reason and the version', withMarketState(async () => {
   const built = buildFixtureMarket({ sequence: 1795000000, apps: [{ id: 'future', entry: { requires: { youeye: '>=0.6.12' } }, bundle: { layout: 2 } }, { id: 'fine' }] });
   const world = marketWorld({ [OFFICIAL]: built.files });
@@ -268,7 +291,7 @@ test('a source that cannot be read is reported with the reason and does not hide
   assert.deepEqual((await world.catalog.fetchCategories()).map((category: any) => category.id), ['utilities']);
 }));
 
-test('native apps come from any market: a custom one lists and resolves them; kind and package must match (YE-142)', withMarketState(async (directory) => {
+test('native apps come from any market: a custom one lists and resolves them; kind and package must match', withMarketState(async (directory) => {
   const CUSTOM = 'https://markets.example.org/canvas/';
   const official = buildFixtureMarket({ sequence: 1795000000, apps: [{ id: 'notes', native: true, version: '0.6.4' }] });
   const custom = buildFixtureMarket({ sequence: 1795000000, apps: [

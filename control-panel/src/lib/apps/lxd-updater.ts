@@ -91,7 +91,7 @@ async function updateLXDAppUnderLifecycle(appDef: AppDefinition, emit: EventEmit
     return;
   }
   acceptProductSequence(before.floors, selected, installed);
-  // Only a newer build is an update (YE-139, as pointerUpdateState offers it): the installed build under another
+  // Only a newer build is an update (as pointerUpdateState offers it): the installed build under another
   // release name keeps its name. acceptProductSequence above refused an older build and other contents under its key.
   if (installed && compareReleases(selected.release, installed.release) === 0) {
     emit({ stage: 'completed', message: `${appDef.displayName} is already up to date (${installed.release.version})`, progress: 100 });
@@ -99,7 +99,7 @@ async function updateLXDAppUnderLifecycle(appDef: AppDefinition, emit: EventEmit
   }
   // Without a recorded release (an older provenance record), the build is ordered as pointerUpdateState orders it
   // (compareToInstalledNative): the same package is the same build, nothing to install, and the name it was installed
-  // with stays; an older build, or one the box can't order, is refused (YE-141).
+  // with stays; an older build, or one the box can't order, is refused.
   if (!installed) {
     const legacy = await getCoreProvenance('app:pointer');
     if (legacy) {

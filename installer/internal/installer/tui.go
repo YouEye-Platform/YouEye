@@ -2,6 +2,7 @@ package installer
 
 import (
 	"fmt"
+	"io"
 	"os"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -14,8 +15,10 @@ type rootModel struct {
 	height    int
 }
 
-func newRootModel(opts CLIOptions) rootModel {
-	return rootModel{installer: NewWithOptions(opts)}
+func newRootModel(opts CLIOptions, live *liveSession) rootModel {
+	installer := NewWithOptions(opts)
+	installer.live = live
+	return rootModel{installer: installer}
 }
 
 func (m rootModel) Init() tea.Cmd {
@@ -45,9 +48,15 @@ func (m rootModel) View() string {
 
 // RunInstallerMedia launches the interactive installer from booted installer media. It takes over the terminal
 // and returns when the user exits.
+//
+// On the live ISO (live_power.go) it locks itself in memory, watches the USB
+// stick, and turns the machine off itself when the owner leaves it.
 func RunInstallerMedia(opts CLIOptions) error {
+	// Its messages would draw over the screens, which own the terminal.
+	live := newLiveSession(io.Discard)
+	live.start()
 	p := tea.NewProgram(
-		newRootModel(opts),
+		newRootModel(opts, live),
 		tea.WithAltScreen(),
 		tea.WithMouseAllMotion(),
 	)
@@ -55,5 +64,6 @@ func RunInstallerMedia(opts CLIOptions) error {
 		fmt.Fprintf(os.Stderr, "installer error: %v\n", err)
 		return err
 	}
+	live.turnOff("")
 	return nil
 }

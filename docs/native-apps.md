@@ -1,7 +1,7 @@
 # Native apps
 
 Native apps are Next.js servers that run in an Incus system container and use the platform directly (dashboard
-widgets, notifications, the UI gateway). Since 0.6.20 they are ordinary Market apps (YE-142): listed, versioned and
+widgets, notifications, the UI gateway). Since 0.6.20 they are ordinary Market apps: listed, versioned and
 updated through a market like container apps, and anyone can make one from YouEye-Canvas and offer it in any market.
 The six below are YouEye's reference apps. Container apps from the Market are described in
 [market.md](market.md); the manifest format both use is in [app-manifest.md](app-manifest.md).
@@ -67,7 +67,7 @@ Other native-app fields, all in [app-manifest.md](app-manifest.md):
   on the app; placements `dashboard`, `timeline`, `notification-center`, `app-settings`, `app-detail`. The dashboard
   embeds a widget or notification surface at its `embed` path on the app's own address, which the dashboard's server
   builds (`app_url` in `GET /api/v1/apps/surfaces` and in each `surface` of `GET /api/v1/notifications`):
-  `https://<the app's subdomain>.<the host the dashboard is on>` (`ui/src/lib/surfaces/app-url.ts`, YE-151). Without
+  `https://<the app's subdomain>.<the host the dashboard is on>` (`ui/src/lib/surfaces/app-url.ts`). Without
   one (an app with no subdomain, the dashboard opened by IP address) a notification shows its standard row.
 - `capabilities:` `widgets`, `settings_panel`, `notifications` (`true` | `push`), `info_cards`, `events`.
 - `proxy:` outside HTTPS hosts the app may call through the UI gateway (Wiki: `*.wikipedia.org`; Weather:
@@ -92,7 +92,11 @@ fails.
   and the health checks reach it on its network). Releases before 0.6.20 added a `port<N>` device listening on
   `tcp:0.0.0.0:<N>` of the box when the port was free; the CP removes that exact device from app instances at each
   start, under the app's lifecycle lock (an app busy with an operation keeps it until the next start;
-  `removeAppHostPorts` in `lib/infrastructure/security-posture.ts`, YE-189).
+  `removeAppHostPorts` in `lib/infrastructure/security-posture.ts`). Before 2026-09 the routing table's
+  "LAN port" toggle could add a `lan-web` proxy (no `bind`, `tcp:0.0.0.0:<any port>`) to `youeye-control` and the
+  infrastructure containers (Pi-hole above all); the CP removes it from every `youeye-*` container at each start
+  (`removePlatformLanPorts`; `port3000` on 127.0.0.1 and Caddy's own listeners stay), and from app instances
+  with the host port above. A `lan-web` on 127.0.0.1 or with `bind: instance` is left alone.
 - **Credential probe.** After install the CP runs a small Node script inside the container that calls
   `$YOUEYE_GATEWAY/credential-probe` with the app's token. If that fails, the app is left stopped with its
   credential pending until the credentials are reconciled in the Market.
@@ -123,7 +127,7 @@ Gateway routes (`ui/src/app/api/apps/v1/`):
 |---|---|
 | `GET platform` | `version`, `domain`, `locale`, `timezone`, `site_name`, `container_domain` |
 | `GET credential-probe` | `{ ok, appId }` when the token is valid (used by the CP's probe) |
-| `* internet?url=<https-url>` | calls an outside host declared in the app's `proxy:`. Needs `X-YouEye-User` and the user's grant for that host; the host must resolve to public addresses only; redirects must stay on the same declared host |
+| `* internet?url=<https-url>` | calls an outside host declared in the app's `proxy:`. Needs `X-YouEye-User` and the user's grant for that host; see [The internet proxy](#the-internet-proxy) |
 | `* proxy/<targetAppId>/<path>` | calls a connected app. Needs `X-YouEye-User`, an approved active connection, the user admitted to the target app and the user's `connection:<target>` grant; method and path must match the connection's `proxy:` rule |
 
 The per-user grants (`internet:<host>`, `connection:<app>`) are asked for when the user first opens the app
@@ -134,6 +138,31 @@ The same token also works on these UI routes under `/api/v1/` (Canvas derives th
 `header/config`, `notifications`, `apps/<id>/user-settings`, `themes/active`, `timeline`, `timeline/collection`,
 `permissions/check`, `permissions/request`, `my-connections`, `apps/surfaces`, `apps/<id>/launch-requirements`.
 Canvas wraps them in `src/lib/api/index.ts` and `src/lib/connections/`.
+
+**Which UI routes an app reaches.** App containers reach the UI directly on port 3000. The UI's middleware
+(`ui/src/middleware.ts`) lets a request with `X-YouEye-App` and `X-YouEye-User` through without a session only to the
+gateway routes and the `/api/v1/` routes above (`APP_SERVICE_ROUTES`), each of which checks the app's token itself;
+and a request with `X-UI-Bridge-Token` only to the Control Panel's bridge routes (`BRIDGE_ROUTES`: `ui-bridge/*`,
+`v1/users`, `v1/notifications`, `v1/apps/register`, `v1/apps/sso-entry-url`, `v1/apps/<id>/manifest|status|unregister`),
+each of which checks the token in constant time (`verifyBridgeToken`). With these headers any other route needs the
+dashboard session, as without them; before 0.6.21 the bare headers opened every `/api/` route.
+`ui/tests/app-reachable-routes.spec.mjs` lists every UI route with its class (public, app, bridge, session).
+
+### The internet proxy
+
+`/api/apps/v1/internet` (`ui/src/app/api/apps/v1/internet/route.ts`, `ui/src/lib/internet/public-target.ts`):
+
+- Only `https:` URLs without user info, to a host the app's `proxy:` declares and the user granted.
+- Internal names are refused before any lookup (`localhost`, `*.localhost`, `.youeye`, `.incus`, `.local`,
+  `.internal`, `.home.arpa`). The name is resolved once; every address must be public (`shared/public-address.ts`,
+  the same check the Market's add-by-URL uses: private, loopback, link-local, CGNAT, multicast, reserved, and IPv6
+  forms that embed an IPv4 one), and the connection goes to that checked address (pinned lookup, SNI and certificate
+  for the name, no keep-alive agent), so a DNS answer that changes between check and connect cannot reach the LAN.
+  The peer address is checked again once connected.
+- Redirects are never followed: a 3xx is passed back to the app only when its `Location` is on the same declared
+  host and resolves to public addresses (else 403), and the app asks again through the same checks.
+- The app's headers are passed on except `Content-Length`, `X-UI-Bridge-Token` and `X-App-Slug`; the answer keeps
+  its `Content-Encoding` body as sent. A host that does not answer: 502; 60 s without data: the call is cut.
 
 There is no AI route on the gateway; an app that wants Pointer declares `ai:` like a Market app.
 
@@ -171,7 +200,7 @@ A native app is a YouEye ID OAuth client like any Market app (client `youeye-app
 
 ## Building and releasing
 
-In an app repository (Node 24.22.0 from `.node-version`, pnpm 10.6.2):
+In an app repository (the exact Node its `.node-version` names, pnpm 10.6.2):
 
 ```bash
 pnpm install --frozen-lockfile
@@ -180,7 +209,7 @@ pnpm build        # next build with output: "standalone"
 ```
 
 - `VERSION` holds the release line `X.Y.Z`. Each build is released as `X.Y.Z-dev.N`; the tools pass that name as
-  `YOUEYE_VERSION`, and the build only checks it against `VERSION` and unsets it (Plan 12). What the app bakes
+  `YOUEYE_VERSION`, and the build only checks it against `VERSION` and unsets it. What the app bakes
   and serves (`/api/manifest`, `/api/health`) is the line (`YOUEYE_LINE`) and the git tree (`YOUEYE_SOURCE_TREE`,
   from the environment or `git rev-parse HEAD^{tree}`); `/api/health` also returns `source_tree`.
   `package.json` and the source manifest keep `0.0.0`.
@@ -229,7 +258,7 @@ Updates work as for every Market app ([market.md](market.md)): the market's vers
 (`isNewer`); an older version is never offered. An update stops the app, replaces `/opt/app` with the new package,
 writes the env again, starts it and waits for its health check; a failure restores the checkpoint.
 
-**The same package is decided by its manifest, not its version name** (YE-139's rule, by package; YE-194). When
+**The same package is decided by its manifest, not its version name** (the rule is by package). When
 `source.package.sha256` equals the installed `standalone.tar`:
 - the same manifest (the record's `manifestDigest` equals the market's; the digest leaves `listing:` out, so store text
   alone never counts) is no update: Settings, the Market, the dashboard and `youeye app check-updates`/`info` offer
@@ -241,7 +270,7 @@ writes the env again, starts it and waits for its health check; a failure restor
 - another manifest that configures the app differently is offered as an update, and `youeye app update` applies it as
   an ordinary update of the same package (the app restarts with the new configuration).
 
-Two such manifests wait (YE-212), so the record never names what the box cannot honour; the app keeps running on its
+Two such manifests wait, so the record never names what the box cannot honour; the app keeps running on its
 record meanwhile:
 - one whose `requires.youeye` this box does not meet is neither taken nor offered (the ordinary update refuses it the
   same way). Usually the market's index already says so and the app is held back like any app (`youeye app update`:
@@ -254,12 +283,12 @@ record meanwhile:
 
 When the adoption itself refuses, the log says why: `[Market] <id> keeps its recorded manifest for now: …`.
 
-The update check compares first and locks only on a change (YE-210, `native-adoption.ts`). It reads each native app's
+The update check compares first and locks only on a change (`native-adoption.ts`). It reads each native app's
 record and its market's manifest and compares their digests without any lock. Only an app whose manifest changed (and
 was not already tried for that record, manifest and YouEye version) takes the update exclusion and the app's
 lifecycle and network locks; the comparison is made again inside them before anything is written. An app that is up
 to date never waits behind a user's operation and never counts as an operation: the reconcile queue is not re-run,
-and the default-route guard (YE-198) does not see it as busy.
+and the default-route guard does not see it as busy.
 
 **Apps installed before 0.6.20** have a channel record (`manifestPath: youeye-app.yaml`, the release repository and
 tag, a product release receipt). The update check (also 45 s after every Control Panel start) and `youeye app update`

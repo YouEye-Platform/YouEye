@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { timingSafeEqual } from 'node:crypto';
-import { getBridgeToken } from '@/lib/admin/bridge-client';
+import { verifyBridgeToken } from '@/lib/admin/bridge-client';
 import { admissionLeases } from '@/lib/admission/store';
 import { db, ensureSchema } from '@/db';
 import { users, admissionProjections, identityDeletions } from '@/db/schema';
@@ -9,11 +8,7 @@ import { isAdmissionPolicy, isAdmissionPrincipal, type AdmissionProjection } fro
 
 export const dynamic = 'force-dynamic';
 function authenticated(request: NextRequest): boolean {
-  const expected = getBridgeToken();
-  const supplied = request.headers.get('X-UI-Bridge-Token');
-  if (!expected || !supplied) return false;
-  const a = Buffer.from(expected), b = Buffer.from(supplied);
-  return a.length === b.length && timingSafeEqual(a, b);
+  return verifyBridgeToken(request);
 }
 export async function GET(request: NextRequest) {
   if (!authenticated(request)) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });

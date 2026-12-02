@@ -9,7 +9,7 @@ import { appIdFromRouteId, appRouteId } from '../src/lib/caddy/app-route-id';
 const root = process.env.CONTROL_PANEL_ROOT || process.cwd();
 const DOMAIN = 'warm-shore.ui.bingo';
 
-// The route list of a real box (koshka VM 156, 2026-11-18), with app routes as 0.6.8 creates them, plus: a route left
+// The route list of a test box (2026-11-18), with app routes as 0.6.8 creates them, plus: a route left
 // by a removed app, an app route made before 0.6.8 (never offered), the owner's custom control and DNS subdomains and
 // a route the owner added by hand (all with generated `route-…` ids, never offered).
 const ROUTES = [
@@ -27,7 +27,7 @@ const ROUTES = [
   { id: 'route-1794929048000-oldapp001', hostname: `old-app.${DOMAIN}`, path: '/', upstream: '10.106.73.16', port: 80, enabled: true },
   { id: 'route-1794675083111-custom001', hostname: `admin.${DOMAIN}`, path: '/', upstream: '10.106.73.16', port: 3000, enabled: true },
   { id: 'route-1794675083222-custom002', hostname: `adblock.${DOMAIN}`, path: '/', upstream: '10.106.73.14', port: 80, enabled: true },
-  { id: 'route-1794675083333-handmade1', hostname: `nas.${DOMAIN}`, path: '/', upstream: '192.168.31.50', port: 5000, enabled: true },
+  { id: 'route-1794675083333-handmade1', hostname: `nas.${DOMAIN}`, path: '/', upstream: '192.168.1.50', port: 5000, enabled: true },
   { id: 'default-catchall', path: '/', upstream: '10.106.73.16', port: 3000, enabled: true },
 ];
 

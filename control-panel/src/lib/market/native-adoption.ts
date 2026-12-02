@@ -1,14 +1,14 @@
 /**
  * The update check's pass over installed native apps that takes a market's new manifest for the package an app runs,
- * metadata only (YE-142, YE-194). The pass lives here with its dependencies passed in; `adoptNativeMarketManifests`
+ * metadata only. The pass lives here with its dependencies passed in; `adoptNativeMarketManifests`
  * in `updater.ts` gives it the real ones.
  *
- * Compare first, lock only on a change (YE-210). Reading the record and the market's manifest and comparing their
+ * Compare first, lock only on a change. Reading the record and the market's manifest and comparing their
  * digests changes nothing, so it runs without any lock. Only an app whose market manifest differs from its record
  * (and was not tried already for that pair) takes the update exclusion, its lifecycle lock and its network lock, and
  * eligibility and the plan are decided again inside them before anything is written. An app that is up to date therefore never waits
  * behind a user's operation, and never announces an operation: the reconcile queue is not re-run and the route
- * guard (YE-198) never sees it held.
+ * guard never sees it held.
  */
 
 export interface NativeAdoptionOutcome {
@@ -48,7 +48,7 @@ export async function adoptChangedNativeManifests<Plan, Outcome extends NativeAd
       if (!await deps.plan(appId)) continue;
       const outcome = await deps.locked(appId, async () => {
         // The record or the market may have changed while waiting for the locks, and so may the app's eligibility (an
-        // uninstall that did not complete leaves its credentials pending): both are decided again inside (YE-218).
+        // uninstall that did not complete leaves its credentials pending): both are decided again inside.
         if (!await deps.eligible(appId)) return null;
         const current = await deps.plan(appId);
         return current ? deps.adopt(appId, current) : null;

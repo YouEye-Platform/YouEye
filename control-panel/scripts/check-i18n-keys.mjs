@@ -1,4 +1,4 @@
-// Every message key the Control Panel's source uses exists in every registered catalogue (YE-163).
+// Every message key the Control Panel's source uses exists in every registered catalogue.
 // Usage: node scripts/check-i18n-keys.mjs [--dynamic]   (--dynamic lists the calls whose key is not a literal)
 import ts from 'typescript';
 import { readFileSync } from 'node:fs';

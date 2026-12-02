@@ -1,5 +1,5 @@
 /**
- * Real client addresses behind Caddy (YE-134).
+ * Real client addresses behind Caddy.
  *
  * LAN and internet clients reach Caddy through `youeye-caddy`'s Incus proxy devices (`listen tcp:0.0.0.0:<port>`,
  * `connect tcp:127.0.0.1:<port>`), which open a new connection from inside the container: without more, Caddy sees
@@ -147,7 +147,7 @@ export async function reconcileClientAddressDevices(
  * without the wrappers (a restore of an older backup, a rebuilt container) stops getting headers within a minute
  * instead of at the next Control Panel start. A lost or unreadable `autosave.json` is not such a case since 0.6.18:
  * Caddy then loads the container's Caddyfile, which every Control Panel start keeps with the wrappers
- * (`ensureContainerCaddyfile`, YE-140). Never throws.
+ * (`ensureContainerCaddyfile`). Never throws.
  */
 export async function checkClientAddressDevices(): Promise<void> {
   try {

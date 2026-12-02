@@ -1,5 +1,5 @@
 /**
- * NotificationItem — Plan 1 Workstream E3.
+ * NotificationItem.
  *
  * One notification rendered to the `notifications.html` shape, shared by the bell
  * popover and the full /notifications page:

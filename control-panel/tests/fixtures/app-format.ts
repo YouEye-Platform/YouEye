@@ -41,7 +41,7 @@ export function nativeFixture(changes: Record<string, unknown> = {}): AppManifes
   return appFixture({ image: undefined, source: { node: '24' }, port: 3000, health: '/api/health', ...changes });
 }
 
-/** A native app's package as a market pins it (YE-142). */
+/** A native app's package as a market pins it. */
 export const NATIVE_PACKAGE = {
   url: 'https://github.com/YouEye-Platform/Notes/releases/download/v0.6.4/standalone.tar', sha256: 'a'.repeat(64), size: 199936000,
 } as const;

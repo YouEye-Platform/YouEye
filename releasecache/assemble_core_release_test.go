@@ -39,7 +39,7 @@ func writeAssembledFixtures(t *testing.T, dir string, content func(name string) 
 // devNameOutsideLocations returns the places in a core-release.json that
 // name a dev build, except the version and tag (allowed when allowName) and
 // the blob "release" fields, which are file locations: an alpha document
-// names the Forgejo dev release that holds its files (Plan 12 E4).
+// names the Forgejo dev release that holds its files.
 func devNameOutsideLocations(t *testing.T, raw []byte, allowName bool) []string {
 	t.Helper()
 	var document map[string]any
@@ -95,7 +95,7 @@ func TestAssembleCoreReleaseScriptOutputParses(t *testing.T) {
 	if r.Authority != CoreReleaseAuthority || r.Tag != "youeye-v0.6.13-dev.3" || r.SourceTree != tree || len(r.Members) != 13 {
 		t.Fatalf("unexpected identity %+v", r)
 	}
-	// The clean shape (Plan 12 E2): no build names, reader 2, a line as the floor.
+	// The clean shape: no build names, reader 2, a line as the floor.
 	if r.Build != "" || r.MinimumReader != 2 || r.Compatibility.MinimumRelease != "0.6.12" || r.Sequence != 1795200000 {
 		t.Fatalf("not the clean shape: %+v", r)
 	}
@@ -145,7 +145,7 @@ func TestAssembleCoreReleaseRefusesNames(t *testing.T) {
 	}
 }
 
-// Plan 12 E4 for what the assembler writes: a dev document names its build
+// What the assembler writes: a dev document names its build
 // only in version and tag, and once promoted (a new version and tag for the
 // same payload, as Tools/release/promote writes it) it names no dev build
 // outside the file locations. The image manifests (decision 9) and binary

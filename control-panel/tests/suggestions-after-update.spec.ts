@@ -117,7 +117,7 @@ test('changes of the suggestion store do not undo each other', async () => {
   assert.deepEqual(read().map((s) => [s.id, s.dismissed]), [['bridge-chat-ollama', true]]);
 });
 
-// YE-227: approving removes the suggestion and suggestions are made only at an install or an update, so a connection
+// Approving removes the suggestion and suggestions are made only at an install or an update, so a connection
 // disconnected in Settings could never be approved again. The disconnect brings its suggestion back.
 test('a disconnected connection is suggested again while the consumer still asks for it', async () => {
   const installed = [{ appId: 'nextcloud' }, { appId: 'onlyoffice' }, { appId: 'chat' }, { appId: 'ollama' }];
@@ -127,12 +127,12 @@ test('a disconnected connection is suggested again while the consumer still asks
     chat: { metadata: { name: 'Chat' }, wants: [{ type: 'llm', name: 'A language model' }] },
     ollama: { metadata: { name: 'Ollama' }, provides: [{ type: 'llm' }] },
   };
-  const dismissed = { ...suggestion('chat', 'ollama'), dismissed: true, targetInstalled: true };
-  const { suggestions, read } = loadSuggestions([dismissed], installed, frozen);
+  const waiting = { ...suggestion('chat', 'ollama'), targetInstalled: false };
+  const { suggestions, read } = loadSuggestions([waiting], installed, frozen);
   assert.equal(await suggestions.suggestAgainAfterDisconnect('nextcloud', 'onlyoffice'), true);
   assert.equal(await suggestions.suggestAgainAfterDisconnect('chat', 'ollama'), true);
   assert.deepEqual(read().map((s) => [s.id, s.fromAppName, s.targetAppName, s.scope, s.targetInstalled, s.dismissed]), [
-    ['bridge-chat-ollama', 'chat', 'ollama', 'user', true, false], // dismissed before it was connected: waiting again
+    ['bridge-chat-ollama', 'chat', 'ollama', 'user', true, false], // an old waiting one: approvable again
     ['bridge-nextcloud-onlyoffice', 'Nextcloud', 'ONLYOFFICE Docs', 'service', true, false],
   ]);
   // Asked twice (a retried disconnect), it is still one suggestion.
@@ -158,4 +158,36 @@ test('the disconnect route suggests the connection again, and the disconnect sta
   const route = readFileSync(new URL('../src/app/api/bridges/[bridgeId]/route.ts', import.meta.url), 'utf8');
   assert.match(route, /const bridge = await getBridge\(bridgeId\);\s*const deleted = await deleteBridge\(bridgeId\);/);
   assert.match(route, /try \{\s*suggested = await suggestAgainAfterDisconnect\(bridge\.from, bridge\.to\);\s*\} catch/);
+});
+
+// The disconnect brought back a suggestion the admin had dismissed (the pair was connected another way,
+// `youeye app connect` or a bundle, while the dismissed suggestion stayed in the store).
+test('a disconnect does not bring back a suggestion the admin dismissed', async () => {
+  const installed = [{ appId: 'chat' }, { appId: 'ollama' }];
+  const frozen = {
+    chat: { metadata: { name: 'Chat' }, wants: [{ type: 'llm', name: 'A language model' }] },
+    ollama: { metadata: { name: 'Ollama' }, provides: [{ type: 'llm' }] },
+  };
+  const dismissed = { ...suggestion('chat', 'ollama'), dismissed: true, targetInstalled: true };
+  const { suggestions, read } = loadSuggestions([dismissed], installed, frozen);
+  assert.equal(await suggestions.suggestAgainAfterDisconnect('chat', 'ollama'), false);
+  assert.deepEqual(read().map((s) => [s.id, s.dismissed]), [['bridge-chat-ollama', true]]);
+});
+
+// Approving a suggestion picked a port from the wants that resolved by app ID only (a want by type always
+// got 8080), but a connection made by an approval has no env mappings, so the port reached nothing. The approval,
+// `youeye app connect` and a bundle now share connectApps, with no port lookup; the consumer reads its peer's port
+// from the connection projection (the target's primary container).
+test('approving a suggestion and wiring a bundle both connect through connectApps, with no port lookup', () => {
+  const route = readFileSync(new URL('../src/app/api/suggestions/route.ts', import.meta.url), 'utf8');
+  assert.match(route, /const \{ bridge, waitingFor, setupFailed \} = await connectApps\(suggestion\.fromAppId, targetAppId, 'settings'\);\s*if \(!connected\) await removeSuggestion\(sid\);/);
+  const bundle = readFileSync(new URL('../src/lib/market/bundle-installer.ts', import.meta.url), 'utf8');
+  assert.match(bundle, /await connectApps\(conn\.from, conn\.to, 'bundle'\)/);
+  for (const source of [route, bundle]) {
+    assert.doesNotMatch(source, /defaultPort|resolveBridgeMappings|targetPort/);
+  }
+  const manager = readFileSync(new URL('../src/lib/bridges/manager.ts', import.meta.url), 'utf8');
+  const connect = manager.slice(manager.indexOf('export async function connectApps'), manager.indexOf('export async function resolveBridgeMappings'));
+  assert.match(connect, /existing \?\? await createBridge\(\{ from, to, envMappings: \[\], approvedBy \}\)/);
+  assert.match(connect, /if \(!\(await readInstallMetadata\(to\)\)\) return \{ bridge, activated: false \};/);
 });

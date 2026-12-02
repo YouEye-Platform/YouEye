@@ -22,6 +22,7 @@
  *   names/BYO bundle applied by the post-setup import endpoints.
  */
 
+import { identityWithName } from '@/lib/identity/name';
 import { replacePlatformUrls } from './urls';
 import { processStartTime, readReconfigureJournal, saveReconfigureJournal, finishReconfigure } from './journal';
 import { settingsService } from '@/lib/settings';
@@ -41,7 +42,7 @@ import { containerState } from '@/lib/incus/snapshot';
 import { getContainerName } from '@/lib/market/engine-helpers';
 import { restartContainerAndWait } from '@/lib/infrastructure/oci-deployer';
 import { containerRole } from '@/lib/apps/container-order';
-import { CONTAINER_DOMAIN } from '@/lib/market/constants';
+import { APP_EXEC_PORT, CONTAINER_DOMAIN } from '@/lib/market/constants';
 import type { InstallMetadata, AppManifest, ConfigFileSpec, StorageVolumeMeta, VariableContext } from '@/lib/market/types';
 import { runSetup, setupFor } from '@/lib/market/setup-runner';
 import { logOperationFailure } from '@/lib/market/install-tracker';
@@ -402,8 +403,11 @@ async function buildRenderContext(
   }
 
   // No lease (or no answer): ${app.network_cidr} stays unset, so a template that uses it fails to render.
-  const networkCidr = await import('@/lib/incus/app-network')
-    .then(({ getAppNetworkLease }) => getAppNetworkLease(meta.appId)).then((lease) => lease?.cidr || undefined, () => undefined);
+  const lease = await import('@/lib/incus/app-network')
+    .then(({ getAppNetworkLease }) => getAppNetworkLease(meta.appId)).catch(() => null);
+  const networkCidr = lease?.cidr || undefined;
+  // The Docker API stand-in on the app's gateway (manifest `exec:`); unset without a lease, like the CIDR.
+  const exec = manifest.exec?.length && lease?.gateway ? { docker_host: `tcp://${lease.gateway}:${APP_EXEC_PORT}` } : undefined;
   return {
     platform: {
       domain: newDomain,
@@ -422,11 +426,14 @@ async function buildRenderContext(
     },
     sidecar,
     secret: secrets,
+    // The owner's values (`inputs:`), kept beside the secrets.
+    input: await import('@/lib/market/app-inputs').then(({ readAppInputs }) => readAppInputs(meta.appId, manifest)).catch(() => ({})),
     sso: {
       slug: meta.ssoSlug || '',
       client_id: ssoClientId,
       client_secret: ssoClientSecret,
     },
+    ...(exec ? { exec } : {}),
   };
 }
 
@@ -437,7 +444,7 @@ async function buildRenderContext(
  *   manifests that gained a configFile after this app was installed, e.g. the
  *   Nextcloud trusted-domains file).
  */
-/** A config file rewritten for a domain change, and the volumes it lives on (its host-side check, YE-216). */
+/** A config file rewritten for a domain change, and the volumes it lives on (its host-side check). */
 type RefreshedConfigFile = {
   containerName: string;
   spec: ConfigFileSpec;
@@ -547,6 +554,16 @@ async function updateInstalledAppLocked(
   //    works even when the Market catalog is unreachable. Both mechanisms are
   //    attempted for every container — LXD apps use /etc/<name>.env, OCI apps
   //    use Incus environment.* config; the other path is a cheap no-op.
+  // A platform key the manifest declares for a container keeps the app's value there, as at install and in the
+  // propagation step after this one.
+  let platformEnvFor: ((containerName: string) => Record<string, string>) | undefined;
+  if (platformEnv) {
+    try {
+      platformEnvFor = await (await import('@/lib/market/propagation')).platformEnvironmentFor(meta, platformEnv);
+    } catch (err) {
+      console.warn(`[Reconfigure] ${appId}: platform environment left to the propagation step:`, err);
+    }
+  }
   for (const { containerName } of containers) {
     try {
       // Marked before the file changes: a mark that can't be set leaves the file as it was.
@@ -564,10 +581,10 @@ async function updateInstalledAppLocked(
     }
     // The platform keys (site name, timezone, locale, version) ride on this restart: the propagation step after
     // the URL change then finds them in place and does not restart the app a second time.
-    if (platformEnv) {
+    if (platformEnvFor) {
       try {
         const { writeContainerEnvironment } = await import('@/lib/market/propagation');
-        await writeContainerEnvironment(containerName, platformEnv);
+        await writeContainerEnvironment(containerName, platformEnvFor(containerName));
       } catch (err) {
         // Not this step's job: the propagation step writes them (and restarts the app once more).
         console.warn(`[Reconfigure] ${appId}: platform environment not written to ${containerName} yet:`, err);
@@ -638,6 +655,16 @@ async function updateInstalledAppLocked(
   meta.domain = newDomain;
   await saveInstallMetadata(meta);
 
+  // The dashboard's How to connect card names the app by its address: it follows the new domain.
+  if (manifest && (meta.ports?.length || manifest.noWebAddress || manifest.webPage === false)) {
+    try {
+      const { syncAppManifestObjectToUI } = await import('@/lib/market/ui-manifest-sync');
+      await syncAppManifestObjectToUI(appId, manifest as unknown as Record<string, unknown>, meta.ports ?? []);
+    } catch (err) {
+      warn(`${appId}: the dashboard's connect card did not follow the new domain: ${err}`);
+    }
+  }
+
   // 5. Re-sync the homegrown OIDC client(s) to the new domain.
   if (meta.enableSSO) {
     // (a) Base app client: domain-replace its redirect_uris, PRESERVING the secret.
@@ -685,11 +712,22 @@ async function envRestartDone(appId: string, containerName: string): Promise<voi
   }
 }
 
-/** Wait (up to 60 s) until the app's primary container answers HTTP. */
+/** Wait (up to 60 s) until the app's primary container answers HTTP (or, with no web page, accepts its TCP port). */
 async function waitForPrimary(appId: string, manifest: AppManifest): Promise<void> {
   const primary = manifest.containers.find((c) => c.primary) || manifest.containers[0];
   const primaryPort = primary?.port || 0;
   const primaryContainerName = getContainerName(appId, primary?.name || 'main', manifest.containers.length);
+  // An app with no web page: its TCP health port accepting a connection is enough.
+  if (primaryPort <= 0 && primary?.healthCheck?.type === 'tcp') {
+    const { tcpAccepts } = await import('@/lib/market/health');
+    const port = primary.healthCheck.port;
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const ip = await getContainerIP(primaryContainerName).catch(() => null);
+      if (ip && await tcpAccepts(ip, port, 3000)) break;
+    }
+    return;
+  }
   if (primaryPort <= 0) return;
   // Up to 60s — after a whole-platform rename every app restarts at
   // once, so DHCP leases + app boot can take well past 30s.
@@ -701,7 +739,7 @@ async function waitForPrimary(appId: string, manifest: AppManifest): Promise<voi
       const res = await fetch(`http://${ip}:${primaryPort}/`, {
         signal: AbortSignal.timeout(3000),
       });
-      // Only the status counts; an unread body would keep its connection paused (YE-213).
+      // Only the status counts; an unread body would keep its connection paused.
       await res.body?.cancel().catch(() => undefined);
       if (res.ok || res.status < 500) break;
     } catch { /* not ready yet */ }
@@ -1118,19 +1156,13 @@ async function reconfigureLocked(
   // Use patchConfig (PATCH) instead of setConfig (PUT) to preserve
   // fields not being set here — especially release_branch, which would
   // be silently wiped by a full PUT replace.
+  // The server name is not here: step 9 renames the server (youeye.yaml and the dashboard together).
   const patchData: Record<string, unknown> = {
-    site_name: newSiteName,
     domain: newDomain,
     subdomains: newSubdomains,
     setup_completed: true,
   };
-  if (req.identity_name) {
-    patchData.identity = {
-      ...(typeof currentConfig.identity === 'object' && currentConfig.identity ? currentConfig.identity : {}),
-      provider: 'youeye-id',
-      name: req.identity_name,
-    };
-  }
+  if (req.identity_name?.trim()) patchData.identity = identityWithName(currentConfig.identity, req.identity_name);
   const applySiteConfiguration = async () => {
     await settingsService.setRaw(patchData);
     onEvent({ step: 'yaml', status: 'done', message: 'Site configuration updated' });
@@ -1266,38 +1298,31 @@ async function reconfigureLocked(
     }
   }
 
-  // 9. Update site_name in UI database
+  // 9. The server name (and title style): youeye.yaml and the dashboard, through the one rename path
+  //    (lib/ui/server-name.ts). A failure is the change's: youeye.yaml keeps its old name, the rest of the change is
+  //    applied, then the change ends with the error (a retry renames again). The apps take the name in step 11c.
+  let uiNameFailure: string | null = null;
   if (req.site_name || req.site_name_style) {
-    onEvent({ step: 'ui_db', status: 'running', message: 'Updating UI branding...' });
+    onEvent({ step: 'ui_db', status: 'running', message: 'Updating the server name...' });
     try {
-      const { execShell } = await import('@/lib/incus/server');
-
-      if (req.site_name) {
-        const siteName = req.site_name.replace(/"/g, '\\"');
-        const sqlCmd = `INSERT INTO system_settings (key, value, updated_at) VALUES ('site_name', '"${siteName}"'::jsonb, NOW()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();`;
-        const b64 = Buffer.from(sqlCmd).toString('base64');
-        await execShell(
-          'youeye-postgres',
-          `echo "${b64}" | base64 -d | su - postgres -c "psql -U youeye -d youeye_ui"`,
-          { timeout: 10000 }
-        );
+      const { renameServer } = await import('@/lib/ui/server-name');
+      const { writeUISiteName } = await import('@/lib/ui/site-name');
+      // A Title Studio design given alone takes the server's name, so the dashboard and youeye.yaml agree.
+      const siteName = req.site_name || (req.site_name_style?.mytitle ? newSiteName : undefined);
+      if (siteName !== undefined) {
+        const renamed = await renameServer(siteName, { style: req.site_name_style }, { followers: 'caller' });
+        onEvent({ step: 'ui_db', status: 'done', message: renamed.branding ? 'Server name updated' : 'Server name updated; the dashboard is not installed' });
+      } else if ((await spineClient.status()).ui?.installed) {
+        await writeUISiteName({ style: req.site_name_style });
+        onEvent({ step: 'ui_db', status: 'done', message: 'Title updated on the dashboard' });
+      } else {
+        onEvent({ step: 'ui_db', status: 'done', message: 'The dashboard is not installed; skipped' });
       }
-
-      if (req.site_name_style) {
-        const styleJson = JSON.stringify(req.site_name_style).replace(/'/g, "''");
-        const styleSql = `INSERT INTO system_settings (key, value, updated_at) VALUES ('site_name_style', '${styleJson}'::jsonb, NOW()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();`;
-        const styleB64 = Buffer.from(styleSql).toString('base64');
-        await execShell(
-          'youeye-postgres',
-          `echo "${styleB64}" | base64 -d | su - postgres -c "psql -U youeye -d youeye_ui"`,
-          { timeout: 10000 }
-        );
-      }
-
-      onEvent({ step: 'ui_db', status: 'done', message: 'UI branding updated' });
     } catch (err) {
-      console.error('[Reconfigure] UI DB update failed:', err);
-      onEvent({ step: 'ui_db', status: 'done', message: 'UI branding update failed (non-critical)' });
+      const { uiSiteNameFailure } = await import('@/lib/ui/site-name');
+      uiNameFailure = uiSiteNameFailure(err);
+      console.error('[Reconfigure] The dashboard did not take the server name:', err);
+      onEvent({ step: 'ui_db', status: 'error', message: `The dashboard did not take the server name: ${uiNameFailure}` });
     }
   }
 
@@ -1373,7 +1398,7 @@ async function reconfigureLocked(
   try {
     const { emitEvent } = await import('@/lib/events/emitter');
     emitEvent('settings.changed', {
-      siteName: newSiteName,
+      siteName: uiNameFailure ? currentConfig.site_name : newSiteName,
       domain: newDomain,
       domainChanged,
       subdomainsChanged,
@@ -1426,8 +1451,13 @@ async function reconfigureLocked(
     },
     scheduled: () => saveReconfigureJournal({ ...journal, phase: 'restart-scheduled', scheduledAt: Date.now() }),
     failed: () => saveReconfigureJournal({ ...journal, phase: 'applying' }),
-    complete: () => onEvent({ step: 'complete', status: 'done', message: 'Configuration applied; reconnect at the new URL to verify service recovery' }),
+    complete: () => {
+      if (!uiNameFailure) onEvent({ step: 'complete', status: 'done', message: 'Configuration applied; reconnect at the new URL to verify service recovery' });
+    },
   });
+  if (uiNameFailure) {
+    throw new Error(`The dashboard did not take the server name (${uiNameFailure}), so the server keeps its old name. Retry the same change.`);
+  }
 
   return { newUrl };
 }

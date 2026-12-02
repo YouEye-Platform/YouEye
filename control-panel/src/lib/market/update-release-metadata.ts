@@ -146,7 +146,7 @@ export class ReleaseMetadataUpdateProvider implements AppUpdateProvider {
 /**
  * A native app installed before 0.6.20 from the box's channel: its record names a channel release (`manifestPath:
  * youeye-app.yaml` with the release repository and tag, a product release receipt in `nativeArtifacts`). From 0.6.20
- * native apps are Market apps (YE-142), and such a record moves to its market (`adoptNativeMarketManifest`).
+ * native apps are Market apps, and such a record moves to its market (`adoptNativeMarketManifest`).
  */
 export function isChannelInstalledNative(meta: Pick<InstallMetadata, 'integration' | 'manifestPath' | 'nativeArtifacts'> | null | undefined): boolean {
   if (!meta || meta.integration !== 'native') return false;
@@ -172,7 +172,7 @@ export function runtimeContract(manifest: AppManifest): unknown {
 
 /**
  * Whether an installed native app's record does not name the market's manifest (`digest`, the market's frozen digest):
- * a channel record (before 0.6.20, YE-142), or a market record whose manifest the market has changed since (YE-194).
+ * a channel record (before 0.6.20), or a market record whose manifest the market has changed since.
  * The same package under the same manifest is up to date.
  */
 export function nativeManifestChanged(meta: Pick<InstallMetadata, 'integration' | 'manifestPath' | 'nativeArtifacts' | 'manifestDigest'> | null | undefined,
@@ -186,9 +186,11 @@ export type NativeMoveOutcome =
   | { moved: false; reason: 'same-manifest' | 'no-package' | 'package-differs' | 'contract-differs' | 'needs-youeye' | 'older-version' | 'stopped'; detail: string };
 
 /**
- * Whether a manifest for the package a native app runs names a lower version than its Market record (YE-212). A Market
+ * Whether a manifest for the package a native app runs names a lower version than its Market record. A Market
  * record's version is the market's own name, so a lower one is never taken or offered, as for any app. A channel
- * record (before 0.6.20, YE-142) names a channel release, another scheme: its move to the market is not ordered by it.
+ * record (before 0.6.20) names a channel release, another scheme: its move to the market is not ordered by it.
+ * Versions are compared as they are (`isNewer`), without prerelease labels: native manifests carry plain X.Y.Z, and the
+ * Market's manifest lint is the place to refuse one that does not.
  */
 export function olderMarketVersion(meta: Pick<InstallMetadata, 'integration' | 'manifestPath' | 'nativeArtifacts' | 'installedVersion'> | null | undefined,
   version: string | null | undefined): boolean {
@@ -200,9 +202,9 @@ export function olderMarketVersion(meta: Pick<InstallMetadata, 'integration' | '
  * Re-record an installed native app on its market's manifest when that manifest pins the very package the app runs
  * (`source.package.sha256` equal to every installed `standalone.tar`) and configures the same runtime
  * (`runtimeContract`): one metadata-only transaction. It serves two cases:
- * - a native app installed from the channel before 0.6.20 moves to its market (YE-142);
+ * - a native app installed from the channel before 0.6.20 moves to its market;
  * - a Market native app takes a new manifest its market published for the same package (a new version name, listing,
- *   `requires`; YE-194).
+ *   `requires`).
  * What it writes:
  * - the install record's manifest fields name the market's manifest (`apps/<id>/youeye-app.yaml`, the market's address
  *   and commit, its frozen digest), and the dashboard registration's frozen copy becomes the market's;
@@ -215,7 +217,7 @@ export function olderMarketVersion(meta: Pick<InstallMetadata, 'integration' | '
  * Anything else is not adopted here and says why: the same manifest is up to date, another package is an ordinary
  * update by version, another runtime contract is an ordinary update of the same package (it restarts the app with the
  * new configuration), a stopped app waits (the next check tries again). A manifest whose `requires.youeye` this box
- * does not meet waits for the YouEye update (YE-212: a YouEye update restarts the Control Panel, and the first check
+ * does not meet waits for the YouEye update (a YouEye update restarts the Control Panel, and the first check
  * after it takes the manifest), and a lower version name than a Market record's is never taken: the record keeps
  * naming what the box runs and can honour.
  */
@@ -236,7 +238,7 @@ export async function adoptNativeMarketManifest(
   if (artifacts.length !== 1 || artifacts[0].containerName !== lxd[0].name) {
     return no('contract-differs', `the installed package record of ${before.appId} does not match the market's container`);
   }
-  // What the ordinary update would refuse is not recorded either (YE-212): the record would name a manifest this box
+  // What the ordinary update would refuse is not recorded either: the record would name a manifest this box
   // cannot honour, or a version below the one it holds.
   const requirement = io.platformVersion ? youeyeRequirementProblem(manifest.requires, await io.platformVersion()) : null;
   if (requirement) return no('needs-youeye', `the market's ${before.appId} ${manifest.version}: ${requirement}`);

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,7 +21,7 @@ func installAppliance(cfg installConfig, ch chan<- engineMsg) {
 }
 
 func installApplianceWithRunner(cfg installConfig, ch chan<- engineMsg, runner applianceCommandRunner) {
-	send(ch, "Verify appliance release", "Checking manifest and artifact identities", 0.05)
+	send(ch, "Checking the installation files", "Making sure the files on the USB stick are complete and unchanged", 0.05)
 	bundle, err := verifyApplianceBundle(cfg.ApplianceManifestPath)
 	if err != nil {
 		sendErr(ch, err)
@@ -46,7 +47,7 @@ func installApplianceWithRunner(cfg installConfig, ch chan<- engineMsg, runner a
 		return
 	}
 	if input.Operation == "cancel" {
-		send(ch, "Installation cancelled", "No disks were changed", 1.0)
+		send(ch, "Installation cancelled", "No drive was changed", 1.0)
 		sendDone(ch, "appliance-cancelled")
 		return
 	}
@@ -55,7 +56,7 @@ func installApplianceWithRunner(cfg installConfig, ch chan<- engineMsg, runner a
 		sendErr(ch, markerErr)
 		return
 	}
-	send(ch, "Discover target disks", input.Description, 0.20)
+	send(ch, "Finding the drive", input.Description, 0.20)
 	targetDisk, err := applianceTargetDisk(cfg, input, runner)
 	if err != nil {
 		sendErr(ch, err)
@@ -86,14 +87,18 @@ func installApplianceWithRunner(cfg installConfig, ch chan<- engineMsg, runner a
 	input, err = prepareCoreInstallInput(ctx, input, bundle, applianceHTTPClient(), markerErr == nil)
 	cancelSelection()
 	if err != nil {
-		sendErr(ch, fmt.Errorf("verify complete System selection before disk changes: %w", err))
+		var mismatch *coreMediaMismatchError
+		if !errors.As(err, &mismatch) {
+			err = fmt.Errorf("verify complete System selection before disk changes: %w", err)
+		}
+		sendErr(ch, err)
 		return
 	}
 	// Name what is being installed by its release version (the image's own
 	// version is internal and never shown).
 	if input.CoreRelease != nil {
 		if release, _, decodeErr := decodeCoreAnswer(input.CoreRelease); decodeErr == nil {
-			send(ch, "Select System release", "YouEye "+release.Version, 0.30)
+			send(ch, "Choosing the release to install", "YouEye "+release.Version, 0.30)
 		}
 	}
 	allowNonBlank := input.EraseConfirmed || resuming || preserving
@@ -108,9 +113,9 @@ func installApplianceWithRunner(cfg installConfig, ch chan<- engineMsg, runner a
 		sendErr(ch, err)
 		return
 	}
-	send(ch, "Plan appliance layout", fmt.Sprintf("%s -> ESP, Recovery, System A/B, State, and YE-DATA; manifest %s", plan.TargetDiskPath, bundle.ManifestSHA256[:12]), 0.45)
+	send(ch, "Planning the drive layout", plan.TargetDiskPath+": boot, Recovery, System A and B, settings, and data", 0.45)
 	if cfg.AppliancePlanOnly {
-		send(ch, "Plan-only complete", "No disk writes were performed", 1.0)
+		send(ch, "Plan-only complete", "No drive was changed", 1.0)
 		sendDone(ch, "appliance-plan-only")
 		return
 	}
@@ -171,11 +176,11 @@ func installApplianceWithRunner(cfg installConfig, ch chan<- engineMsg, runner a
 			sendErr(ch, err)
 			return
 		}
-		send(ch, "Resume appliance install", fmt.Sprintf("Verified matching journal through %s; completed writes will be read back before continuing", journal.Stage), 0.48)
+		send(ch, "Continuing the interrupted installation", fmt.Sprintf("It had reached \"%s\"; what was written is checked again before it continues", applianceStageWords(journal.Stage).Title), 0.48)
 	} else if input.EraseConfirmed && len(nonBlankSignatures(targetDisk.Signatures)) > 0 {
-		send(ch, "Restart appliance install", "The confirmed full erase starts a new installation transaction", 0.48)
+		send(ch, "Starting the installation again", "The drive is erased completely, as you confirmed", 0.48)
 	} else if preserving {
-		send(ch, "Preserve settings and data", "The verified appliance layout, State, and YE-DATA will be retained", 0.48)
+		send(ch, "Keeping your settings and data", "Settings, apps and files on this drive stay as they are", 0.48)
 	}
 	if !resuming {
 		currentTarget, err := discoverApplianceTargetDisk(runner, applianceSeed{TargetSerial: input.TargetSerial})
@@ -188,21 +193,22 @@ func installApplianceWithRunner(cfg installConfig, ch chan<- engineMsg, runner a
 			return
 		}
 	}
-	detail := "Starting destructive disk imaging sequence"
+	detail := "Erasing the drive and writing YouEye"
 	if preserving {
-		detail = "Replacing verified System A/B, Recovery, and boot assets while preserving State and YE-DATA"
+		detail = "Replacing the system and Recovery; your settings, apps and files stay"
 	}
-	send(ch, "Install appliance", detail, 0.50)
+	send(ch, "Installing YouEye", detail, 0.50)
 	err = executeApplianceCommands(commands, runner, func(command applianceCommand) {
-		send(ch, string(command.Stage), applianceCommandProgressDetail(command), applianceStageProgress(command.Stage))
+		words := applianceStageWords(command.Stage)
+		ch <- engineMsg{StepName: words.Title, LogLine: words.Detail, Command: applianceCommandLogText(command), Percent: applianceStageProgress(command.Stage)}
 	})
 	if err != nil {
 		sendErr(ch, err)
 		return
 	}
-	complete := "System A/B, recovery, State, YE-DATA, and UEFI boot assets verified"
+	complete := "Everything was written and checked"
 	if preserving {
-		complete = "System A/B, recovery, and UEFI boot assets verified; State and YE-DATA preserved"
+		complete = "The system was replaced and checked; your settings, apps and files were kept"
 	}
 	send(ch, "Install complete", complete, 1.0)
 	sendDone(ch, "appliance-installed")
@@ -263,7 +269,7 @@ func loadApplianceInstallInput(cfg installConfig) (applianceInstallInput, error)
 			TargetSerial: answer.TargetSerial, EraseConfirmed: answer.EraseConfirmed,
 			Network: answer.Network, ReleasePolicy: policy, ConsoleAccess: consoleAccess,
 			AuthorizedKeys: answer.AuthorizedKeys, AnswerPath: cfg.ApplianceAnswerPath,
-			Description: "Reading standalone appliance answer",
+			Description: "Reading your choices",
 		}, nil
 	}
 	if cfg.ApplianceSeedPath != "" {
@@ -368,7 +374,9 @@ func applianceTargetDisk(cfg installConfig, input applianceInstallInput, runner 
 	return discoverApplianceTargetDisk(runner, applianceSeed{TargetSerial: input.TargetSerial})
 }
 
-func applianceCommandProgressDetail(command applianceCommand) string {
+// applianceCommandLogText is a command as the installer's log shows it. Script
+// arguments can carry secrets (SSH keys, password hashes), so they never appear.
+func applianceCommandLogText(command applianceCommand) string {
 	if command.Name == "sh" || command.Name == "bash" {
 		return command.Name + " [redacted script arguments]"
 	}

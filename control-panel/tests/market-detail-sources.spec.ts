@@ -1,5 +1,5 @@
 /**
- * Plan 11 C6, C8, C9, C10 (the visible part): an app that needs a newer YouEye says so instead of Install; an installed
+ * Market sources, the visible part: an app that needs a newer YouEye says so instead of Install; an installed
  * app shows where it takes its updates from (recorded, apart from the catalog entry shown) and why it gets none; the
  * detail page names the other markets that carry the same app; the sources page shows each market's own words and
  * state.
@@ -124,15 +124,15 @@ test('an app installed from the official Market follows the address the box read
 
 test('an app whose source went away still says where it came from', withMarketState(async (directory) => {
   seedSources(directory);
-  const gone = { code: 'source-unavailable', message: 'Market source "andrew-test" is not configured: this app has no update source.' };
+  const gone = { code: 'source-unavailable', message: 'Market source "example-source" is not configured: this app has no update source.' };
   const { get } = detailRoute({
     demo: {
-      metadata: { appId: 'demo', sourceId: 'andrew-test', sourceName: 'Andrew', sourceRepoUrl: 'https://git.example.org/andrew/market', installedVersion: '0.9.0' },
-      record: { appId: 'demo', sourceId: 'andrew-test', installedVersion: '0.9.0', updateBlocked: gone },
+      metadata: { appId: 'demo', sourceId: 'example-source', sourceName: 'Example', sourceRepoUrl: 'https://git.example.org/example/market', installedVersion: '0.9.0' },
+      record: { appId: 'demo', sourceId: 'example-source', installedVersion: '0.9.0', updateBlocked: gone },
     },
   });
   const shown = await get('demo');
-  assert.equal(shown.body.installed.sourceId, 'andrew-test');
+  assert.equal(shown.body.installed.sourceId, 'example-source');
   assert.equal(shown.body.installed.updateBlocked.code, 'source-unavailable');
   // Both markets on the box are offered by Change.
   assert.equal(shown.body.app.sourceId, 'official');

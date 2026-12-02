@@ -10,7 +10,7 @@
  * - An app is an index entry plus its bundle: the text of `youeye-app.yaml` and of its setup files, parsed strictly
  *   with the one app-format parser, and the hashed paths of its pictures. Its kind is `container` (OCI images pinned
  *   by digest) or `native` (a Node.js app whose `standalone.tar` the manifest pins by `source.package`). Any market,
- *   official or custom, may offer both (YE-142, 0.6.20); before 0.6.20 native apps came from the box's channel index.
+ *   official or custom, may offer both (0.6.20); before 0.6.20 native apps came from the box's channel index.
  *   A `native` id list an older index still carries is ignored.
  * - An entry this box cannot use (its `requires.youeye` is above the box, or its kind is unknown) is listed as
  *   "needs a newer YouEye" from the index alone; its bundle is never parsed, and installing it is refused.
@@ -23,14 +23,17 @@ import { parseBundle } from './app-format/parse';
 import { youeyeRequirementProblem } from './app-format/requires';
 import { describeReleaseError } from '../releases/channel-index';
 import { isKnownAppKind, requiredYouEye, type MarketAppBundle, type MarketIndexEntry } from './market-format';
+import { popularityOf } from './popularity-view';
 import { currentMarket, requestMarketRefresh, type AcceptedMarket } from './market-store';
 import { nativePackageOf } from './native-artifact';
 import type { CatalogWarning } from './partial-catalog';
 import { gateOnlyReason } from './public-access';
+import { usbSlots } from './usb-devices';
+import { inputPrompt } from './app-format/inputs';
 import type { AppManifest, Catalog, CatalogEntry, MarketApp, MarketBundle, MarketCategory, MarketCuration } from './types';
 import {
   getConfiguredMarketSources, getMarketSources, isOfficialMarketSource, marketSourceRefusal, officialMarketSource,
-  OFFICIAL_MARKET_SOURCE_ID, usableMarketSource, type MarketSource,
+  OFFICIAL_MARKET_SOURCE_ID, sourceTakesPublicAccess, usableMarketSource, type MarketSource,
 } from './source';
 
 /** The address of a market picture on this box (`/api/market/image` serves only paths an accepted market names). */
@@ -338,9 +341,23 @@ export function manifestToMarketApp(manifest: AppManifest, source?: MarketSource
     setups: manifest.setups.map((setup) => ({ name: setup.name, for: setup.for })),
     integrations: getDisplayIntegrations(manifest),
     forwardAuth: manifest.forwardAuth,
-    // Only the official catalog may default an app to public access (added sources are not reviewed).
-    publicAccess: source?.id === OFFICIAL_MARKET_SOURCE_ID ? manifest.publicAccess : undefined,
-    gateOnly: gateOnlyReason(manifest, source?.id === OFFICIAL_MARKET_SOURCE_ID) ?? undefined,
+    // Every market's listing may default an app to public access, an added market's as the official one's.
+    publicAccess: sourceTakesPublicAccess(source?.id) ? manifest.publicAccess : undefined,
+    gateOnly: gateOnlyReason(manifest, sourceTakesPublicAccess(source?.id)) ?? undefined,
+    // The home network and USB devices: the install dialog's rows.
+    ...(manifest.lan ? { lan: { reason: manifest.lan.reason, discovery: [...manifest.lan.discovery],
+      ...(gateOnlyReason(manifest, sourceTakesPublicAccess(source?.id)) ? { refused: true as const } : {}) } } : {}),
+    ...(usbSlots(manifest).length ? { usb: usbSlots(manifest).map((slot) => ({ name: slot.name, container: slot.container,
+      kind: slot.kind, label: slot.label, match: slot.match ?? [] })) } : {}),
+    // The values the owner types (`inputs:`): the dialog asks for them; a value is never part of a listing.
+    ...(manifest.inputs?.length ? { inputs: manifest.inputs.map(inputPrompt) } : {}),
+    // Host ports (the install dialog lists them and asks for another number when one is taken).
+    ...(manifest.containers.some((container) => container.ports?.length) ? { ports: manifest.containers.flatMap((container) =>
+      (container.ports ?? []).map((port) => ({ name: port.name, container: container.name, protocol: port.protocol,
+        containerPort: port.containerPort, host: port.host, ...(port.flexible ? { flexible: true as const } : {}),
+        ...(port.description ? { description: port.description } : {}) }))) } : {}),
+    ...(manifest.noWebAddress ? { noWebAddress: true as const } : {}),
+    ...(manifest.howToConnect ? { howToConnect: manifest.howToConnect } : {}),
     capabilities,
     surfaces: manifest.surfaces,
     ...(manifest.integration === 'native' ? { nativeAccess: nativeAccessOf(manifest, capabilities?.notifications) } : {}),
@@ -403,10 +420,14 @@ export async function fetchAvailableApps(onWarning?: (warning: CatalogWarning) =
     };
     const containers = accepted.index.apps.flatMap((entry): MarketApp[] => {
       try {
+        // The market's popularity of the app (score, trend, public numbers), from its index entry.
+        const popularity = popularityOf(entry);
         const blocked = entryBlock(entry, version);
-        if (blocked) return [blockedMarketApp(entry, source, blocked)];
-        const result = manifestOfEntry(accepted, source, entry, version);
-        return [manifestToMarketApp(result.manifest, source, result.reference)];
+        const app = blocked ? blockedMarketApp(entry, source, blocked) : (() => {
+          const result = manifestOfEntry(accepted, source, entry, version);
+          return manifestToMarketApp(result.manifest, source, result.reference);
+        })();
+        return [popularity ? { ...app, popularity } : app];
       } catch (error) {
         reportFailure(entry, error);
         return [];

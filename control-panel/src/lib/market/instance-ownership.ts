@@ -24,7 +24,10 @@ const INSTANCE_NAME = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 export class InstanceOwnershipError extends Error {}
 
-/** An Incus operation still running after every bounded wait (YE-222): its outcome is unknown, so it is not sent again. */
+/**
+ * An Incus operation still running after every bounded wait: its outcome is unknown, so it is not sent again
+ * within this call (a later attempt may send it again).
+ */
 class InstanceOperationRunningError extends InstanceOwnershipError {}
 
 export interface InstanceOwner {
@@ -113,7 +116,7 @@ type OperationRead = InstanceRead & { metadata?: { status?: string; err?: string
 
 /**
  * Wait for an Incus operation's real outcome: the `operation/wait` answer is an ordinary envelope whether the operation
- * succeeded, failed or is still running, so its `metadata.status` decides (YE-222). Only `Success` passes; `Failure` or
+ * succeeded, failed or is still running, so its `metadata.status` decides. Only `Success` passes; `Failure` or
  * `Cancelled` throws with Incus's error; still running after every wait throws as unconfirmed.
  */
 async function waitFor(response: { type?: string; operation?: string; error?: string }, what: string): Promise<void> {
@@ -122,8 +125,9 @@ async function waitFor(response: { type?: string; operation?: string; error?: st
   for (let wait = 0; wait < INSTANCE_DELETE_LIMITS.waits; wait++) {
     let waited = await incusRequest('GET', `${response.operation}/wait?timeout=60`, undefined, { timeout: 70_000 }) as OperationRead;
     // A wait that timed out may come back as an error reply while the operation still runs: read the operation itself
-    // before calling it failed (YE-222 review). An operation still running after every wait ends the attempts too
-    // (InstanceOperationRunningError, deleteOwnedInstance): a running delete is never sent again.
+    // before calling it failed. An operation still running after every wait ends the attempts too
+    // (InstanceOperationRunningError, deleteOwnedInstance): a running delete is not sent again within one call; the
+    // next attempt or reconcile pass may send it again, which is harmless.
     if (waited.type === 'error') waited = await incusRequest('GET', response.operation) as OperationRead;
     if (waited.type === 'error') throw new InstanceOwnershipError(`${what} failed${waited.error ? `: ${waited.error}` : ''}`);
     const status = waited.metadata?.status;
@@ -164,7 +168,7 @@ export async function deleteOwnedInstance(name: string, owner: InstanceOwner | u
   } catch {
     console.warn(`[market] Could not confirm stop for ${name}; delete verification decides the result`);
   }
-  // The delete's own outcome decides, bounded (YE-222): a failed attempt (say Incus was finishing an exec in the
+  // The delete's own outcome decides, bounded: a failed attempt (say Incus was finishing an exec in the
   // stopping container) is tried again; the volumes are deleted only after this reports the instance gone.
   let lastError: unknown;
   for (let attempt = 1; attempt <= INSTANCE_DELETE_LIMITS.attempts; attempt++) {
@@ -177,7 +181,7 @@ export async function deleteOwnedInstance(name: string, owner: InstanceOwner | u
     } catch (error) {
       lastError = error;
       // Still running after every wait: its outcome is unknown, and another DELETE would race it. The removal stays
-      // unfinished (the data is kept) and is finished by the next attempt (Iris's batch-1 review, nit c).
+      // unfinished (the data is kept) and is finished by the next attempt.
       if (error instanceof InstanceOperationRunningError) {
         if (await readInstanceConfig(name) === null) return 'deleted';
         break;

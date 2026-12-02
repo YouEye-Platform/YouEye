@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 // Source-regression checks for the server URL change mechanic (0407-urlchange).
 // Run: pnpm exec node --import tsx --test tests/url-change.spec.ts
 //
-// Live coverage happens on a dev appliance (devvm.test → urlchange.test →
+// Live coverage happens on a test box (example.test → urlchange.test →
 // names-bundle round trip); these specs pin the engine's propagation contract
 // so it cannot silently regress to the pre-0.5.6 behavior that left native app
 // env files and Nextcloud trusted_domains on the old domain.

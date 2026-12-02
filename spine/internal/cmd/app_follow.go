@@ -283,7 +283,10 @@ func runAppInstall(appID string, body map[string]interface{}) error {
 	err := controlClient.PostSSE("/api/market/install", body, terminalSSE)
 	var lost *controlapi.StreamLostError
 	if !errors.As(err, &lost) {
-		return newerYouEyeRefusal(err)
+		if refusal := inputRefusal(err); refusal != nil {
+			return refusal
+		}
+		return installRefusal(err)
 	}
 	output.Warn("Lost the live progress; following the install...")
 	return followAppInstall(appID)

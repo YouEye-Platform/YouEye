@@ -4,8 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resolveDark, THEME_STORAGE_KEY, THEME_MODE_EVENT } from '../src/lib/theme';
 
-// Source-regression checks for the CP Settings dark-mode fix (Plan 1, folded
-// into Workstream C). The user's mode preference is owned by the UI DB and
+// Source-regression checks for the CP Settings dark-mode fix. The user's mode preference is owned by the UI DB and
 // delivered via the CP→UI bridge; CP must APPLY it on load + persist a change.
 // Run: CONTROL_PANEL_ROOT="$PWD" pnpm exec node --import tsx --test tests/settings-dark-mode.spec.ts
 const repoRoot = process.env.CONTROL_PANEL_ROOT || join(import.meta.dirname, '..');
@@ -44,7 +43,7 @@ test('control-header: applies the saved mode on load (not only on click)', () =>
   assert.match(header, /\}, \[themeMode, systemPref\]\)/);
   // Syncs when the Appearance page broadcasts a change.
   assert.match(header, /addEventListener\(THEME_MODE_EVENT/);
-  // D14-revised: the ad-hoc cycle button was replaced by a Light/Dark/Auto
+  // The ad-hoc cycle button was replaced by a Light/Dark/Auto
   // segmented control whose setter routes through the shared applier
   // (applyTheme -> applyThemeMode(mode)); no ad-hoc classList.toggle remains.
   assert.match(header, /applyThemeMode\(mode\)/);

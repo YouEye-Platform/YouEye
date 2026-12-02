@@ -195,7 +195,7 @@ export async function reconcileInstalledAdmission() {
           buildForwardAuthHandler(gate.upstreamDial, gate.uri, gate.copyHeaders), ...applicationHandlers,
         ];
         // Compared as Caddy keeps them: keys sorted, and the forward-auth check to YouEye ID with the retry every
-        // write gives it (`setConfig`, YE-138). Compared as built, they never matched and every start rewrote Caddy.
+        // write gives it (`setConfig`). Compared as built, they never matched and every start rewrote Caddy.
         applyControlPanelRetry(handlers, controlDials);
         if (canonicalJSON(existing) !== canonicalJSON(handlers)) {
           route.handle = handlers;
@@ -275,11 +275,14 @@ export async function verifyAdmissionCleanup(metadata: InstallMetadata, keepData
     const { runtimeExists } = await import('./retained-runtime');
     if (keepData && !await runtimeExists(container.containerName)) {
       const { verifyPreviouslyRetainedRoot } = await import('./retained-data');
-      // A keep-data retry after a delete-data attempt that already deleted the containers: there is no copy of
-      // them to keep, only the volumes. Say how to finish instead of "Missing retained root recovery map" (YE-222).
+      // A keep-data retry whose containers are missing (a delete-data attempt deleted them, or they were lost):
+      // there is no copy of them to keep, only the volumes. Say how to finish instead of "Missing retained root
+      // recovery map", and what that leaves: the volumes for manual recovery only.
       if (!await readRetainedInstallMetadata(metadata.appId)) {
-        throw new Error(`The containers of ${metadata.appId} are already gone (an earlier removal deleted them); `
-          + `its volumes are kept. Finish the removal with: youeye app remove ${metadata.appId} --force --keep-data`);
+        throw new Error(`The containers of ${metadata.appId} are missing, so there is no copy of them to keep; its `
+          + `volumes are still on this box. Finish the removal with: youeye app remove ${metadata.appId} --force `
+          + `--keep-data. That keeps the volumes for manual recovery only: no record of them is kept, and a new `
+          + `install of ${metadata.appId} is refused until they are deleted.`);
       }
       await verifyPreviouslyRetainedRoot(metadata, container.containerName);
     } else {

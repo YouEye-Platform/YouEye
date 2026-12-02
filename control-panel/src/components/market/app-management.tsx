@@ -4,7 +4,7 @@
  * Managing an installed app, for its page in Settings → Apps. These parts used to sit on the app's Market page; the
  * Market is now a store (browse, read, install, open) and everything that changes an installed app lives in Settings.
  *
- * - AppUpdateSource: which market the app takes its updates from, switching it (with Plan 10's consent for an app
+ * - AppUpdateSource: which market the app takes its updates from, switching it (with the owner's consent for an app
  *   added by URL), and reading its manifest again from that source.
  * - AppDefaultCredentials: the sign-in an app was installed with, for apps that have one.
  * - AppUninstall: removing the app, keeping or deleting its data.
@@ -94,7 +94,7 @@ export function AppUpdateSource({ appId, updateInfo }: { appId: string; updateIn
     ? installBlockedLabel(translateInterface, { installBlocked: { code: 'requires-newer-youeye', message: '' }, needsYouEye: variant.needsYouEye })
     : variant.sourceNotAccepted ? translateInterface('m8ba391628be0') : null;
 
-  // Change where the installed app takes its updates from: only on the owner's choice, with Plan 10's consent.
+  // Change where the installed app takes its updates from: only on the owner's choice, with their consent.
   const switchTo = async (target: MarketAppVariant) => {
     setSwitching(target.sourceId);
     setMessage(null);
@@ -297,7 +297,7 @@ export function AppUninstall({ appId, appName }: { appId: string; appName: strin
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // Set when the app is uninstalled but a connected app may still list it (YE-199): shown before leaving the page.
+  // Set when the app is uninstalled but a connected app may still list it: shown before leaving the page.
   const [connectionsLeft, setConnectionsLeft] = useState<ConnectionLeft[] | null>(null);
 
   // Shown at once, without waiting for the market listing. The dialog needs the id, the name and whether the app

@@ -94,10 +94,10 @@ func TestApplianceConsoleShowsOwnerResetCodeWhileValid(t *testing.T) {
 	}
 	write(now.Add(time.Hour))
 	snapshot := readApplianceConsoleSnapshot()
-	snapshot.Domain, snapshot.IPv4Address = "box.example.test", "192.168.31.19"
+	snapshot.Domain, snapshot.IPv4Address = "box.example.test", "192.168.1.19"
 	view := (applianceConsoleModel{snapshot: snapshot}).View()
 	if snapshot.OwnerResetCode != "ABCDE-FGHJK" || !strings.Contains(view, "Owner password reset code: ABCDE-FGHJK") ||
-		!strings.Contains(view, "https://192.168.31.19/settings/reset-owner") || !strings.Contains(view, "valid 24 hours, once") {
+		!strings.Contains(view, "https://192.168.1.19/settings/reset-owner") || !strings.Contains(view, "valid 24 hours, once") {
 		t.Fatalf("owner reset code was not shown: %+v\n%s", snapshot, view)
 	}
 	write(now.Add(-time.Minute))

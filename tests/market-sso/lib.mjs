@@ -16,7 +16,7 @@ export const USERS = {
 
 export const appUrl = (cfg) => `https://${cfg.sub}.${DOMAIN}`;
 
-// BOX_IP (optional): reach a box whose domain is not in DNS, e.g. a template clone on devvm.test. Chromium then maps
+// BOX_IP (optional): reach a box whose domain is not in DNS, e.g. a template clone on example.test. Chromium then maps
 // the domain and every subdomain to that address, and accepts the box's own (internal) TLS certificate.
 export const BOX_IP = process.env.BOX_IP ?? '';
 if (BOX_IP && !/^\d{1,3}(\.\d{1,3}){3}$/.test(BOX_IP)) throw new Error('BOX_IP must be an IPv4 address');
@@ -112,6 +112,12 @@ export function psql(container, user, db, sql) {
  * Start the app's YouEye ID sign-in the way a person would and wait until the browser is back on the app.
  * cfg.start: { path = '/', click?: RegExp | Array<RegExp | {name, optional}> (button or link names, clicked in order), wait?: ms to wait for each }
  * Returns { hops, urls, consent }: hops lists navigations (status + short URL), urls the full navigation URLs.
+ *
+ * What it decides on is the page the browser shows (page.url()), not the responses it receives: a response from
+ * YouEye ID arrives before the page shows YouEye ID, so an app that moves there from script (KitchenOwl's
+ * /signin?launch=custom) would still show its own page and pass for one already back. The browser is back once a
+ * page of the app was shown after YouEye ID: one whose redirects went through YouEye ID (consent stored before, all
+ * server-side), or the first one shown after a YouEye ID page (the consent answered).
  */
 export async function signIn(page, cfg) {
   const base = appUrl(cfg);
@@ -119,13 +125,31 @@ export async function signIn(page, cfg) {
   // Kept on the page too, so a caller can print the hops when signIn throws.
   const state = page.ssoState = { hops: [], urls: [], consent: false };
   const { hops, urls } = state;
-  let sawId = false;
+  const callback = /callback|oidc|oauth|openid|signin-oidc|\/sso\//i;
+  const withoutHash = (url) => url.split('#')[0];
+  let sawId = false; // for the error message: a navigation went to YouEye ID
+  let viaId = ''; // the latest app page whose redirects went through YouEye ID (shown or not yet)
+  let shownHost = new URL(page.url() === 'about:blank' ? base : page.url()).host;
+  let back = false; // a page of the app was shown after YouEye ID
   page.on('response', (r) => {
     if (!r.request().isNavigationRequest() || r.frame() !== page.mainFrame()) return;
     const u = new URL(r.url());
     if (u.host === ID_HOST) sawId = true;
+    if (u.host === appHost) {
+      for (let q = r.request().redirectedFrom(); q; q = q.redirectedFrom()) {
+        if (new URL(q.url()).host === ID_HOST) { viaId = withoutHash(r.url()); break; }
+      }
+    }
     urls.push(r.url());
     hops.push(`${r.status()} ${u.host.split('.')[0]}${u.pathname}`);
+  });
+  // A page of the app about to be shown (or just shown) comes after YouEye ID.
+  const afterId = (url) => url.host === appHost && (shownHost === ID_HOST || withoutHash(url.href) === viaId);
+  page.on('framenavigated', (frame) => {
+    if (frame !== page.mainFrame()) return;
+    const url = new URL(frame.url());
+    if (afterId(url)) back = true;
+    shownHost = url.host;
   });
   const start = cfg.start ?? {};
   await page.goto(base + (start.path ?? '/'), { timeout: 60_000, waitUntil: 'domcontentloaded' });
@@ -142,9 +166,14 @@ export async function signIn(page, cfg) {
   }
   const deadline = Date.now() + (cfg.timeout ?? 60_000);
   while (Date.now() < deadline) {
+    // Until the page shows YouEye ID or the app after it, wait for the next page the browser shows.
+    if (new URL(page.url()).host !== ID_HOST && !back) {
+      // Playwright may ask this before or after the framenavigated handler has seen the same page.
+      await page.waitForURL((url) => url.host === ID_HOST || back || afterId(url),
+        { timeout: Math.max(1, deadline - Date.now()), waitUntil: 'commit' }).catch(() => {});
+    }
     const u = new URL(page.url());
     if (u.host === ID_HOST) {
-      sawId = true;
       const cont = page.getByRole('button', { name: /^Continue$/ });
       if (!state.consent && await cont.isVisible().catch(() => false)) {
         state.consent = true;
@@ -153,12 +182,20 @@ export async function signIn(page, cfg) {
       } else if (await page.locator('input[type=password]').isVisible().catch(() => false)) {
         throw new Error('YouEye ID asks for a password: the saved session has expired (re-run save-session.mjs)');
       }
-    } else if (u.host === appHost && sawId && !/callback|oidc|oauth|openid|signin-oidc|\/sso\//i.test(u.pathname + u.search)) {
+    } else if (u.host === appHost && back && !callback.test(u.pathname + u.search)) {
       break;
     }
     await page.waitForTimeout(500);
   }
-  if (!sawId) throw new Error(`never reached YouEye ID; hops: ${hops.join(' -> ')}`);
+  if (!back && shownHost !== ID_HOST) {
+    throw new Error(`${sawId ? 'never shown' : 'never reached'} YouEye ID; hops: ${hops.join(' -> ')}`);
+  }
+  // Still on YouEye ID when the time ran out (an error page, or a consent that never returned): say so here, not in a
+  // whoami that finds nobody signed in. Ending on the app's own callback page is fine: some apps stop there for a click.
+  const last = new URL(page.url());
+  if (last.host === ID_HOST) {
+    throw new Error(`never came back from YouEye ID (still on ${last.pathname}); hops: ${hops.join(' -> ')}`);
+  }
   await page.waitForLoadState('networkidle', { timeout: 20_000 }).catch(() => {});
   await page.waitForTimeout(cfg.settle ?? 3000);
   return state;

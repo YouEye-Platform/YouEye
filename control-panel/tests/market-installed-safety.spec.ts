@@ -1,5 +1,5 @@
 /**
- * Plan 4 stage C: installed-app records, ownership tags and the Market security fixes.
+ * Installed-app records, ownership tags and the Market security fixes.
  */
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, stat, writeFile, chmod, readdir } from 'node:fs/promises';
@@ -18,6 +18,9 @@ import { marketIconPicture, resolveAppIcon } from '../src/lib/market/app-icon';
 import type { InstallMetadata } from '../src/lib/market/types';
 import { routeServers } from '../src/lib/caddy/servers';
 import * as marketSource from '../src/lib/market/source';
+import * as inputFormat from '../src/lib/market/app-format/inputs';
+import { installInputsRefusal } from '../src/lib/market/app-inputs';
+import { appFixture } from './fixtures/app-format';
 import { freeLifecycle } from './fixtures/free-lifecycle';
 
 const require = createRequire(import.meta.url);
@@ -28,10 +31,10 @@ const FOREIGN = '20000000-0000-4000-8000-000000000002';
 /** Load a source module in a sandbox with every import mocked (unmocked imports throw on use). */
 function loadModule(file: string, mocks: Record<string, unknown>, globals: Record<string, unknown> = {}) {
   const exports: Record<string, any> = {};
-  const module = { exports };
+  const mod = { exports };
   vm.runInNewContext(ts.transpileModule(readFileSync(path.join(root, 'src', file), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
-  }).outputText, { exports, module, console, URL, Buffer, setTimeout, ...globals, require(name: string) {
+  }).outputText, { exports, module: mod, console, URL, Buffer, setTimeout, ...globals, require(name: string) {
     if (name in mocks) return mocks[name];
     if (name.startsWith('node:') || ['path', 'crypto'].includes(name)) return require(name);
     return new Proxy({}, { get: (_target, property) => {
@@ -39,7 +42,7 @@ function loadModule(file: string, mocks: Record<string, unknown>, globals: Recor
       return () => { throw Error(`Unexpected effect: ${name}.${String(property)}`); };
     } });
   } });
-  return module.exports;
+  return mod.exports;
 }
 
 /** A fake Incus holding `instances` (name → config); records every mutating request. */
@@ -161,10 +164,14 @@ function uninstallFixture(options: {
   failStorage?: boolean; sharedDatabaseCreated?: boolean;
   /** The app's connections; `unwireFails` makes their remove: steps fail. */
   bridges?: { id: string; from: string; to: string }[]; unwireFails?: boolean;
-  /** YE-209: the credential revocation, a connection's deletion, or the refusal checks fail. */
+  /** the credential revocation, a connection's deletion, or the refusal checks fail. */
   revokeFails?: boolean; deleteBridgeFails?: boolean; refused?: boolean;
-  /** YE-222: the app's data is kept (the shared refusal answers). */
+  /** the app's data is kept (the shared refusal answers). */
   kept?: string;
+  /** a keep request comes in once the app's container is deleted (while this removal runs). */
+  keepAfterInstances?: boolean;
+  /** The keep request came in before the container step (while this removal waited or unwired). */
+  keepBeforeInstances?: boolean;
 } = {}) {
   const incus = fakeIncus({
     'app-foo': tags('foo', INSTALLATION),
@@ -208,12 +215,21 @@ function uninstallFixture(options: {
     './install-tracker': { describeErrorChainForLog: (error: unknown) => String(error) },
     '../incus/app-network': {
       withAppNetworkOperationLock: async (_id: string, _op: string, fn: () => unknown) => fn(),
-      removeSystemProxyDevices: async () => {}, removeCaddyFromAppNetwork: async () => {},
+      removeSystemProxyDevices: async () => { calls.push('network-attachments'); }, removeCaddyFromAppNetwork: async () => {},
       deleteAppNetwork: async () => { lease = null; }, getAppNetworkLease: async () => lease,
       markAppNetworkCleanupPending: async () => { calls.push('lease-cleanup-pending'); },
       removalStage: (stage: string, keepData: boolean) => `${stage}-${keepData ? 'keep-data' : 'delete-data'}`,
-      recordRemovalMode: async (_appId: string, keepData: boolean) => { calls.push(`mode:${keepData ? 'keep' : 'delete'}`); },
+      recordRemovalMode: async (_appId: string, keepData: boolean) => { calls.push(`mode:${keepData ? 'keep' : 'delete'}`); return true; },
       withRemovalRequest: async (_appId: string, work: () => unknown) => work(),
+      keepAskedSince: async (_appId: string, startedAt: number) => {
+        assert.equal(typeof startedAt, 'number');
+        const asked = options.keepBeforeInstances === true || options.keepAfterInstances === true
+          && incus.effects.some((effect) => effect.method === 'DELETE' && effect.route === '/1.0/instances/app-foo');
+        calls.push(`keep-asked:${asked}`);
+        return asked;
+      },
+      keptDuringRemoval: (appId: string) => `data:${appId}:kept, a keep request came in during the removal`,
+      noteKeepRecorded: () => {},
     },
     '@/lib/pointer/managed-apps': {},
     '@/lib/infrastructure/secrets': {
@@ -234,7 +250,7 @@ function uninstallFixture(options: {
       if (options.revokeFails) throw Error('YouEye ID unreachable');
     } },
     '../apps/service-credential-probe': { quiesceAppCredentialRuntime: async () => { calls.push(`stop:${incus.effects.length}`); } },
-    '@/lib/admission/retained-data': { cleanupAdoptedRetainedCopies: async () => false },
+    '@/lib/admission/retained-data': { cleanupAdoptedRetainedCopies: async () => { calls.push('retained-copies'); return false; } },
     '@/lib/admission/lifecycle': {
       verifyAdmissionCleanup: async () => { if (options.refused) throw Error('admission cleanup refused'); },
       retainAdmissionOnUninstall: async () => {},
@@ -283,7 +299,7 @@ test('uninstalling foo never touches foo-bar and removes its database, secrets a
   assert.equal(f.metadata(), null);
 });
 
-test('uninstall runs the connections\' remove: steps while the app still runs, before any deletion (YE-199)', async () => {
+test('uninstall runs the connections\' remove: steps while the app still runs, before any deletion', async () => {
   // SABnzbd as the consumer (its connect file removes its download client from Sonarr) and as the app another one
   // connects to: both connections are undone before the app is stopped and before its containers or secrets go.
   const f = uninstallFixture({ bridges: [
@@ -306,7 +322,21 @@ test('uninstall runs the connections\' remove: steps while the app still runs, b
   assert.ok(f.incus.effects.length > 0, 'the containers were deleted after the connections');
 });
 
-test('a failing remove: step never blocks the uninstall: it is reported in warnings (YE-199)', async () => {
+test('a restore replacing the app runs no remove: steps; its connections are still deleted', async () => {
+  // The restore puts the same connections back once the app is reinstalled: the other app keeps its settings.
+  const f = uninstallFixture({ bridges: [
+    { id: 'foo-to-sonarr', from: 'foo', to: 'sonarr' },
+    { id: 'lidarr-to-foo', from: 'lidarr', to: 'foo' },
+  ] });
+  const result = await f.uninstaller.uninstallApp('foo', { keepData: false, preserveAdmission: true });
+  assert.equal(result.success, true, result.errors.join('; '));
+  assert.deepEqual(f.calls.filter((call) => /^(unwire|delete-bridge|mark-rewire)/.test(call)), [
+    'delete-bridge:foo-to-sonarr:unwired:0',
+    'delete-bridge:lidarr-to-foo:unwired:0',
+  ]);
+});
+
+test('a failing remove: step never blocks the uninstall: it is reported in warnings', async () => {
   const f = uninstallFixture({ bridges: [{ id: 'foo-to-sonarr', from: 'foo', to: 'sonarr' }], unwireFails: true });
   const result = await f.uninstaller.uninstallApp('foo', { keepData: false });
   assert.equal(result.success, true, result.errors.join('; '));
@@ -319,7 +349,7 @@ test('a failing remove: step never blocks the uninstall: it is reported in warni
   assert.equal(f.metadata(), null);
 });
 
-test('a revocation that fails after the remove: steps ran marks the connections for re-wiring (YE-209)', async () => {
+test('a revocation that fails after the remove: steps ran marks the connections for re-wiring', async () => {
   const f = uninstallFixture({ bridges: [
     { id: 'foo-to-sonarr', from: 'foo', to: 'sonarr' },
     { id: 'lidarr-to-foo', from: 'lidarr', to: 'foo' },
@@ -333,7 +363,7 @@ test('a revocation that fails after the remove: steps ran marks the connections 
   assert.equal(f.incus.effects.length, 0, 'nothing was deleted');
 });
 
-test('a removal that stops after the revocation leaves the record pending: what YE-225 recognises', async () => {
+test('a removal that stops after the revocation leaves the record pending, which the next attempt recognises', async () => {
   // The revocation's publication fails (the dashboard down): the store's credential is already revoked by then.
   const publication = uninstallFixture({ bridges: [{ id: 'foo-to-sonarr', from: 'foo', to: 'sonarr' }], revokeFails: true });
   await assert.rejects(publication.uninstaller.uninstallApp('foo', { keepData: false }), /YouEye ID unreachable/);
@@ -347,7 +377,7 @@ test('a removal that stops after the revocation leaves the record pending: what 
   assert.equal(later.metadata()?.serviceCredentialState, 'pending');
 });
 
-test('an uninstall that returns with errors after the remove: steps ran marks the connections left (YE-209)', async () => {
+test('an uninstall that returns with errors after the remove: steps ran marks the connections left', async () => {
   const f = uninstallFixture({ bridges: [{ id: 'foo-to-sonarr', from: 'foo', to: 'sonarr' }], deleteBridgeFails: true });
   const result = await f.uninstaller.uninstallApp('foo', { keepData: false });
   assert.equal(result.success, false);
@@ -355,7 +385,7 @@ test('an uninstall that returns with errors after the remove: steps ran marks th
   assert.ok(f.calls.includes('mark-rewire:foo:foo-to-sonarr'));
 });
 
-test('a complete uninstall, or one refused before the remove: steps, marks nothing (YE-209)', async () => {
+test('a complete uninstall, or one refused before the remove: steps, marks nothing', async () => {
   const done = uninstallFixture({ bridges: [{ id: 'foo-to-sonarr', from: 'foo', to: 'sonarr' }] });
   assert.equal((await done.uninstaller.uninstallApp('foo', { keepData: false })).success, true);
   assert.ok(!done.calls.some((call) => call.startsWith('mark-rewire')));
@@ -364,7 +394,7 @@ test('a complete uninstall, or one refused before the remove: steps, marks nothi
   assert.ok(!refused.calls.some((call) => /^(unwire|mark-rewire)/.test(call)), 'nothing was unwired, nothing to mark');
 });
 
-test('install rollback and forced removal delete the connections before the containers (YE-199)', () => {
+test('install rollback and forced removal delete the connections before the containers', () => {
   const engine = readFileSync(path.join(root, 'src/lib/market/engine.ts'), 'utf8');
   const rollback = engine.slice(engine.indexOf('async function rollbackInstall('));
   const bridgesGo = rollback.indexOf('await deleteBridge(bridge.id)');
@@ -395,7 +425,7 @@ test('the install record marks the shared database as created only after creatio
   assert.match(reconciler, /databaseMode === 'shared' && recoveryMetadata\.sharedDatabaseCreated === true/);
 });
 
-test('order B: a delete-data retry after a keep-data removal started is refused before anything changes (YE-222)', async () => {
+test('order B: a delete-data retry after a keep-data removal started is refused before anything changes', async () => {
   // A keep-data attempt failed partway (retained policy, retained.json); a plain remove (delete-data) follows.
   const f = uninstallFixture({ kept: 'ownership:foo:its data is kept (a removal with keep-data started or finished), and kept data is never deleted this way. Finish that removal with youeye app remove foo --keep-data' });
   await assert.rejects(f.uninstaller.uninstallApp('foo', { keepData: false }), /foo: its data is kept .* youeye app remove foo --keep-data/);
@@ -407,10 +437,66 @@ test('order B: a delete-data retry after a keep-data removal started is refused 
   assert.match(source, /if \(!keepData && !options\.preserveAdmission\) \{\s*const kept = await keptDataRefusal\(appId\);/);
 });
 
-test('a removal records its own mode on the lease before anything changes (YE-222)', async () => {
+test('a removal records its own mode on the lease before anything changes', async () => {
   const f = uninstallFixture({ failStorage: true });
   await f.uninstaller.uninstallApp('foo', { keepData: false });
   assert.equal(f.calls[0], 'mode:delete', 'first, before any effect');
+});
+
+test('a keep asked while a delete-data uninstall runs stops its data steps', async () => {
+  // The keep comes in after the instance step (`youeye app remove foo --keep-data`, answered busy).
+  const f = uninstallFixture({ keepAfterInstances: true });
+  const result = await f.uninstaller.uninstallApp('foo', { keepData: false });
+  assert.equal(result.success, false, 'the removal stays pending');
+  assert.ok(result.errors.includes('The app data is kept: a keep request came in during the removal'), result.errors.join('; '));
+  assert.ok(!f.sql.some((args) => args.some((arg) => /DROP (DATABASE|ROLE)/.test(arg))), 'no database dropped');
+  assert.ok(!f.calls.includes('storage'), 'no volume deleted');
+  assert.ok(!f.calls.includes('secrets:foo'), 'no secret deleted');
+  assert.ok(!f.calls.includes('retained-copies'), 'no adopted copy touched');
+  // Asked before the containers (no keep yet), then before the database (the keep): then remembered.
+  assert.deepEqual(f.calls.filter((call) => call.startsWith('keep-asked:')), ['keep-asked:false', 'keep-asked:true']);
+  assert.ok(f.calls.includes('lease-cleanup-pending'), 'the end mark goes on the lease (it records keep-data)');
+  assert.ok(f.metadata(), 'install.json stays for the finish');
+  // Without the keep: the data goes as before, each step asked first.
+  const plain = uninstallFixture();
+  const done = await plain.uninstaller.uninstallApp('foo', { keepData: false });
+  assert.equal(done.success, true, done.errors.join('; '));
+  assert.deepEqual(plain.calls.filter((call) => call.startsWith('keep-asked:')),
+    ['keep-asked:false', 'keep-asked:false', 'keep-asked:false']);
+  assert.ok(plain.calls.indexOf('keep-asked:false') < plain.calls.indexOf('storage'));
+  assert.ok(plain.incus.effects.some((effect) => effect.method === 'DELETE' && effect.route === '/1.0/instances/app-foo'));
+  // A keep that came in before the container step: the containers (the app's root data) stay too, so
+  // `youeye app remove foo --keep-data` can still keep everything.
+  const early = uninstallFixture({ keepBeforeInstances: true });
+  const kept = await early.uninstaller.uninstallApp('foo', { keepData: false });
+  assert.equal(kept.success, false);
+  assert.ok(kept.errors.includes('The app data is kept: a keep request came in during the removal'), kept.errors.join('; '));
+  assert.ok(!early.incus.effects.some((effect) => effect.method === 'DELETE' && effect.route.startsWith('/1.0/instances/')),
+    'no container deleted');
+  assert.ok(!early.sql.some((args) => args.some((arg) => /DROP (DATABASE|ROLE)/.test(arg))));
+  assert.ok(!early.calls.includes('storage') && !early.calls.includes('secrets:foo'));
+  assert.equal(early.calls.filter((call) => call.startsWith('keep-asked:')).length, 1, 'asked once, then remembered');
+  // The containers stay attached: no network-attachment step (its ACLs are in use; the keep-data finish does it), and
+  // the result says why it stopped (seen live).
+  assert.ok(!early.calls.includes('network-attachments'), early.calls.join(', '));
+  assert.ok(!kept.errors.some((line: string) => /network attachment/i.test(line)), kept.errors.join('; '));
+  assert.equal(kept.keptForKeepRequest, true);
+  assert.equal(done.keptForKeepRequest, undefined);
+  assert.ok(plain.calls.includes('network-attachments'));
+  assert.ok(plain.calls.includes('secrets:foo') && plain.calls.includes('retained-copies'));
+  // A keep-data removal never asks: it deletes no data.
+  const keep = uninstallFixture({ keepAfterInstances: true });
+  await keep.uninstaller.uninstallApp('foo', { keepData: true }).catch(() => undefined);
+  assert.ok(!keep.calls.some((call) => call.startsWith('keep-asked:')));
+});
+
+test('a keep-data removal keeps the app\'s secrets and the values the owner typed; a delete-data one removes them', async () => {
+  const keep = uninstallFixture();
+  await keep.uninstaller.uninstallApp('foo', { keepData: true }).catch(() => undefined);
+  assert.ok(!keep.calls.includes('secrets:foo'), keep.calls.join(', '));
+  const drop = uninstallFixture();
+  await drop.uninstaller.uninstallApp('foo', { keepData: false });
+  assert.ok(drop.calls.indexOf('secrets:foo') > drop.calls.indexOf('storage'), drop.calls.join(', '));
 });
 
 test('a failed deletion keeps install.json with cleanupPending for the next retry', async () => {
@@ -570,11 +656,11 @@ test('app icons come only from a picture of the market the app installs from, ne
 
 // ─── Setup files need an explicit approval for URL installs ──
 
-function routeModule(file: string, setups: Array<{ name: string; for: string }>) {
+function routeModule(file: string, setups: Array<{ name: string; for: string }>, options: { inputs?: unknown[] } = {}) {
   const started: string[] = [];
   const configs: Array<Record<string, unknown>> = [];
   const manifest = { metadata: { id: 'demo', name: 'Demo', defaultSubdomain: 'demo' }, version: '1.0.0', setups,
-    containers: [], secrets: [], capabilities: {} };
+    containers: [], secrets: [], capabilities: {}, ...(options.inputs ? { inputs: options.inputs } : {}) };
   const json = (body: unknown, init?: ResponseInit) => Response.json(body, init);
   const loaded = loadModule(file, {
     'next/server': { NextResponse: { json } },
@@ -596,6 +682,10 @@ function routeModule(file: string, setups: Array<{ name: string; for: string }>)
     '@/lib/admission/management': { admissionAdministrator: async () => INSTALLATION },
     '@/lib/market/direct-apps': { saveDirectMarketApp: async () => { started.push('saved'); return {}; } },
     '@/lib/market/source': marketSource,
+    '@/lib/market/app-format/inputs': inputFormat,
+    '@/lib/market/app-inputs': { installInputsRefusal: options.inputs ? installInputsRefusal : async () => null },
+    // Port clashes have their own spec (app-ports); these apps open none.
+    '@/lib/market/app-ports': { installPortRefusal: async () => null, keptPortsOf: async () => undefined },
   }, { Response, TextEncoder, ReadableStream });
   return { loaded, started, configs };
 }
@@ -619,7 +709,7 @@ test('install-url refuses an app with setup files unless allowSetup is sent', as
   assert.deepEqual(plain.started.slice(0, 3), ['saved', 'tracking', 'install']);
 });
 
-test('install-url passes the access choice only when one was made: a reinstall by URL keeps an opened policy (YE-168)', async () => {
+test('install-url passes the access choice only when one was made: a reinstall by URL keeps an opened policy', async () => {
   for (const [body, want] of [[{}, undefined], [{ publicAccess: true }, true], [{ publicAccess: false }, false]] as const) {
     const route = routeModule('app/api/market/install-url/route.ts', []);
     const answer = await route.loaded.POST(post({ url: 'https://example.com/youeye-app.yaml', acceptUnverifiedPublisher: true, ...body }));
@@ -627,9 +717,34 @@ test('install-url passes the access choice only when one was made: a reinstall b
     await answer.text();
     assert.equal(route.configs.length, 1);
     // Undefined: no explicit "only users", so the install never closes a policy an administrator opened; a URL app's
-    // manifest default never opens one either (it is not the official catalog).
+    // manifest default never opens one either (it is not a market's).
     assert.equal(route.configs[0].publicAccess, want, JSON.stringify(body));
   }
+});
+
+test('install-url: a URL app takes inputs; a missing required one or a value with a line break is 400, nothing installed', async () => {
+  const declared = appFixture({ requires: { youeye: '>=0.6.21' }, env: { API_KEY: '${input.api_key}' },
+    inputs: { api_key: { label: 'API key', secret: true, required: true }, region: { label: 'Region', default: 'eu' } } }).inputs!;
+  const route = routeModule('app/api/market/install-url/route.ts', [], { inputs: declared });
+  const base = { url: 'https://example.com/youeye-app.yaml', acceptUnverifiedPublisher: true };
+  const missing = await route.loaded.POST(post(base));
+  assert.equal(missing.status, 400);
+  const body = await missing.json();
+  assert.equal(body.code, 'input-required');
+  assert.deepEqual(body.inputs.map((input: { name: string }) => input.name), ['api_key']);
+  const newline = await route.loaded.POST(post({ ...base, inputs: { api_key: 'k\nX=1' } }));
+  assert.equal(newline.status, 400);
+  assert.equal((await newline.json()).code, 'input-invalid');
+  const unknown = await route.loaded.POST(post({ ...base, inputs: { api_key: 'k', other: 'x' } }));
+  assert.equal(unknown.status, 400);
+  assert.equal((await unknown.json()).code, 'input-invalid');
+  assert.deepEqual(route.started, [], 'nothing saved, tracked or installed');
+
+  const accepted = await route.loaded.POST(post({ ...base, inputs: { api_key: ' the-key ' } }));
+  assert.equal(accepted.status, 200);
+  await accepted.text();
+  assert.deepEqual(route.started.slice(0, 3), ['saved', 'tracking', 'install']);
+  assert.deepEqual(route.configs[0].inputs, { api_key: 'the-key' });
 });
 
 test('validate-url refuses to add an app with setup files unless allowSetup is sent', async () => {
@@ -650,6 +765,7 @@ test('paths acting on installed apps read the frozen copy, not the live catalog'
     'src/lib/market/managed-ai.ts', 'src/lib/bridges/manager.ts', 'src/lib/bridges/suggestions.ts',
     'src/app/api/market/uninstall/route.ts', 'src/app/api/market/providers/route.ts', 'src/lib/market/ui-manifest-sync.ts',
     'src/app/api/suggestions/regenerate/route.ts', 'src/app/api/bridges/resolve/route.ts', 'src/lib/backup/app-restore.ts',
+    'src/lib/bridges/providers.ts',
   ]) {
     assert.doesNotMatch(readFileSync(path.join(root, file), 'utf8'), /fetchManifest(FromSource)?\(/, file);
   }

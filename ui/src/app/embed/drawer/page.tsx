@@ -1,5 +1,5 @@
 /**
- * /embed/drawer — Plan 5 (Workstream E1 drawer).
+ * /embed/drawer.
  *
  * The UI-served quick drawer (UI origin): pinned apps + search + edit mode.
  * Platform hosts mount this as a fullscreen transparent iframe; this route owns

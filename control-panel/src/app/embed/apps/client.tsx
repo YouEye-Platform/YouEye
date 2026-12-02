@@ -119,6 +119,8 @@ const CATEGORY_LABELS: Record<string, string> = {
   const [statuses, setStatuses] = useState<Map<string, UpdateStatus>>(new Map());
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [setupChangedId, setSetupChangedId] = useState<string | null>(null);
+  // A new version that asks for values (`inputs:`): the owner gives them in Settings → Apps, where the update asks.
+  const [inputsNeededId, setInputsNeededId] = useState<string | null>(null);
   const [restartOverlay, setRestartOverlay] = useState<string | null>(null);
   const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -219,6 +221,7 @@ const CATEGORY_LABELS: Record<string, string> = {
           const body = await res.json().catch(() => ({ error: "Update failed" }));
           // An app added by URL whose new version changes its setup files: nothing changed, ask the owner.
           if (body.code === "setup-changed") setSetupChangedId(appId);
+          if (body.code === "input-required") setInputsNeededId(appId);
           console.error("Update failed:", body.error);
         }
         fetchStatuses();
@@ -271,7 +274,8 @@ const CATEGORY_LABELS: Record<string, string> = {
         {appsWithUpdates.map(app => (
           <AppCard key={app.id} app={app} statuses={statuses} confirmId={confirmId}
             onUpdate={handleUpdate} onCancelConfirm={() => setConfirmId(null)}
-            setupChanged={setupChangedId === app.id} onCancelSetup={() => setSetupChangedId(null)} />
+            setupChanged={setupChangedId === app.id} onCancelSetup={() => setSetupChangedId(null)}
+            inputsNeeded={inputsNeededId === app.id} onCloseInputs={() => setInputsNeededId(null)} />
         ))}
       </div>
     );
@@ -296,7 +300,8 @@ const CATEGORY_LABELS: Record<string, string> = {
               {catApps.map(app => (
                 <AppCard key={app.id} app={app} statuses={statuses} confirmId={confirmId}
                   onUpdate={handleUpdate} onCancelConfirm={() => setConfirmId(null)}
-            setupChanged={setupChangedId === app.id} onCancelSetup={() => setSetupChangedId(null)} />
+            setupChanged={setupChangedId === app.id} onCancelSetup={() => setSetupChangedId(null)}
+            inputsNeeded={inputsNeededId === app.id} onCloseInputs={() => setInputsNeededId(null)} />
               ))}
             </div>
           );
@@ -333,7 +338,8 @@ const CATEGORY_LABELS: Record<string, string> = {
           {appsWithUpdates.map(app => (
             <AppCard key={app.id} app={app} statuses={statuses} confirmId={confirmId}
               onUpdate={handleUpdate} onCancelConfirm={() => setConfirmId(null)}
-            setupChanged={setupChangedId === app.id} onCancelSetup={() => setSetupChangedId(null)} />
+            setupChanged={setupChangedId === app.id} onCancelSetup={() => setSetupChangedId(null)}
+            inputsNeeded={inputsNeededId === app.id} onCloseInputs={() => setInputsNeededId(null)} />
           ))}
         </div>
       )}
@@ -350,7 +356,8 @@ const CATEGORY_LABELS: Record<string, string> = {
             {catApps.map(app => (
               <AppCard key={app.id} app={app} statuses={statuses} confirmId={confirmId}
                 onUpdate={handleUpdate} onCancelConfirm={() => setConfirmId(null)}
-            setupChanged={setupChangedId === app.id} onCancelSetup={() => setSetupChangedId(null)} />
+            setupChanged={setupChangedId === app.id} onCancelSetup={() => setSetupChangedId(null)}
+            inputsNeeded={inputsNeededId === app.id} onCloseInputs={() => setInputsNeededId(null)} />
             ))}
           </div>
         );
@@ -406,7 +413,7 @@ function AppIconBox({ app, isUserApp, onClick }: { app: AppInfo; isUserApp: bool
   );
 }
 
-function AppCard({ app, statuses, confirmId, onUpdate, onCancelConfirm, setupChanged, onCancelSetup }: {
+function AppCard({ app, statuses, confirmId, onUpdate, onCancelConfirm, setupChanged, onCancelSetup, inputsNeeded, onCloseInputs }: {
   app: AppInfo;
   statuses: Map<string, UpdateStatus>;
   confirmId: string | null;
@@ -414,8 +421,11 @@ function AppCard({ app, statuses, confirmId, onUpdate, onCancelConfirm, setupCha
   onCancelConfirm: () => void;
   setupChanged: boolean;
   onCancelSetup: () => void;
+  inputsNeeded: boolean;
+  onCloseInputs: () => void;
 }) {
   const translateInterface = useInterfaceTranslations("interface");
+  const marketStoreText = useInterfaceTranslations("marketStore");
   const describeUpdateBlocked = useUpdateBlockedText();
 const STATUS_LABELS: Record<string, string> = {
   running: translateInterface("mf4ccae29e1bb"),
@@ -545,6 +555,19 @@ const STATUS_LABELS: Record<string, string> = {
             <button className="embed-btn" style={{ padding: "3px 10px", fontSize: 12 }}
               onClick={onCancelSetup}>{translateInterface("m19766ed6ccb2")}</button>
           </div>
+        </div>
+      )}
+
+      {/* The new version asks for values the app has none for: given in Settings → Apps, where the update asks */}
+      {inputsNeeded && (
+        <div role="status" style={{
+          marginTop: 8, padding: "8px 12px", borderRadius: 6, fontSize: 12,
+          background: "color-mix(in srgb, var(--embed-warning) 10%, transparent)",
+          border: "1px solid color-mix(in srgb, var(--embed-warning) 25%, transparent)",
+        }}>
+          <div style={{ color: "var(--embed-warning)", fontWeight: 500, marginBottom: 4 }}>{marketStoreText("inputs.updateTitle", { app: app.displayName })}</div>
+          <div style={{ marginBottom: 6 }}>{marketStoreText("inputs.updateInSettings", { app: app.displayName })}</div>
+          <button className="embed-btn" style={{ padding: "3px 10px", fontSize: 12 }} onClick={onCloseInputs}>{marketStoreText("close")}</button>
         </div>
       )}
 

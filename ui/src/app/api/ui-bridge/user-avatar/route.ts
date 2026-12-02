@@ -13,7 +13,7 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
-import { getBridgeToken } from "@/lib/admin/bridge-client";
+import { verifyBridgeToken } from "@/lib/admin/bridge-client";
 import { saveAvatar, deleteAvatar } from "@/lib/avatar/storage";
 import { ensureBridgeUser } from "@/lib/db/queries/users";
 import { db } from "@/db";
@@ -21,10 +21,7 @@ import { users, userAssets } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
 
 function validateToken(request: NextRequest): boolean {
-  const provided = request.headers.get("X-UI-Bridge-Token");
-  if (!provided) return false;
-  const expected = getBridgeToken();
-  return expected !== null && provided === expected;
+  return verifyBridgeToken(request);
 }
 
 /** Resolve a username to UI's internal user ID. */

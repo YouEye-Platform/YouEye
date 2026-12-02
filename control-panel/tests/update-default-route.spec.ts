@@ -1,4 +1,4 @@
-// YE-220: an app operation's own container starts (an update's first start, a rollback's restore, a recovery's
+// An app operation's own container starts (an update's first start, a rollback's restore, a recovery's
 // reopen) get the route repair right after the start and before any health or readiness wait. The operation holds the
 // app, so the route guard's event-driven repair waits for the hold to end: a connected app whose start needs the
 // internet (Bazarr with Sonarr and Radarr) failed its health on the connection NIC's default route and rolled back.

@@ -86,7 +86,8 @@ async function getAppStatus(appId: string): Promise<AppStatusInfo> {
       }
     } catch {}
 
-    const baseUrl = metadata.subdomain && metadata.domain
+    // An app with no web page has no address to open.
+    const baseUrl = !metadata.noWebAddress && metadata.subdomain && metadata.domain
       ? `https://${metadata.subdomain}.${metadata.domain}`
       : undefined;
     const entryUrl = metadata.ssoEntryUrl;

@@ -35,13 +35,18 @@ import {
   recordCatalogAppUpdate,
 } from './installed-apps';
 import { getContainerName } from './engine-helpers';
+import { applyContainerDevices, updatedAppDevices } from './app-devices';
+import { applyAppPorts, updatedAppPorts } from './app-ports';
 import { assertYouEyeRequirement, buildCanonicalContext, generateAppToken } from './platform-env';
 import { withAppNetworkOperationLock } from '../incus/app-network';
 import { readAppSecret } from '../infrastructure/secrets';
 import {
   createMissingSecret, credentialRecords, generatedSecretStep, InstalledSecretMissingError, lostInstalledSecrets, missingSecrets,
 } from './manifest-secrets';
-import { waitForAppHealth, waitForPostgresHealth } from './health';
+import { waitForHealthCheck } from './health';
+import {
+  appInputStore, checkUpdateInputs, InputRequiredError, missingRequiredInputs, readStoredInputs, setInputStep, type InputPrompt,
+} from './app-inputs';
 import { isNewer } from '@/lib/version';
 import { syncAppManifestObjectToUI } from './ui-manifest-sync';
 import {
@@ -68,6 +73,11 @@ export interface UpdateConfig {
   appId: string;
   /** The owner allows changed setup files of an app added by URL (asked again on every such change). */
   allowSetup?: boolean;
+  /**
+   * Values for inputs the new version declares and the app has none for (`inputs:`; an update that adds a required
+   * input waits for it). In memory only; written inside the update transaction.
+   */
+  inputs?: Record<string, string>;
 }
 
 export interface UpdateResult {
@@ -77,9 +87,9 @@ export interface UpdateResult {
   migrationsRun: number;
   /** The installed version is already the one its source offers: nothing was changed. */
   unchanged?: boolean;
-  /** A native app installed from the channel moved to its market (record only; YE-142). */
+  /** A native app installed from the channel moved to its market (record only). */
   moved?: boolean;
-  /** A native app took its market's new manifest for the package it runs (record only, no restart; YE-194). */
+  /** A native app took its market's new manifest for the package it runs (record only, no restart). */
   manifestUpdated?: boolean;
   /** Shared folders the app mounts (e.g. `media`): updated in place and never rolled back. */
   sharedFolders?: string[];
@@ -92,6 +102,8 @@ export interface UpdateResult {
   operationId?: string;
   /** `setup-changed`: the setup files the new version would run (nothing was changed). */
   setups?: Array<{ name: string; for: string }>;
+  /** `input-required`: the inputs the new version needs a value for (nothing was changed). */
+  inputs?: InputPrompt[];
 }
 
 // ─── Emit Helper ──────────────────────────────────────────
@@ -254,7 +266,7 @@ async function updateMarketAppLocked(
     if (change) throw new MarketSourceConsentError('source-changed', change.message);
   }
 
-  // Every app, native or container, updates from its market (YE-142): the candidate is the market's manifest. A native
+  // Every app, native or container, updates from its market: the candidate is the market's manifest. A native
   // app's manifest pins its package (`source.package`); the same package under another version name is no update.
   const routing = resolvedCatalog ? classifyAppUpdateRouting({
     appId,
@@ -276,8 +288,8 @@ async function updateMarketAppLocked(
   const samePackage = sameBuild(installMeta.nativeArtifacts?.map((artifact) => artifact.sha256), candidatePackage);
   // A native app whose record does not name its market's manifest takes it first when the market pins the very package
   // it runs and the same runtime configuration: one metadata-only transaction, no download, no restart. That moves an
-  // app installed from the channel before 0.6.20 to its market (YE-142) and takes a new manifest the market published
-  // for the same package (YE-194). With another package it is an ordinary update by version below; with the same
+  // app installed from the channel before 0.6.20 to its market and takes a new manifest the market published
+  // for the same package. With another package it is an ordinary update by version below; with the same
   // package and another runtime configuration, an ordinary update of that package (it restarts the app).
   if (resolvedCatalog && nativeManifestChanged(installMeta, resolvedCatalog.reference.digest)) {
     try {
@@ -297,7 +309,7 @@ async function updateMarketAppLocked(
   }
   // The same package: the manifest decides. The one the record names is up to date; another (a new runtime
   // configuration, or a stopped app) is an ordinary update of the same package. A lower version name than a Market
-  // record's is never applied (YE-212), as for any app.
+  // record's is never applied, as for any app.
   if (samePackage && (!nativeManifestChanged(installMeta, resolvedCatalog?.reference.digest) || olderMarketVersion(installMeta, targetVersion))) {
     emit(onEvent, 1, 1, 'success', `${appId} is already up to date (${installedVersion})`);
     return { success: true, previousVersion: installedVersion, newVersion: installedVersion, migrationsRun: 0, unchanged: true };
@@ -326,6 +338,39 @@ async function updateMarketAppLocked(
     const message = error instanceof Error ? error.message : String(error);
     emit(onEvent, 1, 1, 'error', message);
     return { success: false, previousVersion: installedVersion, newVersion: targetVersion, migrationsRun: 0, error: message, errorCode: 'requires-newer-youeye' };
+  }
+
+  // An app that gains or drops its web page changes how the box reaches it (its web address, sign-in, the route):
+  // that is a new install, never an update.
+  if (Boolean(manifest.noWebAddress) !== Boolean(installMeta.noWebAddress)) {
+    const message = manifest.noWebAddress
+      ? `The new version of ${appId} has no web page any more; remove ${appId} (keeping its data) and install it again to take it`
+      : `The new version of ${appId} gains a web page; remove ${appId} (keeping its data) and install it again to take it`;
+    emit(onEvent, 1, 1, 'error', message);
+    return { success: false, previousVersion: installedVersion, newVersion: targetVersion, migrationsRun: 0, error: message, errorCode: 'web-page-changed' };
+  }
+
+  // The values the owner types (`inputs:`): a required input the new version adds waits for its value, like changed
+  // setup steps; nothing is changed before it is given (the dialog asks, or youeye app update <app> --set …).
+  const storedInputs = await readStoredInputs(appId, manifest);
+  let givenInputs: Record<string, string>;
+  try {
+    givenInputs = checkUpdateInputs(manifest, storedInputs, config.inputs);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    emit(onEvent, 1, 1, 'error', message);
+    return { success: false, previousVersion: installedVersion, newVersion: targetVersion, migrationsRun: 0, error: message, errorCode: 'input-invalid' };
+  }
+  const missingInputs = missingRequiredInputs(manifest, { ...storedInputs, ...givenInputs });
+  if (missingInputs.length) {
+    const fqdn = `${installMeta.subdomain}.${installMeta.domain}`;
+    const siteName = await import('./platform-env').then((m) => m.getPlatformContext()).then((c) => c.siteName, () => 'YouEye');
+    const required = new InputRequiredError(appId, manifest.metadata.name, missingInputs, 'update', {
+      url: `https://${fqdn}`, fqdn, subdomain: installMeta.subdomain, name: manifest.metadata.name, domain: installMeta.domain, siteName,
+    });
+    emit(onEvent, 1, 1, 'error', required.message);
+    return { success: false, previousVersion: installedVersion, newVersion: targetVersion, migrationsRun: 0, error: required.message,
+      errorCode: required.code, inputs: required.inputs };
   }
 
   // Each container has an explicit type ('lxd' | 'oci')
@@ -365,6 +410,8 @@ async function updateMarketAppLocked(
   );
   const secretValues: Record<string, string> = {};
   ctx.secret = secretValues;
+  // The owner's values, kept as they are (an input this version drops keeps its file until the app is removed).
+  ctx.input = Object.fromEntries((manifest.inputs ?? []).map((input) => [input.name, storedInputs[input.name] ?? input.default ?? '']));
 
   // Reload existing secrets. A missing one (null) is generated inside the transaction below; one that cannot be
   // read safely is never replaced (the update then fails on it).
@@ -387,7 +434,7 @@ async function updateMarketAppLocked(
     const preflight = await prepareIncusAppUpdate(originalInstallMeta, manifest);
     ctx = await preflight.provider.configurationContext(ctx);
     // A secret the installed version already declared is never made again, also when it reads as missing or empty
-    // (an install before 0.6.3 kept it elsewhere): its data was made with the old value. Stop before any change (YE-217).
+    // (an install before 0.6.3 kept it elsewhere): its data was made with the old value. Stop before any change.
     const lost = lostInstalledSecrets(manifest, preflight.old, ctx.secret ?? {});
     if (lost.length) throw new InstalledSecretMissingError(appId, lost);
     const frozenOCI = new Map<string, Awaited<ReturnType<typeof freezeUpdateOCIImage>>>();
@@ -444,7 +491,7 @@ async function updateMarketAppLocked(
         if (!artifact) throw new Error('OCI update artifact is not frozen');
         await transaction.mutate(`oci-replace-${i}`, async () => {
           await rebuildContainer(name, artifact.image);
-          // The new image may link the network files Incus mounts over (YE-215).
+          // The new image may link the network files Incus mounts over.
           const { replaceSymlinkedNetworkFiles } = await import('@/lib/infrastructure/oci-network-files');
           await replaceSymlinkedNetworkFiles(name);
         });
@@ -452,8 +499,22 @@ async function updateMarketAppLocked(
 
       }
     }
+    // The rebuild keeps the containers' devices: set the release's USB devices and home network NIC again
+    // (an app that was given neither has no step).
+    const devices = updatedAppDevices(installMeta, manifest, sourceId);
+    if (installMeta.lan || installMeta.usbDevices?.length) {
+      await transaction.mutate('apply-app-devices', async () => {
+        for (const container of devices.containers) await applyContainerDevices(container.containerName, container.wanted);
+      });
+    }
+    // Host ports stay open through an update while their container (and, for a manifest port, its name) is still in
+    // the release; ports a release adds stay closed. An app that never had a port open has no step.
+    const ports = updatedAppPorts(installMeta, manifest);
+    if (installMeta.ports?.length) {
+      await transaction.mutate('apply-app-ports', () => applyAppPorts(installMeta, ports, { only: 'all' }));
+    }
     // A secret new in this release (the installed version never declared it; say its new admin password) is generated
-    // now, before the configuration is rendered: one journaled step each, so a rollback deletes only these (YE-208).
+    // now, before the configuration is rendered: one journaled step each, so a rollback deletes only these.
     for (const secret of missingSecrets(manifest, preflight.old, ctx.secret ?? {}, unreadableSecrets)) {
       // Checked again before the journal names it: a rollback deletes what a generate step names, so never one
       // that exists.
@@ -461,6 +522,14 @@ async function updateMarketAppLocked(
       const value = await transaction.mutate(generatedSecretStep(secret.name), () => createMissingSecret(appId, secret));
       ctx = { ...ctx, secret: { ...ctx.secret, [secret.name]: value } };
       emit(onEvent, step, totalSteps, 'success', `Generated the new secret ${secret.name}`);
+    }
+    // The values given with this update, for inputs the app had none for: one journaled step each, so a rollback
+    // deletes only these, never a value the app had before.
+    for (const [name, value] of Object.entries(givenInputs)) {
+      if (await appInputStore.read(appId, name) !== null) throw new Error(`The input ${name} of ${appId} got a value during the update`);
+      await transaction.mutate(setInputStep(name), () => appInputStore.write(appId, name, value));
+      ctx = { ...ctx, input: { ...ctx.input, [name]: value } };
+      emit(onEvent, step, totalSteps, 'success', `Saved the value for ${name}`);
     }
     await transaction.mutate('apply-generated-configuration', () => preflight.provider.applyConfiguration(transaction.record(), manifest, ctx));
     // Start order: the app's database and caches are ready before its workers and the app itself start.
@@ -480,9 +549,7 @@ async function updateMarketAppLocked(
           step++;
           emit(onEvent, step, totalSteps, 'running', `Waiting for ${name} to be healthy...`);
 
-          const healthy = spec.healthCheck.type === 'postgres'
-            ? await waitForPostgresHealth(name, spec.healthCheck.user, spec.healthCheck.timeout)
-            : await waitForAppHealth(name, spec.port || 80, spec.healthCheck.path, spec.healthCheck.timeout);
+          const healthy = await waitForHealthCheck(name, spec.healthCheck, spec.port);
 
           emit(onEvent, step, totalSteps, healthy ? 'success' : 'error',
             healthy ? `${name} is healthy` : `${name} health check timed out`);
@@ -495,7 +562,7 @@ async function updateMarketAppLocked(
 
     step++;
     emit(onEvent, step, totalSteps, 'running', 'Syncing app manifest to YouEye UI...');
-    await transaction.mutate('publish-ui-manifest', () => syncAppManifestObjectToUI(appId, manifest as unknown as Record<string, unknown>));
+    await transaction.mutate('publish-ui-manifest', () => syncAppManifestObjectToUI(appId, manifest as unknown as Record<string, unknown>, ports));
     const { probeNativeAppCredential } = await import('@/lib/apps/service-credential-probe');
     await transaction.mutate('verify-native-service-credential', () => probeNativeAppCredential(appId, manifest));
     emit(onEvent, step, totalSteps, 'success', 'App manifest synced to YouEye UI');
@@ -508,10 +575,12 @@ async function updateMarketAppLocked(
     // What the app offers and asks of other apps is the new release's (the suggestions follow after the commit).
     installMeta.provides = manifest.provides?.length ? manifest.provides : undefined;
     installMeta.wants = manifest.wants?.length ? manifest.wants : undefined;
+    // The sidecars main may run commands in; the reopen registers the stand-in from this record.
+    installMeta.execSidecars = manifest.exec?.length ? [...manifest.exec] : undefined;
     // The sign-in details Settings → Apps shows are the new release's (an app that gains its own login lists them;
     // one that drops `credentials:` lists none). A rollback restores the previous ones.
     installMeta.credentials = credentialRecords(manifest);
-    // productReleaseFloors are not written for native apps any more (YE-142); a record's old floors stay, unread.
+    // productReleaseFloors are not written for native apps any more; a record's old floors stay, unread.
     installMeta.catalogKey = `${sourceId}:app:${appId}`;
     installMeta.itemKind = 'app';
     installMeta.sourceId = sourceId;
@@ -537,6 +606,13 @@ async function updateMarketAppLocked(
       bytes: artifact.artifactBytes,
       verification: artifact.verification.status,
     }));
+    // What the app was given: a dropped USB slot's device goes, and the home network NIC follows the release.
+    if (devices.lan) installMeta.lan = devices.lan;
+    if (devices.usbDevices) installMeta.usbDevices = devices.usbDevices;
+    else delete installMeta.usbDevices;
+    // The host ports the app keeps (absent when none is open).
+    if (ports.length) installMeta.ports = ports;
+    else delete installMeta.ports;
     installMeta.containers = installMeta.containers.map((container) => {
       const spec = containerSpecs.find((candidate) => candidate.name === container.name);
       if (!spec) return container;
@@ -545,6 +621,7 @@ async function updateMarketAppLocked(
         healthCheck: spec.healthCheck ? {
           type: spec.healthCheck.type,
           path: 'path' in spec.healthCheck ? spec.healthCheck.path : undefined,
+      ...(spec.healthCheck.type === 'tcp' ? { port: spec.healthCheck.port } : {}),
           timeout: spec.healthCheck.timeout,
           retries: spec.healthCheck.retries,
           startPeriod: spec.healthCheck.startPeriod,
@@ -676,10 +753,10 @@ async function oneUpdateAtATime<T>(work: () => Promise<T>): Promise<T> {
 
 /**
  * Re-record every native app whose market pins the very package it runs under another manifest, metadata only
- * (`adoptNativeMarketManifest`): one installed from the channel before 0.6.20 moves to its market (YE-142), a Market one
- * takes its market's new manifest (YE-194). The update check runs it first (so also once right after the Control Panel
+ * (`adoptNativeMarketManifest`): one installed from the channel before 0.6.20 moves to its market, a Market one
+ * takes its market's new manifest. The update check runs it first (so also once right after the Control Panel
  * starts). The digests are compared without any lock, and only an app whose market manifest changed is re-recorded,
- * under the same exclusion as its update (YE-210, `native-adoption.ts`). A failure only leaves that app on its record
+ * under the same exclusion as its update (`native-adoption.ts`). A failure only leaves that app on its record
  * (another runtime configuration stays offered as an ordinary update).
  */
 export async function adoptNativeMarketManifests(): Promise<string[]> {
@@ -733,7 +810,7 @@ async function nativeAdoptionPlan(appId: string) {
   if (!resolved || !nativeManifestChanged(before, resolved.reference.digest)) return null;
   // An app that could not take it is tried again only once its record, its market's manifest or this box's YouEye
   // version changed (a stopped app every time: it takes it once it runs). The version is part of it because a
-  // manifest that needs a newer YouEye waits for the box's update (YE-212), and an unknown version ("0.0.0" while
+  // manifest that needs a newer YouEye waits for the box's update, and an unknown version ("0.0.0" while
   // Spine does not answer) must not hold the app back once Spine says which it is.
   const platform = await import('./platform-env').then(m => m.getPlatformContext()).then(c => c.version, () => '');
   const attempt = `${updateDigest(JSON.stringify(before))}\0${resolved.reference.repo}\0${resolved.reference.digest}\0${platform}`;

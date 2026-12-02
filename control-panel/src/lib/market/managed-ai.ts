@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto';
 import type { AppManifest, InstallConfig, InstallMetadata, StorageVolumeMeta } from './types';
 import { readInstalledAppManifest } from './frozen-manifest';
 import { buildCanonicalContext, resolveEnvMapping } from './platform-env';
+import { readAppInputs } from './app-inputs';
 import { enforceConfigFilePermissions, writeConfigFileToStorage } from './config-writer';
 import { getAppBridgeGatewayIP } from '@/lib/incus/app-network';
 import { restartContainerAndWait } from '@/lib/infrastructure/oci-deployer';
@@ -108,6 +109,8 @@ async function applyAIEnvironment(
     },
   };
   const context = await buildCanonicalContext(manifest, config, undefined, undefined, undefined, true);
+  // A template may mix the AI values with the owner's (`inputs:`).
+  context.input = await readAppInputs(meta.appId, manifest);
   const aiMapping = Object.fromEntries(
     Object.entries(manifest.env_mapping || {}).filter(([, template]) => template.includes('${ai.'))
   );

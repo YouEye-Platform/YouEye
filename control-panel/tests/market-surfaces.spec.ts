@@ -18,7 +18,7 @@ test('Market app manifests support unified app surfaces', () => {
 
   assert.match(schema, /const Surface = xobject/);
   // 'settings-panel' was added when app settings panels adopted the unified
-  // surface protocol (design skill E6).
+  // surface protocol.
   assert.match(schema, /kind: z\.enum\(\['widget', 'info-card', 'timeline-card', 'notification', 'settings-panel'\]\)/);
   assert.match(schema, /placement: z\.enum\(\['dashboard', 'timeline', 'notification-center', 'app-settings', 'app-detail'\]\)/);
   assert.match(schema, /surfaces: z\.array\(Surface\)\.optional\(\)/);

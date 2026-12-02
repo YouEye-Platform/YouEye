@@ -25,6 +25,7 @@
 
 import { createHash } from 'node:crypto';
 import { z } from 'zod/v4';
+import { MarketPopularitySchema } from './popularity';
 
 export const MARKET_SCHEMA = 'youeye.market.v1';
 export const MARKET_INDEX_SCHEMA = 'youeye.market-index.v1';
@@ -137,6 +138,11 @@ export const MarketIndexEntrySchema = z.object({
   requires: z.object({ youeye: z.string().regex(/^>=\d+\.\d+\.\d+$/) }).optional(),
   /** True when the app has setup files (they run inside its containers). */
   runs_setup: z.boolean().optional(),
+  /**
+   * Score, trend and public numbers (`popularity.ts`; 0.6.21 on). A value this reader cannot use drops the field, never
+   * the entry: popularity only orders and describes a listing.
+   */
+  popularity: MarketPopularitySchema.optional().catch(undefined),
   bundle: hashedRef(BUNDLE_PATH, 2, 'h/apps/<id>/<sha256>.json').refine(
     (value) => value.size <= MARKET_LIMITS.bundle, 'bundle is larger than the limit').optional(),
 }).superRefine((value, ctx) => {

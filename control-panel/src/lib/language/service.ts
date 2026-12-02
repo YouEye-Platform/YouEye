@@ -10,6 +10,7 @@
  */
 
 import { settingsService } from '../settings';
+import { endConnectionDhcpClients } from '../incus/snapshot';
 
 // ─── Types ────────────────────────────────────────────────────
 
@@ -146,7 +147,9 @@ async function updateAppLanguage(
       req.end();
     });
 
-    // Restart the container so the new env var takes effect
+    // Restart the container so the new env var takes effect. A connection NIC's DHCP client would hold the clean
+    // restart up until it fails (`endConnectionDhcpClients`): ended first.
+    await endConnectionDhcpClients(containerName);
     await new Promise<void>((resolve) => {
       const payload = JSON.stringify({ action: 'restart', timeout: 30, force: false });
       const req = http.request(

@@ -4,8 +4,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Exact public Node release bytes, carried inside the signed application payload.
-const version = '24.22.0';
-const binarySHA256 = '67ca5783febb8bf85736c79fcdd92c8d6d465a0eb2a082672bcdfa76a506751c';
+const version = '24.22.3';
+const binarySHA256 = 'a7ec1b37e6ff9d187e4198c5b6df9a4eb1c74dd31804fb3bac55cc4ceca1ac01';
 const licenseSHA256 = '5888dbb9a1d2b18f2c3e6c5f6af1b39de658372b402a0577b002777f14c62ace';
 const sha = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
 if (process.platform !== 'linux' || process.arch !== 'x64' || process.version !== `v${version}`) {
@@ -42,8 +42,9 @@ const { realpathSync } = require('node:fs');
 const { join } = require('node:path');
 const runtime = join(__dirname, '.youeye-runtime', 'node');
 if (realpathSync(process.execPath) === realpathSync(runtime)) {
-  // Every request carries its TCP peer as x-youeye-peer, replacing any value the client sent: the one address an
-  // app behind its doorway cannot forge (YE-136, control-panel/src/lib/auth/client-address.ts).
+  // Every request carries its TCP peer as x-youeye-peer and whether it was forwarded as x-youeye-forwarded, replacing
+  // any value the client sent: the one address an app behind its doorway cannot forge
+  // (control-panel/src/lib/auth/client-address.ts).
   const http = require('node:http');
   process.env.YOUEYE_PEER_HEADER = '1';
   const createServer = http.createServer;
@@ -53,6 +54,10 @@ if (realpathSync(process.execPath) === realpathSync(runtime)) {
       const listener = args[at];
       args[at] = function youeyePeerListener(request, response) {
         request.headers['x-youeye-peer'] = (request.socket && request.socket.remoteAddress) || '';
+        // Whether the client itself sent X-Forwarded-For/-Host (every Caddy route does), seen before Next adds its
+        // own to every request (control-panel/src/lib/auth/peer.ts cameThroughProxy).
+        const headers = request.headers;
+        headers['x-youeye-forwarded'] = headers['x-forwarded-for'] !== undefined || headers['x-forwarded-host'] !== undefined ? '1' : '0';
         return listener.call(this, request, response);
       };
     }

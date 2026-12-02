@@ -81,7 +81,7 @@ test('an app\'s own critical issues gate only that app; box issues gate every in
   assert.equal(findOpenCriticalIssue(issues, 'bazarr')?.id, 'app.bazarr.install-record');
 });
 
-test('YouEye AI being down does not refuse an app install; any other critical box issue still does (YE-219)', () => {
+test('YouEye AI being down does not refuse an app install; any other critical box issue still does', () => {
   const store = emptyStore();
   // What the health monitor raises while Pointer is still starting after a fresh install's first boot.
   applyObservation(store, { ...input, id: 'service.pointer.down', title: 'YouEye AI is down', debounce: 1 },

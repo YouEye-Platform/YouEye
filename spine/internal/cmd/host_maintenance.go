@@ -42,6 +42,7 @@ func startHostMaintenance() {
 	go func() {
 		time.Sleep(stageTreeSweepDelay)
 		sweepFinishedCoreStageTrees()
+		runLogRetention() // the containers' journals: at boot they were not running yet
 		// Not at the start itself: after a boot the boot unit may be releasing the request at that moment, and
 		// the pruning holds the coordinator lock while it deletes snapshots.
 		pruneFinishedCoreUpdates()
@@ -64,6 +65,7 @@ func runHostMaintenance() {
 		util.LogError("Incus cached-image refresh not disabled: " + err.Error())
 	}
 	sweepFinishedCoreStageTrees()
+	runLogRetention()
 }
 
 func sweepFinishedCoreStageTrees() {

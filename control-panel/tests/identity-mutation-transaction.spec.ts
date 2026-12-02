@@ -50,7 +50,7 @@ function fixture(t: TestContext, options: {
   const events: string[] = [];
   let held = false;
   const user = {id:'principal',username:'ordinary',name:'User',first_name:'User',last_name:'',email:'',groups:['youeye-users'],is_admin:false,is_active:true};
-  // User and password writes take the identity gate only (Plan 9 item 15), never every app's lock.
+  // User and password writes take the identity gate only, never every app's lock.
   const gate = {
     async withAppLifecycle(app: string, work: () => Promise<unknown>) {
       assert.equal(app, 'identity');
@@ -108,6 +108,7 @@ function fixture(t: TestContext, options: {
     if(id==='crypto') return require(id);
     if(id==='./store') return store;
     if(id==='@/lib/pointer/managed-apps') return {async setPointerManagedActorState(_id:string,state:string) {assert.ok(held);events.push('pointer:'+state);}};
+    if(id==='./name') return require('../src/lib/identity/name.ts');
     if(['./config','@/lib/caddy/client','@/lib/settings'].includes(id)) return {};
     // Console access syncs after the identity commit, never inside identity admission.
     if(id==='@/lib/console-access') return {async afterIdentityChange() {assert.equal(held, false);}};

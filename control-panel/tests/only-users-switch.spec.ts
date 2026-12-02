@@ -1,5 +1,5 @@
 /**
- * YE-154: "Only <site> users" is the one control for an app's gate. On keeps the admission gate (the policy's
+ * "Only <site> users" is the one control for an app's gate. On keeps the admission gate (the policy's
  * people); off is public access. The default comes from the manifest's `public_access`; apps with no sign-in of
  * their own, or that trust the gate's login header, stay locked on. Data stays v1: the switch writes the policy's
  * `publicAccess`, the install record's `forwardAuthEnabled` is dual-written, and the old `forwardAuthGate` input maps.
@@ -15,7 +15,7 @@ import {
   accessSwitchState, defaultOnlyUsers, explicitInstallPublicAccess, gateOnlyReason, installAccessFields,
 } from '../src/lib/market/public-access';
 import { installWantsPublicAccess } from '../src/lib/market/engine';
-import { OFFICIAL_MARKET_SOURCE_ID } from '../src/lib/market/source';
+import { OFFICIAL_MARKET_SOURCE_ID, sourceTakesPublicAccess } from '../src/lib/market/source';
 
 const read = (file: string) => readFileSync(path.join(root, file), 'utf8');
 const OFFICIAL = OFFICIAL_MARKET_SOURCE_ID;
@@ -36,7 +36,7 @@ test('locked on: no sign-in of its own, or the login header; Open WebUI and apps
   assert.equal(gateOnlyReason(navidrome, true), 'login-header');
   assert.equal(gateOnlyReason(openWebUI, true), null);
   assert.equal(gateOnlyReason(qbittorrent, true), null);
-  // `public_access: true` is the catalog saying the app protects itself; only the official catalog's counts.
+  // `public_access: true` is a market saying the app protects itself; every market's counts, not a URL app's.
   assert.equal(gateOnlyReason(razzia, true), null);
   assert.equal(gateOnlyReason(razzia, false), 'no-sign-in');
   // Trusting the header wins over everything else: opened, anyone could send it.
@@ -90,7 +90,7 @@ test('Access settings: the switch shows the policy, never the record; "Opening t
   const policy = { appId: 'open-webui', installationId: 'i', ownerId: 'o', mode: 'owner' as const, userIds: [], groupIds: [],
     revision: 3, state: 'ready' as const, publicAccess: false };
   // A 0.6.18 install of Open WebUI: record `forwardAuthEnabled: false` (no extra gate), policy owner-only. The switch
-  // reads the policy only, so after the update it shows "on"; "Who may enter" is always there (YE-232).
+  // reads the policy only, so after the update it shows "on"; "Who may enter" is always there.
   assert.deepEqual(accessSwitchState({ policy, reconciliation: 'applied' }, null),
     { onlyUsers: true, locked: false, opening: false, publicWhoHint: false });
   // Switched off: on its way, then saved but not applied, then applied.
@@ -129,7 +129,7 @@ function accessRoute(state: { policy: any; gateOnly: 'no-sign-in' | 'login-heade
     '@/lib/admission/projection': { reconcileAdmissionProjections: async () => {}, admissionReconciliationState: async () => 'pending' },
     '@/lib/market/access-switch': {
       installedGateOnlyReason: async () => state.gateOnly,
-      installedAccessFacts: async () => ({ gateOnly: state.gateOnly, host: 'app.example.test', youEyeSignIn: false, siteName: 'Byka' }),
+      installedAccessFacts: async () => ({ gateOnly: state.gateOnly, host: 'app.example.test', youEyeSignIn: false, siteName: 'Home' }),
       recordOnlyUsers: async (appId: string, onlyUsers: boolean) => { records.push([appId, onlyUsers]); return true; },
     },
   });
@@ -189,9 +189,9 @@ test('the record dual-write: apps without their own login follow the switch; a 0
       saveInstallMetadata: async (value: any) => { saved.push(value.appId); records[value.appId] = value; },
     },
     './public-access': { gateOnlyReason },
-    './source': { OFFICIAL_MARKET_SOURCE_ID: OFFICIAL },
+    './source': { OFFICIAL_MARKET_SOURCE_ID: OFFICIAL, sourceTakesPublicAccess },
     './update-admission': { withAppLifecycle: async (_appId: string, work: () => unknown) => work() },
-    './platform-env': { getPlatformContext: async () => ({ siteName: 'Byka' }) },
+    './platform-env': { getPlatformContext: async () => ({ siteName: 'Home' }) },
   });
 
   assert.equal(await accessSwitch.recordOnlyUsers('razzia', false), true);
@@ -210,7 +210,7 @@ test('the record dual-write: apps without their own login follow the switch; a 0
   assert.equal(await accessSwitch.installedGateOnlyReason('nextcloud'), 'no-sign-in', 'no readable model: locked (the safe side)');
   assert.equal(await accessSwitch.installedGateOnlyReason('missing'), null);
   assert.deepEqual(await accessSwitch.installedAccessFacts('open-webui'),
-    { gateOnly: null, host: null, youEyeSignIn: true, siteName: 'Byka' });
+    { gateOnly: null, host: null, youEyeSignIn: true, siteName: 'Home' });
 });
 
 test('a 0.6.18 install record keeps its policy across the update', () => {
@@ -238,10 +238,10 @@ test('one control in the dialog and in Access settings, in plain words in every 
   assert.doesNotMatch(access, /me8886dba5eee|m235d80077e2c/, 'the "publicly reachable" checkbox is gone');
   assert.match(access, /<Switch className="shrink-0" checked=\{state\.onlyUsers\}/);
   assert.match(access, /access\.opening/);
-  // "Who may enter" shows for a public app too: it still decides the dashboard and YouEye ID sign-in (YE-232).
+  // "Who may enter" shows for a public app too: it still decides the dashboard and YouEye ID sign-in.
   assert.doesNotMatch(access, /showWhoList/);
   assert.match(access, /publicWhoHint && <span[^>]*>\{settingsApps\('access\.whoPublic'/);
-  // Both install routes refuse any other access choice; the engine defaults to everyone (YE-232).
+  // Both install routes refuse any other access choice; the engine defaults to everyone.
   for (const route of ['src/app/api/market/install/route.ts', 'src/app/api/market/install-url/route.ts']) {
     assert.match(read(route), /accessMode !== undefined && [a-z.]*accessMode !== 'all_users' && [a-z.]*accessMode !== 'owner'\) \{\s*return Response\.json\(\{ error: 'Invalid access choice: use all_users or owner' \}, \{ status: 400 \}\)/, route);
   }

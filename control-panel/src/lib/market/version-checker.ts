@@ -145,4 +145,4 @@ export function stopVersionChecker(): void {
 // NO module-import auto-start. instrumentation.ts is the single owner of
 // background-job startup — an import side effect here started a second
 // version-checker inside youeye-id.service and the two instances raced the
-// installed-apps.json atomic rename (ENOENT on .tmp, devvm1 2026-07-02).
+// installed-apps.json atomic rename (ENOENT on .tmp, seen on a test box).

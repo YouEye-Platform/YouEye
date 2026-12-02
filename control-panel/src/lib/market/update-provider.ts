@@ -13,6 +13,7 @@ import { routeServers } from '@/lib/caddy/servers';
 import { withCaddyMutation } from '@/lib/caddy/serial';
 import { readInstallMetadata, saveInstallMetadata, listInstalledApps } from './metadata';
 import { removeGeneratedSecrets } from './manifest-secrets';
+import { removeSetInputs } from './app-inputs';
 import { appServiceCredentials } from '../apps/service-credential-store';
 import { getAdmissionSnapshot } from '../admission/store';
 import { identityRows, identitySql } from '../identity/store';
@@ -22,13 +23,15 @@ import { readFrozenUpdateManifest } from './frozen-manifest';
 import { describeErrorChainForLog } from './install-tracker';
 import { getBridgesForApp } from '../bridges/store';
 import { integrationAclName } from '../incus/app-network';
+import { isLanNic, isPrimaryContainer, LAN_DEVICE, LAN_NETWORK_KIND, recordJoinsHomeNetwork } from './home-network';
 export { readFrozenUpdateManifest } from './frozen-manifest';
 import type { AppManifest, InstallMetadata, VariableContext } from './types';
 import { writeAllConfigFiles } from './config-writer';
-import { envToString } from './platform-env';
+import { envToString, platformVariables, withPlatformVariables } from './platform-env';
 import { CONTAINER_DOMAIN } from './constants';
 import { isManagedTrustMount } from './caddy-ca';
 import { updateConfigurationContext, updateEnvironment, resolveUpdateTemplate } from './update-configuration';
+import { resolveCommand } from './app-format/command';
 import {
   planAppUpdateInventory, AppUpdatePreflightError, type AppUpdateInventory,
   type UpdateInventoryObservations,
@@ -61,7 +64,7 @@ type RecoveryPlan = {
 function code(code: string, message: string): never { throw new AppUpdatePreflightError(code, message); }
 /**
  * After an app operation starts one of its containers, before any health wait: the default route back on eth0 when a
- * connection NIC took it at the start (YE-220). The operation holds the app, so the route guard's own repair after the
+ * connection NIC took it at the start. The operation holds the app, so the route guard's own repair after the
  * start event waits for the hold to end; a connected app whose start needs the internet failed its health meanwhile.
  * Best effort: a failure is logged and the health check decides.
  */
@@ -112,7 +115,7 @@ function stateOf(app: NonNullable<Awaited<ReturnType<typeof getInstalledApp>>>):
  * The app's own security state that an update must never roll back across: who owns it and its data, how users
  * reach it, its service credential and its secrets. Only this app's state: no timestamps, no box-wide user list.
  * Fields the update itself writes (versions, manifest references, containers, release floors, updatedAt, and the
- * shown `credentials` since YE-208) are not here.
+ * shown `credentials` since 0.6.20) are not here.
  */
 const SECURITY_FIELDS = ['appId', 'installationId', 'admissionOwnerId', 'integration', 'enableSSO', 'hasSSO',
   'ssoClientId', 'ssoSlug', 'forwardAuthEnabled', 'forwardAuthSlug', 'protectWithAccountLogin', 'perUserData',
@@ -269,12 +272,17 @@ export async function observeUpdateInventory(metadata: InstallMetadata): Promise
     // App-owned network metadata proves provider ownership even on native roots: exactly one NIC on the app's own
     // network. Further NICs are connections (net-<app>, plugged by grantBridgeAccess): each needs an active
     // connection to that app, its network, and its scoped ACL.
+    // An app on the home network has one more: `lan0` on `yelan`, on its own container, when its record says so.
     let own = 0;
+    let lan = 0;
     for (const [device, nic] of Object.entries(instance.expanded_devices).filter(([, d]) => d.type === 'nic')) {
       if (!nic.network) code('foreign-or-missing-container', `App container NIC ${device} has no managed network.`);
       const network = await read<{ config: Record<string, string> }>(`/1.0/networks/${e(nic.network)}`);
       const networkApp = network.config['user.youeye.kind'] === 'app-network' ? network.config['user.youeye.app_id'] : undefined;
       if (networkApp === metadata.appId) { own++; continue; }
+      if (isLanNic(device, nic) && network.config['user.youeye.kind'] === LAN_NETWORK_KIND && recordJoinsHomeNetwork(metadata)
+        && isPrimaryContainer(metadata, container) && ++lan === 1 && nic.hwaddr?.toLowerCase() === metadata.lan.hwaddr) continue;
+      if (device === LAN_DEVICE) code('foreign-or-missing-container', 'App container NIC lan0 is not the home network connection its record names.');
       const peer = /^net-([a-z0-9][a-z0-9-]*)$/.exec(device)?.[1];
       if (!peer || networkApp !== peer || !connectedApps.has(peer)
         || nic['security.acls'] !== integrationAclName(container.containerName, peer)) {
@@ -424,25 +432,38 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     const plan = this.load(record);
     const environments = await this.environments(plan);
     const ownEngine = ownDatabaseEngine(plan.metadata, plan.manifest);
+    // The updated app starts with the platform variables as they are now, also one installed before it got them.
+    const platform = await platformVariables();
     for (const spec of target.containers) {
       const metadata = plan.metadata.containers.find(c => c.name === spec.name)!;
       // An app's own database keeps its exact runtime: image, environment and configuration.
       if (metadata.containerName === ownEngine) continue;
       const old = plan.manifest.containers.find(c => c.name === spec.name)!;
       // The app's env belongs to its own container; sidecars carry only their own env.
+      const declared = { ...(spec.primary ? target.env_mapping : {}), ...spec.environment };
       const env = updateEnvironment({ ...(old.primary ? plan.manifest.env_mapping : {}), ...old.environment },
-        { ...(spec.primary ? target.env_mapping : {}), ...spec.environment }, environments[spec.name], context);
+        declared, environments[spec.name], context);
       const current = await read<Instance>(`/1.0/instances/${e(metadata.containerName)}`);
       if (await containerState(metadata.containerName) !== 'Stopped') throw new Error('Configuration requires a stopped runtime');
       if (spec.type === 'oci') {
         const config = { ...current.config };
         for (const key of Object.keys(config).filter(k => k.startsWith('environment.'))) delete config[key];
-        for (const [key, value] of Object.entries(env)) config[`environment.${key}`] = value;
-        if (spec.command) config['oci.entrypoint'] = resolveUpdateTemplate(spec.command, context);
+        for (const [key, value] of Object.entries(withPlatformVariables(env, platform, Object.keys(declared)))) {
+          config[`environment.${key}`] = value;
+        }
+        if (spec.command) config['oci.entrypoint'] = resolveCommand(spec.command, (word) => resolveUpdateTemplate(word, context));
         else if (old.command) delete config['oci.entrypoint'];
         await effect('PUT', `/1.0/instances/${e(metadata.containerName)}`, { ...current, config });
       } else {
         await incusUploadFile(metadata.containerName, `/etc/${metadata.containerName}.env`, Buffer.from(envToString(env)), { mode: '0600' });
+        // A native runtime keeps the platform variables in its instance environment, as the install sets them.
+        const config = { ...current.config };
+        for (const [key, value] of Object.entries(withPlatformVariables({}, platform, Object.keys(declared)))) {
+          config[`environment.${key}`] = value;
+        }
+        if (Object.entries(config).some(([key, value]) => current.config[key] !== value)) {
+          await effect('PUT', `/1.0/instances/${e(metadata.containerName)}`, { ...current, config });
+        }
       }
       // Resolve before writing, rejecting incomplete credential templates.
       for (const file of target.configFiles.filter(f => f.container === spec.name)) resolveUpdateTemplate(file.template, context);
@@ -833,11 +854,16 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       if (!this.plan) return;
     }
     const plan = this.load(record);
-    // The secrets this update generated (YE-208) go first: the restored release never declared them. Only the ones
+    // The secrets this update generated go first: the restored release never declared them. Only the ones
     // its journal names; every secret the app had before stays.
     const removedSecrets = await removeGeneratedSecrets(record);
     if (removedSecrets.length) {
       console.log(`[app-update] ${record.appId} ${record.id}: removed the secrets this update added: ${removedSecrets.join(', ')}`);
+    }
+    // So do the values given with this update for inputs the app had none for (never one it had before).
+    const removedInputs = await removeSetInputs(record);
+    if (removedInputs.length) {
+      console.log(`[app-update] ${record.appId} ${record.id}: removed the values given with this update: ${removedInputs.join(', ')}`);
     }
     const securityChanged = await this.securityChanges(record);
     if (securityChanged.length) {
@@ -937,13 +963,15 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
         });
       }
       // Current policy and credential metadata wins. Restore only update-owned fields: `credentials` (the sign-in
-      // details shown for the app) is one since an update writes it from its manifest (YE-208).
+      // details shown for the app) is one since an update writes it from its manifest, and so are the home
+      // network NIC and USB devices (`lan`, `usbDevices`), whose devices the restore puts back with the
+      // container, and the host ports (`ports`), whose proxy devices come back the same way.
       const current = await readInstallMetadata(record.appId);
       if (!current) throw new Error('App metadata disappeared during recovery');
       const restored = { ...current };
       const keys = ['installedVersion', 'catalogKey', 'itemKind', 'sourceId', 'sourceName', 'sourceRepoUrl',
         'manifestSource', 'manifestPath', 'manifestRepo', 'manifestBranch', 'manifestDigest',
-        'nativeArtifacts', 'containers', 'credentials'] as const;
+        'nativeArtifacts', 'containers', 'credentials', 'lan', 'usbDevices', 'execSidecars', 'ports'] as const;
       for (const key of keys) {
         if (Object.hasOwn(plan.metadata, key)) Object.assign(restored, { [key]: plan.metadata[key] });
         else delete restored[key];
@@ -1009,6 +1037,16 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     }
     for (const { name } of this.targets(plan, 'start')) {
       if (record.originalRunning[name]) await this.startRuntime(record, name, manifest);
+    }
+    // The Docker API stand-in (manifest `exec:`) follows the record this reopen serves: the new one after a
+    // commit, the restored one after a rollback. Only the commit registers a new release's stand-in (reconcile waits
+    // for the update's lifecycle), so neither version having `exec:` means there is nothing to do. Spine not answering
+    // never keeps the app closed: it is logged, and the next network reconcile pass registers the stand-in.
+    if (plan.manifest.exec?.length || manifest.exec?.length) {
+      const { syncAppExecFromRecord } = await import('./app-exec');
+      await syncAppExecFromRecord(record.appId).catch((error) => {
+        console.warn(`[app-exec] ${record.appId}: its Docker API stand-in could not follow the update yet:`, error);
+      });
     }
     await this.bootFence(record, false);
     await this.ingress(record, false);

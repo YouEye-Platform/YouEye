@@ -124,7 +124,7 @@ test('installedBranch alone never selects native release resolution', () => {
   assert.equal(decision.kind, 'catalog');
 });
 
-test('native apps update from their market like container apps (YE-142)', () => {
+test('native apps update from their market like container apps', () => {
   const decision = classifyAppUpdateRouting({
     appId: 'search',
     installed: { type: 'native', sourceId: 'official' },
@@ -160,7 +160,7 @@ test('external availability never exposes native branch or switch state', () => 
   });
 });
 
-test('a market update is a newer version; the same package under another name is none (YE-142)', () => {
+test('a market update is a newer version; the same package under another name is none', () => {
   const routing = { kind: 'catalog' as const, reason: 'recorded-external-catalog' as const };
   const installed = 'a'.repeat(64), other = 'b'.repeat(64);
   const project = (installedVersion: string, catalogVersion: string, installedArtifactSHA256?: string[], candidateArtifactSHA256?: string) =>
@@ -175,13 +175,13 @@ test('a market update is a newer version; the same package under another name is
   assert.equal(project('0.6.4', '0.6.4', [installed], other), false);
   assert.equal(project('0.6.4', '0.6.4-dev.3', [installed], other), false);
   // An app installed from the dev lane is newer than main's: back on main it keeps its version, nothing is offered,
-  // until main has a newer one (YE-142 step 8).
+  // until main has a newer one.
   assert.equal(project('2026.11.20', '2026.11.1', [installed], other), false);
   assert.equal(project('1.4.0-rc.2', '1.3.9'), false);
   assert.equal(project('1.4.0-rc.2', '1.4.0'), true);
   // A dev build of the line before the market's stable name is offered the stable package (test boxes only).
   assert.equal(project('0.6.5-dev.1', '0.6.5', [installed], other), true);
-  // The same package: the manifest decides, whatever the versions say (YE-194). The same manifest is no update, another
+  // The same package: the manifest decides, whatever the versions say. The same manifest is no update, another
   // one is; without both digests it is none, as before.
   const projectManifest = (installedVersion: string, catalogVersion: string, installedManifestDigest?: string, candidateManifestDigest?: string) =>
     projectUpdateAvailability({ routing, installedVersion, catalogVersion, installedArtifactSHA256: [installed], candidateArtifactSHA256: installed,
@@ -191,7 +191,7 @@ test('a market update is a newer version; the same package under another name is
   assert.equal(projectManifest('0.6.4', '0.6.4', 'sha256:1', 'sha256:2'), true);
   assert.equal(projectManifest('0.6.4-alpha.1', '0.6.4', 'sha256:1', 'sha256:2'), true);
   assert.equal(projectManifest('0.6.4', '0.6.4', undefined, 'sha256:2'), false);
-  // A container app is decided by version alone, whatever its manifest digests (YE-194 leaves it as it was).
+  // A container app is decided by version alone, whatever its manifest digests.
   const container = (installedVersion: string, catalogVersion: string) => projectUpdateAvailability({ routing, installedVersion, catalogVersion,
     installedManifestDigest: 'sha256:1', candidateManifestDigest: 'sha256:2' }).updateAvailable;
   assert.equal(container('1.0.0', '1.0.0'), false);
@@ -203,10 +203,10 @@ test('a market update is a newer version; the same package under another name is
   assert.equal(project('0.6.4', '0.6.5', [installed, other], installed), true, 'only every installed package equal is the same build');
 });
 
-test('Pointer without a recorded release or floor is never offered an older build (YE-141)', () => {
+test('Pointer without a recorded release or floor is never offered an older build', () => {
   const at = (iso: string) => Date.parse(iso) / 1000;
   const installedAt = '2026-10-01T12:00:00.000Z';
-  // Native apps are Market apps since 0.6.20 (YE-142); Pointer keeps the channel's order (compareToInstalledNative).
+  // Native apps are Market apps since 0.6.20; Pointer keeps the channel's order (compareToInstalledNative).
   const project = (installedVersion: string, _version: string, line: string, sequence: number, extra: { installedKey?: { line: string; sequence: number } | null; installedAt?: string | null } = {}) =>
     compareToInstalledNative({
       key: extra.installedKey ?? null, artifactSHA256: ['a'.repeat(64)], version: installedVersion,
@@ -303,15 +303,15 @@ test('Pointer: an update to the installed build does nothing; the market updater
   assert.equal(compareToInstalledNative({ key: key(300) }, { key: key(301) }), 1);
   // A recorded release decides; the package only speaks for an install without one.
   assert.equal(compareToInstalledNative({ key: null, artifactSHA256: [pkg] }, { key: key(301), artifactSHA256: pkg }), 0);
-  // Without a key, the order (YE-141): an older line, or the same line published before the install, is refused.
+  // Without a key, the order: an older line, or the same line published before the install, is refused.
   assert.equal(compareToInstalledNative({ version: '0.6.5-dev.1' }, { key: key(301) }), -1);
   assert.equal(compareToInstalledNative({ version: '0.6.3' }, { key: key(301) }), 1);
   assert.equal(compareToInstalledNative({ version: '0.6.4', installedAt: new Date(400_000).toISOString() }, { key: key(301) }), null);
   assert.equal(compareToInstalledNative({ version: '0.6.4', installedAt: new Date(200_000).toISOString() }, { key: key(301) }), 1);
 
   // The Market updater: a native app first takes a changed market manifest of its package (metadata only); then the
-  // same package under the same manifest (or a lower version name than a Market record's, YE-212) is "already up to
-  // date", another manifest of it goes on to the ordinary update, and another package is decided by version. There is no channel route any more (YE-142, YE-194).
+  // same package under the same manifest (or a lower version name than a Market record's) is "already up to
+  // date", another manifest of it goes on to the ordinary update, and another package is decided by version. There is no channel route any more.
   const market = read('src/lib/market/updater.ts');
   const adopt = market.indexOf('if (resolvedCatalog && nativeManifestChanged(installMeta, resolvedCatalog.reference.digest))');
   const same = market.indexOf('if (samePackage && (!nativeManifestChanged(installMeta, resolvedCatalog?.reference.digest) || olderMarketVersion(installMeta, targetVersion)))');

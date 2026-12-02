@@ -1,6 +1,6 @@
 /**
  * Where an app is reached from the browser: `https://<its subdomain>.<the box's domain>`. One source for every
- * surface the dashboard embeds (widgets, notifications), built on the server (YE-151).
+ * surface the dashboard embeds (widgets, notifications), built on the server.
  *
  * The box's domain is the host the dashboard was asked on: Caddy serves the dashboard on the box's main domain and
  * every app on a subdomain of it, as the app drawer and the header build their links. A native app calling the
@@ -38,9 +38,16 @@ export function publicBaseDomain(host: string | null | undefined, isServiceCall:
   return domainName(hostName(host));
 }
 
-/** `https://<subdomain>.<domain>`, or null for an app with no subdomain or a request without a domain. */
+/** One DNS label: what an app's subdomain must be to name a host under the box's domain. */
+const DNS_LABEL = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/**
+ * `https://<subdomain>.<domain>`, or null for an app with no subdomain, a subdomain that is not one DNS label (a dot,
+ * a slash or an `@` would name another host), or a request without a domain. The subdomain is lower-cased.
+ */
 export function publicAppOrigin(subdomain: string | null | undefined, baseDomain: string): string | null {
-  return subdomain && baseDomain ? `https://${subdomain}.${baseDomain}` : null;
+  const label = (subdomain ?? "").toLowerCase();
+  return DNS_LABEL.test(label) && baseDomain ? `https://${label}.${baseDomain}` : null;
 }
 
 /** The app's public address, else the address it registered (`containerUrl`). */

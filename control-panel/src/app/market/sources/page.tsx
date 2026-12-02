@@ -20,7 +20,7 @@ interface MarketSourceConfig {
   url: string;
   /** Where the box's copy of the market was read from (the official Market's is its lane's). */
   address?: string | null;
-  /** The official Market's lane: `main` unless the owner chose `dev` (YE-142). */
+  /** The official Market's lane: `main` unless the owner chose `dev`. */
   lane?: 'main' | 'dev';
   /** What the market says about itself and its accepted state. */
   market?: {
@@ -372,7 +372,7 @@ export default function MarketSourcesPage() {
           sources.map((s, i) => {
             const official = s.kind === 'official';
             const notAccepted = !official && !s.accepted_at;
-            // `apps` counts every app of the market, native ones included (YE-142).
+            // `apps` counts every app of the market, native ones included.
             const count = s.market ? s.market.apps : null;
             const address = s.address || s.url;
             return (

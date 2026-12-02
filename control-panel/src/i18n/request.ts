@@ -16,7 +16,7 @@ import { cookies } from "next/headers";
 import { resolvePreferredLocale } from "./config";
 import { getSession } from "@/lib/auth/session";
 import { getUserByUsername } from "@/lib/identity/store";
-import { CONTAINER_DOMAIN } from "@/lib/market/constants";
+import { getUserLanguage } from "./user-language";
 
 /**
  * Fetch system language from Spine API (via local socket).
@@ -58,44 +58,6 @@ async function getSystemLanguage(): Promise<string> {
   } catch {
     return "en";
   }
-}
-
-/**
- * Fetch a user's language preference from YE-UI via bridge.
- * Returns null if no override is set or bridge is unreachable.
- */
-async function getUserLanguage(userId: string): Promise<string | null> {
-
-  try {
-    const fs = await import("fs");
-    let token: string;
-    try {
-      token = fs.readFileSync("/etc/youeye/ui-bridge-token", "utf-8").trim();
-    } catch {
-      return null;
-    }
-    if (!token) return null;
-
-    const uiUrl = process.env.UI_INTERNAL_URL || `http://youeye-ui.${CONTAINER_DOMAIN}:3000`;
-    const res = await fetch(
-      `${uiUrl}/api/ui-bridge/user-language?userId=${encodeURIComponent(userId)}`,
-      {
-        headers: { "X-UI-Bridge-Token": token },
-        cache: "no-store",
-        signal: AbortSignal.timeout(5000),
-      }
-    );
-
-    if (res.ok) {
-      const data = await res.json();
-      const lang = data.language || null;
-      return lang;
-    }
-  } catch {
-    // Bridge unavailable — fall back to system language
-  }
-
-  return null;
 }
 
 /**

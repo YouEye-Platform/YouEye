@@ -1,7 +1,7 @@
-// YE-142 step 6: a native app installed from the channel before 0.6.20 moves to its market. The records are the ones a
+// A native app installed from the channel before 0.6.20 moves to its market. The records are the ones a
 // 0.6.15 or 0.6.17 box holds (fixtures/native-records, from the real release documents): moved with no download, no
 // restart and no deploy call when the market pins the same package; otherwise left alone, with the reason.
-// YE-194: the same transaction (adoptNativeMarketManifest) takes a new manifest the market publishes for the package a
+// The same transaction (adoptNativeMarketManifest) takes a new manifest the market publishes for the package a
 // Market native app runs; a new runtime configuration of that package stays offered as an ordinary update.
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -23,7 +23,7 @@ const COMMIT = '7a46ec1f0b3d';
 const fixture = (name: string) => readFileSync(path.join(DIR, name), 'utf8');
 /**
  * The records: app, the YouEye version that wrote them, the release tag they name. The first three were captured on
- * a test box (bykapc VM 380, 2026-11-24: installed at 0.6.15 from GitHub stable, updated to 0.6.16 and 0.6.18); the
+ * a test box (2026-11-24: installed at 0.6.15 from GitHub stable, updated to 0.6.16 and 0.6.18); the
  * last is built from the 0.6.17 tag code for an alpha box (a Forgejo receipt, a channel update recorded).
  */
 const RECORDS = [['notes', '0.6.15', 'v0.6.4'], ['wiki', '0.6.16', 'v0.6.4'], ['search', '0.6.18', 'v0.6.4'], ['wiki', '0.6.17', 'v0.6.4-alpha.1']] as const;
@@ -254,7 +254,7 @@ const republished = (app: string, tag: string, change: (doc: Record<string, any>
   return { ...next, reference: { ...next.reference, branch: NEXT_COMMIT } };
 };
 
-test('YE-194: a new market manifest for the package a Market native app runs is taken, metadata only, no restart', async (t) => {
+test('a new market manifest for the package a Market native app runs is taken, metadata only, no restart', async (t) => {
   const changes: Array<[string, string, (doc: Record<string, any>) => void]> = [
     ['a requirement fix, same version', '0.6.4', (doc) => { doc.requires = { youeye: '>=0.6.21' }; }],
     ['a new version name and requirement', '0.6.5', (doc) => { doc.version = '0.6.5'; doc.requires = { youeye: '>=0.6.21' }; }],
@@ -263,7 +263,7 @@ test('YE-194: a new market manifest for the package a Market native app runs is 
     const b = await movedBox(store, app, writer, tag);
     const next = republished(app, tag, change);
     assert.notEqual(next.reference.digest, b.market.reference.digest);
-    // Before: the check sees a changed manifest for the same package (it was "already up to date" before YE-194).
+    // Before: the check sees a changed manifest for the same package (it was "already up to date" before 0.6.20).
     assert.equal(nativeManifestChanged(b.record(), next.reference.digest), true);
     assert.equal(b.project(next), true);
     const outcome = await moveNativeAppToMarket(store, b.record(), b.state.installed, next.manifest, next.reference, b.io);
@@ -292,7 +292,7 @@ test('YE-194: a new market manifest for the package a Market native app runs is 
   }));
 });
 
-test('YE-194: the same package under the same manifest is up to date; a new runtime configuration is offered, not taken', async (t) => {
+test('the same package under the same manifest is up to date; a new runtime configuration is offered, not taken', async (t) => {
   for (const [app, writer, tag] of RECORDS) await t.test(app, () => withStore(async (store) => {
     const b = await movedBox(store, app, writer, tag);
     // The same manifest, from another market commit, or with only its listing changed (the digest leaves `listing:`
@@ -322,7 +322,7 @@ test('YE-194: the same package under the same manifest is up to date; a new runt
   }));
 });
 
-test('YE-194: a fault while taking a new manifest rolls back to the Market record before it, verified', async (t) => {
+test('a fault while taking a new manifest rolls back to the Market record before it, verified', async (t) => {
   for (const fault of FAULTS.filter((f) => f !== 'final-read')) await t.test(fault, () => withStore(async (store) => {
     const b = await movedBox(store, 'notes', '0.6.15', 'v0.6.4');
     const next = republished('notes', 'v0.6.4', (doc) => { doc.version = '0.6.5'; });
@@ -349,7 +349,7 @@ function unchanged(b: Awaited<ReturnType<typeof movedBox>> | ReturnType<typeof b
   assert.equal(store.list().length, journals);
 }
 
-test('YE-212: a manifest whose requires.youeye the box does not meet is not adopted until the box meets it', async (t) => {
+test('a manifest whose requires.youeye the box does not meet is not adopted until the box meets it', async (t) => {
   for (const [app, writer, tag] of RECORDS) await t.test(app, () => withStore(async (store) => {
     // A channel record (before 0.6.20) whose market needs a newer YouEye stays on its channel record.
     const channel = box(app, writer);
@@ -375,7 +375,7 @@ test('YE-212: a manifest whose requires.youeye the box does not meet is not adop
   }));
 });
 
-test('YE-212: a lower version name for the package a Market record runs is neither taken nor offered; a channel record still moves', async (t) => {
+test('a lower version name for the package a Market record runs is neither taken nor offered; a channel record still moves', async (t) => {
   for (const [app, writer, tag] of RECORDS) await t.test(app, () => withStore(async (store) => {
     const b = await movedBox(store, app, writer, tag);
     const older = republished(app, tag, (doc) => { doc.version = '0.6.3'; doc.requires = { youeye: '>=0.6.21' }; });
@@ -386,9 +386,9 @@ test('YE-212: a lower version name for the package a Market record runs is neith
     unchanged(b, 1, store);
     assert.equal(olderMarketVersion(b.record(), '0.6.3'), true);
     assert.equal(b.project(older), false, 'not offered as an update either');
-    // The same version name is not older: a requirement fix under it is taken (YE-194).
+    // The same version name is not older: a requirement fix under it is taken.
     assert.equal(olderMarketVersion(b.record(), '0.6.4'), false);
-    // A channel record names a channel release (another scheme, YE-142): a lower market name does not keep it there.
+    // A channel record names a channel release (another scheme): a lower market name does not keep it there.
     const channel = box(app, writer);
     assert.equal(olderMarketVersion(channel.before, '0.0.1'), false);
     const lower = marketManifest(app, tag, (doc) => { doc.version = '0.0.1'; });

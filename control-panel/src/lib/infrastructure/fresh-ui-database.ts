@@ -13,7 +13,7 @@ export function requiresFreshUIDatabase(component: Component | null, setupComple
  * writes the UI's marker (`install-<selected manifest>`, lxd-deployer.ts), never from the Control Panel's marker. A box
  * whose setup never completed may have taken a promotion (a metadata-only request: a new document of the same build)
  * or an update that reused the Control Panel; its CP marker still names the document it was installed from, so the
- * selected manifest differs while it is the same install (YE-42: "Fresh UI selection differs from Control Panel").
+ * selected manifest differs while it is the same install ("Fresh UI selection differs from Control Panel").
  * What must hold is that the Control Panel running is the selection's: the same CP artifact.
  */
 export function freshUIIdentity(

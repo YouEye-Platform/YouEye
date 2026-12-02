@@ -1,5 +1,6 @@
 "use client";
 
+import { OpenPorts } from "@/components/market/app-ports";
 import { PageHeader } from "./page-header";
 import { networkTabFromParam, type NetworkTab } from "./network-tabs";
 
@@ -16,6 +17,8 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
+import DnsCheckNotice from "@/components/setup/DnsCheckNotice";
+import type { DnsCheckSummary } from "@/lib/setup/dns-check";
 
 
 interface DnsStats { status: string; domainsBlocked: number; queriesToday: number; adsBlockedToday: number; adsPercentage: number; }
@@ -40,6 +43,8 @@ interface DnsProviderState {
 }
 interface NamesStatus {
   active: boolean;
+  /** Whether the home network's DNS answers the name (the box asks with each heartbeat); null before the first. */
+  dnsCheck?: DnsCheckSummary | null;
   certificateMatches: boolean;
   serviceReachable: boolean;
   readiness: null | {
@@ -113,7 +118,7 @@ export function NetworkClient({ initialTab }: { initialTab?: NetworkTab } = {}) 
   const t = useInterfaceTranslations("settingsServer.network");
 
   // Initial tab derived synchronously (server passes it from searchParams) —
-  // no default-then-sync flash (pitfall #21).
+  // no default-then-sync flash.
   const [active, setActive] = useState<NetworkTab>(() => initialTab ?? tabFromSearch());
 
   function selectTab(tab: NetworkTab) {
@@ -748,6 +753,32 @@ function stepLabel(step: string): string {
     finally { setNamesBusy(null); }
   }
 
+  // The status answers at once with the last DNS check; with none yet (the first page after a restart) ask for one.
+  const [dnsChecking, setDnsChecking] = useState(false);
+  // Set once the first ask is over: with still no result the section says so and offers "check again".
+  const [dnsAskDone, setDnsAskDone] = useState(false);
+  const dnsAsked = useRef(false);
+  const checkHomeDns = useCallback(async (fresh = true) => {
+    setDnsChecking(true);
+    try {
+      const response = await fetch("/api/tls/youeye-names/status", {
+        method: "POST",
+        headers: await csrfHeaders(),
+        body: JSON.stringify({ action: "check-dns", fresh }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || translateInterface("m765d6fc9f925"));
+      setNames((current) => (current ? { ...current, dnsCheck: data.dnsCheck ?? current.dnsCheck ?? null } : current));
+    } catch (e) { if (fresh) setError(translateInterface("m765d6fc9f925")); }
+    finally { setDnsChecking(false); setDnsAskDone(true); }
+  }, []);
+  useEffect(() => {
+    if (names?.active && !names.dnsCheck && !dnsAsked.current) {
+      dnsAsked.current = true;
+      void checkHomeDns(false);
+    }
+  }, [names?.active, names?.dnsCheck, checkHomeDns]);
+
   async function downloadNamesFile(path: "export" | "service-data") {
     setNamesBusy(path); setError(""); setSaved("");
     try {
@@ -939,6 +970,9 @@ function stepLabel(step: string): string {
         </div>
       </section>
 
+      {/* Ports apps open on the box's address */}
+      <OpenPorts />
+
       {/* YouEye Names lifecycle */}
       {names?.state && (
         <section className="py-7 first:pt-0 last:pb-0">
@@ -977,6 +1011,11 @@ function stepLabel(step: string): string {
               </details>
             ) : null}
           </div>
+          {names.state.status !== "released" && (names.dnsCheck || dnsChecking || dnsAskDone) && (
+            <div className="mt-3">
+              <DnsCheckNotice summary={names.dnsCheck ?? null} allResults checking={dnsChecking} showUnavailable onCheckAgain={() => { setError(""); void checkHomeDns(); }} />
+            </div>
+          )}
           {!names.certificateMatches && names.state.status !== "released" && (
             <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-sm text-amber-700 dark:text-amber-400">
               {translateInterface("m60f901f6a0db")}</div>

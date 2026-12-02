@@ -22,7 +22,7 @@ export interface PlatformSettings {
   smtpUsername?: string;
   smtpFrom?: string;
   smtpRequireTls?: boolean;
-  identity?: { provider?: string };
+  identity?: { provider?: string; name?: string };
   extra?: Record<string, string>;
 }
 
@@ -55,7 +55,7 @@ function fromRaw(raw: Record<string, unknown>): PlatformSettings {
     smtpUsername: raw.smtp_username as string | undefined,
     smtpFrom: raw.smtp_from as string | undefined,
     smtpRequireTls: raw.smtp_require_tls as boolean | undefined,
-    identity: raw.identity as { provider?: string } | undefined,
+    identity: raw.identity as { provider?: string; name?: string } | undefined,
     extra: raw.extra as Record<string, string> | undefined,
   };
 }

@@ -6,6 +6,7 @@ import test from 'node:test';
 import ts from 'typescript';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import * as inputRules from '../src/lib/market/app-format/inputs';
 
 const root = process.env.CONTROL_PANEL_ROOT || join(import.meta.dirname, '..');
 const require = createRequire(import.meta.url);
@@ -84,6 +85,7 @@ function fixture() {
     },
     '@/lib/market/update-admission': { withUserOperationLockWait: (work: () => unknown) => Promise.resolve().then(work) },
     '@/lib/market/install-tracker': { logOperationFailure: () => {}, describeErrorChainForLog: (error: unknown) => String(error) },
+    '@/lib/market/app-format/inputs': inputRules,
     '@/lib/http/lifecycle-busy': { isLifecycleBusy: (error: unknown) => error instanceof Error && /executor lock is busy|AppLifecycleBusyError/.test(`${error.name} ${error.message}`) },
   };
   dependencies['@/lib/market/update-http'] = load('src/lib/market/update-http.ts', dependencies);
@@ -426,6 +428,30 @@ test('status records each update\'s returned result, on the stream and in JSON',
   assert.equal((await read()).result.errorCode, null);
 });
 
+test('an update that needs values passes them on, and answers with the inputs to ask for', async () => {
+  const f = fixture();
+  const configs: any[] = [];
+  const prompt = [{ name: 'api_key', label: 'API key', secret: true, required: true }];
+  f.state.update = async (config: any) => {
+    configs.push(config);
+    if (config.inputs?.api_key) return { success: true, operationId: id };
+    return { success: false, errorCode: 'input-required', error: 'Demo needs a value before it can update: API key (api_key).', inputs: prompt };
+  };
+  const streamed = await (await f.update(request({ appId: 'wiki' }))).text();
+  assert.match(streamed, /"code":"input-required"/);
+  assert.ok(streamed.includes(JSON.stringify(prompt)));
+  const json = await f.settings(request({}), { params: Promise.resolve({ appId: 'wiki' }) });
+  assert.equal(json.status, 409);
+  const body = await json.json();
+  assert.equal(body.code, 'input-required');
+  assert.deepEqual(body.inputs, prompt);
+  assert.equal((await f.update(request({ appId: 'wiki', inputs: { api_key: 'a\nb' } }))).status, 400);
+  assert.equal((await f.update(request({ appId: 'wiki', inputs: ['x'] }))).status, 400);
+  await (await f.update(request({ appId: 'wiki', inputs: { api_key: ' k ' } }))).text();
+  assert.deepEqual(configs.at(-1).inputs, { api_key: 'k' });
+  assert.equal(configs[0].inputs, undefined);
+});
+
 test('an unavailable status fails closed before update; missing installed apps return 404', async () => {
   const f = fixture();
   f.state.readError = true;
@@ -468,9 +494,16 @@ function uiFixture(op: ReturnType<typeof operation> | null, updateAvailable = fa
     '@/components/ui/input': {},
     '@/components/market/app-access-settings': {},
     '@/components/market/app-management': {},
+    '@/components/market/app-devices': { AppDevices: () => null },
+    '@/components/market/app-inputs': {
+      AppInputs: () => null, InputFields: stub, inputProblem: () => null, missingInputs: () => [], typedInputs: (values: unknown) => values,
+    },
+    '@/components/market/app-ports': { AppPorts: () => null },
     './app-section': { AppSection: ({ children }: any) => React.createElement('section', null, children), groupClass: '', selectClass: '' },
     './app-connections': { AppConnections: stub },
     './app-connections-model': { approvableCount: () => 0 },
+    // The Apps list's shared suggestion list: empty, never fetched here.
+    './connection-suggestions-store': { connectionSuggestions: { current: () => null, refresh: async () => null, subscribe: () => () => {} } },
     '@/components/setup/WordArtPickerInline': {},
     '@/components/market/update-blocked': { UpdateBlockedNote: stub },
     './api-base': {},

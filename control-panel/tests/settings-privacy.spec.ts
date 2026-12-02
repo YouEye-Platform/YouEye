@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-// Source-regression checks for Plan 1 Workstream C2 — Privacy page.
+// Source-regression checks for the Settings Privacy page.
 // Run: CONTROL_PANEL_ROOT="$PWD" pnpm exec node --import tsx --test tests/settings-privacy.spec.ts
 const repoRoot = process.env.CONTROL_PANEL_ROOT || join(import.meta.dirname, '..');
 const read = (p: string) => englishInterfaceSource(readFileSync(join(repoRoot, p), 'utf8'));
@@ -41,36 +41,22 @@ test('Privacy is personal only: no dead export row, no server statistics (they a
   assert.doesNotMatch(c, /Export my data/);
   assert.doesNotMatch(c, /telemetry/);
   assert.doesNotMatch(c, /isAdmin/);
-  assert.match(read('src/components/settings-shell/general-client.tsx'), /\/settings\/api\/telemetry\/settings/);
+  assert.match(read('src/components/settings-shell/general-client.tsx'), /\/settings\/api\/settings\/diagnostics/);
 });
 
-test('telemetry toggle is REAL — tracker enabled flag + guarded recording', () => {
-  const t = read('src/lib/telemetry/tracker.ts');
-  assert.match(t, /enabled: boolean/);
-  assert.match(t, /export function isTelemetryEnabled/);
-  assert.match(t, /export function setTelemetryEnabled/);
-  // recording no-ops when disabled
-  assert.match(t, /trackRoute\(pathname: string\): void \{\s*if \(!this\.data\.enabled\) return;/);
-  // reset must not silently re-enable collection
-  assert.match(t, /const wasEnabled = this\.data\.enabled/);
-});
-
-test('telemetry settings endpoint (GET session / PATCH admin+CSRF) + admin-guarded export', () => {
-  assert.ok(has('src/app/api/telemetry/settings/route.ts'));
-  const s = read('src/app/api/telemetry/settings/route.ts');
-  assert.match(s, /export async function GET/);
-  assert.match(s, /export async function PATCH/);
-  assert.match(s, /verifyCSRFToken/);
-  assert.match(s, /setTelemetryEnabled/);
-  // export route now admin-gated (was unauthenticated)
-  const e = read('src/app/api/telemetry/export/route.ts');
-  assert.match(e, /session\?\.isAdmin/);
-  assert.match(e, /verifyCSRFToken/); // DELETE reset requires CSRF
-});
-
-test('telemetry reached via /settings/api/telemetry/* proxies (root /api/telemetry → UI from Settings)', () => {
-  assert.ok(has('src/app/settings/api/telemetry/settings/route.ts'));
-  assert.ok(has('src/app/settings/api/telemetry/export/route.ts'));
+test('local usage statistics are gone: no tracker, no telemetry routes, no per-request POST', () => {
+  for (const p of ['src/lib/telemetry/tracker.ts', 'src/lib/telemetry/counter.ts', 'src/app/api/telemetry/record/route.ts',
+    'src/app/api/telemetry/export/route.ts', 'src/app/api/telemetry/settings/route.ts', 'src/app/settings/api/telemetry/export/route.ts',
+    '../ui/src/lib/telemetry/tracker.ts', '../ui/src/components/telemetry/telemetry-provider.tsx',
+    '../ui/src/app/api/v1/telemetry/record/route.ts', '../ui/src/app/api/v1/telemetry/export/route.ts']) {
+    assert.ok(!has(p), p);
+  }
+  assert.doesNotMatch(read('src/proxy.ts'), /telemetry/);
+  assert.doesNotMatch(read('../ui/src/middleware.ts'), /telemetry/);
+  assert.doesNotMatch(read('../ui/src/components/layout/app-drawer.tsx'), /sendBeacon|telemetry/);
+  // Their files go on the first start of a release without them.
+  assert.match(read('src/instrumentation.ts'), /fs\.rm\("\/opt\/youeye-control-data\/telemetry\.json", \{ force: true \}\)/);
+  assert.match(read('../ui/src/instrumentation.ts'), /fs\.rm\("\/opt\/youeye-ui-data\/telemetry\.json", \{ force: true \}\)/);
 });
 
 test('No raw inputs or radix deps on the Privacy surface', () => {

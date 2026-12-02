@@ -25,8 +25,8 @@ func TestConfigLimitsAvahiToTheLANAdapter(t *testing.T) {
 func TestLANInterfaceIsTheDefaultRoute(t *testing.T) {
 	table := "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n" +
 		"incusbr0\t00004C0A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n" +
-		"ens18\t00000000\t011FA8C0\t0003\t0\t0\t1024\t00000000\t0\t0\t0\n" +
-		"ens18\t001FA8C0\t00000000\t0001\t0\t0\t1024\t00FFFFFF\t0\t0\t0\n"
+		"ens18\t00000000\t0101A8C0\t0003\t0\t0\t1024\t00000000\t0\t0\t0\n" +
+		"ens18\t0001A8C0\t00000000\t0001\t0\t0\t1024\t00FFFFFF\t0\t0\t0\n"
 	got, err := LANInterface(strings.NewReader(table))
 	if err != nil || got != "ens18" {
 		t.Fatalf("LANInterface = %q, %v", got, err)

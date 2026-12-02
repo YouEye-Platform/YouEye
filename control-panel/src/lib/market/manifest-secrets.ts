@@ -41,7 +41,7 @@ export function generatedSecretStep(name: string): string {
 /**
  * The secrets the update may generate: declared by the target manifest, **never declared by the installed one**, and
  * without a value (no value was read and the read did not fail). A secret the installed version already declared is
- * never generated, even when it reads as missing or empty (YE-217): its data (an encryption key, a session secret)
+ * never generated, even when it reads as missing or empty: its data (an encryption key, a session secret)
  * was made with the old value, so a new one would make it unreadable. See `lostInstalledSecrets`.
  */
 export function missingSecrets(
@@ -55,7 +55,7 @@ export function missingSecrets(
 /**
  * Secrets the installed version declared and the target still declares that have no usable value: missing, empty or
  * whitespace only, or unreadable. Before 0.6.3 an install kept its secrets at `app-<id>/<file>`, which today's store
- * (`app-<id>/secrets/<name>`) does not read, so such an app lands here. The update stops on these (YE-217).
+ * (`app-<id>/secrets/<name>`) does not read, so such an app lands here. The update stops on these.
  */
 export function lostInstalledSecrets(
   target: Pick<AppManifest, 'secrets'>, installed: Pick<AppManifest, 'secrets'>,

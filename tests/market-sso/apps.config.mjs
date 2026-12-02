@@ -3,7 +3,7 @@
 // (whoami → { username, admin, ...extra }). whoami gets { page, context, signin, who } where signin is signIn()'s
 // result. Entries with `skip` are documented but not run (reason in the string). `expect: { admin|user: { admin } }`
 // overrides the expected admin flag where the app has a known gap, so a fix shows up as a failing test.
-import { pageFetch, psql, box, USERS } from './lib.mjs';
+import { pageFetch, psql, box, USERS, appUrl } from './lib.mjs';
 
 export const apps = {
   'actual-budget': {
@@ -94,6 +94,51 @@ export const apps = {
       return { username: shown, admin: me ? Boolean(me.admin) : undefined, users: users.map((u) => `${u.user}${u.admin ? '*' : ''}`).join(',') };
     },
   },
+  'home-assistant': {
+    sub: 'home-assistant',
+    // Needs YouEye 0.6.21 (a home-network app gets only the app network's DNS server, so it finds id.youeye).
+    // Home Assistant 2026.11 with hass-oidc-auth 1.3.0 (setup/sso.yaml): a new user in YouEye ID's admin group is
+    // made system-admin, everyone else system-users, when the user is first created (never changed at a later
+    // sign-in). The frontend sends / to /auth/authorize, which the integration turns into its welcome page.
+    start: { path: '/', click: /^Login with /i },
+    // signIn() stops at the integration's "Logged in!" page (/auth/oidc/finish), which waits for a click.
+    timeout: 20_000,
+    settle: 2000,
+    whoami: async ({ page, who }) => {
+      const cont = page.locator('#continue-on-this-device');
+      if (await cont.isVisible().catch(() => false)) await cont.click();
+      // The frontend (or onboarding, until the owner finished it) exchanges the code and keeps the tokens
+      // (storeToken) in localStorage; the websocket's auth/current_user then says who it is.
+      await page.waitForFunction(() => localStorage.getItem('hassTokens'), null, { timeout: 60_000 }).catch(() => {});
+      const me = await page.evaluate(async () => {
+        const tokens = JSON.parse(localStorage.getItem('hassTokens') || 'null');
+        if (!tokens?.access_token) return { error: `no hassTokens at ${location.pathname}` };
+        const ws = new WebSocket(`${location.origin.replace(/^http/, 'ws')}/api/websocket`);
+        return new Promise((resolve) => {
+          const done = (r) => { clearTimeout(timer); ws.close(); resolve(r); };
+          const timer = setTimeout(() => done({ error: 'websocket timeout' }), 20_000);
+          ws.onmessage = (event) => {
+            const m = JSON.parse(event.data);
+            if (m.type === 'auth_required') ws.send(JSON.stringify({ type: 'auth', access_token: tokens.access_token }));
+            else if (m.type === 'auth_ok') ws.send(JSON.stringify({ id: 1, type: 'auth/current_user' }));
+            else if (m.type === 'auth_invalid') done({ error: 'auth_invalid' });
+            else if (m.id === 1) {
+              const u = m.result ?? {};
+              done({ username: u.name, admin: Boolean(u.is_admin), owner: Boolean(u.is_owner),
+                providers: (u.credentials ?? []).map((c) => c.auth_provider_type).join(','), page: location.pathname });
+            }
+          };
+        });
+      });
+      // Home Assistant keeps only the display name (the name claim), no username: it is the right person when it
+      // equals the YouEye account's name (needs BOX_SSH).
+      const account = USERS[who].username;
+      const info = box(`youeye user info ${account}`);
+      const name = info?.replace(/\x1b\[[0-9;]*m/g, '').match(/Name:\s+(.+)/)?.[1]?.trim();
+      if (me.username && name && me.username === name) me.username = `${account} (${name})`;
+      return me;
+    },
+  },
   jellyfin: {
     sub: 'jellyfin',
     // The SSO plugin adds no button to Jellyfin's login page; its start URL is the manifest's sso.entry
@@ -109,6 +154,43 @@ export const apps = {
       return { username: r.body?.Name, admin: Boolean(r.body?.Policy?.IsAdministrator), status: r.status };
     },
   },
+  jellyseerr: {
+    // Seerr has no YouEye ID. Household members sign in with their Jellyfin account; YouEye ID users of Jellyfin use
+    // Quick Connect. So: YouEye ID -> Jellyfin (its SSO plugin) -> Seerr's Quick Connect, approved with the Jellyfin
+    // token (needs Seerr connected to Jellyfin). Seerr's administrator is the local account YouEye creates; Jellyfin
+    // users get Seerr's default permissions (request), so a YouEye ID admin is not a Seerr admin (upstream: only
+    // Seerr's first user is; the administrator promotes people in Users).
+    sub: 'jellyfin',
+    start: { path: '/sso/OID/start/youeye-app-jellyfin' },
+    settle: 6000,
+    expect: { admin: { admin: false } },
+    whoami: async ({ page, context }) => {
+      const creds = await page.evaluate(() => JSON.parse(localStorage.getItem('jellyfin_credentials') || '{}'));
+      const token = creds.Servers?.find((s) => s.AccessToken)?.AccessToken;
+      if (!token) return { error: 'no Jellyfin token in localStorage' };
+      const seerr = await context.newPage();
+      await seerr.goto(appUrl({ sub: 'jellyseerr' }) + '/login', { waitUntil: 'domcontentloaded', timeout: 60_000 });
+      // The suite's "installed?" probe asked Jellyfin's host (sub). Ask Seerr's own: a box without Seerr (or with
+      // Seerr stopped) answers something else here, so the entry is skipped rather than failed.
+      const status = await pageFetch(seerr, '/api/v1/status').catch(() => ({ status: 0 }));
+      if (status.status !== 200 || !status.body?.version) {
+        await seerr.close();
+        return { skipped: `Seerr is not installed or not running (/api/v1/status: ${status.status})` };
+      }
+      const json = { 'content-type': 'application/json' };
+      const init = await pageFetch(seerr, '/api/v1/auth/jellyfin/quickconnect/initiate', { method: 'POST', headers: json });
+      if (!init.body?.code) return { error: `Seerr Quick Connect initiate: ${init.status}` };
+      const authorize = await pageFetch(page, `/QuickConnect/Authorize?code=${init.body.code}`,
+        { method: 'POST', headers: { Authorization: `MediaBrowser Token="${token}"` } });
+      const auth = await pageFetch(seerr, '/api/v1/auth/jellyfin/quickconnect/authenticate',
+        { method: 'POST', headers: json, body: JSON.stringify({ secret: init.body.secret }) });
+      const me = await pageFetch(seerr, '/api/v1/auth/me');
+      await seerr.close();
+      // Permission.ADMIN = 2 (server/lib/permissions.ts).
+      return { username: me.body?.jellyfinUsername, admin: Boolean((me.body?.permissions ?? 0) & 2),
+        permissions: me.body?.permissions, status: me.status, authorize: authorize.status, authenticate: auth.status };
+    },
+  },
   karakeep: {
     sub: 'karakeep',
     // Karakeep 0.35: env OIDC; YouEye ID admins are not mapped to Karakeep admins (the account the install creates is).
@@ -118,6 +200,27 @@ export const apps = {
       const me = await pageFetch(page, '/api/auth/get-session');
       const stats = await pageFetch(page, '/api/trpc/admin.stats');
       return { username: me.body?.user?.email, role: me.body?.user?.role, admin: stats.status === 200, statsStatus: stats.status, status: me.status };
+    },
+  },
+  kitchenowl: {
+    sub: 'kitchenowl',
+    // KitchenOwl 0.9.1 (setup: env OIDC). /signin?launch=custom starts the sign-in at once; YouEye ID sends the browser
+    // back to /signin/redirect, where the web app posts the code to /api/auth/callback (0.9.0 fixed the startup race
+    // that sent a signed-out browser back to the login page). Users are created at their first sign-in, never admin:
+    // KitchenOwl maps no claim (the install's local "admin" promotes people), so admin=false is expected.
+    expect: { admin: { admin: false } },
+    start: { path: '/signin?launch=custom' },
+    settle: 5000,
+    // The Flutter app keeps its tokens encrypted in its own storage: reload and take the access token from the app's
+    // own GET /api/user (after a reload it first refreshes, with the refresh token), then ask /api/user with it.
+    whoami: async ({ page }) => {
+      const call = page.waitForRequest((r) => r.method() === 'GET' && new URL(r.url()).pathname === '/api/user'
+        && /^Bearer /.test(r.headers().authorization ?? ''), { timeout: 60_000 }).catch(() => null);
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      const req = await call;
+      if (!req) return { error: `no signed-in API call at ${new URL(page.url()).pathname}` };
+      const r = await pageFetch(page, '/api/user', { headers: { Authorization: req.headers().authorization } });
+      return { username: r.body?.username, admin: Boolean(r.body?.admin), page: new URL(page.url()).pathname, status: r.status };
     },
   },
   linkwarden: {
@@ -183,8 +286,9 @@ export const apps = {
   },
   'open-webui': {
     sub: 'open-webui',
-    // Role follows the per-app claim openwebui_role on every sign-in (OAuth role management). Open WebUI still
-    // makes the very first account admin; the next sign-in corrects it once a second user exists.
+    // Role follows the per-app claim openwebui_role on every sign-in (OAuth role management). The install signs up
+    // the first (admin) account, admin@localhost, so the first YouEye ID person gets the claim's role: a standard
+    // user signing in first is `user` (checked on 0.13.5).
     start: { path: '/auth', click: [{ name: /^Get started/i, optional: true }, /^Continue with /i] },
     // The "Get started" splash shows only while the instance has no users.
     settle: 5000,
@@ -221,6 +325,18 @@ export const apps = {
       const u = await page.evaluate(() => JSON.parse(localStorage.getItem('kavita-user') || 'null'));
       if (!u) return { error: 'no kavita-user in localStorage' };
       return { username: u.username, email: u.email, admin: (u.roles ?? []).includes('Admin'), roles: (u.roles ?? []).join(',') };
+    },
+  },
+  'pingvin-share': {
+    sub: 'pingvin-share',
+    // Pingvin Share X 2.2.0: generic OIDC from its config file; admin = the admin group in the groups claim, set again
+    // at every sign-in (backend/src/oauth/oauth.service.ts). The sign-in page shows the button "OpenID".
+    start: { path: '/auth/signIn', click: /OpenID/i },
+    settle: 3000,
+    // The callback sets the access_token cookie; /api/users/me is the signed-in user.
+    whoami: async ({ page }) => {
+      const r = await pageFetch(page, '/api/users/me');
+      return { username: r.body?.username, admin: r.body?.isAdmin === true, status: r.status };
     },
   },
   'paperless-ngx': {
@@ -280,6 +396,45 @@ export const apps = {
       if (!token) return { error: 'no mealie.access_token cookie' };
       const r = await pageFetch(page, '/api/users/self', { headers: { Authorization: `Bearer ${token}` } });
       return { username: r.body?.username, email: r.body?.email, admin: Boolean(r.body?.admin), status: r.status };
+    },
+  },
+  airtrail: {
+    sub: 'airtrail',
+    // AirTrail 3.14.0: env OIDC (scopes openid profile email groups); the account is named after preferred_username
+    // and created at the first sign-in. The install's role mapping (userinfo /groups contains admin ->
+    // role-administrator, on_login) makes YouEye admins Administrators; everyone else gets the default role User.
+    start: { path: '/login', click: /^Sign in with /i },
+    settle: 4000,
+    // tRPC user.me answers devalue's uneval() text (a JS expression) as result.data; evaluate it in the page.
+    whoami: async ({ page }) => page.evaluate(async () => {
+      const r = await fetch('/api/trpc/user.me', { credentials: 'include' });
+      const body = await r.json().catch(() => ({}));
+      const raw = body?.result?.data;
+      const u = typeof raw === 'string' ? (0, eval)(`(${raw})`) : {};
+      return { username: u?.username, admin: u?.roleId === 'role-administrator' || u?.isOwner === true, roleId: u?.roleId, oauth: Boolean(u?.oauthId), status: r.status };
+    }),
+  },
+  ryot: {
+    sub: 'ryot',
+    // Ryot 10.6.1: env OIDC (scopes openid email), the account is named after the email and created at the first
+    // sign-in. Known gap: Ryot maps no claim to its Admin lot; the install's own "admin" account is the first (and
+    // so the Admin) account, and YouEye ID people are normal users (Ryot's pages cannot promote anyone).
+    expect: { admin: { admin: false } },
+    start: { path: '/auth', click: /^Sign in with /i },
+    settle: 4000,
+    // The callback (/api/auth) stores the API key in the Auth cookie, URL-encoded; the backend reads it as a bearer
+    // token.
+    whoami: async ({ page, context }) => {
+      const raw = (await context.cookies()).find((c) => c.name === 'Auth')?.value;
+      if (!raw) return { error: 'no Auth cookie' };
+      const token = decodeURIComponent(raw);
+      const r = await pageFetch(page, '/backend/graphql', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: '{ userDetails { __typename ... on UserDetails { id name lot oidcIssuerId } } }' }),
+      });
+      const u = r.body?.data?.userDetails ?? {};
+      return { username: u.name, admin: u.lot === 'ADMIN', lot: u.lot, oidc: Boolean(u.oidcIssuerId), status: r.status };
     },
   },
   vikunja: {

@@ -1,5 +1,5 @@
 /**
- * YE-215: an OCI image whose /etc/hosts, /etc/resolv.conf or /etc/hostname is a symlink (Collabora CODE) gets empty
+ * An OCI image whose /etc/hosts, /etc/resolv.conf or /etc/hostname is a symlink (Collabora CODE) gets empty
  * regular files there before its first start, because Incus 7.0.1 refuses to mount its network files over a link.
  */
 import assert from 'node:assert/strict';
@@ -159,7 +159,7 @@ function retainedAdoption(replaceFails = false) {
   return { events, deploy: () => deployer.deployOCIContainer(manifest, '', undefined, { owner: { kind: 'app' }, retainedRuntime }) };
 }
 
-test('a restore that adopts a retained runtime fixes its network files once, after the copy and before the start (YE-221)', async () => {
+test('a restore that adopts a retained runtime fixes its network files once, after the copy and before the start', async () => {
   const f = retainedAdoption();
   await f.deploy();
   assert.deepEqual(f.events, ['copy:app-fixture', 'network-files:app-fixture', 'boot:true', 'ip:app-fixture', 'start:app-fixture']);

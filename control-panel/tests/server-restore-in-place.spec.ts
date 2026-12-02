@@ -365,7 +365,7 @@ async function fixture(t: test.TestContext) {
       resolveIssue: async (id: string) => { issues.delete(id); },
     },
     '@/lib/spine/client': { spineClient }, '@/lib/market/update-admission': updateAdmission,
-    './snapshot': load('incus/snapshot.ts', { './server': incus, '../infrastructure/image-fetch-retry': {} }),
+    './snapshot': load('incus/snapshot.ts', { './server': incus, '../infrastructure/image-fetch-retry': {}, './app-network-caddy-nic': caddyNic }),
     '@/lib/apps/container-order': load('apps/container-order.ts', {}),
   });
 
@@ -513,7 +513,8 @@ async function fixture(t: test.TestContext) {
     '../infrastructure/oci-deployer': { waitForIncusOperation: async () => {} },
     './container-order': load('apps/container-order.ts', {}),
     './container-readiness': load('apps/container-readiness.ts', {}),
-    '../incus/snapshot': load('incus/snapshot.ts', { './server': incus, '../infrastructure/image-fetch-retry': {} }),
+    './intended-restarts': load('apps/intended-restarts.ts', {}),
+    '../incus/snapshot': load('incus/snapshot.ts', { './server': incus, '../infrastructure/image-fetch-retry': {}, './app-network-caddy-nic': caddyNic }),
   });
 
   /** Every lease is an active one of an installed app with its bridge, and every bridge has its lease. */

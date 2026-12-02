@@ -1,5 +1,5 @@
 /**
- * Plan 11 C11: the core backup carries the Market sources the owner added (`market-sources.json`) and the apps added
+ * The core backup carries the Market sources the owner added (`market-sources.json`) and the apps added
  * by URL (`state/direct-market-apps.json`), and a full restore puts them back. What the markets hold
  * (`/var/lib/youeye/markets/**`) is rebuilt by reading the markets again, never backed up. A backup made before this
  * (no `marketFiles` in its record) restores as before.

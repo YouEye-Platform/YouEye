@@ -647,33 +647,13 @@ export async function POST(request: NextRequest) {
                 databaseUrl: dbUrl,
               });
 
-                // Write site_name to UI database (idempotent via ON CONFLICT)
-                try {
-                  if (body.site_name_style?.mytitle) {
-                    await syncSetupBranding(body.site_name, body.site_name_style, body.branding_revision!);
-                  } else {
+                // The server name, title style and icon on the dashboard, through its branding bridge. A
+                // failure fails this step: the dashboard would show another name than the server's.
+                if (body.site_name_style?.mytitle) {
+                  await syncSetupBranding(body.site_name, body.site_name_style, body.branding_revision!);
+                } else {
                   const { execShell } = await import('@/lib/incus/server');
-                  const siteName = (body.site_name || 'YouEye').replace(/"/g, '\\"');
-                  const sqlCmd = `INSERT INTO system_settings (key, value, updated_at) VALUES ('site_name', '"${siteName}"'::jsonb, NOW()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();`;
-                  const b64 = Buffer.from(sqlCmd).toString('base64');
-                  await execShell(
-                    'youeye-postgres',
-                    `echo "${b64}" | base64 -d | su - postgres -c "psql -U youeye -d youeye_ui"`,
-                    { timeout: 10000 }
-                  );
-
-                  if (body.site_name_style) {
-                    const styleJson = JSON.stringify(body.site_name_style).replace(/'/g, "''");
-                    const styleSql = `INSERT INTO system_settings (key, value, updated_at) VALUES ('site_name_style', '${styleJson}'::jsonb, NOW()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();`;
-                    const styleB64 = Buffer.from(styleSql).toString('base64');
-                    await execShell(
-                      'youeye-postgres',
-                      `echo "${styleB64}" | base64 -d | su - postgres -c "psql -U youeye -d youeye_ui"`,
-                      { timeout: 10000 }
-                    );
-                  }
-
-                  // Ensure fontconfig is installed for server-side icon rendering
+                  // Fonts for the server-side icon render the branding save starts.
                   try {
                     await execShell(
                       'youeye-ui',
@@ -689,22 +669,12 @@ export async function POST(request: NextRequest) {
                   } catch (fontErr) {
                     console.warn('Non-fatal: fontconfig setup failed:', fontErr);
                   }
-
-                  // Write icon_config to UI database
-                  if (body.icon_config) {
-                    const iconJson = JSON.stringify(body.icon_config).replace(/'/g, "''");
-                    const iconSql = `INSERT INTO system_settings (key, value, updated_at) VALUES ('site_icon_config', '${iconJson}'::jsonb, NOW()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();`;
-                    const iconB64 = Buffer.from(iconSql).toString('base64');
-                    await execShell(
-                      'youeye-postgres',
-                      `echo "${iconB64}" | base64 -d | su - postgres -c "psql -U youeye -d youeye_ui"`,
-                      { timeout: 10000 }
-                    );
+                  const { writeUISiteName, uiSiteNameFailure } = await import('@/lib/ui/site-name');
+                  try {
+                    await writeUISiteName({ siteName: body.site_name || 'YouEye', style: body.site_name_style, iconConfig: body.icon_config || undefined });
+                  } catch (e) {
+                    throw new Error(`the dashboard did not take the server name (${uiSiteNameFailure(e)})`);
                   }
-                  }
-                } catch (e) {
-                  if (body.site_name_style?.mytitle) throw e;
-                  console.error('Failed to write site_name to UI database:', e);
                 }
 
                 return 'UI enabled and identity provider configured';

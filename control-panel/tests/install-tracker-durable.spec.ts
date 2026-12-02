@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -217,4 +217,33 @@ test('the full cause chain is logged once, redacted and without URL query string
   for (const forbidden of ['unsafe-signature', 'Expires=', 'Key-Pair-Id', 'unsafe-bearer', 'unsafe-password']) {
     assert.equal(line.includes(forbidden), false, `log leaked ${forbidden}`);
   }
+});
+
+test('failed installs are kept 14 days and at most 50; finished ones go after a day', async () => {
+  const day = 24 * 60 * 60_000;
+  const write = async (appId: string, ageDays: number, error?: string, cancelled?: boolean) => {
+    const at = Date.now() - ageDays * day;
+    const record = { schema: 'youeye.install-operation/1', appId, appName: appId, events: [], done: true, startedAt: at, updatedAt: at,
+      ...(error ? { error } : {}), ...(cancelled ? { cancelled: true } : {}) };
+    const file = path.join(root, `${appId}.json`);
+    await writeFile(file, JSON.stringify(record));
+    await chmod(file, 0o600);
+  };
+  const exists = (appId: string) => stat(path.join(root, `${appId}.json`)).then(() => true, () => false);
+  // Earlier tests leave records (one corrupt on purpose): start from an empty directory.
+  for (const entry of await readdir(root)) await rm(path.join(root, entry), { force: true });
+  await write('ok-old', 2);
+  await write('ok-new', 0.5);
+  await write('failed-recent', 13, 'image pull failed');
+  await write('failed-old', 15, 'image pull failed');
+  await write('cancelled-old', 2, 'cancelled by the owner', true);
+  tracker.pruneCompletedInstallOperations();
+  assert.deepEqual(await Promise.all(['ok-old', 'ok-new', 'failed-recent', 'failed-old', 'cancelled-old'].map(exists)), [false, true, true, false, false]);
+
+  for (let i = 0; i < 4; i++) await write(`failed-${i}`, 1 + i, 'boom');
+  tracker.pruneCompletedInstallOperations(undefined, undefined, 3);
+  // failed-recent (13 days) and failed-3 (4 days) are the oldest past the three newest.
+  assert.deepEqual(await Promise.all(['failed-0', 'failed-1', 'failed-2', 'failed-3', 'failed-recent'].map(exists)), [true, true, true, false, false]);
+  assert.equal(tracker.FAILED_INSTALL_OPERATIONS_MAX, 50);
+  assert.equal(tracker.FAILED_INSTALL_OPERATION_KEEP_MS, 14 * day);
 });

@@ -21,6 +21,7 @@ import { getSession } from "@/lib/auth";
 import { getBranding } from "@/lib/db/queries/branding";
 import type { SiteNameStyle } from "@/lib/db/queries/branding";
 import { getUnreadCount } from "@/lib/db/queries/notifications";
+import { connectPageUrl, opensConnectPage } from "@/lib/apps/connect";
 import { getUserAppsWithConfig } from "@/lib/db/queries/apps";
 import { getUserActiveTheme, getDefaultTheme } from "@/lib/db/queries/themes";
 import { generateCompactCSS } from "@/lib/themes/css-generator";
@@ -111,7 +112,9 @@ export async function GET(request: NextRequest) {
 
   const apps = await Promise.all(appsData.apps.map(async (a) => {
     let url: string | null;
-    if (a.subdomain) {
+    if (opensConnectPage(a.manifest)) {
+      url = connectPageUrl(a.id, `https://${baseDomain}`);
+    } else if (a.subdomain) {
       const baseUrl = `https://${a.subdomain}.${baseDomain}`;
       url = a.ssoEntryUrl ? `${baseUrl}${a.ssoEntryUrl}` : baseUrl;
     } else {
@@ -168,8 +171,8 @@ export async function GET(request: NextRequest) {
     };
   }));
 
-  // Per-app "self" branding — Plan 4 Phase 0.
-  // A native app (service call) can no longer see the full `apps` list (E1
+  // Per-app "self" branding.
+  // A native app (service call) can no longer see the full `apps` list (the
   // security fix, see below), which left its own logo/wordart unrendered. We
   // restore *only the requesting app's own* branding via `self`, so a shared
   // header can draw the app's logo without re-exposing the installed-app list.
@@ -232,13 +235,13 @@ export async function GET(request: NextRequest) {
     },
     navigation: {
       home_url: "/",
-      // E1 security fix: native apps (service calls, identified by X-YouEye-App)
+      // The app-list security fix: native apps (service calls, identified by X-YouEye-App)
       // can no longer enumerate the user's installed apps. Only the UI's own
       // (non-service) header receives the list; native apps get the launcher as a
       // UI-served /embed/launcher iframe instead (Canvas's AppHeader degrades to an
       // empty drawer via `navigation?.apps ?? []` until apps adopt the iframe).
       ...(isServiceCall ? {} : { apps, sections }),
-      // Per-app self branding (Plan 4 Phase 0): always included for the
+      // Per-app self branding: always included for the
       // requesting native app so a shared header renders its own logo/wordart,
       // WITHOUT exposing the installed-app list. Null for the UI's own header
       // (which uses the instance wordmark from `branding.site_name_style`).

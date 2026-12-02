@@ -43,7 +43,7 @@ async function fixture(t: test.TestContext, appEncryption: unknown, spineClient:
   return { backup, root };
 }
 
-// The set records how Spine encrypted its archives, so a restore can send the parameters back (Plan 17 B5).
+// The set records how Spine encrypted its archives, so a restore can send the parameters back.
 test('a backup set records the encryption Spine reports for its archives', async t => {
   const { backup, root } = await fixture(t, encryption);
   const record = await backup.createPlatformBackup({ passphrase: 'a recovery key of length' }, () => {});

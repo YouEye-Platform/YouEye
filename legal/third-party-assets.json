@@ -90,8 +90,8 @@
         "control-panel/scripts/node-LICENSE.txt",
         "ui/scripts/node-LICENSE.txt"
       ],
-      "upstream": "https://nodejs.org/dist/v24.22.0/",
-      "version": "24.22.0",
+      "upstream": "https://nodejs.org/dist/v24.22.3/",
+      "version": "24.22.3",
       "license": "MIT AND LicenseRef-Node-Bundled-Dependencies",
       "notice": "control-panel/scripts/node-LICENSE.txt",
       "review": "upstream-release-checksums-and-complete-bundled-notices-retained"

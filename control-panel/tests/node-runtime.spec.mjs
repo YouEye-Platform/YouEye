@@ -30,7 +30,7 @@ process.on('SIGTERM',()=>{fs.writeFileSync(process.env.TEST_TERMINATION_FILE,'te
       once(child.stdout, 'data').then(([data]) => JSON.parse(data.toString())),
       once(child, 'exit').then(([code]) => { throw new Error(`Launcher exited before readiness: ${code}`); }),
     ]);
-    assert.equal(ready.version, 'v24.22.0'); assert.notEqual(ready.pid, child.pid);
+    assert.equal(ready.version, 'v24.22.3'); assert.notEqual(ready.pid, child.pid);
     const stopped = once(child, 'exit'); child.kill('SIGTERM');
     assert.equal((await stopped)[0], 0);
     assert.equal(readFileSync(termination, 'utf8'), 'terminated');
@@ -41,12 +41,12 @@ process.on('SIGTERM',()=>{fs.writeFileSync(process.env.TEST_TERMINATION_FILE,'te
   } finally { child?.kill('SIGKILL'); rmSync(root, { recursive: true, force: true }); }
 });
 
-test('the launcher gives every request its TCP peer as x-youeye-peer, replacing a forged one, and changes nothing else (YE-136)', { timeout: 20000 }, async () => {
+test('the launcher gives every request its TCP peer as x-youeye-peer and its forwarded mark, replacing forged ones, and changes nothing else', { timeout: 20000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), 'youeye-node-runtime-peer-'));
   let child;
   try {
     writeFileSync(join(root, 'server.js'), `const http=require('node:http'); const fs=require('node:fs');
-const server=http.createServer({keepAliveTimeout:4321},(q,r)=>r.end(JSON.stringify({peer:q.headers['x-youeye-peer'],forwarded:q.headers['x-forwarded-for'],port:q.socket.remotePort,raw:q.rawHeaders.filter((h,i)=>i%2===0).map(h=>h.toLowerCase())})));
+const server=http.createServer({keepAliveTimeout:4321},(q,r)=>{const mark=q.headers['x-youeye-forwarded'];q.headers['x-forwarded-for']??=q.socket.remoteAddress;q.headers['x-forwarded-host']??=q.headers.host;r.end(JSON.stringify({peer:q.headers['x-youeye-peer'],mark,forwarded:q.headers['x-forwarded-for'],port:q.socket.remotePort,raw:q.rawHeaders.filter((h,i)=>i%2===0).map(h=>h.toLowerCase())}));});
 server.on('upgrade',(q,socket)=>{socket.end('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: test\\r\\nConnection: Upgrade\\r\\nX-Upgrade-Peer: '+(q.headers['x-youeye-peer']||'none')+'\\r\\n\\r\\n');});
 server.listen(0,'127.0.0.1',()=>console.log(JSON.stringify({port:server.address().port,keepAliveTimeout:server.keepAliveTimeout,flag:process.env.YOUEYE_PEER_HEADER})));
 process.on('SIGTERM',()=>{fs.writeFileSync(process.env.TEST_TERMINATION_FILE,'terminated');server.close(()=>process.exit(0));server.closeIdleConnections();});\n`);
@@ -74,6 +74,12 @@ process.on('SIGTERM',()=>{fs.writeFileSync(process.env.TEST_TERMINATION_FILE,'te
     const forged = await get({ 'X-YouEye-Peer': '10.45.18.13', 'X-Forwarded-For': '6.6.6.6' });
     for (const answer of [first, forged]) assert.equal(answer.peer, '127.0.0.1');
     assert.equal(forged.forwarded, '6.6.6.6', 'other headers are left alone');
+    // The forwarded mark is what the client sent, before the server (like Next) adds x-forwarded-* to every request.
+    assert.equal(first.mark, '0');
+    assert.equal(first.forwarded, '127.0.0.1', 'the fake server adds x-forwarded-for as Next does');
+    assert.equal(forged.mark, '1');
+    assert.equal((await get({ 'X-YouEye-Forwarded': '0', 'X-Forwarded-Host': 'box.example.test' })).mark, '1', 'a forged mark is replaced');
+    assert.equal((await get({ 'X-YouEye-Forwarded': '1' })).mark, '0');
     assert.equal(forged.port, first.port, 'keep-alive: both requests on one connection');
     assert.ok(!first.raw.includes('x-youeye-peer'), 'the raw headers are what the client sent');
     agent.destroy();

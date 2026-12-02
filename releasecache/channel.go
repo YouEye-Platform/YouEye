@@ -35,7 +35,7 @@ func ValidChannel(channel string) bool {
 // Product ids this reader takes from an index: the System and Pointer. An index
 // may still carry a frozen "market" entry for boxes up to 0.6.10 (the Market is
 // read from its own address since 0.6.11) and frozen native app entries for
-// boxes up to 0.6.19 (native apps are Market apps since 0.6.20, YE-142); like
+// boxes up to 0.6.19 (native apps are Market apps since 0.6.20); like
 // any product not listed here, they are skipped.
 var Products = []string{"youeye", "pointer"}
 

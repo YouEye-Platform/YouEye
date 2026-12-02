@@ -540,11 +540,14 @@ func executeApplianceCommands(commands []applianceCommand, runner applianceComma
 					mounted[mountpoint] = false
 				}
 			}
+			// The step in words first; the command and its output stay for
+			// whoever reads the error to fix it.
+			title := applianceStageWords(command.Stage).Title
 			out = strings.TrimSpace(out)
 			if out != "" {
-				return fmt.Errorf("%s %s: %w: %s", command.Stage, command.Name, err, out)
+				return fmt.Errorf("%s failed (%s): %w: %s", title, command.Name, err, out)
 			}
-			return fmt.Errorf("%s %s: %w", command.Stage, command.Name, err)
+			return fmt.Errorf("%s failed (%s): %w", title, command.Name, err)
 		}
 		if command.Name == "mount" && len(command.Args) >= 2 {
 			mountpoint := command.Args[len(command.Args)-1]

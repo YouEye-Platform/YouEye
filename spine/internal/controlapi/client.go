@@ -276,8 +276,17 @@ func (c *Client) post(client *http.Client, path string, payload interface{}) (ma
 	return result, nil
 }
 
+// Put sends a PUT to the Control Panel API.
+func (c *Client) Put(path string, payload interface{}) (map[string]interface{}, error) {
+	return c.send("PUT", path, payload)
+}
+
 // Patch sends a PATCH to the Control Panel API.
 func (c *Client) Patch(path string, payload interface{}) (map[string]interface{}, error) {
+	return c.send("PATCH", path, payload)
+}
+
+func (c *Client) send(method, path string, payload interface{}) (map[string]interface{}, error) {
 	var bodyReader io.Reader
 	if payload != nil {
 		data, err := json.Marshal(payload)
@@ -287,7 +296,7 @@ func (c *Client) Patch(path string, payload interface{}) (map[string]interface{}
 		bodyReader = strings.NewReader(string(data))
 	}
 
-	resp, err := c.doRequest("PATCH", path, bodyReader)
+	resp, err := c.doRequest(method, path, bodyReader)
 	if err != nil {
 		return nil, unreachable(err)
 	}

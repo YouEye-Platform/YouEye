@@ -64,3 +64,31 @@ func TestPostLongOutlivesTheOrdinaryTimeout(t *testing.T) {
 		t.Fatalf("PostLong: %v %v", answer, err)
 	}
 }
+
+// Put sends its JSON body with the method PUT and the same headers; a refusal is an HTTPError.
+func TestPutSendsJSONAndKeepsRefusals(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.Method != http.MethodPut || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("X-CSRF-Token") != "cli" {
+			t.Errorf("request: %s %v", r.Method, r.Header)
+		}
+		if strings.Contains(string(body), `"host":1`) {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":"Port 1 is kept","code":"port-reserved"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"appId":"z2m","ports":[]}`))
+	}))
+	defer server.Close()
+
+	client := NewClientAt(server.URL+"/", "token")
+	data, err := client.Put("/api/apps/z2m/ports", map[string]interface{}{"action": "open", "name": "mqtt"})
+	if err != nil || data["appId"] != "z2m" {
+		t.Fatalf("put: %v %v", data, err)
+	}
+	_, err = client.Put("/api/apps/z2m/ports", map[string]interface{}{"action": "open", "name": "mqtt", "host": 1})
+	var answer *HTTPError
+	if !errors.As(err, &answer) || answer.Field("code") != "port-reserved" {
+		t.Fatalf("refusal: %#v", err)
+	}
+}

@@ -6,7 +6,7 @@
  * is a symlink is replaced by an empty regular file, which Incus then mounts its own file over. Regular files,
  * directories and missing paths are left alone. The link is deleted first (it is never written through, so nothing
  * lands in its target), and the new file must read back as a regular file. A failure is an error: the container
- * would not start anyway (YE-215).
+ * would not start anyway.
  */
 
 import { incusDeleteInstanceFile, incusInspectInstanceFile, incusUploadFile } from '@/lib/incus/server';
@@ -31,7 +31,7 @@ const INSPECT_TRIES = 3;
 
 /**
  * The read-only inspection, retried on an error (up to 3 tries, 1 s apart by default): it changes nothing, so a
- * brief Incus file-API hiccup need not fail an install (YE-221). The delete and the upload are never retried: a
+ * brief Incus file-API hiccup need not fail an install. The delete and the upload are never retried: a
  * failure there is an install error, rolled back as before.
  */
 async function inspectWithRetry(io: NetworkFileIO, path: string, retryDelayMs: number) {
@@ -49,7 +49,7 @@ async function inspectWithRetry(io: NetworkFileIO, path: string, retryDelayMs: n
  * Replace each symlinked network file of a stopped OCI container with an empty regular file. Returns those replaced.
  * "Stopped" is the callers' contract, not checked here: every caller (a fresh create, an update's rebuild, a retained
  * runtime's adoption) has an instance that has not started yet, and a status call would add one more Incus request
- * to each (YE-221).
+ * to each.
  */
 export async function replaceSymlinkedNetworkFiles(
   containerName: string,

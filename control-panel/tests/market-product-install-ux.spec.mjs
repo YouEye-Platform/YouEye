@@ -51,8 +51,8 @@ test('install dialog submits an immediate manifest-defaulted account-login choic
   const types = read('src/lib/market/types.ts');
   const engine = read('src/lib/market/engine.ts');
 
-  // The YouEye ID sign-in row starts at the manifest's default and is locked where the manifest decides (YE-65's
-  // meaning unchanged); since YE-154 it shows only for apps with their own login, and "Only <site> users" is the gate.
+  // The YouEye ID sign-in row starts at the manifest's default and is locked where the manifest decides;
+  // since 0.6.19 it shows only for apps with their own login, and "Only <site> users" is the gate.
   assert.match(dialog, /useState\(\(\) => defaultAccountLogin\(app\)\)/);
   assert.match(dialog, /const accountLoginLocked = app\.supportsSSO \|\| loginIntegration\?\.required;/);
   assert.match(dialog, /appHasOwnLogin && row\('account', accountLoginLabel, accountLoginHint, protectWithAccountLogin, \(\) => toggleAccountLogin\(\), !!accountLoginLocked\)/);

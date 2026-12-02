@@ -67,15 +67,15 @@ test('IP setup admits its protected branding read while keeping the general brid
       if (token !== 'setup-owner') throw Error('Invalid session');
       return { payload: { isAdmin: true, authMethod: 'setup' } };
     } },
-    '@/lib/auth/mode': { getAuthModeForHost: () => 'pam', isLocalSetupHost, isPasswordSignInHost },
+    '@/lib/auth/mode': { getAuthModeForRequest: () => 'pam', isLocalSetupHost, isPasswordSignInHost },
     '@/lib/auth/setup-host-paths': setupHostPaths,
     '@/lib/settings-public-path': { isSettingsPath: () => false },
     '@/lib/auth/cli-token': { isValidCLIToken: (token: string) => token === 'valid-cli-token' },
+    '@/lib/identity/same-origin': { isSameOriginRequest: () => true },
   }, {
     URL, TextEncoder, AbortController, setTimeout, clearTimeout, console,
     process: { env: { JWT_SECRET: 'test-only-secret-with-at-least-32-characters' } },
     fetch: async (input: string) => {
-      if (input.endsWith('/api/telemetry/record')) return new Response(null, { status: 204 });
       if (input.endsWith('/api/setup/config')) {
         completionReads++;
         return Response.json({ setup_completed: false });

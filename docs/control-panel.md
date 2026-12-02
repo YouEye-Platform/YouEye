@@ -12,7 +12,7 @@ Spine creates the CP during first deploy (`youeye deploy`; `spine/internal/conta
 | Item | Value |
 |---|---|
 | Incus container | `youeye-control`, a system container from `images:debian/12` |
-| App bundle | `/opt/app` (Next.js standalone). `server.js` starts the bundled Node 24.22.0 in `.youeye-runtime/` (see [web-runtime.md](web-runtime.md)) |
+| App bundle | `/opt/app` (Next.js standalone). `server.js` starts the bundled Node 24.22.3 in `.youeye-runtime/` (see [web-runtime.md](web-runtime.md)) |
 | Services | `youeye-control.service` (CP, port 3000) and `youeye-id.service` (YouEye ID, port 3001, `IDENTITY_SERVICE=true`); same bundle |
 | Host data | the host's `/var/lib/youeye` is mounted at the same path |
 | Spine API | the host socket `/var/run/youeye/youeye.sock` is proxied into the container (`lib/spine/client.ts`) |
@@ -36,6 +36,12 @@ The CP serves its pages on the box's main domain and on `control.<domain>`:
 
 - `https://<domain>/settings` and `/market` are routed by Caddy to the CP (`ensureControlSettingsRoute` in
   `lib/caddy/client.ts`). Everything else on the main domain is the dashboard (`youeye-ui`).
+- The `/api/…` requests those pages make reach the CP on the main domain only for the paths listed in the
+  `control-settings-support-route` route (matched with a `Referer` of `/settings`, `/market` or `/onboarding`), or
+  through the `/settings/api/…` aliases. Any other `/api/…` path falls through to the dashboard and answers its 404.
+  A screen that calls a new `/api/…` path adds it to that list; `tests/control-surface-api-routes.spec.ts` fails for
+  any path the browser code of those pages requests that the routes miss. The CP re-applies these routes on every
+  start, so an update brings a new path to installed boxes.
 - Settings is the only admin surface. `control.<domain>/` and the old shell paths (`/apps`, `/health`, `/people`,
   …) redirect to `/settings` (`proxy.ts`).
 - On a bare IP (setup, recovery) the CP signs people in with host PAM through Spine; on a domain it uses YouEye ID
@@ -176,8 +182,16 @@ re-checks the security posture; it never replaces running ones.
   an `X-CLI-Token` header passes only when it equals `/etc/youeye/cli-token` (`lib/auth/cli-token.ts`), else 401.
   Without `JWT_SECRET` it refuses everything non-public (503).
 - **Same-origin writes:** a cookie-authenticated `POST`/`PUT`/`PATCH`/`DELETE` must carry an `Origin` equal to the
-  request's own origin (scheme from `X-Forwarded-Proto`), or no `Origin` and no cross-site `Sec-Fetch-Site`; else 403.
-  The session cookie is `SameSite=None` on HTTPS names, so this is what stops other sites posting with it.
+  request's own origin (scheme from `X-Forwarded-Proto`), or no `Origin` and a `Sec-Fetch-Site` of `same-origin` or
+  `none` (or none at all: curl, Spine); else 403. The session cookie is `SameSite=None` on HTTPS names, so this is what
+  stops other sites posting with it. One helper decides it everywhere (`isSameOriginRequest` in
+  `shared/same-origin.ts`, re-exported by `lib/identity/same-origin.ts`): the proxy, and `POST /api/auth/logout`
+  (public, so the proxy does not check it: a cross-site sign-out answers 403 and clears nothing). The dashboard's own
+  `POST /api/auth/logout` uses it too. YouEye ID's own forms use its stricter mode,
+  `isSameOriginFormPost`, which needs the `Origin` (only a browser posts them).
+- **Shared secrets** (`X-Deploy-Secret` on the deploy, reconcile, job and host-IP routes; the UI's bridge token) are
+  compared in constant time (`shared/secret-equals.ts`: both sides hashed, then `timingSafeEqual`); an empty secret
+  never matches.
 - **In the handler:** admin routes call `requireAdmin()`, and admin writes `requireAdminCsrf(request)`
   (`lib/auth/rbac.ts`; the CLI token passes both), or guard with `if (!session?.isAdmin)`. `tests/route-auth.spec.ts`
   walks every `route.ts`: each handler checks for an admin, or is listed there as public or as one a standard user may
@@ -185,7 +199,27 @@ re-checks the security posture; it never replaces running ones.
   Apps list, the domain, branding) and the caller's own account (profile, avatar, password, consents, sign-out).
   The Pi-hole, Caddy, TLS, Names, bridges, people and container reads are admin-only. There is no SQL console
   (0.6.15 deleted `/api/apps/postgres/*`, whose `query` let any signed-in user run SQL and a root shell in
-  `youeye-postgres`).
+  `youeye-postgres`). There is no raw Incus API route either (0.6.21 deleted `/api/incus/*`, whose reads were open to
+  standard users), and no mail relay (0.6.21 deleted `/api/mail/send`, which took an `X-App-Slug` header as
+  authentication). 0.6.21 deleted `/api/containers` (it served the routing table removed on 2026-09-04; nothing called it). The spec counts
+  `if (!session?.isAdmin)` as an admin check only as a whole `if` condition, alone or joined with `||`: a guard joined
+  with `&&` (`if (needsAdmin(path) && !session.isAdmin)`) refuses only some requests.
+- **What the public setup routes show:** `GET /api/setup/config` answers an admin session the whole `youeye.yaml`;
+  anyone else gets only `setup_completed`, `site_name`, `domain`, `language` and `tls_choice`
+  (`lib/setup/public-config.ts`), never SMTP, DNS provider, TLS details, step errors or app network pools. The probes
+  that read a system container, `GET /api/setup/check-dns` (Pi-hole's config) and `GET /api/setup/profile` (the device
+  trust profiles), answer on the setup surface (check-dns only before setup completes; the profile also after, because
+  the setup-complete page offers it) and elsewhere only to an admin session (`lib/auth/setup-probe.ts`; 401/403).
+  `GET /api/setup/home-dns` (whether the home network's DNS answers the box's name, from Spine's DNS check,
+  [youeye-names.md](youeye-names.md#routers-that-block-private-answers)) is gated the same way, before and after setup. The
+  root certificate behind the profile, `ca-cert` and `ca-fingerprint` is read from `youeye-caddy` at most once a minute
+  (`readCaddyRootCertificate`, `lib/caddy/root-ca.ts`).
+- **YouEye ID's forms** (the consent answer `POST /application/o/authorize`, the password form `POST /identity/login`
+  and the sign-out confirmation `POST /application/o/<client>/end-session`) are taken only with an `Origin` equal to
+  the page's own (`isSameOriginFormPost`): the ID cookie is `SameSite=lax` and apps are same-site with `id.<domain>`,
+  so an app's page could otherwise post an approval in the signed-in user's name, sign the browser in to another
+  account (login CSRF), or sign the user out. The sign-in check comes before the form is read; a refused sign-in shows
+  the form again (403).
 - **Waiting for a busy app:** user-facing lifecycle routes (install, remove, start/stop, update and recovery,
   connections and suggestions, access, credentials, AI Settings, bundles, restore, URL and Names changes, Health's
   Fix) run as user operations (`withUserOperationLockWait`, `lib/http/lifecycle-busy.ts`): every app, inventory and
@@ -210,7 +244,19 @@ re-checks the security posture; it never replaces running ones.
   and setup before setup is complete; afterwards only setup-complete, reset-owner and what those pages call
   (`lib/auth/setup-host-paths.ts`). A password sign-in over plain HTTP on a setup host is refused. Every other host
   is a named host (YouEye ID sign-in, dashboard, apps).
-- **Password sign-in usernames** (`/api/auth/login`, YE-169): `PAM_USERNAME` in `lib/auth/pam.ts`,
+- **Password sign-in** (`/api/auth/login`, PAM) is taken only on a setup host or on the raw-port recovery path: a
+  loopback `Host` (`localhost`, `127.0.0.1`, `[::1]`) **and** a loopback TCP peer (`isPasswordSignInRequest`,
+  `lib/auth/mode.ts`; the peer is `x-youeye-peer`, which the launcher sets from the socket, `lib/auth/peer.ts`), as
+  with `curl http://127.0.0.1:3000/api/auth/login` inside `youeye-control` or through Spine's `port3000` device. Caddy
+  forwards any unknown `Host` to the Control Panel, so before 0.6.21 `Host: localhost` sent to the box's IP gave
+  password sign-in to the LAN after setup, outside YouEye ID. The sign-in pages, `/api/auth/mode` and the
+  proxy's sign-in redirect pick the mode by the same request check (`getAuthModeForRequest`): a loopback
+  `Host` through Caddy or an SSH tunnel goes to YouEye ID once it is set up; before that the pages show where to sign
+  in instead of a password form the proxy would refuse (`passwordSignInRefused`, `PasswordSignInUnavailable`), in
+  the words of the reason (`passwordSignInRefusal`): a loopback `Host` hears that localhost works only on the
+  box itself, a named one (`control.<domain>`) that password sign-in works only at the box's IP or `youeye.local`
+  until YouEye ID is set up.
+- **Password sign-in usernames** (`/api/auth/login`): `PAM_USERNAME` in `lib/auth/pam.ts`,
   `^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$`. Another name is answered `400` "Invalid username format" before the sign-in
   limits and without asking Spine, which checks the same rule.
 - **HTTP on setup hosts:** Caddy's `:80` server `setup_http` (`lib/caddy/servers.ts`) proxies setup hosts to the
@@ -218,9 +264,25 @@ re-checks the security posture; it never replaces running ones.
   exists; the CP adds it at every start (`lib/caddy/setup-http-startup.ts`), so updated boxes keep redirecting. Every writer of the live
   Caddy config picks the `:443` server by its listen address and never puts routes on `setup_http`.
 - **Cookies** (`secureCookieFor`): on setup hosts (and loopback) `Secure` follows `X-Forwarded-Proto`, so a claim
-  over HTTP keeps its session; named hosts always get `Secure`. No HSTS is sent anywhere.
+  over HTTP keeps its session; named hosts always get `Secure`. No HSTS is sent anywhere. The dashboard decides its
+  cookies (`ye-ui-session`, `ye-ui-csrf`, `ye-ui-id-token`, the sign-in attempt and the Timeline PIN session) the same
+  way (`ui/src/lib/auth/secure-cookie.ts`: named hosts `Secure`; an IP, `youeye(-N).local` or localhost by the scheme).
+  Older releases had Spine write `SECURE_COOKIES=false` into the dashboard's environment, so none of them got
+  `Secure`; boxes set up before keep that line in `/var/lib/youeye/ui/.env`, and the dashboard no longer reads it.
 - **Internal certificates:** 7-day leaves and a 30-day intermediate under the box CA (Spine places its root before
-  Caddy starts); `on_demand_tls` asks `/api/setup/config` (`permission http`). The Caddyfile is built in
+  Caddy starts). `on_demand_tls` asks `GET /api/setup/config?domain=<name>` (`permission http`,
+  `lib/caddy/tls-permission.ts`), which answers Caddy's ask with 200 only for the box's own names: the platform domain
+  and one label below it, `youeye(-N).local`, and the box's own addresses (loopback, `HOST_IP`, the host's interface
+  addresses); anything else 403, so a LAN client sending a made-up SNI gets no certificate made and stored. Caddy asks
+  over the container network; a request that came through Caddy gets the public setup config, whatever its query. The
+  launcher tells them apart (`x-youeye-forwarded`: whether the client itself sent `X-Forwarded-For`/`-Host`, as every
+  Caddy route does), because Next adds those headers to every request, Caddy's own ask included (`cameThroughProxy`,
+  `lib/auth/peer.ts`). Before 0.6.21 that route answered 200 to anyone. **The endpoint stays the one every release
+  answers**: Caddy keeps its live config (`autosave.json`) across an update's recovery, so a permission only
+  the new release answers leaves a box recovered to the old one without HTTPS on its IP and `youeye.local`. The 0.6.21
+  development builds wrote `/api/internal/tls-permission` (0.6.20 answers it 401); that route still answers the same
+  for such a box, and the start-up code writes the permission back (live config and Caddyfile), also when the Control
+  Panel's dial changed, and leaves any other endpoint alone. The Caddyfile is built in
   `lib/caddy/caddyfile.ts`. `GET /api/setup/ca-fingerprint` (setup hosts only) gives the root's SHA-256, which the
   "Use a secure connection" panel shows next to the download; tty1 and the Preparing page show the same value.
 - HTTP pages aren't a secure context: the setup pages avoid the Clipboard API (`lib/copy-text.ts` falls back to a
@@ -245,9 +307,18 @@ Keys the CP uses:
 | `identity` | `provider: youeye-id`, optional display `name` |
 | `extra` | free key/value settings |
 
+Every app container starts with the platform variables `YOUEYE_SITE_NAME`, `YOUEYE_TIMEZONE`, `YOUEYE_LOCALE` and
+`YOUEYE_PLATFORM_VERSION` (`platformVariables` in `lib/market/platform-env.ts`): the install engine sets them on each
+container it creates (a fresh install, a reinstall from kept data or a backup), and an app update sets them again with
+the values of the moment. An OCI container has them in its environment, so its processes see them. A native
+container has them only in its instance environment (`environment.*`), not in its env file (`/etc/<container>.env`),
+and systemd starts the app's service from that env file alone: a native app's service does not see them (no native
+app reads them today). At install, at update, at a domain change and at every settings change below, a key
+the app's manifest declares itself for a container keeps the app's value there (no catalog app declares one).
+
 Changed settings reach installed apps through their containers' environment (`lib/market/propagation.ts`): saving
 SMTP settings writes `SMTP_*` to every app whose manifest declares `capabilities.smtp`, and a reconfigure writes
-`YOUEYE_SITE_NAME`, `YOUEYE_TIMEZONE`, `YOUEYE_LOCALE` and `YOUEYE_PLATFORM_VERSION` to every app. An app whose
+the four platform variables to every app. An app whose
 containers already hold every value is left alone: no lock, no write, no restart, so a reconfigure that changed none
 of them restarts no app. Any other app is changed under its lifecycle lock; its running containers are then restarted
 as one (clean stops in stop order, forced only after each role's timeout, then starts in start order). A stopped
@@ -270,7 +341,7 @@ The release channel and repository are Spine's host policy (`youeye channel get|
 
 ### Settings pages
 
-`app/settings/(shell)/` and `components/settings-shell/` (YE-128). The menu has two groups: **You** (Profile,
+`app/settings/(shell)/` and `components/settings-shell/`. The menu has two groups: **You** (Profile,
 Appearance, Language, Privacy, Apps, AI; every user) and **This server** (General, Users, Network, Backup, System;
 admins). On a phone it is a list of sections, each page with a back link.
 
@@ -280,12 +351,16 @@ admins). On a phone it is a list of sections, each page with a back link.
   health (`system/health`), the release channel as one line (Change… switches the channel, or the repository after
   a confirmation: `components/settings-shell/release-channel.tsx`), this machine's network adapter and console access
   (`system/machine`), AI and SSH keys.
+- **Network** (`/settings/network`): among its sections, Open ports lists every port apps hold on the box's address,
+  each linking to its app's Ports section ([app-manifest.md](app-manifest.md#ports-on-the-box-and-apps-with-no-web-page)).
 - **Apps** (`/settings/apps`): every user's apps in one grouped list; for admins also the waiting updates, said once.
   Each app has one page (`/settings/apps/<id>`) with sections instead of tabs: App settings (the app's own settings
-  panel), Permissions you gave it, AI, Connections (admins: the app's connections with Disconnect, and the suggested
-  ones with Approve and Dismiss, through `/api/bridges` and `/api/suggestions`:
+  panel), Permissions you gave it, AI, Connections (admins: the app's connections with Disconnect, the suggested
+  ones with Approve and Dismiss, an internet grant it still holds with Revoke, and "Use <other>" on a connection
+  that fills a want by type when another installed app provides it (one request, `/api/bridges/switch`; a failure
+  keeps the provider it had), through `/api/bridges`, `/api/suggestions` and `/api/internet-grants`:
   `components/settings-shell/app-connections.tsx`; the app's row in the list counts the suggestions that can be
-  approved now), Who can use it (YouEye ID sign-in and access), Sign-in it was installed with, Name and icon (title
+  approved now, from one list both views share and the section reads again after each change), Who can use it (YouEye ID sign-in and access; not shown for an app with no web page), Ports (admins: the app's ports on the box, open, close or renumber each, or open another of one of its containers; `components/market/app-ports.tsx`), Sign-in it was installed with, Name and icon (title
   studio: `apps/<id>/title`, `?scope=server` for the admin's default), Updates (where it takes updates from, Change,
   Sync manifest), Diagnostics and Uninstall. Managing an installed app lives here; the Market
   is a store ([market.md](market.md#what-the-market-shows)).
@@ -319,9 +394,8 @@ selection (`/var/lib/youeye-state/core-selection/core-release.json` in `youeye-c
   source_tree}`, mode 0644) into `youeye-ui`. A publisher started by `instrumentation.ts` looks at the accepted
   document every 60 s, reads the UI's copy and writes it when it differs (a core update, a promotion that only
   renamed the release, or a UI container replaced by `apply-ui` after the new Control Panel started); after a failure
-  it retries at 30 s, doubling up to 30 minutes. The UI reports that version in its platform API and in the
-  telemetry export (`youeye_version`, [telemetry.md](telemetry.md)); without the file it falls back to its own
-  `version.json`, and a development server reports `development`.
+  it retries at 30 s, doubling up to 30 minutes. The UI reports that version in its platform API;
+  without the file it falls back to its own `version.json`, and a development server reports `development`.
 
 ## Data on the host
 
@@ -334,7 +408,7 @@ selection (`/var/lib/youeye-state/core-selection/core-release.json` in `youeye-c
 | `/var/lib/youeye/<service>/` | secrets and data of `postgres`, `caddy`, `pihole`, `ui`, `ui-data`, `pointer` |
 | `/var/lib/youeye/networks/` | app network allocations (`ipam.json`, operations) |
 | `/var/lib/youeye/backups/` | backup staging, imports from a drive, restore status |
-| `/opt/youeye-control-data/` (inside the container) | YouEye Names and own-domain state, telemetry |
+| `/opt/youeye-control-data/` (inside the container) | YouEye Names and own-domain state |
 
 YouEye ID and the admission tables are in PostgreSQL (`youeye` database); the dashboard uses `youeye_ui`, Pointer
 `pointer`.
@@ -487,6 +561,18 @@ Rules:
   - The reinstall does not run `setup/install.yaml`: the app's first-run state is in the restored data. It runs
     `setup/sso.yaml` when sign-in is on, and a failure there is reported without failing the restore
     ([app-manifest.md](app-manifest.md#setup-files-setupyaml)).
+  - **Connections** (since 0.6.21; before, `GET /api/bridges` was empty afterwards and the household
+    approved them again). The app's backup carries its approved connections (`connections.json`, both ways: the
+    app as the consumer and as the target). The restore takes those and the ones the box has before it removes the
+    app; the removal runs no connect file's `remove:` steps, so the other app keeps its settings. Once the restored
+    app is healthy, each connection is approved again for its original approver and activated (its record, ACL
+    grant and connection NIC, and the consumer's connect file, `connectApps`). One whose target is not installed
+    waits and is wired when the target is installed or restored; one whose other app is installed but stopped is
+    approved and wired when that app starts (the progress says "it is set up when <app> starts"; a stopped
+    consumer gets its connection NIC and ACL at once, up when it starts); one whose consumer is not installed is left to
+    the consumer's own restore; one that fails is named in the restore's progress and does not fail the restore. A restored connection is
+    not listed among the suggestions waiting for approval.
+    A backup made before 0.6.21 has no `connections.json`: only the box's connections come back.
   - When the reinstall fails, the secrets (`/var/lib/youeye/app-<id>`) and the shared database and role the
     restore had put in place are removed again, so the app can be restored or installed afterwards. The data is
     still in the archive.
@@ -505,6 +591,44 @@ creates its YouEye ID client and pushes data to it over the authenticated UI bri
 dashboard). Its home page holds widgets: server name, greeting, clock, bookmarks, and widgets from installed native
 apps (`ui/src/components/widgets/`). It also has the Timeline ([timeline-collection.md](timeline-collection.md)),
 notifications and an app drawer, and works as an installable web app.
+
+The dashboard keeps its own copy of the server name and title (`system_settings` in its database; see
+[title-studio.md](title-studio.md)); YouEye ID (its name, sign-in, sign-out and error pages), the apps
+(`YOUEYE_SITE_NAME`) and the CLI read `site_name` in `youeye.yaml`. Every rename goes through one path,
+`lib/ui/server-name.ts`: Title Studio's save (`PUT /api/ui/branding`, when the design's name differs from
+`youeye.yaml`'s), a reconfigure with `site_name` (or a Title Studio design alone, which takes the current name), and
+the start-time sync below. It patches `youeye.yaml` (`site_name`, and YouEye ID's own name `identity.name`, its
+sign-in page title, while it is still the `<old name> ID` setup gave it; a name the owner chose for YouEye ID stays),
+then writes the dashboard through its branding bridge
+(`PUT /api/ui-bridge/branding`, `lib/ui/site-name.ts`; a saved design takes the new name, so the title shows it).
+When the dashboard does not take it (a stale revision, `409`; a design it refuses; unreachable), `youeye.yaml` gets
+its old names back and the rename is an error, never "done"; a write that got no answer is first watched for 45 s,
+since the dashboard may still commit it, and a name it took stays. Renames run one at a time. Then YouEye ID follows by itself (it reads the settings
+per request, cached 5 s), `settings.changed` goes out and the apps whose containers do not hold the new
+`YOUEYE_SITE_NAME` get it with a restart (`propagateSettingsToApps`; after Title Studio's answer, in the
+background; in a reconfigure, its step 11c, after the URL steps). A name both places hold writes nothing and
+restarts no app. A reconfigure's failure is its step's: the rest of the change is applied, then it ends with the
+error. Reconfigure refuses a `site_name` that is not 1 to 64 characters (code points) with 400 before applying
+anything, as Title Studio's save does: a saved Title Studio design carries the name and the dashboard refuses a
+longer one. Setup writes both itself (`lib/ui/setup-branding.ts`, or the bridge for a body without a design). The
+dashboard's own `PUT /api/v1/branding` refuses a new name (`409`): it cannot write `youeye.yaml`.
+
+Releases before this one renamed the server in Title Studio in the dashboard alone, and older ones used a psql
+command with only `"` escaped, so a reconfigured name with a `'` (`Bob's Box`) never reached the dashboard although
+the step said done. So once, at the first start after the update, a box whose two names differ gets one
+(`syncServerNameOnce`, in the background, retried until the dashboard answers): the dashboard's saved Title Studio
+name is the owner's last, and `youeye.yaml`, YouEye ID and the apps take it. `youeye.yaml`'s name goes to the
+dashboard instead when the dashboard holds no saved Title Studio design with its name (its database new or
+restored), or for that lost write, told by both of its marks: the `youeye.yaml` name has a `'` or a `\`, and YouEye
+ID's name (`identity.name`) is still the `<dashboard name> ID` setup gave it, which that reconfigure never changed.
+A box set up as `Bob's Box` and renamed later in an older Title Studio has YouEye ID's `Bob's Box ID` and keeps
+the dashboard's name. A name the dashboard cannot take never wins.
+Both go through the rename path. The marker `/var/lib/youeye/control/server-name-synced` ends it; after that every
+rename keeps the two in step and no start-time sync is needed.
+
+The dashboard reads a setting's value decoded once (`settingValue` in
+`ui/src/db/schema.ts`): with drizzle's `jsonb()` a name that is itself JSON text (`"Quoted"`, `2024`) came back
+changed, though it was saved as typed.
 
 ## Troubleshooting
 

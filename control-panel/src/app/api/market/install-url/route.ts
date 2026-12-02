@@ -12,11 +12,12 @@
  * Audit: Logs every URL install attempt using only the manifest origin host.
  */
 
+import { installPortRefusal, keptPortsOf } from '@/lib/market/app-ports';
 import { NextRequest } from 'next/server';
 import { installApp } from '@/lib/market/engine';
 import { fetchUrlApp, UrlAppError, validateAppUrl } from '@/lib/market/url-app';
 import {
-  finishTracking, logOperationFailure, sanitiseInstallEvent, sensitivitySafeInstallError, startTracking, trackEvent,
+  finishTracking, logOperationFailure, sanitiseInstallEvent, installErrorCode, sensitivitySafeInstallError, startTracking, trackEvent,
 } from '@/lib/market/install-tracker';
 import { holdPlatformLifecycle, withUserOperationLockWait, type PlatformLifecycleHold } from '@/lib/market/update-admission';
 import { lifecycleRefusalResponse } from '@/lib/http/lifecycle-busy';
@@ -28,6 +29,8 @@ import { admissionAdministrator } from '@/lib/admission/management';
 import type { AppManifest, InstallConfig, InstallEvent } from '@/lib/market/types';
 import { saveDirectMarketApp } from '@/lib/market/direct-apps';
 import { directAppRefusal } from '@/lib/market/source';
+import { readInputValues } from '@/lib/market/app-format/inputs';
+import { installInputsRefusal } from '@/lib/market/app-inputs';
 
 export const dynamic = 'force-dynamic';
 
@@ -57,9 +60,9 @@ export async function POST(request: NextRequest) {
   try {
     hold = await withUserOperationLockWait(() => holdPlatformLifecycle());
   } catch (error) {
-    logOperationFailure('Admitting a URL install', error);
+    const rid = logOperationFailure('Admitting a URL install', error);
     return lifecycleRefusalResponse(error)
-      ?? Response.json({ error: 'The install could not start; the cause is in the Control Panel journal.' }, { status: 500 });
+      ?? Response.json({ error: 'The install could not start; the cause is in the Control Panel journal.', request_id: rid }, { status: 500 });
   }
   let streaming = false;
   try {
@@ -74,7 +77,7 @@ async function admittedUrlInstall(
   request: NextRequest, session: SessionPayload, hold: PlatformLifecycleHold, streaming: () => void,
 ): Promise<Response> {
   const auth = { session };
-  let body: { manifestUrl?: string; url?: string; subdomain?: string; domain?: string; acceptUnverifiedPublisher?: boolean; allowSetup?: boolean; adoptRetainedData?: boolean; publicAccess?: boolean; accessMode?: unknown };
+  let body: { manifestUrl?: string; url?: string; subdomain?: string; domain?: string; acceptUnverifiedPublisher?: boolean; allowSetup?: boolean; adoptRetainedData?: boolean; publicAccess?: boolean; accessMode?: unknown; inputs?: unknown; ports?: unknown };
   try {
     body = await request.json();
   } catch {
@@ -87,6 +90,13 @@ async function admittedUrlInstall(
   }
   if (body.accessMode !== undefined && body.accessMode !== 'all_users' && body.accessMode !== 'owner') {
     return Response.json({ error: 'Invalid access choice: use all_users or owner' }, { status: 400 });
+  }
+  // The values the owner typed (`inputs:`): at most 16 one-line strings; checked against the manifest below.
+  let inputs: Record<string, string> | undefined;
+  try {
+    inputs = body.inputs === undefined ? undefined : readInputValues(body.inputs) as Record<string, string>;
+  } catch (error) {
+    return Response.json({ error: error instanceof Error ? error.message : 'Invalid values', code: 'input-invalid' }, { status: 400 });
   }
   const actorId = await admissionAdministrator(auth.session);
   if (!actorId) {
@@ -156,6 +166,11 @@ async function admittedUrlInstall(
       { status: 400 });
   }
 
+  // The ports the app opens on the box, as for a Market install.
+  const portRefusal = await installPortRefusal(manifest, body.ports, undefined,
+    { keptPorts: body.adoptRetainedData === true ? await keptPortsOf(manifest.metadata.id) : undefined });
+  if (portRefusal) return Response.json(portRefusal.body, { status: portRefusal.status });
+
   const subdomain = requestedSubdomain
     || manifest.metadata.defaultSubdomain.trim().toLowerCase()
     || manifest.metadata.id;
@@ -165,6 +180,10 @@ async function admittedUrlInstall(
       { status: 400, headers: { 'Content-Type': 'application/json' } },
     );
   }
+
+  // Every required input has a value before anything is saved (the engine checks again before it creates anything).
+  const inputRefusal = await installInputsRefusal(manifest, { appId: manifest.metadata.id, inputs, adoptRetainedData: body.adoptRetainedData, subdomain, domain });
+  if (inputRefusal) return inputRefusal;
 
   // Audit log
   const sourceHost = (() => {
@@ -187,10 +206,12 @@ async function admittedUrlInstall(
     subdomain,
     domain,
     // An app added by URL is not reviewed: its manifest cannot open itself to the public (the manifest default never
-    // applies to it). No choice in the request keeps a policy a reinstall kept, open or not (YE-168).
+    // applies to it). No choice in the request keeps a policy a reinstall kept, open or not.
     publicAccess: typeof body.publicAccess === 'boolean' ? body.publicAccess : undefined,
-    // Who in the household may use it, when its policy is created (YE-232); the engine defaults to everyone.
+    // Who in the household may use it, when its policy is created; the engine defaults to everyone.
     accessMode: body.accessMode as InstallConfig['accessMode'],
+    inputs,
+    ...(body.ports !== undefined ? { ports: body.ports as InstallConfig['ports'] } : {}),
   };
 
   // Start tracking this install for reconnection support
@@ -245,7 +266,7 @@ async function admittedUrlInstall(
           const { uninstallApp } = await import('@/lib/market/uninstaller');
           const rollback = await hold.run(() => withUserOperationLockWait(
             // An install that adopted kept data rolls back keeping it: the kept copy was consumed by the adoption, and a
-            // delete-data rollback would delete the owner's data (YE-222). A plain install deletes what it created.
+            // delete-data rollback would delete the owner's data. A plain install deletes what it created.
             () => uninstallApp(config.appId, { keepData: config.adoptRetainedData === true }),
           )).catch(() => null);
           if (!rollback?.success) {
@@ -261,7 +282,7 @@ async function admittedUrlInstall(
 
         const errorEvent: InstallEvent = {
           step: 0, totalSteps: 0, status: 'error',
-          message: errorMsg, detail: errorMsg,
+          message: errorMsg, detail: errorMsg, ...(installErrorCode(err) ? { code: installErrorCode(err) } : {}),
         };
         trackEvent(config.appId, errorEvent);
         try {

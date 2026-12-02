@@ -94,8 +94,8 @@ test('YouEye ID allows branded favicon and root-domain account avatar images', (
   assert.match(middleware, /rootOriginFromIdentityHost/);
   assert.match(middleware, /request\.headers\.get\('x-forwarded-host'\)/);
   assert.match(middleware, /img-src \$\{imageSourcesForCsp\(request\)\}/);
-  assert.doesNotMatch(middleware, /byka\.wtf/);
-  assert.doesNotMatch(middleware, /devvm\.test/);
+  assert.doesNotMatch(middleware, /ui\.bingo/);
+  assert.doesNotMatch(middleware, /\w\.test['"`:/]/, 'no test-box domain in the source');
 });
 
 test('Fresh installs push connection candidates to UI after dashboard registration', () => {

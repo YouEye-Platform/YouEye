@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { collectInternetPermissions, collectInternetScopes, findInternetScope } from '../src/lib/internet/scopes';
 
 // Every `proxy:` host is asked of each user and checked per user. The server-wide `scope: service` hosts were never
-// asked for, so the gateway refused them; the field is gone (Plan 17 D3) and a stale one changes nothing.
+// asked for, so the gateway refused them; the field is gone and a stale one changes nothing.
 test('every proxy host is a per-user grant', () => {
   const manifest = { internet: { proxy: [
     { host: 'api.example.org', paths: ['/v1/*'] },

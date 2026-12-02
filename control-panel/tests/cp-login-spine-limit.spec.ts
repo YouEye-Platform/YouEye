@@ -1,5 +1,5 @@
 // Run: node --import tsx --test tests/cp-login-spine-limit.spec.ts
-// YE-149/YE-164: when Spine's own PAM limit refuses to check a password (HTTP 429), the Control Panel's login says
+// When Spine's own PAM limit refuses to check a password (HTTP 429), the Control Panel's login says
 // when to try again (429 + Retry-After) instead of "Invalid credentials", and counts it against nothing.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

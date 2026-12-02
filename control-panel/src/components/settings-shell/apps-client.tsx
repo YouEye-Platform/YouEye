@@ -20,11 +20,16 @@ import { Input } from "@/components/ui/input";
 import { UpdateBlockedNote } from "@/components/market/update-blocked";
 import { AppAccessSettings } from "@/components/market/app-access-settings";
 import { AppDefaultCredentials, AppUninstall, AppUpdateSource } from "@/components/market/app-management";
+import { AppDevices } from "@/components/market/app-devices";
+import { AppInputs, InputFields, inputProblem, missingInputs, typedInputs, type InputValues } from "@/components/market/app-inputs";
+import type { InputPrompt } from "@/lib/market/app-format/inputs";
+import { AppPorts } from "@/components/market/app-ports";
 import type { UpdateBlocked } from "@/lib/market/types";
 import { uiSettingsApi } from "./api-base";
 import { AppSection, groupClass, selectClass } from "./app-section";
 import { AppConnections } from "./app-connections";
 import { approvableCount, type ConnectionSuggestion } from "./app-connections-model";
+import { connectionSuggestions } from "./connection-suggestions-store";
 
 interface DrawerApp {
   id: string;
@@ -54,9 +59,11 @@ interface UnifiedApp {
   enabled?: boolean;
   desiredState?: "running" | "stopped";
   serviceCredentialState?: "pending" | "ready" | "revoked";
-  /** Its removal stopped after the credential was revoked: removing it again finishes it (YE-225) */
+  /** Its removal stopped after the credential was revoked: removing it again finishes it */
   removalUnfinished?: boolean;
   databaseMode?: "shared" | "own" | "none";
+  /** No web page: devices connect to its ports (the Ports section); no sign-in or gate settings. */
+  noWebAddress?: true;
   updateAvailable: boolean;
   updateInfo?: string;
   /** A Market app that gets no updates, and why. */
@@ -215,15 +222,16 @@ function InstalledAppsList({ isAdmin }: { isAdmin: boolean }) {
   const [apps, setApps] = useState<DrawerApp[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  // Suggested connections waiting for a decision (YE-227): administrators decide them, so only they get a count.
+  // Suggested connections waiting for a decision: administrators decide them, so only they get a count.
   const [suggestions, setSuggestions] = useState<ConnectionSuggestion[]>([]);
 
+  // Read through the page's shared store: an approve, dismiss or disconnect in an app's Connections section reads it
+  // again once, and every row's count follows.
   useEffect(() => {
     if (!isAdmin) return;
-    fetch("/api/suggestions", { cache: "no-store" })
-      .then(async (res) => (res.ok ? res.json() : []))
-      .then((all) => setSuggestions(Array.isArray(all) ? all : []))
-      .catch(() => setSuggestions([]));
+    const unsubscribe = connectionSuggestions.subscribe(setSuggestions);
+    void connectionSuggestions.refresh();
+    return unsubscribe;
   }, [isAdmin]);
 
   const load = useCallback(async (initial = false) => {
@@ -287,6 +295,7 @@ function InstalledAppsList({ isAdmin }: { isAdmin: boolean }) {
 function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part: "updates" | "components" }) {
   const translateInterface = useInterfaceTranslations("interface");
   const t = useInterfaceTranslations("settingsApps");
+  const marketStoreText = useInterfaceTranslations("marketStore");
 
   const [apps, setApps] = useState<UnifiedApp[]>([]);
   const [loading, setLoading] = useState(true);
@@ -299,6 +308,8 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
   const [confirmApp, setConfirmApp] = useState<UnifiedApp | null>(null);
   // An app added by URL whose new version changes its setup files: the update was refused and asks again.
   const [setupConsent, setSetupConsent] = useState<{ app: UnifiedApp; setups: { name: string; for: string }[] } | null>(null);
+  // A new version that asks for values the app has none for (`inputs:`): the update was refused and asks for them.
+  const [inputRequest, setInputRequest] = useState<{ app: UnifiedApp; inputs: InputPrompt[]; allowSetup: boolean; values: InputValues } | null>(null);
   const [maintAck, setMaintAck] = useState(false);
   const [dbAck, setDbAck] = useState(false);
   const updates = apps.filter((app) => app.updateAvailable || operations.get(app.id)?.pending);
@@ -392,6 +403,7 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
     appId: string,
     confirm?: { confirmMaintenanceWindow: boolean; confirmContainerName: string; allowDatabaseUpdate?: boolean },
     allowSetup = false,
+    inputs?: InputValues,
   ) {
     if (activeRequests.current.has(appId) || operations.get(appId)?.pending) return;
     const marketApp = apps.find((app) => app.id === appId)?.category === "user";
@@ -440,7 +452,7 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
         const res = await fetch("/api/market/update", {
           method: "POST",
           headers: { "X-CSRF-Token": csrfToken, "Content-Type": "application/json" },
-          body: JSON.stringify(allowSetup ? { appId, allowSetup: true } : { appId }),
+          body: JSON.stringify({ appId, ...(allowSetup ? { allowSetup: true } : {}), ...(inputs ? { inputs } : {}) }),
         });
         if (!res.ok || !res.body) throw new Error(translateInterface("m149776b4fc95"));
         const reader = res.body.getReader();
@@ -470,6 +482,10 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
             if (event.code === "setup-changed") {
               const app = apps.find((candidate) => candidate.id === appId);
               if (app) setSetupConsent({ app, setups: Array.isArray(event.setups) ? event.setups : [] });
+            }
+            if (event.code === "input-required" && Array.isArray(event.inputs)) {
+              const app = apps.find((candidate) => candidate.id === appId);
+              if (app) setInputRequest({ app, inputs: event.inputs as InputPrompt[], allowSetup, values: {} });
             }
             setStatuses((prev) => new Map(prev).set(component, nextStatus));
           }
@@ -570,6 +586,25 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
 
   return (
     <>
+      {inputRequest && (
+        <ConfirmDialog
+          open
+          title={marketStoreText("inputs.updateTitle", { app: inputRequest.app.displayName })}
+          description={marketStoreText("inputs.updateHint", { app: inputRequest.app.displayName })}
+          confirmLabel={marketStoreText("inputs.updateConfirm")}
+          confirmDisabled={missingInputs(inputRequest.inputs, inputRequest.values).length > 0 || Boolean(inputProblem(inputRequest.values))}
+          onCancel={() => setInputRequest(null)}
+          onConfirm={() => {
+            const { app, allowSetup, values } = inputRequest;
+            setInputRequest(null);
+            updateApp(app.id, undefined, allowSetup, typedInputs(values));
+          }}
+        >
+          <InputFields inputs={inputRequest.inputs} values={inputRequest.values} idPrefix={`update-input-${inputRequest.app.id}`}
+            help={{ url: "", fqdn: "", subdomain: "", name: inputRequest.app.displayName, domain: "", siteName: "" }}
+            onChange={(name, value) => setInputRequest((current) => current && { ...current, values: { ...current.values, [name]: value } })} />
+        </ConfirmDialog>
+      )}
       {setupConsent && (
         <ConfirmDialog
           open
@@ -1384,7 +1419,7 @@ function permissionDescription(permission: Permission) {
         />
       )}
 
-      {isAdmin && isUserApp && (
+      {isAdmin && isUserApp && !unifiedApp?.noWebAddress && (
         <AppSection id="access" title={t("access.title")}>
           {signIn?.available && (
             <div className={groupClass}>
@@ -1413,6 +1448,12 @@ function permissionDescription(permission: Permission) {
       )}
 
       {isAdmin && isUserApp && <AppDefaultCredentials appId={appId} />}
+
+      {isAdmin && isUserApp && <AppInputs appId={appId} appName={title} />}
+
+      {isAdmin && isUserApp && <AppDevices appId={appId} appName={title} />}
+
+      {isAdmin && isUserApp && <AppPorts appId={appId} appName={title} />}
 
       {isAdmin && showLook && <AppLook appId={appId} appName={title} scope="server" />}
 

@@ -118,20 +118,41 @@ is removed afterwards.
      `serve` does not start, or when the page never paints. Both build the same answer (`answerFor` in `appliance_wizard.go`).
    - An answer disk (`YOUEYE_ANSWER`, Proxmox mode) still installs silently with NDJSON progress on the serial
      console.
-4. In the installer: pick the installation drive (it shows the drive's identity and what is on it), set networking,
-   optional SSH public keys and, under console access, an optional root password, and confirm erasure. The installer
-   reads the chosen channel's index, downloads the current release's `core-release.json` over HTTPS and refuses to
-   continue unless the ISO's image manifest is that document's `appliance` member (by SHA-256).
-5. The completion screen says the written images and boot files passed read-back ("Remove the USB stick after the
-   machine turns off" in the graphical installer). Press Enter: the machine turns off. Then remove the USB drive and turn the machine on. Do not remove the drive before pressing Enter: the
-   installer runs from it, and without it the machine cannot finish turning off. (Leaving the installer any other
-   way, such as Esc on the first page, also turns the machine off.)
+4. In the installer: pick the installation drive, set networking, optional SSH public keys and, under console
+   access, an optional root password, and confirm erasure. Each drive card shows the drive's model, path, size and
+   serial, and what is on it in words: "Empty drive", or "On this drive:" followed by, for example, "a YouEye
+   installation", "Windows (NTFS)", "a Linux file system (ext4)", a file system's label, and "3 partitions"
+   (`describeDiskContents` in `appliance_discovery.go`; the blank-drive checks use the raw signatures).
+   The installer reads the chosen channel's index, downloads the current release's `core-release.json` over HTTPS
+   and refuses to continue unless the ISO's image manifest is that document's `appliance` member (by SHA-256). When
+   it is another build, the message names the ISO's build and the channel's release and says to choose the channel
+   the ISO came from ([troubleshooting.md](troubleshooting.md#an-older-installer-iso-stops)); nothing is written.
+5. The installing screen names each step in words, with one line on what it does: "Checking the installation
+   files", "Creating partitions", "Preparing the settings area", "Starting the installation record", "Preparing the
+   data area", "Writing System A", "Writing System B", "Writing Recovery", "Saving this machine's settings",
+   "Installing the boot loader", "Making YouEye start", "Checking the installation" (`applianceStageTexts` in
+   `appliance_write_plan.go`). Commands never appear on the screen; the graphical installer writes them to the
+   serial console (shell script arguments hidden, as they can hold keys).
+6. The completion screen says: "Remove the USB stick or press Enter: the machine turns off." Either works, in either
+   order. Then turn the machine on (without the stick). Leaving the installer any other way, such as Esc on the
+   first page or Turn off after a failure, also turns the machine off.
+
+   How (`installer/internal/installer/live_power.go`): the live launcher sets `YOUEYE_INSTALLER_LIVE_POWER_OFF=1`.
+   The installer (graphical and text) then locks itself in memory (`mlockall`) at start, turns the machine off
+   itself with `sync` and the power-off system call (no systemd, no file read, so a missing stick cannot hang it),
+   and watches the block device mounted at `/run/live/medium` (`/sys/dev/block/<major:minor>`, every 0.5 s): when
+   it disappears, or its size drops to 0, while no installation is writing, the machine turns off. A stick pulled
+   during the installation fails the installation; its error stays on the screen and Enter turns the machine off.
+   If the installer cannot turn the machine off, the launcher runs `systemctl poweroff` and then the kernel's SysRq
+   power-off.
 
 ### Old ISOs
 
 An ISO installs only a channel whose current release has the ISO's own image. Once a channel's head is 0.6.13, ISOs
 up to 0.6.11 also cannot read its release document (reader 1, "release needs a newer reader"), and every ISO with an
-older image stops with "selected System does not contain this appliance media". Nothing is written in either case.
+older image stops with a message that names the ISO's build and the channel's release ("This ISO holds YouEye …;
+the Stable channel offers YouEye …, another build"; earlier ISOs say "selected System does not contain this
+appliance media"). Nothing is written in either case.
 Download the ISO of the channel's current release, or install on Proxmox with `install.sh`, which runs the installer
 of the release it installs and so is never too old
 ([troubleshooting.md](troubleshooting.md#an-older-installer-iso-stops)).

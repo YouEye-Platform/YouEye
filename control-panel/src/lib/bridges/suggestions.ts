@@ -93,10 +93,11 @@ export function removeSuggestion(id: string): Promise<void> {
 }
 
 /**
- * An admin disconnected `from` → `target` (Settings → Apps → Connections, YE-227): the approval removed its
+ * An admin disconnected `from` → `target` (Settings → Apps → Connections): the approval removed its
  * suggestion, and suggestions are otherwise made only at an install or an update, so it comes back here, waiting for
- * a new approval, while the consumer still asks for the target and both are installed. No notification: the admin
- * has just chosen this. Returns whether a suggestion is waiting now.
+ * a new approval, while the consumer still asks for the target and both are installed. A suggestion the admin
+ * dismissed is not brought back. No notification: the admin has just chosen this. Returns whether a
+ * suggestion is waiting now.
  */
 export function suggestAgainAfterDisconnect(fromAppId: string, targetAppId: string): Promise<boolean> {
   return withSuggestionStore(async () => {
@@ -112,8 +113,10 @@ export function suggestAgainAfterDisconnect(fromAppId: string, targetAppId: stri
     const suggestions = await readStore();
     const prior = suggestions.find((s) => s.type === 'bridge' && s.fromAppId === fromAppId && s.targetAppId === targetAppId);
     if (prior) {
-      if (!prior.dismissed && prior.targetInstalled !== false) return true;
-      prior.dismissed = false;
+      // A suggestion the admin dismissed stays dismissed: the pair was connected without approving it (a bundle
+      // wires its members without touching their suggestions), and undoing that is no reason to ask again.
+      if (prior.dismissed) return false;
+      if (prior.targetInstalled !== false) return true;
       prior.targetInstalled = true;
     } else {
       suggestions.push({
@@ -131,6 +134,18 @@ export function suggestAgainAfterDisconnect(fromAppId: string, targetAppId: stri
     }
     await writeStore(suggestions);
     return true;
+  });
+}
+
+/**
+ * A connection `from` → `target` was approved without its suggestion (a bundle, a restore putting it back):
+ * drop that pair's bridge suggestion, as approving it in Settings does, so it is not listed as waiting for approval.
+ */
+export function forgetBridgeSuggestion(fromAppId: string, targetAppId: string): Promise<void> {
+  return withSuggestionStore(async () => {
+    const suggestions = await readStore();
+    const kept = suggestions.filter((s) => !(s.type === 'bridge' && s.fromAppId === fromAppId && s.targetAppId === targetAppId));
+    if (kept.length !== suggestions.length) await writeStore(kept);
   });
 }
 
@@ -162,7 +177,7 @@ export function forgetSuggestionsForApp(appId: string): Promise<void> {
  */
 /** Does a consumer's `want` resolve to a given provider app — by explicit appId,
  *  or by capability type matching one of the provider's `provides` entries? */
-function wantResolvesToApp(
+export function wantResolvesToApp(
   want: WantSpec,
   targetAppId: string,
   targetProvides: ProvidesSpec[] | undefined,
@@ -176,7 +191,7 @@ function wantResolvesToApp(
  * Read an installed app's declared `wants`: from its frozen copy (what is installed now), else from the install
  * metadata. The metadata of an app updated before 0.6.15 still names what the release it was installed from wanted.
  */
-async function installedWants(meta: InstallMetadata): Promise<WantSpec[]> {
+export async function installedWants(meta: InstallMetadata): Promise<WantSpec[]> {
   try {
     const m = await readInstalledAppManifest(meta.appId);
     return m.wants ?? [];
@@ -190,7 +205,7 @@ async function installedWants(meta: InstallMetadata): Promise<WantSpec[]> {
  * like `installedWants`. The metadata of an app updated before 0.6.15 still names what the release it was
  * installed from provided.
  */
-async function installedProvides(meta: InstallMetadata): Promise<ProvidesSpec[]> {
+export async function installedProvides(meta: InstallMetadata): Promise<ProvidesSpec[]> {
   try {
     const m = await readInstalledAppManifest(meta.appId);
     return m.provides ?? [];

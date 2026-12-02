@@ -80,7 +80,7 @@ func TestApplianceProviderRejectsEffectfulExplicitDiskOverrides(t *testing.T) {
 
 func TestApplianceCommandProgressRedactsShellArguments(t *testing.T) {
 	command := applianceCommand{Stage: stageInitializeState, Name: "sh", Args: []string{"-c", "script", "ssh-ed25519 sensitive-public-key"}}
-	detail := applianceCommandProgressDetail(command)
+	detail := applianceCommandLogText(command)
 	if strings.Contains(detail, "sensitive") || !strings.Contains(detail, "redacted") {
 		t.Fatalf("shell progress was not redacted: %q", detail)
 	}

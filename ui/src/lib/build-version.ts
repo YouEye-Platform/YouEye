@@ -13,7 +13,7 @@ function versionIn(path: string): string | null {
 }
 
 /**
- * The YouEye version this UI reports (platform API, telemetry export): the
+ * The YouEye version this UI reports (platform API): the
  * installed release's version, which the Control Panel publishes. Before it
  * has, the build's own version.json (next to server.js); a development server
  * has neither and reports "development".

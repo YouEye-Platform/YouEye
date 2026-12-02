@@ -31,7 +31,7 @@ func uiEgressBlockRuleArgs(aclName, cpIP string) []string {
 //
 // It verifies first and changes nothing when the ACL and the UI's network card
 // are already right. Every Spine start and every reboot used to detach the ACL
-// from youeye-ui, delete it and create it again (koshka 360, Plan 17 box tests:
+// from youeye-ui, delete it and create it again (seen on a test box:
 // two instance-updated events for youeye-ui and network-acl-deleted/created per
 // 'systemctl restart youeye'): between the two the UI had no block at all.
 func EnforceUIEgressBlock() error {

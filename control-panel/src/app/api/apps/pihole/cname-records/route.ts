@@ -8,6 +8,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { getCNAMERecords, addCNAMERecord, removeCNAMERecord } from '@/lib/apps/pihole-api';
+import { who } from "@/lib/log";
 
 /**
  * GET - List CNAME records
@@ -70,7 +71,7 @@ export async function POST(request: NextRequest) {
 
     await addCNAMERecord(domain, target);
 
-    console.log(`[Pi-Hole] CNAME record added: ${domain} → ${target} by ${session.username}`);
+    console.log(`[Pi-Hole] CNAME record added: ${domain} → ${target} by ${who(session.username)}`);
     return NextResponse.json({
       success: true,
       message: 'CNAME record added',
@@ -111,7 +112,7 @@ export async function DELETE(request: NextRequest) {
 
     await removeCNAMERecord(domain, target);
 
-    console.log(`[Pi-Hole] CNAME record removed: ${domain} → ${target} by ${session.username}`);
+    console.log(`[Pi-Hole] CNAME record removed: ${domain} → ${target} by ${who(session.username)}`);
     return NextResponse.json({
       success: true,
       message: 'CNAME record removed',

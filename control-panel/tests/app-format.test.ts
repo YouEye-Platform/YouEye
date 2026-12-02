@@ -15,6 +15,7 @@ import { APP_VARIABLES, checkVariable } from '../src/lib/market/app-format/varia
 import { resolvePath, resolveVariables, hasVariables } from '../src/lib/market/variables';
 import { catalogFromFiles } from '../src/lib/market/app-format/catalog-files';
 import { parseFrozenAppManifest } from '../src/lib/market/frozen-manifest';
+import { checkInputValue, readInputValues, resolveInputHelp } from '../src/lib/market/app-format/inputs';
 import { PIN, appDocument, appFixture, appYAML } from './fixtures/app-format';
 
 const root = process.env.CONTROL_PANEL_ROOT ?? path.resolve(__dirname, '..');
@@ -84,7 +85,7 @@ test('native apps take source.node from {22, 24}; there is no app_dir', () => {
   rejects(() => parseApp(stringify({ ...native, image: `x/y${PIN}` })), /exactly one of image .* or source/);
 });
 
-test('a native app names its package with source.package; a manifest from a market must (YE-142)', () => {
+test('a native app names its package with source.package; a manifest from a market must', () => {
   const pkg = { url: 'https://github.com/YouEye-Platform/Notes/releases/download/v0.6.4/standalone.tar', sha256: 'a'.repeat(64), size: 123456 };
   const native = appDocument({ image: undefined, source: { node: '24', package: pkg } });
   const manifest = loadApp({ manifest: stringify(native) }, { market: true });
@@ -297,7 +298,7 @@ test('variable resolution walks own properties only and has no shared regex stat
   assert.equal(hasVariables('${app.id}'), true);
   assert.equal(hasVariables('${app.id}'), true, 'a second call must not depend on lastIndex');
   assert.equal(resolveVariables('${app.id}-${secret.a}', ctx), 'demo-1');
-  assert.equal(checkVariable('sso.client_id', { sidecars: new Map(), database: false, sso: true, smtp: false, ai: false }), null);
+  assert.equal(checkVariable('sso.client_id', { sidecars: new Map(), database: false, sso: true, smtp: false, ai: false, exec: false }), null);
 });
 
 // ─── Compile ──────────────────────────────────────────────
@@ -338,7 +339,8 @@ test('compile maps database, shared folders, sidecars, sso/ai/smtp env and conne
   assert.deepEqual(manifest.sso, { callback_path: '/auth/${sso.slug}', entry_url: undefined, additional_callbacks: ['/oauth2/cb'], backchannel_logout_path: undefined, admin_group: 'admin', role_claim: undefined });
   assert.deepEqual(manifest.wants[0], { appId: undefined, type: 'indexer', name: 'Indexer', description: undefined, defaultPort: 9696, proxy: { paths: ['/api/*'], methods: ['GET'] }, scope: 'user', setup: undefined });
   assert.deepEqual(manifest.apiKey, { secret: 'api_key' });
-  assert.equal(quoteArgv(["it's"]), `'it'\\''s'`);
+  // Incus can't pass `'` in a word, so the container's shell decodes the argv (app-command-argv.spec.ts).
+  assert.equal(quoteArgv(["it's"]), `/bin/sh -c 'eval "$(printf %b "$1")"' sh ' exec \\0047it\\0047\\\\\\0047\\0047s\\0047'`);
 });
 
 test('database: postgres is the shared database named after the app', () => {
@@ -435,7 +437,7 @@ test('the catalog app list is discovered from the folders', () => {
   // system/*.yaml files are not Market items: the core container images ship with the Control Panel.
   assert.deepEqual(Object.keys(catalog).sort(), ['apps', 'bundles', 'categories', 'curation']);
   assert.deepEqual(catalog.curation, { spotlight: { title: undefined, apps: ['notes'] }, collections: [] });
-  // From 0.6.20 a native app is an app folder too (YE-142): a `native:` list is refused.
+  // From 0.6.20 a native app is an app folder too: a `native:` list is refused.
   rejects(() => parseCatalog(stringify({ schema: 'youeye.catalog.v1', native: ['mealie'] })), /native: is gone; a native app is an apps\/<id>\/ folder/);
 });
 
@@ -559,4 +561,235 @@ test('a sidecar mounts main\'s data volume with from: main (not a cache path or 
   rejects(() => loadApp({ manifest: doc([{ path: '/app/media', from: 'main' }]) }), /shared folder/);
   // from: is for sidecars only.
   rejects(() => parseApp(stringify(appDocument({ data: [{ path: '/x', from: 'main' }] }))), /data/);
+});
+
+// ─── Home network and USB devices ────────────────
+
+const zigbee = { name: 'zigbee', kind: 'serial', label: 'Zigbee stick', path: '/dev/ttyUSB0',
+  match: [{ vendorid: '10c4', productid: 'ea60' }, { vendorid: '1a86' }] };
+
+test('lan: and usb: compile into the model; usb on main and on sidecars', () => {
+  const manifest = appFixture({
+    lan: { reason: 'Finds your smart-home devices', discovery: ['mdns', 'ssdp'] },
+    usb: [zigbee, { name: 'sdr', kind: 'raw', label: 'Radio receiver' }],
+    sidecars: [{ name: 'zwave', image: `ghcr.io/example/zwave${PIN}`, usb: [{ name: 'zwave', kind: 'serial', label: 'Z-Wave stick', path: '/dev/zwave' }] }],
+    requires: { youeye: '>=0.6.21' },
+  });
+  assert.deepEqual(manifest.lan, { reason: 'Finds your smart-home devices', discovery: ['mdns', 'ssdp'] });
+  const main = manifest.containers.find((container) => container.primary)!;
+  assert.deepEqual(main.usb, [
+    { name: 'zigbee', kind: 'serial', label: 'Zigbee stick', path: '/dev/ttyUSB0', match: [{ vendorid: '10c4', productid: 'ea60' }, { vendorid: '1a86' }] },
+    { name: 'sdr', kind: 'raw', label: 'Radio receiver', match: [] },
+  ]);
+  assert.deepEqual(manifest.containers.find((container) => container.name === 'zwave')!.usb,
+    [{ name: 'zwave', kind: 'serial', label: 'Z-Wave stick', path: '/dev/zwave', match: [] }]);
+  // An app without them compiles exactly as before: no lan or usb keys at all.
+  const plain = appFixture();
+  assert.equal(Object.hasOwn(plain, 'lan'), false);
+  assert.equal(Object.hasOwn(plain.containers[0], 'usb'), false);
+});
+
+test('usb: serial needs a /dev path, raw has none; names are unique in the app; ids are 4 hex digits', () => {
+  rejects(() => parseApp(appYAML({ usb: [{ ...zigbee, path: undefined }] })), /usb\.0\.path: a serial device needs path/);
+  rejects(() => parseApp(appYAML({ usb: [{ name: 'sdr', kind: 'raw', label: 'Radio', path: '/dev/sdr' }] })), /a raw device appears under \/dev\/bus\/usb/);
+  rejects(() => parseApp(appYAML({ usb: [{ ...zigbee, path: '/etc/passwd' }] })), /path must be a device path under \/dev\//);
+  rejects(() => parseApp(appYAML({ usb: [{ ...zigbee, path: '/dev/../etc/x' }] })), /absolute path/);
+  rejects(() => parseApp(appYAML({ usb: [{ ...zigbee, kind: 'bluetooth' }] })), /usb\.0\.kind/);
+  rejects(() => parseApp(appYAML({ usb: [{ ...zigbee, match: [{ vendorid: '10C4' }] }] })), /4 lowercase hex digits/);
+  rejects(() => parseApp(appYAML({ usb: [zigbee, { ...zigbee, path: '/dev/ttyUSB1' }] })), /duplicate USB device "zigbee"/);
+  rejects(() => parseApp(appYAML({ usb: [zigbee, { ...zigbee, name: 'other' }] })), /two USB devices at \/dev\/ttyUSB0/);
+  rejects(() => parseApp(appYAML({
+    usb: [zigbee],
+    sidecars: [{ name: 'side', image: `ghcr.io/example/side${PIN}`, usb: [{ ...zigbee }] }],
+  })), /duplicate USB device "zigbee"/);
+  rejects(() => parseApp(appYAML({ usb: [] })), /usb/);
+  rejects(() => parseApp(appYAML({ usb: [{ ...zigbee, bogus: 1 }] })), /unknown field "bogus"/);
+  // The same path in two containers is two devices, not a clash.
+  parseApp(appYAML({ usb: [zigbee], sidecars: [{ name: 'side', image: `ghcr.io/example/side${PIN}`, usb: [{ ...zigbee, name: 'z2' }] }] }));
+});
+
+test('lan: needs a reason; discovery is mdns, ssdp or broadcast; native apps take neither lan nor usb', () => {
+  rejects(() => parseApp(appYAML({ lan: {} })), /lan\.reason/);
+  rejects(() => parseApp(appYAML({ lan: { reason: 'x', discovery: ['bluetooth'] } })), /lan\.discovery/);
+  rejects(() => parseApp(appYAML({ lan: { reason: 'x', host_network: true } })), /unknown field "host_network"/);
+  const native = { image: undefined, source: { node: '24' } };
+  rejects(() => parseApp(appYAML({ ...native, lan: { reason: 'x' } })), /lan: is for container apps/);
+  rejects(() => parseApp(appYAML({ ...native, usb: [zigbee] })), /usb: is for container apps/);
+});
+
+// ─── inputs: values the owner types at install ───────────
+
+/** An app that asks for a music service's client ID and secret (its redirect address is on the app). */
+const musicInputs = {
+  client_id: {
+    label: 'Client ID',
+    help: 'Create an app at the service and set its redirect address to ${app.url}/api/oauth/callback.',
+    link: 'https://developer.example.com/dashboard',
+    required: true,
+  },
+  client_secret: { label: 'Client secret', secret: true, required: true },
+  country: { label: 'Country code', default: 'US' },
+};
+
+test('inputs: the declarations parse and compile; ${input.<name>} is usable in env, command, files and setup files', () => {
+  const manifest = appYAML({
+    requires: { youeye: '>=0.6.21' },
+    inputs: musicInputs,
+    env: { CLIENT_ID: '${input.client_id}', CLIENT_SECRET: '${input.client_secret}', REDIRECT: '${app.url}/api/oauth/callback' },
+    command: ['server', '--country', '${input.country}'],
+    files: [{ path: '/config/app.ini', template: 'country=${input.country}\n' }],
+  });
+  const install = stringify({ schema: 'youeye.setup.v1', for: 'install', steps: [
+    { http: { method: 'POST', path: '/setup', body: { client: '${input.client_id}' } } },
+  ] });
+  const compiled = loadApp({ manifest, setups: { 'setup/install.yaml': install } });
+  assert.deepEqual(compiled.inputs, [
+    { name: 'client_id', label: 'Client ID', help: musicInputs.client_id.help, link: musicInputs.client_id.link, secret: false, required: true },
+    { name: 'client_secret', label: 'Client secret', secret: true, required: true },
+    { name: 'country', label: 'Country code', secret: false, required: false, default: 'US' },
+  ]);
+  // An app without inputs has no inputs key in its model.
+  assert.equal('inputs' in appFixture(), false);
+  assert.equal(resolveVariables('${input.client_id}/${input.country}', { input: { client_id: 'abc', country: '' } }), 'abc/');
+});
+
+test('inputs: undeclared names, connect files, help variables, defaults and counts are refused', () => {
+  const inputs = { client_id: { label: 'Client ID', required: true } };
+  rejects(() => parseApp(appYAML({ inputs, env: { X: '${input.client_secret}' } })), /\$\{input\.client_secret\} names an input the app does not declare/);
+  rejects(() => parseApp(appYAML({ env: { X: '${input.client_id}' } })), /names an input the app does not declare/);
+  // A connect file never gets the owner's values.
+  const manifest = appYAML({ inputs, connects: [{ app: 'prowlarr', name: 'Indexers', setup: 'setup/connect-prowlarr.yaml' }] });
+  const connect = stringify({ schema: 'youeye.setup.v1', for: 'connect:prowlarr', steps: [
+    { http: { target: 'peer', method: 'POST', path: '/api', body: { key: '${input.client_id}' } } },
+  ] });
+  rejects(() => parseAppSource({ manifest, setups: { 'setup/connect-prowlarr.yaml': connect } }), /\$\{input\.client_id\} is not available in connect:<app> setup files/);
+  // help: only the address and the box's name.
+  rejects(() => parseApp(appYAML({ inputs: { a: { label: 'A', help: 'key ${secret.api_key}' } } })), /help may use only/);
+  rejects(() => parseApp(appYAML({ inputs: { a: { label: 'A', help: 'see ${input.b}' }, b: { label: 'B' } } })), /help may use only/);
+  for (const help of ['${app.url}', '${app.fqdn}', '${app.subdomain}', '${app.name}', '${platform.domain}', '${platform.site_name}']) {
+    parseApp(appYAML({ inputs: { a: { label: 'A', help } } }));
+  }
+  // default: plain optional inputs only, one line, no variables.
+  rejects(() => parseApp(appYAML({ inputs: { a: { label: 'A', secret: true, default: 'x' } } })), /a secret input has no default/);
+  rejects(() => parseApp(appYAML({ inputs: { a: { label: 'A', required: true, default: 'x' } } })), /a required input has no default/);
+  rejects(() => parseApp(appYAML({ inputs: { a: { label: 'A', default: 'x\ny' } } })), /one line/);
+  rejects(() => parseApp(appYAML({ inputs: { a: { label: 'A', default: '${app.url}' } } })), /a default holds no variables/);
+  // Names, labels, links, unknown fields, count.
+  rejects(() => parseApp(appYAML({ inputs: { Client: { label: 'A' } } })), /input name/);
+  rejects(() => parseApp(appYAML({ inputs: { '1a': { label: 'A' } } })), /input name/);
+  rejects(() => parseApp(appYAML({ inputs: { a: {} } })), /inputs\.a\.label/);
+  rejects(() => parseApp(appYAML({ inputs: { a: { label: 'x'.repeat(81) } } })), /inputs\.a\.label/);
+  rejects(() => parseApp(appYAML({ inputs: { a: { label: 'A', link: 'http://example.com' } } })), /inputs\.a\.link/);
+  rejects(() => parseApp(appYAML({ inputs: { a: { label: 'A', pattern: '^x$' } } })), /unknown field "pattern"/);
+  const many = Object.fromEntries(Array.from({ length: 17 }, (_, index) => [`input_${index}`, { label: `Input ${index}` }]));
+  rejects(() => parseApp(appYAML({ inputs: many })), /at most 16 inputs/);
+  delete many.input_16;
+  parseApp(appYAML({ inputs: many }));
+});
+
+test('inputs: checkInputValue keeps one trimmed line of at most 4096 bytes', () => {
+  assert.equal(checkInputValue('  abc  '), 'abc');
+  assert.equal(checkInputValue(''), '');
+  assert.equal(checkInputValue('é'.repeat(2048)), 'é'.repeat(2048));
+  assert.throws(() => checkInputValue('é'.repeat(2049)), /at most 4096 bytes/);
+  for (const bad of ['a\nb', 'a\rb', 'a\u0000b', 'a\u001bb', 'a b', 'a\u0085b']) assert.throws(() => checkInputValue(bad, 'key'), /^.*key: must be one line/);
+  assert.throws(() => checkInputValue(42), /must be text/);
+  assert.deepEqual(readInputValues({ a: ' x ', b: null }, { allowNull: true }), { a: 'x', b: null });
+  assert.throws(() => readInputValues({ b: null }), /must be text/);
+  assert.throws(() => readInputValues(['x']), /object/);
+  assert.throws(() => readInputValues({ Bad: 'x' }), /input name/);
+  assert.throws(() => readInputValues(Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`a${i}`, 'x']))), /at most 16/);
+  assert.equal(resolveInputHelp('Redirect: ${app.url}/cb on ${ platform.domain } (${secret.x})', {
+    url: 'https://music.example.test', fqdn: 'music.example.test', subdomain: 'music', name: 'Music', domain: 'example.test', siteName: 'Home',
+  }), 'Redirect: https://music.example.test/cb on example.test (${secret.x})');
+});
+
+// ─── Host ports and apps with no web page ─────────────────
+
+const voice = { name: 'voice', protocol: 'both', container: 64738, host: 64738, description: 'Voice and text chat' };
+const mumbleLike = (changes: Record<string, unknown> = {}) => ({
+  port: undefined, health: { tcp: 64738 }, ports: [voice],
+  listing: { description: 'Voice chat', category: 'social', icon: 'mic', web_page: false,
+    how_to_connect: 'Install Mumble on your computer or phone and add this server.' },
+  requires: { youeye: '>=0.6.21' }, ...changes,
+});
+
+test('a Mumble-shaped app (no web page, one port for TCP and UDP) parses and compiles', () => {
+  const manifest = appFixture(mumbleLike());
+  assert.equal(manifest.noWebAddress, true);
+  assert.equal(manifest.webPage, false);
+  assert.equal(manifest.howToConnect, 'Install Mumble on your computer or phone and add this server.');
+  const [main] = manifest.containers;
+  assert.equal(main.port, undefined);
+  assert.deepEqual(main.ports, [{ name: 'voice', protocol: 'both', containerPort: 64738, host: 64738, flexible: false, description: 'Voice and text chat' }]);
+  assert.equal(main.healthCheck?.type, 'tcp');
+  assert.equal((main.healthCheck as { port: number }).port, 64738);
+  // No health: the first TCP port is checked; with only UDP ports there is no check.
+  assert.equal(appFixture(mumbleLike({ health: undefined })).containers[0].healthCheck?.type, 'tcp');
+  const udpOnly = appFixture(mumbleLike({ health: undefined, ports: [{ name: 'game', protocol: 'udp', container: 27015, host: 27015 }] }));
+  assert.equal(udpOnly.containers[0].healthCheck, undefined);
+  // An app with a web page compiles as before: no noWebAddress, no ports key.
+  const plain = appFixture();
+  assert.equal(Object.hasOwn(plain, 'noWebAddress'), false);
+  assert.equal(Object.hasOwn(plain.containers[0], 'ports'), false);
+  // A web app may declare extra ports (a torrent client's peers); a sidecar may too (flexible kept).
+  const both = appFixture({ ports: [{ name: 'peers', protocol: 'both', container: 6881, host: 6881, flexible: true }],
+    sidecars: [{ name: 'broker', image: `ghcr.io/example/broker${PIN}`, ports: [{ name: 'mqtt', protocol: 'tcp', container: 1883, host: 1883 }] }],
+    requires: { youeye: '>=0.6.21' } });
+  assert.equal(both.noWebAddress, undefined);
+  assert.equal(both.containers.find((container) => container.primary)!.ports![0].flexible, true);
+  assert.equal(both.containers.find((container) => container.name === 'broker')!.ports![0].host, 1883);
+});
+
+test('an app that may join the home network declares ports only on its sidecars', () => {
+  rejects(() => parseApp(appYAML({ ports: [{ name: 'web-alt', protocol: 'tcp', container: 8081, host: 8081 }], lan: { reason: 'finds devices' },
+    requires: { youeye: '>=0.6.21' } })), /an app with lan: is reached at its own address on the home network/);
+  parseApp(appYAML({ lan: { reason: 'finds devices' }, requires: { youeye: '>=0.6.21' },
+    sidecars: [{ name: 'broker', image: `ghcr.io/example/broker${PIN}`, ports: [{ name: 'mqtt', protocol: 'tcp', container: 1883, host: 1883 }] }] }));
+});
+
+test('an app with neither port nor ports is refused', () => {
+  rejects(() => parseApp(appYAML({ port: undefined, health: undefined })), /port is required: the app's web page, or ports:/);
+});
+
+test('host ports below 1024 or kept for the box are refused', () => {
+  rejects(() => parseApp(appYAML(mumbleLike({ ports: [{ ...voice, host: 80 }] }))), /ports\.0\.host.*ports below 1024 are kept for the box itself/);
+  rejects(() => parseApp(appYAML(mumbleLike({ ports: [{ ...voice, host: 5432 }] }))), /ports\.0\.host.*port 5432 is kept for the box's own services/);
+  rejects(() => parseApp(appYAML(mumbleLike({ ports: [{ ...voice, host: 47443 }] }))), /port 47443 is kept/);
+  rejects(() => parseApp(appYAML(mumbleLike({ ports: [{ ...voice, host: 70000 }] }))), /ports/);
+  // The container side may be any port (a game server on 27015, a broker on 1883, a service on 80 inside).
+  parseApp(appYAML(mumbleLike({ health: undefined, ports: [{ ...voice, container: 80, host: 8080 }] })));
+});
+
+test('port names are unique in the app (sidecars included), host ports per protocol too; at most 16 ports', () => {
+  rejects(() => parseApp(appYAML(mumbleLike({ ports: [voice, { ...voice, host: 64739 }] }))), /duplicate port "voice"/);
+  rejects(() => parseApp(appYAML(mumbleLike({
+    sidecars: [{ name: 'side', image: `ghcr.io/example/side${PIN}`, ports: [{ ...voice, host: 64739 }] }],
+  }))), /duplicate port "voice"/);
+  rejects(() => parseApp(appYAML(mumbleLike({ ports: [voice, { name: 'other', protocol: 'udp', container: 1, host: 64738 }] }))),
+    /two ports of the app use host port 64738 \(udp\)/);
+  // The same number for TCP on one port and UDP on another is two ports, not a clash.
+  parseApp(appYAML(mumbleLike({ ports: [{ ...voice, protocol: 'tcp' }, { name: 'voice-udp', protocol: 'udp', container: 64738, host: 64738 }] })));
+  const many = (count: number) => Array.from({ length: count }, (_, index) => ({ name: `p${index}`, protocol: 'tcp', container: 2000 + index, host: 20000 + index }));
+  parseApp(appYAML(mumbleLike({ health: undefined, ports: many(16) })));
+  rejects(() => parseApp(appYAML(mumbleLike({ health: undefined, ports: many(17) }))), /ports/);
+  rejects(() => parseApp(appYAML(mumbleLike({ health: undefined, ports: many(10),
+    sidecars: [{ name: 'side', image: `ghcr.io/example/side${PIN}`, ports: many(7).map((port) => ({ ...port, name: `s${port.name}`, host: port.host + 100 })) }],
+  }))), /an app declares at most 16 ports/);
+  rejects(() => parseApp(appYAML(mumbleLike({ ports: [{ ...voice, name: 'Voice' }] }))), /a port name is 1–24 chars/);
+  rejects(() => parseApp(appYAML(mumbleLike({ ports: [{ ...voice, protocol: 'sctp' }] }))), /ports\.0\.protocol/);
+});
+
+test('without port: no sign-in, gate, public access, surfaces, API or proxy; web_page: true and path health refused', () => {
+  rejects(() => parseApp(appYAML(mumbleLike({ sso }))), /sso needs a web page: an app without port cannot have it/);
+  rejects(() => parseApp(appYAML(mumbleLike({ public_access: true }))), /public_access needs a web page/);
+  rejects(() => parseApp(appYAML(mumbleLike({ listing: { description: 'x', web_page: true } }))), /web_page: true needs port/);
+  rejects(() => parseApp(appYAML(mumbleLike({ health: '/health' }))), /an app without port has no web page to check/);
+  rejects(() => parseApp(appYAML(mumbleLike({ health: { tcp: 1234 } }))), /health\.tcp must be a TCP port of the app's own ports/);
+  rejects(() => parseApp(appYAML(mumbleLike({ health: { tcp: 27015 }, ports: [{ name: 'game', protocol: 'udp', container: 27015, host: 27015 }] }))),
+    /health\.tcp must be a TCP port/);
+  rejects(() => parseApp(appYAML({ health: { tcp: 8080 }, ports: [{ name: 'web', protocol: 'tcp', container: 8080, host: 18080 }] })),
+    /health\.tcp is for an app without port/);
+  rejects(() => parseApp(appYAML(mumbleLike({ image: undefined, source: { node: '24' }, health: undefined }))), /a native app has a web page/);
+  rejects(() => parseApp(appYAML(mumbleLike({ listing: { description: 'x', how_to_connect: 'x'.repeat(1001) } }))), /how_to_connect/);
 });

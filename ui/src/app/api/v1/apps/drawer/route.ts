@@ -8,6 +8,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
 import { getUserAppsWithConfig } from "@/lib/db/queries/apps";
 import { hasSettingsPanel } from "@/lib/surfaces/normalize";
+import { appConnect, connectPageUrl, opensConnectPage } from "@/lib/apps/connect";
 
 function buildAppUrl(
   subdomain: string | null,
@@ -55,7 +56,11 @@ export async function GET(request: NextRequest) {
       subdomain: a.subdomain ?? null,
       containerUrl: a.containerUrl ?? null,
       hasSettingsPanel: hasSettingsPanel(a.manifest),
-      url: buildAppUrl(a.subdomain, a.containerUrl, a.id, host, a.ssoEntryUrl),
+      // An app with no page for people opens its "How to connect" page here instead.
+      url: opensConnectPage(a.manifest)
+        ? connectPageUrl(a.id, `https://${host.replace(/:\d+$/, "")}`)
+        : buildAppUrl(a.subdomain, a.containerUrl, a.id, host, a.ssoEntryUrl),
+      connect: appConnect(a.manifest),
     })),
     sections: data.sections.map((s) => ({
       id: s.sectionId,

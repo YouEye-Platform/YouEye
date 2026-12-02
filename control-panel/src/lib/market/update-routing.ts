@@ -29,7 +29,7 @@ export interface ResolvedCatalogUpdateEvidence {
 
 /**
  * Where an app's update comes from: its market (`catalog`). Since 0.6.20 every app, native or container, updates from
- * the market it was installed from (YE-142); a native app no longer has a `channel` route. `integration: 'native'`
+ * the market it was installed from; a native app no longer has a `channel` route. `integration: 'native'`
  * says what the app can do (widgets, the gateway token, admission, copy), never where it comes from.
  */
 export interface UpdateRoutingDecision {
@@ -171,11 +171,11 @@ export interface InstalledNativeBuild {
 
 /**
  * Order of a channel release (Pointer, the System's native product) against the build it runs: 1 newer, 0 the same build, -1 older, null when
- * this box can't tell (then it is neither offered nor applied: a box never downgrades an app, YE-141).
+ * this box can't tell (then it is neither offered nor applied: a box never downgrades an app).
  *
  * With a release key (recorded, or the product floor) the key decides. Without one (installed or restored before
  * 0.6.15), the build decides as far as the box can see it:
- * - the same package (`standalone.tar`) is the same build (YE-139);
+ * - the same package (`standalone.tar`) is the same build;
  * - another line is older or newer by its line, as the key would order it;
  * - in the same line, a release whose `sequence` (its publish time) is after the install record was created is
  *   newer: the installed build was published before it was installed (or restored). Anything else can't be ordered,
@@ -198,11 +198,11 @@ export function compareToInstalledNative(
 /**
  * Shared update projection used by Settings, Market, the UI bridge and the CLI (`youeye app check-updates`, `info`):
  * the market's version is an update when it is newer than the installed one (`isNewer`: an older version is never
- * offered), except for the same package (`source.package.sha256` equal to every installed `standalone.tar`; YE-139's
- * rule, by package; YE-142): then the manifest decides, whatever the version names. The same manifest (the record's
- * `manifestDigest` equal to the market's frozen digest) is no update; another one is (YE-194: the update check takes it
+ * offered), except for the same package (`source.package.sha256` equal to every installed `standalone.tar`;
+ * the rule is by package): then the manifest decides, whatever the version names. The same manifest (the record's
+ * `manifestDigest` equal to the market's frozen digest) is no update; another one is (the update check takes it
  * itself when only the record changes, `adoptNativeMarketManifest`, so what stays offered is a new configuration of
- * the same package, applied by the ordinary update), unless it names a lower version than a Market record (YE-212).
+ * the same package, applied by the ordinary update), unless it names a lower version than a Market record.
  * A container app has no package and is decided by version alone.
  */
 export function projectUpdateAvailability(input: {
@@ -216,8 +216,8 @@ export function projectUpdateAvailability(input: {
   /** The installed native app's manifest digest (install.json `manifestDigest`) and the market's (its frozen digest). */
   installedManifestDigest?: string | null;
   candidateManifestDigest?: string | null;
-  /** The installed native app's record names a market manifest (not a channel release, YE-142): its version is the
-   * market's own name, so a lower one is not offered for the same package either (YE-212). */
+  /** The installed native app's record names a market manifest (not a channel release): its version is the
+   * market's own name, so a lower one is not offered for the same package either. */
   marketRecord?: boolean;
 }): UpdateAvailability {
   const installedVersion = clean(input.installedVersion);

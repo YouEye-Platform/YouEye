@@ -257,7 +257,7 @@ test('"Add to YouEye": official links my.youeye.me/app, another market my.youeye
   }
 });
 
-test('a native app is listed in its category with its own text, version, requirement and button (YE-142)', (t) => {
+test('a native app is listed in its category with its own text, version, requirement and button', (t) => {
   const root = fixture(t);
   const market = build(root, { official: true });
   const index = page(market, 'index.html');

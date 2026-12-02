@@ -30,12 +30,12 @@ the environment only (no password is kept in this repository).
 
 ## Prerequisites
 
-- Node 24 (`~/.cache/youeye-build/node-24.22.0/bin` first on `PATH`), then `npm ci` and
+- Node 24 (`~/.cache/youeye-build/node-24.22.3/bin` first on `PATH`), then `npm ci` and
   `npx playwright install chromium` once.
 - A test box. Set `BOX_DOMAIN` to its domain (e.g. `export BOX_DOMAIN=<name>.ui.bingo`). For a domain that is not
-  in DNS, such as `devvm.test` on a clone of the template VM, also set `BOX_IP` to the box's address: every script
+  in DNS, such as `example.test` on a clone of the template VM, also set `BOX_IP` to the box's address: every script
   and the suite then map the domain and its subdomains to it and accept the box's internal TLS certificate. Always set
-  it on a clone: the LAN's DNS may answer `devvm.test` with another box.
+  it on a clone: the LAN's DNS may answer `example.test` with another box.
   A new script must do the same: `chromium.launch(launchOptions)`, `browser.newContext({ ...contextOptions, … })`
   (both from `lib.mjs`), and every request to the box from inside a page (`page.evaluate(fetch)`, `pageFetch`,
   `openControlPanel`) or with `lib.mjs`'s `probe()`. Playwright's Node-side `context.request` ignores the mapping: on a
@@ -47,14 +47,14 @@ the environment only (no password is kept in this repository).
   sets the variables:
 
   ```sh
-  Tools/box/test-login <box-ip|domain> [--vm <id>] [--domain <d>]   # e.g. 192.168.31.57 --vm 161 (a template clone)
+  Tools/box/test-login <box-ip|domain> [--vm <id>] [--domain <d>]   # e.g. 192.168.1.57 --vm <id> (a test box)
   ```
 
   It runs `node login.mjs` here with `YOUEYE_TEST_ADMIN_USER`/`_PASS` and `YOUEYE_TEST_USER_USER`/`_PASS`, one
   attempt per account (YouEye ID locks a username for 15 minutes after 10 failed sign-ins: never loop it), and
   prints `admin tester admin=true` and `user tester2 admin=false`.
 
-  **Rules:** test boxes only (Andrew's VM 156, template clones, agent test VMs), YouEye ID test accounts only. An
+  **Rules:** test boxes only, YouEye ID test accounts only. An
   app's own generated admin password stays off-limits. Never on the owner's box: the wrapper refuses it by name and
   address. On a box without the test accounts a person signs in by hand instead:
 

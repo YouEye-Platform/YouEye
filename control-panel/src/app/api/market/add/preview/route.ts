@@ -11,9 +11,10 @@
  *
  * Answers (what a market or app says about itself is its own words, plain text):
  * - market: { kind: 'market', address, name, publisher, homepage? (only an https address), apps (its apps, the count
- *   `youeye market list` shows), apps_with_setup, native (how many of them are native apps: they join the dashboard,
- *   YE-142), already_added: <source id> | null }
- * - app: { kind: 'app', url, host, id, name, version, images: [...], setups: [file names], already_added: <source id> | null }
+ *   `youeye market list` shows), apps_with_setup, native (how many of them are native apps: they join the dashboard),
+ *   already_added: <source id> | null }
+ * - app: { kind: 'app', url, host, id, name, version, images: [...], setups: [file names], inputs: [the values it asks for
+ *   at install: name, label, secret, required], already_added: <source id> | null }
  * - a bad link: 400 { error }; a market or app that cannot be read: 502 { error, details? }.
  */
 import { NextResponse } from 'next/server';
@@ -22,6 +23,9 @@ import { getDirectMarketApp, directSourceIdFor } from '@/lib/market/direct-apps'
 import { previewMarket } from '@/lib/market/market-store';
 import { getConfiguredMarketSources, isOfficialMarketAddress, OFFICIAL_MARKET_SOURCE_ID } from '@/lib/market/source';
 import { fetchUrlApp } from '@/lib/market/url-app';
+import { homeNetworkRefusal } from '@/lib/market/home-network';
+import { usbSlots } from '@/lib/market/usb-devices';
+import { declaredPorts } from '@/lib/market/app-ports';
 import { addLinkParameter, type AddLinkParameter } from '../link-parameter';
 
 export const dynamic = 'force-dynamic';
@@ -105,6 +109,15 @@ async function previewOf(parameter: AddLinkParameter): Promise<Response> {
     version: manifest.version ?? null,
     images: manifest.containers.filter((container) => container.type === 'oci').map((container) => container.image),
     setups: manifest.setups.map((setup) => setup.name),
+    // What it asks of the box: to join the home network (refused for an app only the YouEye sign-in
+    // protects) and the USB devices it takes; the owner chooses both when installing.
+    home_network: manifest.lan ? { reason: manifest.lan.reason, refused: Boolean(homeNetworkRefusal(manifest, sourceId)) } : null,
+    usb: usbSlots(manifest).map((slot) => ({ name: slot.name, label: slot.label, kind: slot.kind })),
+    // The values the app will ask for at install (`inputs:`).
+    inputs: (manifest.inputs ?? []).map((input) => ({ name: input.name, label: input.label, secret: input.secret, required: input.required })),
+    // The ports it opens on the box's address (devices in the home connect to them with the app's own login).
+    ports: declaredPorts(manifest).map((port) => ({ name: port.name, protocol: port.protocol, host: port.host, description: port.description ?? null })),
+    no_web_page: manifest.noWebAddress === true,
     already_added: existing ? sourceId : null,
   });
 }

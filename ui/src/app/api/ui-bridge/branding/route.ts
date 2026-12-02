@@ -1,12 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getBranding, updateBranding, setBrandingAsset, BrandingConflictError } from "@/lib/db/queries/branding";
-import { getBridgeToken } from "@/lib/admin/bridge-client";
+import { verifyBridgeToken } from "@/lib/admin/bridge-client";
 
 function validateToken(request: NextRequest): boolean {
-  const provided = request.headers.get("X-UI-Bridge-Token");
-  if (!provided) return false;
-  const expected = getBridgeToken();
-  return expected !== null && provided === expected;
+  return verifyBridgeToken(request);
 }
 
 export async function GET(request: NextRequest) {

@@ -1,6 +1,6 @@
 /**
- * Sign-in limits (YE-134; YE-136 keyed them on the real client; YE-149 made the per-username limit a slow-down, so
- * that nobody who can reach a sign-in form can keep a user out).
+ * Sign-in limits, keyed on the real client; the per-username limit is a slow-down, so that nobody who can reach a
+ * sign-in form can keep a user out.
  *
  * Each scope has its own counts: YouEye ID's sign-in (`id-login`), the Control Panel's PAM login (`cp-login`), the
  * appliance claim (`appliance-claim`) and the owner reset form (`owner-reset`, whose username is always the owner).

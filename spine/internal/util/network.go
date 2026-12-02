@@ -163,3 +163,7 @@ func selectPrimaryIP(addressJSON, routeJSON []byte) string {
 	}
 	return candidate
 }
+
+// DetectPrimaryIP is one observation of the primary IPv4 address, "" when there is none (GetPrimaryIP waits for
+// one and falls back to a placeholder).
+func DetectPrimaryIP() string { return detectPrimaryIPOnce() }

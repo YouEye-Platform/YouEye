@@ -134,9 +134,8 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn('INSTALLER_CHANNEL:-stable', text)
         self.assertIn("https://releases.youeye.me", text)
         self.assertIn("channel-", text)
-        # No release-listing API, no private hosts, no retired signing vocabulary
-        # (spelled in pieces so repository greps stay clean).
-        for retired in ["api.github" + ".com", "/api/v1/" + "repos", "per_page", "git.potemk" + ".in", "potem" + "sla",
+        # No release-listing API and no retired signing vocabulary (spelled in pieces so repository greps stay clean).
+        for retired in ["api.github" + ".com", "/api/v1/" + "repos", "per_page",
                         "openssl", "pkey" + "utl", "." + "sig", "SHA256SUMS", "trust_key", "--release-branch"]:
             self.assertNotIn(retired, text)
 
