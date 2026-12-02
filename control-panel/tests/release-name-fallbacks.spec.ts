@@ -1,5 +1,5 @@
 /**
- * Plan 12: release names are labels. The fallbacks for records written before releases carried a sequence order two
+ * Release names are labels. The fallbacks for records written before releases carried a sequence order two
  * build names (`X.Y.Z-dev.N`) by the old build rule, never a release name (`-beta.1`, `X.Y.Z`) against a build;
  * `minimum_release` and `requires.youeye` are line floors that never throw.
  */

@@ -62,8 +62,8 @@ importers:
         specifier: 19.3.1
         version: 19.3.1(react@19.3.1)
       serwist:
-        specifier: 9.5.13
-        version: 9.5.13(browserslist@4.29.4)(typescript@5.9.3)
+        specifier: 9.6.0
+        version: 9.6.0(browserslist@4.29.4)(typescript@5.9.3)
       tailwind-merge:
         specifier: 3.7.0
         version: 3.7.0
@@ -78,11 +78,11 @@ importers:
         version: 4.6.7
     devDependencies:
       '@serwist/cli':
-        specifier: 9.5.13
-        version: 9.5.13(@types/node@24.19.2)(browserslist@4.29.4)(esbuild@0.28.2)(typescript@5.9.3)
+        specifier: 9.6.0
+        version: 9.6.0(@types/node@24.19.2)(browserslist@4.29.4)(esbuild@0.28.2)(typescript@5.9.3)
       '@serwist/next':
-        specifier: 9.5.13
-        version: 9.5.13(@serwist/cli@9.5.13(@types/node@24.19.2)(browserslist@4.29.4)(esbuild@0.28.2)(typescript@5.9.3))(next@16.4.6(@babel/core@7.29.7)(@playwright/test@1.59.1)(@types/node@24.19.2)(babel-plugin-react-compiler@1.0.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(react@19.3.1)(typescript@5.9.3)
+        specifier: 9.6.0
+        version: 9.6.0(@serwist/cli@9.6.0(@types/node@24.19.2)(browserslist@4.29.4)(esbuild@0.28.2)(typescript@5.9.3))(next@16.4.6(@babel/core@7.29.7)(@playwright/test@1.59.1)(@types/node@24.19.2)(babel-plugin-react-compiler@1.0.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(react@19.3.1)(typescript@5.9.3)
       '@tailwindcss/postcss':
         specifier: 4.3.3
         version: 4.3.3
@@ -157,8 +157,8 @@ importers:
         specifier: 1.5.0
         version: 1.5.0(@types/react@19.3.0)(react@19.3.1)
       '@serwist/next':
-        specifier: 9.5.13
-        version: 9.5.13(@serwist/cli@9.5.13(@types/node@24.19.2)(browserslist@4.29.4)(esbuild@0.28.2)(typescript@5.9.3))(next@16.4.6(@babel/core@7.29.7)(@playwright/test@1.59.1)(@types/node@24.19.2)(babel-plugin-react-compiler@1.0.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(react@19.3.1)(typescript@5.9.3)
+        specifier: 9.6.0
+        version: 9.6.0(@serwist/cli@9.6.0(@types/node@24.19.2)(browserslist@4.29.4)(esbuild@0.28.2)(typescript@5.9.3))(next@16.4.6(@babel/core@7.29.7)(@playwright/test@1.59.1)(@types/node@24.19.2)(babel-plugin-react-compiler@1.0.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(react@19.3.1)(typescript@5.9.3)
       '@youeye/branding':
         specifier: workspace:*
         version: link:../packages/branding
@@ -199,8 +199,8 @@ importers:
         specifier: 19.3.1
         version: 19.3.1(react@19.3.1)
       serwist:
-        specifier: 9.5.13
-        version: 9.5.13(browserslist@4.29.4)(typescript@5.9.3)
+        specifier: 9.6.0
+        version: 9.6.0(browserslist@4.29.4)(typescript@5.9.3)
       sharp:
         specifier: 0.35.5
         version: 0.35.5(@types/node@24.19.2)
@@ -212,8 +212,8 @@ importers:
         version: 4.6.7
     devDependencies:
       '@serwist/cli':
-        specifier: 9.5.13
-        version: 9.5.13(@types/node@24.19.2)(browserslist@4.29.4)(esbuild@0.28.2)(typescript@5.9.3)
+        specifier: 9.6.0
+        version: 9.6.0(@types/node@24.19.2)(browserslist@4.29.4)(esbuild@0.28.2)(typescript@5.9.3)
       '@tailwindcss/postcss':
         specifier: 4.3.3
         version: 4.3.3
@@ -949,8 +949,8 @@ packages:
   '@formatjs/intl-localematcher@0.8.14':
     resolution: {integrity: sha512-8O7V38QmbB11+ryJ3KM/znrzXtiqgpXzqNoqDsndHZZ5/zDKTTL+cf5F0mzXkQEwhx8IlWnqYvEovf2S5EwLTw==}
 
-  '@hono/node-server@2.1.5':
-    resolution: {integrity: sha512-MgP/I06GdvsilDspMk/qmRzpk8LOUStP6jFAbSRi40W09DhoyUn+Mj7eyKICPqeYKybOjVFLVIAQzvu1bfIa7Q==}
+  '@hono/node-server@2.1.11':
+    resolution: {integrity: sha512-KzKz9vl4vvr1vgLHamj+g5uonbrj5NwAdO3yzOS6cd2HjALVeOgTgeZOyAzNxejbkfOOPIcvuf/Tg8l1pEFLog==}
     engines: {node: '>=20'}
     peerDependencies:
       hono: ^4 || ^5.0.0-0
@@ -1254,6 +1254,9 @@ packages:
     peerDependenciesMeta:
       '@types/node':
         optional: true
+
+  '@isaacs/nonrecursive-glob-match@1.1.0':
+    resolution: {integrity: sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw==}
 
   '@jridgewell/gen-mapping@0.3.13':
     resolution: {integrity: sha512-2kkt/7niJ6MgEPxF0bYdQ6etZaA+fQvDcLKckhy1yIQOzaoKjBBjSj63/aLVjYE3qhRt5dvM+uUyfCg6UKCBbA==}
@@ -2197,8 +2200,8 @@ packages:
   '@sec-ant/readable-stream@0.4.1':
     resolution: {integrity: sha512-831qok9r2t8AlxLko40y2ebgSDhenenCatLVeW/uBtnHPyhHOvG0C7TvfgecV+wHzIm5KUICgzmVpWS+IMEAeg==}
 
-  '@serwist/build@9.5.13':
-    resolution: {integrity: sha512-3seu43B26paWNKixMJTJWXBJx8c07e+WZvPOUH5V/AByYfAoL4TKh9vMri8zukyj52shDyChs2Qjji5NObprMQ==}
+  '@serwist/build@9.6.0':
+    resolution: {integrity: sha512-I+PTTYsR5JVH8VczXnPmIoRi24MXpg2ApKps4GCFg48vhcQ2n2TAvpQpiMrksf5f9AgvBzIjp8y5aYlkFEk27A==}
     engines: {node: '>=18.0.0'}
     peerDependencies:
       typescript: '>=5.0.0'
@@ -2206,8 +2209,8 @@ packages:
       typescript:
         optional: true
 
-  '@serwist/cli@9.5.13':
-    resolution: {integrity: sha512-Arcg+tiN3fIbI5bqo5ia1hWWSj2W/eJpXSZcFOJgJ8gknvKfyrShkC38hrBhan/H5hggMYtf4Q31j2gJJ37N5g==}
+  '@serwist/cli@9.6.0':
+    resolution: {integrity: sha512-agJkBdfLSOf5mL98jr78GtAIn8xBhyxY4EnNLF68SYMuUq5rH/pLph10A2C4QaY5i708tRKNxtQlcUV5ESStZw==}
     engines: {node: '>=20.19.0 <21.0.0 || >= 21.7.0'}
     hasBin: true
     peerDependencies:
@@ -2216,11 +2219,11 @@ packages:
       esbuild:
         optional: true
 
-  '@serwist/next@9.5.13':
-    resolution: {integrity: sha512-NyRUmZIhfN+8p/rWLWRlULt+0YGN6G90R2WKbYj8cq0/4VDhDaOrFXyI458Ym98ApQHrNwkUhgPzZMxQoxxWWA==}
+  '@serwist/next@9.6.0':
+    resolution: {integrity: sha512-vBTKQCxD2KnV7vkG4+yQrJFTX0eIMRAjJ5GHyfwd46t4AGqwFKRN74LNmFpAPHxnZYLFfmzWG7gC+txG7X88WA==}
     engines: {node: '>=18.0.0'}
     peerDependencies:
-      '@serwist/cli': ^9.5.13
+      '@serwist/cli': ^9.6.0
       next: '>=14.0.0'
       react: '>=18.0.0'
       typescript: '>=5.0.0'
@@ -2230,16 +2233,16 @@ packages:
       typescript:
         optional: true
 
-  '@serwist/utils@9.5.13':
-    resolution: {integrity: sha512-jJJSvl0pSc6udJ7pN2u0oduOfQqSY6oJNjbIc82YcVnkpzj1O+qFHYdrR6tu9bspa30Nc8ZVV+VncOcyguvk5w==}
+  '@serwist/utils@9.6.0':
+    resolution: {integrity: sha512-e4HdJE4tEeaaBh2ODOLIvqvb1aep2CZxJloah4puLAgx7l4jMwJutdr6zk3RmWbP12mJKjPMsGC28nWxHUtRAw==}
     peerDependencies:
       browserslist: '>=4'
     peerDependenciesMeta:
       browserslist:
         optional: true
 
-  '@serwist/webpack-plugin@9.5.13':
-    resolution: {integrity: sha512-pXfrV0kVUjoXGOu7D+1xEz06tsDgBNiqV5YXvvBpVLQrIsXOnUTs5H4VLZ2p7OjfuPt8Ho5QFrS6xt08hTPxRA==}
+  '@serwist/webpack-plugin@9.6.0':
+    resolution: {integrity: sha512-jtG23PLUOGmM58GklgmgChcDqapSFjHgnPqT/T+Lx3IE8j5mnrPJfJJJYFqHzkw3UMe/tx7VGtYimza7pxErVw==}
     engines: {node: '>=18.0.0'}
     peerDependencies:
       typescript: '>=5.0.0'
@@ -2250,8 +2253,8 @@ packages:
       webpack:
         optional: true
 
-  '@serwist/window@9.5.13':
-    resolution: {integrity: sha512-1xOBy3Cpe1qZ33GwQSeQk8fyklYc7wZsYzpmHq37RowRMaHvrKQkUFTUoZPyQG5YWwmvDbFVgOGba7UbXNhHfQ==}
+  '@serwist/window@9.6.0':
+    resolution: {integrity: sha512-7PKU0fCHZaug+O7a3TiKokH39VqVJRMpEduHIwZKNGXHbls3udh23D0l/yXpbhFVIsz/e8L7sZ7DIwZfeD95Hg==}
     peerDependencies:
       typescript: '>=5.0.0'
     peerDependenciesMeta:
@@ -2810,8 +2813,8 @@ packages:
     engines: {node: '>=6.0.0'}
     hasBin: true
 
-  body-parser@2.3.0:
-    resolution: {integrity: sha512-2cGmJupaNgg+QUwVLAucDuWuoMZ6EX9iHDRswZ5lsNYEmwPaRknMPCLZz07yTzVq/83p4o/wzbDZbBrTvGGTIw==}
+  body-parser@2.4.0:
+    resolution: {integrity: sha512-Ifk1KcLrxaGt1occQagQNFNNOqRt1LFuehEnHHzB8Z6cRgIxRU1TBaiIsUiCdA+gy5PL7Y1IX31DNKkRmxtXjQ==}
     engines: {node: '>=18'}
 
   boxen@8.0.1:
@@ -2989,8 +2992,8 @@ packages:
     resolution: {integrity: sha512-tJtZBBHA6vjIAaF6EnIaq6laBBP9aq/Y3ouVJjEfoHbRBcHBAHYcMh/w8LDrk2PvIMMq8gmopa5D4V8RmbrxGw==}
     engines: {node: '>= 0.10'}
 
-  cross-spawn@7.0.6:
-    resolution: {integrity: sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==}
+  cross-spawn@7.1.2:
+    resolution: {integrity: sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==}
     engines: {node: '>= 8'}
 
   cssesc@3.0.0:
@@ -3494,8 +3497,8 @@ packages:
   fast-string-width@3.0.2:
     resolution: {integrity: sha512-gX8LrtNEI5hq8DVUfRQMbr5lpaS4nMIWV+7XEbXk2b8kiQIizgnlr12B4dA3ZEx3308ze0O4Q1R+cHts8kyUJg==}
 
-  fast-uri@3.1.8:
-    resolution: {integrity: sha512-GZMtZUTNRpOVIECoXwLNZS5xUGE+mVNbTB8h/7Rwh2TFWcBQiPzTgyZi05BF9UMZKkLJv8XBRJTlU7zg8+ZfMg==}
+  fast-uri@3.1.9:
+    resolution: {integrity: sha512-hS/0Wt3Ya043oKXs0sIxrMpKQITXhMLIrVAKKXi4gozGC9v7YRWVnXIZzjNPTO02M9BdxLCWqK1yRXgNziVyJQ==}
 
   fast-wrap-ansi@0.2.2:
     resolution: {integrity: sha512-7F2Fl+TjRSenLqlU3UjSH0iyqopqoZIu7eZVpEirP2g1GtWa2G/ecEmBdgz31+Mxr+ELclgg6sokpSFIQiZ02Q==}
@@ -3543,8 +3546,8 @@ packages:
   flatted@3.4.4:
     resolution: {integrity: sha512-5+ybhBZANEJxaH3X5evAFatUxLfEHSr7n6kYJ+1Qd0mUqr4eu9gIf6GDbWHf8RJijHrjjO8G+la14SlL2SeS1Q==}
 
-  follow-redirects@1.16.1:
-    resolution: {integrity: sha512-FNvFGzoMLWmE6Yj9spb/zjd7yiNCHiAW9/Tg9CXrQ8wuu32HtlJOwWO11OJafl5FfY3DxTdQ0vj42zU1kvv5jg==}
+  follow-redirects@1.16.3:
+    resolution: {integrity: sha512-toOSoqN6d51Wjf1aOFJYcoVv1aND9rj/CwjLU0Vz40oDuSpWDayCeKe4JpL5NL0WdFvoOOCI3BRo69HahjbR1A==}
     engines: {node: '>=4.0'}
     peerDependencies:
       debug: '*'
@@ -3650,8 +3653,8 @@ packages:
     resolution: {integrity: sha512-XxwI8EOhVQgWp6iDL+3b0r86f4d6AX6zSU55HfB4ydCEuXLXc5FcYeOu+nnGftS4TEju/11rt4KJPTMgbfmv4A==}
     engines: {node: '>=10.13.0'}
 
-  glob@13.0.6:
-    resolution: {integrity: sha512-Wjlyrolmm8uDpm/ogGyXZXb1Z+Ca2B8NbJwqBVg0axK9GbBeoS7yGV6vjXnYdGm6X53iehEuxxbyiKp8QmN4Vw==}
+  glob@14.0.7:
+    resolution: {integrity: sha512-ob8P0VbyEjcLG2ycNYmzYhZj65kkcN5b7tt5moGhTq3rkXtuU8MB+i0GIzPtLnSHVF2DkK4M+nQRojDvsOGVJw==}
     engines: {node: 18 || 20 || >=22}
 
   global-directory@4.0.1:
@@ -3713,8 +3716,8 @@ packages:
   hermes-parser@0.25.1:
     resolution: {integrity: sha512-6pEjquH3rqaI6cYAXYPcz9MS4rY6R4ngRgrgfDshRptUZIc3lw0MCIJIGDj9++mfySOuPTHB4nrSW99BCvOPIA==}
 
-  hono@4.13.13:
-    resolution: {integrity: sha512-CQ46U0ZkAGmbT/4UxdzzGJpacP2IeKgY4a5/tOI9AABbpOMfK739wfDXmv1usCk+3RkKj1hQy4/fjhiwa2xlrA==}
+  hono@4.13.23:
+    resolution: {integrity: sha512-OS90dj7dcsftEEWCOef8jRbnHE5lbrOq0hNRqjSyPsOnaGZvvfof1KS05hQNb4kUOCfDq1mG3PmHoX37DMnHQg==}
     engines: {node: '>=16.9.0'}
 
   http-errors@2.0.1:
@@ -4253,6 +4256,10 @@ packages:
     resolution: {integrity: sha512-vpLQEs+VLCr1nU0BXS07maYoFwlDAH0gngQuuttxIwutDFEMHq2blX+8vpgxDdK3J1PwjCJiep77OitTZ4Ll1A==}
     engines: {node: 18 || 20 || >=22}
 
+  minimatch@11.0.10:
+    resolution: {integrity: sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw==}
+    engines: {node: 20 || >=22}
+
   minimatch@3.1.5:
     resolution: {integrity: sha512-VgjWUsnnT6n+NUk6eZq77zeFdpW2LWDzP6zFGrCbHXiYNul5Dzqk2HHQ5uFH2DNW5Xbp8+jVzaeNt94ssEEl4w==}
 
@@ -4334,8 +4341,8 @@ packages:
     resolution: {integrity: sha512-kXs9Go0cah0qHVV2v389IXQLdLCeE1xfFtjOAF+iobu0OIoG1pje8At2vMHyaPMiPMnG/LWP50twML21eMcAag==}
     engines: {node: '>= 0.4'}
 
-  node-forge@1.4.0:
-    resolution: {integrity: sha512-LarFH0+6VfriEhqMMcLX2F7SwSXeWwnEAJEsYm5QKWchiVYVvJyV9v7UDvUv+w5HO23ZpQTXDv/GxdDdMyOuoQ==}
+  node-forge@1.4.4:
+    resolution: {integrity: sha512-T6VRRpF3+czIGcXW/LOeoD7Ej28d8CF1UMEAbJyJRUtYMvyXAgxUPW2kbUibumvV9LiUQAznJOFyeYclzSJMMg==}
     engines: {node: '>= 6.13.0'}
 
   node-releases@2.0.59:
@@ -4487,8 +4494,8 @@ packages:
   path-parse@1.0.7:
     resolution: {integrity: sha512-LDJzPVEEEPR+y48z93A0Ed0yXb8pAByGWo/k5YYdYgpY2/2EsOsksJrq7lOHxryrVOn1ejG6oAp8ahvOIQD8sw==}
 
-  path-scurry@2.0.2:
-    resolution: {integrity: sha512-3O/iVVsJAPsOnpwWIeD+d6z/7PmqApyQePUtCndjatj/9I5LylHvt5qluFaBT3I5h3r1ejfR056c+FCv+NnNXg==}
+  path-scurry@3.0.3:
+    resolution: {integrity: sha512-Ie3c3F+7WJOUCr0r8V8uEunY5Sj4PGFDoBZvFw7JmHJs/+H5GZK+GsIM8tHMcZy7c27Zj+U1NOcVzqlC7tBJpg==}
     engines: {node: 18 || 20 || >=22}
 
   path-to-regexp@8.4.2:
@@ -4770,8 +4777,8 @@ packages:
     resolution: {integrity: sha512-xRXBn0pPqQTVQiC8wyQrKs2MOlX24zQ0POGaj0kultvoOCstBQM5yvOhAVSUwOMjQtTvsPWoNCHfPGwaaQJhTw==}
     engines: {node: '>= 18'}
 
-  serwist@9.5.13:
-    resolution: {integrity: sha512-ZpskCei2d5Zcljeb6QvYP94pV5xY3GCdbOk0hOzMSEPFOqJDwJvMpQq7i1r/psuR1WQCsKX6p7UpLle6sTPYjw==}
+  serwist@9.6.0:
+    resolution: {integrity: sha512-uCKap2fCpZ+y30dcO1b3Z9BpStPjFaehWgH32msBy0rOvjBuGzDbb9mydH/oasd+B9LcFuEaGGcdhlDhZPIoYA==}
     peerDependencies:
       typescript: '>=5.0.0'
     peerDependenciesMeta:
@@ -5258,9 +5265,6 @@ packages:
     engines: {node: '>=18.0.0'}
     peerDependencies:
       zod: ^3.25.0 || ^4.0.0
-
-  zod@4.6.5:
-    resolution: {integrity: sha512-v5l/aFXZQeai4awLbOpSoHecE9UiMrnfx75tEXLjNonXVARxQ5mOeipTjROUchszUNCqnE+hqAMujRsRHsut2Q==}
 
   zod@4.6.7:
     resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
@@ -5828,9 +5832,9 @@ snapshots:
     dependencies:
       '@formatjs/fast-memoize': 3.1.7
 
-  '@hono/node-server@2.1.5(hono@4.13.13)':
+  '@hono/node-server@2.1.11(hono@4.13.23)':
     dependencies:
-      hono: 4.13.13
+      hono: 4.13.23
 
   '@humanfs/core@0.19.2':
     dependencies:
@@ -6073,6 +6077,8 @@ snapshots:
     optionalDependencies:
       '@types/node': 24.19.2
 
+  '@isaacs/nonrecursive-glob-match@1.1.0': {}
+
   '@jridgewell/gen-mapping@0.3.13':
     dependencies:
       '@jridgewell/sourcemap-codec': 1.6.0
@@ -6094,17 +6100,17 @@ snapshots:
 
   '@modelcontextprotocol/sdk@1.32.1(zod@4.6.7)':
     dependencies:
-      '@hono/node-server': 2.1.5(hono@4.13.13)
+      '@hono/node-server': 2.1.11(hono@4.13.23)
       ajv: 8.20.0
       ajv-formats: 3.0.1(ajv@8.20.0)
       content-type: 1.0.5
       cors: 2.8.6
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
       eventsource: 3.0.7
       eventsource-parser: 3.1.1
       express: 5.3.0
       express-rate-limit: 8.7.1(express@5.3.0)
-      hono: 4.13.13
+      hono: 4.13.23
       jose: 6.2.12
       json-schema-typed: 8.0.2
       pkce-challenge: 5.0.1
@@ -7093,34 +7099,34 @@ snapshots:
 
   '@sec-ant/readable-stream@0.4.1': {}
 
-  '@serwist/build@9.5.13(browserslist@4.29.4)(typescript@5.9.3)':
+  '@serwist/build@9.6.0(browserslist@4.29.4)(typescript@5.9.3)':
     dependencies:
-      '@serwist/utils': 9.5.13(browserslist@4.29.4)
+      '@serwist/utils': 9.6.0(browserslist@4.29.4)
       common-tags: 1.8.2
-      glob: 13.0.6
+      glob: 14.0.7
       pretty-bytes: 6.1.1
       source-map: 0.8.0
       type-fest: 5.10.0
-      zod: 4.6.5
+      zod: 4.6.7
     optionalDependencies:
       typescript: 5.9.3
     transitivePeerDependencies:
       - browserslist
 
-  '@serwist/cli@9.5.13(@types/node@24.19.2)(browserslist@4.29.4)(esbuild@0.28.2)(typescript@5.9.3)':
+  '@serwist/cli@9.6.0(@types/node@24.19.2)(browserslist@4.29.4)(esbuild@0.28.2)(typescript@5.9.3)':
     dependencies:
       '@inquirer/prompts': 8.7.2(@types/node@24.19.2)
-      '@serwist/build': 9.5.13(browserslist@4.29.4)(typescript@5.9.3)
-      '@serwist/utils': 9.5.13(browserslist@4.29.4)
+      '@serwist/build': 9.6.0(browserslist@4.29.4)(typescript@5.9.3)
+      '@serwist/utils': 9.6.0(browserslist@4.29.4)
       chalk: 6.0.1
       chokidar: 5.0.0
       common-tags: 1.8.2
-      glob: 13.0.6
+      glob: 14.0.7
       meow: 14.1.0
       pretty-bytes: 6.1.1
       stringify-object: 6.0.0
       update-notifier: 7.3.1
-      zod: 4.6.5
+      zod: 4.6.7
     optionalDependencies:
       esbuild: 0.28.2
     transitivePeerDependencies:
@@ -7128,45 +7134,45 @@ snapshots:
       - browserslist
       - typescript
 
-  '@serwist/next@9.5.13(@serwist/cli@9.5.13(@types/node@24.19.2)(browserslist@4.29.4)(esbuild@0.28.2)(typescript@5.9.3))(next@16.4.6(@babel/core@7.29.7)(@playwright/test@1.59.1)(@types/node@24.19.2)(babel-plugin-react-compiler@1.0.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(react@19.3.1)(typescript@5.9.3)':
+  '@serwist/next@9.6.0(@serwist/cli@9.6.0(@types/node@24.19.2)(browserslist@4.29.4)(esbuild@0.28.2)(typescript@5.9.3))(next@16.4.6(@babel/core@7.29.7)(@playwright/test@1.59.1)(@types/node@24.19.2)(babel-plugin-react-compiler@1.0.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(react@19.3.1)(typescript@5.9.3)':
     dependencies:
-      '@serwist/build': 9.5.13(browserslist@4.29.4)(typescript@5.9.3)
-      '@serwist/utils': 9.5.13(browserslist@4.29.4)
-      '@serwist/webpack-plugin': 9.5.13(browserslist@4.29.4)(typescript@5.9.3)
-      '@serwist/window': 9.5.13(browserslist@4.29.4)(typescript@5.9.3)
+      '@serwist/build': 9.6.0(browserslist@4.29.4)(typescript@5.9.3)
+      '@serwist/utils': 9.6.0(browserslist@4.29.4)
+      '@serwist/webpack-plugin': 9.6.0(browserslist@4.29.4)(typescript@5.9.3)
+      '@serwist/window': 9.6.0(browserslist@4.29.4)(typescript@5.9.3)
       browserslist: 4.29.4
-      glob: 13.0.6
+      glob: 14.0.7
       kolorist: 1.8.0
       next: 16.4.6(@babel/core@7.29.7)(@playwright/test@1.59.1)(@types/node@24.19.2)(babel-plugin-react-compiler@1.0.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       react: 19.3.1
       semver: 7.8.5
-      serwist: 9.5.13(browserslist@4.29.4)(typescript@5.9.3)
-      zod: 4.6.5
+      serwist: 9.6.0(browserslist@4.29.4)(typescript@5.9.3)
+      zod: 4.6.7
     optionalDependencies:
-      '@serwist/cli': 9.5.13(@types/node@24.19.2)(browserslist@4.29.4)(esbuild@0.28.2)(typescript@5.9.3)
+      '@serwist/cli': 9.6.0(@types/node@24.19.2)(browserslist@4.29.4)(esbuild@0.28.2)(typescript@5.9.3)
       typescript: 5.9.3
     transitivePeerDependencies:
       - webpack
 
-  '@serwist/utils@9.5.13(browserslist@4.29.4)':
+  '@serwist/utils@9.6.0(browserslist@4.29.4)':
     optionalDependencies:
       browserslist: 4.29.4
 
-  '@serwist/webpack-plugin@9.5.13(browserslist@4.29.4)(typescript@5.9.3)':
+  '@serwist/webpack-plugin@9.6.0(browserslist@4.29.4)(typescript@5.9.3)':
     dependencies:
-      '@serwist/build': 9.5.13(browserslist@4.29.4)(typescript@5.9.3)
-      '@serwist/utils': 9.5.13(browserslist@4.29.4)
+      '@serwist/build': 9.6.0(browserslist@4.29.4)(typescript@5.9.3)
+      '@serwist/utils': 9.6.0(browserslist@4.29.4)
       pretty-bytes: 6.1.1
-      zod: 4.6.5
+      zod: 4.6.7
     optionalDependencies:
       typescript: 5.9.3
     transitivePeerDependencies:
       - browserslist
 
-  '@serwist/window@9.5.13(browserslist@4.29.4)(typescript@5.9.3)':
+  '@serwist/window@9.6.0(browserslist@4.29.4)(typescript@5.9.3)':
     dependencies:
       '@types/trusted-types': 2.0.7
-      serwist: 9.5.13(browserslist@4.29.4)(typescript@5.9.3)
+      serwist: 9.6.0(browserslist@4.29.4)(typescript@5.9.3)
     optionalDependencies:
       typescript: 5.9.3
     transitivePeerDependencies:
@@ -7541,7 +7547,7 @@ snapshots:
       asn1js: 3.1.0
       axios: 1.20.0(debug@4.4.3)
       debug: 4.4.3
-      node-forge: 1.4.0
+      node-forge: 1.4.4
     transitivePeerDependencies:
       - supports-color
 
@@ -7575,7 +7581,7 @@ snapshots:
   ajv@8.20.0:
     dependencies:
       fast-deep-equal: 3.1.3
-      fast-uri: 3.1.8
+      fast-uri: 3.1.9
       json-schema-traverse: 1.0.0
       require-from-string: 2.0.2
 
@@ -7701,7 +7707,7 @@ snapshots:
 
   axios@1.20.0(debug@4.4.3):
     dependencies:
-      follow-redirects: 1.16.1(debug@4.4.3)
+      follow-redirects: 1.16.3(debug@4.4.3)
       form-data: 4.0.6
       https-proxy-agent: 5.0.1
       proxy-from-env: 2.1.0
@@ -7721,7 +7727,7 @@ snapshots:
 
   baseline-browser-mapping@2.11.29: {}
 
-  body-parser@2.3.0:
+  body-parser@2.4.0:
     dependencies:
       bytes: 3.1.2
       content-type: 2.1.0
@@ -7897,7 +7903,7 @@ snapshots:
       object-assign: 4.1.1
       vary: 1.1.2
 
-  cross-spawn@7.0.6:
+  cross-spawn@7.1.2:
     dependencies:
       path-key: 3.1.1
       shebang-command: 2.0.0
@@ -8446,7 +8452,7 @@ snapshots:
       '@types/estree': 1.0.9
       ajv: 6.15.0
       chalk: 4.1.2
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
       debug: 4.4.3
       escape-string-regexp: 4.0.0
       eslint-scope: 8.4.0
@@ -8501,7 +8507,7 @@ snapshots:
 
   execa@5.1.1:
     dependencies:
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
       get-stream: 6.0.1
       human-signals: 2.1.0
       is-stream: 2.0.1
@@ -8514,7 +8520,7 @@ snapshots:
   execa@9.6.1:
     dependencies:
       '@sindresorhus/merge-streams': 4.0.0
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
       figures: 6.1.0
       get-stream: 9.0.1
       human-signals: 8.0.1
@@ -8537,7 +8543,7 @@ snapshots:
   express@5.3.0:
     dependencies:
       accepts: 2.0.0
-      body-parser: 2.3.0
+      body-parser: 2.4.0
       content-disposition: 2.0.1
       content-type: 2.1.0
       cookie: 0.7.2
@@ -8595,7 +8601,7 @@ snapshots:
     dependencies:
       fast-string-truncated-width: 3.0.3
 
-  fast-uri@3.1.8: {}
+  fast-uri@3.1.9: {}
 
   fast-wrap-ansi@0.2.2:
     dependencies:
@@ -8648,7 +8654,7 @@ snapshots:
 
   flatted@3.4.4: {}
 
-  follow-redirects@1.16.1(debug@4.4.3):
+  follow-redirects@1.16.3(debug@4.4.3):
     optionalDependencies:
       debug: 4.4.3
 
@@ -8753,11 +8759,11 @@ snapshots:
     dependencies:
       is-glob: 4.0.3
 
-  glob@13.0.6:
+  glob@14.0.7:
     dependencies:
-      minimatch: 10.2.6
+      minimatch: 11.0.10
       minipass: 7.1.3
-      path-scurry: 2.0.2
+      path-scurry: 3.0.3
 
   global-directory@4.0.1:
     dependencies:
@@ -8806,7 +8812,7 @@ snapshots:
     dependencies:
       hermes-estree: 0.25.1
 
-  hono@4.13.13: {}
+  hono@4.13.23: {}
 
   http-errors@2.0.1:
     dependencies:
@@ -9258,6 +9264,11 @@ snapshots:
     dependencies:
       brace-expansion: 5.0.12
 
+  minimatch@11.0.10:
+    dependencies:
+      '@isaacs/nonrecursive-glob-match': 1.1.0
+      brace-expansion: 5.0.12
+
   minimatch@3.1.5:
     dependencies:
       brace-expansion: 1.1.21
@@ -9342,7 +9353,7 @@ snapshots:
       object.entries: 1.1.9
       semver: 6.3.1
 
-  node-forge@1.4.0: {}
+  node-forge@1.4.4: {}
 
   node-releases@2.0.59: {}
 
@@ -9509,7 +9520,7 @@ snapshots:
 
   path-parse@1.0.7: {}
 
-  path-scurry@2.0.2:
+  path-scurry@3.0.3:
     dependencies:
       lru-cache: 11.5.3
       minipass: 7.1.3
@@ -9857,9 +9868,9 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  serwist@9.5.13(browserslist@4.29.4)(typescript@5.9.3):
+  serwist@9.6.0(browserslist@4.29.4)(typescript@5.9.3):
     dependencies:
-      '@serwist/utils': 9.5.13(browserslist@4.29.4)
+      '@serwist/utils': 9.6.0(browserslist@4.29.4)
       idb: 8.0.3
     optionalDependencies:
       typescript: 5.9.3
@@ -10467,7 +10478,5 @@ snapshots:
   zod-validation-error@4.0.2(zod@4.6.7):
     dependencies:
       zod: 4.6.7
-
-  zod@4.6.5: {}
 
   zod@4.6.7: {}

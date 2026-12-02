@@ -8,11 +8,14 @@ import type { AddressInfo } from 'node:net';
 
 import { loadApp } from '../src/lib/market/app-format/compile';
 import type { SetupStep } from '../src/lib/market/app-format/schema';
+import { INTENDED_RESTART_GRACE_MS, isIntendedRestart } from '../src/lib/apps/intended-restarts';
 import {
   cappedFetch, installSetupPlan, runSetup, SETUP_LIMITS, SetupStepError,
   type SetupHttpRequest, type SetupPurpose, type SetupRunContext, type SetupTransport,
 } from '../src/lib/market/setup-runner';
+import { secretTerms, SETUP_OUTPUT_LIMITS, setupOutputTail } from '../src/lib/market/setup-output';
 import { runConnectionWiring, type WiringDeps } from '../src/lib/market/wire-runner';
+import { connectionPort } from '../src/lib/market/connection-port';
 import { setupContainers } from '../src/lib/market/setup-context';
 import { connectionInterface } from '../src/lib/incus/connection-nic';
 import type { AppManifest, ContainerSpec, InstallMetadata, SetupFile, VariableContext } from '../src/lib/market/types';
@@ -43,6 +46,7 @@ const ADDRESSES: Record<string, string> = {
 
 function fakeTransport(respond: Responder = () => undefined, options: {
   exitCode?: (argv: string[]) => number;
+  output?: (argv: string[]) => { stdout?: string; stderr?: string };
 } = {}): Fake {
   const fake: Fake = {
     http: [], execs: [], files: [], restarts: [], sleeps: [],
@@ -65,7 +69,8 @@ function fakeTransport(respond: Responder = () => undefined, options: {
     },
     async exec(container, argv, timeoutMs) {
       fake.execs.push({ container, argv, timeoutMs });
-      return { exitCode: options.exitCode?.(argv) ?? 0, stdout: '', stderr: 'boom' };
+      const output = options.output?.(argv) ?? { stdout: '', stderr: 'boom' };
+      return { exitCode: options.exitCode?.(argv) ?? 0, stdout: output.stdout ?? '', stderr: output.stderr ?? '' };
     },
     async writeFile(container, filePath, data, mode) {
       fake.files.push({ container, path: filePath, data: data.toString('utf8'), mode });
@@ -273,17 +278,113 @@ test('setup failures name the path as the file wrote it, never the substituted s
 
 test('a failing exec fails the step unless allow_failure', async () => {
   const fake = fakeTransport(() => undefined, { exitCode: (argv) => (argv[0] === 'bad' ? 3 : 0) });
-  // The command's output is not repeated (it may hold the secrets it was given).
+  // The step's redacted output tail follows.
   await assert.rejects(runSetup(manifestWith([{ exec: { run: ['bad'] } }]), 'sso', context(fake)),
-    (error: Error) => /bad exited with 3$/.test(error.message));
+    (error: Error) => /bad exited with 3: boom$/.test(error.message));
   assert.equal(await runSetup(manifestWith([{ exec: { run: ['bad'], allow_failure: true } }, { exec: { run: ['good'] } }]), 'sso', context(fake)), true);
   assert.deepEqual(fake.execs.map((call) => call.argv[0]), ['bad', 'bad', 'good']);
+});
+
+test('a failing step leaves its output tail, bounded and redacted, in the error, the journal and allowed failures', async () => {
+  const noisy = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join('\n');
+  const fake = fakeTransport(() => undefined, {
+    exitCode: (argv) => (argv[0] === 'good' ? 0 : 1),
+    output: (argv) => (argv[0] === 'noisy'
+      ? { stdout: `${noisy}\n${'x'.repeat(1000)}` }
+      : { stdout: 'Installing \u001b[32mapps\u001b[0m\nusing pw-secret and cs', stderr: 'Error: password=hunter22 rejected\nAuthorization: Bearer abcdefghijkl123\n' }),
+  });
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const original = { error: console.error, warn: console.warn };
+  console.error = (...args: unknown[]) => { errors.push(args.join(' ')); };
+  console.warn = (...args: unknown[]) => { warnings.push(args.join(' ')); };
+  try {
+    await assert.rejects(runSetup(manifestWith([{ exec: { run: ['occ', '${secret.admin_password}'] } }]), 'sso', context(fake)),
+      (error: unknown) => {
+        assert.ok(error instanceof SetupStepError);
+        assert.equal(error.output, [
+          'stdout:', 'Installing apps', 'using <redacted> and cs',
+          'stderr:', 'Error: password=<redacted> rejected', 'Authorization: <redacted> <redacted>',
+        ].join('\n'));
+        // `cs` is shorter than SETUP_OUTPUT_LIMITS.minTerm: too short to search for.
+        assert.match(error.message, /occ exited with 1: Installing apps \| using <redacted> and cs \| Error: password=<redacted> rejected/);
+        assert.doesNotMatch(error.message, /pw-secret|hunter22|abcdefghijkl123/);
+        return true;
+      });
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /step 1 \(exec\) failed: occ exited with 1; its output ended with:\n {2}stdout:\n {2}Installing apps/);
+    assert.doesNotMatch(errors[0], /pw-secret|hunter22|abcdefghijkl123|\u001b/);
+
+    // Long output: the last 20 lines, each cut at 300 characters.
+    const allowed: Array<{ message: string; output?: string }> = [];
+    assert.equal(await runSetup(manifestWith([{ exec: { run: ['noisy'], allow_failure: true } }, { exec: { run: ['good'] } }]), 'sso',
+      context(fake, { onAllowedFailure: (failure) => allowed.push(failure) })), true);
+    const lines = allowed[0].output!.split('\n');
+    assert.equal(lines.length, SETUP_OUTPUT_LIMITS.lines);
+    assert.equal(lines[0], 'line 22');
+    assert.equal(lines.at(-1), `${'x'.repeat(SETUP_OUTPUT_LIMITS.lineChars)}…`);
+    assert.ok(allowed[0].message.length < 200 + SETUP_OUTPUT_LIMITS.messageChars);
+    assert.match(warnings.at(-1)!, /failed \(allowed\): noisy exited with 1; its output ended with:\n {2}line 22/);
+  } finally {
+    console.error = original.error;
+    console.warn = original.warn;
+  }
+
+  // An http step: the response body's tail, query string and secrets left out; a redirect's body is not shown.
+  await refused([{ http: { path: '/api?key=${secret.admin_password}' } }],
+    /GET \/api returned HTTP 400: \{"error":"bad token <redacted>","client_secret":<redacted>\}$/,
+    () => ({ status: 400, body: { error: 'bad token pw-secret', client_secret: 'cs-long-value' } }));
+  await refused([{ http: { path: '/r' } }], /GET \/r returned HTTP 302 \(redirects are not followed\)$/, () => ({ status: 302, body: 'Location: x' }));
+});
+
+test('setup output redaction: known secrets, secret shapes, PEM blocks across lines', () => {
+  const terms = secretTerms({
+    secret: { admin_password: 'pw-secret', short: 'ab' },
+    database: { url: 'postgres://app:dbpass99@10.0.0.1/app', password: 'dbpass99', name: 'app' },
+    sso: { client_id: 'youeye-app-demo', client_secret: 'cs-secret-1' },
+    saved: { api_token: 'saved-token-7', count: '12' },
+  });
+  assert.deepEqual(new Set(terms), new Set(['pw-secret', 'postgres://app:dbpass99@10.0.0.1/app', 'dbpass99', 'cs-secret-1', 'saved-token-7']));
+  assert.equal(terms[0], 'postgres://app:dbpass99@10.0.0.1/app');
+  const text = [
+    'connect postgres://app:dbpass99@10.0.0.1/app failed', 'ab is fine', 'id youeye-app-demo',
+    '-----BEGIN PRIVATE KEY-----', 'MIIEv', '-----END PRIVATE KEY-----',
+    'jwt eyJhbGciOi.eyJzdWIiOi.c2lnbmF0dXJl', 'token ghp_abcdefghijklmnop', 'mysql --password hunter22 -u root',
+    'url https://user:pass1234@example.test/x', '"api_key": "k-123456"', 'saved-token-7',
+  ].join('\n');
+  const tail = setupOutputTail({ stderr: text }, terms);
+  for (const secret of ['dbpass99', 'MIIEv', 'eyJzdWIiOi', 'ghp_abcdefghijklmnop', 'hunter22', 'pass1234', 'k-123456', 'saved-token-7']) {
+    assert.ok(!tail.includes(secret), `${secret} leaked: ${tail}`);
+  }
+  assert.match(tail, /ab is fine/);
+  assert.match(tail, /id youeye-app-demo/);
+  assert.match(tail, /<redacted pem>/);
+  assert.equal(setupOutputTail({ stdout: '\n  \n', stderr: '' }, terms), '');
 });
 
 test('restart and sleep', async () => {
   const { fake } = await run([{ restart: 'worker' }, { sleep: 15 }]);
   assert.deepEqual(fake.restarts, ['app-demo-worker']);
   assert.deepEqual(fake.sleeps, [15_000]);
+});
+
+test('a restart step is the app\'s intended restart while it runs and for its grace after, a failed one too', async () => {
+  const fake = fakeTransport();
+  const seen: boolean[] = [];
+  fake.restart = async (container) => { fake.restarts.push(container); seen.push(isIntendedRestart('demo')); };
+  isIntendedRestart('demo', Number.MAX_SAFE_INTEGER); // forgets the mark of an earlier test's restart step
+  try {
+    assert.equal(isIntendedRestart('demo'), false);
+    await runSetup(manifestWith([{ restart: 'main' }]), 'sso', context(fake));
+    assert.deepEqual(seen, [true]);
+    assert.equal(isIntendedRestart('demo'), true, 'still marked while the app comes up');
+    assert.equal(isIntendedRestart('demo', Date.now() + INTENDED_RESTART_GRACE_MS), false, 'then watched as before');
+    fake.restart = async () => { throw new Error('could not start after its stop'); };
+    await assert.rejects(runSetup(manifestWith([{ restart: 'main' }]), 'sso', context(fake)), /could not start/);
+    assert.equal(isIntendedRestart('demo'), true);
+  } finally {
+    isIntendedRestart('demo', Number.MAX_SAFE_INTEGER);
+  }
 });
 
 test('steps only reach this app\'s own containers', async () => {
@@ -516,7 +617,7 @@ test('a setup file has one deadline for all its steps', async () => {
   assert.deepEqual(fake.sleeps, [600_000]);
 });
 
-test('a shorter deadline bounds the whole file, its wait: steps included (YE-223, the periodic re-wire)', async () => {
+test('a shorter deadline bounds the whole file, its wait: steps included (the periodic re-wire)', async () => {
   // Bazarr's connect file starts with `wait: /api/system/ping, timeout 180`; an app that runs but does not answer.
   const { fake, clock } = clockedTransport(() => ({ status: 503 }), 1_000);
   const started = clock.now;
@@ -687,7 +788,7 @@ test('removing a connection runs the consumer\'s connect file remove: steps', as
   assert.equal(transport.http[0].headers['X-Api-Key'], 'peer-key');
 });
 
-test('a stopped consumer\'s remove: steps still run when they only call the connected app (YE-199)', async () => {
+test('a stopped consumer\'s remove: steps still run when they only call the connected app', async () => {
   // SABnzbd's connect-sonarr remove: only calls Sonarr; SABnzbd itself may already be stopped (no address).
   const { deps, transport } = wiringFixture(true);
   const address = transport.address.bind(transport);
@@ -698,10 +799,11 @@ test('a stopped consumer\'s remove: steps still run when they only call the conn
   assert.deepEqual(await runConnectionWiring('demo', 'peer', deps, { remove: true }), { ran: true });
   assert.deepEqual(transport.http.map((call) => `${call.method} ${call.url}`), ['DELETE http://10.20.0.2:9696/api/v1/applications/7']);
   // Wiring a new connection still needs both addresses.
-  assert.deepEqual(await runConnectionWiring('demo', 'peer', deps), { ran: false, error: 'Could not wire demo → peer' });
+  assert.deepEqual(await runConnectionWiring('demo', 'peer', deps),
+    { ran: false, error: 'Could not wire demo → peer', reason: 'app-demo is not running or has no eth0' });
 });
 
-test('a remove: step that needs a stopped app\'s address fails cleanly, never with a blank address (YE-199)', async () => {
+test('a remove: step that needs a stopped app\'s address fails cleanly, never with a blank address', async () => {
   const { deps, transport } = wiringFixture(true);
   const manifest = await deps.readManifest('demo');
   const file = manifest.setups.find((setup) => setup.for === 'connect:peer')!;
@@ -710,11 +812,13 @@ test('a remove: step that needs a stopped app\'s address fails cleanly, never wi
     if (container === 'app-demo') throw new Error('app-demo is not running or has no eth0');
     return '10.20.0.2';
   };
-  assert.deepEqual(await runConnectionWiring('demo', 'peer', deps, { remove: true }), { ran: false, error: 'Could not unwire demo → peer' });
+  assert.deepEqual(await runConnectionWiring('demo', 'peer', deps, { remove: true }), {
+    ran: false, error: 'Could not unwire demo → peer', step: 'setup/connect-peer.yaml step 1 (http)', reason: 'unresolved variable ${self.host}',
+  });
   assert.equal(transport.http.length, 0);
 });
 
-test('a remove: step that failed with allow_failure against the other app is reported, not hidden (YE-199)', async () => {
+test('a remove: step that failed with allow_failure against the other app is reported, not hidden', async () => {
   // Live on 0.6.20: Sonarr was stopped while SABnzbd was uninstalled; its DELETE failed (allowed), and the
   // uninstall said nothing while Sonarr kept listing SABnzbd.
   const { deps, transport } = wiringFixture(true);
@@ -759,17 +863,166 @@ test('an allowed step failure is passed to onAllowedFailure with the app it ran 
     [[1, 'peer'], [2, 'demo']]);
 });
 
-test('a wiring failure is reported without its details', async () => {
+test('a wiring failure keeps its error fixed and says which step failed and why', async () => {
   const { deps, transport } = wiringFixture(true);
-  transport.fetch = async () => { throw new Error('connect ECONNREFUSED secret-token-123'); };
+  transport.fetch = async () => { throw new Error('connect ECONNREFUSED 10.20.0.2:9696'); };
   const result = await runConnectionWiring('demo', 'peer', deps);
-  assert.deepEqual(result, { ran: false, error: 'Could not wire demo → peer' });
+  assert.deepEqual(result, {
+    ran: false, error: 'Could not wire demo → peer', step: 'setup/connect-peer.yaml step 1 (http)', reason: 'connect ECONNREFUSED 10.20.0.2:9696',
+  });
+});
+
+test('a failed step\'s reason carries the response but no secret of the scope', async () => {
+  const { deps } = wiringFixture(true);
+  // Prowlarr's answer to a bad key, echoing what it was sent: both apps' keys, and a password the redactor knows by shape.
+  deps.transport = fakeTransport((call) => call.port === 9696 ? {
+    status: 400,
+    body: [{ propertyName: 'ApiKey', errorMessage: 'API Key is invalid', attemptedValue: 'demo-key peer-key' }, { password: 'hunter2-long' }],
+  } : undefined);
+  const logged: string[] = [];
+  const error = console.error;
+  console.error = (...args: unknown[]) => { logged.push(args.join(' ')); };
+  let result;
+  try {
+    result = await runConnectionWiring('demo', 'peer', deps);
+  } finally {
+    console.error = error;
+  }
+  assert.equal(result.error, 'Could not wire demo → peer');
+  assert.equal(result.step, 'setup/connect-peer.yaml step 1 (http)');
+  assert.match(result.reason!, /^POST \/api\/v1\/applications returned HTTP 400: .*API Key is invalid/);
+  for (const text of [result.reason!, logged.join('\n')]) {
+    assert.doesNotMatch(text, /demo-key|peer-key|hunter2-long/);
+  }
+  // The journal's line names the step and the same reason.
+  assert.ok(logged.some((line) => line.includes(`[wire] Failed to wire demo → peer: setup/connect-peer.yaml step 1 (http): ${result.reason}`)), logged.join('\n'));
+});
+
+test('a long reason keeps the step\'s own words and the end of the output', async () => {
+  const { deps } = wiringFixture(true);
+  deps.transport = fakeTransport((call) => call.port === 9696 ? { status: 500, body: `${'x'.repeat(5000)}\nthe real cause at the end` } : undefined);
+  const result = await runConnectionWiring('demo', 'peer', deps);
+  assert.ok(result.reason!.length <= 800, `${result.reason!.length}`);
+  assert.match(result.reason!, /^POST \/api\/v1\/applications returned HTTP 500/);
+  assert.match(result.reason!, /the real cause at the end$/);
+});
+
+test('a JSON body in the reason reads as one value; other output lines keep their separator', async () => {
+  const { deps } = wiringFixture(true);
+  // Prowlarr answers with indented JSON.
+  const pretty = JSON.stringify([{ isWarning: false, propertyName: 'ApiKey', errorMessage: 'API Key is invalid', severity: 'error' }], null, 2);
+  deps.transport = fakeTransport((call) => call.port === 9696 ? { status: 400, body: pretty } : undefined);
+  assert.equal((await runConnectionWiring('demo', 'peer', deps)).reason,
+    'POST /api/v1/applications returned HTTP 400: [ { "isWarning": false, "propertyName": "ApiKey", '
+    + '"errorMessage": "API Key is invalid", "severity": "error" } ]');
+  deps.transport = fakeTransport((call) => call.port === 9696 ? { status: 502, body: 'upstream failed\n   retrying\ngave up' } : undefined);
+  assert.equal((await runConnectionWiring('demo', 'peer', deps)).reason,
+    'POST /api/v1/applications returned HTTP 502: upstream failed | retrying | gave up');
+});
+
+test('a consumer whose installed manifest cannot be read is "unread": nothing is known about its connect file', async () => {
+  const { deps } = wiringFixture(true);
+  deps.readManifest = async () => { throw new Error('no frozen manifest'); };
+  assert.deepEqual(await runConnectionWiring('demo', 'peer', deps), { ran: false, unread: true });
 });
 
 test('wiring is refused for a connection that is not approved', async () => {
   const { deps, transport } = wiringFixture(false);
-  assert.deepEqual(await runConnectionWiring('demo', 'peer', deps), { ran: false, error: 'connection demo → peer is not approved' });
+  assert.deepEqual(await runConnectionWiring('demo', 'peer', deps),
+    { ran: false, error: 'connection demo → peer is not approved', reason: 'connection demo → peer is not approved' });
   assert.equal(transport.http.length, 0);
+});
+
+// ─── Connections to an app with no web page ───────────────
+
+/** An app with no web page (only `ports:`), as 0.6.21 allows: an MQTT broker, or a UDP-only relay. */
+function noWebPage(id: string, ports: unknown[], changes: Record<string, unknown> = {}) {
+  return appFixture({ id, port: undefined, health: undefined, ports, requires: { youeye: '>=0.6.21' },
+    listing: { description: 'No web page', category: 'utilities', icon: 'box', web_page: false }, ...changes });
+}
+
+function noWebPageFixture(peerId: string, peer: AppManifest, steps: unknown[], consumerChanges: Record<string, unknown> = {}) {
+  const consumer = appFixture({
+    id: 'demo',
+    connects: [{ app: peerId, name: 'Peer', setup: `setup/connect-${peerId}.yaml` }, { type: 'mqtt', name: 'Broker' }],
+    ...consumerChanges,
+  }, { [`setup/connect-${peerId}.yaml`]: { schema: 'youeye.setup.v1', for: `connect:${peerId}`, steps } });
+  const transport = fakeTransport();
+  const deps: WiringDeps = {
+    readManifest: async (appId) => (appId === 'demo' ? consumer : peer),
+    readMetadata: async (appId) => installed(appId, appId === 'demo' ? consumer : peer),
+    isApproved: async () => true,
+    readSecret: async () => null,
+    transport,
+  };
+  return { deps, transport };
+}
+
+test('a connect file to an app with no web page runs: the port of what it provides, no url', async () => {
+  // Before: the broker has no port, only ports: and provides: mqtt; wiring failed with "has no primary container port".
+  const broker = noWebPage('broker', [
+    { name: 'admin', protocol: 'tcp', container: 18083, host: 18083 },
+    { name: 'mqtt', protocol: 'tcp', container: 1883, host: 1883 },
+  ], { provides: [{ type: 'stats', port: 18083 }, { type: 'mqtt', port: 1883 }] });
+  const { deps, transport } = noWebPageFixture('broker', broker, [
+    { exec: { run: ['configure-broker', '${peer.host}'] } },
+    { http: { method: 'GET', path: '/ping', target: 'peer' } },
+  ]);
+  assert.deepEqual(await runConnectionWiring('demo', 'broker', deps), { ran: true });
+  assert.deepEqual(transport.execs.map((call) => call.argv), [['configure-broker', '10.99.0.2']]);
+  // The consumer wants mqtt: the broker is called on that entry's port, not its first one, and never 8080.
+  assert.deepEqual(transport.http.map((call) => call.url), ['http://10.99.0.2:1883/ping']);
+});
+
+test('a connect file uses ${peer.url} only for an app with a web page', async () => {
+  const broker = noWebPage('broker', [{ name: 'mqtt', protocol: 'tcp', container: 1883, host: 1883 }],
+    { provides: [{ type: 'mqtt', port: 1883 }] });
+  const { deps, transport } = noWebPageFixture('broker', broker, [{ exec: { run: ['configure', '${peer.url}'] } }]);
+  assert.deepEqual(await runConnectionWiring('demo', 'broker', deps), {
+    ran: false, error: 'Could not wire demo → broker', step: 'setup/connect-broker.yaml step 1 (exec)', reason: 'unresolved variable ${peer.url}',
+  });
+  assert.equal(transport.execs.length, 0);
+});
+
+test('a consumer with no web page runs its connect file too (no ${self.url})', async () => {
+  const broker = noWebPage('broker', [{ name: 'mqtt', protocol: 'tcp', container: 1883, host: 1883 }],
+    { provides: [{ type: 'mqtt', port: 1883 }] });
+  const { deps, transport } = noWebPageFixture('broker', broker, [{ exec: { run: ['set-upstream', '${self.host}', '${peer.host}'] } }],
+    { port: undefined, health: undefined, ports: [{ name: 'bridge', protocol: 'tcp', container: 1884, host: 1884 }],
+      requires: { youeye: '>=0.6.21' }, listing: { description: 'No web page', category: 'utilities', icon: 'box', web_page: false } });
+  assert.deepEqual(await runConnectionWiring('demo', 'broker', deps), { ran: true });
+  assert.deepEqual(transport.execs.map((call) => call.argv), [['set-upstream', '10.99.0.9', '10.99.0.2']]);
+});
+
+test('an app that provides nothing is reached on its first TCP port; with none, only a step that calls it fails', async () => {
+  const relay = noWebPage('relay', [
+    { name: 'game', protocol: 'udp', container: 27015, host: 27015 },
+    { name: 'rcon', protocol: 'tcp', container: 27016, host: 27016 },
+  ]);
+  const reached = noWebPageFixture('relay', relay, [{ http: { method: 'POST', path: '/rcon', target: 'peer' } }]);
+  assert.deepEqual(await runConnectionWiring('demo', 'relay', reached.deps), { ran: true });
+  assert.deepEqual(reached.transport.http.map((call) => call.url), ['http://10.99.0.2:27016/rcon']);
+
+  const udpOnly = noWebPage('relay', [{ name: 'game', protocol: 'udp', container: 27015, host: 27015 }]);
+  const configured = noWebPageFixture('relay', udpOnly, [{ exec: { run: ['add-server', '${peer.host}'] } }]);
+  assert.deepEqual(await runConnectionWiring('demo', 'relay', configured.deps), { ran: true });
+  const called = noWebPageFixture('relay', udpOnly, [{ http: { method: 'POST', path: '/rcon', target: 'peer' } }]);
+  assert.deepEqual(await runConnectionWiring('demo', 'relay', called.deps), {
+    ran: false, error: 'Could not wire demo → relay', step: 'setup/connect-relay.yaml step 1 (http)', reason: 'relay has no port to call',
+  });
+  assert.equal(called.transport.http.length, 0);
+});
+
+test('connectionPort: the web page first, then what the app provides, then its first TCP port', () => {
+  const ports = [{ containerPort: 27015, protocol: 'udp' as const }, { containerPort: 27016, protocol: 'both' as const }];
+  const provides = [{ type: 'stats', port: 18083, scope: 'user' as const }, { type: 'mqtt', port: 1883, scope: 'user' as const }];
+  // An app with a web page is reached there, whatever it provides (as before).
+  assert.equal(connectionPort({ port: 9696, provides, ports }, ['mqtt']), 9696);
+  assert.equal(connectionPort({ provides, ports }, ['mqtt']), 1883);
+  assert.equal(connectionPort({ provides, ports }), 18083);
+  assert.equal(connectionPort({ provides: [{ type: 'mqtt', scope: 'user' }], ports }), 27016);
+  assert.equal(connectionPort({ ports: [ports[0]] }), undefined);
+  assert.equal(connectionPort({}), undefined);
 });
 
 // ─── The real converted setup files (Market plan4) ────────

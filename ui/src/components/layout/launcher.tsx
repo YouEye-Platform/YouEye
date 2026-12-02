@@ -6,11 +6,11 @@
 
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 /**
- * Launcher — Plan 5 (Workstream E1; Slice 2.5 unified grid + live reorder).
+ * Launcher.
  *
  * The `launcher.html` app launcher, served at `/embed/launcher` (UI origin) and
  * opened by the UI header as a near-full-screen overlay. ONE implementation:
- * native apps host it as a UI-served iframe (E1 security fix). Search + a single
+ * native apps host it as a UI-served iframe (app-list security fix). Search + a single
  * **ordered grid** of all the user's apps AND iOS-style **folders** + Market/Settings
  * system tiles. Data from the UI's own `/api/v1/apps/drawer` (never CP).
  *

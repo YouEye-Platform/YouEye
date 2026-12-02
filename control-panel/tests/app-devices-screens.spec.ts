@@ -1,0 +1,155 @@
+/**
+ * The home network and USB screens: the install dialog's "Home network and devices" section and the same controls in the app's
+ * settings. What the dialog sends is a pure rule (`homeNetworkInstallChoice`); the rest is checked in the source, as
+ * the other dialog specs do, and the messages in every language.
+ */
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { homeNetworkInstallChoice, usbChoices, type HostUsbDevice } from '../src/lib/market/usb-choices';
+
+const root = process.env.CONTROL_PANEL_ROOT || path.resolve(__dirname, '..');
+const read = (file: string) => readFileSync(path.join(root, file), 'utf8');
+
+test('the install dialog sends the switch only when it can be on, and leaves it to the server when the box is unknown', () => {
+  const choice = (options: Partial<Parameters<typeof homeNetworkInstallChoice>[0]>) =>
+    homeNetworkInstallChoice({ asks: true, refused: false, kind: 'wired', on: true, ...options });
+  assert.deepEqual(choice({ asks: false }), {});
+  // On by default on a wired box, off when the owner turns it off.
+  assert.deepEqual(choice({}), { joinHomeNetwork: true });
+  assert.deepEqual(choice({ on: false }), { joinHomeNetwork: false });
+  // Never for an app only the YouEye sign-in protects, nor on Wi-Fi or without a cable.
+  assert.deepEqual(choice({ refused: true }), { joinHomeNetwork: false });
+  assert.deepEqual(choice({ kind: 'wireless' }), { joinHomeNetwork: false });
+  assert.deepEqual(choice({ kind: 'none' }), { joinHomeNetwork: false });
+  // The box could not be asked: the server's default decides (on, with a note when it is not wired).
+  assert.deepEqual(choice({ kind: null }), {});
+  assert.deepEqual(choice({ kind: null, on: false }), { joinHomeNetwork: false });
+});
+
+test('the USB picker lists the devices the app expects first, and every serial port of a two-port device', () => {
+  const devices: HostUsbDevice[] = [
+    { id: '1-1', vendorId: '0403', productId: '6015', product: 'Printer bridge', serialPorts: ['usb-Bridge-if00-port0'] },
+    { id: '1-2', vendorId: '10c4', productId: 'ea60', manufacturer: 'Example', product: 'Zigbee dongle', serialPorts: ['usb-Zb-if00-port0'] },
+    { id: '1-3', vendorId: '1a86', productId: '55d4', product: 'Dual', serialPorts: ['usb-Dual-if00', 'usb-Dual-if02'] },
+  ];
+  const choices = usbChoices({ kind: 'serial', match: [{ vendorid: '10c4' }] }, devices);
+  assert.equal(choices[0].value, 'serial:usb-Zb-if00-port0');
+  assert.equal(choices[0].matches, true);
+  assert.equal(choices[0].label, 'Example Zigbee dongle (10c4:ea60)');
+  assert.deepEqual(choices.filter((choice) => choice.label.startsWith('Dual')).map((choice) => choice.label),
+    ['Dual (1a86:55d4), if00', 'Dual (1a86:55d4), if02']);
+  assert.ok(choices.slice(1).every((choice) => !choice.matches));
+  // No list in the manifest: every device fits.
+  assert.ok(usbChoices({ kind: 'raw' }, devices).every((choice) => choice.matches));
+});
+
+test('the install dialog shows the section only for apps that ask, and sends both choices', () => {
+  const dialog = read('src/components/market/install-dialog.tsx');
+  assert.match(dialog, /const wantsDevices = Boolean\(app\.lan\) \|\| usbSlotsOfApp\.length > 0;/);
+  assert.match(dialog, /useHostDevices\(wantsDevices\)/);
+  assert.match(dialog, /\{wantsDevices && \(\s*<section aria-labelledby="install-devices"/);
+  assert.match(dialog, /\.\.\.homeNetworkFields\(\),/);
+  assert.match(dialog, /usb: Object\.fromEntries\(Object\.entries\(usbPicks\)\.filter\(\(\[, value\]\) => value !== NO_DEVICE\)\)/);
+  // A USB device can be picked later: the empty choice says so.
+  assert.match(dialog, /noneLabel=\{marketStore\('devices\.usbPickLater'\)\}/);
+});
+
+test('the app settings show the switch with its address, the pickers and a missing device', () => {
+  const settings = read('src/components/market/app-devices.tsx');
+  const apps = read('src/components/settings-shell/apps-client.tsx');
+  assert.match(apps, /\{isAdmin && isUserApp && <AppDevices appId=\{appId\} appName=\{title\} \/>\}/);
+  assert.match(settings, /\/api\/apps\/\$\{encodeURIComponent\(appId\)\}\/devices/);
+  assert.match(settings, /change\(\{ joinHomeNetwork: enabled \}\)/);
+  assert.match(settings, /change\(\{ usb: \{ \[slot\.name\]: value === NO_DEVICE \? null : value \} \}\)/);
+  assert.match(settings, /devices\.lanAddress/);
+  assert.match(settings, /devices\.usbMissing/);
+  // Joining or leaving restarts the app: the hint says so before the owner flips it.
+  assert.match(settings, /devices\.joinHomeRestart/);
+  // Locked for a gate-only app, and on a box without a cable unless it is already on (it can still be turned off).
+  assert.match(settings, /disabled=\{pending \|\| lan\.refused \|\| \(!lan\.enabled && lan\.homeNetwork\.kind !== 'wired'\)\}/);
+});
+
+test('every language has the same messages with the same placeholders', () => {
+  const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map((match) => match[1]).sort().join(',');
+  const english = JSON.parse(read('messages/en.json')).marketStore.devices as Record<string, string>;
+  assert.equal(english.usbHint, 'Plug in your device; you can pick it later.');
+  assert.equal(english.joinHome, 'Join your home network');
+  for (const locale of ['de', 'es', 'fr', 'ru']) {
+    const messages = JSON.parse(read(`messages/${locale}.json`)).marketStore.devices as Record<string, string>;
+    assert.deepEqual(Object.keys(messages).sort(), Object.keys(english).sort(), locale);
+    for (const [key, text] of Object.entries(english)) {
+      assert.equal(placeholders(messages[key]), placeholders(text), `${locale} ${key}`);
+      assert.notEqual(messages[key], text, `${locale} ${key} is not translated`);
+    }
+  }
+});
+
+test("home network refusals reach the screens as codes, shown in the owner's language, never Spine's text", async () => {
+  const { DeviceSettingsError, changeAppDevices } = await import('../src/lib/market/app-device-settings');
+  const { planAppDevices } = await import('../src/lib/market/app-devices');
+  const { installErrorCode, sensitivitySafeInstallError } = await import('../src/lib/market/install-tracker');
+  const spine = { kind: 'wireless' as const, detail: 'Spine English detail' };
+  const app = {
+    metadata: { id: 'home-assistant', name: 'Home Assistant' }, lan: { reason: 'Finds devices.', discovery: [] },
+    credentials: [{ label: 'Admin', username: 'admin', passwordSecret: 'admin_password' }], containers: [],
+  } as never;
+  for (const [parent, code] of [[spine, 'home-network-wireless'], [{ kind: 'none' as const, detail: 'Spine none' }, 'home-network-none'],
+    [{ kind: 'unknown' as const, detail: 'Spine unknown' }, 'home-network-unknown']] as const) {
+    // The install's refusal of an explicit switch: a code the install page shows; the CP's own English for the CLI.
+    const refused = await planAppDevices(app, { joinHomeNetwork: true }, { restoring: false, lanParent: async () => parent })
+      .then(() => assert.fail('expected a refusal'), (error: unknown) => error);
+    assert.equal(installErrorCode(refused), code);
+    assert.equal(installErrorCode(new Error('wrapped', { cause: refused })), code);
+    assert.doesNotMatch(sensitivitySafeInstallError(refused), /Spine/);
+    assert.match(sensitivitySafeInstallError(refused), /network/);
+    // A restore that cannot join warns in the CP's words too.
+    const restored = await planAppDevices(app, { joinHomeNetwork: true, restoredLanHwaddr: '10:66:6a:00:00:01' },
+      { restoring: true, lanParent: async () => parent });
+    assert.doesNotMatch(restored.warnings.join(' '), /Spine/);
+  }
+  assert.equal(installErrorCode(new Error('anything else')), undefined);
+
+  // The settings: DeviceSettingsError carries the code; the route answers it; the screens map it.
+  const meta = { appId: 'home-assistant', sourceId: 'official', lifecycleState: 'active',
+    containers: [{ name: 'app', containerName: 'home-assistant', type: 'oci', primary: true }] };
+  const deps = {
+    readMetadata: async () => meta, readManifest: async () => app, lanParent: async () => spine,
+  } as never;
+  const error = await changeAppDevices('home-assistant', { joinHomeNetwork: true }, deps).then(() => null, (failure: unknown) => failure);
+  assert.ok(error instanceof DeviceSettingsError);
+  assert.equal(error.code, 'home-network-wireless');
+  assert.doesNotMatch(error.message, /Spine/);
+  assert.match(read('src/app/api/apps/[name]/devices/route.ts'), /\{ error: error\.message, \.\.\.\(error\.code \? \{ code: error\.code \} : \{\}\) \}/);
+  const screens = read('src/components/market/app-devices.tsx');
+  assert.match(screens, /code === 'home-network-wireless'\) return t\('devices\.joinHomeWifi'\)/);
+  assert.match(screens, /code === 'home-network-none'\) return t\('devices\.joinHomeNoNetwork'\)/);
+  assert.match(screens, /code === 'home-network-refused'\) return t\('devices\.joinHomeRefused', \{ app \}\)/);
+  assert.match(screens, /code === 'home-network-unknown'\) return t\('devices\.joinHomeUnknown'\)/);
+  assert.match(screens, /options\.kind === 'unknown'\) return t\('devices\.joinHomeUnknown'\)/);
+  // The install dialog leaves an unknown network to the install, which reads it again (as while it is loading).
+  assert.match(read('src/components/market/install-dialog.tsx'), /const homeNetworkKind = hostDevices\.homeNetwork === 'unknown' \? null : hostDevices\.homeNetwork;/);
+  assert.match(screens, /throw new Error\(homeNetworkError\(payload\.code, appName\) \?\? /);
+  assert.match(read('src/app/market/[appId]/page.tsx'), /homeNetworkError\(event\.code, app\.name\)/);
+  assert.match(read('src/components/market/install-from-url-dialog.tsx'), /homeNetworkError\(event\.code, preview\?\.name \?\? ''\)/);
+  for (const route of ['src/app/api/market/install/route.ts', 'src/app/api/market/install-url/route.ts']) {
+    assert.match(read(route), /\.\.\.\(installErrorCode\(err\) \? \{ code: installErrorCode\(err\) \} : \{\}\)/);
+  }
+});
+
+test('a box that could not tell its network is "unknown", never "no cable"', async () => {
+  const { readLanParent, homeNetworkUnavailable } = await import('../src/lib/market/home-network');
+  const unknown = { kind: 'unknown', detail: 'The box could not tell which network it is on; try again in a moment.' };
+  // Spine restarting (a core update), a socket error, a wired answer with no usable interface, an odd answer.
+  assert.deepEqual(await readLanParent(async () => { throw new Error('ECONNREFUSED'); }), unknown);
+  assert.deepEqual(await readLanParent(async () => ({ kind: 'wired', interface: 'x; rm -rf /' })), unknown);
+  assert.deepEqual(await readLanParent(async () => ({ kind: 'wired' })), unknown);
+  assert.deepEqual(await readLanParent(async () => ({ kind: 'unknown', detail: 'Spine words' })), unknown);
+  assert.deepEqual(await readLanParent(async () => null), unknown);
+  // Spine's own "none" (no default route through a network card) stays "no cable".
+  assert.equal((await readLanParent(async () => ({ kind: 'none', detail: 'The box has no default route.' }))).kind, 'none');
+  assert.equal(homeNetworkUnavailable({ kind: 'unknown' }).code, 'home-network-unknown');
+  assert.equal(homeNetworkUnavailable({ kind: 'none' }).code, 'home-network-none');
+  assert.match(homeNetworkUnavailable({ kind: 'unknown' }).message, /try again in a moment/);
+});

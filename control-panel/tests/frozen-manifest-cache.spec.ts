@@ -16,14 +16,14 @@ class AppUpdatePreflightError extends Error {
 
 function loadModule(file: string, mocks: Record<string, unknown>) {
   const exports: Record<string, any> = {};
-  const module = { exports };
+  const mod = { exports };
   vm.runInNewContext(ts.transpileModule(readFileSync(path.join(root, 'src', file), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
-  }).outputText, { exports, module, console, structuredClone, require(name: string) {
+  }).outputText, { exports, module: mod, console, structuredClone, require(name: string) {
     if (name in mocks) return mocks[name];
     return require(name);
   } });
-  return module.exports;
+  return mod.exports;
 }
 
 test('a native app whose release changed under the same listing digest is read again, not refused', async () => {

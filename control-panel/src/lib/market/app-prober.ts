@@ -1,12 +1,14 @@
 import { getAllInstalledApps, updateHealthProbeState, updateHealthStatus } from './installed-apps';
 import { readInstallMetadata } from './metadata';
 import { getContainerIP } from '@/lib/infrastructure/oci-deployer';
+import { tcpAccepts } from './health';
 import { incusRequest, execShell } from '@/lib/incus/server';
 import { observeIssue, resolveIssue } from '@/lib/health/issues';
 import type { InstallMetadata } from './types';
 import { isContainerMaintenanceActive } from '@/lib/maintenance/container-maintenance';
 import { inspectAppStorage } from './storage';
 import { isAppHeld, isAppHeldByCaller, isAppUpdateReserved } from './update-admission';
+import { isIntendedRestart } from '@/lib/apps/intended-restarts';
 import { appReconciler, shouldSuppressAppRecovery } from '@/lib/apps/app-reconciler';
 
 export { shouldSuppressAppRecovery };
@@ -90,9 +92,13 @@ function heldByAnother(appId: string): boolean {
   return isAppHeld(appId) && !isAppHeldByCaller(appId);
 }
 
-/** The app was taken while its probe ran: what the probe saw says nothing about its health. */
+/**
+ * The app was taken while its probe ran, or restarts because its setup file asked for it: what the probe saw says
+ * nothing about its health.
+ */
 function takenMeanwhile(appId: string, containers: string[]): boolean {
-  return heldByAnother(appId) || isAppUpdateReserved(appId) || containers.some(name => isContainerMaintenanceActive(name));
+  return heldByAnother(appId) || isAppUpdateReserved(appId) || isIntendedRestart(appId)
+    || containers.some(name => isContainerMaintenanceActive(name));
 }
 
 async function publishIntentionallyStopped(appId: string): Promise<AppProbeResult> {
@@ -158,7 +164,11 @@ async function probeOne(appId: string, meta: InstallMetadata | null, persistedSt
 
   // A passing HTTP check proves the service runs, so the service is asked (an exec into the container) only when the
   // app has no HTTP check or the check fails. The outcome order is unchanged: L2, then a dependency, then L3.
-  const l3 = healthcheck !== false ? await probeHTTP(containerName, healthcheck, primary.port) : null;
+  // An app with no web address (no `port`) is asked over TCP (its `health.tcp`), or only whether it runs (UDP only).
+  const l3 = healthcheck === false ? null
+    : healthcheck?.type === 'tcp' ? await probeTCP(containerName, healthcheck)
+      : meta.noWebAddress ? null
+        : await probeHTTP(containerName, healthcheck, primary.port);
   const service = primary.service || primary.systemdService || metaAny.serviceName || inferServiceName(primary, containerName);
   if (service && !l3?.ok) {
     const active = await isServiceActive(containerName, service);
@@ -329,13 +339,22 @@ async function probeHTTP(containerName: string, healthcheck: any, fallbackPort?:
   try {
     const res = await fetch(`http://${ip}:${port}${path}`, { signal: AbortSignal.timeout(timeoutMs) });
     // Only the status counts: let the body go, or the idle connection ends later under a paused body and Node's HTTP
-    // client throws an uncaught assertion (`assert(!this.paused)`), as waitForAppHealth did (YE-213).
+    // client throws an uncaught assertion (`assert(!this.paused)`), as waitForAppHealth did.
     await res.body?.cancel().catch(() => undefined);
     if (res.ok || res.status === 401 || res.status === 403) return { ok: true, detail: `HTTP ${res.status}` };
     return { ok: false, detail: `HTTP ${res.status} from ${path}` };
   } catch (err) {
     return { ok: false, detail: err instanceof Error ? err.message : String(err) };
   }
+}
+
+async function probeTCP(containerName: string, healthcheck: { port?: unknown; timeout?: unknown }): Promise<{ ok: boolean; detail: string }> {
+  const ip = await getContainerIP(containerName);
+  if (!ip) return { ok: false, detail: 'container has no IP address' };
+  const port = Number(healthcheck.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, detail: 'the TCP health check names no port' };
+  const ok = await tcpAccepts(ip, port, Math.min(Number(healthcheck.timeout) || 5000, 5000));
+  return ok ? { ok: true, detail: `TCP ${port} accepts` } : { ok: false, detail: `TCP ${port} does not accept connections` };
 }
 
 async function logExcerpt(containerName: string): Promise<string> {

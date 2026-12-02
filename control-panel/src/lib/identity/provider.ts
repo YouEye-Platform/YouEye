@@ -1,5 +1,6 @@
 import { randomBytes } from 'crypto';
 import { getIdentityConfig } from './config';
+import { effectiveIdentityName } from './name';
 import {
   createIdentityUser,
   deleteIdentityUser,
@@ -110,9 +111,7 @@ export async function getIdentityProviderConfig(): Promise<IdentityProviderConfi
   const identitySettings = raw.identity && typeof raw.identity === 'object'
     ? raw.identity as Record<string, unknown>
     : {};
-  const configuredName = typeof identitySettings.name === 'string' && identitySettings.name.trim()
-    ? identitySettings.name.trim()
-    : `${raw.site_name || 'YouEye'} ID`;
+  const configuredName = effectiveIdentityName(identitySettings.name, raw.site_name);
   return {
     provider,
     externalUrl: config.externalUrl,

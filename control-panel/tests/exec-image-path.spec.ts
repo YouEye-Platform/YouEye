@@ -1,4 +1,4 @@
-// YE-221: Incus looks an exec's command up through the exec's PATH, which is the image's own for an OCI container
+// Incus looks an exec's command up through the exec's PATH, which is the image's own for an OCI container
 // unless the request sets one. A bare `sh` (or `chmod`) in an image whose PATH lacks /bin answered 127 although the
 // image has a shell, and a Nix image keeps `sh` outside /bin. Execs now pass the image's PATH followed by the standard
 // directories. A fake Incus runs each exec here, finding the command through the request's PATH as Incus 7.0.1 does
@@ -15,7 +15,10 @@ import test from 'node:test';
 type Image = 'path-without-bin' | 'nix' | 'no-shell';
 const STANDARD = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 
-async function withFakeIncus(image: Image, run: (execs: Array<{ command: string[]; path: string }>) => Promise<void>) {
+async function withFakeIncus(image: Image, run: (execs: Array<{ command: string[]; path: string }>, reads: string[]) => Promise<void>) {
+  // Each fake is a new image under the same name: nothing kept from the one before (the PATH is kept 60 s).
+  (await import('../src/lib/incus/server')).forgetExecPath();
+  const reads: string[] = [];
   const directory = await mkdtemp(join(tmpdir(), 'exec-image-path-'));
   const socket = join(directory, 'incus.sock');
   // The Nix-like image keeps its shell in a store directory and has no /bin/sh.
@@ -30,8 +33,13 @@ async function withFakeIncus(image: Image, run: (execs: Array<{ command: string[
     response.setHeader('content-type', 'application/json');
     if (request.method === 'GET') {
       assert.equal(request.url, '/1.0/instances/app-fixture');
+      reads.push(request.url!);
       response.end(JSON.stringify({ type: 'sync', status_code: 200,
         metadata: { name: 'app-fixture', expanded_config: { 'environment.PATH': imagePath } } }));
+      return;
+    }
+    if (request.method === 'POST' && request.url === '/1.0/instances/app-fixture/rebuild') {
+      response.end(JSON.stringify({ type: 'sync', status_code: 200, metadata: {} }));
       return;
     }
     assert.match(request.url!, /^\/1\.0\/instances\/app-fixture\/exec$/);
@@ -54,7 +62,7 @@ async function withFakeIncus(image: Image, run: (execs: Array<{ command: string[
   process.env.INCUS_SOCKET = socket;
   delete process.env.INCUS_HTTPS_URL;
   try {
-    await run(execs);
+    await run(execs, reads);
   } finally {
     if (oldSocket === undefined) delete process.env.INCUS_SOCKET; else process.env.INCUS_SOCKET = oldSocket;
     if (oldHttps === undefined) delete process.env.INCUS_HTTPS_URL; else process.env.INCUS_HTTPS_URL = oldHttps;
@@ -141,7 +149,8 @@ test('an image without sh is still shell-less, and its files: take the host-side
 });
 
 test('the standard directories an image already lists are not repeated', async () => {
-  const { imageExecPath } = await import('../src/lib/incus/server');
+  const { imageExecPath, forgetExecPath } = await import('../src/lib/incus/server');
+  forgetExecPath();
   const directory = await mkdtemp(join(tmpdir(), 'exec-image-path-dedupe-'));
   const socket = join(directory, 'incus.sock');
   const server = http.createServer((_request, response) => {
@@ -158,5 +167,41 @@ test('the standard directories an image already lists are not repeated', async (
     if (oldSocket === undefined) delete process.env.INCUS_SOCKET; else process.env.INCUS_SOCKET = oldSocket;
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+// Every exec read the instance first for its PATH, the 30-try readiness loop and the health monitor included.
+test('the exec PATH is read once per instance for 60 s, and again after a rebuild', async () => {
+  await withFakeIncus('path-without-bin', async (execs, reads) => {
+    const { execShell, imageExecPath, EXEC_PATH_TTL_MS } = await import('../src/lib/incus/server');
+    for (let i = 0; i < 30; i++) await execShell('app-fixture', 'true');
+    await Promise.all(Array.from({ length: 5 }, () => execShell('app-fixture', 'true')));
+    assert.equal(execs.length, 35);
+    assert.ok(execs.every(({ path }) => path === `/opt/app/bin:${STANDARD}`));
+    assert.equal(reads.length, 1, '35 execs, one instance read');
+
+    const { rebuildContainer } = await import('../src/lib/incus/snapshot');
+    await rebuildContainer('app-fixture', 'docker.io/library/example:2');
+    await execShell('app-fixture', 'true');
+    assert.equal(reads.length, 2, 'the rebuild drops it');
+
+    const later = Date.now() + EXEC_PATH_TTL_MS;
+    assert.equal(await imageExecPath('app-fixture', () => later), `/opt/app/bin:${STANDARD}`);
+    assert.equal(reads.length, 3, 'read again after 60 s');
+  });
+});
+
+test('which Incus requests change an instance for the exec PATH', async () => {
+  const { instanceChangedBy } = await import('../src/lib/incus/server');
+  assert.equal(instanceChangedBy('POST', '/1.0/instances', { name: 'app-notes' }), 'app-notes');
+  assert.equal(instanceChangedBy('POST', '/1.0/instances', {}), null);
+  assert.equal(instanceChangedBy('DELETE', '/1.0/instances/app-notes'), 'app-notes');
+  assert.equal(instanceChangedBy('PATCH', '/1.0/instances/app-notes?project=default'), 'app-notes');
+  assert.equal(instanceChangedBy('PUT', '/1.0/instances/app%2Dnotes'), 'app-notes');
+  assert.equal(instanceChangedBy('POST', '/1.0/instances/app-notes'), 'app-notes', 'a rename');
+  assert.equal(instanceChangedBy('POST', '/1.0/instances/app-notes/rebuild', {}), 'app-notes');
+  for (const [method, path] of [['GET', '/1.0/instances/app-notes'], ['POST', '/1.0/instances/app-notes/exec'],
+    ['PUT', '/1.0/instances/app-notes/state'], ['POST', '/1.0/instances/app-notes/files?path=/x'], ['GET', '/1.0/instances']]) {
+    assert.equal(instanceChangedBy(method, path), undefined, `${method} ${path}`);
   }
 });

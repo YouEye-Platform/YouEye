@@ -1,4 +1,4 @@
-// Every message key the source uses must exist in every catalogue (YE-163). A key that no catalogue has renders as
+// Every message key the source uses must exist in every catalogue. A key that no catalogue has renders as
 // its raw id ("interface.m1b0ec1954eec"), and next-intl only logs that at run time, so the build checks it.
 //
 // Two ways a key is found:

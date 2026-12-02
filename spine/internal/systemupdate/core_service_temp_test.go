@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// YE-42: a core state write cut short removes its temp, and a temp an earlier attempt left is written again instead of
+// A core state write cut short removes its temp, and a temp an earlier attempt left is written again instead of
 // refused ("interrupted core state differs; paired recovery required" needed a person before).
 
 func coreStateDir(t *testing.T) (string, *os.File) {

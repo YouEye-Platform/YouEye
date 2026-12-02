@@ -39,9 +39,46 @@ export interface Bridge {
   activatedAt?: string;
   /**
    * The connection is recorded active but its wiring was undone: an uninstall ran its `remove:` steps and then did
-   * not complete (YE-209). The app's next start runs the connect file again and clears it.
+   * not complete, or its connect file could not run because one of its apps was stopped when it was
+   * approved (`wiringDeferred`). The app's next start runs the connect file again and clears it.
    */
   rewirePending?: boolean;
+  /**
+   * With `rewirePending`: the connect file never ran (an app was stopped at the approval), so the re-wiring
+   * runs it whole, as activation does: outside the apps' locks, within the file's own limits, not 20 s.
+   */
+  wiringDeferred?: boolean;
+  /**
+   * How the consumer's connect file went the last time it ran for this connection: an activation, Try
+   * again, or the re-wiring after an app start. A failure keeps the connection active and says which step failed and
+   * why (redacted). Absent: not known (a record from before, a connection without a connect file, or one whose
+   * wiring waits for a stopped app).
+   */
+  lastWiring?: LastWiring;
+}
+
+export interface LastWiring {
+  state: 'ok' | 'failed';
+  /** When the run ended (ISO 8601). */
+  at: string;
+  /**
+   * When the run started (ISO 8601): of two runs that overlap, the one that started later is kept, whichever ends
+   * first (`recordWiring`).
+   */
+  startedAt?: string;
+  /** With `failed`: the step that failed (`<file> step <n> (<kind>)`), when one did. */
+  step?: string;
+  /** With `failed`: why, one line, redacted (`wire-runner.ts`). */
+  reason?: string;
+}
+
+/** A stored `lastWiring` this release can show; anything else is dropped on read, never a reason to refuse the store. */
+function validLastWiring(value: unknown): value is LastWiring {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const wiring = value as Partial<LastWiring>;
+  const text = (field: unknown, max: number) => field === undefined || (typeof field === 'string' && field.length <= max);
+  return (wiring.state === 'ok' || wiring.state === 'failed') && typeof wiring.at === 'string' && wiring.at.length <= 64
+    && text(wiring.startedAt, 64) && text(wiring.step, 512) && text(wiring.reason, 4096);
 }
 
 async function ensureDir(): Promise<void> {
@@ -66,7 +103,8 @@ function validateBridge(value: unknown, index: number): Bridge {
     || typeof bridge.approved !== 'boolean' || typeof bridge.active !== 'boolean'
     || !Array.isArray(bridge.envMappings) || typeof bridge.approvedBy !== 'string'
     || typeof bridge.approvedAt !== 'string'
-    || (bridge.rewirePending !== undefined && typeof bridge.rewirePending !== 'boolean')) {
+    || (bridge.rewirePending !== undefined && typeof bridge.rewirePending !== 'boolean')
+    || (bridge.wiringDeferred !== undefined && typeof bridge.wiringDeferred !== 'boolean')) {
     throw new Error(`Bridge record ${index} is invalid`);
   }
   for (const mapping of bridge.envMappings) {
@@ -77,6 +115,11 @@ function validateBridge(value: unknown, index: number): Bridge {
         && (typeof mapping.resolved !== 'string' || /[\r\n\0]/.test(mapping.resolved)))) {
       throw new Error(`Bridge record ${index} contains an invalid environment mapping`);
     }
+  }
+  if (bridge.lastWiring !== undefined && !validLastWiring(bridge.lastWiring)) {
+    const rest = { ...bridge };
+    delete rest.lastWiring;
+    return rest as Bridge;
   }
   return bridge as Bridge;
 }
@@ -140,6 +183,27 @@ export async function updateBridge(id: string, updates: Partial<Bridge>): Promis
     const bridges = await loadBridges();
     const idx = bridges.findIndex(b => b.id === id);
     if (idx < 0) return null;
+    const updated = { ...bridges[idx], ...updates };
+    validateBridge(updated, idx);
+    bridges[idx] = updated;
+    await saveBridges(bridges);
+    return updated;
+  }, { waitMs: 30_000 });
+}
+
+/**
+ * Compare and update under the store's lock: `decide` sees the record as stored and returns the updates, or null to
+ * leave it as it is. Returns the updated record, or null when the record is gone or nothing was written.
+ */
+export async function updateBridgeIf(
+  id: string, decide: (current: Bridge) => Partial<Bridge> | null,
+): Promise<Bridge | null> {
+  return withAppNetworkOperationLock('bridge-store', 'bridge-update', async () => {
+    const bridges = await loadBridges();
+    const idx = bridges.findIndex(b => b.id === id);
+    if (idx < 0) return null;
+    const updates = decide(bridges[idx]);
+    if (!updates) return null;
     const updated = { ...bridges[idx], ...updates };
     validateBridge(updated, idx);
     bridges[idx] = updated;

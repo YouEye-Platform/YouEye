@@ -53,11 +53,11 @@ function transport(script: Scripted) {
       return request;
     },
   };
-  const module = load('src/lib/market/url-app.ts', {
+  const mod = load('src/lib/market/url-app.ts', {
     'node:https': https, 'node:net': nodeRequire('node:net'), 'node:dns/promises': {},
     './constants': { CONTAINER_DOMAIN: 'youeye' }, './app-format/compile': {}, './app-format/parse': { MAX_DOCUMENT_BYTES: 1024 * 1024 },
   });
-  const get = (extra: Record<string, unknown> = {}) => module.pinnedHttpsRequest(new URL('https://markets.example.org/m/market.json'),
+  const get = (extra: Record<string, unknown> = {}) => mod.pinnedHttpsRequest(new URL('https://markets.example.org/m/market.json'),
     { address: '93.184.216.34', family: 4 }, {
       headers: { 'User-Agent': 'test' }, maxBytes: 1000, timeoutMs: 5000,
       messages: { tooLarge: 'too large', timeout: 'timed out', failed: 'failed' }, ...extra,

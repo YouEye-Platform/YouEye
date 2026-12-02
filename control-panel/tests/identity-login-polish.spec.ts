@@ -67,15 +67,17 @@ test('identity login derives app context from OAuth client or return host', () =
   assert.match(route, /getClient\(clientId\)/);
   assert.match(route, /appNameFromClientId/);
   assert.match(route, /appNameFromHost/);
-  assert.match(route, /Continue to \$\{appName\}/);
+  // "Continue to {app}", in the box's language (tests/identity-login-language.spec.ts renders it).
+  assert.match(route, /t\('mce12989b81e1', \{ app: appName \}\)/);
 });
 
-test('identity login button morphs to continuing state on submit', () => {
+test('identity login button morphs to continuing state on submit, once', () => {
   const route = read('src/app/identity/login/route.ts');
 
-  assert.match(route, /data-loading-text="Continuing\.\.\."/);
-  assert.match(route, /button\.textContent = button\.dataset\.loadingText/);
-  assert.match(route, /button\.setAttribute\('disabled', 'true'\)/);
+  assert.match(route, /data-pending-text="\$\{escapeHtml\(t\('mcb9ddf09e470'\)\)\}"/);
+  // The shared submit-once script (tests/identity-submit-once.spec.ts) disables the button and cancels a second submit.
+  assert.match(route, /<script>\$\{submitOnceScript\('login-form'\)\}<\/script>/);
+  assert.match(route, /<form method="post" id="login-form">/);
 });
 
 test('identity login keeps technical context out of primary copy', () => {

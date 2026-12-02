@@ -2,7 +2,8 @@
  * Bridge Management API — Single Bridge
  *
  * GET    /api/bridges/:bridgeId — get bridge details
- * PATCH  /api/bridges/:bridgeId — update bridge (toggle direction, activate/deactivate)
+ * PATCH  /api/bridges/:bridgeId — activate or deactivate ({ action }); a direction is no longer changed.
+ *        Activate answers `wiring`: how the connect file went in that run.
  * DELETE /api/bridges/:bridgeId — delete bridge
  */
 
@@ -12,7 +13,6 @@ import {
   activateBridge,
   deactivateBridge,
   deleteBridge,
-  setBridgeDirection,
 } from '@/lib/bridges/manager';
 import { getBridge } from '@/lib/bridges/store';
 import { suggestAgainAfterDisconnect } from '@/lib/bridges/suggestions';
@@ -45,23 +45,15 @@ export async function PATCH(
     const body = await request.json();
 
     if (body.action === 'activate') {
-      const bridge = await activateBridge(bridgeId);
+      // Still 200 when the connect file failed: the connection is active. `wiring` says how its setup went in this
+      // run (`ok`, `failed` with the step and reason, or `waiting-start` for a stopped app).
+      const { bridge, wiring } = await activateBridge(bridgeId);
       if (!bridge) return NextResponse.json({ error: 'not found' }, { status: 404 });
-      return NextResponse.json({ bridge });
+      return NextResponse.json({ bridge, ...(wiring ? { wiring } : {}) });
     }
 
     if (body.action === 'deactivate') {
       const bridge = await deactivateBridge(bridgeId);
-      if (!bridge) return NextResponse.json({ error: 'not found' }, { status: 404 });
-      return NextResponse.json({ bridge });
-    }
-
-    if (body.direction) {
-      if (body.direction !== 'one-way' && body.direction !== 'both-ways') {
-        return NextResponse.json({ error: 'invalid direction' }, { status: 400 });
-      }
-      // Through the manager: an active connection's reverse grant and both UI rows follow the new direction.
-      const bridge = await setBridgeDirection(bridgeId, body.direction);
       if (!bridge) return NextResponse.json({ error: 'not found' }, { status: 404 });
       return NextResponse.json({ bridge });
     }
@@ -84,7 +76,7 @@ export async function DELETE(
     if (!deleted) {
       return NextResponse.json({ error: 'not found' }, { status: 404 });
     }
-    // The connection can be approved again from the app's page (YE-227); the disconnect stands if this fails.
+    // The connection can be approved again from the app's page; the disconnect stands if this fails.
     let suggested = false;
     if (bridge) {
       try {

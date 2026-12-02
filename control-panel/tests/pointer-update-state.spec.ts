@@ -22,7 +22,7 @@ test('Pointer updates are ordered by line and sequence, never by release name', 
   assert.equal(pointerUpdateState(installed, candidate('0.6.2-dev.1', 150)).hasUpdate, true);
   assert.equal(pointerUpdateState(installed, candidate('0.6.1-beta.9', 199)).behind, true);
 
-  // The same build is no update under its own name or another (YE-139): the installed name stays.
+  // The same build is no update under its own name or another: the installed name stays.
   assert.equal(pointerUpdateState(installed, candidate('0.6.1-dev.2', 200)).hasUpdate, false);
   const renamed = pointerUpdateState(installedAt('0.6.1-alpha.1', 200), candidate('0.6.1-beta.1', 200));
   assert.equal(renamed.hasUpdate, false);
@@ -32,7 +32,7 @@ test('Pointer updates are ordered by line and sequence, never by release name', 
   // Nothing on the channel; nothing installed yet; an install without a recorded release.
   assert.deepEqual(pointerUpdateState(installed, undefined), { appId: 'pointer', installedVersion: '0.6.1-dev.2', latestVersion: undefined, hasUpdate: false });
   assert.equal(pointerUpdateState(undefined, candidate('0.6.1-dev.1', 100)).hasUpdate, true);
-  // An install without a recorded release is never offered a build it can't order (YE-141): dev.1 could be older.
+  // An install without a recorded release is never offered a build it can't order: dev.1 could be older.
   assert.equal(pointerUpdateState({ version: '0.6.1-dev.9' }, candidate('0.6.1-dev.1', 100)).hasUpdate, false);
   assert.equal(pointerUpdateState({ version: '0.6.1-dev.9' }, candidate('0.6.1-dev.1', 100)).behind, undefined);
   // ... an older line is behind, a newer line is an update, and the same line published after the record was written is.
@@ -45,7 +45,7 @@ test('Pointer updates are ordered by line and sequence, never by release name', 
   const samePackage = pointerUpdateState({ version: '0.6.1', artifactSHA256: pkg }, { ...candidate('0.6.1-alpha.1', 100), artifactSHA256: pkg });
   assert.equal(samePackage.hasUpdate, false);
   assert.equal(samePackage.behind, undefined);
-  // Another package in the same line with nothing that orders it is not offered (YE-141).
+  // Another package in the same line with nothing that orders it is not offered.
   assert.equal(pointerUpdateState({ version: '0.6.1', artifactSHA256: pkg }, { ...candidate('0.6.1-alpha.1', 100), artifactSHA256: 'd'.repeat(64) }).hasUpdate, false);
 });
 

@@ -93,7 +93,7 @@ export interface InstalledApp {
    * - `source-not-accepted`: the owner has not accepted the app's custom market.
    * - `requires-newer-youeye`: the market's version of the app needs a newer YouEye than this box runs.
    */
-  /** `not-in-market`: a native app installed from the channel (before 0.6.20) whose market does not list it (YE-142). */
+  /** `not-in-market`: a native app installed from the channel (before 0.6.20) whose market does not list it. */
   updateBlocked?: { code: 'source-changed' | 'source-unavailable' | 'source-not-accepted' | 'requires-newer-youeye' | 'not-in-market'; message: string } | null;
   migrationsRequired?: number;
   migrationGates?: Array<{
@@ -415,7 +415,7 @@ async function fetchUrlAppManifest(sourceId: string): Promise<AppManifest | null
  */
 export async function checkForUpdates(): Promise<InstalledApp[]> {
   // Native apps take their market's manifest first when it pins the package they run: those installed from the channel
-  // before 0.6.20 move to their market (YE-142), the others take a new manifest of the same package (YE-194). Metadata
+  // before 0.6.20 move to their market, the others take a new manifest of the same package. Metadata
   // only.
   try {
     const { adoptNativeMarketManifests } = await import('./updater');
@@ -514,7 +514,7 @@ export async function checkForUpdates(): Promise<InstalledApp[]> {
       app.catalogKey = `${resolvedCatalog.source.id}:app:${app.appId}`;
     }
 
-    // Every app updates from its market by version; for a native app's same package, the manifest decides (YE-194).
+    // Every app updates from its market by version; for a native app's same package, the manifest decides.
     const availability = projectUpdateAvailability({
       routing,
       installedVersion: app.installedVersion,

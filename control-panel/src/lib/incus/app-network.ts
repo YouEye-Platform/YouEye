@@ -26,12 +26,20 @@ import {
   caddyAppNICIsActive,
   caddyAppNICReleaseScript,
   planCaddyAppNIC,
+  stopConnectionDhcpClients,
   CADDY_APP_ACL,
   CADDY_APP_ACL_DESCRIPTION,
   CADDY_APP_ACL_INGRESS,
   type CaddyInstanceState,
 } from './app-network-caddy-nic';
-import { connectionInterface, integrationAclName } from './connection-nic';
+import {
+  CADDY_CONTAINER,
+  CONNECTION_DNS_OPTION,
+  connectionDnsConfig,
+  connectionDnsLine,
+  connectionInterface,
+  integrationAclName,
+} from './connection-nic';
 import { stopContainerOrForce, stopTimeoutSec } from './snapshot';
 import { readFile } from 'fs/promises';
 import { randomUUID } from 'crypto';
@@ -689,22 +697,85 @@ export function appIdentityDnsConfig(current: string | undefined, gateway: strin
   return next.join('\n');
 }
 
-async function reconcileAppIdentityDns(network: IncusNetwork, lease: AppNetworkLease): Promise<void> {
-  assertOwnedNetworkMatchesLease(network, lease);
-  const next = appIdentityDnsConfig(network.config?.['raw.dnsmasq'], lease.gateway);
-  if (next === null) return;
-  const patched = await incusRequest('PATCH', `/1.0/networks/${lease.bridgeName}`, {
-    config: { 'raw.dnsmasq': next },
-  }, { timeout: NETWORK_OBJECT_TIMEOUT_MS });
-  await waitForIncusOperation(patched, `Add ID DNS on ${lease.bridgeName}`);
-  const readBack = assertIncusSuccess(
-    await incusRequest<IncusNetwork>('GET', `/1.0/networks/${lease.bridgeName}`),
-    `Read ID DNS on ${lease.bridgeName}`,
-  );
-  assertOwnedNetworkMatchesLease(readBack, lease);
-  if (readBack.config?.['raw.dnsmasq'] !== next) {
-    throw new AppNetworkStateError(`App bridge ${lease.bridgeName} ID DNS read-back mismatch`);
+/**
+ * This process's raw.dnsmasq writes, one at a time per bridge (each reads, changes, writes and reads back). One queue
+ * per process, on `globalThis`: Next.js can load this module more than once (instrumentation and each route
+ * bundle), and two module-local queues let two writers on one bridge drop each other's line.
+ */
+const bridgeDnsWritesKey = Symbol.for('youeye.bridge-dns-writes');
+const bridgeDnsWritesGlobal = globalThis as typeof globalThis & { [bridgeDnsWritesKey]?: Map<string, Promise<unknown>> };
+const bridgeDnsWrites = bridgeDnsWritesGlobal[bridgeDnsWritesKey] ??= new Map<string, Promise<unknown>>();
+
+async function withBridgeDnsLock<T>(bridgeName: string, work: () => Promise<T>): Promise<T> {
+  const run = (bridgeDnsWrites.get(bridgeName) ?? Promise.resolve()).catch(() => undefined).then(work);
+  const tail = run.catch(() => undefined);
+  bridgeDnsWrites.set(bridgeName, tail);
+  try {
+    return await run;
+  } finally {
+    if (bridgeDnsWrites.get(bridgeName) === tail) bridgeDnsWrites.delete(bridgeName);
   }
+}
+
+/**
+ * Change a proved, owned app bridge's raw.dnsmasq (`change` returns null for no change). A `known` snapshot that needs
+ * no change costs no request; otherwise the bridge is read again under the lock, so writes of this process never lose
+ * each other's lines. Incus restarts the bridge's dnsmasq on a change (leases are kept). Returns true when it wrote.
+ */
+async function updateAppBridgeDns(
+  lease: AppNetworkLease,
+  change: (current: string | undefined) => string | null,
+  what: string,
+  known?: IncusNetwork,
+): Promise<boolean> {
+  if (known) {
+    assertOwnedNetworkMatchesLease(known, lease);
+    if (change(known.config?.['raw.dnsmasq']) === null) return false;
+  }
+  return withBridgeDnsLock(lease.bridgeName, async () => {
+    const read = async (label: string) => {
+      const network = assertIncusSuccess(
+        await incusRequest<IncusNetwork>('GET', `/1.0/networks/${lease.bridgeName}`, undefined, { timeout: NETWORK_OBJECT_TIMEOUT_MS }),
+        `${label} ${what} on ${lease.bridgeName}`,
+      );
+      assertOwnedNetworkMatchesLease(network, lease);
+      return network.config?.['raw.dnsmasq'];
+    };
+    const next = change(await read('Read'));
+    if (next === null) return false;
+    const patched = await incusRequest('PATCH', `/1.0/networks/${lease.bridgeName}`, {
+      config: { 'raw.dnsmasq': next },
+    }, { timeout: NETWORK_OBJECT_TIMEOUT_MS });
+    await waitForIncusOperation(patched, `${what} on ${lease.bridgeName}`);
+    if (await read('Read back') !== next) {
+      throw new AppNetworkStateError(`App bridge ${lease.bridgeName} DNS read-back mismatch (${what})`);
+    }
+    return true;
+  });
+}
+
+/** The ID host and Caddy's DNS rule (see `connectionDnsConfig`) on an app bridge that predates either. */
+async function reconcileAppBridgeDns(network: IncusNetwork, lease: AppNetworkLease): Promise<void> {
+  await updateAppBridgeDns(lease, (current) => {
+    const identity = appIdentityDnsConfig(current, lease.gateway);
+    return connectionDnsConfig(identity ?? current, { add: [CADDY_CONTAINER] }) ?? identity;
+  }, 'App network DNS', network);
+}
+
+/**
+ * Make `targetAppId`'s network hand out (`withheld` false) or withhold (true) its DNS server to the consumer of a
+ * connection to it (`connectionDnsConfig`). Withholding needs the target's active lease; without one there is
+ * no network to change, and nothing is done. Returns true when the bridge changed.
+ */
+async function setConnectionDns(consumerContainer: string, targetAppId: string, withheld: boolean): Promise<boolean> {
+  const lease = await readRecordedAppNetworkLease(targetAppId);
+  if (!lease || (withheld && lease.state !== 'active')) return false;
+  const change = withheld ? { add: [consumerContainer] } : { remove: [consumerContainer] };
+  return updateAppBridgeDns(
+    lease,
+    (current) => connectionDnsConfig(current, change),
+    `${withheld ? 'Withhold' : 'Hand out'} DNS ${withheld ? 'from' : 'to'} ${consumerContainer}`,
+  );
 }
 
 /** Check if a bridge exists. */
@@ -777,8 +848,10 @@ export async function createAppNetwork(
   // app networks so per-app DNS policy and local rewrites are always applied.
   // Keep the app's OIDC issuer stable when IPAM reallocates its bridge. The
   // local dnsmasq answers this name before forwarding other names to Pi-hole.
+  // Caddy, on every app network, gets no DNS server from it (`connectionDnsConfig`).
   config['raw.dnsmasq'] = `server=${piholeIP}`;
   config['raw.dnsmasq'] += `\naddress=/id.youeye/${lease.gateway}\nlocal=/id.youeye/`;
+  config['raw.dnsmasq'] += `\n${connectionDnsLine(CADDY_CONTAINER)}\n${CONNECTION_DNS_OPTION}`;
 
   try {
     if (!(await bridgeExists(lease.bridgeName))) {
@@ -899,7 +972,7 @@ export async function markAppNetworkActive(appId: string): Promise<AppNetworkLea
 
 /**
  * A removal's requested mode, kept in its lease's failure stage (`<stage>-keep-data` / `<stage>-delete-data`), so the
- * pass that finishes it keeps or deletes the data as the user asked (YE-222 review). No new field: the stage is a
+ * pass that finishes it keeps or deletes the data as the user asked. No new field: the stage is a
  * free string. A stage without a mode (written before, or by another path) finishes nothing on its own.
  */
 export function removalStage(stage: string, keepData: boolean): string {
@@ -913,42 +986,142 @@ export function removalModeOf(stage: string | undefined): 'keep-data' | 'delete-
 }
 
 /**
- * The stage a failed attempt's end mark writes: never a keep-data mode turned into delete-data (YE-222). A keep
+ * The stage a failed attempt's end mark writes: never a keep-data mode turned into delete-data. A keep
  * request recorded meanwhile (also one refused because the app was busy) is newer than the failing delete attempt;
  * only an admitted delete request's own start (recordRemovalMode, under the lock) turns keep into delete. A keep
- * request made while the lease was still active (a first attempt running) finds nothing to record on: it records
- * again once admitted (uninstallAppSteps, cleanupAppByScan), and until then the reconcile pass leaves the removal to
- * it (isRemovalRequested).
+ * request made while the lease was still active (a first attempt running) is kept as `keepRequestedAt`, which the
+ * end mark turns into keep-data (markAppNetworkCleanupPending).
  */
 export function nextRemovalStage(existing: string | undefined, incoming: string): string {
   return removalModeOf(incoming) === 'delete-data' && removalModeOf(existing) === 'keep-data' ? existing! : incoming;
 }
 
+/** Whether a keep-data request is on this lease from `since` on (ms): its mode, or a keep asked while it was active. */
+function keepRecordedSince(lease: AppNetworkLease, since: number): boolean {
+  if (removalModeOf(lease.failure?.stage) === 'keep-data' && Date.parse(lease.failure!.observedAt) >= since) return true;
+  return !!lease.keepRequestedAt && Date.parse(lease.keepRequestedAt) >= since;
+}
+
 /**
- * A new removal attempt records its own mode on a lease an earlier attempt left `cleanup_pending`, at its start
- * (YE-222): otherwise a retry that stops early leaves the earlier attempt's mode, and the reconcile pass would finish
- * it in that mode. An active lease (no earlier failed attempt) is not touched. The lease is read again inside the
- * IPAM write lock: a request recorded lock-free in between is never overwritten from an older read (Iris, batch 1).
+ * What a removal request writes on its app's lease, decided from one read of it: `write` changes the
+ * lease (inside the IPAM write lock), `recorded` says whether the request's mode is on record afterwards.
+ * - cleanup_pending (an earlier attempt failed): the request's mode becomes the lease's stage.
+ * - active (no attempt failed yet, maybe one is running): a keep is stored as `keepRequestedAt`; a delete clears an
+ *   older one.
+ * - A delete-data request admitted at `since` never overwrites a keep asked after that: the keep is the user's latest.
+ * - reserved (an install is running) or no lease: nothing to record on.
  */
-export async function recordRemovalMode(appId: string, keepData: boolean): Promise<void> {
+function removalModeWrite(
+  lease: AppNetworkLease | undefined,
+  keepData: boolean,
+  since: number | undefined,
+): { write: ((lease: AppNetworkLease, state: AppNetworkIpamState) => void) | null; recorded: boolean } {
+  if (!lease) return { write: null, recorded: false };
+  const stage = removalStage('uninstall', keepData);
+  if (!keepData && since !== undefined && keepRecordedSince(lease, since)) return { write: null, recorded: false };
+  if (lease.state === 'cleanup_pending') {
+    // A keep is always written, also over the same stage: its time (`observedAt`) is what a removal that started
+    // earlier compares (keepRecordedSince, keepAskedSince). A delete over the same stage changes nothing.
+    const stale = !keepData && lease.keepRequestedAt !== undefined;
+    if (!keepData && lease.failure?.stage === stage && !stale) return { write: null, recorded: true };
+    return {
+      recorded: true,
+      write: (current, state) => {
+        if (!keepData) delete current.keepRequestedAt;
+        transitionLease(state, current.appId, 'cleanup_pending', {
+          operationId: current.operationId,
+          failure: { stage, message: 'The removal was asked again', observedAt: new Date().toISOString() },
+        });
+      },
+    };
+  }
+  if (lease.state !== 'active') return { write: null, recorded: false };
+  if (keepData) {
+    return {
+      recorded: true,
+      write: (current, state) => {
+        current.keepRequestedAt = new Date().toISOString();
+        state.updatedAt = current.keepRequestedAt;
+      },
+    };
+  }
+  if (lease.keepRequestedAt === undefined) return { write: null, recorded: true };
+  return {
+    recorded: true,
+    write: (current, state) => {
+      delete current.keepRequestedAt;
+      state.updatedAt = new Date().toISOString();
+    },
+  };
+}
+
+/**
+ * A removal request records its mode on its app's lease: otherwise a retry that stops early leaves the
+ * earlier attempt's mode, and the reconcile pass would finish it in that mode. A keep asked while a first attempt
+ * runs (the lease still active) is kept too, so that attempt's data steps skip and its end mark says keep-data.
+ * The lease is read again inside the IPAM write lock: a request recorded lock-free in between is never
+ * overwritten from an older read. `since`: when an admitted delete-data request started; a keep
+ * recorded after it stays. Answers whether the request's mode is on record (the busy reply says so).
+ */
+export async function recordRemovalMode(appId: string, keepData: boolean, options: { since?: number } = {}): Promise<boolean> {
   const config = await loadAppNetworkConfig();
   const state = await readIpamState({ config, allowInitialize: false });
-  const lease = state.leases.find((candidate) => candidate.appId === appId);
-  const stage = removalStage('uninstall', keepData);
-  if (!lease || lease.state !== 'cleanup_pending' || lease.failure?.stage === stage) return;
-  await mutateIpamState({ config, allowInitialize: false }, (current) => {
-    const now = current.leases.find((candidate) => candidate.appId === appId);
-    if (!now || now.state !== 'cleanup_pending' || now.failure?.stage === stage) return;
-    transitionLease(current, appId, 'cleanup_pending', {
-      operationId: now.operationId,
-      failure: { stage, message: 'The removal was asked again', observedAt: new Date().toISOString() },
-    });
+  const first = removalModeWrite(state.leases.find((candidate) => candidate.appId === appId), keepData, options.since);
+  if (!first.write) return first.recorded;
+  return mutateIpamState({ config, allowInitialize: false }, (current) => {
+    const lease = current.leases.find((candidate) => candidate.appId === appId);
+    const now = removalModeWrite(lease, keepData, options.since);
+    if (lease && now.write) now.write(lease, current);
+    return now.recorded;
   });
 }
 
 /**
+ * Whether a keep-data request came in for this app since a removal was asked at `startedAt` (ms): a keep-data
+ * mode recorded since then, or a keep asked since then while the lease was active. The container and data steps
+ * (instances, database, volumes, secrets, adopted copies) of a removal that deletes data ask this right before they
+ * start and skip when it says yes. An older keep-data mode is not this removal's business: a delete-data request
+ * replaced it when admitted, the reconcile pass read it as its mode, and an interrupted install's cleanup ignores it.
+ * A store that cannot be read answers yes: data is never deleted on a guess.
+ */
+export async function keepAskedSince(appId: string, startedAt: number): Promise<boolean> {
+  try {
+    const config = await loadAppNetworkConfig();
+    const state = await readIpamState({ config, allowInitialize: false });
+    const lease = state.leases.find((candidate) => candidate.appId === appId);
+    if (!lease) return false;
+    return keepRecordedSince(lease, startedAt);
+  } catch (error) {
+    console.error(`[app-network] ${appId}: whether a keep was asked could not be read, its data is kept: `
+      + describeErrorChainForLog(error));
+    return true;
+  }
+}
+
+/** The unresolved entry of a removal whose data steps skipped because a keep came in meanwhile. */
+export function keptDuringRemoval(appId: string): string {
+  return `data:${appId}:kept, a keep request came in during the removal`;
+}
+
+/**
+ * A keep-data removal refused busy carries whether its keep was recorded (`recordRemovalMode` before the locks), so
+ * the reply can say so.
+ */
+const keepRecordedKey = Symbol.for('youeye.removal-keep-recorded');
+
+type KeepRecordedNote = { [keepRecordedKey]?: boolean };
+
+export function noteKeepRecorded(error: unknown, recorded: boolean): void {
+  if (typeof error === 'object' && error !== null) (error as KeepRecordedNote)[keepRecordedKey] = recorded;
+}
+
+export function keepRecordedOf(error: unknown): boolean | undefined {
+  return typeof error === 'object' && error !== null ? (error as KeepRecordedNote)[keepRecordedKey] : undefined;
+}
+
+/**
  * Removal requests (an uninstall, or `youeye app remove --force`) this process is running or holding for the locks,
- * per app (YE-222, Iris's batch-1 review). The reconcile pass never finishes a removal while one is: that request
+ * per app. The reconcile pass never finishes a removal while one is: that request
  * is the user's latest, and the lease may not show its mode yet (a keep request made during a first attempt, or one
  * still waiting for the inventory lock, which no lifecycle wait registers).
  */
@@ -970,7 +1143,7 @@ export function isRemovalRequested(appId: string): boolean {
   return (removalRequests.get(appId) ?? 0) > 0;
 }
 
-/** Apps whose unfinished removal the reconcile pass already logged (YE-222). */
+/** Apps whose unfinished removal the reconcile pass already logged. */
 const unfinishedRemovalsLogged = new Set<string>();
 
 export async function markAppNetworkCleanupPending(
@@ -983,14 +1156,29 @@ export async function markAppNetworkCleanupPending(
   const state = await readIpamState({ config, allowInitialize: false });
   if (!state.leases.some((candidate) => candidate.appId === appId)) return null;
   // The next stage comes from the lease as read inside the IPAM write lock: a keep request recorded lock-free after
-  // an earlier read is never overwritten with delete-data (Iris, batch 1).
+  // an earlier read is never overwritten with delete-data.
   const updated = await mutateIpamState({ config, allowInitialize: false }, (current) => {
     const lease = current.leases.find((candidate) => candidate.appId === appId);
     if (!lease) return null;
-    const nextStage = lease.state === 'cleanup_pending' ? nextRemovalStage(lease.failure?.stage, stage) : stage;
+    let nextStage = lease.state === 'cleanup_pending' ? nextRemovalStage(lease.failure?.stage, stage) : stage;
+    // A keep-data mode keeps the time it was asked (`observedAt`), which a removal asked later compares
+    // (keepRecordedSince): a keep carried over from the lease keeps its time, not this mark's.
+    let observedAt = new Date().toISOString();
+    if (lease.state === 'cleanup_pending' && removalModeOf(nextStage) === 'keep-data'
+      && removalModeOf(lease.failure?.stage) === 'keep-data' && lease.failure?.observedAt) {
+      observedAt = lease.failure.observedAt;
+    }
+    // A keep asked while this attempt ran (the lease was active) wins over its delete-data: the attempt's data steps
+    // skipped for it, and the reconcile pass finishes the removal keeping the data. The mark consumes it.
+    // (Only an active lease carries `keepRequestedAt`; its keep-data mode then gets the time the keep was asked.)
+    if (lease.keepRequestedAt !== undefined) {
+      if (removalModeOf(nextStage) === 'delete-data') nextStage = nextStage.replace(/-delete-data$/, '-keep-data');
+      if (removalModeOf(nextStage) === 'keep-data') observedAt = lease.keepRequestedAt;
+      delete lease.keepRequestedAt;
+    }
     return transitionLease(current, appId, 'cleanup_pending', {
       operationId: lease.operationId,
-      failure: { stage: nextStage, message: 'Cleanup did not reach all verified postconditions', observedAt: new Date().toISOString() },
+      failure: { stage: nextStage, message: 'Cleanup did not reach all verified postconditions', observedAt },
     });
   });
   if (!updated) return null;
@@ -1789,12 +1977,29 @@ export async function refreshBridgeAccess(
   containerName: string,
   targetAppId: string,
   targetContainerName: string,
-): Promise<boolean> {
+): Promise<{ aclChanged: boolean; dnsRuleAdded: boolean }> {
   const name = integrationAclName(containerName, targetAppId);
   const instance = await incusRequest<{ expanded_devices?: Record<string, Record<string, string>> }>(
     'GET', `/1.0/instances/${containerName}`);
-  if (instance.type === 'error') return false;
-  if (instance.metadata?.expanded_devices?.[`net-${targetAppId}`]?.['security.acls'] !== name) return false;
+  if (instance.type === 'error') return { aclChanged: false, dnsRuleAdded: false };
+  if (instance.metadata?.expanded_devices?.[`net-${targetAppId}`]?.['security.acls'] !== name) {
+    return { aclChanged: false, dnsRuleAdded: false };
+  }
+  const aclChanged = await refreshIntegrationAcl(containerName, targetAppId, targetContainerName);
+  // Connections made before 0.6.21 get their DNS rule here, on the first pass after the update; the consumer's next
+  // start then lists only its own network's DNS server. A rule only ever withholds DNS from a container that is not
+  // the network's own, so a rule this adds while a revocation runs is harmless.
+  // `dnsRuleAdded`: the running consumer started without the rule, so it may list the target's DNS server first
+  // until it restarts (the caller restarts it once).
+  return { aclChanged, dnsRuleAdded: await setConnectionDns(containerName, targetAppId, true) };
+}
+
+async function refreshIntegrationAcl(
+  containerName: string,
+  targetAppId: string,
+  targetContainerName: string,
+): Promise<boolean> {
+  const name = integrationAclName(containerName, targetAppId);
   const acl = await incusRequest<{ egress?: Array<Record<string, string>>; ingress?: Array<Record<string, string>> }>(
     'GET', `/1.0/network-acls/${name}`);
   if (acl.type === 'error') return false;
@@ -1816,9 +2021,10 @@ export async function refreshBridgeAccess(
  * Grant a container access to another app's bridge by hot-plugging a NIC.
  * This is the NIC-based permission model: NIC on bridge = access granted.
  *
- * The container gets a new network interface that connects it to the target bridge.
- * systemd-resolved automatically picks up the new DNS server (the target bridge's
- * dnsmasq), so container names on the target bridge resolve immediately.
+ * The container gets a new network interface that connects it to the target bridge. Connections use addresses:
+ * the target's network hands out no DNS server to the consumer (`connectionDnsConfig`), so the consumer
+ * keeps resolving its own names (sidecars, id.youeye) through its own network after every restart. A stopped
+ * container gets the NIC in its config only; Incus brings it up at the container's start.
  */
 export async function grantBridgeAccess(
   containerName: string,
@@ -1853,6 +2059,8 @@ export async function grantBridgeAccess(
   // A stopped target keeps its reserved address; its lease names it until the lease expires.
   const targetAddress = await appContainerAddress(targetContainerName, targetAppId, 'eth0', { allowStopped: true });
   const aclName = await prepareIntegrationAcl(containerName, targetAppId, targetAddress);
+  // Before the NIC exists, so no DHCP request of the consumer on the target's network ever gets its DNS server.
+  await setConnectionDns(containerName, targetAppId, true);
   const res = await incusRequest<{
     devices: Record<string, Record<string, string>>;
   }>('GET', `/1.0/instances/${containerName}`);
@@ -1880,6 +2088,13 @@ export async function grantBridgeAccess(
     throw new AppNetworkStateError(`Integration NIC ${deviceName} did not read back exactly on ${containerName}`);
   }
   console.log(`[app-network] Granted ${containerName} scoped access to ${targetBridge} (${targetAppId})`);
+  // A stopped consumer (a restore or an approval while it is stopped) gets the NIC, its ACL and its DNS rule now:
+  // Incus's DHCP client brings up every NIC present at an OCI container's start, as after any restart, so nothing
+  // runs in it (an exec there fails: "Instance is not running"). Its connect file waits for that start.
+  if (await instanceStopped(containerName)) {
+    console.log(`[app-network] ${containerName} is stopped: ${deviceName} comes up when it starts`);
+    return;
+  }
 
   try {
     await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -1892,26 +2107,32 @@ export async function grantBridgeAccess(
       { timeout: 30_000 },
     );
     if (activation.exitCode !== 0) throw new Error('DHCP activation failed');
-    // Name lookups on the peer network are a convenience (connections use addresses); only systemd-resolved
-    // containers get them.
-    await execShell(
-      containerName,
-      `command -v resolvectl >/dev/null 2>&1 || exit 0; ` +
-      `GATEWAY=$(ip -4 route | grep "dev ${ifName}" | grep via | awk '{print $3}' | head -1); ` +
-      `[ -z "$GATEWAY" ] && GATEWAY=$(ip -4 addr show ${ifName} | grep inet | awk '{print $2}' | cut -d/ -f1 | awk -F. '{print $1"."$2"."$3".1"}'); ` +
-      `test -n "$GATEWAY" && resolvectl dns ${ifName} "$GATEWAY" && resolvectl domain ${ifName} ~youeye`,
-      { timeout: 10_000 },
-    ).catch(() => undefined);
-    // The dhclient path may set a default route through the peer (YE-198); the udhcpc hook never does. After the
-    // name lookup step, which reads the peer's gateway from that route.
+    // No DNS for the peer network: its dnsmasq hands this consumer no server, and connections use
+    // addresses. The consumer resolves only through its own network, so its sidecars and id.youeye stay its own.
+    // The dhclient path may set a default route through the peer; the udhcpc hook never does.
     await (async () => {
       const { defaultRouteGuard } = await import('./default-route-watch');
       await (await defaultRouteGuard()).repairNow(containerName, 'connection activated');
     })().catch(() => undefined);
   } catch (error) {
+    // Stopped while the NIC was brought up: it comes up at the next start, as above.
+    if (await instanceStopped(containerName)) {
+      console.warn(`[app-network] ${containerName} stopped while ${deviceName} was activated: it comes up when it starts`);
+      return;
+    }
     console.error(`[app-network] Activating ${deviceName} on ${containerName} failed: ${error instanceof Error ? error.message : String(error)}`);
     await revokeBridgeAccess(containerName, targetAppId).catch(() => undefined);
     throw new Error(`Failed to activate scoped integration NIC ${deviceName}`);
+  }
+}
+
+/** Whether Incus says the instance is stopped now (false while it runs, or when Incus could not say). */
+async function instanceStopped(name: string): Promise<boolean> {
+  try {
+    const state = await incusRequest<{ status?: string }>('GET', `/1.0/instances/${encodeURIComponent(name)}/state`);
+    return state.type !== 'error' && state.metadata?.status === 'Stopped';
+  } catch {
+    return false;
   }
 }
 
@@ -1934,6 +2155,9 @@ export async function revokeBridgeAccess(
     const metadata = assertIncusSuccess(res, `Read integration source ${containerName}`);
     const devices = { ...metadata.devices };
     if (devices[deviceName]) {
+      // A consumer connected while it ran keeps the NIC's DHCP client (`grantBridgeAccess`): ended with the NIC, as
+      // for Caddy's, so none is left behind to hold the app's next stop up. Best effort; a stopped app has none.
+      await stopConnectionDhcpClients(containerName, { incusRequest, execShell }, [devices[deviceName].name ?? connectionInterface(targetAppId)]);
       delete devices[deviceName];
       const updated = await incusRequest('PUT', `/1.0/instances/${containerName}`, {
         ...metadata,
@@ -1957,6 +2181,11 @@ export async function revokeBridgeAccess(
   if (!(aclReadBack.type === 'error' && (aclReadBack.error_code === 404 || aclReadBack.status_code === 404))) {
     throw new AppNetworkStateError(`Integration ACL ${aclName} still exists after revocation`);
   }
+  // Best effort: a rule left behind only withholds the target network's DNS server from a container that is not its
+  // own (and has no NIC there now); a later grant uses it again.
+  await setConnectionDns(containerName, targetAppId, false).catch((error) => {
+    console.warn(`[app-network] Could not remove the DNS rule for ${containerName} on ${targetAppId}'s network: ${describeErrorChainForLog(error)}`);
+  });
   console.log(`[app-network] Revoked ${containerName} access to ${targetAppId}`);
 }
 
@@ -2217,6 +2446,8 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
           auditReads.clear();
           // The initial observation may predate admission. Refresh under both locks
           // before repairing attachments or ACLs so an update's fencing is never undone.
+          // A keep recorded after this read is newer than the mode read from it (cleanupAppByScan below).
+          const observedAt = Date.now();
           observation = await observeAppNetworkState();
           const currentLease = observation.state.leases.find(lease => lease.appId === originalLease.appId);
           if (!currentLease || currentLease.operationId !== originalLease.operationId
@@ -2246,7 +2477,7 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
               }
               // An uninstall someone started that did not complete (its record says cleanupPending) is not finished
               // here: this pass would keep the data (keep-data), and an uninstall that was deleting it would silently
-              // leave its volumes for the next install to adopt (YE-222). It waits for `youeye app remove <id>`
+              // leave its volumes for the next install to adopt. It waits for `youeye app remove <id>`
               // (or --force), which knows whether to keep the data; the issue stays open meanwhile.
               const { readInstallMetadata } = await import('../market/metadata');
               const pending = await readInstallMetadata(originalLease.appId).catch(() => null);
@@ -2254,7 +2485,7 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
               if (pending?.cleanupPending && pending.lifecycleState !== 'installing') {
                 // A removal request for this app is running or waiting for the locks (e.g. a --keep-data retry that
                 // waited for a failing attempt, its keep not on the lease yet), or another user operation is queued:
-                // it goes first, the pass comes back in 30 s (YE-222, Iris's batch-1 review).
+                // it goes first, the pass comes back in 30 s.
                 if (isRemovalRequested(originalLease.appId) || isUserOperationWaiting(originalLease.appId)) return;
                 // Finished only as the user asked: the mode recorded on the lease as read now, under both locks
                 // (currentLease), never the snapshot taken before them; a keep request that ran in between (and
@@ -2273,7 +2504,7 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
               }
               unfinishedRemovalsLogged.delete(originalLease.appId);
               const { cleanupAppByScan } = await import('../market/reconciler');
-              const cleanup = await cleanupAppByScan(originalLease.appId, { keepData });
+              const cleanup = await cleanupAppByScan(originalLease.appId, { keepData }, observedAt);
               repaired.push(...cleanup.repaired.map((item) => `app-network:${item}`));
               if (cleanup.unresolved.length > 0) {
                 throw new Error(cleanup.unresolved.join('; '));
@@ -2396,10 +2627,15 @@ async function reconcileActiveAppNetwork(
     .filter((name): name is string => Boolean(name));
   if (containerNames.length === 0) throw new AppNetworkStateError(`Active lease ${lease.appId} has no recorded containers`);
   const options = { needsSharedDb: metadata.databaseMode === 'shared', needsSSO: metadata.hasSSO ?? metadata.enableSSO, needsAI: metadata.aiConnection?.state !== undefined };
-  await reconcileAppIdentityDns(network, lease);
+  await reconcileAppBridgeDns(network, lease);
   await addCaddyToProvedAppNetwork(lease.appId, lease.bridgeName);
   await addSystemProxiesToProvedGateway(lease.appId, await getSystemServices(options), lease.gateway);
   await applyEgressAclToProvedBridge(lease.appId, containerNames, options, lease.bridgeName);
+  // Manifest `exec:`: Spine's Docker API stand-in follows the record (a Spine restart, a restore, a reboot).
+  if (metadata.execSidecars?.length) {
+    const { reconcileAppExec } = await import('../market/app-exec');
+    await reconcileAppExec(metadata, lease.bridgeName, { audit: Boolean(readOnlyAudit.getStore()) });
+  }
 }
 
 /** A fresh visibility gate under app admission, not allocation/repair authority.

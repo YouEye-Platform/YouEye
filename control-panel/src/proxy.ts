@@ -9,9 +9,10 @@ import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 import { jwtVerify } from 'jose';
 import { isValidCLIToken } from '@/lib/auth/cli-token';
-import { getAuthModeForHost, isLocalSetupHost, isPasswordSignInHost } from '@/lib/auth/mode';
+import { getAuthModeForRequest, isLocalSetupHost, isPasswordSignInRequest } from '@/lib/auth/mode';
 import { isSettingsPath } from '@/lib/settings-public-path';
 import { isPasswordSignInPath, requestIsPlainHttp, setupHostAllows } from '@/lib/auth/setup-host-paths';
+import { isSameOriginRequest } from '@/lib/identity/same-origin';
 
 // Public routes that don't require authentication
 const PUBLIC_ROUTES = [
@@ -26,17 +27,18 @@ const PUBLIC_ROUTES = [
   '/api/appliance/claim',
   '/api/appliance/handoff',
   '/api/setup/config',
+  '/api/internal/tls-permission', // Caddy's on-demand certificate permission (container network)
   '/api/setup/ca-cert',
   '/api/setup/ca-fingerprint',
   '/api/setup/server-address',
   '/api/setup/check-dns',
+  '/api/setup/home-dns',
   '/api/setup/profile',
   '/api/deploy/infrastructure',
   '/api/deploy/infrastructure/reconcile',
   '/api/host-ip/migrate',
   '/api/ping',
   '/api/market/image',
-  '/api/mail/send',       // SMTP proxy — auth via X-App-Slug / X-UI-Bridge-Token
   '/api/branding/favicon', // Public favicon (proxied from UI)
   '/identity/login',
   '/identity/handoff',
@@ -47,7 +49,6 @@ const PUBLIC_ROUTES = [
   '/.well-known/openid-configuration',
   '/settings/api/branding/favicon',
   '/market/api/branding/favicon',
-  '/api/telemetry',        // Telemetry record + export (internal tracking)
   '/setup-complete',
   '/settings/api/auth/login',
   '/settings/api/auth/logout',
@@ -125,10 +126,9 @@ function getProxyJWTSecret(): Uint8Array | null {
 }
 
 function loginRedirectFor(request: NextRequest, pathname: string): URL {
-  const host = request.headers.get('host') || '';
   const settingsPath = isSettingsPath(pathname) || pathname === '/onboarding';
 
-  if (getAuthModeForHost(host) === 'sso') {
+  if (getAuthModeForRequest(request.headers) === 'sso') {
     const url = new URL(settingsPath ? '/settings/api/auth/sso' : '/api/auth/sso', request.url);
     const returnTo = `${request.nextUrl.pathname}${request.nextUrl.search}`;
     url.searchParams.set('redirect', returnTo);
@@ -300,20 +300,6 @@ function applySecurityHeaders(response: NextResponse, pathname: string, request?
 
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-/** True when a write comes from this request's own origin (scheme from Caddy's X-Forwarded-Proto, host as sent). */
-function sameOriginWrite(request: NextRequest): boolean {
-  const origin = request.headers.get('origin');
-  if (origin === null) {
-    const site = request.headers.get('sec-fetch-site');
-    return site === null || site === 'same-origin' || site === 'none';
-  }
-  const host = request.headers.get('host');
-  if (!host) return false;
-  const protocol = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim()
-    || request.nextUrl.protocol.replace(':', '');
-  return origin === `${protocol}://${host}`;
-}
-
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
@@ -341,15 +327,6 @@ export async function proxy(request: NextRequest) {
 
   if (pathname === '/identity/session/check') {
     return applySecurityHeaders(NextResponse.next(), pathname, request);
-  }
-
-  // Track route usage for beta telemetry (fire-and-forget, no latency impact)
-  if (!pathname.startsWith('/api/telemetry/')) {
-    void fetch(`http://localhost:3000/api/telemetry/record`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ route: pathname }),
-    }).catch(() => {});
   }
 
   const host = request.headers.get('host') || '';
@@ -400,7 +377,7 @@ export async function proxy(request: NextRequest) {
       : NextResponse.redirect(new URL('/setup', request.url));
   }
 
-  // --- Send the control.<domain> / (dashboard) shell paths to Settings (D4) ---
+  // --- Send the control.<domain> / (dashboard) shell paths to Settings ---
   // Settings is the only admin surface. Redirect the shell paths to it: subdomain (control.<base>) → base-domain Settings;
   // direct/PAM access (IP or :3000) → same-origin /settings. This never matches
   // /settings, /market, /embed, /api, or identity routes (different prefixes),
@@ -422,11 +399,12 @@ export async function proxy(request: NextRequest) {
     PUBLIC_ROUTES.some(route => pathname === route || pathname.startsWith(route + '/')) ||
     PUBLIC_ROUTES_EXACT.some(route => pathname === route)
   ) {
-    // Password sign-in only on the local setup surface and loopback; named hosts use SSO
+    // Password sign-in only on the local setup surface and over loopback (a loopback Host from anywhere else is the
+    // client's word); named hosts use SSO.
     if (isPasswordSignInPath(pathname)) {
-      if (!isPasswordSignInHost(request.headers.get('host') || '')) {
+      if (!isPasswordSignInRequest(request.headers)) {
         return NextResponse.json(
-          { error: 'PAM login is not available on subdomain access. Use SSO.' },
+          { error: 'Password sign-in is not available at this address. Sign in with YouEye ID, or open the box at its IP address or youeye.local.' },
           { status: 403 }
         );
       }
@@ -452,7 +430,7 @@ export async function proxy(request: NextRequest) {
   // dashboard embeds Control Panel pages), so without this any site an admin visits could post to admin routes that
   // don't check a CSRF token. Browsers always send Origin on cross-origin writes; a request without Origin (curl,
   // Spine) carries no victim cookie.
-  if (UNSAFE_METHODS.has(request.method) && !sameOriginWrite(request)) {
+  if (UNSAFE_METHODS.has(request.method) && !isSameOriginRequest(request)) {
     return NextResponse.json({ error: 'Cross-site request refused' }, { status: 403 });
   }
 

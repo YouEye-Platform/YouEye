@@ -31,6 +31,7 @@ import {
 import { Badge } from '@/components/ui/badge';
 import { authenticatedFetch } from '@/lib/api-client';
 import type { MarketApp, InstallEvent } from '@/lib/market/types';
+import { useHomeNetworkError } from '@/components/market/app-devices';
 
 interface InstallFromUrlDialogProps {
   domain: string;
@@ -55,6 +56,7 @@ export function InstallFromUrlDialog({
   onInstallComplete,
 }: InstallFromUrlDialogProps) {
   const translateInterface = useInterfaceTranslations("interface");
+  const homeNetworkError = useHomeNetworkError();
 
   const router = useRouter();
   const [phase, setPhase] = useState<Phase>('input');
@@ -510,9 +512,9 @@ export function InstallFromUrlDialog({
                     ) : null}
                     <div>
                       <p className={`text-sm ${event.status === 'running' ? 'font-medium' : ''}`}>
-                        {event.message}
+                        {homeNetworkError(event.code, preview?.name ?? '') ?? event.message}
                       </p>
-                      {event.detail && (
+                      {event.detail && !event.code && (
                         <p className="text-xs text-muted-foreground mt-0.5">{event.detail}</p>
                       )}
                     </div>

@@ -2,10 +2,12 @@ package main
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
 	"github.com/youeye-platform/YouEye/spine/internal/cmd"
+	"github.com/youeye-platform/YouEye/spine/internal/logging"
 	"github.com/youeye-platform/YouEye/spine/internal/spineselect"
 )
 
@@ -19,7 +21,13 @@ func main() {
 			code = exitErr.ExitCode()
 		}
 		if err.Error() != "" {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			// Under the journal the line is an error (<3>) and names the operation the command ran.
+			op := ""
+			prefix := logging.PrefixFor(os.Stderr, slog.LevelError)
+			if id := logging.ProcessOp(); id != "" && prefix != "" {
+				op = " op=" + id
+			}
+			fmt.Fprintf(os.Stderr, "%sError: %v%s\n", prefix, err, op)
 		}
 		os.Exit(code)
 	}

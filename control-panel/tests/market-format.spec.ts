@@ -6,7 +6,7 @@ import { MARKET_APP_KINDS, isKnownAppKind, readMarketIndex, requiredYouEye } fro
 
 const bundle = (id: string) => ({ path: `h/apps/${id}/${'c'.repeat(64)}.json`, sha256: 'c'.repeat(64), size: 100 });
 
-test('native is an app kind this reader installs, next to container (YE-142)', () => {
+test('native is an app kind this reader installs, next to container', () => {
   assert.deepEqual([...MARKET_APP_KINDS], ['container', 'native']);
   assert.equal(isKnownAppKind('native'), true);
   assert.equal(isKnownAppKind('container'), true);

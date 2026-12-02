@@ -8,9 +8,9 @@ const source = (path: string) => readFileSync(join(root, path), 'utf8');
 
 test('Caddy sorting preserves security middleware and global ping before host routes', () => {
   const caddy = source('src/lib/caddy/client.ts');
-  assert.match(caddy, /route\['@id'\] === 'security-header-strip' \? 0/);
-  assert.match(caddy, /route\['@id'\] === 'api-ping-route' \? 1/);
-  assert.match(caddy, /const rankDifference = rank\(a\) - rank\(b\)/);
+  assert.match(caddy, /if \(id === 'security-header-strip'\) return 0;/);
+  assert.match(caddy, /if \(id === 'api-ping-route'\) return 1;/);
+  assert.match(caddy, /const rankDifference = leadingRouteRank\(a\) - leadingRouteRank\(b\)/);
 });
 
 test('setup reachability handshake is bound to the configured origin and exact iframe', () => {

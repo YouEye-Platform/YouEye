@@ -34,12 +34,12 @@ const marketSourcesFixture = `{
                 "native": 0, "bundles": 0},
      "accepted_market_at": "2026-11-18T08:30:00.000Z", "refreshed_at": "2026-11-18T08:30:00.000Z",
      "checked_at": "2026-11-18T10:05:00.000Z", "refresh_error": "market.json could not be fetched (HTTP 503)"},
-    {"id": "andrew", "name": "Andrew", "kind": "url", "url": "https://andrew.example.net/", "enabled": false,
-     "priority": 2, "address": "https://andrew.example.net/", "market": null, "accepted_market_at": null,
+    {"id": "example", "name": "Example", "kind": "url", "url": "https://other.example.net/", "enabled": false,
+     "priority": 2, "address": "https://other.example.net/", "market": null, "accepted_market_at": null,
      "refreshed_at": null, "checked_at": null}
   ],
   "removed_sources": [
-    {"id": "andrew-test", "name": "Andrew test", "address": "https://git.example/a/M", "branch": "dev",
+    {"id": "example-source", "name": "Example source", "address": "https://git.example/a/M", "branch": "dev",
      "removed_at": "2026-11-18T07:00:00.000Z"}
   ]
 }`
@@ -79,7 +79,7 @@ func TestMarketListRows(t *testing.T) {
 	want := [][]string{
 		{"official", "YouEye Market", "https://market.youeye.me/dev/", `"YouEye Market" by "YouEye"`, "0123456", "2025-11-18 10:00Z", "29", "yes", "official", "2026-11-18 10:05Z"},
 		{"custom-1", "apps.example.org", "https://apps.example.org/market/", `"Totally Official Apps" by "Example"`, "", "2025-11-18 07:13Z", "3", "yes", "2026-11-18 08:30Z", "failed (see below)"},
-		{"andrew", "Andrew", "https://andrew.example.net/", "-", "", "", "", "no", "no", "never"},
+		{"example", "Example", "https://other.example.net/", "-", "", "", "", "no", "no", "never"},
 	}
 	if len(rows) != len(want) {
 		t.Fatalf("rows: %q", rows)
@@ -94,11 +94,11 @@ func TestMarketListRows(t *testing.T) {
 		t.Errorf("refresh errors: %q", problems)
 	}
 	removed := removedMarketLines(data)
-	if len(removed) != 1 || removed[0] != "andrew-test  Andrew test  https://git.example/a/M (branch dev)  removed 2026-11-18 07:00Z" {
+	if len(removed) != 1 || removed[0] != "example-source  Example source  https://git.example/a/M (branch dev)  removed 2026-11-18 07:00Z" {
 		t.Errorf("removed: %q", removed)
 	}
 	printed := captureStdout(t, func() { printMarketList(data) })
-	for _, part := range []string{"MARKET SAYS", "LAST REFRESH", "Totally Official Apps", "were removed", "andrew-test"} {
+	for _, part := range []string{"MARKET SAYS", "LAST REFRESH", "Totally Official Apps", "were removed", "example-source"} {
 		if !strings.Contains(printed, part) {
 			t.Errorf("market list output lacks %q:\n%s", part, printed)
 		}
@@ -131,7 +131,7 @@ func TestMarketCommandTree(t *testing.T) {
 	}
 }
 
-// The official Market's lane (YE-142): main or dev, read from the official source; no lane is main.
+// The official Market's lane: main or dev, read from the official source; no lane is main.
 func TestMarketOfficialLane(t *testing.T) {
 	for _, lane := range []string{"main", "dev"} {
 		if err := validateOfficialLane(lane); err != nil {
@@ -303,7 +303,7 @@ func TestMarketRemoveRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkSent(t, fake, "GET /api/market/source", `PATCH /api/market/source {"active_sources":[{"id":"official"},{"id":"andrew"}]}`)
+	checkSent(t, fake, "GET /api/market/source", `PATCH /api/market/source {"active_sources":[{"id":"official"},{"id":"example"}]}`)
 
 	if err = marketRemoveCmd.RunE(marketRemoveCmd, []string{"official"}); err == nil || !strings.Contains(err.Error(), "official Market cannot be removed") {
 		t.Fatalf("official removed: %v", err)
@@ -396,7 +396,7 @@ const marketCatalogFixture = `{"apps":[
   {"id":"notes","name":"Notes","sourceId":"official","sourceName":"YouEye Market","version":"0.6.3","category":"productivity","description":"Write things down"},
   {"id":"razzia","name":"Razzia","sourceId":"custom-1","sourceName":"apps.example.org","version":"2.0.0","category":"media","description":"Media",
    "installBlocked":{"code":"requires-newer-youeye","message":"Razzia needs YouEye 0.7.0 or newer."},"needsYouEye":"0.7.0"},
-  {"id":"jotter","name":"Jotter","sourceId":"andrew","sourceName":"Andrew","version":"1.0.0","category":"productivity","tagline":"Notes, but simpler","sourceNotAccepted":true}
+  {"id":"jotter","name":"Jotter","sourceId":"example","sourceName":"Example","version":"1.0.0","category":"productivity","tagline":"Notes, but simpler","sourceNotAccepted":true}
 ],"categories":[],"curation":{},"bundles":[],"warnings":[]}`
 
 func TestMarketSearch(t *testing.T) {
@@ -501,7 +501,7 @@ func TestAppInstallNeedsNewerYouEye(t *testing.T) {
 func TestMarketInfoUnknownSource(t *testing.T) {
 	useFakeControlPanel(t, map[string]func(string) (int, string){
 		"GET /api/market/app/razzia?source=nope":     answer(404, `{"error":"App \"razzia\" not found"}`),
-		"GET /api/market/app/razzia?source=andrew":   answer(404, `{"error":"App \"razzia\" not found"}`),
+		"GET /api/market/app/razzia?source=example":  answer(404, `{"error":"App \"razzia\" not found"}`),
 		"GET /api/market/app/razzia?source=custom-1": answer(404, `{"error":"App \"razzia\" not found"}`),
 		"GET /api/market/app/razzia":                 answer(404, `{"error":"App \"razzia\" not found"}`),
 		"GET /api/market/source":                     answer(200, marketSourcesFixture),
@@ -509,7 +509,7 @@ func TestMarketInfoUnknownSource(t *testing.T) {
 	t.Cleanup(func() { marketInfoSource = "" })
 	for source, want := range map[string]string{
 		"nope":     `there is no market "nope" (see youeye market list)`,
-		"andrew":   `market "andrew" is turned off, so its apps are not listed (see youeye market list)`,
+		"example":  `market "example" is turned off, so its apps are not listed (see youeye market list)`,
 		"custom-1": `App "razzia" not found`,
 		"":         `App "razzia" not found`,
 	} {

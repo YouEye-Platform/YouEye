@@ -7,18 +7,16 @@
  * missing members and (re)wires the connections without erroring.
  *
  * Reuses existing primitives only: the per-app install engine (`installApp`), the
- * connection/bridge approve flow (`createBridge` + `resolveBridgeMappings` + `activateBridge`),
+ * connection approve flow (`connectApps`: an existing connection is reused),
  * and shared storage groups (realized by each member's `storageGroup` volume at install).
  */
 
 import { installApp } from './engine';
 import { logOperationFailure, sanitiseInstallEvent, sensitivitySafeInstallError } from './install-tracker';
 import { resolveCatalogApp } from './catalog';
-import { readFrozenUpdateManifest } from './frozen-manifest';
-import { listInstalledApps, readInstallMetadata } from './metadata';
-import { createBridge, resolveBridgeMappings, activateBridge } from '../bridges/manager';
-import { updateBridge, loadBridges } from '../bridges/store';
-import type { EnvMapping } from '../bridges/store';
+import { listInstalledApps } from './metadata';
+import { connectApps } from '../bridges/manager';
+import { forgetBridgeSuggestion } from '../bridges/suggestions';
 import { settingsService } from '../settings';
 import type { InstallConfig, InstallEventCallback, MarketBundle } from './types';
 
@@ -30,45 +28,34 @@ async function platformDomain(): Promise<string> {
 }
 
 /**
- * Wire a from→to connection: create (or reuse) the bridge and, when the target is
- * installed, resolve its backend mappings and activate it. Idempotent — an existing
- * from→to bridge is reused rather than duplicated.
+ * A bundle with a member that asks the owner for values (a required `inputs:` entry, such as an API key) installs
+ * nothing: the bundle installs without asking per member, so that member is installed on its own first.
  */
-async function approveConnection(fromAppId: string, toAppId: string): Promise<{ bridgeId: string; activated: boolean }> {
-  const bridges = await loadBridges();
-  const existing = bridges.find((b) => b.from === fromAppId && b.to === toAppId);
-
-  // Derive backend env mappings (keys/URLs) from the source app's installed (frozen) manifest.
-  const envMappings: EnvMapping[] = [];
-  let defaultPort = 8080;
-  try {
-    const manifest = await readFrozenUpdateManifest(fromAppId);
-    const want = manifest.wants?.find((w) => w.appId === toAppId);
-    if (want?.defaultPort) defaultPort = want.defaultPort;
-  } catch {
-    // proceed without env mappings — a network bridge is still created
+export class BundleInputsError extends Error {
+  readonly code = 'input-required';
+  constructor(readonly apps: string[]) {
+    super(`${apps.join(', ')} ${apps.length > 1 ? 'ask' : 'asks'} for values only you have (such as an API key). `
+      + `Install ${apps.length > 1 ? 'them' : 'it'} on its own first, then install the bundle again.`);
+    this.name = 'BundleInputsError';
   }
-
-  const bridge = existing ?? (await createBridge({ from: fromAppId, to: toAppId, envMappings, approvedBy: 'bundle' }));
-
-  const targetMeta = await readInstallMetadata(toAppId);
-  if (!targetMeta) return { bridgeId: bridge.id, activated: false };
-
-  const targetContainer = targetMeta.containers?.[0]?.containerName || `app-${toAppId}`;
-  const targetSub = targetMeta.subdomain || toAppId;
-  const domain = await platformDomain();
-  const resolved = await resolveBridgeMappings(envMappings, targetContainer, defaultPort, targetSub, domain);
-  await updateBridge(bridge.id, { envMappings: resolved });
-  // Activation also runs the consumer's connect setup file (non-fatal).
-  const result = await activateBridge(bridge.id);
-
-  return { bridgeId: bridge.id, activated: !!result?.active };
 }
 
 export interface BundleInstallResult {
   bundleId: string;
   members: { appId: string; status: 'installed' | 'already-installed' | 'failed'; error?: string }[];
-  connections: { from: string; to: string; status: 'wired' | 'pending' | 'failed'; error?: string }[];
+  /**
+   * `setup-failed`: connected, but the consumer's connect file failed; `error` is its redacted reason and the
+   * household tries again from the app's Connections once the app is fixed.
+   */
+  connections: { from: string; to: string; status: 'wired' | 'pending' | 'setup-failed' | 'failed'; error?: string }[];
+}
+
+/** Who installs the bundle, as the single install route resolves it. */
+export interface BundleInstallOptions {
+  /** The administrator's identity: a member removed before reopens its admission policy only for its owner. */
+  admissionActorId?: string;
+  /** Members whose retained data the owner chose to reinstall with (the install dialog's adoption question). */
+  adoptRetainedData?: string[];
 }
 
 /**
@@ -79,6 +66,7 @@ export async function installBundle(
   bundle: MarketBundle,
   onEvent: InstallEventCallback,
   signal?: AbortSignal,
+  options: BundleInstallOptions = {},
 ): Promise<BundleInstallResult> {
   const result: BundleInstallResult = { bundleId: bundle.id, members: [], connections: [] };
   const installedMetas = await listInstalledApps();
@@ -86,6 +74,21 @@ export async function installBundle(
   const domain = await platformDomain();
   const totalSteps = bundle.members.length + bundle.connections.length;
   let step = 0;
+
+  // Before anything is installed: a member to install that needs values from the owner stops the bundle.
+  const resolvedMembers = new Map<string, Awaited<ReturnType<typeof resolveCatalogApp>>>();
+  const needsValues: string[] = [];
+  for (const memberId of bundle.members) {
+    if (installed.has(memberId)) continue;
+    try {
+      const resolved = await resolveCatalogApp(memberId, bundle.sourceId);
+      resolvedMembers.set(memberId, resolved);
+      if (resolved.manifest.inputs?.some((input) => input.required)) needsValues.push(resolved.manifest.metadata.name || memberId);
+    } catch {
+      // Reported by its install below.
+    }
+  }
+  if (needsValues.length) throw new BundleInputsError(needsValues);
 
   // 1. Install missing members in order (providers before consumers). Shared storage
   //    groups are realized by each member's `storageGroup` volume during its install.
@@ -99,7 +102,7 @@ export async function installBundle(
       continue;
     }
     try {
-      const resolved = await resolveCatalogApp(memberId, bundle.sourceId);
+      const resolved = resolvedMembers.get(memberId) ?? await resolveCatalogApp(memberId, bundle.sourceId);
       const { manifest, reference, source } = resolved;
       const config: InstallConfig = {
         appId: memberId,
@@ -115,6 +118,10 @@ export async function installBundle(
         manifestDigest: reference.digest,
         // Bundle members stay household-only (the owner is not asked per member).
         publicAccess: false,
+        // A member removed before installs again like a single app: the owner reopens its policy, and its
+        // retained data is adopted only when the owner said so.
+        ...(options.admissionActorId ? { admissionActorId: options.admissionActorId } : {}),
+        ...(options.adoptRetainedData?.includes(memberId) ? { adoptRetainedData: true } : {}),
       };
       onEvent({ step, totalSteps, status: 'running', message: `Installing ${manifest.metadata.name}…`, phase: 'install' });
       await installApp(manifest, config, (e) => onEvent(sanitiseInstallEvent({ ...e, step, totalSteps })), signal);
@@ -139,9 +146,22 @@ export async function installBundle(
     }
     try {
       onEvent({ step, totalSteps, status: 'running', message: `Connecting ${conn.from} → ${conn.to}…`, phase: 'verify' });
-      const { activated } = await approveConnection(conn.from, conn.to);
+      const { activated, waitingFor, setupFailed } = await connectApps(conn.from, conn.to, 'bundle');
+      // Each member's install suggested the pair; the bundle approved it, so it is not listed as waiting.
+      await forgetBridgeSuggestion(conn.from, conn.to).catch((error) =>
+        logOperationFailure(`Bundle ${bundle.id} suggestion ${conn.from} → ${conn.to}`, error));
+      if (activated && setupFailed) {
+        // Connected, but its setup failed: never reported as wired.
+        result.connections.push({ from: conn.from, to: conn.to, status: 'setup-failed', error: setupFailed.reason });
+        onEvent({ step, totalSteps, status: 'error', phase: 'verify',
+          message: `Connected ${conn.from} → ${conn.to}, but setup failed: ${setupFailed.reason}` });
+        continue;
+      }
       result.connections.push({ from: conn.from, to: conn.to, status: activated ? 'wired' : 'pending' });
-      onEvent({ step, totalSteps, status: activated ? 'success' : 'warning', message: `${activated ? 'Connected' : 'Bridged (target pending)'} ${conn.from} → ${conn.to}`, phase: 'verify' });
+      const message = activated ? `Connected ${conn.from} → ${conn.to}`
+        : waitingFor ? `Connection ${conn.from} → ${conn.to} approved; it is set up when ${waitingFor} starts`
+        : `Bridged (target pending) ${conn.from} → ${conn.to}`;
+      onEvent({ step, totalSteps, status: activated ? 'success' : 'warning', message, phase: 'verify' });
     } catch (err) {
       logOperationFailure(`Bundle ${bundle.id} connection ${conn.from} → ${conn.to}`, err);
       result.connections.push({ from: conn.from, to: conn.to, status: 'failed', error: 'The connection could not be set up' });
@@ -150,7 +170,7 @@ export async function installBundle(
   }
 
   const failed = [...result.members.filter((m) => m.status === 'failed').map((m) => m.appId),
-    ...result.connections.filter((c) => c.status === 'failed').map((c) => `${c.from} → ${c.to}`)];
+    ...result.connections.filter((c) => c.status === 'failed' || c.status === 'setup-failed').map((c) => `${c.from} → ${c.to}`)];
   onEvent(failed.length
     ? { step: totalSteps, totalSteps, status: 'error', message: `Bundle "${bundle.name}" finished with failures: ${failed.join(', ')}`, phase: 'verify' }
     : { step: totalSteps, totalSteps, status: 'success', message: `Bundle "${bundle.name}" install-and-wire complete`, phase: 'verify' });

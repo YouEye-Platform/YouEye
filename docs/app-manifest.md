@@ -48,13 +48,15 @@ listing:                         # store text only; not part of the digest
   source_code: https://github.com/mealie-recipes/mealie
   support: https://github.com/mealie-recipes/mealie/discussions
   docs: https://docs.mealie.io/
+  # web_page: false              # the address answers, but has no page for people (a sync server); since 0.6.21
+  # how_to_connect: …            # plain text for the dashboard's How to connect page (1–1000 chars); since 0.6.21
 
 image: ghcr.io/mealie-recipes/mealie@sha256:36c2…   # OCI image, pinned by digest (required; sidecars too)
-port: 9000
+port: 9000                       # the web page; an app with only ports: has none (see "Ports on the box")
 health: /api/app/about           # or { path: /api/app/about, timeout: 120 }  (seconds; default 120)
                                  # healthy = 2xx, 3xx, 401 or 403 (market/health.ts): pick a route that needs
                                  # the app and its database, not one that only redirects to a login page
-command: [/bin/bash, /kavita/config/youeye-entrypoint.sh]   # optional argv override
+command: [/bin/bash, /kavita/config/youeye-entrypoint.sh]   # optional argv override (see "Commands")
 internet: true                   # outbound internet for the app's containers (default false)
 
 database: postgres               # none (default) | postgres | { postgres: { name, user } } | { sidecar: db, name, user }
@@ -83,6 +85,8 @@ secrets:                         # optional; any ${secret.<name>} used is genera
                                  # version declared is never made again (a missing one stops the update)
 credentials:                     # default accounts shown to the admin; an update shows the new release's
   - { label: Admin Account, username: changeme@example.com, password: admin_password }
+inputs:                          # values only the owner has (YouEye 0.6.21+; see "Values the owner types" below)
+  client_id: { label: Client ID, required: true, link: "https://developer.example.com/apps" }
 
 files:                           # files written into a container before it starts; the path must lie inside one
                                  # of that container's `data:` paths (not a cache)
@@ -120,10 +124,22 @@ smtp:                            # the app sends mail with the box's mail settin
     SMTP_PORT: ${smtp.port}
 forward_auth: false              # only the install record's old gate flag; YouEye ID's access check always applies
 public_access: true              # the app protects itself (its own password, PINs, accounts): "Only <site> users"
-                                 # starts off at install (the owner can turn it on). Read only from the official
-                                 # Market catalog; added sources and URL apps start on. An app with no `sso:`, no
+                                 # starts off at install (the owner can turn it on). Read from every market, the
+                                 # official one and markets the owner added; apps added by URL start on. An app with no `sso:`, no
                                  # `credentials:` and no `public_access`, or whose env names an X-YouEye-* header,
                                  # stays locked on (app-admission.md)
+lan:                             # the app asks to join the home network (YouEye 0.6.21+; see "The home network
+                                 # and USB devices" below). Container apps with a sign-in of their own only
+  reason: Finds your smart-home devices and talks to them directly.   # shown next to the switch
+  discovery: [mdns, ssdp]        # optional: mdns | ssdp | broadcast (shown to the owner)
+usb:                             # USB devices the owner may give the app (YouEye 0.6.21+); 1–4
+  - name: zigbee                 # [a-z][a-z0-9-], ≤ 24 chars, unique in the app
+    kind: serial                 # serial: a serial port at `path` | raw: the device itself under /dev/bus/usb
+    label: Zigbee coordinator    # what the owner picks a device for
+    path: /dev/ttyUSB0           # serial only: where the port appears in the container
+    match:                       # optional: the devices the app is made for (the picker lists them first)
+      - { vendorid: 10c4, productid: ea60 }
+      - { vendorid: 1a86 }       # productid optional
 
 sidecars:                        # extra containers of the same app
   - name: redis                  # [a-z0-9-]; `main` is reserved for the app itself
@@ -139,6 +155,11 @@ sidecars:                        # extra containers of the same app
       - { path: /app/media, from: main }                      # main's data volume mounted at /app/media
       - { path: /data/users, from: main, main_path: /app/users }   # main mounts it at /app/users
     env: { … }                   # sidecars never inherit main's env: repeat what the worker needs
+  - name: zwave                  # a sidecar may take USB devices too (`usb:`, as above; YouEye 0.6.21+)
+    image: ghcr.io/…@sha256:…
+    usb: [{ name: zwave, kind: serial, label: Z-Wave stick, path: /dev/zwave }]
+exec: [workspace]                # sidecars main may run commands in, through ${exec.docker_host} (0.6.21 on;
+                                 # see "Commands in the app's own sidecars" below)
 
 provides:                        # what other apps can connect to
   - { type: indexer, description: Indexer manager, port: 9696, scope: service }
@@ -280,6 +301,22 @@ remove:                          # optional: undo steps, run when the feature is
   In a `connect:<app>` file a step may set `target: peer` to call the connected app's API (its `${peer.*}` values
   are available); `exec`, `file` and `restart` always act on the app's own containers. Running anything inside
   another app is not possible.
+- `restart:` is the app's own restart: a clean stop (forced after the stop timeout, logged), then a start. While it
+  runs and for 2 minutes after, the health prober takes no failure from the app and automatic recovery neither starts
+  nor restarts it, so a setup restart never counts toward "keeps crashing" (`lib/apps/intended-restarts.ts`). A
+  connect file needs no `restart:` for its connection: YouEye brings the new connection NIC up in a running app
+  and ends its DHCP client before every clean stop (docs/market.md, "A connection NIC added to a running consumer";
+  before 0.6.21 such a client held the app's stop up until it timed out, and a connect file restarted the app so
+  that Incus's own client brought the NIC up, a restart that was itself held up).
+- **A failing step says what it printed**: the last 20 lines of an `exec` step's stdout and stderr (labelled
+  when both have some), or of an `http` step's response body (not for a redirect), each line cut at 300 characters
+  and 2000 in all. The install error and `SetupStepError` get them on one line (at most 600 characters), the
+  Control Panel's journal line by line, `allow_failure` steps included. Every secret the file could hand the step
+  (`${secret.*}`, `${sso.client_secret}`, the database's password and URL, any value under a key that names a
+  secret, values saved under such keys) and the usual shapes of one (PEM blocks, JWTs, bearer and basic
+  credentials, known token prefixes, `password=…` and `"secret": "…"` pairs, `--password …`, credentials in URLs)
+  read `<redacted>` (`setup-output.ts`, after the diagnostics report's rules). A secret shorter than 4 characters is
+  not searched for.
 - Values saved with `save` and the `set` keys are merged into null-prototype objects; `__proto__`, `constructor` and
   `prototype` are refused anywhere in a key path, in saved responses, `for_each` items and `${vars.…}` lookups.
 - In an `if:` condition a value that was never saved is empty (`''`); elsewhere it fails the step.
@@ -334,6 +371,276 @@ remove:                          # optional: undo steps, run when the feature is
   uninstalled: what it should have undone may still be in the other app.
   It sees only `${app.*}`, `${secret.*}`, `${self.*}` and `${peer.*}`.
 
+## Values the owner types (`inputs:`)
+
+Some apps need something only the owner has: an API key for a music service, the client ID and secret of an
+app the owner registered with a provider. `inputs:` asks for them at install, and `${input.<name>}` puts them where
+the app reads them (YouEye 0.6.21+; `requires: { youeye: ">=0.6.21" }`).
+
+```yaml
+requires: { youeye: ">=0.6.21" }
+inputs:
+  client_id:
+    label: Client ID
+    help: Create an app in the service's developer dashboard and give it ${app.url}/callback as its redirect address.
+    link: https://developer.example.com/dashboard
+    required: true
+  client_secret:
+    label: Client secret
+    secret: true
+    required: true
+  region:
+    label: Region
+    help: Where your account lives, for example eu or us.
+    default: eu
+env:
+  SERVICE_CLIENT_ID: ${input.client_id}
+  SERVICE_CLIENT_SECRET: ${input.client_secret}
+files:
+  - { path: /config/service.yaml, template: "region: \"${input.region}\"\n" }
+```
+
+- **Names**: 1–40 characters of `[a-z0-9_]`, starting with a letter, not `constructor`; at most 16 inputs.
+- **Fields**: `label` (required, one line, at most 80 characters, no `${…}`); `help` (at most 1000 characters; it may
+  use only `${app.url}`, `${app.fqdn}`, `${app.subdomain}`, `${app.name}`, `${platform.domain}` and
+  `${platform.site_name}`, filled in with the address the owner is choosing); `link` (an `https` page where the owner
+  gets the value, opened in a new tab); `secret` (a password field, and the value is never shown again);
+  `required` (the install refuses until it has a value); `default` (the value of an optional input the owner left
+  empty; never on a secret or required input, no `${…}`). An optional input without a value or default is empty.
+- **Where it works**: env (also `sso.env`, `ai.env`, `smtp.env` and a sidecar's `env`), `command` (a sidecar's
+  too), `files[].template` and every `install`, `sso` or `url-change` setup file: what a change in Settings renders
+  again. Anywhere else (a file's `path`, `sso.callback`, …) the manifest is refused. A `connect:<app>` file never
+  sees it: the owner's values stay with the app they were given to. A file template puts the value in as it is:
+  quote it as the file's format needs (`region: "${input.region}"` in YAML, a JSON string, …).
+- **The values**: one line, without control characters, at most 4096 bytes, trimmed; no backslash and no leading
+  quote, since a native app reads its environment from a `KEY=VALUE` file where those change the value. They are kept in the app's
+  private folder (`/var/lib/youeye/app-<id>/inputs/<name>`, folder 0700, files 0600) beside its generated secrets,
+  so updates, backups, restores and kept data carry them. They are never written to `install.json`, events or logs,
+  and setup output redacts them.
+- **Install**: the dialog shows one field per input (in every market, and for apps added by URL); the CLI takes
+  `youeye app install <id> --set name=value` (`name=-` types it without echo). A required input without a value
+  refuses the install before anything is created (400 `input-required`, with the inputs to ask for). A restore or
+  a reinstall that keeps the old data uses the values kept with it; a value typed for it replaces the kept one, and
+  the files that use an input are written again (the rest of the kept configuration stays as it was). A bundle
+  with a member that has a required input installs nothing and names the member: install that app on its own first.
+- **Later**: Settings → Apps → the app → Keys and values (`youeye app inputs <id> [--set name=value]`,
+  `GET`/`PUT /api/apps/<id>/inputs`) shows them (a secret one only as set or not) and changes them. A change renders
+  again what uses a changed input (env, `command`, files), restarts the app unless it is stopped, and puts the old
+  values back when that fails. Setup files are not run again, so an input only a setup file uses is stored and the
+  app is not restarted. The change holds the app's lifecycle and network lock, as a credential change does. Only administrators; the PUT needs the CSRF token.
+  It answers 400 `input-invalid` (an unknown name, a bad value, a required input cleared), 409 `app-busy` (another
+  operation holds the app), 409 `recovery_required` (an unfinished update holds it), 409 `input-render-failed` (a
+  template also needs a credential the box cannot read back), and 500 `input-apply-failed` after putting the old
+  values back.
+- **Updates** keep the values. A new version that adds a required input waits for it: nothing is changed, the
+  update answers `input-required` with the inputs, Settings asks for them and updates again
+  (`youeye app update <id> --set name=value`). A value given with an update is only for an input without one; a
+  rollback removes exactly the values that update saved.
+
+## The home network and USB devices
+
+Some apps work only next to the household's devices: a smart-home hub finds lights and TVs by mDNS, SSDP or
+broadcast, and talks to a Zigbee or Z-Wave radio on a USB stick.
+
+**`lan:`** asks for "Join your home network". The install dialog shows the switch with the manifest's `reason`, on by
+default; the owner can turn it off then or later in the app's settings (Settings → Apps → the app → Home network and
+devices). On, the app's own container gets a second network interface, `lan0`, on the box's home network: its own
+address from the household's DHCP server, as if it were another device in the house. So:
+
+- **Only apps with a sign-in of their own.** On the home network the app is reached at its own address, past the
+  YouEye sign-in. An app that the YouEye sign-in alone protects (the "Only <site> users" switch is locked on for it:
+  no `sso:`, no `credentials:`, no market's `public_access`, or a trusted X-YouEye-* header;
+  [app-admission.md](app-admission.md)) never joins: the switch stays off with the reason, and the install refuses it.
+- **Wired boxes only.** A Wi-Fi access point drops frames from a second MAC address, so on a box connected by Wi-Fi
+  (or with no cable) the switch stays off and says why. An install or a settings change that asks for it anyway is
+  refused with a code (`home-network-wireless`, `home-network-none`, `home-network-unknown` when the box could not tell
+  which network it is on, a passing failure to try again, `home-network-refused` for a gate-only app), which the
+  screens show in the owner's language; the API's `error` is the Control Panel's own English, for the CLI.
+  Spine's `GET /api/appliance/lan` says `unknown` when it could not read the routes.
+- **Its usual address still opens it.** Caddy reaches the app through its YouEye network as before; only the app's
+  default route moves to `lan0`, with a host route to the box through `eth0` (the box cannot reach its own macvlan
+  children). On the home network the app reaches what any device in the house reaches, the internet included: its
+  `internet:` switch applies to its YouEye network only.
+- **Names come from its YouEye network only.** The household's DHCP server also hands `lan0` its own DNS
+  server, which knows neither `id.youeye` nor the app's sidecars, and Incus 7.0.1 writes every lease's servers into
+  `/etc/resolv.conf` in random order at each start; a resolver that asks them in order (c-ares, glibc) then fails on
+  about every other start. So the app's own container has a mount hook in its `raw.lxc` (`lxc.hook.mount`, written
+  with `lan0` and taken away with it) that, at every start and before anything in the container runs, puts a file
+  (`/etc/.youeye-resolv.conf`) over `/etc/resolv.conf` with only its YouEye network's server and domain. `lan0` still
+  takes its address and route from the household's server, and a lease renewal never brings the router's server back.
+  Other names go to the app network's dnsmasq, which forwards them as for every app (Pi-hole, then the box's resolver),
+  so household names still resolve as they do for the box. An app already on the home network gets the hook from the
+  Control Panel's minute check and has it from its next start, with no reinstall. A hook that cannot put its file in
+  place leaves Incus's file and never keeps the app from starting.
+- **Turning it on or off restarts the app**: the container takes its addresses only at start.
+- The network `yelan` (a macvlan on the box's wired interface, `user.youeye.kind=home-network`) is made the first
+  time an app joins; a box where no app ever joins never has it. When the box's wired interface changes (a new
+  network card), `yelan` follows it by itself and the apps on it start again. `lan0` keeps its MAC address in install.json
+  (`lan: { enabled, hwaddr }`), so the household's DHCP server gives the app the same address after a restart, an
+  update, a rollback, a reinstall or a restore. Sidecars never join.
+
+**`usb:`** names the USB devices the app can take, any kind of device. The owner picks which plugged-in device fills
+each by its name (what the device calls itself, with its vendor and product ids), at install ("Plug in your device;
+you can pick it later") or later in the app's settings, where a device can also be taken away. The pick is kept in
+install.json (`usbDevices`) and becomes an Incus device on the container that named it:
+
+- `kind: serial` (Zigbee and Z-Wave radios, UPS cables, most sticks that speak a serial protocol): the port's
+  stable name under `/dev/serial/by-id/` on the host is given to the container at `path`. That name stays the same
+  across reboots and USB ports, where `/dev/ttyUSB0` on the host may not. Point the app's configuration at `path`.
+- `kind: raw` (a device the app drives through libusb): the device itself, by vendor, product and serial number,
+  under `/dev/bus/usb`.
+- Every device is optional: the app starts without it (unplugged, or missing after a restore to another box), and its
+  settings say "… is not plugged in". Plugged back in, the app gets it again without a restart (a serial port is
+  given back by the Control Panel's USB watch within a few seconds; Incus follows a raw device itself).
+- Picking or taking away a device needs no restart. `youeye app usb` lists the box's devices; `youeye app usb <app>`
+  shows what an app was given and whether it is plugged in.
+
+**An app update** keeps both: after the rebuild the Control Panel sets the new release's devices again before the app
+starts. A USB slot the release dropped loses its device, a changed `path` moves, and the app leaves the home network
+when the release no longer has `lan:` or no longer has a sign-in of its own (its MAC is kept, so turning it on again
+later gives it its old address). A rollback puts the old devices and record back.
+
+Bluetooth, Matter and Thread over the network are not part of this: an app that needs a Bluetooth adapter takes a USB
+one with `kind: raw`.
+
+## Ports on the box and apps with no web page
+
+Some apps are reached by programs, not by the browser: a voice server (Mumble), an MQTT broker, a game server, a sync
+server whose clients speak their own protocol. They declare **`ports:`**, which open on the box's own address on the
+home network (since 0.6.21):
+
+```yaml
+ports:                           # on the main container; a sidecar has its own `ports:`
+  - name: voice                  # 1–24 chars of [a-z0-9-], starts with a letter; unique in the app
+    protocol: both               # tcp | udp | both
+    container: 64738             # where the app listens in its container
+    host: 64738                  # the box's port: 1024–65535 and not one the box keeps (below)
+    flexible: false              # true: another free port is fine when this one is taken (the app's clients
+                                 # find it, or are told it)
+    description: Voice chat      # shown at install, in Settings and on the dashboard
+health: { tcp: 64738 }           # an app with no `port`: a TCP connect to one of main's TCP ports (optional)
+listing:
+  how_to_connect: |
+    Install Mumble on your phone or computer, add a server and type the address below.
+```
+
+- **Outside the YouEye sign-in.** A device connects to the port directly; the app's own login (or `credentials:`)
+  protects it, and the install dialog and the app's settings say so. Each open port is one Incus NAT proxy device per
+  protocol on the container that declared it (`port-<name>-tcp`, `port-<name>-udp`), listening on the box's LAN address
+  (`HOST_IP`) and forwarding to the container's `eth0` address, which the install pins. The listen address is never a
+  wildcard: on Incus 7.0.1 a wildcard NAT rule also catches the box's own outgoing connections to that port.
+- **Kept for the box:** every port below 1024, 3000–3003 (the dashboard and the apps' doorways), 5353 (mDNS), 5432
+  (PostgreSQL's doorway), 8443, 47080 and 47443 (`app-format/reserved-ports.ts`). A manifest that names one is refused,
+  and so is an owner's choice of one. An app declares at most 16 ports, sidecars included, with no two on the same box
+  port and protocol.
+- **Not with `lan:` on its own container.** An app on the home network answers a device in the house through `lan0`,
+  not back through the box, so a port the box forwards to it would never answer. Devices reach such an app at its own
+  home-network address; only its sidecars may declare `ports:` (or be given one in its Ports section).
+- **A damaged install record** (see Health) stops every decision about who may take a port, since that app's ports
+  cannot be read: installing an app with ports, and opening or renumbering one in a Ports section, are refused until
+  it is fixed. Closing a port takes none and still works; apps without ports install as before.
+- **No `port:` means no web page.** Such an app gets no route, no YouEye sign-in and no access switch; the install
+  dialog says "This app has no web page". It must declare `ports:`, and `sso`, `forward_auth`, `public_access`,
+  `surfaces`, `api`, `proxy` and `link_handlers` are refused (a native app always has a web page). Its health is
+  `health: { tcp: <port> }` or none. Other apps connect to it on the port of what it provides, so each `provides:`
+  entry needs `port:` (refused without one): a connection uses the entry of a type the consumer wants, else the first
+  one, and for an `app:` connection to an app that provides nothing, the first TCP port of its main container's
+  `ports:`. Its connect files get `${peer.host}` but no `${peer.url}` (it has no web page), and a `target: peer` step
+  calls that port. **`listing.web_page: false`** is for an app whose address answers but has nothing
+  for people (a sync server): it keeps its route and sign-in, and the dashboard shows its address instead of opening
+  it.
+- **At install** the dialog lists each port with a switch, on by default. A fixed port another app holds names that app
+  and asks for another number (or leave it closed); a flexible one says which port it moves to. The request carries
+  `ports: { <name>: <number> | "closed" }`; a port that is taken or kept is refused with 409 (`port-taken` with the
+  holder, `port-reserved`) before anything is created, and two installs at once cannot both take one (the first
+  reserves it until it ends). The ports open after the app's health checks pass. CLI:
+  `youeye app install <id> --port <name>=<number>|closed`.
+- **The record.** install.json `ports` holds the open ports only (`name`, `container`, `protocol`, `containerPort`,
+  `host`, `source: manifest | owner`); a closed port is not in it.
+- **Afterwards**, an admin opens or closes each port, changes its number, or opens another port of one of the app's
+  containers (`source: owner`) in Settings → Apps → the app → Ports (`GET`/`PUT /api/apps/<id>/ports`; CLI
+  `youeye app ports <id> [--open <name>[=<port>]] [--close <name>] [--add <container>:<tcp|udp|both>:<app port>=<box port>]`).
+  A change applies at once, without a restart, under the app's lock; one whose devices fail puts them back as the
+  record says. Settings → Network lists every port apps hold
+  (`GET /api/market/ports`).
+- **An update** keeps the open ports whose container and name are still in the release, follows the release's
+  container port and protocol, closes the ones it dropped, and opens none it adds (the owner opens those). A port the
+  owner opened keeps its number; when the release declares a port of the same name, the owner's is renamed
+  (`<name>-own`). An update that gains or loses a web page is refused (`web-page-changed`): that is a reinstall. A
+  rollback puts the old record and devices back.
+- **A restore** opens the backup's ports again; one another app took meanwhile stays closed, with a warning in the
+  restore's progress. Removing the app removes its devices with its containers; **removing it keeping its data**
+  keeps its open ports in the kept record (`retained.json`), and **a reinstall from kept data** opens them again, the
+  ports the owner added included: the dialog starts from the kept numbers (a port closed then starts closed) and
+  sends each port's choice, and a port given with `--port` wins over the kept one. A kept port another app took
+  meanwhile stays closed, with a warning in the install's progress, when no number was chosen for it (an install
+  through the CLI or the API without `--port`, and the ports the owner added); in the dialog, which sends the kept
+  number, a taken declared port shows who uses it and Install waits for another number or Close.
+- **The box's address changes:** Spine restarts the Control Panel with the new `HOST_IP`, and 20 s after it starts the
+  Control Panel sets each app's port devices on the new address and tells the dashboard (retrying an app that is busy,
+  or a dashboard that is not up yet). A new domain is sent to the dashboard with it.
+- **The dashboard.** The registration the Control Panel sends the dashboard carries `connect` (the open ports, the
+  box's address and the app's name), at install, after an update or a port change, and on a re-sync. An app with no
+  web page (or `web_page: false`) opens a How to connect page on the dashboard instead of an address: each port by
+  name and by address with a copy button, `how_to_connect`, and its sign-in (admins get a link to the app's default
+  sign-in in Settings; others are told to ask whoever looks after the box).
+
+## Commands in the app's own sidecars (`exec:`)
+
+Some apps run work in a container of their own: Nod (n8n-io/nod) runs an agent's shell commands in a workspace
+container and drives a browser in another, through the Docker API (`docker exec`). YouEye never gives an app Docker,
+the Docker socket or the Incus API. `exec:` lists the sidecars main may run commands in instead, and
+`${exec.docker_host}` (`tcp://<gateway>:2375`) is a small Docker API stand-in for exactly those:
+
+```yaml
+requires: { youeye: ">=0.6.21" }
+sidecars:
+  - { name: nod-workspace, image: ghcr.io/…@sha256:… }
+  - { name: nod-browser, image: ghcr.io/…@sha256:… }
+exec: [nod-workspace, nod-browser]
+env:
+  DOCKER_HOST: ${exec.docker_host}
+  WORKSPACE_CONTAINER: nod-workspace     # the API's container names are the sidecars' names
+  BROWSER_CONTAINER: nod-browser
+```
+
+**When an app may use it.** Only when the app's own design runs commands in a separate container it ships (an agent
+workspace, a sandbox, a browser), and that container is one of its `sidecars:`. Never to reach main (it runs its own
+commands), another app or the host: the stand-in cannot. An app that only needs a worker process uses a sidecar with
+`command:`; an app that wants to manage containers (create, pull, remove) is not a YouEye app.
+
+**What the stand-in answers** (Spine, `spine/internal/appexec`; Docker API 1.44, a `/v1.NN` prefix is accepted):
+
+| Call | Answer |
+|---|---|
+| `GET`/`HEAD /_ping`, `GET /version` | API version 1.44 |
+| `GET /containers/<name>/json` | `Id`, `Name`, `Config.Tty` (false), `State.Running` of the sidecar |
+| `POST /containers/<name>/exec` | a new exec (`Id`, 64 hex); 409 when the sidecar is not running |
+| `POST /exec/<id>/start` | runs it: `101 UPGRADED` (or `200`) and the multiplexed stream (stdin up, stdout and stderr down) |
+| `GET /exec/<id>/json` | `Running`, `ExitCode` (null until it ends; `128+n` for a signal) |
+
+Everything else is `403` (listing, creating, starting, stopping or removing containers, images, networks, volumes,
+archives, attach, resize, events, `/info`), and so is any `<name>` not in `exec:`, main included. An exec takes `Cmd`
+(required), `User` (`name`, `uid`, `name:group`, `uid:gid`, resolved from the sidecar's `/etc/passwd` and
+`/etc/group` like Docker; empty is the image's user), `WorkingDir` (absolute; empty is the image's), `Env`
+(`NAME=value`, 64 at most), `AttachStdin`/`AttachStdout`/`AttachStderr`; `Tty`, `Privileged`, `Detach` and
+`DetachKeys` must be off and any other key is refused. `HOME` is the user's. Supplementary groups are not set. Limits:
+64 running and 4096 remembered execs per app (an exec is forgotten an hour after it ends), request bodies up to 64 KiB.
+
+**How it is kept to the app.** Spine listens on the app's own gateway only for an app whose record has `exec:`, and
+accepts a connection only from the address of main's NIC on the app's own network (its NIC filters keep a sidecar
+from taking it; other apps' egress ACLs reject every app network but their own). Main's other NICs never count: the
+address of an app on the home network (`lan:`, `lan0`) could be taken by any machine on the LAN. A command runs as `incus exec` in the named
+sidecar, after Spine checks that the instance carries the app's `user.youeye.app_id` (and installation) tags; the
+registration itself is refused for an instance or network that is not the app's. A sidecar runs the command with
+the same rights as its own processes: `exec:` adds no capability, device or mount.
+
+The stand-in follows the app's record: the Control Panel registers it at install and restore, after an update or its
+rollback, and on every network reconcile pass; uninstall, a failed install and any cleanup of the app remove it, with
+the commands it runs. While Spine restarts (a core update restarts it) `docker exec` fails for those seconds; the app
+keeps running, and Spine serves the stand-in again from its saved registrations.
+`exec:` and `${exec.docker_host}` need `requires: { youeye: ">=0.6.21" }`.
+
 ## Fields newer than the format
 
 `youeye.app.v1` first shipped with YouEye 0.6.3. A field added later is unknown to older boxes, whose strict parser
@@ -347,6 +654,16 @@ that reads it:
 | setup file | `remove[].http.form` | 0.6.9 |
 | `youeye-app.yaml` | `sidecars[].data[].from` | 0.6.9 |
 | `youeye-app.yaml` | `source.package` | 0.6.20 |
+| `youeye-app.yaml` | `lan` | 0.6.21 |
+| `youeye-app.yaml` | `usb` | 0.6.21 |
+| `youeye-app.yaml` | `sidecars[].usb` | 0.6.21 |
+| `youeye-app.yaml` | `exec` | 0.6.21 |
+| `youeye-app.yaml` | `inputs` | 0.6.21 |
+| `youeye-app.yaml` | `ports` | 0.6.21 |
+| `youeye-app.yaml` | `sidecars[].ports` | 0.6.21 |
+| `youeye-app.yaml` | `health.tcp` | 0.6.21 |
+| `youeye-app.yaml` | `listing.web_page` | 0.6.21 |
+| `youeye-app.yaml` | `listing.how_to_connect` | 0.6.21 |
 
 (`public_access` is 0.6.4: stable 0.6.3 is build 0.6.3-dev.20, made before the field.)
 
@@ -355,6 +672,7 @@ Variables work the same way (`VARIABLES_SINCE`): an older box refuses an unknown
 | Variable | Since |
 |---|---|
 | `${app.network_cidr}` | 0.6.15 |
+| `${exec.docker_host}` | 0.6.21 |
 
 - **Only fields newer than 0.6.11 need `requires`.** A market is read only by YouEye 0.6.11 or later
   (`OLDEST_MARKET_READER` in `since.ts`), and every such box knows the fields above, so these rows are kept as a
@@ -379,16 +697,36 @@ Variables work the same way (`VARIABLES_SINCE`): an older box refuses an unknown
   (`control-panel/src/lib/infrastructure/system-images.ts`) and change only with a System release. No market
   carries them.
 
+## Commands (`command:`)
+
+`command:` (main's or a sidecar's) replaces the image's entrypoint and command with this argv, which reaches the
+process exactly as written: quotes of both kinds, line breaks (a multi-line `sh -c` script), backslashes and `$`
+included (YouEye 0.6.21). Only the NUL character is refused (the manifest check names the argument). `${…}`
+variables resolve at install and on update, each argument on its own, and the resolved argv is quoted as below: a
+value arrives as it is whatever text it holds (a site name with `'`, a password with `!` or `$`). Inside an `sh -c`
+script a value is text of the script, so quote it there as the script needs (`"${platform.site_name}"`).
+
+How: Incus sets the entrypoint from `oci.entrypoint`, which it splits with shell rules and (up to Incus 7.0) joins
+again for LXC's `lxc.execute.cmd`; LXC knows only whole words in `'…'` or `"…"`, without escapes, on one config line.
+An argv whose every argument survives that (no line break; with whitespace, no `'`; without whitespace, none of
+`` \ ' " ` $ { [ | & ; < > ( ) * ? ! `` and no leading `~`) compiles to shell-quoted words, as before
+(`app-format/command.ts` `quoteArgv`; every Market app's command does). Any other runs through the container's `/bin/sh`:
+`/bin/sh -c 'eval "$(printf %b "$1")"' sh ' exec <argv>'`, the argv shell-quoted with `\`, `'` and line breaks as
+printf escapes, so the shell `exec`s the same argv as PID 1's child. Such a command needs `/bin/sh` in the image
+(below); an image without a shell takes only commands Incus passes as is.
+
 ## Images without a shell
 
 An app container may come from an image with no shell or coreutils, a single static binary such as `dxflrs/garage`
-(YE-216, YouEye 0.6.20). Install, start, update and rollback don't need anything inside the image.
+(YouEye 0.6.20). Install, start, update and rollback don't need anything inside the image.
 - **Readiness:** after a start the Control Panel waits (at most 30 s) until Incus can run a command in the container,
   because right after Incus reports it Running an exec can still fail. Its probe is `sh -c 'echo ready'`. Incus looks
   the command up through the exec's `PATH`, and the Control Panel's shell commands (the probe, its own `sh -c` steps)
   and the post-start `chmod`/`stat` pass the image's own `PATH` followed by the standard directories
-  (`/usr/local/sbin` … `/bin`; `setups:` commands still use the image's `PATH` alone): an image whose `PATH` lacks `/bin`,
-  or that keeps `sh` outside `/bin` (a Nix image), still counts as having a shell (YE-221). An image without `sh`
+  (`/usr/local/sbin` … `/bin`; `setups:` commands use the image's `PATH` alone, on purpose: they are the image's own
+  commands): an image whose `PATH` lacks `/bin`, or that keeps `sh` outside `/bin` (a Nix image), still counts as
+  having a shell. The instance's `PATH` is read once and kept 60 s; creating, updating, renaming, rebuilding
+  or deleting the instance drops it. An image without `sh`
   answers "command not found" (127), which shows the container is ready and has no shell. The app's own health check
   (`health:`) still decides whether it works.
 - **`files:`:** written on the container's volume from the host side before the first start, with their `mode` and
@@ -410,8 +748,8 @@ An app container may come from an image with no shell or coreutils, a single sta
 
 Incus 7.0.1 cannot start a container whose `/etc/hosts`, `/etc/resolv.conf` or `/etc/hostname` is a symlink (lxc/incus#4427;
 a Nix-based image links them into `/nix/store`). Before an app's OCI container first starts, each of these that is a
-symlink is replaced by an empty regular file, which Incus then mounts its own over (YE-215): after it is created, after
-an update rebuilds it, and after a restore adopts a retained runtime (YE-221). The read-only checks are retried (3
+symlink is replaced by an empty regular file, which Incus then mounts its own over: after it is created, after
+an update rebuilds it, and after a restore adopts a retained runtime. The read-only checks are retried (3
 tries, 1 s apart); a failed delete or write fails the install, update or restore.
 
 ## Installed resources

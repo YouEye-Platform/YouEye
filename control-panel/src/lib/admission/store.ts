@@ -97,7 +97,7 @@ export async function reserveAppUserData(installationId: string, declare = true)
     COMMIT;`);
 }
 
-/** Who a newly created policy admits: the household (the default for a new install, YE-232) or the owner only. */
+/** Who a newly created policy admits: the household (the default for a new install) or the owner only. */
 export type InstallAccessMode = 'all_users' | 'owner';
 export const isInstallAccessMode = (value: unknown): value is InstallAccessMode =>
   value === 'all_users' || value === 'owner';
@@ -106,7 +106,7 @@ export const isInstallAccessMode = (value: unknown): value is InstallAccessMode 
  * Explicit baseline/adoption; no first-user fallback. Existing policy survives
  * updates/reinstalls. Retained data may only be reopened by its active owner.
  * `mode` applies only when the policy is created: a new install defaults to the whole household; a policy created
- * for an app that is already installed (`installed`, a recovery path) stays owner-only, as before YE-232.
+ * for an app that is already installed (`installed`, a recovery path) stays owner-only, as before 0.6.20.
  */
 export async function ensureAppAdmission(input: {
   appId: string; actorId?: string; clientId?: string; installed?: boolean;
@@ -295,9 +295,11 @@ async function updateAdmissionPolicyUnderLifecycle(input: {
 /**
  * Install-time public access, called by the install that holds the app's lifecycle. `publicAccess` is the result the
  * install asks for (default true: open). The manifest default (`explicit: false`) applies only while no
- * administrator has changed this installation's policy, so a reinstall never overrides an earlier decision; an
- * explicit choice by the installing administrator always applies: its "Only <site> users" switch on closes a policy
- * a reinstall kept open (YE-154). Returns whether public access is now on.
+ * administrator has decided this installation's access: neither changed its policy nor chose at an install, so a
+ * reinstall never overrides an earlier decision; an explicit choice by the installing administrator always applies:
+ * its "Only <site> users" switch on closes a policy a reinstall kept open. An explicit choice is recorded
+ * even when the policy already matched it (a closed app installed closed), so a later reinstall that takes the
+ * manifest default keeps it. Returns whether public access is now on.
  */
 export async function applyInstallPublicAccess(input: {
   appId: string; actorId: string; explicit: boolean; publicAccess?: boolean;
@@ -305,28 +307,31 @@ export async function applyInstallPublicAccess(input: {
   if (!isAppId(input.appId) || !isUuid(input.actorId)) throw new Error('Invalid installation principal');
   const target = input.publicAccess ?? true;
   await ensureIdentitySchema();
-  const changed = await statementRows<{ installation_id: string }>(`
+  const details = json({ publicAccess: target, source: input.explicit ? 'administrator' : 'manifest' });
+  await statementRows<{ installation_id: string }>(`
     actor AS (
       SELECT id FROM identity_users WHERE id = ${sql(input.actorId)}::uuid AND is_admin AND is_active FOR UPDATE
     ), eligible AS (
-      SELECT p.installation_id FROM admission_policies p WHERE p.app_id = ${sql(input.appId)}
-        AND p.state = 'ready' AND p.public_access <> ${sql(target)} AND EXISTS (SELECT 1 FROM actor)
+      SELECT p.installation_id, p.public_access, p.revision FROM admission_policies p WHERE p.app_id = ${sql(input.appId)}
+        AND p.state = 'ready' AND EXISTS (SELECT 1 FROM actor)
         ${input.explicit ? '' : `AND NOT EXISTS (SELECT 1 FROM admission_audit a
-          WHERE a.installation_id = p.installation_id AND a.action = 'policy_changed')`}
+          WHERE a.installation_id = p.installation_id AND (a.action = 'policy_changed'
+            OR (a.action = 'public_access_at_install' AND a.details->>'source' = 'administrator')))`}
       FOR UPDATE
     ), changed AS (
       UPDATE admission_policies SET public_access = ${sql(target)}, revision = revision + 1, updated_at = now()
-      WHERE installation_id IN (SELECT installation_id FROM eligible)
+      WHERE installation_id IN (SELECT installation_id FROM eligible WHERE public_access <> ${sql(target)})
       RETURNING installation_id, revision
     ), audited AS (
       INSERT INTO admission_audit (installation_id, actor_id, action, revision, details)
-      SELECT installation_id, ${sql(input.actorId)}::uuid, 'public_access_at_install', revision,
-        ${json({ publicAccess: target, source: input.explicit ? 'administrator' : 'manifest' })}
-      FROM changed
+      SELECT installation_id, ${sql(input.actorId)}::uuid, 'public_access_at_install', revision, ${details}
+      FROM changed${input.explicit ? `
+      UNION ALL
+      SELECT installation_id, ${sql(input.actorId)}::uuid, 'public_access_at_install', revision, ${details}
+      FROM eligible WHERE public_access = ${sql(target)}` : ''}
     )`, 'SELECT installation_id::text FROM changed');
   clearForwardAuthCaches();
-  const policy = await getAdmissionPolicy(input.appId);
-  return target ? changed.length > 0 || policy?.publicAccess === true : policy?.publicAccess === true;
+  return (await getAdmissionPolicy(input.appId))?.publicAccess === true;
 }
 
 export async function saveResourceOwnership(resource: ResourceOwnership): Promise<void> {

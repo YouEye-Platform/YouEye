@@ -104,6 +104,7 @@ box does not know still parses:
 | `icon` | a picture path `h/files/<sha256>.<ext>` |
 | `requires` | `{youeye: ">=X.Y.Z"}`, copied from the manifest. Read here so that a box that is too old never has to parse the manifest |
 | `runs_setup` | `true` when the app has setup files (they run inside its containers); shown before a market is added |
+| `popularity` | optional, 0.6.21 on: score, trend and public numbers from the catalog's `popularity.json` (see [Popularity](#popularity)). Older boxes ignore it; a box that cannot use its value drops the field and keeps the entry |
 | `bundle` | `{path, sha256, size}`: `h/apps/<id>/<sha256>.json` for the same `id`, at most 1 MiB |
 
 ### An app bundle
@@ -200,7 +201,7 @@ node --import tsx scripts/market-build.ts <market-repo> --out <dir> [--commit <s
 **What it reads.** `store.yaml` (`name` and `publisher`, 1–120 characters; optional `homepage`, an `https` URL),
 `catalog.yaml` (`youeye.catalog.v1`: `categories`, `curation`; a `native:` list is refused since 0.6.20), `apps/<id>/youeye-app.yaml` with
 `setup/*.yaml` and the pictures the listing names, `bundles/<id>/bundle.yaml`, an optional `asset-provenance.json`,
-and licence or notice files (names starting with `LICENSE`, `LICENCE`, `COPYING`, `NOTICE`, `NOTICES` or
+an optional `popularity.json` (see [Popularity](#popularity)), and licence or notice files (names starting with `LICENSE`, `LICENCE`, `COPYING`, `NOTICE`, `NOTICES` or
 `ASSET-NOTICES`, see Notices below) at the root and in app folders. Dot files, `.git` and `node_modules` are
 skipped; other folders (`drafts/`, `tests/`) are not published. A symbolic link at the root or under `apps/` or
 `bundles/` is refused.
@@ -211,7 +212,9 @@ skipped; other folders (`drafts/`, `tests/`) are not published. A symbolic link 
   names. The `id` equals the folder name. An app is a container app (`image:`, kind `container`) or a native app
   (`source:` with `source.package`: an exact `https` URL without credentials, query or fragment, a 64-hex SHA-256 and
   a size of at most 1 GiB; kind `native`). A native app needs `requires.youeye` of at least 0.6.20 (a since-row of
-  `source.package`). The generator does not fetch the package; the publish tool checks every package URL with a HEAD
+  `source.package`). An app with `exec:` names only its own sidecars (never `main`) and needs `requires.youeye` of
+  at least 0.6.21, as does an app with `ports:` (on main or a sidecar), `health.tcp`, `listing.web_page` or
+  `listing.how_to_connect`; an app with no `port` (no web page) must declare `ports:`. The generator does not fetch the package; the publish tool checks every package URL with a HEAD
   request (200 and exactly that size).
 - `listing.category` is one of `catalog.yaml`'s categories; every picture the listing names exists, is one of the
   six types, is not empty and is at most 5 MiB.
@@ -222,7 +225,8 @@ skipped; other folders (`drafts/`, `tests/`) are not published. A symbolic link 
   (`OLDEST_MARKET_READER`, the oldest YouEye that reads this format): an app that uses such a field must say
   `requires: { youeye: ">=<that version>" }` or higher, and the error says what to write. Rows at or below 0.6.11
   (all of today's fields) are kept as a record. Variables newer than the format have the same table
-  (`VARIABLES_SINCE`; `${app.network_cidr}` needs `>=0.6.15`, enforced). The tables and their rules are in
+  (`VARIABLES_SINCE`; `${app.network_cidr}` needs `>=0.6.15`, `${exec.docker_host}` `>=0.6.21`, enforced; `${input.*}`
+  needs `inputs:`, which needs `>=0.6.21`). The tables and their rules are in
   [app-manifest.md](app-manifest.md#fields-newer-than-the-format).
 - **Provenance**, when the repository has `asset-provenance.json` (the official Market does), and with
   `--require-provenance` also when it has none (then the build is refused): exactly one record per picture under
@@ -262,6 +266,58 @@ YouEye" button on an app page:
 | neither | no button |
 
 Native apps are listed like any other app, in their category, with their own text, version, requirement and button.
+
+## Popularity
+
+A catalog repository may hold `popularity.json` at its root: public numbers per app, collected by the market's
+publisher (the official Market's are refreshed weekly). The generator turns them into one score and one trend per app
+and writes them, with the numbers, into the app's index entry as `popularity`, so every box shows the same; a box
+never asks a forge or a registry itself. A catalog without the file builds exactly as before.
+
+```json
+{"fetched": "2026-12-01T16:00:13Z",
+ "apps": {"jellyfin": {"repo": "https://github.com/jellyfin/jellyfin", "stars": 59967, "stars_90d_ago": 58410,
+                       "pulls": 480286179, "pulls_source": "dockerhub", "last_release": "2026-10-26", "archived": false}}}
+```
+
+| Field | Rule |
+|---|---|
+| `fetched` | when the numbers were collected: an ISO time (or date) |
+| `apps` | by app id; an id that is not in the market is ignored, an app that is missing has no numbers |
+| `repo` | `https` URL of the app's source repository, or null; its host names the forge (`github.com`, `codeberg.org`, `gitlab.com`) |
+| `stars` | stars on that forge, or null |
+| `stars_90d_ago` | the stars the repository had 90 days before, or null while that is not known |
+| `pulls`, `pulls_source` | container pulls and where they were counted: `dockerhub` (every pull ever) or `linuxserver` (pulls in the last month); both null when unknown. `pulls` needs `pulls_source` |
+| `last_release` | date of the newest release (`YYYY-MM-DD`, or an ISO time), or null |
+| `archived` | `true` when the repository is archived (false or null otherwise) |
+
+A null or missing field is a missing number; fields the generator does not know are ignored. Anything else that is
+wrong (a count that is not a whole number of at least 0, an unknown `pulls_source`, a date that is not one, a URL that
+is not `https`) refuses the build, with the reason.
+
+**The score** (`computePopularity`, `src/lib/market/popularity.ts`):
+
+1. Stars, stars gained in 90 days (`stars` − `stars_90d_ago`) and pulls are each ranked among the market's apps that
+   have that number: the percentile from 0 to 1, mid-rank (equal numbers share one; an app alone is 0.5). Pulls are
+   ranked among apps whose pulls come from the same `pulls_source`. Ranks are the same on a log scale, so one
+   700-million-pull image counts as "first", not as 700 times the next.
+2. The weighted average of the ranks the app has: stars 0.50, star growth 0.35, pulls 0.15 (pulls weigh little:
+   infrastructure images are pulled by automation).
+3. Missing numbers pull it toward the middle: confidence = the weights present (out of 1.0); score = confidence ×
+   average + (1 − confidence) × 0.5.
+4. An archived repository, or no release for 365 days before `fetched`: score × 0.6.
+5. Trend = the rank of the star growth. While no app of the market has the stars of 90 days ago (the first 90 days
+   of the collector's history) the score stands in for every app; after that an app without them has no trend.
+
+An app with none of the three numbers (the native apps) gets no score; it gets the facts it has. Score and trend
+are rounded to three decimals, so the same file builds the same bytes.
+
+**In the index entry**: `"popularity": {"score": 0.749, "trend": 0.63, "stars": 59967, "forge": "github",
+"stars_90d": 1557, "pulls": 480286179, "pulls_source": "dockerhub", "last_release": "2026-10-26"}`. Every part is
+optional: `score` and `trend` (0–1), `stars`, `forge` (`github`, `codeberg` or `gitlab`; missing for another host),
+`stars_90d` (stars gained in 90 days; below zero when the repository lost stars), `pulls` with `pulls_source`,
+`last_release` (`YYYY-MM-DD`), `archived` (only ever `true`). Boxes before 0.6.21 ignore the field; from 0.6.21 the
+Market orders apps by `score` and states the numbers ([market.md](market.md#what-the-market-shows)).
 
 ## Hosting a market
 
@@ -352,10 +408,10 @@ setting, `lane` on the official entry of `market-sources.json` ([market.md](mark
 - The two lanes `/` and `/dev/` are never custom markets: adding either, or re-pointing a custom market at either
   (also with a trailing dot after the host name), is refused with "This is the official YouEye Market; your YouEye
   already follows it" before anything is fetched. Test lanes under `/test/` are ordinary markets.
-- Any market may offer native apps (YE-142): a test lane's native folders are installed from it like its other
+- Any market may offer native apps: a test lane's native folders are installed from it like its other
   apps.
 
-- **A push is what goes live.** Publishing builds every lane from its branch head with the generator, assembles one
+- **A push is what goes live.** Publishing builds each lane from the head of its branch with the generator, assembles one
   site, keeps the hashed files of the state that was live in each lane, deploys the whole site, then reads every lane
   back over HTTPS (pointer, index, every bundle and picture by hash). A lane whose commit time is older than its
   live `sequence` is refused. When `main` was published, its tree is pushed to `YouEye-Platform/Market` as one

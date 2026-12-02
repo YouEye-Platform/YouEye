@@ -11,6 +11,8 @@ export type VariableAvailability =
   | 'sso'         // only when `sso:` is set
   | 'smtp'        // only when `smtp:` is set
   | 'ai'          // only when `ai:` is set
+  | 'exec'        // only when `exec:` is set
+  | 'input'       // only for an input the app declares (`inputs:`)
   | 'setup'       // only in setup files
   | 'connect';    // only in `connect:<app>` setup files
 
@@ -45,6 +47,8 @@ export const APP_VARIABLES: readonly VariableDefinition[] = [
   define('sidecar.<name>.host', "a sidecar's host name on the app network", 'sidecars', /^sidecar\.([a-z0-9-]{1,30})\.host$/),
   define('sidecar.<name>.url', 'http://<host>:<port> of a sidecar', 'sidecars', /^sidecar\.([a-z0-9-]{1,30})\.url$/),
   define('secret.<name>', 'a generated secret', 'always', /^secret\.([a-z0-9_]{1,40})$/),
+  define('input.<name>', 'a value the owner typed (`inputs:`); an optional one without a value is its default or empty', 'input',
+    /^input\.([a-z][a-z0-9_]{0,39})$/),
   define('database.url', 'postgresql://user:password@host:port/name', 'database'),
   define('database.host', 'database host', 'database'),
   define('database.port', 'database port', 'database'),
@@ -75,6 +79,7 @@ export const APP_VARIABLES: readonly VariableDefinition[] = [
   define('ai.api_key', "the app's Pointer key", 'ai'),
   define('ai.default_model', 'default model chosen by the owner', 'ai'),
   define('ai.utility_model', 'utility model chosen by the owner', 'ai'),
+  define('exec.docker_host', "the app's Docker API stand-in (DOCKER_HOST), for main only", 'exec'),
   define('youeye.gateway_url', 'the YouEye app gateway', 'always'),
   define('youeye.app_token', "the app's gateway token", 'always'),
   define('vars.<name>…', 'a value saved by an earlier step', 'setup', new RegExp(`^vars\\.${SEGMENT}(\\.${SEGMENT})*$`)),
@@ -110,13 +115,22 @@ export interface VariableScope {
   sso: boolean;
   smtp: boolean;
   ai: boolean;
+  exec: boolean;
+  /** The names under `inputs:`. */
+  inputs?: ReadonlySet<string>;
   /** `undefined` for the manifest itself; the setup file's `for:` otherwise. */
   setupFor?: string;
 }
 
-/** Names no setup file gets: re-runs (url-change, the sign-in toggle) have no gateway token and no Pointer key. */
-const NOT_IN_SETUP = /^(youeye\.app_token|ai\.)/;
-/** Besides vars, item, peer and self, a connect:<app> file gets only the consumer's own identity and secrets. */
+/**
+ * Names no setup file gets: re-runs (url-change, the sign-in toggle) have no gateway token and no Pointer key, and the
+ * Docker API stand-in answers the app's main container only, never a setup step.
+ */
+const NOT_IN_SETUP = /^(youeye\.app_token|ai\.|exec\.)/;
+/**
+ * Besides vars, item, peer and self, a connect:<app> file gets only the consumer's own identity and secrets (never an
+ * input: the owner's values stay with the app they were given to).
+ */
 const IN_CONNECT = /^(app\.(id|name|subdomain|fqdn|url)|secret\.)/;
 
 /** An error message when `name` is not usable in `scope`, or null. */
@@ -142,7 +156,10 @@ export function checkVariable(name: string, scope: VariableScope): string | null
     case 'sso':
     case 'smtp':
     case 'ai':
+    case 'exec':
       return scope[definition.available] ? null : `\${${name}} needs \`${definition.available}:\` in the manifest`;
+    case 'input':
+      return scope.inputs?.has(match[1]) ? null : `\${${name}} names an input the app does not declare under inputs:`;
     case 'setup':
       return scope.setupFor ? null : `\${${name}} is only available in setup files`;
     case 'connect':

@@ -50,7 +50,7 @@ repository, tag and version (`verifyChannelEntryDocument`); the entry's temporar
 
 ## Native apps in the Market
 
-Since 0.6.20 (YE-142) a box reads product release documents for Pointer only. A native app's release still carries
+Since 0.6.20 a box reads product release documents for Pointer only. A native app's release still carries
 `product-release.json`, but boxes install it from a market, whose manifest pins the release's `standalone.tar` by URL,
 SHA-256 and size (`source.package`, [native-apps.md](native-apps.md)); `Tools/market/native-pin` takes those from
 the document. Up to 0.6.19 the official Market's index named native apps by id (`native: [notes, …]`) and the box

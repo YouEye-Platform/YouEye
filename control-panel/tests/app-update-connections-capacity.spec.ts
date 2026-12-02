@@ -1,10 +1,11 @@
-// Update preflight on production shapes: a connected app has a NIC per connection (net-<app>, koshka VM 156: sonarr
+// Update preflight on production shapes: a connected app has a NIC per connection (net-<app>; on a test box sonarr
 // has eth0, net-prowlarr, net-qbittorrent), and the space budget depends on the pool driver.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
 import * as inventory from '../src/lib/market/update-inventory';
+import * as homeNetwork from '../src/lib/market/home-network';
 import type { InstallMetadata } from '../src/lib/market/types';
 
 const GIB = 1024 ** 3;
@@ -46,10 +47,11 @@ function box(overrides: Partial<Box> = {}): Box {
   };
 }
 
-async function observe(state: Box) {
+async function observe(state: Box, record: Partial<InstallMetadata> = {}) {
   const networks: Record<string, string> = { yeapp7: 'sonarr', yeapp3: 'prowlarr', yeapp4: 'qbittorrent', yeapp9: 'radarr' };
   const provider = loadProvider(name => {
     if (name === './update-inventory') return inventory;
+    if (name === './home-network') return homeNetwork;
     if (name === '@/lib/incus/snapshot') return { containerState: async () => 'Running' };
     if (name === '../bridges/store') return { getBridgesForApp: async () => state.bridges };
     if (name === '../incus/app-network') return { integrationAclName: aclName };
@@ -58,6 +60,7 @@ async function observe(state: Box) {
       const volume = state.volumes.find(v => url.includes(`/volumes/custom/${v.name}`));
       const network = /^\/1\.0\/networks\/(\w+)$/.exec(url)?.[1];
       const metadata = url === '/1.0/instances/app-sonarr' ? { config: { 'volatile.uuid': 'runtime' }, expanded_devices: state.devices }
+        : url === '/1.0/networks/yelan' ? { config: { 'user.youeye.kind': 'home-network', parent: 'enp1s0' } }
         : network ? { config: { 'user.youeye.kind': 'app-network', 'user.youeye.app_id': networks[network] } }
         : url === '/1.0/storage-pools/default' ? { driver: state.driver }
         : url === '/1.0/storage-pools/default/resources' ? { space: { total: 100 * GIB, used: 50 * GIB } }
@@ -77,7 +80,7 @@ async function observe(state: Box) {
     return {};
   });
   const metadata = { appId: 'sonarr', containers: [{ containerName: 'app-sonarr' }],
-    storageVolumes: state.volumes.map(v => ({ pool: v.pool ?? 'default', name: v.name })) } as unknown as InstallMetadata;
+    storageVolumes: state.volumes.map(v => ({ pool: v.pool ?? 'default', name: v.name })), ...record } as unknown as InstallMetadata;
   return provider.observeUpdateInventory(metadata);
 }
 
@@ -119,6 +122,28 @@ test('connection NICs need an active connection, the peer network and their scop
   const noOwn = box();
   delete noOwn.devices.eth0;
   await refused(noOwn, /exactly one NIC/);
+});
+
+test('an app on the home network passes with exactly one lan0 on yelan, only when its record says so', async () => {
+  const hwaddr = '10:66:6a:00:00:01';
+  const onLan = () => {
+    const state = box();
+    state.devices.lan0 = { type: 'nic', network: 'yelan', name: 'lan0', hwaddr };
+    return state;
+  };
+  const record = { lan: { enabled: true, hwaddr } };
+  assert.equal((await observe(onLan(), record)).observations.containers.length, 1);
+  // The record says it left (or never joined), or names another MAC: the NIC is foreign.
+  await refused(onLan(), /lan0/);
+  await assert.rejects(observe(onLan(), { lan: { enabled: false, hwaddr } }), (error: any) => error.code === 'foreign-or-missing-container');
+  await assert.rejects(observe(onLan(), { lan: { enabled: true, hwaddr: '10:66:6a:00:00:02' } }), (error: any) => error.code === 'foreign-or-missing-container');
+  // A second home network NIC, or lan0 on another network.
+  const two = onLan();
+  two.devices.lan1 = { type: 'nic', network: 'yelan', name: 'lan1', hwaddr: '10:66:6a:00:00:03' };
+  await assert.rejects(observe(two, record), (error: any) => error.code === 'foreign-or-missing-container');
+  const elsewhere = onLan();
+  elsewhere.devices.lan0 = { ...elsewhere.devices.lan0, network: 'yeapp9' };
+  await assert.rejects(observe(elsewhere, record), (error: any) => error.code === 'foreign-or-missing-container');
 });
 
 test('a both-ways connection gives the target a NIC back to the source', async () => {

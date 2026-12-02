@@ -1,5 +1,6 @@
 import { isSSOConfigured } from './oauth';
 import { isMdnsSetupName } from './setup-names';
+import { isLoopbackPeer } from './peer';
 
 export type AuthMode = 'pam' | 'sso';
 
@@ -47,10 +48,10 @@ export function isLocalSetupHost(host: string): boolean {
   return !isPlatformHostname(hostname);
 }
 
-/** `localhost` or `127.0.0.1` on any port: the raw-port recovery path. */
+/** `localhost`, `127.0.0.1` or `[::1]` on any port: the Host of the raw-port recovery path. */
 export function isLoopbackHost(host: string): boolean {
-  const hostname = host.trim().replace(/:\d{1,5}$/, '');
-  return hostname === 'localhost' || hostname === '127.0.0.1';
+  const hostname = host.trim().toLowerCase().replace(/:\d{1,5}$/, '');
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
 }
 
 /** Hosts where the box's own password sign-in (PAM) is used instead of YouEye ID SSO. */
@@ -58,8 +59,43 @@ export function isPasswordSignInHost(host: string): boolean {
   return isLocalSetupHost(host) || isLoopbackHost(host);
 }
 
-export function getAuthModeForHost(host: string): AuthMode {
-  return isPasswordSignInHost(host) || !isSSOConfigured() ? 'pam' : 'sso';
+/**
+ * Whether this request may use password sign-in: on the local setup surface (the proxy keeps that to onboarding), or
+ * with a loopback Host over the container's own loopback (the raw-port recovery path, `curl http://127.0.0.1:3000`
+ * inside `youeye-control`). The Host header is the client's: through Caddy, which forwards any unknown Host to the
+ * Control Panel, or straight to port 3000 from the container network, `Host: localhost` is just a name.
+ */
+export function isPasswordSignInRequest(headers: Pick<Headers, 'get'>): boolean {
+  const host = headers.get('host') || '';
+  if (isLocalSetupHost(host)) return true;
+  return isLoopbackHost(host) && isLoopbackPeer(headers);
+}
+
+/**
+ * The sign-in a request gets: the password form where `isPasswordSignInRequest` allows it (or before YouEye ID is set
+ * up), else YouEye ID. By the request, not the Host alone: a `Host: localhost` through Caddy got the password form,
+ * whose POST the proxy then refused.
+ */
+export function getAuthModeForRequest(headers: Pick<Headers, 'get'>): AuthMode {
+  return isPasswordSignInRequest(headers) || !isSSOConfigured() ? 'pam' : 'sso';
+}
+
+/**
+ * Whether the request would get the password form although the proxy refuses its POST: before YouEye ID is set up, on
+ * a Host that is neither the setup surface nor loopback over the container's own loopback (a `Host: localhost` through
+ * Caddy or an SSH tunnel, a named host). The sign-in pages say where to sign in instead.
+ */
+export function passwordSignInRefused(headers: Pick<Headers, 'get'>): boolean {
+  return getAuthModeForRequest(headers) === 'pam' && !isPasswordSignInRequest(headers);
+}
+
+/** Why the password form is refused here, for the notice to say: a loopback Host, or a named one. */
+export type PasswordSignInRefusal = 'loopback' | 'named-host';
+
+/** Why `passwordSignInRefused` is true for this request, or null when it is not. */
+export function passwordSignInRefusal(headers: Pick<Headers, 'get'>): PasswordSignInRefusal | null {
+  if (!passwordSignInRefused(headers)) return null;
+  return isLoopbackHost(headers.get('host') || '') ? 'loopback' : 'named-host';
 }
 
 type CookieRequest = { headers: { get(name: string): string | null }; url?: string };

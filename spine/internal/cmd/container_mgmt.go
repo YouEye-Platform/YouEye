@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/youeye-platform/YouEye/spine/internal/output"
@@ -69,76 +68,6 @@ var containerMgmtListCmd = &cobra.Command{
 	},
 }
 
-var containerMgmtExecCmd = &cobra.Command{
-	Use:                "exec <name> -- <command...>",
-	Short:              "Execute a command in a container",
-	Args:               cobra.MinimumNArgs(1),
-	DisableFlagParsing: true,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		if err := requireCP(); err != nil {
-			return err
-		}
-
-		container := args[0]
-
-		cmdArgs := []string{}
-		foundSep := false
-		for _, a := range args[1:] {
-			if a == "--" {
-				foundSep = true
-				continue
-			}
-			if foundSep {
-				cmdArgs = append(cmdArgs, a)
-			}
-		}
-		if !foundSep {
-			cmdArgs = args[1:]
-		}
-		if len(cmdArgs) == 0 {
-			return fmt.Errorf("specify a command after '--'")
-		}
-
-		command := strings.Join(cmdArgs, " ")
-		result, err := controlClient.Post("/api/incus/"+container+"/exec", map[string]interface{}{
-			"command": command,
-		})
-		if err != nil {
-			return err
-		}
-		if out := str(result, "output"); out != "" {
-			fmt.Print(out)
-		}
-		if out := str(result, "stdout"); out != "" {
-			fmt.Print(out)
-		}
-		return nil
-	},
-}
-
-var containerMgmtLogsCmd = &cobra.Command{
-	Use:   "logs <name>",
-	Short: "View container logs",
-	Args:  cobra.ExactArgs(1),
-	RunE: func(cmd *cobra.Command, args []string) error {
-		if err := requireCP(); err != nil {
-			return err
-		}
-		data, err := controlClient.Get("/api/incus/" + args[0] + "/logs")
-		if err != nil {
-			return err
-		}
-		if logs := str(data, "logs"); logs != "" {
-			fmt.Println(logs)
-		} else if logs := str(data, "output"); logs != "" {
-			fmt.Println(logs)
-		}
-		return nil
-	},
-}
-
 func init() {
 	containerMgmtCmd.AddCommand(containerMgmtListCmd)
-	containerMgmtCmd.AddCommand(containerMgmtExecCmd)
-	containerMgmtCmd.AddCommand(containerMgmtLogsCmd)
 }

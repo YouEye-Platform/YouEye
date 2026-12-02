@@ -17,7 +17,7 @@ export default defineConfig({
     viewport: { width: 1280, height: 800 },
     screenshot: 'only-on-failure',
     trace: 'retain-on-failure',
-    // BOX_IP (lib.mjs): a box whose domain is not in DNS, e.g. a template clone on devvm.test.
+    // BOX_IP (lib.mjs): a box whose domain is not in DNS, e.g. a template clone on example.test.
     launchOptions,
     ...contextOptions,
   },

@@ -1,11 +1,11 @@
+import type { IncomingHttpHeaders } from "node:http";
 import { NextRequest, NextResponse } from "next/server";
-import { lookup } from "dns/promises";
-import { isIP } from "net";
 import { validateAppToken } from "@/lib/auth/app-token";
 import { resolveServiceAuth } from "@/lib/auth/service";
 import { getApp } from "@/lib/db/queries/app-management";
 import { checkPermission } from "@/lib/db/queries/permissions";
 import { findInternetScope, permissionForInternetHost } from "@/lib/internet/scopes";
+import { pinnedProxyRequest, resolvePublicTarget } from "@/lib/internet/public-target";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -33,63 +33,36 @@ function parseTargetUrl(request: NextRequest): URL | null {
   if (!raw) return null;
   try {
     const url = new URL(raw);
-    return url.protocol === "https:" ? url : null;
+    // No user:password@ (fetch refused it; node:https would send it as Basic authorization).
+    return url.protocol === "https:" && !url.username && !url.password ? url : null;
   } catch {
     return null;
   }
 }
 
-function isBlockedIp(address: string): boolean {
-  const family = isIP(address);
-  if (family === 0) return true;
-  if (family === 6) {
-    const normalized = address.toLowerCase();
-    return normalized === "::1"
-      || normalized.startsWith("fc")
-      || normalized.startsWith("fd")
-      || normalized.startsWith("fe80:");
-  }
-  const [a, b] = address.split(".").map((part) => Number(part));
-  if (a === 10 || a === 127 || a === 0) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  return false;
-}
+/** Never forwarded upstream: the box's own credentials and service headers, and the body framing (set anew). */
+const DROPPED_REQUEST_HEADERS = new Set(["content-length", "x-ui-bridge-token", "x-app-slug"]);
 
-async function assertPublicHost(hostname: string): Promise<boolean> {
-  if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".youeye")) return false;
-  try {
-    const records = await lookup(hostname, { all: true });
-    return records.length > 0 && records.every((record) => !isBlockedIp(record.address));
-  } catch {
-    return false;
-  }
-}
-
-function copyRequestHeaders(request: NextRequest): Headers {
-  const headers = new Headers();
+function copyRequestHeaders(request: NextRequest): Record<string, string> {
+  const headers: Record<string, string> = {};
   for (const [key, value] of request.headers) {
-    if (HOP_BY_HOP_HEADERS.has(key.toLowerCase())) continue;
-    if (key.toLowerCase().startsWith("x-youeye-")) continue;
-    headers.set(key, value);
+    const name = key.toLowerCase();
+    if (HOP_BY_HOP_HEADERS.has(name) || DROPPED_REQUEST_HEADERS.has(name)) continue;
+    if (name.startsWith("x-youeye-")) continue;
+    headers[name] = value;
   }
   return headers;
 }
 
-// fetch() decompresses upstream bodies but leaves the original
-// content-encoding/content-length headers in place; forwarding them makes
-// compliant clients inflate plain bytes (Z_DATA_ERROR).
-const DECODED_BODY_HEADERS = new Set(["content-encoding", "content-length"]);
-
-function copyResponseHeaders(upstream: Response): Headers {
+// The upstream bytes go to the app as they came (content-encoding kept: the app asked for it); the length is left
+// to the response framing.
+function copyResponseHeaders(upstream: IncomingHttpHeaders): Headers {
   const headers = new Headers();
-  upstream.headers.forEach((value, key) => {
+  for (const [key, value] of Object.entries(upstream)) {
     const name = key.toLowerCase();
-    if (HOP_BY_HOP_HEADERS.has(name)) return;
-    if (DECODED_BODY_HEADERS.has(name)) return;
-    headers.set(key, value);
-  });
+    if (value === undefined || HOP_BY_HOP_HEADERS.has(name) || name === "content-length") continue;
+    for (const item of Array.isArray(value) ? value : [value]) headers.append(name, item);
+  }
   return headers;
 }
 
@@ -125,7 +98,9 @@ async function proxy(request: NextRequest) {
     return NextResponse.json({ error: `Internet target is not declared for ${sourceAppId}` }, { status: 403 });
   }
 
-  if (!(await assertPublicHost(targetUrl.hostname))) {
+  // Resolved once: the request below connects to this checked address only.
+  const pinned = await resolvePublicTarget(targetUrl.hostname);
+  if (!pinned) {
     return NextResponse.json({ error: "Internet proxy target is not public" }, { status: 403 });
   }
 
@@ -140,26 +115,25 @@ async function proxy(request: NextRequest) {
     }
   }
 
-  const init: RequestInit = {
-    method: request.method,
-    headers: copyRequestHeaders(request),
-    redirect: "manual",
-    cache: "no-store",
-  };
-  if (request.method !== "GET" && request.method !== "HEAD") {
-    init.body = await request.arrayBuffer();
+  const body = request.method !== "GET" && request.method !== "HEAD" ? Buffer.from(await request.arrayBuffer()) : undefined;
+  let upstream;
+  try {
+    // Never follows a redirect: the app gets the 3xx and asks again, through the same checks.
+    upstream = await pinnedProxyRequest(targetUrl, pinned, { method: request.method, headers: copyRequestHeaders(request), body });
+  } catch {
+    return NextResponse.json({ error: "Internet proxy target could not be reached" }, { status: 502 });
   }
-
-  const upstream = await fetch(targetUrl, init);
-  const location = upstream.headers.get("location");
+  const location = upstream.headers.location;
   if (location && upstream.status >= 300 && upstream.status < 400) {
     try {
       const redirectUrl = new URL(location, targetUrl);
       const redirectScope = findInternetScope(manifest, redirectUrl, request.method);
-      if (!redirectScope || redirectScope.host !== scope.host || !(await assertPublicHost(redirectUrl.hostname))) {
+      if (!redirectScope || redirectScope.host !== scope.host || !(await resolvePublicTarget(redirectUrl.hostname))) {
+        await upstream.body?.cancel();
         return NextResponse.json({ error: "Upstream redirect leaves allowed internet scope" }, { status: 403 });
       }
     } catch {
+      await upstream.body?.cancel();
       return NextResponse.json({ error: "Invalid upstream redirect" }, { status: 502 });
     }
   }
@@ -167,7 +141,7 @@ async function proxy(request: NextRequest) {
   return new Response(upstream.body, {
     status: upstream.status,
     statusText: upstream.statusText,
-    headers: copyResponseHeaders(upstream),
+    headers: copyResponseHeaders(upstream.headers),
   });
 }
 

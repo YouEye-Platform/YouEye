@@ -754,7 +754,7 @@ func newerYouEyeRefusal(err error) error {
 	return errors.New(message)
 }
 
-// marketOfficialLaneCmd sets the official Market's lane (YE-142, 0.6.20): every box reads main unless its owner
+// marketOfficialLaneCmd sets the official Market's lane (0.6.20): every box reads main unless its owner
 // chooses dev, whatever its release channel. Without an argument it says which lane the box reads.
 var marketOfficialLaneCmd = &cobra.Command{
 	Use:   "official-lane [main|dev]",

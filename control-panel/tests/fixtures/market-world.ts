@@ -13,32 +13,56 @@ import * as requires from '../../src/lib/market/app-format/requires';
 import * as format from '../../src/lib/market/market-format';
 import * as realStore from '../../src/lib/market/market-store';
 import * as partialCatalog from '../../src/lib/market/partial-catalog';
+import * as popularityView from '../../src/lib/market/popularity-view';
 import * as publicAccess from '../../src/lib/market/public-access';
+import * as usbDevices from '../../src/lib/market/usb-devices';
 import * as sources from '../../src/lib/market/source';
 import * as routing from '../../src/lib/market/update-routing';
 import * as realVersion from '../../src/lib/version';
+import * as publicAddress from '../../../shared/public-address';
 import type { AppManifest } from '../../src/lib/market/types';
 import { fakeMarketHosts } from './market';
+import * as realLog from '../../src/lib/log';
+import * as inputRules from '../../src/lib/market/app-format/inputs';
+import * as appInputs from '../../src/lib/market/app-inputs';
 
 export const root = process.env.CONTROL_PANEL_ROOT || path.join(import.meta.dirname, '..', '..');
 const nodeRequire = createRequire(import.meta.url);
 
-/** Run a source file with its imports replaced. Node built-ins pass through; anything else unmocked throws on use. */
+/**
+ * Run a source file with its imports replaced. Node built-ins, the log-line helpers and the shared address checks pass
+ * through; anything else unmocked throws on use.
+ */
+const portsOnAFreeBox = {
+  installPortRefusal: async () => null,
+  keptPortsOf: async () => undefined,
+  declaredPorts: (manifest: { containers: Array<{ name: string; ports?: object[] }> }) =>
+    manifest.containers.flatMap((container) => (container.ports ?? []).map((port) => ({ ...port, container: container.name }))),
+};
+
 export function load(file: string, mocks: Record<string, unknown>): Record<string, any> {
   const output = ts.transpileModule(readFileSync(path.join(root, file), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
     fileName: file,
   }).outputText;
-  const module = { exports: {} as Record<string, any> };
+  const mod = { exports: {} as Record<string, any> };
   new Function('require', 'exports', 'module', output)((name: string) => {
     if (name in mocks) return mocks[name];
+    if (name === '@/lib/log') return realLog; // log-line helpers (who, safeUrl): pure
     if (/^(node:)?(fs|fs\/promises|path|crypto)$/.test(name)) return nodeRequire(name);
+    // The shared address checks are pure (node:net only): the real ones, as in production.
+    if (/(^|\/)shared\/public-address$/.test(name)) return publicAddress;
+    // The rules for the values the owner types are pure; the store is read only for kept data (absent here).
+    if (/(^|\/)app-format\/inputs$/.test(name)) return inputRules;
+    if (/(^|\/)market\/app-inputs$/.test(name)) return appInputs;
+    // Ports on the box have their own spec (app-ports): the routes here see a box where every port is free.
+    if (name === '@/lib/market/app-ports') return portsOnAFreeBox;
     return new Proxy({}, { get: (_target, property) => {
       if (property === '__esModule') return true;
       return () => { throw new Error(`Unexpected use of ${name}.${String(property)} in ${file}`); };
     } });
-  }, module.exports, module);
-  return module.exports;
+  }, mod.exports, mod);
+  return mod.exports;
 }
 
 /** A temporary state directory (`YOUEYE_MARKET_STATE_DIR`) and a clean store memory for one test. */
@@ -118,7 +142,9 @@ export function marketWorld(sites: Record<string, Map<string, Buffer>>, options:
     },
     '../version': realVersion,
     './partial-catalog': partialCatalog,
+    './popularity-view': popularityView,
     './public-access': publicAccess,
+    './usb-devices': usbDevices,
     './source': sourceModule,
     './platform-env': { getPlatformContext: async () => ({ version: options.boxVersion ?? '0.6.11' }) },
   });

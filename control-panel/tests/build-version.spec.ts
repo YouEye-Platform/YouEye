@@ -22,7 +22,7 @@ for (const script of scripts) {
       mkdirSync(join(dir, 'app'));
       writeFileSync(join(dir, 'app', 'server.js'), '');
       assert.notEqual(run(script, ['--check'], { YOUEYE_LINE: undefined }).status, 0, 'an unset line fails the build');
-      // Nothing built names a build (Plan 12): build and release names are refused, only the line is written.
+      // Nothing built names a build: build and release names are refused, only the line is written.
       for (const name of ['0.6.1-dev.3', '0.6.1-dev', '0.6.1-rc.3', '0.6.1-alpha.1', '0.6.1-beta.1', '0.6', '01.6.1']) {
         assert.notEqual(run(script, ['--check'], { YOUEYE_LINE: name }).status, 0, name);
       }

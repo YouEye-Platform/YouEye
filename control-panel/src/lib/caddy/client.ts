@@ -18,6 +18,8 @@ import type {
   RouteFormData,
   CaddyStatus,
   HTTPServer,
+  ReverseProxyHandler,
+  RouteHandler,
 } from './types';
 
 import http from 'http';
@@ -31,6 +33,7 @@ import { incusDownloadFile } from '@/lib/incus/server';
 import { waitForIncusReady } from '@/lib/incus/readiness';
 import { appRouteId } from './app-route-id';
 import { withCaddyMutation } from './serial';
+import { applyTlsPermission, tlsPermissionOutdated } from './tls-permission';
 import { isUsableIPv4 } from '@/lib/incus/ipv4';
 import { containerExists } from '@/lib/infrastructure/oci-deployer';
 import {
@@ -655,6 +658,11 @@ export async function getRoutes(): Promise<ProxyRoute[]> {
  */
 function filterDefaultRoutes(routes: CaddyRoute[]): CaddyRoute[] {
   return routes.filter(route => {
+    // Keep the global header strip: it has no matcher and no proxy, and dropping it here (every app install did
+    // before 0.6.21) let LAN requests carry X-Youeye-*, X-Ui-Bridge-Token and X-App-Slug into the box's services.
+    if (route['@id'] === 'security-header-strip') {
+      return true;
+    }
     // Keep routes that have matchers (host/path)
     if (route.match && route.match.length > 0) {
       return true;
@@ -832,26 +840,75 @@ function ensureTLSSubject(config: CaddyConfig, hostname: string): void {
 }
 
 /**
+ * The routes every request meets first, in this order: the header strip (non-terminal), the host-less
+ * `/api/ping`, the app-to-app grant routes (a calling app's token on an approved path of the target app), then the
+ * deny route that answers 403 to any other request with an app token. Behind them come the host routes. The deny
+ * route has no host matcher, so ranking by host alone put it behind every app route at the next app install, and a
+ * grant token reached paths of other apps it was not granted (a public-access app let it through).
+ */
+export function leadingRouteRank(route: CaddyRoute): number {
+  const id = route['@id'];
+  if (id === 'security-header-strip') return 0;
+  if (id === 'api-ping-route') return 1;
+  if (id === SCOPED_APP_GRANT_DENY_ROUTE_ID) return 3;
+  if (id?.startsWith('app-grant-')) return 2;
+  return LEADING_ROUTE_RANKS;
+}
+const LEADING_ROUTE_RANKS = 4;
+
+/** The leading routes (`leadingRouteRank`) first, in rank order, every other route after them in its own order. */
+export function withLeadingRoutesFirst(routes: CaddyRoute[]): CaddyRoute[] {
+  const leading = routes.filter((route) => leadingRouteRank(route) < LEADING_ROUTE_RANKS)
+    .map((route, index) => ({ route, index }))
+    .sort((a, b) => leadingRouteRank(a.route) - leadingRouteRank(b.route) || a.index - b.index)
+    .map(({ route }) => route);
+  return [...leading, ...routes.filter((route) => leadingRouteRank(route) >= LEADING_ROUTE_RANKS)];
+}
+
+/** A route that matches `host` and nothing else (no path, header or other matcher): the host's catch-all. */
+function isHostCatchAll(route: CaddyRoute, host: string): boolean {
+  const match = route.match ?? [];
+  return match.length === 1 && Object.keys(match[0]).every((key) => key === 'host') && (match[0].host ?? []).includes(host);
+}
+
+/**
+ * `routes` with `route`, the catch-all for `host` (the dashboard's host route, `lib/ui/manager.ts`), replacing the
+ * host's earlier catch-all. It goes behind the leading routes (a bare `unshift` put it before the header strip,
+ * `/api/ping` and the grant routes until the next sorted write, so a LAN client's X-Youeye-User reached the dashboard)
+ * and behind the host's other routes, which stay: on the platform domain those are Settings, the Market, their
+ * support routes and Pointer's `/v1` (`configureControlSettingsRoutes`), which the catch-all would otherwise take.
+ * With none, it goes first among the ordinary routes.
+ */
+export function withHostRouteFirst(routes: CaddyRoute[], route: CaddyRoute, host: string): CaddyRoute[] {
+  const ordered = withLeadingRoutesFirst(routes.filter((existing) => !isHostCatchAll(existing, host)));
+  const leading = ordered.filter((existing) => leadingRouteRank(existing) < LEADING_ROUTE_RANKS).length;
+  let at = leading;
+  ordered.forEach((existing, index) => {
+    if (index >= leading && (existing.match ?? []).some((set) => (set.host ?? []).includes(host))) at = index + 1;
+  });
+  return [...ordered.slice(0, at), route, ...ordered.slice(at)];
+}
+
+/**
  * Sort routes for proper Caddy matching order:
+ * 0. The leading routes (`leadingRouteRank`), in their order
  * 1. More specific paths first (longer paths)
  * 2. Routes with hostnames before catch-all
  * 3. Routes with paths before root paths
  */
-function sortRoutes(routes: CaddyRoute[]): CaddyRoute[] {
+export function sortRoutes(routes: CaddyRoute[]): CaddyRoute[] {
   return [...routes].sort((a, b) => {
     const aPath = a.match?.[0]?.path?.[0] || '/*';
     const bPath = b.match?.[0]?.path?.[0] || '/*';
     const aHost = a.match?.[0]?.host?.[0];
     const bHost = b.match?.[0]?.host?.[0];
     
-    // Security middleware is non-terminal and must always run first. The
-    // host-less ping route is a deliberate global path invariant and must run
-    // before a host catch-all (the UI route), otherwise setup reachability and
-    // post-update health checks receive the UI's 401 response.
-    const rank = (route: CaddyRoute) => route['@id'] === 'security-header-strip' ? 0
-      : route['@id'] === 'api-ping-route' ? 1 : 2;
-    const rankDifference = rank(a) - rank(b);
+    // Security middleware is non-terminal and must always run first. The host-less ping route is a deliberate global
+    // path invariant and must run before a host catch-all (the UI route), otherwise setup reachability and
+    // post-update health checks receive the UI's 401 response. The grant routes and their deny route next.
+    const rankDifference = leadingRouteRank(a) - leadingRouteRank(b);
     if (rankDifference !== 0) return rankDifference;
+    if (leadingRouteRank(a) < LEADING_ROUTE_RANKS) return 0;
 
     // Routes with host matchers come before ordinary catch-all routes.
     if (aHost && !bHost) return -1;
@@ -1288,16 +1345,8 @@ export async function setDefaultRoute(containerName: string, port: number): Prom
     });
   }
 
-  // Ensure on_demand TLS permission is set (required by Caddy v2.7+)
-  // Uses CP's setup config endpoint as the "ask" URL — always returns 200
-  if (!config.apps.tls.automation.on_demand) {
-    config.apps.tls.automation.on_demand = {
-      permission: {
-        module: 'http',
-        endpoint: `http://${upstreamDial}/api/setup/config`,
-      },
-    };
-  }
+  // On-demand certificates only for the box's own names (Caddy 2.7+ needs a permission; `tls-permission.ts`).
+  applyTlsPermission(config, upstreamDial);
 
   await setConfig(config);
   console.log(`[Caddy] Default catch-all route set -> ${containerName}.${CONTAINER_DOMAIN}:${port}`);
@@ -1316,6 +1365,9 @@ export async function ensureSetupHttpServer(containerName: string = 'youeye-cont
   const upstreamDial = await resolveCaddyUpstreamDial(containerName, port);
   applySetupHttpServer(config, upstreamDial);
   ensureHTTPSConfig(config, mainServer(config));
+  // A box a 0.6.21 development build ran asks `/api/internal/tls-permission`, which earlier releases answer 401:
+  // the permission every release answers is written back here.
+  if (applyTlsPermission(config, upstreamDial)) console.log('[Caddy] on-demand certificates now ask the box-name permission');
   if (canonicalJSON(config) === before) return;
   await setConfig(config);
   console.log('[Caddy] HTTP setup server ensured on :80');
@@ -1366,7 +1418,7 @@ export async function ensureHeaderStrippingRoute(): Promise<void> {
 
   // Insert at position 0 (before api-ping-route and all host-matched routes)
   routes.unshift(stripRoute);
-  config.apps.http.servers[serverName].routes = routes;
+  config.apps.http.servers[serverName].routes = withLeadingRoutesFirst(routes);
 
   await setConfig(config);
   console.log('[Caddy] Security header-stripping route ensured at position 0');
@@ -1419,7 +1471,7 @@ export async function ensurePingRoute(containerName: string = 'youeye-control', 
   // Do NOT use sortRoutes() here because it would push this host-less route
   // after host-matched routes, defeating the purpose.
   filtered.unshift(pingRoute);
-  config.apps.http.servers[serverName].routes = filtered;
+  config.apps.http.servers[serverName].routes = withLeadingRoutesFirst(filtered);
 
   await setConfig(config);
   console.log(`[Caddy] /api/ping route ensured at position 0 -> youeye-control.${CONTAINER_DOMAIN}:3000`);
@@ -1483,16 +1535,8 @@ export async function setDomain(domain: string): Promise<void> {
   ];
   setAutomatedTLSSubjects(config, Array.from(cleanSubjects));
 
-  // Ensure on_demand TLS permission is set (required by Caddy v2.7+)
-  if (!config.apps.tls.automation.on_demand) {
-    const controlDial = await resolveCaddyUpstreamDial('youeye-control', 3000);
-    config.apps.tls.automation.on_demand = {
-      permission: {
-        module: 'http',
-        endpoint: `http://${controlDial}/api/setup/config`,
-      },
-    };
-  }
+  // On-demand certificates only for the box's own names (Caddy 2.7+ needs a permission; `tls-permission.ts`).
+  if (tlsPermissionOutdated(config)) applyTlsPermission(config, await resolveCaddyUpstreamDial('youeye-control', 3000));
 
   await setConfig(config);
 }
@@ -1582,6 +1626,8 @@ function configureControlSettingsRoutes(config: CaddyConfig, domain: string, ups
         '/api/dns-providers*',
         '/api/internet-grants*',
         '/api/suggestions*',
+        // The box's USB devices for the device picker (install dialog, an app's settings).
+        '/api/system/*',
       ],
       header: {
         Referer: [`*://${domain}/settings*`, `*://${domain}/market*`, `*://${domain}/onboarding*`],
@@ -1605,8 +1651,7 @@ function configureControlSettingsRoutes(config: CaddyConfig, domain: string, ups
 
 function replaceManagedRoutes(routes: CaddyRoute[], replacements: CaddyRoute[]): CaddyRoute[] {
   const ids = new Set(replacements.map((route) => route['@id']));
-  const globals = routes.filter((route) => route['@id'] === 'security-header-strip' || route['@id'] === 'api-ping-route')
-    .sort((a, b) => Number(a['@id'] === 'api-ping-route') - Number(b['@id'] === 'api-ping-route'));
+  const globals = withLeadingRoutesFirst(routes).filter((route) => leadingRouteRank(route) < LEADING_ROUTE_RANKS);
   const ordinary = routes.filter((route) => !globals.includes(route));
   const first = ordinary.findIndex((route) => ids.has(route['@id']));
   const retained = ordinary.filter((route) => !ids.has(route['@id']));
@@ -2096,6 +2141,26 @@ export interface ScopedAppGrantRoute {
 
 const SCOPED_APP_GRANT_DENY_ROUTE_ID = 'app-grant-token-deny';
 
+/**
+ * What a scoped grant route deletes before the target app: the calling app's token (the grant's match key only) and
+ * every service-auth header. Grant routes sat before `security-header-strip` before 0.6.21, so without this a calling app could
+ * send `X-Youeye-User`/`X-Youeye-Groups` of its choosing to the target app.
+ */
+const SCOPED_APP_GRANT_DELETED_HEADERS = ['X-Youeye-App-Token', ...STRIPPED_REQUEST_HEADERS];
+
+/** A grant route written before 0.6.21 deleted only the token: give its proxy handlers the full list. */
+function withScopedGrantHeaderStrip(route: CaddyRoute): CaddyRoute {
+  if (!route['@id']?.startsWith('app-grant-') || route['@id'] === SCOPED_APP_GRANT_DENY_ROUTE_ID) return route;
+  return {
+    ...route,
+    handle: (route.handle ?? []).map((handler): RouteHandler => {
+      if (handler?.handler !== 'reverse_proxy') return handler;
+      const proxy = handler as ReverseProxyHandler;
+      return { ...proxy, headers: { ...proxy.headers, request: { ...proxy.headers?.request, delete: [...SCOPED_APP_GRANT_DELETED_HEADERS] } } };
+    }),
+  };
+}
+
 function upsertScopedAppGrantDenyRoute(routes: CaddyRoute[]): CaddyRoute[] {
   const filtered = routes.filter((r: any) => r['@id'] !== SCOPED_APP_GRANT_DENY_ROUTE_ID);
   const denyRoute: CaddyRoute = {
@@ -2111,24 +2176,8 @@ function upsertScopedAppGrantDenyRoute(routes: CaddyRoute[]): CaddyRoute[] {
     terminal: true,
   };
 
-  const lastGrantIndex = filtered.reduce((last, route, index) => {
-    const id = route['@id'];
-    return id?.startsWith('app-grant-') ? index : last;
-  }, -1);
-
-  if (lastGrantIndex >= 0) {
-    filtered.splice(lastGrantIndex + 1, 0, denyRoute);
-    return filtered;
-  }
-
-  const stripIndex = filtered.findIndex((r: any) => r['@id'] === 'security-header-strip');
-  if (stripIndex >= 0) {
-    filtered.splice(stripIndex, 0, denyRoute);
-    return filtered;
-  }
-
-  filtered.unshift(denyRoute);
-  return filtered;
+  // Behind the grants, in front of every host route (`leadingRouteRank`).
+  return withLeadingRoutesFirst([...filtered, denyRoute]);
 }
 
 /**
@@ -2141,9 +2190,10 @@ export async function ensureScopedAppGrantDenyRoute(): Promise<void> {
 
   let modified = false;
   for (const server of routeServers(cfg)) {
-    const before = JSON.stringify(server.routes || []);
-    server.routes = upsertScopedAppGrantDenyRoute(server.routes || []);
-    if (JSON.stringify(server.routes) !== before) modified = true;
+    // Compared without key order: Caddy answers with its own, so a plain comparison wrote at every start.
+    const before = canonicalJSON(server.routes || []);
+    server.routes = upsertScopedAppGrantDenyRoute((server.routes || []).map(withScopedGrantHeaderStrip));
+    if (canonicalJSON(server.routes) !== before) modified = true;
   }
 
   if (modified) {
@@ -2186,18 +2236,14 @@ export async function addScopedAppGrantRoute(route: ScopedAppGrantRoute): Promis
     handle: [{
       handler: 'reverse_proxy',
       upstreams: [{ dial: route.upstreamDial }],
-      // The calling app's token is only the match key: the target app must never receive the caller's credential.
-      headers: { request: { delete: ['X-Youeye-App-Token'] } },
+      // The calling app's token is only the match key: the target app must never receive the caller's credential,
+      // nor service-auth headers the caller made up.
+      headers: { request: { delete: [...SCOPED_APP_GRANT_DELETED_HEADERS] } },
     }],
     terminal: true,
   };
 
-  const stripIndex = server.routes.findIndex((candidate) => candidate['@id'] === 'security-header-strip');
-  if (stripIndex >= 0) {
-    server.routes.splice(stripIndex, 0, grantRoute);
-  } else {
-    server.routes.unshift(grantRoute);
-  }
+  server.routes.unshift(grantRoute);
   server.routes = upsertScopedAppGrantDenyRoute(server.routes);
 
   await setConfig(cfg);

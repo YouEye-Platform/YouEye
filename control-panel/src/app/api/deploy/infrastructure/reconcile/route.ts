@@ -1,6 +1,7 @@
 /** Durable, reconnectable infrastructure reconciliation endpoint. */
 
 import { NextRequest } from 'next/server';
+import { secretEquals } from '@/lib/auth/secret-equals';
 
 import { reconcileInfrastructure } from '@/lib/infrastructure/deployer';
 import {
@@ -15,7 +16,7 @@ export const dynamic = 'force-dynamic';
 export async function POST(request: NextRequest) {
   const secret = request.headers.get('X-Deploy-Secret');
   const expectedSecret = process.env.TEST_ADMIN_SECRET;
-  if (!expectedSecret || secret !== expectedSecret) {
+  if (!secretEquals(secret, expectedSecret)) {
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
   }
 

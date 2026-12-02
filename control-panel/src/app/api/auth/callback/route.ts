@@ -23,6 +23,7 @@ import {
 import { isSettingsPath, getSettingsPublicUrl } from '@/lib/settings-public-path';
 import { verifyClientIdToken } from '@/lib/identity/tokens';
 import { getOAuthConfig } from '@/lib/auth/oauth';
+import { who } from "@/lib/log";
 
 function hasAdminClaim(groups: string[], isAdminClaim?: boolean): boolean {
   return isAdminClaim === true || groups.includes('admin');
@@ -94,7 +95,7 @@ export async function GET(request: NextRequest) {
     const csrfToken = generateCSRFToken();
     await setSessionCookies(sessionToken, csrfToken, { request });
 
-    console.log(`SSO login successful for "${username}" (admin: ${isAdmin})`);
+    console.log(`SSO login successful for ${who(username)} (admin: ${isAdmin})`);
 
     // Redirect to the post-login destination (embed page or dashboard)
     return redirectResponse(new URL(postLoginRedirect, baseUrl));

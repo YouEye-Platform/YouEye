@@ -18,7 +18,10 @@ import type { StorageVolumeMeta, UninstallVerification } from './types';
 import {
   deleteAppNetwork,
   getAppNetworkLease,
+  keepAskedSince,
+  keptDuringRemoval,
   markAppNetworkCleanupPending,
+  noteKeepRecorded,
   recordRemovalMode,
   removalStage,
   removeCaddyFromAppNetwork,
@@ -58,7 +61,7 @@ const POSTGRES_CONTAINER = 'youeye-postgres';
 /**
  * `errors`: what failed to clean up (the uninstall is not complete). `warnings`: what did not stop it, such as a
  * connection whose `remove:` steps failed. `connectionsLeft`: the apps that may still list this one (one entry per
- * app; no `appId` when the connections could not be read), shown after the uninstall (YE-199).
+ * app; no `appId` when the connections could not be read), shown after the uninstall.
  */
 export interface UninstallResult {
   success: boolean;
@@ -66,6 +69,8 @@ export interface UninstallResult {
   warnings: string[];
   connectionsLeft: { appId?: string; name?: string }[];
   verification: UninstallVerification;
+  /** A keep request came in while this delete-data removal ran: it left what it had not deleted yet. */
+  keptForKeepRequest?: true;
 }
 
 /** A cleanup or verification step failed: the result keeps the fixed message, the journal gets the cause chain. */
@@ -86,11 +91,20 @@ export async function uninstallApp(
   // A keep-data request records its mode before it waits for the locks: even when it is refused (the app is busy),
   // the reconcile pass must not finish an earlier attempt as delete-data. A delete-data request records its mode only
   // once admitted, under the lock (uninstallAppLocked). While the request runs or waits, the pass leaves the removal
-  // to it (withRemovalRequest). YE-222.
+  // to it (withRemovalRequest). A keep refused busy tells whether it was recorded.
+  // The request's time is taken before it waits for the locks (up to 30 s): a keep asked after this request, even while
+  // it still waits, is newer than it and stops its data steps.
+  const requestedAt = Date.now();
   return withRemovalRequest(appId, async () => {
-    if ((options.keepData ?? true) && !options.preserveAdmission) await recordRemovalMode(appId, true).catch(() => undefined);
-    return withAppInventory(() => withAppLifecycle(appId, () =>
-      withAppNetworkOperationLock(appId, 'remove', () => uninstallAppLocked(appId, options))));
+    const keep = (options.keepData ?? true) && !options.preserveAdmission;
+    const recorded = keep ? await recordRemovalMode(appId, true).catch(() => false) : undefined;
+    try {
+      return await withAppInventory(() => withAppLifecycle(appId, () =>
+        withAppNetworkOperationLock(appId, 'remove', () => uninstallAppLocked(appId, options, requestedAt))));
+    } catch (error) {
+      if (recorded !== undefined) noteKeepRecorded(error, recorded);
+      throw error;
+    }
   });
 }
 
@@ -103,13 +117,13 @@ type UninstallOptions = {
 /**
  * Once the connections' `remove:` steps ran, an uninstall that does not complete (it throws, e.g. the credential
  * revocation fails, or it returns with errors) leaves the app installed with connections recorded active whose
- * wiring was undone: mark them for re-wiring, so the app's next start wires them again (YE-209).
+ * wiring was undone: mark them for re-wiring, so the app's next start wires them again.
  */
-async function uninstallAppLocked(appId: string, options: UninstallOptions): Promise<UninstallResult> {
+async function uninstallAppLocked(appId: string, options: UninstallOptions, requestedAt: number): Promise<UninstallResult> {
   const progress = { unwired: false };
   let result: UninstallResult;
   try {
-    result = await uninstallAppSteps(appId, options, progress);
+    result = await uninstallAppSteps(appId, options, progress, requestedAt);
   } catch (error) {
     if (progress.unwired) await markForRewire(appId);
     throw error;
@@ -131,9 +145,13 @@ async function uninstallAppSteps(
   appId: string,
   options: UninstallOptions,
   progress: { unwired: boolean },
+  requestedAt: number,
 ): Promise<UninstallResult> {
   // Revocation must be acknowledged before deleting runtime/registration.
   // Failure keeps the operation recoverable under the app lifecycle lock.
+  // A keep asked after this request was made (lock-free, while it waited or runs) stops the container and data steps
+  // below.
+  const startedAt = requestedAt;
   const warnings: string[] = [];
   const connectionsLeft: UninstallResult['connectionsLeft'] = [];
   const metadata = await readInstallMetadata(appId);
@@ -149,16 +167,22 @@ async function uninstallAppSteps(
   }
   const keepData = options.keepData ?? true;
   // A keep request records keep again first thing once admitted: the one before the locks found nothing to record on
-  // when a first attempt was still running (its lease active), and that attempt's failure wrote delete-data (YE-222,
-  // Iris's batch-1 review). A delete-data request records only after the kept-data refusal below.
-  if (keepData && !options.preserveAdmission) await recordRemovalMode(appId, true);
+  // when a first attempt was still running (its lease active), and that attempt's failure wrote delete-data.
+  // A delete-data request records only after the kept-data refusal below.
+  // An unreadable IPAM store does not stop a keep-data removal: nothing below deletes data.
+  if (keepData && !options.preserveAdmission) {
+    await recordRemovalMode(appId, true).catch((error) => {
+      console.error(`[Market] Uninstall of ${appId}: its keep-data mode could not be recorded on its network lease: `
+        + describeErrorChainForLog(error));
+    });
+  }
   // Delete-data removes the shared-Postgres database and role only when this installation
   // created them (a database it found, or one another installation made, is never dropped).
   const dropDb = !keepData && metadata?.databaseMode === 'shared' && metadata.sharedDatabaseCreated === true;
   if (metadata) {
     // Every check that can refuse runs before anything changes: a refused uninstall leaves the app running, enabled
     // and with a valid credential.
-    // Delete-data never runs on kept data (YE-222): a keep-data removal that started (a retained policy, retained.json)
+    // Delete-data never runs on kept data: a keep-data removal that started (a retained policy, retained.json)
     // is finished with --keep-data. A restore replacing the app owns its data and is not refused here. First, so a
     // refused delete-data request changes nothing, not even the recorded mode.
     if (!keepData && !options.preserveAdmission) {
@@ -167,17 +191,21 @@ async function uninstallAppSteps(
     }
     // This attempt's mode goes on a lease an earlier attempt left pending, before the other checks: even a request
     // refused below (a keep-data retry whose containers are gone) is the user's latest, so the reconcile pass never
-    // finishes the removal in an earlier attempt's mode (YE-222, seen live). An active lease is not touched.
-    if (!keepData || options.preserveAdmission) await recordRemovalMode(appId, keepData);
+    // finishes the removal in an earlier attempt's mode (seen live). An active lease is not touched.
+    // A keep asked after this request started stays (`since`): the data steps then skip.
+    if (!keepData || options.preserveAdmission) await recordRemovalMode(appId, keepData, { since: startedAt });
     const { verifyAdmissionCleanup } = await import('@/lib/admission/lifecycle');
     await verifyAdmissionCleanup(metadata, keepData, options.preserveAdmission === true);
     if (keepData && dropDb) throw new Error('Keep-data uninstall cannot drop the app database');
     // The connect files' `remove:` steps call the other app with both apps' secrets and addresses: they run now,
     // while this app still runs and before anything is deleted (both ways: this app as the consumer, and as the app
     // another one connects to). A failure never blocks the uninstall; it is logged and reported in `warnings`.
+    // A restore replacing the app (preserveAdmission) runs none: it puts the same connections back once the app is
+    // reinstalled, and the other app's settings stay as they are (its integration of this app is not
+    // deleted and made again).
     const { unwireAppConnections } = await import('../bridges/manager');
-    progress.unwired = true;
-    for (const leftover of await unwireAppConnections(appId)) {
+    progress.unwired = !options.preserveAdmission;
+    for (const leftover of options.preserveAdmission ? [] : await unwireAppConnections(appId)) {
       warnings.push(leftover.message);
       if (!connectionsLeft.some((left) => left.appId === leftover.appId)) {
         connectionsLeft.push(leftover.appId ? { appId: leftover.appId, name: leftover.name } : {});
@@ -246,6 +274,16 @@ async function uninstallAppSteps(
   const containerNames = containers.map((c) => c.containerName);
   const owner = metadata.installationId ? { appId, installationId: metadata.installationId } : undefined;
 
+  // 0. Stop the app's Docker API stand-in (manifest `exec:`) and the commands it runs, before the containers go.
+  if (metadata.execSidecars?.length) {
+    try {
+      const { removeAppExec } = await import('./app-exec');
+      await removeAppExec(appId);
+    } catch (error) {
+      errors.push(cleanupFailure(appId, 'Docker API stand-in cleanup failed', error));
+    }
+  }
+
   // 1. Delete the app's connections before its containers: this removes the scoped secondary NIC
   // grants, which must go before the target primary bridge can be deleted. Their `remove:` steps
   // already ran at the start, before the app was stopped, so they are not run again.
@@ -266,10 +304,26 @@ async function uninstallAppSteps(
     console.warn(`[Market] Connection suggestions for ${appId} could not be cleared: ${describeErrorChainForLog(error)}`);
   }
 
+  // A keep asked while this removal ran (`youeye app remove --keep-data`, answered busy) is the user's latest: the
+  // container step and each data step check it right before they start and leave what they would delete (the
+  // containers hold the app's root data, which a keep-data removal copies). The removal stays pending with keep-data;
+  // `youeye app remove <id> --keep-data` finishes it. A restore replacing the app owns its data and is not
+  // stopped.
+  let keptMidway = false;
+  const keepCameIn = async (): Promise<boolean> => {
+    if (keptMidway) return true;
+    if (keepData || options.preserveAdmission || !await keepAskedSince(appId, startedAt)) return false;
+    keptMidway = true;
+    errors.push(cleanupFailure(appId, 'The app data is kept: a keep request came in during the removal',
+      new Error(keptDuringRemoval(appId))));
+    return true;
+  };
+
   // 1b. Stop and delete the recorded containers, only when tagged with this installation. deleteOwnedInstance waits
-  // for each delete's real outcome (YE-222); the data below goes only once every container is confirmed gone.
+  // for each delete's real outcome; the data below goes only once every container is confirmed gone.
   let containersGone = true;
-  for (const c of containers) {
+  if (await keepCameIn()) containersGone = false;
+  for (const c of containersGone ? containers : []) {
     try {
       await deleteOwnedInstance(c.containerName, owner);
     } catch (error) {
@@ -279,12 +333,15 @@ async function uninstallAppSteps(
   }
 
   // 1c. Remove Control-owned proxy and Caddy attachments. Retain the bridge
-  // and lease as the durable cleanup owner until every later step succeeds.
-  try {
-    await removeSystemProxyDevices(appId);
-    await removeCaddyFromAppNetwork(appId);
-  } catch (error) {
-    errors.push(cleanupFailure(appId, 'App network attachment cleanup or verification failed', error));
+  // and lease as the durable cleanup owner until every later step succeeds. Not when a keep came in before the
+  // containers: they stay attached (their ACLs are in use), and the keep-data finish does this.
+  if (!keptMidway) {
+    try {
+      await removeSystemProxyDevices(appId);
+      await removeCaddyFromAppNetwork(appId);
+    } catch (error) {
+      errors.push(cleanupFailure(appId, 'App network attachment cleanup or verification failed', error));
+    }
   }
 
   // 2. Remove Caddy routes
@@ -360,11 +417,11 @@ async function uninstallAppSteps(
   }
 
   // 5b. Drop the app's own shared database and role (delete-data only), like the volumes only once every container
-  // is confirmed gone (YE-222 review).
-  if (dropDb && !containersGone) {
+  // is confirmed gone.
+  if (dropDb && !containersGone && !keptMidway) {
     errors.push(cleanupFailure(appId, 'Shared database cleanup or verification failed',
       new Error('its database is kept until its containers are gone; remove it again to finish')));
-  } else if (dropDb) {
+  } else if (dropDb && !await keepCameIn()) {
     try {
       await dropSharedPostgresDatabase(
         metadata.databaseName || appId,
@@ -376,11 +433,11 @@ async function uninstallAppSteps(
   }
 
   // 6. Remove volume data and secrets if not keeping
-  if (!keepData) {
+  if (!keepData && !await keepCameIn()) {
     try {
       if (!containersGone) throw new Error('its data is kept until its containers are gone; remove it again to finish');
       await deleteAppStorage(metadata.storageVolumes ?? []);
-      // The secrets go with the data, never before it: kept data with new secrets would not match (YE-222).
+      // The secrets go with the data, never before it: kept data with new secrets would not match.
       try {
         await deleteAllAppSecrets(appId);
       } catch (error) {
@@ -389,10 +446,13 @@ async function uninstallAppSteps(
     } catch (error) {
       errors.push(cleanupFailure(appId, 'App data cleanup or verification failed', error));
     }
-    // Stale copies of an earlier adoption go too, before the app directory (with their record) is removed.
+    // Stale copies of an earlier adoption go too, before the app directory (with their record) is removed. One that
+    // cannot be deleted is left on disk and named in a warning; it never blocks the removal.
     try {
       const { cleanupAdoptedRetainedCopies } = await import('@/lib/admission/retained-data');
-      await cleanupAdoptedRetainedCopies(appId);
+      const left: string[] = [];
+      await cleanupAdoptedRetainedCopies(appId, { left });
+      for (const name of left) warnings.push(`A stale copy of kept data (${name}) could not be removed; delete it by hand`);
     } catch (error) {
       errors.push(cleanupFailure(appId, 'Stale kept-data copy cleanup failed', error));
     }
@@ -410,7 +470,8 @@ async function uninstallAppSteps(
 
   // 7b. Deregister from YE-UI dashboard (remove from app drawer)
   try {
-    await deregisterAppFromUI(appId, keepData || options.preserveAdmission === true);
+    // A keep that came in midway keeps the dashboard data too.
+    await deregisterAppFromUI(appId, keepData || options.preserveAdmission === true || keptMidway);
     if (await isAppRegisteredWithUI(appId)) throw new Error('UI registration remains');
   } catch (error) {
     errors.push(cleanupFailure(appId, 'Dashboard registration cleanup or verification failed', error));
@@ -423,11 +484,11 @@ async function uninstallAppSteps(
       await deleteAppNetwork(appId);
     } catch (error) {
       errors.push(cleanupFailure(appId, 'App network cleanup or verification failed', error));
-      // A failed network delete leaves the lease pending under its own stage: put the requested mode back (YE-222).
+      // A failed network delete leaves the lease pending under its own stage: put the requested mode back.
       await markAppNetworkCleanupPending(appId, removalStage('uninstall', keepData), error).catch(() => undefined);
     }
   } else {
-    // The requested mode goes with the lease, so the reconcile pass (or Health's Fix) finishes it as asked (YE-222).
+    // The requested mode goes with the lease, so the reconcile pass (or Health's Fix) finishes it as asked.
     await markAppNetworkCleanupPending(appId, removalStage('uninstall', keepData), errors.join('; ')).catch((error) => {
       errors.push(cleanupFailure(appId, 'Failed to persist cleanup_pending lease', error));
     });
@@ -480,6 +541,7 @@ async function uninstallAppSteps(
     warnings,
     connectionsLeft,
     verification,
+    ...(keptMidway ? { keptForKeepRequest: true as const } : {}),
   };
 }
 

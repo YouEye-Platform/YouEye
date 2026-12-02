@@ -7,6 +7,7 @@ import { createAuthCode, getAppConsent, getClient, upsertAppConsent, IdentityGra
 import { getIdentityConfig } from '@/lib/identity/config';
 import { getIdentityProviderConfig } from '@/lib/identity/provider';
 import { getIdentitySession, getIdentitySessionId } from '@/lib/identity/http';
+import { isSameOriginFormPost } from '@/lib/identity/same-origin';
 import { readFileSync } from 'fs';
 import { CONTAINER_DOMAIN } from '@/lib/market/constants';
 import { settingsService } from '@/lib/settings';
@@ -14,6 +15,7 @@ import { renderIdentityErrorPage } from '@/lib/identity/error-page';
 import { identityFaviconLinks } from '@/lib/identity/favicon';
 import { identitySearchParams } from '@/lib/identity/authorize-query';
 import { evaluateClientAdmission } from '@/lib/admission/store';
+import { submitOnceScript } from '@/lib/identity/submit-once';
 
 const FIRST_PARTY_CLIENTS = new Set(['youeye-control', 'youeye-ui']);
 const DEFAULT_SCOPE = 'openid profile email';
@@ -450,6 +452,9 @@ async function consentHtml(params: {
     .approve { border: 0; background: var(--accent); color: #fff; flex: 1; }
     .approve:hover { background: var(--accent-hover); }
     .deny { border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); }
+    button[disabled] { cursor: wait; opacity: .82; }
+    .pending { margin-top: 14px; font-size: 13px; text-align: center; }
+    .pending[hidden] { display: none; }
     @media (max-width: 460px) {
       main { padding: 18px; }
       .actions { flex-direction: column-reverse; }
@@ -474,21 +479,24 @@ async function consentHtml(params: {
       <p>${escapeHtml(shareText)}</p>
       <p>${escapeHtml(t("mdb2d9c7b6fae"))}</p>
     </div>
-    <form method="post" action="/application/o/authorize?${escapeHtml(params.query)}">
+    <form method="post" id="consent-form" action="/application/o/authorize?${escapeHtml(params.query)}">
       ${runtimeSection}
       <div class="actions">
         <button class="deny" type="submit" name="decision" value="deny">${escapeHtml(t("m19766ed6ccb2"))}</button>
-        <button class="approve" type="submit" name="decision" value="approve">${escapeHtml(t("m31fbef162594"))}</button>
+        <button class="approve" type="submit" name="decision" value="approve" data-pending-text="${escapeHtml(t("m22d39e2d9eaf", { app: appName }))}">${escapeHtml(t("m31fbef162594"))}</button>
       </div>
+      <p class="pending" role="status" hidden>${escapeHtml(t("m9e384e2458d5", { app: appName }))}</p>
     </form>
   </main>
+  <script>${submitOnceScript('consent-form')}</script>
 </body>
 </html>`, {
     headers: { 'Content-Type': 'text/html; charset=utf-8' },
   });
 }
 
-async function validateAuthorizeRequest(request: NextRequest) {
+/** `userId`: the signed-in person (verified), whose language the error page uses. */
+async function validateAuthorizeRequest(request: NextRequest, userId: string) {
   const params = identitySearchParams(request);
   const responseType = params.get('response_type');
   const clientId = params.get('client_id') || '';
@@ -501,28 +509,28 @@ async function validateAuthorizeRequest(request: NextRequest) {
 
   const homeUrl = (await uiExternalUrl()) || '/';
   if (responseType !== 'code') {
-    return { error: await renderIdentityErrorPage({ code: 'unsupported_response_type', status: 400, technical: `response_type=${responseType ?? '(none)'}`, homeUrl }) };
+    return { error: await renderIdentityErrorPage({ code: 'unsupported_response_type', status: 400, technical: `response_type=${responseType ?? '(none)'}`, homeUrl, userId }) };
   }
   const client = await getClient(clientId);
   if (!client) {
-    return { error: await renderIdentityErrorPage({ code: 'invalid_client', status: 400, technical: `client_id=${clientId || '(none)'}`, homeUrl }) };
+    return { error: await renderIdentityErrorPage({ code: 'invalid_client', status: 400, technical: `client_id=${clientId || '(none)'}`, homeUrl, userId }) };
   }
   if (!client.redirect_uris.includes(redirectUri)) {
-    return { error: await renderIdentityErrorPage({ code: 'invalid_redirect_uri', status: 400, technical: `client ${clientId} requested ${redirectUri}`, homeUrl }) };
+    return { error: await renderIdentityErrorPage({ code: 'invalid_redirect_uri', status: 400, technical: `client ${clientId} requested ${redirectUri}`, homeUrl, userId }) };
   }
   const requestedScopes = scopeList(scope);
   if (!requestedScopes.includes('openid') || requestedScopes.some((requested) => !client.scopes.includes(requested))) {
-    return { error: await renderIdentityErrorPage({ code: 'invalid_scope', status: 400, technical: `client ${clientId} requested an unsupported scope`, homeUrl }) };
+    return { error: await renderIdentityErrorPage({ code: 'invalid_scope', status: 400, technical: `client ${clientId} requested an unsupported scope`, homeUrl, userId }) };
   }
 
   if (codeChallenge && (!/^[A-Za-z0-9_-]{43,128}$/.test(codeChallenge) || codeChallengeMethod !== 'S256')) {
-    return { error: await renderIdentityErrorPage({ code: 'invalid_request', status: 400, technical: 'Invalid PKCE challenge or method', homeUrl }) };
+    return { error: await renderIdentityErrorPage({ code: 'invalid_request', status: 400, technical: 'Invalid PKCE challenge or method', homeUrl, userId }) };
   }
   if (!codeChallenge && codeChallengeMethod) {
-    return { error: await renderIdentityErrorPage({ code: 'invalid_request', status: 400, technical: 'PKCE method without challenge', homeUrl }) };
+    return { error: await renderIdentityErrorPage({ code: 'invalid_request', status: 400, technical: 'PKCE method without challenge', homeUrl, userId }) };
   }
   if (!client.client_secret && !codeChallenge) {
-    return { error: await renderIdentityErrorPage({ code: 'invalid_request', status: 400, technical: 'Public clients require PKCE S256', homeUrl }) };
+    return { error: await renderIdentityErrorPage({ code: 'invalid_request', status: 400, technical: 'Public clients require PKCE S256', homeUrl, userId }) };
   }
 
   return { client, clientId, redirectUri, state, scope, nonce, codeChallenge };
@@ -538,7 +546,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.redirect(`${config.externalUrl}/identity/login?return_to=${returnTo}`);
   }
 
-  const validated = await validateAuthorizeRequest(request);
+  const validated = await validateAuthorizeRequest(request, user.id);
   if ('error' in validated) return validated.error;
   const { client, clientId, redirectUri, state, scope, nonce, codeChallenge } = validated;
   if (!(await evaluateClientAdmission(clientId, user.id)).allowed) return denyRedirect(redirectUri, state);
@@ -567,12 +575,17 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
+  // Only the consent page itself may post its answer: an app's page could otherwise grant itself consent and
+  // runtime permissions with the user's (SameSite=lax) YouEye ID cookie.
+  if (!isSameOriginFormPost(request)) {
+    return NextResponse.json({ error: 'cross_origin_request_refused' }, { status: 403 });
+  }
   const user = await getIdentitySession(request);
   if (!user) {
     return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
   }
 
-  const validated = await validateAuthorizeRequest(request);
+  const validated = await validateAuthorizeRequest(request, user.id);
   if ('error' in validated) return validated.error;
   const { clientId, redirectUri, state, scope, nonce, codeChallenge } = validated;
   if (!(await evaluateClientAdmission(clientId, user.id)).allowed) return denyRedirect(redirectUri, state);

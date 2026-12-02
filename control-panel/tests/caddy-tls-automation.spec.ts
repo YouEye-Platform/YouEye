@@ -85,22 +85,22 @@ async function withCaddyFixture(
 }
 
 test('known internal TLS subjects are selected for certificate automation', async () => {
-  const initial = generateInitialConfig(['devvm.test', '*.devvm.test']);
+  const initial = generateInitialConfig(['example.test', '*.example.test']);
   assert.deepEqual(
     initial.apps?.tls?.certificates?.automate,
-    ['devvm.test', '*.devvm.test'],
+    ['example.test', '*.example.test'],
   );
 
   await withCaddyFixture(fixtureConfig(), async (lastConfig) => {
-    await setDomain('devvm.test');
+    await setDomain('example.test');
     const loaded = lastConfig();
     assert.deepEqual(
       loaded.apps?.tls?.automation?.policies?.[0]?.subjects,
-      ['devvm.test', '*.devvm.test'],
+      ['example.test', '*.example.test'],
     );
     assert.deepEqual(
       loaded.apps?.tls?.certificates?.automate,
-      ['devvm.test', '*.devvm.test'],
+      ['example.test', '*.example.test'],
     );
   });
 });
@@ -108,26 +108,26 @@ test('known internal TLS subjects are selected for certificate automation', asyn
 test('external certificates disable duplicate automation and restore it on removal', async () => {
   const initial = fixtureConfig();
   initial.apps!.tls!.automation!.policies!.unshift({
-    subjects: ['devvm.test', '*.devvm.test'],
+    subjects: ['example.test', '*.example.test'],
     issuers: [{ module: 'internal' }],
   });
   initial.apps!.tls!.certificates = {
-    automate: ['devvm.test', '*.devvm.test'],
+    automate: ['example.test', '*.example.test'],
   };
 
   await withCaddyFixture(initial, async (lastConfig) => {
-    await loadExternalCert('test-certificate', 'test-private-key', ['devvm.test', '*.devvm.test']);
+    await loadExternalCert('test-certificate', 'test-private-key', ['example.test', '*.example.test']);
     assert.deepEqual(lastConfig().apps?.tls?.certificates?.automate, []);
 
     await removeExternalCert();
     const restored = lastConfig();
     assert.deepEqual(
       restored.apps?.tls?.certificates?.automate,
-      ['devvm.test', '*.devvm.test'],
+      ['example.test', '*.example.test'],
     );
     assert.ok(restored.apps?.tls?.automation?.policies?.some(
       (policy) => policy.issuers?.some((issuer) => issuer.module === 'internal')
-        && policy.subjects?.includes('devvm.test'),
+        && policy.subjects?.includes('example.test'),
     ));
   });
 });

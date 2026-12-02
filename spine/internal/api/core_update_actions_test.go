@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
 	"github.com/youeye-platform/YouEye/spine/internal/config"
+	"github.com/youeye-platform/YouEye/spine/internal/logging"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 )
 
@@ -58,10 +60,17 @@ func TestCoreAPIActionsRequireExactBoundedInputsAndNativeCapability(t *testing.T
 		t.Fatal(w.Code, f.calls)
 	}
 	f.fail = true
+	var lines bytes.Buffer
+	restore := logging.CaptureLines(&lines)
 	w = httptest.NewRecorder()
 	s.handleCoreUpdateAction("resume")(w, httptest.NewRequest("POST", "/", strings.NewReader(valid)))
+	restore()
 	if w.Code != http.StatusConflict || strings.Contains(w.Body.String(), "private-secret") {
 		t.Fatal(w.Code, w.Body.String())
+	}
+	// The refusal is a warning in the journal and carries its update's op id.
+	if got := lines.String(); !strings.HasPrefix(got, "<4>[core-update] resume of request update-1 was refused: ") || !strings.HasSuffix(got, " op=update-1\n") {
+		t.Fatalf("refusal line %q", got)
 	}
 	s.runtimeDetect = applianceTestRuntime
 	w = httptest.NewRecorder()

@@ -1,9 +1,9 @@
-# Native app records from before 0.6.20 (YE-142)
+# Native app records from before 0.6.20
 
 What a box at YouEye 0.6.15 to 0.6.18 holds for a native app it installed from its channel index, for the tests of
 the move to the Market (`update-native-move.spec.ts`).
 
-**Captured** on a test box (bykapc VM 380, 2026-11-24): installed with `install.sh --release-tag youeye-v0.6.15`
+**Captured** on a test box (2026-11-24): installed with `install.sh --release-tag youeye-v0.6.15`
 from GitHub stable, Notes installed on 0.6.15; System update to 0.6.16 (the stepping stone), Wiki installed; System
 update to 0.6.18, Search installed. Stable's update path never stops at 0.6.17.
 - `notes-0.6.15.*`, `wiki-0.6.16.*`, `search-0.6.18.*`: `install.json` (`/var/lib/youeye/app-<app>/install.json` in

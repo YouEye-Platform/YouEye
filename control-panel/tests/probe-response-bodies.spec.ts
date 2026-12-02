@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-// YE-213: a probe that judges only the status lets go of the body at once. Left unread, the body kept its
+// A probe that judges only the status lets go of the body at once. Left unread, the body kept its
 // keep-alive connection paused, and when the app (or Caddy) restarted, Node's HTTP client threw an uncaught
 // assertion in the Control Panel (`assert(!this.paused)`, undici Parser.finish on socket end).
 const probes: Array<[string, RegExp]> = [

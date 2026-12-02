@@ -22,7 +22,7 @@ test('after setup completes only setup-complete and the owner reset remain', () 
   const allowed: Array<[string, string]> = [
     ['/setup-complete', 'GET'], ['/api/ping', 'GET'], ['/api/auth/csrf', 'GET'], ['/api/appliance/handoff', 'POST'],
     ['/api/setup/config', 'GET'], ['/api/setup/server-address', 'GET'], ['/api/setup/ca-cert', 'GET'],
-    ['/api/setup/ca-fingerprint', 'GET'], ['/api/setup/profile', 'GET'], ['/api/setup/status', 'GET'],
+    ['/api/setup/ca-fingerprint', 'GET'], ['/api/setup/profile', 'GET'], ['/api/setup/status', 'GET'], ['/api/setup/home-dns', 'GET'],
     ['/api/branding/favicon', 'GET'], ['/reset-owner', 'GET'], ['/settings/reset-owner', 'GET'],
     ['/settings/api/auth/reset-owner', 'POST'], ['/api/auth/reset-owner', 'POST'], ['/api/tls/upload', 'POST'],
   ];

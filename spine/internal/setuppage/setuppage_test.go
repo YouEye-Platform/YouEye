@@ -108,7 +108,7 @@ func newTestHandler(t *testing.T, root string, retry func(context.Context) error
 		Journal:    func(context.Context) []string { return []string{"step one", "PASSWORD=x1y2z3"} },
 		Retry:      retry,
 		LocalName:  func(context.Context) string { return "youeye-2.local" },
-		LANAddress: func() string { return "192.168.31.24" },
+		LANAddress: func() string { return "192.168.1.24" },
 	})
 }
 
@@ -126,7 +126,7 @@ func TestHandlerServesStatusAndPage(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
 		t.Fatal(err)
 	}
-	if status.Stage != "ui" || status.Percent != 84 || status.Addresses.Local != "youeye-2.local" || status.Addresses.IP != "192.168.31.24" {
+	if status.Stage != "ui" || status.Percent != 84 || status.Addresses.Local != "youeye-2.local" || status.Addresses.IP != "192.168.1.24" {
 		t.Fatalf("status %+v", status)
 	}
 	if strings.Contains(strings.Join(status.Log, "\n"), "x1y2z3") {
@@ -265,14 +265,14 @@ func TestRunServesAndStopsWhenComplete(t *testing.T) {
 // boxRequest is a request addressed to the box's IP, as browsers on the LAN send it.
 func boxRequest(method, target string, body io.Reader) *http.Request {
 	req := httptest.NewRequest(method, target, body)
-	req.Host = "192.168.31.24"
+	req.Host = "192.168.1.24"
 	return req
 }
 
 func TestHandlerRefusesOtherHosts(t *testing.T) {
 	h := newTestHandler(t, t.TempDir(), nil)
 	for host, want := range map[string]int{
-		"192.168.31.24": 200, "192.168.31.24:80": 200, "youeye.local": 200, "youeye-2.local:443": 200, "localhost:47080": 200,
+		"192.168.1.24": 200, "192.168.1.24:80": 200, "youeye.local": 200, "youeye-2.local:443": 200, "localhost:47080": 200,
 		"attacker.example": http.StatusMisdirectedRequest, "evil.local": http.StatusMisdirectedRequest, "[fd00::1]": http.StatusMisdirectedRequest,
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/api/preparing", nil)

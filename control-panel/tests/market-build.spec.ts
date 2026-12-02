@@ -188,7 +188,7 @@ test('the same commit builds byte-identical output, also through the command lin
   const cli = spawnSync(process.execPath, ['--import', 'tsx', 'scripts/market-build.ts', root, '--out', second,
     '--commit', OPTIONS.commit, '--sequence', String(OPTIONS.sequence)], { cwd: controlRoot, encoding: 'utf8' });
   assert.equal(cli.status, 0, cli.stdout + cli.stderr);
-  assert.match(cli.stdout, /3 apps, 1 bundles, 1 native, 3 pictures, 3 notices, 6 pages; \d+ files/);
+  assert.match(cli.stdout, /3 apps, 1 bundles, 1 native, 0 with a popularity score, 3 pictures, 3 notices, 6 pages; \d+ files/);
   assert.match(cli.stdout, /"Add to YouEye" button: none \(give --official or --address\)/);
   const tree = (dir: string, prefix = ''): string[] => readdirSync(path.join(dir, prefix)).sort().flatMap((name) => {
     const rel = prefix ? `${prefix}/${name}` : name;
@@ -257,6 +257,57 @@ test('an app using a field newer than its requires.youeye is refused (rows above
   const market = buildMarket(root, OPTIONS);
   const index = readMarketIndex(market.files.get(readMarketPointer(market.files.get('market.json')!).index.path)!);
   assert.deepEqual(index.apps.find((app) => app.id === 'beta')!.requires, { youeye: '>=0.7.1' });
+});
+
+test('an app on the home network needs its own sign-in and requires YouEye 0.6.21', (t) => {
+  const root = fixture(t);
+  const lanApp = (changes: Record<string, unknown>) => yaml(appDocument({
+    id: 'beta', name: 'Beta', listing: listing('Beta'), lan: { reason: 'Finds devices', discovery: ['mdns'] },
+    usb: [{ name: 'zigbee', kind: 'serial', label: 'Zigbee stick', path: '/dev/ttyUSB0' }], ...changes,
+  }));
+  put(root, 'apps/beta/youeye-app.yaml', lanApp({ public_access: true }));
+  refused(root, /apps\/beta: youeye-app\.yaml: lan needs YouEye 0\.6\.21, but requires\.youeye is missing/);
+  put(root, 'apps/beta/youeye-app.yaml', lanApp({ requires: { youeye: '>=0.6.21' } }));
+  refused(root, /apps\/beta: lan: an app on the home network needs its own sign-in/);
+  put(root, 'apps/beta/youeye-app.yaml', lanApp({ requires: { youeye: '>=0.6.21' }, public_access: true,
+    env: { LOGIN_USER_HEADER: 'X-YouEye-Username' } }));
+  refused(root, /apps\/beta: lan: an app on the home network cannot take the signed-in person from the gate's login header/);
+  for (const ownSignIn of [{ public_access: true }, { credentials: [{ label: 'Admin', username: 'admin', password: 'admin_password' }] }]) {
+    put(root, 'apps/beta/youeye-app.yaml', lanApp({ requires: { youeye: '>=0.6.21' }, ...ownSignIn }));
+    assert.ok(buildMarket(root, OPTIONS));
+  }
+  // usb: alone needs no own sign-in (the app stays behind the gate), only the version.
+  put(root, 'apps/beta/youeye-app.yaml', lanApp({ lan: undefined, requires: { youeye: '>=0.6.21' } }));
+  assert.ok(buildMarket(root, OPTIONS));
+});
+
+test('an app that asks the owner for values (inputs:) requires YouEye 0.6.21', (t) => {
+  const root = fixture(t);
+  const inputsApp = (changes: Record<string, unknown>) => yaml(appDocument({
+    id: 'beta', name: 'Beta', listing: listing('Beta'),
+    inputs: { client_id: { label: 'Client ID', required: true }, client_secret: { label: 'Client secret', secret: true, required: true } },
+    env: { CLIENT_ID: '${input.client_id}', CLIENT_SECRET: '${input.client_secret}' }, ...changes,
+  }));
+  put(root, 'apps/beta/youeye-app.yaml', inputsApp({}));
+  refused(root, /apps\/beta: youeye-app\.yaml: inputs needs YouEye 0\.6\.21, but requires\.youeye is missing/);
+  put(root, 'apps/beta/youeye-app.yaml', inputsApp({ requires: { youeye: '>=0.6.21' } }));
+  const market = buildMarket(root, OPTIONS);
+  const index = readMarketIndex(market.files.get(readMarketPointer(market.files.get('market.json')!).index.path)!);
+  assert.deepEqual(index.apps.find((app) => app.id === 'beta')!.requires, { youeye: '>=0.6.21' });
+});
+
+test('an app with host ports or no web page requires YouEye 0.6.21', (t) => {
+  const root = fixture(t);
+  const voiceApp = (changes: Record<string, unknown>) => yaml(appDocument({
+    id: 'beta', name: 'Beta', listing: { ...listing('Beta'), web_page: false, how_to_connect: 'Add this server in the app.' },
+    port: undefined, health: { tcp: 64738 }, ports: [{ name: 'voice', protocol: 'both', container: 64738, host: 64738 }], ...changes,
+  }));
+  put(root, 'apps/beta/youeye-app.yaml', voiceApp({}));
+  refused(root, /apps\/beta: youeye-app\.yaml: (ports|health\.tcp|listing\.web_page|listing\.how_to_connect) needs YouEye 0\.6\.21, but requires\.youeye is missing/);
+  put(root, 'apps/beta/youeye-app.yaml', voiceApp({ requires: { youeye: '>=0.6.20' } }));
+  refused(root, /needs YouEye 0\.6\.21, but requires\.youeye is ">=0\.6\.20"/);
+  put(root, 'apps/beta/youeye-app.yaml', voiceApp({ requires: { youeye: '>=0.6.21' } }));
+  assert.ok(buildMarket(root, OPTIONS));
 });
 
 test('an unknown manifest field, a wrong id and an unnamed setup file are refused, all at once', (t) => {
@@ -394,7 +445,7 @@ test('catalog-level problems: a native list, unknown curation and bundle members
   });
 });
 
-test('a native app folder: its package is required and well formed, and it requires YouEye 0.6.20 (YE-142)', (t) => {
+test('a native app folder: its package is required and well formed, and it requires YouEye 0.6.20', (t) => {
   const root = fixture(t);
   const market = buildMarket(root, OPTIONS);
   assert.equal(market.summary.native, 1);
@@ -415,6 +466,55 @@ test('a native app folder: its package is required and well formed, and it requi
   // A higher requirement is fine.
   put(root, 'apps/notes/youeye-app.yaml', yaml(nativeDocument({ requires: { youeye: '>=0.7.0' } })));
   assert.equal(buildMarket(root, OPTIONS).summary.native, 1);
+});
+
+test('popularity.json gives the apps it names a score, a trend and their facts; a catalog without it builds as before', (t) => {
+  const root = fixture(t);
+  put(root, 'apps/delta/youeye-app.yaml', yaml(appDocument({ id: 'delta', name: 'Delta', listing: listing('Delta') })));
+  put(root, 'apps/delta/icon.svg', SVG('green'));
+  writeProvenance(root);
+  const without = buildMarket(root, OPTIONS);
+  const entries = (market: BuiltMarket) => json(market, readMarketPointer(market.files.get('market.json')!).index.path).apps as Array<Record<string, unknown>>;
+  assert.ok(entries(without).every((entry) => !('popularity' in entry)), 'no file, no field');
+  assert.equal(without.summary.scored, 0);
+
+  // Ids the market does not have are ignored: the output is the same bytes as without the file.
+  put(root, 'popularity.json', JSON.stringify({ fetched: '2026-12-01T16:14:31Z', apps: { elsewhere: { stars: 5, pulls: 9, pulls_source: 'dockerhub' } } }));
+  assert.deepEqual([...buildMarket(root, OPTIONS).files.entries()], [...without.files.entries()]);
+
+  put(root, 'popularity.json', `${JSON.stringify({ fetched: '2026-12-01T16:14:31Z', apps: {
+    // Only stars; only pulls; an archived repository; Notes (native) has no record at all.
+    alpha: { repo: 'https://github.com/example/alpha', stars: 900, stars_90d_ago: null, pulls: null, pulls_source: null, last_release: '2026-11-20', archived: false },
+    beta: { repo: null, stars: null, stars_90d_ago: null, pulls: 4_000_000, pulls_source: 'dockerhub', last_release: null, archived: false },
+    delta: { repo: 'https://codeberg.org/example/delta', stars: 30, stars_90d_ago: 20, pulls: 70, pulls_source: 'dockerhub', last_release: '2024-01-02', archived: true },
+    elsewhere: { stars: 1_000_000 },
+  } }, null, 2)}\n`);
+  const market = buildMarket(root, OPTIONS);
+  assert.deepEqual(verifyFiles((file) => market.files.get(file) ?? null), []);
+  const byId = Object.fromEntries(entries(market).map((entry) => [entry.id, entry]));
+  // stars: delta 30 → 1/4, alpha 900 → 3/4; growth: delta alone → 1/2; pulls: delta 70 → 1/4, beta 4M → 3/4.
+  // delta: (0.5 × 1/4 + 0.35 × 1/2 + 0.15 × 1/4) × 0.6 (archived) = 0.2025.
+  // Only delta has star growth, so only delta has a trend.
+  assert.deepEqual(byId.alpha.popularity, { score: 0.625, stars: 900, forge: 'github', last_release: '2026-11-20' });
+  assert.deepEqual(byId.beta.popularity, { score: 0.538, pulls: 4_000_000, pulls_source: 'dockerhub' });
+  assert.deepEqual(byId.delta.popularity, {
+    score: 0.202, trend: 0.5, stars: 30, forge: 'codeberg', stars_90d: 10, pulls: 70, pulls_source: 'dockerhub', last_release: '2024-01-02', archived: true,
+  });
+  assert.equal(byId.notes.popularity, undefined, 'an app the file does not name has none');
+  assert.deepEqual(Object.keys(byId.alpha).slice(-2), ['popularity', 'bundle']);
+  assert.equal(market.summary.scored, 3);
+  // The box reads the same values.
+  const index = readMarketIndex(market.files.get(readMarketPointer(market.files.get('market.json')!).index.path)!);
+  assert.deepEqual(index.apps.find((app) => app.id === 'delta')?.popularity, byId.delta.popularity);
+  // Only the index and market.json changed (the bundles and the website do not carry popularity).
+  const changed = [...market.files.keys()].filter((file) => !without.files.get(file)?.equals(market.files.get(file)!));
+  assert.deepEqual(changed.map((file) => file.replace(/[0-9a-f]{64}/, '<sha>')), ['h/index/<sha>.json', 'market.json']);
+
+  // A malformed file is refused with the reason; nothing is built.
+  put(root, 'popularity.json', JSON.stringify({ fetched: '2026-12-01T16:14:31Z', apps: { alpha: { pulls: 12 } } }));
+  refused(root, /popularity\.json: apps\.alpha\.pulls_source: pulls need pulls_source/);
+  put(root, 'popularity.json', '{"fetched": "2026-12-01"');
+  refused(root, /popularity\.json: not JSON/);
 });
 
 function resolveMarketRoot(): string | null {

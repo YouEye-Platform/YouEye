@@ -301,7 +301,7 @@ async function controlInstalledAppLocked(
   }
   if ((action === 'start' || action === 'restart')
     && (meta.serviceCredentialState === 'pending' || meta.serviceCredentialState === 'revoked')) {
-    // A removal that stopped after the revocation can't be reconciled; running it again finishes it (YE-225).
+    // A removal that stopped after the revocation can't be reconciled; running it again finishes it.
     const { removalUnfinished, unfinishedRemovalMessage } = await import('./unfinished-removal');
     if (await removalUnfinished(meta)) throw new Error(unfinishedRemovalMessage(meta.appId));
     throw new Error('App service access requires credential reconciliation before start');
@@ -373,8 +373,9 @@ async function controlInstalledAppLocked(
     }
 
     // Connections to this app follow its current address (unchanged unless it was recreated); connections an
-    // uninstall that did not complete had unwired are wired again by the next reconcile pass (YE-209, YE-223: the
-    // start brings them forward but does not wait for the peer's lock or the wiring).
+    // uninstall that did not complete had unwired, or approved while this app was stopped, are wired by the
+    // next re-wire pass (the start brings them forward but does not wait for the peer's lock or the
+    // wiring).
     await import('@/lib/bridges/manager')
       .then(async ({ refreshConnectionGrants, requestRewire }) => {
         await refreshConnectionGrants(meta.appId);

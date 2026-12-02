@@ -17,6 +17,8 @@ import { isIP } from 'node:net';
 import { stringify as stringifyYAML } from 'yaml';
 import { isAbsolutePath, isRelativeHttpPath } from './app-format/schema';
 import { describeErrorChainForLog } from './install-tracker';
+import { secretTerms, SetupOutputError, setupOutputTail } from './setup-output';
+import { withIntendedRestart } from '../apps/intended-restarts';
 import type { SetupStep } from './app-format/schema';
 import type { AppManifest, SetupFile, VariableContext } from './types';
 
@@ -126,7 +128,8 @@ export interface SetupPeer {
   appId: string;
   /** The connected app's primary runtime container. */
   container: string;
-  port: number;
+  /** Its web page's port, or for an app with no web page the port of what it provides; absent: it serves none. */
+  port?: number;
 }
 
 export interface SetupRunContext {
@@ -149,7 +152,7 @@ export interface SetupRunContext {
   transport?: SetupTransport;
   /**
    * A shorter limit for the whole file than `SETUP_LIMITS.fileMs` (its `wait:` steps included), for a run that holds
-   * locks other operations wait for: the periodic re-wire (YE-223).
+   * locks other operations wait for: the periodic re-wire.
    */
   deadlineMs?: number;
 }
@@ -159,6 +162,8 @@ export interface SetupAllowedFailure {
   kind: string;
   appId: string;
   message: string;
+  /** The redacted tail of what the step printed, when it printed something. */
+  output?: string;
 }
 
 /** The setup file ran past `SETUP_LIMITS.fileMs`; never skipped by `allow_failure`. */
@@ -172,9 +177,15 @@ export class SetupDeadlineError extends Error {
 }
 
 export class SetupStepError extends Error {
-  constructor(readonly file: string, readonly step: number, readonly kind: string, message: string) {
+  /** The redacted tail of what the step printed (`setup-output.ts`), when it printed something. */
+  readonly output?: string;
+  /** What went wrong in the step, without the file and step number (a failed connection shows it). */
+  readonly detail: string;
+  constructor(readonly file: string, readonly step: number, readonly kind: string, message: string, output?: string) {
     super(`${file} step ${step} (${kind}): ${message}`);
     this.name = 'SetupStepError';
+    this.detail = message;
+    if (output) this.output = output;
   }
 }
 
@@ -446,6 +457,7 @@ class Run {
     if (!connected || this.file.for !== this.purpose) throw new Error('target: peer is only allowed in a connect:<app> setup file');
     if (!peer || peer.appId !== connected) throw new Error(`target: peer needs the approved connection to ${connected}`);
     if (step.container) throw new Error('target: peer always uses the connected app\'s primary container');
+    if (!peer.port) throw new Error(`${peer.appId} has no port to call`);
     return { container: peer.container, network: peer.appId, port: peer.port, label: `peer ${peer.appId}` };
   }
 
@@ -521,9 +533,12 @@ class Run {
     return step.ok ? step.ok.includes(status) : status >= 200 && status < 300;
   }
 
-  private failure(method: string, path: string, status: number): Error {
+  /** An unexpected status, with the end of the response's body (redacted) when it has one. */
+  private failure(method: string, path: string, status: number, body?: string, scope?: Data): Error {
     const redirect = status >= 300 && status < 400 ? ' (redirects are not followed)' : '';
-    return new Error(`${method} ${pathForMessage(path)} returned HTTP ${status}${redirect}`);
+    const message = `${method} ${pathForMessage(path)} returned HTTP ${status}${redirect}`;
+    const output = body && !redirect ? setupOutputTail({ stdout: body }, secretTerms(scope ?? this.scope())) : '';
+    return output ? new SetupOutputError(message, output) : new Error(message);
   }
 
   private parseJSON(body: string, where: string): unknown {
@@ -547,7 +562,7 @@ class Run {
       const headers = this.headers(step, scope);
       const body = method === 'GET' || method === 'HEAD' ? undefined : this.body(step, scope, headers);
       const response = await this.send(endpoint, method, path, step.path, headers, body);
-      if (!this.okStatus(step, response.status)) throw this.failure(method, step.path, response.status);
+      if (!this.okStatus(step, response.status)) throw this.failure(method, step.path, response.status, response.body, scope);
       if (step.save) this.save(step.save, response.body);
     }
   }
@@ -567,7 +582,7 @@ class Run {
     const scope = this.scope();
     const path = interpolate(forEach.path, scope);
     const response = await this.send(endpoint, 'GET', path, forEach.path, this.headers(step, scope));
-    if (response.status < 200 || response.status >= 300) throw this.failure('GET', forEach.path, response.status);
+    if (response.status < 200 || response.status >= 300) throw this.failure('GET', forEach.path, response.status, response.body, scope);
     const json = this.parseJSON(response.body, 'for_each');
     const list = forEach.items ? safeLookup(json, responseSegments(forEach.items), 'for_each.items') : json;
     if (list === undefined || list === null) return [];
@@ -631,8 +646,10 @@ class Run {
     const argv = step.run.map((arg) => interpolate(arg, scope));
     if (argv.length === 0 || !argv[0]) throw new Error('exec needs a program');
     const result = await this.io.exec(container, argv, Math.min(step.timeout ? step.timeout * 1000 : SETUP_LIMITS.execMs, this.remaining()));
-    // Its output is not repeated: it may hold the secrets the command was given.
-    if (result.exitCode !== 0) throw new Error(`${step.run[0]} exited with ${result.exitCode}`);
+    // The last lines of its output say why, redacted: they may repeat the secrets the command was given.
+    if (result.exitCode !== 0) {
+      throw new SetupOutputError(`${step.run[0]} exited with ${result.exitCode}`, setupOutputTail(result, secretTerms(scope)));
+    }
   }
 
   async step(step: SetupStep): Promise<void> {
@@ -642,7 +659,9 @@ class Run {
     if ('exec' in step) return this.exec(step.exec);
     if ('restart' in step) {
       this.addresses.clear();
-      return this.io.restart(this.ownContainer(step.restart));
+      const container = this.ownContainer(step.restart);
+      // The app asked for it: not a crash for the prober or the reconciler while it runs (`intended-restarts.ts`).
+      return withIntendedRestart(this.context.appId, () => this.io.restart(container));
     }
     if ('sleep' in step) {
       if (step.sleep * 1000 >= this.remaining()) throw new SetupDeadlineError(this.limitMs);
@@ -661,17 +680,23 @@ class Run {
         this.remaining();
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        const output = error instanceof SetupOutputError && error.output ? error.output : undefined;
         const allowFailure = !(error instanceof SetupDeadlineError)
           && (('http' in step && step.http.allow_failure) || ('exec' in step && step.exec.allow_failure));
+        // The journal gets the step's output line by line, allowed failures too.
+        const printed = output ? `; its output ended with:\n${output.split('\n').map((line) => `  ${line}`).join('\n')}` : '';
         if (allowFailure) {
-          console.warn(`[setup] ${this.context.appId} ${this.file.name} step ${index + 1} (${kind}) failed (allowed): ${describeErrorChainForLog(error)}`);
+          const reason = output && error instanceof SetupOutputError ? error.reason : describeErrorChainForLog(error);
+          console.warn(`[setup] ${this.context.appId} ${this.file.name} step ${index + 1} (${kind}) failed (allowed): ${reason}${printed}`);
           const againstPeer = 'http' in step && step.http.target === 'peer' && this.context.peer;
           this.context.onAllowedFailure?.({
             step: index + 1, kind, appId: againstPeer ? this.context.peer!.appId : this.context.appId, message,
+            ...(output ? { output } : {}),
           });
           continue;
         }
-        throw new SetupStepError(this.file.name, index + 1, kind, message);
+        if (printed) console.error(`[setup] ${this.context.appId} ${this.file.name} step ${index + 1} (${kind}) failed: ${(error as SetupOutputError).reason}${printed}`);
+        throw new SetupStepError(this.file.name, index + 1, kind, message, output);
       }
     }
   }

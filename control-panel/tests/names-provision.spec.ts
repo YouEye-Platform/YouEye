@@ -1,5 +1,5 @@
 // Run: node --import tsx --test tests/names-provision.spec.ts
-// The YouEye Names job (Plan 8 items 11, 15) against a fake broker: start twice,
+// The YouEye Names job against a fake broker: start twice,
 // restart at every stage, continue/change name, timeouts and the wizard status.
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';

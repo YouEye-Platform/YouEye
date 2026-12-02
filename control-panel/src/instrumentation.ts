@@ -18,16 +18,28 @@ export async function register() {
   // Keep Node-only imports inside a positive literal runtime branch so
   // Next can remove them from its Edge instrumentation bundle.
   if (process.env.NEXT_RUNTIME === "nodejs") {
+    // Happy eyeballs: Node 22 gives each address of a host 250 ms to connect, then drops it for the next.
+    // A registry farther than that (Docker Hub and quay.io connects take ~300 ms on some networks) never connected:
+    // every IPv4 attempt timed out and IPv6 has no route, so an app update failed its registry check ("fetch
+    // failed", ETIMEDOUT). 2000 ms, as the UI sets it. Set first, in both modes and before a held startup returns:
+    // it is the process's default for every fetch and socket.
+    const net = await import("net");
+    net.setDefaultAutoSelectFamilyAttemptTimeout(2000);
+
     const isProductionBuild = process.env.NEXT_PHASE === "phase-production-build";
     if (isProductionBuild) {
       return;
     }
+
+    // Journal levels and short error lines for every console line (lib/log.ts).
+    const { installConsoleLevels } = await import("@/lib/log");
+    installConsoleLevels();
   
     const { deferCoreStartup } = await import('@/lib/updates/core-startup');
     if (deferCoreStartup(register)) return;
   
-    // Import tracker to initialize it (starts flush interval)
-    await import("@/lib/telemetry/tracker");
+    // Local usage statistics were retired for the diagnostics report: their file goes on the first start.
+    await import("fs/promises").then((fs) => fs.rm("/opt/youeye-control-data/telemetry.json", { force: true })).catch(() => undefined);
   
     const isIdentityService = process.env.IDENTITY_SERVICE === "true";
     if (isIdentityService) {
@@ -39,14 +51,23 @@ export async function register() {
       return;
     }
 
-    // A container's default route belongs on its own network, never on a connection NIC or one of Caddy's app NICs
-    // (YE-198): repaired after every container start, and at this start for every running container. Started first:
+    // A container's default route belongs on its own network, never on a connection NIC or one of Caddy's app NICs:
+    // repaired after every container start, and at this start for every running container. Started first:
     // after a reboot Incus has started the apps before this process, and their routes stay wrong until this runs.
     // It waits for Incus by itself and never blocks the startup steps below.
     const { startDefaultRouteWatch } = await import("@/lib/incus/default-route-watch");
     void startDefaultRouteWatch().catch((error) => {
       console.error(`[instrumentation] default route watch did not start: ${error instanceof Error ? error.message : String(error)}`);
     });
+
+    // A serial USB device an app was given comes back to it after a replug; idle while no app has one.
+    const { startUsbWatch } = await import("@/lib/market/usb-watch");
+    startUsbWatch();
+
+    // An app's open host ports listen on the box's address: after the address changed (Spine restarts the Control
+    // Panel with the new one), they move to it.
+    const { startPortAddressKeeper } = await import("@/lib/market/app-ports");
+    startPortAddressKeeper();
 
     // Console access: Spine's admin accounts follow YouEye ID's admins. Every
     // identity change syncs; this startup and periodic pass repairs a missed one.
@@ -90,14 +111,24 @@ export async function register() {
       return;
     }
 
-    // An app never has a host port on every address of the box (YE-189): one the Market's native deploy used to add
-    // is removed here, after update recovery and before the reconciler starts apps. A failure leaves the device.
+    // An app never has a host port on every address of the box: one the Market's native deploy used to add,
+    // or the old routing table's `lan-web`, is removed here, after update recovery and before the reconciler
+    // starts apps. A failure leaves the device.
     try {
       const { removeAppHostPorts } = await import("@/lib/infrastructure/security-posture");
       const removed = await removeAppHostPorts();
       if (removed.length > 0) console.log(`[instrumentation] removed ${removed.length} app host port(s): ${removed.join(", ")}`);
     } catch (error) {
       console.error(`[instrumentation] app host ports could not be checked: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    // Nor do the Control Panel and the infrastructure containers: the old toggle's `lan-web` on a `youeye-*`
+    // container goes too; port3000 and every other device stay.
+    try {
+      const { removePlatformLanPorts } = await import("@/lib/infrastructure/security-posture");
+      const removed = await removePlatformLanPorts();
+      if (removed.length > 0) console.log(`[instrumentation] removed platform LAN port(s): ${removed.join(", ")}`);
+    } catch (error) {
+      console.error(`[instrumentation] platform LAN ports could not be checked: ${error instanceof Error ? error.message : String(error)}`);
     }
   
     // Connection suggestions an installed app no longer asks for (an update before 0.6.15 kept them). Checked once
@@ -122,11 +153,15 @@ export async function register() {
     // The UI reports the installed release (it cannot read State); republished whenever the accepted release changes.
     const { startUIReleasePublisher } = await import("@/lib/releases/installed-release");
     startUIReleasePublisher();
+    // A box whose dashboard and youeye.yaml hold different server names (older releases renamed in Title Studio in
+    // the dashboard alone) gets one name, once, in the background.
+    const { startServerNameSync } = await import("@/lib/ui/server-name");
+    startServerNameSync();
     const { startVersionChecker } = await import("@/lib/market/version-checker");
     startVersionChecker();
     const { startHealthChecker } = await import("@/lib/market/health-checker");
     startHealthChecker();
-    // App starts that asked for their connections to be wired again, served without the reconcile round (YE-224).
+    // App starts that asked for their connections to be wired again, served without the reconcile round.
     const { startRewireWatch } = await import("@/lib/bridges/manager");
     startRewireWatch();
     const { startBackupScheduler } = await import("@/lib/backup/scheduler");

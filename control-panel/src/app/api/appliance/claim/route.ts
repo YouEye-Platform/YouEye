@@ -105,7 +105,7 @@ export async function POST(request: NextRequest) {
   }
   const action = body.action === 'resume' ? 'resume' : 'claim';
   // Resume checks the owner's password: failures per (username, client address) and per client address lock, per
-  // username they only slow down (`sign-in-limit.ts`, YE-149).
+  // username they only slow down (`sign-in-limit.ts`).
   const attempt = beginSignInAttempt(
     typeof body.username === 'string' ? body.username : '',
     await requestClientAddress(request.headers),

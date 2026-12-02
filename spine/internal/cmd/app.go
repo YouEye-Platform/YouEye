@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -118,6 +120,7 @@ var (
 	appInstallAllowSet bool
 	appInstallPublic   bool
 	appInstallSource   string
+	appInstallSets     []string
 )
 
 // installAccessFields adds the public-access choice to an install request only when --public-access was given, so
@@ -137,6 +140,14 @@ var appInstallCmd = &cobra.Command{
 		if err := validateAppInstallArgs(args, appInstallURL, appInstallTrusted, appInstallAllowSet, appInstallSource); err != nil {
 			return err
 		}
+		inputs, err := parseInputSets(appInstallSets, false)
+		if err != nil {
+			return err
+		}
+		ports, err := installPortChoices(appInstallPorts)
+		if err != nil {
+			return err
+		}
 		if err := requireCP(); err != nil {
 			return err
 		}
@@ -151,16 +162,36 @@ var appInstallCmd = &cobra.Command{
 			output.Info("Installing from URL: " + appInstallURL)
 			// Not followed when the stream drops: the app's id is in the manifest the Control Panel reads, so the
 			// CLI can't name the install to poll for.
-			return cleanServerError(controlClient.PostSSE("/api/market/install-url", installAccessFields(cmd, map[string]interface{}{
+			body := withInputs(installAccessFields(cmd, map[string]interface{}{
 				"url":                       appInstallURL,
 				"acceptUnverifiedPublisher": true,
 				"allowSetup":                appInstallAllowSet,
-			}), terminalSSE))
+			}), inputs)
+			if ports != nil {
+				body["ports"] = ports
+			}
+			err := controlClient.PostSSE("/api/market/install-url", body, terminalSSE)
+			if refusal := inputRefusal(err); refusal != nil {
+				return refusal
+			}
+			return installRefusal(err)
 		}
 
 		output.Info("Installing " + args[0] + "...")
-		return runAppInstall(args[0], installRequest(cmd, args[0], appInstallSource))
+		body := withInputs(installRequest(cmd, args[0], appInstallSource), inputs)
+		if ports != nil {
+			body["ports"] = ports
+		}
+		return runAppInstall(args[0], body)
 	},
+}
+
+// withInputs adds the values given with --set (the app's `inputs:`) to a request body; none, nothing.
+func withInputs(body map[string]interface{}, inputs map[string]interface{}) map[string]interface{} {
+	if len(inputs) > 0 {
+		body["inputs"] = inputs
+	}
+	return body
 }
 
 // installRequest is the body of a Market install. Without --source the Control Panel installs from the official
@@ -197,27 +228,33 @@ func validateAppInstallArgs(args []string, url string, trusted, allowSetup bool,
 var appUpdateAll bool
 var appUpdateAssumeYes bool
 var appUpdateAllowSetup bool
+var appUpdateSets []string
 
 // appUpdatePayload is the body of a single app update: -y confirms a channel switch or downgrade, --allow-setup
-// allows the changed setup files of an app added by URL (the Control Panel refuses such an update without it).
-func appUpdatePayload(assumeYes, allowSetup bool) interface{} {
-	if !assumeYes && !allowSetup {
+// allows the changed setup files of an app added by URL (the Control Panel refuses such an update without it), and
+// inputs are the values given with --set for inputs the new version adds.
+func appUpdatePayload(assumeYes, allowSetup bool, inputs map[string]interface{}) interface{} {
+	if !assumeYes && !allowSetup && len(inputs) == 0 {
 		return nil
 	}
-	payload := map[string]bool{}
+	payload := map[string]interface{}{}
 	if assumeYes {
 		payload["confirm_switch"] = true
 	}
 	if allowSetup {
 		payload["allowSetup"] = true
 	}
-	return payload
+	return withInputs(payload, inputs)
 }
 
-// validateAppUpdateArgs refuses --allow-setup for --all: changed setup steps are allowed per app, after reading them.
-func validateAppUpdateArgs(args []string, all, allowSetup bool) error {
+// validateAppUpdateArgs refuses --allow-setup and --set for --all: changed setup steps are allowed, and values given,
+// per app.
+func validateAppUpdateArgs(args []string, all, allowSetup bool, sets int) error {
 	if all && allowSetup {
 		return fmt.Errorf("--allow-setup applies to one named app, not --all")
+	}
+	if all && sets > 0 {
+		return fmt.Errorf("--set applies to one named app, not --all")
 	}
 	if !all && len(args) == 0 {
 		return fmt.Errorf("specify an app name or use --all")
@@ -230,7 +267,11 @@ var appUpdateCmd = &cobra.Command{
 	Short: "Update an installed app",
 	Args:  cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if err := validateAppUpdateArgs(args, appUpdateAll, appUpdateAllowSetup); err != nil {
+		if err := validateAppUpdateArgs(args, appUpdateAll, appUpdateAllowSetup, len(appUpdateSets)); err != nil {
+			return err
+		}
+		inputs, err := parseInputSets(appUpdateSets, false)
+		if err != nil {
 			return err
 		}
 		if err := requireCP(); err != nil {
@@ -244,7 +285,7 @@ var appUpdateCmd = &cobra.Command{
 		output.Info("Updating " + args[0] + "...")
 		// Canonical CP route; /api/market/update remains as a CP-side alias for
 		// older CLIs.
-		return runAppUpdate(args[0], appUpdatePayload(appUpdateAssumeYes, appUpdateAllowSetup))
+		return runAppUpdate(args[0], appUpdatePayload(appUpdateAssumeYes, appUpdateAllowSetup, inputs))
 	},
 }
 
@@ -302,11 +343,7 @@ var appRemoveCmd = &cobra.Command{
 		}
 		result, err := controlClient.PostLong("/api/market/uninstall", payload)
 		if err != nil {
-			err = cleanServerError(err)
-			if !appRemoveForce {
-				return fmt.Errorf("%w\nIf the app's install is broken (a container or record missing), 'youeye app remove %s --force' removes what carries its id", err, args[0])
-			}
-			return err
+			return appRemoveFailure(args[0], appRemoveForce, err)
 		}
 		if removed, ok := result["removed"].([]interface{}); ok {
 			for _, item := range removed {
@@ -323,6 +360,37 @@ var appRemoveCmd = &cobra.Command{
 		}
 		return nil
 	},
+}
+
+// appRemoveFailure shows a refused removal. Busy (another operation on the app): the Control Panel's own words,
+// which for --keep-data say whether the keep was recorded, and no --force hint (nothing is broken).
+// Otherwise the answer, with the --force hint for a removal that was not forced.
+func appRemoveFailure(appName string, force bool, err error) error {
+	var answer *controlapi.HTTPError
+	if errors.As(err, &answer) && answer.Field("code") == "operation_in_progress" {
+		var body struct {
+			Errors []interface{} `json:"errors"`
+		}
+		if json.Unmarshal(answer.Body, &body) == nil && len(body.Errors) > 0 {
+			if message := terminalText(fmt.Sprint(body.Errors[0]), true); message != "" {
+				return errors.New(message)
+			}
+		}
+		if message := terminalText(answer.Field("error"), true); message != "" {
+			return errors.New(message)
+		}
+	}
+	// A keep request (--keep-data) came in while this delete-data removal ran: it left what it had not deleted yet.
+	// The next step keeps the data; --force would be the wrong advice.
+	if errors.As(err, &answer) && answer.Field("code") == "kept_during_removal" {
+		return fmt.Errorf("the removal of %s stopped before deleting its data: a request to keep the data came in while it ran\n"+
+			"If that request has not finished the removal, finish it keeping the data: youeye app remove %s --keep-data", appName, appName)
+	}
+	err = cleanServerError(err)
+	if !force {
+		return fmt.Errorf("%w\nIf the app's install is broken (a container or record missing), 'youeye app remove %s --force' removes what carries its id", err, appName)
+	}
+	return err
 }
 
 func appRemoveMessage(appName string, result map[string]interface{}) (string, error) {
@@ -343,7 +411,7 @@ func appRemoveMessage(appName string, result map[string]interface{}) (string, er
 const appRemoveConnectionsLeftMax = 20
 
 // appRemoveConnectionsLeft names the apps that may still list the removed one, because a connection's remove: steps
-// did not run (the uninstall's connectionsLeft, YE-199): one line per app, in the Control Panel's words, printed
+// did not run (the uninstall's connectionsLeft): one line per app, in the Control Panel's words, printed
 // after the success line. An entry without appId means "a connected app". Older Control Panels send no
 // connectionsLeft: nothing is printed.
 func appRemoveConnectionsLeft(appName string, result map[string]interface{}) []string {
@@ -610,7 +678,10 @@ func init() {
 	appInstallCmd.Flags().BoolVar(&appInstallTrusted, "i-trust-this-publisher", false, "Confirm you trust the publisher of a --url app (required with --url)")
 	appInstallCmd.Flags().BoolVar(&appInstallAllowSet, "allow-setup", false, "Allow the --url app's setup files to run (required when it has any)")
 	appInstallCmd.Flags().StringVar(&appInstallSource, "source", "", "Install from this market (an id from 'youeye market list'); default: the official Market")
-	appInstallCmd.Flags().BoolVar(&appInstallPublic, "public-access", false, "Open the app to anyone who can reach its address (--public-access=false keeps it household-only); default: the app's Market listing decides, off for --url apps")
+	appInstallCmd.Flags().BoolVar(&appInstallPublic, "public-access", false, "Open the app to anyone who can reach its address (--public-access=false keeps it household-only); default: the app's listing decides, from the official Market or a market you added, off for --url apps")
+	appInstallCmd.Flags().StringArrayVar(&appInstallSets, "set", nil, "A value the app asks for, name=value (repeat for each; name=- types it without echo)")
+	appUpdateCmd.Flags().StringArrayVar(&appUpdateSets, "set", nil, "A value the new version asks for, name=value (repeat for each; name=- types it without echo)")
+	appInputsCmd.Flags().StringArrayVar(&appInputSets, "set", nil, "Change a value, name=value (name= clears an optional one; name=- types it without echo)")
 	appUpdateCmd.Flags().BoolVar(&appUpdateAll, "all", false, "Update all apps with available updates")
 	appUpdateCmd.Flags().BoolVarP(&appUpdateAssumeYes, "yes", "y", false, "confirm channel switch / downgrade without prompting")
 	appUpdateCmd.Flags().BoolVar(&appUpdateAllowSetup, "allow-setup", false, "Allow the changed setup files of an app added by URL (the update is refused without it when they changed)")
@@ -629,6 +700,9 @@ func init() {
 	appCmd.AddCommand(appRecoverCmd)
 	appCmd.AddCommand(appCheckUpdatesCmd)
 	appCmd.AddCommand(appSourceCmd)
+	appCmd.AddCommand(appUSBCmd)
+	appCmd.AddCommand(appInputsCmd)
+	appCmd.AddCommand(appPortsCmd)
 }
 
 // terminalSSE prints a Control Panel progress event (sseHandler) with its text cleaned for the terminal.

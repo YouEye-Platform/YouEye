@@ -18,8 +18,9 @@ const BEFORE_SETUP = [
 /** Read-only paths the setup-complete page and a finishing wizard use. */
 const AFTER_SETUP_READ = [
   '/setup-complete', '/api/ping', '/api/auth/csrf',
-  // SetupDnsExplainer: the address, the certificate and its fingerprint, the device profiles.
+  // SetupDnsExplainer: the address, the certificate and its fingerprint, the device profiles, the home network's DNS.
   '/api/setup/config', '/api/setup/server-address', '/api/setup/ca-cert', '/api/setup/ca-fingerprint', '/api/setup/profile',
+  '/api/setup/home-dns',
   // A wizard that lost its progress stream reads retained status across the Control Panel restart.
   '/api/setup/status',
   '/api/branding/favicon',

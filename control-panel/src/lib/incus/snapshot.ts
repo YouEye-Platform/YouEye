@@ -5,7 +5,8 @@
  * All operations go through the Incus REST API via unix socket.
  */
 
-import { incusRequest, execShell } from './server';
+import { incusRequest, execShell, forgetExecPath } from './server';
+import { stopConnectionDhcpClients } from './app-network-caddy-nic';
 import { retryImageFetch } from '../infrastructure/image-fetch-retry';
 
 // ─── Operation Helpers ───────────────────────────────────────────────────────
@@ -57,6 +58,7 @@ export function stopTimeoutSec(role?: string): number {
  */
 export async function stopContainer(name: string, options: { timeoutSec?: number } = {}): Promise<void> {
   if ((await containerState(name)) !== 'Running') return;
+  await endConnectionDhcpClients(name);
   const timeoutSec = options.timeoutSec ?? stopTimeoutSec();
   const deadline = Date.now() + timeoutSec * 1000;
   /** undefined: Incus took the stop (and it stopped, or its time passed). Otherwise why it did not. */
@@ -97,11 +99,23 @@ export async function stopContainer(name: string, options: { timeoutSec?: number
   throw failure instanceof Error ? failure : new Error(`Container ${name} is ${state} after stop`);
 }
 
+/**
+ * A running container's hot-plugged connection NICs have DHCP clients that no stop ends: they are ended first, or a
+ * clean stop of an app connected while it ran times out (`stopConnectionDhcpClients`). Never throws.
+ */
+export function endConnectionDhcpClients(name: string): Promise<void> {
+  return stopConnectionDhcpClients(name, { incusRequest, execShell });
+}
+
 const STOP_POLL_MS = 1000;
 /** A stop that Incus did not take is asked again this often while the container still runs. */
 const STOP_RETRY_MS = 5000;
 
-/** Kill. Only for a container that is deleted or replaced right after, or after a clean stop timed out. */
+/**
+ * Kill. Only for a container that is deleted or replaced right after, or after a clean stop timed out. A kill is never
+ * held up by a connection NIC's DHCP client, so none is ended first: after a timed-out clean stop that would only
+ * delay the kill.
+ */
 export async function forceStopContainer(name: string): Promise<void> {
   if ((await containerState(name)) !== 'Running') return;
   const resp = await incusRequest<Record<string, unknown>>(
@@ -161,9 +175,9 @@ export async function waitForRunning(name: string, maxWait = 30): Promise<void> 
  *
  * An image without a shell (a static binary: Garage, many Go/Rust services) answers the probe with 127 (`sh` not
  * found) or 126 (not executable). That exec reached the container, so the transport is ready; there is just no shell
- * to run anything in (YE-216). `shell: false` tells callers to use host-side checks instead. `execShell` looks `sh` up
+ * to run anything in. `shell: false` tells callers to use host-side checks instead. `execShell` looks `sh` up
  * through the image's PATH and then the standard directories, so an image whose PATH lacks /bin, or that keeps `sh`
- * outside /bin (Nix), still counts as having a shell (YE-221).
+ * outside /bin (Nix), still counts as having a shell.
  */
 export async function waitForContainerExec(name: string, maxWait = 30): Promise<{ shell: boolean }> {
   for (let i = 0; i < maxWait; i++) {
@@ -298,6 +312,8 @@ export async function rebuildContainer(name: string, image: string): Promise<voi
     if (resp.error && resp.error !== '') throw new Error(`Rebuild failed: ${resp.error}`);
     if (resp.type === 'async' && resp.operation) await waitForOperation(resp.operation, 600);
   }, { label: `Image fetch for rebuilding ${name}` });
+  // The new image may keep its tools elsewhere: what an exec read during the rebuild is not kept.
+  forgetExecPath(name);
 }
 
 function assertInstanceOperation(

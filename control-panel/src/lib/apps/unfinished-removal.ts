@@ -2,7 +2,7 @@ import { appServiceCredentials } from './service-credential-store';
 import type { InstallMetadata } from '@/lib/market/types';
 
 /**
- * An app whose removal stopped after its service credential was revoked (YE-225). The uninstall marks the record
+ * An app whose removal stopped after its service credential was revoked. The uninstall marks the record
  * pending, quiesces the app and revokes the credential before it deletes anything (a failed install's rollback revokes
  * too); when a later step fails (the dashboard down, so the revocation can't be published, or a container that won't
  * go), the app keeps its record with a revoked credential.
@@ -28,7 +28,7 @@ export async function removalUnfinished(
 
 /**
  * Names both CLI forms: `youeye app remove` deletes the data unless `--keep-data` is given, and the interrupted
- * removal may have been one that keeps it (Iris's review). Remove in Settings asks.
+ * removal may have been one that keeps it. Remove in Settings asks.
  */
 export function unfinishedRemovalMessage(appId: string): string {
   return `The removal of ${appId} did not finish and its service access is already revoked: remove it again to finish: `

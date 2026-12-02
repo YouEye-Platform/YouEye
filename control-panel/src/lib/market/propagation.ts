@@ -15,7 +15,7 @@ import { incusRequest } from '@/lib/incus/server';
 import { containerState, startContainer, stopContainerOrForce, stopTimeoutSec, waitForRunning } from '@/lib/incus/snapshot';
 import { containerTargets, orderContainers } from '@/lib/apps/container-order';
 import { listInstalledApps } from './metadata';
-import { getPlatformContext, clearPlatformContextCache } from './platform-env';
+import { platformVariables } from './platform-env';
 import { readInstalledAppManifest } from './frozen-manifest';
 import { withAppLifecycle } from './update-admission';
 import type { InstallMetadata } from './types';
@@ -83,8 +83,12 @@ async function restartDone(appId: string, containerName: string): Promise<void> 
   }
 }
 
+/** The environment keys one container gets: the same for every container, or each its own. */
+type ContainerConfig = Record<string, string> | ((containerName: string) => Record<string, string>);
+const configOf = (config: ContainerConfig, containerName: string) => typeof config === 'function' ? config(containerName) : config;
+
 /** Every container holds every value, and none waits for a restart after an earlier write. */
-async function holdsEnvironment(containerNames: string[], config: Record<string, string>): Promise<boolean> {
+async function holdsEnvironment(containerNames: string[], config: ContainerConfig): Promise<boolean> {
   for (const containerName of containerNames) {
     let current: Record<string, string>;
     try {
@@ -92,7 +96,7 @@ async function holdsEnvironment(containerNames: string[], config: Record<string,
     } catch {
       return false;
     }
-    if (current[ENV_RESTART_PENDING] === '1' || !holds(current, config)) return false;
+    if (current[ENV_RESTART_PENDING] === '1' || !holds(current, configOf(config, containerName))) return false;
   }
   return true;
 }
@@ -107,7 +111,7 @@ async function holdsEnvironment(containerNames: string[], config: Record<string,
  * and the next propagation restarts the app again. A mark only on containers that neither run nor are stopped
  * (Frozen, or their state can't be read) restarts nothing: they take it at their own next start.
  */
-async function applyToApp(app: InstallMetadata, config: Record<string, string>, result: PropagationResult): Promise<void> {
+async function applyToApp(app: InstallMetadata, config: ContainerConfig, result: PropagationResult): Promise<void> {
   const containers = app.containers ?? [];
   if (containers.length === 0) return;
   let changed = false;
@@ -116,7 +120,7 @@ async function applyToApp(app: InstallMetadata, config: Record<string, string>, 
     await withAppLifecycle(app.appId, async () => {
       const owed = new Set<string>();
       for (const { containerName } of containers) {
-        if (await writeContainerEnvironment(containerName, config)) changed = true;
+        if (await writeContainerEnvironment(containerName, configOf(config, containerName))) changed = true;
         if ((await instanceConfig(containerName))[ENV_RESTART_PENDING] === '1') owed.add(containerName);
       }
       // Another operation wrote the same values, and restarted, before this one got the app.
@@ -155,15 +159,7 @@ async function applyToApp(app: InstallMetadata, config: Record<string, string>, 
 
 /** The platform keys every app container gets: site name, timezone, locale and platform version, as they are now. */
 export async function platformEnvironment(): Promise<Record<string, string>> {
-  // Clear platform context cache so we get fresh values
-  clearPlatformContextCache();
-  const platform = await getPlatformContext();
-  return {
-    'environment.YOUEYE_SITE_NAME': platform.siteName,
-    'environment.YOUEYE_TIMEZONE': platform.timezone,
-    'environment.YOUEYE_LOCALE': platform.locale,
-    'environment.YOUEYE_PLATFORM_VERSION': platform.version,
-  };
+  return Object.fromEntries(Object.entries(await platformVariables()).map(([key, value]) => [`environment.${key}`, value]));
 }
 
 /**
@@ -180,8 +176,46 @@ export async function platformEnvironment(): Promise<Record<string, string>> {
 export async function propagateSettingsToApps(): Promise<PropagationResult> {
   const result: PropagationResult = { appsUpdated: [], appsFailed: [], errors: [] };
   const envUpdates = await platformEnvironment();
-  for (const app of await listInstalledApps()) await applyToApp(app, envUpdates, result);
+  for (const app of await listInstalledApps()) {
+    await applyToApp(app, await platformEnvironmentFor(app, envUpdates), result);
+  }
   return result;
+}
+
+/**
+ * The platform keys (`platformEnvironment()`) for each of the app's containers, less the ones its manifest declares
+ * for that container: those keep the app's value. Every writer of the platform keys uses it (this propagation and a
+ * domain change's own restart), so neither overwrites what the other keeps.
+ */
+export async function platformEnvironmentFor(app: InstallMetadata, envUpdates: Record<string, string>):
+  Promise<(containerName: string) => Record<string, string>> {
+  const declared = await declaredEnvironment(app);
+  return (containerName) => Object.fromEntries(Object.entries(envUpdates)
+    .filter(([key]) => !declared.get(containerName)?.has(key.slice('environment.'.length))));
+}
+
+/**
+ * The environment keys the app's manifest gives each of its containers (the app's own container: its env mapping
+ * and environment; a sidecar: its environment), by container name. A platform variable among them keeps the app's
+ * value, as at install. An app whose manifest can't be read declares none.
+ */
+async function declaredEnvironment(app: InstallMetadata): Promise<Map<string, Set<string>>> {
+  const declared = new Map<string, Set<string>>();
+  let manifest: Awaited<ReturnType<typeof readInstalledAppManifest>> | null = null;
+  try {
+    manifest = await readInstalledAppManifest(app.appId);
+  } catch {
+    return declared;
+  }
+  for (const container of app.containers ?? []) {
+    const spec = manifest?.containers?.find(c => c.name === container.name);
+    if (!spec) continue;
+    declared.set(container.containerName, new Set([
+      ...Object.keys(spec.primary || manifest.containers.length === 1 ? manifest.env_mapping ?? {} : {}),
+      ...Object.keys(spec.environment ?? {}),
+    ]));
+  }
+  return declared;
 }
 
 /**

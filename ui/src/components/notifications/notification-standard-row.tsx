@@ -2,7 +2,7 @@
 
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 /**
- * NotificationStandardRow — Plan 1 Workstream E3.
+ * NotificationStandardRow.
  *
  * The `.std` fallback row from `notifications.html`: a 30px icon tile + bold
  * title + description + optional action link. Used for notifications that have

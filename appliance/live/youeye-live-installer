@@ -8,7 +8,10 @@
 #   platform segfaulted on a GPU-less VM; cage + cog worked.) serve prints plain progress text to the serial console.
 # - If cog ends within the grace period before an installation was confirmed, if serve does not start, or with no
 #   DRM device or text mode: the text installer on tty1.
-# The machine turns off when the installer ends.
+# The machine turns off when the installer ends. The interactive installers turn it off themselves
+# (YOUEYE_INSTALLER_LIVE_POWER_OFF, installer/internal/installer/live_power.go): they lock themselves in memory and use
+# the power-off system call, so pulling the USB stick first cannot hang the shutdown, and they turn the machine off
+# when the stick is removed while no installation is writing. power_off below is the fallback.
 set -eu
 
 installer=${YOUEYE_LIVE_INSTALLER:-/usr/local/bin/youeye-installer}
@@ -31,6 +34,12 @@ interactive_answer="$run_dir/interactive-answer.json"
 
 log() {
     printf 'youeye-live-installer: %s\n' "$*" >&2
+}
+
+# power_off is the fallback when the installer did not turn the machine off itself: systemd, else the kernel's SysRq
+# power-off (a bash builtin and a /proc write, nothing read from the stick).
+power_off() {
+    systemctl poweroff || echo o > "${YOUEYE_LIVE_SYSRQ_TRIGGER:-/proc/sysrq-trigger}"
 }
 
 clear_console() {
@@ -179,6 +188,7 @@ main() {
         exit "$status"
     fi
 
+    export YOUEYE_INSTALLER_LIVE_POWER_OFF=1
     if graphics_wanted && graphical_installer; then
         :
     else
@@ -187,7 +197,7 @@ main() {
         "$installer" install || true
     fi
     # Nothing else runs on this console: turn the machine off instead of leaving a blank screen.
-    systemctl poweroff
+    power_off
 }
 
 main "$@"

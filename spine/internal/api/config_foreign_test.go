@@ -15,7 +15,7 @@ import (
 // Regression for the youeye-id "Repairing migrated config" log spam, whose
 // root cause was PATCH silently dropping non-string unknown keys.
 func TestConfigForeignBlockRoundTrip(t *testing.T) {
-	defer setupTestConfig(t, "site_name: DevVM\ndomain: devvm.test\n")()
+	defer setupTestConfig(t, "site_name: Example\ndomain: example.test\n")()
 	s := testServer()
 
 	doPatch := func(payload map[string]interface{}) *httptest.ResponseRecorder {
@@ -83,7 +83,7 @@ func TestConfigForeignBlockRoundTrip(t *testing.T) {
 // The box's repository and channel live only in protected State. Retired
 // release keys sent through PATCH /api/config are ignored, never stored.
 func TestConfigPATCHIgnoresRetiredReleaseKeys(t *testing.T) {
-	defer setupTestConfig(t, "site_name: DevVM\n")()
+	defer setupTestConfig(t, "site_name: Example\n")()
 	s := testServer()
 	body := `{"site_name":"Kept","release_source":{"repo_url":"https://forge.example.org/acme/YouEye"},"release_branch":"dev","repo_url":"https://evil.example/x/YouEye","release_channels":{"default":{"branch":"main"}}}`
 	req := httptest.NewRequest("PATCH", "/api/config", bytes.NewReader([]byte(body)))

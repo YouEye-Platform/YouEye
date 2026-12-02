@@ -353,7 +353,7 @@ async function writeKeptAppClients(clients: IdentityClient[], apps: InstallMetad
 
 /**
  * A server restore clears an app the backup does not keep with delete-data. It stops (nothing of the app deleted) on
- * an app whose keep-data removal started but did not finish: kept data is never deleted this way (YE-222); the owner
+ * an app whose keep-data removal started but did not finish: kept data is never deleted this way; the owner
  * finishes that removal (`youeye app remove <id> --keep-data`) and restores again.
  */
 async function removeCurrentApp(appId: string): Promise<void> {
@@ -364,7 +364,11 @@ async function removeCurrentApp(appId: string): Promise<void> {
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(`Could not clear the current ${appId} installation before server restore: ${reason}`);
   }
-  if (!result.success) throw new Error(`Could not clear the current ${appId} installation before server restore`);
+  // The uninstall's own errors go with it: they say what is left of the app.
+  if (!result.success) {
+    const reason = result.errors.length ? `: ${result.errors.join('; ')}` : '';
+    throw new Error(`Could not clear the current ${appId} installation before server restore${reason}`);
+  }
 }
 
 async function clearRestoredAppRegistration(app: RestoredAppInventory): Promise<void> {

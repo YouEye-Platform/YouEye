@@ -7,7 +7,7 @@
 // this repository:
 //   YOUEYE_TEST_ADMIN_USER, YOUEYE_TEST_ADMIN_PASS   the YouEye ID admin
 //   YOUEYE_TEST_USER_USER,  YOUEYE_TEST_USER_PASS    the standard user
-// BOX_DOMAIN: the box's domain. BOX_IP (optional): its address, for a domain that is not in DNS (devvm.test).
+// BOX_DOMAIN: the box's domain. BOX_IP (optional): its address, for a domain that is not in DNS (example.test).
 // One attempt per user: a refused password is reported and never retried (YouEye ID locks a username for 15 minutes
 // after 10 failed sign-ins). Prints no password, cookie or token.
 // Usage: node login.mjs [admin] [user]        (default both)
@@ -31,7 +31,7 @@ for (const who of whos) {
 
 const base = `https://${DOMAIN}`;
 mkdirSync('.auth', { recursive: true, mode: 0o700 });
-// Test boxes may use YouEye's internal TLS (devvm.test) or a box-local certificate: accepted here.
+// Test boxes may use YouEye's internal TLS (example.test) or a box-local certificate: accepted here.
 const browser = await chromium.launch(launchOptions);
 let failed = 0;
 for (const who of whos) {

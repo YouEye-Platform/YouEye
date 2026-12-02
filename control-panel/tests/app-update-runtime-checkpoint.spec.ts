@@ -5,6 +5,7 @@ import test from 'node:test';
 import ts from 'typescript';
 import { containerOrder } from './fixtures/update-provider-harness';
 import { generatedSecretNames } from '../src/lib/market/manifest-secrets';
+import { setInputNames } from '../src/lib/market/app-inputs';
 
 function fixture() {
   const id = '12345678-1234-4234-8234-123456789abc';
@@ -29,6 +30,7 @@ function fixture() {
   const current: { value: Record<string, any> } = { value: metadata };
   const saved: Record<string, any>[] = [];
   const removedSecrets: string[] = [];
+  const removedInputs: string[] = [];
   const output = ts.transpileModule(readFileSync(join(import.meta.dirname, '../src/lib/market/update-provider.ts'), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
@@ -69,6 +71,11 @@ function fixture() {
       removedSecrets.push(...names.map((n) => `${r.appId}/${n}`));
       return names;
     } };
+    if (name === './app-inputs') return { removeSetInputs: async (r: any) => {
+      const names = setInputNames(r);
+      removedInputs.push(...names.map((n) => `${r.appId}/${n}`));
+      return names;
+    } };
     if (name === './installed-apps') return { restoreInstalledAppUpdateState: async () => {} };
     if (name === './ui-manifest-sync') return { syncAppManifestObjectToUI: async () => {} };
     return {};
@@ -77,7 +84,7 @@ function fixture() {
   provider.load = () => ({ instances: [original], metadata, installed: {}, manifest: {} });
   provider.ingress = provider.bootFence = async () => {};
   provider.postgres = async () => undefined;
-  return { id, original, instances, effects, provider, record, metadata, current, saved, removedSecrets };
+  return { id, original, instances, effects, provider, record, metadata, current, saved, removedSecrets, removedInputs };
 }
 
 test('stopped runtime checkpoints disable local and profile NIC/proxy identities while preserving disks', async () => {
@@ -111,25 +118,28 @@ test('recovery refuses foreign retained copies before detaching devices or delet
   assert.deepEqual(f.effects, []);
 });
 
-test('a rollback deletes only the secrets its update generated and restores the shown credentials (YE-208)', async () => {
+test('a rollback deletes only the secrets its update generated and restores the shown credentials', async () => {
   const f = fixture();
   f.instances.set('retained', { ...structuredClone(f.original), name: 'retained',
     config: { ...f.original.config, 'user.youeye.update_operation': f.id, 'user.youeye.update_source': 'app-fixture' } });
   // The update generated admin_password (completed) and started session_key (intent only: it may or may not exist).
   f.record.steps.push({ id: 'generate-secret-admin_password', phase: 'applying', state: 'completed' } as any,
     { id: 'generate-secret-session_key', phase: 'applying', state: 'intent' } as any,
+    // And the value given with the update for a new input (only names the app had no value for are ever journaled).
+    { id: 'set-input-client_secret', phase: 'applying', state: 'completed' } as any,
     { id: 'apply-generated-configuration', phase: 'applying', state: 'intent' } as any);
   // It had also written the new release's credentials into the record before it failed.
   f.current.value = { ...f.metadata, installedVersion: '2.0.0',
     credentials: [{ label: 'Administrator', username: 'admin', passwordSecret: 'admin_password' }] };
   await f.provider.restore(f.record);
   assert.deepEqual(f.removedSecrets, ['fixture/admin_password', 'fixture/session_key']);
+  assert.deepEqual(f.removedInputs, ['fixture/client_secret']);
   const restored = f.saved.at(-1)!;
   assert.equal(restored.installedVersion, '1.0.0');
   assert.equal(Object.hasOwn(restored, 'credentials'), false, 'the release before had none: none are shown again');
 });
 
-test('a rollback of an app that had credentials shows the ones it had (YE-208)', async () => {
+test('a rollback of an app that had credentials shows the ones it had', async () => {
   const f = fixture();
   f.instances.set('retained', { ...structuredClone(f.original), name: 'retained',
     config: { ...f.original.config, 'user.youeye.update_operation': f.id, 'user.youeye.update_source': 'app-fixture' } });
@@ -138,5 +148,6 @@ test('a rollback of an app that had credentials shows the ones it had (YE-208)',
     credentials: [{ label: 'Administrator', username: 'admin', passwordSecret: 'api_key' }] };
   await f.provider.restore(f.record);
   assert.deepEqual(f.removedSecrets, [], 'an update that generated nothing deletes nothing');
+  assert.deepEqual(f.removedInputs, [], 'an update given no values deletes none');
   assert.deepEqual(f.saved.at(-1)!.credentials, [{ label: 'Admin', username: 'root', passwordSecret: 'root_password' }]);
 });

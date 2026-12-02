@@ -6,11 +6,17 @@
  *
  * When wordart (site_name_style) changes and the icon is in letter mode,
  * the icon PNGs are automatically re-rendered.
+ *
+ * The server's name is not the dashboard's alone: YouEye ID, the apps and the CLI read it from the server's
+ * settings, which only the Control Panel writes. A save here that would rename the server is refused (409); Title
+ * Studio renames it through the Control Panel (`PUT /api/ui/branding` there), which writes both. Everything else
+ * (the title's look, the accent colour, the icon) is saved here.
  */
 
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
 import { getBranding, updateBranding, BrandingConflictError } from "@/lib/db/queries/branding";
+import { brandingBodyName, RENAME_IN_SETTINGS } from "../../../../../../shared/branding-name";
 import { renderIconPNGs } from "@/lib/icon-renderer";
 import type { IconConfig } from "@/lib/icon-config";
 
@@ -31,6 +37,10 @@ export async function PUT(request: NextRequest) {
 
   try {
     const body = await request.json();
+    const name = body && typeof body === "object" ? brandingBodyName(body) : undefined;
+    if (name !== undefined && name !== (await getBranding()).site_name) {
+      return NextResponse.json({ error: RENAME_IN_SETTINGS }, { status: 409 });
+    }
     const updated = await updateBranding({
       site_name: body.site_name,
       site_name_style: body.site_name_style,

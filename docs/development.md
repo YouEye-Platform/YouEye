@@ -9,8 +9,8 @@ owner first, with alternatives ([naming rule](#naming-rule)).
 
 | Tool | Version | Why it is exact |
 |---|---|---|
-| Go | toolchain `go1.24.4` (`spine/go.mod`, `installer/go.mod`; language `1.23.0`) | Go downloads it automatically when the local Go is older |
-| Node | **exactly `v24.22.0`** | `scripts/bundle-node-runtime.mjs` (in `control-panel/`, `ui/` and the YouEye-Canvas app template) copies the running `node` binary into the package and checks its SHA-256 |
+| Go | toolchain `go1.26.11` (`spine/go.mod`, `installer/go.mod`; language `1.26.0`, the lowest the `golang.org/x` modules take) | Go downloads it automatically when the local Go is older |
+| Node | **exactly `v24.22.3`** (`.node-version`) | `scripts/bundle-node-runtime.mjs` (in `control-panel/`, `ui/` and the YouEye-Canvas app template, which pins its own in its `.node-version`) copies the running `node` binary into the package and checks its SHA-256; the build server builds each commit with the Node its `.node-version` names |
 | pnpm | **exactly `10.6.2`** | Node builds run `pnpm install --frozen-lockfile --offline` against `YOUEYE_PNPM_STORE_DIR`; fill that store once online with `pnpm fetch --store-dir <dir>` |
 
 ## Building
@@ -82,8 +82,11 @@ curl -fsSLo install.sh https://<forge>/<owner>/YouEye/releases/download/<tag>/in
 
 - **Unattended test installs:** add `--silent --yes --erase-confirmed --vmid <id> --target-storage <storage>
   --iso-storage <storage> --cpu 4 --memory 8192 --target-disk-gb 64`.
-- **Native apps and Pointer** come from the box's channel index, like the System. The Market comes from
-  `https://market.youeye.me/dev/` on dev and alpha boxes ([market-format.md](market-format.md)).
+- **Native apps and Pointer** come from the box's channel index, like the System. The official Market is the box's
+  own setting, not its channel: every box reads `main` (`https://market.youeye.me/`), and `dev`
+  (`https://market.youeye.me/dev/`) only when its owner chose it (`youeye market official-lane dev`, or "Change…" on
+  Market → Sources); a test box that tests the catalog's `dev` branch sets it ([market.md](market.md),
+  [market-format.md](market-format.md)).
 - **Spine changes** never need a new image: a Spine-only release updates a box in about a minute without a reboot.
   To try a binary by hand, `youeye spine install <file> --sha256 <d> --version <v>` runs it as a trial and rolls
   back if it is unhealthy ([spine.md](spine.md)).
@@ -93,7 +96,7 @@ curl -fsSLo install.sh https://<forge>/<owner>/YouEye/releases/download/<tag>/in
 | Suite | Command |
 |---|---|
 | Go | `umask 022` first, then `go vet ./... && go test ./...` in `releasecache`, `spine`, `installer` and `appliance/ordering`. With a group-writable umask (0002) some Spine tests fail with "unsafe … directory". |
-| Control Panel | each spec file with `node --import tsx --test <file>` from `control-panel/`, using Node 24.22.0, plus `tsc --noEmit` |
+| Control Panel | each spec file with `node --import tsx --test <file>` from `control-panel/`, using Node 24.22.3, plus `tsc --noEmit` |
 | UI | `pnpm --dir ui run typecheck` |
 
 Where two components exchange a document, a fixture in `contracts/` is written by the producer's test and parsed by
@@ -127,7 +130,7 @@ Check with `git grep -nE '\b[vV][2-9]\b|[._-][vV][2-9]\b|V[2-9][A-Z]|schemaVersi
 Every installed box must keep updating for years (since 2026-11-22, from stable 0.6.15), and any feature must
 arrive by update. Three kinds of code
 are never replaced by an ordinary update before they act, so their formats follow fixed rules (the update-readiness
-audit, Plan 7):
+audit):
 
 - **The readers that decide whether to accept the next update** (channel index, release documents, download rules):
   - Add fields freely; readers ignore unknown keys (index, core and product releases), skip unknown index products,

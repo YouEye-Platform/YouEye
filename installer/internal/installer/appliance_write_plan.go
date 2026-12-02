@@ -64,3 +64,35 @@ func applianceWriteOperations(plan applianceInstallPlan) []applianceWriteOperati
 		{Stage: stageVerifyInstall, Description: "read back partition labels, payload hashes, state, and boot entries", Destructive: false},
 	}
 }
+
+// applianceStageText is what the installing screens show for a stage: a title
+// and one line in plain words. Commands never reach the screen; the graphical
+// installer writes them only to its log (the serial console).
+type applianceStageText struct {
+	Title  string
+	Detail string
+}
+
+var applianceStageTexts = map[applianceWriteStage]applianceStageText{
+	stageVerifyInputs:       {"Checking the installation files", "Making sure the files on the USB stick are complete and the drive is ready"},
+	stagePartitionTarget:    {"Creating partitions", "Dividing the drive into the parts YouEye uses"},
+	stageFormatState:        {"Preparing the settings area", "Formatting the part of the drive that keeps this machine's settings"},
+	stageInitializeJournal:  {"Starting the installation record", "Keeping a record so that an interrupted installation can continue"},
+	stagePrepareData:        {"Preparing the data area", "Making room for your apps and files"},
+	stageWriteSystemA:       {"Writing System A", "Copying YouEye to the drive and checking the copy"},
+	stageWriteSystemB:       {"Writing System B", "Copying the second system, which keeps updates safe"},
+	stageWriteRecovery:      {"Writing Recovery", "Copying the Recovery system, which can repair this machine"},
+	stageInitializeState:    {"Saving this machine's settings", "Recording your choices and which system starts first"},
+	stageInstallBootAssets:  {"Installing the boot loader", "Setting up how this machine starts YouEye"},
+	stageActivateSystemBoot: {"Making YouEye start", "Telling the machine to start YouEye from this drive"},
+	stageVerifyInstall:      {"Checking the installation", "Reading back everything that was written"},
+}
+
+// applianceStageWords names a stage in words; an unknown stage gets a neutral
+// title, never its id.
+func applianceStageWords(stage applianceWriteStage) applianceStageText {
+	if text, ok := applianceStageTexts[stage]; ok {
+		return text
+	}
+	return applianceStageText{Title: "Installing YouEye", Detail: "Writing to the drive"}
+}

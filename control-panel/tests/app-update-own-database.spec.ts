@@ -169,3 +169,25 @@ test('an SQL migration is refused for an app with its own database', async () =>
   const f = ownDatabaseApp();
   await assert.rejects(f.provider.executeSQL(f.record, 'SELECT 1;'), preflight('sql-migration-own-database-unsupported'));
 });
+
+// The update publishes the new release's `exec:` sidecars in the record before the commit (updater.ts); a rollback
+// brings back the old release's, so its stand-in is registered for the right sidecars again.
+test("a rollback restores the old release's exec: sidecars in the record", async () => {
+  for (const [before, after] of [[['worker'], undefined], [['worker'], ['valkey']], [undefined, ['valkey']]] as const) {
+    const f = ownDatabaseApp();
+    if (before) Object.assign(f.plan.metadata, { execSidecars: [...before] });
+    f.installedMetadata.set(structuredClone(f.plan.metadata));
+    await f.prepare();
+    f.apply();
+    const published = { ...f.installedMetadata.get(), installedVersion: '1.1.0' };
+    if (after) published.execSidecars = [...after];
+    else delete published.execSidecars;
+    f.installedMetadata.set(published);
+    f.record.phase = 'recovering';
+    await f.provider.restore(f.record);
+    const restored = f.installedMetadata.get();
+    assert.equal(restored.installedVersion, '1.0.0');
+    if (before) assert.deepEqual(restored.execSidecars, before, `${before} → ${after}`);
+    else assert.equal(Object.hasOwn(restored, 'execSidecars'), false, `${before} → ${after}`);
+  }
+});

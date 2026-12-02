@@ -1,7 +1,7 @@
 // Opens a browser window for one test user. The person signs in to YouEye ID themselves; the session
 // (cookies + storage) is saved to .auth/<name>.json every few seconds and when the window closes.
 // Usage: node save-session.mjs <name> <box-url>      (e.g. admin https://<name>.ui.bingo)
-// BOX_IP (optional, as for the other scripts): on a clone whose domain is not in DNS (devvm.test), the browser maps
+// BOX_IP (optional, as for the other scripts): on a clone whose domain is not in DNS (example.test), the browser maps
 // the box's domain and its subdomains to that address, so the password goes to this box and no other.
 import { chromium } from '@playwright/test';
 import { mkdirSync } from 'node:fs';

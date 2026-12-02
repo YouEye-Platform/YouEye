@@ -50,13 +50,13 @@ func TestLeafChainsToRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	leaf, err := root.Leaf([]string{"youeye.local", "192.168.31.24"}, now)
+	leaf, err := root.Leaf([]string{"youeye.local", "192.168.1.24"}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pool := x509.NewCertPool()
 	pool.AddCert(root.Cert)
-	for _, name := range []string{"youeye.local", "192.168.31.24"} {
+	for _, name := range []string{"youeye.local", "192.168.1.24"} {
 		if _, err := leaf.Leaf.Verify(x509.VerifyOptions{DNSName: name, Roots: pool, CurrentTime: now}); err != nil {
 			t.Fatalf("leaf does not verify for %s: %v", name, err)
 		}

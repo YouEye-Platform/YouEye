@@ -20,6 +20,7 @@ import {
   writeNamesLifecycleState,
 } from './state';
 import { followNamesJob, markNamesFailure } from './provision';
+import { refreshDnsCheck } from '@/lib/setup/dns-check';
 
 const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const RENEW_BEFORE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -157,6 +158,8 @@ export async function runNamesMaintenance(): Promise<void> {
     await checkInFlight;
   } finally {
     checkInFlight = null;
+    // With the heartbeat (the record now holds the box's current address): does the home network's DNS answer it?
+    await refreshDnsCheck();
   }
 }
 

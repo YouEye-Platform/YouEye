@@ -1,4 +1,4 @@
-// YE-225: an uninstall that stops after it revoked the app's service credential (the dashboard down, so the
+// An uninstall that stops after it revoked the app's service credential (the dashboard down, so the
 // revocation can't be published) leaves the record pending and the credential revoked. Revocation is final, so no
 // reconcile can bring it back: the start refusal, the credential reconcile and Settings say "remove it again to
 // finish" instead of offering a Reconcile that always fails.

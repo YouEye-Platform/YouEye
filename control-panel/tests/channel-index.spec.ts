@@ -7,7 +7,7 @@ import { channelEntryDocumentURL,
 import { SpineAPIError } from '../src/lib/spine/client';
 import { fakeReleaseHost, productFixture, spineIndex } from './fixtures/release-fixtures';
 
-const youeye = 'https://git.example.test/owner/YouEye';
+const systemRepo = 'https://git.example.test/owner/YouEye';
 const pointerRepo = 'https://git.example.test/owner/Pointer';
 
 function pointerRelease() {
@@ -25,31 +25,31 @@ function pointerRelease() {
 test('products resolve through the box channel index with plain downloads only', async () => {
   const { f, archive, files } = pointerRelease();
   const host = fakeReleaseHost(files);
-  const answer = spineIndex(youeye, 'dev', { pointer: { repository: pointerRepo, tag: f.tag, version: '0.6.1-dev.2', raw: f.raw } });
+  const answer = spineIndex(systemRepo, 'dev', { pointer: { repository: pointerRepo, tag: f.tag, version: '0.6.1-dev.2', raw: f.raw } });
   const index = () => readChannelIndex({ getReleaseIndex: async () => answer });
   const box = await index();
-  assert.equal(box.repository, youeye);
+  assert.equal(box.repository, systemRepo);
   assert.equal(box.channel, 'dev');
 
   const selected = (await resolveChannelProduct('pointer', { index, fetch: host.fetch }))!;
   assert.equal(selected.repository, pointerRepo);
   assert.equal(selected.release.tag, 'v0.6.1-dev.2');
   assert.deepEqual(await downloadProductAsset(selected, 'standalone.tar', 1024, host.fetch), archive);
-  const empty = spineIndex(youeye, 'dev', {});
+  const empty = spineIndex(systemRepo, 'dev', {});
   assert.equal(await resolveChannelProduct('pointer', { index: () => readChannelIndex({ getReleaseIndex: async () => empty }), fetch: host.fetch }), null,
     'a product missing from the index is not on this channel yet');
-  // Native apps are Market apps since 0.6.20 (YE-142): they are no channel product, whatever the index still names.
+  // Native apps are Market apps since 0.6.20: they are no channel product, whatever the index still names.
   await assert.rejects(resolveChannelProduct('notes', { index, fetch: host.fetch }), /notes is not a channel product/);
   assert.ok(host.requests.every((url) => url.includes('/releases/download/')), host.requests.join('\n'));
 
   // The document must match the index digest exactly.
-  const tampered = spineIndex(youeye, 'dev', { pointer: { repository: pointerRepo, tag: f.tag, version: '0.6.1-dev.2', raw: Buffer.from('other') } });
+  const tampered = spineIndex(systemRepo, 'dev', { pointer: { repository: pointerRepo, tag: f.tag, version: '0.6.1-dev.2', raw: Buffer.from('other') } });
   await assert.rejects(resolveChannelProduct('pointer', { index: () => readChannelIndex({ getReleaseIndex: async () => tampered }), fetch: host.fetch }), /channel index digest/);
   await assert.rejects(resolveChannelProduct('youeye', { index, fetch: host.fetch }), /not a channel product/);
   // The entry's version must be the document's; its temporary `build` (for readers up to 0.6.11) is ignored.
-  const otherBuild = spineIndex(youeye, 'dev', { pointer: { repository: pointerRepo, tag: f.tag, version: '0.6.1-dev.2', build: '0.6.1-dev.3', raw: f.raw } });
+  const otherBuild = spineIndex(systemRepo, 'dev', { pointer: { repository: pointerRepo, tag: f.tag, version: '0.6.1-dev.2', build: '0.6.1-dev.3', raw: f.raw } });
   assert.equal((await resolveChannelProduct('pointer', { index: () => readChannelIndex({ getReleaseIndex: async () => otherBuild }), fetch: host.fetch }))!.release.version, '0.6.1-dev.2');
-  const wrongVersion = spineIndex(youeye, 'dev', { pointer: { repository: pointerRepo, tag: f.tag, version: '0.6.1-dev.2', raw: f.raw } });
+  const wrongVersion = spineIndex(systemRepo, 'dev', { pointer: { repository: pointerRepo, tag: f.tag, version: '0.6.1-dev.2', raw: f.raw } });
   (wrongVersion.index.products.pointer as { version: string }).version = '0.6.1-dev.3';
   await assert.rejects(resolveChannelProduct('pointer', { index: () => readChannelIndex({ getReleaseIndex: async () => wrongVersion }), fetch: host.fetch }), /must name|channel index version/);
 });
@@ -95,9 +95,9 @@ test('HTTP 403/429 is rate limiting with back-off, never a network failure', asy
 });
 
 test('channel index entries follow the contract', () => {
-  const base = spineIndex(youeye, 'stable', {}).index;
+  const base = spineIndex(systemRepo, 'stable', {}).index;
   const entry = { repository: pointerRepo, tag: 'v0.6.1-dev.2', version: '0.6.1-dev.2', build: '0.6.1-dev.2', document: 'product-release.json', sha256: 'a'.repeat(64) };
-  const core = { ...entry, repository: youeye, tag: 'youeye-v0.6.1-dev.2', document: 'core-release.json' };
+  const core = { ...entry, repository: systemRepo, tag: 'youeye-v0.6.1-dev.2', document: 'core-release.json' };
   assert.doesNotThrow(() => parseChannelIndex({ ...base, products: { pointer: entry } }));
   assert.doesNotThrow(() => parseChannelIndex({ ...base, products: { youeye: core } }));
   assert.throws(() => parseChannelIndex({ ...base, channel: 'feature' }), /Unsupported/);
@@ -128,7 +128,7 @@ test('an index that still carries a market entry parses; the Market is not a cha
   // An index may still carry the frozen `market` entry (Market 0.6.4) for boxes up to 0.6.10 (removed with 0.6.13).
   const { f, files } = pointerRelease();
   const frozen = { repository: 'https://github.com/YouEye-Platform/Market', tag: 'catalog-v0.6.4', version: '0.6.4', build: '0.6.4-dev.2', document: 'product-release.json', sha256: 'c'.repeat(64) };
-  const answer = spineIndex(youeye, 'stable', { pointer: { repository: pointerRepo, tag: f.tag, version: '0.6.1-dev.2', raw: f.raw } });
+  const answer = spineIndex(systemRepo, 'stable', { pointer: { repository: pointerRepo, tag: f.tag, version: '0.6.1-dev.2', raw: f.raw } });
   (answer.index.products as Record<string, unknown>).market = frozen;
   const box = await readChannelIndex({ getReleaseIndex: async () => answer });
   assert.deepEqual(Object.keys(box.index.products), ['pointer'], 'the market entry is skipped like any product this reader does not list');

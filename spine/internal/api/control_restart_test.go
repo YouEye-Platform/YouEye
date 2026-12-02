@@ -455,7 +455,7 @@ func TestControlRestartRetriesAStartThatFailsAfterTheKill(t *testing.T) {
 }
 
 // A retry waited for its own pause, not for work: only the first try may say "after … of app or platform work"
-// (koshka 360: "restarting the Control Panel after 30s of app or platform work" on an idle box whose Control Panel
+// (on a test box: "restarting the Control Panel after 30s of app or platform work" on an idle box whose Control Panel
 // container was stopped).
 func TestControlRestartRetryDoesNotBlameWork(t *testing.T) {
 	barrier := systemupdate.CoreLifecycleBarrier{Root: lifecycleRoot(t)}

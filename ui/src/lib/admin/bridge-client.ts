@@ -7,6 +7,7 @@
  */
 
 import { readFileSync } from "fs";
+import { secretEquals } from "../../../../shared/secret-equals";
 
 /** Cached bridge token (read once from file) */
 let cachedToken: string | null = null;
@@ -44,4 +45,13 @@ export function getBridgeToken(): string | null {
 export function clearTokenCache(): void {
   cachedToken = null;
   tokenReadFailed = false;
+}
+
+/**
+ * Whether the request carries the Control Panel's bridge token (`X-UI-Bridge-Token`), compared in constant time.
+ * Every `/api/ui-bridge/*` route checks it: the middleware lets a request with the header through to them
+ * only, and app containers reach the UI directly on port 3000.
+ */
+export function verifyBridgeToken(request: { headers: Pick<Headers, "get"> }): boolean {
+  return secretEquals(request.headers.get("x-ui-bridge-token"), getBridgeToken());
 }

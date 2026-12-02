@@ -657,5 +657,29 @@
     "empty": "Aucun favori pour le moment",
     "emptyHint": "Ouvrez les paramètres pour en ajouter",
     "emptyPage": "Aucun favori sur cette page"
+  },
+  "connect": {
+    "pageTitle": "Se connecter à {app}",
+    "intro": "{app} n'a pas de page à ouvrir dans le navigateur. Connectez-vous depuis son propre programme, sur un appareil de votre domicile.",
+    "addresses": "Adresses",
+    "webAddress": "Adresse web pour le programme",
+    "noPorts": "Aucun port n'est encore ouvert pour cette app. Demandez à la personne qui s'occupe de cette box de les ouvrir.",
+    "noPortsAdmin": "Aucun port n'est encore ouvert pour cette app. Ouvrez-les dans Paramètres → Applications.",
+    "portLine": "port {port}, {protocol}",
+    "tcp": "TCP",
+    "udp": "UDP",
+    "both": "TCP et UDP",
+    "byName": "{name} par nom",
+    "byAddress": "{name} par adresse",
+    "twoAddresses": "Les deux adresses mènent à la même app. Si le nom ne marche pas dans votre programme, utilisez les chiffres.",
+    "homeOnly": "Ces adresses fonctionnent sur votre réseau domestique.",
+    "signInTitle": "Connexion",
+    "signIn": "{app} a sa propre connexion : votre compte YouEye ne vous y connecte pas.",
+    "signInAdmin": "Voir les identifiants dans Paramètres → Applications",
+    "signInAsk": "Demandez vos identifiants à la personne qui s'occupe de cette box.",
+    "copy": "Copier",
+    "copied": "Copié",
+    "copyFailed": "Sélectionnez et copiez",
+    "copyLabel": "Copier {what}"
   }
 }

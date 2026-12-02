@@ -26,11 +26,15 @@ import { useTranslations } from 'next-intl';
 import type { MarketApp, InstallConfig } from '@/lib/market/types';
 import { defaultOnlyUsers, installAccessFields, installSwitchLocked } from '@/lib/market/public-access';
 import type { ConnectionsResponse } from '@/app/api/market/app/[appId]/connections/route';
+import { homeNetworkInstallChoice } from '@/lib/market/usb-choices';
+import { NO_DEVICE, UsbSlotPicker, useHomeNetworkHint, useHostDevices } from '@/components/market/app-devices';
+import { InputFields, inputProblem, missingInputs, typedInputs, useInputProblemText, type InputValues } from '@/components/market/app-inputs';
+import { InstallPorts, installPortChoices, installPortsReady, keptOwnerPorts, keptPortChoices, useBoxPorts, useProtocolText, type KeptPort, type PortChoices } from '@/components/market/app-ports';
 
 interface InstallDialogProps {
   app: MarketApp;
   domain: string;
-  /** Server display name (e.g. "Byka") for plain-language access labels. */
+  /** Server display name (e.g. "Home") for plain-language access labels. */
   siteName?: string;
   onInstall: (config: InstallConfig) => void;
   onClose: () => void;
@@ -96,7 +100,7 @@ function formatBytes(value: number | null): string {
   const t = useTranslations('market');
   const marketStore = useInterfaceTranslations('marketStore');
   const tc = useTranslations('common');
-  const [retainedData, setRetainedData] = useState<{ retained: boolean; canAdopt?: boolean; version?: string; existingAccess?: { publicAccess: boolean; mode?: string } | null }>();
+  const [retainedData, setRetainedData] = useState<{ retained: boolean; canAdopt?: boolean; version?: string; existingAccess?: { publicAccess: boolean; mode?: string } | null; ports?: KeptPort[] }>();
   const [adoptRetainedData, setAdoptRetainedData] = useState(false);
   useEffect(() => {
     let cancelled = false;
@@ -116,11 +120,11 @@ function formatBytes(value: number | null): string {
   const [integrationToggles, setIntegrationToggles] = useState<Record<string, boolean>>({});
   const [allowInternet, setAllowInternet] = useState(false);
   const [protectWithAccountLogin, setProtectWithAccountLogin] = useState(() => defaultAccountLogin(app));
-  // "Only <site> users" is the one control for the gate (YE-154): on keeps it (for who the access choice below names), off is public
+  // "Only <site> users" is the one control for the gate: on keeps it (for who the access choice below names), off is public
   // access. It starts off only for apps that protect themselves (manifest `public_access`), and stays on, with the
   // reason, for apps without a sign-in of their own or that trust the YouEye sign-in header.
   const [onlyUsers, setOnlyUsers] = useState(() => defaultOnlyUsers(app));
-  // Who in the household may use a new install (YE-232): everyone unless the administrator picks "Only me". A reinstall
+  // Who in the household may use a new install: everyone unless the administrator picks "Only me". A reinstall
   // that kept a policy keeps it, so the choice is not shown then.
   const [accessMode, setAccessMode] = useState<'all_users' | 'owner'>('all_users');
   // Apps with their own YouEye ID login (native, or through a setup file) also get the "Sign in with YouEye ID" row.
@@ -147,6 +151,24 @@ function formatBytes(value: number | null): string {
     if (purpose.startsWith('connect:')) return translateInterface("m7c07160bf0db", { app: purpose.slice('connect:'.length) });
     return purpose;
   };
+  // The home network and USB devices: the switch starts on unless the app is protected only by
+  // the YouEye sign-in or the box is not wired; a USB device may be picked now or later in the app's settings.
+  const usbSlotsOfApp = app.usb ?? [];
+  const wantsDevices = Boolean(app.lan) || usbSlotsOfApp.length > 0;
+  const hostDevices = useHostDevices(wantsDevices);
+  const homeNetworkHint = useHomeNetworkHint();
+  const [joinHomeNetwork, setJoinHomeNetwork] = useState(true);
+  const [usbPicks, setUsbPicks] = useState<Record<string, string>>({});
+  // The values the app asks the owner for (`inputs:`); required ones must be typed before Install.
+  const [inputValues, setInputValues] = useState<InputValues>({});
+  const inputProblemText = useInputProblemText();
+  // Host ports: each on its own number unless another app holds it (the owner picks another, or leaves it closed).
+  const appPorts = app.ports ?? [];
+  const boxPorts = useBoxPorts(appPorts.length > 0);
+  const [portChoices, setPortChoices] = useState<PortChoices>({});
+  const protocolText = useProtocolText();
+  const keptPorts = retainedData?.ports ?? [];
+  const ownerKeptPorts = adoptRetainedData ? keptOwnerPorts(app, keptPorts) : [];
   const [storageLocations, setStorageLocations] = useState<StorageLocation[]>([]);
   const [storagePool, setStoragePool] = useState('');
   const [storageLoading, setStorageLoading] = useState(true);
@@ -163,7 +185,7 @@ function formatBytes(value: number | null): string {
     setProtectWithAccountLogin(defaultAccountLogin(app));
     setOnlyUsers(defaultOnlyUsers(app));
   }, [app]);
-  // A reinstall starts from the policy the app kept (YE-168). The install waits for this answer, so what is sent is
+  // A reinstall starts from the policy the app kept. The install waits for this answer, so what is sent is
   // what the dialog showed.
   const existingAccess = retainedData?.existingAccess;
   useEffect(() => {
@@ -235,11 +257,17 @@ function formatBytes(value: number | null): string {
     }
   }, [displayName, subdomainManuallyEdited, app.name]);
 
+  // A reinstall that keeps the old data also keeps the values given before: the box checks them.
+  const keepsInputs = Boolean(retainedData?.retained && adoptRetainedData);
+  const inputsMissing = !keepsInputs && missingInputs(app.inputs, inputValues).length > 0;
+  const inputInvalid = inputProblem(inputValues);
   const installDisabled =
+    inputsMissing || Boolean(inputInvalid) ||
     !displayName.trim() ||
     !subdomain.trim() ||
     !directConsent ||
     (supportsAI && useAISettings && (aiGroupsLoading || !aiGroupId || Boolean(aiGroupsError))) ||
+    (appPorts.length > 0 && (boxPorts.loading || !installPortsReady(app, portChoices, boxPorts.box))) ||
     storageLoading || !storagePool || Boolean(storageError);
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -272,6 +300,10 @@ function formatBytes(value: number | null): string {
       ...installAccessFields(app, { onlyUsers, youEyeSignIn: protectWithAccountLogin, existing: existingAccess }),
       accessMode: existingAccess ? undefined : accessMode,
       allowInternet,
+      ...homeNetworkFields(),
+      ...(appPorts.length && installPortChoices(portChoices) ? { ports: installPortChoices(portChoices) } : {}),
+      ...(usbSlotsOfApp.length ? { usb: Object.fromEntries(Object.entries(usbPicks).filter(([, value]) => value !== NO_DEVICE)) } : {}),
+      ...(app.inputs?.length ? { inputs: typedInputs(inputValues) } : {}),
       aiSettings: supportsAI
         ? { enabled: useAISettings, ...(useAISettings ? { modelGroupId: aiGroupId } : {}) }
         : undefined,
@@ -285,6 +317,13 @@ function formatBytes(value: number | null): string {
   };
 
   const fullUrl = `https://${subdomain}.${domain}`;
+  const homeNetworkRefused = Boolean(app.lan?.refused);
+  // Not known yet (or the box could not tell, a passing failure): the install itself reads it again and decides.
+  const homeNetworkKind = hostDevices.homeNetwork === 'unknown' ? null : hostDevices.homeNetwork;
+  const homeNetworkLocked = homeNetworkRefused || (homeNetworkKind !== null && homeNetworkKind !== 'wired');
+  const homeNetworkFields = () => homeNetworkInstallChoice({
+    asks: Boolean(app.lan), refused: homeNetworkRefused, kind: homeNetworkKind, on: joinHomeNetwork,
+  });
   const loginIntegration = identityIntegration(app);
   const accountLoginLocked = app.supportsSSO || loginIntegration?.required;
 
@@ -338,7 +377,9 @@ function formatBytes(value: number | null): string {
           <MarketIcon app={app} size={44} />
           <div className="min-w-0 flex-1">
             <h2 id="install-title" className="text-lg font-semibold leading-tight">{t('install')} {displayName || app.name}</h2>
-            <p className="mt-0.5 truncate text-[13px] text-muted-foreground">{marketStore("install.opensAt", { address: fullUrl.replace(/^https:\/\//, '') })}</p>
+            <p className="mt-0.5 truncate text-[13px] text-muted-foreground">{app.noWebAddress
+              ? marketStore("ports.noWebPage", { app: app.name })
+              : marketStore("install.opensAt", { address: fullUrl.replace(/^https:\/\//, '') })}</p>
           </div>
           <button type="button" onClick={onClose} aria-label={translateInterface("m7d9eb7acb13e")}
             className="-mr-1.5 flex size-9 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground">
@@ -354,7 +395,11 @@ function formatBytes(value: number | null): string {
                 <p>{translateInterface("m502211a79754", {version: retainedData.version || translateInterface("ma191bf55dd89")})}</p>
                 {retainedData.canAdopt ? (
                   <label className="mt-3 flex items-center gap-2">
-                    <input type="checkbox" checked={adoptRetainedData} onChange={event => setAdoptRetainedData(event.target.checked)} />
+                    <input type="checkbox" checked={adoptRetainedData} onChange={event => {
+                      setAdoptRetainedData(event.target.checked);
+                      // The kept data brings its ports back: the dialog starts from them, as the reinstall does.
+                      setPortChoices(event.target.checked ? keptPortChoices(app, keptPorts) : {});
+                    }} />
                     {translateInterface("mc6c504da789d")}</label>
                 ) : <p className="mt-2">{translateInterface("mb6d7676c3f6f")}</p>}
               </AlertDescription>
@@ -411,13 +456,46 @@ function formatBytes(value: number | null): string {
             </Alert>
           )}
 
-          <section aria-labelledby="install-access" className="settings-section">
+          {(app.inputs?.length ?? 0) > 0 && (
+            <section aria-labelledby="install-inputs" className="settings-section">
+              <h3 id="install-inputs" className="settings-section-title">{marketStore("inputs.installTitle", { app: displayName || app.name })}</h3>
+              <p className="mb-3 text-[13px] leading-relaxed text-muted-foreground">
+                {marketStore(keepsInputs ? "inputs.installHintKept" : "inputs.installHint", { app: displayName || app.name })}
+              </p>
+              <InputFields inputs={app.inputs!} values={inputValues} idPrefix="install-input"
+                help={{ url: fullUrl, fqdn: `${subdomain}.${domain}`, subdomain, name: displayName || app.name, domain, siteName }}
+                onChange={(name, value) => setInputValues((current) => ({ ...current, [name]: value }))} />
+              {inputInvalid && <p role="alert" className="mt-2 text-[13px] text-destructive">{inputProblemText(inputInvalid, app.inputs ?? [])}</p>}
+            </section>
+          )}
+
+          {/* An app with no web page has no address to protect: devices sign in with its own login (Ports, below). */}
+          {!app.noWebAddress && <section aria-labelledby="install-access" className="settings-section">
             <h3 id="install-access" className="settings-section-title">{marketStore("install.access")}</h3>
             <ul className="settings-group">
               {appHasOwnLogin && row('account', accountLoginLabel, accountLoginHint, protectWithAccountLogin, () => toggleAccountLogin(), !!accountLoginLocked)}
               {row('only-users', translateInterface("mc664ff9c2740", { site: siteName }), onlyUsersHint, onlyUsers, setOnlyUsers, onlyUsersLocked)}
             </ul>
-          </section>
+          </section>}
+
+          {(appPorts.length > 0 || ownerKeptPorts.length > 0) && (
+            <section aria-labelledby="install-ports" className="settings-section">
+              <h3 id="install-ports" className="settings-section-title">{marketStore("ports.title")}</h3>
+              <p className="text-[13px] leading-relaxed text-muted-foreground">{marketStore("ports.intro", { app: app.name })}</p>
+              {appPorts.length > 0 && (
+                <ul className="settings-group">
+                  <InstallPorts app={app} choices={portChoices} onChange={setPortChoices} box={boxPorts.box} loading={boxPorts.loading}
+                    explicit={adoptRetainedData} />
+                </ul>
+              )}
+              {ownerKeptPorts.length > 0 && (
+                <p className="text-[13px] leading-relaxed text-muted-foreground">{marketStore("ports.keptOwner", {
+                  ports: ownerKeptPorts.map((port) => `${port.host} (${protocolText(port.protocol)})`).join(', '),
+                })}</p>
+              )}
+              {app.howToConnect && <p className="text-[13px] leading-relaxed text-muted-foreground whitespace-pre-line">{app.howToConnect}</p>}
+            </section>
+          )}
 
           {(supportsAI || otherIntegrations.length > 0) && (
             <section aria-labelledby="install-uses" className="settings-section">
@@ -448,6 +526,26 @@ function formatBytes(value: number | null): string {
                 {otherIntegrations.map((integration) => row(`integration-${integration.id}`, integration.name, integration.description || '',
                   integration.required || (integrationToggles[integration.id] ?? false),
                   (value) => setIntegrationToggles((prev) => ({ ...prev, [integration.id]: value })), !!integration.required))}
+              </ul>
+            </section>
+          )}
+
+          {wantsDevices && (
+            <section aria-labelledby="install-devices" className="settings-section">
+              <h3 id="install-devices" className="settings-section-title">{marketStore("devices.title")}</h3>
+              <ul className="settings-group">
+                {app.lan && row('home-network', marketStore('devices.joinHome'),
+                  homeNetworkHint({ app: app.name, reason: app.lan.reason, refused: homeNetworkRefused, kind: homeNetworkKind }),
+                  joinHomeNetwork && !homeNetworkLocked, setJoinHomeNetwork, homeNetworkLocked || hostDevices.loading)}
+                {usbSlotsOfApp.map((slot) => (
+                  <li key={`usb-${slot.name}`} className="settings-item">
+                    <div className="min-w-0 flex-1">
+                      <UsbSlotPicker slot={slot} app={app.name} host={hostDevices} value={usbPicks[slot.name] ?? NO_DEVICE}
+                        onChange={(value) => setUsbPicks((current) => ({ ...current, [slot.name]: value }))}
+                        noneLabel={marketStore('devices.usbPickLater')} />
+                    </div>
+                  </li>
+                ))}
               </ul>
             </section>
           )}

@@ -21,11 +21,13 @@ runInNewContext(code, {
   localeDirection: () => 'ltr', escapeHtml,
   scopeList: s => s.split(' '), absoluteAssetUrl: () => null,
   appBrand: () => '', identityFaviconLinks: () => '', accountAvatar: () => '',
+  submitOnceScript: id => `/*submit-once ${id}*/`,
   require: id => catalogue(id.match(/\/([a-z]{2})\.json$/)[1]),
 });
 
 test('actual consent HTML translates per trusted user and escapes identity, permissions and query', async () => {
-  for (const [locale, button] of [['ru','Продолжить'],['es','Continuar'],['de','Weiter'],['fr','Continuer'],['en','Continue']]) {
+  for (const [locale, button, pending] of [['ru','Продолжить','Открываем «'],['es','Continuar','Abriendo '],['de','Weiter',' wird geöffnet…'],
+    ['fr','Continuer','Ouverture de '],['en','Continue','Opening ']]) {
     const response = await api.render({
       client: {name: '<script>app</script>', client_id: 'test'},
       user: {name: '<img src=x>', username:'tester', email: 'tester@example.test'},
@@ -37,7 +39,12 @@ test('actual consent HTML translates per trusted user and escapes identity, perm
     assert.ok(html.includes(button), locale);
     assert.ok(html.includes('&lt;script&gt;app&lt;/script&gt;'));
     assert.ok(html.includes('&lt;script&gt;grant&lt;/script&gt;'));
-    assert.ok(!html.includes('<script>'));
+    // The one script is the page's own submit-once guard; nothing from the identity, permissions or query.
+    assert.equal(html.split('<script>').length - 1, 1);
+    assert.ok(html.includes('<script>/*submit-once consent-form*/</script>'));
+    assert.ok(html.includes(pending), `${locale} pending text`);
+    assert.ok(html.includes('data-pending-text="'), locale);
+    assert.ok(html.includes('<p class="pending" role="status" hidden>'), locale);
     assert.ok(html.includes('name="decision" value="approve"'));
     assert.ok(html.includes('name="decision" value="deny"'));
     assert.ok(!html.includes('MISSING_MESSAGE'));

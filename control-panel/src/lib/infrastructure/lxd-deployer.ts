@@ -215,7 +215,7 @@ async function deployLXDContainerInternal(
   }
 
   // No host port: an app is reached through Caddy and the YouEye gate on its own
-  // network, never on a port of every address of the box (YE-189).
+  // network, never on a port of every address of the box.
 
   // Install Node.js and deploy the application
   const artifactSHA256 = await installNodeAndApp(spec, release, marketArtifact);

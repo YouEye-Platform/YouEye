@@ -1,4 +1,5 @@
 import { incusRequest } from '@/lib/incus/server';
+import { endConnectionDhcpClients } from '@/lib/incus/snapshot';
 import { waitForIncusOperation } from '@/lib/infrastructure/oci-deployer';
 import { isAppId, isUuid } from '../../../../shared/admission';
 
@@ -6,6 +7,18 @@ export type RetainedRuntimeBinding = {
   appId: string; installationId: string; ownerId: string;
   sourceName: string; retainedName: string; pool: string;
 };
+/**
+ * The runtime or its record is not what the record says it is (identity, ownership tags, root pool, isolation): no
+ * retry changes that. Other failures (Incus unreachable, an operation that failed) are transient.
+ */
+export class RetainedRuntimeMismatchError extends Error {
+  readonly retainedMismatch = true;
+}
+/** Also across module copies (tests load modules in their own contexts): a marker, not `instanceof`. */
+export function isRetainedRuntimeMismatch(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && (error as { retainedMismatch?: unknown }).retainedMismatch === true;
+}
+
 type Instance = {
   name: string; status: string; config: Record<string, string>;
   devices: Record<string, Record<string, string>>;
@@ -17,7 +30,7 @@ function validate(binding: RetainedRuntimeBinding) {
   if (!isAppId(binding.appId) || !isUuid(binding.installationId) || !isUuid(binding.ownerId)
     || ![binding.sourceName, binding.retainedName, binding.pool].every(value =>
       /^[a-z0-9][a-z0-9-]{0,62}$/.test(value)) || binding.sourceName === binding.retainedName) {
-    throw new Error('Invalid retained runtime identity');
+    throw new RetainedRuntimeMismatchError('Invalid retained runtime identity');
   }
 }
 function ownership(binding: RetainedRuntimeBinding) {
@@ -38,13 +51,13 @@ async function read(name: string): Promise<Instance | null> {
 }
 function verifyTags(instance: Instance, expected: Record<string, string>) {
   if (!Object.entries(expected).every(([key, value]) => instance.config?.[key] === value)) {
-    throw new Error('Runtime has unknown or foreign data ownership');
+    throw new RetainedRuntimeMismatchError('Runtime has unknown or foreign data ownership');
   }
 }
 function rootDevice(instance: Instance, pool: string) {
   const roots = Object.entries(instance.expanded_devices || instance.devices || {})
     .filter(([, device]) => device.type === 'disk' && device.path === '/');
-  if (roots.length !== 1 || roots[0][1].pool !== pool) throw new Error('Runtime root pool is mismatched');
+  if (roots.length !== 1 || roots[0][1].pool !== pool) throw new RetainedRuntimeMismatchError('Runtime root pool is mismatched');
   return Object.fromEntries(roots);
 }
 async function mutate(method: string, path: string, body?: unknown) {
@@ -70,7 +83,7 @@ export async function verifyRetainedRuntime(binding: RetainedRuntimeBinding) {
     || instance.profiles?.length !== 0
     || Object.values(instance.expanded_devices || instance.devices || {}).some(device =>
       device.type !== 'disk' || device.path !== '/')) {
-    throw new Error('Retained runtime is not isolated and stopped');
+    throw new RetainedRuntimeMismatchError('Retained runtime is not isolated and stopped');
   }
 }
 
@@ -86,6 +99,8 @@ export async function retainRuntime(binding: RetainedRuntimeBinding) {
   verifyTags(source, ownership(binding));
   const root = rootDevice(source, binding.pool);
   if (source.status !== 'Stopped') {
+    // A connection NIC's DHCP client would keep it running past the stop's 30 s.
+    await endConnectionDhcpClients(binding.sourceName);
     await mutate('PUT', `/1.0/instances/${binding.sourceName}/state`,
       { action: 'stop', timeout: 30 });
     const stopped = await read(binding.sourceName);

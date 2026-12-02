@@ -31,7 +31,7 @@ const USER_SECTIONS = [
   { id: "ai", icon: Sparkles, href: "/settings/ai" },
 ] as const;
 
-// Market intentionally NOT in Settings (Plan 1 D9 — it's a launcher app with its own Sources page).
+// Market intentionally NOT in Settings (it's a launcher app with its own Sources page).
 const ADMIN_SECTIONS = [
   { id: "general", icon: Info, href: "/settings/general" },
   { id: "users", icon: Users, href: "/settings/users" },

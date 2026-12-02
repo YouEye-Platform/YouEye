@@ -33,11 +33,11 @@ const config = { pools: ['10.76.0.0/16', '10.77.0.0/16'], allocationPrefix: 27 }
 
 test('bootstrap planner deterministically skips collisions and fails closed on exhaustion', () => {
   assert.deepEqual(
-    selectAppNetworkPools(APP_NETWORK_POOL_CANDIDATES, ['192.168.31.0/24']),
+    selectAppNetworkPools(APP_NETWORK_POOL_CANDIDATES, ['192.168.1.0/24']),
     ['10.76.0.0/16'],
   );
   assert.deepEqual(
-    selectAppNetworkPools(APP_NETWORK_POOL_CANDIDATES, ['10.76.122.0/24', '192.168.31.0/24']),
+    selectAppNetworkPools(APP_NETWORK_POOL_CANDIDATES, ['10.76.122.0/24', '192.168.1.0/24']),
     ['10.77.0.0/16'],
   );
   assert.deepEqual(
@@ -75,18 +75,18 @@ test('IPv4 and CIDR math is exact across octet and pool boundaries', () => {
 test('host route parsing and explicit exclusions normalize before pool preflight', () => {
   const proc = [
     'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT',
-    'eth0\t00000000\t011FA8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0',
+    'eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0',
     'yeapp1\t00004C0A\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0',
-    'eth0\t001FA8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0',
+    'eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0',
   ].join('\n');
-  assert.deepEqual(parseProcNetRoute(proc), ['10.76.0.0/16', '192.168.31.0/24']);
+  assert.deepEqual(parseProcNetRoute(proc), ['10.76.0.0/16', '192.168.1.0/24']);
   assert.deepEqual(validateAppNetworkConfig({
     pools: ['10.76.0.0/16'],
     allocationPrefix: 27,
     excludedCIDRs: ['172.20.0.0/16'],
   }).excludedCIDRs, ['172.20.0.0/16']);
   assert.throws(() => parseProcNetRoute(
-    `${proc.split('\n')[0]}\neth0\t001FA8C0\t00000000\t0001\t0\t0\t100\tFF00FF00\t0\t0\t0`,
+    `${proc.split('\n')[0]}\neth0\t0001A8C0\t00000000\t0001\t0\t0\t100\tFF00FF00\t0\t0\t0`,
   ), /non-contiguous/i);
 });
 
@@ -235,4 +235,20 @@ test('operation lock rejects PID reuse and removes a crash-stale owner immediate
 test('serialized state uses final pre-release schema name', () => {
   const state = createEmptyIpamState(config);
   assert.equal(state.schema, APP_NETWORK_IPAM_SCHEMA);
+});
+
+test('a lease may carry keepRequestedAt: kept when it is a time, dropped otherwise, absent in older files', () => {
+  const state = createEmptyIpamState(config);
+  reserveLease(state, { appId: 'one', operationId: 'op-1', requiredAddresses: 4 });
+  // An older file: no field, loads as before.
+  assert.equal('keepRequestedAt' in validateIpamState(structuredClone(state)).leases[0], false);
+  const withKeep = structuredClone(state) as any;
+  withKeep.leases[0].keepRequestedAt = '2026-11-26T10:00:00.000Z';
+  assert.equal(validateIpamState(withKeep).leases[0].keepRequestedAt, '2026-11-26T10:00:00.000Z');
+  // Never a reason to refuse the whole store: a value that is not a time is dropped.
+  for (const bad of ['', 'soon', 42, null]) {
+    const broken = structuredClone(state) as any;
+    broken.leases[0].keepRequestedAt = bad;
+    assert.equal('keepRequestedAt' in validateIpamState(broken).leases[0], false, String(bad));
+  }
 });

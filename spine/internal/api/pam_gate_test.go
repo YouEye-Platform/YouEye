@@ -13,7 +13,7 @@ import (
 	"github.com/youeye-platform/YouEye/spine/internal/config"
 )
 
-// YE-164: Spine's PAM gate is a backstop that slows, never locks.
+// Spine's PAM gate is a backstop that slows, never locks.
 
 func gateConfig(maxFailures int) *config.Config {
 	cfg := config.Default()

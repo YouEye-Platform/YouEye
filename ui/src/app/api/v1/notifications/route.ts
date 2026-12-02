@@ -54,11 +54,11 @@ export async function GET(request: NextRequest) {
     getUnreadCount(userId),
     getNotificationCount(userId, { type, read, search }),
     getNotificationSurfaceMap(),
-    // E3: app icon/accent/name for the per-notification `.via` attribution chip
+    // App icon/accent/name for the per-notification `.via` attribution chip
     // (same source the timeline feed uses — anti-impersonation: UI-rendered, not app-supplied).
     getAppMetaMap(),
   ]);
-  // Each surface carries its app's public address (YE-151): `https://<its subdomain>.<the box's domain>`, built here
+  // Each surface carries its app's public address: `https://<its subdomain>.<the box's domain>`, built here
   // like every other app link, so the embed never guesses a host from the page's address. None (no subdomain, or
   // the dashboard reached by IP address): the notification shows its standard row.
   const baseDomain = publicBaseDomain(request.headers.get("host"), false);

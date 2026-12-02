@@ -94,7 +94,7 @@ api:
     cleanup_interval_minutes: 1                 # how often old counts are forgotten
 ```
 
-Since 0.6.19 (YE-164), `max_attempts` counts failures only and never refuses. Past it, a wrong password's answer
+Since 0.6.19, `max_attempts` counts failures only and never refuses. Past it, a wrong password's answer
 is held 1 s per further failure, at most 5 s. See [docs/spine.md](../../docs/spine.md#pam-sign-in-checks).
 
 ### Paths

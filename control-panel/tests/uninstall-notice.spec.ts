@@ -1,5 +1,5 @@
 /**
- * YE-199: after an uninstall whose connection remove: steps failed, the Control Panel says which app may still list
+ * After an uninstall whose connection remove: steps failed, the Control Panel says which app may still list
  * the removed one, instead of leaving the warning in the API answer only.
  */
 import assert from 'node:assert/strict';

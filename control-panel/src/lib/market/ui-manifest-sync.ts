@@ -5,6 +5,7 @@ import { readInstalledAppManifest } from './frozen-manifest';
 import { readInstallMetadata } from './metadata';
 import { upsertInstalledApp } from './installed-apps';
 import { pushConnectionsToUI } from '../bridges/manager';
+import { withConnect } from './app-ports';
 
 function readBridgeToken(): string | null {
   try {
@@ -54,7 +55,7 @@ export async function syncInstalledAppManifestToUI(appId: string): Promise<{
         'Content-Type': 'application/json',
         'X-UI-Bridge-Token': bridgeToken,
       },
-      body: JSON.stringify({ manifest }),
+      body: JSON.stringify({ manifest: withConnect(manifest as unknown as Record<string, unknown>, metadata) }),
   });
   if (!res.ok) {
     const text = await res.text().catch(() => '');
@@ -90,10 +91,14 @@ export async function syncInstalledAppManifestToUI(appId: string): Promise<{
 }
 
 
+/** `ports`: the open ports the dashboard's card shows, when the caller knows them before the record has them. */
 export async function syncAppManifestObjectToUI(
   appId: string,
   manifest: Record<string, unknown>,
+  ports?: unknown,
 ): Promise<void> {
+  const meta = await readInstallMetadata(appId).catch(() => null);
+  manifest = withConnect(manifest, meta, ports ?? meta?.ports);
   const bridgeToken = readBridgeToken();
   if (!bridgeToken) {
     throw new Error('UI bridge token is not configured');

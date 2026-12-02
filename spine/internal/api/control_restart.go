@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/youeye-platform/YouEye/spine/internal/logging"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 )
 
@@ -198,7 +199,7 @@ func newControlRestarter(containerName string) *controlRestarter {
 		restartAttempts: 6,
 		retryWait:       10 * time.Second,
 		retryMax:        5 * time.Minute,
-		logf:            func(format string, args ...interface{}) { fmt.Printf("[control-restart] "+format+"\n", args...) },
+		logf:            func(format string, args ...interface{}) { logging.Linef("control-restart", "", format, args...) },
 		pendingPath:     controlRestartPendingPath,
 	}
 }

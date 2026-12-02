@@ -3,6 +3,7 @@ package installer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -20,7 +21,9 @@ func prepareCoreInstallInput(ctx context.Context, input applianceInstallInput, b
 	if input.CoreRelease == nil && !required {
 		return input, nil
 	}
+	fromChannel := false
 	if input.CoreRelease == nil {
+		fromChannel = true
 		if input.ReleaseCacheSHA256 != "" {
 			return input, fmt.Errorf("new media requires an answer binding its existing transport cache to the complete System selection")
 		}
@@ -53,9 +56,59 @@ func prepareCoreInstallInput(ctx context.Context, input applianceInstallInput, b
 		return input, err
 	}
 	if err := bindCoreInstallBundle(release, bundle); err != nil {
+		var mismatch *coreMediaMismatchError
+		if errors.As(err, &mismatch) {
+			mismatch.imageVersion, mismatch.release = bundle.Manifest.ImageVersion, release.Version
+			if fromChannel {
+				mismatch.channel, mismatch.repository = input.ReleasePolicy.Channel, input.ReleasePolicy.Repository
+			}
+		}
 		return input, err
 	}
 	return input, nil
+}
+
+// coreMediaMismatchError: the release the installer was asked to install is
+// another build than the one on this ISO (most often a Dev ISO with the
+// default Stable channel). It is found before any disk change and says how to
+// fix it.
+type coreMediaMismatchError struct {
+	imageVersion string // the ISO's build, e.g. 0.6.19-dev.3
+	release      string // the selected release's version
+	channel      string // set when the release came from the channel's head
+	repository   string
+}
+
+func (e *coreMediaMismatchError) Error() string {
+	iso := "This ISO holds another build;"
+	if e.imageVersion != "" {
+		iso = "This ISO holds YouEye " + e.imageVersion + ";"
+	}
+	release := "another build"
+	if e.release != "" {
+		release = "YouEye " + e.release + ", another build"
+	}
+	if e.channel == "" {
+		return fmt.Sprintf("%s the selected release is %s. Nothing on the drive was changed. Use the ISO of that release, or a selection that contains this ISO.", iso, release)
+	}
+	channel := channelTitle(e.channel) + " channel"
+	if e.repository != "" && e.repository != releasecache.OfficialRepository {
+		channel += " of " + e.repository
+	}
+	hint := ""
+	if strings.Contains(e.imageVersion, "-dev.") {
+		hint = " (for a build named like this one, usually Dev)"
+	}
+	return fmt.Sprintf("%s the %s offers %s. Nothing on the drive was changed. Turn off, start the installer again and choose the channel this ISO came from%s, or download the %s ISO.",
+		iso, channel, release, hint, channelTitle(e.channel))
+}
+
+func channelTitle(channel string) string {
+	channel = strings.TrimSpace(channel)
+	if channel == "" {
+		return "selected"
+	}
+	return strings.ToUpper(channel[:1]) + channel[1:]
 }
 
 // bindCoreInstallBundle ties the media to the selected release. The document
@@ -68,7 +121,7 @@ func bindCoreInstallBundle(release releasecache.CoreRelease, bundle verifiedAppl
 		switch member.Role {
 		case "appliance":
 			if member.Artifact.SHA256 != bundle.ManifestSHA256 || member.SourceTree != bundle.Manifest.SourceTree {
-				return fmt.Errorf("selected System does not contain this appliance media; use its matching ISO or an exact selection that contains this media")
+				return &coreMediaMismatchError{}
 			}
 		}
 		if asset, ok := bundle.Assets[member.Role]; ok && (member.Artifact.SHA256 != asset.Manifest.SHA256 || member.Artifact.SizeBytes != asset.Manifest.SizeBytes) {

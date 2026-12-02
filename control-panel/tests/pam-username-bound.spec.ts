@@ -1,5 +1,5 @@
 // Run: node --import tsx --test tests/pam-username-bound.spec.ts
-// YE-169: a sign-in username is the characters accepted before, at most 32, never with a leading `-`. A name outside
+// A sign-in username is the characters accepted before, at most 32, never with a leading `-`. A name outside
 // the rule never reaches Spine and is counted against nothing.
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, mock, test } from 'node:test';

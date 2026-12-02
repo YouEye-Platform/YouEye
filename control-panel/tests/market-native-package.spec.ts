@@ -1,4 +1,4 @@
-// A native Market app's package (YE-142): the box installs exactly the `standalone.tar` its manifest pins by URL,
+// A native Market app's package: the box installs exactly the `standalone.tar` its manifest pins by URL,
 // SHA-256 and size (`source.package`), from any market, by the release-download rules.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';

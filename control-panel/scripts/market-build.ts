@@ -34,6 +34,8 @@
  * and list a native entry as "needs a newer YouEye". catalog.yaml has no `native:` list any more.
  * --require-provenance (the publish tool passes it for the official lanes) refuses a repository
  * without asset-provenance.json; without it the file is checked only when it exists.
+ * An optional popularity.json (src/lib/market/popularity.ts) gives each app it names a `popularity` field in its
+ * index entry: score, trend and the public numbers. A malformed file is refused; ids not in the market are ignored.
  *
  * Nothing is written until every app, bundle, picture and limit is valid; every error is printed.
  * The output depends only on the repository files, --commit and --sequence: JSON is written
@@ -47,6 +49,8 @@ import { fileURLToPath } from 'node:url';
 import { compileApp } from '../src/lib/market/app-format/compile';
 import { AppFormatError, parseAppSource, parseBundle, parseCatalog, readYAML } from '../src/lib/market/app-format/parse';
 import { OLDEST_MARKET_READER, requiresProblems } from '../src/lib/market/app-format/since';
+import { MarketPopularitySchema, POPULARITY_FILE, computePopularity, readPopularityFile, type MarketPopularity } from '../src/lib/market/popularity';
+import { gateOnlyReason } from '../src/lib/market/public-access';
 import {
   MARKET_INDEX_SCHEMA, MARKET_IMAGE_TYPES, MARKET_LIMITS, MARKET_POINTER_FILE, MARKET_SCHEMA, MARKET_SEQUENCE_MAX, MarketIndexBundleSchema,
   MarketIndexEntrySchema, MarketPointerSchema, bundlePath, fileHashOf, filePath, indexPath, readMarketAppBundle,
@@ -95,6 +99,8 @@ export interface MarketSummary {
   apps: number;
   bundles: number;
   native: number;
+  /** Apps with a popularity score (popularity.json). */
+  scored: number;
   pictures: number;
   notices: number;
   files: number;
@@ -119,6 +125,20 @@ const sortedRecord = <T>(entries: Iterable<[string, T]>): Record<string, T> =>
  * Every file under `root`, relative, sorted; dot files, `.git` and `node_modules` are skipped.
  * Symbolic links are returned separately (they are refused: a link could reach outside the repository).
  */
+/**
+ * An app on the home network (`lan:`) is reached there by its own address, past the YouEye gate: it must have
+ * its own sign-in (`sso:`, `credentials:` or `public_access: true`) and must not take the person from the gate's login
+ * header (the box applies the same rule, `gateOnlyReason`, and never gives a gate-only app a LAN NIC).
+ */
+export function lanProblems(app: ReturnType<typeof compileApp>): string[] {
+  if (!app.lan) return [];
+  const reason = gateOnlyReason(app, true);
+  if (!reason) return [];
+  return [reason === 'login-header'
+    ? 'lan: an app on the home network cannot take the signed-in person from the gate\'s login header (X-YouEye-…): its own address there skips the gate'
+    : 'lan: an app on the home network needs its own sign-in (sso:, credentials: or public_access: true): its own address there skips the YouEye gate'];
+}
+
 export function listFiles(root: string): { files: string[]; links: string[] } {
   const files: string[] = [];
   const links: string[] = [];
@@ -278,9 +298,10 @@ export function buildMarket(root: string, options: BuildOptions): BuiltMarket {
     const setups = sortedRecord(files.filter((file) => file.startsWith(`${where}/setup/`))
       .map((file) => [file.slice(where.length + 1), text(file)] as [string, string]));
     let parsed: ReturnType<typeof parseAppSource>;
+    let compiled: ReturnType<typeof compileApp>;
     try {
       parsed = parseAppSource({ manifest, setups }, { market: true });
-      compileApp(parsed);
+      compiled = compileApp(parsed);
     } catch (error) {
       const issues = error instanceof AppFormatError ? error.issues : [message(error)];
       for (const issue of issues) errors.push(`${where}: ${error instanceof AppFormatError ? `${error.message.split(':')[0]}: ` : ''}${issue}`);
@@ -290,6 +311,7 @@ export function buildMarket(root: string, options: BuildOptions): BuiltMarket {
     const problems: string[] = [];
     if (app.id !== id) problems.push(`id is "${app.id}"; it must equal the folder name`);
     problems.push(...requiresProblems(parsed, OLDEST_MARKET_READER));
+    problems.push(...lanProblems(compiled));
     const listing = app.listing ?? {};
     if (categories.size && listing.category && !categories.has(listing.category)) {
       problems.push(`listing.category "${listing.category}" is not a category of catalog.yaml`);
@@ -378,6 +400,13 @@ export function buildMarket(root: string, options: BuildOptions): BuiltMarket {
 
   errors.push(...provenanceErrors(root, files, options.requireProvenance === true));
 
+  // Popularity: score, trend and facts of the apps popularity.json names (a market without the file has none).
+  let popularity = new Map<string, MarketPopularity>();
+  if (has.has(POPULARITY_FILE)) {
+    try { popularity = computePopularity(readPopularityFile(text(POPULARITY_FILE)), prepared.map((app) => app.id)); }
+    catch (error) { errors.push(message(error)); }
+  }
+
   // Notices: licence and notice files of app folders and of the repository root, published as text.
   const notices = new Map<string, Buffer>();
   const noticeSources = new Map<string, string>();
@@ -410,10 +439,16 @@ export function buildMarket(root: string, options: BuildOptions): BuiltMarket {
     const sha256 = sha256Hex(bytes);
     out.set(bundlePath(app.id, sha256), bytes);
     bundleBytes += bytes.length;
-    const entry = JSON.parse(JSON.stringify({ ...app.entry, bundle: { path: bundlePath(app.id, sha256), sha256, size: bytes.length } }));
+    const entry = JSON.parse(JSON.stringify({
+      ...app.entry, popularity: popularity.get(app.id), bundle: { path: bundlePath(app.id, sha256), sha256, size: bytes.length },
+    }));
     const checked = MarketIndexEntrySchema.safeParse(entry);
-    if (!checked.success) {
-      for (const issue of checked.error.issues) errors.push(`apps/${app.id}: index entry ${issue.path.join('.')}: ${issue.message}`);
+    // A reader drops a popularity it cannot use (and keeps the entry), so the generator checks it on its own.
+    const checkedPopularity = entry.popularity === undefined ? null : MarketPopularitySchema.safeParse(entry.popularity);
+    if (!checked.success || (checkedPopularity && !checkedPopularity.success)) {
+      for (const issue of [...(checked.error?.issues ?? []), ...(checkedPopularity?.error?.issues ?? []).map((issue) => ({ ...issue, path: ['popularity', ...issue.path] }))]) {
+        errors.push(`apps/${app.id}: index entry ${issue.path.join('.')}: ${issue.message}`);
+      }
       continue;
     }
     entries.push(entry);
@@ -489,6 +524,7 @@ export function buildMarket(root: string, options: BuildOptions): BuiltMarket {
       apps: entries.length,
       bundles: bundles.length,
       native: entries.filter((entry) => entry.kind === 'native').length,
+      scored: entries.filter((entry) => (entry.popularity as MarketPopularity | undefined)?.score !== undefined).length,
       pictures: pictures.size,
       notices: notices.size,
       files: out.size,
@@ -638,7 +674,7 @@ function main(argv: string[]): number {
   const { summary } = market;
   const pointer = JSON.parse(market.files.get(MARKET_POINTER_FILE)!.toString('utf8'));
   console.log(`Built ${pointer.name} (${pointer.publisher}) at ${pointer.commit}, sequence ${pointer.sequence}, into ${out}`);
-  console.log(`  ${summary.apps} apps, ${summary.bundles} bundles, ${summary.native} native, ${summary.pictures} pictures, ${summary.notices} notices, ${summary.pages} pages; ${summary.files} files`);
+  console.log(`  ${summary.apps} apps, ${summary.bundles} bundles, ${summary.native} native, ${summary.scored} with a popularity score, ${summary.pictures} pictures, ${summary.notices} notices, ${summary.pages} pages; ${summary.files} files`);
   console.log(`  market.json ${summary.bytes.pointer} B, index ${kb(summary.bytes.index)}, app bundles ${kb(summary.bytes.bundles)}, `
     + `pictures ${kb(summary.bytes.pictures)}, notices ${kb(summary.bytes.notices)}, website ${kb(summary.bytes.site)}`);
   const button = official ? 'my.youeye.me/app?id=<id>' : options.address ? 'my.youeye.me/add?market=<address>' : 'none (give --official or --address)';

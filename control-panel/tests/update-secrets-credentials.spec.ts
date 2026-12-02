@@ -11,7 +11,7 @@ import {
 import { appSecretStoreAt } from '../src/lib/infrastructure/secrets';
 import type { SecretSpec } from '../src/lib/market/types';
 
-// YE-208: an update adds the secrets its release newly declares and shows the release's credentials.
+// An update adds the secrets its release newly declares and shows the release's credentials.
 
 const secret = (name: string, generator: SecretSpec['generator'] = 'password', length = 24): SecretSpec =>
   ({ name, file: `secrets/${name}`, generator, length });
@@ -102,13 +102,13 @@ test('the updater generates missing secrets inside the transaction before render
   assert.equal(engine.match(/credentials: credentialRecords\(manifest\),/g)?.length, 2);
   // The rollback restores the shown credentials and deletes the generated secrets before comparing security state.
   const provider = readFileSync(new URL('../src/lib/market/update-provider.ts', import.meta.url), 'utf8');
-  assert.match(provider, /'nativeArtifacts', 'containers', 'credentials'\] as const/);
+  assert.match(provider, /'nativeArtifacts', 'containers', 'credentials', 'lan', 'usbDevices', 'execSidecars', 'ports'\] as const/);
   assert.ok(provider.indexOf('await removeGeneratedSecrets(record)') < provider.indexOf('await this.securityChanges(record)'));
 });
 
-// ── YE-217: never a new value for a secret the installed version declared ──
+// ── Never a new value for a secret the installed version declared ──
 
-test('a name new in this release is generated; a name the installed version declared never is (YE-217)', () => {
+test('a name new in this release is generated; a name the installed version declared never is', () => {
   const installed = { secrets: [secret('encryption_key', 'secretKey', 32)] };
   const target = { secrets: [secret('encryption_key', 'secretKey', 32), secret('admin_password')] };
   // New name: generated. Old name present: kept, nothing to generate, nothing lost.
@@ -124,7 +124,7 @@ test('a name new in this release is generated; a name the installed version decl
   assert.deepEqual(lostInstalledSecrets(target, {} as { secrets: SecretSpec[] }, {}), []);
 });
 
-test('an empty, whitespace or pre-0.6.3 secret reads as missing and stops the update without its value (YE-217)', async () => {
+test('an empty, whitespace or pre-0.6.3 secret reads as missing and stops the update without its value', async () => {
   const base = mkdtempSync(path.join(tmpdir(), 'ye217-'));
   try {
     const store = appSecretStoreAt(base);
@@ -157,7 +157,7 @@ test('an empty, whitespace or pre-0.6.3 secret reads as missing and stops the up
   }
 });
 
-test('the updater stops on a lost installed secret right after preflight, before the transaction (YE-217)', () => {
+test('the updater stops on a lost installed secret right after preflight, before the transaction', () => {
   const updater = readFileSync(new URL('../src/lib/market/updater.ts', import.meta.url), 'utf8');
   const check = updater.indexOf('const lost = lostInstalledSecrets(manifest, preflight.old, ctx.secret ?? {});');
   const transaction = updater.indexOf('runAppUpdateTransaction(appUpdateJournalStore()');

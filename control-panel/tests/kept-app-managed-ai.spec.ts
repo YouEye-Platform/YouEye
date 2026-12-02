@@ -38,6 +38,7 @@ function box(pointer: Record<string, any>, connection = saved, groups = [{ id: '
     '@/lib/incus/server': { incusRequest: async (method: string) => { calls.push(`incus:${method}`); return { type: 'sync', metadata: {} }; } },
     '@/lib/infrastructure/oci-deployer': { restartContainerAndWait: async () => calls.push('restart') },
     '@/lib/apps/container-order': { containerRole: () => 'main' },
+    './app-inputs': { readAppInputs: async () => ({}) },
     '@/lib/infrastructure/secrets': {
       readAppSecret: async (_app: string, name: string) => secrets[name] ?? null,
       writeAppSecret: async (_app: string, name: string, value: string) => { secrets[name] = value; },

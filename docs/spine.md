@@ -56,8 +56,8 @@ name) and, per part (System image, Spine, Control Panel, UI), the same version o
 reused from an earlier release (the full name on dev, only another line elsewhere). It never shows a build name.
 On beta and stable from 0.6.13 on, a part reused from an older line shows the release's version too, without
 `from <line>`: their documents hold every file themselves and name no build, so nothing in them says which release
-first carried the part (dev and alpha documents name the release that stores the file, `artifact.release`; accepted
-in Plan 12). `--verbose` tells a reused part by its tree.
+first carried the part (dev and alpha documents name the release that stores the file, `artifact.release`).
+`--verbose` tells a reused part by its tree.
 `youeye version --verbose` adds the release's tree and each member's tree and sha256; it shows no image identity
 (that is the image build's name, which no screen and no command's normal output shows: `youeye update system
 status` and `youeye appliance commit-healthy-slot` name slots only). The Spine line says what runs: `0.6.13 (current on State, slot A)`, `(seed in the
@@ -74,9 +74,18 @@ the start of its sha256. `youeye channel get` prints only the repository and cha
 (what callers show and compare) and the binary's `source_tree`. `GET /api/releases/channel` no longer has `installed_build`.
 
 Other commands people use on a box: `youeye status`, `youeye doctor`, `youeye logs [control|ui|<app>]`,
-`youeye channel get|set`, `youeye update core …` (see [core-release-contract.md](core-release-contract.md)),
+`youeye support report` (the diagnostics report, [diagnostics.md](diagnostics.md)),
+`youeye network refresh|dns-check` (`dns-check`: does the home network's DNS answer the box's name,
+[youeye-names.md](youeye-names.md#routers-that-block-private-answers)), `youeye channel get|set`, `youeye update core …` (see [core-release-contract.md](core-release-contract.md)),
 `youeye appliance health|ssh-key`, `youeye app …` (for example `app install <id> [--source <id>]`,
-`app update <id> [--allow-setup]`; see [market.md](market.md)), `youeye market list|add|remove|accept|refresh|search|info|official-lane`
+`app update <id> [--allow-setup] [--set name=value]`, `app inputs <id> [--set name=value]` (the values an app asked
+for at install; `name=-` types one without echo, [app-manifest.md](app-manifest.md#values-the-owner-types-inputs)),
+`app usb [<id>]`: the box's USB devices and whether it can put apps on the home
+network, or what an app was given; see [market.md](market.md) and
+[app-manifest.md](app-manifest.md#the-home-network-and-usb-devices); `app ports <id> [--open <name>[=<port>]]
+[--close <name>] [--add <container>:<tcp|udp|both>:<app port>=<box port>]` and `app install <id> --port
+<name>=<number>|closed`: an app's ports on the box,
+[app-manifest.md](app-manifest.md#ports-on-the-box-and-apps-with-no-web-page)), `youeye market list|add|remove|accept|refresh|search|info|official-lane`
 (markets by address, [market.md](market.md#markets-and-consent); `youeye market source …` and `repo …` no longer
 exist) and `youeye backup …`. `youeye --help` lists all of them;
 [troubleshooting.md](troubleshooting.md) shows them in use.
@@ -100,20 +109,24 @@ groups are:
 | `/api/health`, `/api/version`, `/api/status`, `/api/metrics`, `/api/spine/status` | status |
 | `/api/config` | the platform config (`/var/lib/youeye/config/youeye.yaml`) |
 | `/api/postgres/credentials`, `/api/pihole/credentials`, `/api/control/sso`, `/api/ui/sso` | credentials the Control Panel needs |
-| `/api/releases/index`, `/api/releases/channel` | the box's channel index (for native apps and Pointer) and its channel (the Control Panel picks the official Market's lane from it) |
+| `/api/releases/index`, `/api/releases/channel` | the box's channel index (for native apps and Pointer) and its channel (the official Market's lane is not taken from it: every box reads `main`, and `dev` only by the owner's choice, `youeye market official-lane dev`; [market.md](market.md)) |
 | `/api/appliance/core-update/{status,check,stage,activate,resume,recover,cancel}` | System updates |
 | `/api/appliance/remote-access/keys`, `/api/console…` (console access), `/api/appliance/network` | host access and network |
+| `/api/appliance/dns-check` (GET) | whether the home network's DNS servers answer the box's name, compared with a public answer ([youeye-names.md](youeye-names.md#routers-that-block-private-answers)) |
+| `/api/appliance/usb`, `/api/appliance/lan` (GET) | the host's USB devices and serial ports; the wired interface apps join the home network on |
 | `/api/backup/*` | backups and restore |
+| `/api/support/report`, `/api/support/report/<id>` | the diagnostics report ([diagnostics.md](diagnostics.md)) |
+| `/api/app-exec`, `/api/app-exec/<app>` (`GET`, `PUT`, `DELETE`) | the apps' Docker API stand-ins for manifest `exec:` ([architecture.md](architecture.md#app-doorways)) |
 
 ### PAM sign-in checks
 
 `POST /api/auth/verify` (`{username, password}` → `{authenticated, username, groups}`) checks a password against
 the host's PAM with `pamtester login`. Its only caller is the Control Panel's password sign-in (`/api/auth/login`,
 `lib/auth/pam.ts`), which answers only on the local setup host before setup and on loopback `:3000`. No app
-container gets the socket. The Control Panel's sign-in limits (YE-149) are the front door. Spine's gate
-(`spine/internal/api/pam_gate.go`, since 0.6.19, YE-164) is a backstop that slows and caps, and never locks a
+container gets the socket. The Control Panel's sign-in limits are the front door. Spine's gate
+(`spine/internal/api/pam_gate.go`, since 0.6.19) is a backstop that slows and caps, and never locks a
 username:
-- **Bounds first (0.6.20, YE-169).** The body is read up to 4 KiB, and the username must match
+- **Bounds first (0.6.20).** The body is read up to 4 KiB, and the username must match
   `^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$` (at most 32 characters, never a leading `-`, the Control Panel's
   `PAM_USERNAME`). Past either the answer is `400` before the gate, so such a name keys nothing and reaches no
   command line; `id` gets `--` before the name.
@@ -149,7 +162,7 @@ whole run, the Control Panel holds its backup operation lock `/var/lib/youeye/ba
 A restart asked for while app work runs is made when that work ends: the restart setup asks for lands about 1 s after
 an app install that was started right after setup ("restarting the Control Panel after 1m12s of app or platform
 work"), and an ordinary install asks for none. The restart closes the Control Panel's port for about 0.3 s; since
-0.6.18 Caddy rides that out instead of answering 502 (YE-138, `docs/architecture.md`, "Control Panel restarts behind
+0.6.18 Caddy rides that out instead of answering 502 (`docs/architecture.md`, "Control Panel restarts behind
 Caddy").
 
 A Spine archive step (`/api/backup/run`, `/api/backup/restore`) arrives in the middle of such an operation. A System

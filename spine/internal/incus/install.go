@@ -3,11 +3,13 @@ package incus
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
 	"time"
 
+	"github.com/youeye-platform/YouEye/spine/internal/logging"
 	"github.com/youeye-platform/YouEye/spine/internal/storage"
 	"github.com/youeye-platform/YouEye/spine/internal/util"
 )
@@ -37,7 +39,7 @@ func InstallWithOptions(opts InstallOptions) error {
 		fmt.Println("Installing pamtester for PAM authentication...")
 		util.RunCmdQuiet("apt-get", "update")
 		if err := util.RunCmdQuiet("apt-get", "install", "-y", "pamtester"); err != nil {
-			fmt.Printf("Warning: could not install pamtester: %v\n", err)
+			fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: could not install pamtester: %v\n", err)
 		} else {
 			fmt.Println("✓ pamtester installed")
 		}
@@ -48,7 +50,7 @@ func InstallWithOptions(opts InstallOptions) error {
 	if zfsAvailable {
 		fmt.Println("✓ ZFS support detected")
 		if err := installZFS(); err != nil {
-			fmt.Printf("Warning: ZFS installation issue: %v\n", err)
+			fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: ZFS installation issue: %v\n", err)
 			zfsAvailable = false
 		}
 	} else {
@@ -62,7 +64,7 @@ func InstallWithOptions(opts InstallOptions) error {
 	// This handles both fresh installs AND upgrades of existing Ubuntu LTS packages (6.0.0)
 	zabblyConfigured := false
 	if err := configureZabblyRepository(); err != nil {
-		fmt.Printf("Warning: could not configure Zabbly repository: %v\n", err)
+		fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: could not configure Zabbly repository: %v\n", err)
 		fmt.Println("Will use system packages...")
 	} else {
 		zabblyConfigured = true
@@ -79,7 +81,7 @@ func InstallWithOptions(opts InstallOptions) error {
 		if zabblyConfigured {
 			fmt.Println("Upgrading Incus from Zabbly repository...")
 			if err := util.RunCmd("apt-get", "install", "-y", "incus"); err != nil {
-				fmt.Printf("Warning: could not upgrade Incus: %v\n", err)
+				fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: could not upgrade Incus: %v\n", err)
 			} else {
 				fmt.Println("✓ Incus upgraded to latest version")
 			}
@@ -110,7 +112,7 @@ func InstallWithOptions(opts InstallOptions) error {
 			fmt.Println("✓ Incus is already initialized with ZFS storage")
 			if opts.AutoGrowZFS {
 				if err := GrowDefaultManagedZFSLoopPool(opts.DesiredZFSSize); err != nil {
-					fmt.Printf("Warning: could not grow Incus storage: %v\n", err)
+					fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: could not grow Incus storage: %v\n", err)
 				}
 			}
 			if err := ensureIncusBridgeReady(); err != nil {
@@ -198,7 +200,7 @@ func configureOCIRemote() {
 	} else {
 		fmt.Println("Configuring Docker OCI remote...")
 		if err := util.RunCmdQuiet("incus", "remote", "add", "docker", "https://docker.io", "--protocol=oci"); err != nil {
-			fmt.Printf("Warning: could not add Docker remote: %v\n", err)
+			fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: could not add Docker remote: %v\n", err)
 		} else {
 			fmt.Println("✓ Docker OCI remote configured")
 		}
@@ -210,7 +212,7 @@ func configureOCIRemote() {
 	} else {
 		fmt.Println("Configuring GitHub Container Registry OCI remote...")
 		if err := util.RunCmdQuiet("incus", "remote", "add", "ghcr", "https://ghcr.io", "--protocol=oci", "--public"); err != nil {
-			fmt.Printf("Warning: could not add GHCR remote: %v\n", err)
+			fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: could not add GHCR remote: %v\n", err)
 		} else {
 			fmt.Println("✓ GHCR OCI remote configured")
 		}
@@ -534,10 +536,10 @@ func initializeManually(preseedErr error, opts InstallOptions) error {
 
 	// Restrict DHCP range for static system IPs
 	if err := ConfigureSystemDHCP(); err != nil {
-		fmt.Printf("Warning: could not configure static IP DHCP range: %v\n", err)
+		fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: could not configure static IP DHCP range: %v\n", err)
 	}
 	if err := ConfigureSystemDNS(); err != nil {
-		fmt.Printf("Warning: could not configure system DNS records: %v\n", err)
+		fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: could not configure system DNS records: %v\n", err)
 	}
 
 	return nil
@@ -917,7 +919,7 @@ func installZFS() error {
 	kernel := strings.TrimSpace(kernelOut)
 	if kernel != "" {
 		if err := util.RunCmd("apt-get", "install", "-y", "linux-headers-"+kernel); err != nil {
-			fmt.Printf("Warning: exact kernel headers linux-headers-%s unavailable, trying meta-package\n", kernel)
+			fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: exact kernel headers linux-headers-%s unavailable, trying meta-package\n", kernel)
 			if err := util.RunCmd("apt-get", "install", "-y", "linux-headers-cloud-amd64"); err != nil {
 				util.RunCmd("apt-get", "install", "-y", "linux-headers-amd64")
 			}
@@ -986,7 +988,7 @@ func ensureKernelHeadersMeta() {
 		meta = "linux-headers-cloud-amd64"
 	}
 	if err := util.RunCmd("apt-get", "install", "-y", meta); err != nil {
-		fmt.Printf("Warning: could not install %s — future unattended kernel upgrades will lack a ZFS module until matching headers are installed\n", meta)
+		fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: could not install %s — future unattended kernel upgrades will lack a ZFS module until matching headers are installed\n", meta)
 	}
 }
 

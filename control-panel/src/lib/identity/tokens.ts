@@ -232,12 +232,22 @@ export async function createLogoutToken(clientId: string, userId: string, sessio
     .sign(privateKey);
 }
 
-export async function verifyClientIdToken(token: string, clientId: string): Promise<{ sub: string; sid: string | null } | null> {
+/** How long after its expiry an ID token is still accepted as a sign-out hint: the dashboard's session length. */
+export const ID_TOKEN_HINT_MAX_AGE = 30 * 24 * 60 * 60;
+
+/**
+ * An ID token this provider signed for `clientId`. `acceptExpired`: for `id_token_hint` at end-session, where
+ * OpenID RP-Initiated Logout lets an expired token name the session: ID tokens live an hour, a dashboard session up to
+ * 30 days (`ID_TOKEN_HINT_MAX_AGE`); signature, issuer and audience are still checked, and the caller matches its
+ * `sid` with the current session.
+ */
+export async function verifyClientIdToken(token: string, clientId: string, options: { acceptExpired?: boolean } = {}): Promise<{ sub: string; sid: string | null } | null> {
   try {
     const key = await verificationKey(token);
     const { payload, protectedHeader } = await jwtVerify(token, key, {
       audience: clientId,
       issuer: await getClientIssuer(clientId),
+      ...(options.acceptExpired ? { clockTolerance: ID_TOKEN_HINT_MAX_AGE } : {}),
     });
     if (protectedHeader.typ !== 'JWT' || payload.token_use !== 'id' || !payload.sub) return null;
     return { sub: payload.sub, sid: typeof payload.sid === 'string' ? payload.sid : null };

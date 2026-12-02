@@ -22,7 +22,7 @@ function management(state: {
   const quarantined: Array<Record<string, unknown>> = [];
   const locked: string[] = [];
   let held = false;
-  const module = load('src/lib/admission/management.ts', {
+  const mod = load('src/lib/admission/management.ts', {
     '../market/update-admission': {
       withAppLifecycle: async (_appId: string, work: () => unknown) => work(),
       withAppLifecycles: async (appIds: string[], work: () => unknown) => {
@@ -50,14 +50,14 @@ function management(state: {
     },
     '../../../../shared/admission': admission,
   });
-  return { module, quarantined, locked, held: () => held };
+  return { mod, quarantined, locked, held: () => held };
 }
 
 test('retaining a user\'s private data quarantines it in every app that keeps some, installed or retained', async () => {
-  const { module, quarantined } = management({ resources: [
+  const { mod, quarantined } = management({ resources: [
     { app_id: 'notes', revision: 4, app_wide: false }, { app_id: 'wiki', revision: 2, app_wide: false },
   ] });
-  assert.deepEqual(await module.retainUserPrivateData(USER, ADMIN), ['notes', 'wiki']);
+  assert.deepEqual(await mod.retainUserPrivateData(USER, ADMIN), ['notes', 'wiki']);
   assert.deepEqual(quarantined, [
     { app: 'notes', revision: '4', principal: true }, { app: 'wiki', revision: '2', principal: true },
   ]);
@@ -68,8 +68,8 @@ test('a user who administers or installed an app is refused before anything is r
     { administers: ['photos'], resources: [{ app_id: 'notes', revision: 1, app_wide: false }] },
     { resources: [{ app_id: 'notes', revision: 1, app_wide: false }, { app_id: 'photos', revision: 3, app_wide: true }] },
   ]) {
-    const { module, quarantined } = management(state);
-    await assert.rejects(module.retainUserPrivateData(USER, ADMIN),
+    const { mod, quarantined } = management(state);
+    await assert.rejects(mod.retainUserPrivateData(USER, ADMIN),
       (error: Error) => error.name === 'IdentityDispositionError' && /administers or installed photos/.test(error.message));
     assert.deepEqual(quarantined, [], 'nothing is retained');
   }
@@ -79,7 +79,7 @@ test('a refusal leaves nothing retained: every lock first, the user\'s data read
   const resources = [{ app_id: 'notes', revision: 4, app_wide: false }, { app_id: 'wiki', revision: 2, app_wide: false }];
 
   const busy = management({ resources, busy: 'wiki' });
-  await assert.rejects(busy.module.retainUserPrivateData(USER, ADMIN), { name: 'AppLifecycleBusyError' });
+  await assert.rejects(busy.mod.retainUserPrivateData(USER, ADMIN), { name: 'AppLifecycleBusyError' });
   assert.deepEqual(busy.quarantined, [], 'a busy second app refuses before the first app\'s data is retained');
 
   // Under the locks the user turns out to have installed an app meanwhile, or to have data in one more app.
@@ -89,7 +89,7 @@ test('a refusal leaves nothing retained: every lock first, the user\'s data read
   ]) {
     const changed = management({ resources, underLocks });
     let deleted = false;
-    await assert.rejects(changed.module.retainUserPrivateData(USER, ADMIN, async () => { deleted = true; }),
+    await assert.rejects(changed.mod.retainUserPrivateData(USER, ADMIN, async () => { deleted = true; }),
       { name: 'IdentityDispositionError' });
     assert.deepEqual(changed.quarantined, []);
     assert.equal(deleted, false);
@@ -98,7 +98,7 @@ test('a refusal leaves nothing retained: every lock first, the user\'s data read
   // The revision retained against is the one read under the locks; the deletion runs under them, after the last app.
   const fresh = management({ resources, underLocks: { resources: [{ ...resources[0], revision: 5 }, resources[1]] } });
   const order: string[] = [];
-  assert.deepEqual(await fresh.module.retainUserPrivateData(USER, ADMIN, async () => {
+  assert.deepEqual(await fresh.mod.retainUserPrivateData(USER, ADMIN, async () => {
     order.push(`delete held=${fresh.held()} after=${fresh.quarantined.length}`);
   }), ['notes', 'wiki']);
   assert.deepEqual(fresh.locked, ['identity', 'notes', 'wiki'], 'YouEye ID and every app, before anything');

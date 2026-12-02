@@ -33,8 +33,8 @@ version (since 0.6.13):
 the line in `VERSION`) come from `.youeye/build/lib.sh`. The build name is the
 image's internal identity: it is written only as `image_version` in
 `appliance-manifest.json` (and in the image) and as `target_image_version` in
-`system-update-manifest.json`, because the A/B engine orders and keys images by it
-(Plan 12 decision 9). It is never shown. The manifests' `release_set` names each
+`system-update-manifest.json`, because the A/B engine orders and keys images by it.
+It is never shown. The manifests' `release_set` names each
 part by the line, its git tree and sha256.
 
 The build compiles Spine (or reuses `YOUEYE_SPINE_FILE`) with the line and tree in

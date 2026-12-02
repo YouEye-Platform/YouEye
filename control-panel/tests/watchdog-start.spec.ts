@@ -26,7 +26,7 @@ function fixture(options: { busy?: boolean; maintenance?: boolean; stopped?: boo
       return method === 'GET' ? {metadata: {status: options.running ? 'Running' : 'Stopped', config: {'boot.autostart': options.disabledAutostart ? 'false' : 'true'}}} : {operation: '/1.0/operations/start'};
     }};
     if (id.endsWith('oci-deployer')) return {async waitForIncusOperation() {await Promise.resolve(); assert.ok(held); events.push('terminal'); if (options.fail) throw Error('operation failed');}};
-    if (id === './container-order' || id === './container-readiness' || id === '../incus/snapshot') return {};
+    if (id === './container-order' || id === './container-readiness' || id === '../incus/snapshot' || id === './intended-restarts') return {};
     throw Error(id);
   }});
   return {api, events};

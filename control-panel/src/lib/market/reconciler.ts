@@ -303,8 +303,8 @@ export async function reconcileApps(): Promise<ReconcileResult> {
   // A recreated or restored peer has a new address: point connection ACLs at the current ones.
   for (const bridgeId of await refreshConnectionGrants()) unresolved.push(`connection-grant:${bridgeId}`);
   // Connections an uninstall that did not complete had unwired are wired again once both apps run, also when an app
-  // came up by Incus autostart or kept running (YE-218). One still waiting is retried at a later pass, not reported.
-  // Started, not awaited (YE-223): a slow wiring holds its two apps' locks, never this round or the next.
+  // came up by Incus autostart or kept running. One still waiting is retried at a later pass, not reported.
+  // Started, not awaited: a slow wiring holds its two apps' locks, never this round or the next.
   void startRewirePass();
 
   if (unresolved.length > 0) {
@@ -387,38 +387,61 @@ export async function cleanupAppByScan(
   /** force: skip the data-ownership check (youeye app remove --force); resources are still matched by this app's id
    * and recorded installation id, and volumes by their ownership tags. */
   options: { keepData?: boolean; force?: boolean } = {},
+  /** When the removal was asked (ms): the reconcile pass gives the time it read the mode; else now, before the
+   * lock wait, so a keep asked after this request (even while it waits) stops its container and data steps. */
+  requestedAt = Date.now(),
 ): Promise<ReconcileResult> {
-  if (options.force !== true) return withAppLifecycle(appId, () => cleanupAppByScanUnderLifecycle(appId, options));
+  if (options.force !== true) {
+    return withAppLifecycle(appId, () => cleanupAppByScanUnderLifecycle(appId, options, requestedAt));
+  }
   // `--force --keep-data` records keep-data before it waits for the lock (a busy app must not leave an earlier
   // delete-data mode for the reconcile pass); a delete-data --force records its mode only once admitted. While it runs
-  // or waits, the pass leaves the removal to it (withRemovalRequest). YE-222.
-  const { recordRemovalMode, withRemovalRequest } = await import('@/lib/incus/app-network');
+  // or waits, the pass leaves the removal to it (withRemovalRequest).
+  const { noteKeepRecorded, recordRemovalMode, withRemovalRequest } = await import('@/lib/incus/app-network');
   return withRemovalRequest(appId, async () => {
-    if (options.keepData !== false) await recordRemovalMode(appId, true).catch(() => undefined);
-    return withAppLifecycle(appId, () => cleanupAppByScanUnderLifecycle(appId, options));
+    // A keep refused busy tells whether it was recorded.
+    const recorded = options.keepData !== false ? await recordRemovalMode(appId, true).catch(() => false) : undefined;
+    try {
+      return await withAppLifecycle(appId, () => cleanupAppByScanUnderLifecycle(appId, options, requestedAt));
+    } catch (error) {
+      if (recorded !== undefined) noteKeepRecorded(error, recorded);
+      throw error;
+    }
   });
 }
 
 async function cleanupAppByScanUnderLifecycle(
   appId: string,
   options: { keepData?: boolean; force?: boolean },
+  requestedAt: number,
 ): Promise<ReconcileResult> {
   if (!/^[a-z0-9-]+$/.test(appId)) {
     throw new Error(`Invalid app ID for cleanup: ${appId}`);
   }
-  // Every forced and every delete-data cleanup refuses on kept data first, with or without a record (YE-222).
+  // A keep asked after this request was made (lock-free, while it waited or runs) stops the steps below that delete
+  // data.
+  const startedAt = requestedAt;
+  // Every forced and every delete-data cleanup refuses on kept data first, with or without a record.
   if (options.force === true || options.keepData === false) {
     const kept = await keptDataRefusal(appId);
     if (kept) return { repaired: [], unresolved: [kept] };
   }
   // --force: its mode goes on a lease an earlier attempt left pending before anything else can fail, and whether
   // --force applies at all is decided here, under the app's lifecycle lock (an install, update or adoption cannot land
-  // in between). YE-222.
+  // in between).
   if (options.force === true) {
     // Both modes record here, once admitted: keep-data again (the record before the lock finds nothing when a first
-    // attempt was still running, and that attempt's failure wrote delete-data; Iris, batch 1), delete-data only now.
+    // attempt was still running, and that attempt's failure wrote delete-data), delete-data only now.
+    // An unreadable IPAM store does not stop a keep-data --force (nothing it does deletes data); a delete-data one
+    // stops on it. A keep asked after this request started stays (`since`).
     const { recordRemovalMode } = await import('@/lib/incus/app-network');
-    await recordRemovalMode(appId, options.keepData !== false);
+    if (options.keepData !== false) {
+      await recordRemovalMode(appId, true).catch((error) => {
+        console.error(`[cleanup] ${appId}: its keep-data mode could not be recorded on its network lease: ${describeErrorChainForLog(error)}`);
+      });
+    } else {
+      await recordRemovalMode(appId, false, { since: startedAt });
+    }
     const intact = await forceRefusedForIntactApp(appId);
     if (intact) return { repaired: [], unresolved: [intact] };
   }
@@ -429,7 +452,7 @@ async function cleanupAppByScanUnderLifecycle(
     if (!options.force) {
       return { repaired: [], unresolved: [`ownership:${appId}:install metadata is required before cleanup`] };
     }
-    // --force finishes a removal whose record is already gone (YE-222): the map is rebuilt from what carries this
+    // --force finishes a removal whose record is already gone: the map is rebuilt from what carries this
     // app's tags in Incus (its instances and its own volumes, never shared ones), all of one installation. Never for
     // data an owner chose to keep, nor for an app that is still listed as installed (it may run).
     const refusal = await forceWithoutRecordRefusal(appId);
@@ -466,6 +489,18 @@ async function cleanupAppByScanUnderLifecycle(
   const hostname = recoveryMetadata.subdomain && recoveryMetadata.domain
     ? `${recoveryMetadata.subdomain}.${recoveryMetadata.domain}` : null;
 
+  // The app's Docker API stand-in (manifest `exec:`) goes first: Spine stops listening on the gateway this
+  // cleanup frees, and forgets the registration, before another app can get that network. An app without one is not
+  // an error. Spine not answering leaves it unresolved only for a record with `exec:` (the pass retries the cleanup);
+  // for any other app it is logged.
+  try {
+    const { removeAppExec } = await import('./app-exec');
+    if (await removeAppExec(appId)) repaired.push(`app-exec:${appId}`);
+  } catch (error) {
+    if (recoveryMetadata.execSidecars?.length) unresolved.push(failed(`app-exec:${appId}`, error));
+    else console.warn(`[cleanup] ${appId}: could not check Spine for a Docker API stand-in: ${describeErrorChainForLog(error)}`);
+  }
+
   // Revoke every cross-app grant before attempting to remove the target's
   // primary bridge. A failed revocation retains its bridge record for retry.
   // This runs before the instances go, so the connect files' `remove:` steps
@@ -482,12 +517,28 @@ async function cleanupAppByScanUnderLifecycle(
     unresolved.push(failed(`bridges:${appId}`, error));
   }
 
+  // A keep asked while this run was going (`youeye app remove --keep-data`, answered busy) is the user's latest: the
+  // instance step of a removal that deletes data and each data step check it right before they start and leave what
+  // they would delete (the instances hold the app's root data, which a keep-data removal copies). The lease stays
+  // pending with keep-data; `youeye app remove <id> --keep-data` finishes it.
+  const { keepAskedSince, keptDuringRemoval } = await import('@/lib/incus/app-network');
+  let keptMidway = false;
+  const keepCameIn = async (): Promise<boolean> => {
+    if (keptMidway) return true;
+    if (!await keepAskedSince(appId, startedAt)) return false;
+    keptMidway = true;
+    unresolved.push(keptDuringRemoval(appId));
+    return true;
+  };
+
   let instancesGone = true;
+  const deletesData = options.keepData === false || (interruptedInstall && !recoveryMetadata.recoveryPreserveData);
+  if (deletesData && matchingInstances.length > 0 && await keepCameIn()) instancesGone = false;
   // Keep-data removal of an installed app (not an interrupted install): an instance goes only when its kept copy is
   // verified now (retained.json ready, the ye-retained copy present, tagged, stopped and isolated). Otherwise the root
-  // is kept and the cleanup says so (YE-222: a keep-data removal whose copy was never made lost its root here).
+  // is kept and the cleanup says so (a keep-data removal whose copy was never made lost its root here).
   const keepDataRemoval = options.keepData !== false && !interruptedInstall;
-  for (const name of matchingInstances) {
+  for (const name of keptMidway ? [] : matchingInstances) {
     if (keepDataRemoval) {
       const refusal = await retainedCopyRefusal(recoveryMetadata, name);
       if (refusal) {
@@ -521,14 +572,17 @@ async function cleanupAppByScanUnderLifecycle(
   }
 
   // Remove the Control-owned holders on the primary bridge. The IPAM lease is
-  // deliberately retained until every cleanup step below succeeds.
-  try {
-    const { removeSystemProxyDevices, removeCaddyFromAppNetwork } = await import('@/lib/incus/app-network');
-    await removeSystemProxyDevices(appId);
-    await removeCaddyFromAppNetwork(appId);
-    repaired.push(`network-attachments:${appId}`);
-  } catch (error) {
-    unresolved.push(failed(`network-attachments:${appId}`, error));
+  // deliberately retained until every cleanup step below succeeds. Not when a keep came in before the instances: they
+  // stay attached, and the keep-data finish does this.
+  if (!keptMidway) {
+    try {
+      const { removeSystemProxyDevices, removeCaddyFromAppNetwork } = await import('@/lib/incus/app-network');
+      await removeSystemProxyDevices(appId);
+      await removeCaddyFromAppNetwork(appId);
+      repaired.push(`network-attachments:${appId}`);
+    } catch (error) {
+      unresolved.push(failed(`network-attachments:${appId}`, error));
+    }
   }
 
   if (interruptedInstall && (recoveryMetadata.ssoClientId || recoveryMetadata.ssoSlug)) {
@@ -575,12 +629,12 @@ async function cleanupAppByScanUnderLifecycle(
 
   // The shared database and role this installation created go with delete-data (and with an
   // interrupted install); one the record does not mark as created here is never dropped.
-  // Like the volumes, only once every instance of the app is confirmed gone (YE-222 review).
+  // Like the volumes, only once every instance of the app is confirmed gone.
   const shouldDropDatabase = recoveryMetadata.databaseMode === 'shared' && recoveryMetadata.sharedDatabaseCreated === true
     && (options.keepData === false || (interruptedInstall && !recoveryMetadata.recoveryPreserveData));
-  if (shouldDropDatabase && !instancesGone) {
+  if (shouldDropDatabase && !instancesGone && !keptMidway) {
     unresolved.push(`database:${appId}:its database is kept until its instances are gone`);
-  } else if (shouldDropDatabase) {
+  } else if (shouldDropDatabase && !await keepCameIn()) {
     try {
       await dropAppDatabase(
         recoveryMetadata.databaseName || appId,
@@ -592,18 +646,18 @@ async function cleanupAppByScanUnderLifecycle(
     }
   }
 
-  if (options.keepData === false || (interruptedInstall && !recoveryMetadata.recoveryPreserveData)) {
+  if (deletesData && !await keepCameIn()) {
     try {
       // Never a shared folder: a failed install never bound its ownership (that happens at finalize), and other apps
       // may use it. The normal uninstaller decides shared folders; cleanup by scan leaves them.
       const own = (recoveryMetadata?.storageVolumes ?? []).filter(volume => !volume.sharedGroup);
-      // Data goes strictly after every instance of the app is confirmed gone (YE-222); deleteAppStorage also refuses
+      // Data goes strictly after every instance of the app is confirmed gone; deleteAppStorage also refuses
       // a volume any instance still uses.
       // Also with no volumes of its own (a shared database only): the secrets wait for the instances too.
       if (!instancesGone) throw new Error('its data is kept until its instances are gone');
       if (own.length) await deleteAppStorage(own);
       repaired.push(`storage:${appId}`);
-      // The secrets go with the data, never before it (YE-222).
+      // The secrets go with the data, never before it.
       try {
         await deleteAllAppSecrets(appId);
         repaired.push(`secrets:${appId}`);
@@ -615,8 +669,9 @@ async function cleanupAppByScanUnderLifecycle(
     }
   }
   // A delete-data removal also clears the stale copies of an earlier adoption before the app directory (with their
-  // record) goes (YE-222, Iris's batch-1 review).
-  if (options.keepData === false) {
+  // record) goes. One that cannot be deleted is left on disk and named in a warning;
+  // it never blocks the removal.
+  if (options.keepData === false && !await keepCameIn()) {
     try {
       const { cleanupAdoptedRetainedCopies } = await import('@/lib/admission/retained-data');
       if (await cleanupAdoptedRetainedCopies(appId)) repaired.push(`retained-copies:${appId}`);
@@ -641,7 +696,8 @@ async function cleanupAppByScanUnderLifecycle(
 
   try {
     // Keep-data keeps the app's dashboard data too, as the uninstaller does (X-YouEye-Keep-Data).
-    await deregisterAppFromUI(appId, options.keepData !== false);
+    // A keep that came in midway keeps the dashboard data too.
+    await deregisterAppFromUI(appId, options.keepData !== false || keptMidway);
     repaired.push(`ui-drawer:${appId}`);
   } catch (error) {
     unresolved.push(failed(`ui-drawer:${appId}`, error));
@@ -674,7 +730,7 @@ async function cleanupAppByScanUnderLifecycle(
       repaired.push(`network:${appId}`);
     } catch (error) {
       unresolved.push(failed(`network:${appId}`, error));
-      // A failed network delete leaves the lease pending under its own stage: put the requested mode back (YE-222).
+      // A failed network delete leaves the lease pending under its own stage: put the requested mode back.
       await markAppNetworkCleanupPending(appId, removalStage('scan-cleanup', options.keepData !== false), String(error))
         .catch(() => undefined);
     }
@@ -770,7 +826,8 @@ async function reconcileRoutes(
   }
 
   for (let meta of metadataById.values()) {
-    if (routesPresent(meta, routes)) continue;
+    // An app with no web page has no route to repair.
+    if (meta.noWebAddress || routesPresent(meta, routes)) continue;
     try {
       await withAppLifecycle(meta.appId, async () => {
         const current = await readInstallMetadata(meta.appId);
@@ -828,7 +885,7 @@ async function forwardAuthConfig(): Promise<{ upstreamDial: string; uri: string;
 const RETAINED_SOURCE_TAG = 'user.youeye.retained_source';
 
 /**
- * Kept data (YE-222): the one check every forced and every delete-data removal refuses on, whatever its install record
+ * Kept data: the one check every forced and every delete-data removal refuses on, whatever its install record
  * says. An app whose data is kept (a keep-data removal started or finished: `retained.json`, or an admission policy
  * `retained`) or quarantined is never deleted this way; if either cannot be read, it refuses too. A keep-data removal
  * that stopped partway is finished with `--keep-data`; the data comes back by installing the app again (the owner's
@@ -859,7 +916,7 @@ export async function keptDataRefusal(appId: string): Promise<string | null> {
 
 /**
  * Keep-data removal: why instance `name` must not be deleted now (null when its kept copy is verified: retained.json
- * ready, the ye-retained copy present, tagged, stopped and isolated). Anything that cannot be verified keeps it (YE-222).
+ * ready, the ye-retained copy present, tagged, stopped and isolated). Anything that cannot be verified keeps it.
  */
 export async function retainedCopyRefusal(metadata: InstallMetadata, name: string): Promise<string | null> {
   try {
@@ -873,7 +930,7 @@ export async function retainedCopyRefusal(metadata: InstallMetadata, name: strin
 
 /**
  * `--force` is for a broken or unfinished install only: still installing, a removal left pending, a recorded container
- * gone, or no install record (that case has its own refusals). Decided under the lifecycle lock (YE-222; it used to
+ * gone, or no install record (that case has its own refusals). Decided under the lifecycle lock (it used to
  * run in the route, before the lock). Returns the refusal for an intact app, or null.
  */
 async function forceRefusedForIntactApp(appId: string): Promise<string | null> {
@@ -1041,7 +1098,7 @@ async function deregisterAppFromUI(appId: string, keepData = false): Promise<voi
   const bridgeToken = await readBridgeToken();
   const response = await fetch(`http://${uiIP}:3000/api/v1/apps/${appId}/unregister`, {
     method: 'DELETE',
-    // Keep-data keeps the app's dashboard data, as the uninstaller's deregistration does (YE-222).
+    // Keep-data keeps the app's dashboard data, as the uninstaller's deregistration does.
     headers: { 'X-UI-Bridge-Token': bridgeToken, 'X-YouEye-Keep-Data': keepData ? 'true' : 'false' },
   });
 

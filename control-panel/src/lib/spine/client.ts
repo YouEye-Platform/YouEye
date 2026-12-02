@@ -142,6 +142,91 @@ export interface SpineHostNetworkStatus {
   can_configure_locally: boolean;
 }
 
+/** A USB device plugged into the box (Spine `hostdevices.USBDevice`). */
+export interface SpineUsbDevice {
+  /** The kernel's name for the port it is plugged into (`1-1.4`): changes when it moves to another port. */
+  id: string;
+  vendor_id: string;
+  product_id: string;
+  manufacturer?: string;
+  product?: string;
+  serial?: string;
+  bus: number;
+  device: number;
+  /** Its serial ports, by their stable name under /dev/serial/by-id. */
+  serial_ports: string[];
+}
+
+export interface SpineUsbDevices {
+  schema: 'youeye.usb-devices.v1';
+  devices: SpineUsbDevice[];
+}
+
+/** What `GET /api/appliance/dns-check` found (an older Spine has no such route and answers 404). */
+export type SpineDnsCheckResult = 'ok' | 'private-answer-dropped' | 'no-answer' | 'wrong-address' | 'unavailable';
+
+export interface SpineDnsAnswer {
+  rcode?: string;
+  addresses: string[];
+  /** `timeout`, `unreachable`, `malformed`, `http-<status>`: the server gave no answer. */
+  error?: string;
+}
+
+export interface SpineDnsCheck {
+  schema: 'youeye.dns-check.v1';
+  result: SpineDnsCheckResult;
+  /** With `unavailable`: `no-domain`, `domain-not-checkable`, `no-resolver`, `resolver-unreachable`. */
+  reason?: string;
+  domain?: string;
+  expected_address?: string;
+  /** The DNS servers the host got from its network (DHCP or the static profile). */
+  resolvers: string[];
+  names: Array<{
+    name: string;
+    result: SpineDnsCheckResult;
+    public: SpineDnsAnswer & { source?: string };
+    resolvers: Array<SpineDnsAnswer & { resolver: string; result: SpineDnsCheckResult }>;
+  }>;
+  checked_at: string;
+}
+
+/** The interface apps on the home network join (Spine `hostdevices.LANParent`). */
+export interface SpineLanParent {
+  schema: 'youeye.lan-parent.v1';
+  /** `unknown`: Spine could not read the routes (try again); before 0.6.21, `none` then. */
+  kind: 'wired' | 'wireless' | 'none' | 'unknown';
+  interface?: string;
+  address?: string;
+  gateway?: string;
+  detail?: string;
+}
+
+/** One file of a diagnostics report, as its preview shows it (Spine `supportreport.PreviewFile`). */
+export interface SpineSupportReportFile {
+  path: string;
+  title: string;
+  bytes: number;
+  original_bytes: number;
+  truncated: boolean;
+  error?: string;
+  duration_ms: number;
+  preview: string;
+  preview_truncated: boolean;
+}
+
+/** A built diagnostics report (`POST /api/support/report`, schema `youeye.support-report.v1`). */
+export interface SpineSupportReportBuilt {
+  id: string;
+  size_bytes: number;
+  file_name: string;
+  expires_at: string;
+  preview: {
+    manifest: { schema: string; generated_at: string; total_bytes: number; total_cap_bytes: number; truncated: boolean; duration_ms: number };
+    redaction: { schema: string; replaced: Record<string, number>; known_terms: Record<string, number>; rules: string[] };
+    files: SpineSupportReportFile[];
+  };
+}
+
 export interface SpineStatusResponse {
   spine: {
     version: string;
@@ -245,6 +330,25 @@ export interface CoreUpdateActionResult {
   control: { request_id: string; command_id: string; state: string };
 }
 
+/** An app's Docker API stand-in, as the Control Panel registers it with Spine. */
+export interface SpineAppExecRegistration {
+  appId: string;
+  installationId?: string;
+  /** The app's Incus bridge; Spine listens on its gateway address. */
+  network: string;
+  /** The instance allowed to call the stand-in. */
+  main: string;
+  /** The manifest's `exec:` names → Incus instances. */
+  sidecars: Record<string, string>;
+}
+
+export interface SpineAppExecStatus extends SpineAppExecRegistration {
+  gateway: string;
+  address: string;
+  listening: boolean;
+  error?: string;
+}
+
 export interface SpineReleaseChannel {
   repository: string;
   channel: string;
@@ -262,6 +366,7 @@ export interface SpineReleaseIndex {
 
 /** Console access calls run inside identity requests; never hold one for long. */
 const CONSOLE_TIMEOUT_MS = 15_000;
+const DNS_CHECK_TIMEOUT_MS = 25_000;
 
 export class SpineAPIError extends Error {
   constructor(
@@ -408,6 +513,45 @@ export class SpineClient {
   }
 
   /**
+   * Build a diagnostics report. Spine collects, redacts and caps it, keeps the file in /run for 15 minutes
+   * and answers its preview; `supportReportFile` downloads it. A build takes seconds; the limit is generous.
+   */
+  async buildSupportReport(): Promise<SpineSupportReportBuilt> {
+    return this.request('/api/support/report', 'POST', undefined, 200_000);
+  }
+
+  /** The .tar.gz a `buildSupportReport` made (at most 20 MB), or a SpineAPIError 404 once it has expired. */
+  async supportReportFile(id: string): Promise<{ data: Buffer; fileName: string }> {
+    if (!/^[0-9a-f]{32}$/.test(id)) throw new SpineAPIError('unknown diagnostics report', 404);
+    return new Promise((resolve, reject) => {
+      const req = http.request({ socketPath: this.socketPath, path: `/api/support/report/${id}`, method: 'GET' }, (res) => {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        res.on('data', (chunk: Buffer) => {
+          size += chunk.length;
+          if (size > 24 * 1024 * 1024) { req.destroy(); reject(new Error('diagnostics report is larger than its cap')); return; }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          const data = Buffer.concat(chunks);
+          if ((res.statusCode ?? 500) >= 400) {
+            let message = `Request failed with status ${res.statusCode}`;
+            try { message = (JSON.parse(data.toString('utf8')) as { error?: string }).error || message; } catch { /* not JSON */ }
+            reject(new SpineAPIError(message, res.statusCode ?? 500));
+            return;
+          }
+          const disposition = String(res.headers['content-disposition'] ?? '');
+          const fileName = /filename="(youeye-report-[0-9-]+\.tar\.gz)"/.exec(disposition)?.[1] ?? 'youeye-report.tar.gz';
+          resolve({ data, fileName });
+        });
+      });
+      req.on('error', (err: NodeJS.ErrnoException) => reject(new SpineTransportError(`Spine API transport error: ${err.message}`, err.code, this.socketPath)));
+      req.setTimeout(60_000, () => { req.destroy(); reject(new SpineTransportError('Request timeout', 'ETIMEDOUT', this.socketPath)); });
+      req.end();
+    });
+  }
+
+  /**
    * Health check
    */
   async health(): Promise<{ status: string }> {
@@ -499,6 +643,22 @@ export class SpineClient {
     return this.request('/api/appliance/network');
   }
 
+  async getUsbDevices(): Promise<SpineUsbDevices> {
+    return this.request('/api/appliance/usb');
+  }
+
+  async getLanParent(): Promise<SpineLanParent> {
+    return this.request('/api/appliance/lan');
+  }
+
+  /**
+   * Whether the box's name resolves through the home network's DNS servers (a few seconds; Spine reuses a result for
+   * 15 s, with `fresh`, the owner's "check again", only one a few seconds old).
+   */
+  async getDnsCheck(fresh = false): Promise<SpineDnsCheck> {
+    return this.request(`/api/appliance/dns-check${fresh ? '?fresh=1' : ''}`, 'GET', undefined, DNS_CHECK_TIMEOUT_MS);
+  }
+
   async getCoreUpdateStatus(): Promise<CoreUpdateStatus> {
     return this.request('/api/appliance/core-update/status');
   }
@@ -519,6 +679,21 @@ export class SpineClient {
     return this.request(`/api/appliance/remote-access/keys/${encodeURIComponent(id)}`, 'DELETE', {
       confirm_last_key: confirmLastKey,
     });
+  }
+
+  /** Register (or update) an app's Docker API stand-in; Spine checks every instance and the network are the app's. */
+  async putAppExec(registration: SpineAppExecRegistration): Promise<SpineAppExecStatus> {
+    return this.request(`/api/app-exec/${encodeURIComponent(registration.appId)}`, 'PUT', { ...registration });
+  }
+
+  /** Every registered stand-in. */
+  async listAppExec(): Promise<{ apps: SpineAppExecStatus[] }> {
+    return this.request('/api/app-exec', 'GET');
+  }
+
+  /** Stop an app's stand-in (its listener and running commands). */
+  async deleteAppExec(appId: string): Promise<{ removed: boolean }> {
+    return this.request(`/api/app-exec/${encodeURIComponent(appId)}`, 'DELETE');
   }
 
   /**

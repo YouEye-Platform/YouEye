@@ -1,8 +1,8 @@
 /**
  * Internet Grants Store
  *
- * Stores per-app internet access grants in a JSON file.
- * Each grant specifies which hosts an app container can reach.
+ * Per-app internet access grants in a JSON file. Grants are no longer made; a box may still hold one
+ * made through the API, listed and revoked in the app's Connections section.
  */
 
 import { readFile, mkdir } from 'fs/promises';
@@ -47,18 +47,6 @@ export async function listInternetGrants(appId?: string): Promise<InternetGrant[
 export async function getInternetGrant(id: string): Promise<InternetGrant | null> {
   const grants = await readStore();
   return grants.find(g => g.id === id) ?? null;
-}
-
-export async function createInternetGrant(grant: InternetGrant): Promise<void> {
-  const grants = await readStore();
-  // Replace existing grant for same app
-  const idx = grants.findIndex(g => g.appId === grant.appId);
-  if (idx >= 0) {
-    grants[idx] = grant;
-  } else {
-    grants.push(grant);
-  }
-  await writeStore(grants);
 }
 
 export async function deleteInternetGrant(id: string): Promise<InternetGrant | null> {

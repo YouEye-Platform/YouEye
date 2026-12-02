@@ -7,6 +7,7 @@
  */
 
 import { SpineAPIError, SpineClient } from '@/lib/spine/client';
+import { who } from "@/lib/log";
 
 interface PAMAuthResult {
   success: boolean;
@@ -22,7 +23,7 @@ interface PAMAuthResult {
 }
 
 /**
- * A sign-in username (YE-169): the characters accepted before, at most 32 (the Linux limit), never a leading `-`
+ * A sign-in username: the characters accepted before, at most 32 (the Linux limit), never a leading `-`
  * (it would be read as an option by the tools Spine runs). Spine checks the same rule (`usernamePattern`).
  */
 export const PAM_USERNAME = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$/;
@@ -109,7 +110,7 @@ export function spineRetryAfterSeconds(error: SpineAPIError, now = Date.now()): 
 export async function getUserGroups(username: string): Promise<string[]> {
   // Groups are returned during authentication
   // This function is kept for backwards compatibility
-  console.log(`getUserGroups called for ${username} - use groups from login result`);
+  console.log(`getUserGroups called for ${who(username)} - use groups from login result`);
   return [];
 }
 

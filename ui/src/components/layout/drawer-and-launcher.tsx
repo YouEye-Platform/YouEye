@@ -1,5 +1,5 @@
 /**
- * DrawerAndLauncher — Plan 5.
+ * DrawerAndLauncher.
  *
  * The dashboard header's app affordance. The trigger stays local, but the
  * drawer and launcher surfaces are the same UI-owned /embed/* overlays that

@@ -460,7 +460,41 @@ func (m *Manager) audit(action string, key Key, count int) error {
 	if _, err := file.Write(append(data, '\n')); err != nil {
 		return fmt.Errorf("append SSH key audit journal: %w", err)
 	}
-	return file.Sync()
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	return pruneAuditJournal(m.AuditPath, auditMaxBytes, auditKeepLines)
+}
+
+// The audit journal gets a line at every boot (reconcile) and every key change; past auditMaxBytes it keeps its
+// newest auditKeepLines lines (bounded evidence on State).
+const (
+	auditMaxBytes  = 256 << 10
+	auditKeepLines = 500
+)
+
+func pruneAuditJournal(path string, maxBytes int64, keepLines int) error {
+	info, err := os.Stat(path)
+	if err != nil || info.Size() <= maxBytes {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	lines := strings.SplitAfter(strings.TrimRight(string(raw), "\n"), "\n")
+	if len(lines) > keepLines {
+		lines = lines[len(lines)-keepLines:]
+	}
+	kept := strings.Join(lines, "")
+	if !strings.HasSuffix(kept, "\n") {
+		kept += "\n"
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(kept), 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func (m *Manager) withLock(operation func() error) error {

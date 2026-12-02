@@ -18,7 +18,7 @@
  */
 
 import { withAppInventory, withAppLifecycle } from './update-admission';
-import { OFFICIAL_MARKET_SOURCE_ID } from './source';
+import { sourceTakesPublicAccess } from './source';
 import type { OCIManifest } from '../infrastructure/types';
 import type {
   AppManifest,
@@ -35,6 +35,8 @@ import { existsSync } from 'fs';
 import { createHash, randomUUID } from 'crypto';
 import path from 'path';
 import { resolveVariables, resolveEnvironment } from './variables';
+import { resolveCommand } from './app-format/command';
+import { usesInput } from './app-format/inputs';
 import { deepestConfigStorageMount, enforceAllConfigFilePermissions, writeAllConfigFiles } from './config-writer';
 import {
   listInstalledApps,
@@ -46,7 +48,10 @@ import {
 } from './metadata';
 import { getInstalledApp, upsertInstalledApp, removeInstalledApp, updateForwardAuthEnabled } from './installed-apps';
 import { explicitInstallPublicAccess, gateOnlyReason } from './public-access';
-import { deployOCIContainer, startOCIContainer } from '../infrastructure/oci-deployer';
+import { deployOCIContainer, restartContainerAndWait, startOCIContainer } from '../infrastructure/oci-deployer';
+import { joinHomeNetworkDevice, type AppDevicePlan } from './app-devices';
+import type { InstallInputPlan } from './app-inputs';
+import { usbDevicesFor } from './usb-devices';
 import { adoptRestoredLXDContainer, deployMarketLXDContainer } from '../infrastructure/lxd-deployer';
 import { execCommand, incusRequest, incusUploadFile, incusDownloadFile } from '../incus/server';
 import { applyResourcePolicy } from '../infrastructure/resource-policy';
@@ -60,7 +65,8 @@ import {
 } from '../infrastructure/secrets';
 import { credentialRecords, secretGenerator } from './manifest-secrets';
 import { addRoute, getRoutes, removeRoute, migrateSystemUpstreamsToIPv4, resolveCaddyUpstreamDial } from '../caddy/client';
-import { waitForAppHealth, waitForPostgresHealth } from './health';
+import { waitForHealthCheck } from './health';
+import { applyAppPorts, keptPortsOf, planAppPorts, withConnect, withPortReservation, type PortPlan } from './app-ports';
 import { installSetupPlan, runSetup, setupFor } from './setup-runner';
 import {
   createOAuthClient,
@@ -76,6 +82,8 @@ import {
   envToString,
   getPlatformContext,
   assertYouEyeRequirement,
+  platformVariables,
+  withPlatformVariables,
 } from './platform-env';
 import { getContainerName, leftoverAppPaths } from './engine-helpers';
 import { assertContainerNamesAvailable, assertInstancesAbsent, deleteOwnedInstance, InstanceOwnershipError } from './instance-ownership';
@@ -150,6 +158,13 @@ interface RollbackContext {
   aiProvisioned?: boolean;
   rollbackResult?: RollbackResult;
   credentialProvisioned?: boolean;
+  /** The manifest has `exec:`: its Docker API stand-in may be registered with Spine. */
+  appExec?: boolean;
+  /**
+   * The inputs this install wrote over kept ones (a restore or a reinstall from kept data), with the value each had
+   * before (null: none). A rollback that keeps the data puts these back; one that does not deletes every input.
+   */
+  inputsBefore?: Record<string, string | null>;
 }
 
 interface RollbackResult {
@@ -179,6 +194,16 @@ async function rollbackInstall(
   // A failed bridge delivery retains a tombstone/outbox for later repair.
   if (ctx.credentialProvisioned) {
     try { await revokeAppCredential(ctx.appId); } catch (error) { recordFailure('service credential', error); }
+  }
+
+  // 0. Stop the app's Docker API stand-in (and the commands it runs) before its containers go.
+  if (ctx.appExec) {
+    try {
+      const { removeAppExec } = await import('./app-exec');
+      await removeAppExec(ctx.appId);
+    } catch (err) {
+      recordFailure('Docker API stand-in', err);
+    }
   }
 
   // 1. Remove the connections first (a waiting one may have been activated and wired), while the
@@ -319,6 +344,17 @@ async function rollbackInstall(
     await removeCaddyTrustBundle(ctx.appId);
   } catch (err) {
     recordFailure('generated CA directory', err);
+  }
+  if (ctx.preserveData && ctx.inputsBefore) {
+    try {
+      const { appInputStore } = await import('./app-inputs');
+      for (const [name, value] of Object.entries(ctx.inputsBefore)) {
+        if (value === null) await appInputStore.remove(ctx.appId, name);
+        else await appInputStore.write(ctx.appId, name, value);
+      }
+    } catch (err) {
+      recordFailure('app inputs', err);
+    }
   }
   if (!ctx.preserveData) {
     try {
@@ -654,7 +690,8 @@ function emit(
  */
 function resolveForwardAuth(manifest: AppManifest, hasSSOEnabled: boolean, explicitChoice?: boolean): boolean {
   const fa = manifest.forwardAuth;
-  if (fa === 'disabled') return false;
+  // An app with no web address has no route to gate: its ports are protected by its own login.
+  if (fa === 'disabled' || manifest.noWebAddress) return false;
   if (explicitChoice !== undefined) return explicitChoice;
   if (hasSSOEnabled) return false;
   if (fa === 'enabled') return true;
@@ -664,17 +701,18 @@ function resolveForwardAuth(manifest: AppManifest, hasSSOEnabled: boolean, expli
 
 /**
  * Whether an install turns public access on: the administrator's explicit choice, else the manifest's
- * `public_access` default, which only the official Market catalog may set (added sources and URL apps are not
- * reviewed). URL installs arrive with an explicit choice (false unless chosen).
+ * `public_access` default from a market (the official one or one the owner added and trusted); an app added by URL
+ * never takes the default and stays household-only unless the administrator chooses.
  */
 export function installWantsPublicAccess(
   manifest: Pick<AppManifest, 'publicAccess' | 'sso' | 'credentials' | 'env_mapping' | 'containers'>,
   config: Pick<InstallConfig, 'publicAccess' | 'forwardAuthGate' | 'sourceId'>,
 ): boolean {
-  const official = config.sourceId === OFFICIAL_MARKET_SOURCE_ID;
-  // An app without a sign-in of its own (or one that trusts the gate's login header) stays for users only (YE-154).
-  if (gateOnlyReason(manifest, official)) return false;
-  return explicitInstallPublicAccess(config) ?? (manifest.publicAccess === true && official);
+  // Any market's default counts, the official one's or an added market's the owner trusted; never an app added by URL.
+  const market = sourceTakesPublicAccess(config.sourceId);
+  // An app without a sign-in of its own (or one that trusts the gate's login header) stays for users only.
+  if (gateOnlyReason(manifest, market)) return false;
+  return explicitInstallPublicAccess(config) ?? (manifest.publicAccess === true && market);
 }
 
 /**
@@ -704,6 +742,7 @@ function describeContainers(manifest: AppManifest): ContainerMeta[] {
     healthCheck: containerSpec.healthCheck ? {
       type: containerSpec.healthCheck.type,
       path: 'path' in containerSpec.healthCheck ? containerSpec.healthCheck.path : undefined,
+      ...(containerSpec.healthCheck.type === 'tcp' ? { port: containerSpec.healthCheck.port } : {}),
       timeout: containerSpec.healthCheck.timeout,
       retries: containerSpec.healthCheck.retries,
       startPeriod: containerSpec.healthCheck.startPeriod,
@@ -775,6 +814,7 @@ function buildInstallRecoveryMetadata(
     desiredState: 'stopped',
     autoRestart: true,
     containers: describeContainers(manifest),
+    ...(manifest.noWebAddress ? { noWebAddress: true as const } : {}),
     ssoSlug,
     ssoClientId: ssoSlug,
     forwardAuthSlug: forwardAuthEnabled ? `youeye-fa-${manifest.metadata.id}` : undefined,
@@ -788,6 +828,7 @@ function buildInstallRecoveryMetadata(
     sharedDatabaseCreated: manifest.database?.mode === 'shared' && restoreOptions?.sharedDatabaseCreated ? true : undefined,
     hasSSO: ssoEnabled,
     provides: manifest.provides?.length ? manifest.provides : undefined,
+    execSidecars: manifest.exec?.length ? [...manifest.exec] : undefined,
     wants: manifest.wants?.length ? manifest.wants : undefined,
     aiConnectionPending: usesManagedAI(manifest, config)
       && config.aiSettings?.externalInstallationId
@@ -928,7 +969,7 @@ async function preflightInstallResources(
   }
 
   if (!restoreOptions) {
-    // A fresh install never takes over an earlier installation's volumes (YE-222): a removal that did not finish left
+    // A fresh install never takes over an earlier installation's volumes: a removal that did not finish left
     // them, and the new install would start on the old data with new secrets. Checked first, so its --force hint is
     // what such a box shows. Retained data (keep-data) keeps its adoption path, which refuses a plain install itself.
     if (!(await listRetainedApps()).some((retained) => retained.appId === appId)) {
@@ -1230,6 +1271,27 @@ function buildOCIManifest(
   };
 }
 
+/**
+ * Set the platform variables in a native container's instance environment (`environment.*`), where the settings
+ * propagation keeps them current; a key the app's own env file declares (`declared`) is left to the app.
+ */
+async function setPlatformConfig(containerName: string, platform: Record<string, string>, declared: string[]): Promise<void> {
+  const config = Object.fromEntries(Object.entries(withPlatformVariables({}, platform, declared))
+    .map(([key, value]) => [`environment.${key}`, value]));
+  const patched = await incusRequest('PATCH', `/1.0/instances/${encodeURIComponent(containerName)}`, { config });
+  if (patched.type === 'error') throw new Error(`Platform environment of ${containerName} could not be set`);
+}
+
+/** The `lan0` MAC address of the record a keep-data uninstall left, so a reinstall keeps the app's address. */
+async function retainedLanHwaddr(appId: string): Promise<string | undefined> {
+  try {
+    const { readRetainedInstallMetadata } = await import('./metadata');
+    return (await readRetainedInstallMetadata(appId))?.lan?.hwaddr;
+  } catch {
+    return undefined;
+  }
+}
+
 // ─── Main Install Function ────────────────────────────────
 
 export async function installApp(
@@ -1253,15 +1315,29 @@ export async function installApp(
     preserveData: !!restoreOptions,
   };
 
-  return withAppInventory(() => withAppLifecycle(appId, () => withAppNetworkOperationLock(appId, 'install', async () => {
+  return withAppInventory(() => withAppLifecycle(appId, () => withPortReservation(appId, () => withAppNetworkOperationLock(appId, 'install', async () => {
     // An app that needs a newer YouEye is refused before anything is created.
     await assertYouEyeRequirement(manifest);
+    const restoringBackup = Boolean(restoreOptions);
     if (!restoreOptions) {
       const { prepareRetainedAdoption } = await import('@/lib/admission/retained-data');
       restoreOptions = await prepareRetainedAdoption(manifest, config);
       rollbackCtx.preserveData = Boolean(restoreOptions);
     } else if (config.adoptRetainedData) {
       throw new Error('Retained adoption cannot be combined with backup restore');
+    }
+    // The values the owner types (`inputs:`): unknown names and bad values are refused, and every required input has
+    // a value (given now, or kept by a restore or kept data) before anything is created.
+    const { planInstallInputs, readStoredInputs } = await import('./app-inputs');
+    const storedInputs = restoreOptions?.skipSecrets ? await readStoredInputs(appId, manifest) : {};
+    const fqdn = `${config.subdomain}.${config.domain}`;
+    const inputHelp = (manifest.inputs ?? []).some((input) => input.required && input.help)
+      ? { url: `https://${fqdn}`, fqdn, subdomain: config.subdomain, name: manifest.metadata.name, domain: config.domain,
+        siteName: await import('./platform-env').then((m) => m.getPlatformContext()).then((c) => c.siteName, () => 'YouEye') }
+      : undefined;
+    const inputPlan = planInstallInputs(manifest, config.inputs, storedInputs, restoringBackup && !config.inputs ? 'restore' : 'install', inputHelp);
+    if (rollbackCtx.preserveData) {
+      rollbackCtx.inputsBefore = Object.fromEntries(Object.keys(inputPlan.write).map((name) => [name, storedInputs[name] ?? null]));
     }
     assertPrivateCredentialConfig(manifest.configFiles);
     await preflightManagedAISelection(manifest, config);
@@ -1286,9 +1362,20 @@ export async function installApp(
     await preflightInstallResources(manifest, config, ssoEnabled, restoreOptions);
     preflightManifestStorage(manifest);
     await preflightAppNetwork(appId, { requiredAddresses });
+    // The home network and USB devices: refused here, before anything is created.
+    const { planAppDevices } = await import('./app-devices');
+    const devicePlan = await planAppDevices(manifest, config, {
+      restoring: Boolean(restoreOptions?.restoredIdentity),
+      retainedHwaddr: restoreOptions?.retainedRuntimes ? await retainedLanHwaddr(appId) : undefined,
+    });
+    // Ports on the box's address: decided (and reserved) here, opened after the health checks. A restore opens the
+    // backup's ports again; a reinstall from kept data opens the kept ones (with the owner's ports) where the request
+    // chose nothing else. One another app took meanwhile stays closed, with a warning.
+    const portPlan = await planAppPorts(manifest, { ports: config.ports, restoredPorts: config.restoredPorts,
+      keptPorts: restoreOptions?.retainedRuntimes && config.restoredPorts === undefined ? await keptPortsOf(appId) : undefined });
     const { ensureAppAdmission, getAdmissionResourceOwners } = await import('@/lib/admission/store');
     const admission = await ensureAppAdmission({ appId, actorId: config.admissionActorId,
-      // Only when the policy is created: a reinstall keeps the policy it had (YE-232).
+      // Only when the policy is created: a reinstall keeps the policy it had.
       mode: config.accessMode ?? 'all_users',
       restoredIdentity: restoreOptions?.restoredIdentity,
       adoptRetainedData: Boolean(restoreOptions?.retainedRuntimes), routes: [
@@ -1363,6 +1450,9 @@ export async function installApp(
           recoveryMetadata.storageVolumes,
           stagedNativeArtifacts,
           recoveredArtifacts,
+          devicePlan,
+          inputPlan,
+          portPlan,
         );
       } catch (error) {
         if (error instanceof AppServiceIntegrationPending) throw error;
@@ -1384,7 +1474,7 @@ export async function installApp(
     } finally {
       await stagedNativeArtifacts.cleanup();
     }
-  })));
+  }))));
 }
 
 async function installAppLocked(
@@ -1398,6 +1488,9 @@ async function installAppLocked(
   storageVolumes: StorageVolumeMeta[],
   stagedNativeArtifacts: StagedMarketNativeArtifacts,
   recoveredArtifacts: NonNullable<InstallMetadata['nativeArtifacts']>,
+  devicePlan: AppDevicePlan,
+  inputPlan: InstallInputPlan,
+  portPlan: PortPlan,
 ): Promise<void> {
   const appId = manifest.metadata.id;
 
@@ -1445,6 +1538,13 @@ async function installAppLocked(
       secrets[secret.name] = await getOrCreateAppSecret(appId, secret.name, generator);
     }
     emit(onEvent, step, totalSteps, 'success', 'Secrets generated');
+  }
+  // The values the owner gave (`inputs:`), beside the secrets; the event names how many, never a value.
+  const givenInputs = Object.entries(inputPlan.write);
+  if (givenInputs.length) {
+    const { appInputStore } = await import('./app-inputs');
+    for (const [name, value] of givenInputs) await appInputStore.write(appId, name, value);
+    emit(onEvent, step, totalSteps, 'success', `Saved ${givenInputs.length} value${givenInputs.length > 1 ? 's' : ''} you gave`);
   }
 
   let aiConnection: InstallMetadata['aiConnection'];
@@ -1517,6 +1617,7 @@ async function installAppLocked(
       const redirectUris: string[] = [];
       const prelimCtx = await buildCanonicalContext(manifest, config, undefined, dbPassword);
       prelimCtx.secret = secrets;
+      prelimCtx.input = inputPlan.values;
 
       // Callbacks are paths on the app itself (never another host), or custom-scheme URIs of
       // the app's own clients (e.g. app.immich:///oauth-callback), which are used as written.
@@ -1552,7 +1653,7 @@ async function installAppLocked(
   // mark it for a YouEye ID forward-auth handler when Caddy is configured.
 
   let forwardAuthEnabled = false;
-  // The record's `forwardAuthEnabled` keeps its 0.6.18 meaning for older readers (YE-154): for apps with no login of
+  // The record's `forwardAuthEnabled` keeps its 0.6.18 meaning for older readers: for apps with no login of
   // their own it is the "Only <site> users" switch (not public access); apps that do their own YouEye ID login keep the
   // old optional `forwardAuthGate` flag. The gate itself is decided by the admission policy (`publicAccess`).
   const hasOwnAccountLogin = ssoEnabled || nativeIdentityIntegrationPlanned;
@@ -1588,6 +1689,7 @@ async function installAppLocked(
   const appToken = await generateAppToken(appId);
   const ctx = await buildCanonicalContext(manifest, config, ssoResult, dbPassword, appToken, !!appBridgeName);
   ctx.secret = secrets;
+  ctx.input = inputPlan.values;
 
   // Resolve env_mapping once — used for all containers
   const envFromMapping = manifest.env_mapping
@@ -1620,6 +1722,10 @@ async function installAppLocked(
   if (appBridgeName) {
     appNIC = await buildAppNIC(appId);
   }
+
+  // Every container starts with the platform variables (site name, timezone, locale, version), not only after the
+  // next settings change; a key the app's manifest declares itself keeps the app's value.
+  const platform = await platformVariables();
 
   try {
     for (const containerSpec of installStartOrder(manifest)) {
@@ -1692,6 +1798,8 @@ async function installAppLocked(
           const fullEnv = isPrimary ? { ...envFromMapping, ...staticEnv } : staticEnv;
           assertPrivateCredentialMapping(fullEnv, appToken);
           await writeEnvToContainer(containerName, fullEnv);
+          // The platform variables live in the instance's environment, where a settings change rewrites them.
+          await setPlatformConfig(containerName, platform, Object.keys(fullEnv));
 
           // Restart service to pick up env
           await execShell(containerName, `systemctl restart ${containerName}`, { timeout: 15_000 });
@@ -1700,8 +1808,9 @@ async function installAppLocked(
           // ── OCI container deployment ─────────────────
           // The app's env goes to its own container; a sidecar gets only its own env.
           const staticEnv = resolveEnvironment(containerSpec.environment || {}, ctx);
-          const fullEnv = isPrimary ? { ...envFromMapping, ...staticEnv } : staticEnv;
-          assertPrivateCredentialMapping(fullEnv, appToken);
+          const manifestEnv = isPrimary ? { ...envFromMapping, ...staticEnv } : staticEnv;
+          assertPrivateCredentialMapping(manifestEnv, appToken);
+          const fullEnv = withPlatformVariables(manifestEnv, platform, Object.keys(manifestEnv));
           // Trust the YouEye root CA for SERVER-SIDE HTTPS to YouEye-managed services — chiefly the
           // identity provider's OIDC discovery (https://id.<domain>/.../.well-known/openid-configuration),
           // which env-OIDC apps fetch from inside the container. injectCaddyRootCA() (step 7) adds the cert
@@ -1718,7 +1827,10 @@ async function installAppLocked(
             if (!fullEnv.NODE_EXTRA_CA_CERTS) fullEnv.NODE_EXTRA_CA_CERTS = caPath;
           }
           const ociManifest = buildOCIManifest(
-            containerSpec,
+            // `${…}` in a command resolve at install as they do on update (update-provider.ts), one argument at a time.
+            containerSpec.command
+              ? { ...containerSpec, command: resolveCommand(containerSpec.command, (word) => resolveVariables(word, ctx)) }
+              : containerSpec,
             containerName,
             appId,
             fullEnv,
@@ -1727,19 +1839,27 @@ async function installAppLocked(
             identityTrustBundle,
           );
           const retainedRuntime = restoreOptions?.retainedRuntimes?.[containerName];
-          await deployOCIContainer(ociManifest, '', appNIC, { start: !appBridgeName, owner, signal,
+          // The owner's USB devices are there from the container's first start.
+          const usbDevices = usbDevicesFor(containerSpec.name, devicePlan.slots, devicePlan.usb);
+          await deployOCIContainer(ociManifest, '', { ...appNIC, ...usbDevices }, { start: !appBridgeName, owner, signal,
             ...(retainedRuntime ? { retainedRuntime: { appId,
               installationId: config.admissionInstallationId!, ownerId: retainedRuntime.ownerId,
               sourceName: containerName, retainedName: retainedRuntime.name, pool: retainedRuntime.pool } } : {}) });
         }
 
         const containerConfigFiles = manifest.configFiles.filter((item) => item.container === containerSpec.name);
+        // Kept or restored configuration stays as it is, except the files that use a value the owner typed for this
+        // install: those are written again, so they agree with the app's environment.
+        const configFilesToWrite = restoreOptions?.skipConfigFiles
+          ? containerConfigFiles.filter((item) => usesInput(item.template, Object.keys(inputPlan.write)))
+          : containerConfigFiles;
         if (containerConfigFiles.length > 0) {
-          if (restoreOptions?.skipConfigFiles) {
+          if (configFilesToWrite.length < containerConfigFiles.length) {
             emit(onEvent, step, totalSteps, 'skipped', `Kept restored configuration for ${containerName}`);
-          } else {
+          }
+          if (configFilesToWrite.length > 0) {
             await writeAllConfigFiles(
-              manifest.configFiles,
+              configFilesToWrite,
               containerSpec.name,
               containerName,
               ctx,
@@ -1769,8 +1889,8 @@ async function installAppLocked(
           }
         }
 
-        if (containerConfigFiles.length > 0 && !restoreOptions?.skipConfigFiles) {
-          await enforceAllConfigFilePermissions(manifest.configFiles, containerSpec.name, containerName, ctx,
+        if (configFilesToWrite.length > 0) {
+          await enforceAllConfigFilePermissions(configFilesToWrite, containerSpec.name, containerName, ctx,
             containerSpec.type === 'oci' ? volumesForContainer(storageVolumes, containerName) : undefined);
         }
 
@@ -1795,14 +1915,7 @@ async function installAppLocked(
         emit(onEvent, step, totalSteps, 'running', `Waiting for ${containerName} to be healthy...`);
 
         const hcStart = Date.now();
-        const healthy = containerSpec.healthCheck.type === 'postgres'
-          ? await waitForPostgresHealth(containerName, containerSpec.healthCheck.user, containerSpec.healthCheck.timeout)
-          : await waitForAppHealth(
-            containerName,
-            containerSpec.port || 80,
-            containerSpec.healthCheck.path,
-            containerSpec.healthCheck.timeout
-          );
+        const healthy = await waitForHealthCheck(containerName, containerSpec.healthCheck, containerSpec.port);
 
         const hcDuration = Date.now() - hcStart;
         if (healthy) {
@@ -1810,7 +1923,9 @@ async function installAppLocked(
         } else {
           const hcUrl = containerSpec.healthCheck.type === 'postgres'
             ? `postgres://${containerName}`
-            : `http://${containerName}:${containerSpec.port || 80}${containerSpec.healthCheck.path || '/'}`;
+            : containerSpec.healthCheck.type === 'tcp'
+              ? `tcp://${containerName}:${containerSpec.healthCheck.port}`
+              : `http://${containerName}:${containerSpec.port || 80}${containerSpec.healthCheck.path || '/'}`;
           onEvent({
             step,
             totalSteps,
@@ -1864,6 +1979,18 @@ async function installAppLocked(
         needsSSO,
         needsAI: usesManagedAI(manifest, config),
       });
+
+      // Manifest `exec:`: Spine's Docker API stand-in on the app's gateway, for main only.
+      if (manifest.exec?.length) {
+        rollbackCtx.appExec = true;
+        const { ensureAppExec } = await import('./app-exec');
+        await ensureAppExec({
+          appId,
+          installationId: config.admissionInstallationId,
+          containers: containerMetas,
+          execSidecars: manifest.exec,
+        }, appBridgeName);
+      }
 
       emit(onEvent, step, totalSteps, 'success', `Network isolation configured for ${containerNames.length} containers`);
     } catch (netErr) {
@@ -1931,49 +2058,85 @@ async function installAppLocked(
     }
   }
 
+  // ── Step 7b: The home network ──────────────────
+  // After the setup files, which talk to the app through its own network: the app's own container gets `lan0` and
+  // restarts (an OCI container's DHCP client runs only at start), and is healthy again before its route is added.
+  for (const warning of devicePlan.warnings) emit(onEvent, step, totalSteps, 'warning', warning);
+  if (devicePlan.lan) {
+    checkCancelled();
+    emit(onEvent, step, totalSteps, 'running', 'Joining the home network...');
+    await joinHomeNetworkDevice(primaryContainerName, devicePlan.lan);
+    const primarySpec = manifest.containers.find((containerSpec) =>
+      getContainerName(appId, containerSpec.name, manifest.containers.length) === primaryContainerName);
+    await restartContainerAndWait(primaryContainerName, 120);
+    if (primarySpec?.healthCheck && primarySpec.healthCheck.type !== 'postgres') {
+      const healthy = await waitForHealthCheck(primaryContainerName, primarySpec.healthCheck, primarySpec.port);
+      if (!healthy) throw new Error(`Health check failed for ${primaryContainerName} after it joined the home network`);
+    }
+    emit(onEvent, step, totalSteps, 'success', 'Joined the home network');
+  }
+
+  // ── Step 7c: Ports on the box's address ─────────────────
+  // After the health checks, before the route: a failed install deletes the containers, and their port devices go
+  // with them.
+  for (const warning of portPlan.warnings) emit(onEvent, step, totalSteps, 'warning', warning);
+  if (portPlan.ports.length) {
+    checkCancelled();
+    emit(onEvent, step, totalSteps, 'running', 'Opening ports...');
+    await applyAppPorts({ containers: manifest.containers.map((containerSpec) => ({
+      name: containerSpec.name, containerName: getContainerName(appId, containerSpec.name, manifest.containers.length), type: containerSpec.type,
+    })) }, portPlan.ports);
+    emit(onEvent, step, totalSteps, 'success', `Ports open: ${portPlan.ports.map((port) => `${port.host} (${port.name})`).join(', ')}`);
+  }
+
   // ── Step 8: Add Caddy route ─────────────────────────────
+  // An app with no web address has none: people connect to its ports.
 
   checkCancelled();
   step++;
-  emit(onEvent, step, totalSteps, 'running', 'Configuring reverse proxy...');
-  try {
-    // Build forward-auth config for Caddy if enabled
-    let forwardAuthConfig: { upstreamDial: string; uri: string; copyHeaders: string[] } | undefined;
-    {
-      forwardAuthConfig = {
-        upstreamDial: await resolveCaddyUpstreamDial(identityConfig.containerName, identityConfig.port),
-        uri: '/forward-auth/caddy',
-        copyHeaders: [
-          'X-YouEye-Username',
-          'X-YouEye-Groups',
-          'X-YouEye-Email',
-          'X-YouEye-Name',
-          'X-YouEye-Uid',
-        ],
-      };
-    }
+  if (manifest.noWebAddress) {
+    emit(onEvent, step, totalSteps, 'skipped', `${manifest.metadata.name} has no web page: no address on the dashboard's proxy`);
+  } else {
+    emit(onEvent, step, totalSteps, 'running', 'Configuring reverse proxy...');
+    try {
+      // Build forward-auth config for Caddy if enabled
+      let forwardAuthConfig: { upstreamDial: string; uri: string; copyHeaders: string[] } | undefined;
+      {
+        forwardAuthConfig = {
+          upstreamDial: await resolveCaddyUpstreamDial(identityConfig.containerName, identityConfig.port),
+          uri: '/forward-auth/caddy',
+          copyHeaders: [
+            'X-YouEye-Username',
+            'X-YouEye-Groups',
+            'X-YouEye-Email',
+            'X-YouEye-Name',
+            'X-YouEye-Uid',
+          ],
+        };
+      }
 
-    const hostname = `${config.subdomain}.${config.domain}`;
+      const hostname = `${config.subdomain}.${config.domain}`;
 
-    // For per-app bridge containers, use IP instead of DNS name.
-    // Caddy's DNS resolver (incusbr0) can't resolve names on app bridges.
-    let routeUpstream = primaryContainerName;
-    if (appBridgeName) {
-      routeUpstream = await appContainerAddress(primaryContainerName, appId);
+      // For per-app bridge containers, use IP instead of DNS name.
+      // Caddy's DNS resolver (incusbr0) can't resolve names on app bridges.
+      let routeUpstream = primaryContainerName;
+      if (appBridgeName) {
+        routeUpstream = await appContainerAddress(primaryContainerName, appId);
+      }
+      await ensureRoute({
+        hostname,
+        path: '/*',
+        upstream: routeUpstream,
+        port: primaryPort,
+        forwardAuth: forwardAuthConfig,
+        appId,
+      });
+      emit(onEvent, step, totalSteps, 'success', `Route added: ${hostname}`);
+      await migrateSystemUpstreamsToIPv4();
+    } catch (err) {
+      emit(onEvent, step, totalSteps, 'error', 'Failed to configure route', 'Caddy route creation or verification failed');
+      throw err;
     }
-    await ensureRoute({
-      hostname,
-      path: '/*',
-      upstream: routeUpstream,
-      port: primaryPort,
-      forwardAuth: forwardAuthConfig,
-      appId,
-    });
-    emit(onEvent, step, totalSteps, 'success', `Route added: ${hostname}`);
-    await migrateSystemUpstreamsToIPv4();
-  } catch (err) {
-    emit(onEvent, step, totalSteps, 'error', 'Failed to configure route', 'Caddy route creation or verification failed');
-    throw err;
   }
 
   // ── Step 9: Save metadata ───────────────────────────────
@@ -2032,11 +2195,16 @@ async function installAppLocked(
     sharedDatabaseCreated: sharedDatabaseCreated || undefined,
     hasSSO: ssoEnabled,
     provides: manifest.provides?.length ? manifest.provides : undefined,
+    execSidecars: manifest.exec?.length ? [...manifest.exec] : undefined,
     wants: manifest.wants?.length ? manifest.wants : undefined,
     aiConnection,
     usePerAppBridge: !!appBridgeName,
+    ...(devicePlan.lanRecord ? { lan: devicePlan.lanRecord } : {}),
+    ...(devicePlan.usb.length ? { usbDevices: devicePlan.usb } : {}),
+    ...(portPlan.ports.length ? { ports: portPlan.ports } : {}),
+    ...(manifest.noWebAddress ? { noWebAddress: true as const } : {}),
   };
-  // Native apps are Market apps (YE-142): no product release sequence floor is written for them any more.
+  // Native apps are Market apps: no product release sequence floor is written for them any more.
   await saveInstallMetadata(meta);
   finalMetadata = meta;
 
@@ -2131,7 +2299,7 @@ async function installAppLocked(
       dashboardRegistration.displayIcon,
       dashboardRegistration.ssoEntryUrl,
       dashboardRegistration.linkHandlers ?? [],
-      manifest as unknown as Record<string, unknown>,
+      withConnect(manifest as unknown as Record<string, unknown>, finalMetadata),
     );
     const { isAppRegisteredWithUI } = await import('./reconciler');
     if (!await isAppRegisteredWithUI(appId)) throw new Error('Dashboard registration did not read back after commit');
@@ -2149,10 +2317,11 @@ async function installAppLocked(
     await bindInstalledAdmission(finalMetadata, config.admissionActorId);
     // A backup restore (restoredIdentity) brings back the app's own access policy; retained-data adoption is a normal
     // install, so the administrator's choice or the manifest default applies.
-    // The "Only <site> users" switch (YE-154): off opens the app, on keeps (or, on a reinstall that kept an open
+    // The "Only <site> users" switch: off opens the app, on keeps (or, on a reinstall that kept an open
     // policy, makes) it for users only. The manifest default never overrides an administrator's earlier change.
-    const wantsPublicAccess = installWantsPublicAccess(manifest, config);
-    const accessChoice = explicitInstallPublicAccess(config);
+    // An app with no web page has no address to open (or keep) for anyone.
+    const wantsPublicAccess = !manifest.noWebAddress && installWantsPublicAccess(manifest, config);
+    const accessChoice = manifest.noWebAddress ? undefined : explicitInstallPublicAccess(config);
     if (!restoreOptions?.restoredIdentity && config.admissionActorId && accessChoice === true && !wantsPublicAccess) {
       emit(onEvent, step, totalSteps, 'warning',
         `${manifest.metadata.name} has no sign-in of its own (or trusts the YouEye sign-in), so it stays for users only`);

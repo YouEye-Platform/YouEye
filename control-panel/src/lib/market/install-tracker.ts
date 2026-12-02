@@ -26,6 +26,7 @@ import type { InstallEvent } from './types';
 import {
   errorChainText, isTransientImageFetchError, isUnavailableImageError,
 } from '../infrastructure/image-fetch-retry';
+import { newRequestId } from '../log';
 
 interface TrackedInstall {
   schema: 'youeye.install-operation/1';
@@ -96,9 +97,23 @@ function errorChain(error: unknown): Error[] {
   return chain;
 }
 
+/** A refusal's code for the screens (`home-network-*`, home-network.ts), anywhere in the cause chain. */
+export function installErrorCode(error: unknown): string | undefined {
+  // The owner's values (`inputs:`): a required one missing, or one this box cannot use.
+  const input = errorChain(error).find((current) => ['InputRequiredError', 'InputValueError', 'BundleInputsError'].includes(current.name));
+  if (input) return input.name === 'InputValueError' ? 'input-invalid' : 'input-required';
+  const refusal = errorChain(error).find((current) => current.name === 'HomeNetworkUnavailableError');
+  const code = (refusal as { code?: unknown } | undefined)?.code;
+  return typeof code === 'string' && /^home-network-[a-z]+$/.test(code) ? code : undefined;
+}
+
 export function sensitivitySafeInstallError(error: unknown): string {
   const chain = errorChain(error);
   for (const current of chain) {
+    // The Control Panel's own fixed words (never Spine's); the screen shows its code in the owner's language.
+    if (current.name === 'HomeNetworkUnavailableError' && installErrorCode(current)) return current.message;
+    // Fixed words with the inputs' names and labels, never a value.
+    if (['InputRequiredError', 'InputValueError', 'BundleInputsError'].includes(current.name)) return current.message;
     if (['AppNetworkCapacityError', 'AppNetworkOperationConflictError', 'AppNetworkStateError'].includes(current.name)) {
       return sanitiseText(current.message) ?? 'App network preflight failed';
     }
@@ -130,9 +145,14 @@ export function describeErrorChainForLog(error: unknown): string {
   return sanitiseText(text, 8_192) ?? '';
 }
 
-/** Log one failed user operation server-side, once, before mapping it to a public message. */
-export function logOperationFailure(operation: string, error: unknown): void {
-  console.error(`[Market] ${operation} failed: ${describeErrorChainForLog(error)}`);
+/**
+ * Log one failed user operation server-side, once, before mapping it to a public message. The line carries a request
+ * id (rid=…), which is returned so the answer can name it.
+ */
+export function logOperationFailure(operation: string, error: unknown): string {
+  const rid = newRequestId();
+  console.error(`[Market] ${operation} failed: ${describeErrorChainForLog(error)} rid=${rid}`);
+  return rid;
 }
 
 function assertAppId(appId: string): void {
@@ -388,20 +408,43 @@ export function reconcileCompletedInstallOperation(appId: string): boolean {
   return true;
 }
 
-export function pruneCompletedInstallOperations(maxAgeMs = 24 * 60 * 60_000): number {
+/** A failed install's record is the evidence a diagnostics report names its cause by: kept 14 days, at most 50. */
+export const FAILED_INSTALL_OPERATION_KEEP_MS = 14 * 24 * 60 * 60_000;
+export const FAILED_INSTALL_OPERATIONS_MAX = 50;
+
+/**
+ * Remove finished install operations: a successful (or cancelled) one after maxAgeMs (24 h), a failed one after
+ * failedMaxAgeMs (14 days), and the oldest failed ones past maxFailed (50).
+ */
+export function pruneCompletedInstallOperations(
+  maxAgeMs = 24 * 60 * 60_000,
+  failedMaxAgeMs = FAILED_INSTALL_OPERATION_KEEP_MS,
+  maxFailed = FAILED_INSTALL_OPERATIONS_MAX,
+): number {
   ensureDirectory();
   let removed = 0;
   const now = Date.now();
-  for (const entry of readdirSync(OPERATIONS_DIR)) {
-    if (!entry.endsWith('.json')) continue;
-    const appId = entry.slice(0, -5);
-    const install = readPersisted(appId)!;
-    if (!install.done || now - install.updatedAt < maxAgeMs) continue;
+  const remove = (appId: string) => {
     const file = operationPath(appId);
     if (statSync(file).isFile()) unlinkSync(file);
     fsyncDirectory();
     activeInstalls.delete(appId);
     removed++;
+  };
+  const failedKept: Array<{ appId: string; updatedAt: number }> = [];
+  for (const entry of readdirSync(OPERATIONS_DIR)) {
+    if (!entry.endsWith('.json')) continue;
+    const appId = entry.slice(0, -5);
+    const install = readPersisted(appId)!;
+    if (!install.done) continue;
+    const failed = Boolean(install.error) && !install.cancelled;
+    if (now - install.updatedAt < (failed ? failedMaxAgeMs : maxAgeMs)) {
+      if (failed) failedKept.push({ appId, updatedAt: install.updatedAt });
+      continue;
+    }
+    remove(appId);
   }
+  failedKept.sort((a, b) => b.updatedAt - a.updatedAt);
+  for (const { appId } of failedKept.slice(Math.max(0, maxFailed))) remove(appId);
   return removed;
 }

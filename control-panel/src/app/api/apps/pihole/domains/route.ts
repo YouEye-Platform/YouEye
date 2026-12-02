@@ -8,6 +8,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { getDomainLists, addDomain, removeDomain } from '@/lib/apps/pihole-api';
+import { who } from "@/lib/log";
 
 /**
  * GET - List whitelist and blacklist
@@ -71,7 +72,7 @@ export async function POST(request: NextRequest) {
     const listType = type === 'white' ? 'whitelist' : 'blacklist';
     await addDomain(domain, listType);
 
-    console.log(`[Pi-Hole] Domain ${domain} added to ${type}list by ${session.username}`);
+    console.log(`[Pi-Hole] Domain ${domain} added to ${type}list by ${who(session.username)}`);
     return NextResponse.json({
       success: true,
       message: `Domain added to ${type}list`,
@@ -117,7 +118,7 @@ export async function DELETE(request: NextRequest) {
     const listType = type === 'white' ? 'whitelist' : 'blacklist';
     await removeDomain(domain, listType);
 
-    console.log(`[Pi-Hole] Domain ${domain} removed from ${type}list by ${session.username}`);
+    console.log(`[Pi-Hole] Domain ${domain} removed from ${type}list by ${who(session.username)}`);
     return NextResponse.json({
       success: true,
       message: `Domain removed from ${type}list`,

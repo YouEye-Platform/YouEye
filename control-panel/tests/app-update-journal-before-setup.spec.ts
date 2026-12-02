@@ -1,5 +1,5 @@
 /**
- * YE-42: a fresh box logged "app-update journals could not be inspected; platform reconciliation remains stopped"
+ * A fresh box logged "app-update journals could not be inspected; platform reconciliation remains stopped"
  * twice before setup. The Control Panel starts during the first deploy, before PostgreSQL exists; reading the journal
  * succeeded, but closing the damaged-receipt alarm in the health registry (PostgreSQL) threw, and the start stopped
  * before the maintenance loops, the app reconciler and the health monitor.
@@ -12,7 +12,7 @@ import { load, root } from './fixtures/market-world';
 
 function operations(state: { records?: any[]; damaged?: any[]; resolve: () => Promise<void> }) {
   const observed: string[] = [];
-  const module = load('src/lib/market/update-operations.ts', {
+  const mod = load('src/lib/market/update-operations.ts', {
     './install-tracker': { logOperationFailure: () => {} },
     './update-admission': {
       appUpdateJournalStore: () => ({ scan: () => ({ records: state.records ?? [], damaged: state.damaged ?? [] }), prune: () => false }),
@@ -27,7 +27,7 @@ function operations(state: { records?: any[]; damaged?: any[]; resolve: () => Pr
       },
     },
   });
-  return { reconcile: () => module.reconcileAppUpdateOperations() as Promise<void>, observed };
+  return { reconcile: () => mod.reconcileAppUpdateOperations() as Promise<void>, observed };
 }
 
 const noDatabase = async () => { throw new Error('psql: connection to server on socket failed: youeye-postgres does not exist'); };

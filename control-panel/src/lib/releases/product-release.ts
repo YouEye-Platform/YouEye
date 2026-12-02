@@ -148,7 +148,7 @@ export function productReleaseKey(selected: VerifiedProductRelease): ReleaseKey 
  * labels. `buildSHA256` identifies the accepted build; `manifestSHA256` is the
  * release document last accepted for it.
  *
- * Two shapes (Plan 12, decision 8): `line` and `sequence` are the key; `build`
+ * Two shapes: `line` and `sequence` are the key; `build`
  * is the old shape (a 0.6.11 Control Panel orders by it and requires it).
  * Until the Release cleanup both are written. A floor written before 0.6.12
  * has no `sequence`: it is taken from the installed release document when that

@@ -27,7 +27,7 @@
     rootPassword: false,
     passwordSSH: false,
     consoleSummary: '',
-    progress: { stage: 'Starting installation...', detail: '', percent: 0 },
+    progress: { stage: 'Starting the installation', detail: '', percent: 0 },
     busy: false,
     events: null,
     dialog: null,
@@ -277,7 +277,7 @@
           `${disk.model || 'Unknown model'}   ${disk.path}`,
           [
             `${disk.size} · serial ${disk.serial || 'unknown'}`,
-            disk.contents.length ? { warn: true, text: `Existing contents: ${disk.contents.join(', ')}` } : 'Blank disk',
+            disk.contents.length ? { warn: true, text: `On this drive: ${disk.contents.join(', ')}` } : 'Empty drive',
             disk.installed ? (disk.installed_release ? `Installed YouEye: ${disk.installed_release}` : 'Installed YouEye') : '',
             disk.warning ? { warn: true, text: disk.warning } : '',
             disk.unavailable ? { warn: true, text: `Unavailable: ${disk.unavailable}` } : '',
@@ -407,7 +407,7 @@
       ].filter(Boolean);
       let warning = 'The selected drive will be repartitioned and erased.';
       if (c.preserve) warning = 'System A/B, Recovery, and boot assets will be replaced. State and YE-DATA will remain.';
-      else if (disk.contents.length) warning = 'Existing contents were detected. The next step confirms a complete erase.';
+      else if (disk.contents.length) warning = 'This drive is not empty. The next step asks you to confirm erasing it.';
       return {
         node: card('Final review', 'Review installation', [
           el('dl', { class: 'review' }, rows.map(([term, value]) => [el('dt', { text: term }), el('dd', { text: value })])),
@@ -450,7 +450,7 @@
           el('p', { class: 'big', text: ui.progress.stage || 'Working…' }),
           el('div', { class: 'bar', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': percent }, fill),
           el('p', { class: 'percent', text: `${percent}%` }),
-          el('p', { class: 'muted', text: ui.progress.detail || 'No disk writes continue until all artifact, target, and confirmation checks pass.' }),
+          el('p', { class: 'muted', text: ui.progress.detail || 'Nothing on the drive changes until every check has passed.' }),
           el('p', { class: 'notice calm', text: 'Keep the machine on until the installation finishes.' }),
         ]),
         hint: 'Please wait',
@@ -459,9 +459,9 @@
 
     done: () => ({
       node: card('', 'YouEye installed', [
-        el('p', { text: 'System A is active. System B and Recovery are installed.' }),
-        el('p', { text: 'Written images and UEFI boot assets passed readback checks.' }),
-        el('p', { class: 'notice calm big', text: 'Remove the USB stick after the machine turns off.' }),
+        el('p', { text: 'YouEye is on the drive, with a second system for safe updates and a Recovery system.' }),
+        el('p', { text: 'Everything that was written was read back and checked.' }),
+        el('p', { class: 'notice calm big', text: 'Remove the USB stick or press Enter: the machine turns off.' }),
         el('p', { class: 'muted small', text: 'First boot installs the exact platform release set. Web setup appears only after durable health checks pass. The owner and admins sign in on the console (Ctrl+Alt+F2) with their YouEye ID password. Root is for emergencies and stays locked unless you set a root password.' }),
       ], [el('span'), el('div', { class: 'right' }, el('button', { type: 'button', class: 'primary', 'data-focus': true, onclick: powerOff, text: 'Turn off' }))]),
       hint: 'Enter turn off',
@@ -470,13 +470,13 @@
     failed: () => ({
       node: card('', 'Installation failed', [
         el('p', { class: 'notice', text: ui.progress.error || 'The installer stopped.' }),
-        el('p', { class: 'muted', text: 'No further disk changes will be attempted.' }),
+        el('p', { class: 'muted', text: 'The installer changes nothing more on the drive.' }),
       ], [el('span'), el('div', { class: 'right' }, el('button', { type: 'button', class: 'primary', 'data-focus': true, onclick: powerOff, text: 'Turn off' }))]),
       hint: 'Enter turn off',
     }),
 
     off: () => ({
-      node: card('', 'Turning off', el('p', { class: 'big', text: 'Remove the USB stick after the machine turns off.' })),
+      node: card('', 'Turning off', el('p', { class: 'big', text: 'The machine is turning off. You can remove the USB stick.' })),
       hint: 'Goodbye',
     }),
   };
@@ -531,7 +531,7 @@
           break;
         case 'erase':
           await api('/api/install', { choices: choices(), erase_confirmed: true });
-          ui.progress = { stage: 'Starting installation...', detail: '', percent: 0 };
+          ui.progress = { stage: 'Starting the installation', detail: '', percent: 0 };
           ui.busy = false;
           go('progress');
           follow();

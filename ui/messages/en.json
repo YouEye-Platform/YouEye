@@ -657,5 +657,29 @@
     "empty": "No bookmarks yet",
     "emptyHint": "Open settings to add some",
     "emptyPage": "No bookmarks on this page"
+  },
+  "connect": {
+    "pageTitle": "How to connect to {app}",
+    "intro": "{app} has no page to open in the browser. Connect to it from its own program, on a device in your home.",
+    "addresses": "Addresses",
+    "webAddress": "Web address for the program",
+    "noPorts": "No ports are open for this app yet. Ask whoever looks after this box to open them.",
+    "noPortsAdmin": "No ports are open for this app yet. Open them in Settings → Apps.",
+    "portLine": "port {port}, {protocol}",
+    "tcp": "TCP",
+    "udp": "UDP",
+    "both": "TCP and UDP",
+    "byName": "{name} by name",
+    "byAddress": "{name} by address",
+    "twoAddresses": "Both addresses reach the same app. If the name does not work in your program, use the number.",
+    "homeOnly": "These addresses work on your home network.",
+    "signInTitle": "Signing in",
+    "signIn": "{app} has its own sign-in: your YouEye account does not sign you in there.",
+    "signInAdmin": "See the sign-in details in Settings → Apps",
+    "signInAsk": "Ask whoever looks after this box for your sign-in details.",
+    "copy": "Copy",
+    "copied": "Copied",
+    "copyFailed": "Select and copy",
+    "copyLabel": "Copy {what}"
   }
 }

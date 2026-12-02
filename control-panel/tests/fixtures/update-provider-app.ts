@@ -90,5 +90,10 @@ export function ownDatabaseApp() {
     incus.volumes.get('ye-fixture-main-data')!.data = 'photos-2';
     incus.volumes.get('ye-fixture-postgres-data')!.data = 'rows-migrated';
   }
-  return { incus, provider, record, plan, events, prepare, apply, assertOwnDatabaseEngineUnchanged, containers: CONTAINERS };
+  /** The app's record as the Control Panel has it now (`publish-install-metadata` writes it before the commit). */
+  const installedMetadata = {
+    get: () => installed as typeof metadata & Record<string, unknown>,
+    set: (next: typeof metadata & Record<string, unknown>) => { installed = next; },
+  };
+  return { incus, provider, record, plan, events, prepare, apply, installedMetadata, assertOwnDatabaseEngineUnchanged, containers: CONTAINERS };
 }

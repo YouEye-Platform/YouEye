@@ -92,14 +92,73 @@ Timing: the CP logs `[youeye-names] certificate for <name> issued in N s` (`jour
   (`youeyeVersion`: the installed release's version, [control-panel.md](control-panel.md#the-installed-release)) and
   Caddy health;
 - renew the certificate when it expires within 30 days or the broker asks for a new CSR, then swap it in Caddy.
-  Renewal needs the current certificate terms version to have been accepted.
+  Renewal needs the current certificate terms version to have been accepted;
+- then ask whether the home network's DNS answers the name ([below](#routers-that-block-private-answers)).
 
 When the host's IP changes, Spine calls the Control Panel's `POST /api/host-ip/migrate`, which updates the name's
 DNS record (`/v1/leases/<name>/ip`).
 
 Settings → Network shows dot-plus-word status for reachability, whether new names can be made, and coarse DNS and
-the state of the primary and fallback CA (Google Public CA and Let's Encrypt). It never shows quotas, raw provider errors or
-credentials. Heartbeat, renewal, export, revoke and release report their own results.
+the state of the primary and fallback CA (Google Public CA and Let's Encrypt), and what the home network's DNS said
+about the name. It never shows quotas, raw provider errors or credentials. Heartbeat, renewal, export, revoke and
+release report their own results.
+
+## Routers that block private answers
+
+The name's record holds the box's private IP. Some routers drop DNS answers that point at private addresses (DNS
+rebinding protection: FRITZ!Box, OpenWrt and other dnsmasq routers with `stop-dns-rebind`, pfSense and OPNsense with
+unbound's `private-address`, many ISP routers). Behind such a router the name resolves on the box and on the
+internet, but not on the household's devices. The box finds this out itself:
+
+- **The check** (Spine, `spine/internal/dnscheck`). It asks the DNS servers the host got from its network
+  (systemd-resolved's uplink list `/run/systemd/resolve/resolv.conf`: DHCP or the static profile; the ones the
+  household's devices get too) for the domain in `youeye.yaml` and its `control` subdomain, over UDP (TCP when the
+  answer is truncated, 3 s per server). It asks a public resolver for the same names over HTTPS (RFC 8484 to
+  `https://1.1.1.1/dns-query`, then `https://9.9.9.9/dns-query`), so the router cannot rewrite that answer, and at
+  the same time over plain DNS to the same addresses, used when HTTPS gives no answer (6 s in all, each try its share,
+  so a network that drops HTTPS silently still gets the plain answer). Per name and server:
+
+  | Result | Meaning |
+  |---|---|
+  | `ok` | the server answers with the box's address |
+  | `private-answer-dropped` | the server gives no address (NXDOMAIN, an empty answer, a refusal, or only 0.0.0.0 or a loopback address) while the public answer holds a private one; asked once more before it is reported |
+  | `no-answer` | no address, and the public answer has none to drop (or could not be read) |
+  | `wrong-address` | the server answers with addresses that are not the box's: other than the public answer, or another machine's private address in both (a domain on the router's public address that the network answers the same is `ok`) |
+  | `unavailable` | nothing to check: no domain (or an IP / `.local`), no DNS server, every server silent, or a failed upstream (SERVFAIL says nothing about the router) |
+
+  The whole check takes the most telling result of any name and server (`private-answer-dropped`, then
+  `wrong-address`, `no-answer`, `ok`): one server of two that drops the answer is enough to break some devices.
+- **Where it runs.** `youeye network dns-check [--json]` on the box (exits non-zero unless `ok`, and prints the router
+  recipes below); `GET /api/appliance/dns-check` on the Spine socket (`youeye.dns-check.v1`; checks run one at a
+  time and one result serves every caller for 15 s, with `?fresh=1` for 2 s; a check cut short by its caller is not
+  kept). The Control Panel asks after each maintenance run (the heartbeat, every 6 hours, and Check now) and keeps
+  the last result in memory only (`lib/setup/dns-check.ts`); nothing is stored. A result other than `ok` (right
+  after the record moved, caches may still hold the old address) is asked again after 10 minutes when a page reads
+  it; after Spine failed, pages wait a minute before asking again.
+- **Where it shows.** The Names status (`GET /api/tls/youeye-names/status`) has `dnsCheck`, the last result at once
+  (null before the first check or for a released name; when there is none or it is old, it is asked in the
+  background); `POST` with `{"action":"check-dns"}` asks Spine for a fresh result and waits for it (`"fresh": false`
+  takes Spine's recent one). Settings → Network shows it in the YouEye Names section with the recipes and Check
+  again, and asks for one when the status has none. The setup pages (`SetupDnsExplainer`) ask
+  `GET /api/setup/home-dns` (the setup surface before and after setup, else an admin; reused for 25 s, `?fresh=1`
+  asks Spine for a fresh one) once the browser's own probe has failed, and
+  every 30 s while it fails: for YouEye Names every result, for an own domain only `private-answer-dropped` and
+  `wrong-address` (that page already says to use the box as DNS). Before the box's answer arrives, a Names setup
+  shows the general rebinding hint.
+
+What the owner does (the same recipes in the CLI and on the pages):
+
+- **FRITZ!Box:** Home Network → Network → Network Settings → DNS Rebind Protection: add the name (for example
+  `sandy-spring.ui.bingo`) to the host name exceptions.
+- **OpenWrt** (dnsmasq): `uci add_list dhcp.@dnsmasq[0].rebind_domain='<name>'`, then `uci commit dhcp &&
+  /etc/init.d/dnsmasq restart` (LuCI: Network → DHCP and DNS → Filter → Domain whitelist).
+- **pfSense:** Services → DNS Resolver → Custom options: `server:` / `private-domain: "<name>"`.
+- **OPNsense:** Services → Unbound DNS → Advanced → Private Domains: add the name.
+- **Or the box as the network's DNS server:** set the DNS server the router hands out (DHCP) to the box's IP. Its
+  Pi-hole answers the box's own names (`*.<domain>`) itself and forwards the rest, so the router's filter no longer
+  sees them.
+
+There is no way around it without the router: a name for a box on the LAN must point at its private address.
 
 ## Saved state
 
@@ -138,7 +197,9 @@ The recovery bundle lets a reinstalled box keep its name and certificate without
 | Names option blocked in setup | Service unreachable, paused or blocked (readiness). Pick another TLS option or retry later. |
 | `youeye_names_service_*` errors | Discovery failed: wrong origin, service ID, missing capability or bad zone. Check `YOUEYE_NAMES_URL` is unset on a normal box. |
 | "certificate is taking longer than usual" | Issuance took over 10 minutes. Retry the step; it reuses the same key and request. |
-| Name works on the box but not in the browser | The owner's DNS resolver or network cannot reach the private IP. The setup-complete check shows this. |
+| Name works on the box but not in the browser | The owner's DNS resolver or network cannot reach the private IP. The setup-complete check shows this; `youeye network dns-check` says whether the network's DNS answers it. |
+| `youeye network dns-check` says `private-answer-dropped` | The router's DNS rebinding protection drops the private answer. Allow the name on the router (FRITZ!Box rebind exceptions, OpenWrt `rebind_domain`, pfSense/OPNsense private domains) or make the box the network's DNS server ([Routers that block private answers](#routers-that-block-private-answers)). Settings → Network and the setup pages show the same. |
+| `dns-check` says `wrong-address` | The network's DNS answers another address: after an IP change wait for the next heartbeat (or `youeye network refresh`); a router with its own entry for the name needs it corrected. |
 | Lost name after reinstall | Restore the exported bundle with `youeye names import`. Without it, the name cannot be recovered. |
 | `lifecycle.json` invalid | The file was edited, has the wrong mode or an old format. It is refused on purpose; restore it from a backup or the bundle. |
 | IP changed but DNS did not follow | The host IP migration (`/api/host-ip/migrate`) updates DNS; check its result in the Control Panel log. |

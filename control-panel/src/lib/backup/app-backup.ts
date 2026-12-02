@@ -88,6 +88,9 @@ async function backupAppUnderLifecycle(
     }
     const { exportAppAdmission } = await import('@/lib/admission/backup');
     await writeFile(path.join(stagingDir, 'admission.json'), JSON.stringify(await exportAppAdmission(appId), null, 2));
+    // Its approved connections, which a restore puts back.
+    const { exportAppConnections } = await import('./app-connections');
+    await writeFile(path.join(stagingDir, 'connections.json'), JSON.stringify(await exportAppConnections(appId), null, 2));
     await writeFile(
       path.join(stagingDir, 'install.json'),
       JSON.stringify(installMeta, null, 2)

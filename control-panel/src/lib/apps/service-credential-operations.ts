@@ -8,7 +8,7 @@ import { readInstallMetadata, saveInstallMetadata } from '../market/metadata';
 import { readFrozenUpdateManifest } from '../market/frozen-manifest';
 import { bindInstalledAdmission } from '../admission/lifecycle';
 import { reconcileAdmissionProjections } from '../admission/projection';
-import { buildCanonicalContext, resolveEnvMapping } from '../market/platform-env';
+import { buildCanonicalContext } from '../market/platform-env';
 import { getContainerName } from '../market/engine-helpers';
 import { resolveEnvironment } from '../market/variables';
 import { writeAllConfigFiles } from '../market/config-writer';
@@ -104,6 +104,8 @@ export async function operateAppCredential(
             appId, subdomain: metadata.subdomain, domain: metadata.domain,
           }, undefined, secrets.db_password, secret, metadata.usePerAppBridge === true);
           ctx.secret = secrets;
+          // A template may also use a value the owner typed (`${input.<name>}`).
+          if (manifest.inputs?.length) ctx.input = await (await import('../market/app-inputs')).readAppInputs(appId, manifest);
           const common = Object.fromEntries(Object.entries(manifest.env_mapping ?? {})
             .filter(([, template]) => /\$\{(?:youeye\.(?:app_token|gateway_url)|app\.id)\}/.test(template)));
           for (let i = 0; i < manifest.containers.length; i++) {
@@ -111,8 +113,11 @@ export async function operateAppCredential(
             const name = names[i];
             const local = Object.fromEntries(Object.entries(spec.environment ?? {})
               .filter(([, template]) => /\$\{(?:youeye\.(?:app_token|gateway_url)|app\.id)\}/.test(template)));
-            const replacements = { ...resolveEnvMapping(common, ctx), ...resolveEnvironment(local, ctx) };
-            if (Object.values(replacements).some(value => value.includes('${'))) {
+            // Every variable must resolve (a value itself may hold `${`: an owner-typed one can).
+            let replacements: Record<string, string>;
+            try {
+              replacements = { ...resolveEnvironment(common, ctx), ...resolveEnvironment(local, ctx) };
+            } catch {
               throw new Error('Unresolved app credential runtime mapping');
             }
             // Reject browser-public injection for both OCI and native runtimes.

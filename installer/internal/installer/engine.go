@@ -9,6 +9,9 @@ import (
 type engineMsg struct {
 	StepName string
 	LogLine  string
+	// Command is the command being run, for the installer's log only: the
+	// screens show StepName and LogLine, which are plain words.
+	Command  string
 	Percent  float64
 	Done     bool
 	Err      error

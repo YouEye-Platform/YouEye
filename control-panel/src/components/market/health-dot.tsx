@@ -12,7 +12,7 @@ interface HealthDotProps {
 
 
 
-/** Minutes from now to `date`, negative in the past. The clock is read outside the component body (YE-205). */
+/** Minutes from now to `date`, negative in the past. The clock is read outside the component body. */
 function minutesFromNow(date: Date): number {
   return Math.round((date.getTime() - Date.now()) / 60000);
 }

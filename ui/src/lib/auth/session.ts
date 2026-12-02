@@ -6,15 +6,26 @@
  *
  * Cookie: ye-ui-session (HTTP-only, Secure, SameSite=Lax)
  * Cookie: ye-ui-csrf (readable by JS for CSRF protection)
+ * Cookie: ye-ui-id-token (HTTP-only, sent only to the logout route: YouEye ID's ID token, the sign-out hint)
  */
 
 import { cookies, headers } from "next/headers";
 import { SignJWT, jwtVerify, type JWTPayload } from "jose";
 import { hasMachineAuthHeaders } from "./service-request";
+import { secureCookieForCurrentRequest } from "./secure-cookie";
 
 const SESSION_COOKIE = "ye-ui-session";
 const CSRF_COOKIE = "ye-ui-csrf";
 const SESSION_DURATION = 60 * 60 * 24 * 30; // ID session sets the earlier 7-day idle limit
+
+/**
+ * YouEye ID's ID token from the sign-in, kept for one use: the logout route sends it as `id_token_hint`, so YouEye ID
+ * signs out at once instead of asking "Sign out of …?". Scoped to that route, so no other request carries it.
+ */
+export const ID_TOKEN_COOKIE = "ye-ui-id-token";
+export const ID_TOKEN_COOKIE_PATH = "/api/auth/logout";
+/** Browsers drop a cookie over 4096 bytes (name, value and attributes); a bigger token is not kept. */
+export const ID_TOKEN_COOKIE_MAX_VALUE = 3800;
 
 /** Lazy-initialized JWT secret from environment */
 let jwtSecretCached: Uint8Array | null = null;
@@ -138,7 +149,7 @@ export async function setSessionCookies(
   csrfToken: string
 ): Promise<void> {
   const cookieStore = await cookies();
-  const useSecure = process.env.SECURE_COOKIES !== "false";
+  const useSecure = await secureCookieForCurrentRequest();
 
   cookieStore.set(SESSION_COOKIE, token, {
     httpOnly: true,

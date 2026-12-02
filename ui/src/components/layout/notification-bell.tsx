@@ -1,5 +1,5 @@
 /**
- * Notification Bell — Plan 1 Workstream E3 (+ Plan 5 Item 2: notification tab embed).
+ * Notification Bell.
  *
  * Bell icon + unread badge, opening the `notifications.html` popover: a 400px
  * panel ("Notifications" / "Mark all read"), then a feed where each entry is a

@@ -1,4 +1,4 @@
-// YE-216: an app container from an image without a shell (a static binary such as dxflrs/garage) installs, updates
+// An app container from an image without a shell (a static binary such as dxflrs/garage) installs, updates
 // and rolls back. The exec-ready probe takes "sh not found" as a ready transport without a shell, and the post-start
 // permission check reads the modes host-side from the app's volume. A container with a shell behaves exactly as before.
 import assert from 'node:assert/strict';
@@ -119,7 +119,7 @@ function configWriter(shell: boolean, files: Record<string, { type: string; mode
     if (name === './variables') return { resolveVariables: (value: string) => value };
     if (name === '../incus/snapshot') return { waitForContainerExec: async () => ({ shell }) };
     if (name === '../incus/server') return {
-      // chmod and stat run with the image's PATH and then the standard directories (YE-221).
+      // chmod and stat run with the image's PATH and then the standard directories.
       execInImagePath: async (_container: string, command: string[]) => {
         execs.push(command.join(' '));
         return { exitCode: 0, stdout: command[0] === 'stat' ? (command.at(-1) === '/etc/garage' ? '700' : '600') : '' };
@@ -168,7 +168,7 @@ test('install: a shell-less container still fails closed on any wider mode', asy
     await assert.rejects(f.enforce(file), /did not read back exactly/, what);
     assert.deepEqual(f.execs, [], what);
   }
-  // The volume root may carry extra traverse bits, never fewer than the manifest's dir_mode (YE-221): 0711 is not 0755.
+  // The volume root may carry extra traverse bits, never fewer than the manifest's dir_mode: 0711 is not 0755.
   const narrower = configWriter(false, { '/garage.toml': { type: 'file', mode: '0600' }, '/': { type: 'directory', mode: '0711' } });
   await assert.rejects(narrower.enforce(undefined, true, '0o755'), /did not read back exactly/);
   const exact = configWriter(false, { '/garage.toml': { type: 'file', mode: '0600' }, '/': { type: 'directory', mode: '0755' } });

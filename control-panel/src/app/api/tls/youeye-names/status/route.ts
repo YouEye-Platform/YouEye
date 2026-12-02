@@ -3,6 +3,7 @@ import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { tlsStorage } from '@/lib/acme/storage';
 import { getCertificateTerms, getNamesReadiness, namesErrorMessage } from '@/lib/youeye-names/client';
 import { runNamesMaintenance } from '@/lib/youeye-names/maintenance';
+import { peekDnsCheck, refreshDnsCheck } from '@/lib/setup/dns-check';
 import {
   readNamesLifecycleState,
   updateNamesLifecycleState,
@@ -44,6 +45,9 @@ export async function GET() {
     const state = await readNamesLifecycleState();
     const certificate = await tlsStorage.getCert();
     const readiness = await getNamesReadiness().catch(() => null);
+    // Whether the household's DNS answers the name: the last result at once; an old or missing one is asked in the
+    // background (the page asks again with "check-dns").
+    const dnsCheck = state && state.status !== 'released' ? peekDnsCheck() : null;
     let currentTerms = null;
     if (
       state &&
@@ -61,6 +65,7 @@ export async function GET() {
         currentTerms,
         serviceReachable: readiness !== null,
         readiness,
+        dnsCheck,
       },
       { headers: { 'cache-control': 'no-store' } },
     );
@@ -81,7 +86,7 @@ export async function POST(request: NextRequest) {
   if (!csrfToken || !(await verifyCSRFToken(csrfToken))) {
     return NextResponse.json({ error: 'Invalid CSRF token' }, { status: 403 });
   }
-  const body = (await request.json().catch(() => ({}))) as { action?: unknown };
+  const body = (await request.json().catch(() => ({}))) as { action?: unknown; fresh?: unknown };
   try {
     if (body.action === 'accept-current-terms') {
       const terms = await getCertificateTerms();
@@ -104,6 +109,9 @@ export async function POST(request: NextRequest) {
     if (body.action === 'check-now') {
       await runNamesMaintenance();
       return NextResponse.json({ ok: true });
+    }
+    if (body.action === 'check-dns') {
+      return NextResponse.json({ ok: true, dnsCheck: await refreshDnsCheck({ fresh: body.fresh !== false }) });
     }
     return NextResponse.json({ error: 'Unsupported action' }, { status: 400 });
   } catch (error) {

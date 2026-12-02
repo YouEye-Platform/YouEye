@@ -46,6 +46,17 @@ Source pin, licences, notices and asset hashes are in `legal/mytitle/`. The edit
 - Uploaded sticker images: PNG, JPEG or WebP, at most 2 MB and 4096 pixels per side. An unreadable file shows a
   retryable message and keeps the current mark.
 
+### A new server name
+
+The server's name is not the dashboard's alone: YouEye ID (its name and pages), the apps (`YOUEYE_SITE_NAME`) and the
+CLI read `site_name` in `youeye.yaml` (YouEye ID's name `<server name> ID` follows a rename unless the owner gave it
+another; the server's Title Studio page also sets YouEye ID's name, see [youeye-id.md](youeye-id.md#its-name)). The shared Title Studio (Settings → General → Server name and title, and the
+branding page the dashboard opens) saves through the Control Panel's `PUT /api/ui/branding`, which renames the
+server everywhere when the design's name differs from `youeye.yaml`'s (`control-panel/src/lib/ui/server-name.ts`,
+see [control-panel.md](control-panel.md)); the editor says before saving that apps restart to show a new name. The
+dashboard's own `PUT /api/v1/branding` refuses a new name with `409` and says where to rename the server; a save
+that keeps the name is its own as before.
+
 ## Personal titles
 
 - A person can have their own design (Settings → Appearance). It owns its text and lettering for that account

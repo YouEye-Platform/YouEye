@@ -45,7 +45,7 @@ export async function POST(request: Request, { params }: Context) {
   }
   try {
     const { appId } = await params;
-    // A reconcile can't bring back a credential an unfinished removal revoked: say what finishes it (YE-225).
+    // A reconcile can't bring back a credential an unfinished removal revoked: say what finishes it.
     if (operation.action === 'reconcile' || operation.action === 'provision') {
       const { readInstallMetadata } = await import('@/lib/market/metadata');
       const { removalUnfinished, unfinishedRemovalMessage } = await import('@/lib/apps/unfinished-removal');

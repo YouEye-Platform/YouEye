@@ -14,7 +14,8 @@ const apps = [
   { appId: 'notes', containers: [{ name: 'main', containerName: 'app-notes', primary: true }] },
 ];
 
-function load(platform = { siteName: 'Home', timezone: 'UTC', locale: 'en', version: '0.6.13' }) {
+function load(platform = { siteName: 'Home', timezone: 'UTC', locale: 'en', version: '0.6.13' },
+  manifests: Record<string, unknown> = {}) {
   const incus = fakeIncus();
   incus.addInstance('app-memos', 'Running');
   incus.addInstance('app-memos-db', 'Running');
@@ -39,8 +40,9 @@ function load(platform = { siteName: 'Home', timezone: 'UTC', locale: 'en', vers
       } },
     '@/lib/apps/container-order': containerOrder(),
     './metadata': { listInstalledApps: async () => apps },
-    './platform-env': { getPlatformContext: async () => platform, clearPlatformContextCache() {} },
-    './frozen-manifest': { readInstalledAppManifest: async (appId: string) => ({ capabilities: { smtp: appId === 'memos' } }) },
+    './platform-env': { platformVariables: async () => ({ YOUEYE_SITE_NAME: platform.siteName,
+      YOUEYE_TIMEZONE: platform.timezone, YOUEYE_LOCALE: platform.locale, YOUEYE_PLATFORM_VERSION: platform.version }) },
+    './frozen-manifest': { readInstalledAppManifest: async (appId: string) => manifests[appId] ?? ({ capabilities: { smtp: appId === 'memos' } }) },
     './update-admission': { withAppLifecycle: async (appId: string, work: () => unknown) => { locks.push(appId); return work(); } },
     '@/lib/settings': { settingsService: { getAll: async () => ({ smtpHost: 'mail.example', smtpPort: 587, smtpFrom: 'box@example' }) } },
     '@/lib/smtp/secrets': { readSmtpPassword: async () => 'secret' },
@@ -48,6 +50,55 @@ function load(platform = { siteName: 'Home', timezone: 'UTC', locale: 'en', vers
   const propagation = loadSource('lib/market/propagation.ts', name => stubs[name] ?? {});
   return { incus, locks, platform, propagation, interrupt, unclearable };
 }
+
+test('a platform variable the manifest declares for a container keeps the app value there; the other containers get it', async () => {
+  const f = load(undefined, {
+    memos: { containers: [{ name: 'main', primary: true, environment: { YOUEYE_LOCALE: 'de' } }, { name: 'db', environment: {} }],
+      env_mapping: { YOUEYE_SITE_NAME: '${platform.site_name}' } },
+  });
+  f.incus.instances.get('app-memos')!.config['environment.YOUEYE_LOCALE'] = 'de';
+  f.incus.instances.get('app-memos')!.config['environment.YOUEYE_SITE_NAME'] = 'Home';
+  let result = await f.propagation.propagateSettingsToApps();
+  assert.deepEqual(result.appsFailed, []);
+  const main = f.incus.instances.get('app-memos')!.config;
+  const db = f.incus.instances.get('app-memos-db')!.config;
+  assert.equal(main['environment.YOUEYE_LOCALE'], 'de');
+  assert.equal(main['environment.YOUEYE_TIMEZONE'], 'UTC');
+  assert.equal(db['environment.YOUEYE_LOCALE'], 'en');
+  // The app's own value is not a difference: a settings change of another value restarts it once, then not again.
+  f.platform.locale = 'fr';
+  f.incus.log.length = 0;
+  result = await f.propagation.propagateSettingsToApps();
+  assert.deepEqual(result.appsUpdated, ['memos', 'notes']);
+  assert.equal(f.incus.instances.get('app-memos')!.config['environment.YOUEYE_LOCALE'], 'de');
+  assert.equal(f.incus.instances.get('app-memos-db')!.config['environment.YOUEYE_LOCALE'], 'fr');
+  result = await f.propagation.propagateSettingsToApps();
+  assert.deepEqual(result.appsUpdated, []);
+});
+
+test('a domain change keeps a platform variable the manifest declares, and the propagation after it restarts nothing', async () => {
+  const f = load(undefined, {
+    memos: { containers: [{ name: 'main', primary: true, environment: { YOUEYE_LOCALE: 'de' } }, { name: 'db', environment: {} }] },
+  });
+  f.incus.instances.get('app-memos')!.config['environment.YOUEYE_LOCALE'] = 'de';
+  // Step 11: each container of each app gets its own keys before the app's own restart.
+  const env = await f.propagation.platformEnvironment();
+  for (const app of apps) {
+    const forContainer = await f.propagation.platformEnvironmentFor(app, env);
+    for (const { containerName } of app.containers) {
+      await f.propagation.writeContainerEnvironment(containerName, forContainer(containerName));
+      await f.propagation.clearEnvRestartPending(containerName);
+    }
+  }
+  assert.equal(f.incus.instances.get('app-memos')!.config['environment.YOUEYE_LOCALE'], 'de', 'the app keeps its value');
+  assert.equal(f.incus.instances.get('app-memos')!.config['environment.YOUEYE_SITE_NAME'], 'Home');
+  assert.equal(f.incus.instances.get('app-memos-db')!.config['environment.YOUEYE_LOCALE'], 'en');
+  // Step 11c: everything is in place, so no app is written or restarted, and the value stays.
+  f.incus.log.length = 0;
+  assert.deepEqual(await f.propagation.propagateSettingsToApps(), { appsUpdated: [], appsFailed: [], errors: [] });
+  assert.deepEqual(f.incus.log, []);
+  assert.equal(f.incus.instances.get('app-memos')!.config['environment.YOUEYE_LOCALE'], 'de');
+});
 
 test('platform settings are written once: the first run restarts what runs in app order, the next changes nothing', async () => {
   const f = load();
@@ -220,8 +271,12 @@ test('SMTP settings restart only apps that use them, and only when a value chang
 test('a URL change writes the platform keys before its own restart of each app', () => {
   const source = readFileSync(join(import.meta.dirname, '../src/lib/reconfigure/index.ts'), 'utf8');
   const locked = source.slice(source.indexOf('async function updateInstalledAppLocked('), source.indexOf('// 4. Persist the new domain'));
-  const write = locked.indexOf('writeContainerEnvironment(containerName, platformEnv)');
+  const write = locked.indexOf('writeContainerEnvironment(containerName, platformEnvFor(containerName))');
   assert.ok(write > 0 && write < locked.indexOf('restartContainerAndWait('), 'written before the restart');
+  // Each container gets the keys its manifest does not declare, as the propagation step after it does.
+  const filter = locked.indexOf("platformEnvFor = await (await import('@/lib/market/propagation')).platformEnvironmentFor(meta, platformEnv);");
+  assert.ok(filter > 0 && filter < write, 'filtered per container before the write');
+  assert.ok(!/writeContainerEnvironment\(containerName, platformEnv\)/.test(locked), 'never the unfiltered keys');
   // The domain keys are written with the restart mark in one PATCH; an env file change marks too; each container's
   // restart (or, for a stopped app, its being stopped) clears it.
   assert.match(source, /config: \{ \.\.\.updates, \[ENV_RESTART_PENDING\]: '1' \} \}/);

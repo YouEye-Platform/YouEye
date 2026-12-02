@@ -13,6 +13,7 @@ import { setDomainDNS } from '@/lib/apps/pihole-api';
 import { settingsService } from '@/lib/settings';
 import { getByoDnsProviderConfig } from '@/lib/dns-providers/config';
 import { getPlatformContext } from '@/lib/market/platform-env';
+import { who } from "@/lib/log";
 
 /**
  * GET /api/domain - Get the currently configured domain
@@ -45,7 +46,7 @@ export async function GET() {
 
     const caddyDomain = await getConfiguredDomain();
 
-    // Server display name (e.g. "Byka") — used for plain-language access labels like
+    // Server display name (e.g. "Home") — used for plain-language access labels like
     // "Only <server> users". Canonical, cached source.
     let siteName = 'YouEye';
     try {
@@ -135,7 +136,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    console.log(`[Domain] Setting domain to: ${domain} by ${session.username}`);
+    console.log(`[Domain] Setting domain to: ${domain} by ${who(session.username)}`);
     
     // Get old domain before changing (for DNS cleanup)
     let oldDomain: string | undefined;

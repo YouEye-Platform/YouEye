@@ -51,7 +51,7 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
   const [error, setError] = useState('');
   const [recovery, setRecovery] = useState<'resume' | 'finalize' | null>(null);
   const retainedSelection = useRef<SetupRestoreSelection | null>(null);
-  // What the render shows of the two refs, set with them (React reads no ref during render, YE-205).
+  // What the render shows of the two refs, set with them (React reads no ref during render).
   const [retainedChoice, setRetainedChoice] = useState<SetupRestoreSelection | null>(null);
   const [checking, setChecking] = useState(false);
   const hasCompleted = useRef(false);

@@ -29,8 +29,8 @@ export const isReleaseChannel = (value: unknown): value is ReleaseChannelName =>
   typeof value === 'string' && (RELEASE_CHANNELS as readonly string[]).includes(value);
 
 /**
- * The products this reader takes from an index: the System and Pointer. Native apps are Market apps since 0.6.20
- * (YE-142); their entries, frozen for boxes up to 0.6.19, are skipped like any other product.
+ * The products this reader takes from an index: the System and Pointer. Native apps are Market apps since 0.6.20;
+ * their entries, frozen for boxes up to 0.6.19, are skipped like any other product.
  */
 export const INDEX_PRODUCTS = ['youeye', 'pointer'] as const;
 

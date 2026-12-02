@@ -31,14 +31,14 @@ function load(file, mocks) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
     fileName: file,
   }).outputText;
-  const module = { exports: {} };
+  const mod = { exports: {} };
   new Function('require', 'exports', 'module', output)((name) => {
     if (name in mocks) return mocks[name];
     if (/^(node:)?(fs|path)$/.test(name)) return nodeRequire(name);
     return new Proxy({}, { get: (_target, property) => property === '__esModule' ? true
       : () => { throw new Error(`Unexpected use of ${name}.${String(property)} in ${file}`); } });
-  }, module.exports, module);
-  return module.exports;
+  }, mod.exports, mod);
+  return mod.exports;
 }
 
 function issue(id, title, severity = 'critical') {
@@ -116,7 +116,7 @@ test('the System release parts and Incus have no app update: refused before any 
   assert.deepEqual(route.statuses, []);
 });
 
-test('the install gates ignore only YouEye AI being down (YE-219)', () => {
+test('the install gates ignore only YouEye AI being down', () => {
   const route = fs.readFileSync(path.join(root, 'src/app/api/market/install/route.ts'), 'utf8');
   assert.match(route, /hasOpenCriticalIssue\([^;]*INSTALL_GATE_IGNORED_ISSUES\)/);
   const network = fs.readFileSync(path.join(root, 'src/lib/incus/app-network.ts'), 'utf8');
@@ -132,7 +132,7 @@ test('the install gates ignore only YouEye AI being down (YE-219)', () => {
   assert.ok(engine.indexOf('await preflightManagedAISelection(manifest, config);') < engine.indexOf('await preflightAppNetwork(appId'));
 });
 
-test('an AI app adopting retained data while YouEye AI is down is refused before anything is created (YE-223 nit, YE-219)', () => {
+test('an AI app adopting retained data while YouEye AI is down is refused before anything is created', () => {
   const engine = fs.readFileSync(path.join(root, 'src/lib/market/engine.ts'), 'utf8');
   const install = engine.slice(engine.indexOf('export async function installApp('));
   const prepare = install.indexOf('restoreOptions = await prepareRetainedAdoption(manifest, config);');

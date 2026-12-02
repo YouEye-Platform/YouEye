@@ -1,5 +1,5 @@
 /**
- * /embed/notifications — Plan 5 Item 2 (Plan A).
+ * /embed/notifications.
  *
  * The UI-served notification panel (UI origin). Platform hosts mount this as a
  * fullscreen transparent iframe instead of fetching notifications themselves.

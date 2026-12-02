@@ -19,8 +19,7 @@ function panel(steps: Step[], transaction: Partial<NonNullable<CoreUpdateStatus[
   const messages = JSON.parse(readFileSync(new URL(`../messages/${locale}.json`, import.meta.url), "utf8"));
   const html = renderToStaticMarkup(createElement(NextIntlClientProvider, {
     locale, messages, timeZone: "UTC", now: new Date("2026-01-01T00:00:00Z"),
-    children: createElement(CoreSystemUpdate, { initial: status }),
-  }));
+  }, createElement(CoreSystemUpdate, { initial: status })));
   assert.doesNotMatch(html, /MISSING_MESSAGE|interface\.m[0-9a-f]{12}/);
   return html;
 }
@@ -194,7 +193,7 @@ test("a System update action waits longer for Spine than Spine waits for a gap i
   assert.match(client, /core-update\/\$\{action\}`, 'POST', \{ \.\.\.request \}, CORE_UPDATE_ACTION_TIMEOUT_MS\)/);
 });
 
-// YE-152: the restart button read "Restart and install0.6.18-alpha.1"; the version is now a placeholder in one message.
+// The restart button read "Restart and install0.6.18-alpha.1"; the version is now a placeholder in one message.
 const restartGraph = (): Step[] => ["verify-members", "stage-host", "checkpoint", "activate-host", "host-health"]
   .map(name => ({ name, state: ["verify-members", "stage-host"].includes(name) ? "succeeded" : "pending" }));
 for (const [locale, label] of [

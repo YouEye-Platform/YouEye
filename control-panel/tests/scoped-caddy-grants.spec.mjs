@@ -19,8 +19,11 @@ test('scoped app-token proxy routes deny unapproved app-token fallthrough', () =
   assert.match(caddy, /SCOPED_APP_GRANT_DENY_ROUTE_ID = 'app-grant-token-deny'/);
   assert.match(caddy, /header:\s*\{\s*'X-Youeye-App-Token': \['\*'\]/);
   assert.match(caddy, /handler: 'static_response'/);
-  // The caller's app token is the grant's match key only; Caddy deletes it before the target app.
-  assert.match(caddy, /headers: \{ request: \{ delete: \['X-Youeye-App-Token'\] \} \}/);
+  // The caller's app token is the grant's match key only; Caddy deletes it, and every service-auth header the caller
+  // could make up, before the target app. The :443 header strip leaves the app token alone, so the grants
+  // can run behind it (leadingRouteRank: strip, ping, grants, deny).
+  assert.match(caddy, /SCOPED_APP_GRANT_DELETED_HEADERS = \['X-Youeye-App-Token', \.\.\.STRIPPED_REQUEST_HEADERS\]/);
+  assert.match(caddy, /headers: \{ request: \{ delete: \[\.\.\.SCOPED_APP_GRANT_DELETED_HEADERS\] \} \}/);
   assert.match(caddy, /status_code: 403/);
   assert.match(caddy, /terminal: true/);
   assert.match(caddy, /server\.routes = upsertScopedAppGrantDenyRoute\(server\.routes\)/);
@@ -28,7 +31,9 @@ test('scoped app-token proxy routes deny unapproved app-token fallthrough', () =
   assert.match(caddy, /methods\?: string\[\]/);
   assert.match(caddy, /method: route\.methods\?\.length \? route\.methods : \['GET'\]/);
 
-  const grantInsertIndex = caddy.indexOf('server.routes.splice(stripIndex, 0, grantRoute)');
+  assert.doesNotMatch(caddy.slice(caddy.indexOf('const stripRoute: CaddyRoute'), caddy.indexOf('routes.unshift(stripRoute)')), /X-Youeye-App-Token/);
+  assert.match(caddy, /return withLeadingRoutesFirst\(\[\.\.\.filtered, denyRoute\]\);/);
+  const grantInsertIndex = caddy.indexOf('server.routes.unshift(grantRoute)');
   const denyInsertIndex = caddy.indexOf('server.routes = upsertScopedAppGrantDenyRoute(server.routes)');
   const setConfigIndex = caddy.indexOf('await setConfig(cfg);', denyInsertIndex);
   assert.ok(grantInsertIndex > -1);

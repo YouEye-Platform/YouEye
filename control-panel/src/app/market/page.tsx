@@ -6,7 +6,10 @@ import Link from 'next/link';
 import { AlertCircle, Download, Loader2, Search, Store, X } from 'lucide-react';
 import type { MarketApp, AppStatusInfo, MarketCategory, MarketCuration, MarketBundle } from '@/lib/market/types';
 import { Button } from '@/components/ui/button';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { AppCard, MarketIcon, categoryLookup, lucideByName } from '@/components/market/market-parts';
+import { bundleProblems, type BundleProblem } from '@/components/market/bundle-outcome';
+import { byPopularity } from '@/lib/market/popularity-view';
 
 /**
  * The Market: finding and installing apps. What an installed app does on this server (its health, updates, access
@@ -19,6 +22,7 @@ import { AppCard, MarketIcon, categoryLookup, lucideByName } from '@/components/
 export default function MarketPage() {
   const translateInterface = useInterfaceTranslations("interface");
   const market = useInterfaceTranslations("marketStore");
+  const common = useInterfaceTranslations("common");
 
   const [apps, setApps] = useState<MarketApp[]>([]);
   const [categoryDefs, setCategoryDefs] = useState<MarketCategory[]>([]);
@@ -26,6 +30,15 @@ export default function MarketPage() {
   const [bundles, setBundles] = useState<MarketBundle[]>([]);
   const [installingBundle, setInstallingBundle] = useState<string | null>(null);
   const [bundleMsg, setBundleMsg] = useState<string>('');
+  // What the last bundle install left undone (a member, a connection, a connection whose setup failed): kept
+  // beside that bundle until the next install, never replaced by "Done — wired and ready."
+  const [bundleOutcome, setBundleOutcome] = useState<{ bundleId: string; problems: BundleProblem[] } | null>(null);
+  // A bundle whose members kept data from an earlier install: the single install's adoption question, per member,
+  // answered before the bundle installs.
+  const [bundleAdoption, setBundleAdoption] = useState<{
+    bundleId: string; sourceId?: string; adopt: string[];
+    members: { id: string; name: string; version?: string; canAdopt: boolean }[];
+  } | null>(null);
   const [statuses, setStatuses] = useState<Record<string, AppStatusInfo>>({});
   const [sourceCount, setSourceCount] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -78,12 +91,17 @@ export default function MarketPage() {
   }, []);
 
   // Install and wire a bundle: POST and read the progress stream, showing the latest message.
-  const handleInstallBundle = useCallback(async (bundleId: string, sourceId?: string) => {
+  const handleInstallBundle = useCallback(async (bundleId: string, sourceId?: string, adoptRetainedData: string[] = []) => {
+    setBundleAdoption(null);
+    setBundleOutcome(null);
     setInstallingBundle(bundleId);
     setBundleMsg(translateInterface("m530bcc355f0a"));
+    let problems: BundleProblem[] = [];
     try {
       const query = sourceId ? `?source=${encodeURIComponent(sourceId)}` : '';
-      const res = await fetch(`/api/market/bundles/${bundleId}/install${query}`, { method: 'POST' });
+      const res = await fetch(`/api/market/bundles/${bundleId}/install${query}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ adoptRetainedData }),
+      });
       if (!res.ok || !res.body) {
         const data = await res.json().catch(() => ({}));
         throw new Error(typeof data.error === 'string' ? data.error : `HTTP ${res.status}`);
@@ -102,14 +120,21 @@ export default function MarketPage() {
           if (!line) continue;
           try {
             const evt = JSON.parse(line);
-            if (evt.message && evt.message !== 'done') setBundleMsg(evt.message);
+            // The final event carries the result: what it left undone stays on screen.
+            if (evt.detail && /^done/.test(evt.message ?? '')) problems = bundleProblems(evt.detail);
+            if (evt.message && !/^done/.test(evt.message)) setBundleMsg(evt.message);
             if (evt.status === 'error') setBundleMsg(evt.message || translateInterface("m33b4717bdc2f"));
           } catch {
             /* a partial frame */
           }
         }
       }
-      setBundleMsg(translateInterface("m256c43047177"));
+      if (problems.length > 0) {
+        setBundleOutcome({ bundleId, problems });
+        setBundleMsg(translateInterface("md5afe78ac488"));
+      } else {
+        setBundleMsg(translateInterface("m256c43047177"));
+      }
       await Promise.all([fetchStatuses(), fetchCatalog()]);
     } catch (err) {
       setBundleMsg(`${translateInterface("m33b4717bdc2f")}: ${err instanceof Error ? err.message : String(err)}`);
@@ -117,6 +142,26 @@ export default function MarketPage() {
       setTimeout(() => setInstallingBundle(null), 2500);
     }
   }, [fetchStatuses, fetchCatalog, translateInterface]);
+
+  // Before a bundle installs: a member removed with its data kept asks the single install's adoption question.
+  const startBundleInstall = useCallback(async (bundle: MarketBundle, memberApps: MarketApp[]) => {
+    setInstallingBundle(bundle.id);
+    const retained = await Promise.all(bundle.members.map(async (id) => {
+      try {
+        const response = await fetch(`/api/market/app/${encodeURIComponent(id)}/retained`);
+        if (!response.ok) return { id, retained: true, canAdopt: false };
+        const data = await response.json();
+        return { id, retained: data.retained === true, canAdopt: data.canAdopt === true, version: data.version as string | undefined };
+      } catch {
+        return { id, retained: true, canAdopt: false };
+      }
+    }));
+    const members = retained.filter((member) => member.retained).map((member) => ({ ...member,
+      name: memberApps.find((app) => app.id === member.id)?.name ?? member.id }));
+    if (members.length === 0) return handleInstallBundle(bundle.id, bundle.sourceId);
+    setInstallingBundle(null);
+    setBundleAdoption({ bundleId: bundle.id, sourceId: bundle.sourceId, adopt: [], members });
+  }, [handleInstallBundle]);
 
   useEffect(() => {
     setLoading(true);
@@ -180,10 +225,12 @@ export default function MarketPage() {
     .sort((a, b) => categories.order(a) - categories.order(b) || a.localeCompare(b));
 
   const browsing = !!query || category !== 'all';
+  // A category, and every app without a search, in the market's popularity order (apps without a score after the
+  // others, by name); search results by name.
   const listed = (category === 'added' ? added : unique)
     .filter(matches)
     .filter((app) => category === 'all' || category === 'added' || (app.category || 'other') === category)
-    .sort((a, b) => a.name.localeCompare(b.name));
+    .sort(query ? (a, b) => a.name.localeCompare(b.name) : byPopularity);
 
   // Curation (only decoration: without it the plain shelves show). The catalog's own picks lead the page: the apps
   // built for YouEye, then its collections. The first non-empty one is shown large. Nothing is "featured" unless the
@@ -195,8 +242,9 @@ export default function MarketPage() {
     ...(curation?.collections ?? []).map((c) => ({ id: c.id, label: c.label, hint: undefined as string | undefined, apps: byId(c.apps) })),
   ].filter((pick) => pick.apps.length > 0);
   const bundleCards = bundles.map((b) => ({ ...b, memberApps: byId(b.members) })).filter((b) => b.memberApps.length > 0);
+  const appName = (id: string) => apps.find((app) => app.id === id)?.name || id;
   const shelves = usedCategories
-    .map((id) => ({ id, apps: unique.filter((app) => (app.category || 'other') === id).sort((a, b) => a.name.localeCompare(b.name)) }))
+    .map((id) => ({ id, apps: unique.filter((app) => (app.category || 'other') === id).sort(byPopularity) }))
     .filter((shelf) => shelf.apps.length > 0);
   const card = (app: MarketApp, size?: 'large') => (
     <AppCard key={`${app.id}-${app.sourceId ?? ''}`} app={app} installed={isInstalled(app)} tile={categories.tile(app.category)} size={size} />
@@ -303,12 +351,64 @@ export default function MarketPage() {
                         <span className="settings-item-label">{b.name}</span>
                         <span className="settings-item-hint">{busy && bundleMsg ? bundleMsg : (b.setupSummary || b.description)}</span>
                       </span>
-                      <Button className="rounded-full" onClick={() => handleInstallBundle(b.id, b.sourceId)}
-                        disabled={installingBundle !== null || b.sourceNotAccepted === true}
+                      <Button className="rounded-full" onClick={() => startBundleInstall(b, b.memberApps)}
+                        disabled={installingBundle !== null || bundleAdoption !== null || b.sourceNotAccepted === true}
                         title={b.sourceNotAccepted ? translateInterface("m8ba391628be0") : undefined}>
                         {busy ? <Loader2 className="animate-spin" /> : <Download />}
                         {busy ? translateInterface("m530bcc355f0a") : translateInterface("me860b43c8a66")}
                       </Button>
+                      {bundleOutcome?.bundleId === b.id && (
+                        <Alert variant="destructive" className="basis-full" role="status">
+                          <AlertTitle>{translateInterface("md5afe78ac488")}</AlertTitle>
+                          <AlertDescription>
+                            <ul className="space-y-2">
+                              {bundleOutcome.problems.map((problem, index) => (
+                                <li key={index} className="[overflow-wrap:anywhere]">
+                                  {problem.kind === "member"
+                                    ? translateInterface("mb86b1d2cc7fc", { app: appName(problem.app), error: problem.error })
+                                    : problem.kind === "setup-failed"
+                                    ? <>
+                                        {problem.reason
+                                          ? translateInterface("md8a9501945c8", { from: appName(problem.from), to: appName(problem.to), reason: problem.reason })
+                                          : translateInterface("m504894c7fa38", { from: appName(problem.from), to: appName(problem.to) })}
+                                        <span className="block text-muted-foreground">{translateInterface("m354f56c0e57a", { from: appName(problem.from) })}</span>
+                                      </>
+                                    : translateInterface("mf48e11a365e5", { from: appName(problem.from), to: appName(problem.to) })}
+                                </li>
+                              ))}
+                            </ul>
+                          </AlertDescription>
+                        </Alert>
+                      )}
+                      {bundleAdoption?.bundleId === b.id && (
+                        <Alert className="basis-full">
+                          <AlertTitle>{translateInterface("m9d7821eaa7d7")}</AlertTitle>
+                          <AlertDescription className="space-y-3">
+                            {bundleAdoption.members.map((member) => (
+                              <div key={member.id}>
+                                <p className="font-medium text-foreground">{member.name}</p>
+                                <p>{translateInterface("m502211a79754", { version: member.version || translateInterface("ma191bf55dd89") })}</p>
+                                {member.canAdopt ? (
+                                  <label className="mt-2 flex items-center gap-2">
+                                    <input type="checkbox" checked={bundleAdoption.adopt.includes(member.id)}
+                                      onChange={(event) => setBundleAdoption({ ...bundleAdoption, adopt: event.target.checked
+                                        ? [...bundleAdoption.adopt, member.id]
+                                        : bundleAdoption.adopt.filter((id) => id !== member.id) })} />
+                                    {translateInterface("mc6c504da789d")}</label>
+                                ) : <p className="mt-2">{translateInterface("mb6d7676c3f6f")}</p>}
+                              </div>
+                            ))}
+                            <div className="flex gap-2">
+                              <Button className="rounded-full"
+                                disabled={bundleAdoption.members.some((member) => !member.canAdopt || !bundleAdoption.adopt.includes(member.id))}
+                                onClick={() => handleInstallBundle(b.id, bundleAdoption.sourceId, bundleAdoption.adopt)}>
+                                <Download />{translateInterface("me860b43c8a66")}
+                              </Button>
+                              <Button variant="outline" className="rounded-full" onClick={() => setBundleAdoption(null)}>{common("cancel")}</Button>
+                            </div>
+                          </AlertDescription>
+                        </Alert>
+                      )}
                     </li>
                   );
                 })}

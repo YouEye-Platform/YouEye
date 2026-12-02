@@ -17,8 +17,8 @@ export const dynamic = 'force-dynamic';
 
 // Wrong codes are sign-in failures for the owner (`sign-in-limit.ts`, scope `owner-reset`): 10 per client address in
 // 15 minutes lock that address, and every source is slowed down, also loopback and unknown peers, which are never
-// locked. The client address is the TCP peer, Caddy's X-Forwarded-For only from Caddy (YE-136). The per-code limit is
-// Spine's (10 wrong codes pause the code for 15 minutes, `consoleaccess/reset.go`; YE-159).
+// locked. The client address is the TCP peer, Caddy's X-Forwarded-For only from Caddy. The per-code limit is
+// Spine's (10 wrong codes pause the code for 15 minutes, `consoleaccess/reset.go`).
 const OWNER = 'owner';
 
 /** A browser form on this host; refuses cross-site posts. */

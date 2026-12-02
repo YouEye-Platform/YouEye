@@ -194,7 +194,7 @@ export function applySetupHttpServer(config: CaddyConfig, controlDial: string): 
 }
 
 /**
- * How Caddy proxies to the Control Panel's container (YE-138). A Control Panel restart (the one setup asks for to
+ * How Caddy proxies to the Control Panel's container. A Control Panel restart (the one setup asks for to
  * load its sign-in settings, a URL change, a restore, an update) leaves its port closed for a moment, about 0.3 s
  * on a test box: Caddy answered every request in that moment with 502. With `try_duration` Caddy keeps dialling,
  * every `try_interval`, for up to that long, and the request reaches the new process instead. Caddy retries a

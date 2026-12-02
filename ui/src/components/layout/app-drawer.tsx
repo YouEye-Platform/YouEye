@@ -5,7 +5,7 @@
 
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 /**
- * App Drawer — Plan 5 (two cooperating surfaces; Slice 2.5 live reorder).
+ * App Drawer.
  *
  * The QUICK drawer: the user's PINNED apps (`pinned` === the old `visible`).
  * A search box finds ANY app and opens it. Edit mode manages pins ("Add app" →
@@ -209,7 +209,6 @@ export function AppDrawer({
   const handleAppClick = (app: DrawerApp) => {
     if (editMode || !app.url) return;
     if (app.status === "stopped") return;
-    try { navigator.sendBeacon("/api/v1/telemetry/record", JSON.stringify({ events: [{ type: "app_launch", key: app.id || app.name }] })); } catch { /* best-effort */ }
     go(app.url);
     setOpen(false);
   };

@@ -977,7 +977,7 @@ function summary(address: string, pointer: MarketPointer, index: MarketIndex): M
     ...(pointer.commit ? { commit: pointer.commit } : {}),
     sequence: pointer.sequence, sequence_date: sequenceDate(pointer.sequence),
     apps: index.apps.length, apps_with_setup: index.apps.filter((entry) => entry.runs_setup).length,
-    // Native apps are Market apps of kind `native` (YE-142): any market may offer them, and `apps` counts them too.
+    // Native apps are Market apps of kind `native`: any market may offer them, and `apps` counts them too.
     native: index.apps.filter((entry) => entry.kind === 'native').length, bundles: index.bundles.length,
   };
 }

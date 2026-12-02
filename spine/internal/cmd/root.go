@@ -56,6 +56,11 @@ users, proxy routes, and provides an API for system integration.`,
 
 		// Initialize structured logging based on config
 		logging.Init(cfg.Logging.Level, cfg.Logging.Format)
+		// A command a unit runs (first deployment, a core update step, the API) is one operation: its lines and
+		// its final error carry op=<command>-<id>.
+		if logging.UnderJournal() && logging.ProcessOp() == "" {
+			logging.SetProcessOp(logging.NewOpID(cmd.Name()))
+		}
 
 		// Initialize Control Panel client (lazy — commands that need it call requireCP())
 		controlClient = controlapi.NewClient()
@@ -201,7 +206,7 @@ var statusCmd = &cobra.Command{
 	},
 }
 
-// logsCmd shows service logs
+// logsCmd shows service logs (logs_cmd.go)
 var logsCmd = &cobra.Command{
 	Use:   "logs [component]",
 	Short: "View logs (spine, control, ui, or app name)",
@@ -209,34 +214,20 @@ var logsCmd = &cobra.Command{
   youeye logs           Spine service logs
   youeye logs control   Control Panel logs
   youeye logs ui        UI logs
-  youeye logs <app>     App container logs`,
+  youeye logs <app>     App container logs: the journal of a native app, the console output of an OCI app;
+                        for an app with sidecars, its main container
+  youeye logs <app> --sidecar <name>   one of the app's sidecars (an unknown name lists them)
+  youeye logs <app> --all              every container of the app`,
 	Args: cobra.MaximumNArgs(1),
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		component := "spine"
 		if len(args) > 0 {
 			component = args[0]
 		}
-
-		switch component {
-		case "spine", "youeye":
-			execCommand("journalctl", "-u", "youeye", "-n", "100", "--no-pager")
-		case "control", "control-panel", "cp":
-			execCommand("incus", "exec", "youeye-control", "--", "journalctl", "-u", "youeye-control", "-n", "100", "--no-pager")
-		case "ui":
-			execCommand("incus", "exec", "youeye-ui", "--", "journalctl", "-u", "youeye-ui", "-n", "100", "--no-pager")
-		default:
-			c := exec.Command("incus", "exec", component, "--", "journalctl", "-n", "100", "--no-pager")
-			c.Stdout = os.Stdout
-			c.Stderr = os.Stderr
-			if err := c.Run(); err != nil {
-				c2 := exec.Command("incus", "exec", "app-"+component, "--", "journalctl", "-n", "100", "--no-pager")
-				c2.Stdout = os.Stdout
-				c2.Stderr = os.Stderr
-				if err2 := c2.Run(); err2 != nil {
-					fmt.Fprintf(os.Stderr, "Could not find container '%s' or 'app-%s'\n", component, component)
-				}
-			}
+		if (logsSidecar != "" || logsAll) && len(args) == 0 {
+			return fmt.Errorf("--sidecar and --all need an app name")
 		}
+		return runLogsOf(os.Stdout, component, logsSidecar, logsAll, logsLines)
 	},
 }
 

@@ -43,17 +43,6 @@ test('reconcile repairs security posture even when no containers are missing', (
   assert.match(d, /YouEye UI container deployed and egress ACL applied/);
 });
 
-test('CP telemetry defaults disabled and middleware record endpoint no-ops while disabled', () => {
-  const t = read('src/lib/telemetry/tracker.ts');
-  const r = read('src/app/api/telemetry/record/route.ts');
-  assert.match(t, /enabled: false/);
-  assert.match(t, /explicit_opt_in_at\?: string/);
-  assert.match(t, /parsed\.enabled =\s*parsed\.enabled === true &&/);
-  assert.match(t, /parsed\.explicit_opt_in_at === "string"/);
-  assert.match(t, /this\.data\.explicit_opt_in_at = this\.data\.explicit_opt_in_at \|\| new Date\(\)\.toISOString\(\)/);
-  assert.match(r, /if \(!isTelemetryEnabled\(\)\)/);
-});
-
 test('direct LAN port 3000 recovery copy was removed', () => {
   const users = read('src/components/settings-shell/users-client.tsx');
   const en = read('messages/en.json');

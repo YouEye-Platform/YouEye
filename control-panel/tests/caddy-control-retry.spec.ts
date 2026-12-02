@@ -1,5 +1,5 @@
 /**
- * YE-138: a Control Panel restart (the one setup asks for, a URL change, a restore, an update) closed its port for a
+ * A Control Panel restart (the one setup asks for, a URL change, a restore, an update) closed its port for a
  * moment and Caddy answered 502. Every route to the Control Panel's container now retries a refused upstream
  * (`applyControlPanelRetry` in `servers.ts`), on every write (`setConfig`) and at every start (managed-route
  * reconcile, `caddy-managed-reconciliation.spec.ts`).
@@ -26,7 +26,7 @@ const CONTROL_IP = '10.45.18.16';
 const RETRY = { try_duration: '10s', try_interval: '250ms' };
 const proxy = (...dials: string[]) => ({ handler: 'reverse_proxy', upstreams: dials.map((dial) => ({ dial })) });
 
-/** A box's config before YE-138: Control Panel routes by address and by name, YouEye ID, apps, Pointer. */
+/** A box's config before 0.6.18: Control Panel routes by address and by name, YouEye ID, apps, Pointer. */
 function config(): CaddyConfig {
   return {
     admin: { listen: '10.45.18.13:2019', enforce_origin: false },

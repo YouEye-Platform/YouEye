@@ -1,9 +1,7 @@
 /**
  * Next.js Instrumentation — YouEye UI
  *
- * Process-start runtime configuration + telemetry tracker init.
- * The tracker persists route usage data to disk for dead code detection
- * (temporary — will be removed after beta period).
+ * Process-start runtime configuration.
  */
 
 export async function register() {
@@ -17,6 +15,10 @@ export async function register() {
     // and matches the earlier Weather app runtime fix.
     const net = await import("net");
     net.setDefaultAutoSelectFamilyAttemptTimeout(2000);
+
+    // Journal levels and short error lines for every console line.
+    const { installConsoleLevels } = await import("@/lib/log-levels");
+    installConsoleLevels();
 
     // Fresh managed installations finish the durable UI schema attempt before
     // native first-boot health opens setup. Updates keep their explicit action.
@@ -37,7 +39,7 @@ export async function register() {
       }
     }
 
-    // Import tracker to initialize it (starts flush interval)
-    await import("@/lib/telemetry/tracker");
+    // Local usage statistics were retired for the diagnostics report: their file goes on the first start.
+    await import("fs/promises").then((fs) => fs.rm("/opt/youeye-ui-data/telemetry.json", { force: true })).catch(() => undefined);
   }
 }

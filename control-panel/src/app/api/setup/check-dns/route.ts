@@ -4,12 +4,18 @@
  * GET /api/setup/check-dns — Server-side check that Pi-Hole has the
  * wildcard DNS configured for the platform domain. Supplementary signal
  * alongside the client-side timing heuristic in SetupDnsExplainer.
+ *
+ * On the setup surface only before setup completes; anywhere else an admin session (`setupProbeRefusal`).
  */
 
+import { type NextRequest } from 'next/server';
 import { incusDownloadFile } from '@/lib/incus/server';
 import { settingsService } from '@/lib/settings';
+import { setupProbeRefusal } from '@/lib/auth/setup-probe';
 
-export async function GET() {
+export async function GET(request: NextRequest) {
+  const refused = await setupProbeRefusal(request, { afterSetup: false });
+  if (refused) return refused;
   try {
     const config = await settingsService.getRaw();
     const domain = config.domain;

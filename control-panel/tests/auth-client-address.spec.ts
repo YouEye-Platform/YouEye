@@ -1,5 +1,5 @@
 /**
- * YE-136: attempt limits key on the real client: the TCP peer (set by the launcher), and Caddy's X-Forwarded-For only
+ * Attempt limits key on the real client: the TCP peer (set by the launcher), and Caddy's X-Forwarded-For only
  * when the peer is Caddy. An app behind its doorway can write any header; it can neither dodge nor reset a limit.
  */
 import assert from 'node:assert/strict';
@@ -35,7 +35,7 @@ const ROLES: PeerRoles = peerRolesFrom(
   [
     { managed: true, config: { 'ipv4.address': `${HOST}/24`, 'ipv6.address': 'fd42:1::1/64' } },
     { managed: true, config: { 'ipv4.address': '10.76.0.1/27' } },
-    { managed: false, config: { 'ipv4.address': '192.168.31.243/24' } },
+    { managed: false, config: { 'ipv4.address': '192.168.10.243/24' } },
   ],
 );
 const root = process.env.CONTROL_PANEL_ROOT ?? process.cwd();
@@ -51,9 +51,9 @@ beforeEach(() => {
 afterEach(() => mock.timers.reset());
 
 test('through Caddy the client is the X-Forwarded-For entry Caddy wrote', () => {
-  assert.equal(clientAddressFrom(request(CADDY, { 'x-forwarded-for': '192.168.31.192' }), ROLES), '192.168.31.192');
-  assert.equal(clientAddressFrom(request(`::ffff:${CADDY}`, { 'x-forwarded-for': '192.168.31.192' }), ROLES), '192.168.31.192');
-  assert.equal(clientAddressFrom(request(CADDY, { 'x-forwarded-for': '6.6.6.6, 192.168.31.192' }), ROLES), '192.168.31.192',
+  assert.equal(clientAddressFrom(request(CADDY, { 'x-forwarded-for': '192.168.10.192' }), ROLES), '192.168.10.192');
+  assert.equal(clientAddressFrom(request(`::ffff:${CADDY}`, { 'x-forwarded-for': '192.168.10.192' }), ROLES), '192.168.10.192');
+  assert.equal(clientAddressFrom(request(CADDY, { 'x-forwarded-for': '6.6.6.6, 192.168.10.192' }), ROLES), '192.168.10.192',
     'only the last entry, the one Caddy added');
   assert.equal(clientAddressFrom(request(CADDY, { 'x-forwarded-for': 'FE80::1' }), ROLES), 'fe80::1');
   // Before 0.6.17's proxy devices every client reaches Caddy as 127.0.0.1: no address limit, nobody locked out.
@@ -75,7 +75,7 @@ test('any other peer is the client itself; its X-Forwarded-For and X-Real-IP are
 test('peer roles come from Incus: Caddy\'s live addresses, the host\'s bridge addresses', async () => {
   assert.deepEqual([...ROLES.caddy].sort(), [CADDY, 'fd42:1::13']);
   assert.deepEqual([...ROLES.shared].sort(), ['10.76.0.1', HOST, 'fd42:1::1']);
-  assert.equal(clientAddressFrom(request('fd42:1::13', { 'x-forwarded-for': '192.168.31.50' }), ROLES), '192.168.31.50');
+  assert.equal(clientAddressFrom(request('fd42:1::13', { 'x-forwarded-for': '192.168.10.50' }), ROLES), '192.168.10.50');
 
   const paths: string[] = [];
   const get = async <T>(path: string) => {
@@ -95,12 +95,12 @@ test('peer roles come from Incus: Caddy\'s live addresses, the host\'s bridge ad
   assert.equal(await loadPeerRoles(async <T>(path: string) => ({ type: path.includes('state') ? 'error' : 'sync', metadata: [] as T })), null);
   assert.equal(await loadPeerRoles(async <T>() => ({ type: 'sync', metadata: { network: { eth0: { addresses: [] } } } as T })), null);
   for (const peer of [CADDY, '10.76.0.2', HOST]) {
-    assert.equal(clientAddressFrom(request(peer, { 'x-forwarded-for': '192.168.31.50' }), null), null, peer);
+    assert.equal(clientAddressFrom(request(peer, { 'x-forwarded-for': '192.168.10.50' }), null), null, peer);
   }
 });
 
 test('the host\'s bridge address (every NATing app, the UI) is no client: one app cannot lock out the others', () => {
-  assert.equal(clientAddressFrom(request(HOST, { 'x-forwarded-for': '192.168.31.50' }), ROLES), null);
+  assert.equal(clientAddressFrom(request(HOST, { 'x-forwarded-for': '192.168.10.50' }), ROLES), null);
   assert.equal(clientAddressFrom(request('fd42:1::1'), ROLES), null);
   assert.equal(clientAddressFrom(request('10.76.0.1'), ROLES), null, 'an app bridge gateway too');
   // A NATing app fails 100 times across usernames through the doorway; another NATing app can still sign in.
@@ -109,7 +109,7 @@ test('the host\'s bridge address (every NATing app, the UI) is no client: one ap
     assert.equal(attempt.allowed, true, `attempt ${i + 1}`);
   }
   assert.equal(beginSignInAttempt('alice', clientAddressFrom(request(HOST), ROLES)).allowed, true);
-  // The per-username slow-down still holds there (YE-149), whatever X-Forwarded-For the app sends, and never locks.
+  // The per-username slow-down still holds there, whatever X-Forwarded-For the app sends, and never locks.
   for (let i = 0; i < 30; i++) {
     const attempt = beginSignInAttempt('owner', clientAddressFrom(request(HOST, { 'x-forwarded-for': `203.0.113.${i}` }), ROLES));
     if (!attempt.allowed) {
@@ -127,7 +127,7 @@ test('the host\'s bridge address (every NATing app, the UI) is no client: one ap
   }
   assert.equal(fromApp('198.51.100.250').refusal, 'wait');
   // A browser through Caddy is another source: the owner's right password works at once.
-  const browser = beginSignInAttempt('owner', clientAddressFrom(request(CADDY, { 'x-forwarded-for': '192.168.31.50' }), ROLES));
+  const browser = beginSignInAttempt('owner', clientAddressFrom(request(CADDY, { 'x-forwarded-for': '192.168.10.50' }), ROLES));
   assert.equal(browser.allowed, true);
 });
 
@@ -146,8 +146,8 @@ test('loopback and no peer are no client address; local callers are never limite
 
 test('a forged x-youeye-peer is not a peer: the launcher replaces it (node-runtime.spec.mjs); here only its value counts', () => {
   // Through Caddy the launcher writes Caddy's address; through the doorway the app's. A forged copy never reaches here.
-  const viaCaddy = new Headers({ [PEER_HEADER]: CADDY, 'x-forwarded-for': '192.168.31.192' });
-  assert.equal(clientAddressFrom(viaCaddy, ROLES), '192.168.31.192');
+  const viaCaddy = new Headers({ [PEER_HEADER]: CADDY, 'x-forwarded-for': '192.168.10.192' });
+  assert.equal(clientAddressFrom(viaCaddy, ROLES), '192.168.10.192');
   const viaDoorway = new Headers({ [PEER_HEADER]: '10.76.0.2', 'x-forwarded-for': CADDY });
   assert.equal(clientAddressFrom(viaDoorway, ROLES), '10.76.0.2');
 });
@@ -195,7 +195,7 @@ test("an app's forged X-Forwarded-For neither dodges nor resets YouEye ID's per-
   // Browsers through Caddy, and another app, are not affected.
   const browser = clientAddressFrom(request(CADDY, { 'x-forwarded-for': app }), ROLES);
   assert.equal(browser, app, 'a LAN client whose address happens to match');
-  assert.equal(beginSignInAttempt('owner', clientAddressFrom(request(CADDY, { 'x-forwarded-for': '192.168.31.192' }), ROLES)).allowed, true);
+  assert.equal(beginSignInAttempt('owner', clientAddressFrom(request(CADDY, { 'x-forwarded-for': '192.168.10.192' }), ROLES)).allowed, true);
   assert.equal(beginSignInAttempt('owner', clientAddressFrom(request('10.76.1.2'), ROLES)).allowed, true);
 });
 

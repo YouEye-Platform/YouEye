@@ -57,7 +57,7 @@ test('identity service mode skips platform background jobs', () => {
 test('version-checker and health-checker start only from instrumentation, not module import', () => {
   // The 0.5.4 gate missed these two: their import side effects started a
   // second checker inside youeye-id.service, and the pair raced the
-  // installed-apps.json atomic rename (ENOENT on .tmp, devvm1 2026-07-02).
+  // installed-apps.json atomic rename (ENOENT on .tmp, seen on a test box).
   for (const file of ['src/lib/market/version-checker.ts', 'src/lib/market/health-checker.ts']) {
     const src = read(file);
     assert.doesNotMatch(src, /\/\/ Auto-start when module is imported/, `${file} must not auto-start on import`);

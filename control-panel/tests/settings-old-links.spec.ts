@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-// Old Settings addresses keep working after the Settings redesign (YE-128): bookmarks, links in older docs and the
+// Old Settings addresses keep working after the Settings redesign: bookmarks, links in older docs and the
 // native apps' header config (`app_settings_url` = `/settings/apps/<id>?tab=app-settings`).
 const root = process.env.CONTROL_PANEL_ROOT || join(import.meta.dirname, '..');
 const read = (path: string) => readFileSync(join(root, path), 'utf8');
@@ -44,7 +44,7 @@ test('/settings/apps/<id>?tab=app-settings lands on the app\'s settings section'
   assert.match(client, /const requestedTab = searchParams\.get\("tab"\) as AppTab \| null;/);
   assert.match(client, /requestedTab && APP_TABS\.includes\(requestedTab\) \? TAB_SECTIONS\[requestedTab\] : null/);
   assert.match(client, /document\.getElementById\(target\)/);
-  // The settings section is the app's own settings page (YE-18 B4).
+  // The settings section is the app's own settings page.
   assert.match(client, /<AppSection id="settings" title=\{t\("appSettings"\)\}>\s*<AppSettingsEmbed app=\{drawerApp\} \/>/);
   // The section is a real anchor: AppSection renders its id.
   assert.match(read('src/components/settings-shell/app-section.tsx'), /id=\{id\}/);

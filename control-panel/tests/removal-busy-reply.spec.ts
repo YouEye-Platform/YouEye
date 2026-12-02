@@ -1,0 +1,91 @@
+/**
+ * A removal refused busy says, for a keep-data request, whether its keep was recorded
+ * before it waited; a delete-data request gets the plain busy answer. The real route runs here with the real reply
+ * text (lib/http/lifecycle-busy.ts) and a fake uninstaller that throws the busy error the locks throw.
+ */
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
+import ts from 'typescript';
+import { freeLifecycle } from './fixtures/free-lifecycle';
+import { removalBusyMessage } from '../src/lib/http/lifecycle-busy';
+
+const root = process.env.CONTROL_PANEL_ROOT || process.cwd();
+
+function route(keepRecorded: boolean | undefined, forced = false,
+  outcome: { uninstall?: () => unknown; scan?: () => unknown } = {}) {
+  const source = readFileSync(path.join(root, 'src/app/api/market/uninstall/route.ts'), 'utf8');
+  const exports: { POST?: (request: Request) => Promise<Response> } = {};
+  const busy = () => {
+    const error = Object.assign(new Error('Another operation on this app is in progress; try again in a moment'),
+      { name: 'AppLifecycleBusyError' });
+    if (keepRecorded !== undefined) (error as Error & { keepRecorded?: boolean }).keepRecorded = keepRecorded;
+    throw error;
+  };
+  const mocks: Record<string, unknown> = {
+    'next/server': { NextResponse: { json: Response.json } },
+    '@/lib/auth/rbac': { requireAdmin: async () => ({ session: { isAdmin: true } }) },
+    '@/lib/auth/session': { verifyCSRFToken: async () => true },
+    '@/lib/market/uninstaller': { uninstallApp: async () => (outcome.uninstall ?? busy)() },
+    '@/lib/market/reconciler': { cleanupAppByScan: async () => (outcome.scan ?? busy)() },
+    '@/lib/events/emitter': { emitEvent: () => {} },
+    '@/lib/market/update-admission': freeLifecycle,
+    '@/lib/market/install-tracker': { logOperationFailure: () => {} },
+    '@/lib/http/lifecycle-busy': {
+      isLifecycleBusy: (error: unknown) => error instanceof Error && error.name === 'AppLifecycleBusyError',
+      removalBusyMessage,
+    },
+    '@/lib/incus/app-network': { keepRecordedOf: (error: { keepRecorded?: boolean }) => error.keepRecorded },
+  };
+  vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText,
+    { exports, Response, require: (name: string) => {
+      if (name in mocks) return mocks[name];
+      throw new Error(`Unexpected import ${name}`);
+    } });
+  const body = { appId: 'fixture', keepData: keepRecorded !== undefined, ...(forced ? { force: true } : {}) };
+  return exports.POST!(new Request('https://control.example.test/api/market/uninstall', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': 'valid-fixture' }, body: JSON.stringify(body),
+  }));
+}
+
+test('a keep refused busy says it was recorded', async () => {
+  for (const forced of [false, true]) {
+    const response = await route(true, forced);
+    assert.equal(response.status, 409);
+    const body = await response.json();
+    assert.equal(body.code, 'operation_in_progress');
+    assert.equal(body.keepRecorded, true);
+    assert.equal(body.success, false);
+    assert.match(body.errors[0], /so this removal did not start\. Your choice to keep the data is recorded: a removal of this app that is already running keeps the data it has not deleted yet/);
+  }
+});
+
+test('a keep refused busy that could not be recorded says so', async () => {
+  const body = await (await route(false)).json();
+  assert.equal(body.keepRecorded, false);
+  assert.match(body.errors[0], /your choice to keep the data could not be recorded\. Try again in a moment\./);
+});
+
+test('a delete-data request refused busy gets the plain answer, with no keepRecorded', async () => {
+  const response = await route(undefined);
+  assert.equal(response.status, 409);
+  const body = await response.json();
+  assert.equal('keepRecorded' in body, false);
+  assert.equal(body.errors[0], 'Another operation on this app is in progress; try again in a moment.');
+});
+
+test('a delete-data removal a keep request stopped midway says so (code kept_during_removal), for the CLI\'s next step', async () => {
+  const kept = { success: false, errors: ['The app data is kept: a keep request came in during the removal'], warnings: [],
+    connectionsLeft: [], verification: {}, keptForKeepRequest: true };
+  let body = await (await route(undefined, false, { uninstall: () => kept })).json();
+  assert.equal(body.code, 'kept_during_removal');
+  body = await (await route(undefined, true, { scan: () => ({ repaired: [], unresolved: ['data:fixture:kept, a keep request came in during the removal'] }) })).json();
+  assert.equal(body.code, 'kept_during_removal');
+  // Any other failure has no code.
+  body = await (await route(undefined, false, { uninstall: () => ({ ...kept, keptForKeepRequest: undefined, errors: ['boom'] }) })).json();
+  assert.equal('code' in body, false);
+  body = await (await route(undefined, true, { scan: () => ({ repaired: [], unresolved: ['instance:app-fixture:boom'] }) })).json();
+  assert.equal('code' in body, false);
+});

@@ -1,4 +1,4 @@
-/** What the app page's Connections section shows (YE-227), without React: the list's count and the section use it. */
+/** What the app page's Connections section shows, without React: the list's count and the section use it. */
 
 /** A suggested connection, as `GET /api/suggestions` lists it (lib/bridges/suggestions.ts). */
 export interface ConnectionSuggestion {
@@ -21,6 +21,55 @@ export interface AppConnection {
   direction: "one-way" | "both-ways";
   active: boolean;
   rewirePending?: boolean;
+  /** With `rewirePending`: the stopped app it waits for, as the server saw it at this read. */
+  waitingFor?: string;
+  /** With `rewirePending`: its deferred wiring runs now (both apps run). */
+  settingUp?: boolean;
+  /** How its connect file went the last time it ran; absent when not known. */
+  lastWiring?: { state: "ok" | "failed"; at: string; step?: string; reason?: string };
+}
+
+/**
+ * What a connection's row says under its title: it waits for a stopped app to start (approved while that app was
+ * stopped, or unwired by an uninstall that did not complete), it is being set up now, it is connected but its
+ * setup failed (with the reason, and Try again), its setup runs again once both apps run, it waits for its
+ * target to be installed, or which way it goes.
+ */
+export type ConnectionState =
+  | { kind: "waiting-start"; app: string }
+  | { kind: "setting-up" }
+  | { kind: "setup-failed"; reason: string; at: string }
+  | { kind: "rewire" }
+  | { kind: "waiting-install"; app: string }
+  | { kind: "one-way" | "both-ways" };
+
+export function connectionState(connection: AppConnection): ConnectionState {
+  const failed = connection.active && connection.lastWiring?.state === "failed"
+    ? { kind: "setup-failed" as const, reason: connection.lastWiring.reason ?? "", at: connection.lastWiring.at }
+    : null;
+  if (connection.rewirePending) {
+    if (connection.settingUp) return { kind: "setting-up" };
+    if (connection.waitingFor) return { kind: "waiting-start", app: connection.waitingFor };
+    // Both apps run and its last try failed: the cause says more than "runs again" (the pass keeps trying).
+    return failed ?? { kind: "rewire" };
+  }
+  if (!connection.active) return { kind: "waiting-install", app: connection.to };
+  if (failed) return failed;
+  return { kind: connection.direction === "both-ways" ? "both-ways" : "one-way" };
+}
+
+/** An internet grant, as `GET /api/internet-grants?appId=` lists it (lib/bridges/internet-store.ts). */
+export interface InternetGrant {
+  id: string;
+  appId: string;
+  hosts: string[];
+  blanket: boolean;
+}
+
+/** The hosts a grant names, or `null` for one that lets the app reach any host (blanket, or no hosts named). */
+export function grantHosts(grant: InternetGrant): string | null {
+  const hosts = (grant.hosts ?? []).filter((host) => typeof host === "string" && host.length > 0);
+  return grant.blanket || hosts.length === 0 ? null : hosts.join(", ");
 }
 
 /** The suggestions that concern `appId` and still wait for a decision. */
@@ -45,4 +94,33 @@ export function suggestionNames(s: ConnectionSuggestion, installedName: (id: str
     from: installedName(s.fromAppId) ?? (s.fromAppName || s.fromAppId),
     to: installedName(to) ?? (s.targetAppName || to),
   };
+}
+
+/** One of the app's wants by type, as `GET /api/bridges/providers?appId=` lists it (lib/bridges/providers.ts). */
+export interface ProviderChoice {
+  type: string;
+  name: string;
+  providers: Array<{ appId: string; name: string }>;
+  connected: string[];
+}
+
+/**
+ * The providers a connection of `appId` can be switched to: for a connection from `appId` to a provider of
+ * its wants by type, the other installed providers of every want it fills that `appId` is not connected to. None for
+ * a connection to `appId` (the consumer's page switches it), or one that fills no want by type. (A want naming the
+ * provider is not listed here: the server refuses a switch that would leave it empty.)
+ */
+export function switchTargets(
+  appId: string,
+  connection: AppConnection,
+  choices: ProviderChoice[],
+  connections: AppConnection[],
+): Array<{ appId: string; name: string }> {
+  if (connection.from !== appId) return [];
+  const connected = new Set(connections.filter((c) => c.from === appId).map((c) => c.to));
+  // Every want the connection fills must be filled by the other provider too, or a switch would leave one empty.
+  const filled = choices.filter((choice) => choice.providers.some((p) => p.appId === connection.to));
+  if (filled.length === 0) return [];
+  return filled[0].providers.filter((p) => p.appId !== connection.to && !connected.has(p.appId)
+    && filled.every((choice) => choice.providers.some((q) => q.appId === p.appId)));
 }

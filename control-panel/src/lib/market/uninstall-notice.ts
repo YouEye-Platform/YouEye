@@ -1,6 +1,6 @@
 /**
  * After an uninstall: the apps that may still list the removed one, because a connection's `remove:` steps did
- * not run (YE-199). Read from the uninstall API's `connectionsLeft`; the Control Panel names each one, so the
+ * not run. Read from the uninstall API's `connectionsLeft`; the Control Panel names each one, so the
  * admin knows where to remove the leftover by hand. An entry without `appId` means "a connected app".
  */
 export interface ConnectionLeft {

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-// Source-regression checks for Plan 1 Workstream C2 (Settings Personal pages).
+// Source-regression checks for the Settings Personal pages.
 // Run anywhere: CONTROL_PANEL_ROOT="$PWD" node --import tsx --test tests/settings-personal.spec.ts
 const repoRoot = process.env.CONTROL_PANEL_ROOT || join(import.meta.dirname, '..');
 const navigation = JSON.parse(readFileSync(join(repoRoot, 'messages/en.json'), 'utf8')).settingsNavigation;
@@ -31,7 +31,7 @@ test('active nav item is a quiet filled row with the current-page mark, not shad
   assert.doesNotMatch(shell, /bg-accent text-accent-foreground/);
 });
 
-test('C2: nav uses People (not Users) and Market is not in Settings (D9)', () => {
+test('nav uses People (not Users) and Market is not in Settings', () => {
   const shell = read('src/components/settings-shell/settings-shell.tsx');
   assert.match(shell, /\{ id: "users", icon: Users, href: "\/settings\/users" \}/);
   assert.match(shell, /navigation\(section\.id\)/);
@@ -68,7 +68,7 @@ test('Profile: photo and name, details, security rows; the time zone and the raw
   assert.match(profile, /<details className="settings-details">[\s\S]*shownUserId[\s\S]*<\/details>/);
 });
 
-test('C2: Profile exposes real password management and no fabricated join date (pitfall #28)', () => {
+test('Profile exposes real password management and no fabricated join date', () => {
   const profile = read('src/components/settings-shell/profile-client.tsx');
   assert.match(profile, /Change password/);
   assert.match(profile, /currentPassword/);
@@ -105,7 +105,7 @@ test('Language & region: one list of languages, the time zone and derived format
   assert.doesNotMatch(lang, /\/api\/user\/language|isAdmin|setTab\(|function tabClass/);
 });
 
-test('C2: People page — complete user list + explicit person form + real Manage flow', () => {
+test('People page — complete user list + explicit person form + real Manage flow', () => {
   const people = read('src/components/settings-shell/users-client.tsx');
   assert.match(people, /<PageHeader title="People"/);
   assert.match(people, /Who can sign in to this server/);
@@ -126,14 +126,14 @@ test('C2: People page — complete user list + explicit person form + real Manag
   assert.doesNotMatch(people, /\b192\.168\.\d+\.\d+\b/);
 });
 
-test('C2: System page — stat row + human-named Platform + live usage + preserved update flow', () => {
+test('System page — stat row + human-named Platform + live usage + preserved update flow', () => {
   const sys = read('src/components/settings-shell/system-client.tsx');
   assert.match(sys, /<PageHeader title="System"/);
   assert.match(sys, /Your server at a glance/);
   // One grouped list of services (soft Settings rows), not a card per view of them.
   assert.match(sys, /<ul className="settings-group">/);
   assert.doesNotMatch(sys, /SystemComponents/);
-  // Human service names (D4 / skill copy rule — never raw component names as titles).
+  // Human service names (never raw component names as titles).
   assert.match(sys, /System core/);
   assert.match(sys, /Server interface/);
   assert.match(sys, /Web gateway/);
@@ -150,7 +150,7 @@ test('C2: System page — stat row + human-named Platform + live usage + preserv
   assert.doesNotMatch(sys, /UpdateChannels/);
 });
 
-test('C2: System page passes the installed release version, never a baked build version', () => {
+test('System page passes the installed release version, never a baked build version', () => {
   const page = read('src/app/settings/(shell)/system/page.tsx');
   assert.match(page, /release=\{\(await installedRelease\(\)\)\?\.version\}/);
   assert.doesNotMatch(page, /package\.json|controlPanelVersion|getSpineStatus/);

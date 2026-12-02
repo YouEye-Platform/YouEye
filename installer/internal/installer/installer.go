@@ -23,6 +23,10 @@ type Model struct {
 
 	width  int
 	height int
+
+	// live is set on the live ISO: an installation that is writing keeps the
+	// USB stick watcher from turning the machine off.
+	live *liveSession
 }
 
 func NewWithOptions(opts CLIOptions) Model {
@@ -63,6 +67,7 @@ func (model Model) Update(message tea.Msg) (Model, tea.Cmd) {
 		if model.installer.done {
 			model.progress = newProgressModel(model.installer.config)
 			model.progress.width, model.progress.height = model.width, model.height
+			model.live.setBusy(true)
 			model.progress.engineCh = startEngine(model.installer.config)
 			model.phase = phaseProgress
 			return model, model.progress.Init()
@@ -70,6 +75,7 @@ func (model Model) Update(message tea.Msg) (Model, tea.Cmd) {
 	case phaseProgress:
 		model.progress, command = model.progress.Update(message)
 		if model.progress.done {
+			model.live.setBusy(false)
 			if key, ok := message.(tea.KeyMsg); ok && (key.String() == "enter" || key.String() == " ") {
 				if model.progress.err != nil {
 					model.errModel = newErrorModel(model.progress.err)

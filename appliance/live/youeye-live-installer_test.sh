@@ -34,6 +34,7 @@ setup() {
     cat > "$T/bin/systemctl" <<'STUB'
 #!/bin/sh
 echo "systemctl $*" >> "$T/log"
+[ ! -e "$T/systemctl-fails" ]
 STUB
     cat > "$T/bin/curl" <<'STUB'
 #!/bin/sh
@@ -52,9 +53,10 @@ STUB
     cat > "$T/bin/youeye-installer" <<'STUB'
 #!/bin/bash
 echo "installer $*" >> "$T/log"
+echo "live power-off for $1 ${2:-}: ${YOUEYE_INSTALLER_LIVE_POWER_OFF:-unset}" >> "$T/log"
 if [ "$1" = serve ]; then
     trap 'echo "serve stopped" >> "$T/log"; exit 143' TERM
-    echo "YouEye installer: [ 10%] Verify appliance release"
+    echo "YouEye installer: [ 10%] Checking the installation files"
     while [ ! -e "$T/serve-exit" ]; do sleep 0.1; done
     echo "serve exited" >> "$T/log"
     exit "$(cat "$T/serve-exit")"
@@ -104,6 +106,7 @@ launch() {
     YOUEYE_LIVE_KIOSK_GRACE_SECONDS=1 \
     YOUEYE_LIVE_SERVE_READY_SECONDS=1 \
     YOUEYE_LIVE_UI_READY_SECONDS=4 \
+    YOUEYE_LIVE_SYSRQ_TRIGGER="$T/sysrq" \
     timeout 30 "$script" 2>> "$T/stderr"
 }
 
@@ -130,7 +133,16 @@ launch
 has 'installer install'
 lacks 'installer serve'
 lacks 'cog '
+has 'live power-off for install : 1'
 last_is_poweroff
+
+name="systemd cannot turn off: the kernel's SysRq power-off"
+setup sysrq
+printf 'boot=live components youeye.text=1 quiet\n' > "$T/cmdline"
+: > "$T/systemctl-fails"
+launch
+has 'systemctl poweroff'
+[ "$(cat "$T/sysrq" 2>/dev/null)" = o ] || fail "$name: SysRq power-off was not requested"
 
 name="no DRM device"
 setup no-drm
@@ -149,8 +161,9 @@ has "cog -P wl http://127.0.0.1:8090/ XDG_RUNTIME_DIR=$T/run/kiosk"
 has "cage -s -- cog -P wl http://127.0.0.1:8090/ WLR_RENDERER=pixman"
 has 'cog stopped'
 lacks 'installer install'
+has 'live power-off for serve --listen: 1'
 last_is_poweroff
-grep -Fq 'YouEye installer: [ 10%] Verify appliance release' "$T/serial" || fail "$name: serial console lacks plain progress text"
+grep -Fq 'YouEye installer: [ 10%] Checking the installation files' "$T/serial" || fail "$name: serial console lacks plain progress text"
 [ "$(stat -c %a "$T/run/kiosk")" = 700 ] || fail "$name: the kiosk runtime directory must be private"
 
 name="cog fails at once: text installer"
@@ -225,6 +238,7 @@ has "mount -o ro,nodev,nosuid,noexec /dev/sdb $T/run/answer"
 has "installer install --silent --yes --answer $T/run/answer/appliance-answer.json"
 lacks 'installer serve'
 lacks 'cog '
+has 'live power-off for install --silent: unset'
 last_is_poweroff
 [ "$(readlink "$T/run/artifacts")" = "$T/medium" ] || fail "$name: artifacts link is missing"
 

@@ -10,6 +10,7 @@ import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { PIHOLE_MANIFEST } from '@/lib/apps/manifest';
 import { setBlocking } from '@/lib/apps/pihole-api';
 import { incusRequest } from '@/lib/incus/server';
+import { who } from "@/lib/log";
 
 const CONTAINER_NAME = PIHOLE_MANIFEST.containerName;
 
@@ -54,7 +55,7 @@ export async function POST(request: NextRequest) {
     // Container management actions
     if (['start', 'stop', 'restart'].includes(action)) {
       await containerAction(action as 'start' | 'stop' | 'restart');
-      console.log(`[Pi-Hole] Container ${action}ed by ${session.username}`);
+      console.log(`[Pi-Hole] Container ${action}ed by ${who(session.username)}`);
       return NextResponse.json({
         success: true,
         message: `Pi-Hole container ${action}ed`,
@@ -72,7 +73,7 @@ export async function POST(request: NextRequest) {
 
     await setBlocking(enabled, timer);
 
-    console.log(`[Pi-Hole] ${action}d by ${session.username}${duration ? ` for ${duration}s` : ''}`);
+    console.log(`[Pi-Hole] ${action}d by ${who(session.username)}${duration ? ` for ${duration}s` : ''}`);
     return NextResponse.json({
       success: true,
       message: `Pi-Hole ${action}d`,

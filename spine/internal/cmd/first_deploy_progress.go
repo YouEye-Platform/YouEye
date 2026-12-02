@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/youeye-platform/YouEye/spine/internal/jsonkeep"
+	"github.com/youeye-platform/YouEye/spine/internal/logging"
 	"github.com/youeye-platform/YouEye/spine/internal/progress"
 )
 
@@ -37,7 +39,7 @@ func emitFirstDeployProgress(stage, detail string, percent int) {
 		return
 	}
 	if err := writeFirstDeployProgress(path, stage, detail, percent); err != nil {
-		fmt.Printf("Warning: first-deploy progress could not be persisted: %v\n", err)
+		fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: first-deploy progress could not be persisted: %v\n", err)
 	}
 }
 

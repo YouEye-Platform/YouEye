@@ -110,15 +110,16 @@ func TestOfficialStableTriesReleasesHostFirst(t *testing.T) {
 }
 
 func TestRateLimitIsClassified(t *testing.T) {
+	const repository = "https://forge.example.test/o/YouEye"
 	for _, code := range []int{403, 429} {
 		client := serve(t, nil, map[string]int{"forge.example.test/o/YouEye/releases/download/channel-dev/index.json": code})
-		_, _, err := FetchChannelIndex(context.Background(), client, "https://forge.example.test/o/YouEye", "dev")
+		_, _, err := FetchChannelIndex(context.Background(), client, repository, "dev")
 		if !errors.Is(err, ErrRateLimited) || !strings.Contains(err.Error(), "rate-limited") {
 			t.Fatalf("HTTP %d: %v", code, err)
 		}
 	}
 	client := serve(t, nil, nil)
-	if _, _, err := FetchChannelIndex(context.Background(), client, "https://forge.example.test/o/YouEye", "dev"); !errors.Is(err, ErrNotFound) {
+	if _, _, err := FetchChannelIndex(context.Background(), client, repository, "dev"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("404: %v", err)
 	}
 }
@@ -147,8 +148,8 @@ func TestChannelIndexValidation(t *testing.T) {
 		}
 	}
 	good := index("beta", `"pointer":{"repository":"https://github.com/YouEye-Platform/Pointer","tag":"v0.6.1-dev.2","version":"0.6.1-dev.2","build":"0.6.1-dev.2","document":"product-release.json","sha256":"`+strings.Repeat("b", 64)+`"},"market":{"repository":"https://github.com/YouEye-Platform/YE-AppMarket","tag":"catalog-v0.6.1-dev.1","version":"0.6.1-dev.1","build":"0.6.1-dev.1","document":"product-release.json","sha256":"`+strings.Repeat("c", 64)+`"},"notes":{"repository":"https://github.com/YouEye-Platform/Notes","tag":"v0.6.4","version":"0.6.4","document":"product-release.json","sha256":"`+strings.Repeat("e", 64)+`"}`)
-	// The frozen market entry (for boxes up to 0.6.10) and the frozen native app entries (for boxes up to 0.6.19,
-	// YE-142) are skipped like any product this reader does not take.
+	// The frozen market entry (for boxes up to 0.6.10) and the frozen native app entries (for boxes up to 0.6.19)
+	// are skipped like any product this reader does not take.
 	if parsed, err := ParseChannelIndex([]byte(good)); err != nil || len(parsed.Products) != 1 || len(parsed.Invalid) != 0 || parsed.Products["pointer"].Tag != "v0.6.1-dev.2" {
 		t.Fatal(err, parsed)
 	}

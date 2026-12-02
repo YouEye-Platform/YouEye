@@ -2,7 +2,7 @@ import type { AdmissionPolicy } from '../../../../shared/admission';
 import type { AppManifest, InstallConfig, MarketApp } from './types';
 
 /**
- * The "Only <site> users" switch (YE-154) is the one control for an app's gate: on keeps the admission gate with the
+ * The "Only <site> users" switch is the one control for an app's gate: on keeps the admission gate with the
  * app's policy (owner only, all users, chosen users or groups); off is public access, so anyone who can reach the
  * address gets the app's own sign-in. It writes the admission policy's `publicAccess` (= not "only users"); the
  * install record's `forwardAuthEnabled` follows it for older readers.
@@ -18,20 +18,21 @@ const LOGIN_HEADER = /\bX-YouEye-(?:Username|Groups|Email|Name|Uid)\b/i;
 type GateManifest = Pick<AppManifest, 'sso' | 'credentials' | 'publicAccess' | 'env_mapping' | 'containers'>;
 
 /**
- * Why an app must stay for the site's users only, or null when it may be opened. `officialPublicAccess` is whether
- * the manifest's `public_access: true` counts: only the official catalog's does (its apps are reviewed).
+ * Why an app must stay for the site's users only, or null when it may be opened. `marketPublicAccess` is whether
+ * the manifest's `public_access: true` counts: a market's does, the official Market's or one the owner added and
+ * trusted (`sourceTakesPublicAccess`); an app added by URL's does not.
  * - `login-header`: the app takes the signed-in person from the gate's header (Navidrome's ExtAuth). Opened, anyone
  *   could send that header.
- * - `no-sign-in`: no `sso:`, no `credentials:` and no reviewed `public_access: true` (SearXNG, Wikiless, the arr
+ * - `no-sign-in`: no `sso:`, no `credentials:` and no market's `public_access: true` (SearXNG, Wikiless, the arr
  *   apps with `AuthenticationMethod: External`). A catalog app that protects itself says `public_access: true`.
  */
-export function gateOnlyReason(manifest: GateManifest, officialPublicAccess: boolean): GateOnlyReason | null {
+export function gateOnlyReason(manifest: GateManifest, marketPublicAccess: boolean): GateOnlyReason | null {
   const environments = [manifest.env_mapping ?? {}, ...(manifest.containers ?? []).map((container) => container.environment ?? {})];
   if (environments.some((environment) => Object.values(environment).some((value) => LOGIN_HEADER.test(String(value))))) {
     return 'login-header';
   }
   const ownSignIn = Boolean(manifest.sso) || (manifest.credentials?.length ?? 0) > 0
-    || (manifest.publicAccess === true && officialPublicAccess);
+    || (manifest.publicAccess === true && marketPublicAccess);
   return ownSignIn ? null : 'no-sign-in';
 }
 
@@ -49,7 +50,7 @@ export function explicitInstallPublicAccess(config: Pick<InstallConfig, 'publicA
 
 /**
  * The install dialog's start. An app that already has a policy (a reinstall: retained data, or a policy kept after
- * an uninstall) starts from that policy, so leaving the switch alone keeps it (YE-168). Otherwise: off (public)
+ * an uninstall) starts from that policy, so leaving the switch alone keeps it. Otherwise: off (public)
  * only for apps that protect themselves; always on for gate-only apps.
  */
 export function defaultOnlyUsers(
@@ -103,7 +104,7 @@ export function accessSwitchState(
     locked: Boolean(data.gateOnly) && policy?.publicAccess !== true,
     // Forward-auth lets people through only once public access is applied: "Saved" is not "applied".
     opening: pendingPublic === true || (policy?.publicAccess === true && data.reconciliation !== 'applied'),
-    // "Who may enter" is always shown (YE-232): with public access it still decides whose dashboard lists the app
+    // "Who may enter" is always shown: with public access it still decides whose dashboard lists the app
     // and who may sign in to it with YouEye ID (`evaluateClientAdmission`).
     publicWhoHint: publicAccess,
   };
@@ -116,7 +117,7 @@ export function onlyUsersRequest(policy: AdmissionPolicy, onlyUsers: boolean) {
 
 /**
  * Sets the switch through the Access route. `fresh` (a retry) reads the policy again first, so a revision conflict
- * (someone else saved in between) resolves on the next try instead of repeating until the page is reloaded (YE-168).
+ * (someone else saved in between) resolves on the next try instead of repeating until the page is reloaded.
  * `put` throws on a refusal.
  */
 export async function putOnlyUsers<T extends { policy: AdmissionPolicy | null }>(

@@ -18,7 +18,12 @@ import test from 'node:test';
 const root = path.join(process.env.CONTROL_PANEL_ROOT ?? process.cwd(), 'src');
 const AUTH_CALL = /\b(getSession|requireAdmin|requireAdminCsrf|requireAuth|requireEmbedAdmin|getEmbedSession|validateEmbedSession|requireSetupSession|getIdentitySession|isValidCLIToken)\s*\(/;
 // Admin checks: the helpers that refuse a non-admin, and a handler's own `if (!session?.isAdmin) return …` guard.
-const ADMIN_CALL = /\b(requireAdmin|requireAdminCsrf|requireEmbedAdmin|requireSetupSession|isAdminSession)\s*\(|!\s*(?:\w+|\(await getSession\(\)\))\??\.isAdmin\b|return\s+\w+\??\.isAdmin\s*&&/;
+// The guard counts only as a whole `if` condition that refuses whenever the caller is no admin: `!x.isAdmin` alone or
+// joined with `||` (no `&&`, no `?:`), then `{`, `return`, `throw` or `redirect(`. Joined with `&&` (`if (requiresAdmin(path) &&
+// !session.isAdmin)`) it refuses only some requests, so it is no admin check.
+const GUARD_TERM = String.raw`(?:[^()&|;{}?]|\?\.|\([^()]*\)|\|\|)*?`;
+const ADMIN_GUARD = String.raw`\bif\s*\(${GUARD_TERM}!\s*(?:\w+|\(await getSession\(\)\))\??\.isAdmin\b${GUARD_TERM}\)\s*(?:\{|return\b|throw\b|redirect\s*\()`;
+const ADMIN_CALL = new RegExp(String.raw`\b(requireAdmin|requireAdminCsrf|requireEmbedAdmin|requireSetupSession|isAdminSession)\s*\(|${ADMIN_GUARD}|return\s+\w+\??\.isAdmin\s*&&`);
 // Imported functions that do the check for the handler that calls them (file: where they live).
 const AUTH_DELEGATES: Record<string, string> = {
   handleMarketUpdate: 'lib/market/update-http.ts',
@@ -40,17 +45,17 @@ const PUBLIC_HANDLERS: Record<string, string> = {
   'GET /api/deploy/infrastructure/jobs/[id]': 'Spine first deploy: X-Deploy-Secret',
   'POST /api/deploy/infrastructure/reconcile': 'Spine: X-Deploy-Secret',
   'POST /api/host-ip/migrate': 'Spine host IP change: X-Deploy-Secret',
-  'POST /api/mail/send': 'SMTP relay for apps: UI bridge token or app service credential (validateAuth)',
+  'GET /api/internal/tls-permission': 'Caddy\'s certificate permission: says only whether a name is the box\'s own',
   'GET /api/market/image': 'pictures an enabled, accepted market names, from the box\'s copy of it; anything else is 404 without a fetch',
   'GET /api/ping': 'liveness',
   'GET /api/setup/ca-cert': 'the box CA certificate, for trusting HTTPS during setup',
   'GET /api/setup/ca-fingerprint': 'the box CA fingerprint (local setup host only)',
-  'GET /api/setup/check-dns': 'setup DNS check',
-  'GET /api/setup/config': 'setup completion state for the setup pages',
-  'GET /api/setup/profile': 'Apple configuration profile with the box CA',
+  'GET /api/setup/check-dns': 'setup DNS check: the setup surface before setup completes, else an admin session (setupProbeRefusal)',
+  'GET /api/setup/home-dns': 'whether the home network\'s DNS answers the box\'s name: the setup surface, else an admin session (setupProbeRefusal)',
+  'GET /api/setup/profile': 'device trust profiles with the box CA: the setup surface, else an admin session (setupProbeRefusal)',
   'GET /api/setup/server-address': 'the box address for setup (local setup host only)',
-  'POST /api/telemetry/record': 'route counter fed by the proxy itself',
   'GET /application/o/[clientId]/.well-known/openid-configuration': 'OIDC discovery',
+  'POST /application/o/[clientId]/end-session': 'sign-out confirmation: a same-origin form that ends the caller\'s own session',
   'POST /application/o/revoke': 'OAuth revoke: client credentials',
   'POST /application/o/token': 'OAuth token: client credentials and auth code',
   'GET /application/o/userinfo': 'OIDC userinfo: bearer access token',
@@ -91,7 +96,6 @@ const STANDARD_USER_HANDLERS: Record<string, string> = {
   'GET /api/market/updates': 'available app updates',
   'GET /api/market/validate-subdomain': 'checks that a subdomain is free',
   'GET /api/pointer-ui/[...path]': 'Pointer\'s static UI assets (allowlisted paths)',
-  'GET /api/telemetry/settings': 'whether local usage statistics are on, for the Privacy page',
   'GET /api/ui/branding': 'box branding for the signed-in surfaces',
   'GET /api/ui-settings/[...path]': 'proxies to the UI\'s settings API with the caller\'s role; the UI checks admin itself',
   'POST /api/ui-settings/[...path]': 'proxies to the UI\'s settings API with the caller\'s role; the UI checks admin itself',
@@ -246,6 +250,17 @@ test('a session check alone is not an admin check', () => {
   assert.equal(sample('if (!session?.isAdmin) return NextResponse.json({}, { status: 403 });'), true);
   assert.equal(sample('if (!(await getSession())?.isAdmin) return forbidden;'), true);
   assert.equal(sample('const auth = await requireAdminCsrf(request);'), true);
+  // Guards joined with || still refuse every non-admin.
+  assert.equal(sample("if (!session?.isAdmin || session.authMethod !== 'sso') {"), true);
+  assert.equal(sample("if(!session?.isAdmin||session.authMethod!=='cli')return forbidden;"), true);
+  assert.equal(sample('if (!session.isAdmin) {\n  return forbidden;\n}'), true);
+  assert.equal(sample('if (!session?.isAdmin) throw new Error("admin only");'), true);
+  // A conditional guard refuses only some requests.
+  assert.equal(sample('if (requiresAdmin(method, path) && !session.isAdmin) return forbidden;'), false);
+  assert.equal(sample('if (!session.isAdmin && request.method !== "GET") {'), false);
+  assert.equal(sample('const denied = method === "POST" && !session.isAdmin;'), false);
+  assert.equal(sample('const label = !session.isAdmin ? "user" : "admin";'), false);
+  assert.equal(sample('if (isWrite(request) ? !session.isAdmin : false) return forbidden;'), false);
 });
 
 test('the Control Panel has no SQL console and builds no psql shell string', () => {

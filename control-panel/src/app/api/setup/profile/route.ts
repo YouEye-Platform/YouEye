@@ -7,28 +7,21 @@
  *   - ios/macos  → .mobileconfig (XML plist with CA cert payload)
  *   - windows/android → .crt (DER-encoded)
  *   - linux → .crt (PEM, same as /api/setup/ca-cert)
+ *
+ * On the setup surface (before and after setup: the setup-complete page offers it); anywhere else an admin session
+ * (`setupProbeRefusal`). The certificate comes from `readCaddyRootCertificate`'s short cache, not an Incus
+ * exec per request.
  */
 
 import { type NextRequest } from 'next/server';
-import { execShell } from '@/lib/incus/server';
+import { readCaddyRootCertificate } from '@/lib/caddy/root-ca';
+import { setupProbeRefusal } from '@/lib/auth/setup-probe';
 import { settingsService } from '@/lib/settings';
 import { pemToDer, deterministicUUID } from '@/lib/crypto/cert-utils';
 
 type Platform = 'ios' | 'macos' | 'windows' | 'android' | 'linux';
 
 const VALID_PLATFORMS: Platform[] = ['ios', 'macos', 'windows', 'android', 'linux'];
-
-async function readCACert(): Promise<string> {
-  const result = await execShell(
-    'youeye-caddy',
-    'cat /data/caddy/pki/authorities/local/root.crt',
-    { timeout: 10000 },
-  );
-  if (result.exitCode !== 0 || !result.stdout.trim()) {
-    throw new Error('CA certificate not available');
-  }
-  return result.stdout.trim();
-}
 
 function buildMobileconfig(pemCert: string, siteName: string, domain: string): string {
   const derBytes = pemToDer(pemCert);
@@ -92,6 +85,8 @@ function escapeXml(s: string): string {
 }
 
 export async function GET(request: NextRequest) {
+  const refused = await setupProbeRefusal(request, { afterSetup: true });
+  if (refused) return refused;
   const platform = request.nextUrl.searchParams.get('platform') as Platform | null;
 
   if (!platform || !VALID_PLATFORMS.includes(platform)) {
@@ -102,7 +97,8 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const pem = await readCACert();
+    const pem = (await readCaddyRootCertificate())?.trim();
+    if (!pem) throw new Error('CA certificate not available');
     const config = await settingsService.getRaw();
     const siteName = config.site_name || 'YouEye';
     const domain = config.domain || 'youeye.local';

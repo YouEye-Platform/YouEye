@@ -68,8 +68,7 @@ test('settings reach every app container by name; running apps restart cleanly a
     '@/lib/apps/container-order': containerOrder(),
     './metadata': { listInstalledApps: async () => apps },
     './platform-env': {
-      clearPlatformContextCache: () => {},
-      getPlatformContext: async () => ({ siteName: 'Home', timezone: 'UTC', locale: 'en', version: '0.6.14' }),
+      platformVariables: async () => ({ YOUEYE_SITE_NAME: 'Home', YOUEYE_TIMEZONE: 'UTC', YOUEYE_LOCALE: 'en', YOUEYE_PLATFORM_VERSION: '0.6.14' }),
     },
     './update-admission': { withAppLifecycle: async (appId: string, work: () => unknown) => { locked.push(appId); return work(); } },
   } as Record<string, unknown>)[name] ?? {});

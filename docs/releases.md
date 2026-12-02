@@ -11,7 +11,7 @@ Every product is built once and promoted unchanged through four channels:
 
 Products: YouEye (the System) and Pointer. The native apps (Notes, Wiki, Search, Translate, Weather, Cinema) are
 built and promoted with the same tools, but since 0.6.20 they reach boxes through a market, which pins a release's
-`standalone.tar` ([native-apps.md](native-apps.md), YE-142).
+`standalone.tar` ([native-apps.md](native-apps.md)).
 Nothing is signed; integrity comes from HTTPS and SHA-256. The Market is not a product: it has no releases and is
 published as static files ([market-format.md](market-format.md)); its old index entry is
 [removed with 0.6.13](#the-frozen-market-entry).
@@ -48,14 +48,13 @@ downloads use HTTPS with normal certificate checks. When signing returns, it att
   into `version.json` (`scripts/write-version.mjs`), and `build-inputs.json` names the parts by tree and SHA-256
   only. The one exception is the image's internal identity: `image_version` in `appliance-manifest.json` and
   `target_image_version` in `system-update-manifest.json` stay the image build's dev name, because the A/B engine
-  orders and keys images by it (Plan 12 decision 9). No release document repeats it and nothing shows it to the
+  orders and keys images by it. No release document repeats it and nothing shows it to the
   owner: no screen (installer, console, Recovery menu, Control Panel) and no command's normal output or error
   message. It stays in those two manifests, in State records and logs (`appliance-state.json`, the update journal,
   the image binding, the boot entries' `version` key that orders the two System entries) and in `--json` output. The manifests' `release_set`
   names Spine, Control Panel and UI by the line. Up to 0.6.12 the files baked the build name (Spine up to 0.6.11
   compared it with the release document). Code identifies files by git tree and SHA-256, never by a baked name.
-  `package.json` versions are a `0.0.0` placeholder. Native apps and Pointer follow with their next releases
-  (Plan 12 Part F).
+  `package.json` versions are a `0.0.0` placeholder. Native apps and Pointer follow with their next releases.
 
 ## Ordering: line, then sequence
 
@@ -196,7 +195,7 @@ Who reads it:
 ### The frozen native app entries
 
 Up to 0.6.19 a box listed, installed and updated native apps from these entries of its channel index; the System
-update never read them. From 0.6.20 (YE-142) native apps are Market apps and the entries are **frozen** as they are:
+update never read them. From 0.6.20 native apps are Market apps and the entries are **frozen** as they are:
 they keep native apps working on older boxes until the Market carries the new `kind: native` entries, from which
 point those boxes list their native apps as "needs a newer YouEye" until they update to 0.6.20: the installed apps
 keep running, but such a box can no longer install, update or reinstall a native app, nor restore one whose backup
@@ -217,7 +216,7 @@ the Market by address.
 
 The channel decides the System and Pointer. It does not decide native apps (they come from their market) or the
 official Market's lane (the box's own setting, `main` unless the owner chose `dev`; [market.md](market.md#where-the-apps-come-from)),
-both since 0.6.20 (YE-142).
+both since 0.6.20.
 
 The installer writes `/var/lib/youeye-state/bootstrap/release-policy.json`:
 
@@ -231,7 +230,7 @@ The installer writes `/var/lib/youeye-state/bootstrap/release-policy.json`:
   switched to it (below). The product never suggests another host.
 - `youeye channel get|set <channel>` (or Settings → System in the Control Panel, through Spine
   `PUT /api/releases/channel`) switches between channels of the same repository.
-- **Switching repository** (since 0.6.16, YE-130; owner, 2026-11-23): `youeye channel set <channel> --repository
+- **Switching repository** (since 0.6.16): `youeye channel set <channel> --repository
   <url>` as root on the box, or Settings → System → Change… (admins; Spine `PUT /api/releases/channel` with
   `{"channel":…,"repository":…}`). Both run `systemupdate.SetReleaseSource`, which:
   - refuses before `/var/lib/youeye-state/first-deploy/complete` exists (first boot binds the install-time
@@ -268,7 +267,7 @@ The installer writes `/var/lib/youeye-state/bootstrap/release-policy.json`:
 
 ## Stepping stones: from 0.6.11 to 0.6.13
 
-Plan 12 removed build names from what a box shows and, from 0.6.13, from the release documents. A 0.6.11 box cannot
+Build names were removed from what a box shows and, from 0.6.13, from the release documents. A 0.6.11 box cannot
 read a document without `build`, so it reaches 0.6.13 through 0.6.12, on every channel:
 
 | Release | Documents | Readers it ships |
@@ -296,7 +295,7 @@ read a document without `build`, so it reaches 0.6.13 through 0.6.12, on every c
   ([development.md](development.md#compatibility-rules-for-later-changes)). All of it is deleted before the Release
   (Backlog), and only once it is shown that no supported release (stable 0.6.15 or later) needs it.
 
-**0.6.17 needs 0.6.16** (`.youeye/minimum-release`, YE-134): 0.6.17's Control Panel has Caddy's proxy devices send
+**0.6.17 needs 0.6.16** (`.youeye/minimum-release`): 0.6.17's Control Panel has Caddy's proxy devices send
 PROXY headers, which only a Caddy config with 0.6.16's listener wrappers can read
 ([architecture.md](architecture.md#networks), "Client addresses"). A box below 0.6.16 takes 0.6.16 as a stepping
 stone first (`--stone-previous` when 0.6.17 is published and promoted, with 0.6.16 as the outgoing head), so no
@@ -314,8 +313,8 @@ through the normal update, and no box ever goes back.
 
 | Step | Who | What |
 |---|---|---|
-| 1 | the fixer | `Tools/release/patch start <product> <alpha\|beta\|stable> <slug>`: branch `nick/<slug>` on the development forge, starting at the commit of the release the channel holds, with `VERSION` set to the patch line |
-| 2 | the fixer | fix on that branch; build it like any build, off the dev channel: `Tools/release/publish nick/<slug> --no-index` (an app or Pointer: `Tools/release/app-release <repo> --commit nick/<slug>`); test the build |
+| 1 | the fixer | `Tools/release/patch start <product> <alpha\|beta\|stable> <slug>`: branch `patch/<slug>` on the development forge, starting at the commit of the release the channel holds, with `VERSION` set to the patch line |
+| 2 | the fixer | fix on that branch; build it like any build, off the dev channel: `Tools/release/publish patch/<slug> --no-index` (an app or Pointer: `Tools/release/app-release <repo> --commit patch/<slug>`); test the build |
 | 3 | the reviewer | bring the fix into `dev`: cherry-pick the fix commits, or merge or squash the branch (its first commit sets `VERSION` and conflicts by design: `dev` keeps its own line) |
 | 4 | the publisher | `Tools/release/promote <product> <channel> --release <tag of the build>`: the same files on the channel, never a rebuild |
 

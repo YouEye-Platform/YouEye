@@ -216,7 +216,7 @@ export async function updateAppConfig(
 }
 
 /**
- * Replace the user's launcher folders (Plan 5). Mirrors updateDrawerSections —
+ * Replace the user's launcher folders. Mirrors updateDrawerSections —
  * the client sends the full desired folder set (create/rename/delete in one
  * call). App→folder membership lives on user_app_config.folder_id, set via
  * updateAppConfig.

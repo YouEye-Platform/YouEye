@@ -1,6 +1,7 @@
 // Run: node --import tsx --test tests/native-host-port-cleanup.spec.ts
-// YE-189: at each Control Panel start, the host port the Market's native deploy used to add (`port<N>`, bind host,
-// tcp:0.0.0.0:<N>) is removed from app instances, and nothing else is touched.
+// At each Control Panel start, the host port the Market's native deploy used to add (`port<N>`, bind host,
+// tcp:0.0.0.0:<N>) is removed from app instances, and nothing else is touched. So is the old routing table's
+// `lan-web` (bind host or absent, tcp:0.0.0.0:<any port>), from app instances and from the platform's youeye-* containers.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -16,7 +17,9 @@ type Body = Partial<Instance>;
 type Lock = <T>(appId: string, work: () => Promise<T>) => Promise<T>;
 type Cleanup = {
   isUnintendedAppHostPort: (name: string, device: Record<string, string> | undefined) => boolean;
+  isLeftoverLanPort: (name: string, device: Record<string, string> | undefined) => boolean;
   removeAppHostPorts: (records: () => Promise<Map<string, string>>, lock: Lock) => Promise<string[]>;
+  removePlatformLanPorts: () => Promise<string[]>;
 };
 
 function load(file: string, mocks: Record<string, unknown>): Cleanup {
@@ -30,6 +33,8 @@ function load(file: string, mocks: Record<string, unknown>): Cleanup {
 
 // Objects made inside the loaded module come from another realm: compare them as JSON.
 const plain = (value: unknown) => JSON.parse(JSON.stringify(value));
+// The old toggle's device: no bind key (Incus's default is host), any port, to the app's web port.
+const lanWeb = (port: number, webPort = 80) => ({ type: 'proxy', listen: `tcp:0.0.0.0:${port}`, connect: `tcp:127.0.0.1:${webPort}` });
 const hostPort = (port: number) => ({ type: 'proxy', bind: 'host', listen: `tcp:0.0.0.0:${port}`, connect: `tcp:127.0.0.1:${port}` });
 const keep = {
   eth0: { type: 'nic', network: 'app-notes', name: 'eth0' },
@@ -80,7 +85,7 @@ function fixture(instances: Record<string, Instance>, options: { putError?: stri
   });
   const run = (records: Record<string, string> | (() => Promise<Map<string, string>>) = {}) =>
     api.removeAppHostPorts(typeof records === 'function' ? records : async () => new Map(Object.entries(records)), lock);
-  return { api, run, writes, instances, locked };
+  return { api, run, writes, instances, locked, control: () => api.removePlatformLanPorts() };
 }
 
 const app = (name: string, devices: Devices, config: Record<string, string> = { 'user.youeye.app_id': 'notes' }) =>
@@ -95,6 +100,20 @@ test('the exact host-port shape is recognised and nothing like it', () => {
   assert.equal(api.isUnintendedAppHostPort('port3000', { ...hostPort(3000), type: 'nic' }), false);
   assert.equal(api.isUnintendedAppHostPort('port3000', undefined), false);
   assert.equal(api.isUnintendedAppHostPort('port03000', hostPort(3000)), false);
+});
+
+test('the old toggle\'s lan-web on every address of the host is recognised, and nothing like it', () => {
+  const { api } = fixture({});
+  assert.equal(api.isLeftoverLanPort('lan-web', lanWeb(8443)), true);
+  assert.equal(api.isLeftoverLanPort('lan-web', lanWeb(18080, 3000)), true);
+  assert.equal(api.isLeftoverLanPort('lan-web', { ...lanWeb(8443), bind: 'host' }), true);
+  assert.equal(api.isLeftoverLanPort('lan-web', { ...lanWeb(8443), listen: 'tcp:127.0.0.1:8443' }), false);
+  assert.equal(api.isLeftoverLanPort('lan-web', { ...lanWeb(8443), bind: 'instance' }), false);
+  assert.equal(api.isLeftoverLanPort('lan-web', { ...lanWeb(8443), type: 'nic' }), false);
+  assert.equal(api.isLeftoverLanPort('lan-web', undefined), false);
+  assert.equal(api.isLeftoverLanPort('lan-web2', lanWeb(8443)), false);
+  for (const [name, device] of Object.entries(keep)) assert.equal(api.isLeftoverLanPort(name, device), false, name);
+  assert.equal(api.isUnintendedAppHostPort('lan-web', lanWeb(8443)), false);
 });
 
 test('removes the host port of tagged and recorded app instances and keeps every other device', async () => {
@@ -121,12 +140,38 @@ test('removes the host port of tagged and recorded app instances and keeps every
   assert.equal(f.writes.length, writes);
 });
 
+test('removes an app\'s lan-web on any port, keeps one on 127.0.0.1 or inside the instance, and a second run is a no-op', async () => {
+  const f = fixture({
+    'app-notes': app('app-notes', { ...keep, 'lan-web': lanWeb(8443) }),
+    'app-wiki': app('app-wiki', { eth0: keep.eth0, 'lan-web': { ...lanWeb(18080), listen: 'tcp:127.0.0.1:18080' } },
+      { 'user.youeye.app_id': 'wiki' }),
+    'app-chat': app('app-chat', { eth0: keep.eth0, 'lan-web': { ...lanWeb(18081), bind: 'instance' } },
+      { 'user.youeye.app_id': 'chat' }),
+    // Both shapes on one instance: one PUT removes both.
+    'app-search': app('app-search', { eth0: keep.eth0, port3001: hostPort(3001), 'lan-web': lanWeb(9999, 3001) }, {}),
+  });
+  const removed = await f.run({ 'app-search': 'search' });
+  assert.deepEqual([...removed].sort(), ['app-notes/lan-web', 'app-search/lan-web', 'app-search/port3001']);
+  assert.deepEqual(plain(f.instances['app-notes'].devices), keep);
+  assert.deepEqual(plain(f.instances['app-search'].devices), { eth0: keep.eth0 });
+  assert.equal(f.instances['app-wiki'].devices['lan-web'].listen, 'tcp:127.0.0.1:18080');
+  assert.equal(f.instances['app-chat'].devices['lan-web'].bind, 'instance');
+  assert.deepEqual(f.writes.map((w) => [w.method, w.route, w.lockedBy]).sort(),
+    [['PUT', '/1.0/instances/app-notes', 'notes'], ['PUT', '/1.0/instances/app-search', 'search']]);
+  assert.deepEqual(f.locked.sort(), ['notes', 'search'], 'no lock taken for an app with nothing to remove');
+
+  const writes = f.writes.length;
+  assert.deepEqual([...await f.run({ 'app-search': 'search' })], []);
+  assert.equal(f.writes.length, writes);
+});
+
 test('platform containers and instances of no app are never touched', async () => {
   let recordsRead = 0;
   const f = fixture({
     'youeye-caddy': app('youeye-caddy', { port80: hostPort(80), port443: hostPort(443) }, {}),
-    'youeye-control': app('youeye-control', { port3000: hostPort(3000) }, { 'user.youeye.app_id': 'notes' }),
-    'someones-vm': app('someones-vm', { port8080: hostPort(8080) }, {}),
+    'youeye-control': app('youeye-control', { port3000: hostPort(3000), 'lan-web': lanWeb(18300, 3000) },
+      { 'user.youeye.app_id': 'notes' }),
+    'someones-vm': app('someones-vm', { port8080: hostPort(8080), 'lan-web': lanWeb(8081) }, {}),
     'app-clean': app('app-clean', keep),
   });
   assert.deepEqual([...await f.run(async () => { recordsRead++; return new Map([['app-clean', 'clean']]); })], []);
@@ -160,10 +205,65 @@ test('an app busy with an operation keeps its port until the next start, and the
   assert.deepEqual(plain(f.instances['app-wiki'].devices), { eth0: keep.eth0 });
 });
 
-test('the Control Panel runs the cleanup at start, after update recovery and before the app reconciler', () => {
+const controlPort = { type: 'proxy', bind: 'host', listen: 'tcp:127.0.0.1:3000', connect: 'tcp:127.0.0.1:3000' };
+const control = (devices: Devices) => app('youeye-control', devices, {});
+
+test('youeye-control loses its lan-web, and port3000 and its other devices stay as they were', async () => {
+  const f = fixture({
+    'youeye-control': control({ eth0: keep.eth0, port3000: controlPort, 'lan-web': lanWeb(18300, 3000) }),
+    'app-notes': app('app-notes', { ...keep, 'lan-web': lanWeb(8443) }),
+  });
+  assert.deepEqual([...await f.control()], ['youeye-control/lan-web']);
+  assert.deepEqual(plain(f.instances['youeye-control'].devices), { eth0: keep.eth0, port3000: controlPort });
+  assert.equal(f.instances['youeye-control'].devices.port3000.listen, 'tcp:127.0.0.1:3000');
+  // One full PUT of youeye-control that keeps its config and profiles; no app is touched.
+  assert.deepEqual(f.writes.map((w) => [w.method, w.route]), [['PUT', '/1.0/instances/youeye-control']]);
+  assert.deepEqual(plain(f.instances['youeye-control'].profiles), ['default']);
+  assert.ok(f.instances['app-notes'].devices['lan-web'], 'apps are removeAppHostPorts\' (under their lock)');
+  assert.deepEqual(f.locked, []);
+
+  // A second run is a no-op.
+  assert.deepEqual([...await f.control()], []);
+  assert.equal(f.writes.length, 1);
+});
+
+test('the infrastructure containers lose a lan-web too, Caddy\'s own listeners and instances of no app stay', async () => {
+  const caddyPorts = { port80: hostPort(80), port443: hostPort(443) };
+  const f = fixture({
+    'youeye-pihole': app('youeye-pihole', { eth0: keep.eth0, 'lan-web': lanWeb(8053, 80) }, {}),
+    'youeye-caddy': app('youeye-caddy', caddyPorts, {}),
+    'youeye-control': control({ port3000: controlPort }),
+    'someones-vm': app('someones-vm', { 'lan-web': lanWeb(8081) }, {}),
+  });
+  assert.deepEqual([...await f.control()], ['youeye-pihole/lan-web']);
+  assert.deepEqual(plain(f.instances['youeye-pihole'].devices), { eth0: keep.eth0 });
+  assert.deepEqual(plain(f.instances['youeye-caddy'].devices), caddyPorts);
+  assert.ok(f.instances['someones-vm'].devices['lan-web'], 'not a platform container');
+  assert.deepEqual(f.writes.map((w) => w.route), ['/1.0/instances/youeye-pihole']);
+});
+
+test('youeye-control: a lan-web on 127.0.0.1 or inside the instance, and the port3000 device, are kept', async () => {
+  const f = fixture({
+    'youeye-control': control({ port3000: controlPort, 'lan-web': { ...lanWeb(18300, 3000), listen: 'tcp:127.0.0.1:18300' } }),
+  });
+  assert.deepEqual([...await f.control()], []);
+  const g = fixture({ 'youeye-control': control({ port3000: controlPort, 'lan-web': { ...lanWeb(18300, 3000), bind: 'instance' } }) });
+  assert.deepEqual([...await g.control()], []);
+  assert.deepEqual([...f.writes, ...g.writes], []);
+});
+
+test('youeye-control: a refused removal is an error and leaves the device', async () => {
+  const f = fixture({ 'youeye-control': control({ port3000: controlPort, 'lan-web': lanWeb(18300, 3000) }) },
+    { putError: 'youeye-control' });
+  await assert.rejects(f.control(), /LAN ports left in place \(0 removed\): youeye-control: .*Host port of youeye-control could not be removed: refused/);
+  assert.equal(f.instances['youeye-control'].devices['lan-web'].listen, 'tcp:0.0.0.0:18300');
+});
+
+test('the Control Panel runs the cleanups at start, after update recovery and before the app reconciler', () => {
   const source = read('src/instrumentation.ts');
   const recovery = source.indexOf('reconcileAppUpdateOperations()');
   const cleanup = source.indexOf('removeAppHostPorts()');
+  const controlCleanup = source.indexOf('removePlatformLanPorts()');
   const reconciler = source.indexOf('startAppReconciler()');
-  assert.ok(recovery > 0 && recovery < cleanup && cleanup < reconciler);
+  assert.ok(recovery > 0 && recovery < cleanup && cleanup < controlCleanup && controlCleanup < reconciler);
 });

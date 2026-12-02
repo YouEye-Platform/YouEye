@@ -3,6 +3,7 @@
 /spine-linux-amd64
 /spine-linux-arm64
 *.exe
+*.test
 
 # Build output
 /dist/

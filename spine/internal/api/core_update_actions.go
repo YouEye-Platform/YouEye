@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"time"
 
 	"github.com/youeye-platform/YouEye/releasecache"
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
+	"github.com/youeye-platform/YouEye/spine/internal/logging"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 )
 
@@ -112,7 +113,7 @@ func (s *Server) handleCoreUpdateAction(action string) http.HandlerFunc {
 		if err != nil {
 			// The answer names no cause (it may carry paths and identities); the journal does, or a refusal
 			// leaves no trace anywhere (journalctl -u youeye | grep core-update).
-			fmt.Printf("[core-update] %s of request %s was refused: %v\n", action, request.RequestID, err)
+			logging.LineAt(slog.LevelWarn, "core-update", request.RequestID, "%s of request %s was refused: %v", action, request.RequestID, err)
 			errorResponse(w, "System action requires reconciliation; retain the same update and delivery IDs", http.StatusConflict)
 			return
 		}

@@ -38,7 +38,7 @@ containers. This page says what lives where and how the parts talk. Install and 
   `https://market.youeye.me/`, or `/dev/` on the dev and alpha channels) and keeps a checked copy in
   `/var/lib/youeye/markets/` ([market.md](market.md), [market-format.md](market-format.md)). Native apps and Pointer
   come from the channel index through Spine. No box path calls a release-listing or GitHub API.
-- Both web apps are Next.js 16 and ship with their own Node runtime (Node 24.22.0, copied in by
+- Both web apps are Next.js 16 and ship with their own Node runtime (Node 24.22.3, copied in by
   `scripts/bundle-node-runtime.mjs` in each app).
 - The Control Panel is served at `https://<domain>/settings`. YouEye ID has its own subdomain
   (`subdomains.identity` in the platform config). The dashboard is the domain itself, or a `subdomains.ui`
@@ -61,7 +61,7 @@ nftables, Incus (`incus-base` from trixie-backports), the systemd units in `appl
 `youeye …` or the scripts in `appliance/scripts/`), the initramfs hooks, and the **seed Spine** at
 `/usr/local/bin/youeye`. It changes only with an image build.
 
-The image also carries what ordinary hardware needs (since 0.6.16, YE-130): early CPU microcode for every AMD and
+The image also carries what ordinary hardware needs (since 0.6.16): early CPU microcode for every AMD and
 Intel CPU (`amd64-microcode`, `intel-microcode`; the initrd starts with it, and the build refuses an initrd without
 both), device firmware under `/usr/lib/firmware` (`firmware-amd-graphics`, `firmware-intel-graphics`,
 `firmware-misc-nonfree`, `firmware-realtek`, `firmware-bnx2`, `firmware-bnx2x`, `wireless-regdb`) and
@@ -133,18 +133,55 @@ network). The lease store
 and checks are in `control-panel/src/lib/incus/app-network-ipam.ts` and `app-network.ts`.
 
 - An app's containers sit only on their own bridge. They have no NIC on `incusbr0`.
-- **Caddy** gets a NIC on every app bridge, so it can reach the app by name. That NIC has an ACL that lets apps
+- **Caddy** gets a NIC on every app bridge, so it can reach the app (by address). That NIC has an ACL that lets apps
   reach Caddy only on TCP 80 and 443.
 - **Egress ACL** `ye-app-<id>-egress`: an app may reach its own subnet, the UI bridge port, and only the core
   services it is entitled to. It is refused the Control Panel dashboard (`:3000`), Caddy's and Pi-hole's addresses,
   direct Pointer access, PostgreSQL unless it uses the shared database, and every other app's /27.
 - **Connections** between two apps add a second, filtered NIC on the peer's bridge (see [market.md](market.md)).
-- DNS for apps goes to the bridge's dnsmasq, which forwards to Pi-hole.
+- DNS for apps goes to the bridge's dnsmasq, which forwards to Pi-hole. A bridge hands its DNS server only to the
+  app's own containers, never to a connected app's NIC or Caddy's, so a container with several NICs resolves through
+  its own bridge alone ([market.md](market.md)).
+
+**The home network (`yelan`, 0.6.21).** An app whose manifest asks for it (`lan:`) and whose owner left
+"Join your home network" on gets a second NIC, `lan0`, on `yelan`: an Incus macvlan network on the box's wired
+interface (`user.youeye.kind=home-network`), made by the Control Panel the first time an app joins, so a box where
+no app joins never has it. Spine says which interface is the wired one (`GET /api/appliance/lan`; Wi-Fi is refused:
+an access point drops frames from a second MAC). `lan0` gets its address from the household's DHCP server, with a MAC
+kept in install.json so the address survives restarts, updates, rollbacks, reinstalls and restores. Only the app's
+own container joins, and only apps with a sign-in of their own (an app the YouEye sign-in alone protects would be
+open at its home-network address). The host cannot reach its own macvlan children, so the default-route guard
+(`lib/incus/default-route-guard.ts`) moves the container's default route to `lan0` and adds a host route to the box's
+address through `eth0`: Caddy still reaches the app on its own bridge, and the app reaches the internet, the household
+and the box. While Spine can't tell the box's address, the guard's repair of a LAN app fails and is tried again
+(each sweep, every minute) instead of leaving the app without its route to the box; when the box's address changes,
+the sweep replaces the route. The egress ACL is not on `lan0`; on the home network the app reaches what any device in
+the house reaches. The app update check accepts exactly this NIC (on a `home-network` network, on the primary
+container, with the recorded MAC) and refuses any other `lan0`. `yelan` keeps the interface it was made on; when
+that interface is gone (a new network card, the disk in another machine), the route watch moves `yelan` to Spine's
+wired interface before its next sweep (at Control Panel start, then every minute), logs it, and asks the app
+reconciler to start the apps whose start failed meanwhile. See
+[app-manifest.md](app-manifest.md#the-home-network-and-usb-devices).
+
+**USB devices (0.6.21).** Spine lists the host's USB devices with their serial ports
+(`GET /api/appliance/usb`, from sysfs and `/dev/serial/by-id`); the owner's pick becomes an Incus device on the app's
+container: `unix-char` from the port's by-id name for `kind: serial`, `usb` by vendor, product and serial for
+`kind: raw`, both `required: false`. Incus does not follow a by-id link that udev removes and makes again on a replug,
+so the Control Panel's USB watch (`lib/market/usb-watch.ts`, every 5 s) gives a serial device back when its port
+reappears.
+
+**Ports on the box (0.6.21).** An app's `ports:` (a voice server, an MQTT broker, a game server) open on the box's
+LAN address as Incus NAT proxy devices on the app's container (`port-<name>-tcp|udp`, `nat: true`, listen
+`<proto>:<HOST_IP>:<box port>`, connect to the container's pinned `eth0` address). They bypass Caddy and the YouEye
+sign-in: the app's own login protects them. The Control Panel keeps one registry of who holds which port (the install
+records) under one lock, refuses the ports the box keeps (`app-format/reserved-ports.ts`), and sets the devices again
+on a new address after the box's address changes. See
+[app-manifest.md](app-manifest.md#ports-on-the-box-and-apps-with-no-web-page).
 
 **Client addresses.** LAN and internet clients reach Caddy through `youeye-caddy`'s Incus proxy devices
 (`proxy0` `tcp:0.0.0.0:80`, `proxy1` `tcp:0.0.0.0:443`, both `connect tcp:127.0.0.1:<port>`), which open a new
 connection from inside the container. Without more, Caddy sees every such client as `127.0.0.1`, and so does every
-app and YouEye ID in `X-Forwarded-For`. The fix came in two releases (YE-134):
+app and YouEye ID in `X-Forwarded-For`. The fix came in two releases:
 
 - **0.6.16:** every Caddy server on :80 or :443 reads a PROXY protocol header first: listener wrappers
   `proxy_protocol` (allowed source `127.0.0.1/32` only) then `tls` (`clientAddressListenerWrappers` in
@@ -152,7 +189,7 @@ app and YouEye ID in `X-Forwarded-For`. The fix came in two releases (YE-134):
   Caddyfile it deploys, and on the live config at every start (`ensureClientAddressListenerWrappers`). A connection
   without a header is served as before.
 - **0.6.18:** every Control Panel start also rewrites the Caddyfile in `youeye-caddy` (`/etc/caddy/Caddyfile`) with
-  the deploy's when it lacks the wrappers (`ensureContainerCaddyfile` in `lib/caddy/caddyfile.ts`, YE-140): a box
+  the deploy's when it lacks the wrappers (`ensureContainerCaddyfile` in `lib/caddy/caddyfile.ts`): a box
   deployed before 0.6.16 kept its first Caddyfile, which Caddy loads when its saved config (`autosave.json`) is lost
   or unreadable. The new file is checked with `caddy adapt` before it replaces the old one, and the running Caddy is
   not reloaded. So a lost autosave no longer leaves :443 without the wrappers while the devices send headers.
@@ -169,10 +206,11 @@ app and YouEye ID in `X-Forwarded-For`. The fix came in two releases (YE-134):
   app's own address, and an app cannot claim another client's through Caddy. Its doorway to YouEye ID
   (`gateway:3002`, below) does not pass Caddy, so there an app can send any `X-Forwarded-For`; the Control Panel
   ignores it there (next point).
-- **The Control Panel's own limits use the TCP peer** (since 0.6.18, YE-136). The Control Panel's launcher
+- **The Control Panel's own limits use the TCP peer** (since 0.6.18). The Control Panel's launcher
   (`/opt/app/server.js`, written by `control-panel/scripts/bundle-node-runtime.mjs`, part of the Control Panel's
   files) sets `x-youeye-peer` to the socket's remote address on every request to both processes (3000 and 3001),
-  replacing any value a client sent. `requestClientAddress` (`lib/auth/client-address.ts`) then decides the client:
+  and `x-youeye-forwarded` to `1` when the client itself sent `X-Forwarded-For`/`-Host` (else `0`; Next adds those
+  headers to every request after the launcher), replacing any value a client sent. `requestClientAddress` (`lib/auth/client-address.ts`) then decides the client:
   - the peer is one of `youeye-caddy`'s addresses (read from its live Incus state, never a fixed offset): the last
     `X-Forwarded-For` entry, the one Caddy wrote;
   - the peer is one of the host's own bridge addresses (`ipv4/6.address` of the managed networks): no client. Every
@@ -184,14 +222,14 @@ app and YouEye ID in `X-Forwarded-For`. The fix came in two releases (YE-134):
 
   YouEye ID's sign-in, the Control Panel's PAM login, the appliance claim and the owner reset key their locks per
   (username, client address) and their per-address limits on it, an IPv6 client by its /64. Without a client the
-  attempt has one shared source, which is only slowed down, never locked ([youeye-id.md](youeye-id.md), YE-149). So an
+  attempt has one shared source, which is only slowed down, never locked ([youeye-id.md](youeye-id.md)). So an
   app's doorway can neither dodge nor reset them, and nothing can lock everyone out, or one user out. A Control Panel rollback brings back
   the older launcher together with the older
   code, which never reads the header.
 - Pi-hole's DNS devices (TCP and UDP 53) are unchanged: Pi-hole sees every LAN client as one (`127.0.0.1`), and
   per-client statistics and groups cannot tell devices apart.
 
-**Control Panel restarts behind Caddy (0.6.18, YE-138).** Every `reverse_proxy` to the Control Panel's container
+**Control Panel restarts behind Caddy (0.6.18).** Every `reverse_proxy` to the Control Panel's container
 (the Control Panel `:3000` and YouEye ID `:3001`, by address or by name: `control.`, the root-domain Settings and
 Market routes, `/api/ping`, the :80 setup server, YouEye ID and the forward-auth checks of apps that use sign-in)
 has `load_balancing` `try_duration: 10s`, `try_interval: 250ms` (`applyControlPanelRetry` in
@@ -217,8 +255,31 @@ Control Panel adds them per app (`addSystemProxyDevices` in `app-network.ts`):
 | `:5432` | PostgreSQL (`youeye-postgres:5432`) | the app uses the shared database |
 | `:3002` | YouEye ID (`youeye-control:3001`) | the app uses sign-in |
 | `:3003` | Pointer inference (`youeye-pointer:4002`) | the app uses AI |
+| `:2375` | Spine's Docker API stand-in (not a proxy device: Spine listens there itself) | the app has `exec:` (0.6.21 on) |
 
 The variables apps get for these are in [app-environment.md](app-environment.md).
+
+**The Docker API stand-in (`exec:`).** An app whose manifest lists sidecars under `exec:` (Nod) runs commands
+in them through `${exec.docker_host}`. Spine (`spine/internal/appexec`) binds `<gateway>:2375` for that app only
+(`IP_FREEBIND`, so it binds before Incus brings the bridge up), answers connections only from the address of main's NIC
+on the app's own bridge (never main's other NICs: an app's `lan0` address on the home network can be taken by
+anyone on the LAN, who can route to the gateway through the box), and maps the `docker exec` calls (`/_ping`, `/version`, container inspect, exec create, start
+and inspect) to `incus exec --user --group --cwd` subprocesses in the named sidecars: stdin from the hijacked
+connection (closed on the client's half-close), stdout and stderr as Docker's multiplexed frames, the exit code kept
+for exec inspect. Every other call is 403; the stand-in never creates, removes or starts a container, never reaches
+another app's instance (each is checked for the app's `user.youeye.app_id` tag) and never exposes the Incus API.
+The Control Panel registers it from the app's record (`PUT /api/app-exec/<app>` on the Spine socket, with the
+bridge, main and the sidecars' instances, `lib/market/app-exec.ts`) at install and restore, at an update's or
+rollback's reopen and on every network reconcile pass (an audit that finds it missing or different sends the app to
+the locked repair); uninstall, a failed install and every cleanup from the record (`cleanupAppByScan`: an
+interrupted install, a removal whose record is gone) `DELETE` it; an update's rollback restores the record's
+`execSidecars` with the old release. The stand-in is a doorway, not the app's
+isolation: Spine not answering (a restart, a core update's trial restart) or refusing a registration is logged and
+retried on the next pass, never a failed network check, so it never stops the app. Spine keeps the registrations in
+`/var/lib/youeye/state/app-exec.json` (0600) and serves them again at its start, dropping one whose network is gone;
+it asks Incus without holding its lock, so the Control Panel's calls are answered meanwhile.
+Why not Docker in the app, or an Incus proxy device: Docker would need a privileged, nested runtime per app, and an
+Incus `forkproxy` loses the stream when the Docker CLI half-closes after stdin (the spike).
 
 ## Who talks to whom
 
@@ -230,7 +291,7 @@ The variables apps get for these are in [app-environment.md](app-environment.md)
   certificate. Incus listens on `incusbr0`'s own address only, and at boot it binds that address before it has
   created the bridge; the image sets `net.ipv4.ip_nonlocal_bind=1` (`/etc/sysctl.d/60-youeye-incus-listener.conf`)
   so that first bind succeeds. Without it Incus retries only 30 s later and every Control Panel call to Incus waits
-  for it after each boot (YE-207).
+  for it after each boot.
 - **Control Panel → UI:** the Control Panel pushes app, connection and settings state to the UI's `/api/ui-bridge`
   routes with a shared bridge token. The UI does not call the Control Panel.
 - **Control Panel → Caddy:** Caddy's admin API on `.13:2019`. App egress refuses that address.

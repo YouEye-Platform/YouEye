@@ -21,11 +21,11 @@ import (
 
 func TestParseOptionsSelectsSupportedInstallerCommands(t *testing.T) {
 	t.Setenv("YOUEYE_INSTALLER_REPOSITORY", "")
-	opts, err := ParseOptions([]string{"proxmox", "--silent", "--yes", "--vmid", "166"}, strings.NewReader(""), io.Discard)
+	opts, err := ParseOptions([]string{"proxmox", "--silent", "--yes", "--vmid", "9002"}, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !IsProxmoxMode(opts) || !opts.Silent || !opts.Yes || opts.ContainerID != "166" {
+	if !IsProxmoxMode(opts) || !opts.Silent || !opts.Yes || opts.ContainerID != "9002" {
 		t.Fatalf("unexpected Proxmox options: %+v", opts)
 	}
 	if opts.ApplianceRepository != releasecache.OfficialRepository || opts.ApplianceChannel != "stable" || opts.ApplianceReleaseTag != "" {
@@ -100,7 +100,7 @@ func TestProxmoxAdvancedReleaseSourceDefaults(t *testing.T) {
 		ApplianceChannel: "stable", ApplianceRepository: releasecache.OfficialRepository,
 	})
 	updated, _ := model.Update(proxmoxInventoryMsg{Inventory: proxmoxApplianceInventory{
-		ImageStorages: []string{"local-lvm"}, ISOStorages: []string{"local"}, Bridges: []string{"vmbr0"}, NextVMID: 166,
+		ImageStorages: []string{"local-lvm"}, ISOStorages: []string{"local"}, Bridges: []string{"vmbr0"}, NextVMID: 9002,
 	}})
 	model = updated.(proxmoxApplianceModel)
 	if model.config.ReleaseProvider != defaultApplianceProvider || model.config.RepositoryURL != releasecache.OfficialRepository || model.inputs["releases-api"].Value() != "" {
@@ -138,7 +138,7 @@ func TestProxmoxQuickAndAdvancedUsePagedConditionalControls(t *testing.T) {
 		ProxmoxImportHostSSHKeys: false, ApplianceChannel: "stable", ApplianceRepository: releasecache.OfficialRepository,
 	})
 	updated, _ := model.Update(proxmoxInventoryMsg{Inventory: proxmoxApplianceInventory{
-		ImageStorages: []string{"local-lvm"}, ISOStorages: []string{"local"}, Bridges: []string{"vmbr0"}, NextVMID: 166,
+		ImageStorages: []string{"local-lvm"}, ISOStorages: []string{"local"}, Bridges: []string{"vmbr0"}, NextVMID: 9002,
 	}})
 	model = updated.(proxmoxApplianceModel)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -221,7 +221,7 @@ func TestProxmoxPageModelRendersDeterministicallyAtSupportedConsoleSizes(t *test
 		ApplianceChannel: "stable", ApplianceRepository: releasecache.OfficialRepository,
 	})
 	updated, _ := model.Update(proxmoxInventoryMsg{Inventory: proxmoxApplianceInventory{
-		ImageStorages: []string{"local-lvm"}, ISOStorages: []string{"local"}, Bridges: []string{"vmbr0"}, NextVMID: 166,
+		ImageStorages: []string{"local-lvm"}, ISOStorages: []string{"local"}, Bridges: []string{"vmbr0"}, NextVMID: 9002,
 	}})
 	model = updated.(proxmoxApplianceModel)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -256,7 +256,7 @@ func TestProxmoxQuickExplicitlyRestoresOfficialStablePolicy(t *testing.T) {
 	}
 	model := newProxmoxApplianceModel(opts)
 	updated, _ := model.Update(proxmoxInventoryMsg{Inventory: proxmoxApplianceInventory{
-		ImageStorages: []string{"local-lvm"}, ISOStorages: []string{"local"}, Bridges: []string{"vmbr0"}, NextVMID: 166,
+		ImageStorages: []string{"local-lvm"}, ISOStorages: []string{"local"}, Bridges: []string{"vmbr0"}, NextVMID: 9002,
 	}})
 	model = updated.(proxmoxApplianceModel)
 	// Advanced edits made before choosing Quick do not survive into it.
@@ -283,8 +283,8 @@ func TestDecodeApplianceProgressLineToleratesConsoleNoise(t *testing.T) {
 }
 
 func TestParseVMIPPrefersRoutableIPv4OverLinkLocal(t *testing.T) {
-	raw := `[{"name":"lo","ip-addresses":[{"ip-address":"127.0.0.1","ip-address-type":"ipv4"}]},{"name":"ens18","ip-addresses":[{"ip-address":"169.254.66.141","ip-address-type":"ipv4"},{"ip-address":"192.168.31.61","ip-address-type":"ipv4"}]}]`
-	if got := parseVMIP(raw); got != "192.168.31.61" {
+	raw := `[{"name":"lo","ip-addresses":[{"ip-address":"127.0.0.1","ip-address-type":"ipv4"}]},{"name":"ens18","ip-addresses":[{"ip-address":"169.254.66.141","ip-address-type":"ipv4"},{"ip-address":"192.168.1.61","ip-address-type":"ipv4"}]}]`
+	if got := parseVMIP(raw); got != "192.168.1.61" {
 		t.Fatalf("parseVMIP() = %q, want routable static address", got)
 	}
 	linkLocalOnly := `[{"name":"ens18","ip-addresses":[{"ip-address":"169.254.66.141","ip-address-type":"ipv4"}]}]`
@@ -323,15 +323,15 @@ func TestProxmoxDurableReadinessRequiresCompletedDeploymentAndCurrentBless(t *te
 func TestReadProxmoxGuestProgressAcceptsOnlyBoundedRecords(t *testing.T) {
 	progressJSON := `{"schema":"youeye.installer.progress.v1","operation":"first-deploy","state":"running","stage":"server_interface","detail":"Installing the Server interface","percent":55,"attempt":2,"updated_at":"2026-08-16T00:00:00Z"}`
 	runner := fakeProxmoxRunner{outputs: map[string]string{
-		"qm guest exec 166 --timeout 10 -- /bin/sh -c test -s /var/lib/youeye-state/first-deploy/progress.json && test $(stat -c %s /var/lib/youeye-state/first-deploy/progress.json) -le 4096 && cat /var/lib/youeye-state/first-deploy/progress.json": `{"exited":1,"exitcode":0,"out-data":` + fmt.Sprintf("%q", progressJSON) + `}`,
+		"qm guest exec 9002 --timeout 10 -- /bin/sh -c test -s /var/lib/youeye-state/first-deploy/progress.json && test $(stat -c %s /var/lib/youeye-state/first-deploy/progress.json) -le 4096 && cat /var/lib/youeye-state/first-deploy/progress.json": `{"exited":1,"exitcode":0,"out-data":` + fmt.Sprintf("%q", progressJSON) + `}`,
 	}}
-	record, ok := readProxmoxGuestProgress(166, runner)
+	record, ok := readProxmoxGuestProgress(9002, runner)
 	if !ok || record.Stage != "server_interface" || record.Percent != 55 {
 		t.Fatalf("safe guest progress was rejected: ok=%v record=%+v", ok, record)
 	}
-	runner.outputs["qm guest exec 166 --timeout 10 -- /bin/sh -c test -s /var/lib/youeye-state/first-deploy/progress.json && test $(stat -c %s /var/lib/youeye-state/first-deploy/progress.json) -le 4096 && cat /var/lib/youeye-state/first-deploy/progress.json"] =
+	runner.outputs["qm guest exec 9002 --timeout 10 -- /bin/sh -c test -s /var/lib/youeye-state/first-deploy/progress.json && test $(stat -c %s /var/lib/youeye-state/first-deploy/progress.json) -le 4096 && cat /var/lib/youeye-state/first-deploy/progress.json"] =
 		`{"exited":1,"exitcode":0,"out-data":"{\"schema\":\"youeye.installer.progress.v1\",\"operation\":\"first-deploy\",\"stage\":\"unsafe stage\",\"percent\":101,\"attempt\":1}"}`
-	if _, ok := readProxmoxGuestProgress(166, runner); ok {
+	if _, ok := readProxmoxGuestProgress(9002, runner); ok {
 		t.Fatal("malformed or out-of-range guest progress was accepted")
 	}
 }
@@ -342,12 +342,12 @@ func TestTerminalProxmoxGuestProgressFailsImmediatelyWithBoundedDetail(t *testin
 		Detail:  "First deployment stopped after 8 attempts during verifying",
 		Attempt: 8,
 	}
-	err := terminalProxmoxGuestProgressError(171, record)
-	if err == nil || !strings.Contains(err.Error(), "VM 171 needs attention after first-deployment attempt 8") ||
+	err := terminalProxmoxGuestProgressError(9001, record)
+	if err == nil || !strings.Contains(err.Error(), "VM 9001 needs attention after first-deployment attempt 8") ||
 		!strings.Contains(err.Error(), record.Detail) {
 		t.Fatalf("terminal progress error = %v", err)
 	}
-	if err := terminalProxmoxGuestProgressError(171, proxmoxGuestProgress{State: "running", Stage: "verifying", Attempt: 1}); err != nil {
+	if err := terminalProxmoxGuestProgressError(9001, proxmoxGuestProgress{State: "running", Stage: "verifying", Attempt: 1}); err != nil {
 		t.Fatalf("running progress was treated as terminal: %v", err)
 	}
 }
@@ -355,11 +355,11 @@ func TestTerminalProxmoxGuestProgressFailsImmediatelyWithBoundedDetail(t *testin
 func TestWaitForProxmoxApplianceReadyStopsOnNeedsAttention(t *testing.T) {
 	progressJSON := `{"schema":"youeye.installer.progress.v1","operation":"first-deploy","state":"needs_attention","stage":"needs_attention","detail":"First deployment stopped during verifying","percent":99,"attempt":8,"updated_at":"2026-08-19T00:00:00Z"}`
 	runner := fakeProxmoxRunner{outputs: map[string]string{
-		"qm guest exec 171 --timeout 10 -- /bin/sh -c test -s /var/lib/youeye-state/first-deploy/progress.json && test $(stat -c %s /var/lib/youeye-state/first-deploy/progress.json) -le 4096 && cat /var/lib/youeye-state/first-deploy/progress.json": `{"exited":1,"exitcode":0,"out-data":` + fmt.Sprintf("%q", progressJSON) + `}`,
+		"qm guest exec 9001 --timeout 10 -- /bin/sh -c test -s /var/lib/youeye-state/first-deploy/progress.json && test $(stat -c %s /var/lib/youeye-state/first-deploy/progress.json) -le 4096 && cat /var/lib/youeye-state/first-deploy/progress.json": `{"exited":1,"exitcode":0,"out-data":` + fmt.Sprintf("%q", progressJSON) + `}`,
 	}}
 	updates := make(chan proxmoxApplianceProgress, 2)
-	err := waitForProxmoxApplianceReady(context.Background(), 171, "https://192.0.2.171", runner, updates, time.Second)
-	if err == nil || !strings.Contains(err.Error(), "VM 171 needs attention") {
+	err := waitForProxmoxApplianceReady(context.Background(), 9001, "https://192.0.2.171", runner, updates, time.Second)
+	if err == nil || !strings.Contains(err.Error(), "VM 9001 needs attention") {
 		t.Fatalf("needs-attention progress did not stop readiness immediately: %v", err)
 	}
 }
@@ -465,34 +465,34 @@ func TestNewApplianceTransactionIDIsValidAndUnique(t *testing.T) {
 
 func TestInspectCompatibleProxmoxApplianceVM(t *testing.T) {
 	runner := fakeProxmoxRunner{outputs: map[string]string{
-		"qm status 166": "status: stopped",
-		"qm config 166": strings.Join([]string{
-			"name: youeye-166", "bios: ovmf", "machine: q35",
+		"qm status 9002": "status: stopped",
+		"qm config 9002": strings.Join([]string{
+			"name: youeye-9002", "bios: ovmf", "machine: q35",
 			"description: YouEye appliance appliance-dev-v0.5.23.0.0.12; one-drive ISO install.",
-			"scsi0: local-lvm:vm-166-disk-1,size=128G,serial=TARGET166",
+			"scsi0: local-lvm:vm-9002-disk-1,size=128G,serial=TARGET9002",
 		}, "\n"),
-		"pvesm path local-lvm:vm-166-disk-1": "/dev/pve/vm-166-disk-1",
-		"sgdisk -p /dev/pve/vm-166-disk-1":   "GPT: YE-ESP YE-RECOVERY YE-SYSTEM-A YE-SYSTEM-B YE-STATE YE-DATA",
-		"blkid -p /dev/pve/vm-166-disk-1":    `PTTYPE="gpt"`,
+		"pvesm path local-lvm:vm-9002-disk-1": "/dev/pve/vm-9002-disk-1",
+		"sgdisk -p /dev/pve/vm-9002-disk-1":   "GPT: YE-ESP YE-RECOVERY YE-SYSTEM-A YE-SYSTEM-B YE-STATE YE-DATA",
+		"blkid -p /dev/pve/vm-9002-disk-1":    `PTTYPE="gpt"`,
 	}}
-	vm, err := inspectCompatibleProxmoxApplianceVM(166, runner)
+	vm, err := inspectCompatibleProxmoxApplianceVM(9002, runner)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vm.Name != "youeye-166" || vm.TargetDiskGiB != 128 || vm.TargetSerial != "TARGET166" || vm.RecordedRelease != "appliance-dev-v0.5.23.0.0.12" {
+	if vm.Name != "youeye-9002" || vm.TargetDiskGiB != 128 || vm.TargetSerial != "TARGET9002" || vm.RecordedRelease != "appliance-dev-v0.5.23.0.0.12" {
 		t.Fatalf("unexpected compatible VM: %+v", vm)
 	}
 }
 
 func TestInspectCompatibleProxmoxApplianceVMAllowsForeignOrPartialDisk(t *testing.T) {
 	runner := fakeProxmoxRunner{outputs: map[string]string{
-		"qm status 166":                      "status: stopped",
-		"qm config 166":                      "name: youeye-166\nbios: ovmf\nmachine: q35\nscsi0: local-lvm:vm-166-disk-1,size=128G,serial=TARGET166",
-		"pvesm path local-lvm:vm-166-disk-1": "/dev/pve/vm-166-disk-1",
-		"sgdisk -p /dev/pve/vm-166-disk-1":   "MBR with one partial foreign partition",
-		"blkid -p /dev/pve/vm-166-disk-1":    `TYPE="ext4"`,
+		"qm status 9002":                      "status: stopped",
+		"qm config 9002":                      "name: youeye-9002\nbios: ovmf\nmachine: q35\nscsi0: local-lvm:vm-9002-disk-1,size=128G,serial=TARGET9002",
+		"pvesm path local-lvm:vm-9002-disk-1": "/dev/pve/vm-9002-disk-1",
+		"sgdisk -p /dev/pve/vm-9002-disk-1":   "MBR with one partial foreign partition",
+		"blkid -p /dev/pve/vm-9002-disk-1":    `TYPE="ext4"`,
 	}}
-	vm, err := inspectCompatibleProxmoxApplianceVM(166, runner)
+	vm, err := inspectCompatibleProxmoxApplianceVM(9002, runner)
 	if err != nil {
 		t.Fatalf("confirmed full erase was blocked by foreign contents: %v", err)
 	}
@@ -502,12 +502,12 @@ func TestInspectCompatibleProxmoxApplianceVMAllowsForeignOrPartialDisk(t *testin
 }
 
 func TestCreateProxmoxApplianceVMUsesOneInstallationDrive(t *testing.T) {
-	runner := &recordingProxmoxRunner{errors: map[string]error{"qm config 166": fmt.Errorf("missing")}}
+	runner := &recordingProxmoxRunner{errors: map[string]error{"qm config 9002": fmt.Errorf("missing")}}
 	config := proxmoxApplianceConfig{
-		VMID: 166, Name: "youeye-166", CPUCores: 4, RAMMiB: 8192,
+		VMID: 9002, Name: "youeye-9002", CPUCores: 4, RAMMiB: 8192,
 		TargetStorage: "local-lvm", TargetDiskGiB: 128, Bridge: "vmbr0",
 	}
-	if err := createProxmoxApplianceVM(config, "YEIDISK166", "local:iso/youeye.iso", "local:iso/answer.iso", "appliance-dev-v0.5.23.0.0.12", runner); err != nil {
+	if err := createProxmoxApplianceVM(config, "YEIDISK9002", "local:iso/youeye.iso", "local:iso/answer.iso", "appliance-dev-v0.5.23.0.0.12", runner); err != nil {
 		t.Fatal(err)
 	}
 	joined := strings.Join(runner.calls, "\n")
@@ -515,8 +515,8 @@ func TestCreateProxmoxApplianceVMUsesOneInstallationDrive(t *testing.T) {
 		t.Fatalf("one-drive appliance creation attached a second target:\n%s", joined)
 	}
 	for _, required := range []string{
-		"qm set 166 --scsi0 local-lvm:128,discard=on,iothread=1,ssd=1,serial=YEIDISK166",
-		"qm set 166 --boot order=ide2;scsi0",
+		"qm set 9002 --scsi0 local-lvm:128,discard=on,iothread=1,ssd=1,serial=YEIDISK9002",
+		"qm set 9002 --boot order=ide2;scsi0",
 		"one-drive ISO install",
 	} {
 		if !strings.Contains(joined, required) {
@@ -526,17 +526,17 @@ func TestCreateProxmoxApplianceVMUsesOneInstallationDrive(t *testing.T) {
 }
 
 func TestAttachProxmoxApplianceMediaRefreshesReleaseDescription(t *testing.T) {
-	runner := &recordingProxmoxRunner{outputs: map[string]string{"qm status 166": "status: stopped"}}
-	if err := attachProxmoxApplianceMedia(166, "local:iso/youeye.iso", "local:iso/answer.iso", "appliance-dev-v0.5.23.0.0.12", runner); err != nil {
+	runner := &recordingProxmoxRunner{outputs: map[string]string{"qm status 9002": "status: stopped"}}
+	if err := attachProxmoxApplianceMedia(9002, "local:iso/youeye.iso", "local:iso/answer.iso", "appliance-dev-v0.5.23.0.0.12", runner); err != nil {
 		t.Fatal(err)
 	}
 	joined := strings.Join(runner.calls, "\n")
 	for _, required := range []string{
-		"qm status 166",
-		"qm set 166 --description YouEye appliance appliance-dev-v0.5.23.0.0.12; one-drive ISO install.",
-		"qm set 166 --ide2 local:iso/youeye.iso,media=cdrom",
-		"qm set 166 --sata0 local:iso/answer.iso,media=cdrom",
-		"qm set 166 --boot order=ide2;scsi0",
+		"qm status 9002",
+		"qm set 9002 --description YouEye appliance appliance-dev-v0.5.23.0.0.12; one-drive ISO install.",
+		"qm set 9002 --ide2 local:iso/youeye.iso,media=cdrom",
+		"qm set 9002 --sata0 local:iso/answer.iso,media=cdrom",
+		"qm set 9002 --boot order=ide2;scsi0",
 	} {
 		if !strings.Contains(joined, required) {
 			t.Fatalf("reinstall preparation missing %q:\n%s", required, joined)
@@ -553,7 +553,7 @@ func TestSensitiveProxmoxAnswerMediaIsProtectedAndRemoved(t *testing.T) {
 	}
 	runner := &recordingProxmoxRunner{outputs: map[string]string{
 		"pvesm path local:iso/answer.iso": destination,
-		"qm status 166":                   "status: running",
+		"qm status 9002":                  "status: running",
 	}}
 	_, path, err := stageProxmoxSensitiveISO("local", source, "answer.iso", runner)
 	if err != nil {
@@ -566,14 +566,14 @@ func TestSensitiveProxmoxAnswerMediaIsProtectedAndRemoved(t *testing.T) {
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("sensitive staged mode=%#o, want 0600", info.Mode().Perm())
 	}
-	if err := cleanupProxmoxAnswerMedia(166, path, true, runner); err != nil {
+	if err := cleanupProxmoxAnswerMedia(9002, path, true, runner); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("sensitive answer media was retained: %v", err)
 	}
 	joined := strings.Join(runner.calls, "\n")
-	for _, required := range []string{"qm stop 166", "qm set 166 --delete sata0"} {
+	for _, required := range []string{"qm stop 9002", "qm set 9002 --delete sata0"} {
 		if !strings.Contains(joined, required) {
 			t.Fatalf("cleanup omitted %q:\n%s", required, joined)
 		}
@@ -585,11 +585,11 @@ func TestWaitForProxmoxInstallerRequiresTerminalSuccess(t *testing.T) {
 	proxmoxInstallerStatusInterval = time.Millisecond
 	defer func() { proxmoxInstallerStatusInterval = previousInterval }()
 
-	runner := fakeProxmoxRunner{outputs: map[string]string{"qm status 166": "status: stopped"}}
+	runner := fakeProxmoxRunner{outputs: map[string]string{"qm status 9002": "status: stopped"}}
 	serial := make(chan applianceProgressRecord)
 	close(serial)
 	progress := make(chan proxmoxApplianceProgress, 8)
-	err := waitForProxmoxInstaller(context.Background(), 166, runner, serial, progress)
+	err := waitForProxmoxInstaller(context.Background(), 9002, runner, serial, progress)
 	if err == nil || !strings.Contains(err.Error(), "without a terminal success record") {
 		t.Fatalf("unexpected stopped-installer result: %v", err)
 	}
@@ -597,7 +597,7 @@ func TestWaitForProxmoxInstallerRequiresTerminalSuccess(t *testing.T) {
 	serial = make(chan applianceProgressRecord, 1)
 	serial <- applianceProgressRecord{Schema: "youeye.installer.progress.v1", State: "complete", Stage: "complete", Percent: 1}
 	close(serial)
-	if err := waitForProxmoxInstaller(context.Background(), 166, runner, serial, progress); err != nil {
+	if err := waitForProxmoxInstaller(context.Background(), 9002, runner, serial, progress); err != nil {
 		t.Fatalf("terminal success was rejected: %v", err)
 	}
 }
@@ -731,7 +731,7 @@ func TestProxmoxQuickPreservesExplicitRepository(t *testing.T) {
 // the machine keeps following its channel for later System updates.
 func TestProxmoxChannelAcceptsOnlyACompleteReleasePin(t *testing.T) {
 	t.Setenv("YOUEYE_INSTALLER_REPOSITORY", "")
-	inventory := proxmoxApplianceInventory{ImageStorages: []string{"local-lvm"}, ISOStorages: []string{"local"}, Bridges: []string{"vmbr0"}, NextVMID: 166}
+	inventory := proxmoxApplianceInventory{ImageStorages: []string{"local-lvm"}, ISOStorages: []string{"local"}, Bridges: []string{"vmbr0"}, NextVMID: 9002}
 	digest := strings.Repeat("d", 64)
 	for _, tc := range []struct {
 		args  []string

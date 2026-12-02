@@ -8,6 +8,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { getDNSRecords, addDNSRecord, removeDNSRecord } from '@/lib/apps/pihole-api';
+import { who } from "@/lib/log";
 
 /**
  * GET - List custom DNS records
@@ -82,7 +83,7 @@ export async function POST(request: NextRequest) {
 
     await addDNSRecord(domain, ip);
 
-    console.log(`[Pi-Hole] DNS record added: ${domain} → ${ip} by ${session.username}`);
+    console.log(`[Pi-Hole] DNS record added: ${domain} → ${ip} by ${who(session.username)}`);
     return NextResponse.json({
       success: true,
       message: 'DNS record added',
@@ -123,7 +124,7 @@ export async function DELETE(request: NextRequest) {
 
     await removeDNSRecord(domain, ip);
 
-    console.log(`[Pi-Hole] DNS record removed: ${domain} → ${ip} by ${session.username}`);
+    console.log(`[Pi-Hole] DNS record removed: ${domain} → ${ip} by ${who(session.username)}`);
     return NextResponse.json({
       success: true,
       message: 'DNS record removed',

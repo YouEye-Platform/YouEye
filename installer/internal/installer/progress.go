@@ -37,7 +37,7 @@ type progressModel struct {
 func newProgressModel(config installConfig) progressModel {
 	bar := progress.New(progress.WithDefaultGradient(), progress.WithoutPercentage())
 	bar.Width = 60
-	return progressModel{config: config, stepName: "Starting installation...", bar: bar}
+	return progressModel{config: config, stepName: "Starting the installation", bar: bar}
 }
 
 func (model progressModel) Init() tea.Cmd {
@@ -87,7 +87,7 @@ func (model progressModel) View() string {
 	} else if model.done {
 		status = theme.Selected.Render("Complete: " + model.stepName)
 	}
-	detail := "No disk writes continue until all artifact, target, and confirmation checks pass."
+	detail := "Nothing on the drive changes until every check has passed."
 	if model.lastLog != "" {
 		detail = model.lastLog
 	}

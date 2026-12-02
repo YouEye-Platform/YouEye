@@ -1,5 +1,5 @@
 /**
- * YE-224: Next bundles a module more than once per process (instrumentation and health code, each route). The
+ * Next bundles a module more than once per process (instrumentation and health code, each route). The
  * re-wiring's back-off, pass and start requests must be one state per process, so a user's start in a route bundle
  * reaches the pass another bundle runs.
  */

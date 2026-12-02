@@ -13985,8 +13985,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 node-web-runtime
 Kind: runtime
 Paths: control-panel/scripts/node-LICENSE.txt, ui/scripts/node-LICENSE.txt
-Upstream: https://nodejs.org/dist/v24.22.0/
-Version: 24.22.0
+Upstream: https://nodejs.org/dist/v24.22.3/
+Version: 24.22.3
 License: MIT AND LicenseRef-Node-Bundled-Dependencies
 Review status: upstream-release-checksums-and-complete-bundled-notices-retained
 

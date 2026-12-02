@@ -19,7 +19,7 @@ test('General holds the server at a glance, its title, the defaults for everyone
   assert.match(c, /href="\/settings\/system"/);            // updates live on System
   assert.match(c, /href="\/settings\/general\/title"/);    // the studio is one step away, on its own page
   assert.match(c, /<DefaultLanguage \/>/);
-  assert.match(c, /<UsageStatistics \/>/);
+  assert.match(c, /<DiagnosticsReport \/>/);
   assert.match(c, /href="\/settings\/general\/licenses"/);
 });
 
@@ -50,15 +50,26 @@ test('the default language moved here from Language, on the same endpoints', () 
   assert.match(c, /Default language/);
 });
 
-test('local usage statistics moved here from Privacy: same switch, download and reset', () => {
+test('the diagnostics report replaced local usage statistics: prepare, preview every file, then download', () => {
   const c = general();
-  assert.match(c, /Local usage statistics/);
-  assert.match(c, /\/settings\/api\/telemetry\/settings/);
-  assert.match(c, /\/settings\/api\/telemetry\/export/);
-  assert.match(c, /method: "DELETE", headers: await csrfHeaders\(\)/);
-  assert.match(c, /from "@\/components\/ui\/switch"/);
-  const hint = JSON.parse(readFileSync(join(repoRoot, 'messages/en.json'), 'utf8')).settingsYou.general.statisticsHint;
-  assert.match(hint, /kept on this server only/);
+  assert.doesNotMatch(c, /telemetry|UsageStatistics|Switch/);
+  assert.match(c, /<DiagnosticsReport \/>/);
+  assert.match(c, /fetch\("\/settings\/api\/settings\/diagnostics", \{ method: "POST", headers: await csrfHeaders\(\) \}\)/);
+  assert.match(c, /fetch\(`\/settings\/api\/settings\/diagnostics\/\$\{built\.id\}`/);
+  assert.match(c, /built\.preview\.files\.map/);
+  assert.match(c, /<details>/);
+  const en = JSON.parse(readFileSync(join(repoRoot, 'messages/en.json'), 'utf8')).settingsYou.general;
+  assert.match(en.diagnosticsHint, /never sent automatically/);
+  assert.equal(en.statisticsHint, undefined);
+  // Admin only, CSRF on the build; the download is a plain admin GET; both re-exported under /settings/api.
+  const build = readFileSync(join(repoRoot, 'src/app/api/settings/diagnostics/route.ts'), 'utf8');
+  assert.match(build, /requireAdminCsrf\(request\)/);
+  assert.match(build, /spineClient\.buildSupportReport\(\)/);
+  const file = readFileSync(join(repoRoot, 'src/app/api/settings/diagnostics/[id]/route.ts'), 'utf8');
+  assert.match(file, /requireAdmin\(\)/);
+  assert.match(file, /\^\[0-9a-f\]\{32\}\$/);
+  assert.match(readFileSync(join(repoRoot, 'src/app/settings/api/settings/diagnostics/route.ts'), 'utf8'), /export \{ POST \}/);
+  assert.match(readFileSync(join(repoRoot, 'src/app/settings/api/settings/diagnostics/[id]/route.ts'), 'utf8'), /export \{ GET \}/);
 });
 
 test('General shows the installed release (version · short tree, never a build name) and is admin-gated', () => {

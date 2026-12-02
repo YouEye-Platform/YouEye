@@ -1,7 +1,7 @@
 /**
  * Bridge Management API
  *
- * GET  /api/bridges — list all bridges (optional ?appId= filter)
+ * GET  /api/bridges — list all bridges (optional ?appId= filter), each with how its setup last went (`lastWiring`)
  * POST /api/bridges — create a new bridge
  */
 
@@ -12,6 +12,7 @@ import {
   activateBridge,
   loadBridges,
   getBridgesForApp,
+  withWaitingFor,
 } from '@/lib/bridges/manager';
 import { SYSTEM_APP_IDS } from '@/lib/incus/app-network';
 import { requireAdminCsrf, requireAdmin } from '@/lib/auth/rbac';
@@ -27,7 +28,8 @@ export async function GET(request: Request) {
     ? await getBridgesForApp(appId)
     : await loadBridges();
 
-  return NextResponse.json({ bridges });
+  // A connection that waits for a stopped app names it (`waitingFor`).
+  return NextResponse.json({ bridges: await withWaitingFor(bridges) });
 }
 
 export async function POST(request: Request) {
@@ -36,7 +38,8 @@ export async function POST(request: Request) {
   return userOperationResponse('Creating a connection', async () => {
 
     const body = await request.json();
-    const { from, to, direction, envMappings, approvedBy, activate } = body;
+    // One-way only: nothing makes a both-ways connection any more; one a box holds is still served.
+    const { from, to, envMappings, approvedBy, activate } = body;
 
     if (!from || !to) {
       return NextResponse.json(
@@ -55,14 +58,13 @@ export async function POST(request: Request) {
     const bridge = await createBridge({
       from,
       to,
-      direction: direction || 'one-way',
       envMappings: envMappings || [],
       approvedBy: approvedBy || 'admin',
     });
 
     if (activate) {
-      const activated = await activateBridge(bridge.id);
-      return NextResponse.json({ bridge: activated });
+      const { bridge: activated, wiring } = await activateBridge(bridge.id);
+      return NextResponse.json({ bridge: activated, ...(wiring ? { wiring } : {}) });
     }
 
     return NextResponse.json({ bridge });

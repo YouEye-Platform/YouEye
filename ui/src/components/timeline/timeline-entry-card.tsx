@@ -1,5 +1,5 @@
 /**
- * Timeline Entry Card — Plan 1 Workstream E2.
+ * Timeline Entry Card.
  *
  * An entry is now an embeds-first row that matches `timeline.html`:
  *   1. a `.via` attribution row rendered by the UI **outside** the embed

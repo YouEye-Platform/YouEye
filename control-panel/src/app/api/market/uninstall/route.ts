@@ -17,6 +17,8 @@ import { requireAdmin } from '@/lib/auth/rbac';
 import { verifyCSRFToken } from '@/lib/auth/session';
 import { logOperationFailure } from '@/lib/market/install-tracker';
 import { withUserOperationLockWait } from '@/lib/market/update-admission';
+import { isLifecycleBusy, removalBusyMessage } from '@/lib/http/lifecycle-busy';
+import { keepRecordedOf } from '@/lib/incus/app-network';
 
 export async function POST(request: NextRequest) {
   const auth = await requireAdmin();
@@ -47,11 +49,14 @@ export async function POST(request: NextRequest) {
       // app's id and recorded installation id, and report exactly what was and wasn't removed.
       // Only for a broken or unfinished install: an intact app goes through the normal removal, which keeps its
       // ownership checks and the retained-data path.
-      // Whether --force applies is decided inside cleanupAppByScan, under the app's lifecycle lock (YE-222).
+      // Whether --force applies is decided inside cleanupAppByScan, under the app's lifecycle lock.
       const { cleanupAppByScan } = await import('@/lib/market/reconciler');
       const cleaned = await withUserOperationLockWait(() => cleanupAppByScan(appId, { keepData, force: true }));
       if (cleaned.unresolved.length) logOperationFailure(`Forced removal of ${appId}`, new Error(cleaned.unresolved.join('; ')));
-      return NextResponse.json({ success: cleaned.unresolved.length === 0, removed: cleaned.repaired, errors: cleaned.unresolved },
+      // A keep request that came in while it ran stopped it before the data: the reply says so.
+      const kept = cleaned.unresolved.some((line) => line.startsWith(`data:${appId}:kept,`));
+      return NextResponse.json({ success: cleaned.unresolved.length === 0, removed: cleaned.repaired, errors: cleaned.unresolved,
+        ...(kept ? { code: 'kept_during_removal' } : {}) },
         { status: cleaned.unresolved.length === 0 ? 200 : 409 });
     }
     const result = await withUserOperationLockWait(() => uninstallApp(appId, { keepData }));
@@ -61,14 +66,19 @@ export async function POST(request: NextRequest) {
     if (result.success) {
       emitEvent('app.uninstalled', { appId: body.appId, keepData });
     }
-    return NextResponse.json(result, { status: result.success ? 200 : 409 });
+    return NextResponse.json({ ...result, ...(result.keptForKeepRequest ? { code: 'kept_during_removal' } : {}) },
+      { status: result.success ? 200 : 409 });
   } catch (err) {
     logOperationFailure(`Uninstall of ${body.appId}`, err);
-    const busy = err instanceof Error && err.name === 'AppLifecycleBusyError';
-    return NextResponse.json(
-      { success: false, errors: [busy ? (err as Error).message : String(err)] },
-      { status: busy ? 409 : 500 }
-    );
+    if (isLifecycleBusy(err)) {
+      // A keep-data request says whether its keep was recorded before it waited.
+      const keepRecorded = keepRecordedOf(err);
+      return NextResponse.json({
+        success: false, errors: [removalBusyMessage(keepRecorded)], code: 'operation_in_progress',
+        ...(keepRecorded !== undefined ? { keepRecorded } : {}),
+      }, { status: 409 });
+    }
+    return NextResponse.json({ success: false, errors: [String(err)] }, { status: 500 });
   }
 }
 

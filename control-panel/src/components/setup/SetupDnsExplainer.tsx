@@ -10,6 +10,8 @@ import {
 import { useTranslations } from 'next-intl';
 import type { TlsChoice } from '@/components/setup/SetupServerName';
 import { copyText } from '@/lib/copy-text';
+import DnsCheckNotice from '@/components/setup/DnsCheckNotice';
+import { dnsCheckNoticeKind, type DnsCheckSummary } from '@/lib/setup/dns-check';
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -91,6 +93,40 @@ function useConnectivityCheck(domain: string) {
   }, [domain, reachable]);
 
   return { reachable, checking };
+}
+
+// ─── The home network's DNS (asked by the box) ──────────────
+
+/**
+ * Once the browser's probe has failed, asks the box whether the home network's DNS answers the name (the probe
+ * cannot tell a router that drops private answers from other failures), then again every 30 s while it fails.
+ */
+function useHomeDnsCheck(enabled: boolean) {
+  const [summary, setSummary] = useState<DnsCheckSummary | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [round, setRound] = useState(0);
+  const fresh = useRef(false);
+
+  useEffect(() => {
+    if (!enabled) return;
+    let active = true;
+    const load = () => {
+      setLoading(true);
+      const query = fresh.current ? '?fresh=1' : '';
+      fresh.current = false;
+      fetch(`/api/setup/home-dns${query}`, { cache: 'no-store' })
+        .then(response => (response.ok ? response.json() : null))
+        .then((body: { dnsCheck?: DnsCheckSummary | null } | null) => { if (active) setSummary(body?.dnsCheck ?? null); })
+        .catch(() => undefined)
+        .finally(() => { if (active) setLoading(false); });
+    };
+    load();
+    const interval = setInterval(load, 30_000);
+    return () => { active = false; clearInterval(interval); };
+  }, [enabled, round]);
+
+  const checkAgain = () => { fresh.current = true; setRound(value => value + 1); };
+  return { summary, loading, checkAgain };
 }
 
 // ─── Status indicator ────────────────────────────────────────
@@ -371,6 +407,8 @@ export default function SetupDnsExplainer({
   }, []);
 
   const serverIp = useServerIp();
+  const homeDns = useHomeDnsCheck(!reachable && !checking);
+  const homeDnsShown = dnsCheckNoticeKind(homeDns.summary, { allResults: isYouEyeNames }) !== null;
 
   return (
     <div className={`w-full ${standalone ? 'max-w-xl' : 'max-w-lg'} mx-auto space-y-5`}>
@@ -391,13 +429,28 @@ export default function SetupDnsExplainer({
       {/* Connection status */}
       <StatusIndicator reachable={reachable} checking={checking} domain={domain} t={t} />
 
+      {/* What the box found when it asked the home network's DNS: a router that drops the private answer, a wrong
+          address, and for YouEye Names also "not there yet" or "the network finds it, this device does not". */}
+      {!reachable && !checking && (homeDnsShown || (homeDns.loading && !homeDns.summary)) && (
+        <div className="animate-in fade-in slide-in-from-bottom-4 duration-500 delay-75">
+          <DnsCheckNotice
+            summary={homeDns.summary}
+            serverIp={serverIp}
+            allResults={isYouEyeNames}
+            browserUnreachable
+            checking={homeDns.loading}
+            onCheckAgain={homeDns.checkAgain}
+          />
+        </div>
+      )}
+
       {/* DNS setup instructions — not shown for YouEye Names (broker handles DNS) */}
       {!reachable && !isYouEyeNames && (
         <DnsStep serverIp={serverIp} platform={platform} t={t} />
       )}
 
-      {/* YouEye Names: address resolves automatically; just the rebinding caveat */}
-      {!reachable && isYouEyeNames && (
+      {/* YouEye Names: the address resolves by itself; the rebinding caveat until the box's own check says more */}
+      {!reachable && isYouEyeNames && !homeDnsShown && (
         <div className="rounded-xl border bg-card p-5 flex items-start gap-3 animate-in fade-in slide-in-from-bottom-4 duration-500 delay-75">
           <ShieldCheck className="h-5 w-5 text-primary mt-0.5 shrink-0" />
           <p className="text-xs text-muted-foreground">{t('yenRebindNote')}</p>

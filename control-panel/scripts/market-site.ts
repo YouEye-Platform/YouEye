@@ -66,7 +66,7 @@ export const MANIFEST_DOCS = 'https://github.com/YouEye-Platform/YouEye/blob/mai
 
 export interface SiteApp {
   id: string;
-  /** `container`: OCI images; `native`: a Node.js app from its pinned package (YE-142). Both are listed the same way. */
+  /** `container`: OCI images; `native`: a Node.js app from its pinned package. Both are listed the same way. */
   kind: 'container' | 'native';
   name: string;
   version?: string;

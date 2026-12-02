@@ -657,5 +657,29 @@
     "empty": "Todavía no hay marcadores",
     "emptyHint": "Abre los ajustes para añadirlos",
     "emptyPage": "No hay marcadores en esta página"
+  },
+  "connect": {
+    "pageTitle": "Cómo conectarte a {app}",
+    "intro": "{app} no tiene una página para abrir en el navegador. Conéctate desde su propio programa, en un dispositivo de tu casa.",
+    "addresses": "Direcciones",
+    "webAddress": "Dirección web para el programa",
+    "noPorts": "Esta aplicación aún no tiene puertos abiertos. Pide a quien se ocupa de esta caja que los abra.",
+    "noPortsAdmin": "Esta aplicación aún no tiene puertos abiertos. Ábrelos en Configuración → Aplicaciones.",
+    "portLine": "puerto {port}, {protocol}",
+    "tcp": "TCP",
+    "udp": "UDP",
+    "both": "TCP y UDP",
+    "byName": "{name} por nombre",
+    "byAddress": "{name} por dirección",
+    "twoAddresses": "Las dos direcciones llevan a la misma aplicación. Si el nombre no funciona en tu programa, usa los números.",
+    "homeOnly": "Estas direcciones funcionan en la red de tu casa.",
+    "signInTitle": "Iniciar sesión",
+    "signIn": "{app} tiene su propio inicio de sesión: tu cuenta de YouEye no te conecta ahí.",
+    "signInAdmin": "Ver los datos de inicio de sesión en Configuración → Aplicaciones",
+    "signInAsk": "Pide tus datos de inicio de sesión a quien se ocupa de esta caja.",
+    "copy": "Copiar",
+    "copied": "Copiado",
+    "copyFailed": "Selecciona y copia",
+    "copyLabel": "Copiar {what}"
   }
 }

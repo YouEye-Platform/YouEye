@@ -142,7 +142,7 @@ async function initSchema() {
         updated_at TIMESTAMP DEFAULT NOW()
       )`;
 
-    // C1: App gateway migration — token hash for app-to-UI auth
+    // App gateway migration — token hash for app-to-UI auth
     await queryClient`ALTER TABLE apps ADD COLUMN IF NOT EXISTS token_hash TEXT`;
 
     // Independent of app data so unregister cannot erase revocation watermarks.
@@ -156,7 +156,7 @@ async function initSchema() {
 
     await queryClient`ALTER TABLE app_service_credentials ADD COLUMN IF NOT EXISTS ready BOOLEAN NOT NULL DEFAULT FALSE`;
 
-    // C6: SSO entry URL — apps with SSO can specify a direct login path
+    // SSO entry URL — apps with SSO can specify a direct login path
     await queryClient`ALTER TABLE apps ADD COLUMN IF NOT EXISTS sso_entry_url TEXT`;
 
     // Per-app white-label branding columns
@@ -198,7 +198,7 @@ async function initSchema() {
     await queryClient`ALTER TABLE user_app_config ADD COLUMN IF NOT EXISTS branding_wordart JSONB`;
     await queryClient`ALTER TABLE user_app_config ADD COLUMN IF NOT EXISTS header_display_mode TEXT`;
 
-    // Plan 5: launcher folder membership (which launcher folder an app is in)
+    // Launcher folder membership (which launcher folder an app is in)
     await queryClient`ALTER TABLE user_app_config ADD COLUMN IF NOT EXISTS folder_id TEXT`;
     await queryClient`ALTER TABLE user_app_config ADD COLUMN IF NOT EXISTS launcher_visible BOOLEAN DEFAULT TRUE`;
 
@@ -213,7 +213,7 @@ async function initSchema() {
         UNIQUE(user_id, section_id)
       )`;
 
-    // Plan 5: launcher folders (iOS-style, independent of drawer sections)
+    // Launcher folders (iOS-style, independent of drawer sections)
     await queryClient`
       CREATE TABLE IF NOT EXISTS user_launcher_folders (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

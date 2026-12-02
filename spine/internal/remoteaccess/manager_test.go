@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -201,5 +202,27 @@ func TestUnusableKeyIsKeptListedAndDeletable(t *testing.T) {
 	}
 	if kept, _ := os.ReadFile(m.StorePath); strings.Contains(string(kept), "sk-future") {
 		t.Fatal("deleted unusable key came back")
+	}
+}
+
+func TestAuditJournalIsBounded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	var b strings.Builder
+	for i := 0; i < 50; i++ {
+		fmt.Fprintf(&b, `{"n":%d}`+"\n", i)
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneAuditJournal(path, 100, 10); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(path)
+	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	if len(lines) != 10 || lines[0] != `{"n":40}` || lines[9] != `{"n":49}` {
+		t.Fatalf("kept %q", lines)
+	}
+	if err := pruneAuditJournal(path, 1<<20, 10); err != nil {
+		t.Fatal(err)
 	}
 }

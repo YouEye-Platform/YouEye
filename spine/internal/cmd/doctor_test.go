@@ -173,13 +173,13 @@ func TestDoctorHostDNSCheckWarnsWhenHostResolverMisses(t *testing.T) {
 	t.Cleanup(func() { doctorRunCommand = oldRun })
 
 	doctorRunCommand = func(name string, args ...string) (string, error) {
-		if strings.Join(append([]string{name}, args...), " ") != "getent ahostsv4 devvm.test" {
+		if strings.Join(append([]string{name}, args...), " ") != "getent ahostsv4 example.test" {
 			t.Fatalf("unexpected command: %s", strings.Join(append([]string{name}, args...), " "))
 		}
 		return "", errors.New("not found")
 	}
 
-	check := doctorHostDNSCheck("devvm.test", "192.0.2.10")
+	check := doctorHostDNSCheck("example.test", "192.0.2.10")
 	if check.Status != doctorWarn {
 		t.Fatalf("status = %s, want warning", check.Status)
 	}
@@ -193,10 +193,10 @@ func TestDoctorHostDNSCheckSucceedsWhenHostResolverMatches(t *testing.T) {
 	t.Cleanup(func() { doctorRunCommand = oldRun })
 
 	doctorRunCommand = func(name string, args ...string) (string, error) {
-		return "192.0.2.10 STREAM devvm.test\n", nil
+		return "192.0.2.10 STREAM example.test\n", nil
 	}
 
-	check := doctorHostDNSCheck("devvm.test", "192.0.2.10")
+	check := doctorHostDNSCheck("example.test", "192.0.2.10")
 	if check.Status != doctorOK {
 		t.Fatalf("status = %s, want ok", check.Status)
 	}
@@ -212,13 +212,13 @@ func TestDoctorIPv4LookupRequestsOnlyARecords(t *testing.T) {
 		}
 		return nil, wantErr
 	}
-	if _, err := doctorIPv4Lookup("devvm.test", "10.251.54.14"); err == nil || !strings.Contains(err.Error(), wantErr.Error()) {
+	if _, err := doctorIPv4Lookup("example.test", "10.251.54.14"); err == nil || !strings.Contains(err.Error(), wantErr.Error()) {
 		t.Fatalf("doctorIPv4Lookup error = %v, want error containing %q", err, wantErr)
 	}
 }
 
 func TestDoctorIPv4LookupRejectsInvalidServer(t *testing.T) {
-	if _, err := doctorIPv4Lookup("devvm.test", "not-an-ip"); err == nil {
+	if _, err := doctorIPv4Lookup("example.test", "not-an-ip"); err == nil {
 		t.Fatal("doctorIPv4Lookup accepted an invalid DNS server")
 	}
 }

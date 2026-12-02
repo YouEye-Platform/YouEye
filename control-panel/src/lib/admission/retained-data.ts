@@ -3,9 +3,11 @@ import {
 } from '@/lib/market/metadata';
 import type { AppManifest, InstallConfig, InstallMetadata, RestoreOptions } from '@/lib/market/types';
 import { getAdmissionPolicy, getAdmissionSnapshot } from './store';
+import { isActiveRetainedOwner } from './retained-answer';
 import { identityRows as rows, identitySql as sql } from '@/lib/identity/store';
 import {
-  retainRuntime, verifyRetainedRuntime, deleteRetainedRuntime, runtimeRootPool,
+  retainRuntime, verifyRetainedRuntime, deleteRetainedRuntime, runtimeRootPool, RetainedRuntimeMismatchError,
+  isRetainedRuntimeMismatch,
   type RetainedRuntimeBinding,
 } from './retained-runtime';
 import { getContainerName } from '@/lib/market/engine-helpers';
@@ -23,7 +25,7 @@ export function retainedBinding(
 ): RetainedRuntimeBinding {
   if (!metadata.installationId || !isUuid(metadata.installationId)
     || !isUuid(root.ownerId) || !metadata.containers.some(c => c.containerName === root.sourceName)) {
-    throw new Error('Invalid retained data declaration');
+    throw new RetainedRuntimeMismatchError('Invalid retained data declaration');
   }
   return { appId: metadata.appId, installationId: metadata.installationId, ...root };
 }
@@ -171,8 +173,7 @@ export async function prepareRetainedAdoption(
     throw new Error('Retained data requires an explicit authenticated owner adoption');
   }
   const snapshot = await getAdmissionSnapshot(metadata.appId);
-  const actor = snapshot?.principals.find(p => p.id === config.admissionActorId);
-  if (!snapshot || snapshot.policy.ownerId !== actor?.id || !actor.active || actor.deleted) {
+  if (!snapshot || !isActiveRetainedOwner(snapshot.policy, snapshot.principals, config.admissionActorId)) {
     throw new Error('Only the active app owner may adopt retained data');
   }
   validateRetainedManifest(metadata, manifest, config);
@@ -209,15 +210,36 @@ async function cleanupAdoptedRoots(metadata: InstallMetadata) {
 }
 
 /**
- * A delete-data removal finishes the copy cleanup an adoption left unfinished (YE-222, Iris's batch-1 review): an
+ * A delete-data removal finishes the copy cleanup an adoption left unfinished: an
  * `adopted` retained.json means its data lives in the installed app, so its ye-retained copies are stale; removing the
  * app directory would otherwise orphan them (a keep-data removal does the same in retainAppRoots). Only an `adopted`
  * record; a preparing or ready one is kept data and is refused before this (keptDataRefusal). True when it cleaned.
+ * A copy that does not match its record (started, or an extra profile, device or tag: RetainedRuntimeMismatchError)
+ * never blocks the removal: it is left on disk, named in a warning for manual deletion and in `left`.
+ * Any other failure (Incus unreachable, a delete that failed) is thrown after the other copies are tried, and
+ * the record stays, so a later removal or reconcile pass tries again.
  */
-export async function cleanupAdoptedRetainedCopies(appId: string): Promise<boolean> {
+export async function cleanupAdoptedRetainedCopies(appId: string, options: { left?: string[] } = {}): Promise<boolean> {
   const retained = await readRetainedInstallMetadata(appId);
   if (retained?.retainedRoots?.state !== 'adopted') return false;
-  await cleanupAdoptedRoots(retained);
+  let transient: unknown;
+  for (const root of retained.retainedRoots.roots) {
+    try {
+      await deleteRetainedRuntime(retainedBinding(retained, root));
+    } catch (error) {
+      if (!isRetainedRuntimeMismatch(error)) {
+        transient ??= error;
+        continue;
+      }
+      const name = String(root.retainedName);
+      options.left?.push(name);
+      console.warn(`[Market] ${appId}: the stale kept-data copy ${name} could not be removed and is left on disk; `
+        + `check it and delete it by hand (incus delete ${name}): ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  // A transient failure keeps the record, so the next removal or reconcile pass tries those copies again.
+  if (transient !== undefined) throw transient;
+  await removeRetainedInstallMetadata(appId);
   return true;
 }
 

@@ -28,6 +28,12 @@ interface AppPreviewData {
   version: string | null;
   images: string[];
   setups: string[];
+  /** absent from an older Control Panel's answer. */
+  home_network?: { reason: string; refused: boolean } | null;
+  usb?: { name: string; label: string; kind: 'serial' | 'raw' }[];
+  /** Ports it opens on the box (absent from an older Control Panel's answer). */
+  ports?: { name: string; protocol: 'tcp' | 'udp' | 'both'; host: number; description: string | null }[];
+  no_web_page?: boolean;
   already_added: string | null;
 }
 
@@ -43,6 +49,7 @@ export default function AddToYouEyePage() {
 
 function AddFromLink() {
   const translateInterface = useInterfaceTranslations("interface");
+  const marketStore = useInterfaceTranslations("marketStore");
   const router = useRouter();
   const searchParams = useSearchParams();
   const query = searchParams.toString();
@@ -189,6 +196,35 @@ function AddFromLink() {
                 <p className="text-foreground">{translateInterface("ma653dc1983d6")}</p>
               )}
             </div>
+            {preview.home_network && (
+              <div>
+                <p className="text-muted-foreground">{marketStore("devices.joinHome")}</p>
+                <p className="text-foreground">{preview.home_network.refused
+                  ? marketStore("devices.joinHomeRefused", { app: preview.name })
+                  : `${preview.home_network.reason} ${marketStore("devices.previewChoose")}`}</p>
+              </div>
+            )}
+            {preview.ports && preview.ports.length > 0 && (
+              <div>
+                <p className="text-muted-foreground">{marketStore("ports.previewTitle")}</p>
+                <ul className="mt-0.5 space-y-0.5">
+                  {preview.ports.map((port) => (
+                    <li key={port.name} className="text-foreground">
+                      {port.description || port.name} · {marketStore("ports.line", { protocol: port.protocol === 'both' ? marketStore("ports.both") : port.protocol === 'udp' ? marketStore("ports.udp") : marketStore("ports.tcp"), port: port.host })}
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-0.5 text-foreground">{marketStore("ports.intro", { app: preview.name })} {preview.no_web_page ? marketStore("ports.noWebPage", { app: preview.name }) : ''}</p>
+              </div>
+            )}
+            {preview.usb && preview.usb.length > 0 && (
+              <div>
+                <p className="text-muted-foreground">{marketStore("devices.previewUsb")}</p>
+                <ul className="mt-0.5 space-y-0.5">
+                  {preview.usb.map((slot) => <li key={slot.name} className="text-foreground">{slot.label}</li>)}
+                </ul>
+              </div>
+            )}
           </div>
         )}
 

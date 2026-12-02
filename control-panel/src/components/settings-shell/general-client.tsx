@@ -7,7 +7,6 @@ import { ChevronRight, Download, Loader2, RotateCcw } from "lucide-react";
 import type { SiteNameStyle } from "@/lib/wordart-presets";
 import { languages as LANGUAGES } from "@/i18n/config";
 import { Button } from "@/components/ui/button";
-import { Switch } from "@/components/ui/switch";
 import { PageHeader } from "@/components/settings-shell/page-header";
 import { TitlePreview } from "@/components/settings-shell/title-preview";
 
@@ -154,7 +153,7 @@ export function GeneralClient({ release }: { release?: { version: string; detail
             <h2 id="general-preferences" className="settings-section-title">{t("forEveryone")}</h2>
             <div className="settings-group">
               <DefaultLanguage />
-              <UsageStatistics />
+              <DiagnosticsReport />
             </div>
           </section>
 
@@ -272,100 +271,136 @@ function DefaultLanguage() {
   );
 }
 
-/** Local usage statistics (moved here from Privacy): they stay on this server unless an admin exports them. */
-function UsageStatistics() {
-  const translateInterface = useTranslations("interface");
-  const t = useTranslations("settingsYou.general");
+/** Bytes in the units people read (the report is at most 20 MB). */
+function formatBytes(n: number): string {
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${n} B`;
+}
 
-  const [enabled, setEnabled] = useState<boolean | null>(null);
-  const [busy, setBusy] = useState(false);
+interface DiagnosticsFile {
+  path: string;
+  title: string;
+  bytes: number;
+  truncated: boolean;
+  error?: string;
+  preview: string;
+  preview_truncated: boolean;
+}
+interface DiagnosticsBuilt {
+  id: string;
+  size_bytes: number;
+  file_name: string;
+  preview: { redaction: { replaced: Record<string, number> }; files: DiagnosticsFile[] };
+}
+
+/**
+ * Diagnostics report (replaces "Local usage statistics"). Spine builds a bounded report with personal data
+ * and secrets removed; the admin sees what it holds, reads any file, then downloads it and chooses whether to send it.
+ * Nothing is sent automatically.
+ */
+function DiagnosticsReport() {
+  const t = useTranslations("settingsYou.general");
+  const [state, setState] = useState<"idle" | "building" | "built" | "downloading">("idle");
+  const [built, setBuilt] = useState<DiagnosticsBuilt | null>(null);
   const [note, setNote] = useState("");
 
-  const load = useCallback(async () => {
+  async function prepare() {
+    setState("building");
+    setNote("");
+    setBuilt(null);
     try {
-      const r = await fetch("/settings/api/telemetry/settings");
+      const r = await fetch("/settings/api/settings/diagnostics", { method: "POST", headers: await csrfHeaders() });
       if (r.ok) {
-        const d = await r.json().catch(() => null);
-        setEnabled(!!d?.enabled);
-      } else {
-        console.error("[General] telemetry settings failed", r.status);
-        setNote(translateInterface("meeb789252476"));
+        setBuilt((await r.json()) as DiagnosticsBuilt);
+        setState("built");
+        return;
       }
+      console.error("[General] diagnostics report failed", r.status);
+      setNote(r.status === 409 ? t("diagnosticsBusy") : r.status === 503 ? t("diagnosticsUnavailable") : t("diagnosticsFailed"));
     } catch (e) {
-      console.error("[General] telemetry settings error", e);
-      setNote(translateInterface("meeb789252476"));
+      console.error("[General] diagnostics report error", e);
+      setNote(t("diagnosticsFailed"));
     }
-  }, [translateInterface]);
-  useEffect(() => {
-    load();
-  }, [load]);
+    setState("idle");
+  }
 
-  async function toggle(v: boolean) {
-    setBusy(true);
+  async function download() {
+    if (!built) return;
+    setState("downloading");
     setNote("");
     try {
-      const r = await fetch("/settings/api/telemetry/settings", {
-        method: "PATCH",
-        headers: await csrfHeaders(),
-        body: JSON.stringify({ enabled: v }),
-      });
-      if (r.ok) setEnabled(v);
-      else {
-        console.error("[General] telemetry PATCH failed", r.status);
-        setNote(translateInterface("m8ea70d8144ca"));
+      const r = await fetch(`/settings/api/settings/diagnostics/${built.id}`, { cache: "no-store" });
+      if (!r.ok) {
+        console.error("[General] diagnostics download failed", r.status);
+        setNote(r.status === 404 ? t("diagnosticsExpired") : t("diagnosticsFailed"));
+        if (r.status === 404) setBuilt(null);
+        setState(r.status === 404 ? "idle" : "built");
+        return;
       }
+      const url = URL.createObjectURL(await r.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = built.file_name;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
     } catch (e) {
-      console.error("[General] telemetry PATCH error", e);
-      setNote(translateInterface("m8ea70d8144ca"));
-    } finally {
-      setBusy(false);
+      console.error("[General] diagnostics download error", e);
+      setNote(t("diagnosticsFailed"));
     }
+    setState("built");
   }
 
-  function download() {
-    window.location.href = "/settings/api/telemetry/export";
-  }
-
-  async function reset() {
-    if (!confirm(translateInterface("mf5d2da5295f5"))) return;
-    setBusy(true);
-    setNote("");
-    try {
-      const r = await fetch("/settings/api/telemetry/export", { method: "DELETE", headers: await csrfHeaders() });
-      if (r.ok) setNote(translateInterface("m53977ab6afbd"));
-      else {
-        console.error("[General] telemetry reset failed", r.status);
-        setNote(translateInterface("mf2beb37f601a"));
-      }
-    } catch (e) {
-      console.error("[General] telemetry reset error", e);
-      setNote(translateInterface("mf2beb37f601a"));
-    } finally {
-      setBusy(false);
-    }
-  }
-
+  const removed = built ? Object.values(built.preview.redaction.replaced ?? {}).reduce((a, b) => a + b, 0) : 0;
   return (
     <div>
-      <label className="settings-item">
+      <div className="settings-item">
         <span className="settings-item-text">
-          <span className="settings-item-label">{translateInterface("m929b7eeb9c21")}</span>
-          <span className="settings-item-hint">{t("statisticsHint")}</span>
+          <span className="settings-item-label">{t("diagnosticsTitle")}</span>
+          <span className="settings-item-hint">{t("diagnosticsHint")}</span>
         </span>
-        {enabled === null ? (
-          <Loader2 className="size-4 animate-spin text-muted-foreground" aria-hidden="true" />
-        ) : (
-          <Switch checked={enabled} disabled={busy} onCheckedChange={toggle} aria-label={translateInterface("m929b7eeb9c21")} />
+        <Button size="sm" variant="outline" disabled={state === "building" || state === "downloading"} onClick={prepare}>
+          {state === "building" ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <RotateCcw className="size-3.5" aria-hidden="true" />}
+          {state === "building" ? t("diagnosticsPreparing") : built ? t("diagnosticsPrepareAgain") : t("diagnosticsPrepare")}
+        </Button>
+      </div>
+      <div className="space-y-2 px-4 pb-3 text-[13px] text-muted-foreground">
+        <p><span className="font-medium text-foreground">{t("diagnosticsIncludes")}</span> {t("diagnosticsIncludesList")}</p>
+        <p><span className="font-medium text-foreground">{t("diagnosticsRemoves")}</span> {t("diagnosticsRemovesList")}</p>
+        {note && <p role="status">{note}</p>}
+        {built && (
+          <div className="space-y-2">
+            <p className="text-foreground">{t("diagnosticsSummary", { count: built.preview.files.length, size: formatBytes(built.size_bytes), removed })}</p>
+            <ul className="divide-y rounded-md border">
+              {built.preview.files.map((file) => (
+                <li key={file.path}>
+                  <details>
+                    <summary className="flex min-w-0 cursor-pointer flex-wrap items-baseline gap-x-2 px-3 py-1.5">
+                      <code className="text-foreground">{file.path}</code>
+                      <span className="tabular-nums">{formatBytes(file.bytes)}</span>
+                      {file.truncated && <span>{t("diagnosticsCut")}</span>}
+                      {file.error && <span className="text-destructive">{t("diagnosticsFileError")}</span>}
+                      <span className="min-w-0 flex-1 truncate">{file.title}</span>
+                    </summary>
+                    <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all border-t bg-muted/40 px-3 py-2 text-[12px] leading-snug text-foreground">
+                      {file.preview}
+                      {file.preview_truncated ? `\n${t("diagnosticsMore")}` : ""}
+                    </pre>
+                  </details>
+                </li>
+              ))}
+            </ul>
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <Button size="sm" onClick={download} disabled={state === "downloading"}>
+                {state === "downloading" ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <Download className="size-3.5" aria-hidden="true" />}
+                {t("diagnosticsDownload", { size: formatBytes(built.size_bytes) })}
+              </Button>
+              <span>{t("diagnosticsKept")}</span>
+            </div>
+          </div>
         )}
-      </label>
-      <div className="flex min-w-0 flex-wrap items-center gap-2 px-4 pb-3">
-        <Button size="sm" variant="outline" onClick={download}>
-          <Download className="size-3.5" aria-hidden="true" />{translateInterface("m6c68ad180780")}
-        </Button>
-        <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={reset}>
-          <RotateCcw className="size-3.5" aria-hidden="true" />{t("resetStatistics")}
-        </Button>
-        {note && <span className="min-w-0 text-[13px] text-muted-foreground" role="status">{note}</span>}
       </div>
     </div>
   );

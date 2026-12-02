@@ -35,6 +35,9 @@ type installerServer struct {
 	// log receives plain progress text (the live ISO sends it to the serial console).
 	log  io.Writer
 	port string
+	// live is set on the live ISO: the installer turns the machine off itself
+	// and watches the USB stick (live_power.go).
+	live *liveSession
 
 	finished   chan struct{}
 	finishOnce sync.Once
@@ -120,6 +123,8 @@ func RunInstallerServe(opts CLIOptions) error {
 	}
 	server := newInstallerServer(configFromOptions(opts), shellApplianceRunner{}, os.Stdout)
 	server.port = port
+	server.live = newLiveSession(server.log)
+	server.live.start()
 	listener, err := net.Listen("tcp", listen)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", listen, err)
@@ -137,6 +142,9 @@ func RunInstallerServe(opts CLIOptions) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(ctx)
+	// On the live ISO the machine goes off from here, stick or no stick; if
+	// that fails, the launcher turns it off.
+	server.live.turnOff("")
 	return nil
 }
 
@@ -279,7 +287,7 @@ func (s *installerServer) handleState(w http.ResponseWriter, _ *http.Request) {
 		for index, disk := range inv.disks {
 			entry := serveDisk{
 				Path: disk.Path, Model: strings.TrimSpace(disk.Model), Serial: disk.Serial,
-				Size: formatBytes(disk.SizeBytes), Contents: nonBlankSignatures(disk.Signatures),
+				Size: formatBytes(disk.SizeBytes), Contents: describeDiskContents(disk.Signatures),
 				Warning: inv.identityWarnings[disk.Path],
 			}
 			if entry.Contents == nil {
@@ -393,8 +401,9 @@ func (s *installerServer) handleInstall(w http.ResponseWriter, r *http.Request) 
 	config := s.config
 	config.ApplianceAnswerPath = s.answerPath
 	install := &serveInstall{changed: make(chan struct{})}
-	install.events = []serveProgress{{Stage: "Starting installation..."}}
+	install.events = []serveProgress{{Stage: "Starting the installation"}}
 	s.install = install
+	s.live.setBusy(true)
 	go s.follow(install, s.start(config))
 	writeServeJSON(w, http.StatusAccepted, map[string]bool{"ok": true})
 }
@@ -421,6 +430,7 @@ func (s *installerServer) follow(install *serveInstall, engine <-chan engineMsg)
 		install.events = append(install.events, event)
 		if event.Done {
 			install.finished, install.failed = true, event.Error != ""
+			s.live.setBusy(false)
 		}
 		close(install.changed)
 		install.changed = make(chan struct{})
@@ -435,10 +445,13 @@ func (s *installerServer) follow(install *serveInstall, engine <-chan engineMsg)
 			fmt.Fprintf(s.log, "YouEye installer: installation failed: %v\n", message.Err)
 		} else if message.Done {
 			event = serveProgress{Stage: "Installation complete", Percent: 1, Done: true}
-			fmt.Fprintln(s.log, "YouEye installer: installation complete. Remove the USB stick after the machine turns off.")
+			fmt.Fprintln(s.log, "YouEye installer: installation complete. Remove the USB stick or press Enter: the machine turns off.")
 		} else {
+			// The log names the command being run (the screen never does).
 			line := fmt.Sprintf("YouEye installer: [%3d%%] %s", int(percent*100), message.StepName)
-			if message.LogLine != "" {
+			if message.Command != "" {
+				line += ": " + message.Command
+			} else if message.LogLine != "" {
 				line += ": " + message.LogLine
 			}
 			fmt.Fprintln(s.log, line)

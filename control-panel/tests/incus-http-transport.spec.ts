@@ -100,18 +100,20 @@ test('reused GET retry retains the original absolute deadline and never retries 
 test('HTTPS requests reuse TLS connections and honor inactivity and explicit absolute deadlines', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'incus-tls-'));
   const key = path.join(root, 'key.pem'); const cert = path.join(root, 'cert.pem');
-  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert, '-subj', '/CN=localhost', '-days', '1'], { stdio: 'ignore' });
+  // P-256 rather than RSA-2048: 16 handshakes at once stay cheap on a busy build machine.
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-keyout', key, '-out', cert, '-subj', '/CN=localhost', '-days', '1'], { stdio: 'ignore' });
   const credentials = { key: await readFile(key), cert: await readFile(cert) };
   let connections = 0; let resetReads = 0;
   const server = createHttpsServer({ ...credentials, ca: credentials.cert, requestCert: true, rejectUnauthorized: true }, (req, res) => {
     req.resume();
     if (req.url === '/reset' && ++resetReads === 1) { req.socket.destroy(); return; }
-    if (req.url === '/burst') { setTimeout(() => res.end('{"metadata":"ok"}'), 30); return; }
+    if (req.url === '/burst') { setTimeout(() => res.end('{"metadata":"ok"}'), 100); return; }
     if (req.url === '/stall') return;
     if (req.url === '/stream') {
+      // 8 writes 100 ms apart: 800 ms in all, each gap well inside the 500 ms inactivity timeout below
       res.write('{"metadata":"');
       let count = 0;
-      const timer = setInterval(() => { if (++count === 8) { clearInterval(timer); res.end('"}'); } else res.write('a'); }, 20);
+      const timer = setInterval(() => { if (++count === 8) { clearInterval(timer); res.end('"}'); } else res.write('a'); }, 100);
       res.on('close', () => clearInterval(timer));
       return;
     }
@@ -131,9 +133,11 @@ test('HTTPS requests reuse TLS connections and honor inactivity and explicit abs
     assert.equal(connections, 16, 'a full bounded audit burst should reuse its idle connections');
     assert.equal((await transport.request<{ metadata: string }>('GET', '/reset')).metadata, 'ok');
     assert.equal(resetReads, 2, 'TLS reused-connection reads have the same bounded recovery');
-    assert.equal((await transport.request<{ metadata: string }>('GET', '/stream', undefined, { timeout: 100 })).metadata, 'aaaaaaa');
-    await assert.rejects(transport.request('GET', '/stream', undefined, { timeout: 100, deadlineMs: 60 }), /absolute timeout/);
-    await assert.rejects(transport.request('GET', '/stall', undefined, { timeout: 100 }), /timeout/);
+    // The inactivity timeout (500 ms) is shorter than the whole stream (800 ms) but 5x each gap: a stream that
+    // keeps writing outlives it; an explicit absolute deadline (300 ms) still ends it; a silent request trips it.
+    assert.equal((await transport.request<{ metadata: string }>('GET', '/stream', undefined, { timeout: 500 })).metadata, 'aaaaaaa');
+    await assert.rejects(transport.request('GET', '/stream', undefined, { timeout: 500, deadlineMs: 300 }), /absolute timeout/);
+    await assert.rejects(transport.request('GET', '/stall', undefined, { timeout: 500 }), /Socket timeout/);
     assert.equal((await transport.request<{ metadata: string }>('GET', '/')).metadata, 'ok');
   } finally { transport.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(root, { recursive: true }); }
 });

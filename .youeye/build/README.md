@@ -38,8 +38,8 @@ only the line (`VERSION`, `X.Y.Z`); the build number `dev.N` comes in as
 at promotion, which never rebuilds. Since 0.6.13 nothing built names the build:
 Spine's ldflags and the Control Panel's and UI's `version.json` carry the line and
 the tree, and `build-inputs.json` trees and sha256 only. The one exception is the
-image's internal identity (`image_version` in the image manifests, Plan 12
-decision 9; see `appliance/build/README.md`). Node
+image's internal identity (`image_version` in the image manifests;
+see `appliance/build/README.md`). Node
 builds require pnpm `10.6.2` and always use `--frozen-lockfile`; there is no
 unlocked dependency fallback. Entrypoints build only. They never sign, publish,
 or accept credentials.

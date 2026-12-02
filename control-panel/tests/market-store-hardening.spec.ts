@@ -413,7 +413,7 @@ test('a box whose own clock is wrong keeps its Market, and reads it again once t
 
 test('a preview of the official lane this box does not follow is refused; its own lane and test markets are read', withStore(async () => {
   const built = buildFixtureMarket(one());
-  const test = 'https://market.youeye.me/test/andrew/';
+  const test = 'https://market.youeye.me/test/example/';
   const hosts = fakeMarketHosts({ [OFFICIAL_MARKET_ADDRESSES.main]: built.files, [OFFICIAL_MARKET_ADDRESSES.dev]: built.files, [test]: built.files });
 
   // No lane set: the box reads main (whatever its release channel).

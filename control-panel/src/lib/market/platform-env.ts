@@ -11,7 +11,7 @@ import { getIdentityProviderConfig } from '@/lib/identity/provider';
 import { getAppInternalIdentityBase } from '@/lib/identity/issuer';
 import { installedRelease } from '@/lib/releases/installed-release';
 import { getAppBridgeGatewayIP, getAppNetworkLease } from '@/lib/incus/app-network';
-import { CONTAINER_DOMAIN } from './constants';
+import { APP_EXEC_PORT, CONTAINER_DOMAIN } from './constants';
 import { getContainerName } from './engine-helpers';
 import type { AppManifest, InstallConfig, VariableContext } from './types';
 import { withAppLifecycle } from './update-admission';
@@ -73,6 +73,41 @@ export async function getPlatformContext(): Promise<PlatformContext> {
 export function clearPlatformContextCache(): void {
   _platformCtx = null;
   _platformCtxTimestamp = 0;
+}
+
+// ─── Platform variables every app container holds ─────────
+
+/**
+ * The platform variables every app container holds from its first start (install, reinstall, update) and gets
+ * again after each settings change (`propagateSettingsToApps`): site name, timezone, locale and YouEye version, as
+ * they are now.
+ */
+export async function platformVariables(): Promise<Record<string, string>> {
+  clearPlatformContextCache();
+  const platform = await getPlatformContext();
+  return {
+    YOUEYE_SITE_NAME: platform.siteName,
+    YOUEYE_TIMEZONE: platform.timezone,
+    YOUEYE_LOCALE: platform.locale,
+    YOUEYE_PLATFORM_VERSION: platform.version,
+  };
+}
+
+/**
+ * `environment` with the platform variables added. A variable the app's manifest declares itself (`declared`) keeps
+ * the app's value; every other platform variable takes the current one, also over an older value the container held.
+ */
+export function withPlatformVariables(
+  environment: Record<string, string>,
+  platform: Record<string, string>,
+  declared: Iterable<string>,
+): Record<string, string> {
+  const own = new Set(declared);
+  const next = { ...environment };
+  for (const [key, value] of Object.entries(platform)) {
+    if (!own.has(key)) next[key] = value;
+  }
+  return next;
 }
 
 // Runtime rendering reads a protected installation credential; it never mints.
@@ -204,6 +239,12 @@ export async function buildCanonicalContext(
       utility_model: aiEnabled ? 'utility' : '',
     },
   };
+
+  // The Docker API stand-in: Spine serves it on the app's gateway, only for apps with `exec:`.
+  // No gateway (no app network): ${exec.docker_host} stays unset, so a template that uses it fails to render.
+  if (manifest.exec?.length && systemProxyHost) {
+    ctx.exec = { docker_host: `tcp://${systemProxyHost}:${APP_EXEC_PORT}` };
+  }
 
   // Database: the shared YouEye PostgreSQL, or the app's own database sidecar.
   const database = manifest.database;

@@ -1,5 +1,5 @@
 /**
- * Plan 11 F3 and F2's timers: the UI and Pointer update check starts from instrumentation.ts (never on import), the
+ * Update checks and their timers: the UI and Pointer update check starts from instrumentation.ts (never on import), the
  * OCI digest check that covered no app is gone, and the 3-hour and 6-hour checks wait 0–10 % longer at random.
  */
 import assert from 'node:assert/strict';

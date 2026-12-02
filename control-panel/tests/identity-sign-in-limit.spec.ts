@@ -1,5 +1,5 @@
 /**
- * Sign-in limits (YE-134, YE-136, YE-149): a lock per (username, source address), a limit per source address, and a
+ * Sign-in limits: a lock per (username, source address), a limit per source address, and a
  * per-username slow-down that never locks, so nobody who can reach a sign-in form can keep a user out.
  */
 import assert from 'node:assert/strict';
@@ -274,10 +274,10 @@ test('no existence oracle: an unknown username is counted, slowed, refused and t
   // The routes decide before the password check, and answer with one message for both.
   const read = (path: string) => readFileSync(join(root, path), 'utf8');
   const id = read('src/app/identity/login/route.ts');
-  assert.match(id, /if \(!username \|\| !password\) return html\(returnTo, 'Invalid username or password\.'\);\n\s+\/\/ Per \(username/,
+  assert.match(id, /if \(!username \|\| !password\) return html\(returnTo, INVALID_CREDENTIALS\);\n\s+\/\/ Per \(username/,
     'an empty form counts nothing and is answered like a wrong password');
   assert.ok(id.indexOf('beginSignInAttempt(') < id.indexOf('verifyUser('), 'YouEye ID refuses before the check');
-  assert.match(id, /if \(!user\) \{\n\s+return html\(returnTo, 'Invalid username or password\.'\);\n\s+\}\n\s+signInSucceeded\(attempt\);/);
+  assert.match(id, /if \(!user\) \{\n\s+return html\(returnTo, INVALID_CREDENTIALS\);\n\s+\}\n\s+signInSucceeded\(attempt\);/);
   const cp = read('src/app/api/auth/login/route.ts');
   assert.ok(cp.indexOf('beginSignInAttempt(') < cp.indexOf('authenticatePAM('), 'the CP login refuses before PAM');
   const claim = read('src/app/api/appliance/claim/route.ts');

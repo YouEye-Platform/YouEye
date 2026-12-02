@@ -5,7 +5,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 
-// YE-132 Part B: the prober reads the instance record (never `/state`, which makes Incus measure disk usage) and asks
+// The prober reads the instance record (never `/state`, which makes Incus measure disk usage) and asks
 // a service by exec only when the app has no HTTP check or the check fails.
 
 type Fixture = {
@@ -70,8 +70,11 @@ function prober(fixture: Fixture = {}) {
         },
       };
       if (id.endsWith('health/issues')) return { async observeIssue() {}, async resolveIssue() {} };
+      // Apps with no web page are checked by a TCP connect (app-ports spec); these apps have an HTTP check.
+      if (id === './health') return { tcpAccepts: async () => assert.fail('an app with an HTTP check is not checked by TCP') };
       if (id.endsWith('container-maintenance')) return { isContainerMaintenanceActive: () => false };
       if (id.endsWith('storage')) return { inspectAppStorage: async () => ({ available: true }) };
+      if (id.endsWith('intended-restarts')) return { isIntendedRestart: () => false };
       throw new Error(`Unexpected dependency ${id}`);
     },
   });
@@ -90,7 +93,7 @@ test('a healthy native app with an HTTP check makes no exec', async () => {
   const p = prober();
   assert.equal((await p.probe()).state, 'running');
   assert.equal(p.calls.fetches, 1);
-  // The probe lets go of the response body (left unread, a later socket end threw in Node's HTTP client; YE-213).
+  // The probe lets go of the response body (left unread, a later socket end threw in Node's HTTP client).
   assert.equal(p.calls.cancelled, 1);
   assert.deepEqual(p.calls.execs, []);
 });

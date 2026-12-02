@@ -15,6 +15,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { excessOAuthTransactions, oauthTransactionName, oauthTransactionValue, safeOAuthReturn } from "../../../../../../shared/oauth-transaction";
 import { buildAuthorizeUrl, generateOAuthState, isSSOConfigured } from "@/lib/auth";
+import { secureCookieFor } from "@/lib/auth/secure-cookie";
 
 export async function GET(request: NextRequest) {
   if (!isSSOConfigured()) {
@@ -36,10 +37,8 @@ export async function GET(request: NextRequest) {
   // Generate CSRF state
   const state = generateOAuthState();
 
-  // Respect SECURE_COOKIES env var (set to "false" for self-signed cert environments)
-  const useSecure =
-    process.env.SECURE_COOKIES !== "false" &&
-    redirectUri.startsWith("https://");
+  // Secure on the box's name; on an address over plain http not, or the browser drops it.
+  const useSecure = secureCookieFor(request);
 
   // Build redirect to identity provider authorize URL
   const authorizeUrl = buildAuthorizeUrl(redirectUri, state);

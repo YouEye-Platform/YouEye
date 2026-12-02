@@ -1,5 +1,5 @@
 /**
- * NotificationSurfaceEmbed — Plan 1 Workstream E3.
+ * NotificationSurfaceEmbed.
  *
  * A notification's app-rendered card via the ONE <UnifiedEmbed kind="notification">
  * (lazy mount, origin-validated `youeye:ready/resize/action`, 3s timeout → fallback).
@@ -21,7 +21,7 @@ interface NotificationSurface {
   embed_path: string;
   name: string | null;
   description: string | null;
-  /** The app's public address, built by the server (`GET /api/v1/notifications`, YE-151). */
+  /** The app's public address, built by the server (`GET /api/v1/notifications`). */
   app_url?: string | null;
 }
 
@@ -46,7 +46,7 @@ export function NotificationSurfaceEmbed({
 }: NotificationSurfaceEmbedProps) {
   const translateInterface = useInterfaceTranslations("interface");
 
-  // The app's page on the address the server gave (never one guessed from the page's host, YE-151).
+  // The app's page on the address the server gave (never one guessed from the page's host).
   const url = surface
     ? surfaceEmbedUrl(surface.app_url, surface.embed_path, { notification_id: notificationId, surface_id: surface.surface_id })
     : null;

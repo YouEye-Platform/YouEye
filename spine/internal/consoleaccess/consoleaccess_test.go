@@ -42,7 +42,7 @@ func fixture(t *testing.T) (*Manager, *[]string, *[]int) {
 		},
 		Terminate: func(uid int) { terminated = append(terminated, uid) },
 		Reload:    func() error { return nil },
-		Subnet:    func() string { return "192.168.31.0/24" },
+		Subnet:    func() string { return "192.168.1.0/24" },
 		Now:       func() time.Time { return time.Date(2026, 11, 14, 0, 0, 0, 0, time.UTC) },
 	}
 	return m, &mounts, &terminated
@@ -148,7 +148,7 @@ func TestRootPasswordAndPasswordSSH(t *testing.T) {
 		t.Fatalf("root hash not applied: %s", shadow)
 	}
 	dropIn := read(t, m.SSHDropIn)
-	if !strings.Contains(dropIn, "Match Group youeye-admins Address 192.168.31.0/24") || !strings.Contains(dropIn, "Match User root Address 192.168.31.0/24") {
+	if !strings.Contains(dropIn, "Match Group youeye-admins Address 192.168.1.0/24") || !strings.Contains(dropIn, "Match User root Address 192.168.1.0/24") {
 		t.Fatalf("drop-in: %s", dropIn)
 	}
 	if err := m.Change(func(r *Record, _ map[string]bool) error { r.PasswordSSH = false; return nil }); err != nil {

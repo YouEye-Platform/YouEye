@@ -49,6 +49,13 @@ export interface AppNetworkLease {
     message: string;
     observedAt: string;
   };
+  /**
+   * A keep-data removal asked (ISO time) while this lease was still active, i.e. while a first removal attempt ran:
+   * the attempt's data steps skip, and its end mark records keep-data instead of delete-data. Optional and
+   * additive: older Control Panels drop it. Cleared by an admitted delete-data request, by that end mark, and with
+   * the lease when the removal finishes.
+   */
+  keepRequestedAt?: string;
 }
 
 export interface AppNetworkIpamState {
@@ -366,6 +373,9 @@ function validateLease(value: unknown, index: number, allocationPrefix: number, 
   }
   assertString(value.createdAt, `${label}.createdAt`);
   assertString(value.updatedAt, `${label}.updatedAt`);
+  // An optional hint, never a reason to refuse the whole state: a value that is not a time is dropped.
+  const keepRequestedAt = typeof value.keepRequestedAt === 'string' && Number.isFinite(Date.parse(value.keepRequestedAt))
+    ? value.keepRequestedAt : undefined;
   return {
     appId: value.appId,
     bridgeId: value.bridgeId,
@@ -378,6 +388,7 @@ function validateLease(value: unknown, index: number, allocationPrefix: number, 
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
     failure: validateFailure(value.failure, `${label}.failure`),
+    ...(keepRequestedAt ? { keepRequestedAt } : {}),
   };
 }
 

@@ -40,7 +40,9 @@ interface HealthCheckCommon {
 /** An HTTP path on the container, or `pg_isready` as `user` (PostgreSQL sidecars). */
 export type HealthCheckSpec =
   | (HealthCheckCommon & { type: 'http'; path: string })
-  | (HealthCheckCommon & { type: 'postgres'; user: string });
+  | (HealthCheckCommon & { type: 'postgres'; user: string })
+  /** An app with no web page (manifest `health.tcp`, or its first TCP port): a TCP connect to the container. */
+  | (HealthCheckCommon & { type: 'tcp'; port: number });
 
 export interface VolumeSpec {
   name: string;
@@ -88,6 +90,42 @@ export interface ContainerSpec {
   healthCheck?: HealthCheckSpec;
   source?: ContainerSource;
   network: 'isolated' | 'internet';
+  /** USB devices the owner may forward to this container (manifest `usb:`). */
+  usb?: UsbDeviceSpec[];
+  /** Ports this container serves on the box's address (manifest `ports:`). */
+  ports?: PortSpec[];
+}
+
+/** One `ports:` entry of the manifest: a port the app serves on the box's own address, outside the YouEye gate. */
+export interface PortSpec {
+  /** Unique in the app; the Incus devices are `port-<name>-tcp` and `port-<name>-udp`. */
+  name: string;
+  protocol: 'tcp' | 'udp' | 'both';
+  /** Where the container listens. */
+  containerPort: number;
+  /** The box's port the manifest asks for. */
+  host: number;
+  /** Another free port is fine when `host` is taken. */
+  flexible: boolean;
+  description?: string;
+}
+
+/** One `usb:` entry of the manifest. */
+export interface UsbDeviceSpec {
+  /** Unique in the app; the Incus device is `usb-<name>`. */
+  name: string;
+  kind: 'serial' | 'raw';
+  label: string;
+  /** The devices the app is made for (the picker shows them first). */
+  match: { vendorid: string; productid?: string }[];
+  /** `serial` only: the device node in the container. */
+  path?: string;
+}
+
+/** Manifest `lan:`: the app may join the home network. */
+export interface LanSpec {
+  reason: string;
+  discovery: ('mdns' | 'ssdp' | 'broadcast')[];
 }
 
 export interface SecretSpec {
@@ -96,6 +134,22 @@ export interface SecretSpec {
   file: string;
   generator: 'password' | 'secretKey' | 'hexToken';
   length: number;
+}
+
+/** Manifest `inputs:`: a value the owner types (an API key, a client ID or secret), `${input.<name>}`. */
+export interface InputSpec {
+  name: string;
+  label: string;
+  /** May hold `${app.url}`, `${app.fqdn}`, `${app.subdomain}`, `${app.name}`, `${platform.domain}`, `${platform.site_name}`. */
+  help?: string;
+  /** An https:// page where the owner gets the value. */
+  link?: string;
+  /** Never shown again after it is saved (Settings shows only that it is set). */
+  secret: boolean;
+  /** The install (and an update that adds it) refuses until it has a value. */
+  required: boolean;
+  /** Plain optional inputs only: the value when the owner gives none. */
+  default?: string;
 }
 
 export interface CredentialSpec {
@@ -274,6 +328,8 @@ export interface AppManifest {
   containers: ContainerSpec[];
   secrets: SecretSpec[];
   credentials: CredentialSpec[];
+  /** Values the owner types (`inputs:`); absent when the app declares none. */
+  inputs?: InputSpec[];
   configFiles: ConfigFileSpec[];
   capabilities?: Capabilities;
   surfaces: SurfaceSpec[];
@@ -282,6 +338,16 @@ export interface AppManifest {
   /** The secret (in the app's secret store) that holds its API key. */
   apiKey?: { secret: string };
   internet?: InternetSpec;
+  /** Manifest `lan:`: the app may join the home network. */
+  lan?: LanSpec;
+  /** The manifest has no `port`: the app has no web address (no route, no HTTP health); people connect to its ports. */
+  noWebAddress?: true;
+  /** `listing.web_page: false`: the app's address answers, but has no page for people. */
+  webPage?: false;
+  /** `listing.how_to_connect`: what the dashboard tells people about connecting to the app. */
+  howToConnect?: string;
+  /** Manifest `exec:`: the sidecars main may run commands in through the Docker API stand-in. */
+  exec?: string[];
   forwardAuth?: 'default' | 'enabled' | 'disabled';
   /** Manifest `public_access: true`: the app protects itself, so installs default to public access. */
   publicAccess?: true;
@@ -383,7 +449,7 @@ export interface InstallConfig {
   protectWithAccountLogin?: boolean;
   /**
    * Before 0.6.19: the install dialog's extra gate for apps with their own YouEye ID login. Still accepted:
-   * `true` means "Only <site> users" (public access off); `false` is no choice (YE-154, `public-access.ts`).
+   * `true` means "Only <site> users" (public access off); `false` is no choice (`public-access.ts`).
    * Older meaning: explicit install-time choice for the forward-auth proxy gate, kept SEPARATE from
    * `protectWithAccountLogin`. For apps that do their own YouEye ID login (native SSO or
    * an identity integration), `protectWithAccountLogin` controls that login/integration —
@@ -393,13 +459,13 @@ export interface InstallConfig {
    */
   forwardAuthGate?: boolean;
   /**
-   * The installing administrator's public-access choice: the "Only <site> users" switch inverted (YE-154).
+   * The installing administrator's public-access choice: the "Only <site> users" switch inverted.
    * Undefined = the manifest's `public_access` default
    * (Market installs); URL installs set it to false unless the administrator chose public access.
    */
   publicAccess?: boolean;
   /**
-   * Who in the household may use a newly installed app (YE-232): `all_users` (the default) or `owner` ("Only me").
+   * Who in the household may use a newly installed app: `all_users` (the default) or `owner` ("Only me").
    * Applies only when the app's access policy is created; a reinstall that kept a policy keeps it.
    */
   accessMode?: 'all_users' | 'owner';
@@ -428,6 +494,67 @@ export interface InstallConfig {
     pool?: string;
     placements?: Partial<Record<'config' | 'data' | 'media', string>>;
   };
+  /**
+   * "Join your home network", for an app whose manifest has `lan:`. Undefined = on. Never for
+   * an app the YouEye gate alone protects (`home-network.ts`).
+   */
+  joinHomeNetwork?: boolean;
+  /** The owner's USB picks: slot name → a choice value from `usbChoices` (`usb-devices.ts`). */
+  usb?: Record<string, string>;
+  /**
+   * The owner's values for the manifest's `inputs:` by name. In memory only: written to the app's private store
+   * (`app-inputs.ts`), never to metadata, events or logs.
+   */
+  inputs?: Record<string, string>;
+  /** Server-set only (restore): the `lan0` MAC address and the USB devices of the backed-up record. */
+  restoredLanHwaddr?: string;
+  restoredUsbDevices?: unknown[];
+  /**
+   * The owner's port choices at install: port name → the box's port to use instead of the manifest's, or `closed`
+   * (not opened). Ports not named open on the manifest's number (on a reinstall from kept data: as the kept record had
+   * them).
+   */
+  ports?: Record<string, number | 'closed'>;
+  /** Server-set only (restore): the open ports of the backed-up record. */
+  restoredPorts?: unknown[];
+  /** Server-set only (reinstall from kept data): the open ports of the kept record, for ports the owner did not choose. */
+  keptPorts?: unknown[];
+}
+
+/**
+ * An open port of an installed app, kept in install.json: the box's `host` port forwarded to `containerPort` of the
+ * app's `container`. `manifest`: one of the manifest's `ports:`; `owner`: one the owner opened in the app's Ports
+ * section. A manifest port that is not here is closed.
+ */
+export interface AppPortRecord {
+  name: string;
+  /** The manifest container name (`main` or a sidecar's name). */
+  container: string;
+  protocol: 'tcp' | 'udp' | 'both';
+  containerPort: number;
+  host: number;
+  source: 'manifest' | 'owner';
+}
+
+/**
+ * A USB device the owner gave an app, kept in install.json: what Incus is told to forward, so the same
+ * device comes back after a restart, an update and a restore. `serial`: the port's stable name under
+ * /dev/serial/by-id; `raw`: the device by vendor, product and (when it has one) serial number.
+ */
+export interface UsbAssignment {
+  /** The manifest's `usb[].name`. */
+  name: string;
+  /** The manifest container name (`app` or a sidecar's name). */
+  container: string;
+  kind: 'serial' | 'raw';
+  vendorid: string;
+  productid: string;
+  /** The device's own serial number, when it has one. */
+  serial?: string;
+  /** serial: the by-id name of the port. */
+  byId?: string;
+  /** What the device calls itself (for the owner), as it was when picked. */
+  product?: string;
 }
 
 /** A connection approved by the user at install time */
@@ -447,8 +574,10 @@ export interface ContainerMeta {
   port?: number;
   /** Health check config from manifest (used by background health checker) */
   healthCheck?: {
-    type: 'http' | 'postgres' | 'none';
+    type: 'http' | 'postgres' | 'tcp' | 'none';
     path?: string;
+    /** `tcp`: the container port to connect to. */
+    port?: number;
     timeout?: number;
     retries?: number;
     startPeriod?: number;
@@ -611,6 +740,11 @@ export interface InstallMetadata {
   /** Connection wants this app declares (from manifest `wants` field). Persisted so the
    *  reverse-scan can suggest connections to existing consumers when a provider installs. */
   wants?: WantSpec[];
+  /**
+   * Manifest `exec:`: the sidecars main may run commands in through Spine's Docker API stand-in. The CP
+   * registers them with Spine from this record at install, update, rollback, restore and every reconcile pass.
+   */
+  execSidecars?: string[];
   /** Non-secret Pointer lifecycle state for a Market-managed AI connection. */
   aiConnection?: {
     externalInstallationId: string;
@@ -632,6 +766,17 @@ export interface InstallMetadata {
   };
   /** @deprecated All apps use per-app bridge networking now. Kept for install.json compat. */
   usePerAppBridge?: boolean;
+  /**
+   * The app on the home network (only for a manifest with `lan:`): `enabled` is the owner's switch; `hwaddr` the
+   * MAC address its `lan0` keeps, so the household router gives it the same address after a restore.
+   */
+  lan?: { enabled: boolean; hwaddr?: string };
+  /** The USB devices the owner gave the app. */
+  usbDevices?: UsbAssignment[];
+  /** The app's open ports on the box's address (manifest `ports:` and the owner's own). */
+  ports?: AppPortRecord[];
+  /** The app has no web address (its manifest has no `port`): no route, no HTTP health. */
+  noWebAddress?: true;
 }
 
 // ─── Install Events (SSE) ──────────────────────────────────
@@ -642,6 +787,8 @@ export interface InstallEvent {
   status: 'running' | 'success' | 'error' | 'skipped' | 'warning';
   message: string;
   detail?: string;
+  /** A refusal the screen shows in the owner's language (`home-network-*`); `message` stays for the CLI. */
+  code?: string;
   phase?: 'install' | 'verify';
   duration?: number;
   errorContext?: {
@@ -749,6 +896,8 @@ export interface VariableContext {
   };
   sidecar: Record<string, { host: string; url?: string }>;
   secret: Record<string, string>;
+  /** The owner's values (`inputs:`): every declared input, an optional one without a value as its default or ''. */
+  input: Record<string, string>;
   database: {
     url: string;
     host: string;
@@ -793,6 +942,8 @@ export interface VariableContext {
     gateway_url: string;
     app_token: string;
   };
+  /** Apps with `exec:` only: the Docker API stand-in on the app's gateway. */
+  exec?: { docker_host: string };
   /** Setup files only: values saved by earlier steps. */
   vars?: Record<string, unknown>;
   /** Setup files only: the current item of a for_each step. */
@@ -855,8 +1006,23 @@ export interface MarketApp {
   forwardAuth?: 'default' | 'enabled' | 'disabled';
   /** Manifest `public_access: true`: the app protects itself, so installs default to public access. */
   publicAccess?: true;
-  /** Set when the app must stay for the site's users only ("Only <site> users" locked on, YE-154), with the reason. */
+  /** Set when the app must stay for the site's users only ("Only <site> users" locked on), with the reason. */
   gateOnly?: GateOnlyReason;
+  /**
+   * The manifest's `lan:`: the install dialog's "Join your home network" row. `refused`: the app is protected
+   * only by the YouEye gate, so it cannot join (the switch is off and locked).
+   */
+  lan?: { reason: string; discovery: string[]; refused?: true };
+  /** The app's USB device slots: the install dialog's "USB device" pickers. */
+  usb?: { name: string; container: string; kind: 'serial' | 'raw'; label: string; match: { vendorid: string; productid?: string }[] }[];
+  /** The values the owner types at install (`inputs:`): what the dialog asks for. */
+  inputs?: import('./app-format/inputs').InputPrompt[];
+  /** Host ports the app opens on the box (manifest `ports:`): the install dialog lists them. */
+  ports?: { name: string; container: string; protocol: 'tcp' | 'udp' | 'both'; containerPort: number; host: number; flexible?: true; description?: string }[];
+  /** The app has no web page (no `port`): devices connect to its ports; no sign-in or public access choices. */
+  noWebAddress?: true;
+  /** How people connect to it (manifest `listing.how_to_connect`). */
+  howToConnect?: string;
   /** The app's source is a custom one the owner has not accepted: listed, but refused for install. */
   sourceNotAccepted?: true;
   /**
@@ -869,6 +1035,11 @@ export interface MarketApp {
   needsYouEye?: string;
   /** Images of an app added by URL (shown in its install confirmation). */
   images?: string[];
+  /**
+   * The market's popularity score and trend (0–1) and the public numbers behind them (stars, downloads, last release),
+   * from its index. The Market orders apps by the score and states the numbers; missing when the market gives none.
+   */
+  popularity?: import('./popularity-view').MarketAppPopularity;
   capabilities?: {
     widgets?: boolean;
     notifications?: boolean | 'push';
@@ -879,7 +1050,7 @@ export interface MarketApp {
   surfaces?: SurfaceSpec[];
   /**
    * A native app: what it gets beyond a container app, for the install screen (shown for a native app from any market
-   * other than the official one; YE-142). `surfaces`: names of its dashboard surfaces; `gatewayToken`: it holds a
+   * other than the official one). `surfaces`: names of its dashboard surfaces; `gatewayToken`: it holds a
    * YouEye UI gateway token (it calls the dashboard's app API); `notifications`: it may send notifications;
    * `proxyHosts`: outside hosts it may call through the UI gateway (each person grants them).
    */

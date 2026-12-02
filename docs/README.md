@@ -4,8 +4,8 @@ YouEye is a self-hosted personal-cloud appliance: a read-only A/B Debian system 
 Control Panel with its own identity provider (YouEye ID), a dashboard UI, first-party native apps, a Market of
 third-party container apps, YouEye Names (real HTTPS names for boxes on a LAN) and Pointer (the AI service).
 
-These pages describe what the code does now. Every claim was checked against the code (Plan 6, 2026-11-14). If a page
-and the code disagree, the code wins: fix the page in the same change. The old YE-Wiki is history.
+These pages describe what the code does now. Every claim was checked against the code (2026-11-14). If a page
+and the code disagree, the code wins: fix the page in the same change. Older wiki pages are history.
 
 ## Component map
 
@@ -66,7 +66,7 @@ and the code disagree, the code wins: fix the page in the same change. The old Y
 | [Title Studio](title-studio.md) | The shared title and sticker designer |
 | [Localization](localization.md) | Languages (en, ru, es, de, fr) and how strings are translated |
 | [Web runtime](web-runtime.md) | Reproducible standalone builds and the web dependency policy |
-| [Telemetry](telemetry.md) | Local-only usage counters, off by default |
+| [Diagnostics report](diagnostics.md) | The report an owner downloads and sends when something is wrong: what it holds, what redaction takes out |
 | [Independent copy](independent-copy.md) | Turning a disk copy into a separate box (not usable yet) |
 
 **Working on YouEye**

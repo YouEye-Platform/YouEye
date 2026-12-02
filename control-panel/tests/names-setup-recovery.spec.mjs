@@ -1,5 +1,5 @@
 // Run: node --test tests/names-setup-recovery.spec.mjs
-// Plan 8 item 15: coming back to a claimed name, choosing a different one,
+// Coming back to a claimed name, choosing a different one,
 // and resuming the Names job at Control Panel start.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

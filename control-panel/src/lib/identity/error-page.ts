@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server';
 import { settingsService } from '@/lib/settings';
+import { identityPageLanguage } from '@/lib/identity/page-language';
 
-// Friendly identity error page (Plan 1 — Workstream B.2). Replaces raw JSON
+// Friendly identity error page, in the person's language. Replaces raw JSON
 // (`{"error":"invalid_redirect_uri"}`) on USER-FACING identity routes with the
 // error.html mockup: warn glyph, human title, explanation, Go home / Try again,
 // collapsed technical details. Built on the shared token values (light + dark via
@@ -11,32 +12,20 @@ import { settingsService } from '@/lib/settings';
 // MUST keep returning JSON per the OAuth2 spec — they are intentionally NOT routed
 // through this renderer.
 
+/** Message keys (the English text is in `messages/en.json`; every language has them). */
 type ErrorCopy = { title: string; message: string };
 
 const ERROR_COPY: Record<string, ErrorCopy> = {
-  invalid_redirect_uri: {
-    title: 'That sign-in link didn’t work',
-    message:
-      'The app sent a sign-in address this server doesn’t recognize. This usually fixes itself after an update — try again, or let your admin know if it keeps happening.',
-  },
-  invalid_client: {
-    title: 'We don’t recognize this app',
-    message:
-      'The app that sent you here isn’t registered with this server. Try opening it again from your dashboard.',
-  },
-  unsupported_response_type: {
-    title: 'This sign-in request isn’t supported',
-    message:
-      'The app asked to sign you in a way this server doesn’t support. Try again, or let your admin know if it keeps happening.',
-  },
-  invalid_request: {
-    title: 'Something was missing from that request',
-    message: 'Part of the sign-in request was incomplete. Try opening the app again from your dashboard.',
-  },
-  default: {
-    title: 'Something needs attention',
-    message: 'Something went wrong completing this request. Try again, or head back home.',
-  },
+  // That sign-in link didn’t work / The app sent a sign-in address this server doesn’t recognize…
+  invalid_redirect_uri: { title: 'm22fb776de749', message: 'm5330c5b8579f' },
+  // We don’t recognize this app / The app that sent you here isn’t registered with this server…
+  invalid_client: { title: 'm0c7646075fd1', message: 'm29a58aa5e608' },
+  // This sign-in request isn’t supported / The app asked to sign you in a way this server doesn’t support…
+  unsupported_response_type: { title: 'm29a54ec72fa0', message: 'mfe74d1c7ed3d' },
+  // Something was missing from that request / Part of the sign-in request was incomplete…
+  invalid_request: { title: 'm6e3f811c2d28', message: 'm5e1275548954' },
+  // Something needs attention / Something went wrong completing this request…
+  default: { title: 'm709b8bec79cb', message: 'm32b7d7959cc2' },
 };
 
 function escapeHtml(value: string): string {
@@ -68,21 +57,23 @@ export async function renderIdentityErrorPage(opts: {
   technical?: string;
   homeUrl?: string;
   retryUrl?: string;
+  /** The signed-in YouEye ID user (verified), if any: their language; else the box's. */
+  userId?: string | null;
 }): Promise<NextResponse> {
   const copy = ERROR_COPY[opts.code] || ERROR_COPY.default;
-  const brand = await brandName();
+  const [brand, { locale, direction, t }] = await Promise.all([brandName(), identityPageLanguage(opts.userId ?? null)]);
   const home = opts.homeUrl || '/';
   const retryHref = opts.retryUrl || 'javascript:history.back()';
   const technical = opts.technical
-    ? `<details><summary>Technical details</summary><code>${escapeHtml(`${opts.code} — ${opts.technical}`)}</code></details>`
-    : `<details><summary>Technical details</summary><code>${escapeHtml(opts.code)}</code></details>`;
+    ? `<details><summary>${escapeHtml(t('m890ab358a55d'))}</summary><code>${escapeHtml(`${opts.code} — ${opts.technical}`)}</code></details>`
+    : `<details><summary>${escapeHtml(t('m890ab358a55d'))}</summary><code>${escapeHtml(opts.code)}</code></details>`;
 
   const html = `<!doctype html>
-<html lang="en">
+<html lang="${escapeHtml(locale)}" dir="${direction}">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Something needs attention — ${escapeHtml(brand)}</title>
+<title>${escapeHtml(t("m9f5c0c20c831", { brand }))}</title>
 <style>
   :root{
     --bg:#fafafa; --surface:#fff; --border:#e4e4e7; --text:#18181b; --muted:#71717a;
@@ -133,11 +124,11 @@ export async function renderIdentityErrorPage(opts: {
   <div class="brand">${escapeHtml(brand)}</div>
   <section class="panel">
     <div class="glyph">!</div>
-    <h1>${escapeHtml(copy.title)}</h1>
-    <p>${escapeHtml(copy.message)}</p>
+    <h1>${escapeHtml(t(copy.title))}</h1>
+    <p>${escapeHtml(t(copy.message))}</p>
     <div class="actions">
-      <a class="btn btn-secondary" href="${escapeHtml(home)}">Go home</a>
-      <a class="btn btn-primary" href="${escapeHtml(retryHref)}">Try again</a>
+      <a class="btn btn-secondary" href="${escapeHtml(home)}">${escapeHtml(t("ma0aac9145249"))}</a>
+      <a class="btn btn-primary" href="${escapeHtml(retryHref)}">${escapeHtml(t("md8b8392e2c54"))}</a>
     </div>
     ${technical}
   </section>

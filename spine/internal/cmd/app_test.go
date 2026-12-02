@@ -1,8 +1,11 @@
 package cmd
 
 import (
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/youeye-platform/YouEye/spine/internal/controlapi"
 )
 
 func TestAppRemoveMessageSuccess(t *testing.T) {
@@ -97,7 +100,7 @@ func TestAppRemoveConnectionsLeft(t *testing.T) {
 }
 
 func TestAppRemoveConnectionsLeftOlderControlPanel(t *testing.T) {
-	// Before YE-199 the uninstall sent neither warnings nor connectionsLeft; a malformed field prints nothing either.
+	// Before 0.6.20 the uninstall sent neither warnings nor connectionsLeft; a malformed field prints nothing either.
 	for _, result := range []map[string]interface{}{
 		{"success": true},
 		{"success": true, "connectionsLeft": nil},
@@ -117,5 +120,37 @@ func TestAppRemoveConnectionsLeftIsCapped(t *testing.T) {
 	}
 	if got := appRemoveConnectionsLeft("sabnzbd", map[string]interface{}{"success": true, "connectionsLeft": list}); len(got) != appRemoveConnectionsLeftMax {
 		t.Fatalf("printed %d lines, want %d", len(got), appRemoveConnectionsLeftMax)
+	}
+}
+
+// A busy refusal shows the Control Panel's words (for --keep-data: whether the keep was recorded) and no --force
+// hint; any other refusal keeps the hint.
+func TestAppRemoveFailureBusy(t *testing.T) {
+	recorded := &controlapi.HTTPError{StatusCode: 409, Body: []byte(`{"success":false,"code":"operation_in_progress",` +
+		`"keepRecorded":true,"errors":["Another operation on this app is in progress, so this removal did not start. Your choice to keep the data is recorded."]}`)}
+	err := appRemoveFailure("fixture-app", false, recorded)
+	if err == nil || !strings.Contains(err.Error(), "Your choice to keep the data is recorded") || strings.Contains(err.Error(), "--force") {
+		t.Fatalf("busy keep answer = %v", err)
+	}
+	notRecorded := &controlapi.HTTPError{StatusCode: 409, Body: []byte(`{"success":false,"code":"operation_in_progress",` +
+		`"keepRecorded":false,"errors":["Another operation on this app is in progress, so this removal did not start, and your choice to keep the data could not be recorded. Try again in a moment."]}`)}
+	if err := appRemoveFailure("fixture-app", false, notRecorded); err == nil || !strings.Contains(err.Error(), "could not be recorded") {
+		t.Fatalf("busy, not recorded = %v", err)
+	}
+	other := &controlapi.HTTPError{StatusCode: 500, Body: []byte(`{"success":false,"errors":["boom"]}`)}
+	if err := appRemoveFailure("fixture-app", false, other); err == nil || !strings.Contains(err.Error(), "youeye app remove fixture-app --force") {
+		t.Fatalf("other refusal = %v", err)
+	}
+	if err := appRemoveFailure("fixture-app", true, errors.New("unreachable")); err == nil || strings.Contains(err.Error(), "--force") {
+		t.Fatalf("forced refusal = %v", err)
+	}
+	// A keep request came in while the delete-data removal ran (seen live): finish keeping the data.
+	kept := &controlapi.HTTPError{StatusCode: 409, Body: []byte(`{"success":false,"code":"kept_during_removal",` +
+		`"errors":["The app data is kept: a keep request came in during the removal"]}`)}
+	for _, force := range []bool{false, true} {
+		err := appRemoveFailure("fixture-app", force, kept)
+		if err == nil || !strings.Contains(err.Error(), "youeye app remove fixture-app --keep-data") || strings.Contains(err.Error(), "--force") {
+			t.Fatalf("kept during removal (force=%v) = %v", force, err)
+		}
 	}
 }

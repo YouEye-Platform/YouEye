@@ -7,9 +7,12 @@ import ts from 'typescript';
 import * as ipam from '../src/lib/incus/app-network-ipam';
 import * as equality from '../src/lib/incus/config-equality';
 import * as caddy from '../src/lib/incus/app-network-caddy-nic';
+import * as connectionNic from '../src/lib/incus/connection-nic';
+import * as appExec from '../src/lib/market/app-exec';
+import { spineClient } from '../src/lib/spine/client';
 const require = createRequire(import.meta.url);
 
-function fixture(count = 1, options: { stopped?: boolean } = {}) {
+function fixture(count = 1, options: { stopped?: boolean; exec?: boolean } = {}) {
   const lease = { appId: 'example', bridgeId: 1, bridgeName: 'yeapp1', cidr: '10.76.0.0/27', gateway: '10.76.0.1', state: 'active', operationId: 'fixture-operation' };
   const network = { name: 'yeapp1', config: { 'ipv4.address': '10.76.0.1/27', 'raw.dnsmasq': 'server=192.0.2.14\naddress=/id.youeye/10.76.0.1\nlocal=/id.youeye/', 'user.youeye.kind': 'app-network', 'user.youeye.app_id': 'example', 'user.youeye.cidr': lease.cidr, 'user.youeye.operation_id': lease.operationId } };
   const instances: Record<string, any> = {
@@ -21,6 +24,12 @@ function fixture(count = 1, options: { stopped?: boolean } = {}) {
   const leases = Array.from({ length: count }, (_, i) => ({ ...lease, appId: i ? `example${i + 1}` : lease.appId, bridgeId: i + 1, bridgeName: `yeapp${i + 1}`, cidr: `10.76.${Math.floor(i / 8)}.${(i % 8) * 32}/27`, gateway: `10.76.${Math.floor(i / 8)}.${(i % 8) * 32 + 1}` }));
   const networks = leases.map(l => ({ ...structuredClone(network), name: l.bridgeName, config: { ...network.config, 'ipv4.address': `${l.gateway}/27`, 'raw.dnsmasq': `server=192.0.2.14\naddress=/id.youeye/${l.gateway}\nlocal=/id.youeye/`, 'user.youeye.app_id': l.appId, 'user.youeye.cidr': l.cidr } }));
   for (const l of leases) instances[`app-${l.appId}`] = { status: 'Stopped', devices: { eth0: { type: 'nic', network: l.bridgeName, name: 'eth0' } } };
+  // exec:: a running app whose main runs commands in its running `ws` sidecar.
+  if (options.exec) {
+    instances['app-example'].status = 'Running';
+    instances['app-example-ws'] = { status: 'Running', devices: { eth0: { type: 'nic', network: 'yeapp1', name: 'eth0' } } };
+  }
+  const issues: any[] = [];
   const acls: Record<string, any> = {}; const reads: string[] = []; let failNextAclRead = false; let advanceAtAudit = false; let networkReads = 0; let raced = false;
   const writes: string[] = []; let inventories = 0; let admitted = 0; let locked = false; let deny = false; let advance = false;
   const ips: Record<string, string> = { 'youeye-ui': '192.0.2.11', 'youeye-postgres': '192.0.2.12', 'youeye-control': '192.0.2.13', 'youeye-pihole': '192.0.2.14', 'youeye-caddy': '192.0.2.15', 'youeye-pointer': '192.0.2.16' };
@@ -50,6 +59,7 @@ function fixture(count = 1, options: { stopped?: boolean } = {}) {
     } },
     './config-equality': equality,
     './app-network-caddy-nic': caddy,
+    './connection-nic': connectionNic,
     './static-ips': { getSystemStaticIP: async (name: string) => ips[name] },
     'fs/promises': { readFile: async (p: string) => p.endsWith('route') ? 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n' : '{}' },
     'yaml': { parse: JSON.parse },
@@ -61,23 +71,30 @@ function fixture(count = 1, options: { stopped?: boolean } = {}) {
       if (advance) { leases[0].operationId = 'new-operation'; networks[0].config['user.youeye.operation_id'] = 'new-operation'; }
       return fn();
     } },
-    '@/lib/health/issues': { resolveIssue: async () => {}, observeIssue: async () => {} },
+    '@/lib/health/issues': { resolveIssue: async () => {}, observeIssue: async (issue: any) => { issues.push(issue); } },
+    '../market/app-exec': appExec,
     '../market/install-tracker': { getAllActiveInstalls: () => [] },
     '../market/app-prober': { shouldSuppressAppRecovery: () => !!options.stopped },
-    '../market/metadata': { readInstallMetadata: async (appId: string) => ({ appId, lifecycleState: 'installed', containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci' }], databaseMode: 'none', hasSSO: false }) },
+    '../market/metadata': { readInstallMetadata: async (appId: string) => (options.exec
+      ? { appId, installationId: 'inst-example', lifecycleState: 'installed', containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci', primary: true }, { name: 'ws', containerName: `app-${appId}-ws`, type: 'oci' }], execSidecars: ['ws'], databaseMode: 'none', hasSSO: false }
+      : { appId, lifecycleState: 'installed', containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci' }], databaseMode: 'none', hasSSO: false }) },
   };
   const exports: Record<string, any> = {};
   vm.runInNewContext(ts.transpileModule(readFileSync('src/lib/incus/app-network.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText, {
     exports, structuredClone, process: { env: {} }, console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout,
     require(name: string) { if (name in mocks) return mocks[name]; if (['crypto', 'path', 'node:async_hooks'].includes(name)) return require(name); return {}; },
   });
-  return { reconcile: exports.reconcileAppNetworks, instances, writes, reads, networks, get acl() { return acls['ye-app-example-egress']; }, disconnect() { failNextAclRead = true; }, race() { advanceAtAudit = true; networkReads = 0; acls['ye-app-example-egress'].description = 'racing drift'; }, raced: () => raced, inventories: () => inventories, admitted: () => admitted, deny() { deny = true; }, advance() { advance = true; } };
+  return { reconcile: exports.reconcileAppNetworks, issues, instances, writes, reads, networks, get acl() { return acls['ye-app-example-egress']; }, disconnect() { failNextAclRead = true; }, race() { advanceAtAudit = true; networkReads = 0; acls['ye-app-example-egress'].description = 'racing drift'; }, raced: () => raced, inventories: () => inventories, admitted: () => admitted, deny() { deny = true; }, advance() { advance = true; } };
 }
 
 test('real network reconciler converges then performs zero unchanged writes with one full inventory per pass', async () => {
   const f = fixture();
   assert.equal((await f.reconcile()).unresolved.length, 0);
   assert.ok(f.writes.length >= 4);
+  // A bridge made before 0.6.21 gets Caddy's DNS rule once, its other lines unchanged (connection-nic.ts).
+  assert.equal(f.writes.filter((write) => write === 'PATCH /1.0/networks/yeapp1').length, 1);
+  assert.equal(f.networks[0].config['raw.dnsmasq'], 'server=192.0.2.14\naddress=/id.youeye/10.76.0.1\nlocal=/id.youeye/'
+    + '\ndhcp-name-match=set:ye-connection,youeye-caddy\ndhcp-option=tag:ye-connection,6');
   f.writes.length = 0; const before = f.inventories(); const admissions = f.admitted();
   const unchanged = await f.reconcile();
   assert.equal(unchanged.unresolved.length, 0);
@@ -173,4 +190,38 @@ test('a read-only drift detection cannot bypass a reserved mutation lease', asyn
   assert.deepEqual(f.writes, []);
   assert.equal(f.acl.description, 'drift while updater owns the app');
   assert.equal(result.observedNetworks, undefined);
+});
+
+test('Spine not answering or refusing during a pass never stops an exec: app nor raises an isolation issue', async () => {
+  const f = fixture(1, { exec: true });
+  const original = { list: spineClient.listAppExec, put: spineClient.putAppExec };
+  let puts = 0;
+  spineClient.putAppExec = async (registration) => {
+    puts++;
+    return { ...registration, gateway: '10.76.0.1', address: '10.76.0.1:2375', listening: true };
+  };
+  const unharmed = (result: { unresolved: string[] }, when: string) => {
+    assert.equal(result.unresolved.length, 0, `${when}: ${result.unresolved.join('; ')}`);
+    assert.deepEqual(f.issues, [], `${when}: no network isolation issue`);
+    assert.deepEqual(f.writes.filter((write) => write.includes('/state')), [], `${when}: no container stopped`);
+    assert.equal(f.instances['app-example'].status, 'Running');
+    assert.equal(f.instances['app-example-ws'].status, 'Running');
+  };
+  try {
+    // youeye.service restarting (a core update's trial restart, a crash): the socket refuses, for two passes.
+    spineClient.listAppExec = async () => { throw new Error('connect ECONNREFUSED /var/run/youeye/youeye.sock'); };
+    unharmed(await f.reconcile(), 'first pass, Spine down');
+    unharmed(await f.reconcile(), 'second pass, Spine down');
+    assert.equal(puts, 0);
+    // Spine back without the registration: the audit sees a definite difference and the repair registers it.
+    spineClient.listAppExec = async () => ({ apps: [] });
+    unharmed(await f.reconcile(), 'Spine back');
+    assert.equal(puts, 1);
+    // Spine refusing the registration (its gateway port taken) is logged and retried, never an isolation failure.
+    spineClient.putAppExec = async () => { throw new Error('Spine: listen on 10.76.0.1:2375: address already in use'); };
+    unharmed(await f.reconcile(), 'Spine refusing');
+  } finally {
+    spineClient.listAppExec = original.list;
+    spineClient.putAppExec = original.put;
+  }
 });

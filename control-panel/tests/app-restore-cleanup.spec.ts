@@ -21,6 +21,9 @@ function loadModule(file: string, mocks: Record<string, unknown>, globals: Recor
   } });
   return exports;
 }
+// The restored app had no connections (an app with connections is covered by tests/restore-connections.spec.ts).
+const noConnections = { approvedConnectionsOf: async () => [], readBackupConnections: () => [],
+  mergeConnections: (...lists: unknown[][]) => lists.flat(), restoreAppConnections: async () => [] };
 const binding = { appId: 'canvas-test', name: 'app-canvas-test',
   installationId: '20000000-0000-4000-8000-000000000001',
   ownerId: '10000000-0000-4000-8000-000000000001' };
@@ -107,7 +110,7 @@ for (const currentMode of ['none', 'own', 'shared']) test(`historical restore re
     'fs/promises': { mkdir: async () => {}, rm: async () => {}, readFile: async (file: string) => {
       if (file.endsWith('backup-meta.json')) return JSON.stringify({ schema: 'youeye.backup.app-meta.v1', appId: binding.appId });
       if (file.endsWith('install.json')) return JSON.stringify({ appId: binding.appId });
-      if (file.endsWith('admission.json')) return '{}';
+      if (file.endsWith('admission.json') || file.endsWith('connections.json')) return '{}';
       if (file.endsWith('manifest.json')) return JSON.stringify({ database: { mode: currentMode === 'shared' ? 'none' : 'shared' } });
       throw Error('Unexpected file');
     } },
@@ -125,6 +128,7 @@ for (const currentMode of ['none', 'own', 'shared']) test(`historical restore re
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
     '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
     '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
+    './app-connections': noConnections,
     // The backed-up registration's frozen source is compiled; the fixture supplies the model.
     '@/lib/market/frozen-manifest': { appFromFrozenRegistration: (registration: Record<string, unknown>) =>
       ({ ...registration, metadata: { id: binding.appId, name: binding.appId }, containers: [], secrets: [] }) },
@@ -142,7 +146,7 @@ for (const variant of ['no-manifest', 'digest-mismatch']) test(`restore refuses 
     'fs/promises': { mkdir: async () => {}, rm: async () => {}, readFile: async (file: string) => {
       if (file.endsWith('backup-meta.json')) return JSON.stringify({ schema: 'youeye.backup.app-meta.v1', appId: binding.appId });
       if (file.endsWith('install.json')) return JSON.stringify({ appId: binding.appId, manifestDigest: 'sha256:recorded' });
-      if (file.endsWith('admission.json')) return '{}';
+      if (file.endsWith('admission.json') || file.endsWith('connections.json')) return '{}';
       if (file.endsWith('manifest.json')) return JSON.stringify({});
       throw Error('Unexpected file');
     } },
@@ -158,6 +162,7 @@ for (const variant of ['no-manifest', 'digest-mismatch']) test(`restore refuses 
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
     '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
     '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
+    './app-connections': noConnections,
     '@/lib/market/frozen-manifest': { appFromFrozenRegistration: () =>
       ({ metadata: { id: binding.appId, name: binding.appId }, containers: [], secrets: [], frozen: { digest: 'sha256:other' } }) },
   });
@@ -175,7 +180,7 @@ for (const installRecordLeft of [false, true]) test(`a restore whose reinstall f
     'fs/promises': { mkdir: async () => {}, rm: async () => {}, readFile: async (file: string) => {
       if (file.endsWith('backup-meta.json')) return JSON.stringify({ schema: 'youeye.backup.app-meta.v1', appId: binding.appId });
       if (file.endsWith('install.json')) return JSON.stringify({ appId: binding.appId, databaseName: 'fixture_db', databaseUser: 'fixture_role' });
-      if (file.endsWith('admission.json')) return '{}';
+      if (file.endsWith('admission.json') || file.endsWith('connections.json')) return '{}';
       if (file.endsWith('manifest.json')) return JSON.stringify({ database: { mode: 'shared' } });
       if (file.endsWith('-shared.sql')) return 'fixture dump';
       throw Error('Unexpected file');
@@ -217,6 +222,7 @@ for (const installRecordLeft of [false, true]) test(`a restore whose reinstall f
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
     '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
     '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
+    './app-connections': noConnections,
     '@/lib/market/frozen-manifest': { appFromFrozenRegistration: (registration: Record<string, unknown>) =>
       ({ ...registration, metadata: { id: binding.appId, name: binding.appId }, containers: [], secrets: [] }) },
   });

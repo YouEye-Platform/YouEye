@@ -1,6 +1,6 @@
 {
   "schema": "youeye.release-order-vectors",
-  "about": "Plan 12: releases are ordered by line (X.Y.Z, numeric), then by the build's sequence. Names (dev/alpha/beta/none) are labels and never decide. 'build' is the old-shape field and is ignored. Read by releasecache tests (Go) and control-panel/tests/version-vectors.spec.ts.",
+  "about": "Releases are ordered by line (X.Y.Z, numeric), then by the build's sequence. Names (dev/alpha/beta/none) are labels and never decide. 'build' is the old-shape field and is ignored. Read by releasecache tests (Go) and control-panel/tests/version-vectors.spec.ts.",
   "compare": [
     {"name": "dev builds of one line by sequence", "a": {"version": "0.6.13-dev.5", "sequence": 100}, "b": {"version": "0.6.13-dev.6", "sequence": 200}, "want": -1},
     {"name": "promoted older than a newer dev build of its line", "a": {"version": "0.6.13", "sequence": 100}, "b": {"version": "0.6.13-dev.6", "sequence": 200}, "want": -1},

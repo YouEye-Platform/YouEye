@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-// Source-regression checks for Plan 1 Workstream C2 — Apps list reconcile.
+// Source-regression checks for the Settings Apps list (reconcile).
 // Run: CONTROL_PANEL_ROOT="$PWD" pnpm exec node --import tsx --test tests/settings-apps.spec.ts
 const repoRoot = process.env.CONTROL_PANEL_ROOT || join(import.meta.dirname, '..');
 const read = (p: string) => englishInterfaceSource(readFileSync(join(repoRoot, p), 'utf8'));
@@ -16,7 +16,7 @@ test('Installed apps: one grouped list with the Open Market link', () => {
   assert.match(c, /<ul className="settings-group">/);
 });
 
-test("each row opens the app's own page and shows a status only when the app is off (pitfall #28)", () => {
+test("each row opens the app's own page and shows a status only when the app is off", () => {
   const c = read('src/components/settings-shell/apps-client.tsx');
   assert.match(c, /href=\{`\/settings\/apps\/\$\{encodeURIComponent\(app\.id\)\}`\}/);
   // No fabricated status: "unknown"/"running" are not rendered as a fake "Running" label.

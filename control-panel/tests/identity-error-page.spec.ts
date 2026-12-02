@@ -19,7 +19,9 @@ test('B.2: authorize route renders the friendly identity error page, not raw JSO
 
 test('B.2: error page module has human copy, dark mode, and token colors', () => {
   const ep = read('src/lib/identity/error-page.ts');
-  assert.match(ep, /That sign-in link didn’t work/);
+  // The copy is in the catalogues since 0.6.21 (tests/identity-sign-out.spec.ts renders it in every language).
+  assert.match(ep, /invalid_redirect_uri: \{ title: 'm22fb776de749'/);
+  assert.equal(JSON.parse(read('messages/en.json')).interface.m22fb776de749, 'That sign-in link didn’t work');
   assert.match(ep, /prefers-color-scheme: dark/);
   assert.match(ep, /--accent:\s*#2563eb/);
   assert.match(ep, /<details>/);
@@ -49,6 +51,6 @@ test('B.3/B.4: identity login + consent use shared tokens + dark mode (no Inter,
     assert.doesNotMatch(src, /#0b84ff/);
   }
   // login gets the "your account on this server" footer; consent keeps runtime switches.
-  assert.match(login, /your account on this server/);
+  assert.match(login, /t\('mb86e6339a097'/);
   assert.match(consent, /class="switch"/);
 });

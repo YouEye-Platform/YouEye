@@ -9,7 +9,7 @@ import { constants } from 'fs';
 import { readFile, writeFile, mkdir, chmod, unlink, access, lstat, open, rename, rm } from 'fs/promises';
 import path from 'path';
 
-const BASE_DIR = '/var/lib/youeye';
+export const BASE_DIR = '/var/lib/youeye';
 
 /** Generate a cryptographically random password of given length (URL-safe base64). */
 export function generatePassword(length = 32): string {
@@ -111,11 +111,14 @@ export function appSecretNameFromFile(file: string): string {
 /**
  * App secret storage rooted at `baseDir` (production: /var/lib/youeye). The name is validated
  * again here (defence in depth) and the resolved path must stay directly inside the secrets dir.
+ * `folder` is the app directory's subfolder: `secrets` (generated secrets) or `inputs` (the values the owner typed,
+ * `lib/market/app-inputs.ts`); both are 0700 with 0600 files and travel with the app directory.
  */
-export function appSecretStoreAt(baseDir: string) {
+export function appSecretStoreAt(baseDir: string, folder: string = APP_SECRETS_DIR) {
+  if (!/^[a-z]+$/.test(folder)) throw new Error('Invalid app secret folder');
   function directory(appId: string): string {
     if (!APP_ID.test(appId)) throw new Error('Invalid app ID for secret storage');
-    return path.resolve(baseDir, `app-${appId}`, APP_SECRETS_DIR);
+    return path.resolve(baseDir, `app-${appId}`, folder);
   }
 
   function secretPath(appId: string, name: string): string {
@@ -210,5 +213,21 @@ export const readAppSecret = appSecrets.read;
 export const writeAppSecret = appSecrets.write;
 export const getOrCreateAppSecret = appSecrets.getOrCreate;
 export const deleteAppSecret = appSecrets.remove;
-export const deleteAllAppSecrets = appSecrets.removeAll;
+
+/**
+ * Remove every secret of the app and the values the owner typed for it (`secrets/` and `inputs/` of the app folder
+ * under `baseDir`; `lib/market/app-inputs.ts`). Nothing else in the folder is touched.
+ */
+export async function deleteAllAppSecretsAt(baseDir: string, appId: string): Promise<void> {
+  await appSecretStoreAt(baseDir).removeAll(appId);
+  await appSecretStoreAt(baseDir, 'inputs').removeAll(appId);
+}
+
+/**
+ * Remove every secret of the app and the values the owner typed for it (a delete-data removal, a failed new install);
+ * a keep-data removal keeps both.
+ */
+export async function deleteAllAppSecrets(appId: string): Promise<void> {
+  await deleteAllAppSecretsAt(BASE_DIR, appId);
+}
 export const appSecretPath = appSecrets.path;

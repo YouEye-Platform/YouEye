@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-// Findings of YE-128's review of the Settings and Market redesign, fixed in code.
+// Review findings on the Settings and Market redesign, fixed in code.
 const root = process.env.CONTROL_PANEL_ROOT || join(import.meta.dirname, '..');
 const read = (path: string) => readFileSync(join(root, path), 'utf8');
 

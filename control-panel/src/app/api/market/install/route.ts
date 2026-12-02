@@ -20,7 +20,7 @@ import { isMarketAppUnavailable, resolveCatalogApp } from '@/lib/market/catalog'
 import { directAppRefusal, isMarketSourceConsentError, OFFICIAL_MARKET_SOURCE_ID } from '@/lib/market/source';
 import { installApp } from '@/lib/market/engine';
 import {
-  finishTracking, logOperationFailure, sanitiseInstallEvent, sensitivitySafeInstallError, startTracking, trackEvent,
+  finishTracking, logOperationFailure, sanitiseInstallEvent, installErrorCode, sensitivitySafeInstallError, startTracking, trackEvent,
 } from '@/lib/market/install-tracker';
 import { holdPlatformLifecycle, withUserOperationLockWait, type PlatformLifecycleHold } from '@/lib/market/update-admission';
 import { lifecycleRefusalResponse } from '@/lib/http/lifecycle-busy';
@@ -37,6 +37,9 @@ import { resolveInstallAISettings } from '@/lib/market/install-ai-settings';
 import type { InstallConfig, InstallEvent } from '@/lib/market/types';
 import { getDirectMarketApp } from '@/lib/market/direct-apps';
 import { updateInstalledAppSource } from '@/lib/market/installed-apps';
+import { readInputValues } from '@/lib/market/app-format/inputs';
+import { installInputsRefusal } from '@/lib/market/app-inputs';
+import { installPortRefusal, keptPortsOf } from '@/lib/market/app-ports';
 
 export const dynamic = 'force-dynamic';
 
@@ -67,9 +70,9 @@ export async function POST(request: NextRequest) {
   try {
     hold = await withUserOperationLockWait(() => holdPlatformLifecycle());
   } catch (error) {
-    logOperationFailure('Admitting an install', error);
+    const rid = logOperationFailure('Admitting an install', error);
     return lifecycleRefusalResponse(error)
-      ?? Response.json({ error: 'The install could not start; the cause is in the Control Panel journal.' }, { status: 500 });
+      ?? Response.json({ error: 'The install could not start; the cause is in the Control Panel journal.', request_id: rid }, { status: 500 });
   }
   let streaming = false;
   try {
@@ -95,7 +98,7 @@ async function admittedInstall(
   }
 
   // Box-level critical issues, or one of this same app, block the install; another app's never does, and YouEye AI
-  // being down does not either (YE-219: an app that uses it is refused by its own AI preflight).
+  // being down does not either (an app that uses it is refused by its own AI preflight).
   let blocking;
   try {
     blocking = await hasOpenCriticalIssue(typeof config?.appId === 'string' ? config.appId : undefined,
@@ -124,6 +127,25 @@ async function admittedInstall(
   }
   if (config.accessMode !== undefined && config.accessMode !== 'all_users' && config.accessMode !== 'owner') {
     return Response.json({ error: 'Invalid access choice: use all_users or owner' }, { status: 400 });
+  }
+  // The home network and USB picks; what a restore carries over is never taken from a request.
+  delete config.restoredLanHwaddr;
+  delete config.restoredUsbDevices;
+  delete config.restoredPorts;
+  delete config.keptPorts;
+  if (config.joinHomeNetwork !== undefined && typeof config.joinHomeNetwork !== 'boolean') {
+    return Response.json({ error: 'Invalid home network choice' }, { status: 400 });
+  }
+  if (config.usb !== undefined && (!config.usb || typeof config.usb !== 'object' || Array.isArray(config.usb)
+    || Object.keys(config.usb).length > 8
+    || Object.values(config.usb).some((value) => value !== null && typeof value !== 'string'))) {
+    return Response.json({ error: 'Invalid USB device choice' }, { status: 400 });
+  }
+  // The values the owner typed (`inputs:`): at most 16 one-line strings; checked against the manifest below.
+  try {
+    if (config.inputs !== undefined) config.inputs = readInputValues(config.inputs) as Record<string, string>;
+  } catch (error) {
+    return Response.json({ error: error instanceof Error ? error.message : 'Invalid values', code: 'input-invalid' }, { status: 400 });
   }
 
   if (!config.appId) {
@@ -207,6 +229,13 @@ async function admittedInstall(
   delete config.acceptUnverifiedPublisher;
   delete config.allowSetup;
 
+  // The ports the app opens on the box: a number another app holds, or one kept for the box, is refused here with the
+  // holder's name, before anything is created (the install decides again, under the port registry). On a reinstall
+  // from kept data the kept ports stand in for the defaults; one taken meanwhile stays closed, with a warning.
+  const portRefusal = await installPortRefusal(manifest, config.ports, undefined,
+    { keptPorts: config.adoptRetainedData === true ? await keptPortsOf(config.appId) : undefined });
+  if (portRefusal) return Response.json(portRefusal.body, { status: portRefusal.status });
+
   const appName = manifest.metadata?.name || config.appId;
 
   // Never trust client-supplied Pointer owner or credential fields. AI-capable
@@ -238,6 +267,10 @@ async function admittedInstall(
       { status: 400, headers: { 'Content-Type': 'application/json' } }
     );
   }
+
+  // Every required input has a value before the install starts (the engine checks again before creating anything).
+  const inputRefusal = await installInputsRefusal(manifest, config);
+  if (inputRefusal) return inputRefusal;
 
   // Start tracking this install for reconnection support (returns AbortController)
   let abortController: AbortController;
@@ -297,6 +330,7 @@ async function admittedInstall(
           status: 'error',
           message: errorMsg,
           detail: errorMsg,
+          ...(installErrorCode(err) ? { code: installErrorCode(err) } : {}),
         };
         trackEvent(config.appId, errorEvent);
         try {

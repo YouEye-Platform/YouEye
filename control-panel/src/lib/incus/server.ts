@@ -10,6 +10,7 @@ import { connect as tlsConnect, type TLSSocket } from 'tls';
 import { createReadStream, readFileSync } from 'fs';
 import { stat } from 'fs/promises';
 import { createIncusTransport } from './http-transport';
+import { stopConnectionDhcpClients } from './app-network-caddy-nic';
 
 // ─── Incus transport ────────────────────────────────────────
 // Default: Unix socket (forwarded into this container by the incus-socket proxy
@@ -286,7 +287,15 @@ export async function incusRequest<T = unknown>(
   body?: unknown,
   options?: { timeout?: number; deadlineMs?: number }
 ): Promise<IncusResponse<T>> {
-  return transport.request<IncusResponse<T>>(method, path, body, options);
+  const changed = instanceChangedBy(method, path, body);
+  if (changed === undefined) return transport.request<IncusResponse<T>>(method, path, body, options);
+  // Forget the exec PATH before and after: an exec that read the old instance meanwhile must not keep it.
+  forgetExecPath(changed ?? undefined);
+  try {
+    return await transport.request<IncusResponse<T>>(method, path, body, options);
+  } finally {
+    forgetExecPath(changed ?? undefined);
+  }
 }
 
 /**
@@ -444,13 +453,17 @@ export async function getInstanceState(name: string) {
 }
 
 /**
- * Update instance state (start, stop, restart)
+ * Update instance state (start, stop, restart). Before a clean stop or restart, the DHCP clients of the instance's
+ * hot-plugged NICs are ended (Caddy's app NICs): they would hold the stop up (`stopConnectionDhcpClients`).
  */
 export async function updateInstanceState(
   name: string,
   action: 'start' | 'stop' | 'restart' | 'freeze' | 'unfreeze',
   force = false
 ) {
+  if (!force && (action === 'stop' || action === 'restart')) {
+    await stopConnectionDhcpClients(name, { incusRequest, execShell });
+  }
   return incusRequest('PUT', `/1.0/instances/${encodeURIComponent(name)}/state`, {
     action,
     force,
@@ -617,25 +630,83 @@ export async function execCommand(
   throw new Error(`Incus exec response for ${containerName} did not contain operation metadata`);
 }
 
-/** The directories a POSIX image keeps its tools in, searched after the image's own PATH (YE-221). */
+/** The directories a POSIX image keeps its tools in, searched after the image's own PATH. */
 export const STANDARD_EXEC_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+
+/** How long an instance's exec PATH is kept. */
+export const EXEC_PATH_TTL_MS = 60_000;
+
+type ExecPathEntry = { at: number; path: Promise<string | null> };
+// On `globalThis`: the instrumentation hook and the routes are separate bundles of this module in one process, and a
+// rebuild in one must drop what the other keeps.
+const EXEC_PATH_CACHE = Symbol.for('youeye.incus-exec-path-cache');
+function execPathCache(): Map<string, ExecPathEntry> {
+  const holder = globalThis as unknown as Record<symbol, Map<string, ExecPathEntry> | undefined>;
+  return holder[EXEC_PATH_CACHE] ??= new Map();
+}
+
+/** Drop the kept exec PATH of `instanceName`, or of every instance. */
+export function forgetExecPath(instanceName?: string): void {
+  if (instanceName === undefined) execPathCache().clear();
+  else execPathCache().delete(instanceName);
+}
+
+/**
+ * The instance whose config or identity an Incus request changes, for the exec PATH kept per instance: a create
+ * (`POST /1.0/instances`, the name in the body), a delete, an update (`PUT`/`PATCH`), a rename (`POST` on the
+ * instance) or a rebuild. `null`: an instance, but which is not known (drop them all). `undefined`: none (an exec, a
+ * file, a state change, any read).
+ */
+export function instanceChangedBy(method: string, path: string, body?: unknown): string | null | undefined {
+  const [route] = path.split('?');
+  if (method === 'POST' && route === '/1.0/instances') {
+    const name = (body as { name?: unknown } | undefined)?.name;
+    return typeof name === 'string' && name ? name : null;
+  }
+  const match = /^\/1\.0\/instances\/([^/]+)(\/rebuild)?$/.exec(route);
+  if (!match) return undefined;
+  if (!match[2] && !['DELETE', 'PUT', 'PATCH', 'POST'].includes(method)) return undefined;
+  if (match[2] && method !== 'POST') return undefined;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
+}
+
+async function readExecPath(containerName: string): Promise<string | null> {
+  try {
+    const response = await getInstance(containerName);
+    const config = (response.metadata as { expanded_config?: Record<string, string> } | undefined)?.expanded_config;
+    if (!config) return null;
+    const own = (config['environment.PATH'] ?? '').split(':').filter(Boolean);
+    return [...own, ...STANDARD_EXEC_PATH.split(':').filter((directory) => !own.includes(directory))].join(':');
+  } catch {
+    return null;
+  }
+}
 
 /**
  * The PATH for an exec in `containerName`: the instance's own (`environment.PATH`, an OCI image's from its config),
  * then the standard directories. Incus looks the command up through the exec's PATH, so a bare `sh` is found where
- * the image keeps it (a Nix image has no /bin/sh) and in /bin when the image's PATH lacks it (YE-221). The image's
+ * the image keeps it (a Nix image has no /bin/sh) and in /bin when the image's PATH lacks it. The image's
  * own directories stay first. When the instance can't be read, the standard directories alone (the exec then
  * reports the real error).
+ *
+ * Each instance's answer is kept for 60 s: every exec read the instance first, the 30-try readiness loop
+ * and the health monitor included. A create, delete, update, rename or rebuild of the instance through
+ * `incusRequest` drops it; a failed read is not kept.
  */
-export async function imageExecPath(containerName: string): Promise<string> {
-  try {
-    const response = await getInstance(containerName);
-    const config = (response.metadata as { expanded_config?: Record<string, string> } | undefined)?.expanded_config;
-    const own = (config?.['environment.PATH'] ?? '').split(':').filter(Boolean);
-    return [...own, ...STANDARD_EXEC_PATH.split(':').filter((directory) => !own.includes(directory))].join(':');
-  } catch {
-    return STANDARD_EXEC_PATH;
+export async function imageExecPath(containerName: string, now: () => number = Date.now): Promise<string> {
+  const cache = execPathCache();
+  let entry = cache.get(containerName);
+  if (!entry || now() - entry.at >= EXEC_PATH_TTL_MS) {
+    const fresh: ExecPathEntry = { at: now(), path: readExecPath(containerName) };
+    entry = fresh;
+    cache.set(containerName, fresh);
+    void fresh.path.then((path) => { if (path === null && cache.get(containerName) === fresh) cache.delete(containerName); });
   }
+  return (await entry.path) ?? STANDARD_EXEC_PATH;
 }
 
 /**
@@ -657,7 +728,7 @@ export async function execInImagePath(
  * Execute a simple shell command inside a container. `sh` and every command in the script are looked up through the
  * image's PATH and then the standard directories (`execInImagePath`): an image whose PATH lacks /bin still has its
  * shell, and an image that keeps `sh` outside /bin (Nix) too. Only an image with no `sh` at all answers 127, which
- * the exec-ready probe reports as shell-less (YE-221).
+ * the exec-ready probe reports as shell-less.
  */
 export async function execShell(
   containerName: string,

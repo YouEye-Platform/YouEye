@@ -4,8 +4,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Exact public Node release bytes, carried inside the signed application payload.
-const version = '24.22.0';
-const binarySHA256 = '67ca5783febb8bf85736c79fcdd92c8d6d465a0eb2a082672bcdfa76a506751c';
+const version = '24.22.3';
+const binarySHA256 = 'a7ec1b37e6ff9d187e4198c5b6df9a4eb1c74dd31804fb3bac55cc4ceca1ac01';
 const licenseSHA256 = '5888dbb9a1d2b18f2c3e6c5f6af1b39de658372b402a0577b002777f14c62ace';
 const sha = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
 if (process.platform !== 'linux' || process.arch !== 'x64' || process.version !== `v${version}`) {

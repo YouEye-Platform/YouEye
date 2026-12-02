@@ -1,4 +1,4 @@
-// YE-163: every message key the source uses exists in every catalogue.
+// Every message key the source uses exists in every catalogue.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -20,7 +20,7 @@ test("every message key the Control Panel uses exists in every catalogue", () =>
   assert.ok(result.keys > 1000, `only ${result.keys} key uses found`);
 });
 
-test("a catalogue without a key the source uses fails (the YE-152 merge dropped \"domains\")", () => {
+test("a catalogue without a key the source uses fails (a merge once dropped \"domains\")", () => {
   const catalogues = realCatalogues();
   for (const tree of Object.values(catalogues)) delete tree.interface.m1b0ec1954eec;
   const missing = checkReal(catalogues).missing.filter(m => m.key === "interface.m1b0ec1954eec");

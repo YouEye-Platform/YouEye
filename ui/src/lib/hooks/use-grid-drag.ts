@@ -1,5 +1,5 @@
 /**
- * useGridDrag — Plan 5 (Slice 2.5).
+ * useGridDrag.
  *
  * Pointer-based drag for an icon grid, replacing HTML5 native DnD (which is
  * drop-only, has no live reflow, and can't be driven by tests). Gives:

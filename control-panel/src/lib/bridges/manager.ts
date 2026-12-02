@@ -7,8 +7,8 @@
  */
 
 import {
-  Bridge, EnvMapping,
-  addBridge, updateBridge, removeBridge, getBridge,
+  Bridge, EnvMapping, LastWiring,
+  addBridge, updateBridge, updateBridgeIf, removeBridge, getBridge,
   getBridgesForApp, getPendingBridgesForTarget, loadBridges,
 } from './store';
 import {
@@ -20,9 +20,11 @@ import {
 import { isAppHeld, withAppLifecycle } from '../market/update-admission';
 import { getContainerIP as getIncusContainerIP } from '../incus/container-ip';
 import { incusDownloadFile, incusRequest, incusUploadFile } from '../incus/server';
+import { endConnectionDhcpClients } from '../incus/snapshot';
 import { CONTAINER_DOMAIN } from '../market/constants';
 import { readInstallMetadata, listInstalledApps } from '../market/metadata';
 import { readInstalledAppManifest } from '../market/frozen-manifest';
+import { connectionPort } from '../market/connection-port';
 import { injectCaddyRootCA } from '../market/caddy-ca';
 import { readFile } from 'fs/promises';
 import { listInternetGrants } from './internet-store';
@@ -31,7 +33,8 @@ import type { ContainerMeta, InstallMetadata } from '../market/types';
 import { managedProxyTransport } from '../../../../shared/managed-proxy';
 import { sameConnectionProjection } from './connection-projection';
 import { describeErrorChainForLog } from '../market/install-tracker';
-import { runConnectionWiring } from '../market/wire-runner';
+import { runConnectionWiring, type WiringResult } from '../market/wire-runner';
+import { scheduleAppDnsRepair } from './dns-repair';
 
 // ─── UI Connection Push ──────────────────────────────────────
 // Push bridge/connection state to YE-UI whenever bridges change.
@@ -73,6 +76,8 @@ async function withBridgeAdmission<T>(
 }
 
 async function restartInstanceExact(containerName: string): Promise<void> {
+  // The consumer's connection NIC may have been hot-plugged a moment ago: its DHCP client would hold the stop up.
+  await endConnectionDhcpClients(containerName);
   const response = await incusRequest('PUT', `/1.0/instances/${encodeURIComponent(containerName)}/state`, {
     action: 'restart',
     force: false,
@@ -134,19 +139,42 @@ function primaryContainer(meta: InstallMetadata | null | undefined): ContainerMe
 }
 
 /**
+ * The port a connection reaches an installed app on, as the wire runner reaches it: its web page's, or for an app with
+ * no web page (only `ports:`) the port of what it provides (`types`: the capability types the consumer wants), read
+ * from its installed manifest (its record's `provides` when that cannot be read). Undefined when it serves none;
+ * never a guessed default.
+ */
+async function installedConnectionPort(meta: InstallMetadata | null | undefined, types: readonly string[] = []): Promise<number | undefined> {
+  const port = primaryContainer(meta)?.port;
+  if (port || !meta) return port;
+  try {
+    const manifest = await readInstalledAppManifest(meta.appId);
+    const primary = manifest.containers.find((spec) => spec.primary) ?? manifest.containers[0];
+    return connectionPort({ port: primary?.port, provides: manifest.provides, ports: primary?.ports }, types);
+  } catch {
+    return connectionPort({ provides: meta.provides }, types);
+  }
+}
+
+/** The capability types an app's connections ask for (`connects:` by type). */
+function wantedTypes(meta: InstallMetadata | null | undefined): string[] {
+  return (meta?.wants ?? []).flatMap((want) => (want.type ? [want.type] : []));
+}
+
+/**
  * Compute the list of available backends for an app based on its manifest wants.
  * Used by pushConnectionsToUI to populate the `available` field so Canvas
  * NeedsBackend components can show which backends exist.
  */
 async function computeAvailableBackends(appId: string): Promise<Array<Record<string, unknown>>> {
   const available: Array<Record<string, unknown>> = [];
-  async function installedTarget(meta: InstallMetadata, fallbackPort?: number): Promise<{ host?: string; port?: number }> {
+  async function installedTarget(meta: InstallMetadata, fallbackPort?: number, type?: string): Promise<{ host?: string; port?: number }> {
     const primary = primaryContainer(meta);
     const containerName = primary?.containerName || (meta?.appId ? `app-${meta.appId}` : undefined);
     const host = containerName ? await getIncusContainerIP(containerName) : undefined;
     return {
       host: host || containerName,
-      port: primary?.port || fallbackPort,
+      port: (await installedConnectionPort(meta, type ? [type] : [])) || fallbackPort,
     };
   }
   try {
@@ -187,7 +215,7 @@ async function computeAvailableBackends(appId: string): Promise<Array<Record<str
             }
           }
           if (!providesType) continue;
-          const target = await installedTarget(meta, want.defaultPort);
+          const target = await installedTarget(meta, want.defaultPort, want.type);
           available.push({
             appId: meta.appId,
             name,
@@ -253,6 +281,7 @@ export async function pushConnectionsToUI(appId: string, options: { required?: b
     if (!_uiIP || !_bridgeToken) throw new Error('UI connection projection authority unavailable');
 
     const activeBridges = projectedBridgesFor(appId, await getBridgesForApp(appId));
+    const types = activeBridges.some((b) => b.from === appId) ? wantedTypes(await readInstallMetadata(appId)) : [];
 
     // Resolve IPs for active bridges
     const resolved = await Promise.all(
@@ -269,7 +298,7 @@ export async function pushConnectionsToUI(appId: string, options: { required?: b
         const primary = primaryContainer(meta);
         const containerName = primary?.containerName || `app-${targetId}`;
         const ip = await getIncusContainerIP(containerName);
-        const port = primary?.port || 8080;
+        const port = await installedConnectionPort(meta, types);
         let transport;
         if (b.url && (b.accessMode === 'proxy' || b.accessMode === 'caddy')) {
           const hostname = meta?.subdomain && meta.domain ? `${meta.subdomain}.${meta.domain}` : '';
@@ -287,7 +316,7 @@ export async function pushConnectionsToUI(appId: string, options: { required?: b
           appId: targetId,
           name: targetId,
           host: ip || containerName,
-          port,
+          ...(port ? { port } : {}),
           url: b.url,
           transport,
           accessMode: b.accessMode || 'network',
@@ -344,12 +373,14 @@ export async function pushConnectionsToUI(appId: string, options: { required?: b
   }
 }
 
-/** An app's primary container address and port, as a connection entry lists it. */
-async function peerAddress(appId: string): Promise<{ host: string; port: number }> {
-  const primary = primaryContainer(await readInstallMetadata(appId));
+/** An app's primary container address and port, as a connection entry lists it (no port when it serves none). */
+async function peerAddress(appId: string): Promise<{ host: string; port?: number }> {
+  const meta = await readInstallMetadata(appId);
+  const primary = primaryContainer(meta);
   const containerName = primary?.containerName || `app-${appId}`;
   const ip = await getIncusContainerIP(containerName);
-  return { host: ip || containerName, port: primary?.port || 8080 };
+  const port = await installedConnectionPort(meta);
+  return { host: ip || containerName, ...(port ? { port } : {}) };
 }
 
 /**
@@ -374,7 +405,6 @@ async function resolveContainerName(appId: string): Promise<string> {
 export async function createBridge(params: {
   from: string;
   to: string;
-  direction?: 'one-way' | 'both-ways';
   envMappings: EnvMapping[];
   approvedBy: string;
 }): Promise<Bridge> {
@@ -387,7 +417,8 @@ export async function createBridge(params: {
     id: `${params.from}-to-${params.to}`,
     from: params.from,
     to: params.to,
-    direction: params.direction || 'one-way',
+    // Every new connection is one-way; a both-ways one a box still holds is served as before.
+    direction: 'one-way',
     approved: true,
     active: false,
     envMappings: params.envMappings,
@@ -399,6 +430,34 @@ export async function createBridge(params: {
     await addBridge(bridge);
     return bridge;
   }));
+}
+
+/**
+ * Connect `from` → `to` for `approvedBy` (an approved suggestion: Settings or `youeye app connect`; a bundle): the
+ * pair's connection record, reused when it has one, and, when the target is installed, its activation (which also
+ * runs the consumer's connect file; a wiring failure is logged and recorded, never fatal). A connection made this way carries no
+ * env mappings: the consumer reads its peer from the connection projection (`pushConnectionsToUI`: the target's
+ * primary container and its port) and its connect file. Before 0.6.21 the approval also picked a port from the
+ * consumer's wants for those mappings; with none to resolve, it reached nothing.
+ *
+ * `activated` is true once the connection is active and its connect file was not deferred. `waitingFor` names the
+ * stopped app whose start wires it: the connection is active, but its connect file runs only then.
+ * `setupFailed`: the connection is active, but its connect file failed (the step and the redacted reason);
+ * the household fixes the app and tries again.
+ */
+export async function connectApps(
+  from: string, to: string, approvedBy: string,
+): Promise<{ bridge: Bridge; activated: boolean; waitingFor?: string; setupFailed?: { step?: string; reason: string } }> {
+  const existing = (await loadBridges()).find((b) => b.from === from && b.to === to);
+  const bridge = existing ?? await createBridge({ from, to, envMappings: [], approvedBy });
+  if (!(await readInstallMetadata(to))) return { bridge, activated: false };
+  const { bridge: activated, waitingFor, wiring } = await activateAndWire(bridge.id);
+  return {
+    bridge: activated ?? bridge,
+    activated: !!activated?.active && !waitingFor,
+    ...(waitingFor ? { waitingFor } : {}),
+    ...(wiring?.state === 'failed' ? { setupFailed: { ...(wiring.step ? { step: wiring.step } : {}), reason: wiring.reason } } : {}),
+  };
 }
 
 /**
@@ -485,7 +544,9 @@ async function createScopedProxyGrant(bridge: Bridge): Promise<{ url: string; pa
   const targetContainer = targetPrimary?.containerName || toContainer;
   const targetIp = await appContainerAddress(targetContainer, bridge.to);
 
-  const targetPort = targetPrimary?.port || 8080;
+  // A scoped connection reaches the app's web page: an app without one has nothing to proxy.
+  const targetPort = targetPrimary?.port;
+  if (!targetPort) throw new Error(`${bridge.to} has no web page for a scoped connection`);
   const hostname = `${targetMeta.subdomain}.${targetMeta.domain}`;
 
   await addScopedAppGrantRoute({
@@ -521,14 +582,127 @@ function isNetworkConnection(bridge: Bridge): boolean {
 }
 
 /**
+ * How the connect file went in one activation: `ok` (it ran, or there is none), `failed` (the connection
+ * stays active; the step and the redacted reason say why), or `waiting-start` (an app of it is stopped: it runs when
+ * `waitingFor` starts).
+ */
+export type WiringOutcome =
+  | { state: 'ok' }
+  | { state: 'failed'; step?: string; reason: string }
+  | { state: 'waiting-start'; waitingFor: string };
+
+/**
  * Activate a bridge: grant network access + inject env vars + restart source container, then run
  * the consumer's connect setup file (every activation path; idempotent, so an already active
- * connection is wired again). A wiring failure is logged and never undoes the activation.
+ * connection is wired again: Settings' Try again). A wiring failure never undoes the activation: it is logged,
+ * recorded on the connection (`lastWiring`) and returned (`wiring`); one that failed because an app of it is stopped
+ * is deferred to that app's start (`activateAndWire`). `wiring` is absent when nothing was activated.
  */
-export async function activateBridge(bridgeId: string): Promise<Bridge | null> {
+export async function activateBridge(bridgeId: string): Promise<{ bridge: Bridge | null; wiring?: WiringOutcome }> {
+  const { bridge, wiring } = await activateAndWire(bridgeId);
+  return { bridge, ...(wiring ? { wiring } : {}) };
+}
+
+/**
+ * Record how a run of the connect file went (`lastWiring`): a failure with its step and reason, a success
+ * when a file ran or an earlier result is there to replace. A connection without a connect file gets none, and a run
+ * that could not read the consumer's manifest (`unread`) says nothing. Never throws (the record is what Settings
+ * shows; the wiring itself is done): returns the record as stored, or null.
+ *
+ * `run` is the record the run started from, `startedAt` when it started. Written under the store's lock only while
+ * the result still applies: the connection is active and the same one (a disconnect and a new approval while the file
+ * ran make another, with its own `approvedAt`/`activatedAt`), no run that started later has recorded meanwhile (the
+ * stored `startedAt`, not its end: of two overlapping runs the later-started one is kept, whichever ends first), and no
+ * uninstall marked it since (its wiring was undone: "runs again" is what applies).
+ */
+async function recordWiring(run: Bridge, result: WiringResult, startedAt: string): Promise<Bridge | null> {
+  if (result.unread) return null;
+  const at = new Date().toISOString();
+  const failed: LastWiring | undefined = result.error
+    ? { state: 'failed', at, startedAt, ...(result.step ? { step: result.step } : {}), reason: result.reason || result.error }
+    : undefined;
+  try {
+    return await updateBridgeIf(run.id, (current) => {
+      if (!current.active || current.approvedAt !== run.approvedAt || current.activatedAt !== run.activatedAt) return null;
+      const recordedStart = current.lastWiring?.startedAt;
+      if (recordedStart && recordedStart > startedAt) return null;
+      const uninstallMark = (bridge: Bridge) => bridge.rewirePending === true && !bridge.wiringDeferred;
+      if (uninstallMark(current) && !uninstallMark(run)) return null;
+      const lastWiring = failed ?? (result.ran || current.lastWiring ? { state: 'ok' as const, at, startedAt } : undefined);
+      return lastWiring ? { lastWiring } : null;
+    });
+  } catch (error) {
+    console.error(`[bridges] How connection ${run.id}'s setup went could not be recorded: ${describeErrorChainForLog(error)}`);
+    return null;
+  }
+}
+
+/**
+ * `activateBridge`, and which app a deferred wiring waits for. A connect file needs both apps' addresses, so with
+ * one app stopped it fails before any step runs (approved with ONLYOFFICE stopped, nothing ever wired
+ * Nextcloud). Then the connection is marked `rewirePending` + `wiringDeferred` and the app's start (or the periodic
+ * pass, for an Incus autostart) runs the file whole (`rewirePendingConnections`). A wiring that fails with both apps
+ * running is logged, not retried, and recorded on the connection (`lastWiring`, with the step and the redacted reason)
+ * and in the answer (`wiring`). A connection an uninstall marked already keeps its mark.
+ */
+async function activateAndWire(bridgeId: string): Promise<{ bridge: Bridge | null; waitingFor?: string; wiring?: WiringOutcome }> {
   const bridge = await withBridgeAdmission<Bridge | null>(bridgeId, 'bridge-activate', null, () => activateBridgeLocked(bridgeId));
-  if (bridge?.active && isNetworkConnection(bridge)) await runConnectionWiring(bridge.from, bridge.to);
-  return bridge;
+  if (!bridge?.active) return { bridge };
+  if (!isNetworkConnection(bridge)) return { bridge, wiring: { state: 'ok' } };
+  const startedAt = new Date().toISOString();
+  const result = await runConnectionWiring(bridge.from, bridge.to);
+  if (!result.error) {
+    // Approved again (or Try again) with both apps running: the file ran whole, so a deferred wiring is done, and so
+    // is the re-wiring an uninstall's mark asked for; the pass need not run the file again. A mark set while the file
+    // ran stays.
+    const marked = bridge.rewirePending === true;
+    const cleared = marked ? await clearDeferredMarks(bridge.id, !bridge.wiringDeferred) : null;
+    if (marked) rewireState.backoff.delete(bridge.id);
+    const recorded = await recordWiring(bridge, result, startedAt);
+    return { bridge: recorded ?? cleared ?? bridge, wiring: { state: 'ok' } };
+  }
+  const waitingFor = await stoppedAppOf(bridge);
+  if (!waitingFor) {
+    // Both apps run and the file failed: the connection stays active, and says so with the cause.
+    const recorded = await recordWiring(bridge, result, startedAt);
+    const reason = result.reason || result.error;
+    return { bridge: recorded ?? bridge, wiring: { state: 'failed', ...(result.step ? { step: result.step } : {}), reason } };
+  }
+  try {
+    const current = await getBridge(bridge.id);
+    // Waiting for a start is not a failure: an earlier result no longer applies.
+    const marked = current?.rewirePending
+      ? current.lastWiring ? await updateBridge(bridge.id, { lastWiring: undefined }) : current
+      : await updateBridge(bridge.id, { rewirePending: true, wiringDeferred: true, lastWiring: undefined });
+    if (!marked) return { bridge, wiring: { state: 'waiting-start', waitingFor } };
+    console.warn(`[bridges] Connection ${bridge.id} is approved; ${waitingFor} is stopped, so it is wired when ${waitingFor} starts`);
+    return { bridge: marked, waitingFor, wiring: { state: 'waiting-start', waitingFor } };
+  } catch (error) {
+    console.error(`[bridges] Connection ${bridge.id} could not be marked for wiring when ${waitingFor} starts: ${describeErrorChainForLog(error)}`);
+    return { bridge, wiring: { state: 'waiting-start', waitingFor } };
+  }
+}
+
+/** The app of a connection whose primary container is stopped (the target first), if Incus says one is. */
+async function stoppedAppOf(bridge: Pick<Bridge, 'from' | 'to'>): Promise<string | undefined> {
+  const [from, to] = await Promise.all([resolveContainerName(bridge.from), resolveContainerName(bridge.to)]);
+  if ((await instanceRunning(to)) === false) return bridge.to;
+  if ((await instanceRunning(from)) === false) return bridge.from;
+  return undefined;
+}
+
+/**
+ * The connections as `GET /api/bridges` lists them: a marked one (`rewirePending`) also names the app it waits for
+ * (`waitingFor`, the stopped one), so Settings can say "Waiting for ONLYOFFICE Docs to start", or says that
+ * its deferred wiring runs now (`settingUp`).
+ */
+export async function withWaitingFor(bridges: Bridge[]): Promise<Array<Bridge & { waitingFor?: string; settingUp?: boolean }>> {
+  return Promise.all(bridges.map(async (bridge) => {
+    if (!bridge.rewirePending) return bridge;
+    if (rewireState.deferred.has(bridge.id)) return { ...bridge, settingUp: true };
+    const waitingFor = await stoppedAppOf(bridge).catch(() => undefined);
+    return waitingFor ? { ...bridge, waitingFor } : bridge;
+  }));
 }
 
 /**
@@ -573,7 +747,8 @@ export async function unwireAppConnections(appId: string): Promise<ConnectionLef
     const other = bridge.from === appId ? bridge.to : bridge.from;
     let error: string | undefined;
     try {
-      error = await withBridgeAdmission(bridge.id, 'bridge-unwire', undefined, () => unwireBridge(bridge.id, appId));
+      error = await afterDeferredWiring(bridge.id, () =>
+        withBridgeAdmission(bridge.id, 'bridge-unwire', undefined, () => unwireBridge(bridge.id, appId)));
     } catch (cause) {
       console.error(`[bridges] Undoing connection ${bridge.id} failed: ${describeErrorChainForLog(cause)}`);
       error = `Could not unwire ${bridge.from} → ${bridge.to}`;
@@ -591,7 +766,7 @@ export async function unwireAppConnections(appId: string): Promise<ConnectionLef
 
 /**
  * An uninstall that ran the connections' `remove:` steps (`unwireAppConnections`) and then did not complete leaves
- * them recorded and active, but unwired (YE-209): mark the remaining active network connections of `appId`
+ * them recorded and active, but unwired: mark the remaining active network connections of `appId`
  * `rewirePending`, so the next start wires them again (`rewirePendingConnections`). Never throws: a connection
  * that cannot be read or marked is logged. Returns the marked connections.
  */
@@ -607,7 +782,11 @@ export async function markConnectionsForRewire(appId: string): Promise<string[]>
   for (const bridge of bridges) {
     if (!bridge.active || !isNetworkConnection(bridge)) continue;
     try {
-      if (!bridge.rewirePending) await updateBridge(bridge.id, { rewirePending: true });
+      // A connection whose wiring was deferred becomes an uninstall's mark: wired again under the locks.
+      // Its wiring was undone: an earlier result no longer applies.
+      if (!bridge.rewirePending || bridge.wiringDeferred || bridge.lastWiring) {
+        await updateBridge(bridge.id, { rewirePending: true, wiringDeferred: undefined, lastWiring: undefined });
+      }
       marked.push(bridge.id);
     } catch (error) {
       console.error(`[bridges] Connection ${bridge.id} could not be marked for re-wiring: ${describeErrorChainForLog(error)}`);
@@ -623,15 +802,15 @@ export async function markConnectionsForRewire(appId: string): Promise<string[]>
 /**
  * The re-wiring runs under both apps' lifecycle locks and the bridge lock, so the connect file it runs (its `wait:`
  * steps included) is bounded: an app that runs but does not answer holds the locks for this long at most, not for
- * the file's own limit (YE-223). A connection whose wiring fails is tried again after a growing pause.
+ * the file's own limit. A connection whose wiring fails is tried again after a growing pause.
  */
 export const REWIRE_LIMIT_MS = 20_000;
 const REWIRE_BACKOFF_MS = [30_000, 60_000, 120_000, 240_000, 480_000, 960_000, 1_800_000];
-/** How often the re-wire watch looks for an app start that asked for its connections (YE-224). */
+/** How often the re-wire watch looks for an app start that asked for its connections. */
 export const REWIRE_WATCH_MS = 5_000;
 
 /**
- * The re-wiring's state, one per process (YE-224): Next bundles this module more than once (the instrumentation and
+ * The re-wiring's state, one per process: Next bundles this module more than once (the instrumentation and
  * health code, each route), and a user's start in a route bundle must reach the back-off the pass in another bundle
  * reads. Kept on globalThis like update-admission.ts and health/service.ts.
  */
@@ -641,10 +820,40 @@ interface RewireState {
   /** Apps whose start or restart asked for their connections, and when (the watch starts a pass for them). */
   requested: Map<string, number>;
   watch?: ReturnType<typeof setInterval>;
+  /** Deferred wirings running now, one per connection: a pass starts one and does not wait for it. */
+  deferred: Map<string, Promise<void>>;
+  /** Connections being unwired, deactivated or deleted now (how many such calls): no deferred wiring starts. */
+  unwiring: Map<string, number>;
 }
 const rewireStateKey = Symbol.for('youeye.bridge-rewire');
 const rewireGlobal = globalThis as typeof globalThis & { [rewireStateKey]?: RewireState };
-const rewireState: RewireState = rewireGlobal[rewireStateKey] ??= { backoff: new Map(), pass: null, requested: new Map() };
+const rewireState: RewireState = rewireGlobal[rewireStateKey] ??= {
+  backoff: new Map(), pass: null, requested: new Map(), deferred: new Map(), unwiring: new Map(),
+};
+rewireState.deferred ??= new Map();
+rewireState.unwiring ??= new Map();
+
+/**
+ * Unwiring, deactivating or deleting a connection (Disconnect, a provider switch, an uninstall) runs `work` only
+ * once that connection's deferred wiring, if one runs now, has ended: that wiring holds no lock and
+ * would otherwise write the consumer's settings after the `remove:` steps ran, for a connection that is gone. While
+ * `work` waits and runs, no new deferred wiring starts for the connection. The wait lasts as long as the connect
+ * file's own limits at most.
+ */
+async function afterDeferredWiring<T>(bridgeId: string, work: () => Promise<T>): Promise<T> {
+  rewireState.unwiring.set(bridgeId, (rewireState.unwiring.get(bridgeId) ?? 0) + 1);
+  try {
+    const running = rewireState.deferred.get(bridgeId);
+    if (running) {
+      console.log(`[bridges] Connection ${bridgeId} is being wired; its removal waits until that ends`);
+      await running;
+    }
+    return await work();
+  } finally {
+    const left = (rewireState.unwiring.get(bridgeId) ?? 1) - 1;
+    if (left > 0) rewireState.unwiring.set(bridgeId, left); else rewireState.unwiring.delete(bridgeId);
+  }
+}
 
 /**
  * Start a re-wiring pass over every app unless one is still running (the reconcile pass and the re-wire watch call
@@ -660,8 +869,8 @@ export function startRewirePass(): Promise<string[]> {
 
 /**
  * An app started or restarted: its marked connections are tried at once, without waiting out their back-off, by a
- * pass the re-wire watch starts within `REWIRE_WATCH_MS`, whether or not the reconcile round runs (YE-224). Takes no
- * lock and waits for nothing, so a user's start is never held up by a peer (YE-223).
+ * pass the re-wire watch starts within `REWIRE_WATCH_MS`, whether or not the reconcile round runs. Takes no
+ * lock and waits for nothing, so a user's start is never held up by a peer.
  */
 export function requestRewire(appId: string, now: () => number = Date.now): void {
   for (const [bridgeId, entry] of rewireState.backoff) {
@@ -691,7 +900,7 @@ export function rewireWatchTick(isHeld: (appId: string) => boolean = isAppHeld):
 /**
  * The re-wire watch, started once per process from instrumentation (background context, outside any user's
  * lifecycle hold): it serves app starts without depending on the reconcile round, which returns early while a
- * reconfigure journal, the install-operation state or the app networks need attention (YE-224).
+ * reconfigure journal, the install-operation state or the app networks need attention.
  */
 export function startRewireWatch(): void {
   if (rewireState.watch) return;
@@ -703,14 +912,16 @@ export function startRewireWatch(): void {
  * Wire again the connections marked `rewirePending` (of `appId`, or of every app): the consumer's connect file runs
  * as on activation (its steps are idempotent), within `REWIRE_LIMIT_MS`. Run by the periodic reconcile pass
  * (`startRewirePass`), which also covers an app that came up by Incus autostart or kept running after an uninstall
- * that did not complete (YE-218); an app's start or restart only brings its connections forward (`requestRewire`).
+ * that did not complete; an app's start or restart only brings its connections forward (`requestRewire`).
  * A connection is wired only while both its apps run, checked before and again inside its admission.
  *
- * Each connection is wired under its admission (both apps' lifecycle locks and the bridge lock, YE-218), like
+ * Each connection is wired under its admission (both apps' lifecycle locks and the bridge lock), like
  * activation and the uninstall's unwiring: a peer's retried uninstall or its update's rollback cannot run meanwhile,
  * and the mark is read again inside and cleared only while it is still set. A busy app is skipped quietly (the next
  * pass retries). The mark stays when the wiring fails, and the connection waits out its back-off (30 s doubling to
- * 30 min) before the next try. Never throws; returns the connections still waiting.
+ * 30 min) before the next try. A connection whose wiring was deferred at its approval (`wiringDeferred`)
+ * is wired by `wireDeferred` instead, which the pass starts and does not wait for. Never throws; returns the
+ * connections still waiting (a deferred wiring that is running among them).
  */
 export async function rewirePendingConnections(appId?: string, now: () => number = Date.now): Promise<string[]> {
   let bridges: Bridge[];
@@ -727,6 +938,8 @@ export async function rewirePendingConnections(appId?: string, now: () => number
   const running = await runningInstances();
   const waiting: string[] = [];
   for (const bridge of bridges) {
+    // A deferred wiring still running (it can take minutes) is not started twice, nor one being removed.
+    if (rewireState.deferred.has(bridge.id) || rewireState.unwiring.has(bridge.id)) { waiting.push(bridge.id); continue; }
     const pause = rewireState.backoff.get(bridge.id);
     if (pause && now() < pause.nextAt) { waiting.push(bridge.id); continue; }
     const attemptAt = now();
@@ -735,23 +948,17 @@ export async function rewirePendingConnections(appId?: string, now: () => number
         const [from, to] = await Promise.all([resolveContainerName(bridge.from), resolveContainerName(bridge.to)]);
         if (!running.has(from) || !running.has(to)) { waiting.push(bridge.id); continue; }
       }
-      const outcome = await withBridgeAdmission(bridge.id, 'bridge-rewire', 'gone' as const, () => rewireBridgeLocked(bridge.id));
-      if (outcome === 'failed') {
-        // An app of it started while this try ran (YE-224): its request wins over this try's back-off.
-        const startedSince = [bridge.from, bridge.to].some((id) => (rewireState.requested.get(id) ?? -Infinity) >= attemptAt);
-        // Counted from the entry as it is now: a start during the try has cleared it.
-        const failures = (rewireState.backoff.get(bridge.id)?.failures ?? 0) + 1;
-        if (startedSince) {
-          rewireState.backoff.delete(bridge.id);
-          console.warn(`[bridges] Connection ${bridge.id} is still not wired again; an app of it started meanwhile, tried again soon`);
-        } else {
-          const delay = REWIRE_BACKOFF_MS[Math.min(failures, REWIRE_BACKOFF_MS.length) - 1];
-          rewireState.backoff.set(bridge.id, { from: bridge.from, to: bridge.to, failures, nextAt: now() + delay });
-          console.warn(`[bridges] Connection ${bridge.id} is still not wired again (try ${failures}); next try in ${delay / 1000} s or when an app of it starts`);
-        }
-      } else if (outcome !== 'stopped') {
-        rewireState.backoff.delete(bridge.id);
+      if (bridge.wiringDeferred && bridge.active && isNetworkConnection(bridge)) {
+        const run = wireDeferred(bridge, attemptAt, now)
+          .catch((error) => { console.error(`[bridges] Connection ${bridge.id} could not be wired: ${describeErrorChainForLog(error)}`); })
+          .finally(() => { rewireState.deferred.delete(bridge.id); });
+        rewireState.deferred.set(bridge.id, run);
+        waiting.push(bridge.id);
+        continue;
       }
+      const outcome = await withBridgeAdmission(bridge.id, 'bridge-rewire', 'gone' as const, () => rewireBridgeLocked(bridge.id));
+      if (outcome === 'failed') noteRewireFailure(bridge, attemptAt, now);
+      else if (outcome !== 'stopped') rewireState.backoff.delete(bridge.id);
       if (outcome === 'failed' || outcome === 'stopped') waiting.push(bridge.id);
     } catch (error) {
       waiting.push(bridge.id);
@@ -760,6 +967,69 @@ export async function rewirePendingConnections(appId?: string, now: () => number
     }
   }
   return waiting;
+}
+
+/** A try that failed: the connection waits out its back-off, unless an app of it started while the try ran. */
+function noteRewireFailure(bridge: Pick<Bridge, 'id' | 'from' | 'to'>, attemptAt: number, now: () => number): void {
+  // An app of it started while this try ran: its request wins over this try's back-off.
+  const startedSince = [bridge.from, bridge.to].some((id) => (rewireState.requested.get(id) ?? -Infinity) >= attemptAt);
+  // Counted from the entry as it is now: a start during the try has cleared it.
+  const failures = (rewireState.backoff.get(bridge.id)?.failures ?? 0) + 1;
+  if (startedSince) {
+    rewireState.backoff.delete(bridge.id);
+    console.warn(`[bridges] Connection ${bridge.id} is still not wired again; an app of it started meanwhile, tried again soon`);
+  } else {
+    const delay = REWIRE_BACKOFF_MS[Math.min(failures, REWIRE_BACKOFF_MS.length) - 1];
+    rewireState.backoff.set(bridge.id, { from: bridge.from, to: bridge.to, failures, nextAt: now() + delay });
+    console.warn(`[bridges] Connection ${bridge.id} is still not wired again (try ${failures}); next try in ${delay / 1000} s or when an app of it starts`);
+  }
+}
+
+/**
+ * A connection whose connect file never ran because an app of it was stopped at the approval (`wiringDeferred`):
+ * with both apps running, run the file whole, as activation does: outside the apps' locks and within the
+ * file's own limits (Nextcloud's ONLYOFFICE file waits minutes for the suite's first health check, far past the
+ * locked re-wiring's 20 s). Then clear the marks under the connection's admission, only while they are still set
+ * (an uninstall's mark, set meanwhile, stays for the locked re-wiring). A failure keeps them and backs off.
+ */
+async function wireDeferred(bridge: Bridge, attemptAt: number, now: () => number): Promise<void> {
+  // An app another operation holds here (its uninstall, update or rollback) is not wired now: the next pass retries.
+  if (isAppHeld(bridge.from) || isAppHeld(bridge.to)) return;
+  const [from, to] = await Promise.all([resolveContainerName(bridge.from), resolveContainerName(bridge.to)]);
+  if ((await instanceRunning(from)) === false || (await instanceRunning(to)) === false) return;
+  // A removal that began before this wiring was registered (while the pass or the lines above awaited) stays in
+  // `unwiring` until its work ends: its remove: steps must not be followed by this file. Checked
+  // with no await before the file starts; a removal that begins later waits for this wiring (`afterDeferredWiring`),
+  // and one that ended left the record gone or inactive, which the wire runner refuses.
+  if (rewireState.unwiring.has(bridge.id)) return;
+  const startedAt = new Date().toISOString();
+  const result = await runConnectionWiring(bridge.from, bridge.to);
+  await recordWiring(bridge, result, startedAt);
+  if (result.error) {
+    noteRewireFailure(bridge, attemptAt, now);
+    return;
+  }
+  rewireState.backoff.delete(bridge.id);
+  if (await clearDeferredMarks(bridge.id)) console.log(`[bridges] Connection ${bridge.id} wired now that both apps run`);
+}
+
+/**
+ * After a deferred wiring ran: clear its marks under the connection's admission, only while they are still a
+ * deferred wiring's (an uninstall's mark, set meanwhile, stays). `uninstallMark`: the run started on an uninstall's
+ * mark and ran the file whole (an activation: Try again), so that mark is cleared too. Returns the cleared record, or
+ * null when nothing was cleared; a busy app leaves the marks for the next pass, which runs the (idempotent) file again.
+ */
+async function clearDeferredMarks(bridgeId: string, uninstallMark = false): Promise<Bridge | null> {
+  try {
+    return await withBridgeAdmission<Bridge | null>(bridgeId, 'bridge-rewire', null, async () => {
+      const current = await getBridge(bridgeId);
+      if (!current?.rewirePending || !(current.wiringDeferred || uninstallMark)) return null;
+      return updateBridge(bridgeId, { rewirePending: undefined, wiringDeferred: undefined });
+    });
+  } catch (error) {
+    if (!appBusy(error)) console.error(`[bridges] Connection ${bridgeId} was wired, but its mark could not be cleared: ${describeErrorChainForLog(error)}`);
+    return null;
+  }
 }
 
 /** An app of the connection is busy (another operation holds its lock) or not admitted now: retried later, quietly. */
@@ -790,24 +1060,34 @@ async function rewireBridgeLocked(bridgeId: string): Promise<'wired' | 'failed' 
   if (marked.active && isNetworkConnection(marked)) {
     const [from, to] = await Promise.all([resolveContainerName(marked.from), resolveContainerName(marked.to)]);
     if ((await instanceRunning(from)) === false || (await instanceRunning(to)) === false) return 'stopped';
+    const startedAt = new Date().toISOString();
     const result = await runConnectionWiring(marked.from, marked.to, undefined, { deadlineMs: REWIRE_LIMIT_MS });
+    await recordWiring(marked, result, startedAt);
     if (result.error) return 'failed';
     console.log(`[bridges] Connection ${bridgeId} wired again after an uninstall that did not complete`);
   }
   // Compare and clear: the mark the wiring answered, and the same two apps (admission checked them on entry).
   const current = await getBridge(bridgeId);
   if (!current?.rewirePending || current.from !== marked.from || current.to !== marked.to) return 'gone';
-  await updateBridge(bridgeId, { rewirePending: undefined });
+  await updateBridge(bridgeId, { rewirePending: undefined, wiringDeferred: undefined });
   return 'wired';
 }
 
-/** Point an active network connection's ACLs (both ways if it has two) at the peers' current addresses. */
+/**
+ * Point an active network connection's ACLs (both ways if it has two) at the peers' current addresses. A consumer whose
+ * DNS rule this adds (it started before 0.6.21) is restarted once, in the background (`dns-repair.ts`).
+ */
 async function refreshBridgeGrants(bridge: Bridge): Promise<void> {
   if (!bridge.active || !isNetworkConnection(bridge)) return;
   const fromContainer = await resolveContainerName(bridge.from);
   const toContainer = await resolveContainerName(bridge.to);
-  await refreshBridgeAccess(fromContainer, bridge.to, toContainer);
-  if (bridge.direction === 'both-ways') await refreshBridgeAccess(toContainer, bridge.from, fromContainer);
+  if ((await refreshBridgeAccess(fromContainer, bridge.to, toContainer)).dnsRuleAdded) {
+    scheduleAppDnsRepair(bridge.from, fromContainer, bridge.to);
+  }
+  if (bridge.direction === 'both-ways'
+    && (await refreshBridgeAccess(toContainer, bridge.from, fromContainer)).dnsRuleAdded) {
+    scheduleAppDnsRepair(bridge.to, toContainer, bridge.from);
+  }
 }
 
 /**
@@ -935,49 +1215,6 @@ async function activateBridgeLocked(bridgeId: string): Promise<Bridge | null> {
 }
 
 /**
- * Change a connection's direction. On an active network connection the provider's grant to reach the consumer back
- * is added (both-ways) or revoked (one-way) first, then the record changes, then both sides' UI rows are pushed (the
- * provider's row gains or loses its entry). A scoped-proxy connection has no reverse grant; only its record changes.
- * Runs under the same admission as activate and deactivate.
- */
-export async function setBridgeDirection(bridgeId: string, direction: Bridge['direction']): Promise<Bridge | null> {
-  return withBridgeAdmission<Bridge | null>(bridgeId, 'bridge-direction', null, async () => {
-    const bridge = await getBridge(bridgeId);
-    if (!bridge) return null;
-    if (bridge.direction === direction) return bridge;
-    // The provider's grant to reach the consumer is one NIC and ACL per (container, target app): another active
-    // connection the other way may hold the same one, and then it is neither added nor taken away here.
-    const reverseGrant = bridge.active && isNetworkConnection(bridge)
-      && !(await networkGrantNeededElsewhere(bridge.to, bridge.from, bridgeId));
-    const fromContainer = reverseGrant ? await resolveContainerName(bridge.from) : '';
-    const toContainer = reverseGrant ? await resolveContainerName(bridge.to) : '';
-    const grant = () => grantBridgeAccess(toContainer, bridge.from, fromContainer);
-    const revoke = () => revokeBridgeAccess(toContainer, bridge.from);
-    try {
-      if (reverseGrant) await (direction === 'both-ways' ? grant() : revoke());
-      const updated = await updateBridge(bridgeId, { direction });
-      if (updated?.direction !== direction) throw new Error('Bridge record did not take the new direction');
-      if (updated.active) {
-        pushConnectionsToUI(updated.from).catch(() => {});
-        pushConnectionsToUI(updated.to).catch(() => {});
-      }
-      return updated;
-    } catch (error) {
-      // Put the grant back as the unchanged record describes it (a revoke can fail halfway, a grant cleans up
-      // after itself but is undone here too).
-      if (reverseGrant) {
-        try {
-          await (direction === 'both-ways' ? revoke() : grant());
-        } catch (rollback) {
-          console.error(`[bridges] Restoring the reverse grant of ${bridgeId} failed: ${describeErrorChainForLog(rollback)}`);
-        }
-      }
-      throw new Error(`Changing the direction of ${bridgeId} failed`, { cause: error });
-    }
-  });
-}
-
-/**
  * Whether another active network connection than `exceptBridgeId` needs app `appId` to reach app `targetAppId`:
  * one from `appId` to `targetAppId`, or a both-ways one from `targetAppId` to `appId`. Both use the same NIC and ACL.
  */
@@ -993,10 +1230,10 @@ async function networkGrantNeededElsewhere(appId: string, targetAppId: string, e
 export async function deactivateBridge(bridgeId: string): Promise<Bridge | null> {
   // Unwire under the same admission: a busy lock must leave the connection fully wired and recorded active, never
   // unwired but still recorded active.
-  return withBridgeAdmission<Bridge | null>(bridgeId, 'bridge-deactivate', null, async () => {
+  return afterDeferredWiring(bridgeId, () => withBridgeAdmission<Bridge | null>(bridgeId, 'bridge-deactivate', null, async () => {
     await unwireBridge(bridgeId);
     return deactivateBridgeLocked(bridgeId);
-  });
+  }));
 }
 
 async function deactivateBridgeLocked(bridgeId: string): Promise<Bridge | null> {
@@ -1027,7 +1264,8 @@ async function deactivateBridgeLocked(bridgeId: string): Promise<Bridge | null> 
     await restartInstanceExact(fromContainer);
   }
 
-  const updated = await updateBridge(bridgeId, { active: false });
+  // An inactive connection runs no connect file: its last result says nothing any more.
+  const updated = await updateBridge(bridgeId, { active: false, lastWiring: undefined });
   if (!updated || updated.active) throw new Error('Bridge record did not become inactive');
 
   // Push updated connection state to UI (non-blocking)
@@ -1046,10 +1284,10 @@ async function deactivateBridgeLocked(bridgeId: string): Promise<Bridge | null> 
  * with `unwireAppConnections` before it stops the app), so they are not run again.
  */
 export async function deleteBridge(bridgeId: string, options: { unwired?: boolean } = {}): Promise<boolean> {
-  return withBridgeAdmission(bridgeId, 'bridge-delete', false, async () => {
+  return afterDeferredWiring(bridgeId, () => withBridgeAdmission(bridgeId, 'bridge-delete', false, async () => {
     if (!options.unwired) await unwireBridge(bridgeId);
     return deleteBridgeLocked(bridgeId);
-  });
+  }));
 }
 
 async function deleteBridgeLocked(bridgeId: string): Promise<boolean> {
@@ -1101,7 +1339,8 @@ export async function activatePendingBridges(
 
       await updateBridge(bridge.id, { envMappings: resolvedMappings });
 
-      const result = await activateBridge(bridge.id);
+      // A connect file that fails here is recorded on the connection (`lastWiring`): Settings shows it.
+      const { bridge: result } = await activateBridge(bridge.id);
       if (result?.active) {
         activated.push(result);
       }

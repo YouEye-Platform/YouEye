@@ -975,10 +975,10 @@ func (w applianceWizardModel) diskListView(cursor int) string {
 		rows = append(rows, style.Render(prefix+shortApplianceText(model, 26)+"  "+disk.Path))
 		identity := fmt.Sprintf("    %s | serial %s", formatBytes(disk.SizeBytes), shortApplianceText(disk.Serial, 28))
 		rows = append(rows, theme.Dim.Render(identity))
-		if signatures := nonBlankSignatures(disk.Signatures); len(signatures) > 0 {
-			rows = append(rows, theme.Danger.Render("    Existing contents: "+shortApplianceText(strings.Join(signatures, ", "), 48)))
+		if contents := describeDiskContents(disk.Signatures); len(contents) > 0 {
+			rows = append(rows, theme.Danger.Render("    On this drive: "+shortApplianceText(strings.Join(contents, ", "), 52)))
 		} else {
-			rows = append(rows, theme.Dim.Render("    Blank disk"))
+			rows = append(rows, theme.Dim.Render("    Empty drive"))
 		}
 		if installed, ok := w.installed[disk.Path]; ok {
 			rows = append(rows, theme.Dim.Render("    "+installed.label("Installed YouEye", ": ")))
@@ -1135,7 +1135,7 @@ func (w applianceWizardModel) reviewView() string {
 	if w.isPreserveReinstall() {
 		rows = append(rows, "", theme.Danger.Render("System A/B, Recovery, and boot assets will be replaced. State and YE-DATA will remain."))
 	} else if w.targetIsNonBlank() {
-		rows = append(rows, "", theme.Danger.Render("Existing contents were detected. The next step confirms a complete erase."))
+		rows = append(rows, "", theme.Danger.Render("This drive is not empty. The next step asks you to confirm erasing it."))
 	} else {
 		rows = append(rows, "", theme.Danger.Render("The selected drive will be repartitioned and erased."))
 	}

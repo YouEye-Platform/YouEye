@@ -17,7 +17,7 @@
  *                             official lane is refused as an address.
  *                             { dismiss_removed_sources: true } clears the note about removed sources.
  *                             { official_lane: "main" | "dev" } sets the official Market's lane (every box reads
- *                             `main` unless its owner chose `dev`; YE-142). The next read uses the new lane.
+ *                             `main` unless its owner chose `dev`). The next read uses the new lane.
  *
  * The list never fails for one source: a source whose copy of its market cannot be shown is listed without a market
  * and with the reason in `refresh_error`, so it can still be turned off or removed.
@@ -33,6 +33,7 @@ import {
   OFFICIAL_MARKET_AS_CUSTOM, addMarketSource, checkedMarketAddress, dismissRemovedMarketSources, getConfiguredMarketSources,
   getRemovedMarketSources, isOfficialMarketLane, setOfficialMarketLane, updateMarketSourceList, type MarketSource,
 } from '@/lib/market/source';
+import { who, safeUrl } from "@/lib/log";
 
 export const dynamic = 'force-dynamic';
 
@@ -88,7 +89,7 @@ export async function POST(request: NextRequest) {
     // The first copy of the market, so its apps are listed at once. A failure here leaves the source with its error;
     // a market that takes longer than a reader waits is read on in the background.
     await refreshMarketForReader(source).catch(() => undefined);
-    console.log(`[Market] Source ${source.id} (${source.url}) added and accepted by ${auth.session.username}`);
+    console.log(`[Market] Source ${source.id} (${safeUrl(source.url)}) added and accepted by ${who(auth.session.username)}`);
     return NextResponse.json({ status: 'ok', source: await marketSourceView(source), ...await listing(await getConfiguredMarketSources()) });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : 'Failed to add Market source' }, { status: 400 });

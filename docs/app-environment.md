@@ -25,6 +25,7 @@ The validator refuses an unknown name, and a name the file cannot get (for examp
 | `${sidecar.<name>.host}` | a sidecar's host name, `app-<id>-<name>.youeye` | sidecars |
 | `${sidecar.<name>.url}` | `http://<host>:<port>` of a sidecar | sidecars with a port |
 | `${secret.<name>}` | a generated secret (see `secrets:`) | always |
+| `${input.<name>}` | a value the owner typed (see `inputs:`); an optional one without a value is its `default`, else empty; from YouEye 0.6.21 | an input the app declares |
 | `${database.url}` | `postgresql://user:password@host:5432/name` | `database:` set |
 | `${database.host}` / `.port` / `.name` / `.user` / `.password` | the parts | `database:` set |
 | `${sso.slug}` | the app's OAuth client id, `youeye-app-<id>` | `sso:` set |
@@ -41,12 +42,14 @@ The validator refuses an unknown name, and a name the file cannot get (for examp
 | `${ai.openai_base_url}` / `${ai.anthropic_base_url}` / `${ai.google_base_url}` | Pointer's inference doorway, `http://<gateway>:3003` (`/v1` for OpenAI) | `ai:` set; manifest only |
 | `${ai.api_key}` | the app's Pointer key | `ai:` set; manifest only |
 | `${ai.default_model}` / `${ai.utility_model}` | the aliases `default` / `utility` (first / third model of the chosen group) | `ai:` set; manifest only |
+| `${exec.docker_host}` | the app's Docker API stand-in, `tcp://<gateway>:2375` (set it as `DOCKER_HOST`); from YouEye 0.6.21 | `exec:` set; manifest only |
 | `${youeye.gateway_url}` | the UI gateway, `http://<gateway>:3001/api/apps/v1` (native apps) | always |
 | `${youeye.app_token}` | the app's gateway token | manifest only |
 
 `<gateway>` is the app network's gateway address, where the Control Panel opens Incus proxy devices ("doorways")
 to the system services: `:3001` the UI, `:3002` YouEye ID, `:3003` Pointer inference, `:5432` PostgreSQL
-(`getSystemServices` in `control-panel/src/lib/incus/app-network.ts`).
+(`getSystemServices` in `control-panel/src/lib/incus/app-network.ts`). For an app with `exec:`, Spine itself listens on `:2375` there
+(the Docker API stand-in, [architecture.md](architecture.md#app-doorways)).
 
 **Setup files only:**
 
@@ -61,10 +64,14 @@ to the system services: `:3001` the UI, `:3002` YouEye ID, `:3003` Pointer infer
 
 - "always" means every manifest and every `install`, `sso` or `url-change` setup file.
 - "Manifest only" names are refused in setup files. Setup files also run later (after an address change, or when
-  sign-in is turned on), when there is no gateway token or Pointer key to give them.
+  sign-in is turned on), when there is no gateway token or Pointer key to give them. `${exec.docker_host}` answers the app's main
+  container only, never a setup step.
 - A `connect:<app>` file sees only `${app.id}`, `${app.name}`, `${app.subdomain}`, `${app.fqdn}`, `${app.url}`,
   `${secret.*}`, `${self.*}` and `${peer.*}` (plus `vars` and `item`). The consumer's address as the peer reaches
-  it is `${self.url}`.
+  it is `${self.url}`. It never sees `${input.*}`: the owner's values stay with the app they were given to.
+- `${input.<name>}` works in env, `command`, `files` and every `install`, `sso` or `url-change` setup file, for a
+  name the manifest declares under `inputs:`. An input's own `help` may use only `${app.url}`, `${app.fqdn}`,
+  `${app.subdomain}`, `${app.name}`, `${platform.domain}` and `${platform.site_name}`.
 - `${…}` inside `listing:` and `x-` keys is not checked and never substituted.
 
 ## Where the values come from
@@ -79,6 +86,13 @@ to the system services: `:3001` the UI, `:3002` YouEye ID, `:3003` Pointer infer
 - `${secret.<name>}`: every name used anywhere in the manifest or its setup files is generated once and kept
   across updates and reinstalls (a 32-character password unless `secrets:` says otherwise; for `key` and `hex`
   secrets `length` counts random bytes, see [app-manifest.md](app-manifest.md)).
+- `${input.<name>}`: the value the owner gave at install (the install dialog, or `youeye app install <app> --set
+  <name>=<value>`), or later in Settings → Apps → the app. It is kept in the app's private folder
+  (`/var/lib/youeye/app-<id>/inputs/<name>`, mode 0600) beside its secrets, so updates, backups, restores and kept
+  data carry it. A changed value renders env, `command` and files again and restarts the app; setup files are not
+  run again. Values are one line, without control characters, at most 4096 bytes (trimmed).
+- `${exec.docker_host}`: only with an app network (every container app has one); like `${app.network_cidr}` it is
+  never rendered empty. What the stand-in answers is in [app-manifest.md](app-manifest.md) (`exec:`).
 - `${identity.internal_url}`: `http://id.youeye:3002` for an app with a YouEye ID client, otherwise
   `http://<gateway>:3002`.
 - `${app.network_cidr}`: the app's lease in the CP's address plan (`ipam.json`, inside the pools of
@@ -94,7 +108,7 @@ to the system services: `:3001` the UI, `:3002` YouEye ID, `:3003` Pointer infer
 - **Newer variables.** A box refuses a variable it does not know, so an app that uses one newer than YouEye 0.6.3
   must say `requires: { youeye: ">=<version>" }` (`VARIABLES_SINCE` in `app-format/since.ts`; the Market generator
   refuses the app otherwise). An older box then lists the app from the market index as "Needs YouEye …" and never
-  reads its manifest. `${app.network_cidr}` needs `>=0.6.15`.
+  reads its manifest. `${app.network_cidr}` needs `>=0.6.15`, `${exec.docker_host}` `>=0.6.21`.
 
 Old names such as `${secrets.*}`, `${container.ip}`, `${database.dsn}` or camelCase `identity.*`/`ai.*` are not in
 the registry, so the validator refuses them like any unknown name.

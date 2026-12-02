@@ -1,3 +1,5 @@
+import { withCaddyMutation } from '@/lib/caddy/serial';
+import type { ManagedRouteDependencies } from '@/lib/caddy/client';
 import { waitForIncusReady } from './readiness';
 
 export const STARTUP_RECONCILIATION_ISSUE = 'platform.startup-reconciliation';
@@ -9,6 +11,26 @@ export interface StartupReconciliationDependencies {
   bootstrap: () => Promise<unknown>;
   apps: () => Promise<{ unresolved: string[] }>;
   routes: () => Promise<void>;
+}
+
+/**
+ * The start-up repairs that rewrite the whole Caddy config: the managed routes (once set up), then the global header
+ * strip, which an app install dropped before 0.6.21, and app-to-app grant routes written before 0.6.21, which passed
+ * the caller's service-auth headers on to the target app (and their deny route, which an app install sorted behind
+ * the app routes before 0.6.21). Each runs under the Caddy lock (`withCaddyMutation`), so a setup step, a Names
+ * certificate load or an app install writing at the same time no longer gets Caddy's 412.
+ * `ensureClientAddresses` locks its own writes and is not called here: the lock is not reentrant.
+ */
+export async function repairStartupRoutes(
+  domain: string | null,
+  managedRoutes: Partial<ManagedRouteDependencies> = {},
+): Promise<void> {
+  const caddy = await import('@/lib/caddy/client');
+  if (domain) await withCaddyMutation(() => caddy.reconcileManagedRoutes(domain, managedRoutes));
+  await withCaddyMutation(async () => {
+    await caddy.ensureHeaderStrippingRoute();
+    await caddy.ensureScopedAppGrantDenyRoute();
+  });
 }
 
 /** One bounded coordinator; imports never start workers in the identity process. */
@@ -23,21 +45,19 @@ export function runStartupReconciliation(
     apps: async () => (await import('@/lib/market/reconciler')).reconcileApps(),
     routes: async () => {
       // Every CP start (updates included) keeps Caddy's admin API on its static address only.
-      await (await import('@/lib/caddy/client')).ensureAdminListenerPinned();
-      // Then the PROXY protocol wrappers, and the proxy devices in line with them (YE-134). Its failure is thrown
+      await withCaddyMutation(async () => (await import('@/lib/caddy/client')).ensureAdminListenerPinned());
+      // Then the PROXY protocol wrappers, and the proxy devices in line with them. Its failure is thrown
       // only after the managed routes are repaired.
       let clientAddressFailure: unknown;
       await (await import('@/lib/caddy/client-address')).ensureClientAddresses()
         .catch((error: unknown) => { clientAddressFailure = error; });
       // The container's Caddyfile too, which a box deployed before 0.6.16 has without the wrappers: Caddy loads it
-      // when its saved config is lost (YE-140). A failure is logged; the next start tries again.
+      // when its saved config is lost. A failure is logged; the next start tries again.
       await (await import('@/lib/caddy/caddyfile')).ensureContainerCaddyfile()
-        .then((written) => { if (written) console.log('[Caddy] the container Caddyfile now has the PROXY protocol listener wrappers'); })
+        .then((written) => { if (written) console.log('[Caddy] the container Caddyfile was rewritten (PROXY protocol wrappers, certificate permission)'); })
         .catch((error: unknown) => console.warn('[Caddy] container Caddyfile:', error instanceof Error ? error.message : String(error)));
       const raw = await (await import('@/lib/settings')).settingsService.getRaw();
-      if (raw.setup_completed && raw.domain) {
-        await (await import('@/lib/caddy/client')).reconcileManagedRoutes(raw.domain);
-      }
+      await repairStartupRoutes(raw.setup_completed && raw.domain ? raw.domain : null);
       if (clientAddressFailure) throw clientAddressFailure;
     },
     ...overrides,

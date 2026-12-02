@@ -28,13 +28,16 @@ down. Sections:
 
 ## Logs
 
+To send someone the state and the recent warnings of a box in one file, with personal data taken out: Settings →
+General → **Diagnostics report**, or `youeye support report` ([diagnostics.md](diagnostics.md)).
+
 | What | Command |
 |---|---|
 | Spine | `youeye logs` (= `journalctl -u youeye -n 100 --no-pager`) |
 | Control Panel | `youeye logs control`, or `incus exec youeye-control -- journalctl -u youeye-control --no-pager` |
 | YouEye ID | `incus exec youeye-control -- journalctl -u youeye-id --no-pager` |
 | Dashboard UI | `youeye logs ui` (= `incus exec youeye-ui -- journalctl -u youeye-ui …`) |
-| An app | `youeye logs <app-id>` (tries container `<app-id>`, then `app-<app-id>`) |
+| An app | `youeye logs <app-id> [-n N]`: the container `<app-id>`, else the app's main container (`app-<app-id>`, or `app-<app-id>-main` for an app with sidecars, which names its sidecars on stderr); `--sidecar <name>` one sidecar (an unknown name lists the app's containers), `--all` each. A native app's journal, an OCI app's console output (`/var/log/incus/<container>/console.log`). `youeye container logs <name>` shows a container, or each of an app's. Not `incus console --show-log`: on a running container it empties the console buffer it reads |
 | First deployment | `journalctl -u youeye-first-deploy --no-pager`; progress in `first-deploy/progress.json` on State |
 | System update after reboot | `journalctl -u youeye-core-update --no-pager` |
 | Earlier boots | add `-b -1`; the journal is on State, so it survives reboots and image updates |
@@ -62,15 +65,20 @@ installer also falls back to the text installer by itself when its browser fails
 ## An older installer ISO stops
 
 The ISO installer installs its channel's current release and only when that release's image is the ISO's own
-(`bindCoreInstallBundle`), so an ISO from an earlier release stops before it writes anything:
+(`bindCoreInstallBundle`), so an ISO from an earlier release, or from another channel, stops before it writes
+anything:
 
 - an ISO up to 0.6.11 (reader 1) stops on a channel whose head is 0.6.13 or later with "release needs a newer
   reader: core release needs reader 2";
-- a later ISO whose image is not the head's stops with "selected System does not contain this appliance media; use
-  its matching ISO or an exact selection that contains this media".
+- a later ISO whose image is not the channel head's stops with, for example, "This ISO holds YouEye 0.6.19-dev.3;
+  the Stable channel offers YouEye 0.6.18, another build. Nothing on the drive was changed. Turn off, start the
+  installer again and choose the channel this ISO came from (for a build named like this one, usually Dev), or
+  download the Stable ISO." (`coreMediaMismatchError` in `installer/internal/installer/core_install_input.go`).
+  Earlier ISOs said "selected System does not contain this appliance media" instead.
 
-Download the ISO of the channel's current release ([install.md](install.md#install-from-the-iso)), or install on
-Proxmox with `install.sh`, which always runs the installer of the release it installs.
+The most common case is a Dev ISO with the default Stable channel: start again and choose **Dev** on the Software
+page. Otherwise download the ISO of the channel's current release ([install.md](install.md#install-from-the-iso)),
+or install on Proxmox with `install.sh`, which always runs the installer of the release it installs.
 
 ## First deployment stopped
 
@@ -144,7 +152,7 @@ A state file the update writes into the Control Panel or dashboard container (th
 first. Since 0.6.18 a write that fails removes its temp, and a temp an earlier attempt left (power loss in the middle
 of the write) is written again by `resume` or `recover`. Before 0.6.18 such a temp stopped the step with "interrupted
 core state differs; paired recovery required" or "interrupted marker differs; paired recovery required" and needed a
-person (YE-42).
+person.
 
 - Cancel works only before any service was touched: while only `verify-members` and `stage-host` ran, when the
   checkpoint preflight refused, or when the checkpoint's first admission timed out ("Waiting to retry": the
@@ -403,6 +411,14 @@ API refreshes that address and then starts Pi-hole (`spine/internal/cmd/hostipch
 changed and DNS is down, `youeye doctor platform` shows a `.host_ip` mismatch; `systemctl restart youeye` runs the
 check again.
 
+## The box's name works on the box but not on devices at home
+
+`youeye network dns-check` asks the DNS servers the box got from the network for its name and compares with a public
+answer. `private-answer-dropped` means the router drops answers that point at private addresses (DNS rebinding
+protection); the command prints what to change on the router, or make the box the network's DNS server
+([youeye-names.md](youeye-names.md#routers-that-block-private-answers)). `ok` while one device still fails: that
+device uses another DNS server (a VPN, private DNS, a setting of its own).
+
 ## The Control Panel does not answer
 
 `youeye doctor platform` shows which part is down. Restart the service inside its container:
@@ -475,6 +491,22 @@ update…" and reads the update's status until the update returns, then prints i
 an older CLI, or if the follow says the final result was not recorded, wait a few minutes, then check the app with
 `youeye app info <app>`; an update left pending is finished with `youeye app recover <app>`.
 
+## An app update fails at once with "fetch failed"
+
+`[Market] Update of <app> (operation not admitted) failed: TypeError: fetch failed` in the Control Panel's log, before
+anything changed: the update first reads the new image's digest from its registry (Docker Hub, quay.io, ghcr.io…), and
+that read never connected. Before 0.6.20 the Control Panel gave each address of a registry 250 ms to connect (Node's
+default) and then dropped it, so on a network where the registry is farther away than that (Docker Hub connects take
+~300 ms from some places) every update of its apps failed, though curl from the same box connects; a fresh install still
+worked, its image comes through Incus. The Control Panel now waits 2 s per address, as the dashboard does. If an update
+still fails this way, check that the box reaches the registry:
+
+```
+incus exec youeye-control -- curl -sS -o /dev/null -w '%{http_code} connect %{time_connect}s\n' https://registry-1.docker.io/v2/
+```
+
+`401` is the answer of a reachable registry; a connect time above 2 s, or no answer, is the network's.
+
 ## An app stays stopped after a reboot
 
 Up to 0.6.13 an app container that did not come back (after a reboot or a crash) could stay stopped for good: the
@@ -489,8 +521,8 @@ incus list app-<id>                       # which container is Stopped
 incus exec youeye-control -- journalctl -u youeye-control -b --no-pager | grep '\[app-reconciler\] <id>'
 ```
 
-- **"started `<container>` (…)"** and it stops again: the app itself fails. Read its log: `incus console
-  --show-log <container>` for an OCI container, `youeye logs <id>` for a native app.
+- **"started `<container>` (…)"** and it stops again: the app itself fails. Read its log: `youeye logs <id>`
+  (an OCI app's console output, a native app's journal).
 - **"`<container>` keeps crashing; automatic starts paused, one more try in 10 minutes"**, and the issue
   "`<container>` keeps crashing" in System Health ("Automatic starts are paused; one more try 10 minutes after the
   last start."): three automatic starts within 5 minutes did not hold. A restart after failed health checks counts
@@ -585,7 +617,7 @@ update. A market that was removed and added again has a new id, so its apps must
 `youeye app check-updates` names every app in this state.
 
 "No update source: <id> is not in the YouEye Market" (`updateBlocked` `not-in-market`): a native app installed from
-the release channel before 0.6.20 whose market does not list it (YE-142). The app keeps running, with its data. It
+the release channel before 0.6.20 whose market does not list it. The app keeps running, with its data. It
 takes updates again once its market lists it; the next update check then moves it to the market by itself (a record
 change only, no download or restart) when the market pins the very package it runs.
 
@@ -652,6 +684,24 @@ HTTP check fails or it has none. To count: `timeout 60 incus monitor --type=logg
 GetInstanceUsage`. Incus's `Failed to unmount instance … In use` warnings come from every `incus exec` that records
 its output (the Control Panel's execs); they are harmless.
 
+## A connection says "Connected, but setup failed"
+
+Two apps are connected, but the connect file that sets them up for each other failed (for example Radarr → Prowlarr
+after Radarr's API key was reset, or Nextcloud → Collabora Online while Nextcloud's `occ` could not reach its
+Redis). The connection stays in place; what failed is the setup inside the apps.
+
+1. Read the reason: Settings → Apps → the app → Connections shows it under "Connected, but setup failed". From the
+   box: `GET /api/bridges?appId=<app>` (`lastWiring.step` and `lastWiring.reason`), or the Control Panel journal's
+   `[wire] Failed to wire <from> → <to>: …` and `[setup] …` lines (the step's full output, redacted). "Last tried"
+   under it says when the setup last ran.
+2. Fix what it names: an app that is still starting, an API key changed by hand, a service the app needs.
+3. Select **Try again** in the same row, or run `youeye app connect <from> <to>` again. The row shows the new
+   result; the command exits 0 once the setup worked. `PATCH /api/bridges/<from>-to-<to>` with
+   `{"action":"activate"}` does the same and answers `wiring.state`.
+
+A connection whose app is stopped is not a failed setup: it says "Waiting for <app> to start" and is set up when
+that app starts.
+
 ## System Health: "App state is out of sync" for the app a connection points to
 
 Before 0.6.16, on a box with a `proxy:` connection (for example Search connected to SearXNG), the Control Panel log
@@ -697,7 +747,7 @@ Panel's log (`youeye logs control`) has the details.
   Before 0.6.13 this state could also come from the watchdog starting Caddy or the dashboard in the middle of a
   restore (log: "[watchdog] youeye-caddy should be running but is Stopped — starting"), and the message was
   "Server restore failed; retained app maintenance requires reconciliation" instead of the real error.
-- **"Could not clear the current `<app>` installation before server restore: …"** (0.6.20, YE-222): the restore
+- **"Could not clear the current `<app>` installation before server restore: …"** (0.6.20): the restore
   replaces that app and removes the current installation first (deleting its data), but the app has an unfinished
   `--keep-data` removal (an earlier `youeye app remove <app> --keep-data` stopped part way). The restore does not
   turn a removal the owner asked to keep into a delete: the restore fails at that step and rolls back as above.

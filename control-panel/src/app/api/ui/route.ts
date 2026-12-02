@@ -9,6 +9,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { getUIStatus, enableUI, disableUI, ensureUIDatabase } from '@/lib/ui/manager';
+import { who } from "@/lib/log";
 
 /**
  * GET /api/ui - Get UI installation and service status
@@ -67,7 +68,7 @@ export async function POST(request: NextRequest) {
     const { getIdentityProviderConfig } = await import('@/lib/identity/provider');
     await getIdentityProviderConfig();
 
-    console.log(`[UI] Enabling UI at domain: ${domain} by ${session.username}`);
+    console.log(`[UI] Enabling UI at domain: ${domain} by ${who(session.username)}`);
 
     // Step 1: Ensure database exists
     try {
@@ -117,7 +118,7 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: 'Invalid CSRF token' }, { status: 403 });
     }
 
-    console.log(`[UI] Disabling UI by ${session.username}`);
+    console.log(`[UI] Disabling UI by ${who(session.username)}`);
 
     await disableUI();
 

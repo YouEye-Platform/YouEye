@@ -8,6 +8,8 @@
 
 import { z } from 'zod/v4';
 import { RESERVED_ROLE_CLAIMS } from '@/lib/identity/reserved-claims';
+import { INPUT_HELP_VARIABLES, InputValueError, isInputName, MAX_INPUTS, checkInputValue } from './inputs';
+import { reservedHostPortReason } from './reserved-ports';
 
 // ─── Helpers ──────────────────────────────────────────────
 
@@ -89,6 +91,8 @@ const Methods = z.array(z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD',
 const Scope = z.enum(['user', 'service']);
 
 const Health = z.union([HttpPath, xobject({ path: HttpPath, timeout: Seconds.optional() })]);
+/** The health of an app with no web page (no `port`): a TCP connect to one of its declared container ports. */
+const TcpHealth = xobject({ tcp: Port, timeout: Seconds.optional() });
 /** A sidecar's health: an HTTP path, or `{ postgres: <user> }` (pg_isready as that user). */
 const SidecarHealth = z.union([Health, xobject({ postgres: z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/), timeout: Seconds.optional() })]);
 const OctalMode = z.string().regex(/^0?[0-7]{3}$/, 'mode is an octal string like "0644"');
@@ -110,7 +114,59 @@ const SidecarDataList = z.array(z.union([
   xobject({ path: AbsPath, kind: DataKind.optional() }),
   xobject({ path: AbsPath, from: z.literal('main'), main_path: AbsPath.optional() }),
 ]));
-const Argv = z.array(z.string()).min(1);
+/** A command's argv. Any text reaches the process (compile.ts quoteArgv); only NUL, which no argv can hold, is refused. */
+const Argv = z.array(z.string().refine((arg) => !arg.includes('\0'), 'a command argument cannot hold the NUL character (U+0000)')).min(1);
+
+/**
+ * `lan:`: the app joins the household network with a second NIC (`lan0`, on the box's macvlan network
+ * `yelan`) when the owner leaves "Join your home network" on. Container apps with their own sign-in only.
+ */
+const Lan = xobject({
+  /** Shown to the owner next to the switch: why the app needs the home network. */
+  reason: Text,
+  /** How it finds devices there (shown to the owner; the NIC is the same for all). */
+  discovery: z.array(z.enum(['mdns', 'ssdp', 'broadcast'])).min(1).optional(),
+});
+const UsbId = z.string().regex(/^[0-9a-f]{4}$/, 'a USB vendor or product id is 4 lowercase hex digits');
+/** A device node inside the container: an absolute path under /dev/. */
+const DevicePath = AbsPath.refine((value) => /^\/dev\/[A-Za-z0-9._/-]+$/.test(value), 'path must be a device path under /dev/');
+/**
+ * `usb:`: USB devices the owner can forward to the container (any device, not one kind). `serial`: a serial
+ * port (Zigbee, Z-Wave, UPS), passed by its stable `/dev/serial/by-id/` name at `path`; `raw`: the USB device itself
+ * under /dev/bus/usb, for apps that drive it with libusb. `match` lists the devices the app is made for: the picker
+ * shows them first. The owner picks the device by name at install or later; the app starts without it.
+ */
+const UsbList = z.array(xobject({
+  name: z.string().regex(/^[a-z][a-z0-9-]{0,23}$/, 'a USB device name is 1–24 chars of [a-z0-9-] and starts with a letter'),
+  kind: z.enum(['serial', 'raw']),
+  label: Text,
+  match: z.array(xobject({ vendorid: UsbId, productid: UsbId.optional() })).min(1).max(32).optional(),
+  path: DevicePath.optional(),
+}).superRefine((device, ctx) => {
+  if (device.kind === 'serial' && !device.path) ctx.addIssue({ code: 'custom', path: ['path'], message: 'a serial device needs path (where it appears in the container, e.g. /dev/ttyUSB0)' });
+  if (device.kind === 'raw' && device.path) ctx.addIssue({ code: 'custom', path: ['path'], message: 'a raw device appears under /dev/bus/usb; it has no path' });
+})).min(1).max(4);
+
+/** Most host ports an app may declare (`ports:` on the app and its sidecars together). */
+export const MAX_APP_PORTS = 16;
+export const PortName = z.string().regex(/^[a-z][a-z0-9-]{0,23}$/, 'a port name is 1–24 chars of [a-z0-9-] and starts with a letter');
+/**
+ * `ports:`: ports the app serves on the box's own address that are not its web page (voice, MQTT, game servers).
+ * They are not behind the YouEye gate: the app's own login protects them. `container` is where the app listens,
+ * `host` the box's port (the owner may pick another at install); `flexible`: another free port is fine when `host` is
+ * taken (the app tells its clients the port itself, or they are told it).
+ */
+const PortList = z.array(xobject({
+  name: PortName,
+  protocol: z.enum(['tcp', 'udp', 'both']),
+  container: Port,
+  host: Port,
+  flexible: z.boolean().optional(),
+  description: Text.optional(),
+}).superRefine((port, ctx) => {
+  const reason = reservedHostPortReason(port.host);
+  if (reason) ctx.addIssue({ code: 'custom', path: ['host'], message: reason });
+})).min(1).max(MAX_APP_PORTS);
 
 // ─── App manifest ─────────────────────────────────────────
 
@@ -130,6 +186,10 @@ const Listing = xobject({
   source_code: Url.optional(),
   support: Url.optional(),
   docs: Url.optional(),
+  /** false: the app's address answers, but has no page for people (a sync server): the dashboard shows how to connect. */
+  web_page: z.boolean().optional(),
+  /** Plain text the dashboard shows people under "How to connect" (apps with no web page). */
+  how_to_connect: z.string().min(1).max(1000).optional(),
 });
 
 const Database = z.union([
@@ -173,6 +233,8 @@ const Sidecar = xobject({
   env: EnvMap.optional(),
   command: Argv.optional(),
   health: SidecarHealth.optional(),
+  usb: UsbList.optional(),
+  ports: PortList.optional(),
 });
 
 const SurfaceSize = z.tuple([z.number().positive(), z.number().positive()]);
@@ -199,6 +261,36 @@ const Surface = xobject({
   triggers: z.array(Text).optional(),
 });
 
+/**
+ * `inputs:` values the owner types (API keys, client IDs and secrets only they have), asked at install and changed in
+ * Settings → Apps; `${input.<name>}` in env, command, files and setup files.
+ */
+const OneLine = (max: number) => z.string().min(1).max(max).refine((value) => !/[\u0000-\u001f\u007f]/.test(value), 'must be one line');
+const Input = xobject({
+  label: OneLine(80),
+  help: z.string().max(1000).optional(),
+  link: z.url({ protocol: /^https$/ }).max(2000).optional(),
+  secret: z.boolean().optional(),
+  required: z.boolean().optional(),
+  default: z.string().max(4096).optional(),
+}).superRefine((input, ctx) => {
+  const issue = (path: string[], message: string) => ctx.addIssue({ code: 'custom', path, message });
+  if (input.label.includes('${')) issue(['label'], 'a label holds no variables');
+  for (const match of (input.help ?? '').matchAll(/\$\{([^}]*)\}/g)) {
+    if (!(INPUT_HELP_VARIABLES as readonly string[]).includes(match[1].trim())) {
+      issue(['help'], `help may use only ${INPUT_HELP_VARIABLES.map((name) => `\${${name}}`).join(', ')}`);
+    }
+  }
+  if (input.default !== undefined) {
+    if (input.secret) issue(['default'], 'a secret input has no default');
+    if (input.required) issue(['default'], 'a required input has no default (the owner gives its value)');
+    if (input.default.includes('${')) issue(['default'], 'a default holds no variables');
+    try { checkInputValue(input.default, 'default'); } catch (error) {
+      if (error instanceof InputValueError) issue(['default'], error.message);
+    }
+  }
+});
+
 const Connect = xobject({
   app: AppId.refine((id) => !SYSTEM_APP_IDS.includes(id), 'connections cannot target system containers').optional(),
   type: z.string().regex(/^[a-z0-9-]{1,40}$/).optional(),
@@ -222,10 +314,14 @@ export const AppSchema = xobject({
   image: ImageRef.optional(),
   /** A native app: its Node.js runtime and, from a market, its package (`source.package`, required there). */
   source: xobject({ node: z.enum(['22', '24']), package: NativePackage.optional() }).optional(),
-  port: Port,
-  health: Health.optional(),
+  /** The app's web page (HTTP). Optional only for an app that declares `ports:` (it has no web page then). */
+  port: Port.optional(),
+  health: z.union([Health, TcpHealth]).optional(),
   command: Argv.optional(),
   internet: z.boolean().optional(),
+  lan: Lan.optional(),
+  usb: UsbList.optional(),
+  ports: PortList.optional(),
 
   database: Database.optional(),
   data: DataList.optional(),
@@ -237,6 +333,12 @@ export const AppSchema = xobject({
     xobject({ kind: z.enum(['password', 'key', 'hex']).optional(), length: z.number().int().min(8).max(256).optional() }),
   ])).optional(),
   credentials: z.array(xobject({ label: Text, username: Text, password: SecretName })).optional(),
+  inputs: z.record(z.string(), Input).superRefine((inputs, ctx) => {
+    for (const name of Object.keys(inputs)) {
+      if (!isInputName(name)) ctx.addIssue({ code: 'custom', path: [name], message: 'an input name is 1–40 chars of [a-z0-9_], starts with a letter and is not "constructor"' });
+    }
+    if (Object.keys(inputs).length > MAX_INPUTS) ctx.addIssue({ code: 'custom', path: [], message: `at most ${MAX_INPUTS} inputs` });
+  }).optional(),
   files: z.array(xobject({
     path: AbsPath,
     container: ContainerName.optional(),
@@ -254,6 +356,11 @@ export const AppSchema = xobject({
   public_access: z.boolean().optional(),
 
   sidecars: z.array(Sidecar).optional(),
+  /**
+   * Sidecars the main container may run commands in, through the app's Docker API stand-in (`${exec.docker_host}`).
+   * Only this app's own sidecars; Spine serves it on the app's gateway, to main alone.
+   */
+  exec: z.array(ContainerName).min(1).optional(),
 
   provides: z.array(xobject({
     type: z.string().regex(/^[a-z0-9-]{1,40}$/),
@@ -301,10 +408,77 @@ export const AppSchema = xobject({
     sidecars.add(sidecar.name);
   }
   if (app.source && sidecars.size > 0) issue(['sidecars'], 'native apps have no sidecars');
+  if (app.source && app.lan) issue(['lan'], 'lan: is for container apps (image:); native apps cannot join the home network');
+  if (app.source && app.usb) issue(['usb'], 'usb: is for container apps (image:)');
+  // On the home network the app's replies to a device in the house leave by lan0, not back through the box, so a
+  // port forwarded by the box would never answer: devices reach such an app at its own home-network address.
+  if (app.lan && app.ports?.length) {
+    issue(['ports'], 'an app with lan: is reached at its own address on the home network: its own container takes no ports: (a sidecar may)');
+  }
+  const usbNames = new Set<string>();
+  const usbPaths = new Map<string, Set<string>>();
+  const usbOf = (where: (string | number)[], container: string, list: z.infer<typeof UsbList> | undefined) => {
+    for (const [index, device] of (list ?? []).entries()) {
+      if (usbNames.has(device.name)) issue([...where, index, 'name'], `duplicate USB device "${device.name}"`);
+      usbNames.add(device.name);
+      const paths = usbPaths.get(container) ?? new Set<string>();
+      if (device.path && paths.has(device.path)) issue([...where, index, 'path'], `two USB devices at ${device.path}`);
+      if (device.path) paths.add(device.path);
+      usbPaths.set(container, paths);
+    }
+  };
+  usbOf(['usb'], 'main', app.usb);
+  for (const [index, sidecar] of (app.sidecars ?? []).entries()) usbOf(['sidecars', index, 'usb'], sidecar.name, sidecar.usb);
   for (const [index, file] of (app.files ?? []).entries()) {
     if (file.container && file.container !== 'main' && !sidecars.has(file.container)) {
       issue(['files', index, 'container'], `unknown container "${file.container}"`);
     }
+  }
+  const execNames = new Set<string>();
+  for (const [index, name] of (app.exec ?? []).entries()) {
+    if (name === 'main') issue(['exec', index], 'exec names sidecars; main is the container that calls them');
+    else if (!sidecars.has(name)) issue(['exec', index], `unknown sidecar "${name}"`);
+    if (execNames.has(name)) issue(['exec', index], `duplicate exec sidecar "${name}"`);
+    execNames.add(name);
+  }
+  // Ports (`ports:`): names unique in the app, at most MAX_APP_PORTS in all; an app without `port` has no web page.
+  const portNames = new Set<string>();
+  const hostPorts = new Set<string>();
+  const declaredPorts: Array<{ container: string; port: number; protocol: string }> = [];
+  const portsOf = (where: (string | number)[], container: string, list: z.infer<typeof PortList> | undefined) => {
+    for (const [index, port] of (list ?? []).entries()) {
+      if (portNames.has(port.name)) issue([...where, index, 'name'], `duplicate port "${port.name}"`);
+      portNames.add(port.name);
+      for (const protocol of port.protocol === 'both' ? ['tcp', 'udp'] : [port.protocol]) {
+        if (hostPorts.has(`${protocol}:${port.host}`)) issue([...where, index, 'host'], `two ports of the app use host port ${port.host} (${protocol})`);
+        hostPorts.add(`${protocol}:${port.host}`);
+      }
+      declaredPorts.push({ container, port: port.container, protocol: port.protocol });
+    }
+  };
+  portsOf(['ports'], 'main', app.ports);
+  for (const [index, sidecar] of (app.sidecars ?? []).entries()) portsOf(['sidecars', index, 'ports'], sidecar.name, sidecar.ports);
+  if (declaredPorts.length > MAX_APP_PORTS) issue(['ports'], `an app declares at most ${MAX_APP_PORTS} ports (sidecars included)`);
+  if (app.port === undefined) {
+    if (declaredPorts.length === 0) issue(['port'], 'port is required: the app\'s web page, or ports: for an app with no web page');
+    if (app.source) issue(['port'], 'a native app has a web page: port is required');
+    for (const field of ['sso', 'forward_auth', 'public_access', 'surfaces', 'api', 'proxy', 'link_handlers'] as const) {
+      if (app[field] !== undefined) issue([field], `${field} needs a web page: an app without port cannot have it`);
+    }
+    if (app.listing?.web_page === true) issue(['listing', 'web_page'], 'web_page: true needs port (the web page)');
+    // Connections reach an app with no web page on the port of what it provides: never a guessed one.
+    for (const [index, provided] of (app.provides ?? []).entries()) {
+      if (provided.port === undefined) issue(['provides', index, 'port'], 'an app without port is reached on the port of what it provides: provides needs port');
+    }
+  }
+  const tcpHealth = app.health && typeof app.health === 'object' && 'tcp' in app.health ? Number(app.health.tcp) : undefined;
+  if (tcpHealth !== undefined) {
+    if (app.port !== undefined) issue(['health', 'tcp'], 'health.tcp is for an app without port; an app with a web page checks a path');
+    else if (!declaredPorts.some((port) => port.container === 'main' && port.port === tcpHealth && port.protocol !== 'udp')) {
+      issue(['health', 'tcp'], `health.tcp must be a TCP port of the app's own ports: (${tcpHealth} is not one)`);
+    }
+  } else if (app.health && app.port === undefined) {
+    issue(['health'], 'an app without port has no web page to check: use health: { tcp: <one of its ports> }');
   }
   const ownDatabase = app.database && typeof app.database === 'object' && 'sidecar' in app.database
     ? String(app.database.sidecar) : undefined;
@@ -456,7 +630,7 @@ export const CatalogSchema = xobject({
     spotlight: xobject({ title: z.string().optional(), apps: z.array(AppId) }).optional(),
     collections: z.array(xobject({ id: Text, label: Text, apps: z.array(AppId) })).optional(),
   }).optional(),
-  /** Gone in 0.6.20 (YE-142): a native app is an app folder like any other, with `source.package`. */
+  /** Gone in 0.6.20: a native app is an app folder like any other, with `source.package`. */
   native: z.unknown().optional(),
 }).superRefine((catalog, ctx) => {
   if (catalog.native !== undefined) {

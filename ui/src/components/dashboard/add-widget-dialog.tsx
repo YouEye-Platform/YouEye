@@ -19,6 +19,7 @@ import { X, ChevronLeft, ChevronRight, Plus, Package, Languages, CloudSun, Film,
 import type { LucideIcon } from "lucide-react";
 import { WIDGET_CATALOG, type WidgetMeta, type WidgetComponentProps } from "@/components/widgets";
 import type { AppWidgetDef } from "./widget-types";
+import { surfaceEmbedUrl } from "@/lib/surfaces/embed-url";
 
 interface AddWidgetDialogProps {
   open: boolean;
@@ -336,12 +337,8 @@ function AppWidgetPreview({
 }) {
   const translateInterface = useInterfaceTranslations("interface");
 
-  let embedSrc: string | null = null;
-  try {
-    if (appUrl) embedSrc = new URL(embedPath, appUrl).toString();
-  } catch {
-    embedSrc = null;
-  }
+  // Only an https address on the app's own origin is framed.
+  const embedSrc = surfaceEmbedUrl(appUrl, embedPath);
 
   if (!embedSrc) {
     return (
