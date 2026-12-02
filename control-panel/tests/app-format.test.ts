@@ -748,6 +748,16 @@ test('an app that may join the home network declares ports only on its sidecars'
     sidecars: [{ name: 'broker', image: `ghcr.io/example/broker${PIN}`, ports: [{ name: 'mqtt', protocol: 'tcp', container: 1883, host: 1883 }] }] }));
 });
 
+test('an app without port provides only with a port: connections never guess one', () => {
+  const mqtt = { name: 'mqtt', protocol: 'tcp', container: 1883, host: 1883 };
+  rejects(() => parseApp(appYAML(mumbleLike({ health: undefined, ports: [mqtt], provides: [{ type: 'mqtt' }] }))),
+    /provides\.0\.port.*an app without port is reached on the port of what it provides: provides needs port/);
+  const broker = appFixture(mumbleLike({ health: undefined, ports: [mqtt], provides: [{ type: 'mqtt', port: 1883 }] }));
+  assert.deepEqual(broker.provides, [{ type: 'mqtt', description: undefined, port: 1883, scope: 'user' }]);
+  // An app with a web page provides without a port as before (connections use its web page's port).
+  parseApp(appYAML({ provides: [{ type: 'indexer' }] }));
+});
+
 test('an app with neither port nor ports is refused', () => {
   rejects(() => parseApp(appYAML({ port: undefined, health: undefined })), /port is required: the app's web page, or ports:/);
 });

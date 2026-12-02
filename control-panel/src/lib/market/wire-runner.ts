@@ -19,6 +19,7 @@
 import { readAppSecret } from '@/lib/infrastructure/secrets';
 import { connectionInterface } from '@/lib/incus/connection-nic';
 import { loadBridges } from '../bridges/store';
+import { connectionPort } from './connection-port';
 import { readFrozenUpdateManifest } from './frozen-manifest';
 import { describeErrorChainForLog } from './install-tracker';
 import { readInstallMetadata } from './metadata';
@@ -58,7 +59,8 @@ const defaultDeps: WiringDeps = {
 
 interface Endpoint {
   container: string;
-  port: number;
+  /** Absent: the app serves no port a connection could use (only a step that calls it fails). */
+  port?: number;
   values: { host?: string; url?: string; api_key?: string };
 }
 
@@ -67,16 +69,20 @@ interface Endpoint {
  * the peer on its own eth0, the consumer on its connection NIC (`iface`). The transport accepts
  * only an address inside that network's lease (see `appContainerAddress`).
  *
+ * Its port is its web page's, or for an app with no web page (only `ports:`) the port of what it provides
+ * (`connectionPort`, `types` the consumer wants); such an app has no `url`.
+ *
  * `addressOptional` (remove steps): a stopped app has no address; its `host` and `url` are then left
  * out, and only a step that needs them fails (an unresolved variable, or `target: peer`'s own
  * address check). So a `remove:` that only calls the other app still runs.
  */
 async function endpoint(
   appId: string, manifest: AppManifest, meta: InstallMetadata, deps: WiringDeps, network: string, iface?: string,
-  addressOptional = false,
+  addressOptional = false, types: readonly string[] = [],
 ): Promise<Endpoint> {
   const primary = manifest.containers.find((spec) => spec.primary) ?? manifest.containers[0];
-  if (!primary?.port) throw new Error(`${appId} has no primary container port`);
+  if (!primary) throw new Error(`${appId} has no containers`);
+  const port = connectionPort({ port: primary.port, provides: manifest.provides, ports: primary.ports }, types);
   const container = setupContainers(manifest, meta)[primary.name];
   const io = deps.transport ?? (await import('./setup-transport')).incusSetupTransport;
   let host: string | undefined;
@@ -91,10 +97,12 @@ async function endpoint(
     apiKey = (await deps.readSecret(appId, manifest.apiKey.secret)) || undefined;
     if (!apiKey) console.warn(`[wire] ${appId}: its API key secret "${manifest.apiKey.secret}" is missing`);
   }
+  // `url` is the app's web page: an app with no web page has none.
+  const url = host && primary.port ? { url: `http://${host}:${primary.port}` } : {};
   return {
     container,
-    port: primary.port,
-    values: { ...(host ? { host, url: `http://${host}:${primary.port}` } : {}), ...(apiKey ? { api_key: apiKey } : {}) },
+    ...(port ? { port } : {}),
+    values: { ...(host ? { host } : {}), ...url, ...(apiKey ? { api_key: apiKey } : {}) },
   };
 }
 
@@ -176,7 +184,8 @@ export async function runConnectionWiring(
     const removing = options.remove === true;
     const [self, peer] = await Promise.all([
       endpoint(fromAppId, fromManifest, fromMeta, deps, toAppId, connectionInterface(toAppId), removing),
-      endpoint(toAppId, toManifest, toMeta, deps, toAppId, undefined, removing),
+      endpoint(toAppId, toManifest, toMeta, deps, toAppId, undefined, removing,
+        fromManifest.wants.flatMap((wanted) => (wanted.type ? [wanted.type] : []))),
     ]);
     const variables: Partial<VariableContext> = {
       app: {

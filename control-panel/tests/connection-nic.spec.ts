@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
+import { connectionPort } from '../src/lib/market/connection-port';
 import * as caddy from '../src/lib/incus/app-network-caddy-nic';
 import * as connectionNic from '../src/lib/incus/connection-nic';
 import { connectionInterface } from '../src/lib/incus/connection-nic';
@@ -326,6 +327,7 @@ function managerOver(f: ReturnType<typeof fixture>) {
     './internet-store': { listInternetGrants: async () => [] },
     '../market/metadata': { readInstallMetadata: async (appId: string) => installed[appId] ?? null, listInstalledApps: async () => Object.values(installed) },
     '../market/frozen-manifest': { readInstalledAppManifest: async () => { throw new Error('no manifest in this fixture'); } },
+    '../market/connection-port': { connectionPort },
     '../incus/container-ip': { getContainerIP: async () => '10.10.0.2' },
     '../incus/server': { incusRequest: f.incusRequest, incusDownloadFile: async () => Buffer.from(''), incusUploadFile: async () => undefined },
     '../incus/app-network': { ...f.exports, withAppNetworkOperationLock: async (_lock: string, _op: string, work: () => Promise<unknown>) => work() },

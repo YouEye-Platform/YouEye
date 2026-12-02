@@ -542,7 +542,11 @@ listing:
 - **No `port:` means no web page.** Such an app gets no route, no YouEye sign-in and no access switch; the install
   dialog says "This app has no web page". It must declare `ports:`, and `sso`, `forward_auth`, `public_access`,
   `surfaces`, `api`, `proxy` and `link_handlers` are refused (a native app always has a web page). Its health is
-  `health: { tcp: <port> }` or none. **`listing.web_page: false`** is for an app whose address answers but has nothing
+  `health: { tcp: <port> }` or none. Other apps connect to it on the port of what it provides, so each `provides:`
+  entry needs `port:` (refused without one): a connection uses the entry of a type the consumer wants, else the first
+  one, and for an `app:` connection to an app that provides nothing, the first TCP port of its main container's
+  `ports:`. Its connect files get `${peer.host}` but no `${peer.url}` (it has no web page), and a `target: peer` step
+  calls that port. **`listing.web_page: false`** is for an app whose address answers but has nothing
   for people (a sync server): it keeps its route and sign-in, and the dashboard shows its address instead of opening
   it.
 - **At install** the dialog lists each port with a switch, on by default. A fixed port another app holds names that app

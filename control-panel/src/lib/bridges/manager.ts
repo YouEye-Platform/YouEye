@@ -24,6 +24,7 @@ import { endConnectionDhcpClients } from '../incus/snapshot';
 import { CONTAINER_DOMAIN } from '../market/constants';
 import { readInstallMetadata, listInstalledApps } from '../market/metadata';
 import { readInstalledAppManifest } from '../market/frozen-manifest';
+import { connectionPort } from '../market/connection-port';
 import { injectCaddyRootCA } from '../market/caddy-ca';
 import { readFile } from 'fs/promises';
 import { listInternetGrants } from './internet-store';
@@ -138,19 +139,42 @@ function primaryContainer(meta: InstallMetadata | null | undefined): ContainerMe
 }
 
 /**
+ * The port a connection reaches an installed app on, as the wire runner reaches it: its web page's, or for an app with
+ * no web page (only `ports:`) the port of what it provides (`types`: the capability types the consumer wants), read
+ * from its installed manifest (its record's `provides` when that cannot be read). Undefined when it serves none;
+ * never a guessed default.
+ */
+async function installedConnectionPort(meta: InstallMetadata | null | undefined, types: readonly string[] = []): Promise<number | undefined> {
+  const port = primaryContainer(meta)?.port;
+  if (port || !meta) return port;
+  try {
+    const manifest = await readInstalledAppManifest(meta.appId);
+    const primary = manifest.containers.find((spec) => spec.primary) ?? manifest.containers[0];
+    return connectionPort({ port: primary?.port, provides: manifest.provides, ports: primary?.ports }, types);
+  } catch {
+    return connectionPort({ provides: meta.provides }, types);
+  }
+}
+
+/** The capability types an app's connections ask for (`connects:` by type). */
+function wantedTypes(meta: InstallMetadata | null | undefined): string[] {
+  return (meta?.wants ?? []).flatMap((want) => (want.type ? [want.type] : []));
+}
+
+/**
  * Compute the list of available backends for an app based on its manifest wants.
  * Used by pushConnectionsToUI to populate the `available` field so Canvas
  * NeedsBackend components can show which backends exist.
  */
 async function computeAvailableBackends(appId: string): Promise<Array<Record<string, unknown>>> {
   const available: Array<Record<string, unknown>> = [];
-  async function installedTarget(meta: InstallMetadata, fallbackPort?: number): Promise<{ host?: string; port?: number }> {
+  async function installedTarget(meta: InstallMetadata, fallbackPort?: number, type?: string): Promise<{ host?: string; port?: number }> {
     const primary = primaryContainer(meta);
     const containerName = primary?.containerName || (meta?.appId ? `app-${meta.appId}` : undefined);
     const host = containerName ? await getIncusContainerIP(containerName) : undefined;
     return {
       host: host || containerName,
-      port: primary?.port || fallbackPort,
+      port: (await installedConnectionPort(meta, type ? [type] : [])) || fallbackPort,
     };
   }
   try {
@@ -191,7 +215,7 @@ async function computeAvailableBackends(appId: string): Promise<Array<Record<str
             }
           }
           if (!providesType) continue;
-          const target = await installedTarget(meta, want.defaultPort);
+          const target = await installedTarget(meta, want.defaultPort, want.type);
           available.push({
             appId: meta.appId,
             name,
@@ -257,6 +281,7 @@ export async function pushConnectionsToUI(appId: string, options: { required?: b
     if (!_uiIP || !_bridgeToken) throw new Error('UI connection projection authority unavailable');
 
     const activeBridges = projectedBridgesFor(appId, await getBridgesForApp(appId));
+    const types = activeBridges.some((b) => b.from === appId) ? wantedTypes(await readInstallMetadata(appId)) : [];
 
     // Resolve IPs for active bridges
     const resolved = await Promise.all(
@@ -273,7 +298,7 @@ export async function pushConnectionsToUI(appId: string, options: { required?: b
         const primary = primaryContainer(meta);
         const containerName = primary?.containerName || `app-${targetId}`;
         const ip = await getIncusContainerIP(containerName);
-        const port = primary?.port || 8080;
+        const port = await installedConnectionPort(meta, types);
         let transport;
         if (b.url && (b.accessMode === 'proxy' || b.accessMode === 'caddy')) {
           const hostname = meta?.subdomain && meta.domain ? `${meta.subdomain}.${meta.domain}` : '';
@@ -291,7 +316,7 @@ export async function pushConnectionsToUI(appId: string, options: { required?: b
           appId: targetId,
           name: targetId,
           host: ip || containerName,
-          port,
+          ...(port ? { port } : {}),
           url: b.url,
           transport,
           accessMode: b.accessMode || 'network',
@@ -348,12 +373,14 @@ export async function pushConnectionsToUI(appId: string, options: { required?: b
   }
 }
 
-/** An app's primary container address and port, as a connection entry lists it. */
-async function peerAddress(appId: string): Promise<{ host: string; port: number }> {
-  const primary = primaryContainer(await readInstallMetadata(appId));
+/** An app's primary container address and port, as a connection entry lists it (no port when it serves none). */
+async function peerAddress(appId: string): Promise<{ host: string; port?: number }> {
+  const meta = await readInstallMetadata(appId);
+  const primary = primaryContainer(meta);
   const containerName = primary?.containerName || `app-${appId}`;
   const ip = await getIncusContainerIP(containerName);
-  return { host: ip || containerName, port: primary?.port || 8080 };
+  const port = await installedConnectionPort(meta);
+  return { host: ip || containerName, ...(port ? { port } : {}) };
 }
 
 /**
@@ -517,7 +544,9 @@ async function createScopedProxyGrant(bridge: Bridge): Promise<{ url: string; pa
   const targetContainer = targetPrimary?.containerName || toContainer;
   const targetIp = await appContainerAddress(targetContainer, bridge.to);
 
-  const targetPort = targetPrimary?.port || 8080;
+  // A scoped connection reaches the app's web page: an app without one has nothing to proxy.
+  const targetPort = targetPrimary?.port;
+  if (!targetPort) throw new Error(`${bridge.to} has no web page for a scoped connection`);
   const hostname = `${targetMeta.subdomain}.${targetMeta.domain}`;
 
   await addScopedAppGrantRoute({

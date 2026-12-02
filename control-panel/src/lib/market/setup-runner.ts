@@ -128,7 +128,8 @@ export interface SetupPeer {
   appId: string;
   /** The connected app's primary runtime container. */
   container: string;
-  port: number;
+  /** Its web page's port, or for an app with no web page the port of what it provides; absent: it serves none. */
+  port?: number;
 }
 
 export interface SetupRunContext {
@@ -456,6 +457,7 @@ class Run {
     if (!connected || this.file.for !== this.purpose) throw new Error('target: peer is only allowed in a connect:<app> setup file');
     if (!peer || peer.appId !== connected) throw new Error(`target: peer needs the approved connection to ${connected}`);
     if (step.container) throw new Error('target: peer always uses the connected app\'s primary container');
+    if (!peer.port) throw new Error(`${peer.appId} has no port to call`);
     return { container: peer.container, network: peer.appId, port: peer.port, label: `peer ${peer.appId}` };
   }
 

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
+import { connectionPort } from '../src/lib/market/connection-port';
 import { sameConnectionProjection } from '../src/lib/bridges/connection-projection';
 
 function load(file: string, mocks: Record<string, unknown>, globals: Record<string, unknown> = {}) {
@@ -105,9 +106,26 @@ function connections(initial: FixtureBridge[], options: {
   const installed: Record<string, any> = {
     search: { appId: 'search', subdomain: 'search', domain: 'home.test', containers: [{ containerName: 'app-search', port: 3000 }] },
     searxng: { appId: 'searxng', subdomain: 'searxng', domain: 'home.test', containers: [{ containerName: 'app-searxng', port: 8080 }] },
+    // Apps with no web page (only ports:): a broker that provides mqtt, and a game server that provides nothing, UDP only.
+    broker: { appId: 'broker', noWebAddress: true, containers: [{ name: 'main', containerName: 'app-broker' }],
+      provides: [{ type: 'stats', port: 18083, scope: 'user' }, { type: 'mqtt', port: 1883, scope: 'user' }],
+      ports: [{ name: 'mqtt', container: 'main', protocol: 'tcp', containerPort: 1883, host: 1883, source: 'manifest' }] },
+    game: { appId: 'game', noWebAddress: true, containers: [{ name: 'main', containerName: 'app-game' }],
+      ports: [{ name: 'game', container: 'main', protocol: 'udp', containerPort: 27015, host: 27015, source: 'manifest' }] },
+    relay: { appId: 'relay', noWebAddress: true, containers: [{ name: 'main', containerName: 'app-relay' }] },
+    panel: { appId: 'panel', subdomain: 'panel', domain: 'home.test', containers: [{ name: 'main', containerName: 'app-panel', port: 3000 }],
+      wants: [{ type: 'mqtt', name: 'Broker', scope: 'user' }] },
+  };
+  // Their installed manifests (the others have none in this fixture): what each main container serves.
+  const main = (ports: Array<{ containerPort: number; protocol: string }>) => [{ name: 'main', primary: true, ports }];
+  const frozen: Record<string, any> = {
+    broker: { containers: main([{ containerPort: 1883, protocol: 'tcp' }]), provides: installed.broker.provides },
+    game: { containers: main([{ containerPort: 27015, protocol: 'udp' }]), provides: [] },
+    relay: { containers: main([{ containerPort: 27015, protocol: 'udp' }, { containerPort: 27016, protocol: 'tcp' }]), provides: [] },
   };
   const ips: Record<string, string> = {
     'youeye-ui': '10.10.0.2', 'youeye-caddy': '10.10.0.3', 'app-search': '10.20.0.5', 'app-searxng': '10.21.0.5',
+    'app-broker': '10.22.0.5', 'app-game': '10.23.0.5', 'app-panel': '10.24.0.5', 'app-relay': '10.25.0.5',
   };
   const chain = (error: any): string => error ? `${error.message}${error.cause ? ` <cause> ${chain(error.cause)}` : ''}` : '';
   const api = load('src/lib/bridges/manager.ts', {
@@ -137,7 +155,13 @@ function connections(initial: FixtureBridge[], options: {
       readInstallMetadata: async (appId: string) => { await options.metadataGate?.(); return installed[appId] ?? null; },
       listInstalledApps: async () => Object.values(installed),
     },
-    '../market/frozen-manifest': { readInstalledAppManifest: async () => { throw new Error('no manifest in this fixture'); } },
+    '../market/frozen-manifest': {
+      readInstalledAppManifest: async (appId: string) => {
+        if (!frozen[appId]) throw new Error('no manifest in this fixture');
+        return frozen[appId];
+      },
+    },
+    '../market/connection-port': { connectionPort },
     '../incus/container-ip': { getContainerIP: async (name: string) => ips[name] },
     '../incus/server': {
       incusDownloadFile: options.download ?? (async () => Buffer.from('fixture-ca')),
@@ -231,6 +255,33 @@ test('(3) both-ways network: the provider side lists the consumer by host and po
   // The row this writes reads back as unchanged on the next pass (no rewrite every 30 s).
   await f.api.pushConnectionsToUI('searxng', { required: true, auditOnly: true, observed: f.observed(f.posts[0].bridges) });
   assert.equal(f.posts.length, 1);
+});
+
+test('(3b) a connection to an app with no web page lists the port of what it provides, never 8080', async () => {
+  const f = connections([
+    bridge('panel', 'broker', { accessMode: 'network', direction: 'both-ways' }),
+    bridge('panel', 'game', { accessMode: 'network' }),
+    bridge('panel', 'relay', { accessMode: 'network' }),
+  ]);
+  await f.api.pushConnectionsToUI('panel', { required: true });
+  const entries = f.posts[0].bridges;
+  // panel wants mqtt: the broker's mqtt entry, not its first one.
+  assert.deepEqual(entries.find((entry: any) => entry.appId === 'broker'), {
+    appId: 'broker', name: 'broker', host: '10.22.0.5', port: 1883, accessMode: 'network', direction: 'both-ways', active: true,
+  });
+  // An app that provides nothing and serves no TCP port: no port at all, not a guessed one.
+  const game = entries.find((entry: any) => entry.appId === 'game');
+  assert.equal(game.host, '10.23.0.5');
+  assert.equal(Object.hasOwn(game, 'port'), false);
+  // One that provides nothing but serves a TCP port: that port, as its connect file's `target: peer` steps call it.
+  assert.equal(entries.find((entry: any) => entry.appId === 'relay').port, 27016);
+  // The other side of a both-ways connection: a consumer without a web page is listed without a port too.
+  const g = connections([bridge('game', 'broker', { accessMode: 'network', direction: 'both-ways' })]);
+  await g.api.pushConnectionsToUI('broker', { required: true });
+  assert.deepEqual(g.posts[0].bridges, [{ appId: 'game', name: 'game', host: '10.23.0.5', accessMode: 'network', direction: 'both-ways', active: true }]);
+  // Seen from game, the broker is reached on its first provided port (game wants nothing by type).
+  await g.api.pushConnectionsToUI('game', { required: true });
+  assert.equal(g.posts[1].bridges[0].port, 18083);
 });
 
 test('(4) one-way network: the provider side has no entry and a stale reverse row is repaired to none', async () => {

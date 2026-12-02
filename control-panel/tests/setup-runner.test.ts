@@ -15,6 +15,7 @@ import {
 } from '../src/lib/market/setup-runner';
 import { secretTerms, SETUP_OUTPUT_LIMITS, setupOutputTail } from '../src/lib/market/setup-output';
 import { runConnectionWiring, type WiringDeps } from '../src/lib/market/wire-runner';
+import { connectionPort } from '../src/lib/market/connection-port';
 import { setupContainers } from '../src/lib/market/setup-context';
 import { connectionInterface } from '../src/lib/incus/connection-nic';
 import type { AppManifest, ContainerSpec, InstallMetadata, SetupFile, VariableContext } from '../src/lib/market/types';
@@ -930,6 +931,98 @@ test('wiring is refused for a connection that is not approved', async () => {
   assert.deepEqual(await runConnectionWiring('demo', 'peer', deps),
     { ran: false, error: 'connection demo → peer is not approved', reason: 'connection demo → peer is not approved' });
   assert.equal(transport.http.length, 0);
+});
+
+// ─── Connections to an app with no web page ───────────────
+
+/** An app with no web page (only `ports:`), as 0.6.21 allows: an MQTT broker, or a UDP-only relay. */
+function noWebPage(id: string, ports: unknown[], changes: Record<string, unknown> = {}) {
+  return appFixture({ id, port: undefined, health: undefined, ports, requires: { youeye: '>=0.6.21' },
+    listing: { description: 'No web page', category: 'utilities', icon: 'box', web_page: false }, ...changes });
+}
+
+function noWebPageFixture(peerId: string, peer: AppManifest, steps: unknown[], consumerChanges: Record<string, unknown> = {}) {
+  const consumer = appFixture({
+    id: 'demo',
+    connects: [{ app: peerId, name: 'Peer', setup: `setup/connect-${peerId}.yaml` }, { type: 'mqtt', name: 'Broker' }],
+    ...consumerChanges,
+  }, { [`setup/connect-${peerId}.yaml`]: { schema: 'youeye.setup.v1', for: `connect:${peerId}`, steps } });
+  const transport = fakeTransport();
+  const deps: WiringDeps = {
+    readManifest: async (appId) => (appId === 'demo' ? consumer : peer),
+    readMetadata: async (appId) => installed(appId, appId === 'demo' ? consumer : peer),
+    isApproved: async () => true,
+    readSecret: async () => null,
+    transport,
+  };
+  return { deps, transport };
+}
+
+test('a connect file to an app with no web page runs: the port of what it provides, no url', async () => {
+  // Before: the broker has no port, only ports: and provides: mqtt; wiring failed with "has no primary container port".
+  const broker = noWebPage('broker', [
+    { name: 'admin', protocol: 'tcp', container: 18083, host: 18083 },
+    { name: 'mqtt', protocol: 'tcp', container: 1883, host: 1883 },
+  ], { provides: [{ type: 'stats', port: 18083 }, { type: 'mqtt', port: 1883 }] });
+  const { deps, transport } = noWebPageFixture('broker', broker, [
+    { exec: { run: ['configure-broker', '${peer.host}'] } },
+    { http: { method: 'GET', path: '/ping', target: 'peer' } },
+  ]);
+  assert.deepEqual(await runConnectionWiring('demo', 'broker', deps), { ran: true });
+  assert.deepEqual(transport.execs.map((call) => call.argv), [['configure-broker', '10.99.0.2']]);
+  // The consumer wants mqtt: the broker is called on that entry's port, not its first one, and never 8080.
+  assert.deepEqual(transport.http.map((call) => call.url), ['http://10.99.0.2:1883/ping']);
+});
+
+test('a connect file uses ${peer.url} only for an app with a web page', async () => {
+  const broker = noWebPage('broker', [{ name: 'mqtt', protocol: 'tcp', container: 1883, host: 1883 }],
+    { provides: [{ type: 'mqtt', port: 1883 }] });
+  const { deps, transport } = noWebPageFixture('broker', broker, [{ exec: { run: ['configure', '${peer.url}'] } }]);
+  assert.deepEqual(await runConnectionWiring('demo', 'broker', deps), {
+    ran: false, error: 'Could not wire demo → broker', step: 'setup/connect-broker.yaml step 1 (exec)', reason: 'unresolved variable ${peer.url}',
+  });
+  assert.equal(transport.execs.length, 0);
+});
+
+test('a consumer with no web page runs its connect file too (no ${self.url})', async () => {
+  const broker = noWebPage('broker', [{ name: 'mqtt', protocol: 'tcp', container: 1883, host: 1883 }],
+    { provides: [{ type: 'mqtt', port: 1883 }] });
+  const { deps, transport } = noWebPageFixture('broker', broker, [{ exec: { run: ['set-upstream', '${self.host}', '${peer.host}'] } }],
+    { port: undefined, health: undefined, ports: [{ name: 'bridge', protocol: 'tcp', container: 1884, host: 1884 }],
+      requires: { youeye: '>=0.6.21' }, listing: { description: 'No web page', category: 'utilities', icon: 'box', web_page: false } });
+  assert.deepEqual(await runConnectionWiring('demo', 'broker', deps), { ran: true });
+  assert.deepEqual(transport.execs.map((call) => call.argv), [['set-upstream', '10.99.0.9', '10.99.0.2']]);
+});
+
+test('an app that provides nothing is reached on its first TCP port; with none, only a step that calls it fails', async () => {
+  const relay = noWebPage('relay', [
+    { name: 'game', protocol: 'udp', container: 27015, host: 27015 },
+    { name: 'rcon', protocol: 'tcp', container: 27016, host: 27016 },
+  ]);
+  const reached = noWebPageFixture('relay', relay, [{ http: { method: 'POST', path: '/rcon', target: 'peer' } }]);
+  assert.deepEqual(await runConnectionWiring('demo', 'relay', reached.deps), { ran: true });
+  assert.deepEqual(reached.transport.http.map((call) => call.url), ['http://10.99.0.2:27016/rcon']);
+
+  const udpOnly = noWebPage('relay', [{ name: 'game', protocol: 'udp', container: 27015, host: 27015 }]);
+  const configured = noWebPageFixture('relay', udpOnly, [{ exec: { run: ['add-server', '${peer.host}'] } }]);
+  assert.deepEqual(await runConnectionWiring('demo', 'relay', configured.deps), { ran: true });
+  const called = noWebPageFixture('relay', udpOnly, [{ http: { method: 'POST', path: '/rcon', target: 'peer' } }]);
+  assert.deepEqual(await runConnectionWiring('demo', 'relay', called.deps), {
+    ran: false, error: 'Could not wire demo → relay', step: 'setup/connect-relay.yaml step 1 (http)', reason: 'relay has no port to call',
+  });
+  assert.equal(called.transport.http.length, 0);
+});
+
+test('connectionPort: the web page first, then what the app provides, then its first TCP port', () => {
+  const ports = [{ containerPort: 27015, protocol: 'udp' as const }, { containerPort: 27016, protocol: 'both' as const }];
+  const provides = [{ type: 'stats', port: 18083, scope: 'user' as const }, { type: 'mqtt', port: 1883, scope: 'user' as const }];
+  // An app with a web page is reached there, whatever it provides (as before).
+  assert.equal(connectionPort({ port: 9696, provides, ports }, ['mqtt']), 9696);
+  assert.equal(connectionPort({ provides, ports }, ['mqtt']), 1883);
+  assert.equal(connectionPort({ provides, ports }), 18083);
+  assert.equal(connectionPort({ provides: [{ type: 'mqtt', scope: 'user' }], ports }), 27016);
+  assert.equal(connectionPort({ ports: [ports[0]] }), undefined);
+  assert.equal(connectionPort({}), undefined);
 });
 
 // ─── The real converted setup files (Market plan4) ────────

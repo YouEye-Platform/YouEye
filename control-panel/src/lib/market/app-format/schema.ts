@@ -466,6 +466,10 @@ export const AppSchema = xobject({
       if (app[field] !== undefined) issue([field], `${field} needs a web page: an app without port cannot have it`);
     }
     if (app.listing?.web_page === true) issue(['listing', 'web_page'], 'web_page: true needs port (the web page)');
+    // Connections reach an app with no web page on the port of what it provides: never a guessed one.
+    for (const [index, provided] of (app.provides ?? []).entries()) {
+      if (provided.port === undefined) issue(['provides', index, 'port'], 'an app without port is reached on the port of what it provides: provides needs port');
+    }
   }
   const tcpHealth = app.health && typeof app.health === 'object' && 'tcp' in app.health ? Number(app.health.tcp) : undefined;
   if (tcpHealth !== undefined) {
