@@ -153,3 +153,17 @@ func TestInstallZFSRepairsEarlyModuleServiceFailure(t *testing.T) {
 		t.Fatalf("ZFS module repair must clear the premature DKMS failure and restart the oneshot unit")
 	}
 }
+
+// A new box's Incus never refreshes or expires cached images: they are pinned by digest, and YouEye prunes the
+// unused ones itself.
+func TestPreseedTurnsOffImageRefreshAndExpiry(t *testing.T) {
+	text := preseedText("zfs", " {}")
+	for _, line := range []string{"  images.auto_update_interval: '0'\n", "  images.remote_cache_expiry: '0'\n"} {
+		if !strings.Contains(text, line) {
+			t.Fatalf("preseed lacks %q:\n%s", line, text)
+		}
+	}
+	if !strings.HasPrefix(text, "config:\n") || !strings.Contains(text, "  driver: zfs\n") {
+		t.Fatalf("preseed:\n%s", text)
+	}
+}

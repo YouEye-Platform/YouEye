@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
+	"github.com/youeye-platform/YouEye/spine/internal/spineselect"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 	"github.com/youeye-platform/YouEye/spine/internal/util"
 )
@@ -122,5 +126,25 @@ func installedCoreRuntime() (systemupdate.NativeCoreRuntime, error) {
 	}
 	r.SpineTrial, r.SelectSpine, r.RestoreSpine = coreSpineHooks(cache)
 	r.SettleSpine = settleSlotSpine
+	r.SpineRoot, r.SpineRunning = spineRoot, runningSpineDigests
 	return r, r.Validate()
+}
+
+// runningSpineDigests are the digests of the Spines running now: this process
+// and the API service. The pruning never removes their payloads, whatever the
+// selection record says.
+func runningSpineDigests() []string {
+	paths := []string{"/proc/self/exe"}
+	if out, err := exec.Command("systemctl", "show", "-p", "MainPID", "--value", "youeye.service").Output(); err == nil {
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(out))); err == nil && pid > 1 {
+			paths = append(paths, fmt.Sprintf("/proc/%d/exe", pid))
+		}
+	}
+	var digests []string
+	for _, path := range paths {
+		if digest, err := spineselect.FileDigest(path); err == nil {
+			digests = append(digests, digest)
+		}
+	}
+	return digests
 }

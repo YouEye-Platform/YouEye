@@ -13,7 +13,8 @@ type CorePowerRestore struct {
 	State string `json:"state"`
 }
 
-// PrepareHealth brings back only originally running platform/app containers.
+// PrepareHealth brings back only originally running platform/app containers
+// that the checkpoint stopped (kept ones were never stopped and are left alone).
 // Admission, ingress and autostart holds remain until accepted completion.
 // Each start has a durable intent; unknown starts are observed, never retried.
 func (p NativeCoreCheckpoint) PrepareHealth(ctx context.Context, request string, recovery, observeOnly bool) error {
@@ -82,7 +83,7 @@ func (p NativeCoreCheckpoint) PrepareHealth(ctx context.Context, request string,
 	for _, start := range *starts {
 		found := false
 		for _, c := range record.Inventory.Containers {
-			if c.Name == start.Name && c.UUID == start.UUID && c.Running && c.Name != "youeye-control" && c.Name != "youeye-ui" && c.Name != "youeye-postgres" {
+			if c.Name == start.Name && c.UUID == start.UUID && c.Running && !c.Kept && c.Name != "youeye-control" && c.Name != "youeye-ui" && c.Name != "youeye-postgres" {
 				found = true
 			}
 		}
@@ -93,6 +94,12 @@ func (p NativeCoreCheckpoint) PrepareHealth(ctx context.Context, request string,
 		seen[start.Name] = true
 	}
 	for _, c := range record.Inventory.Containers {
+		if c.Kept {
+			// Never stopped or held by the checkpoint: no start intent and no start. A kept app that stopped by
+			// itself stays stopped; Pi-hole's own start belongs to Spine's host-IP check. Its identity and the
+			// absence of a hold were checked above (verifyContainerIdentities), whatever its power state.
+			continue
+		}
 		actual, err := p.completionContainer(ctx, c)
 		if err != nil {
 			return err

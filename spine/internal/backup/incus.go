@@ -57,6 +57,19 @@ type incusRecoveryDocument struct {
 type IncusPrepareRequest struct {
 	StagingDir string            `json:"staging_dir"`
 	PoolMap    map[string]string `json:"pool_map"`
+	// ExcludeVolumes names volumes of the archive that this restore must not import, by the archive's pool or the
+	// pool it maps to: a shared folder in an app's archive belongs to the household, not to the restored app.
+	// They are left out of the answer too. An older Spine refuses the field (it reads requests strictly).
+	ExcludeVolumes []IncusVolumeRef `json:"exclude_volumes,omitempty"`
+}
+
+func excludedVolume(excluded []IncusVolumeRef, sourcePool, targetPool, name string) bool {
+	for _, volume := range excluded {
+		if volume.Name == name && (volume.Pool == sourcePool || volume.Pool == targetPool) {
+			return true
+		}
+	}
+	return false
 }
 
 type IncusPreparedRuntime struct {
@@ -432,11 +445,19 @@ func PrepareIncusRecovery(ctx context.Context, request IncusPrepareRequest) (res
 		}
 	}()
 
+	for _, volume := range request.ExcludeVolumes {
+		if !incusNamePattern.MatchString(volume.Pool) || !incusNamePattern.MatchString(volume.Name) {
+			return nil, fmt.Errorf("invalid excluded Incus volume reference")
+		}
+	}
 	targetPools := []string{}
 	for _, volume := range document.Volumes {
 		pool := volume.Pool
 		if mapped := request.PoolMap[volume.Pool]; mapped != "" {
 			pool = mapped
+		}
+		if excludedVolume(request.ExcludeVolumes, volume.Pool, pool, volume.Name) {
+			continue
 		}
 		if incusNamePattern.MatchString(pool) && !containsString(targetPools, pool) {
 			targetPools = append(targetPools, pool)
@@ -522,6 +543,9 @@ func PrepareIncusRecovery(ctx context.Context, request IncusPrepareRequest) (res
 		}
 		if !incusNamePattern.MatchString(targetPool) {
 			return nil, fmt.Errorf("invalid target storage pool")
+		}
+		if excludedVolume(request.ExcludeVolumes, volume.Pool, targetPool, volume.Name) {
+			continue
 		}
 		if err := stepEnded(ctx); err != nil {
 			return nil, err

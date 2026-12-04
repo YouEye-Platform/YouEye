@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -50,7 +51,9 @@ func TestCoreProviderFenceRequiresSuccessfulRawEnvelope(t *testing.T) {
 func TestCoreRecoveryFenceRequiresNativeProviderAndDatabaseSettlement(t *testing.T) {
 	p, j := abortedCheckpointFixture(t)
 	j.RecoverySteps[0].State, j.RecoverySteps[0].Evidence = "started", ""
-	j.RecoverySteps[1].State = "pending"
+	for i := 1; i < len(j.RecoverySteps); i++ {
+		j.RecoverySteps[i].State, j.RecoverySteps[i].Evidence = "pending", ""
+	}
 	if err := (CoreManager{Root: p.Root}).saveCore(&j); err != nil {
 		t.Fatal(err)
 	}
@@ -107,4 +110,80 @@ func TestCoreRecoveryFenceRequiresNativeProviderAndDatabaseSettlement(t *testing
 
 func coreProviderResponse(metadata string) string {
 	return `{"type":"sync","status_code":200,"error_code":0,"error":"","metadata":` + metadata + `}`
+}
+
+// The recovery fence closes the same writers as the checkpoint. With a record, it follows the record's `kept`
+// (none in a record an earlier Spine wrote). Without one (the request failed before its checkpoint saved anything),
+// its own inventory keeps the same containers for an update with no host part and none for a host update.
+func TestCoreRecoveryFenceLeavesKeptContainersRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind     string
+		record, legacy bool
+	}{
+		{"record", "service", true, false},
+		{"legacy record", "service", true, true},
+		{"no record", "service", false, false},
+		{"no record, spine", "spine", false, false},
+		{"no record, host update", "host", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			m, j := keptJournal(t, tc.kind)
+			b := newKeptBox(t)
+			if err := (CoreLifecycleBarrier{Root: filepath.Join(b.data, "state", "app-updates")}).Begin(j); err != nil {
+				t.Fatal(err)
+			}
+			p := b.checkpoint(m, j)
+			if tc.record {
+				b.keptFenced(t, p, j, tc.legacy)
+				b.boot() // a power cut, then recovery
+			}
+			j.Phase = "recovering"
+			for _, name := range coreRecoveryNames(j) {
+				j.RecoverySteps = append(j.RecoverySteps, CoreStep{Name: name, RequestID: j.RequestID + "/" + name, State: "pending"})
+			}
+			keptSteps(j.RecoverySteps, "recovery-fence")
+			if err := m.saveCore(&j); err != nil {
+				t.Fatal(err)
+			}
+			runner := CoreSystemdRunner{Root: p.Root, Executable: "/usr/local/bin/youeye", CgroupRoot: t.TempDir(), BootID: func() (string, error) { return "fixture-boot", nil }, Capture: func(_ context.Context, program string, args ...string) ([]byte, error) {
+				if program != "systemctl" || len(args) != 3 || args[0] != "show" {
+					return nil, fmt.Errorf("unexpected native effect")
+				}
+				return []byte("Id=" + args[2] + "\nLoadState=not-found\n"), nil
+			}}
+			if _, err := p.Fence(ctx, j.RequestID, runner); err != nil {
+				t.Fatal(err)
+			}
+			record, err := p.Read(j)
+			if err != nil {
+				t.Fatal(err)
+			}
+			keepAny := tc.kind != "host" && !tc.legacy
+			for _, c := range record.Inventory.Containers {
+				want := keptExpectation()[c.Name] && keepAny
+				row := b.rows[c.Name]
+				if c.Kept != want {
+					t.Fatalf("%s: kept=%v, want %v", c.Name, c.Kept, want)
+				}
+				if c.Name == "youeye-postgres" {
+					continue
+				}
+				if want {
+					if row.Config["user.youeye.core-request"] != "" || b.stops[c.Name] != 0 {
+						t.Fatalf("%s: the fence touched a kept container", c.Name)
+					}
+					// After the boot, Pi-hole waits for Spine; the others came back by their own autostart.
+					running := c.Name != "app-paused" && !(tc.record && c.Name == "youeye-pihole")
+					if (row.Status == "Running") != running {
+						t.Fatalf("%s: kept container is %s", c.Name, row.Status)
+					}
+					continue
+				}
+				if row.Status != "Stopped" || row.Config["user.youeye.core-request"] != j.RequestID || row.Config["boot.autostart"] != "false" {
+					t.Fatalf("%s: the fence left a writer open: %s %v", c.Name, row.Status, row.Config)
+				}
+			}
+		})
+	}
 }

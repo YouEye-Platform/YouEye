@@ -62,6 +62,7 @@ func supportSections() []supportreport.Section {
 		{Path: "incus/instances.json", Title: "Incus instances: state, image, resources (no environment or devices)", Kind: supportreport.KindJSON, Cap: 1 << 20, Collect: supportIncusInstances},
 		{Path: "incus/incus.txt", Title: "Incus version, storage, networks, operations and warnings", Kind: supportreport.KindText, Cap: 256 << 10, Collect: supportIncusText},
 		{Path: "storage/storage.txt", Title: "ZFS pool status, datasets, disks and State/Data usage", Kind: supportreport.KindText, Cap: 512 << 10, Collect: supportStorage},
+		{Path: "storage/disk-health.json", Title: "Pool state, last scrub and TRIM, and the disks' health (no serial numbers)", Kind: supportreport.KindJSON, Cap: 128 << 10, Collect: supportDiskHealth},
 		{Path: "network/network.json", Title: "Host network, settings, YouEye Names and TLS certificate status", Kind: supportreport.KindJSON, Cap: 512 << 10, Collect: supportNetwork},
 		{Path: "network/network.txt", Title: "Addresses, routes, DNS resolver and listening ports", Kind: supportreport.KindText, Cap: 256 << 10, Collect: supportNetworkText},
 		{Path: "logs/youeye-warnings.txt", Title: "YouEye host services: warnings and errors, last 7 days", Kind: supportreport.KindText, Cap: 3 << 20, KeepTail: true, Collect: supportHostJournal(true)},

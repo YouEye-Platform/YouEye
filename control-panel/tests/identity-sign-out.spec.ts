@@ -10,7 +10,7 @@ import test from 'node:test';
 import ts from 'typescript';
 import * as jose from 'jose';
 import * as nextIntl from 'next-intl';
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import * as reservedClaims from '../src/lib/identity/reserved-claims';
 import * as i18nConfig from '../src/i18n/config';
 import * as messageCatalog from '../../shared/message-catalog';
@@ -152,4 +152,79 @@ test('the sign-out confirmation and the error page in every language, no English
       assert.ok(!text.includes(phrase), `${locale}: English "${phrase}" on the page`);
     }
   }
+});
+
+/** The end-session route with a stub store: `live` is the browser's YouEye ID session, `null` for no cookie. */
+function endSessionRoute(live: { sub: string; sid: string } | null, ended: string[]) {
+  const hints: Record<string, { sub: string; sid: string }> = {
+    'hint-sid-1': { sub: 'u1', sid: 'sid-1' },
+    'hint-sid-2': { sub: 'u1', sid: 'sid-2' },
+    'hint-other-person': { sub: 'u2', sid: 'sid-9' },
+  };
+  return load('src/app/application/o/[clientId]/end-session/route.ts', {
+    'next/server': { NextRequest, NextResponse },
+    '@/lib/identity/config': {
+      getIdentityConfig: async () => ({ externalUrl: 'https://id.example.test', dashboardUrl: 'https://example.test/', cookieDomain: 'example.test' }),
+    },
+    '@/lib/identity/store': {
+      getClient: async (id: string) => (id === 'youeye-app-notes'
+        ? { client_id: id, name: 'Notes', post_logout_redirect_uris: ['https://example.test/'] } : null),
+      revokeIdentitySession: async (sid: string) => { ended.push(`revoke ${sid}`); },
+    },
+    '@/lib/identity/http': {
+      getIdentitySession: async () => (live ? { ...user, id: live.sub } : null),
+      getIdentitySessionId: async () => live?.sid ?? null,
+    },
+    '@/lib/identity/tokens': {
+      SESSION_COOKIE: 'youeye_id_session',
+      verifyClientIdToken: async (token: string, clientId: string) => (clientId === 'youeye-app-notes' ? hints[token] ?? null : null),
+    },
+    '@/lib/identity/backchannel-logout': { queueSessionLogout: async (sid: string) => { ended.push(`logout ${sid}`); } },
+    '@/lib/identity/authorize-query': { identitySearchParams: (request: NextRequest) => request.nextUrl.searchParams },
+    '@/lib/auth/mode': { secureCookieFor: () => true },
+    '@/lib/identity/same-origin': { isSameOriginFormPost: () => true },
+    '@/lib/identity/end-session-confirm': { renderEndSessionConfirmation: async () => new Response('confirm', { status: 200 }) },
+  }).GET as (request: NextRequest, context: { params: Promise<{ clientId: string }> }) => Promise<Response>;
+}
+
+function endSessionRequest(query: Record<string, string>) {
+  const url = new URL('https://id.example.test/application/o/youeye-app-notes/end-session/');
+  for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
+  return new NextRequest(url);
+}
+const notes = { params: Promise.resolve({ clientId: 'youeye-app-notes' }) };
+
+test('end-session: a valid hint with no session left finishes the sign-out instead of a 400', async () => {
+  const ended: string[] = [];
+  const GET = endSessionRoute(null, ended);
+  let response = await GET(endSessionRequest({ id_token_hint: 'hint-sid-1', post_logout_redirect_uri: 'https://example.test/', state: 's1' }), notes);
+  assert.equal(response.status, 303);
+  assert.equal(response.headers.get('location'), 'https://example.test/?state=s1');
+  assert.deepEqual(response.headers.getSetCookie(), [], 'nothing to clear');
+  assert.deepEqual(ended, [], 'nothing to end');
+
+  response = await GET(endSessionRequest({ id_token_hint: 'hint-sid-1' }), notes);
+  assert.equal(response.status, 303);
+  assert.equal(response.headers.get('location'), 'https://example.test/', 'no redirect sent: the dashboard');
+
+  response = await GET(endSessionRequest({ id_token_hint: 'hint-sid-1', post_logout_redirect_uri: 'https://evil.example/' }), notes);
+  assert.equal(response.status, 400, 'an unregistered redirect is still refused');
+  assert.deepEqual(await response.json(), { error: 'invalid_post_logout_redirect_uri' });
+});
+
+test('end-session: a hint for another live session or another person keeps its 400', async () => {
+  const ended: string[] = [];
+  const GET = endSessionRoute({ sub: 'u1', sid: 'sid-1' }, ended);
+  for (const hint of ['hint-sid-2', 'hint-other-person']) {
+    const response = await GET(endSessionRequest({ id_token_hint: hint, post_logout_redirect_uri: 'https://example.test/' }), notes);
+    assert.equal(response.status, 400, hint);
+    assert.deepEqual(await response.json(), { error: 'session_mismatch' });
+  }
+  assert.deepEqual(ended, []);
+
+  const response = await GET(endSessionRequest({ id_token_hint: 'hint-sid-1', post_logout_redirect_uri: 'https://example.test/' }), notes);
+  assert.equal(response.status, 303, 'the hint for the live session signs out at once');
+  assert.equal(response.headers.get('location'), 'https://example.test/');
+  assert.deepEqual(ended, ['logout sid-1', 'revoke sid-1']);
+  assert.ok(response.headers.getSetCookie().some((c) => c.startsWith('youeye_id_session=;')));
 });

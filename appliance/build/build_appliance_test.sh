@@ -27,10 +27,14 @@ bash -n \
     "$build" \
     "$root/appliance/build/build-inputs.sh" \
     "$root/appliance/build/build_inputs_test.sh" \
+    "$root/appliance/build/fetch-container-base.sh" \
+    "$root/appliance/build/fetch_container_base_test.sh" \
     "$entrypoint" \
     "$root/spine/internal/boot/scripts/first-deploy.sh" \
     "$root/spine/internal/boot/scripts/network.sh" \
     "$root/appliance/scripts/youeye-console-status" \
+    "$root/appliance/scripts/youeye-incus-wait" \
+    "$root/appliance/scripts/youeye-incus-wait_test.sh" \
     "$root/spine/internal/boot/scripts/bless.sh" \
     "$root/spine/internal/boot/scripts/setup-gate.sh" \
 	"$root/appliance/scripts/youeye-recovery" \
@@ -77,6 +81,16 @@ for default in \
     require_default "$default"
 done
 bash "$root/appliance/build/build_inputs_test.sh"
+# The container base: pinned, fetched and checked by fetch-container-base.sh, in
+# the System image only.
+jq -e '.schema == "youeye.container-base.v1" and .product == "debian:bookworm:amd64:default"
+    and (.fingerprint | test("^[0-9a-f]{64}$"))
+    and ([.files["incus.tar.xz", "root.squashfs"] | .sha256 | test("^[0-9a-f]{64}$")] | all)' \
+    "$root/appliance/container-base.json" >/dev/null || fail 'appliance/container-base.json is not a valid pin'
+require_text "$build" '"$script_dir/fetch-container-base.sh" --into "$container_base_dir"'
+require_text "$build" 'container_base_dir="$rootfs/usr/share/youeye/container-base/debian-12"'
+require_text "$build" 'rm -rf -- "$rootfs/usr/share/youeye/container-base"'
+bash "$root/appliance/build/fetch_container_base_test.sh" >/dev/null
 require_text "$entrypoint" 'export BUILD_INPUTS_PATH="$YOUEYE_BUILD_INPUTS"'
 for retired in APPLIANCE_BUILD_MODE APPLIANCE_SIGNING_KEY_FILE APPLIANCE_SIGNING_PUBLIC_KEY_FILE APPLIANCE_TRUST_CLASS RELEASE_LOCK_PATH embed-public-trust 'appliance-development' 'openssl pkey' sbom.spdx.json provenance.json SHA256SUMS 'trust:{'; do
     if grep -Fq -- "$retired" "$build" "$entrypoint"; then
@@ -169,7 +183,8 @@ for package in cage cog libwpewebkit-2.0-1 libegl1 libgles2 libegl-mesa0 libgbm1
     firmware-amd-graphics firmware-intel-graphics firmware-misc-nonfree firmware-nvidia-graphics; do
     grep -qx "$package" <<<"$live_packages" || fail "live installer is missing $package"
 done
-require_text "$build" "--archive-areas 'main contrib non-free-firmware'"
+require_text "$build" '--archive-areas "$debian_components"'
+require_text "$build" "debian_components='main contrib non-free-firmware'"
 require_text "$build" '--firmware-chroot false'
 grep -qx 'systemd-boot-tools' <<<"$live_packages" || fail 'live installer is missing systemd-boot-tools'
 grep -qx 'systemd-boot-efi-amd64-signed' <<<"$live_packages" || fail 'live installer is missing the signed systemd-boot EFI binary'
@@ -255,6 +270,24 @@ for text in \
     'snapshot_url="http://snapshot.debian.org/archive/debian/$snapshot"' \
     'Acquire::https::Timeout=30' \
     'live_snapshot_url="http://snapshot.debian.org/archive/debian/$snapshot"' \
+    'security_url="https://snapshot.debian.org/archive/debian-security/$snapshot"' \
+    'security_url="http://snapshot.debian.org/archive/debian-security/$snapshot"' \
+    'live_security_url="http://snapshot.debian.org/archive/debian-security/$snapshot"' \
+    '"deb [check-valid-until=no] $snapshot_url trixie $debian_components"' \
+    '"deb [check-valid-until=no] $snapshot_url trixie-updates $debian_components"' \
+    '"deb [check-valid-until=no] $security_url trixie-security $debian_components"' \
+    '--customize-hook="$root_upgrade_check"' \
+    'Refusing appliance root with packages older than its pinned suites offer.' \
+    '--security true --updates true --backports false' \
+    '--mirror-chroot-security "$live_security_url" --mirror-binary-security "$live_security_url"' \
+    'trixie-updates %s\ndeb [signed-by=%s] %s trixie-security %s' \
+    'live-build package indices lack trixie-updates or trixie-security.' \
+    'cat > config/hooks/normal/0500-youeye-pinned-suites-upgrade.hook.chroot <<EOF' \
+    'apt-get $live_apt_options -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade --with-new-pkgs' \
+    'Refusing installer system with packages older than its pinned suites offer.' \
+    '== Debian packages in the System image (snapshot %s) ==' \
+    '== end of Debian packages ==' \
+    'install -D -m 0644 "$work_dir/debian-packages.tsv" "$package_list"' \
     'live-build failed after %d attempt(s).' \
     "trap 'exit 129' HUP" \
     'for suffix in dev/pts dev/shm dev/mqueue dev/hugepages proc/sys/fs/binfmt_misc proc sys run dev' \
@@ -344,7 +377,16 @@ require_text "$root/appliance/systemd/youeye-recovery-apply.service" 'DefaultDep
 require_text "$root/appliance/systemd/youeye-appliance-incus-sockets.service" 'Requires=youeye-appliance-storage.service youeye-recovery-apply.service incus.socket incus-user.socket'
 require_text "$root/appliance/systemd/youeye-appliance-incus-sockets.service" 'After=youeye-appliance-storage.service youeye-recovery-apply.service incus.socket incus-user.socket'
 require_text "$root/appliance/systemd/youeye-appliance-incus-sockets.service" 'Before=youeye.service youeye-first-deploy.service'
-require_text "$root/appliance/systemd/incus.service.d/youeye-appliance.conf" 'ExecStartPost=/usr/libexec/incus/incusd waitready --timeout=60'
+# incus.service is up once incusd answers; waiting for its autostart too outlasted the bound on boxes with apps.
+require_text "$root/appliance/systemd/incus.service.d/youeye-appliance.conf" 'ExecStartPost=/usr/local/libexec/youeye-incus-wait answering 60'
+if grep -Fq 'incusd waitready' "$root/appliance/systemd/incus.service.d/youeye-appliance.conf"; then
+    fail 'incus.service must not wait for every autostart instance (incusd waitready)'
+fi
+require_text "$build" 'install -D -m 0755 "$source_dir/appliance/scripts/youeye-incus-wait" "$rootfs/usr/local/libexec/youeye-incus-wait"'
+# resume --boot waits for the daemon's readiness in its own process (the watchdog counts `update core` processes).
+if grep -Fq 'ExecStartPre=' "$root/appliance/systemd/youeye-core-update.service"; then
+    fail 'youeye-core-update.service must wait for Incus inside update core resume --boot, not in a step before it'
+fi
 require_text "$root/appliance/systemd/incus.service.d/youeye-appliance.conf" 'TimeoutStartSec=90s'
 require_text "$root/appliance/systemd/incus.service.d/youeye-appliance.conf" 'RestartSec=2s'
 require_text "$root/appliance/systemd/youeye-core-update.service" 'Requires=youeye-appliance-storage.service youeye-appliance-incus-sockets.service incus.service'
@@ -427,6 +469,7 @@ fi
 
 bash "$root/spine/internal/boot/scripts/bless_test.sh"
 bash "$root/appliance/scripts/youeye-console-status_test.sh"
+bash "$root/appliance/scripts/youeye-incus-wait_test.sh"
 bash "$root/appliance/scripts/youeye-apply-development-overlay_test.sh"
 bash "$root/spine/internal/boot/scripts/setup-gate_test.sh"
 bash "$root/spine/internal/boot/scripts/first-deploy_test.sh"
@@ -443,5 +486,35 @@ bash "$root/appliance/scripts/youeye-recovery-apply_test.sh"
 for retired in "$root/installer/scripts/proxmox.sh" "$root/installer/scripts/proxmox_bootstrap_test.sh"; do
 	[[ ! -e $retired ]] || fail "retired Installer compatibility entry point remains: $retired"
 done
+
+# The snapshot bump (offline parts): dpkg's version order, the recipe's
+# timestamp, and a timestamp that would move the image back is refused.
+bump="$root/appliance/build/bump-debian-snapshot"
+[[ -x $bump ]] || fail 'appliance/build/bump-debian-snapshot must be executable'
+jq -er '.debian_snapshot | test("^[0-9]{8}T[0-9]{6}Z$")' "$root/appliance/recipe.json" >/dev/null ||
+    fail 'appliance/recipe.json debian_snapshot must be a snapshot timestamp'
+python3 -I - "$bump" <<'PY' || fail 'bump-debian-snapshot version order differs from dpkg'
+import sys
+source = open(sys.argv[1]).read()
+scope = {"__file__": sys.argv[1], "__name__": "bump_test"}
+exec(compile(source, sys.argv[1], "exec"), scope)
+compare = scope["compare"]
+ordered = ["1.0~rc1", "1.0", "1.0-1~bpo13+1", "1.0-1", "1.0-1+deb13u1", "1.0a", "1.0.1", "6.12.94-1",
+           "6.12.118-1", "1:0.9", "1:4.16.0-2+really2.41-5", "1:4.16.0-2+really2.41.5-0+deb13u1"]
+for i, a in enumerate(ordered):
+    for j, b in enumerate(ordered):
+        got = compare(a, b)
+        if (got > 0) - (got < 0) != (i > j) - (i < j):
+            sys.exit(f"compare({a}, {b}) = {got}")
+assert compare("2.41-12+deb13u3", "2.41-12+deb13u3") == 0
+PY
+if python3 -I "$bump" 20000101T000000Z --dry-run >/dev/null 2>&1; then
+    fail 'bump-debian-snapshot must refuse a timestamp older than the pinned one'
+fi
+if python3 -I "$bump" 2026-12-01 --dry-run >/dev/null 2>&1; then
+    fail 'bump-debian-snapshot must refuse a malformed timestamp'
+fi
+future="$(python3 -I "$bump" 99991231T000000Z --dry-run 2>&1)" && fail 'bump-debian-snapshot must refuse a timestamp in the future'
+[[ $future == *'is in the future'* ]] || fail 'bump-debian-snapshot must refuse a timestamp in the future'
 
 printf 'PASS: unified appliance build contract\n'

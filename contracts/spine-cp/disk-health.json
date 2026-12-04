@@ -1,0 +1,78 @@
+{
+  "schema": "youeye.disk-health.v1",
+  "read_at": "2026-12-03T00:56:10Z",
+  "level": "warning",
+  "pool": {
+    "name": "default",
+    "state": "ONLINE",
+    "level": "ok",
+    "reasons": [],
+    "read_errors": 0,
+    "write_errors": 0,
+    "checksum_errors": 0,
+    "data_errors": 0,
+    "size_bytes": 41339060224,
+    "alloc_bytes": 3865124864,
+    "scrub": {
+      "state": "finished",
+      "started_at": "2026-12-03T00:56:02Z",
+      "finished_at": "2026-12-03T00:56:04Z",
+      "repaired_bytes": 0,
+      "errors": 0,
+      "next_due": "2027-01-02T00:56:04Z"
+    },
+    "trim": {
+      "state": "complete",
+      "completed_at": "2026-12-03T00:56:05Z",
+      "next_due": "2026-12-10T00:56:05Z"
+    }
+  },
+  "disks": [
+    {
+      "device": "/dev/nvme0n1",
+      "name": "nvme0n1",
+      "kind": "nvme",
+      "model": "Example NVMe 1TB",
+      "serial": "EXAMPLE0001",
+      "firmware": "1.0",
+      "size_bytes": 512110190592,
+      "readable": true,
+      "level": "warning",
+      "reasons": [
+        {
+          "code": "wear_high",
+          "level": "warning",
+          "value": 92,
+          "text": "the drive has used 92% of its rated life"
+        },
+        {
+          "code": "media_errors",
+          "level": "warning",
+          "value": 2,
+          "text": "2 media and data integrity errors"
+        }
+      ],
+      "temperature_c": 40,
+      "percent_used": 92,
+      "available_spare": 100,
+      "available_spare_threshold": 10,
+      "power_on_hours": 1200,
+      "unsafe_shutdowns": 17,
+      "media_errors": 2,
+      "data_written_bytes": 1024000000000,
+      "critical_warning": 0
+    },
+    {
+      "device": "/dev/sda",
+      "name": "sda",
+      "kind": "other",
+      "model": "QEMU QEMU HARDDISK",
+      "size_bytes": 512110190592,
+      "readable": false,
+      "not_readable": "pass-through-refused",
+      "not_readable_detail": "the device refused ATA pass-through (sense key 0x5, 0x20/0x00)",
+      "level": "ok",
+      "reasons": []
+    }
+  ]
+}

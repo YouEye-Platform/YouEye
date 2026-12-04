@@ -52,10 +52,19 @@ export interface LXDContainerSpec {
   name: string;
   displayName: string;
   containerName: string;
-  image: string; // e.g. "debian/12"
-  imageServer: string; // e.g. "https://images.linuxcontainers.org"
-  imageProtocol: string; // e.g. "simplestreams"
-  nodeVersion: string; // e.g. "22.x"
+  /** Image alias: on imageServer (e.g. "debian/12"), or a local alias when there is no server. */
+  image: string;
+  /** Remote image server (e.g. "https://images.linuxcontainers.org"); absent for a local image. */
+  imageServer?: string;
+  imageProtocol?: string; // e.g. "simplestreams", with imageServer
+  /** Node.js line installed from NodeSource (native apps, e.g. "22.x"). */
+  nodeVersion?: string;
+  /**
+   * Node is the application bundle's own pinned runtime: after the unpack,
+   * <appDir>/.youeye-runtime/node is copied to /usr/bin/node once its sha256
+   * matches the bundle's manifest. Nothing is installed from the network.
+   */
+  bundledNode?: boolean;
   appDir: string;
   port: number;
   entryFile?: string;

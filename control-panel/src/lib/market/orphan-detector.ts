@@ -139,8 +139,10 @@ export async function detectOrphans(): Promise<OrphanResource[]> {
         used_by?: string[];
       }>>('GET', `/1.0/storage-pools/${encodeURIComponent(pool)}/volumes/custom?recursion=1`);
       for (const volume of Array.isArray(response.metadata) ? response.metadata : []) {
+        // A shared folder (kind=shared) is the household's: it outlives its apps and is deleted only on purpose
+        // (Settings → Apps → Shared folders, `youeye shared-folders delete`), never as an orphan.
         const kind = volume.config?.['user.youeye.kind'];
-        if (volume.type !== 'custom' || (kind !== 'app' && kind !== 'shared')) continue;
+        if (volume.type !== 'custom' || kind !== 'app') continue;
         const identifier = `${pool}/${volume.name}`;
         if (installedVolumes.has(identifier)) continue;
         orphans.push({
@@ -148,7 +150,7 @@ export async function detectOrphans(): Promise<OrphanResource[]> {
           identifier,
           detail: (volume.used_by?.length ?? 0) > 0
             ? `YouEye-owned storage is still attached to ${volume.used_by!.length} instance(s)`
-            : `Untracked YouEye-owned ${kind} storage`,
+            : 'Untracked YouEye-owned app storage',
           action: 'can-remove',
         });
       }
@@ -223,7 +225,8 @@ export async function cleanupOrphan(orphan: OrphanResource): Promise<{ success: 
           return { success: true };
         }
         const kind = current.metadata?.config?.['user.youeye.kind'];
-        if (kind !== 'app' && kind !== 'shared') throw new Error('Storage is not owned by YouEye');
+        if (kind === 'shared') throw new Error('A shared folder is deleted only from Shared folders, never as an orphan');
+        if (kind !== 'app') throw new Error('Storage is not owned by YouEye');
         if ((await recordedOwnership()).volumes.has(`${pool}/${volume}`)) {
           throw new Error('Storage belongs to an installed app or to data kept after an uninstall');
         }

@@ -247,3 +247,18 @@ test('failed installs are kept 14 days and at most 50; finished ones go after a 
   assert.equal(tracker.FAILED_INSTALL_OPERATIONS_MAX, 50);
   assert.equal(tracker.FAILED_INSTALL_OPERATION_KEEP_MS, 14 * day);
 });
+
+test('a removal with data forgets the finished install record, never a running one; a reinstall works either way', async () => {
+  tracker.startTracking('removed-app', 'Removed App');
+  assert.equal(tracker.forgetInstallOperation('removed-app'), false, 'a running install is never forgotten');
+  tracker.finishTracking('removed-app');
+  // A reinstall right after works with the finished record present.
+  tracker.startTracking('removed-app', 'Removed App');
+  tracker.finishTracking('removed-app');
+  assert.equal(tracker.forgetInstallOperation('removed-app'), true);
+  assert.equal((await readdir(root)).includes('removed-app.json'), false);
+  assert.equal(tracker.getTrackedInstall('removed-app'), undefined);
+  assert.equal(tracker.forgetInstallOperation('removed-app'), false);
+  tracker.startTracking('removed-app', 'Removed App');
+  tracker.finishTracking('removed-app');
+});

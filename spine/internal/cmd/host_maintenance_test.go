@@ -89,9 +89,10 @@ func TestSweepExecOutputRemovesOnlyOldExecFiles(t *testing.T) {
 	}
 }
 
-func TestDisableIncusImageRefresh(t *testing.T) {
+func TestSettleIncusImageKeys(t *testing.T) {
 	var calls []string
-	value, failures := "", 2
+	values := map[string]string{}
+	failures := 2
 	config := func(args ...string) (string, error) {
 		calls = append(calls, strings.Join(args, " "))
 		if failures > 0 {
@@ -99,20 +100,51 @@ func TestDisableIncusImageRefresh(t *testing.T) {
 			return "", errors.New("incus is not ready")
 		}
 		if args[0] == "set" {
-			value = args[2]
+			values[args[1]] = args[2]
 			return "", nil
 		}
-		return value + "\n", nil
+		return values[args[1]] + "\n", nil
 	}
-	if err := disableIncusImageRefresh(config, 5, 0); err != nil || value != "0" {
-		t.Fatalf("unset key after two failed attempts: value=%q err=%v calls=%v", value, err, calls)
+	// Both keys missing (Incus's defaults), and Incus not ready for the first two calls.
+	if err := settleIncusImageKeys(config, 5, 0); err != nil {
+		t.Fatalf("unset keys after two failed attempts: err=%v calls=%v", err, calls)
 	}
+	if values["images.auto_update_interval"] != "0" || values["images.remote_cache_expiry"] != "0" {
+		t.Fatalf("both keys must be 0: %v", values)
+	}
+	// Already 0: only read.
 	calls = nil
-	if err := disableIncusImageRefresh(config, 5, 0); err != nil || len(calls) != 1 {
-		t.Fatalf("an already disabled refresh must only be read: err=%v calls=%v", err, calls)
+	if err := settleIncusImageKeys(config, 5, 0); err != nil || strings.Join(calls, ",") != "get images.auto_update_interval,get images.remote_cache_expiry" {
+		t.Fatalf("settled keys must only be read: err=%v calls=%v", err, calls)
+	}
+	// A non-zero value (set by hand, or an older default) is set again; the other key is left alone.
+	values["images.remote_cache_expiry"] = "10"
+	calls = nil
+	if err := settleIncusImageKeys(config, 5, 0); err != nil || values["images.remote_cache_expiry"] != "0" ||
+		strings.Join(calls, ",") != "get images.auto_update_interval,get images.remote_cache_expiry,set images.remote_cache_expiry 0" {
+		t.Fatalf("a non-zero expiry must be set to 0: err=%v calls=%v values=%v", err, calls, values)
+	}
+	// A key that fails is tried again on the next attempt; one that was settled is not asked again.
+	delete(values, "images.remote_cache_expiry")
+	calls = nil
+	failSet := 1
+	flaky := func(args ...string) (string, error) {
+		if args[0] == "set" && failSet > 0 {
+			failSet--
+			calls = append(calls, strings.Join(args, " ")+" (refused)")
+			return "", errors.New("Incus is busy")
+		}
+		return config(args...)
+	}
+	if err := settleIncusImageKeys(flaky, 3, 0); err != nil || values["images.remote_cache_expiry"] != "0" {
+		t.Fatalf("a refused set must be retried: err=%v calls=%v", err, calls)
+	}
+	if want := "get images.auto_update_interval,get images.remote_cache_expiry,set images.remote_cache_expiry 0 (refused)," +
+		"get images.remote_cache_expiry,set images.remote_cache_expiry 0"; strings.Join(calls, ",") != want {
+		t.Fatalf("retry calls: %v", calls)
 	}
 	failures = 99
-	if err := disableIncusImageRefresh(config, 3, 0); err == nil {
+	if err := settleIncusImageKeys(config, 3, 0); err == nil {
 		t.Fatal("an Incus that never answers must be reported")
 	}
 }

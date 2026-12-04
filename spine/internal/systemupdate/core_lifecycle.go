@@ -426,6 +426,11 @@ func (b CoreLifecycleBarrier) ReleaseRefusedCheckpoint(ctx context.Context, m Co
 	return syncDirectory(b.Root)
 }
 
+// Quiescent reports, without taking any lock, what would make a System checkpoint refuse now: setup or restore,
+// container maintenance or an app update that has not settled, or a backup whose status is not settled. The nightly
+// System job asks it before it starts, so that a night with such work waits instead of failing a checkpoint.
+func (b CoreLifecycleBarrier) Quiescent() error { return b.checkQuiescent() }
+
 func (b CoreLifecycleBarrier) checkQuiescent() error {
 	if err := b.checkNativeMaintenance(); err != nil {
 		return err

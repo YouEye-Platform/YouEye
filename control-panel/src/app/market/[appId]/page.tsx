@@ -15,6 +15,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Code2,
+  Download,
   ExternalLink,
   Globe,
   KeyRound,
@@ -23,6 +24,8 @@ import {
   Loader2,
   Mail,
   MessageCircle,
+  Plug,
+  RotateCcw,
   ShieldCheck,
   Trash2,
   Users,
@@ -33,17 +36,24 @@ import { InstallDialog } from '@/components/market/install-dialog';
 import { InstallBlockedNotice } from '@/components/market/update-blocked';
 import { useHomeNetworkError } from '@/components/market/app-devices';
 import { AppTile, MarketIcon, MarketPicture, categoryLookup } from '@/components/market/market-parts';
+import { BundleAdoption, BundleProblems, useBundleInstall } from '@/components/market/bundle-install';
 import { authenticatedFetch } from '@/lib/api-client';
 import { byPopularity, popularityLine } from '@/lib/market/popularity-view';
-import type { MarketApp, AppStatusInfo, InstallConfig, InstallEvent, MarketAppVariant, MarketCategory } from '@/lib/market/types';
+import type {
+  MarketApp, AppStatusInfo, MarketBundle, InstallConfig, InstallEvent, MarketAppPack, MarketAppPeer, MarketAppVariant, MarketCategory,
+} from '@/lib/market/types';
 
 /**
  * An app in the Market, as it is published (the same on every server): what it is, what it adds to this server,
  * and Install. Once installed, the page only opens it or its page in Settings → Apps, where its access, updates,
  * data and health are.
  *
- * Order: header with the one action → facts (each once) → screenshots → about → what it adds → what's new → links
- * → other sources and tags → more apps like it.
+ * Order: header with the one action → facts (each once) → screenshots → about → what it adds → what it works with
+ * → the bundles that add to it → what's new → links → other sources and tags → more apps like it.
+ *
+ * "Works with" and "Add to …" come from the detail API (`worksWith`, `packs`: lib/market/app-peers.ts). Connect is the
+ * approval Settings → Apps → Connections makes (`POST /api/suggestions`, the pair named by its apps); a bundle
+ * installs as on the Market's home (components/market/bundle-install.tsx), adding only the members not installed.
  */
 export default function AppDetailPage() {
   const translateInterface = useInterfaceTranslations("interface");
@@ -63,6 +73,11 @@ export default function AppDetailPage() {
   const [app, setApp] = useState<MarketApp | null>(null);
   // Other markets (and apps added by address) with the same app id.
   const [variants, setVariants] = useState<MarketAppVariant[]>([]);
+  // The apps it works with and the bundles that add to it, with their state on this server.
+  const [worksWith, setWorksWith] = useState<MarketAppPeer[]>([]);
+  const [packs, setPacks] = useState<MarketAppPack[]>([]);
+  const [connecting, setConnecting] = useState<string | null>(null);
+  const [connectFailed, setConnectFailed] = useState<{ appId: string; detail: string } | null>(null);
   const [status, setStatus] = useState<AppStatusInfo | null>(null);
   const [catalog, setCatalog] = useState<{ apps: MarketApp[]; categories: MarketCategory[] }>({ apps: [], categories: [] });
   const [loading, setLoading] = useState(true);
@@ -89,28 +104,62 @@ export default function AppDetailPage() {
       const res = await fetch(`/api/market/app/${encodeURIComponent(appId)}${suffix}`);
       if (res.status === 404) {
         setError(translateInterface("mab1663c1b5b2"));
-        return;
+        return null;
       }
       const data = await res.json().catch(() => ({}));
       // The API's reason (an app whose manifest does not load says why).
       if (!res.ok) {
         setError(typeof data.error === 'string' && data.error ? data.error : translateInterface("m49a2883cb71a"));
-        return;
+        return null;
       }
       setApp(data.app);
       setVariants(Array.isArray(data.variants) ? data.variants : []);
+      setWorksWith(Array.isArray(data.worksWith) ? data.worksWith : []);
+      setPacks(Array.isArray(data.packs) ? data.packs : []);
+      return data.app as MarketApp;
     } catch {
       setError(translateInterface("m49a2883cb71a"));
     }
+    return null;
   }, [appId, sourceId, translateInterface]);
+
+  // What it works with and the packs again, quietly (a peer installed or connected in another tab or on another
+  // device): when the page is looked at again. A failure keeps what is shown.
+  const refreshPeers = useCallback(async () => {
+    try {
+      const suffix = sourceId ? `?source=${encodeURIComponent(sourceId)}` : '';
+      const res = await fetch(`/api/market/app/${encodeURIComponent(appId)}${suffix}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.worksWith)) setWorksWith(data.worksWith);
+      if (Array.isArray(data.packs)) setPacks(data.packs);
+    } catch {
+      // Kept as shown.
+    }
+  }, [appId, sourceId]);
+
+  useEffect(() => {
+    const onVisible = () => { if (document.visibilityState === 'visible') void refreshPeers(); };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
+    };
+  }, [refreshPeers]);
 
   const fetchStatus = useCallback(async () => {
     try {
       const res = await fetch(`/api/market/status?app=${encodeURIComponent(appId)}`);
-      if (res.ok) setStatus(await res.json());
+      if (res.ok) {
+        const loaded: AppStatusInfo = await res.json();
+        setStatus(loaded);
+        return loaded;
+      }
     } catch {
       // Not fatal: the page shows the app as not installed.
     }
+    return null;
   }, [appId]);
 
   const fetchDomain = useCallback(async () => {
@@ -143,7 +192,18 @@ export default function AppDetailPage() {
     setLoading(true);
     setError(null);
     setAboutOpen(false);
-    Promise.all([fetchApp(), fetchStatus(), fetchDomain()]).finally(() => setLoading(false));
+    Promise.all([fetchApp(), fetchStatus(), fetchDomain()]).then(([loadedApp, loadedStatus]) => {
+      // Get on the Market's home leads here with ?install=1: the install dialog opens when the app can be installed
+      // (not installed, not blocked, its market accepted). The address drops the parameter, so back and reload show
+      // the page.
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('install') !== '1') return;
+      params.delete('install');
+      const query = params.toString();
+      window.history.replaceState(window.history.state, '', `${window.location.pathname}${query ? `?${query}` : ''}`);
+      if (loadedApp && !loadedApp.installBlocked && loadedApp.sourceNotAccepted !== true
+        && (loadedStatus?.status ?? 'not-installed') === 'not-installed') setShowInstallDialog(true);
+    }).finally(() => setLoading(false));
     void fetchCatalog();
     const interval = setInterval(fetchStatus, 10_000);
     return () => clearInterval(interval);
@@ -178,7 +238,8 @@ export default function AppDetailPage() {
             setInstallDone(true);
             clearInterval(interval);
             setPollingAppId(null);
-            setTimeout(fetchStatus, 1000);
+            // What it works with and the bundles that add to it change with it installed.
+            setTimeout(() => { void fetchStatus(); void fetchApp(); }, 1000);
           }
         }
       } catch { /* the next poll */ }
@@ -189,7 +250,7 @@ export default function AppDetailPage() {
       active = false;
       clearInterval(interval);
     };
-  }, [appId, pollingAppId, fetchStatus]);
+  }, [appId, pollingAppId, fetchStatus, fetchApp]);
 
   // An install already running (or one that failed) for this app shows when the page opens.
   useEffect(() => {
@@ -251,6 +312,74 @@ export default function AppDetailPage() {
       return;
     }
     setPollingAppId(config.appId);
+  };
+
+  // A bundle's install, then the page's state again (installed, connected, what is still missing).
+  const bundleFinished = useCallback(() => Promise.all([fetchStatus(), fetchApp(), fetchCatalog()]), [fetchStatus, fetchApp, fetchCatalog]);
+  const { installingBundle, bundleMsg, bundleResult, bundleAdoption, setBundleAdoption, startBundleInstall, handleInstallBundle } = useBundleInstall(bundleFinished);
+  // The pack last started here: once it has installed every member it leaves `packs`, so its row stays on the page
+  // with the result ("Done — wired and ready.", or what it left undone, a connection whose setup failed) instead of
+  // the section vanishing under the person's click.
+  const [startedPack, setStartedPack] = useState<MarketAppPack | null>(null);
+  const packKey = (bundle: MarketBundle) => `${bundle.sourceId ?? ''}:${bundle.id}`;
+  // (`bundleResult` is cleared when an install starts; `installingBundle` lingers a moment after it ends.)
+  const donePack = startedPack && bundleResult?.bundleId === startedPack.bundle.id
+    && !packs.some(({ bundle }) => packKey(bundle) === packKey(startedPack.bundle)) ? startedPack : null;
+  const shownPacks = donePack ? [...packs, donePack] : packs;
+
+  // Connect: the approval of each declared connection between the two apps not made yet, as Settings approves a
+  // suggested one (the consumer's connect file runs; the answer comes once it has).
+  const connectPeer = async (peer: MarketAppPeer) => {
+    if (connecting) return;
+    setConnecting(peer.appId);
+    setConnectFailed(null);
+    try {
+      for (const connection of peer.connections.filter((c) => c.connectable)) {
+        const res = await authenticatedFetch('/api/suggestions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'approve', from: connection.from, to: connection.to }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          setConnectFailed({ appId: peer.appId, detail: typeof data.error === 'string' ? data.error : '' });
+          break;
+        }
+      }
+    } catch {
+      setConnectFailed({ appId: peer.appId, detail: '' });
+    } finally {
+      // Read again after a failure too: a connection may have been made before it.
+      await fetchApp();
+      setConnecting(null);
+    }
+  };
+
+  // Try again: a made connection whose connect file failed runs it again (the activation Settings' Try again runs).
+  // How it went shows in the peer's state once the page reads it again.
+  const retryPeer = async (peer: MarketAppPeer) => {
+    if (connecting) return;
+    setConnecting(peer.appId);
+    setConnectFailed(null);
+    try {
+      for (const connection of peer.connections.filter((c) => c.setupFailed && c.bridgeId)) {
+        const res = await authenticatedFetch(`/api/bridges/${encodeURIComponent(connection.bridgeId!)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'activate' }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          setConnectFailed({ appId: peer.appId, detail: typeof data.error === 'string' ? data.error : '' });
+          break;
+        }
+      }
+    } catch {
+      setConnectFailed({ appId: peer.appId, detail: '' });
+    } finally {
+      await fetchApp();
+      setConnecting(null);
+    }
   };
 
   const handleRemoveDirectEntry = async () => {
@@ -357,6 +486,19 @@ export default function AppDetailPage() {
       .sort(byPopularity)
       .slice(0, 6);
   })();
+
+  // What it works with, each as its market lists it (an app no market of this server lists is left out), and the
+  // bundles that add to it.
+  const listedApp = (id: string, source?: string) => catalog.apps.find((other) => other.id === id && other.sourceId === source)
+    ?? catalog.apps.find((other) => other.id === id && !other.sourceId?.startsWith('direct:'));
+  const peers = worksWith.flatMap((peer) => {
+    const other = listedApp(peer.appId, peer.sourceId);
+    return other ? [{ peer, other }] : [];
+  });
+  const marketHref = (other: { id: string; sourceId?: string }) =>
+    `/market/${encodeURIComponent(other.id)}${other.sourceId && other.sourceId !== 'official' ? `?source=${encodeURIComponent(other.sourceId)}` : ''}`;
+  const peerName = (id: string) => listedApp(id)?.name ?? id;
+  const appNames = (ids: string[]) => new Intl.ListFormat(locale, { type: 'conjunction' }).format(ids.map((id) => listedApp(id)?.name ?? id));
 
   const latestInstallEvent = installEvents[installEvents.length - 1];
   // A refusal with a code (the home network) in the owner's language, in place of the API's English.
@@ -510,6 +652,117 @@ export default function AppDetailPage() {
                       <span className="settings-item-label">{addition.label}</span>
                       <span className="settings-item-hint">{addition.hint}</span>
                     </span>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
+
+        {peers.length > 0 && (
+          <section aria-labelledby="market-works-with" className="settings-section">
+            <div>
+              <h2 id="market-works-with" className="text-lg font-semibold tracking-tight">{market("worksWith.title")}</h2>
+              <p className="mt-0.5 text-[13px] text-muted-foreground">{market("worksWith.hint", { app: app.name })}</p>
+            </div>
+            <ul className="settings-group">
+              {peers.map(({ peer, other }) => {
+                const busy = connecting === peer.appId;
+                const failed = connectFailed?.appId === peer.appId ? connectFailed : null;
+                const setupFailed = peer.state === 'setup-failed' ? peer.connections.find((c) => c.setupFailed) : undefined;
+                const labelId = `market-peer-${peer.appId}`;
+                return (
+                  <li key={peer.appId} className="settings-item">
+                    <MarketIcon app={other} size={40} tile={categories.tile(other.category)} />
+                    <span className="settings-item-text">
+                      <Link id={labelId} href={marketHref(other)} className="settings-item-label hover:underline">{other.name}</Link>
+                      <span className="settings-item-hint">{peer.connections.find((c) => c.description)?.description || other.tagline || other.description}</span>
+                      {setupFailed && (
+                        <span className="mt-1 block text-[13px] text-destructive">
+                          {translateInterface("m26b783a2ece1")}
+                          {setupFailed.setupFailed?.reason && <span className="block text-muted-foreground [overflow-wrap:anywhere]">{setupFailed.setupFailed.reason}</span>}
+                          <span className="block text-muted-foreground">{translateInterface("m8d4437d19b9e", { from: peerName(setupFailed.from), to: peerName(setupFailed.to) })}</span>
+                        </span>
+                      )}
+                      {failed && (
+                        <span role="alert" className="mt-1 block text-[13px] text-destructive">
+                          {market("worksWith.failed", { app: other.name })}
+                          {failed.detail && <span className="block text-muted-foreground [overflow-wrap:anywhere]">{failed.detail}</span>}
+                        </span>
+                      )}
+                    </span>
+                    {peer.state === 'get' ? (
+                      <Button asChild size="sm" variant="outline" className="rounded-full">
+                        <Link href={marketHref(other)} aria-describedby={labelId}>{market("worksWith.get")}</Link>
+                      </Button>
+                    ) : peer.state === 'setup-failed' ? (
+                      <Button size="sm" variant="outline" className="rounded-full" onClick={() => void retryPeer(peer)} disabled={connecting !== null}
+                        aria-describedby={labelId} aria-busy={busy}>
+                        {busy ? <Loader2 className="animate-spin" aria-hidden /> : <RotateCcw aria-hidden />}
+                        {translateInterface("md8b8392e2c54")}
+                      </Button>
+                    ) : peer.state === 'connect' ? (
+                      <Button size="sm" className="rounded-full" onClick={() => void connectPeer(peer)} disabled={connecting !== null}
+                        aria-describedby={labelId} aria-busy={busy}>
+                        {busy ? <Loader2 className="animate-spin" aria-hidden /> : <Plug aria-hidden />}
+                        {busy ? market("worksWith.connecting") : market("worksWith.connect")}
+                      </Button>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-muted-foreground">
+                        {peer.state === 'connected' && <CheckCircle2 className="h-4 w-4 text-primary" aria-hidden />}
+                        {peer.state === 'connected' ? market("worksWith.connected") : market("worksWith.installed")}
+                      </span>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
+
+        {shownPacks.length > 0 && (
+          <section aria-labelledby="market-packs" className="settings-section">
+            <div>
+              <h2 id="market-packs" className="text-lg font-semibold tracking-tight">{market("packs.title", { app: app.name })}</h2>
+              <p className="mt-0.5 text-[13px] text-muted-foreground">{market("packs.hint")}</p>
+            </div>
+            <ul className="settings-group">
+              {shownPacks.map((pack) => {
+                const { bundle, missing } = pack;
+                const busy = installingBundle === bundle.id;
+                const done = pack === donePack;
+                const result = !busy && bundleResult?.bundleId === bundle.id && bundleResult.failed ? bundleResult : null;
+                const succeeded = done && !bundleResult?.failed;
+                const missingApps = missing.map((id) => listedApp(id, bundle.sourceId)).filter((other): other is MarketApp => !!other);
+                return (
+                  <li key={packKey(bundle)} className="settings-item">
+                    <span className="flex shrink-0 -space-x-2" aria-hidden>
+                      {missingApps.map((other) => <span key={other.id} className="rounded-[10px] ring-2 ring-card"><MarketIcon app={other} size={40} tile={categories.tile(other.category)} /></span>)}
+                    </span>
+                    <span className="settings-item-text">
+                      <span id={`market-pack-${bundle.id}`} className="settings-item-label">{bundle.name}</span>
+                      <span className="settings-item-hint" aria-live="polite">
+                        {succeeded ? bundleResult?.message : busy && bundleMsg ? bundleMsg : market("packs.adds", { apps: appNames(missing) })}
+                      </span>
+                      {result && result.problems.length === 0 && (
+                        <span role="alert" className="mt-1 block text-[13px] text-destructive [overflow-wrap:anywhere]">{result.message}</span>
+                      )}
+                    </span>
+                    {succeeded ? <CheckCircle2 className="h-5 w-5 shrink-0 text-primary" aria-hidden /> : done ? null : (
+                    <Button className="rounded-full" onClick={() => { setStartedPack(pack); void startBundleInstall(bundle, missingApps); }}
+                      disabled={installingBundle !== null || bundleAdoption !== null || thisInstall || bundle.sourceNotAccepted === true}
+                      title={bundle.sourceNotAccepted ? translateInterface("m8ba391628be0") : undefined}
+                      aria-describedby={`market-pack-${bundle.id}`} aria-busy={busy}>
+                      {busy ? <Loader2 className="animate-spin" aria-hidden /> : <Download aria-hidden />}
+                      {busy ? translateInterface("m530bcc355f0a") : market("packs.install", { count: missing.length })}
+                    </Button>
+                    )}
+                    {result && result.problems.length > 0 && <BundleProblems problems={result.problems} appName={peerName} />}
+                    {bundleAdoption?.bundleId === bundle.id && (
+                      <BundleAdoption adoption={bundleAdoption} onChange={setBundleAdoption}
+                        onInstall={() => void handleInstallBundle(bundle.id, bundleAdoption.sourceId, bundleAdoption.adopt)}
+                        onCancel={() => setBundleAdoption(null)} />
+                    )}
                   </li>
                 );
               })}

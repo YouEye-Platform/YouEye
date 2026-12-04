@@ -7,7 +7,7 @@
 
 import { ensureAppAdmission } from '@/lib/admission/store';
 import { createOAuthClient, removeOAuthClient } from '@/lib/identity/provider';
-import { addSystemProxyDevices, applyAppEgressAcl, getSystemServices } from '@/lib/incus/app-network';
+import { addSystemProxyDevices, applyAppEgressAcl, appReachOf, getSystemServices } from '@/lib/incus/app-network';
 import { injectCaddyRootCA } from './caddy-ca';
 import { pushSsoEntryUrlToUI } from './engine';
 import { readFrozenUpdateManifest } from './frozen-manifest';
@@ -58,7 +58,7 @@ async function openIdentityPath(manifest: AppManifest, meta: InstallMetadata): P
   const needsAI = Boolean(meta.aiConnection);
   await addSystemProxyDevices(meta.appId, await getSystemServices({ needsSharedDb, needsSSO: true, needsAI }));
   const containers = setupContainers(manifest, meta);
-  await applyAppEgressAcl(meta.appId, Object.values(containers), { needsSharedDb, needsSSO: true, needsAI });
+  await applyAppEgressAcl(meta.appId, Object.values(containers), { needsSharedDb, needsSSO: true, needsAI, ...appReachOf(meta) });
   for (const spec of manifest.containers) {
     if (spec.type === 'oci') await injectCaddyRootCA(containers[spec.name]);
   }

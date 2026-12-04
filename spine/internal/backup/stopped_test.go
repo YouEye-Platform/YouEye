@@ -183,7 +183,8 @@ func TestRepositoryIsUnlockedBeforeStoreAndImport(t *testing.T) {
 
 	err := StoreBackupSet(context.Background(), RepositoryStoreRequest{
 		MediaID: mediaID, BackupID: backupID, Passphrase: "a recovery key of length", Reason: "scheduled",
-		Source: BackupSourceIdentity{Schema: "youeye.backup.source.v1", RuntimeKind: "mutable-host", SpineVersion: "0.6.15"},
+		Source:        BackupSourceIdentity{Schema: "youeye.backup.source.v1", RuntimeKind: "mutable-host", SpineVersion: "0.6.15"},
+		SharedFolders: []string{"media"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -193,6 +194,9 @@ func TestRepositoryIsUnlockedBeforeStoreAndImport(t *testing.T) {
 	}
 	if ids := catalogBackupIDs(mediaMountpoint(mediaID)); len(ids) != 1 || ids[0] != backupID {
 		t.Fatalf("the drive's catalog lists %v", ids)
+	}
+	if points := readCatalog(mediaMountpoint(mediaID)).Backups; len(points) != 1 || strings.Join(points[0].SharedFolders, ",") != "media" {
+		t.Fatalf("the catalog entry does not list the shared folder the set holds: %#v", points)
 	}
 
 	if err := os.Remove(filepath.Join(state, "log")); err != nil {
@@ -384,5 +388,50 @@ func TestImportIncusInstanceNeverDeletesWhatItDidNotMake(t *testing.T) {
 		if strings.HasPrefix(line, "delete") {
 			t.Fatalf("deleted an instance that was not there: %s", line)
 		}
+	}
+}
+
+// An app's archive written before shared folders left app backups holds the shared folder too. The restore
+// excludes it: it is neither imported nor named in the answer, even when the live folder is gone (the app's
+// install then makes it empty), and a volume of another name is restored as before.
+func TestPrepareIncusRecoveryLeavesExcludedVolumes(t *testing.T) {
+	tempBackupTree(t)
+	state := fakeCommand(t, "incus", fakeIncus)
+	staging := filepath.Join(backupStagingRoot, "restore")
+	writeTestFile(t, filepath.Join(staging, "incus", "volumes", "old", "app-data.tar.gz"), "archive")
+	writeTestFile(t, filepath.Join(staging, "incus", "volumes", "old", "ye-shared-media.tar.gz"), "archive")
+	writeTestFile(t, filepath.Join(staging, "incus", "recovery.json"), `{"schema":"youeye.backup.incus.v1","runtimes":[],"volumes":[
+		{"pool":"old","name":"app-data","file":"incus/volumes/old/app-data.tar.gz"},
+		{"pool":"old","name":"ye-shared-media","file":"incus/volumes/old/ye-shared-media.tar.gz"}]}`)
+	writeTestFile(t, filepath.Join(state, "volumes.json"), `[]`)
+
+	for _, excluded := range []string{"old", "default"} { // by the archive's pool or by the pool it maps to
+		result, err := PrepareIncusRecovery(context.Background(), IncusPrepareRequest{
+			StagingDir: staging, PoolMap: map[string]string{"old": "default"},
+			ExcludeVolumes: []IncusVolumeRef{{Pool: excluded, Name: "ye-shared-media"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Volumes) != 1 || result.Volumes[0].Name != "app-data" || result.Volumes[0].Pool != "default" {
+			t.Fatalf("excluding by %s answered %#v", excluded, result.Volumes)
+		}
+		if stateHas(state, "volume-ye-shared-media") {
+			t.Fatalf("excluding by %s imported the shared folder", excluded)
+		}
+		for _, line := range loggedLines(t, state) {
+			if strings.Contains(line, "ye-shared-media") {
+				t.Fatalf("excluding by %s touched the shared folder: %s", excluded, line)
+			}
+		}
+		if err := os.Remove(filepath.Join(state, "volume-app-data")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := PrepareIncusRecovery(context.Background(), IncusPrepareRequest{
+		StagingDir: staging, ExcludeVolumes: []IncusVolumeRef{{Pool: "default", Name: "../x"}},
+	}); err == nil {
+		t.Fatal("an invalid excluded reference must be refused")
 	}
 }

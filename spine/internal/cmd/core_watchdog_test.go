@@ -129,7 +129,11 @@ func TestCoreResumeOfAFinishedRequestOnlyFinishes(t *testing.T) {
 					j.Steps[i].State, j.Steps[i].Evidence = "failed", "fixture apply-cp failed"
 				}
 			}
-			for _, name := range []string{"recovery-fence", "recovery-paired-restore", "recovery-health"} {
+			names := []string{"recovery-fence", "recovery-paired-restore", "recovery-health"}
+			if j.PostgresMove {
+				names = []string{"recovery-fence", "recovery-postgres", "recovery-paired-restore", "recovery-health"}
+			}
+			for _, name := range names {
 				j.RecoverySteps = append(j.RecoverySteps, systemupdate.CoreStep{Name: name, RequestID: j.RequestID + "/" + name, State: "succeeded", Evidence: "fixture"})
 			}
 			raw, err := json.Marshal(j)

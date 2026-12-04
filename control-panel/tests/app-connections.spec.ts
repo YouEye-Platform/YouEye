@@ -140,7 +140,7 @@ test('the section lists the app\'s internet grants with Revoke, after a confirma
   assert.match(c, /\{appName\} may reach the internet/);
 });
 
-function revokeRoute(grants: Array<{ id: string; appId: string }>, options: { asks?: Record<string, boolean>; bridge?: boolean; natFails?: boolean } = {}) {
+function revokeRoute(grants: Array<{ id: string; appId: string }>, options: { asks?: Record<string, boolean>; bridge?: boolean; natFails?: boolean; records?: Record<string, { internet?: boolean; lanAccess?: boolean }> } = {}) {
   const calls: string[] = [];
   const route = load('src/app/api/internet-grants/[id]/route.ts', {
     'next/server': { NextResponse: { json: (body: unknown, init?: { status?: number }) => ({ body, status: init?.status ?? 200 }) } },
@@ -161,6 +161,14 @@ function revokeRoute(grants: Array<{ id: string; appId: string }>, options: { as
       return { containers: [{ network: options.asks![appId] ? 'internet' : 'isolated' }] };
     } },
     '@/lib/bridges/manager': { pushConnectionsToUI: async (appId: string) => { calls.push(`push ${appId}`); } },
+    '@/lib/market/metadata': {
+      readInstallMetadata: async (appId: string) => (options.records?.[appId] ? { appId, ...options.records[appId] } : null),
+      saveInstallMetadata: async (meta: { appId: string; internet?: boolean }) => { calls.push(`record ${meta.appId} internet ${meta.internet}`); },
+    },
+    '@/lib/market/update-admission': { withAppLifecycle: async (_appId: string, work: () => Promise<unknown>) => work() },
+    '@/lib/market/app-lan-access': { applyRecordedReach: async (meta: { appId: string; internet?: boolean; lanAccess?: boolean }) => {
+      calls.push(`reach ${meta.appId} internet ${meta.internet} lan ${meta.lanAccess}`);
+    } },
   });
   const revoke = (id: string) => route.DELETE({}, { params: Promise.resolve({ id }) });
   return { revoke, calls };
@@ -183,6 +191,20 @@ test('revoking a grant turns NAT off, unless the app asks for the internet itsel
   const failing = revokeRoute(grants, { asks: { notes: false }, natFails: true });
   assert.equal((await failing.revoke('internet-notes')).status, 500);
   assert.deepEqual(failing.calls, [], 'the grant stays recorded, so it can be revoked again');
+
+  // A record that holds the internet choice only loses it: the record first, then its policy and NAT together
+  // (an app allowed on the home network keeps NAT and rejects the internet), so the reconciler keeps them.
+  const recorded = revokeRoute(grants, { asks: { notes: false, immich: false }, records: { notes: { internet: true }, immich: { internet: true, lanAccess: true } } });
+  assert.deepEqual((await recorded.revoke('internet-notes')).body, { ok: true, internet: false });
+  assert.deepEqual((await recorded.revoke('internet-immich')).body, { ok: true, internet: false });
+  assert.deepEqual(recorded.calls, [
+    'record notes internet false', 'reach notes internet false lan undefined', 'delete internet-notes', 'push notes',
+    'record immich internet false', 'reach immich internet false lan true', 'delete internet-immich', 'push immich',
+  ]);
+  // A stale grant never gives the internet to an app installed without it, even one whose manifest asks for it.
+  const kept = revokeRoute(grants, { asks: { notes: true }, records: { notes: { internet: false, lanAccess: false } } });
+  assert.deepEqual((await kept.revoke('internet-notes')).body, { ok: true, internet: false });
+  assert.deepEqual(kept.calls, ['delete internet-notes', 'push notes']);
 });
 
 test('grants are no longer made: the POST is gone and nothing creates one', () => {
@@ -514,6 +536,39 @@ test('the row says "Connected, but setup failed" with the reason and offers Try 
   }
 });
 
+test('the Market approves a pair by its two apps: the suggestion it finds, removed by its own id', async () => {
+  const bridge = { id: 'sonarr-to-prowlarr', active: true };
+  const asked: string[] = [];
+  const world = { suggestions: [] as unknown[], bridges: [], connected: [] as string[], removed: [] as string[] };
+  const route = load('src/app/api/suggestions/route.ts', {
+    'next/server': { NextResponse: { json: (body: unknown, init?: { status?: number }) => ({ body, status: init?.status ?? 200 }) } },
+    '@/lib/auth/rbac': { requireAdminCsrf: async () => ({}), requireAdmin: async () => ({}) },
+    '@/lib/bridges/suggestions': {
+      listSuggestions: async () => world.suggestions, dismissSuggestion: async () => {},
+      removeSuggestion: async (id: string) => { world.removed.push(id); },
+      suggestionForPair: async (from: string, to: string) => {
+        asked.push(`${from}->${to}`);
+        return from === 'sonarr' && to === 'prowlarr' ? { id: 'stored-id', type: 'bridge', fromAppId: from, targetAppId: to } : null;
+      },
+    },
+    '@/lib/bridges/manager': {
+      connectApps: async (from: string, to: string) => { world.connected.push(`${from}->${to}`); return { bridge, activated: true }; },
+      loadBridges: async () => world.bridges,
+    },
+    '@/lib/market/update-admission': { withUserOperationLockWait: (work: () => Promise<unknown>) => work() },
+    '@/lib/http/lifecycle-busy': { lifecycleBusyResponse: () => null },
+    '@/lib/market/install-tracker': { logOperationFailure: () => {} },
+  });
+  const answer = await route.POST({ json: async () => ({ action: 'approve', from: 'sonarr', to: 'prowlarr' }) });
+  assert.deepEqual(answer.body, { ok: true, bridgeId: 'sonarr-to-prowlarr', state: 'connected' });
+  assert.deepEqual(world.connected, ['sonarr->prowlarr']);
+  assert.deepEqual(world.removed, ['stored-id']);
+  // A pair the installed apps do not declare is not found; one that is not two app ids is refused before any lookup.
+  assert.equal((await route.POST({ json: async () => ({ action: 'approve', from: 'sonarr', to: 'radarr' }) })).status, 404);
+  assert.equal((await route.POST({ json: async () => ({ action: 'approve', from: '../x', to: 'prowlarr' }) })).status, 400);
+  assert.deepEqual(asked, ['sonarr->prowlarr', 'sonarr->radarr']);
+});
+
 test('approving says when the connection was made but its setup failed, and approving a connected pair sets it up again', async () => {
   const bridge = { id: 'radarr-to-prowlarr', active: true };
   const setupFailed = { step: 'connect-prowlarr step 2 (http)', reason: 'POST /api/v1/applications returned HTTP 400: API Key is invalid' };
@@ -584,9 +639,13 @@ test('a bundle install keeps what it left undone on screen instead of "Done — 
   assert.deepEqual(bundleProblems('{"members":[],"connections":[{"from":"a","to":"b","status":"wired"}]}'), []);
   assert.deepEqual(bundleProblems('not json'), []);
   assert.deepEqual(bundleProblems(undefined), []);
-  const page = read('src/app/market/page.tsx');
-  assert.match(page, /if \(evt\.detail && \/\^done\/\.test\(evt\.message \?\? ''\)\) problems = bundleProblems\(evt\.detail\);/);
-  assert.match(page, /if \(problems\.length > 0\) \{\s*setBundleOutcome\(\{ bundleId, problems \}\);\s*setBundleMsg\("Not everything in this bundle worked"\);\s*\} else \{\s*setBundleMsg\("Done — wired and ready\."\);/);
+  // The one bundle install of the Market's home and an app's page keeps them, and both list them under the bundle.
+  const hook = read('src/components/market/bundle-install.tsx');
+  assert.match(hook, /if \(evt\.message === 'done' \|\| evt\.message === 'done with failures'\) \{\s*if \(evt\.detail\) problems = bundleProblems\(evt\.detail\);/);
+  assert.match(hook, /if \(problems\.length > 0\) \{\s*failed = true;\s*message = "Not everything in this bundle worked";\s*\} else if \(!failed\) \{\s*message = "Done — wired and ready\.";/);
+  assert.match(hook, /setBundleResult\(\{ bundleId, failed, message, problems \}\);/);
   // A setup failure without a reason says so without a dangling colon.
-  assert.match(page, /\{problem\.reason\s*\? "\{appName\(problem\.from\)\} is connected to \{appName\(problem\.to\)\}, but setup failed: \{problem\.reason\}"\s*: "\{appName\(problem\.from\)\} is connected to \{appName\(problem\.to\)\}, but setup failed\."\}/);
+  assert.match(hook, /\{problem\.reason\s*\? "\{appName\(problem\.from\)\} is connected to \{appName\(problem\.to\)\}, but setup failed: \{problem\.reason\}"\s*: "\{appName\(problem\.from\)\} is connected to \{appName\(problem\.to\)\}, but setup failed\."\}/);
+  assert.match(read('src/app/market/page.tsx'), /\{bundleResult\?\.bundleId === b\.id && bundleResult\.problems\.length > 0 && \(\s*<BundleProblems problems=\{bundleResult\.problems\} appName=\{appName\} \/>/);
+  assert.match(read('src/app/market/[appId]/page.tsx'), /\{result && result\.problems\.length > 0 && <BundleProblems problems=\{result\.problems\} appName=\{peerName\} \/>\}/);
 });

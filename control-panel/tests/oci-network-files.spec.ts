@@ -8,6 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { OCI_NETWORK_FILES, replaceSymlinkedNetworkFiles, type NetworkFileIO } from '../src/lib/infrastructure/oci-network-files';
 import { loadSource } from './fixtures/update-provider-harness';
+import * as imageVolumes from '../src/lib/incus/oci-image-volumes';
 
 const root = process.env.CONTROL_PANEL_ROOT || path.join(import.meta.dirname, '..');
 type Kind = 'file' | 'directory' | 'symlink' | null;
@@ -90,7 +91,7 @@ test('app containers are fixed after creation and after an update\'s rebuild, be
   assert.ok(create > 0 && replace > create && start > replace);
   assert.match(deploy, /if \(options\?\.owner\) \{\s*const \{ replaceSymlinkedNetworkFiles \}/);
   const updater = readFileSync(path.join(root, 'src/lib/market/updater.ts'), 'utf8');
-  assert.match(updater, /oci-replace-\$\{i\}`, async \(\) => \{\s*await rebuildContainer\(name, artifact\.image\);[\s\S]{0,200}?await replaceSymlinkedNetworkFiles\(name\);/);
+  assert.match(updater, /oci-replace-\$\{i\}`, async \(\) => \{\s*await rebuildContainer\(name, localImage\(artifact\.image\)\);[\s\S]{0,200}?await replaceSymlinkedNetworkFiles\(name\);/);
   assert.ok(updater.indexOf('await replaceSymlinkedNetworkFiles(name)') < updater.indexOf('`first-start-${i}`'));
 });
 
@@ -144,6 +145,8 @@ function retainedAdoption(replaceFails = false) {
     if (module === '@/lib/admission/retained-runtime') return {
       copyRetainedRuntime: async (binding: { sourceName: string }) => { events.push(`copy:${binding.sourceName}`); exists = true; },
     };
+    // The real module: a runtime with no mount deeper than one folder reads no image.
+    if (module === '@/lib/incus/oci-image-volumes') return imageVolumes;
     if (module === './oci-network-files') return {
       replaceSymlinkedNetworkFiles: async (container: string) => {
         events.push(`network-files:${container}`);

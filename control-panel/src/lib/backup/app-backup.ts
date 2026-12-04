@@ -31,9 +31,25 @@ import { resolveOwnPostgres } from './manifest-values';
 import { withAppLifecycle } from '@/lib/market/update-admission';
 import { appServiceCredentials } from '@/lib/apps/service-credential-store';
 import { runWithBackupAdmission } from './admission';
+import type { StorageVolumeMeta } from '@/lib/market/types';
 
 const STAGING_BASE = path.join(BACKUP_STAGING_ROOT, 'create');
 const YOUEYE_DATA_DIR = '/var/lib/youeye';
+
+/**
+ * The Incus volumes an app backup exports: the app's own, once each. Never an attachment (another app's volume), the
+ * raw data of an app-owned PostgreSQL (its logical dump is the backup), or a shared folder: that belongs to the
+ * household, not to this app (its own copy is the backup set's `youeye/shared/<group>/` entry, when the owner backs
+ * up shared folders), so restoring one app never brings an old copy back for every app on it.
+ */
+export function appBackupVolumes(
+  volumes: StorageVolumeMeta[],
+  logicalDatabaseContainer: string | null,
+): Array<{ pool: string; name: string }> {
+  return [...new Map(volumes
+    .filter((volume) => !volume.attachmentOnly && !volume.sharedGroup && volume.containerName !== logicalDatabaseContainer)
+    .map((volume) => [`${volume.pool}/${volume.name}`, { pool: volume.pool, name: volume.name }])).values()];
+}
 
 /**
  * Back up a single installed app.
@@ -170,12 +186,14 @@ async function backupAppUnderLifecycle(
     }
 
     // Own PostgreSQL dump (from manifest backup section)
+    let ownPostgresMajor: number | undefined;
     if (backupSection?.ownPostgres) {
       const { container, database, user } = resolveOwnPostgres(backupSection.ownPostgres, appId);
       try {
-        const dump = await dumpAppOwnedPostgresDatabase({ container, database, user,
+        const { dump, serverVersion } = await dumpAppOwnedPostgresDatabase({ container, database, user,
           ownedContainers: installMeta.containers.map((c: any) => c.containerName),
         });
+        ownPostgresMajor = serverVersion ? Math.floor(serverVersion / 10000) : undefined;
         await writeFile(path.join(stagingDir, 'databases', `${appId}-own.sql`), dump);
       } catch (err) {
 		throw new Error(`Required application database dump failed for ${appId}: ${err}`);
@@ -197,6 +215,9 @@ async function backupAppUnderLifecycle(
         containers: backupMetaContainers(installMeta.containers),
         subdomain: installMeta.subdomain,
         domain: installMeta.domain,
+        // The PostgreSQL major the app's own database dump was made with (since 0.6.22; older readers ignore it): a
+        // restore refuses to load it into an older engine.
+        ...(ownPostgresMajor ? { ownPostgresMajor } : {}),
       }, null, 2)
     );
 
@@ -237,11 +258,7 @@ async function backupAppUnderLifecycle(
         name: container.containerName,
         type: container.type,
       })),
-      incus_volumes: [...new Map(
-        (installMeta.storageVolumes ?? [])
-          .filter((volume) => !volume.attachmentOnly && volume.containerName !== logicalDatabaseContainer)
-          .map((volume) => [`${volume.pool}/${volume.name}`, { pool: volume.pool, name: volume.name }]),
-      ).values()],
+      incus_volumes: appBackupVolumes(installMeta.storageVolumes ?? [], logicalDatabaseContainer),
       staging_dir: stagingDir,
       hostname: `app-${appId}`,
       backup_type: 'app',

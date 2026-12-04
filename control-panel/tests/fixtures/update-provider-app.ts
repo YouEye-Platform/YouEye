@@ -7,7 +7,7 @@ const CONTAINERS = ['app-fixture-main', 'app-fixture-worker', 'app-fixture-valke
  * An app with its own PostgreSQL (`database.mode: own`): app, worker, cache and database containers, one data volume
  * for the app and one for the engine, all running. `events` holds the fake Incus log plus readiness probes.
  */
-export function ownDatabaseApp() {
+export function ownDatabaseApp(options: { stubs?: (incus: ReturnType<typeof fakeIncus>) => Record<string, unknown> } = {}) {
   const incus = fakeIncus();
   for (const name of CONTAINERS) incus.addInstance(name, 'Running');
   incus.addVolume('ye-fixture-main-data', ['app-fixture-main', 'app-fixture-worker'], 'photos-1');
@@ -51,7 +51,7 @@ export function ownDatabaseApp() {
     commit: undefined as unknown, rollbackVerifiedAt: undefined as unknown };
   const events = incus.log;
   let installed = structuredClone(metadata);
-  const { IncusAppUpdateProvider, assertOwnDatabaseEngineUnchanged } = loadUpdateProvider(incus, {
+  const { IncusAppUpdateProvider, assertOwnDatabaseEngineUnchanged, ownDatabaseEngineChange, planDatabaseMove } = loadUpdateProvider(incus, {
     './health': {
       waitForPostgresHealth: async (name: string, user: string) => { events.push(`pg_isready:${name}:${user}`); return true; },
       waitForAppHealth: async (name: string) => { events.push(`health:${name}`); return true; },
@@ -62,15 +62,19 @@ export function ownDatabaseApp() {
     './frozen-manifest': { readFrozenUpdateManifest: async () => plan.manifest },
     './ui-manifest-sync': { syncAppManifestObjectToUI: async () => {} },
     './update-workspace': { updateDigest: () => 'digest' },
+    ...options.stubs?.(incus),
   });
   const provider = new IncusAppUpdateProvider();
   provider.load = () => plan;
+  // The update's encrypted workspace: the plan, and what a test's stages put there.
+  const payloads = new Map<string, Buffer>();
   provider.workspace = () => ({
     get: (name: string) => {
+      if (payloads.has(name)) return payloads.get(name)!;
       if (name !== 'plan') throw Object.assign(new Error('absent'), { code: 'ENOENT' });
       return Buffer.from('plan');
     },
-    put() {}, remove() {},
+    put(name: string, bytes: Buffer) { payloads.set(name, bytes); }, remove() { payloads.clear(); },
   });
   provider.ingress = async () => {};
   /** Quiesce, then checkpoint every mutable resource, as the transaction does. */
@@ -95,5 +99,6 @@ export function ownDatabaseApp() {
     get: () => installed as typeof metadata & Record<string, unknown>,
     set: (next: typeof metadata & Record<string, unknown>) => { installed = next; },
   };
-  return { incus, provider, record, plan, events, prepare, apply, installedMetadata, assertOwnDatabaseEngineUnchanged, containers: CONTAINERS };
+  return { incus, provider, record, plan, events, prepare, apply, installedMetadata, assertOwnDatabaseEngineUnchanged,
+    ownDatabaseEngineChange, planDatabaseMove, payloads, containers: CONTAINERS };
 }

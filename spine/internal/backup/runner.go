@@ -26,8 +26,25 @@ type BackupConfig struct {
 	IncusVolumes        []IncusVolumeRef  `json:"incus_volumes"`
 	StagingDir          string            `json:"staging_dir"` // shared YE-DATA staging directory
 	Hostname            string            `json:"hostname"`
-	BackupType          string            `json:"backup_type"` // "app" or "core"
+	BackupType          string            `json:"backup_type"` // "app", "core" or "shared"
 	AppID               string            `json:"app_id"`      // for per-app backups
+	// SharedGroup names the shared folder (`ye-shared-<group>`) of a "shared" backup: one copy of a folder several
+	// apps use, kept apart from every app's archive.
+	SharedGroup string `json:"shared_group,omitempty"`
+}
+
+// ValidateSharedBackup checks a "shared" backup's plan: one valid group, its one volume, no app runtime.
+func ValidateSharedBackup(cfg BackupConfig) error {
+	if !incusNamePattern.MatchString(cfg.SharedGroup) || len("ye-shared-"+cfg.SharedGroup) > 63 {
+		return fmt.Errorf("shared_group is invalid")
+	}
+	if cfg.AppID != "" || len(cfg.IncusRuntimes) > 0 || len(cfg.VolumeMapping) > 0 {
+		return fmt.Errorf("a shared folder backup holds only the shared folder")
+	}
+	if len(cfg.IncusVolumes) != 1 || cfg.IncusVolumes[0].Name != "ye-shared-"+cfg.SharedGroup {
+		return fmt.Errorf("a shared folder backup holds exactly its own volume")
+	}
+	return nil
 }
 
 // BackupResult is returned upon completion.
@@ -63,7 +80,14 @@ func Run(ctx context.Context, cfg BackupConfig) (string, error) {
 	backupID := generateBackupID()
 
 	// Resolve structured output directory based on backup type
-	targetPath := resolveTargetPath(cfg.TargetPath, cfg.BackupType, cfg.AppID)
+	name := cfg.AppID
+	if cfg.BackupType == "shared" {
+		if err := ValidateSharedBackup(cfg); err != nil {
+			return "", err
+		}
+		name = cfg.SharedGroup
+	}
+	targetPath := resolveTargetPath(cfg.TargetPath, cfg.BackupType, name)
 	cfg.TargetPath = targetPath
 
 	// Ensure target path exists
@@ -98,8 +122,11 @@ func Run(ctx context.Context, cfg BackupConfig) (string, error) {
 // resolveTargetPath returns the structured output directory for backups.
 // Per-app: {target}/youeye/apps/{appId}/
 // Core:    {target}/youeye/core/
+// Shared:  {target}/youeye/shared/{group}/
 func resolveTargetPath(basePath, backupType, appID string) string {
 	switch backupType {
+	case "shared":
+		return filepath.Join(basePath, "youeye", "shared", appID)
 	case "app":
 		if appID != "" {
 			return filepath.Join(basePath, "youeye", "apps", appID)
@@ -112,9 +139,19 @@ func resolveTargetPath(basePath, backupType, appID string) string {
 	}
 }
 
+// archiveSubject is what an archive is named after: the app, or a shared backup's group.
+func archiveSubject(cfg BackupConfig) string {
+	if cfg.BackupType == "shared" {
+		return cfg.SharedGroup
+	}
+	return cfg.AppID
+}
+
 // resolveArchiveName returns the archive filename based on backup type.
 func resolveArchiveName(backupType, appID, timestamp string) string {
 	switch backupType {
+	case "shared":
+		return fmt.Sprintf("shared-%s-%s.tar", appID, timestamp)
 	case "app":
 		if appID != "" {
 			return fmt.Sprintf("%s-%s.tar", appID, timestamp)
@@ -186,7 +223,9 @@ func runPipeline(backupID string, cfg BackupConfig, stages []string) {
 				snapshotTargets = append(snapshotTargets, runtime.Name)
 			}
 		}
-		if len(cfg.IncusRuntimes) == 0 && driver == "zfs" {
+		// The old form (containers with no runtime list) snapshots the containers; a shared folder's backup only
+		// freezes the apps that mount it while its volume is snapshotted.
+		if len(cfg.IncusRuntimes) == 0 && driver == "zfs" && cfg.BackupType != "shared" {
 			snapshotTargets = append(snapshotTargets, cfg.Containers...)
 		}
 		for _, c := range snapshotTargets {
@@ -293,7 +332,7 @@ func runPipeline(backupID string, cfg BackupConfig, stages []string) {
 		hostname = "youeye"
 	}
 
-	archiveName := resolveArchiveName(cfg.BackupType, cfg.AppID, timestamp)
+	archiveName := resolveArchiveName(cfg.BackupType, archiveSubject(cfg), timestamp)
 	tarFile, err := os.CreateTemp(filepath.Dir(cfg.StagingDir), ".youeye-backup-*.tar")
 	if err != nil {
 		Fail(backupID, fmt.Sprintf("Create archive staging file: %v", err))

@@ -156,7 +156,7 @@ func runHostIPCheck(_ *config.Config) {
 			}
 			break
 		}
-		delay := bootRetryDelay(attempt)
+		delay := startupRetryDelay(err, attempt)
 		hostIPLog("%s", hostIPRetryLine(err, delay, attempt))
 		time.Sleep(delay)
 	}
@@ -174,6 +174,20 @@ func hostIPRetryLine(err error, delay time.Duration, attempt int) string {
 		return fmt.Sprintf("waiting: %v; checking again in %s (attempt %d)", err, delay, attempt)
 	}
 	return fmt.Sprintf("ERROR: %v — retrying in %s (attempt %d)", err, delay, attempt)
+}
+
+// startupRetryDelay is bootRetryDelay(attempt), at most a minute while a System update, a recovery or a copy holds
+// the platform, or its lifecycle lock is busy for a moment (the update's release holds it). The check is cheap then
+// (a read of the hold), and it is what starts Pi-hole after a boot: an update with no host part leaves Pi-hole to
+// Spine (its boot.autostart is false), so after a power cut in the middle of such an update DNS comes back within a
+// minute of the update's end instead of up to five.
+func startupRetryDelay(err error, attempt int) time.Duration {
+	delay := bootRetryDelay(attempt)
+	waiting := errors.Is(err, systemupdate.ErrCoreLifecycleHeld) || errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+	if waiting && delay > time.Minute {
+		delay = time.Minute
+	}
+	return delay
 }
 
 // bootRetryDelay implements the boot-convergence backoff: quick retries first
@@ -776,33 +790,58 @@ func ensureControlPanelBootRunning(timeout time.Duration) error {
 	return nil
 }
 
-// waitForIncusReady blocks until the Incus daemon answers a cheap instances
-// query, or the budget elapses. The probe exercises the same CLI + unix
-// socket + DB path that every mutation below uses, so a green probe means
-// config/device calls will be answered (not queued behind a starting daemon).
+// waitForIncusReady blocks until the Incus daemon is ready, or the budget
+// elapses. Ready takes two probes: a cheap instances query (the same CLI +
+// unix socket + DB path that every mutation below uses) and the daemon's own
+// readiness (/internal/ready). The daemon answers queries as soon as its setup
+// is done, but it holds every instance change (start, stop, config and device
+// edits) until it has started all boot.autostart instances, which takes longer
+// the more apps a box has; a change sent before that waits in the daemon and
+// runs out its client-side timeout ("pihole did not come up: timed out after
+// 1m0s running incus start youeye-pihole" on a box with three apps).
+// incus.service no longer waits for that readiness itself (it is up once the
+// daemon answers), so this wait does.
 // A poll loop of short probes is deliberately used instead of one long
 // blocking call — a probe against a dead-but-socket-activated daemon fails
 // fast with EOF instead of hanging (which is exactly how `incusd waitready`
 // got stuck for 600s on clone .77).
 func waitForIncusReady(budget time.Duration) error {
+	return waitForIncusReadyEvery(budget, 4*time.Second)
+}
+
+// incusProbe runs one readiness probe; tests replace it.
+var incusProbe = runWithTimeout
+
+func incusReadyOnce() error {
+	out, err := incusProbe(8*time.Second, "incus", "list", "youeye-pihole", "-c", "s", "--format", "csv")
+	if err != nil {
+		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+	}
+	out, err = incusProbe(8*time.Second, "incus", "query", "/internal/ready")
+	if err != nil {
+		return fmt.Errorf("the daemon answers but is still starting its instances (%v: %s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func waitForIncusReadyEvery(budget, interval time.Duration) error {
 	deadline := time.Now().Add(budget)
 	var lastErr error
 	for attempt := 1; ; attempt++ {
-		out, err := runWithTimeout(8*time.Second, "incus", "list", "youeye-pihole", "-c", "s", "--format", "csv")
-		if err == nil {
+		lastErr = incusReadyOnce()
+		if lastErr == nil {
 			if attempt > 1 {
 				hostIPLog("✓ incus ready after %d probes", attempt)
 			}
 			return nil
 		}
-		lastErr = fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
 		if time.Now().After(deadline) {
 			return fmt.Errorf("incus did not become ready within %s (last probe: %v)", budget, lastErr)
 		}
 		if attempt == 1 || attempt%10 == 0 {
 			hostIPLog("waiting for incus to become ready (probe %d: %v)", attempt, lastErr)
 		}
-		time.Sleep(4 * time.Second)
+		time.Sleep(interval)
 	}
 }
 

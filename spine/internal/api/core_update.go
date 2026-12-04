@@ -68,16 +68,36 @@ func coreEvidencePunctuation(word string) string {
 // coreStatusEvidence is the reason shown for one step, or "". A failed step
 // carries the reason it was recorded with. A step left started when the
 // request needs recovery has an unknown outcome; its reason is the error its
-// action's child recorded (for example a strict payload refusal), if any. The
-// evidence of every other step stays private.
+// action's child recorded (for example a strict payload refusal), if any. A
+// finished move-postgres says what became of the system database ("moved …"
+// or "kept PostgreSQL n: why"). The evidence of every other step stays private.
 func coreStatusEvidence(runner systemupdate.CoreSystemdRunner, j systemupdate.CoreJournal, step systemupdate.CoreStep, uncertain bool) string {
 	switch {
 	case step.State == "failed":
 		return coreStepEvidence(step.Evidence)
 	case step.State == "started" && uncertain:
 		return coreStepEvidence(runner.RetainedEvidence(j, step))
+	case step.State == "succeeded" && step.Name == "move-postgres":
+		return coreStepEvidence(step.Evidence)
 	}
 	return ""
+}
+
+// CoreStepEvidence is coreStepEvidence for the nightly System job's record.
+func CoreStepEvidence(evidence string) string { return coreStepEvidence(evidence) }
+
+// CoreStoppedStep names the apply step that stopped a request, the first failed one or, once recovery owns the
+// request or it waits at needs-recovery, the one left started with an uncertain outcome, with its reason cleaned as
+// the status answer shows it.
+// The nightly System job records it as the reason an automatic update did not install.
+func CoreStoppedStep(root string, j systemupdate.CoreJournal) (name, evidence string) {
+	runner := systemupdate.CoreSystemdRunner{Root: root}
+	for _, step := range j.Steps {
+		if step.State == "failed" || (step.State == "started" && (len(j.RecoverySteps) > 0 || j.Phase == "needs-recovery")) {
+			return step.Name, coreStatusEvidence(runner, j, step, true)
+		}
+	}
+	return "", ""
 }
 
 func (s *Server) handleCoreUpdateStatus(w http.ResponseWriter, r *http.Request) {
@@ -157,7 +177,7 @@ func (s *Server) handleCoreUpdateStatus(w http.ResponseWriter, r *http.Request) 
 		complete := m.TransactionComplete(j)
 		out["transaction"] = map[string]any{"request_id": j.RequestID, "manifest_sha256": j.ManifestSHA256,
 			"phase": j.Phase, "restart_required": j.RestartRequired, "activation_requested": j.ActivationRequested, "error": j.Error,
-			"target_version": j.Target.Version, "complete": complete, "steps": steps}
+			"target_version": j.Target.Version, "from_version": j.Previous.Release.Version, "complete": complete, "steps": steps}
 		// Once recovery owns the request, steps lists the recovery graph. The
 		// apply step that stopped the update (failed, or started with an
 		// uncertain outcome) is reported on its own, so a rolled-back update

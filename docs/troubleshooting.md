@@ -23,6 +23,7 @@ down. Sections:
 | `platform` | the five core containers run; `youeye-control`, `youeye-id` and `youeye-ui` services; the saved host IP matches the live one; Caddy admin API; PostgreSQL credentials; bridge token in CP and UI; CP API reachable |
 | `apps` | each installed app's readiness (from the CP, or an Incus scan when the CP is down) |
 | `network` | the site domain resolves to the host IP on the host and in Pi-hole; Pi-hole resolves upstream names |
+| `disk` | the pool `default` is ONLINE without errors; each disk's own health readings ([spine.md](spine.md#disk-care-api-service)) |
 
 `storage`, `backup` and `hardware` report "not implemented". `--fix` only prints a repair plan; it changes nothing.
 
@@ -55,7 +56,9 @@ Setup opens only after `first-deploy/complete` exists.
 - **Firefox searches instead of opening it:** type `http://youeye.local` with the `http://`.
 - **Certificate warning on HTTPS:** expected until the box CA is trusted. Download it from
   `http://<box IP>/api/setup/ca-cert` (the setup pages link it under "Use a secure connection") and add it to the
-  device's trusted roots; Firefox has its own store (Settings → Certificates → Import).
+  device's trusted roots; Firefox has its own store (Settings → Certificates → Import). The same applies later while
+  the box certificate serves a YouEye Names name (`youeye tls fallback`,
+  [The YouEye Names certificate isn't renewing](#the-youeye-names-certificate-isnt-renewing)).
 
 ## The installer screen stays black or garbled
 
@@ -93,6 +96,33 @@ The console shows "Needs attention" and `progress.json` has `"stage": "needs_att
 - To retry after fixing the cause: press **Try again** on the Preparing page, or remove `progress.json` and run
   `systemctl restart youeye-first-deploy`; both start again at attempt 1. Each attempt resumes an interrupted deployment
   rather than starting over.
+
+## The base image of the system containers
+
+The Control Panel, dashboard and AI service containers are created from the local Incus image `youeye-debian-12`,
+which Spine imports from the System image (`/usr/share/youeye/container-base/debian-12/`) after checking it against
+its pin there. `incus image list youeye-debian-12` shows it; its fingerprint must equal `fingerprint` in
+`container-base.json` in that folder, and `incus image show youeye-debian-12` says `cached: false`: Incus deletes
+cached images (with their aliases) once they go unused for `images.remote_cache_expiry`, so Spine keeps only an
+imported copy under the alias. Spine also keeps `images.remote_cache_expiry` at `0` (expiry off;
+`incus config get images.remote_cache_expiry` prints `0`), so the cached images of installed apps stay too; the
+Control Panel's unused-image pruning removes the ones nothing uses. Spine imports it at first deployment and, on a set-up box, in the background after `youeye.service`
+starts (a few tries while Incus starts, then again at the next start). Its log lines in `journalctl -u youeye`:
+
+- `✓ Base image youeye-debian-12 already pinned (…)`: nothing to do.
+- `Base image youeye-debian-12 is <old>; moving it to the pinned …` then `✓ Base image youeye-debian-12 ready`: a
+  System update brought a new build. The old image stays, unaliased, until no container names it.
+- `Image <fingerprint> is a cached download, which Incus expires; importing it again from the System image`: a
+  container created from `images:debian/12` on a day the pinned build was the newest left that build as a cached
+  image under the same fingerprint. Spine deletes the cached copy (containers made from it keep their own) and
+  imports the System image's copy.
+- `Base image: the System image carries no pinned container base in …`: the folder is missing (a System image
+  older than the pin, or a host that is not the appliance). There is no network fallback; the alias keeps what it
+  had, and the containers that exist keep running.
+- `Base image: … has sha256 …, the pin says …`: a file in the System image differs from its pin. Nothing is
+  imported. Reinstall the System image (update or Recovery).
+- `Base image: read local image alias …` or `import the pinned base image …`: Incus refused; the next start tries
+  again.
 
 ## SSH: Permission denied (publickey)
 
@@ -222,7 +252,9 @@ person.
 - "release host refused or rate-limited the request" means HTTP 403 or 429 from the release host. Clients retry
   with backoff. GitHub allows 60 anonymous API requests per hour per IP, which is why boxes read only the channel
   index and release assets.
-- After a reboot, `youeye-core-update.service` continues a retained request by itself (`resume --boot`).
+- After a reboot, `youeye-core-update.service` continues a retained request by itself (`resume --boot`), once the
+  Incus daemon has started every app with autostart (its journal says "waiting for the Incus daemon to finish starting
+  its instances" when that takes more than 30 s).
 - **Ready to restart** (`awaiting-restart`): the update is staged and nothing runs until the owner restarts.
   Settings → System shows the button "Restart and install" with the version (for example "Restart and install
   0.6.19") and, while only preparation ran, Cancel. No step is shown as in progress, and "Resume checks" is not
@@ -300,6 +332,29 @@ person.
   the favicon usually doesn't), and the old Spine then refuses once more at `verify-members` or the checkpoint
   preflight. From `apply-cp` on, the steps run in the new Spine, which no longer refuses it.
 
+## An automatic update did not install, or waits
+
+`youeye updates` shows the settings and what the nightly job last did; Settings → Updates shows the same in words.
+The job's record is `/var/lib/youeye/state/updates/system-auto.json` and its lines in `youeye logs` (`journalctl -u youeye`)
+contain "automatic System update"
+
+| It says | Meaning and what to do |
+|---|---|
+| nothing happens at night | the switch is off, setup is not finished, or the window is read in another zone than you think: check `youeye updates` (window and time zone) and `date` on the box |
+| `owner-request`, `owner-request-awaiting-restart` | an update someone started is unfinished: finish or cancel it in Settings → System (`youeye update core status`); the job goes on the next night |
+| `busy`, `backup` | an app update, container maintenance or a backup or restore was running; it tries again in the same window once that ends |
+| `window-short` | the release restarts the box and less than 30 minutes of the window were left; it installs the next night (or widen the window) |
+| `waiting-restart` | staged; it restarts the box in the next window while 30 minutes are left. Settings → System restarts it now |
+| `admission` | the apps could not be paused for the checkpoint, or the core containers were not up for the member check; nothing ran, and it tries again the next night |
+| "failed" with not enough space | the checkpoint found too little free space for the recovery point; nothing ran. It tries again the next night and says so once: free space (old app backups, unused apps) |
+| "failed", "tries again the next night" | the release could not be downloaded or checked (no connection, a bad download, the update stopped while staging); nothing changed. The job cancels it and tries again the next night, and says so once |
+| `check-failed`, `start-failed` | the channel could not be read or the update could not start; it tries again later. See [Waiting for the channel to catch up](#waiting-for-the-channel-to-catch-up) |
+| `failed-before`, "not tried again" | that release failed or rolled back here before, by itself or when someone installed it by hand (or someone cancelled it); the job waits for a newer one. Install it by hand in Settings → System if you want to try again |
+
+A failed or rolled-back automatic update also sends one notice to admins and opens a Health issue, which closes once
+a later update installs. The notice says whether the release is tried again the next night (nothing changed) or not. The update itself is the same as by hand, so [A System update is stuck or
+failed](#a-system-update-is-stuck-or-failed) applies to it; its request ID starts with `auto-`.
+
 ## Waiting for the channel to catch up
 
 `youeye update core check` answers `"behind": true` with a message such as `channel stable offers 0.6.13; this box
@@ -327,7 +382,7 @@ youeye channel set alpha --repository https://forge.example.org/owner/YouEye
 youeye channel set stable --repository https://github.com/YouEye-Platform/YouEye
 ```
 
-or, as an admin, Settings → System → Change… → Repository. Both read the target's channel index first, and leave
+or, as an admin, Settings → Updates → Change… → Repository. Both read the target's channel index first, and leave
 everything as it was when they refuse ([releases.md](releases.md#the-boxs-channel)):
 
 | Message | Meaning |
@@ -419,6 +474,22 @@ protection); the command prints what to change on the router, or make the box th
 ([youeye-names.md](youeye-names.md#routers-that-block-private-answers)). `ok` while one device still fails: that
 device uses another DNS server (a VPN, private DNS, a setting of its own).
 
+## The YouEye Names certificate isn't renewing
+
+The box renews its YouEye Names certificate from 30 days before it expires. When the YouEye Names service can't be
+reached, the name still resolves and the certificate is served until it expires; the box retries every hour.
+
+1. `youeye tls status`: the certificate's expiry and days left, the last contact with the service, the next check,
+   the last error with its reference, and whether the box certificate is in use.
+2. In the last 24 hours before expiry the box serves its own certificate for the name by itself, and goes back to
+   the Names certificate after the next renewal. To switch earlier: `youeye tls fallback on`; back with
+   `youeye tls fallback off` (Settings → Network has the same button). The stored Names certificate is kept.
+3. While the box certificate is in use, devices that don't trust the box CA show a warning: trust it as in
+   "Certificate warning on HTTPS" ([The setup page does not load](#the-setup-page-does-not-load)), from
+   `http://<box IP>/api/setup/ca-cert`.
+
+Details: [youeye-names.md](youeye-names.md#the-box-certificate).
+
 ## The Control Panel does not answer
 
 `youeye doctor platform` shows which part is down. Restart the service inside its container:
@@ -507,6 +578,29 @@ incus exec youeye-control -- curl -sS -o /dev/null -w '%{http_code} connect %{ti
 
 `401` is the answer of a reachable registry; a connect time above 2 s, or no answer, is the network's.
 
+## An app update says "could not be downloaded"
+
+"Update not started: the new version could not be downloaded. Nothing was changed; the app kept running." The
+Control Panel journal has the reason: "The new version of `<app>` could not be downloaded: …"
+(`image-download-failed`). The update downloads each new image before it stops the app, and this download failed,
+after its retries, or did not finish within 60 minutes. The app runs its old version and no restore point was made;
+a nightly update tries again the next night. The reason after the colon is Incus's: "manifest unknown" (the market
+names an image its registry no longer has: the market's to fix), a name or connect failure (the box does not reach
+the registry; see above), or no space left. Update again once that is fixed. A System container (Caddy, Pi-hole,
+PostgreSQL) says "The new image of `<container>` could not be downloaded" in the same case and keeps running too.
+
+## An app update rollback says "blocks the restore"
+
+"`/var/lib/incus/storage-pools/<pool>/containers/<container>` blocks the restore: `<reason>`", and the app waits
+for recovery (`recovery_required`): an update failed, and its rollback could not put the container back at that
+path. A rebuild that fails can leave the old root file system mounted there; the rollback has Spine unmount it
+(only datasets of the pool's own ZFS pool) and remove the empty directory. Here Spine refused because something else
+is there, or it could not be asked. The reason says what it found and what it did: another file system or a mount
+inside the path is never unmounted, and files are never deleted (a directory that still holds files after the
+pool's own datasets were unmounted is left as it is). Look at what is there (`findmnt -R <path>`, `ls -A <path>`)
+and move away anything you need; a restart of the box clears mounts left behind. Then run
+`youeye app recover <app>`: the rollback runs again from its restore points.
+
 ## An app stays stopped after a reboot
 
 Up to 0.6.13 an app container that did not come back (after a reboot or a crash) could stay stopped for good: the
@@ -556,6 +650,122 @@ incus exec <container> -- cat /proc/1/cmdline | tr '\0' ' '   # what runs as PID
 - **It always times out:** the image's PID 1 ignores the stop signal, typically a shell script that starts the app
   without `exec`, or a bare `sleep`. The app's manifest must be fixed (its `command:`); report it to the market that
   ships it.
+
+## An app update that moves its database to a newer PostgreSQL failed
+
+A new version of an app that runs its own PostgreSQL may move its database to a newer major (the manifest's
+`database.engine_upgrade: dump-restore`); the update's progress then says "Moving the database to PostgreSQL <n>".
+The move dumps the database, starts the new engine on emptied files and loads the dump. Any failure rolls the whole
+update back: the old image and the old files come back from the update's restore point, and the app runs its
+previous version.
+
+- **"Update not possible in place: … changes the app's own database engine without declaring how to move its
+  data"** (`postgres-runtime-change-excluded`): the new version changes the database container's image but does not
+  say how its data moves. Nothing was changed; report it to the market that ships it.
+- **"… can't be moved automatically"** (`database-move-unsupported`): this installation's database does not keep
+  its files (PGDATA) on a data volume of its own, or the new version changes the database's superuser or its PGDATA.
+  The Control Panel's log names which. Nothing was changed.
+- **"… uses the extension …, which the new version's PostgreSQL <n> does not have"** or **"… older than the
+  PostgreSQL <n> the app's database runs"**, then "The update was rolled back: … its database unchanged": the new
+  image was checked before anything was emptied. The market's new version is wrong; report it.
+- **"App storage lacks a verified checkpoint and cleanup reserve"**: the dump and the new database files need about
+  2.2 times what the database volume holds now, plus 64 MB, free in its storage pool, on top of the update's restore
+  points. Free space, then update again.
+- **Anything else** (a row count that differs, a dump that would not load, the new engine keeping its files outside
+  the volume) is in the log: `youeye logs control | grep -e 'app-update' -e 'database'`. The update was rolled back
+  unless the message says the app stays in maintenance; then run `youeye app recover <id>`.
+- **"Failed to open target mountpoint …/var/lib/postgresql/data for detached idmapped mount"** in the container's
+  log: the new image declares a `VOLUME` above the data volume and the container has no `image-volume-*` device
+  there (a Control Panel older than 0.6.22 rebuilt it). `incus config device show <container>` shows it; update the
+  Control Panel, then the app ([app-manifest.md](app-manifest.md#image-volumes-above-a-data-path)).
+- **"The image volumes of <container> could not be read"** when restoring an app backup: neither the backup's copy
+  of the image (its Incus metadata) nor the image's registry said which `VOLUME`s it declares, so the container was
+  not made. Check the box reaches the registry (`youeye logs control | grep oci-deployer` names both reasons), then
+  restore again.
+- **"Reading the new database image failed (exit 127): … postgres: not found"**: the rebuilt container still had
+  the old image's `PATH` (a Control Panel older than 0.6.22). Update the Control Panel, then the app.
+- **"This backup was made with PostgreSQL <n>; the app's database runs PostgreSQL <m>"** when restoring an app
+  backup: the backup was taken after such a move, and the app now runs an older version. Update the app first, then
+  restore the backup.
+
+## The system database did not move to the newer PostgreSQL
+
+From this release the System update moves the system database (`youeye-postgres`) to the newest PostgreSQL major
+when its files are on an older one; the update screen says "Moving the system database to a newer PostgreSQL".
+The first update **to** this release does not move it (the Spine already on the box planned that update); the next
+System update does. Settings → System → Services shows the major on the PostgreSQL row.
+
+- **"The last move did not happen: <reason>"**: the move checked first and changed nothing, or it failed and put
+  the old files back; the update itself went on, and the next System update tries again. The reasons that need
+  you: **"it needs … free on the data disk"** (free space on Data: twice the databases plus 512 MB), **"a program
+  still uses the database"** (it names the program; something outside YouEye kept a connection open), **"the
+  PostgreSQL images could not be downloaded"** (the box could not reach the registry). **"the files of an earlier
+  move (data-<n>) are still on the disk"**: a move was undone by hand or interrupted; check
+  `ls /var/lib/youeye/postgres/` and `cat /var/lib/youeye/postgres/upgrade/*/move.json`, and remove the old folder
+  only when `data/PG_VERSION` holds the major PostgreSQL runs and the box runs well. The full story is in
+  `youeye logs control | grep postgres`.
+- **"the database (…) is too large to move within a System update"** or **"the move was not done 100 minutes after
+  it began"**: a System update gives the move about 100 minutes (its steps may not run longer than 2 hours). A
+  database the move expects to need more than 80 minutes for (5 minutes plus 4 MB a second; about 18 GB) is not
+  moved at all, and a move that is still running at 100 minutes puts the old files back. Both keep PostgreSQL as it
+  is and the update goes on; every System update tries again and says the same until the databases are smaller.
+- **The update rolled back in `move-postgres`** ("interrupted at <stage>", "did not end within 110 minutes", or
+  "putting PostgreSQL <n> back failed too"): the Control Panel stopped in the middle of the move, ran out of time or
+  could not undo it. The update's recovery (`recovery-postgres`) put the old files and image back, then restored
+  the databases as for any failed update.
+- **`recovery-postgres` failed itself** (the update stays in `needs-recovery` and the panel shows "This step
+  failed: Putting the system database back" with its reason, which names the stage): a recovery step that ended
+  failed or unknown is never run a second time; `youeye update core recover --request <id>` only reads its result
+  again. The update keeps its hold: the apps that use the system database stay stopped and no other System update
+  starts. Put PostgreSQL back by hand as below while `data-<old major>` exists, check that it answers, then send a
+  diagnostics report (`youeye support report`): ending that update needs a person who can repair its journal.
+- **"Previous PostgreSQL <n> files kept until <date>"**: the move worked; the old files (`data-<n>`) and the dumps
+  stay 14 days as a way back and are then removed by themselves.
+- **An older System on the box after the move** (a release from before the move was put back by hand, or by an
+  older Recovery) that rebuilds `youeye-postgres` builds it on PostgreSQL 17. PostgreSQL 17 cannot start on files made
+  by 18 and does not change them: the system database, and with it
+  the Control Panel and the apps that use it, stay down until the current System runs again, which rebuilds it on
+  the major of its files. No data is lost.
+- **"This backup was made with PostgreSQL <n>; this box runs <m>"** when restoring a backup: the backup comes from
+  a box (or a time) after the move, and this box has not moved yet. Run a System update, then restore it.
+
+### Going back to the previous PostgreSQL by hand
+
+Only while `/var/lib/youeye/postgres/data-<old major>` exists (14 days after the move) and only when no System
+update runs (`youeye update core status`), or when `recovery-postgres` failed. Everything written to the database
+since the move is lost: `data-<old major>` holds the files as they were when the move stopped PostgreSQL. The
+previous image is not on the box any more (unused images are removed within a day), so it is downloaded again; its
+reference is `from.image` in the move's record. As root on the box (PostgreSQL 17 shown):
+
+```sh
+# The record of the move that changed something (one record per System update; the others say "kept").
+rec=$(for f in /var/lib/youeye/postgres/upgrade/*/move.json; do
+  jq -e '.from and .state != "kept" and .state != "rolled-back"' "$f" >/dev/null && echo "$f"; done)
+jq '{state, stage, from}' "$rec"
+incus stop youeye-postgres
+cd /var/lib/youeye/postgres && mv data data-18 && mv data-17 data
+incus image copy "docker:$(jq -r '.from.image | sub("^docker.io/"; "")' "$rec")" local: --alias youeye-postgres-old
+incus rebuild youeye-postgres-old youeye-postgres --force
+incus image alias delete youeye-postgres-old
+# The config and devices from before the move (its environment, its version label); the move's extra devices go.
+jq -r '.instance.config | to_entries[] | "\(.key)=\(.value)"' "$rec" | xargs -d '\n' incus config set youeye-postgres
+for d in $(incus config device list youeye-postgres); do
+  jq -e --arg d "$d" '.instance.devices | has($d)' "$rec" >/dev/null || incus config device remove youeye-postgres "$d"
+done
+incus start youeye-postgres
+incus exec youeye-postgres -- cat /var/lib/postgresql/data/PG_VERSION   # 17
+youeye status                                                           # PostgreSQL running (v17.10)
+# Close the move's record as the update's recovery does: its dumps then go at the next cleanup pass.
+now=$(date -u +%FT%TZ)
+jq --arg now "$now" '.state = "rolled-back" | .stage = "done" | .reason = "PostgreSQL 17 was put back by hand"
+  | .updated_at = $now | .finished_at = $now' "$rec" > "$rec.new" && mv "$rec.new" "$rec"
+```
+
+`data-18` (the moved files) stays on Data until you remove it: nothing removes it by itself. While any `data-<n>`
+folder is there, every System update keeps PostgreSQL 17 and Settings says "The last move did not happen: the files
+of an earlier move (data-18) are still on the disk". When the box runs well on 17, remove it
+(`rm -rf /var/lib/youeye/postgres/data-18`); the next System update then moves the database again, and keeps the
+new `data-17` for its own 14 days.
 
 ## "did not stop cleanly … forcing it" in the log
 
@@ -684,6 +894,31 @@ HTTP check fails or it has none. To count: `timeout 60 incus monitor --type=logg
 GetInstanceUsage`. Incus's `Failed to unmount instance … In use` warnings come from every `incus exec` that records
 its output (the Control Panel's execs); they are harmless.
 
+## Disk use after updates
+
+Every update used to leave files behind for ever: a System update folder on Data (about 590 MB each, under
+`/var/lib/youeye/system-update/`), a boot backup (about 70 MB, `/var/lib/youeye-state/system-update/boot/`) and a
+Spine binary (about 15 MB, `/var/lib/youeye-state/spine/`) on the 4 GB State partition, and the old app image in
+Incus after every app update or removal (a few hundred MB each). Since 0.6.22 they are removed once nothing can read
+them again: the System update pruning removes the update folders other than the current one, the boot backups
+Recovery does not read and the Spine binaries the selection does not name (after every System update, 15 minutes
+after Spine starts and daily); the Control Panel deletes app images no container, kept-data copy or snapshot uses (a
+minute after an app update or removal, 15 minutes after it starts and daily). Rules:
+[core-release-contract.md](core-release-contract.md#checkpoint-and-recovery) ("Old checkpoints") and
+[app-update-transactions.md](app-update-transactions.md#phases) ("Unused images").
+
+To look and to run it now:
+
+```sh
+df -h /var/lib/youeye /var/lib/youeye-state
+ls /var/lib/youeye/system-update /var/lib/youeye-state/spine
+find /var/lib/youeye-state/system-update/boot -maxdepth 2
+youeye update core prune        # JSON: system_update_folders, boot_backups, spine_binaries, left
+incus image list -f csv -c lfu  # alias, fingerprint, uploaded; an image with no alias that no container uses goes
+```
+
+Nothing is removed while a System update or an app operation runs; `left` (or a later run) says what waits.
+
 ## A connection says "Connected, but setup failed"
 
 Two apps are connected, but the connect file that sets them up for each other failed (for example Radarr → Prowlarr
@@ -715,10 +950,74 @@ Scoped proxy hostname of connection <from>-to-<to> differs from the installed ta
 changed under an existing connection. A connection whose stored row only differs (drift) is repaired quietly.
 
 
+## A disk or storage warning in Settings → System
+
+Settings → System → This machine shows the disk's health; the Health issues `host.disk.health.<disk>` and
+`host.pool.state` say the same ([spine.md](spine.md#disk-care-api-service) has the levels).
+
+```sh
+youeye storage health          # the pool, its last scrub and TRIM, each disk's readings
+zpool status -v default        # which files are damaged, per-disk error counts
+youeye storage care            # whether a scrub or TRIM is due, and what holds it
+```
+
+- **First, a backup.** A disk that "needs attention" can still work for months; one that is "failing" may not last
+  the day. Make sure the latest backup is recent (Settings → Backup), or make one now.
+- **"The last full check repaired damaged data"** (warning): ZFS found blocks whose checksum did not match and
+  rewrote them from a good copy. Once can be a cosmic-ray event or a power loss; repeated repairs, or growing read
+  and write errors, mean the disk or its cable is going. The warning clears after the next clean monthly check
+  (`youeye storage care --now` runs it now if a scrub is due).
+- **Read, write or checksum errors** (error): they count since the pool was imported. Check the cable and the
+  disk's own readings; when the cause is fixed, `zpool clear default` resets the counters and the issue resolves at
+  the next hourly read.
+- **Permanent data errors** (error): `zpool status -v default` lists the damaged files. Restore those apps from a
+  backup; the counter stays until a later scrub no longer finds them.
+- **The pool is not ONLINE** (critical): a disk is missing or failing. App installs and system-container updates
+  wait while this issue is open (as for a full disk); the owner can ignore it in Health to go on.
+- **A disk is worn, out of spares or failing** (warning to critical): replace it. Move the box to a new disk with a
+  backup and a restore onto a fresh install ([control-panel.md](control-panel.md#backups)).
+- **"Not readable on this disk"**: the disk does not pass its health readings through (a virtual disk, most USB
+  enclosures). Nothing is wrong; the monthly scrub still finds damaged data. When the card says the disk answered
+  the read with an error (`read-failed` in `youeye storage health`), the disk itself refused it: if it stays, keep
+  the backup recent and watch the pool's errors, a failing disk can do this.
+
 ## A restore failed
 
 `/var/lib/youeye/backups/.restore-status/<operationId>.json` holds the result of a platform restore; the Control
 Panel's log (`youeye logs control`) has the details.
+
+- **"Restore of `<app>` refused, nothing was changed: … is open in Health. Fix it, or ignore it in Health, then
+  restore again."** (for a server restore: "Restore refused, nothing on the server was changed: … is open in
+  Health, and this restore reinstalls `<app>`. …"; a restore of the core alone is not refused): an open critical Health issue (a full system
+  disk, a degraded pool, a failing disk, or one of that app's own) would refuse the app's reinstall, so the restore
+  stops before it removes anything. The app runs as before. Fix the issue, or ignore it in Health when the restore
+  must go on, and restore again. Before this release the restore removed the app first, its reinstall was refused,
+  and its rollback was refused the same way: the app was gone.
+- **"Restore failed (…); `<app>` is back from its state before the restore, but … failed: …"**: the rollback
+  reinstalled the app from its state before the restore, and a later step of it (its health check, its setup or
+  its connections) failed. The app is installed and is not removed again. Look at it (`youeye app info <app>`,
+  its logs): an app that is still starting is usually fine a few minutes later. Its state from before the restore is
+  also kept, in the archive the message names under `/var/lib/youeye/backups/.rollback`; restore it again from a
+  backup when the app is not right.
+- **"Restore failed (…); rollback also failed (…). `<app>` is installed as the restore left it"**: the restore
+  installed the backup's app, a later step failed, and putting back the earlier state failed twice before it
+  removed anything. The app stays as the restore made it; look at it as above. Its state from before the restore
+  is kept in the archive the message names.
+- **"Restore failed and the previous server state was recovered: …. Some apps are back from their state before
+  the restore, but not checked: …"**: a server restore's rollback put the box back, and the apps it names were
+  installed again but a later step of theirs (usually the health check) failed. They stay installed; look at each
+  (`youeye app info <app>`). The state from before the restore is kept as the recovery point the message names.
+- **"`<app>` is not installed: its restore and the way back both failed"** (an error in Health,
+  `app.<app>.restore-failed`): the restore failed after the app was removed, and both attempts to put it back
+  failed. Its state from before the restore is kept in the archive the issue names
+  (`/var/lib/youeye/backups/.rollback/…`). Fix what the message names (often an open critical issue or a full disk),
+  then restore the app from a recovery point in Settings → Backup, or install it again; either resolves the issue.
+  After a server restore whose rollback failed, the same issue names each app the rollback could not put back;
+  the state from before the restore is the recovery point the restore's message names.
+- **A restore of a large app (Immich) failed at its health check and was rolled back** (before this release:
+  "Restored app … did not pass its health check", a few seconds after the start): the restore waited 3 s for an app
+  that needs minutes on a small box. The restore now waits for each container with the app's own health-check
+  time.
 
 - **"Restore refused, nothing on the server was changed: …"**: the restore stopped at a check. The usual reasons:
   the backup was made by a newer release (update the box first), or "Retained `<app>` requires a matching core
@@ -778,6 +1077,17 @@ Panel's log (`youeye logs control`) has the details.
   `reconcile` answers 409 and removal fails with "App credential publication requires reconciliation" (a restore
   before 0.6.13: the dashboard kept the backup's credential for an app that had been removed since). On 0.6.13,
   `youeye app remove <id>` works for such an app; then install it again.
+
+## A scheduled backup left an app out
+
+Settings → Backup shows "`<app>` was not backed up: its update had not finished. It is tried again once that update
+has ended." (or "its update was still running"): the night's set was made without that app, because its update was unfinished (it waits for
+`youeye app recover <app>`) or still running after the set's hour of waiting. The other apps and the core are in the
+set. The app keeps its last backup time, so it stays due: the scheduler tries it again an hour later at the soonest,
+once its update no longer holds it, and the message goes once a set holds it. An update that waits for recovery
+holds it until it is finished: run `youeye app recover <app>`; the app is backed up at the next check after that. Before this
+release the scheduler recorded the night's run for every app it asked for, so an app left out waited for its next
+day or week and nothing said so.
 
 ## One app's record is damaged
 

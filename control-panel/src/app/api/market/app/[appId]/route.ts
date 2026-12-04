@@ -9,17 +9,24 @@
  * - `installed`: for an installed app, where it takes its updates from as its install recorded it (source id, name,
  *   market address, version, `updateBlocked`), kept apart from `app`, which may be another market's variant. Null
  *   when the app is not installed.
+ * - `worksWith`: the apps of the box's markets it connects to and that connect to it, each with its state here
+ *   (`MarketAppPeer`; which connections are made only for an admin); `packs`: the bundles it is a member of whose other members this box does not all have
+ *   (`MarketAppPack`). Both from lib/market/app-peers.ts; empty when they cannot be worked out.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { fetchManifestFromSource, fetchAvailableApps } from '@/lib/market/catalog';
+import { fetchManifestFromSource, fetchAvailableApps, fetchBundles } from '@/lib/market/catalog';
+import { appPacks, appPeers, withPeerState, type MadeConnection } from '@/lib/market/app-peers';
+import { loadBridges } from '@/lib/bridges/store';
+import { suggestionForPair } from '@/lib/bridges/suggestions';
+import { getSession } from '@/lib/auth/session';
 import { directMarketAppToMarketApp, getDirectMarketApp, listDirectMarketAppViews } from '@/lib/market/direct-apps';
 import { getInstalledApp } from '@/lib/market/installed-apps';
 import { marketSourceView } from '@/lib/market/market-store';
-import { readInstallMetadata } from '@/lib/market/metadata';
+import { listReadableInstalledApps, readInstallMetadata } from '@/lib/market/metadata';
 import { getConfiguredMarketSources, OFFICIAL_MARKET_NAME, OFFICIAL_MARKET_SOURCE_ID } from '@/lib/market/source';
 import { recordedCatalogSourceIds } from '@/lib/market/update-routing';
-import type { MarketApp, MarketAppInstalledSource, MarketAppVariant } from '@/lib/market/types';
+import type { MarketApp, MarketAppInstalledSource, MarketAppPack, MarketAppPeer, MarketAppVariant } from '@/lib/market/types';
 
 export const dynamic = 'force-dynamic';
 
@@ -63,6 +70,45 @@ async function installedSource(appId: string): Promise<MarketAppInstalledSource 
   };
 }
 
+/**
+ * What the app works with and the bundles that add to it, with their state on this box. Which connections are made,
+ * and which Connect may make (from the installed manifests, `suggestionForPair`), only for an admin: anyone else sees
+ * an installed peer as installed. A list that cannot be read leaves both empty: the page then shows neither section,
+ * never a wrong state.
+ */
+async function peersAndPacks(app: MarketApp, listing: MarketApp[]): Promise<{ worksWith: MarketAppPeer[]; packs: MarketAppPack[] }> {
+  try {
+    const [installedApps, bridges, bundles, admin] = await Promise.all([
+      listReadableInstalledApps(), loadBridges(), fetchBundles(), getSession().then((session) => session?.isAdmin === true, () => false),
+    ]);
+    const installed = new Set(installedApps.map((meta) => meta.appId));
+    // A made connection, with the reason its connect file failed when it last ran (Settings shows the same).
+    const made = (from: string, to: string): MadeConnection | undefined => {
+      const bridge = admin ? bridges.find((b) => b.from === from && b.to === to) : undefined;
+      if (!bridge) return undefined;
+      const failed = bridge.active && bridge.lastWiring?.state === 'failed';
+      return { bridgeId: bridge.id, ...(failed ? { setupFailed: { reason: bridge.lastWiring?.reason ?? '' } } : {}) };
+    };
+    const peers = appPeers(app, listing);
+    // The connections Connect may make: both apps installed, not made, and declared by what is installed.
+    const connectable = new Set<string>();
+    if (admin && installed.has(app.id)) {
+      for (const { from, to } of peers.flatMap((peer) => peer.connections)) {
+        if (installed.has(from) && installed.has(to) && !made(from, to) && await suggestionForPair(from, to)) {
+          connectable.add(`${from}>${to}`);
+        }
+      }
+    }
+    return {
+      worksWith: withPeerState(app.id, peers, installed, made, (from, to) => connectable.has(`${from}>${to}`)),
+      packs: appPacks(app.id, bundles, installed),
+    };
+  } catch (error) {
+    console.warn(`[market] ${app.id}: what it works with could not be read`, error);
+    return { worksWith: [], packs: [] };
+  }
+}
+
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ appId: string }> }
@@ -100,7 +146,7 @@ export async function GET(
       .filter((variant): variant is MarketAppVariant => variant !== null);
 
     if (app) {
-      return NextResponse.json({ app, variants, installed });
+      return NextResponse.json({ app, variants, installed, ...await peersAndPacks(app, allApps) });
     }
 
     // Not listed (its market could not be read just now): the manifest from the named source, with the real reason
@@ -134,6 +180,8 @@ export async function GET(
       },
       variants,
       installed,
+      worksWith: [],
+      packs: [],
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

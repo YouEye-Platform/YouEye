@@ -165,8 +165,13 @@ export async function deleteOwnedInstance(name: string, owner: InstanceOwner | u
     await waitFor(await incusRequest('PUT', `/1.0/instances/${encodeURIComponent(name)}/state`, {
       action: 'stop', force: true, timeout: 30,
     }) as InstanceRead & { operation?: string }, `Stopping ${name}`);
-  } catch {
-    console.warn(`[market] Could not confirm stop for ${name}; delete verification decides the result`);
+  } catch (error) {
+    // Usually the instance was already stopped (the removal quiesced it first): nothing to say then. Anything else
+    // is a note, not a failure: the delete below goes ahead and its read-back decides.
+    const reason = error instanceof Error ? error.message : String(error);
+    if (!/already stopped|not running/i.test(reason)) {
+      console.info(`[market] ${name}: stop before delete not confirmed (${reason}); deleting it anyway`);
+    }
   }
   // The delete's own outcome decides, bounded: a failed attempt (say Incus was finishing an exec in the
   // stopping container) is tried again; the volumes are deleted only after this reports the instance gone.

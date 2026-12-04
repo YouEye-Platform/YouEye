@@ -2,7 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { listInstalledApps } from '@/lib/market/metadata';
+import type { InstallMetadata } from '@/lib/market/types';
 import { backupApp } from './app-backup';
 import { backupCore } from './core-backup';
 import { SpineAPIError, SpineTransportError, spineClient } from '@/lib/spine/client';
@@ -27,6 +29,12 @@ export interface BackupSetRecord {
 	/** Installed apps this set does not contain, with the reason (an unfinished update). A full restore from this set
 	 * refuses while they are installed, so it never removes them. */
 	skippedApps?: Array<{ appId: string; reason: string }>;
+	/** The shared folders the set holds (`youeye/shared/<group>/`). Always written from the release that made them an
+	 * entry of their own (empty when the choice is off or for a pre-restore backup); absent on an older set, whose app
+	 * archives each held the shared folders their app mounts. */
+	sharedFolders?: string[];
+	/** Shared folders left out of the set although the choice is on, with the reason (no room on Data). */
+	skippedSharedFolders?: Array<{ name: string; reason: string }>;
 	mediaId?: string;
 	reason?: 'manual' | 'scheduled' | 'pre-restore';
   sizeBytes?: number;
@@ -156,7 +164,29 @@ async function acquireOperationLock(directory = BACKUP_ROOT) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   // A kernel lease, released automatically on process loss.
   const lock = AppUpdateExecutorLock.acquire(path.join(directory, '.operation.flock'));
-  return async () => { lock.release(); };
+  const held = operationsHeld();
+  held.count += 1;
+  let released = false;
+  return async () => {
+    if (released) return;
+    released = true;
+    held.count = Math.max(0, held.count - 1);
+    lock.release();
+  };
+}
+
+/** How many backup sets or restores this process runs now (shared by every bundled copy of this module). */
+function operationsHeld(): { count: number } {
+  const registry = globalThis as typeof globalThis & { [key: symbol]: { count: number } | undefined };
+  return registry[Symbol.for('youeye.backup-operations-held')] ??= { count: 0 };
+}
+
+/**
+ * Whether a backup set or a restore runs now. Only this process takes the backup operation lock, so the count is
+ * read without touching the lock (taking it to look would make a backup starting at that moment fail as busy).
+ */
+export function isBackupOrRestoreRunning(): boolean {
+  return operationsHeld().count > 0;
 }
 
 /** The body of Spine's `POST /api/backup/repository/store` (contract: `contracts/spine-cp/backup-store-request.json`). */
@@ -172,6 +202,8 @@ export function backupStoreRequest(record: BackupSetRecord, mediaId: string, pas
 		reason: record.reason ?? 'manual',
 		// Spine (same build) stores the whole identity, release keys included.
 		source: record.source,
+		// Always sent, so the catalog tells this set from one made before shared folders had their own entry.
+		shared_folders: record.sharedFolders ?? [],
 	};
 }
 
@@ -183,22 +215,33 @@ type BackupStoreRequest = ReturnType<typeof backupStoreRequest>;
 
 /**
  * Store a backup set through Spine. Spine normally ships with this Control
- * Panel, but after booting the other slot from the boot menu a 0.6.11 Spine
- * can run beside it: it refuses the release keys with 400 "invalid repository
- * store request" (its strict decoder does not name the field). Then the
- * request is sent once more with only the fields it knows.
+ * Panel, but after booting the other slot from the boot menu an older Spine
+ * can run beside it, and it refuses fields it does not know with 400 "invalid
+ * repository store request" (its strict decoder does not name the field). Then
+ * the request is sent again with fewer fields: first without `shared_folders`
+ * (a Spine before shared folders had their own entry), then also with only the
+ * source fields a 0.6.11 Spine knows. The catalog of such a Spine says nothing
+ * of shared folders, so the set reads as made before them.
  */
 export async function storeBackupSet(request: BackupStoreRequest,
   store: (request: BackupStoreRequest) => Promise<unknown> = body => spineClient.storeBackupSet(body)): Promise<void> {
-  try {
-    await store(request);
-  } catch (error) {
-    const refusedShape = error instanceof SpineAPIError && error.statusCode === 400
-      && /invalid repository store request|unknown field/i.test(error.message);
-    const source = request.source as unknown as Record<string, unknown>;
-    if (!refusedShape || !Object.keys(source).some(field => !(OLD_SOURCE_FIELDS as readonly string[]).includes(field))) throw error;
-    const older = Object.fromEntries(OLD_SOURCE_FIELDS.filter(field => source[field] !== undefined).map(field => [field, source[field]]));
-    await store({ ...request, source: older as unknown as BackupSourceIdentity });
+  const source = request.source as unknown as Record<string, unknown>;
+  const olderSource = Object.fromEntries(OLD_SOURCE_FIELDS.filter(field => source[field] !== undefined).map(field => [field, source[field]]));
+  const { shared_folders: _sharedFolders, ...withoutShared } = request;
+  const attempts: BackupStoreRequest[] = [request];
+  if ('shared_folders' in request) attempts.push(withoutShared as BackupStoreRequest);
+  if (Object.keys(source).some(field => !(OLD_SOURCE_FIELDS as readonly string[]).includes(field))) {
+    attempts.push({ ...withoutShared, source: olderSource as unknown as BackupSourceIdentity } as BackupStoreRequest);
+  }
+  for (const [index, attempt] of attempts.entries()) {
+    try {
+      await store(attempt);
+      return;
+    } catch (error) {
+      const refusedShape = error instanceof SpineAPIError && error.statusCode === 400
+        && /invalid repository store request|unknown field/i.test(error.message);
+      if (!refusedShape || index === attempts.length - 1) throw error;
+    }
   }
 }
 
@@ -286,10 +329,114 @@ async function storedSetApps(id: string): Promise<readonly string[] | null> {
     return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? null : UNREADABLE_SET;
   }
   try {
-    const record = JSON.parse(raw) as { status?: unknown; apps?: unknown };
+    const record = JSON.parse(raw) as { status?: unknown; apps?: unknown; sharedFolders?: unknown };
     if (record.status !== 'completed') return null;
-    return Array.isArray(record.apps) ? record.apps.filter((app): app is string => typeof app === 'string') : [];
+    return setHoldings(record);
   } catch { return null; }
+}
+
+/** What a set holds besides the core: its apps, and its shared folders as `shared:<group>`. */
+function setHoldings(record: { apps?: unknown; sharedFolders?: unknown }): string[] {
+  const names = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+  return [...names(record.apps), ...names(record.sharedFolders).map(sharedHolding)];
+}
+
+function sharedHolding(group: string): string {
+  return `shared:${group}`;
+}
+
+/** The shared folders on the box now; null when Incus can't say. */
+async function listSharedFolderGroups(): Promise<string[] | null> {
+  try {
+    const { listSharedFolderVolumes } = await import('@/lib/market/storage');
+    return (await listSharedFolderVolumes()).map(folder => folder.group);
+  } catch { return null; }
+}
+
+/**
+ * After the apps: one copy of each shared folder on the box, when the owner backs them up (Settings → Backup →
+ * Shared folders). A pre-restore backup never holds them: it puts back only the apps a restore replaces. A folder
+ * Data has no room to copy is left out with its reason, and the set still completes. `sharedFolders` is always
+ * written, so the shared-folder rule tells this set from one made before (shared-folder-choice.ts).
+ */
+const UNFINISHED_UPDATE = 'unfinished app update (run youeye app recover)';
+/** How long one backup set waits in all for app updates that hold what it backs up, before it leaves those out. */
+const APP_UPDATE_WAIT_MS = 60 * 60 * 1000;
+const APP_UPDATE_POLL_MS = 5000;
+
+/** Archive steps that wait for the app updates running now instead of failing the set on their lock. */
+interface UpdateWaiter {
+  /** Runs `step` (an archive holding `appIds`) once: false when it could not start because one of them is updating. */
+  tryOnce(appIds: string[], step: () => Promise<void>): Promise<boolean>;
+  /** Runs `step` once no update of `appIds` runs; 'still-running' when the set's wait ran out first. */
+  after<T>(appIds: string[], step: () => T | Promise<T>): Promise<T | 'still-running'>;
+}
+
+function updateWaiter(isRunning: (appId: string) => boolean): UpdateWaiter {
+  let deadline: number | undefined;
+  const running = (appIds: string[]) => appIds.some(isRunning);
+  // The archive's lock stayed busy through its retries and an update holds one of its apps: it never started.
+  const heldByUpdate = (error: unknown, appIds: string[]) =>
+    error instanceof Error && error.name === 'BackupAdmissionBusyError' && running(appIds);
+  return {
+    async tryOnce(appIds, step) {
+      try { await step(); return true; } catch (error) {
+        if (heldByUpdate(error, appIds)) return false;
+        throw error;
+      }
+    },
+    async after(appIds, step) {
+      for (;;) {
+        while (running(appIds)) {
+          deadline ??= Date.now() + APP_UPDATE_WAIT_MS;
+          if (Date.now() >= deadline) return 'still-running';
+          await sleep(APP_UPDATE_POLL_MS);
+        }
+        // Another update can take the app between the look and the lock: that one is waited for too.
+        try { return await step(); } catch (error) {
+          if (!heldByUpdate(error, appIds)) throw error;
+        }
+      }
+    },
+  };
+}
+
+async function backupSharedFolders(
+  record: BackupSetRecord,
+  root: string,
+  installed: InstallMetadata[],
+  keys: { passphrase?: string; useStoredPassphrase: boolean; source: BackupSourceIdentity },
+  emit: BackupEventCallback,
+  updates: UpdateWaiter,
+): Promise<void> {
+  record.sharedFolders = [];
+  if (record.reason === 'pre-restore') return;
+  const config = await spineClient.getBackupConfig().catch(() => null);
+  if (config?.sharedFolders !== true) return;
+  const { listSharedFolderVolumes } = await import('@/lib/market/storage');
+  const { backupSharedFolder, sharedFolderApps, sharedFolderSpaceShortfall } = await import('./shared-backup');
+  const folders = await listSharedFolderVolumes();
+  const skip = (name: string, reason: string) => {
+    (record.skippedSharedFolders ??= []).push({ name, reason });
+    emit({ step: 0, totalSteps: 1, status: 'progress', stage: `shared-${name}`, message: `Skipping the shared folder ${name}: ${reason}` });
+  };
+  for (const folder of folders) {
+    if (folders.filter(other => other.group === folder.group).length > 1) {
+      if (!record.skippedSharedFolders?.some(entry => entry.name === folder.group)) skip(folder.group, 'it is on more than one storage location');
+      continue;
+    }
+    const shortfall = await sharedFolderSpaceShortfall(folder);
+    if (shortfall) { skip(folder.group, shortfall); continue; }
+    emit({ step: 0, totalSteps: 1, status: 'progress', stage: `shared-${folder.group}`, message: `Backing up the shared folder ${folder.group}` });
+    // The copy holds every app that mounts the folder: an update running on one of them is waited for.
+    const encryption = await updates.after(sharedFolderApps(folder.group, installed), () => backupSharedFolder({
+      folder, installed, targetPath: root, passphrase: keys.passphrase,
+      useStoredPassphrase: keys.useStoredPassphrase, sourceIdentity: keys.source }, emit));
+    if (encryption === 'still-running') { skip(folder.group, 'an app that uses it was still being updated'); continue; }
+    if (!sameEncryption(record.encryption, encryption)) throw new Error('Spine changed the backup encryption within one backup set.');
+    record.sharedFolders.push(folder.group);
+    await writeRecord(root, record);
+  }
 }
 
 function coversApps(apps: readonly string[], held: readonly string[]): boolean {
@@ -305,15 +452,18 @@ function coversApps(apps: readonly string[], held: readonly string[]): boolean {
  * its apps. A set of fewer apps (a scheduled backup takes the apps that are due, a manual one a selection, and an
  * app with an unfinished update is skipped) deleted a kept full set and with it the only complete copy of the apps
  * it left out. An app that is not installed any more (`installed`) does not count: no later set can hold it, and
- * the set would stay on Data for ever.
+ * the set would stay on Data for ever. A shared folder the set holds counts like an app, while it is on the box.
  */
-async function removeSupersededStoringSets(newId: string, apps: readonly string[], installed: readonly string[]): Promise<void> {
+async function removeSupersededStoringSets(newId: string, apps: readonly string[], installed: readonly string[],
+  sharedUnknown = false): Promise<void> {
   let names: string[];
   try { names = await readdir(SETS_ROOT); } catch { return; }
+  // A shared folder counts while it is on the box (or when that can't be read: kept rather than lost).
+  const present = (item: string) => installed.includes(item) || (sharedUnknown && item.startsWith('shared:'));
   for (const id of abandonedStoringSets(names)) {
     if (id === newId) continue;
     const held = await storedSetApps(id);
-    if (held === null || coversApps(apps, held === UNREADABLE_SET ? held : held.filter(app => installed.includes(app)))) await removeLocalCopy(id);
+    if (held === null || coversApps(apps, held === UNREADABLE_SET ? held : held.filter(present))) await removeLocalCopy(id);
   }
 }
 
@@ -346,8 +496,25 @@ export async function createPlatformBackup(input: unknown | CreatePlatformBackup
   await writeRecord(root, record);
   let storing = false;
   try {
-    emit({ step: 0, totalSteps: 1, status: 'progress', stage: 'core', message: 'Backing up server configuration and accounts', progress: 1 });
-		record.encryption = await backupCore({ targetPath: root, passphrase, useStoredPassphrase, sourceIdentity: source }, emit);
+		// An app update holds its app from the start for as long as it runs (minutes: the new images are downloaded
+		// first, an automatic update at night included). The core archive holds every installed app, so it starts once
+		// no update runs; an app's own archive waits the same way, after the other apps.
+		const { isAppUpdateReserved, isAppUpdateRunning } = await import('@/lib/market/update-admission');
+		const updates = updateWaiter(isAppUpdateRunning);
+		const everyApp = (await listInstalledApps()).map(app => app.appId);
+		const updating = everyApp.filter(isAppUpdateRunning);
+		if (updating.length) {
+			emit({ step: 0, totalSteps: 1, status: 'progress', stage: 'core',
+				message: `Waiting for the update of ${updating.join(', ')} to end before backing up`, progress: 1 });
+		}
+		const core = await updates.after(everyApp, () => {
+			emit({ step: 0, totalSteps: 1, status: 'progress', stage: 'core', message: 'Backing up server configuration and accounts', progress: 1 });
+			return backupCore({ targetPath: root, passphrase, useStoredPassphrase, sourceIdentity: source }, emit);
+		});
+		if (core === 'still-running') {
+			throw new Error(`The update of ${everyApp.filter(isAppUpdateRunning).join(', ')} was still running after an hour of waiting, so the backup did not start.`);
+		}
+		record.encryption = core;
 
 		const installedApps = await listInstalledApps();
 		const installedByID = new Map(installedApps.map(app => [app.appId, app]));
@@ -357,10 +524,9 @@ export async function createPlatformBackup(input: unknown | CreatePlatformBackup
 		}
 		// An app whose update is unfinished can't be backed up (its lock refuses until recovery); skip it, say so, and
 		// keep backing up the rest instead of failing the whole set.
-		const { isAppUpdateReserved } = await import('@/lib/market/update-admission');
 		const skipped = selectedIDs.filter(appID => isAppUpdateReserved(appID));
 		if (skipped.length) {
-			record.skippedApps = skipped.map(appId => ({ appId, reason: 'unfinished app update (run youeye app recover)' }));
+			record.skippedApps = skipped.map(appId => ({ appId, reason: UNFINISHED_UPDATE }));
 			emit({ step: 0, totalSteps: 1, status: 'progress', stage: 'core',
 				message: `Skipping ${skipped.join(', ')}: an app update is unfinished`, progress: 1 });
 		}
@@ -368,19 +534,43 @@ export async function createPlatformBackup(input: unknown | CreatePlatformBackup
 		record.appCount = apps.length;
 		record.apps = apps.map(app => app.appId);
 		await writeRecord(root, record);
-    for (let index = 0; index < apps.length; index++) {
-      const app = apps[index];
-      emit({
-        step: index + 1,
-        totalSteps: apps.length + 1,
-        status: 'progress',
-        stage: `app-${app.appId}`,
-        message: `Backing up ${app.appId}`,
-        progress: Math.round(((index + 1) / (apps.length + 1)) * 100),
-      });
-			const encryption = await backupApp({ appId: app.appId, targetPath: root, passphrase, useStoredPassphrase, sourceIdentity: source }, emit);
+		let archived = 0;
+		const archive = async (appId: string) => {
+			emit({
+				step: archived + 1,
+				totalSteps: apps.length + 1,
+				status: 'progress',
+				stage: `app-${appId}`,
+				message: `Backing up ${appId}`,
+				progress: Math.round(((archived + 1) / (apps.length + 1)) * 100),
+			});
+			const encryption = await backupApp({ appId, targetPath: root, passphrase, useStoredPassphrase, sourceIdentity: source }, emit);
 			if (!sameEncryption(record.encryption, encryption)) throw new Error('Spine changed the backup encryption within one backup set.');
+			archived++;
+		};
+		// An app whose update started after the core archive (the owner's) is backed up after the others, once it ended.
+		const later: string[] = [];
+		for (const app of apps) {
+			if (isAppUpdateRunning(app.appId) || !await updates.tryOnce([app.appId], () => archive(app.appId))) later.push(app.appId);
 		}
+		for (const appId of later) {
+			emit({ step: archived + 1, totalSteps: apps.length + 1, status: 'progress', stage: `app-${appId}`,
+				message: `Waiting for the update of ${appId} to end before backing it up`, progress: Math.round(((archived + 1) / (apps.length + 1)) * 100) });
+			const done = await updates.after([appId], () => {
+				// The update ended waiting for recovery: like an app skipped at the start.
+				if (isAppUpdateReserved(appId)) return false;
+				return archive(appId).then(() => true);
+			});
+			if (done === true) continue;
+			const reason = done === false ? UNFINISHED_UPDATE : 'its app update was still running';
+			(record.skippedApps ??= []).push({ appId, reason });
+			record.apps = record.apps.filter(id => id !== appId);
+			record.appCount = record.apps.length;
+			await writeRecord(root, record);
+			emit({ step: 0, totalSteps: 1, status: 'progress', stage: `app-${appId}`, message: `Skipping ${appId}: ${reason}` });
+		}
+
+		await backupSharedFolders(record, root, installedApps, { passphrase, useStoredPassphrase, source }, emit, updates);
 
 		record.status = 'completed';
 		record.completedAt = new Date().toISOString();
@@ -401,7 +591,9 @@ export async function createPlatformBackup(input: unknown | CreatePlatformBackup
 			await removeLocalCopy(id);
 		}
 		// This set is safe now: what an earlier backup left half-stored is superseded, when this set holds it.
-		await removeSupersededStoringSets(id, record.apps, installedApps.map(app => app.appId)); // never throws
+		const currentFolders = await listSharedFolderGroups();
+		await removeSupersededStoringSets(id, setHoldings(record), [...installedApps.map(app => app.appId),
+			...(currentFolders ?? []).map(sharedHolding)], currentFolders === null); // never throws
 		emit({ step: apps.length + 2, totalSteps: apps.length + 2, status: 'completed', stage: 'completed', message: 'Encrypted recovery point completed and verified', progress: 100 });
     return record;
   } catch (error) {

@@ -1303,8 +1303,6 @@
     "m8b198f2376e2": "Some routes in this group need a provider connection.",
     "mdfa2817fb222": "Advanced Options",
     "m06b77df118c5": "Internet & LAN Access",
-    "m605a35f5d0ad": "Allow Internet & LAN Access",
-    "m5deb703324dd": "Allow this app to make outbound network requests",
     "ma58a94b9a403": "Please enter a URL",
     "mdfcd25c74dda": "Failed to validate URL",
     "mc7d5009dc83d": "Install from URL",
@@ -2664,7 +2662,17 @@
     "m3082c20c50d3": "This sign-in did not come from this page. Sign in here.",
     "m45b71fe98efe": "Invalid username or password.",
     "m499cbe9b6e0a": "{seconds, plural, one {Too many sign-in attempts. Try again in # second.} other {Too many sign-in attempts. Try again in # seconds.}}",
-    "m707923c60ecb": "Too many sign-in attempts. Try again later."
+    "m707923c60ecb": "Too many sign-in attempts. Try again later.",
+    "m614678682609": "The box’s own certificate is in use since {date}; devices that don’t trust the box CA warn.",
+    "mb178ffd1b220": "The YouEye Names certificate could not be renewed in time. It comes back after the next renewal.",
+    "m2b341925e766": "Use the box certificate",
+    "m668f75978825": "Use the YouEye Names certificate",
+    "m6fe3f11822ba": "The box certificate is in use.",
+    "mb3500b259c3c": "The YouEye Names certificate is in use again.",
+    "mf594b1d573e7": "The certificate could not be switched. Try again.",
+    "m661f83fb2504": "Moving the system database to a newer PostgreSQL",
+    "m8a10e3134962": "Putting the system database back",
+    "mda90c9827552": "This update also moves the system database from PostgreSQL {from} to a newer version. It takes a few minutes longer, and the apps that use the database stay stopped until it is done."
   },
   "settingsNavigation": {
     "profile": "Profile",
@@ -2695,12 +2703,14 @@
       "network": "Address, YouEye Names and HTTPS",
       "backup": "Backup drive and recovery points",
       "about": "Version and licences",
-      "general": "Name, address, version and defaults"
+      "general": "Name, address, version and defaults",
+      "updates": "Automatic updates, their time and history"
     },
     "you": "You",
     "thisServer": "This server",
     "general": "General",
-    "back": "Back"
+    "back": "Back",
+    "updates": "Updates"
   },
   "aiNavigation": {
     "models": "Models",
@@ -2720,7 +2730,15 @@
     "needsReconciliation": "This restore needs operator reconciliation. Keep the original backup attached and check its status before continuing.",
     "boundSelection": "Continue with the same backup drive, recovery point and apps. Enter its recovery key again; completed restore steps will not run again.",
     "finish": "Finish the original restore",
-    "resume": "Resume the original restore"
+    "resume": "Resume the original restore",
+    "sharedFoldersNotRestored": "These shared folders were not restored. The apps that use them start with them empty:",
+    "sharedFolderReason": {
+      "no-space": "(not enough free space on Data)",
+      "no-copy": "(the backup holds no readable copy)",
+      "failed": "(its restore failed)"
+    },
+    "sharedFoldersLater": "You can restore them later in Settings → Backup, where you can pick each one.",
+    "continue": "Continue"
   },
   "marketStore": {
     "manageInSettings": "Manage in Settings",
@@ -2786,6 +2804,22 @@
       "surfaces": "Shows up in {site}",
       "surfacesHint": "Its content appears in {count, plural, one {# place} other {# places}} in {site}."
     },
+    "worksWith": {
+      "title": "Works with",
+      "hint": "Apps {app} connects to, and apps that connect to it.",
+      "get": "Get",
+      "connect": "Connect",
+      "connecting": "Connecting…",
+      "connected": "Connected",
+      "installed": "Installed",
+      "failed": "{app} could not be connected."
+    },
+    "packs": {
+      "title": "Add to {app}",
+      "hint": "Bundles that install the apps still missing and connect them.",
+      "adds": "Adds {apps}",
+      "install": "Add {count, plural, one {# app} other {# apps}}"
+    },
     "links": {
       "title": "Links",
       "website": "Website",
@@ -2816,7 +2850,18 @@
       "nativeNotifications": "Notifications to the people who use it",
       "nativeProxy": "Calls to these sites through YouEye, once each person allows them: {hosts}"
     },
-    "seeAll": "See all",
+    "trending": "Trending",
+    "trendingHint": "Popular apps and the ones gaining stars fastest, from their public numbers.",
+    "risingFast": "rising fast",
+    "get": "Get",
+    "getApp": "Get {app}",
+    "openApp": "Open {app}",
+    "seeAllCount": "See all {count}",
+    "scrollPrevious": "Previous apps in {section}",
+    "scrollNext": "Next apps in {section}",
+    "cardsList": "Trending in {section}",
+    "scrollCardsPrevious": "Previous trending apps in {section}",
+    "scrollCardsNext": "Next trending apps in {section}",
     "sources": {
       "officialLane": "Official Market: {lane} lane",
       "laneChange": "Change…",
@@ -2834,6 +2879,15 @@
       "joinHomeNoNetwork": "This box has no cable connection to your home network, so apps cannot join it.",
       "joinHomeUnknown": "The box could not tell which network it is on. Try again in a moment.",
       "joinHomeRestart": "Turning this on or off restarts {app}.",
+      "lanAccess": "Can reach devices on your home network",
+      "lanAccessOnHome": "On your home network",
+      "lanAccessAsks": "{app} uses devices in your home, such as a NAS, a printer or a media player.",
+      "lanAccessOff": "{app} doesn’t ask for devices in your home, such as a NAS or a printer. Turn this on only if you want it to reach one.",
+      "lanAccessOld": "It is on because {app} was installed before this choice existed.",
+      "lanAccessKept": "Its connections to other apps and its own web page work either way.",
+      "lanAccessJoined": "{app} joined your home network with its own address, so it reaches the devices there. To choose here, turn off “Join your home network”.",
+      "internet": "Internet",
+      "internetHint": "{app} can reach sites on the internet.",
       "lanAddress": "Address on your home network: {address}",
       "lanNoAddress": "{app} has no address on your home network yet. If this lasts, restart it.",
       "usbHint": "Plug in your device; you can pick it later.",
@@ -2921,6 +2975,22 @@
       "downloadsMonthly": "{n, plural, one {{count} download} other {{count} downloads}} a month",
       "lastRelease": "last release {time}",
       "archived": "repository archived"
+    },
+    "gpu": {
+      "title": "Uses the GPU",
+      "checking": "Looking for a GPU in this box…",
+      "unknown": "The box could not tell whether it has a GPU. Try again in a moment.",
+      "none": "This box has no GPU; {app} uses the processor.",
+      "neededNone": "{app} needs a GPU (AMD or Intel), and this box has none.",
+      "hintVideo": "{app} converts video on the box's {vendor} GPU: faster, and the processor stays free for everything else.",
+      "hintCompute": "{app} runs its machine learning on the box's {vendor} GPU, which is faster than the processor.",
+      "hintBoth": "{app} converts video and runs its machine learning on the box's {vendor} GPU: faster, and the processor stays free.",
+      "lowMemoryAll": "{app} uses the processor, because this box has less than {gb} GB of memory.",
+      "lowMemoryCompute": "Its machine learning stays on the processor, because this box has less than {gb} GB of memory.",
+      "lowMemoryVideo": "Its video conversion stays on the processor, because this box has less than {gb} GB of memory.",
+      "restart": "Changing this may restart {app}.",
+      "onWithoutGpu": "{app} uses the GPU again once the box has one.",
+      "setupPurpose": "GPU settings"
     }
   },
   "systemPages": {
@@ -2931,8 +3001,8 @@
     },
     "machine": {
       "title": "This machine",
-      "description": "Its network adapter and who may sign in at its own screen.",
-      "hint": "Network adapter and console sign-in"
+      "description": "Its disk, its network adapter and who may sign in at its own screen.",
+      "hint": "Disk, network adapter and console sign-in"
     },
     "health": {
       "hint": "Checks and one-click repairs"
@@ -3118,7 +3188,63 @@
       "description": "Only you see this title. Save when you’re happy with it.",
       "defaultDescription": "Everyone sees this title until they make their own.",
       "back": "Back to {app}"
+    },
+    "sharedFolders": {
+      "title": "Shared folders",
+      "description": "Folders several apps use, such as the household's media. Removing an app never deletes one; delete one here once no app uses it.",
+      "usedBy": "used by {apps}",
+      "keptBy": "counted by the kept data of {apps}",
+      "unused": "no app uses it",
+      "sizeUnknown": "size unknown",
+      "empty": "empty",
+      "delete": "Delete",
+      "cancel": "Cancel",
+      "confirmTitle": "Delete the shared folder {name}?",
+      "confirmDescription": "{name} ({size}) and all its files are deleted. This cannot be undone.",
+      "deleted": "The shared folder {name} was deleted.",
+      "deleteFailed": "The shared folder could not be deleted."
     }
+  },
+  "appAutoUpdates": {
+    "switchLabel": "Update automatically",
+    "switchHint": "New versions install at night, a day after they come out, with a restore point made first.",
+    "boxOff": "Automatic app updates are off on this server.",
+    "openUpdates": "Update settings",
+    "turnedOn": "This app now updates by itself at night.",
+    "turnedOff": "This app now updates only when you update it.",
+    "saveFailed": "The setting could not be changed. Try again.",
+    "loadFailed": "The automatic update setting could not be read.",
+    "retry": "Try again",
+    "tonight": "{version} installs by itself tonight.",
+    "later": "{version} installs by itself on a night once it is a day old.",
+    "skipped": "The update to {version} could not start: too little free space for its download and restore point. It is tried again the next night.",
+    "pending": "An update of this app is still finishing.",
+    "heldManual": "{version} needs you: {reason}",
+    "heldInput": "{version} needs a value from you. Update the app yourself to give it.",
+    "heldSetup": "{version} runs new setup steps that need your approval. Update the app yourself to approve them.",
+    "heldSource": "The app's source now points to another market. Check its source on the app's page.",
+    "heldSourceNotAccepted": "The app's market is not accepted. Accept it or choose another source on the app's page.",
+    "heldNoSource": "The app has no update source. Choose one on the app's page.",
+    "heldSkippedNights": "{version} could not start three nights in a row: too little free space for its download and restore point. Free some space, then update the app yourself.",
+    "heldOther": "{version} waits for you to update the app yourself.",
+    "failedRolledBack": "The update to {version} failed and the app was put back as it was. It is not tried again automatically.",
+    "failedRecovery": "The update to {version} failed and the app waits for recovery.",
+    "failedOther": "The update to {version} did not finish. It is not tried again automatically.",
+    "boxSwitchLabel": "Install app updates automatically",
+    "boxSwitchHint": "Apps take new versions at night, inside the update window, once a version is a day old: one app at a time, each with a restore point first. An update that needs you waits for you, with a notice.",
+    "boxTurnedOn": "Apps now update by themselves at night.",
+    "boxTurnedOff": "Apps now update only when you update them.",
+    "tonightCount": "{count, plural, one {# app updates tonight.} other {# apps update tonight.}}",
+    "attentionTitle": "App updates waiting for you",
+    "update": "Update…",
+    "tonightMark": "Tonight",
+    "tonightMarkTitle": "Updates by itself tonight, with a restore point first",
+    "sectionTitle": "Apps",
+    "skippedOther": "The update to {version} could not start. It is tried again the next night.",
+    "skippedDownload": "The update to {version} could not be downloaded; the app kept running. It is tried again the next night.",
+    "heldSkippedNightsOther": "{version} could not start three nights in a row. Update the app yourself to see why.",
+    "heldWebPage": "{version} changes how the app is reached and needs you. Update the app yourself.",
+    "whatsNew": "What's new"
   },
   "settingsSystem": {
     "update": {
@@ -3150,7 +3276,9 @@
       "noIssues": "No issues",
       "servicesHint": "What runs this server and how each part is doing",
       "cores": "{count, plural, one {# core} other {# cores}}",
-      "ofTotal": "of {total}"
+      "ofTotal": "of {total}",
+      "gpu": "GPU: {gpu}, used by apps that support it",
+      "noGpu": "No GPU: apps use the processor"
     },
     "services": {
       "title": "Services",
@@ -3187,6 +3315,12 @@
         "error": "Not responding",
         "notInstalled": "Not installed",
         "unknown": "Unknown"
+      },
+      "postgres": {
+        "major": "PostgreSQL {major}",
+        "moveDue": "Moves to PostgreSQL {major} with the next System update",
+        "lastKept": "The last move did not happen: {reason}. It is tried again at the next System update.",
+        "previousKept": "Previous PostgreSQL {major} files kept until {date} ({size})"
       }
     },
     "images": {
@@ -3297,6 +3431,27 @@
       "points": {
         "restoreOpen": "Restore…",
         "restoreFrom": "Restore from {date}"
+      },
+      "shared": {
+        "title": "Shared folders",
+        "description": "Folders several apps use, such as the household's media. When on, each recovery point holds one copy of each; apps' own backups never include them.",
+        "large": "Shared folders can be large and may fill the backup drive.",
+        "usedBy": "used by {apps}",
+        "unused": "no app uses it",
+        "sizeUnknown": "size unknown",
+        "empty": "empty",
+        "savedOn": "Shared folders are now backed up.",
+        "savedOff": "Shared folders are no longer backed up.",
+        "saveFailed": "The shared folders choice could not be saved.",
+        "restoreTitle": "Shared folders",
+        "restoreHint": "Not restored unless you pick them. A picked folder replaces the one on this server, and the apps that use it are stopped meanwhile.",
+        "fromApp": "copy from {app}'s backup",
+        "stopsApps": "stops {apps} while it is restored",
+        "restoreConfirmTitle": "Restore selected shared folders?",
+        "restoreConfirm": "{folders} will be replaced by the copy in this recovery point; files added since then are lost.",
+        "restored": "Selected shared folders restored.",
+        "appsAndFoldersRestored": "Selected apps and shared folders restored.",
+        "notOnBox": "not on this server now: picked for you"
       }
     },
     "people": {
@@ -3320,5 +3475,184 @@
     "checkedWith": "Checked {time} with {resolvers}.",
     "checkAgain": "Check again",
     "unavailable": "The server could not check your network's DNS just now."
+  },
+  "autoUpdates": {
+    "noticeTitle": "Automatic updates are on",
+    "noticeSystem": "This server now installs YouEye updates by itself every night between {start} and {end} ({zone} time). You can change the time or turn this off in Settings → Updates.",
+    "noticeApps": "This server now installs app updates by itself a day after they come out, at night between {start} and {end} ({zone} time). You can change the time or turn this off in Settings → Updates.",
+    "noticeBoth": "This server now installs YouEye updates every night between {start} and {end} ({zone} time), and app updates a day after they come out. You can change the time or turn this off in Settings → Updates.",
+    "failedTitle": "A nightly update did not install",
+    "rolledBackBody": "YouEye {version} was installed overnight but did not start correctly, so the server went back to {from}. It will not try {version} again; the next newer release installs as usual. Reason: {reason}",
+    "failedBody": "YouEye {version} could not be installed overnight; the server still runs {from}. It will not try {version} again; the next newer release installs as usual. Reason: {reason}",
+    "retryTitle": "A nightly update will be tried again",
+    "retryBody": "YouEye {version} could not be installed overnight. Nothing changed: the server still runs {from}, and it tries {version} again the next night. Reason: {reason}",
+    "retrySpaceBody": "YouEye {version} needs more free disk space than the server has. Nothing changed: it still runs {from}, and it tries {version} again the next night. Free some space before then. Reason: {reason}",
+    "noReason": "none was recorded",
+    "recoveryTitle": "A nightly update needs your decision",
+    "recoveryBody": "The update to YouEye {version} stopped partway. Open Settings → System to continue or undo it.",
+    "awaitingRestartTitle": "An update is waiting for its restart",
+    "awaitingRestartBody": "YouEye {version}, started by an admin, is ready and waits for its restart in Settings → System. Nightly updates wait until it is done."
+  },
+  "settingsUpdates": {
+    "title": "Updates",
+    "description": "What this server installs by itself, and when.",
+    "loading": "Loading…",
+    "loadFailed": "Update settings could not be loaded. Reload the page to try again.",
+    "saveFailed": "The change could not be saved. Try again.",
+    "save": "Save",
+    "automatic": {
+      "title": "Automatic updates",
+      "system": "Install YouEye updates automatically",
+      "systemHint": "New versions of YouEye install at night, inside the window below. When one needs a restart, the server restarts only while at least 30 minutes of the window are left.",
+      "systemOn": "YouEye updates now install automatically.",
+      "systemOff": "YouEye updates no longer install by themselves. Install them in Settings → System."
+    },
+    "window": {
+      "label": "Update window",
+      "hint": "Every night, in the server's time ({zone}).",
+      "start": "Window starts",
+      "end": "Window ends",
+      "saved": "Update window saved.",
+      "now": "The window is open now: {range}.",
+      "next": "Next window: {day}, {range}.",
+      "yourTime": "That is {range} where you are."
+    },
+    "timezone": {
+      "label": "Server time zone",
+      "hint": "The update window follows it. Each person's own time zone is in Language & region.",
+      "saved": "The server's time zone is now {zone}.",
+      "other": "Other"
+    },
+    "system": {
+      "title": "YouEye",
+      "installed": "Installed: YouEye {version}",
+      "installedUnknown": "The installed version is not known yet.",
+      "current": "The nightly update is installing YouEye {version}.",
+      "checkedUpToDate": "Checked {date}: this is the latest version.",
+      "checkedAvailable": "Checked {date}: YouEye {version} is available and installs in the next window.",
+      "checkFailed": "The last check, {date}, did not reach the release server. It tries again later.",
+      "off": "Automatic YouEye updates are off. Check for updates and install them in <link>Settings → System</link>.",
+      "notRetried": "YouEye {version} did not install on {date} and is not tried again. A newer release will be."
+    },
+    "held": {
+      "owner-request": "Waiting: an update to YouEye {version} that an admin started is unfinished in Settings → System.",
+      "owner-request-awaiting-restart": "Waiting: YouEye {version}, started by an admin, waits for its restart in Settings → System.",
+      "busy": "Waiting for other work on the server to finish ({detail}). It tries again in this window.",
+      "backup": "Waiting for a backup or restore to finish. It tries again in this window.",
+      "setup": "Waiting for setup to finish.",
+      "failed-before": "YouEye {version} did not install here before and is not tried again. A newer release will be.",
+      "window-short": "YouEye {version} needs a restart and too little of the window was left. It installs next night.",
+      "check-failed": "The update check failed: {detail}. It tries again later.",
+      "start-failed": "The update could not start: {detail}. It tries again later.",
+      "admission": "Other work on the server kept YouEye {version} from starting, and nothing changed. It tries again next night.",
+      "waiting-restart": "YouEye {version} is ready and restarts in the next window, while at least 30 minutes are left."
+    },
+    "recent": {
+      "title": "Recently updated",
+      "empty": "Nothing has been updated since this list began.",
+      "fromTo": "{name} {from} → {to}",
+      "to": "{name} {to}",
+      "automatic": "Automatically",
+      "byHand": "Started by an admin",
+      "reason": "Why: {reason}",
+      "installed": "Installed",
+      "rolledBack": "Rolled back",
+      "failed": "Failed",
+      "notYet": "Not installed yet",
+      "retryHint": "Nothing changed; it tries again the next night."
+    },
+    "summary": {
+      "on": "Updates install automatically every night, {start}–{end} ({zone}).",
+      "off": "Automatic updates are off.",
+      "unknown": "Automatic updates",
+      "change": "Updates settings"
+    }
+  },
+  "releaseNotes": {
+    "whatsNew": "What's new",
+    "whatsNewIn": "What's new in YouEye {version}",
+    "lineTitle": "YouEye {line}",
+    "new": "New",
+    "improved": "Improved",
+    "fixed": "Fixed",
+    "internal": "{count, plural, one {Plus # internal improvement} other {Plus # internal improvements}}",
+    "shownIn": "Shown in {language}",
+    "historyLink": "Release notes",
+    "historyTitle": "Release notes",
+    "historyDescription": "What changed in each version of YouEye on this server's channel, newest first.",
+    "empty": "This channel has no release notes yet.",
+    "unavailable": "Release notes can't be loaded right now. They appear once the release host answers.",
+    "loading": "Loading release notes…",
+    "unreadDot": "New release notes"
+  },
+  "diskHealth": {
+    "title": "Disk",
+    "description": "The disk this server keeps everything on, and the checks it runs on it at night.",
+    "reading": "Reading the disk…",
+    "statusOk": "Good",
+    "statusWarning": "Needs attention",
+    "statusFailing": "Failing",
+    "notReadable": "Not readable on this disk",
+    "notAvailable": "This server can't read its disk's health yet. It can after the next System update.",
+    "notReadYet": "The disk hasn't been read yet. Look again in a minute.",
+    "unavailable": "The disk's health can't be read right now.",
+    "model": "Model",
+    "size": "Size",
+    "health": "Health",
+    "wear": "Wear",
+    "wearValue": "{percent}% of its rated life used",
+    "temperature": "Temperature",
+    "temperatureValue": "{celsius} °C",
+    "poweredOn": "Powered on",
+    "poweredOnValue": "{hours, plural, one {# hour} other {# hours}}",
+    "unreadableBlocks": "Unreadable blocks",
+    "notReadableHint": "This disk doesn't share its health readings with the server, as in most virtual machines and many USB enclosures. The monthly check of the stored data still finds damage.",
+    "notReadableFailedHint": "The disk took the health read but answered with an error. If this stays, make sure your backup is recent: a failing disk can do this.",
+    "pool": "Stored data",
+    "poolState": "Not healthy ({state})",
+    "lastCheck": "Last full check",
+    "checkNever": "Not yet: the first one runs at night",
+    "checkRunning": "Running ({percent}%)",
+    "checkPaused": "Paused: it goes on at night",
+    "checkCancelled": "Stopped before it finished: it runs again at night",
+    "checkClean": "no damage found",
+    "checkRepaired": "damage repaired",
+    "checkErrors": "{errors, plural, one {# error} other {# errors}} not repaired",
+    "lastTrim": "Last trim",
+    "trimNever": "Not yet: the first one runs at night",
+    "trimRunning": "Running",
+    "trimStopped": "Stopped before it finished: it runs again at night",
+    "trimUnsupported": "Not supported by this disk",
+    "schedule": "Once a month the server reads back all its stored data to find damage and repair what it can, and once a week it tells the disk which space is free (a trim). Both run between 01:00 and 06:00.",
+    "adviceWarning": "Keep your backup up to date and plan to replace the disk.",
+    "adviceFailing": "Back up now, then replace the disk.",
+    "backUpNow": "Back up now",
+    "issueDetails": "Settings → System → This machine shows the disk's health.",
+    "poolIssueWarning": "The server repaired damaged data on its disk",
+    "poolIssueError": "The server found damaged data on its disk",
+    "poolIssueCritical": "The server's storage is not healthy ({state})",
+    "diskIssueWarning": "The disk {model} needs attention",
+    "diskIssueFailing": "The disk {model} is failing",
+    "reasons": {
+      "pool_state": "The storage is {state}: a disk is missing or failing.",
+      "pool_data_errors": "{value, plural, one {# permanent error} other {# permanent errors}}: some stored data is damaged and could not be repaired.",
+      "pool_io_errors": "The disk returned {value, plural, one {# read, write or checksum error} other {# read, write or checksum errors}} since the server started.",
+      "scrub_errors": "The last full check found {value, plural, one {# error} other {# errors}} it could not repair.",
+      "scrub_repaired": "The last full check repaired damaged data ({value} bytes).",
+      "spare_low": "The disk is running out of spare blocks ({value}% left).",
+      "reliability_degraded": "The disk reports that its reliability is degraded.",
+      "read_only": "The disk has made itself read-only.",
+      "worn_out": "The disk has used {value}% of its rated life.",
+      "wear_high": "The disk has used {value}% of its rated life.",
+      "media_errors": "The disk reports {value, plural, one {# media error} other {# media errors}}.",
+      "temperature": "The disk reports a temperature beyond its limits.",
+      "backup_failed": "The disk's power-loss protection has failed.",
+      "smart_failing": "The disk's own check says it is failing.",
+      "attribute_failing": "SMART attribute {value} has reached the disk's failure limit.",
+      "pending_sectors": "{value, plural, one {# block can't be read} other {# blocks can't be read}}.",
+      "offline_uncorrectable": "The disk's own scan found {value, plural, one {# unreadable block} other {# unreadable blocks}}.",
+      "reallocated_sectors": "The disk has replaced {value, plural, one {# worn block} other {# worn blocks}} with spares.",
+      "reported_uncorrectable": "The disk reports {value, plural, one {# error} other {# errors}} it could not correct."
+    }
   }
 }

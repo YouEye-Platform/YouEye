@@ -48,6 +48,7 @@ async function fixture(t: { after: (work: () => Promise<void>) => void }, machin
     '@/lib/incus/server': { execCommand: forbidden, incusRequest: forbidden, incusUploadFile: forbidden },
     '@/lib/incus/app-network': { releaseAbsentAppNetwork: forbidden },
     '@/lib/caddy/client': { setConfig: forbidden, ensureIdentityRoute: forbidden },
+    '@/lib/youeye-names/fallback': { loadCertificateIntoCaddy: forbidden },
     '@/lib/market/update-admission': {
       withAppInventory: (work: () => Promise<void>) => work(),
       withAppLifecycles: (_ids: string[], work: () => Promise<void>) => work(),

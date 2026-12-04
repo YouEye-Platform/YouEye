@@ -28,6 +28,9 @@ name: Mealie
 requires: { youeye: ">=0.6.2" }  # an older platform says "needs a newer YouEye" (never offered as an update);
                                  # compares X.Y.Z only, so 0.6.2-dev.1 already satisfies >=0.6.2. Required when
                                  # the app uses a newer field (see "Fields newer than the format" below)
+# manual_update:                  # optional (YouEye 0.6.22+): updating from a version below `before` needs a person;
+#   before: 3.0.0                 # automatic updates hold it and show `reason` (see "Updates that need a person")
+#   reason: Move your uploads to the new folder first (see the app's upgrade notes).
 # subdomain: …                    # default and normal case: the id. Set it only when upstream itself names a
                                  # different hostname for the app
 
@@ -60,6 +63,7 @@ command: [/bin/bash, /kavita/config/youeye-entrypoint.sh]   # optional argv over
 internet: true                   # outbound internet for the app's containers (default false)
 
 database: postgres               # none (default) | postgres | { postgres: { name, user } } | { sidecar: db, name, user }
+                                 # an own database (sidecar:) may add engine_upgrade: dump-restore (see below)
                                  # `postgres`: the shared YouEye PostgreSQL, database and user named after the id
                                  # with "-" → "_" (paperless-ngx → paperless_ngx). Any database gets the generated
                                  # secret db_password (${database.password}; a sidecar database uses it as well).
@@ -69,7 +73,9 @@ data:                            # private volumes of the main container (named 
   - { path: /config, kind: config }       # kinds: data | config | media | cache (cache gets no Incus volume
                                           # and is not backed up)
 shared:                          # shared folders, approved by the user at install (replaces storageGroup)
-  media: /data                   # group name → mount path
+  media: /data                   # group name → mount path. The household's: kept when the last app on it is
+                                 # removed, never in an app's backup or restore (a backup set holds its own copy
+                                 # when the owner backs up shared folders; control-panel.md#backups)
 
 env:                             # the main container's environment (sidecars have their own `env`);
                                  # sso.env, ai.env and smtp.env are merged into it
@@ -128,6 +134,11 @@ public_access: true              # the app protects itself (its own password, PI
                                  # official one and markets the owner added; apps added by URL start on. An app with no `sso:`, no
                                  # `credentials:` and no `public_access`, or whose env names an X-YouEye-* header,
                                  # stays locked on (app-admission.md)
+default_access: owner            # optional (YouEye 0.6.22+): a new install is "Only me" unless the installer
+                                 # chooses everyone (an agent that acts for one person)
+lan_access:                      # the app needs devices on the home network (YouEye 0.6.22+; see "The home
+                                 # network and USB devices" below): "Can reach devices on your home network" starts on
+  reason: Reads your films from a network share on your NAS.   # shown next to the switch
 lan:                             # the app asks to join the home network (YouEye 0.6.21+; see "The home network
                                  # and USB devices" below). Container apps with a sign-in of their own only
   reason: Finds your smart-home devices and talks to them directly.   # shown next to the switch
@@ -196,7 +207,16 @@ from a dump ([app-update-transactions.md](app-update-transactions.md#databases))
 - its database files must be in that sidecar's own `data:` (at least one writable volume, mounted by no other
   container); an update refuses it otherwise;
 - an update never changes its `image:` (`postgres-runtime-change-excluded`): the files open only with the same
-  PostgreSQL version and extensions. A major-version change is not an app update;
+  PostgreSQL version and extensions. Unless the new version says how the data moves:
+  `database: { sidecar: db, name, user, engine_upgrade: dump-restore }` (since 0.6.22, so with
+  `requires: { youeye: ">=0.6.22" }`). The update then dumps the database with the old engine, starts the new image
+  on the emptied data volume and loads the dump, checking every row count, and rolls the whole update back on any
+  failure ([app-update-transactions.md](app-update-transactions.md#moving-an-apps-own-postgresql-to-a-newer-major)).
+  The sidecar keeps its name; the new image must carry every extension the database uses (checked before anything is
+  emptied) and run the same or a newer major. Set the sidecar's `PGDATA` to its `data:` path when the new image keeps
+  its files elsewhere by default (PostgreSQL 18's official image uses `/var/lib/postgresql/18/docker`), and keep its
+  `POSTGRES_USER`. Declare it only in the version that changes the engine, or keep it while the engine stays: an
+  update whose engine image doesn't change ignores it;
 - the compiled `backup.ownPostgres` (container, database, user) is for app backups only: they dump the database
   with the app's own login. Updates don't use it.
 
@@ -246,7 +266,7 @@ settings after a URL change, and connection wiring.
 
 ```yaml
 schema: youeye.setup.v1
-for: sso                         # sso | install | url-change | connect:<app>
+for: sso                         # sso | install | url-change | gpu | connect:<app>
 steps:
   - wait: { http: /health, timeout: 120 }
   - http:
@@ -442,6 +462,20 @@ files:
 Some apps work only next to the household's devices: a smart-home hub finds lights and TVs by mDNS, SSDP or
 broadcast, and talks to a Zigbee or Z-Wave radio on a USB stick.
 
+**`lan_access:`** (0.6.22) says the app needs devices on the home network over its YouEye network: a NAS share, a
+printer, a media player, a camera. Without it a new install cannot reach the home network ("Can reach devices on your
+home network" starts off); with it the switch starts on, with the `reason`:
+
+```yaml
+lan_access:
+  reason: Reads your films from a network share on your NAS.   # shown next to the switch
+```
+
+An app with `lan:` counts as asking for it too. The app's web page, its sign-in, its Connections and links through the
+box's names work with the switch off; the owner can change it any time (Settings → Apps → the app, or
+`youeye app network <id> --lan on|off`), without a restart. Use `lan_access:` when the app goes out to devices; use
+`lan:` when devices must find the app (discovery, its own address).
+
 **`lan:`** asks for "Join your home network". The install dialog shows the switch with the manifest's `reason`, on by
 default; the owner can turn it off then or later in the app's settings (Settings → Apps → the app → Home network and
 devices). On, the app's own container gets a second network interface, `lan0`, on the box's home network: its own
@@ -459,7 +493,8 @@ address from the household's DHCP server, as if it were another device in the ho
   Spine's `GET /api/appliance/lan` says `unknown` when it could not read the routes.
 - **Its usual address still opens it.** Caddy reaches the app through its YouEye network as before; only the app's
   default route moves to `lan0`, with a host route to the box through `eth0` (the box cannot reach its own macvlan
-  children). On the home network the app reaches what any device in the house reaches, the internet included: its
+  children) and a route to the system network (`incusbr0`) through `eth0`, so the Control Panel's checks of the app
+  get their answers. On the home network the app reaches what any device in the house reaches, the internet included: its
   `internet:` switch applies to its YouEye network only.
 - **Names come from its YouEye network only.** The household's DHCP server also hands `lan0` its own DNS
   server, which knows neither `id.youeye` nor the app's sidecars, and Incus 7.0.1 writes every lease's servers into
@@ -502,6 +537,78 @@ later gives it its old address). A rollback puts the old devices and record back
 
 Bluetooth, Matter and Thread over the network are not part of this: an app that needs a Bluetooth adapter takes a USB
 one with `kind: raw`.
+
+## The GPU (`gpu:`)
+
+A media server converts video faster, and leaves the processor free, on the box's GPU; a photo library's machine
+learning runs faster there too. **`gpu:`** on the app or a sidecar asks for the box's GPU (AMD or Intel):
+
+```yaml
+gpu: { use: [video] }                          # the app's own container: video (VA-API, Quick Sync)
+sidecars:
+  - name: ml
+    # v3.4.1 (the tag goes in a comment: a pin is the repository and its digest, never repo:tag@sha256)
+    image: ghcr.io/immich-app/immich-machine-learning@sha256:…
+    gpu:
+      use: [compute]                           # video and/or compute
+      need: optional                           # optional (default) | required
+      # v3.4.1-openvino
+      images: { intel: ghcr.io/immich-app/immich-machine-learning@sha256:… }
+      memory: 6144                             # MiB the box needs before this container uses the GPU
+```
+
+- **The device.** The container gets the GPU's render node as `gpu0`, a `unix-char` device: the host's
+  `/dev/dri/renderD<n>` at `/dev/dri/renderD128` in the container, whatever its name on the host, `required: false`
+  (the container starts without it), group 0 and mode 0660 (`gid:` and `mode:` change them for an image that runs as
+  another user and needs the `render` group). Only the render node: no `/dev/dri/card*`, nothing privileged.
+- **Which GPU.** The Control Panel reads the box's GPUs from Incus (`GET /1.0/resources`, its `gpu.cards`) at start and
+  every five minutes. Apps use one GPU, chosen by PCI address: an Intel one (`i915` or `xe` driver) first, then an AMD
+  one (`amdgpu`); between two of a kind, the lower address. NVIDIA GPUs are listed but apps do not use them yet.
+- **The switch.** "Uses the GPU" is in the install dialog (on by default where the box has a GPU; off and locked, "This
+  box has no GPU; <app> uses the processor", where it has none) and in the app's settings (Settings → Apps → the app →
+  Home network and devices). install.json keeps `gpu: { on, applied }`: `on` the owner's switch, `applied` the GPU the
+  app was last set up for (`amd`, `intel` or `none`), `held` the containers then kept on the processor for lack of
+  memory (`memory:` below), and `setupPending` while its setup file still has to run. A record without `gpu` is off.
+- **`need: required`**: the app does not work without a GPU. An install on a box without one is refused ("needs a
+  GPU"), and its switch stays on. A restore onto a box without the GPU is never refused: the app comes back on the
+  processor, with a warning, and uses a GPU added later.
+- **`images:`** (sidecars only): the image to run while the app uses that vendor's GPU, for runtimes that need their own
+  build (OpenVINO for Intel). Pinned by digest like every image. The app's own container and its own database sidecar
+  always run their own image. A change that swaps an image (the switch, or a GPU of another vendor) goes through the
+  update transaction with the installed release (checkpoint, rollback), so it takes as long as an update.
+- **`memory:`** (MiB, optional, not with `need: required`): the box's memory this container needs before it uses the
+  GPU. On a box with less, it runs as if there were none (its own image, no render node) while the app's other
+  containers still use the GPU; the switch, the install dialog and `youeye app gpu` say what stays on the processor.
+  For a runtime that takes more memory on the GPU than on the processor: OpenVINO compiles each model for the GPU
+  first (Immich's machine learning peaks at about 2.3 GiB there, 1.4 GiB on the processor), which starves a 4 GB box.
+  The box's memory is read with its GPUs (Incus `memory.total`), every five minutes: when it changes so that a container
+  moves to or from the GPU, the box brings the app in line within five minutes (an image swap through the update
+  transaction, as for the switch). While another app's update, a System update or an operation on this app holds the
+  way, the swap waits for the next check; only a swap that started and failed is not tried again for that GPU until
+  the Control Panel restarts (the switch still runs it). A restore or a reinstall from kept data keeps the images it brings back, and is
+  brought in line the same way.
+- **`setup/gpu.yaml`** (`for: gpu`, only for an app with `gpu:`): sets the app's own hardware acceleration. It reads
+  `${gpu.vendor}` (`amd`, `intel` or `none`), `${gpu.render}` (`/dev/dri/renderD128`) and `${gpu.on}` (`true` or
+  `false`), only there, and runs after the install, after every update (an app update may reset the setting) and after
+  each switch change. Use `if: { equals: ["${gpu.vendor}", "intel"] }` on its `http` steps to pick the vendor's
+  setting. An app that checks for the GPU only when it starts restarts itself in the file (`restart: main`). A failure
+  is a warning: the app keeps its own setting, and the box runs the file again within five minutes, up to three times
+  in a row (then once the Control Panel restarts, or when the owner uses the switch). A stopped app, also one updated
+  while stopped, gets its device at once and the file once it runs again. A file that has to open something to do its
+  work (Immich's turns password login on for its setup account) puts it back as it found it before any step that may
+  fail, so a failing file leaves the app as it was.
+- **Changes.** Turning the switch on plugs the device into the running containers, then runs the file; off runs the
+  file first (`${gpu.on}` false), then takes the device out. A changed render node name follows by itself; a GPU that
+  is gone or new sets each app up again within five minutes. When the box could not read its GPUs nothing changes.
+- **Updates, reinstalls and restores** make `gpu0` again with the USB and home network devices. A release that adds
+  `gpu:` turns the switch on; one that drops it first runs the installed release's file with `${gpu.vendor}` `none`,
+  then takes the device away. A rollback puts the old devices and record back. A restore or a reinstall from kept data
+  runs the images it kept: when those were chosen for another GPU than this box's, the box sets the app up again
+  through an update within five minutes. After a restore that brings back the app's own database (which may hold the
+  backup's acceleration setting) the file runs again.
+
+`youeye gpu` lists the box's GPUs and which one apps use; `youeye app gpu <app> [on|off]` shows or changes an app's
+switch (`GET /api/system/gpu`, `GET`/`PATCH /api/apps/<id>/gpu`, administrators only).
 
 ## Ports on the box and apps with no web page
 
@@ -641,6 +748,28 @@ the commands it runs. While Spine restarts (a core update restarts it) `docker e
 keeps running, and Spine serves the stand-in again from its saved registrations.
 `exec:` and `${exec.docker_host}` need `requires: { youeye: ">=0.6.21" }`.
 
+## Updates that need a person (`manual_update:`)
+
+YouEye installs app updates by itself at night, a day after they reach the market, with restore points first and a
+rollback when the new version fails ([market.md](market.md#automatic-app-updates)). Majors included: most updates
+need nobody. `manual_update:` marks the rare one that does, a step the app can't take by itself (moving data by
+hand, a choice only the owner can make):
+
+```yaml
+manual_update:
+  before: 3.0.0
+  reason: Move your uploads to the new folder first (see the app's upgrade notes).
+```
+
+- An app whose **installed** version is below `before` is not updated automatically to this version: the update is
+  held, and the owner gets one notice with `reason` (Settings → Updates lists it with an Update button). The
+  owner's own Update runs it as before; `manual_update` never refuses an update.
+- **Keep the field on later versions** (with the same `before`), so a box that skips versions is still held: a box
+  on 2.9 offered 3.2 is held because 2.9 is below 3.0.0; one already on 3.0 or later takes 3.2 by itself.
+- Use it only when an update truly needs a person, never for an ordinary major or a database migration the app does
+  on its own. `reason` is shown as it is: one or two plain sentences.
+- An app that uses it says `requires: { youeye: ">=0.6.22" }` (the row below): an older box refuses the field.
+
 ## Fields newer than the format
 
 `youeye.app.v1` first shipped with YouEye 0.6.3. A field added later is unknown to older boxes, whose strict parser
@@ -664,6 +793,12 @@ that reads it:
 | `youeye-app.yaml` | `health.tcp` | 0.6.21 |
 | `youeye-app.yaml` | `listing.web_page` | 0.6.21 |
 | `youeye-app.yaml` | `listing.how_to_connect` | 0.6.21 |
+| `youeye-app.yaml` | `lan_access` | 0.6.22 |
+| `youeye-app.yaml` | `default_access` | 0.6.22 |
+| `youeye-app.yaml` | `gpu` (and `setup/gpu.yaml`) | 0.6.22 |
+| `youeye-app.yaml` | `sidecars[].gpu` | 0.6.22 |
+| `youeye-app.yaml` | `database.engine_upgrade` | 0.6.22 |
+| `youeye-app.yaml` | `manual_update` | 0.6.22 |
 
 (`public_access` is 0.6.4: stable 0.6.3 is build 0.6.3-dev.20, made before the field.)
 
@@ -673,6 +808,7 @@ Variables work the same way (`VARIABLES_SINCE`): an older box refuses an unknown
 |---|---|
 | `${app.network_cidr}` | 0.6.15 |
 | `${exec.docker_host}` | 0.6.21 |
+| `${gpu.vendor}`, `${gpu.render}`, `${gpu.on}` | 0.6.22 |
 
 - **Only fields newer than 0.6.11 need `requires`.** A market is read only by YouEye 0.6.11 or later
   (`OLDEST_MARKET_READER` in `since.ts`), and every such box knows the fields above, so these rows are kept as a
@@ -751,6 +887,24 @@ a Nix-based image links them into `/nix/store`). Before an app's OCI container f
 symlink is replaced by an empty regular file, which Incus then mounts its own over: after it is created, after
 an update rebuilds it, and after a restore adopts a retained runtime. The read-only checks are retried (3
 tries, 1 s apart); a failed delete or write fails the install, update or restore.
+
+## Image volumes above a data path
+
+Incus mounts an empty tmpfs at each `VOLUME` an OCI image declares, after the container's own volumes, and leaves
+one out only when a volume has exactly that path. A `VOLUME` above a `data:` path would cover it: PostgreSQL 18's
+images declare `/var/lib/postgresql`, with the database volume at `/var/lib/postgresql/data`. On a shifted volume the
+container then fails to start; otherwise the program writes into the tmpfs and loses it at the next stop. So the
+Control Panel reads the image's `VOLUME`s (only when a path sits deeper than one folder) and gives each such `VOLUME`
+an empty tmpfs disk device of its own, `image-volume-<path>` (`source: tmpfs:`), which Incus mounts before the deeper
+volumes and in place of its own. It does so every time it creates the container: at install and when an update
+rebuilds it on a new image (the device goes when the image no longer needs it), it reads the image's configuration
+from its registry (for the box's architecture, each part checked against its digest); when an app backup is restored
+(and when a restore puts the app back after a failure), the container is made from the backup's own copy of the
+image, and the Control Panel reads the `VOLUME`s from that copy's Incus metadata (the `config.json` Incus keeps with
+it), so a restore needs no registry; only when that metadata can't be read does it ask the registry, and with neither
+the restore stops before the container is made. Nothing is kept there, as with Incus's own tmpfs, and updates and
+backups don't count it as app data. A `VOLUME` that is itself a `data:` path, or beside them, is left to Incus as
+before.
 
 ## Installed resources
 - Every Incus instance, custom volume and network an install creates carries

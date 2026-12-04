@@ -451,6 +451,9 @@ func Stage(root, src string, e Entry) error {
 	dir := filepath.Join(root, e.SHA256)
 	final := PayloadPath(root, e.SHA256)
 	if got, err := FileDigest(final); err == nil && got == e.SHA256 {
+		// Fresh again: PruneUnselected leaves it until it is selected.
+		now := time.Now()
+		_ = os.Chtimes(dir, now, now)
 		return nil
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {

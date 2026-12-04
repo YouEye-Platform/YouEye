@@ -35,16 +35,19 @@ function fixture(options: { guardFails?: boolean; withDatabase?: boolean } = {})
     if (module === '@/lib/incus/server') return {
       incusRequest: async (_method: string, url: string) => ({ type: 'sync', metadata: { name: url.split('/').pop(), config: { 'volatile.base_image': 'image' } } }),
     };
-    if (module === '@/lib/incus/default-route-watch') return {
-      defaultRouteGuard: async () => ({
-        repairAfterOperationStart: async (name: string, reason: string) => {
-          if (options.guardFails) throw new Error('Incus answered nothing');
-          assert.equal(states.get(name), 'Running', 'the repair runs on the started container');
-          events.push(`route:${name}:${reason}`);
-          return 'repaired';
-        },
-      }),
-    };
+    if (module === '@/lib/incus/default-route-repair') return loadSource('lib/incus/default-route-repair.ts', (name: string) => {
+      assert.equal(name, './default-route-watch');
+      return {
+        defaultRouteGuard: async () => ({
+          repairAfterOperationStart: async (name: string, reason: string) => {
+            if (options.guardFails) throw new Error('Incus answered nothing');
+            assert.equal(states.get(name), 'Running', 'the repair runs on the started container');
+            events.push(`route:${name}:${reason}`);
+            return 'repaired';
+          },
+        }),
+      };
+    }, { console: { ...console, warn: (...args: unknown[]) => warnings.push(args.map(String).join(' ')) } });
     if (module === './metadata') return { readInstallMetadata: async () => ({ installedVersion: '1.6.2.373' }) };
     if (module === './frozen-manifest') return { readFrozenUpdateManifest: async () => plan.manifest };
     return {};
@@ -97,5 +100,5 @@ test('a route repair that fails never fails the update: it is logged and the hea
   await failing.provider.verifyRestored(failing.record);
   assert.deepEqual(failing.events, ['start:app-bazarr', 'exec-ready:app-bazarr', 'exec-ready:app-bazarr', 'ready:app-bazarr']);
   assert.equal(failing.warnings.length, 2);
-  assert.match(failing.warnings[0], /default route check of app-bazarr failed: Incus answered nothing/);
+  assert.match(failing.warnings[0], /\[default-route\] default route check of app-bazarr failed \(app update start\): Incus answered nothing/);
 });

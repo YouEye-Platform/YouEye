@@ -245,3 +245,103 @@ func TestCoreRecoveryObservesOldHostDNSWithoutInventingAStart(t *testing.T) {
 		})
 	}
 }
+
+// Health of an update with no host part starts only the fenced containers that ran at the checkpoint. Kept ones
+// get no start intent, no start and no hold check: a kept app that stopped by itself stays stopped. A record an
+// earlier Spine wrote (no `kept`) brings everything back as before.
+func TestCoreHealthPowerLeavesKeptContainersAlone(t *testing.T) {
+	for _, recovery := range []bool{false, true} {
+		for _, legacy := range []bool{false, true} {
+			t.Run(fmt.Sprintf("recovery=%v/legacy=%v", recovery, legacy), func(t *testing.T) {
+				ctx := context.Background()
+				m, j := keptJournal(t, "service")
+				b := newKeptBox(t)
+				if err := (CoreLifecycleBarrier{Root: filepath.Join(b.data, "state", "app-updates")}).Begin(j); err != nil {
+					t.Fatal(err)
+				}
+				p := b.checkpoint(m, j)
+				record := b.keptFenced(t, p, j, legacy)
+				if !legacy {
+					b.rows["app-notes"].Status = "Stopped" // a kept app stopped by itself during the update
+					b.rows["app-paused"].Status = "Error"  // and one failed to start by itself
+				}
+				b.rows["youeye-control"].Status, b.rows["youeye-ui"].Status = "Running", "Running" // the apply steps
+				record.Phase = "captured"
+				keptSteps(j.Steps, "authenticated-health")
+				if recovery {
+					record.Phase = "paired-restored"
+					j.Phase = "recovering"
+					for _, name := range coreRecoveryNames(j) {
+						j.RecoverySteps = append(j.RecoverySteps, CoreStep{Name: name, RequestID: j.RequestID + "/" + name, State: "pending"})
+					}
+					keptSteps(j.RecoverySteps, "recovery-health")
+				}
+				if err := m.saveCore(&j); err != nil {
+					t.Fatal(err)
+				}
+				if err := p.saveRecord(record); err != nil {
+					t.Fatal(err)
+				}
+				configs := map[string]int{}
+				for name, n := range b.configs {
+					configs[name] = n
+				}
+				if err := p.PrepareHealth(ctx, j.RequestID, recovery, false); err != nil {
+					t.Fatal(err)
+				}
+				if err := p.PrepareHealth(ctx, j.RequestID, recovery, true); err != nil {
+					t.Fatal("observation after health power", err)
+				}
+				after, err := p.Read(j)
+				if err != nil {
+					t.Fatal(err)
+				}
+				restores := after.PowerRestores
+				if recovery {
+					restores = after.RecoveryPowerRestores
+				}
+				intents := map[string]bool{}
+				for _, r := range restores {
+					intents[r.Name] = true
+				}
+				for name, kept := range keptExpectation() {
+					kept = kept && !legacy
+					row := b.rows[name]
+					if b.configs[name] != configs[name] {
+						t.Fatal("health changed a setting", name)
+					}
+					switch {
+					case name == "youeye-control" || name == "youeye-ui" || name == "youeye-postgres":
+						if b.starts[name] != 0 {
+							t.Fatal("health started a core service", name)
+						}
+					case kept:
+						if b.starts[name] != 0 || intents[name] || row.Config["user.youeye.core-request"] != "" {
+							t.Fatalf("%s: health touched a kept container: starts=%d intent=%v", name, b.starts[name], intents[name])
+						}
+						if (row.Status == "Running") != (name != "app-notes" && name != "app-paused") {
+							t.Fatalf("%s: kept container power changed: %s", name, row.Status)
+						}
+					default:
+						ran := name != "app-paused"
+						if ran != (b.starts[name] == 1) || ran != intents[name] || (row.Status == "Running") != ran || row.Config["user.youeye.core-request"] != j.RequestID {
+							t.Fatalf("%s: fenced container: starts=%d intent=%v %s %v", name, b.starts[name], intents[name], row.Status, row.Config)
+						}
+					}
+				}
+				// A start intent for a kept container is not one this Spine could have written.
+				if !legacy {
+					forged := after
+					forged.PowerRestores = append(forged.PowerRestores, CorePowerRestore{Name: "app-photos", UUID: "fixture-app-photos", State: "running"})
+					forged.RecoveryPowerRestores = append(forged.RecoveryPowerRestores, CorePowerRestore{Name: "app-photos", UUID: "fixture-app-photos", State: "running"})
+					if err = p.saveRecord(forged); err != nil {
+						t.Fatal(err)
+					}
+					if err = p.PrepareHealth(ctx, j.RequestID, recovery, true); err == nil {
+						t.Fatal("accepted a start intent for a kept container")
+					}
+				}
+			})
+		}
+	}
+}

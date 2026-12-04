@@ -365,3 +365,25 @@ for (const cutoff of ['partial-effect', 'effect-completed', 'restored', 'restart
     }
   });
 }
+
+test('shared folders the restore went on without are kept in the record and named in its status; bad entries are refused', async t => {
+  const f = await fixture(t);
+  f.io.restore = async checkpoint => {
+    f.effects.restores++;
+    await checkpoint.step('shared-folders', 'replace', async () => {
+      await assert.rejects(checkpoint.rememberSharedFoldersNotRestored!([{ group: '../media', reason: 'failed' }]), code('state-unavailable'));
+      await assert.rejects(checkpoint.rememberSharedFoldersNotRestored!([{ group: 'media', reason: 'other' as 'failed' }]), code('state-unavailable'));
+      await checkpoint.rememberSharedFoldersNotRestored!([{ group: 'media', reason: 'no-space' }]);
+    });
+  };
+  const record = await runSetupRestore(identity, 'start', f.io);
+  assert.equal(record.phase, 'completed');
+  const status = (await f.store.readStatus(identity.operationId))!.status;
+  assert.equal(status.status, 'completed');
+  assert.deepEqual(status.sharedFoldersNotRestored, [{ group: 'media', reason: 'no-space' }]);
+  // A record holding a damaged entry is refused as damaged, like any other field.
+  const file = path.join(f.directory, 'records', `${identity.operationId}.json`);
+  const saved = JSON.parse(await readFile(file, 'utf8'));
+  await writeFile(file, JSON.stringify({ ...saved, sharedFoldersNotRestored: [{ group: 'media', reason: 'whatever' }] }), { mode: 0o600 });
+  await assert.rejects(f.store.read(identity.operationId));
+});

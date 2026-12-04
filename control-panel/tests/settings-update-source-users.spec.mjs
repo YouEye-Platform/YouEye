@@ -17,9 +17,12 @@ test('the box has one release channel; no per-component channels remain', () => 
   const service = read('src/lib/settings/service.ts');
   const core = read('src/components/settings-shell/core-system-update.tsx');
   const channel = read('src/components/settings-shell/release-channel.tsx');
+  const updates = read('src/components/settings-shell/updates-client.tsx');
 
   assert.match(client, /ApplianceSystemUpdate/);
-  assert.match(core, /ReleaseChannelSetting/);
+  // The channel lives in Settings → Updates; System links there.
+  assert.match(updates, /ReleaseChannelSetting/);
+  assert.match(core, /AutomaticUpdatesLine/);
   assert.doesNotMatch(apps, /UpdateChannels|updateChannelKey/);
   assert.doesNotMatch(unified, /updateChannelKey/);
   assert.doesNotMatch(service, /release_source|release_channels|release_branch/);

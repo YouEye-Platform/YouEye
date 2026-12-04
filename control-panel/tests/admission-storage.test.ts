@@ -139,3 +139,67 @@ test('runtime ownership refuses mismatched instances and suppresses no-op writes
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('removing the only app on a shared folder deletes its own volumes and keeps the shared one', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'admission-shared-'));
+  const socket = join(directory, 'incus.sock');
+  const installation = '10000000-0000-4000-8000-000000000001';
+  const owner = '10000000-0000-4000-8000-000000000002';
+  const share = '10000000-0000-4000-8000-000000000003';
+  const own: StorageVolumeMeta = {
+    appId: 'qbittorrent', pool: 'default', name: 'ye-app-qbittorrent-config', logicalName: 'config',
+    containerName: 'app-qbittorrent', containerPath: '/config', type: 'config', backup: true,
+    installationId: installation, dataOwnerId: owner,
+  };
+  const shared: StorageVolumeMeta = {
+    appId: 'qbittorrent', pool: 'default', name: 'ye-shared-media', logicalName: 'media',
+    containerName: 'app-qbittorrent', containerPath: '/data', type: 'media', backup: true,
+    sharedGroup: 'media', shareId: share, dataOwnerId: owner,
+  };
+  const volumes = new Map<string, any>([
+    [own.name, { name: own.name, type: 'custom', content_type: 'filesystem', used_by: [], config: {
+      'user.youeye.kind': 'app', 'user.youeye.app_id': 'qbittorrent', 'user.youeye.logical_name': 'config',
+      'user.youeye.volume_type': 'config', 'user.youeye.installation_id': installation, 'user.youeye.data_owner_id': owner } }],
+    // No other app counts it and nothing mounts it: before, this was deleted with the last app on it.
+    [shared.name, { name: shared.name, type: 'custom', content_type: 'filesystem', used_by: [], config: {
+      'user.youeye.kind': 'shared', 'user.youeye.storage_group': 'media', 'user.youeye.share_id': share,
+      'user.youeye.data_owner_id': owner } }],
+  ]);
+  const deleted: string[] = [];
+  const server = http.createServer((request, response) => {
+    const name = decodeURIComponent(request.url!.split('/').pop()!.split('?')[0]);
+    if (request.method === 'DELETE') { deleted.push(name); volumes.delete(name); }
+    const current = volumes.get(name);
+    response.setHeader('content-type', 'application/json');
+    response.end(JSON.stringify(current || request.method === 'DELETE'
+      ? { type: 'sync', metadata: current ?? null }
+      : { type: 'error', error_code: 404 }));
+  });
+  await new Promise<void>(resolve => server.listen(socket, resolve));
+  const previousSocket = process.env.INCUS_SOCKET;
+  const previousHttps = process.env.INCUS_HTTPS_URL;
+  const previousJournal = process.env.YOUEYE_APP_UPDATE_JOURNAL_DIR;
+  process.env.INCUS_SOCKET = socket;
+  process.env.YOUEYE_APP_UPDATE_JOURNAL_DIR = join(directory, 'updates');
+  delete process.env.INCUS_HTTPS_URL;
+  try {
+    const { verifyAppStorageRemoval } = await import('../src/lib/market/storage');
+    assert.equal(await verifyAppStorageRemoval([own, shared]), false, 'its own volume is still there');
+    await deleteAppStorage([own, shared]);
+    assert.deepEqual(deleted, ['ye-app-qbittorrent-config']);
+    assert.ok(volumes.has('ye-shared-media'), 'the shared folder stays');
+    assert.equal(await verifyAppStorageRemoval([own, shared]), true, 'the removal reads as verified');
+    // An install rollback that created the shared folder (it may already hold files) keeps it too.
+    await deleteAppStorage([shared], { onlyCreated: new Set(['default/ye-shared-media']) });
+    assert.ok(volumes.has('ye-shared-media'));
+  } finally {
+    if (previousSocket === undefined) delete process.env.INCUS_SOCKET;
+    else process.env.INCUS_SOCKET = previousSocket;
+    if (previousHttps === undefined) delete process.env.INCUS_HTTPS_URL;
+    else process.env.INCUS_HTTPS_URL = previousHttps;
+    if (previousJournal === undefined) delete process.env.YOUEYE_APP_UPDATE_JOURNAL_DIR;
+    else process.env.YOUEYE_APP_UPDATE_JOURNAL_DIR = previousJournal;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  }
+});

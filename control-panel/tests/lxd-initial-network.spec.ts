@@ -15,8 +15,8 @@ function load(file: string, mocks: Record<string, any>, extra = ''): any {
   return exports;
 }
 
-function fixture(mode = 'normal', system = true) {
-  const name = system ? 'youeye-pointer' : 'app-example';
+function fixture(mode = 'normal', system = true, spec?: any) {
+  const name = spec?.containerName ?? (system ? 'youeye-pointer' : 'app-example');
   const effects: string[] = [];
   let instance: any, watchdogStarts = 0, installed = false;
   const request = async (method: string, route: string, body?: any): Promise<any> => {
@@ -62,7 +62,7 @@ function fixture(mode = 'normal', system = true) {
   };
   const api = load('src/lib/infrastructure/lxd-deployer.ts', mocks, '\ninstallNodeAndApp = require("fixture-install").install;');
   return { effects, get instance() { return instance; }, get watchdogStarts() { return watchdogStarts; },
-    run: () => api.deployLXDContainer({ name: system ? 'pointer' : 'example', containerName: name, volumes: [
+    run: () => api.deployLXDContainer(spec ?? { name: system ? 'pointer' : 'example', containerName: name, volumes: [
       { kind: 'custom', pool: 'data', source: 'retained', container: '/data' },
     ] },
     system ? undefined : { eth0: { type: 'nic', network: 'app-bridge', name: 'eth0' } }),
@@ -90,6 +90,19 @@ test('unknown network, rejected static/start/enable and failed installs cannot c
     if (mode === 'subnet-error') assert.equal(f.effects.length, 0);
     else assert.equal(f.instance.config['boot.autostart'], 'false');
   }
+});
+
+test('the UI and Pointer are created from the local pinned base image; native apps keep their image server', async () => {
+  const manifests = load('src/lib/infrastructure/manifests.ts', { './system-images': { SYSTEM_IMAGES: {} } });
+  for (const spec of [manifests.uiContainerSpec(), manifests.pointerContainerSpec()]) {
+    const f = fixture('normal', true, spec); await f.run();
+    // A local alias: no server or protocol, so Incus never reaches an image server.
+    assert.deepEqual({ ...f.instance.source }, { type: 'image', alias: 'youeye-debian-12' }, spec.containerName);
+  }
+  const native = { name: 'example', containerName: 'app-example', image: 'debian/12', imageServer: 'https://images.linuxcontainers.org',
+    imageProtocol: 'simplestreams', nodeVersion: '22.x', appDir: '/opt/app', port: 3000 };
+  const f = fixture('normal', false, native); await f.run();
+  assert.deepEqual({ ...f.instance.source }, { type: 'image', server: 'https://images.linuxcontainers.org', protocol: 'simplestreams', alias: 'debian/12' });
 });
 
 test('static IP assignment rejects Incus error envelopes and waits for async completion before DNS publication', async () => {

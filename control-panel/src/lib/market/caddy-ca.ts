@@ -71,21 +71,40 @@ export async function stageCaddyTrustBundle(appId: string): Promise<{
   return { hostPath, containerPath: CONTAINER_TRUST_BUNDLE };
 }
 
+/** How long each exec of the CA injection may take, and the pause before its one retry. */
+export const CADDY_CA_TIMING = { readMs: 15_000, injectMs: 60_000, retryDelayMs: 5_000 };
+
+/**
+ * Run `work` again once after a pause when it fails. A box short of memory (swap full) can take far longer than usual
+ * for an exec, and `update-ca-certificates` in a large image is slow: one timeout must not fail an install, a restore
+ * or the sign-in switch. The second failure is thrown.
+ */
+async function retriedOnce<T>(work: () => Promise<T>, delayMs: number): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    console.warn(`[market] Caddy root CA step failed, retrying once: ${error instanceof Error ? error.message : String(error)}`);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    return await work();
+  }
+}
+
 /**
  * Inject Caddy's local root CA certificate into an app container trust store.
  * This lets apps call YouEye-managed HTTPS URLs such as https://id.<domain>.
+ * Each exec has a generous timeout and is retried once (`CADDY_CA_TIMING`).
  */
-export async function injectCaddyRootCA(containerName: string): Promise<void> {
-  const { stdout: certPem } = await execShell(
+export async function injectCaddyRootCA(containerName: string, timing = CADDY_CA_TIMING): Promise<void> {
+  const { stdout: certPem } = await retriedOnce(() => execShell(
     'youeye-caddy',
     'cat /data/caddy/pki/authorities/local/root.crt',
-    { timeout: 5_000 }
-  );
+    { timeout: timing.readMs }
+  ), timing.retryDelayMs);
   if (!certPem || !certPem.includes('BEGIN CERTIFICATE')) return;
 
   const escaped = certPem.replace(/'/g, "'\\''");
   const escapedService = containerName.replace(/'/g, "'\\''");
-  await execShell(containerName,
+  await retriedOnce(() => execShell(containerName,
     `mkdir -p /usr/local/share/ca-certificates/ && ` +
     `echo '${escaped}' > /usr/local/share/ca-certificates/caddy-root.crt && ` +
     `echo '${escaped}' > /tmp/caddy-root.crt && ` +
@@ -103,6 +122,6 @@ export async function injectCaddyRootCA(containerName: string): Promise<void> {
     `> /etc/systemd/system/${escapedService}.service.d/youeye-caddy-ca.conf && ` +
     `systemctl daemon-reload; ` +
     `fi`,
-    { timeout: 10_000 }
-  );
+    { timeout: timing.injectMs }
+  ), timing.retryDelayMs);
 }

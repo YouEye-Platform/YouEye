@@ -1,9 +1,9 @@
 import { rm, readdir, lstat, readFile, statfs } from 'node:fs/promises';
-import { incusRequest, execCommand, incusDownloadFile, incusUploadFile } from '@/lib/incus/server';
+import { incusRequest, execCommand, execShell, incusDownloadFile, incusUploadFile } from '@/lib/incus/server';
 import {
   containerState, stopContainer, forceStopContainer, stopTimeoutSec, ContainerStopTimeoutError,
   startContainer, waitForRunning, waitForContainerExec,
-  deleteInstance, waitForOperation,
+  deleteInstance, waitForOperation, rebuildContainer, type LocalImage,
   buildRollbackCopyRequest,
 } from '@/lib/incus/snapshot';
 import { containerTargets, orderContainers, type ContainerTarget } from '@/lib/apps/container-order';
@@ -46,6 +46,14 @@ import {
   type AppUpdatePostgresSecurity,
   type AppUpdatePostgresStaging,
 } from './update-postgres';
+import {
+  DATABASE_MOVE_STAGING_DEVICE, DATABASE_MOVE_STAGING_KIND, DATABASE_MOVE_STAGING_PATH,
+  analyzeScript, contentScript, databaseMoveReserveBytes, databaseMoveStagingVolume, dropScript, dumpScript,
+  emptyDatabaseMoveState, emptyScript, firstError, imageScript, initializedScript, inspectScript, majorOf,
+  missingExtensions, moveDifferences, moveIdentifier, movePath, parseContent, parseDump, parseImage, parseInitialized,
+  onDatabaseVolume, parseInspection, readyScript, reserveDatabaseMove, restoreScript,
+  type DatabaseMovePlan, type DatabaseMoveStage, type DatabaseMoveState,
+} from './update-database-move';
 
 type Instance = {
   name: string; config: Record<string, string>; devices: Record<string, Record<string, string>>;
@@ -60,26 +68,54 @@ type RecoveryPlan = {
   securityParts?: SecurityParts;
   capacity: { pools: Array<{ name: string; requiredBytes: number }>; stateBytes: number };
   volumeDescriptions: Array<{ pool: string; name: string; description: string }>;
+  /** The update moves the app's own PostgreSQL to the target's engine image (`database.engine_upgrade`). */
+  databaseMove?: DatabaseMovePlan;
 };
 function code(code: string, message: string): never { throw new AppUpdatePreflightError(code, message); }
 /**
- * After an app operation starts one of its containers, before any health wait: the default route back on eth0 when a
- * connection NIC took it at the start. The operation holds the app, so the route guard's own repair after the
- * start event waits for the hold to end; a connected app whose start needs the internet failed its health meanwhile.
- * Best effort: a failure is logged and the health check decides.
+ * The default route back on eth0 after the operation's own start, before any health wait
+ * (`@/lib/incus/default-route-repair`, shared with the install). Best effort, as there.
  */
 async function repairDefaultRoute(name: string, reason: string): Promise<void> {
   try {
-    const { defaultRouteGuard } = await import('@/lib/incus/default-route-watch');
-    await (await defaultRouteGuard()).repairAfterOperationStart(name, reason);
+    const { repairDefaultRouteAfterStart } = await import('@/lib/incus/default-route-repair');
+    await repairDefaultRouteAfterStart(name, reason);
   } catch (error) {
     console.warn(`[app-update] default route check of ${name} failed: ${error instanceof Error ? error.message : String(error)}`);
   }
+}
+/** The empty tmpfs YouEye puts at an image `VOLUME` above a data mount (`@/lib/incus/oci-image-volumes`): no data. */
+function isImageVolumeTmpfs(name: string, device: Record<string, string>): boolean {
+  return name.startsWith('image-volume-') && device.type === 'disk' && device.source === 'tmpfs:' && !device.pool;
 }
 async function read<T>(url: string): Promise<T> {
   const response = await incusRequest<T>('GET', url);
   if (response.type === 'error' || !response.metadata) throw new Error('App update provider inspection failed');
   return response.metadata;
+}
+/**
+ * A rebuild that failed can leave the deleted instance's old root mounted at its path in the pool (Incus kept a
+ * mount it counted as in use): the rename of the runtime copy onto that path then fails with "file exists". Spine,
+ * which sees the host, clears it once Incus has no instance of that name: it unmounts what of that pool is mounted
+ * there and removes the empty directory, and refuses anything else. A Spine without that call (404) leaves it as
+ * before; any other refusal, or no answer, stops the rollback with the path and why.
+ */
+async function clearLeftoverRuntimePath(original: Instance, name: string): Promise<void> {
+  const pool = Object.values(original.expanded_devices).find(d => d.type === 'disk' && d.path === '/')?.pool;
+  if (!pool) return;
+  const path = `/var/lib/incus/storage-pools/${pool}/containers/${name}`;
+  const { spineClient, SpineAPIError } = await import('@/lib/spine/client');
+  try {
+    const cleared = await spineClient.clearLeftoverInstancePath(pool, name);
+    if (cleared.state === 'removed') {
+      console.warn(`[app-update] ${path} was left by the failed rebuild; Spine cleared it (${cleared.unmounted ?? 0} mount(s))`);
+    }
+  } catch (error) {
+    // A Spine without the route (404), or a box that is not a sealed appliance (the route answers only there):
+    // the rename goes on as before this call existed.
+    if (error instanceof SpineAPIError && (error.statusCode === 404 || error.code === 'appliance_required')) return;
+    throw new Error(`${path} blocks the restore: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
 }
 async function optionalInstance(name: string): Promise<Instance | null> {
   const response = await incusRequest<Instance>('GET', `/1.0/instances/${e(name)}`);
@@ -87,10 +123,27 @@ async function optionalInstance(name: string): Promise<Instance | null> {
   if (response.type === 'error' || !response.metadata) throw new Error('App runtime inspection failed');
   return response.metadata;
 }
+/**
+ * Incus refuses a change while another operation holds the instance; nothing was done, so the change is asked again.
+ * Seen live: the config write right after an idle runtime's stop, while that stop's own clean-up still held the lock.
+ */
+const INSTANCE_BUSY = /Instance is busy running a "?\w+"? operation/;
+const INSTANCE_BUSY_WAIT_MS = 60_000;
 async function effect(method: 'PUT' | 'POST' | 'DELETE', url: string, body?: unknown) {
-  const result = await incusRequest(method, url, body, { timeout: 660_000 });
-  if (result.type === 'error') throw new Error('App update provider operation failed');
-  if (result.type === 'async' && result.operation) await waitForOperation(result.operation, 600);
+  const deadline = Date.now() + INSTANCE_BUSY_WAIT_MS;
+  for (;;) {
+    try {
+      const result = await incusRequest(method, url, body, { timeout: 660_000 });
+      if (result.type === 'error') {
+        throw new Error(INSTANCE_BUSY.test(String(result.error ?? '')) ? String(result.error) : 'App update provider operation failed');
+      }
+      if (result.type === 'async' && result.operation) await waitForOperation(result.operation, 600);
+      return;
+    } catch (error) {
+      if (!(error instanceof Error) || !INSTANCE_BUSY.test(error.message) || Date.now() >= deadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, 1_000));
+    }
+  }
 }
 const e = encodeURIComponent;
 function volumeURL(pool: string, name: string) { return `/1.0/storage-pools/${e(pool)}/volumes/custom/${e(name)}`; }
@@ -296,9 +349,9 @@ export async function observeUpdateInventory(metadata: InstallMetadata): Promise
     const root = Object.values(instance.expanded_devices).find(d => d.type === 'disk' && d.path === '/');
     if (!root?.pool || !instance.config['volatile.uuid']) code('old-runtime-unavailable', 'Installed runtime identity is incomplete.');
     pools.add(root.pool);
-    const volumes = Object.values(instance.expanded_devices).filter(d => d.type === 'disk' && d.path !== '/'
-      && !isManagedTrustMount(metadata.appId, d))
-      .map(d => {
+    const volumes = Object.entries(instance.expanded_devices).filter(([device, d]) => d.type === 'disk' && d.path !== '/'
+      && !isManagedTrustMount(metadata.appId, d) && !isImageVolumeTmpfs(device, d))
+      .map(([, d]) => {
         if (!d.pool || !d.source || d.source.startsWith('/')) {
           code('unknown-mutable-volume', 'Host-path or unidentified app storage cannot be safely updated.');
         }
@@ -428,7 +481,9 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     if (!this.plan) throw new Error('Preflight context is unavailable');
     return updateConfigurationContext(this.plan.manifest, await this.environments(this.plan), canonical);
   }
-  async applyConfiguration(record: AppUpdateRecord, target: AppManifest, context: Partial<VariableContext>): Promise<void> {
+  /** `imageEnvironments`: the `Env` of each rebuilt container's new image, by container name in the manifest. */
+  async applyConfiguration(record: AppUpdateRecord, target: AppManifest, context: Partial<VariableContext>,
+    imageEnvironments: Record<string, Record<string, string>> = {}): Promise<void> {
     const plan = this.load(record);
     const environments = await this.environments(plan);
     const ownEngine = ownDatabaseEngine(plan.metadata, plan.manifest);
@@ -436,41 +491,55 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     const platform = await platformVariables();
     for (const spec of target.containers) {
       const metadata = plan.metadata.containers.find(c => c.name === spec.name)!;
-      // An app's own database keeps its exact runtime: image, environment and configuration.
-      if (metadata.containerName === ownEngine) continue;
-      const old = plan.manifest.containers.find(c => c.name === spec.name)!;
-      // The app's env belongs to its own container; sidecars carry only their own env.
-      const declared = { ...(spec.primary ? target.env_mapping : {}), ...spec.environment };
-      const env = updateEnvironment({ ...(old.primary ? plan.manifest.env_mapping : {}), ...old.environment },
-        declared, environments[spec.name], context);
-      const current = await read<Instance>(`/1.0/instances/${e(metadata.containerName)}`);
-      if (await containerState(metadata.containerName) !== 'Stopped') throw new Error('Configuration requires a stopped runtime');
-      if (spec.type === 'oci') {
-        const config = { ...current.config };
-        for (const key of Object.keys(config).filter(k => k.startsWith('environment.'))) delete config[key];
-        for (const [key, value] of Object.entries(withPlatformVariables(env, platform, Object.keys(declared)))) {
-          config[`environment.${key}`] = value;
-        }
-        if (spec.command) config['oci.entrypoint'] = resolveCommand(spec.command, (word) => resolveUpdateTemplate(word, context));
-        else if (old.command) delete config['oci.entrypoint'];
-        await effect('PUT', `/1.0/instances/${e(metadata.containerName)}`, { ...current, config });
-      } else {
-        await incusUploadFile(metadata.containerName, `/etc/${metadata.containerName}.env`, Buffer.from(envToString(env)), { mode: '0600' });
-        // A native runtime keeps the platform variables in its instance environment, as the install sets them.
-        const config = { ...current.config };
-        for (const [key, value] of Object.entries(withPlatformVariables({}, platform, Object.keys(declared)))) {
-          config[`environment.${key}`] = value;
-        }
-        if (Object.entries(config).some(([key, value]) => current.config[key] !== value)) {
-          await effect('PUT', `/1.0/instances/${e(metadata.containerName)}`, { ...current, config });
-        }
-      }
-      // Resolve before writing, rejecting incomplete credential templates.
-      for (const file of target.configFiles.filter(f => f.container === spec.name)) resolveUpdateTemplate(file.template, context);
-      await writeAllConfigFiles(target.configFiles, spec.name, metadata.containerName, context,
-        plan.metadata.storageVolumes?.filter(v => v.containerName === metadata.containerName) ?? [],
-        spec.type !== 'oci');
+      // An app's own database keeps its exact runtime: image, environment and configuration. Unless the update moved
+      // it to the new version's engine: then it runs the new version's declarations like every other container.
+      if (metadata.containerName === ownEngine && !plan.databaseMove) continue;
+      await this.configureContainer(plan, environments, platform, target, spec.name, context, imageEnvironments[spec.name]);
     }
+  }
+  /** Write one stopped container's environment, entrypoint and configuration files as the target version declares. */
+  private async configureContainer(plan: RecoveryPlan, environments: Record<string, Record<string, string>>,
+    platform: Awaited<ReturnType<typeof platformVariables>>, target: AppManifest, name: string,
+    context: Partial<VariableContext>, imageEnv?: Record<string, string>): Promise<void> {
+    const spec = target.containers.find(c => c.name === name)!;
+    const metadata = plan.metadata.containers.find(c => c.name === spec.name)!;
+    const old = plan.manifest.containers.find(c => c.name === spec.name)!;
+    // The app's env belongs to its own container; sidecars carry only their own env.
+    const declared = { ...(spec.primary ? target.env_mapping : {}), ...spec.environment };
+    let env = updateEnvironment({ ...(old.primary ? plan.manifest.env_mapping : {}), ...old.environment },
+      declared, environments[spec.name], context);
+    // Rebuilt on a new image: its own variables replace the old image's (`withImageEnvironment`).
+    if (imageEnv && spec.type === 'oci') {
+      const { withImageEnvironment } = await import('@/lib/incus/oci-image-volumes');
+      env = withImageEnvironment(env, imageEnv, Object.keys(declared));
+    }
+    const current = await read<Instance>(`/1.0/instances/${e(metadata.containerName)}`);
+    if (await containerState(metadata.containerName) !== 'Stopped') throw new Error('Configuration requires a stopped runtime');
+    if (spec.type === 'oci') {
+      const config = { ...current.config };
+      for (const key of Object.keys(config).filter(k => k.startsWith('environment.'))) delete config[key];
+      for (const [key, value] of Object.entries(withPlatformVariables(env, platform, Object.keys(declared)))) {
+        config[`environment.${key}`] = value;
+      }
+      if (spec.command) config['oci.entrypoint'] = resolveCommand(spec.command, (word) => resolveUpdateTemplate(word, context));
+      else if (old.command) delete config['oci.entrypoint'];
+      await effect('PUT', `/1.0/instances/${e(metadata.containerName)}`, { ...current, config });
+    } else {
+      await incusUploadFile(metadata.containerName, `/etc/${metadata.containerName}.env`, Buffer.from(envToString(env)), { mode: '0600' });
+      // A native runtime keeps the platform variables in its instance environment, as the install sets them.
+      const config = { ...current.config };
+      for (const [key, value] of Object.entries(withPlatformVariables({}, platform, Object.keys(declared)))) {
+        config[`environment.${key}`] = value;
+      }
+      if (Object.entries(config).some(([key, value]) => current.config[key] !== value)) {
+        await effect('PUT', `/1.0/instances/${e(metadata.containerName)}`, { ...current, config });
+      }
+    }
+    // Resolve before writing, rejecting incomplete credential templates.
+    for (const file of target.configFiles.filter(f => f.container === spec.name)) resolveUpdateTemplate(file.template, context);
+    await writeAllConfigFiles(target.configFiles, spec.name, metadata.containerName, context,
+      plan.metadata.storageVolumes?.filter(v => v.containerName === metadata.containerName) ?? [],
+      spec.type !== 'oci');
   }
   private async copyRuntime(record: AppUpdateRecord, source: string, reference: string, canonical: string) {
     if (await containerState(source) !== 'Stopped') throw new Error('Runtime checkpoint source must be stopped');
@@ -494,6 +563,10 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     const plan = this.load(record);
     const original = plan.instances.find(i => i.name === name);
     if (!original || ownDatabaseEngine(plan.metadata, plan.manifest) === name) throw new Error('Migration runner is outside the application writer set');
+    return this.withIdleRuntime(plan, name, run);
+  }
+  /** Start the container with an idle init instead of its own entrypoint, run `run`, stop it and put the entrypoint back. */
+  private async withIdleRuntime<T>(plan: RecoveryPlan, name: string, run: () => Promise<T>): Promise<T> {
     if (await containerState(name) !== 'Stopped') await stopContainer(name, { timeoutSec: this.stopTimeout(plan, name) });
     const current = await read<Instance>(`/1.0/instances/${e(name)}`);
     const oci = plan.metadata.containers.find(c => c.containerName === name)?.type === 'oci';
@@ -520,6 +593,232 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       }
       await effect('PUT', `/1.0/instances/${e(name)}`, { ...latest, config: restored });
     }
+  }
+  private moveState(record: AppUpdateRecord): DatabaseMoveState {
+    try {
+      return JSON.parse(this.workspace(record).get('database-move').toString()) as DatabaseMoveState;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return emptyDatabaseMoveState();
+      throw error;
+    }
+  }
+  /** A script in the database container (image PATH, as root); its stdout, or an error naming what failed. */
+  private async moveExec(name: string, script: string, timeout: number, what: string): Promise<string> {
+    const result = await execShell(name, script, { timeout });
+    if (result.exitCode !== 0) {
+      const detail = firstError(result.stderr);
+      throw new Error(`${what} failed (exit ${result.exitCode})${detail ? `: ${detail}` : ''}`);
+    }
+    return result.stdout;
+  }
+  /** Every database's extensions and exact row counts. */
+  private async moveContent(name: string, user: string, databases: string[]) {
+    const extensions: Record<string, string[]> = {};
+    const rows: Record<string, number> = {};
+    for (const database of databases) {
+      const content = parseContent(await this.moveExec(name, contentScript(user, database), 6 * 3600_000,
+        `Counting the rows of ${database}`), database);
+      extensions[database] = content.extensions;
+      Object.assign(rows, content.rows);
+    }
+    return { extensions, rows };
+  }
+  /** The update's staging volume for the dump, made once and mounted in the database container (kept by a rebuild). */
+  private async attachMoveStaging(record: AppUpdateRecord, move: DatabaseMovePlan): Promise<void> {
+    const name = databaseMoveStagingVolume(move.volume, record.id);
+    const existing = await incusRequest<Volume>('GET', volumeURL(move.pool, name));
+    if (existing.type === 'error' && (existing.error_code === 404 || existing.status_code === 404)) {
+      await effect('POST', `/1.0/storage-pools/${e(move.pool)}/volumes/custom`, {
+        name, type: 'custom', content_type: 'filesystem', description: `youeye-app-update:${record.id}`,
+        config: { 'security.shifted': 'true', 'initial.mode': '0700', 'user.youeye.kind': DATABASE_MOVE_STAGING_KIND,
+          'user.youeye.app_id': record.appId, 'user.youeye.update_operation': record.id },
+      });
+    } else if (existing.type === 'error' || existing.metadata?.config['user.youeye.update_operation'] !== record.id) {
+      throw new Error('The database move\'s staging volume exists and belongs to something else');
+    }
+    const current = await read<Instance>(`/1.0/instances/${e(move.container)}`);
+    const device = { type: 'disk', pool: move.pool, source: name, path: DATABASE_MOVE_STAGING_PATH };
+    if (JSON.stringify(current.devices[DATABASE_MOVE_STAGING_DEVICE]) === JSON.stringify(device)) return;
+    await effect('PUT', `/1.0/instances/${e(move.container)}`, { ...current,
+      devices: { ...current.devices, [DATABASE_MOVE_STAGING_DEVICE]: device } });
+  }
+  /** Unmount the staging volume before the app starts (the volume itself goes at cleanup). */
+  private async detachMoveStaging(move: DatabaseMovePlan): Promise<void> {
+    const current = await read<Instance>(`/1.0/instances/${e(move.container)}`);
+    if (!current.devices[DATABASE_MOVE_STAGING_DEVICE]) return;
+    const devices = { ...current.devices };
+    delete devices[DATABASE_MOVE_STAGING_DEVICE];
+    await effect('PUT', `/1.0/instances/${e(move.container)}`, { ...current, devices });
+  }
+  /** Delete this update's staging volume, proven by its labels (never another update's or an app's). */
+  private async removeMoveStaging(record: AppUpdateRecord, move: Pick<DatabaseMovePlan, 'pool' | 'volume'>): Promise<void> {
+    const url = volumeURL(move.pool, databaseMoveStagingVolume(move.volume, record.id));
+    const volume = await incusRequest<Volume>('GET', url);
+    if (volume.type === 'error' && (volume.error_code === 404 || volume.status_code === 404)) return;
+    if (volume.type === 'error' || volume.metadata?.config['user.youeye.kind'] !== DATABASE_MOVE_STAGING_KIND
+      || volume.metadata.config['user.youeye.update_operation'] !== record.id) {
+      throw new Error('Cleanup staging volume ownership cannot be verified');
+    }
+    await effect('DELETE', url);
+  }
+  /**
+   * The new engine finished initialising an empty PGDATA: it answers on TCP (the entrypoint's temporary server
+   * listens on the socket only). Up to 15 minutes: an image may run long init scripts.
+   */
+  private async waitForMoveReady(name: string, user: string): Promise<void> {
+    const deadline = Date.now() + 15 * 60_000;
+    for (;;) {
+      try {
+        if ((await execShell(name, readyScript(user), { timeout: 10_000 })).exitCode === 0) return;
+      } catch { /* exec may not be ready right after the start */ }
+      if (Date.now() > deadline) throw new Error('The new database engine did not finish its first start');
+      await new Promise(resolve => setTimeout(resolve, 2_000));
+    }
+  }
+  /**
+   * One stage of moving the app's own PostgreSQL to the target version's engine image (`database.engine_upgrade:
+   * dump-restore`), one journal step each (`database-move-<stage>`, updater.ts). The restore point exists and every
+   * container is stopped. A failure at any stage, an interrupted one included, rolls the whole update back to the
+   * runtime copy and the volume snapshots: the old image with the old files. Returns the majors known so far.
+   */
+  async moveOwnDatabase(record: AppUpdateRecord, stage: DatabaseMoveStage,
+    options: { image: string; local: LocalImage; target: AppManifest; context: Partial<VariableContext>; imageEnv?: Record<string, string> }):
+    Promise<{ from?: number; to?: number }> {
+    const plan = this.load(record);
+    const move = plan.databaseMove;
+    if (!move) throw new Error('This update does not move its database');
+    const { container: name, adminUser: user } = move;
+    const state = this.moveState(record);
+    const need = <T>(value: T | undefined, what: string): T => {
+      if (value === undefined) throw new Error(`The database move has no ${what} (stage ${stage} out of order)`);
+      return value;
+    };
+    switch (stage) {
+      case 'inspect': {
+        // The old engine alone, on the old files; nothing else of the app runs.
+        if (await containerState(name) !== 'Stopped') throw new Error('The database must be stopped before its move');
+        await this.attachMoveStaging(record, move);
+        await startContainer(name);
+        await waitForRunning(name);
+        await waitForContainerExec(name);
+        if (!await waitForPostgresHealth(name, user, 300_000)) throw new Error(`${name} did not accept database connections`);
+        const inspection = parseInspection(await this.moveExec(name, inspectScript(user), 120_000, 'Reading the database'));
+        if (!inspection.superuser) throw new Error(`The database user ${user} is not a superuser; the move needs one`);
+        Object.assign(state, { fromVersion: inspection.version, databases: inspection.databases,
+          databaseBytes: inspection.bytes }, await this.moveContent(name, user, inspection.databases));
+        break;
+      }
+      case 'dump': {
+        need(state.rows, 'row counts');
+        if (await containerState(name) !== 'Running') throw new Error('The old database engine stopped before its dump');
+        state.dump = parseDump(await this.moveExec(name, dumpScript(user), 6 * 3600_000, 'Dumping the database'));
+        await stopContainer(name, { timeoutSec: this.stopTimeout(plan, name) });
+        break;
+      }
+      case 'check': {
+        // The new image on the old files, started idle: what it runs and offers, before anything is emptied.
+        need(state.dump, 'dump');
+        const from = majorOf(need(state.fromVersion, 'old version'));
+        if (await containerState(name) !== 'Stopped') await stopContainer(name, { timeoutSec: this.stopTimeout(plan, name) });
+        await rebuildContainer(name, options.local);
+        const { replaceSymlinkedNetworkFiles } = await import('@/lib/infrastructure/oci-network-files');
+        await replaceSymlinkedNetworkFiles(name);
+        // PostgreSQL 18 images declare `VOLUME /var/lib/postgresql`, above the data volume: an empty tmpfs device
+        // there, or Incus's own tmpfs covers the volume.
+        const { applyImageVolumeDevices, withImageEnvironment } = await import('@/lib/incus/oci-image-volumes');
+        await applyImageVolumeDevices(name, options.image, {
+          get: n => read<Instance>(`/1.0/instances/${e(n)}`),
+          put: (n, body) => effect('PUT', `/1.0/instances/${e(n)}`, body),
+        });
+        // The rebuild kept the old image's environment (its PATH names PostgreSQL 14's bin directory): the new
+        // image's own variables, so its tools are found.
+        if (options.imageEnv) {
+          const current = await read<Instance>(`/1.0/instances/${e(name)}`);
+          const spec = options.target.containers.find(c => c.name === move.spec)!;
+          const env = Object.fromEntries(Object.entries(current.config).filter(([key]) => key.startsWith('environment.'))
+            .map(([key, value]) => [key.slice(12), value]));
+          const next = withImageEnvironment(env, options.imageEnv, Object.keys(spec.environment ?? {}));
+          if (Object.entries(next).some(([key, value]) => env[key] !== value)) {
+            const config = { ...current.config };
+            for (const [key, value] of Object.entries(next)) config[`environment.${key}`] = value;
+            await effect('PUT', `/1.0/instances/${e(name)}`, { ...current, config });
+          }
+        }
+        const image = parseImage(await this.withIdleRuntime(plan, name,
+          () => this.moveExec(name, imageScript(), 120_000, 'Reading the new database image')));
+        if (image.major < from) {
+          code('database-engine-downgrade', `The new version's database engine is PostgreSQL ${image.major}, older than `
+            + `the PostgreSQL ${from} the app's database runs; a database never moves to an older major.`);
+        }
+        const missing = missingExtensions(need(state.extensions, 'extensions'), image.extensions);
+        if (missing.length) {
+          code('database-extension-missing', `The app's database uses the extension${missing.length > 1 ? 's' : ''} `
+            + `${missing.join(', ')}, which the new version's PostgreSQL ${image.major} does not have.`);
+        }
+        state.toMajor = image.major;
+        break;
+      }
+      case 'empty': {
+        need(state.toMajor, 'new engine');
+        await this.withIdleRuntime(plan, name,
+          () => this.moveExec(name, emptyScript(move.dataPath), 30 * 60_000, 'Emptying the old database files'));
+        break;
+      }
+      case 'initialize': {
+        // The new version's environment (POSTGRES_*, PGDATA, POSTGRES_INITDB_ARGS), then its entrypoint's initdb.
+        const toMajor = need(state.toMajor, 'new engine');
+        await this.configureContainer(plan, await this.environments(plan), await platformVariables(), options.target,
+          move.spec, options.context, options.imageEnv);
+        await startContainer(name);
+        await waitForRunning(name);
+        await waitForContainerExec(name);
+        await this.waitForMoveReady(name, user);
+        const ready = parseInitialized(await this.moveExec(name, initializedScript(user), 120_000, 'Reading the new database engine'));
+        // On the database volume: its mount point, or a folder in it (Immich's image makes `$PGDATA/<major>`).
+        if (!onDatabaseVolume(ready.directory, move.dataPath)) {
+          throw new Error(`PostgreSQL ${toMajor} keeps its files in ${ready.directory}, not on the database volume at `
+            + `${move.dataPath}: the new version must set PGDATA to ${move.dataPath}`);
+        }
+        if (majorOf(ready.version) !== toMajor) throw new Error(`The new engine runs PostgreSQL ${majorOf(ready.version)}, not ${toMajor}`);
+        const missing = missingExtensions(need(state.extensions, 'extensions'), ready.available);
+        if (missing.length) {
+          code('database-extension-missing', `The app's database uses ${missing.join(', ')}, which the new version's `
+            + `PostgreSQL ${toMajor} does not offer.`);
+        }
+        state.toVersion = ready.version;
+        break;
+      }
+      case 'restore': {
+        const dump = need(state.dump, 'dump');
+        // The databases the fresh engine made (POSTGRES_DB) are empty; the dump creates them with their content.
+        const fresh = parseInitialized(await this.moveExec(name, initializedScript(user), 120_000, 'Reading the new database engine'));
+        for (const database of fresh.databases) {
+          await this.moveExec(name, dropScript(user, database), 120_000, `Dropping the new engine's empty ${database}`);
+        }
+        await this.moveExec(name, restoreScript(user, dump), 6 * 3600_000,
+          `Loading the database into PostgreSQL ${need(state.toMajor, 'new engine')}`);
+        break;
+      }
+      case 'verify': {
+        await this.moveExec(name, analyzeScript(user), 6 * 3600_000, 'Analyzing the moved database');
+        const inspection = parseInspection(await this.moveExec(name, inspectScript(user), 120_000, 'Reading the moved database'));
+        const differences = moveDifferences(state, {
+          databases: inspection.databases, ...await this.moveContent(name, user, inspection.databases) });
+        if (differences.length) {
+          throw new Error(`The moved database differs from the old one: ${differences.slice(0, 5).join('; ')}`
+            + `${differences.length > 5 ? ` (and ${differences.length - 5} more)` : ''}`);
+        }
+        await stopContainer(name, { timeoutSec: this.stopTimeout(plan, name) });
+        await this.detachMoveStaging(move);
+        const rows = Object.values(state.rows ?? {}).reduce((sum, count) => sum + count, 0);
+        console.log(`[app-update] ${record.appId} ${record.id}: moved its database from PostgreSQL ${state.fromVersion} to `
+          + `${inspection.version}: ${inspection.databases.length} databases, ${Object.keys(state.rows ?? {}).length} tables, `
+          + `${rows} rows, a ${state.dump?.bytes ?? 0}-byte dump; every count matches`);
+        break;
+      }
+    }
+    this.workspace(record).put('database-move', Buffer.from(JSON.stringify(state)));
+    return { from: state.fromVersion ? majorOf(state.fromVersion) : undefined, to: state.toMajor };
   }
   /**
    * Which parts of the app's security state changed since preflight (empty when none). A rollback never restores
@@ -564,6 +863,28 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     if (current.description !== `youeye-app-update:${record.id}`) throw new Error('Volume metadata changed outside this operation');
     await effect('PUT', url, { description: original.description, config: current.config });
     if ((await read<Volume>(url)).description !== original.description) throw new Error('Original volume metadata did not converge');
+  }
+  /**
+   * Room for the new version's images before they download, outside the transaction (nothing is changed yet):
+   * `bytes` more than the update's own reserve must be free in the pool of each rebuilt container's root (Incus keeps
+   * its image store on the same disk), else `insufficient-recovery-capacity`.
+   */
+  async assertImageDownloadRoom(containers: string[], bytes: number): Promise<void> {
+    if (!this.plan) throw new Error('Recovery plan unavailable');
+    if (bytes <= 0) return;
+    const pools = new Set(this.plan.instances.filter(i => containers.includes(i.name))
+      .map(i => Object.values(i.expanded_devices).find(d => d.type === 'disk' && d.path === '/')?.pool)
+      .filter((pool): pool is string => !!pool));
+    for (const pool of pools) {
+      const current = await read<{ space: { total: number; used: number } }>(`/1.0/storage-pools/${e(pool)}/resources`);
+      const reserved = this.plan.capacity.pools.find(p => p.name === pool)?.requiredBytes ?? 0;
+      const free = current.space.total - current.space.used;
+      if (free < reserved + bytes) {
+        const size = (n: number) => n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.max(Math.ceil(n / 1e6), 0)} MB`;
+        code('insufficient-recovery-capacity', `Downloading the new version needs about ${size(bytes)} free beside the `
+          + `update's restore point; ${size(free - reserved)} is free. Nothing was changed.`);
+      }
+    }
   }
   async initialize(record: AppUpdateRecord): Promise<void> {
     if (!this.plan) throw new Error('Recovery plan unavailable');
@@ -910,6 +1231,7 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
         await effect('PUT', `/1.0/instances/${e(temporary)}`, { ...replacement,
           config: { ...replacement.config, 'user.youeye.update_restored': record.id, 'boot.autostart': 'false' } });
         await deleteInstance(resource.name);
+        await clearLeftoverRuntimePath(original, resource.name);
         await effect('POST', `/1.0/instances/${e(temporary)}`, { name: resource.name });
         const canonical = await read<Instance>(`/1.0/instances/${e(resource.name)}`);
         await effect('PUT', `/1.0/instances/${e(resource.name)}`, { ...canonical,
@@ -964,14 +1286,14 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       }
       // Current policy and credential metadata wins. Restore only update-owned fields: `credentials` (the sign-in
       // details shown for the app) is one since an update writes it from its manifest, and so are the home
-      // network NIC and USB devices (`lan`, `usbDevices`), whose devices the restore puts back with the
+      // network NIC, USB devices and GPU (`lan`, `usbDevices`, `gpu`), whose devices the restore puts back with the
       // container, and the host ports (`ports`), whose proxy devices come back the same way.
       const current = await readInstallMetadata(record.appId);
       if (!current) throw new Error('App metadata disappeared during recovery');
       const restored = { ...current };
       const keys = ['installedVersion', 'catalogKey', 'itemKind', 'sourceId', 'sourceName', 'sourceRepoUrl',
         'manifestSource', 'manifestPath', 'manifestRepo', 'manifestBranch', 'manifestDigest',
-        'nativeArtifacts', 'containers', 'credentials', 'lan', 'usbDevices', 'execSidecars', 'ports'] as const;
+        'nativeArtifacts', 'containers', 'credentials', 'lan', 'usbDevices', 'gpu', 'execSidecars', 'ports'] as const;
       for (const key of keys) {
         if (Object.hasOwn(plan.metadata, key)) Object.assign(restored, { [key]: plan.metadata[key] });
         else delete restored[key];
@@ -1056,7 +1378,8 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       this.workspace(record).remove();
       return;
     }
-    try { this.load(record); } catch (error) {
+    let plan: RecoveryPlan;
+    try { plan = this.load(record); } catch (error) {
       // Deletion is the final provider effect. Reconcile death after deletion
       // but before journal acknowledgement by proving every external point is
       // absent. Missing payload alone is never accepted as cleanup evidence.
@@ -1069,6 +1392,9 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       for (const resource of record.resources.filter(r => r.kind === 'volume' && r.mutable)) {
         const result = await incusRequest('GET', `${volumeURL(resource.scope, resource.name)}/snapshots/${e(pointName(record))}`);
         if (result.type !== 'error' || result.error_code !== 404) throw new Error('Cleanup plan missing with retained volumes');
+        // A database move's staging volume is named after its data volume and this update.
+        const staging = await incusRequest('GET', volumeURL(resource.scope, databaseMoveStagingVolume(resource.name, record.id)));
+        if (staging.type !== 'error' || staging.error_code !== 404) throw new Error('Cleanup plan missing with a retained database dump');
       }
       for (const resource of record.resources.filter(r => r.kind === 'database')) {
         const result = await execCommand(resource.scope, ['sh', '-c',
@@ -1080,6 +1406,8 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     }
     const pg = await this.postgres(record);
     if (pg) await pg.cleanupStaging();
+    // A database move's dump (its staging volume, detached by the move or by the rollback's runtime swap).
+    if (plan.databaseMove) await this.removeMoveStaging(record, plan.databaseMove);
     // Cleanup enumeration derives names from operation ownership, never a broad prefix.
     const names = Object.keys(record.originalRunning);
     for (let index = 0; index < names.length * 2; index++) {
@@ -1132,23 +1460,78 @@ export async function clearRecoveryLabels(operationId: string, containerNames: s
 
 /**
  * An app's own database is checkpointed with its volumes, and those files only open with the same engine version and
- * extensions: an update that changes the engine's image is refused.
+ * extensions. An update keeps the engine's container exactly (`unchanged`), or, when the new version declares
+ * `database.engine_upgrade: dump-restore`, moves the data to its new image (`move`): same container name and type,
+ * an OCI image, still the app's own database. Anything else is refused. Whether the new image's PostgreSQL is older
+ * is known only once it runs: the move refuses that before anything is emptied.
  */
-export function assertOwnDatabaseEngineUnchanged(old: AppManifest, target: AppManifest): void {
-  if (old.database?.mode !== 'own') return;
-  const before = old.containers.find(c => c.name === old.database!.container);
-  const after = target.containers.find(c => c.name === old.database!.container);
-  if (!before || !after || before.image !== after.image || before.type !== after.type) {
-    code('postgres-runtime-change-excluded', 'Update the PostgreSQL platform separately; app transactions retain the exact database runtime.');
+export function ownDatabaseEngineChange(old: AppManifest, target: AppManifest): 'unchanged' | 'move' {
+  if (old.database?.mode !== 'own') return 'unchanged';
+  const name = old.database.container;
+  const before = old.containers.find(c => c.name === name);
+  const after = target.containers.find(c => c.name === name);
+  if (before && after && before.type === after.type && before.image === after.image) return 'unchanged';
+  if (before && after && before.type === after.type && after.type === 'oci'
+    && target.database?.mode === 'own' && target.database.container === name && target.database.engineUpgrade === 'dump-restore') {
+    return 'move';
   }
+  code('postgres-runtime-change-excluded', 'The new version changes the app\'s own database engine without declaring how '
+    + 'to move its data (database.engine_upgrade), or renames or retypes its container; an update keeps the exact '
+    + 'database runtime otherwise.');
+}
+export function assertOwnDatabaseEngineUnchanged(old: AppManifest, target: AppManifest): void {
+  ownDatabaseEngineChange(old, target);
+}
+
+/**
+ * The move's plan, at preflight: PGDATA must be a writable data volume of the database container's own (its files are
+ * emptied and its snapshot is the way back), and the bootstrap superuser stays the same. Reserves the dump and the
+ * new files in that volume's pool.
+ */
+export async function planDatabaseMove(metadata: InstallMetadata, target: AppManifest, instances: Instance[]): Promise<DatabaseMovePlan> {
+  const spec = target.database!.container!;
+  const container = metadata.containers.find(c => c.name === spec)?.containerName;
+  const instance = instances.find(i => i.name === container);
+  if (!container || !instance) code('database-move-unsupported', 'The app\'s own database container is not installed as its record says.');
+  const env = (key: string) => instance.config[`environment.${key}`];
+  const resolve = (value: string) => value.replaceAll('${app.id}', metadata.appId).replaceAll('${app.name}', metadata.appId);
+  let dataPath: string;
+  let adminUser: string;
+  try {
+    dataPath = movePath(env('PGDATA') || '/var/lib/postgresql/data');
+    adminUser = moveIdentifier(env('POSTGRES_USER') || 'postgres', 'administrator');
+  } catch (error) {
+    code('database-move-unsupported', error instanceof Error ? error.message : String(error));
+  }
+  const targetSpec = target.containers.find(c => c.name === spec)!;
+  const targetUser = resolve(targetSpec.environment?.POSTGRES_USER ?? 'postgres');
+  if (targetUser !== adminUser) {
+    code('database-move-unsupported', `The new version changes the database's superuser (${adminUser} → ${targetUser}); the move keeps it.`);
+  }
+  const targetPath = targetSpec.environment?.PGDATA;
+  if (targetPath !== undefined && targetPath.replace(/\/+$/, '') !== dataPath) {
+    code('database-move-unsupported', `The new version keeps the database in ${targetPath}, not on its data volume at ${dataPath}.`);
+  }
+  const volume = (metadata.storageVolumes ?? []).find(v => v.containerName === container && !v.readOnly
+    && v.containerPath.replace(/\/+$/, '') === dataPath);
+  if (!volume) code('database-move-unsupported', `The app's own database does not keep PGDATA (${dataPath}) on a data volume of its own.`);
+  const state = await read<{ usage?: { used: number } }>(`${volumeURL(volume.pool, volume.name)}/state`);
+  if (!Number.isSafeInteger(state.usage?.used)) code('unknown-recovery-capacity', 'The database volume\'s size could not be measured.');
+  return { container, spec, pool: volume.pool, volume: volume.name, dataPath, adminUser,
+    reservedBytes: databaseMoveReserveBytes(state.usage!.used) };
 }
 
 export async function prepareIncusAppUpdate(metadata: InstallMetadata, target: AppManifest) {
   const old = await readFrozenUpdateManifest(metadata.appId);
   if (old.version !== metadata.installedVersion) code('frozen-version-mismatch', 'Installed manifest and recorded runtime version disagree.');
-  assertOwnDatabaseEngineUnchanged(old, target);
+  const engineChange = ownDatabaseEngineChange(old, target);
   const { observations, instances } = await observeUpdateInventory(metadata);
   let stateBytes = 32 * 1024 * 1024;
+  let databaseMove: DatabaseMovePlan | undefined;
+  if (engineChange === 'move') {
+    databaseMove = await planDatabaseMove(metadata, target, instances);
+    reserveDatabaseMove(observations.pools, databaseMove);
+  }
   const postgres = postgresScope(metadata, old);
   if (postgres) {
     const pg = await postgresProvider(postgres, metadata, false);
@@ -1175,10 +1558,10 @@ export async function prepareIncusAppUpdate(metadata: InstallMetadata, target: A
   const installed = await getInstalledApp(metadata.appId);
   if (!installed) throw new Error('Installed app disappeared during preflight');
   const plan: RecoveryPlan = { metadata, installed: stateOf(installed), manifest: old, inventory, instances,
-    postgres, securityParts: await securityParts(metadata),
+    postgres, securityParts: await securityParts(metadata), databaseMove,
     capacity: { pools: observations.pools.map(p => ({ name: p.name, requiredBytes: p.checkpointBytes + p.cleanupReserveBytes })), stateBytes },
     volumeDescriptions };
-  return { inventory, old, provider: new IncusAppUpdateProvider(plan),
+  return { inventory, old, provider: new IncusAppUpdateProvider(plan), databaseMove,
     sourceArtifacts: [
       ...(metadata.nativeArtifacts?.map(a => a.sha256) ?? []),
       ...instances.flatMap(c => /@sha256:([a-f0-9]{64})/.exec(c.config['image.id'] ?? '')?.[1] ?? []),

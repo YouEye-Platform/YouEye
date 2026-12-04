@@ -204,7 +204,10 @@ Rules (`application/o/authorize/route.ts`, `token/route.ts`):
   Each sign-in attempt uses its own short-lived OAuth transaction cookie, so parallel sign-ins in several tabs or
   iframes do not collide.
 - `end-session` revokes the YouEye ID session, clears the cookie and queues back-channel logout. A
-  `post_logout_redirect_uri` must be registered for the client; an `id_token_hint` must match the current session.
+  `post_logout_redirect_uri` must be registered for the client; an `id_token_hint` must match the current session
+  (another person's, or another live session's, is `400 session_mismatch`). A valid hint when no session is left (signed
+  out in another tab or app, or expired) is a finished sign-out: a 303 to the redirect (the dashboard when none was
+  sent), with no cookie touched.
   With a valid hint it signs out at once. The hint may have expired (an ID token lives an hour): its signature, issuer
   and audience still count, for up to 30 days after its expiry (`ID_TOKEN_HINT_MAX_AGE`, the dashboard's session
   length). A hint that does not verify (another client's, signed with a key retired since) counts as none.
@@ -237,7 +240,8 @@ Rules (`application/o/authorize/route.ts`, `token/route.ts`):
 
 Each installed app has one admission policy (`shared/admission.ts`, `lib/admission/`):
 
-- **Mode:** `owner` (default for every new install), `all_users`, `groups` or `users`. The installing admin is the
+- **Mode:** `owner`, `all_users` (the default for a new install since 0.6.20, unless the manifest says
+  `default_access: owner`; apps installed before keep `owner`), `groups` or `users`. The installing admin is the
   owner and is always admitted. Being an admin does not admit anyone by itself.
 - **Public access:** when on, Caddy lets anyone reach the app's URLs without a YouEye ID session. It is for apps
   that protect themselves, and it is the "Only <site> users" switch turned off (install dialog and Access settings,

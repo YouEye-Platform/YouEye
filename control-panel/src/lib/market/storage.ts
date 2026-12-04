@@ -349,16 +349,65 @@ export async function findAppOwnedVolumes(appId: string): Promise<StorageVolumeM
   return found;
 }
 
-/** Offline retained consumers still own shared data even with no mounted instance. */
-export async function hasOtherShareConsumers(volume: Pick<StorageVolumeMeta, 'appId' | 'shareId' | 'sharedGroup'>) {
-  if (!volume.sharedGroup) return false;
-  if (!volume.shareId) throw new Error('Shared data has unresolved ownership');
-  const { identityRows, identitySql } = await import('@/lib/identity/store');
-  const consumers = await identityRows(`SELECT 1 FROM admission_resources r
-    JOIN admission_policies p USING (installation_id)
-    WHERE r.declaration->>'shareId' = ${identitySql(volume.shareId)}
-      AND r.state <> 'deleted' AND p.app_id <> ${identitySql(volume.appId)} LIMIT 1`);
-  return consumers.length > 0;
+/** A shared folder as Incus has it: `ye-shared-<group>` with `user.youeye.kind=shared`. */
+export interface SharedFolderVolume {
+  group: string;
+  pool: string;
+  name: string;
+  /** Instances that mount it (Incus `used_by`, instance names). */
+  usedBy: string[];
+  /** Space it takes on its storage location; null when Incus can't say. */
+  sizeBytes: number | null;
+}
+
+function sharedFolderVolume(pool: string, volume: IncusCustomVolume): Omit<SharedFolderVolume, 'sizeBytes'> | null {
+  const config = volume.config ?? {};
+  const group = config['user.youeye.storage_group'] ?? '';
+  if (config['user.youeye.kind'] !== 'shared' || !SAFE_NAME.test(group) || volume.name !== `ye-shared-${group}`) return null;
+  // Instances by name; anything else that names it (a profile, a snapshot) as Incus says it.
+  const usedBy = (volume.used_by ?? []).map(entry => {
+    const instance = entry.split('?')[0].match(/^\/1\.0\/instances\/([^/]+)$/);
+    return instance ? decodeURIComponent(instance[1]) : entry;
+  });
+  return { group, pool, name: volume.name, usedBy };
+}
+
+async function volumeUsage(pool: string, name: string): Promise<number | null> {
+  const response = await incusRequest<{ usage?: { used?: number } }>(
+    'GET', `/1.0/storage-pools/${encode(pool)}/volumes/custom/${encode(name)}/state`);
+  const used = response.type === 'error' ? undefined : response.metadata?.usage?.used;
+  return typeof used === 'number' && Number.isFinite(used) ? used : null;
+}
+
+/** Every shared folder on the box's reachable storage locations, with its size. */
+export async function listSharedFolderVolumes(): Promise<SharedFolderVolume[]> {
+  const found: SharedFolderVolume[] = [];
+  for (const location of await listStorageLocations()) {
+    const response = await incusRequest<IncusCustomVolume[]>(
+      'GET', `/1.0/storage-pools/${encode(location.id)}/volumes/custom?recursion=1`);
+    if (response.type === 'error' || !Array.isArray(response.metadata)) throw new Error('Could not list shared folders');
+    for (const volume of response.metadata) {
+      const folder = sharedFolderVolume(location.id, volume);
+      if (folder) found.push({ ...folder, sizeBytes: await volumeUsage(location.id, volume.name) });
+    }
+  }
+  return found.sort((a, b) => a.group.localeCompare(b.group) || a.pool.localeCompare(b.pool));
+}
+
+/**
+ * Deletes one shared folder and reads that it is gone. The caller holds the app inventory and has checked that no
+ * app, kept data or install counts it (`deleteUnusedSharedFolder`); this re-checks what Incus itself says.
+ */
+export async function deleteSharedFolderVolume(pool: string, group: string): Promise<void> {
+  assertName(pool, 'Storage location');
+  const name = sharedVolumeName(group);
+  const current = await customVolume(pool, name);
+  if (!current) throw new Error(`Shared folder ${group} was not found`);
+  const folder = sharedFolderVolume(pool, current);
+  if (!folder || folder.group !== group) throw new Error(`${name} is not a YouEye shared folder`);
+  if (folder.usedBy.length) throw new Error(`Shared folder ${group} is still mounted by ${folder.usedBy.join(', ')}`);
+  await complete(await incusRequest('DELETE', `/1.0/storage-pools/${encode(pool)}/volumes/custom/${encode(name)}`));
+  if (await customVolume(pool, name)) throw new Error(`Shared folder ${group} remained after deletion`);
 }
 
 export async function deleteAppStorage(
@@ -382,20 +431,20 @@ async function deleteAppStorageLocked(
   volumes: StorageVolumeMeta[],
   options: { onlyCreated?: Set<string> },
 ): Promise<void> {
-  const unique = new Map(volumes.filter(v => !v.attachmentOnly).map((volume) => [`${volume.pool}/${volume.name}`, volume]));
+  // A shared folder belongs to the household, not to the app: removing an app (the last one on it included), a
+  // restore's removal or an install rollback never deletes it. Deleting an unused one is an explicit choice
+  // (`deleteUnusedSharedFolder`).
+  const unique = new Map(volumes.filter(v => !v.attachmentOnly && !v.sharedGroup)
+    .map((volume) => [`${volume.pool}/${volume.name}`, volume]));
   for (const [key, volume] of unique) {
     if (options.onlyCreated && !options.onlyCreated.has(key)) continue;
     const current = await customVolume(volume.pool, volume.name);
     if (!current) continue;
-    if (!volume.dataOwnerId || (volume.sharedGroup ? !volume.shareId : !volume.installationId)) {
+    if (!volume.dataOwnerId || !volume.installationId) {
       throw new Error('Storage cleanup requires resolved installation and data ownership');
     }
     assertOwnedVolume(current, volume);
-    if (volume.sharedGroup && await hasOtherShareConsumers(volume)) continue;
-    if ((current.used_by?.length ?? 0) > 0) {
-      if (volume.sharedGroup) continue;
-      throw new Error('App storage is still attached to a container');
-    }
+    if ((current.used_by?.length ?? 0) > 0) throw new Error('App storage is still attached to a container');
     await complete(await incusRequest(
       'DELETE',
       `/1.0/storage-pools/${encode(volume.pool)}/volumes/custom/${encode(volume.name)}`,
@@ -427,16 +476,16 @@ export async function verifyUnfinishedInstallStorage(volumes: StorageVolumeMeta[
 }
 
 export async function verifyAppStorageRemoval(volumes: StorageVolumeMeta[]): Promise<boolean> {
+  // A shared folder stays by design (see deleteAppStorageLocked), so it never makes a removal read as unfinished.
   const unique = new Map(
     volumes
-      .filter((volume) => !volume.attachmentOnly)
+      .filter((volume) => !volume.attachmentOnly && !volume.sharedGroup)
       .map((volume) => [`${volume.pool}/${volume.name}`, volume]),
   );
   for (const volume of unique.values()) {
     const current = await customVolume(volume.pool, volume.name);
     if (!current) continue;
     assertOwnedVolume(current, volume);
-    if (volume.sharedGroup && ((current.used_by?.length ?? 0) > 0 || await hasOtherShareConsumers(volume))) continue;
     return false;
   }
   return true;

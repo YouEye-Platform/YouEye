@@ -9,8 +9,11 @@ import { useCallback, useEffect, useState } from "react";
 import { Loader2, RefreshCw } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { ReleaseChannelSetting } from "./release-channel";
-import type { CoreUpdateAction, CoreUpdateCandidate, CoreUpdateRequest, CoreUpdateStatus } from "@/lib/spine/client";
+import Link from "next/link";
+import { AutomaticUpdatesLine } from "./updates-summary";
+import { useReleaseNotes, WhatsNew, WhatsNewSinceUpdate } from "./release-notes";
+import type { CoreUpdateAction, CoreUpdateCandidate, CoreUpdateRequest } from "@/lib/spine/client";
+import type { CoreUpdateStatusWithPostgres } from "@/lib/infrastructure/postgres-cleanup";
 
 type Pending = { action: CoreUpdateAction; request: CoreUpdateRequest };
 const retainedAction = "youeye.core-update.pending";
@@ -20,9 +23,18 @@ const retainedAction = "youeye.core-update.pending";
 
 
 
-export function CoreSystemUpdate({ initial }: { initial: CoreUpdateStatus }) {
+/**
+ * The major the offered update moves the system database from, or null: only when the move is due and a request
+ * for this candidate has Spine's move step (it installs something; a promotion does not).
+ */
+export function postgresMoveOffer(status: CoreUpdateStatusWithPostgres, candidate: CoreUpdateCandidate | null): number | null {
+  return status.postgres_move && candidate?.postgres_move && !candidate.behind ? status.postgres_move.from : null;
+}
+
+export function CoreSystemUpdate({ initial }: { initial: CoreUpdateStatusWithPostgres }) {
   const translateInterface = useInterfaceTranslations("interface");
   const t = useInterfaceTranslations("settingsSystem");
+  const releaseNotes = useInterfaceTranslations("releaseNotes");
 const phaseLabels: Record<string, string> = {
   prepared: translateInterface("me2562d8c9913"), applying: translateInterface("m9ec16b3ede4f"), "awaiting-restart": translateInterface("m6a6c90ba7ebe"),
   "needs-recovery": translateInterface("mc1ebc7817870"), recovering: translateInterface("mad2ddfb8e585"), cancelling: translateInterface("m63ce917c7015"), cancelled: translateInterface("m92e1f6f46f0d"),
@@ -34,6 +46,7 @@ const stepLabels: Record<string, string> = {
   checkpoint: translateInterface("m11ce7e3352db"), "activate-host": translateInterface("m0cfbfb691a4c"), "host-health": translateInterface("m3c8240e64aff"),
   "apply-cp": translateInterface("m44fffeb50e16"), "apply-ui": translateInterface("m97bbf4f3d821"),
   "authenticated-health": translateInterface("m08532b63b8a0"), "commit-host": translateInterface("md0de48c5bf79"),
+  "move-postgres": translateInterface("m661f83fb2504"), "recovery-postgres": translateInterface("m8a10e3134962"),
   "recovery-fence": translateInterface("m61fb44db5058"), "recovery-paired-restore": translateInterface("mf336e24d9f03"),
   "recovery-host": translateInterface("m523563cf5392"), "recovery-health": translateInterface("m2d7a68d53935"),
 };
@@ -59,6 +72,11 @@ async function headers() {
   const [connection, setConnection] = useState("");
   const [pending, setPending] = useState<Pending | null>(null);
   const [notice, setNotice] = useState("");
+  // The box never downgrades: a channel behind the installed version offers nothing.
+  const available = !!candidate && !candidate.behind && candidate.manifest_sha256 !== status.installed?.manifest_sha256;
+  const postgresMoveFrom = postgresMoveOffer(status, candidate);
+  // Release notes: the lines an available update brings, the installed line after an update, and the history.
+  const notes = useReleaseNotes(true, available ? candidate.release.version : undefined, `${status.installed?.release.version ?? ""} ${status.transaction?.phase ?? ""}`);
   const refresh = useCallback(async () => {
     try {
       const response = await fetch("/settings/api/appliance/core-update/status", { cache: "no-store" });
@@ -145,8 +163,6 @@ async function headers() {
   const state = transaction?.complete
     ? transaction.phase === "rolled-back" ? translateInterface("m84ef651255fb") : transaction.phase === "cancelled" ? translateInterface("m92e1f6f46f0d") : translateInterface("m2ca13025d60c")
     : transaction ? phaseLabels[transaction.phase] ?? translateInterface("m01ea9b2b1311") : translateInterface("m06f9580f5c7b");
-  // The box never downgrades: a channel behind the installed version offers nothing.
-  const available = candidate && !candidate.behind && candidate.manifest_sha256 !== status.installed?.manifest_sha256;
   // With no update request there is nothing to report beside the version itself.
   const stateLine = waitingForApps ? translateInterface("m331f54039409") : canRetryAdmission ? translateInterface("me8d51f7276c8") : transaction ? state : "";
   return <section className="space-y-4 rounded-xl border bg-card p-4 sm:p-5">
@@ -157,6 +173,7 @@ async function headers() {
           {status.installed?.release.version ? `YouEye ${status.installed.release.version}` : translateInterface("mc0a7f647c17d")}
         </p>
         {stateLine && <p className="mt-1 text-sm text-muted-foreground" role="status">{stateLine}{unfinished && currentStep && !waitingForRestart && !waitingForApps && !canRetryAdmission ? ` · ${stepLabels[currentStep.name] ?? translateInterface("m89f42c216c85")}` : ""}</p>}
+        {!unfinished && <div className="mt-1"><WhatsNewSinceUpdate view={notes} /></div>}
       </div>
       <Button variant="outline" className="shrink-0 self-start" disabled={!!busy || !!unfinished} onClick={() => void check()}>
         {busy === "check" ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}{translateInterface("mf26f3275e735")}</Button>
@@ -175,6 +192,8 @@ async function headers() {
     </div>}
     {available && !unfinished && <div className="space-y-3">
       <p className="text-sm">{translateInterface("mdacfb2679d3b", {version: candidate.release.version})} {candidate.restart_required ? translateInterface("mddd9af48f331") : translateInterface("m435af341384a")}</p>
+      {postgresMoveFrom !== null && <p className="text-sm text-muted-foreground">{translateInterface("mda90c9827552", {from: postgresMoveFrom})}</p>}
+      <WhatsNew lines={notes?.update} />
       <Button disabled={!!busy || !!pending} onClick={() => void submit("stage")}>{candidate.restart_required ? translateInterface("mb1025ed60c51", { value0: String(candidate.release.version) }) : translateInterface("mfa4031f94844", { value0: String(candidate.release.version) })}</Button>
     </div>}
     {candidate && !available && !unfinished && <p className="text-sm text-muted-foreground" role="status">{candidate.behind && candidate.message ? candidate.message : t("update.upToDate")}</p>}
@@ -197,6 +216,7 @@ async function headers() {
       {transaction.phase === "awaiting-restart" && <p className="text-sm text-muted-foreground">{translateInterface("m4d6705344b6d")}</p>}
       {transaction.phase === "needs-recovery" && !canCancel && <p className="text-sm text-muted-foreground">{translateInterface("m03c18bc65c6d")}</p>}
     </div>}
-    {!unfinished && <ReleaseChannelSetting />}
+    {!unfinished && !!notes?.history.length && <Link href="/settings/system/release-notes" className="inline-flex min-h-10 items-center rounded-md text-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">{releaseNotes("historyLink")}</Link>}
+    <AutomaticUpdatesLine />
   </section>;
 }

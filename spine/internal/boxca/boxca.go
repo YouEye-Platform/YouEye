@@ -39,6 +39,8 @@ const (
 	// CaddyAuthorityDir is where Caddy's "local" CA keeps its root, relative
 	// to Caddy's data directory.
 	CaddyAuthorityDir = "caddy/pki/authorities/local"
+	// DefaultCaddyDataDir is Caddy's data directory on the host.
+	DefaultCaddyDataDir = "/var/lib/youeye/caddy/data"
 )
 
 // Root is the box CA.
@@ -52,7 +54,16 @@ type Root struct {
 // Ensure loads the root from dir, or makes and stores a new one when there is
 // none (or the stored one can't be used).
 func Ensure(dir string, now time.Time) (*Root, error) {
-	if root, err := Load(dir); err == nil && now.Before(root.Cert.NotAfter) {
+	return EnsureFollowing(dir, "", now)
+}
+
+// EnsureFollowing is Ensure for a box whose Caddy may already have a root
+// (caddyDataDir, "" for none): Caddy's root is the one devices trust, so while
+// it is usable it becomes State's root, and no new root is made.
+func EnsureFollowing(dir, caddyDataDir string, now time.Time) (*Root, error) {
+	caddyRoot := usableCaddyRoot(caddyDataDir, now)
+	if root, err := Load(dir); err == nil && now.Before(root.Cert.NotAfter) &&
+		(caddyRoot == nil || bytes.Equal(root.Cert.Raw, caddyRoot.Cert.Raw)) {
 		return root, nil
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -72,6 +83,12 @@ func Ensure(dir string, now time.Time) (*Root, error) {
 		return nil, err
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	if caddyRoot != nil {
+		if err := store(dir, caddyRoot); err != nil {
+			return nil, err
+		}
+		return caddyRoot, nil
+	}
 	if root, err := Load(dir); err == nil && now.Before(root.Cert.NotAfter) {
 		return root, nil
 	}
@@ -79,15 +96,56 @@ func Ensure(dir string, now time.Time) (*Root, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Key first: a crash between the two leaves an unusable pair, which the
-	// next Ensure replaces.
-	if err := writeAtomic(filepath.Join(dir, "root.key"), root.KeyPEM, 0600); err != nil {
-		return nil, err
-	}
-	if err := writeAtomic(filepath.Join(dir, "root.crt"), root.CertPEM, 0600); err != nil {
+	if err := store(dir, root); err != nil {
 		return nil, err
 	}
 	return root, nil
+}
+
+// store writes the pair to dir (mode 0600). Key first: a crash between the
+// two leaves an unusable pair, which the next Ensure replaces.
+func store(dir string, root *Root) error {
+	if err := writeAtomic(filepath.Join(dir, "root.key"), root.KeyPEM, 0600); err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(dir, "root.crt"), root.CertPEM, 0600)
+}
+
+// CaddyRoot reads the root of Caddy's local CA from its data directory.
+func CaddyRoot(caddyDataDir string) (*Root, error) {
+	return Load(filepath.Join(caddyDataDir, CaddyAuthorityDir))
+}
+
+// usableCaddyRoot is Caddy's root when it parses and is valid now, else nil.
+func usableCaddyRoot(caddyDataDir string, now time.Time) *Root {
+	if caddyDataDir == "" {
+		return nil
+	}
+	root, err := CaddyRoot(caddyDataDir)
+	if err != nil || now.Before(root.Cert.NotBefore) || !now.Before(root.Cert.NotAfter) {
+		return nil
+	}
+	return root
+}
+
+// FollowCaddy makes State's root the one Caddy uses, when Caddy already has a
+// usable root and State's pair differs, is missing or has expired. Nothing
+// changes for devices: Caddy's root, the one they trust, is kept. It returns
+// whether State's pair was replaced. After a core restore onto a new box (the
+// backup brings Caddy's root back, State keeps the new box's), the Preparing
+// page and the console fingerprint then show the root browsers see.
+func FollowCaddy(stateDir, caddyDataDir string, now time.Time) (bool, error) {
+	caddyRoot := usableCaddyRoot(caddyDataDir, now)
+	if caddyRoot == nil {
+		return false, nil
+	}
+	if current, err := Load(stateDir); err == nil && bytes.Equal(current.Cert.Raw, caddyRoot.Cert.Raw) {
+		return false, nil
+	}
+	if _, err := EnsureFollowing(stateDir, caddyDataDir, now); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Load reads and checks the stored root.

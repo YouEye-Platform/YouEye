@@ -11,6 +11,7 @@ import { containerRole } from '@/lib/apps/container-order';
 import {
   addSystemProxyDevices,
   applyAppEgressAcl,
+  appReachOf,
   getSystemServices,
   removeSystemProxyServiceDevices,
 } from '@/lib/incus/app-network';
@@ -135,6 +136,7 @@ async function applyAIEnvironment(
       needsSharedDb: meta.databaseMode === 'shared',
       needsSSO: meta.hasSSO ?? meta.enableSSO,
       needsAI: true,
+      ...appReachOf(meta),
     }
   );
 

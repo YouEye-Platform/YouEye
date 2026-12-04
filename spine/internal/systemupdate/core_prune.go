@@ -11,8 +11,10 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/youeye-platform/YouEye/releasecache"
+	"github.com/youeye-platform/YouEye/spine/internal/spineselect"
 )
 
 // CorePruneResult says what PruneFinished removed and what it kept.
@@ -32,6 +34,13 @@ type CorePruneResult struct {
 	Receipts       int `json:"receipts"`
 	Blobs          int `json:"cached_release_files"`
 	PayloadIndexes int `json:"payload_indexes"`
+	// SystemUpdateFolders are host update folders on Data removed or emptied
+	// of their downloads, BootBackups boot backup versions on State that
+	// Recovery does not read, SpineBinaries Spine payloads on State that the
+	// selection record does not name.
+	SystemUpdateFolders int `json:"system_update_folders"`
+	BootBackups         int `json:"boot_backups"`
+	SpineBinaries       int `json:"spine_binaries"`
 	// Left: what could not be removed or identified; it is tried again after
 	// the next request.
 	Left []string `json:"left,omitempty"`
@@ -40,7 +49,7 @@ type CorePruneResult struct {
 }
 
 func (r CorePruneResult) removed() int {
-	return r.RootSnapshots + r.FileSnapshots + r.Archives + r.Receipts + r.Blobs + r.PayloadIndexes
+	return r.RootSnapshots + r.FileSnapshots + r.Archives + r.Receipts + r.Blobs + r.PayloadIndexes + r.SystemUpdateFolders + r.BootBackups + r.SpineBinaries
 }
 
 // Changed: something was removed, or something is left for the next time.
@@ -51,8 +60,8 @@ func (r CorePruneResult) String() string {
 	if r.Skipped != "" {
 		return "nothing pruned: " + r.Skipped
 	}
-	line := fmt.Sprintf("pruned %d finished request(s): %d container snapshot(s), %d file snapshot(s), %d database archive set(s), %d receipt(s), %d cached release file(s), %d payload index(es)",
-		len(r.Pruned), r.RootSnapshots, r.FileSnapshots, r.Archives, r.Receipts, r.Blobs, r.PayloadIndexes)
+	line := fmt.Sprintf("pruned %d finished request(s): %d container snapshot(s), %d file snapshot(s), %d database archive set(s), %d receipt(s), %d cached release file(s), %d payload index(es), %d System update folder(s), %d boot backup(s), %d Spine payload(s)",
+		len(r.Pruned), r.RootSnapshots, r.FileSnapshots, r.Archives, r.Receipts, r.Blobs, r.PayloadIndexes, r.SystemUpdateFolders, r.BootBackups, r.SpineBinaries)
 	if len(r.Kept) > 0 {
 		line += "; kept the checkpoint of " + strings.Join(r.Kept, ", ")
 	}
@@ -248,7 +257,33 @@ func (r NativeCoreRuntime) pruneNext(ctx context.Context, out *CorePruneResult, 
 	}
 	out.Blobs += r.pruneCache(blobs, out)
 	out.PayloadIndexes += pruneNamedFiles(filepath.Join(m.Root, "payloads"), ".json", indexes)
+	r.pruneHostLeftovers(out)
 	return false
+}
+
+// pruneHostLeftovers removes, in the last hold, what host updates and Spine
+// updates left on Data and State: the update folders and boot backups nothing
+// reads again (Manager.PruneSettled) and the Spine payloads the selection
+// record does not name (spineselect.PruneUnselected).
+func (r NativeCoreRuntime) pruneHostLeftovers(out *CorePruneResult) {
+	if r.Host != nil {
+		settled := r.Host.PruneSettled()
+		out.SystemUpdateFolders += settled.UpdateFolders
+		out.BootBackups += settled.BootBackups
+		out.Left = append(out.Left, settled.Left...)
+	}
+	if r.SpineRoot == "" {
+		return
+	}
+	var running []string
+	if r.SpineRunning != nil {
+		running = r.SpineRunning()
+	}
+	removed, err := spineselect.PruneUnselected(r.SpineRoot, time.Now(), running...)
+	out.SpineBinaries += removed
+	if err != nil {
+		out.Left = append(out.Left, "old Spine binaries (the Spine selection cannot be read)")
+	}
 }
 
 // readRetainedForPrune reads a retained request journal for pruning only. A

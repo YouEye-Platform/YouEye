@@ -28,7 +28,10 @@ import { integrationAclName } from './connection-nic';
  * default route, as for any device on the home network, so the app finds the household's devices and they find it.
  * The guard moves the default to `lan0` when Incus's clients left it on `eth0`, and adds a route to the box's own LAN
  * address through `eth0`: a macvlan child cannot reach its host, so without it the app could not reach the box (its
- * YouEye ID, its own name) at all. Without a lease on `lan0` it is the usual repair: the default goes back to `eth0`.
+ * YouEye ID, its own name) at all. It also adds a route to the system network (`incusbr0`) through `eth0`: the Control
+ * Panel there checks the app's health at its `eth0` address, and the answers would otherwise leave through `lan0` to
+ * the household's router and never arrive (an install's health check after the home network step failed that way).
+ * Without a lease on `lan0` it is the usual repair: the default goes back to `eth0`.
  * With a lease on `lan0` and the box's address unknown (Spine restarting, the box's own lease not in yet), the repair
  * fails (`BOX_ADDRESS_UNKNOWN`): it is tried again and the start is not recorded, so a sweep adds the route once the
  * address is known. When the box's address changes while the app runs, the sweep repairs it again: the old route
@@ -65,6 +68,22 @@ export interface GuardDeps {
   lanParent?(): Promise<{ address?: string; gateway?: string } | undefined>;
 }
 
+/** The system containers' network (the Control Panel, Caddy's own address, Pointer). */
+export const SYSTEM_NETWORK = 'incusbr0';
+
+/** The network an Incus `ipv4.address` (`10.23.221.1/24`) sits on (`10.23.221.0/24`); undefined when it is no IPv4 CIDR. */
+export function networkOf(cidr: string | undefined): string | undefined {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(cidr ?? '');
+  if (!match) return undefined;
+  const octets = match.slice(1, 5).map(Number);
+  const bits = Number(match[5]);
+  if (octets.some((octet) => octet > 255) || bits < 8 || bits > 30) return undefined;
+  const address = octets.reduce((value, octet) => value * 256 + octet, 0);
+  const size = 2 ** (32 - bits);
+  const network = Math.floor(address / size) * size;
+  return `${[24, 16, 8, 0].map((shift) => Math.floor(network / 2 ** shift) % 256).join('.')}/${bits}`;
+}
+
 /** The home network NIC (`home-network.ts`): device `lan0`, interface `lan0`, on `yelan`. */
 export function hasLanInterface(instance: GuardInstance): boolean {
   const device = (instance.expanded_devices ?? instance.devices ?? {}).lan0;
@@ -74,6 +93,7 @@ export function hasLanInterface(instance: GuardInstance): boolean {
 /** Side NIC names safe to put in a shell script: `eth-` and hex (never `eth0`, which has no dash). */
 const SIDE_NAME = /^eth-[0-9a-f]{1,11}$/;
 const IPV4 = /^(\d{1,3}\.){3}\d{1,3}$/;
+const IPV4_NETWORK = /^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$/;
 /** Exit codes of the repair script: no `ip` command; `eth0` has no address yet; the eth0 default could not be added. */
 export const NO_IP_TOOL = 3;
 export const ETH0_UNADDRESSED = 4;
@@ -122,7 +142,8 @@ export function sideInterfaces(instance: GuardInstance): string[] {
  * `RESTORE_FAILED` when no default route is left and the one through `eth0` could not be added.
  */
 export function defaultRouteRepairScript(
-  sideNames: string[], eth0Gateway: string, lan?: { boxAddress?: string; gateway?: string; previousBoxAddress?: string },
+  sideNames: string[], eth0Gateway: string,
+  lan?: { boxAddress?: string; gateway?: string; previousBoxAddress?: string; systemNetwork?: string },
 ): string {
   for (const name of sideNames) {
     if (!SIDE_NAME.test(name)) throw new Error('Invalid side interface name');
@@ -131,6 +152,7 @@ export function defaultRouteRepairScript(
   if (lan?.boxAddress !== undefined && !IPV4.test(lan.boxAddress)) throw new Error('Invalid box address');
   if (lan?.gateway !== undefined && !IPV4.test(lan.gateway)) throw new Error('Invalid gateway address');
   if (lan?.previousBoxAddress !== undefined && !IPV4.test(lan.previousBoxAddress)) throw new Error('Invalid box address');
+  if (lan?.systemNetwork !== undefined && !IPV4_NETWORK.test(lan.systemNetwork)) throw new Error('Invalid system network');
   const lines = [
     `command -v ip >/dev/null 2>&1 || exit ${NO_IP_TOOL}`,
     // Without its own address eth0 can't carry the default: leave a side default (better than none) for the retry.
@@ -148,6 +170,14 @@ export function defaultRouteRepairScript(
   }
   if (lan) {
     const escaped = (address: string) => address.replaceAll('.', '\\.');
+    if (lan.systemNetwork) {
+      // The Control Panel's checks of the app reach it on eth0: their answers go back the same way. Added before lan0
+      // has a lease too (harmless while the default is on eth0): a late lease moves the default to lan0 by itself.
+      lines.push(
+        `ip -4 route show 2>/dev/null | grep -qE '^${escaped(lan.systemNetwork)} via ${escaped(eth0Gateway)} dev eth0( |$)' || ` +
+        `{ ip -4 route replace '${lan.systemNetwork}' via '${eth0Gateway}' dev eth0 2>/dev/null && echo 'added the route to the system network through eth0'; }`,
+      );
+    }
     // With a lease on lan0: the box's own LAN address through eth0, then the default through lan0.
     const lanLines: string[] = [];
     // Without the box's address the app could not reach the box through lan0's default: change nothing, try again.
@@ -231,6 +261,12 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
     return gateway && IPV4.test(gateway) ? gateway : undefined;
   }
 
+  /** Read each time, like eth0's gateway: one Incus call per repair of an app on the home network. */
+  async function systemNetworkOf(): Promise<string | undefined> {
+    const read = await deps.incus<{ config?: Record<string, string> }>('GET', `/1.0/networks/${SYSTEM_NETWORK}`);
+    return read.type === 'error' ? undefined : networkOf(read.metadata?.config?.['ipv4.address']);
+  }
+
   /** One repair of a running container, now. */
   async function repairOnce(instance: GuardInstance, sides: string[], reason: string): Promise<RepairOutcome> {
     try {
@@ -238,7 +274,12 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
       if (!gateway) throw new Error("no IPv4 gateway for eth0's network");
       const onLan = hasLanInterface(instance);
       const previous = boxApplied.get(instance.name);
-      const lan = onLan ? { ...await readBoxLan(deps), ...(previous ? { previousBoxAddress: previous } : {}) } : undefined;
+      let lan: Parameters<typeof defaultRouteRepairScript>[2];
+      // Unknown, the rest of the repair still runs (the eth0 default never depends on it) and the repair is tried again.
+      const systemNetwork = onLan ? await systemNetworkOf() : undefined;
+      if (onLan) {
+        lan = { ...await readBoxLan(deps), ...(previous ? { previousBoxAddress: previous } : {}), ...(systemNetwork ? { systemNetwork } : {}) };
+      }
       const result = await deps.exec(instance.name, defaultRouteRepairScript(sides, gateway, lan));
       // 126/127: the shell itself is missing or not runnable (a distroless image).
       if (result.exitCode === NO_IP_TOOL || result.exitCode === 126 || result.exitCode === 127) {
@@ -273,6 +314,7 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
         boxApplied.set(instance.name, lan.boxAddress);
         if (boxUnknownLogged.delete(instance.name)) deps.log(`${instance.name}: the box's address is known again (${lan.boxAddress})`);
       }
+      if (onLan && !systemNetwork) throw new Error(`no IPv4 subnet for ${SYSTEM_NETWORK}; its route through eth0 is added at the next try`);
       return changes ? 'repaired' : 'unchanged';
     } catch (error) {
       deps.log(`could not check the default route of ${instance.name}: ${error instanceof Error ? error.message : String(error)}`);

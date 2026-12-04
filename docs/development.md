@@ -40,6 +40,21 @@ The image build takes `YOUEYE_BUILD_INPUTS`, a `youeye.build-inputs.v1` file:
 - the Debian snapshot, which comes from `appliance/recipe.json`. The image floor (`minimum_current_version`) is read
   from the recipe by the image build itself.
 
+The snapshot pins `trixie`, `trixie-updates`, `trixie-security` and `trixie-backports` at one time, so Debian's
+security fixes enter the image only when the snapshot moves: `appliance/build/bump-debian-snapshot` moves it (every
+month, and at once for a high-urgency fix; see [releases.md](releases.md#debian-security-updates)). Run it with
+`--dry-run` to see what would change, and with `--packages <debian-packages.tsv>` to compare with an image's own
+list. Each image build prints its Debian package list (package, version, source package and source version) in its
+log and writes it beside the outputs as `debian-packages.tsv` (`PACKAGE_LIST_PATH`); it is not one of the outputs.
+
+The Control Panel, dashboard and AI service containers start from the Debian 12 base image pinned in
+`appliance/container-base.json` and carried in the System image. To move to a newer build of it (when Debian 12
+fixes something the containers use, or when a build stops with "the pinned container base is no longer
+published"), run `appliance/build/fetch-container-base.sh --bump` in your checkout: it pins the newest build the
+image server lists and fills its cache. Commit `appliance/container-base.json` alone, then build the image as
+usual; the image build log prints `container base fingerprint <sha256>`. Boxes take it with their next System
+update ([appliance/build/README.md](../appliance/build/README.md)).
+
 The image bakes no repository, branch, channel or Market source: the installer records the repository and channel
 in protected State, so one image is promoted unchanged through every channel. Pass the Spine you already built as
 `YOUEYE_SPINE_FILE`; its SHA-256 must match the inputs.
@@ -177,7 +192,8 @@ audit):
   newer State/Data schema. An older backup with build names only is compared by line, and within one line by the
   old build rule only when both sides are dev build names. A 0.6.11 Spine refuses the new fields, so the Control
   Panel sends the store request once more with the old fields only when Spine answers "invalid repository store
-  request".
+  request". A backup also records `postgres_major` (the system database's major its dumps came from); a box on
+  an older major refuses it until its next System update has moved the database.
 - **Databases:** CP and UI tables change additively only (new columns nullable or defaulted) until they have a
   version table (Backlog).
 - **Markets** ([market-format.md](market-format.md)): `market.json` and the index may only grow; readers ignore
@@ -204,7 +220,7 @@ browser had loaded the Control Panel's favicon (Next.js cached the response insi
 until the Spine step is done. A later release may only loosen what they require; anything stricter is checked by
 the new Spine after the Spine step, or in the release document. After `apply-spine` the installed Spine hands the
 request to the new one ([core-release-contract.md](core-release-contract.md#the-hand-over-after-the-spine-step)),
-which makes three things a contract between a release and the next one; keep all of them working in every Spine:
+which makes four things a contract between a release and the next one; keep all of them working in every Spine:
 
 - `youeye update core resume --request <id>` continues a request whose last finished step is `apply-spine`;
 - `youeye update core status --can-resume --request <id>` answers, by reading alone, whether this Spine's `resume`
@@ -213,7 +229,21 @@ which makes three things a contract between a release and the next one; keep all
   `can_resume_reason`. The previous release's Spine asks this before every hand-over, so a release's Spine must
   keep answering it the same way. A Spine that does not know the flag exits non-zero and is handed nothing;
 - the answer of `youeye update core status` carries `transaction.request_id`, `transaction.manifest_sha256`,
-  `transaction.phase` and `transaction.steps[].name` / `.state` with their current meaning.
+  `transaction.phase` and `transaction.steps[].name` / `.state` with their current meaning;
+- the checkpoint record's per-container `kept` (`CoreCheckpointContainer.Kept`): the installed Spine writes it, and
+  the new Spine's health, completion and recovery read it. Every later Spine reads `kept: true` as "the checkpoint
+  left this container alone: no hold, no stop, no start", and an absent `kept` as "fenced", as every Spine before
+  it did ([core-release-contract.md](core-release-contract.md#checkpoint-and-recovery), step 2). Only a host update
+  or a record of an earlier Spine has none.
+- the journal's `postgres_move` and the record `/var/lib/youeye/postgres/upgrade/<sha256(request)>/move.json`
+  (`youeye.postgres-move.v1`): the Spine that stages a request decides whether its graph has `move-postgres` and
+  `recovery-postgres`, and every later Spine keeps that graph, runs `move-postgres` through the new Control
+  Panel's `/api/appliance/core-postgres` (a 404 means "kept"), and undoes a move it finds in the record in
+  `recovery-postgres` ([core-release-contract.md](core-release-contract.md#the-postgresql-move)). Keep the
+  record's states and stages meaning what they mean today; a new stage after `starting` must be undoable the same
+  way. The times are a contract too: the Control Panel undoes a move at 100 minutes and Spine waits 110, inside the
+  action process's 2 hours; a change to one checks the others. The update check's `postgres_move` comes from the
+  same decision (`CoreRequestMovesPostgres`) as the journal's.
 
 A defect in a release's coordinator now shows during the update **to** that release, so the update from the
 previous release with a Spine change is part of every release's tests.
@@ -224,9 +254,9 @@ launcher, so it runs the Spine that is current when it starts:
 | Piece | Spine |
 |---|---|
 | `verify-members`, `checkpoint`, `apply-spine` | the installed one |
-| `apply-cp`, `apply-ui`, `authenticated-health` | the new one |
+| `apply-cp`, `move-postgres`, `apply-ui`, `authenticated-health` | the new one |
 | the coordinator | the installed one until `apply-spine` is done, then the new one (0.6.10 and older: the installed one to the end) |
-| `recover` started after `apply-spine`: its coordinator, `recovery-fence`, `recovery-paired-restore` and the first pass of `recovery-health` (which returns the box to the previous Spine and then checks the services in the same process) | the new one |
+| `recover` started after `apply-spine`: its coordinator, `recovery-fence`, `recovery-postgres`, `recovery-paired-restore` and the first pass of `recovery-health` (which returns the box to the previous Spine and then checks the services in the same process) | the new one |
 | any later command on that box (`recover` again, `resume`, `status`) | the previous one |
 | `recover` of an update that failed in `checkpoint` or `apply-spine` | the installed one, every step |
 

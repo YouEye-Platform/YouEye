@@ -341,3 +341,91 @@ func TestCoreCompletionFinishesAfterAPowerCut(t *testing.T) {
 		})
 	}
 }
+
+// The release after an update with no host part clears the holds of the fenced containers only and starts the
+// fenced ones that ran. Kept containers are left exactly as they are: no setting, no start, even after a power cut
+// (Pi-hole, whose start belongs to Spine, stays stopped here; a kept app that stopped by itself stays stopped). A
+// record an earlier Spine wrote (no `kept`) completes as before.
+func TestCoreCompletionReleasesOnlyFencedContainers(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		for _, powerCut := range []bool{false, true} {
+			t.Run(fmt.Sprintf("legacy=%v/power-cut=%v", legacy, powerCut), func(t *testing.T) {
+				ctx := context.Background()
+				m, _, target := coreJournalFixture(t)
+				j := prepareCoreFixture(t, m, target)
+				b := newKeptBox(t)
+				barrier := CoreLifecycleBarrier{Root: filepath.Join(b.data, "state", "app-updates")}
+				if err := barrier.Begin(j); err != nil {
+					t.Fatal(err)
+				}
+				p := b.checkpoint(m, j)
+				record := b.keptFenced(t, p, j, legacy)
+				for _, c := range record.Inventory.Containers {
+					if c.Running && !c.Kept {
+						b.rows[c.Name].Status = "Running" // the health step
+					}
+				}
+				if powerCut {
+					b.boot()
+				}
+				if !legacy {
+					b.rows["app-notes"].Status = "Stopped"   // stopped by itself
+					b.rows["app-paused"].Status = "Stopping" // caught on its way down
+				}
+				record.Phase = "captured"
+				if err := p.saveRecord(record); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				if j, err = m.Advance(ctx, j.RequestID, false); err != nil || j.Phase != "committed" {
+					t.Fatal(j.Phase, err)
+				}
+				configs := map[string]int{}
+				for name, n := range b.configs {
+					configs[name] = n
+				}
+				evidence, err := p.ReleaseCompleted(ctx, j.RequestID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = barrier.Read(); !os.IsNotExist(err) {
+					t.Fatal("lifecycle not released", err)
+				}
+				for _, c := range record.Inventory.Containers {
+					row := b.rows[c.Name]
+					if c.Name == "youeye-postgres" {
+						continue
+					}
+					if row.Config["user.youeye.core-request"] != "" || !coreOriginalAutostart(row.Config, c) {
+						t.Fatalf("%s: original settings not back: %v", c.Name, row.Config)
+					}
+					if c.Kept {
+						if b.configs[c.Name] != 0 || b.starts[c.Name] != 0 {
+							t.Fatalf("%s: the release touched a kept container", c.Name)
+						}
+						want := c.Running && c.Name != "app-notes" && !(powerCut && c.Name == "youeye-pihole")
+						if (row.Status == "Running") != want {
+							t.Fatalf("%s: kept container is %s", c.Name, row.Status)
+						}
+						continue
+					}
+					if b.configs[c.Name] == configs[c.Name] {
+						t.Fatalf("%s: the release left a fenced container's settings alone", c.Name)
+					}
+					if (row.Status == "Running") != c.Running {
+						t.Fatalf("%s: fenced container is %s after the release", c.Name, row.Status)
+					}
+				}
+				if strings.Contains(evidence, "could not be started") || powerCut != strings.Contains(evidence, "started after a restart") {
+					t.Fatal(evidence)
+				}
+				if legacy && powerCut && !strings.Contains(evidence, "youeye-pihole") {
+					t.Fatal("a record without kept containers no longer starts Pi-hole", evidence)
+				}
+				if !legacy && strings.Contains(evidence, "youeye-pihole") {
+					t.Fatal("the release started a kept Pi-hole", evidence)
+				}
+			})
+		}
+	}
+}

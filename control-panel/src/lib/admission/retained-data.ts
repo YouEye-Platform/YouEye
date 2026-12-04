@@ -201,6 +201,8 @@ export async function prepareRetainedAdoption(
     sharedDatabaseCreated: metadata.databaseMode === 'shared' && metadata.sharedDatabaseCreated === true,
     retainedRuntimes: Object.fromEntries(metadata.retainedRoots!.roots.map(root =>
       [root.sourceName, { name: root.retainedName, ownerId: root.ownerId, pool: root.pool }])),
+    // The kept copies run the images chosen for the GPU the app used when it was removed.
+    keptImageGpu: { applied: metadata.gpu?.applied, held: metadata.gpu?.held },
     recoveredNativeArtifacts: metadata.nativeArtifacts };
 }
 

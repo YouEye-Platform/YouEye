@@ -5,7 +5,7 @@ import path from 'node:path';
 import { stringify } from 'yaml';
 
 import {
-  AppFormatError, parseApp, parseAppSource, parseBundle, parseCatalog, parseSetup,
+  AppFormatError, parseApp, parseAppSource, parseBundle, parseCatalog, parseSetup, setupFileNames,
 } from '../src/lib/market/app-format/parse';
 import { loadApp, loadFrozenApp, quoteArgv } from '../src/lib/market/app-format/compile';
 import { manifestDigest } from '../src/lib/market/app-format/digest';
@@ -48,6 +48,30 @@ test('a minimal app parses and compiles into the internal model', () => {
     [['data', '/app/data', 'data'], ['config', '/config', 'config']]);
   assert.deepEqual(main.healthCheck, { type: 'http', path: '/health', timeout: 120_000, retries: 3, startPeriod: 0, autoRestart: true });
   assert.equal(manifest.frozen?.schema, 'youeye.frozen-app.v1');
+});
+
+test('lan_access and default_access compile into the model; an old manifest gets neither', () => {
+  const asks = appFixture({ lan_access: { reason: 'Reads films from your NAS' }, default_access: 'owner' });
+  assert.deepEqual(asks.lanAccess, { reason: 'Reads films from your NAS' });
+  assert.equal(asks.defaultAccess, 'owner');
+  const old = appFixture({ internet: true });
+  assert.equal(old.lanAccess, undefined);
+  assert.equal(old.defaultAccess, undefined);
+  assert.equal('lanAccess' in old || 'defaultAccess' in old, false);
+  rejects(() => appFixture({ lan_access: {} }), /lan_access/);
+  rejects(() => appFixture({ lan_access: { reason: 'x', extra: 1 } }), /lan_access/);
+  rejects(() => appFixture({ default_access: 'everyone' }), /default_access/);
+});
+
+test('manual_update compiles into the model; an old manifest gets none', () => {
+  const held = appFixture({ manual_update: { before: '2.0.0', reason: 'Move the uploads folder by hand first' } });
+  assert.deepEqual(held.manualUpdate, { before: '2.0.0', reason: 'Move the uploads folder by hand first' });
+  const old = appFixture({ internet: true });
+  assert.equal('manualUpdate' in old, false);
+  rejects(() => appFixture({ manual_update: { reason: 'x' } }), /manual_update/);
+  rejects(() => appFixture({ manual_update: { before: '2.0.0' } }), /manual_update/);
+  rejects(() => appFixture({ manual_update: { before: '2.0.0', reason: 'x', extra: 1 } }), /manual_update/);
+  rejects(() => appFixture({ manual_update: { before: 'not a version!', reason: 'x' } }), /manual_update/);
 });
 
 test('an unknown field is refused, at the top level and nested', () => {
@@ -157,7 +181,7 @@ test('exec runs argv only and file steps write absolute paths', () => {
   rejects(() => parseSetup(setup({ steps: [{ file: { path: '/x', text: 'a', json: {} } }] })), /exactly one of json, yaml, ini or text/);
   rejects(() => parseSetup(setup({ steps: [{ wait: { http: '/' }, exec: { run: ['ls'] } }] })), /exactly one of/);
   rejects(() => parseSetup(setup({ for: 'everything' })), /for is sso/);
-  rejects(() => parseSetup(setup({ for: 'ai' })), /for is sso, install, url-change or connect/);
+  rejects(() => parseSetup(setup({ for: 'ai' })), /for is sso, install, url-change, gpu or connect/);
 });
 
 test('set and save keys never reach the prototype chain', () => {
@@ -347,6 +371,20 @@ test('database: postgres is the shared database named after the app', () => {
   const manifest = appFixture({ id: 'paperless-ngx', database: 'postgres' });
   assert.deepEqual(manifest.database, { mode: 'shared', name: 'paperless_ngx', user: 'paperless_ngx' });
   assert.ok(manifest.secrets.some((secret) => secret.name === 'db_password'));
+});
+
+test('database.engine_upgrade: dump-restore moves an own database to a new engine image; never the shared one', () => {
+  const own = (engine_upgrade: unknown) => ({
+    database: { sidecar: 'db', name: 'immich', user: 'immich', engine_upgrade },
+    sidecars: [{ name: 'db', image: `postgres${PIN}`, port: 5432, data: ['/var/lib/postgresql/data'] }],
+  });
+  const manifest = appFixture(own('dump-restore'));
+  assert.deepEqual(manifest.database, { mode: 'own', container: 'db', name: 'immich', user: 'immich', engineUpgrade: 'dump-restore' });
+  // Without the field the update keeps the engine's image exactly, as before.
+  assert.equal(Object.hasOwn(appFixture({ ...own(undefined), database: { sidecar: 'db', name: 'immich', user: 'immich' } }).database!, 'engineUpgrade'), false);
+  rejects(() => parseApp(appYAML(own('pg_upgrade'))), /engine_upgrade: unknown engine_upgrade "pg_upgrade" \(the one way is "dump-restore"\)/);
+  rejects(() => parseApp(appYAML({ database: { postgres: { name: 'immich', user: 'immich' }, engine_upgrade: 'dump-restore' } })),
+    /engine_upgrade: engine_upgrade is for a database the app runs itself/);
 });
 
 // ─── Digest and frozen copies ─────────────────────────────
@@ -802,4 +840,70 @@ test('without port: no sign-in, gate, public access, surfaces, API or proxy; web
     /health\.tcp is for an app without port/);
   rejects(() => parseApp(appYAML(mumbleLike({ image: undefined, source: { node: '24' }, health: undefined }))), /a native app has a web page/);
   rejects(() => parseApp(appYAML(mumbleLike({ listing: { description: 'x', how_to_connect: 'x'.repeat(1001) } }))), /how_to_connect/);
+});
+
+// ─── The GPU ─────────────────────────────────────
+
+const openvino = `ghcr.io/example/ml-openvino${PIN}`;
+const gpuSetup = (changes: Record<string, unknown> = {}) => stringify({
+  schema: 'youeye.setup.v1', for: 'gpu',
+  steps: [{ http: { method: 'POST', path: '/config', body: { accel: '${gpu.vendor}', device: '${gpu.render}', on: '${gpu.on}' } } }],
+  ...changes,
+});
+
+test('gpu: compiles into the model on the app and on sidecars; an app without it compiles as before', () => {
+  const manifest = appFixture({
+    gpu: { use: ['video'] },
+    sidecars: [{ name: 'ml', image: `ghcr.io/example/ml${PIN}`,
+      gpu: { use: ['compute'], need: 'optional', images: { intel: openvino }, gid: 44, mode: '660', memory: 6144 } }],
+    requires: { youeye: '>=0.6.22' },
+  });
+  const main = manifest.containers.find((container) => container.primary)!;
+  assert.deepEqual(main.gpu, { use: ['video'], need: 'optional' });
+  assert.deepEqual(manifest.containers.find((container) => container.name === 'ml')!.gpu,
+    { use: ['compute'], need: 'optional', images: { intel: openvino }, gid: 44, mode: '0660', memory: 6144 });
+  const plain = appFixture();
+  assert.equal(Object.hasOwn(plain.containers[0], 'gpu'), false);
+  assert.deepEqual(plain, appFixture(), 'an old manifest parses unchanged');
+});
+
+test('gpu: use is video and/or compute, images are pinned and for sidecars only, native apps and own databases take none', () => {
+  rejects(() => parseApp(appYAML({ gpu: { use: [] } })), /gpu\.use/);
+  rejects(() => parseApp(appYAML({ gpu: { use: ['mining'] } })), /gpu\.use/);
+  rejects(() => parseApp(appYAML({ gpu: { use: ['video', 'video'] } })), /at most once/);
+  rejects(() => parseApp(appYAML({ gpu: { use: ['video'], need: 'always' } })), /gpu\.need/);
+  rejects(() => parseApp(appYAML({ gpu: { use: ['video'], vendor: 'nvidia' } })), /unknown field "vendor"/);
+  rejects(() => parseApp(appYAML({ gpu: { use: ['video'], images: { intel: openvino } } })), /images is for sidecars/);
+  rejects(() => parseApp(appYAML({ gpu: { use: ['video'], memory: 256 } })), /gpu\.memory/);
+  rejects(() => parseApp(appYAML({ gpu: { use: ['video'], memory: 6144.5 } })), /gpu\.memory/);
+  rejects(() => parseApp(appYAML({ gpu: { use: ['video'], need: 'required', memory: 6144 } })), /cannot go with need: required/);
+  rejects(() => parseApp(appYAML({ sidecars: [{ name: 'ml', image: `ghcr.io/example/ml${PIN}`, gpu: { use: ['compute'], images: {} } }] })),
+    /images names an image for intel or amd/);
+  rejects(() => parseApp(appYAML({ sidecars: [{ name: 'ml', image: `ghcr.io/example/ml${PIN}`, gpu: { use: ['compute'], images: { nvidia: openvino } } }] })),
+    /unknown field "nvidia"/);
+  rejects(() => parseApp(appYAML({ sidecars: [{ name: 'ml', image: `ghcr.io/example/ml${PIN}`, gpu: { use: ['compute'], images: { intel: 'ghcr.io/example/ml:openvino' } } }] })),
+    /sidecars\[0\]\.gpu\.images\.intel: image must be pinned/);
+  rejects(() => parseApp(appYAML({ image: undefined, source: { node: '24' }, gpu: { use: ['video'] } })), /gpu: is for container apps/);
+  rejects(() => parseApp(appYAML({
+    database: { sidecar: 'db', name: 'demo', user: 'demo' },
+    sidecars: [{ name: 'db', image: `ghcr.io/example/postgres${PIN}`, gpu: { use: ['compute'] } }],
+  })), /own database sidecar does not use the GPU/);
+});
+
+test('setup/gpu.yaml: for an app with gpu:, the only file that reads ${gpu.*}', () => {
+  const parsed = parseAppSource({ manifest: appYAML({ gpu: { use: ['video'] }, requires: { youeye: '>=0.6.22' } }), setups: { 'setup/gpu.yaml': gpuSetup() } });
+  assert.equal(parsed.setups[0].setup.for, 'gpu');
+  // Without gpu: the file is refused, and so are the variables.
+  rejects(() => parseAppSource({ manifest: appYAML(), setups: { 'setup/gpu.yaml': gpuSetup() } }), /gpu/);
+  rejects(() => parseAppSource({ manifest: appYAML(), setups: { 'setup/gpu.yaml': gpuSetup({ steps: [{ wait: { http: '/health' } }] }) } }),
+    /a for: gpu file needs gpu: in the manifest/);
+  // Only there: not in the manifest, not in another setup file.
+  rejects(() => parseApp(appYAML({ gpu: { use: ['video'] }, env: { ACCEL: '${gpu.vendor}' } })), /only available in the gpu setup file/);
+  rejects(() => parseAppSource({
+    manifest: appYAML({ gpu: { use: ['video'] } }),
+    setups: { 'setup/install.yaml': setup({ for: 'install', steps: [{ http: { method: 'POST', path: '/x', body: { a: '${gpu.on}' } } }] }) },
+  }), /only available in the gpu setup file/);
+  // A source that cannot list folders fetches setup/gpu.yaml only for an app that asks.
+  assert.ok(setupFileNames(parseApp(appYAML({ gpu: { use: ['video'] } }))).includes('setup/gpu.yaml'));
+  assert.ok(!setupFileNames(parseApp(appYAML())).includes('setup/gpu.yaml'));
 });

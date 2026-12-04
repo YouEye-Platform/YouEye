@@ -24,6 +24,9 @@ func TestStoreRequestContractFromControlPanel(t *testing.T) {
 	if err := validateBackupSource(request.Source); err != nil {
 		t.Fatalf("Spine rejects the CP's source identity: %v", err)
 	}
+	if request.Source.PostgresMajor != 18 {
+		t.Fatalf("store request lost the PostgreSQL major: %+v", request.Source)
+	}
 	if request.Source.SourceTree == "" || !request.UseStoredPassphrase || len(request.Apps) == 0 {
 		t.Fatalf("store request lost fields: %+v", request)
 	}

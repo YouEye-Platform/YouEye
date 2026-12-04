@@ -48,9 +48,6 @@ type ContainerConfig struct {
 	// Name is the container name
 	Name string `mapstructure:"name" yaml:"name"`
 
-	// Image is the container image to use
-	Image string `mapstructure:"image" yaml:"image"`
-
 	// Privileged controls whether to try unprivileged first
 	Privileged bool `mapstructure:"privileged" yaml:"privileged"`
 }
@@ -62,9 +59,6 @@ type ControlPanelConfig struct {
 
 	// AppDir is the application installation directory inside the container
 	AppDir string `mapstructure:"app_dir" yaml:"app_dir"`
-
-	// NodeVersion is the Node.js major version to install
-	NodeVersion string `mapstructure:"node_version" yaml:"node_version"`
 }
 
 // UIConfig configures the YouEye UI application.
@@ -77,9 +71,6 @@ type UIConfig struct {
 
 	// AppDir is the application installation directory inside the container
 	AppDir string `mapstructure:"app_dir" yaml:"app_dir"`
-
-	// NodeVersion is the Node.js major version to install
-	NodeVersion string `mapstructure:"node_version" yaml:"node_version"`
 }
 
 // IncusConfig configures Incus settings.

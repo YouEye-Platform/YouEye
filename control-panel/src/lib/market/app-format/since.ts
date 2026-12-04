@@ -54,6 +54,16 @@ export const FIELDS_SINCE: readonly FieldSince[] = [
   { document: 'app', field: 'health.tcp', since: '0.6.21' },
   { document: 'app', field: 'listing.web_page', since: '0.6.21' },
   { document: 'app', field: 'listing.how_to_connect', since: '0.6.21' },
+  // Reaching the home network only when allowed, and installs that start on "Only me".
+  { document: 'app', field: 'lan_access', since: '0.6.22' },
+  { document: 'app', field: 'default_access', since: '0.6.22' },
+  // The box's GPU (AMD and Intel); the row covers setup/gpu.yaml (`for: gpu`), which needs `gpu:` in the manifest.
+  { document: 'app', field: 'gpu', since: '0.6.22' },
+  { document: 'app', field: 'sidecars[].gpu', since: '0.6.22' },
+  // An update moves the app's own PostgreSQL to the newer engine this version declares (dump and restore).
+  { document: 'app', field: 'database.engine_upgrade', since: '0.6.22' },
+  // Updates that need a person: automatic app updates hold them.
+  { document: 'app', field: 'manual_update', since: '0.6.22' },
 ];
 
 /**
@@ -64,6 +74,9 @@ export const FIELDS_SINCE: readonly FieldSince[] = [
 export const VARIABLES_SINCE: readonly { variable: string; since: string }[] = [
   { variable: 'app.network_cidr', since: '0.6.15' },
   { variable: 'exec.docker_host', since: '0.6.21' },
+  { variable: 'gpu.vendor', since: '0.6.22' },
+  { variable: 'gpu.render', since: '0.6.22' },
+  { variable: 'gpu.on', since: '0.6.22' },
 ];
 
 export interface FieldUse extends FieldSince {

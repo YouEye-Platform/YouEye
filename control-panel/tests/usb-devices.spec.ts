@@ -252,6 +252,6 @@ test('an update whose release drops every USB slot takes every usb-* device away
   // The updater runs the step because the app had devices, and drops the record's picks; a rollback restores both
   // (the runtime copy's devices and the `usbDevices` key, update-secrets-credentials.spec.ts).
   const updater = readFileSync(new URL('../src/lib/market/updater.ts', import.meta.url), 'utf8');
-  assert.match(updater, /if \(installMeta\.lan \|\| installMeta\.usbDevices\?\.length\) \{\n\s+await transaction\.mutate\('apply-app-devices'/);
+  assert.match(updater, /if \(installMeta\.lan \|\| installMeta\.usbDevices\?\.length \|\| originalInstallMeta\.gpu \|\| devices\.gpu\) \{\n\s+await transaction\.mutate\('apply-app-devices'/);
   assert.match(updater, /if \(devices\.usbDevices\) installMeta\.usbDevices = devices\.usbDevices;\n\s+else delete installMeta\.usbDevices;/);
 });

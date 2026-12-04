@@ -33,6 +33,8 @@ interface BackupRecord {
   /** The release that made the backup (`release.version`); a backup from before 0.6.12 has none. */
   source?: { release?: { version?: string } };
   compatibility?: { compatible: boolean; summary: string };
+  /** Shared folders a restore can give back: the point's own copies, or for an older point, from an app's backup. */
+  sharedFolders?: { name: string; fromApp?: string; apps: string[]; onBox?: boolean }[];
   error?: string;
 }
 
@@ -52,8 +54,10 @@ interface BackupConfig {
   selectedApps?: string[];
   recoveryKeyStored?: boolean;
   lastError?: string;
+  sharedFolders?: boolean;
 	schedule?: { core?: { frequency?: "daily" | "weekly"; time?: string; last_run?: string }; overrides?: Record<string, { frequency?: "daily" | "weekly"; last_run?: string }> };
 }
+interface SharedFolderInfo { name: string; sizeBytes: number | null; apps: string[]; keptBy: string[] }
 interface RestoreStatus { status: "running" | "completed" | "failed"; message: string; error?: string }
 
 const RESTORE_STATUS_TIMEOUT_MS = 30 * 60 * 1000;
@@ -162,6 +166,7 @@ async function waitForRestore(operationId: string, onMessage: (message: string) 
   const [restoreTarget, setRestoreTarget] = useState<BackupRecord | null>(null);
   const [restoreApps, setRestoreApps] = useState<string[]>([]);
   const [restoreCore, setRestoreCore] = useState(false);
+  const [restoreShared, setRestoreShared] = useState<string[]>([]);
   const [restorePassphrase, setRestorePassphrase] = useState("");
   const [confirmRestore, setConfirmRestore] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -171,6 +176,8 @@ async function waitForRestore(operationId: string, onMessage: (message: string) 
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [recoveryKeyStored, setRecoveryKeyStored] = useState(false);
+  const [sharedFolders, setSharedFolders] = useState<SharedFolderInfo[]>([]);
+  const [sharedFoldersOn, setSharedFoldersOn] = useState(false);
   // Once backups are set up, the recovery key is asked for only when an action needs it.
   const [keyPrompt, setKeyPrompt] = useState<null | "backup" | "schedule">(null);
 	const configurationInitialized = useRef(false);
@@ -203,6 +210,7 @@ async function waitForRestore(operationId: string, onMessage: (message: string) 
 		configurationInitialized.current = true;
 	  }
       setRecoveryKeyStored(config.recoveryKeyStored === true);
+      setSharedFoldersOn(config.sharedFolders === true);
       if (config.lastError) setMediaError(config.lastError);
     } catch (loadError) {
       setError(translateInterface("m1e30d919bf9e"));
@@ -210,6 +218,14 @@ async function waitForRestore(operationId: string, onMessage: (message: string) 
       if (initial) setLoading(false);
     }
   }, [translateInterface]);
+
+  const loadSharedFolders = useCallback(async () => {
+    const response = await fetch("/settings/api/shared-folders", { cache: "no-store" }).catch(() => null);
+    const body = response?.ok ? await response.json().catch(() => ({})) : {};
+    setSharedFolders(Array.isArray(body.folders) ? body.folders as SharedFolderInfo[] : []);
+  }, []);
+
+  useEffect(() => { void loadSharedFolders(); }, [loadSharedFolders]);
 
   useEffect(() => {
     void load(true);
@@ -285,6 +301,17 @@ async function waitForRestore(operationId: string, onMessage: (message: string) 
     finally { setBusy(false); }
   }
 
+  async function saveSharedFolders(enabled: boolean) {
+    setBusy(true); setError(""); setMessage("");
+    try {
+      await protectedPost("/settings/api/backup/media", { action: "shared-folders", enabled });
+      setSharedFoldersOn(enabled);
+      setMessage(enabled ? t("shared.savedOn") : t("shared.savedOff"));
+      await load(false);
+    } catch { setError(t("shared.saveFailed")); }
+    finally { setBusy(false); }
+  }
+
   async function restoreBackup() {
     if (!restoreTarget) return;
     setConfirmRestore(false); setBusy(true); setError(""); setMessage(""); setProgress(1); setProgressMessage(translateInterface("m2b72eaa1cc4f"));
@@ -298,10 +325,11 @@ async function waitForRestore(operationId: string, onMessage: (message: string) 
         confirm: true,
         restoreCore,
         appIds: restoreApps,
+        sharedFolders: restoreShared,
       });
       await readStream(response, event => { if (event.message) setProgressMessage(event.message); if (typeof event.progress === "number") setProgress(event.progress); }).catch(() => undefined);
       await waitForRestore(operationId, setProgressMessage);
-	  setMessage(restoreCore ? translateInterface("mcd9b5c5a80ab") : translateInterface("me51663682ecb"));
+	  setMessage(restoreCore ? translateInterface("mcd9b5c5a80ab") : restoreApps.length && restoreShared.length ? t("shared.appsAndFoldersRestored") : restoreApps.length ? translateInterface("me51663682ecb") : t("shared.restored"));
       setRestorePassphrase(""); setRestoreTarget(null);
       await load(false);
     } catch (restoreError) { setError(translateInterface("mc998f96febc3")); }
@@ -368,6 +396,20 @@ async function waitForRestore(operationId: string, onMessage: (message: string) 
     </ul>
     {apps.length === 0 && <p className="mt-2 text-sm text-muted-foreground">{translateInterface("me0180e8b1565")}</p>}
     {apps.length > 0 && <p className="mt-2 text-xs text-muted-foreground">{automatic ? t("apps.scheduleHint") : t("apps.scheduleOff")}</p>}
+    {(sharedFolders.length > 0 || sharedFoldersOn) && <div className="settings-group mt-4 px-4 py-3">
+      <div className="flex min-w-0 items-start gap-3">
+        <span className="min-w-0 flex-1">
+          <span id="backup-shared-heading" className="block text-sm font-medium">{t("shared.title")}</span>
+          <span className="mt-0.5 block text-xs text-muted-foreground">{t("shared.description")}</span>
+        </span>
+        <Switch className="shrink-0" checked={sharedFoldersOn} onCheckedChange={value => void saveSharedFolders(value)} disabled={busy} aria-labelledby="backup-shared-heading" />
+      </div>
+      {sharedFolders.length > 0 && <ul className="mt-2 space-y-1 text-xs text-muted-foreground">{sharedFolders.map(folder => {
+        const users = folder.apps.map(id => apps.find(app => app.id === id)?.name ?? id).join(", ");
+        return <li key={folder.name} className="min-w-0 break-words"><span className="font-medium text-foreground">{folder.name}</span> · <span className="tabular-nums">{folder.sizeBytes === null ? t("shared.sizeUnknown") : folder.sizeBytes === 0 ? t("shared.empty") : formatSize(folder.sizeBytes)}</span> · {users ? t("shared.usedBy", { apps: users }) : t("shared.unused")}</li>;
+      })}</ul>}
+      <p className="mt-2 text-xs text-muted-foreground">{t("shared.large")}</p>
+    </div>}
   </>;
 
   type StepState = "done" | "current" | "pending";
@@ -472,13 +514,27 @@ async function waitForRestore(operationId: string, onMessage: (message: string) 
       <h2 id="backup-points-heading" className="text-[15px] font-semibold">{translateInterface("m7e90851df722")}</h2>
       {!loading && backups.length === 0 ? <div className="mt-3 flex items-center gap-3 rounded-[.875rem] border border-dashed px-4 py-4 text-sm text-muted-foreground"><ArchiveRestore className="size-4 shrink-0" />{translateInterface("ma8d8eac8a447")}</div> : backups.length > 0 && <ul className="settings-group mt-3">{backups.map(backup => {
         const compatible = backup.compatibility?.compatible === true;
-        return <li key={backup.id} className="flex min-w-0 flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center"><div className="min-w-0 flex-1"><div className="text-sm font-medium tabular-nums">{new Date(backup.createdAt).toLocaleString(locale)}</div><div className="mt-0.5 text-xs text-muted-foreground">{translateInterface("mb0e3669b18e7", {size: formatSize(backup.sizeBytes), count: backup.appCount})}{backup.reason === "scheduled" ? translateInterface("m336659c84a0f") : ""}{backup.source?.release?.version ? ` · YouEye ${backup.source.release.version}` : ""}</div><div className={`mt-0.5 flex items-start gap-1.5 text-xs ${compatible ? "text-muted-foreground" : "text-destructive"}`}>{!compatible && <TriangleAlert className="mt-px size-3.5 shrink-0" aria-hidden="true" />}<span className="min-w-0">{compatible ? translateInterface("m87672f62ea3f", {date: backup.verifiedAt ? new Date(backup.verifiedAt).toLocaleString(locale) : ""}) : backup.compatibility?.summary || translateInterface("m2396a6b97407")}</span></div></div><Button variant="outline" className="shrink-0 self-start sm:self-center" onClick={() => { setRestoreTarget(backup); setRestoreApps(backup.apps ?? []); setRestoreCore(false); setRestorePassphrase(""); }} disabled={busy || backup.status !== "completed" || !compatible}><ArchiveRestore className="size-4" />{t("points.restoreOpen")}</Button></li>;
+        return <li key={backup.id} className="flex min-w-0 flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center"><div className="min-w-0 flex-1"><div className="text-sm font-medium tabular-nums">{new Date(backup.createdAt).toLocaleString(locale)}</div><div className="mt-0.5 text-xs text-muted-foreground">{translateInterface("mb0e3669b18e7", {size: formatSize(backup.sizeBytes), count: backup.appCount})}{backup.reason === "scheduled" ? translateInterface("m336659c84a0f") : ""}{backup.source?.release?.version ? ` · YouEye ${backup.source.release.version}` : ""}</div><div className={`mt-0.5 flex items-start gap-1.5 text-xs ${compatible ? "text-muted-foreground" : "text-destructive"}`}>{!compatible && <TriangleAlert className="mt-px size-3.5 shrink-0" aria-hidden="true" />}<span className="min-w-0">{compatible ? translateInterface("m87672f62ea3f", {date: backup.verifiedAt ? new Date(backup.verifiedAt).toLocaleString(locale) : ""}) : backup.compatibility?.summary || translateInterface("m2396a6b97407")}</span></div></div><Button variant="outline" className="shrink-0 self-start sm:self-center" onClick={() => { setRestoreTarget(backup); setRestoreApps(backup.apps ?? []); setRestoreCore(false); setRestoreShared((backup.sharedFolders ?? []).filter(folder => folder.onBox === false).map(folder => folder.name)); setRestorePassphrase(""); }} disabled={busy || backup.status !== "completed" || !compatible}><ArchiveRestore className="size-4" />{t("points.restoreOpen")}</Button></li>;
       })}</ul>}
 
       {restoreTarget && <div className="mt-5 space-y-4 border-t pt-5"><div><h3 className="text-sm font-semibold">{t("points.restoreFrom", {date: new Date(restoreTarget.createdAt).toLocaleString(locale)})}</h3><p className="mt-1 text-sm text-muted-foreground">{translateInterface("md925758daf9c")}</p></div>
         <Button type="button" variant="outline" aria-pressed={restoreCore} onClick={() => setRestoreCore(value => !value)} className={`h-auto w-full justify-start gap-3 whitespace-normal p-3 text-left font-normal ${restoreCore ? "border-primary bg-primary/5" : ""}`}><span className={`flex size-5 shrink-0 items-center justify-center rounded border ${restoreCore ? "border-primary bg-primary text-primary-foreground" : "border-input"}`}>{restoreCore && <Check className="size-3.5" />}</span><span className="min-w-0"><span className="block font-medium">{translateInterface("m00d9be7ada83")}</span><span className="mt-1 block text-muted-foreground">{translateInterface("md45726019011")}</span></span></Button>
         <AppChecklist apps={(restoreTarget.apps ?? []).map(id => ({ id, name: apps.find(app => app.id === id)?.name ?? id }))} selected={restoreApps} onChange={setRestoreApps} disabled={busy} />
-        <div className="flex flex-col gap-2 sm:flex-row"><Input type="password" value={restorePassphrase} onChange={event => setRestorePassphrase(event.target.value)} placeholder={translateInterface("m69b9692f78a4")} aria-label={translateInterface("m8bcf3d74ea4c")} autoComplete="current-password" disabled={busy} /><Button variant="destructive" onClick={() => setConfirmRestore(true)} disabled={busy || restorePassphrase.length < 12 || (!restoreCore && restoreApps.length === 0)}>{translateInterface("m967bd624c2d5")}</Button><Button variant="ghost" onClick={() => setRestoreTarget(null)} disabled={busy}>{translateInterface("m19766ed6ccb2")}</Button></div>
+        {(restoreTarget.sharedFolders ?? []).length > 0 && <div><h4 className="text-sm font-medium">{t("shared.restoreTitle")}</h4><p className="mt-0.5 text-xs text-muted-foreground">{t("shared.restoreHint")}</p>
+          <div className="mt-2 grid gap-2 sm:grid-cols-2">{(restoreTarget.sharedFolders ?? []).map(folder => {
+            const checked = restoreShared.includes(folder.name);
+            const appName = (id: string) => apps.find(app => app.id === id)?.name ?? id;
+            return <Button key={folder.name} type="button" variant="outline" aria-pressed={checked} disabled={busy}
+              className={`h-auto justify-start gap-3 whitespace-normal px-3 py-2.5 text-left font-normal ${checked ? "border-primary bg-primary/5" : ""}`}
+              onClick={() => setRestoreShared(checked ? restoreShared.filter(name => name !== folder.name) : [...restoreShared, folder.name])}>
+              <span className={`flex size-5 shrink-0 items-center justify-center rounded border ${checked ? "border-primary bg-primary text-primary-foreground" : "border-input"}`}>{checked && <Check className="size-3.5" />}</span>
+              <span className="min-w-0"><span className="block">{folder.name}</span>
+                {folder.onBox === false && <span className="block text-xs text-muted-foreground">{t("shared.notOnBox")}</span>}
+                {folder.fromApp && <span className="block text-xs text-muted-foreground">{t("shared.fromApp", { app: appName(folder.fromApp) })}</span>}
+                {folder.apps.length > 0 && <span className="block text-xs text-muted-foreground">{t("shared.stopsApps", { apps: folder.apps.map(appName).join(", ") })}</span>}</span>
+            </Button>;
+          })}</div></div>}
+        <div className="flex flex-col gap-2 sm:flex-row"><Input type="password" value={restorePassphrase} onChange={event => setRestorePassphrase(event.target.value)} placeholder={translateInterface("m69b9692f78a4")} aria-label={translateInterface("m8bcf3d74ea4c")} autoComplete="current-password" disabled={busy} /><Button variant="destructive" onClick={() => setConfirmRestore(true)} disabled={busy || restorePassphrase.length < 12 || (!restoreCore && restoreApps.length === 0 && restoreShared.length === 0)}>{translateInterface("m967bd624c2d5")}</Button><Button variant="ghost" onClick={() => setRestoreTarget(null)} disabled={busy}>{translateInterface("m19766ed6ccb2")}</Button></div>
       </div>}
     </section>
 
@@ -488,6 +544,6 @@ async function waitForRestore(operationId: string, onMessage: (message: string) 
     </section>}
 
     <ConfirmDialog open={Boolean(prepareTarget)} title={translateInterface("ma77f574e36ce")} description={translateInterface("m044b984a0b61")} confirmLabel={translateInterface("m4a5b5e783667")} destructive onConfirm={() => void prepareDrive()} onCancel={() => setPrepareTarget(null)} />
-    <ConfirmDialog open={confirmRestore} title={restoreCore ? translateInterface("mac9c444f8575") : translateInterface("m408579f8979d")} description={restoreCore ? translateInterface("me36abae6dc93") : translateInterface("m073362764359")} confirmLabel={translateInterface("ma76e13b98392")} destructive onConfirm={() => void restoreBackup()} onCancel={() => setConfirmRestore(false)} />
+    <ConfirmDialog open={confirmRestore} title={restoreCore ? translateInterface("mac9c444f8575") : restoreApps.length ? translateInterface("m408579f8979d") : t("shared.restoreConfirmTitle")} description={`${restoreCore ? translateInterface("me36abae6dc93") : restoreApps.length ? translateInterface("m073362764359") : ""}${restoreShared.length ? ` ${t("shared.restoreConfirm", { folders: restoreShared.join(", ") })}` : ""}`.trim()} confirmLabel={translateInterface("ma76e13b98392")} destructive onConfirm={() => void restoreBackup()} onCancel={() => setConfirmRestore(false)} />
   </div>;
 }

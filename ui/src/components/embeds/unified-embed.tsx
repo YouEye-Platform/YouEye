@@ -3,6 +3,7 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 
 
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { isFromEmbed, openTarget } from "./embed-messages";
 
 /**
  * UnifiedEmbed: the ONE embed wrapper + protocol.
@@ -15,6 +16,8 @@ import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 
  *   { type: "youeye:ready" }
  *   { type: "youeye:resize", height }            // child debounces ~100ms
  *   { type: "youeye:action", action, data? }
+ *   { type: "youeye:open", url }                 // a link in the embed: the dashboard opens url, the app's
+ *                                                // own origin only (the frame may not navigate the top window)
  */
 
 export type EmbedKind =
@@ -146,8 +149,7 @@ export function UnifiedEmbed({
     };
     const handler = (event: MessageEvent) => {
       // Accept only messages from this embed's own iframe + registered origin.
-      if (frameRef.current && event.source !== frameRef.current.contentWindow) return;
-      if (expectedOrigin && event.origin !== expectedOrigin) return;
+      if (!isFromEmbed(event, frameRef.current, expectedOrigin)) return;
       const data = event.data;
       if (!data || typeof data !== "object") return;
       const type = (data as { type?: string }).type;
@@ -165,6 +167,13 @@ export function UnifiedEmbed({
       if (type === "youeye:action") {
         const { action, data: payload } = data as { action?: string; data?: unknown };
         if (action) onAction?.(action, payload);
+        return;
+      }
+      if (type === "youeye:open") {
+        // Only from the frame itself, never before it exists.
+        if (!frameRef.current || event.source !== frameRef.current.contentWindow) return;
+        const target = openTarget(data, expectedOrigin);
+        if (target) window.location.assign(target);
         return;
       }
     };

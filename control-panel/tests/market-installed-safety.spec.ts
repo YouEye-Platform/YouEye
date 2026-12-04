@@ -193,6 +193,7 @@ function uninstallFixture(options: {
   const sql: string[][] = [];
   let bridges = structuredClone(options.bridges ?? []);
   const uninstaller = loadModule('lib/market/uninstaller.ts', {
+    '../incus/image-prune-trigger': { requestImagePrune: () => {} },
     '../incus/server': { execCommand: async (_container: string, args: string[]) => { sql.push(args); return { exitCode: 0, stdout: '' }; } },
     '../infrastructure/oci-deployer': { containerExists: async (name: string) => name === 'app-foo-bar'
       // With connections, foo runs until its container is deleted (so the uninstall stops it first).
@@ -212,7 +213,8 @@ function uninstallFixture(options: {
     '@/lib/identity/provider': { removeForwardAuth: async () => {}, removeOAuthClient: async () => {} },
     './reconciler': { isAppRegisteredWithUI: async () => false, cleanupAppByScan: async () => ({ repaired: [], unresolved: [] }),
       keptDataRefusal: async () => options.kept ?? null },
-    './install-tracker': { describeErrorChainForLog: (error: unknown) => String(error) },
+    './install-tracker': { describeErrorChainForLog: (error: unknown) => String(error),
+      forgetInstallOperation: (appId: string) => { calls.push(`forget-install-record:${appId}`); return true; } },
     '../incus/app-network': {
       withAppNetworkOperationLock: async (_id: string, _op: string, fn: () => unknown) => fn(),
       removeSystemProxyDevices: async () => { calls.push('network-attachments'); }, removeCaddyFromAppNetwork: async () => {},
@@ -244,7 +246,8 @@ function uninstallFixture(options: {
       verifyAppStorageRemoval: async () => !options.failStorage,
     },
     './update-admission': { withAppInventory: async (fn: () => unknown) => fn(),
-      withAppLifecycle: async (_id: string, fn: () => unknown) => fn() },
+      withAppLifecycle: async (_id: string, fn: () => unknown) => { const result = await fn(); calls.push('lifecycle-released'); return result; },
+      forgetAppLifecycleLock: (appId: string) => { calls.push(`forget-lock:${appId}`); return true; } },
     '../apps/service-credential-bridge': { revokeAppCredential: async () => {
       calls.push('revoke');
       if (options.revokeFails) throw Error('YouEye ID unreachable');
@@ -497,6 +500,26 @@ test('a keep-data removal keeps the app\'s secrets and the values the owner type
   const drop = uninstallFixture();
   await drop.uninstaller.uninstallApp('foo', { keepData: false });
   assert.ok(drop.calls.indexOf('secrets:foo') > drop.calls.indexOf('storage'), drop.calls.join(', '));
+});
+
+test('a verified delete-data removal forgets the install record and lifecycle lock after the lock is released', async () => {
+  const drop = uninstallFixture();
+  const done = await drop.uninstaller.uninstallApp('foo', { keepData: false });
+  assert.equal(done.success, true, done.errors.join('; '));
+  const released = drop.calls.indexOf('lifecycle-released');
+  assert.ok(released > drop.calls.indexOf('remove-metadata'), drop.calls.join(', '));
+  assert.ok(drop.calls.indexOf('forget-install-record:foo') > released, drop.calls.join(', '));
+  assert.ok(drop.calls.indexOf('forget-lock:foo') > released, drop.calls.join(', '));
+  // A keep-data removal, a restore's removal and an unfinished one leave both.
+  const keep = uninstallFixture();
+  await keep.uninstaller.uninstallApp('foo', { keepData: true }).catch(() => undefined);
+  const restore = uninstallFixture();
+  await restore.uninstaller.uninstallApp('foo', { keepData: false, preserveAdmission: true }).catch(() => undefined);
+  const failed = uninstallFixture({ failStorage: true });
+  await failed.uninstaller.uninstallApp('foo', { keepData: false });
+  for (const f of [keep, restore, failed]) {
+    assert.ok(!f.calls.some((call) => call.startsWith('forget-')), f.calls.join(', '));
+  }
 });
 
 test('a failed deletion keeps install.json with cleanupPending for the next retry', async () => {
@@ -856,7 +879,7 @@ test('turning sign-in back on binds the new OAuth client to the app\'s admission
       createOAuthClient: async (input: any) => { calls.push(`client ${input.clientId}`); return { clientId: input.clientId, clientSecret: 's' }; },
       removeOAuthClient: async (id: string) => { calls.push(`remove ${id}`); },
     },
-    '@/lib/incus/app-network': { addSystemProxyDevices: async () => {}, applyAppEgressAcl: async () => {}, getSystemServices: async () => ({}) },
+    '@/lib/incus/app-network': { appReachOf: () => ({}), addSystemProxyDevices: async () => {}, applyAppEgressAcl: async () => {}, getSystemServices: async () => ({}) },
     './caddy-ca': { injectCaddyRootCA: async () => {} },
     './engine': { pushSsoEntryUrlToUI: async () => {} },
     './metadata': { readInstallMetadata: async () => meta, saveInstallMetadata: async () => { calls.push('saved'); } },

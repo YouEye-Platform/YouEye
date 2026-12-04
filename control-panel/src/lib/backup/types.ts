@@ -96,6 +96,13 @@ export interface AppRestoreConfig {
 }
 
 /** Full platform restore configuration */
+/** A shared folder a setup restore did not give back, and why (a stable code: never backup text). */
+export interface SharedFolderNotRestored {
+  group: string;
+  /** `no-space`: Data has no room for it; `no-copy`: the set holds no readable copy; `failed`: its restore failed. */
+  reason: 'no-space' | 'no-copy' | 'failed';
+}
+
 export interface SetupRestoreCheckpoint {
   /** Only a completed durable step may be skipped. */
   completed(step: string): boolean;
@@ -103,6 +110,8 @@ export interface SetupRestoreCheckpoint {
   step(name: string, retry: 'replace' | 'never', work: () => Promise<void>): Promise<void>;
   rememberQuiesced(names: string[]): Promise<void>;
   quiesced(): string[];
+  /** Records the set's shared folders the restore went on without, for its status (empty: none). */
+  rememberSharedFoldersNotRestored?(entries: SharedFolderNotRestored[]): Promise<void>;
 }
 
 /** What a server restore has done so far; the caller of a failed one reads it to put the box back. */
@@ -113,6 +122,11 @@ export interface FullRestoreProgress {
   stoppedServices: string[];
   /** The YouEye ID clients of the kept apps as the restore found them, before it replaced the databases. */
   keptAppClients?: IdentityClient[];
+  /**
+   * A rollback only: the apps it installed again whose later step failed (their health check, their connections),
+   * each with why. The rollback still ends recovered: those apps stay installed, the others are reopened.
+   */
+  keptAppWarnings?: string[];
 }
 
 export interface FullRestoreConfig {
@@ -147,6 +161,11 @@ export interface FullRestoreConfig {
   setupMode?: boolean;
   /** Setup-only durable checkpoints, held under the setup and backup lifecycle locks. */
   setupRecovery?: SetupRestoreCheckpoint;
+  /**
+   * The rollback of a failed restore (`rollbackRestoreConfig`), in memory only: the install gate is not asked again
+   * (the failed restore passed it), and an app it reinstalled stays installed when a later step of its restore fails.
+   */
+  rollback?: boolean;
 }
 
 /** Backup schedule configuration */
@@ -157,6 +176,12 @@ export interface BackupScheduleConfig {
   selectedApps?: string[];
   recoveryKeyStored?: boolean;
   lastError?: string;
+  /**
+   * Back up the shared folders (an app's `shared:` storage, e.g. the household's media) once per recovery point.
+   * Absent means not decided yet and reads as off; the owner's switch, or the update's rule (shared-folder-choice.ts),
+   * writes it. Every writer of the config keeps it.
+   */
+  sharedFolders?: boolean;
   schedule: {
     core: {
       frequency: 'daily' | 'weekly' | 'monthly';
@@ -197,6 +222,8 @@ export interface ExternalRecoveryPoint {
   reason?: 'manual' | 'scheduled' | 'pre-restore';
   verified_at?: string;
   source?: BackupSourceIdentity;
+  /** The shared folders the point holds; missing or null on a point made before shared folders had their own entry. */
+  shared_folders?: string[] | null;
 }
 
 /** Portable source identity recorded in every recovery point. */
@@ -224,6 +251,11 @@ export interface BackupSourceIdentity {
   ui?: BackupRelease;
   /** Pointer's installed product release. */
   pointer?: BackupRelease;
+  /**
+   * The PostgreSQL major of the system database the apps' databases were dumped from. A box on an older major
+   * cannot read the dumps; it moves with its next System update. Missing on a backup made before it was recorded.
+   */
+  postgres_major?: number;
 }
 
 /** A release in a backup's identity: its version (display), order key (line, sequence) and git tree. */

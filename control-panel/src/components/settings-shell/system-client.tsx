@@ -1,6 +1,7 @@
 "use client";
 
 import { PageHeader } from "./page-header";
+import { gpuLabel, useHostGpu } from "@/components/market/app-gpu";
 
 import { useLocale } from "next-intl";
 import { useTranslations as useInterfaceTranslations } from "next-intl";
@@ -14,6 +15,7 @@ import {
   Clock,
   Cog,
   Cpu,
+  Gpu,
   Database,
   HardDrive,
   HeartPulse,
@@ -35,7 +37,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ApplianceSystemUpdate } from "@/components/settings-shell/appliance-system-update";
 import { restartServiceRequest } from "@/lib/health/client";
-import type { SpinePersistentStatus, SpineRuntimeStatus } from "@/lib/spine/client";
+import type { SpineDiskHealth, SpineDiskLevel, SpinePersistentStatus, SpineRuntimeStatus } from "@/lib/spine/client";
+import type { PostgresSystemStatus } from "@/lib/infrastructure/postgres-cleanup";
 
 interface SystemInfo {
   hostname: string;
@@ -50,6 +53,7 @@ interface SystemInfo {
   containers: { total: number; running: number; stopped: number; items: Array<{ name: string; status: string }> };
   runtime: SpineRuntimeStatus;
   persistent_state: SpinePersistentStatus | null;
+  postgres?: PostgresSystemStatus | null;
 }
 
 interface ServiceHealth {
@@ -118,6 +122,8 @@ function StatCard({
   sub,
   meter,
   warn,
+  alert,
+  href,
 }: {
   icon: LucideIcon;
   label: string;
@@ -125,9 +131,13 @@ function StatCard({
   sub?: string;
   meter?: number;
   warn?: boolean;
+  /** Shown in amber in place of `sub` (the disk's health at warning or worse). */
+  alert?: string;
+  /** Where the card leads (with `alert`). */
+  href?: string;
 }) {
-  return (
-    <div className="min-w-0 rounded-xl border bg-card p-4">
+  const body = (
+    <>
       <div className="flex items-center gap-1.5 text-[12px] font-medium text-muted-foreground">
         <Icon className="size-3.5 shrink-0" aria-hidden="true" />
         <span className="truncate">{label}</span>
@@ -138,9 +148,14 @@ function StatCard({
           <div className={`h-full rounded-full ${warn ? "bg-amber-500" : "bg-primary"}`} style={{ width: `${Math.min(Math.max(meter, 0), 100)}%` }} />
         </div>
       )}
-      {sub && <div className="mt-1.5 truncate text-[12px] tabular-nums text-muted-foreground" title={sub}>{sub}</div>}
-    </div>
+      {alert
+        ? <div className="mt-1.5 flex items-center gap-1.5 truncate text-[12px] font-medium text-amber-700 dark:text-amber-400" title={alert}><span className="inline-block size-2 shrink-0 rounded-full bg-amber-500" aria-hidden="true" /><span className="truncate">{alert}</span></div>
+        : sub && <div className="mt-1.5 truncate text-[12px] tabular-nums text-muted-foreground" title={sub}>{sub}</div>}
+    </>
   );
+  return href
+    ? <Link href={href} className={`block min-w-0 rounded-xl border bg-card p-4 transition-colors hover:bg-accent/50 ${alert ? "border-amber-500/60" : ""}`}>{body}</Link>
+    : <div className={`min-w-0 rounded-xl border bg-card p-4 ${alert ? "border-amber-500/60" : ""}`}>{body}</div>;
 }
 
 const STATE_KEYS: Record<string, { key: string; tone: "ok" | "warn" | "bad" | "none" }> = {
@@ -193,6 +208,7 @@ export function SystemClient({ release, view = "overview" }: { release?: string;
   const locale = useLocale();
   const translateInterface = useInterfaceTranslations("interface");
   const t = useInterfaceTranslations("settingsSystem");
+  const diskHealthText = useInterfaceTranslations("diskHealth");
   const SERVICE_META: Record<string, { name: string; desc: string; icon: LucideIcon }> = {
     "host-system": { name: t("services.host.name"), desc: t("services.host.desc"), icon: Server },
     spine: { name: translateInterface("m6a81c94a4745"), desc: translateInterface("m0fc6d6605ce1"), icon: Cog },
@@ -206,9 +222,11 @@ export function SystemClient({ release, view = "overview" }: { release?: string;
   };
 
   const [data, setData] = useState<SystemInfo | null>(null);
+  const hostGpu = useHostGpu(view === "overview");
   const [health, setHealth] = useState<ServiceHealth[]>([]);
   const [components, setComponents] = useState<PlatformComponent[]>([]);
   const [openIssues, setOpenIssues] = useState<number | null>(null);
+  const [diskLevel, setDiskLevel] = useState<SpineDiskLevel | null>(null);
   const [restarting, setRestarting] = useState<string | null>(null);
   const [restartError, setRestartError] = useState("");
   const [systemPlans, setSystemPlans] = useState<SystemUpdatePlan[]>([]);
@@ -292,6 +310,18 @@ export function SystemClient({ release, view = "overview" }: { release?: string;
       .then((res) => (res.ok ? res.json() : null))
       .then((body) => { if (!stopped && typeof body?.summary?.open === "number") setOpenIssues(body.summary.open); })
       .catch(() => { /* the row simply shows no count */ });
+    return () => { stopped = true; };
+  }, [services]);
+
+  // The disk's health (Spine, read hourly): the Disk card turns amber and leads to it at warning or worse. An older
+  // Spine (404) or one that has not read it yet says nothing here.
+  useEffect(() => {
+    if (services) return;
+    let stopped = false;
+    fetch("/settings/api/appliance/disk", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((body: SpineDiskHealth | null) => { if (!stopped && body?.schema === "youeye.disk-health.v1" && !body.error) setDiskLevel(body.level); })
+      .catch(() => { /* the card simply shows the space */ });
     return () => { stopped = true; };
   }, [services]);
 
@@ -453,11 +483,26 @@ export function SystemClient({ release, view = "overview" }: { release?: string;
       status = status || "running"; // this page is served by it
     }
     if (id === "incus") version = version || showVersion(data.incus?.version);
+    // The system database: the major its files are on, and one line on its move to a newer major.
+    let note = "";
+    const pg = id === "postgres" ? data.postgres : null;
+    if (pg?.major) {
+      version = version || t("services.postgres.major", { major: pg.major });
+      if (pg.lastKept) note = t("services.postgres.lastKept", { reason: pg.lastKept.reason });
+      else if (pg.moveDue) note = t("services.postgres.moveDue", { major: pg.newestMajor });
+      else if (pg.previousKept) {
+        note = t("services.postgres.previousKept", {
+          major: pg.previousKept.major,
+          date: new Date(pg.previousKept.until).toLocaleDateString(locale, { dateStyle: "medium" }),
+          size: fmtMB(pg.previousKept.bytes / 1024 / 1024, locale),
+        });
+      }
+    }
     const cpu = live && live.cpuPercent >= 0 ? Math.round(live.cpuPercent) : null;
     const memory = live && live.memory > 0 ? fmtMB(live.memory, locale) : "";
     const usage = memory && cpu !== null ? t("services.usage", { memory, cpu }) : memory || (cpu !== null ? t("services.cpuOnly", { cpu }) : "");
     return {
-      id, icon: meta?.icon ?? Server, name, desc, version, status, usage,
+      id, icon: meta?.icon ?? Server, name, desc, note, version, status, usage,
       restartSlug: live?.restartable ? live.slug : null,
       href: component ? `/settings/apps/${encodeURIComponent(id)}?from=system` : null,
     };
@@ -467,6 +512,8 @@ export function SystemClient({ release, view = "overview" }: { release?: string;
   const memTotal = data.memory?.total_mb ?? 0;
   const diskUsed = data.disk?.used_gb ?? 0;
   const diskTotal = data.disk?.total_gb ?? 0;
+  const diskAlert = diskLevel === "warning" ? diskHealthText("statusWarning")
+    : diskLevel === "error" || diskLevel === "critical" ? diskHealthText("statusFailing") : undefined;
   const cpuUsage = data.cpu?.usage_percent ? Number.parseFloat(data.cpu.usage_percent) : 0;
 
   if (!services) {
@@ -490,9 +537,19 @@ export function SystemClient({ release, view = "overview" }: { release?: string;
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
           <StatCard icon={Cpu} label="CPU" value={`${Math.round(cpuUsage)}%`} meter={cpuUsage} sub={data.cpu?.cores ? t("overview.cores", { count: data.cpu.cores }) : undefined} />
           <StatCard icon={MemoryStick} label={translateInterface("mc3963aedaac6")} value={fmtMB(memUsed, locale)} meter={pct(memUsed, memTotal)} warn={pct(memUsed, memTotal) >= 85} sub={memTotal > 0 ? t("overview.ofTotal", { total: fmtMB(memTotal, locale) }) : undefined} />
-          <StatCard icon={HardDrive} label={translateInterface("m340e0cf3bfa8")} value={`${diskUsed.toLocaleString(locale)} GB`} meter={pct(diskUsed, diskTotal)} warn={pct(diskUsed, diskTotal) >= 85} sub={diskTotal > 0 ? t("overview.ofTotal", { total: `${diskTotal.toLocaleString(locale)} GB` }) : undefined} />
+          <StatCard icon={HardDrive} label={translateInterface("m340e0cf3bfa8")} value={`${diskUsed.toLocaleString(locale)} GB`} meter={pct(diskUsed, diskTotal)} warn={pct(diskUsed, diskTotal) >= 85 || diskAlert !== undefined} sub={diskTotal > 0 ? t("overview.ofTotal", { total: `${diskTotal.toLocaleString(locale)} GB` }) : undefined} alert={diskAlert} href={diskAlert ? "/settings/system/machine#disk" : undefined} />
           <StatCard icon={Clock} label={translateInterface("md63ab4711473")} value={data.uptime} sub={data.hostname} />
         </div>
+        {!hostGpu.loading && hostGpu.gpu !== undefined && (
+          <p className="-mt-3 flex min-w-0 items-center gap-1.5 text-[13px] text-muted-foreground">
+            <Gpu className="size-3.5 shrink-0" aria-hidden="true" />
+            <span className="min-w-0">
+              {hostGpu.gpu
+                ? t("overview.gpu", { gpu: gpuLabel(hostGpu.gpu) })
+                : t("overview.noGpu")}
+            </span>
+          </p>
+        )}
 
         <ul className="settings-group">
           {pages.map((row) => (
@@ -536,6 +593,7 @@ export function SystemClient({ release, view = "overview" }: { release?: string;
                     {row.version && <span className="text-[12px] tabular-nums text-muted-foreground">{row.version}</span>}
                   </span>
                   {row.desc && <span className="block text-[13px] text-muted-foreground">{row.desc}</span>}
+                  {row.note && <span className="block text-[13px] text-muted-foreground">{row.note}</span>}
                 </span>
               </>
             );

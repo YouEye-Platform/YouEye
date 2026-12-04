@@ -77,7 +77,7 @@ async function admittedUrlInstall(
   request: NextRequest, session: SessionPayload, hold: PlatformLifecycleHold, streaming: () => void,
 ): Promise<Response> {
   const auth = { session };
-  let body: { manifestUrl?: string; url?: string; subdomain?: string; domain?: string; acceptUnverifiedPublisher?: boolean; allowSetup?: boolean; adoptRetainedData?: boolean; publicAccess?: boolean; accessMode?: unknown; inputs?: unknown; ports?: unknown };
+  let body: { manifestUrl?: string; url?: string; subdomain?: string; domain?: string; acceptUnverifiedPublisher?: boolean; allowSetup?: boolean; adoptRetainedData?: boolean; publicAccess?: boolean; accessMode?: unknown; lanAccess?: unknown; inputs?: unknown; ports?: unknown };
   try {
     body = await request.json();
   } catch {
@@ -90,6 +90,9 @@ async function admittedUrlInstall(
   }
   if (body.accessMode !== undefined && body.accessMode !== 'all_users' && body.accessMode !== 'owner') {
     return Response.json({ error: 'Invalid access choice: use all_users or owner' }, { status: 400 });
+  }
+  if (body.lanAccess !== undefined && typeof body.lanAccess !== 'boolean') {
+    return Response.json({ error: 'Invalid home network access choice' }, { status: 400 });
   }
   // The values the owner typed (`inputs:`): at most 16 one-line strings; checked against the manifest below.
   let inputs: Record<string, string> | undefined;
@@ -208,8 +211,11 @@ async function admittedUrlInstall(
     // An app added by URL is not reviewed: its manifest cannot open itself to the public (the manifest default never
     // applies to it). No choice in the request keeps a policy a reinstall kept, open or not.
     publicAccess: typeof body.publicAccess === 'boolean' ? body.publicAccess : undefined,
-    // Who in the household may use it, when its policy is created; the engine defaults to everyone.
+    // Who in the household may use it, when its policy is created; the engine defaults to the manifest's
+    // `default_access`, else everyone.
     accessMode: body.accessMode as InstallConfig['accessMode'],
+    // Whether it may reach devices on the home network; the engine defaults to what the manifest asks.
+    ...(typeof body.lanAccess === 'boolean' ? { lanAccess: body.lanAccess } : {}),
     inputs,
     ...(body.ports !== undefined ? { ports: body.ports as InstallConfig['ports'] } : {}),
   };

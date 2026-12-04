@@ -11,8 +11,7 @@ import {
 } from '../src/lib/maintenance/container-maintenance';
 import {
   buildRollbackCopyRequest,
-  buildRollbackRenameRequest,
-  buildOCIRebuildRequest,
+  buildImageRebuildRequest,
   resolveOCIImageReference,
 } from '../src/lib/incus/snapshot';
 import { recoverOriginallyRunningContainers } from '../src/lib/market/update-recovery';
@@ -109,21 +108,14 @@ test('OCI rollback captures a pullable source and builds the Incus rebuild reque
   assert.equal(resolveOCIImageReference('', 'docker.io/acme/app (OCI)'), null);
   assert.equal(resolveOCIImageReference('acme/app:v1', 'not an OCI image'), null);
 
+  // The rebuild takes the image already in the store: no registry is named.
   assert.deepEqual(
-    buildOCIRebuildRequest('docker.io/valkey/valkey:8-alpine'),
-    {
-      source: {
-        type: 'image',
-        mode: 'pull',
-        server: 'https://docker.io',
-        protocol: 'oci',
-        alias: 'valkey/valkey:8-alpine',
-      },
-    },
+    buildImageRebuildRequest({ fingerprint: 'a'.repeat(64), reference: 'docker.io/valkey/valkey@sha256:' + 'b'.repeat(64) }),
+    { source: { type: 'image', fingerprint: 'a'.repeat(64) } },
   );
 });
 
-test('OCI rollback uses an independent instance copy that can be renamed over the failed canonical instance', () => {
+test('OCI rollback uses an independent instance copy', () => {
   assert.deepEqual(
     buildRollbackCopyRequest('app-searxng-main', 'ye-rollback-0123456789ab-0'),
     {
@@ -132,13 +124,12 @@ test('OCI rollback uses an independent instance copy that can be renamed over th
       source: { type: 'copy', source: 'app-searxng-main' },
     },
   );
-  assert.deepEqual(buildRollbackRenameRequest('app-searxng-main'), { name: 'app-searxng-main' });
 });
 
 test('Market OCI updater delegates recovery and commit to the durable transaction', async () => {
   const updater = await readFile(join(process.cwd(), 'src/lib/market/updater.ts'), 'utf8');
   const transaction = updater.indexOf('runAppUpdateTransaction(appUpdateJournalStore()');
-  const rebuild = updater.indexOf('rebuildContainer(name, artifact.image)');
+  const rebuild = updater.indexOf('rebuildContainer(name, localImage(artifact.image))');
   const health = updater.indexOf('await waitForHealthCheck(', rebuild);
   const metadata = updater.indexOf("transaction.mutate('publish-install-metadata'", rebuild);
 

@@ -47,8 +47,12 @@ or accept credentials.
 The `appliance` entrypoint additionally requires `YOUEYE_BUILD_INPUTS`, the
 `youeye.build-inputs.v1` file naming the exact Spine, Control Panel and UI
 artifacts by tree and sha256. It uses the builder-local APT cache (`LIVE_BUILD_APT_PROXY`, default
-`http://127.0.0.1:3142`) for both `mmdebstrap` and `live-build`; Debian's signed
-Release metadata and package hashes remain authoritative.
+`http://127.0.0.1:3142`) for both `mmdebstrap` and `live-build`, for every pinned
+suite (`trixie`, `trixie-updates`, `trixie-security`; `trixie-backports` for the
+System image only); Debian's
+signed Release metadata and package hashes remain authoritative. Beside its
+outputs it writes the image's Debian package list (`debian-packages.tsv`, see
+`appliance/build/README.md`).
 
 Release integrity comes from `core-release.json` (`youeye.core-release.v1`,
 `authority: "digest"`), written by `scripts/assemble-core-release.py` from the

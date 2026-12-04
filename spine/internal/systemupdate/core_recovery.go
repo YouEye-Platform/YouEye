@@ -28,7 +28,13 @@ type CoreRecoveryHealthContinuation interface {
 }
 
 func coreRecoveryNames(j CoreJournal) []string {
-	names := []string{"recovery-fence", "recovery-paired-restore"}
+	names := []string{"recovery-fence"}
+	if j.PostgresMove {
+		// The checkpoint's archives are bound to the old cluster's security
+		// fingerprint: its files and image come back first.
+		names = append(names, "recovery-postgres")
+	}
+	names = append(names, "recovery-paired-restore")
 	if j.RestartRequired {
 		names = append(names, "recovery-host")
 	}

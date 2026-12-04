@@ -12,7 +12,7 @@ import * as appExec from '../src/lib/market/app-exec';
 import { spineClient } from '../src/lib/spine/client';
 const require = createRequire(import.meta.url);
 
-function fixture(count = 1, options: { stopped?: boolean; exec?: boolean } = {}) {
+function fixture(count = 1, options: { stopped?: boolean; exec?: boolean; reach?: { lanAccess?: boolean; internet?: boolean }; nat?: string } = {}) {
   const lease = { appId: 'example', bridgeId: 1, bridgeName: 'yeapp1', cidr: '10.76.0.0/27', gateway: '10.76.0.1', state: 'active', operationId: 'fixture-operation' };
   const network = { name: 'yeapp1', config: { 'ipv4.address': '10.76.0.1/27', 'raw.dnsmasq': 'server=192.0.2.14\naddress=/id.youeye/10.76.0.1\nlocal=/id.youeye/', 'user.youeye.kind': 'app-network', 'user.youeye.app_id': 'example', 'user.youeye.cidr': lease.cidr, 'user.youeye.operation_id': lease.operationId } };
   const instances: Record<string, any> = {
@@ -22,6 +22,7 @@ function fixture(count = 1, options: { stopped?: boolean; exec?: boolean } = {})
     'app-example': { status: 'Stopped', devices: { eth0: { type: 'nic', network: 'yeapp1', name: 'eth0' } } },
   };
   const leases = Array.from({ length: count }, (_, i) => ({ ...lease, appId: i ? `example${i + 1}` : lease.appId, bridgeId: i + 1, bridgeName: `yeapp${i + 1}`, cidr: `10.76.${Math.floor(i / 8)}.${(i % 8) * 32}/27`, gateway: `10.76.${Math.floor(i / 8)}.${(i % 8) * 32 + 1}` }));
+  if (options.nat) network.config['ipv4.nat'] = options.nat;
   const networks = leases.map(l => ({ ...structuredClone(network), name: l.bridgeName, config: { ...network.config, 'ipv4.address': `${l.gateway}/27`, 'raw.dnsmasq': `server=192.0.2.14\naddress=/id.youeye/${l.gateway}\nlocal=/id.youeye/`, 'user.youeye.app_id': l.appId, 'user.youeye.cidr': l.cidr } }));
   for (const l of leases) instances[`app-${l.appId}`] = { status: 'Stopped', devices: { eth0: { type: 'nic', network: l.bridgeName, name: 'eth0' } } };
   // exec:: a running app whose main runs commands in its running `ws` sidecar.
@@ -60,7 +61,7 @@ function fixture(count = 1, options: { stopped?: boolean; exec?: boolean } = {})
     './config-equality': equality,
     './app-network-caddy-nic': caddy,
     './connection-nic': connectionNic,
-    './static-ips': { getSystemStaticIP: async (name: string) => ips[name] },
+    './static-ips': { getSystemStaticIP: async (name: string) => ips[name], getSubnetBase: async () => '192.0.2' },
     'fs/promises': { readFile: async (p: string) => p.endsWith('route') ? 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n' : '{}' },
     'yaml': { parse: JSON.parse },
     './app-network-ipam': { ...ipam, readIpamState: async () => structuredClone({ leases }), withAppNetworkOperationLock: async (_app: string, _operation: string, fn: () => Promise<any>) => {
@@ -77,11 +78,11 @@ function fixture(count = 1, options: { stopped?: boolean; exec?: boolean } = {})
     '../market/app-prober': { shouldSuppressAppRecovery: () => !!options.stopped },
     '../market/metadata': { readInstallMetadata: async (appId: string) => (options.exec
       ? { appId, installationId: 'inst-example', lifecycleState: 'installed', containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci', primary: true }, { name: 'ws', containerName: `app-${appId}-ws`, type: 'oci' }], execSidecars: ['ws'], databaseMode: 'none', hasSSO: false }
-      : { appId, lifecycleState: 'installed', containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci' }], databaseMode: 'none', hasSSO: false }) },
+      : { appId, lifecycleState: 'installed', containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci' }], databaseMode: 'none', hasSSO: false, ...options.reach }) },
   };
   const exports: Record<string, any> = {};
   vm.runInNewContext(ts.transpileModule(readFileSync('src/lib/incus/app-network.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText, {
-    exports, structuredClone, process: { env: {} }, console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout,
+    exports, structuredClone, process: { env: { HOST_IP: '198.51.100.20' } }, console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout,
     require(name: string) { if (name in mocks) return mocks[name]; if (['crypto', 'path', 'node:async_hooks'].includes(name)) return require(name); return {}; },
   });
   return { reconcile: exports.reconcileAppNetworks, issues, instances, writes, reads, networks, get acl() { return acls['ye-app-example-egress']; }, disconnect() { failNextAclRead = true; }, race() { advanceAtAudit = true; networkReads = 0; acls['ye-app-example-egress'].description = 'racing drift'; }, raced: () => raced, inventories: () => inventories, admitted: () => admitted, deny() { deny = true; }, advance() { advance = true; } };
@@ -224,4 +225,29 @@ test('Spine not answering or refusing during a pass never stops an exec: app nor
     spineClient.listAppExec = original.list;
     spineClient.putAppExec = original.put;
   }
+});
+
+test('the reconciler keeps NAT and the home network rules as the record says, and leaves an old record\'s NAT alone', async () => {
+  // Installed before the choices were recorded: NAT stays as it is, the rule list has no home network rules.
+  const old = fixture(1, { nat: 'true' });
+  assert.equal((await old.reconcile()).unresolved.length, 0);
+  assert.equal(old.networks[0].config['ipv4.nat'], 'true');
+  assert.ok(!old.acl.egress.some((rule: any) => /home network|internet:/.test(rule.description)));
+
+  // Home network off, internet on: NAT on, the home ranges rejected; the next pass writes nothing.
+  const off = fixture(1, { nat: 'false', reach: { lanAccess: false, internet: true } });
+  assert.equal((await off.reconcile()).unresolved.length, 0);
+  assert.equal(off.networks[0].config['ipv4.nat'], 'true');
+  const home = off.acl.egress.filter((rule: any) => rule.description.startsWith('home network'));
+  assert.ok(home.length > 0 && home.every((rule: any) => rule.action === 'reject' && rule.state === 'enabled'));
+  assert.ok(home.some((rule: any) => ipam.cidrContains(rule.destination, '192.168.1.30/32')));
+  assert.ok(!home.some((rule: any) => ['10.76.0.0/27', '192.0.2.0/24', '198.51.100.20/32'].some((kept) => ipam.cidrOverlaps(rule.destination, kept))));
+  off.writes.length = 0;
+  await off.reconcile();
+  assert.deepEqual(off.writes, []);
+
+  // Neither: NAT goes off.
+  const none = fixture(1, { nat: 'true', reach: { lanAccess: false, internet: false } });
+  assert.equal((await none.reconcile()).unresolved.length, 0);
+  assert.equal(none.networks[0].config['ipv4.nat'], 'false');
 });

@@ -83,12 +83,12 @@ test('beforeRetry can veto a retry when the instance already exists', async () =
   assert.equal(calls, 1);
 });
 
-test('OCI instance creation, infrastructure deploys and rebuilds share the retry', () => {
+test('OCI instance creation, infrastructure deploys and image downloads share the retry', () => {
   const deployer = readFileSync(path.join(root, 'src/lib/infrastructure/oci-deployer.ts'), 'utf8');
   assert.match(deployer, /await retryImageFetch\(async \(\) => \{\s+const result = await incusRequest/);
   assert.match(deployer, /signal: options\?\.signal/);
   const snapshot = readFileSync(path.join(root, 'src/lib/incus/snapshot.ts'), 'utf8');
-  assert.match(snapshot, /await retryImageFetch\(async \(\) => \{\s+const resp = await incusRequest/);
+  assert.match(snapshot, /const fingerprint = await retryImageFetch\(async \(\) => \{\s+const response = await incusRequest/);
   const engine = readFileSync(path.join(root, 'src/lib/market/engine.ts'), 'utf8');
-  assert.match(engine, /deployOCIContainer\(ociManifest, '', \{ \.\.\.appNIC, \.\.\.usbDevices \}, \{ start: !appBridgeName, owner, signal,/);
+  assert.match(engine, /deployOCIContainer\(ociManifest, '', \{ \.\.\.appNIC, \.\.\.usbDevices, \.\.\.gpuDevices \}, \{ start: !appBridgeName, owner, signal,/);
 });

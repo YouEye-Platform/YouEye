@@ -701,8 +701,11 @@ func init() {
 	appCmd.AddCommand(appCheckUpdatesCmd)
 	appCmd.AddCommand(appSourceCmd)
 	appCmd.AddCommand(appUSBCmd)
+	appCmd.AddCommand(appGPUCmd)
 	appCmd.AddCommand(appInputsCmd)
 	appCmd.AddCommand(appPortsCmd)
+	appCmd.AddCommand(appNetworkCmd)
+	appCmd.AddCommand(appAutoUpdateCmd)
 }
 
 // terminalSSE prints a Control Panel progress event (sseHandler) with its text cleaned for the terminal.

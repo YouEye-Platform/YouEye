@@ -47,10 +47,15 @@ function loadDetector(state: { removed: string[]; deleted: string[]; databases?:
       if (url === '/1.0/instances?recursion=1') return { metadata: [] };
       if (url === '/1.0/storage-pools') return { metadata: ['/1.0/storage-pools/default'] };
       if (url.endsWith('/volumes/custom?recursion=1')) {
-        return { metadata: ['ye-app-bazarr-config', 'ye-app-kept-data', 'ye-app-gone-data'].map((name) => ({ name, type: 'custom', config: { 'user.youeye.kind': 'app' }, used_by: [] })) };
+        return { metadata: [
+          ...['ye-app-bazarr-config', 'ye-app-kept-data', 'ye-app-gone-data'].map((name) => ({ name, type: 'custom', config: { 'user.youeye.kind': 'app' }, used_by: [] })),
+          // A shared folder no app uses any more (its last app was removed): the household's, never an orphan.
+          { name: 'ye-shared-media', type: 'custom', config: { 'user.youeye.kind': 'shared', 'user.youeye.storage_group': 'media' }, used_by: [] },
+        ] };
       }
       const name = url.split('/').pop();
-      return { type: 'sync', metadata: { config: { 'user.youeye.kind': 'app' }, used_by: [], name } };
+      const kind = name?.startsWith('ye-shared-') ? 'shared' : 'app';
+      return { type: 'sync', metadata: { config: { 'user.youeye.kind': kind }, used_by: [], name } };
     },
   };
   const modules: Record<string, unknown> = {
@@ -81,7 +86,7 @@ test('platform routes and databases are never offered; an app route without an i
   const databases = orphans.filter((orphan: any) => orphan.type === 'postgres-db').map((orphan: any) => String(orphan.identifier));
   assert.deepEqual(databases, ['stale_app']);
   const volumes = orphans.filter((orphan: any) => orphan.type === 'storage-volume').map((orphan: any) => String(orphan.identifier));
-  assert.deepEqual(volumes, ['default/ye-app-gone-data'], 'installed and retained volumes are owned');
+  assert.deepEqual(volumes, ['default/ye-app-gone-data'], 'installed and retained volumes are owned; a shared folder is never listed');
 });
 
 test('app route ids name their app; no other id does', () => {
@@ -109,7 +114,16 @@ test('cleanup re-checks at the write boundary', async () => {
   // Data kept by a keep-data uninstall is not removable, even though no instance uses it.
   const kept = await detector.cleanupOrphan({ type: 'storage-volume', identifier: 'default/ye-app-kept-data', action: 'can-remove' });
   assert.equal(kept.success, false);
+  // An unused shared folder is never deleted as an orphan, even by a hand-built request.
+  const shared = await detector.cleanupOrphan({ type: 'storage-volume', identifier: 'default/ye-shared-media', action: 'can-remove' });
+  assert.equal(shared.success, false);
+  assert.match(String(shared.error), /shared folder/);
   assert.equal(state.deleted.length, 0);
+  // `orphans clean` over everything deletes the app volume left behind and leaves the shared folder.
+  const all = { removed: [] as string[], deleted: [] as string[] };
+  await loadDetector(all).cleanupAllOrphans();
+  assert.ok(all.deleted.some((url) => url.endsWith('/ye-app-gone-data')));
+  assert.equal(all.deleted.some((url) => url.includes('ye-shared-')), false);
   for (const name of ['youeye', 'youeye_ui', 'pihole', 'pointer', 'postgres']) {
     assert.equal((await detector.cleanupOrphan({ type: 'postgres-db', identifier: name, action: 'can-remove' })).success, false, name);
   }

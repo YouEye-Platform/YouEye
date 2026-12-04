@@ -51,7 +51,11 @@ Supported today: English, Russian, Spanish, German and French (`en`, `ru`, `es`,
 3. Update the independently versioned native app registries and catalogues.
    Apps accept only languages they ship; a regional variant may fall back to a
    shipped base language, and unavailable languages fall back to English.
-4. Run catalogue checks, type checks and authenticated interface tests. Verify
+4. Have the release notes of every line in each channel's `notes.json` translated
+   into the new language ([release-notes.md](release-notes.md)): the same entries,
+   versions and numbers, product and app names untranslated. Boxes show them in
+   that language without an update.
+5. Run catalogue checks, type checks and authenticated interface tests. Verify
    longer text, keyboard and screen-reader names, dates/numbers/plurals, and RTL
    layout where applicable. Direction metadata alone does not prove RTL support.
 

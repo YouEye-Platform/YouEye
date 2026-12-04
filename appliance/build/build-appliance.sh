@@ -7,6 +7,8 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source_dir="${SOURCE_DIR:-$(cd -- "$script_dir/../.." && pwd)}"
 output_dir="${OUTPUT_DIR:-$source_dir/dist/appliance}"
 work_dir="${WORK_DIR:-$source_dir/.build/appliance}"
+# The image's Debian package list goes beside the outputs, not among them.
+package_list="${PACKAGE_LIST_PATH:-$(realpath -m -- "$output_dir/..")/debian-packages.tsv}"
 build_inputs="${BUILD_INPUTS_PATH:-$source_dir/appliance/build-inputs.json}"
 # shellcheck source=build-inputs.sh
 . "$script_dir/build-inputs.sh"
@@ -59,6 +61,10 @@ for path in "$output_dir" "$work_dir"; do
         exit 1
     fi
 done
+if [[ $package_list != /* || $package_list == "$output_dir"/* || $package_list == "$work_dir"/* ]]; then
+    printf 'PACKAGE_LIST_PATH must be an absolute path outside the output and work directories.\n' >&2
+    exit 1
+fi
 if [[ $EUID -ne 0 ]]; then
     printf 'build-appliance.sh must run as root (use sudo with the required environment).\n' >&2
     exit 1
@@ -152,21 +158,31 @@ artifacts="$work_dir/artifacts"
 work_key="$(printf '%s' "$work_dir" | sha256sum | cut -c1-16)"
 live_dir="/var/tmp/youeye-appliance-live-${source_tree:0:12}-${work_key}"
 bin_dir="$work_dir/bin"
+# One timestamp pins Debian's main archive (trixie, trixie-updates,
+# trixie-backports) and its security archive (trixie-security): for a
+# timestamp that is not one of its own, snapshot.debian.org serves each
+# archive's newest snapshot taken before it. APT installs the highest version
+# any of the suites offers, so security and point-release fixes win, the
+# kernel included. appliance/build/bump-debian-snapshot moves the timestamp.
 snapshot_url="https://snapshot.debian.org/archive/debian/$snapshot"
+security_url="https://snapshot.debian.org/archive/debian-security/$snapshot"
 mmdebstrap_proxy_options=()
 if [[ -n $live_build_apt_proxy ]]; then
     # The permanent executor admits only its job-local, no-egress APT broker.
     # Debian Release signatures and their transitive hashes remain the package
     # trust boundary; HTTP lets apt-cacher-ng serve the pinned cached snapshot.
     snapshot_url="http://snapshot.debian.org/archive/debian/$snapshot"
+    security_url="http://snapshot.debian.org/archive/debian-security/$snapshot"
     mmdebstrap_proxy_options+=(--aptopt="Acquire::http::Proxy \"$live_build_apt_proxy\"")
 fi
+debian_components='main contrib non-free-firmware'
 # live-build's APT HTTPS helper can spin indefinitely after the snapshot CDN
 # has delivered a response. The snapshot metadata and packages are still
 # authenticated by Debian's signed Release file and its transitive hashes, so
 # use plain HTTP only for live-build's immutable snapshot fetches. Keep the
 # primary appliance root bootstrap on HTTPS.
 live_snapshot_url="http://snapshot.debian.org/archive/debian/$snapshot"
+live_security_url="http://snapshot.debian.org/archive/debian-security/$snapshot"
 
 cleanup() {
     status=$?
@@ -224,6 +240,10 @@ EOF
 # large, and no box needs them to boot or reach its network. mmdebstrap does
 # not install Recommends, so firmware-misc-nonfree does not pull them in.
 hardware_packages="amd64-microcode,intel-microcode,firmware-amd-graphics,firmware-intel-graphics,firmware-misc-nonfree,firmware-realtek,firmware-bnx2,firmware-bnx2x,wireless-regdb"
+# Every package must come in at the newest version the pinned suites offer
+# (mmdebstrap removes the package lists afterwards, so it is checked here); an
+# older one would mean a suite was not used.
+root_upgrade_check='set -e; pending="$(chroot "$1" apt-get -s dist-upgrade)"; if printf "%s\n" "$pending" | grep "^Inst "; then echo "Refusing appliance root with packages older than its pinned suites offer." >&2; exit 1; fi'
 base_packages="systemd-sysv,systemd-boot,systemd-resolved,systemd-timesyncd,systemd-zram-generator,dbus,linux-image-amd64,linux-headers-amd64,initramfs-tools,zfsutils-linux,zfs-initramfs,openssh-server,login,sudo,ca-certificates,curl,jq,openssl,pamtester,apparmor,apparmor-utils,uidmap,nftables,iptables,dnsmasq-base,bridge-utils,iproute2,iputils-ping,ethtool,util-linux,gdisk,dosfstools,e2fsprogs,restic,zstd,bash,coreutils,findutils,grep,sed,gawk,tar,xz-utils,rsync,qemu-guest-agent,avahi-daemon"
 mmdebstrap \
     --variant=apt \
@@ -234,12 +254,15 @@ mmdebstrap \
     --aptopt='Acquire::Retries "5"' \
     "${mmdebstrap_proxy_options[@]}" \
     --extract-hook="mkdir -p \"\$1/etc/dkms/framework.conf.d\"; cp \"$work_dir/youeye-dkms.conf\" \"\$1/etc/dkms/framework.conf.d/youeye-appliance.conf\"" \
-    --customize-hook="mkdir -p \"\$1/etc/apt/sources.list.d\"; printf '%s\\n' 'deb [check-valid-until=no] $snapshot_url trixie-backports main contrib non-free-firmware' > \"\$1/etc/apt/sources.list.d/trixie-backports.list\"" \
+    --customize-hook="mkdir -p \"\$1/etc/apt/sources.list.d\"; printf '%s\\n' 'deb [check-valid-until=no] $snapshot_url trixie-backports $debian_components' > \"\$1/etc/apt/sources.list.d/trixie-backports.list\"" \
     --customize-hook='chroot "$1" apt-get update' \
     --customize-hook='DEBIAN_FRONTEND=noninteractive chroot "$1" apt-get install -y -t trixie-backports incus-base' \
+    --customize-hook="$root_upgrade_check" \
     --customize-hook='chroot "$1" apt-get clean' \
     trixie "$rootfs" \
-    "deb [check-valid-until=no] $snapshot_url trixie main contrib non-free-firmware"
+    "deb [check-valid-until=no] $snapshot_url trixie $debian_components" \
+    "deb [check-valid-until=no] $snapshot_url trixie-updates $debian_components" \
+    "deb [check-valid-until=no] $security_url trixie-security $debian_components"
 
 if [[ -e $rootfs/var/lib/dkms/mok.key || -e $rootfs/var/lib/dkms/mok.pub ]]; then
     printf 'Refusing nondeterministic DKMS MOK material in the appliance image.\n' >&2
@@ -253,6 +276,24 @@ while IFS= read -r -d '' module; do
 done < <(find "$rootfs/usr/lib/modules" -path '*/updates/dkms/*.ko*' -type f -print0)
 find "$rootfs/var/lib/dkms" -type f -name '*.log' -delete
 
+# The image's Debian packages (binary and source, with versions) for the
+# advisory check: printed into the build log between the two marker lines and
+# kept beside the outputs (never one of them). The release document does not
+# name it.
+{
+    printf '# Debian packages of the YouEye System image, snapshot %s: package, version, source, source version\n' "$snapshot"
+    dpkg-query --admindir="$rootfs/var/lib/dpkg" -W \
+        -f '${db:Status-Status}\t${Package}\t${Version}\t${source:Package}\t${source:Version}\n' |
+        awk -F '\t' '$1 == "installed" { print $2 "\t" $3 "\t" $4 "\t" $5 }' | LC_ALL=C sort
+} > "$work_dir/debian-packages.tsv"
+if [[ $(grep -c -v '^#' "$work_dir/debian-packages.tsv") -lt 100 ]]; then
+    printf 'The appliance root lists too few installed Debian packages.\n' >&2
+    exit 1
+fi
+printf '== Debian packages in the System image (snapshot %s) ==\n' "$snapshot"
+cat "$work_dir/debian-packages.tsv"
+printf '== end of Debian packages ==\n'
+
 printf '[3/7] Sealing appliance runtime and exact release channels\n'
 install -D -m 0755 "$bin_dir/youeye" "$rootfs/usr/local/bin/youeye"
 install -D -m 0755 "$bin_dir/youeye-installer" "$rootfs/usr/local/bin/youeye-installer"
@@ -263,6 +304,7 @@ install -D -m 0755 "$source_dir/appliance/scripts/youeye-recovery" "$rootfs/usr/
 install -D -m 0755 "$source_dir/appliance/scripts/youeye-recovery-console" "$rootfs/usr/local/libexec/youeye-recovery-console"
 install -D -m 0755 "$source_dir/appliance/scripts/youeye-recovery-apply" "$rootfs/usr/local/libexec/youeye-recovery-apply"
 install -D -m 0755 "$source_dir/appliance/scripts/youeye-console-status" "$rootfs/usr/local/libexec/youeye-console-status"
+install -D -m 0755 "$source_dir/appliance/scripts/youeye-incus-wait" "$rootfs/usr/local/libexec/youeye-incus-wait"
 install -D -m 0755 "$source_dir/appliance/scripts/youeye-apply-development-overlay" "$rootfs/usr/local/libexec/youeye-apply-development-overlay"
 install -D -m 0755 "$source_dir/appliance/initramfs/youeye-state-hook" "$rootfs/etc/initramfs-tools/hooks/youeye-state"
 install -D -m 0755 "$source_dir/appliance/initramfs/youeye-state" "$rootfs/etc/initramfs-tools/scripts/local-bottom/youeye-state"
@@ -377,6 +419,12 @@ chmod 0444 "$rootfs/usr/lib/youeye/appliance-release"
 install -d -m 0755 "$rootfs/usr/share/youeye"
 printf '%s\n' 'youeye.core-release.v1' > "$rootfs/usr/share/youeye/core-selection-required"
 chmod 0444 "$rootfs/usr/share/youeye/core-selection-required"
+# The Control Panel and dashboard containers start from this pinned Debian 12
+# image (appliance/container-base.json); Spine imports it as youeye-debian-12.
+# Only the System image carries it: the Recovery image is made without it below.
+container_base_dir="$rootfs/usr/share/youeye/container-base/debian-12"
+CONTAINER_BASE_CACHE="${CONTAINER_BASE_CACHE:-$work_dir/container-base-cache}" \
+    "$script_dir/fetch-container-base.sh" --into "$container_base_dir"
 
 if [[ $test_fault == system-health ]]; then
 	install -d -m 0755 "$rootfs/usr/lib/systemd/system/youeye.service.d"
@@ -496,6 +544,8 @@ deterministic_uuid() {
 system_uuid="$(deterministic_uuid "$source_tree-system")"
 recovery_uuid="$(deterministic_uuid "$source_tree-recovery")"
 make_ext4_image "$artifacts/system-root.img" 6G YE-SYSTEM-IMAGE "$system_uuid"
+# Recovery creates no containers: it is made without the container base.
+rm -rf -- "$rootfs/usr/share/youeye/container-base"
 make_ext4_image "$artifacts/internal-recovery.img" 4G YE-RECOVERY-IMG "$recovery_uuid"
 # Compression is a source-owned reproducibility input, never host-adaptive.
 # One worker stays within each bounded executor slot when A/B run together.
@@ -616,27 +666,30 @@ install -m 0644 "$build_inputs" "$artifacts/build-inputs.json"
 
 printf '[7/7] Building hybrid UEFI installer ISO\n'
 cd "$live_dir"
+live_apt_options='--yes -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::http::Pipeline-Depth=0 -o Acquire::https::Timeout=30'
+if [[ -n $live_build_apt_proxy ]]; then
+    live_apt_options+=" -o Acquire::http::Proxy=$live_build_apt_proxy"
+fi
+# The installer system uses the same pinned suites as the System image:
+# trixie, trixie-updates and trixie-security (no backports).
 configure_live_build() {
-    local apt_options='--yes -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::http::Pipeline-Depth=0 -o Acquire::https::Timeout=30'
-    if [[ -n $live_build_apt_proxy ]]; then
-        apt_options+=" -o Acquire::http::Proxy=$live_build_apt_proxy"
-    fi
     lb config \
         --mode debian --distribution trixie --architecture amd64 \
         --binary-image iso-hybrid --bootloaders grub-efi \
-        --archive-areas 'main contrib non-free-firmware' \
+        --archive-areas "$debian_components" \
         --cache-indices true \
         --debian-installer none --apt-recommends false --apt-source-archives false \
-        --security false --updates false --backports false \
+        --security true --updates true --backports false \
         --mirror-bootstrap "$live_snapshot_url" --mirror-chroot "$live_snapshot_url" --mirror-binary "$live_snapshot_url" \
-        --apt-options "$apt_options" \
+        --mirror-chroot-security "$live_security_url" --mirror-binary-security "$live_security_url" \
+        --apt-options "$live_apt_options" \
         --bootappend-live 'boot=live components console=ttyS0,115200n8 quiet loglevel=3 systemd.show_status=false udev.log_level=3' \
         --iso-application 'YouEye Installer' --iso-publisher 'YouEye' \
         --iso-volume YOUEYE_INSTALLER --checksums sha256 --firmware-chroot false --firmware-binary false
 }
 configure_live_build
 
-install -d -m 0755 config/package-lists config/bootloaders/grub-pc config/hooks/live \
+install -d -m 0755 config/package-lists config/bootloaders/grub-pc config/hooks/live config/hooks/normal \
     config/includes.chroot/etc/apt/apt.conf.d \
     config/includes.chroot/usr/local/bin config/includes.chroot/usr/local/libexec \
     config/includes.chroot/usr/lib/systemd/system config/includes.chroot/usr/share/youeye config/includes.binary/appliance
@@ -734,6 +787,26 @@ set -eu
 rm -f /var/cache/apt/pkgcache.bin /var/cache/apt/srcpkgcache.bin
 EOF
 chmod 0755 config/hooks/live/9999-youeye-reproducible-cache.hook.chroot
+# The primed indices hold all three suites, but live-build upgrades nothing
+# debootstrap installed when it reuses them: upgrade those packages here and
+# refuse an installer system with anything older than the suites offer. A
+# normal hook numbered below 8000, so live-build's own cleanup hooks (logs,
+# machine-id, ldconfig cache, host keys; config/hooks/normal 8000 on, which run
+# before every config/hooks/live hook) still clean up after the upgrade.
+cat > config/hooks/normal/0500-youeye-pinned-suites-upgrade.hook.chroot <<EOF
+#!/bin/sh
+set -eu
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get $live_apt_options -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade --with-new-pkgs
+pending="\$(apt-get -s dist-upgrade)"
+if printf '%s\n' "\$pending" | grep '^Inst '; then
+    echo 'Refusing installer system with packages older than its pinned suites offer.' >&2
+    exit 1
+fi
+apt-get clean
+EOF
+chmod 0755 config/hooks/normal/0500-youeye-pinned-suites-upgrade.hook.chroot
 install -m 0755 "$bin_dir/youeye-installer" config/includes.chroot/usr/local/bin/youeye-installer
 install -m 0444 "$rootfs/usr/share/youeye/core-selection-required" config/includes.chroot/usr/share/youeye/core-selection-required
 # The launcher picks the silent (answer disk), graphical (serve + cog kiosk) or text installer.
@@ -768,11 +841,41 @@ rm -f config/includes.binary/appliance/system-root.img config/includes.binary/ap
 # The snapshot is immutable, and debootstrap has already verified its Release
 # signature and package indices. Prime live-build's supported index cache from
 # that exact bootstrap state so chroot assembly does not issue a redundant,
-# failure-prone refresh against snapshot.debian.org.
+# failure-prone refresh against snapshot.debian.org. debootstrap reads trixie
+# only: the trixie-updates and trixie-security indices are fetched into the
+# same lists (by the build host's APT, checked against the bootstrap's Debian
+# keyring), so every package live-build installs, the kernel included, comes
+# at the newest version the pinned suites offer. With a primed cache
+# live-build does not upgrade what debootstrap installed; the hook below does.
 prime_live_build_indices() {
     local index_cache=cache/indices.bootstrap
     local -a index_files=()
+    local keyring="$PWD/chroot/usr/share/keyrings/debian-archive-keyring.gpg"
+    local sources="$PWD/youeye-update-suites.list"
     SOURCE_DATE_EPOCH="$source_date_epoch" lb bootstrap
+    if [[ ! -s $keyring ]]; then
+        printf 'live-build bootstrap did not provide the Debian archive keyring.\n' >&2
+        exit 1
+    fi
+    printf 'deb [signed-by=%s] %s trixie-updates %s\ndeb [signed-by=%s] %s trixie-security %s\n' \
+        "$keyring" "$live_snapshot_url" "$debian_components" "$keyring" "$live_security_url" "$debian_components" > "$sources"
+    install -d -m 0755 "$PWD/apt-host/parts" "$PWD/apt-host/cache/archives/partial" chroot/var/lib/apt/lists/partial
+    # shellcheck disable=SC2086 # live_apt_options is a list of APT options
+    if ! apt-get $live_apt_options \
+        -o Dir::Etc::SourceList="$sources" -o Dir::Etc::SourceParts="$PWD/apt-host/parts" \
+        -o Dir::State::Lists="$PWD/chroot/var/lib/apt/lists" -o Dir::Cache="$PWD/apt-host/cache" \
+        -o APT::Architecture=amd64 -o APT::Architectures::=amd64 -o Acquire::Languages=none \
+        -o Acquire::GzipIndexes=false -o Debug::NoLocking=1 -o APT::Update::Error-Mode=any update; then
+        printf 'Could not fetch the trixie-updates and trixie-security indices for live-build.\n' >&2
+        exit 1
+    fi
+    rm -rf "$PWD/apt-host" "$sources"
+    if ! compgen -G 'chroot/var/lib/apt/lists/*_dists_trixie-updates_InRelease' >/dev/null ||
+        ! compgen -G 'chroot/var/lib/apt/lists/*_dists_trixie-security_InRelease' >/dev/null ||
+        ! compgen -G 'chroot/var/lib/apt/lists/*_dists_trixie-security_main_binary-amd64_Packages' >/dev/null; then
+        printf 'live-build package indices lack trixie-updates or trixie-security.\n' >&2
+        exit 1
+    fi
     install -d -m 0755 "$index_cache"
     shopt -s nullglob
     index_files=(chroot/var/lib/apt/lists/*_Packages chroot/var/lib/apt/lists/*Release*)
@@ -862,6 +965,7 @@ install -m 0644 \
     "$artifacts/system-update-manifest.json" "$artifacts/youeye-appliance-amd64.iso" "$output_dir/"
 install -m 0755 "$artifacts/youeye-installer-linux-amd64" "$output_dir/youeye-installer-linux-amd64"
 install -m 0755 "$artifacts/youeye-system-updater-linux-amd64" "$output_dir/youeye-system-updater-linux-amd64"
+install -D -m 0644 "$work_dir/debian-packages.tsv" "$package_list"
 
 output_count="$(find "$output_dir" -maxdepth 1 -type f -printf . | wc -c)"
 if [[ $output_count -ne 11 ]]; then

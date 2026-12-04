@@ -67,12 +67,24 @@ A fresh box can be set up from a backup drive (`POST /api/setup/restore`; `lib/s
   recovery point, app selection and recovery key (in the body) continues retained work. Both need the claimed
   owner's session and CSRF token.
 - `GET /api/setup/restore?operationId=<uuid>` (no-store) returns `status`, `phase`, `active`, `recovery`,
-  `messageCode`, `message`, and the original `mediaId`, `backupId` and `appIds`.
+  `messageCode`, `message`, the original `mediaId`, `backupId` and `appIds`, and `sharedFoldersNotRestored`
+  (`[{ group, reason }]`, empty when every shared folder came back; since 0.6.22).
   - A running operation reports `status: running`, `recovery: none`; keep polling.
   - An interrupted one reports `status: failed` with `recovery: resume`, `finalize` or `operator-required`.
 - A wrong recovery key fails validation and can be resumed with the right key.
 - Each retry re-imports the recovery point from the drive (an old import is moved aside first, so changed bytes
   on the drive are never hidden) and skips completed steps.
+- After the apps, the restore gives back every shared folder the recovery point holds its own copy of
+  (`youeye/shared/<group>/`, listed in `backup-set.json` `sharedFolders`), as its own step
+  (`shared-folders`). Each copy is decrypted and checked first, then swapped in as on Settings → Backup. A point
+  made before shared folders had their own copy holds them inside its apps' archives, so they came back with the
+  apps. A folder that can't be restored (no room on Data, no readable copy, a failed swap) never holds up setup:
+  the restore goes on and completes, that folder stays as the app installs made it (empty), and the journal keeps it
+  with a reason code (`sharedFoldersNotRestored`: `no-space`, `no-copy` or `failed`; the log has the same). The
+  wizard names each one and waits for Continue; the owner restores it later from Settings → Backup, where it can be
+  picked. Anything that stops one folder, the installed-app list unreadable included, counts against that folder
+  (`failed`). Only a stop of the step itself (the journal unwritable, the service stopped) leaves it unfinished, and
+  `resume` runs it again, skipping the apps already restored.
 - Finishing records completion before removing the marker and never re-applies a completed restore.
 - A setup restore whose operation ID already has a normal backup-restore status is refused (`409`,
   `operator-required`).

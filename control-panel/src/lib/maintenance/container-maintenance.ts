@@ -218,6 +218,21 @@ export function isContainerMaintenanceActive(
   }
 }
 
+/**
+ * Some container is under maintenance: held by an operation of this process, locked, or named by an open record.
+ * An unreadable store counts as yes.
+ */
+export function anyContainerMaintenanceActive(options?: ContainerMaintenanceOptions): boolean {
+  if (heldContainers.size > 0) return true;
+  try {
+    const directory = stateDirectory(options);
+    if (readRecords(directory).some((record) => record.state !== 'completed')) return true;
+    return readdirSync(path.join(directory, 'locks')).length > 0;
+  } catch {
+    return true;
+  }
+}
+
 export function beginContainerMaintenance(
   names: Iterable<string>,
   options: ContainerMaintenanceOptions = {},

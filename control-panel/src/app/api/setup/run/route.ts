@@ -21,6 +21,7 @@ import { beginSetupRun, withSetupMutation } from '@/lib/setup/lifecycle';
 import { assertProvisioningStepsComplete } from '@/lib/setup/readiness';
 import { requireSetupSession } from '@/lib/setup/session';
 import { settingsService } from '@/lib/settings';
+import { settingsFromConfig, validTimeZone } from '@/lib/updates/auto-settings';
 import { spineClient } from '@/lib/spine/client';
 import { designSchema } from '@youeye/branding';
 import { syncSetupBranding } from '@/lib/ui/setup-branding';
@@ -43,6 +44,7 @@ import {
 } from '@/lib/identity/store';
 import { tlsStorage } from '@/lib/acme/storage';
 import { NamesBrokerError, namesErrorMessage, namesLogReason } from '@/lib/youeye-names/client';
+import { loadCertificateIntoCaddy } from '@/lib/youeye-names/fallback';
 import {
   activateNamesCertificate,
   activateStagedNamesBundle,
@@ -106,6 +108,8 @@ interface SetupRequest {
   };
   /** If set, only run this specific step (retry mode) */
   retry_step?: string;
+  /** The browser's time zone (IANA name): the box's zone, for its nightly update window, unless one is set. */
+  timezone?: string;
 }
 
 interface SetupSteps {
@@ -274,6 +278,15 @@ export async function POST(request: NextRequest) {
             tls_choice: body.tls_choice || 'selfsigned',
             setup_completed: false,
           });
+          // The browser's zone is a convenience: setup never stops on it (the box then takes the first admin's zone,
+          // else UTC).
+          if (validTimeZone(body.timezone)) {
+            try {
+              if (!settingsFromConfig(await spineClient.getConfig()).timezoneSet) await spineClient.patchConfig({ timezone: body.timezone });
+            } catch (error) {
+              console.warn('[setup] the time zone was not saved:', error instanceof Error ? error.message : error);
+            }
+          }
           await steps.save('config', 'done');
           stepUpdate('config', 'done', 'Configuration saved');
         } else {
@@ -312,7 +325,7 @@ export async function POST(request: NextRequest) {
             try {
               const storedCert = await tlsStorage.getCert();
               if (storedCert && (storedCert.mode === 'acme' || storedCert.mode === 'manual')) {
-                await caddy.loadExternalCert(storedCert.certPem, storedCert.keyPem, storedCert.domains);
+                await loadCertificateIntoCaddy(storedCert.certPem, storedCert.keyPem, storedCert.domains);
                 console.log(`[setup] Restored ${storedCert.mode} certificate after setDomain`);
               }
             } catch (certErr) {

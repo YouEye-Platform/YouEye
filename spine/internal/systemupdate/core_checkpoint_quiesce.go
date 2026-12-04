@@ -157,6 +157,12 @@ func (p NativeCoreCheckpoint) containerRunning(ctx context.Context, c CoreCheckp
 }
 
 func (p NativeCoreCheckpoint) verifyContainerIdentities(ctx context.Context, inventory CoreCheckpointInventory, stopped bool) error {
+	return p.verifyContainerIdentitiesWith(ctx, inventory, stopped, false)
+}
+
+// verifyContainerIdentitiesWith: postgresMayBeStopped accepts a stopped youeye-postgres (the recovery fence of a
+// request whose PostgreSQL move may have stopped it; recovery-postgres starts it again).
+func (p NativeCoreCheckpoint) verifyContainerIdentitiesWith(ctx context.Context, inventory CoreCheckpointInventory, stopped, postgresMayBeStopped bool) error {
 	raw, err := p.capture(ctx, "incus", "list", "--format=json")
 	if err != nil {
 		return err
@@ -188,14 +194,20 @@ func (p NativeCoreCheckpoint) verifyContainerIdentities(ctx context.Context, inv
 			}
 		}
 		owner := c.Config["user.youeye.core-request"]
-		if owner != "" && owner != inventory.RequestID {
+		if owner != "" && (owner != inventory.RequestID || old.Kept) {
+			// A kept container never carries the request's hold (closeCheckpointWriters).
 			return fmt.Errorf("native container acquired foreign maintenance")
+		}
+		if old.Kept {
+			// Left alone by the checkpoint: only its identity and the absence of a hold count. It may stop or start
+			// by itself (a power cut, its own shutdown), so any power state, a passing one included, is accepted.
+			continue
 		}
 		if c.Status != "Running" && c.Status != "Stopped" {
 			return fmt.Errorf("native container state is unsettled")
 		}
 		if c.Name == "youeye-postgres" {
-			if c.Status != "Running" {
+			if c.Status != "Running" && !postgresMayBeStopped {
 				return fmt.Errorf("shared PostgreSQL is not running")
 			}
 			continue
@@ -277,12 +289,14 @@ const fd=fs.openSync('/etc/youeye','r');fs.fsyncSync(fd);fs.closeSync(fd);`
 
 // closeCheckpointWriters is shared by activation and recovery. Callers verify
 // coordinator authority, current identities and lifecycle exclusion first.
+// A kept container (see CoreCheckpointContainer.Kept) gets no label, no
+// autostart change, no hold and no stop; the ingress gate covers it as before.
 func (p NativeCoreCheckpoint) closeCheckpointWriters(ctx context.Context, j CoreJournal, inventory CoreCheckpointInventory) error {
 	if err := p.CloseIngress(ctx, inventory); err != nil {
 		return err
 	}
 	for _, c := range inventory.Containers {
-		if c.Name == "youeye-postgres" {
+		if c.Name == "youeye-postgres" || c.Kept {
 			continue
 		}
 		if err := p.verifyReservation(j); err != nil {
@@ -318,7 +332,8 @@ func (p NativeCoreCheckpoint) closeCheckpointWriters(ctx context.Context, j Core
 			}
 		}
 	}
-	if err := p.verifyContainerIdentities(ctx, inventory, true); err != nil {
+	// In a recovery, a PostgreSQL move of this request may have left youeye-postgres stopped (see Fence).
+	if err := p.verifyContainerIdentitiesWith(ctx, inventory, true, p.postgresMoveMayHaveStopped(j)); err != nil {
 		return err
 	}
 	return nil

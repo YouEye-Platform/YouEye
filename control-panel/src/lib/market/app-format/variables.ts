@@ -12,6 +12,7 @@ export type VariableAvailability =
   | 'smtp'        // only when `smtp:` is set
   | 'ai'          // only when `ai:` is set
   | 'exec'        // only when `exec:` is set
+  | 'gpu'         // only in the `gpu` setup file of an app with `gpu:` (on the app or a sidecar)
   | 'input'       // only for an input the app declares (`inputs:`)
   | 'setup'       // only in setup files
   | 'connect';    // only in `connect:<app>` setup files
@@ -80,6 +81,9 @@ export const APP_VARIABLES: readonly VariableDefinition[] = [
   define('ai.default_model', 'default model chosen by the owner', 'ai'),
   define('ai.utility_model', 'utility model chosen by the owner', 'ai'),
   define('exec.docker_host', "the app's Docker API stand-in (DOCKER_HOST), for main only", 'exec'),
+  define('gpu.vendor', 'the GPU the app uses now: amd, intel, or none (no GPU, or the switch is off)', 'gpu'),
+  define('gpu.render', "the GPU's render node in the container (/dev/dri/renderD128)", 'gpu'),
+  define('gpu.on', 'true while the app uses the GPU, else false', 'gpu'),
   define('youeye.gateway_url', 'the YouEye app gateway', 'always'),
   define('youeye.app_token', "the app's gateway token", 'always'),
   define('vars.<name>…', 'a value saved by an earlier step', 'setup', new RegExp(`^vars\\.${SEGMENT}(\\.${SEGMENT})*$`)),
@@ -116,6 +120,8 @@ export interface VariableScope {
   smtp: boolean;
   ai: boolean;
   exec: boolean;
+  /** The app or a sidecar says `gpu:`. */
+  gpu?: boolean;
   /** The names under `inputs:`. */
   inputs?: ReadonlySet<string>;
   /** `undefined` for the manifest itself; the setup file's `for:` otherwise. */
@@ -158,6 +164,9 @@ export function checkVariable(name: string, scope: VariableScope): string | null
     case 'ai':
     case 'exec':
       return scope[definition.available] ? null : `\${${name}} needs \`${definition.available}:\` in the manifest`;
+    case 'gpu':
+      if (scope.setupFor !== 'gpu') return `\${${name}} is only available in the gpu setup file (setup/gpu.yaml)`;
+      return scope.gpu ? null : `\${${name}} needs \`gpu:\` in the manifest`;
     case 'input':
       return scope.inputs?.has(match[1]) ? null : `\${${name}} names an input the app does not declare under inputs:`;
     case 'setup':

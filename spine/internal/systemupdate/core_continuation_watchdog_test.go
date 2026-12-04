@@ -957,10 +957,10 @@ func TestCoreWatchdogResumesWhatNobodyIsBehind(t *testing.T) {
 		{"needs recovery after a failed step", coreWatchdogNeedsRecover, func(c *CoreJournal) { c.Phase, c.Steps[3].State = "needs-recovery", "failed" }, false},
 		{"a failed step under applying", coreWatchdogNeedsRecover, func(c *CoreJournal) { c.Steps[3].State = "failed" }, false},
 		{"needs recovery over an uncertain step", coreWatchdogNeedsRecover, func(c *CoreJournal) { c.Phase, c.Steps[3].State = "needs-recovery", "started" }, true},
-		{"a recovery between two steps", coreWatchdogRecoveryLost, func(c *CoreJournal) { recovery(c, "succeeded", "pending", "pending") }, false},
-		{"a recovery with a started step", coreWatchdogRecoveryLost, func(c *CoreJournal) { recovery(c, "succeeded", "started", "pending") }, true},
+		{"a recovery between two steps", coreWatchdogRecoveryLost, func(c *CoreJournal) { recovery(c, "succeeded", "succeeded", "pending", "pending") }, false},
+		{"a recovery with a started step", coreWatchdogRecoveryLost, func(c *CoreJournal) { recovery(c, "succeeded", "succeeded", "started", "pending") }, true},
 		{"a recovery marked uncertain", coreWatchdogRecoveryLost, func(c *CoreJournal) {
-			recovery(c, "succeeded", "started", "pending")
+			recovery(c, "succeeded", "succeeded", "started", "pending")
 			c.Phase = "needs-recovery"
 		}, true},
 	} {
@@ -1005,7 +1005,10 @@ func TestCoreWatchdogResumesWhatNobodyIsBehind(t *testing.T) {
 	// Never: a recovery with a failed step (it is never run again), a step that reboots the machine, and a
 	// checkpoint whose admission ended early (the Control Panel is open).
 	for name, edit := range map[string]func(*CoreJournal){
-		"a failed recovery step": func(c *CoreJournal) { recovery(c, "succeeded", "failed", "pending"); c.Phase = "needs-recovery" },
+		"a failed recovery step": func(c *CoreJournal) {
+			recovery(c, "succeeded", "succeeded", "failed", "pending")
+			c.Phase = "needs-recovery"
+		},
 		"the checkpoint is started and has no record": func(c *CoreJournal) {
 			for i := 1; i < len(c.Steps); i++ {
 				c.Steps[i].State, c.Steps[i].Evidence = "pending", ""

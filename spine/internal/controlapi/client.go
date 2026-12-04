@@ -286,7 +286,16 @@ func (c *Client) Patch(path string, payload interface{}) (map[string]interface{}
 	return c.send("PATCH", path, payload)
 }
 
+// PatchLong is Patch for a route that answers only when its work is done, bounded by LongRequestTimeout.
+func (c *Client) PatchLong(path string, payload interface{}) (map[string]interface{}, error) {
+	return c.sendWith(c.longClient, "PATCH", path, payload)
+}
+
 func (c *Client) send(method, path string, payload interface{}) (map[string]interface{}, error) {
+	return c.sendWith(c.httpClient, method, path, payload)
+}
+
+func (c *Client) sendWith(client *http.Client, method, path string, payload interface{}) (map[string]interface{}, error) {
 	var bodyReader io.Reader
 	if payload != nil {
 		data, err := json.Marshal(payload)
@@ -296,7 +305,7 @@ func (c *Client) send(method, path string, payload interface{}) (map[string]inte
 		bodyReader = strings.NewReader(string(data))
 	}
 
-	resp, err := c.doRequest(method, path, bodyReader)
+	resp, err := c.doRequestWith(client, method, path, bodyReader)
 	if err != nil {
 		return nil, unreachable(err)
 	}

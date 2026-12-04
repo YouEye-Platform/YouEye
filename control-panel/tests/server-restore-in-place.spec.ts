@@ -104,9 +104,16 @@ async function fixture(t: test.TestContext) {
   let admission: Array<{ appId: string; installationId: string; host: string }> = [];
   let identityClients = new Map<string, SignInClient>();
   const fail = { restoreApp: new Set<string>(), databases: 0, database: new Map<string, number>(), quiesce: new Set<string>(),
-    dashboard: false, caddy: 0 };
+    dashboard: false, caddy: 0,
+    /** Archives whose restore installs the app, then fails a later step; a rollback's restore keeps it. */
+    keptAfterInstall: new Set<string>() };
+  // The apps a failed rollback reported as not installed (`app.<id>.restore-failed`).
+  const notRestored: string[] = [];
   // The encryption each archive was restored with (what the restore sent Spine, or passed to the app restore).
   const encryptions: Array<{ archive: string; encryption: unknown }> = [];
+  // Health issues the install gate reads, and how each app restore was asked to run (`AppRestoreRun`).
+  const healthIssues: Array<{ id: string; severity: string; state: string; title: string }> = [];
+  const appRestoreRuns: Array<{ appId: string; criticalIssuesChecked?: boolean; keepReinstalled?: boolean }> = [];
   // Called from inside the restore: while the core volumes are replaced, and when an app's restore has failed.
   const hooks: { replacingVolumes?: () => Promise<void>; appRestoreFailed?: () => void } = {};
 
@@ -346,6 +353,7 @@ async function fixture(t: test.TestContext) {
     withAppLifecycle: (_appId: string, work: () => unknown) => work(),
     withAppLifecycles: (_appIds: string[], work: () => unknown) => work(),
     isAppUpdateReserved: () => false,
+    isAppUpdateRunning: () => false,
     AppLifecycleAdmissionError: class extends Error {},
   };
   const pihole = {
@@ -412,12 +420,16 @@ async function fixture(t: test.TestContext) {
         requireRunning('youeye-caddy', 'Caddy is not running');
       },
     },
+    // Loads the stored Names certificate unless the box certificate is in use (names-fallback.spec.ts).
+    '@/lib/youeye-names/fallback': { loadCertificateIntoCaddy: async () => true },
     '@/lib/market/update-admission': updateAdmission,
     '@/lib/market/install-tracker': { logOperationFailure: () => {} },
     './app-restore': {
       /** Replaces the app with its archive: a current installation goes first, then the installer runs. */
-      restoreApp: async (config: { appId: string; archivePath: string; encryption?: unknown }, _onEvent: unknown, _protectCurrentState?: boolean) => {
+      restoreApp: async (config: { appId: string; archivePath: string; encryption?: unknown }, _onEvent: unknown, _protectCurrentState?: boolean,
+        run: { criticalIssuesChecked?: boolean; keepReinstalled?: boolean } = {}) => {
         encryptions.push({ archive: config.archivePath, encryption: config.encryption });
+        appRestoreRuns.push({ appId: config.appId, ...run });
         const archive = archives.get(config.archivePath);
         assert.ok(archive?.kind === 'app' && archive.record.appId === config.appId);
         if (fail.restoreApp.has(config.archivePath)) {
@@ -428,7 +440,14 @@ async function fixture(t: test.TestContext) {
         await bridge.prepareRestoredAppCredential(config.appId);
         await install({ ...archive.record, serviceCredentialState: 'pending', serviceCredentialDesiredState: archive.record.desiredState });
         await operations.operateAppCredential(config.appId, { action: 'reconcile' });
+        if (fail.keptAfterInstall.has(config.archivePath)) {
+          if (!run.keepReinstalled) { await uninstall(config.appId); throw new Error(`${config.appId} did not pass its health check`); }
+          const kept = new Error(`${config.appId} is installed again, but its health check failed: timed out`);
+          kept.name = 'RestoredAppKeptError';
+          throw kept;
+        }
       },
+      reportAppNotRestored: async (appId: string) => { notRestored.push(appId); },
     },
     '@/lib/market/metadata': metadata,
     '@/lib/market/uninstaller': {
@@ -500,6 +519,17 @@ async function fixture(t: test.TestContext) {
     '@/lib/apps/service-credential-operations': operations,
     '@/lib/maintenance/container-maintenance': maintenance,
     '@/lib/apps/service-credential-store': { appServiceCredentials: credentials },
+    './app-restore-preflight': load('backup/app-restore-preflight.ts', {
+      '@/lib/health/issues': {
+        INSTALL_GATE_IGNORED_ISSUES: ['service.pointer.down'],
+        hasOpenCriticalIssue: async (_appId: string | undefined, except: string[]) => healthIssues.find(issue =>
+          issue.state === 'open' && issue.severity === 'critical' && !except.includes(issue.id)) ?? null,
+        CriticalIssueBlockedError: class extends Error {
+          constructor(_operation: string, readonly issue: unknown, message: string) { super(message); }
+        },
+      },
+      '@/lib/market/engine': {}, '@/lib/market/platform-env': {},
+    }),
   });
 
   // The watchdog's start of one container, as its tick calls it (the real gate, under the container's lifecycle).
@@ -548,7 +578,7 @@ async function fixture(t: test.TestContext) {
     dashboard: () => dashboard, credentialSides, forgetCredential, record, install: installFromMarket, uninstall,
     remakeSignInClient, signInWorks, hooks, rollBackRestore, startWatchdogContainer, restoreApps: (config: Pick<FullRestoreConfig, 'backupPath' | 'passphrase' | 'appIds'>) =>
       restore.restoreApps(config, () => {}) as Promise<void>, backup, appArchive, leases, assertNetworksMatchApps, heldMaintenance,
-    fullRestore, rollbackRestoreConfig, encryptions,
+    fullRestore, rollbackRestoreConfig, encryptions, healthIssues, appRestoreRuns, notRestored,
   };
 }
 
@@ -677,7 +707,7 @@ test('a failed restore is rolled back without removing any app that was not bein
 
   const rollback = f.rollbackRestoreConfig({ passphrase, appIds: ['memos', 'notes'], progress }, preRestore);
   assert.deepEqual(rollback, { backupPath: preRestore.backupPath, passphrase, appIds: ['memos', 'notes'], discardAppIds: [],
-    stoppedServices: ['youeye-caddy', 'youeye-pihole', 'youeye-pointer', 'youeye-ui'], keptAppClients: [] });
+    stoppedServices: ['youeye-caddy', 'youeye-pihole', 'youeye-pointer', 'youeye-ui'], keptAppClients: [], rollback: true });
   await f.fullRestore(rollback!);
 
   assert.deepEqual([...f.apps.keys()].sort(), ['actual-budget', 'memos', 'notes', 'wiki'], 'no fewer apps than before the restore');
@@ -951,6 +981,29 @@ test('a rollback that fails is run again and puts the box back', async t => {
   await f.assertNetworksMatchApps();
 });
 
+test('a rollback that put an app back but failed its later step ends recovered: the app stays, the kept apps run', async t => {
+  const f = await fixture(t);
+  for (const appId of ['memos', 'wiki']) await f.install(f.record(appId));
+  const set = await f.backup();
+  const preRestore = await f.backup();
+  const progress: FullRestoreProgress = { changed: false, stoppedServices: [] };
+  f.fail.restoreApp.add(f.appArchive(set, 'memos'));
+  await assert.rejects(f.fullRestore({ backupPath: set.backupPath, passphrase, appIds: ['memos'], progress }), /Failed to restore memos/);
+
+  f.fail.keptAfterInstall.add(f.appArchive(preRestore, 'memos'));
+  const runsBefore = f.appRestoreRuns.length;
+  const outcome = await f.rollBackRestore({ passphrase, appIds: ['memos'], progress }, preRestore);
+  assert.equal(typeof outcome, 'object', 'recovered, with the kept app named');
+  assert.match((outcome as { keptAppWarnings: string[] }).keptAppWarnings.join(), /memos is installed again, but its health check failed/);
+  assert.deepEqual(f.appRestoreRuns.slice(runsBefore), [{ appId: 'memos', criticalIssuesChecked: true, keepReinstalled: true }],
+    'one rollback attempt: a second would start by removing memos');
+  assert.ok(f.apps.has('memos'), 'memos stays installed');
+  assert.deepEqual(f.notRestored, []);
+  // The app the restore was not restoring is reopened, not left stopped by the kept app's failure.
+  assert.deepEqual(state(f, 'wiki'), running);
+  for (const name of CORE) assert.equal(f.containers.get(name), 'Running', name);
+});
+
 test('when the rollback fails twice its own error is reported, and reconcile reopens a kept app', async t => {
   const f = await fixture(t);
   for (const appId of ['memos', 'wiki']) await f.install(f.record(appId));
@@ -967,6 +1020,9 @@ test('when the rollback fails twice its own error is reported, and reconcile reo
   f.fail.caddy = 2;
   await assert.rejects(f.rollBackRestore({ passphrase, appIds: ['memos'], progress }, preRestore),
     /^Error: Could not restore the server routing configuration: Error: Caddy refused the configuration$/);
+  // memos was being put back and is not installed: Health says so.
+  assert.equal(f.apps.has('memos'), false);
+  assert.deepEqual(f.notRestored, ['memos']);
 
   // The state the rollback left: the kept app installed, stopped and pending; the dashboard's row is the
   // pre-restore backup's, behind the credential store.
@@ -1034,6 +1090,46 @@ test('a restore refused before it changes the box removes nothing and is not rol
   await assert.rejects(f.fullRestore({ backupPath: set.backupPath, passphrase, appIds: ['memos'], discardAppIds: ['memos'] }),
     /both to restore and to remove/);
   assert.deepEqual(f.uninstalled, []);
+});
+
+test('an open critical Health issue refuses a server restore in its checks, before the pre-restore backup', async t => {
+  const f = await fixture(t);
+  await f.install(f.record('memos'));
+  const set = await f.backup();
+  // YouEye AI still starting does not hold an install back, nor a restore.
+  f.healthIssues.push({ id: 'service.pointer.down', severity: 'critical', state: 'open', title: 'YouEye AI is down' });
+  await f.fullRestore({ backupPath: set.backupPath, passphrase, appIds: ['memos'], checkOnly: true });
+  f.healthIssues.push({ id: 'host.pool.state', severity: 'critical', state: 'open', title: 'The storage pool is degraded' });
+  const progress: FullRestoreProgress = { changed: false, stoppedServices: [] };
+  for (const checkOnly of [true, false]) {
+    await assert.rejects(f.fullRestore({ backupPath: set.backupPath, passphrase, appIds: ['memos'], checkOnly, progress }),
+      /^Error: The storage pool is degraded is open in Health, and this restore reinstalls memos\. Fix it, or ignore it in Health, then restore again\.$/);
+  }
+  assert.equal(progress.changed, false);
+  assert.deepEqual(f.uninstalled, []);
+  assert.deepEqual(f.appRestoreRuns, []);
+  assert.deepEqual(state(f, 'memos'), running);
+
+  // A core-only restore reinstalls no app: the gate does not refuse it (it is one way back from such a state).
+  await f.fullRestore({ backupPath: set.backupPath, passphrase, appIds: [], checkOnly: true });
+});
+
+test('a server restore asks the gate once; its rollback is not refused by it and keeps the apps it reinstalls', async t => {
+  const f = await fixture(t);
+  for (const appId of ['memos', 'wiki']) await f.install(f.record(appId));
+  const set = await f.backup();
+  const preRestore = await f.backup();
+  const progress: FullRestoreProgress = { changed: false, stoppedServices: [] };
+  f.fail.restoreApp.add(f.appArchive(set, 'memos'));
+  await assert.rejects(f.fullRestore({ backupPath: set.backupPath, passphrase, appIds: ['memos'], progress }), /Failed to restore memos/);
+  assert.deepEqual(f.appRestoreRuns, [{ appId: 'memos', criticalIssuesChecked: true, keepReinstalled: false }]);
+
+  // A disk fails while the restore runs: its rollback still puts the box back.
+  f.healthIssues.push({ id: 'host.disk.health.sda', severity: 'critical', state: 'open', title: 'Disk sda is failing' });
+  assert.equal(f.rollbackRestoreConfig({ passphrase, appIds: ['memos'], progress }, preRestore)?.rollback, true);
+  assert.equal(await f.rollBackRestore({ passphrase, appIds: ['memos'], progress }, preRestore), 'recovered');
+  assert.deepEqual(f.appRestoreRuns.slice(1), [{ appId: 'memos', criticalIssuesChecked: true, keepReinstalled: true }]);
+  assert.deepEqual([...f.apps.keys()].sort(), ['memos', 'wiki']);
 });
 
 test('the restore route rolls back through rollbackRestoreConfig and only after a change', () => {

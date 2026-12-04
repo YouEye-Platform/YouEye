@@ -29,7 +29,7 @@ func TestCoreJournalSpineOnlyChangeAppliesWithoutRestart(t *testing.T) {
 	if j.RestartRequired || !j.SpineChanged || j.NoOp || j.MetadataOnly {
 		t.Fatalf("Spine-only journal: restart=%v spine=%v noop=%v metadata=%v", j.RestartRequired, j.SpineChanged, j.NoOp, j.MetadataOnly)
 	}
-	want := []string{"verify-members", "checkpoint", "apply-spine", "apply-cp", "apply-ui", "authenticated-health"}
+	want := []string{"verify-members", "checkpoint", "apply-spine", "apply-cp", "move-postgres", "apply-ui", "authenticated-health"}
 	if got := journalStepNames(j); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Spine-only steps = %v, want %v", got, want)
 	}
@@ -56,7 +56,7 @@ func TestCoreJournalHostAndSpineChangeUsesRestartGraph(t *testing.T) {
 		t.Fatalf("host+Spine journal: restart=%v spine=%v", j.RestartRequired, j.SpineChanged)
 	}
 	got := journalStepNames(j)
-	if want := coreStepNames(true, false); !reflect.DeepEqual(got, want) {
+	if want := coreStepNamesWith(true, false, true); !reflect.DeepEqual(got, want) {
 		t.Fatalf("host+Spine steps = %v, want restart graph %v", got, want)
 	}
 	for _, name := range got {

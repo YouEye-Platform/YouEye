@@ -78,6 +78,10 @@ func installCoreCommands(parent *cobra.Command) {
 				if err != nil {
 					return err
 				}
+				// Within this process, so the watchdog sees the boot unit at work (core_boot_incus.go).
+				if err := waitCoreBootIncusReady(cmd.Context(), cmd.ErrOrStderr()); err != nil {
+					return err
+				}
 				request = j.RequestID
 			}
 			if request == "" {

@@ -38,3 +38,16 @@ export function resolveOwnPostgresRestore(manifest: AppManifest, appId: string) 
   // `passwordFile` is the secret's name in the app's secret store.
   return { ...own, adminUser, passwordFile: files[0] };
 }
+
+/**
+ * Null when an app backup's own-database dump can be loaded into the engine that runs now (`server_version_num`):
+ * its PostgreSQL major (`ownPostgresMajor` in backup-meta.json, since 0.6.22) is not newer. A backup without it
+ * restores as before.
+ */
+export function ownPostgresBackupProblem(recordedMajor: unknown, serverVersion: number | undefined): string | null {
+  if (typeof recordedMajor !== 'number' || !Number.isInteger(recordedMajor) || serverVersion === undefined) return null;
+  const running = Math.floor(serverVersion / 10000);
+  if (recordedMajor <= running) return null;
+  return `This backup was made with PostgreSQL ${recordedMajor}; the app's database runs PostgreSQL ${running}. `
+    + 'Update the app first, then restore the backup.';
+}

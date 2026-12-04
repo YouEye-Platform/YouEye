@@ -5,6 +5,7 @@ import { resolveServiceAuth } from "@/lib/auth/service";
 import { getApp } from "@/lib/db/queries/app-management";
 import { checkPermission } from "@/lib/db/queries/permissions";
 import { findInternetScope, permissionForInternetHost } from "@/lib/internet/scopes";
+import { decodedUpstreamResponse, upstreamAcceptEncoding } from "@/lib/internet/decoded-body";
 import { pinnedProxyRequest, resolvePublicTarget } from "@/lib/internet/public-target";
 
 export const dynamic = "force-dynamic";
@@ -40,8 +41,11 @@ function parseTargetUrl(request: NextRequest): URL | null {
   }
 }
 
-/** Never forwarded upstream: the box's own credentials and service headers, and the body framing (set anew). */
-const DROPPED_REQUEST_HEADERS = new Set(["content-length", "x-ui-bridge-token", "x-app-slug"]);
+/**
+ * Never forwarded upstream: the box's own credentials and service headers, the body framing (set anew), and the app's
+ * own Accept-Encoding (the gateway asks for what it decodes, see decoded-body.ts).
+ */
+const DROPPED_REQUEST_HEADERS = new Set(["content-length", "x-ui-bridge-token", "x-app-slug", "accept-encoding"]);
 
 function copyRequestHeaders(request: NextRequest): Record<string, string> {
   const headers: Record<string, string> = {};
@@ -51,16 +55,16 @@ function copyRequestHeaders(request: NextRequest): Record<string, string> {
     if (name.startsWith("x-youeye-")) continue;
     headers[name] = value;
   }
+  headers["accept-encoding"] = upstreamAcceptEncoding("range" in headers);
   return headers;
 }
 
-// The upstream bytes go to the app as they came (content-encoding kept: the app asked for it); the length is left
-// to the response framing.
+// The body goes to the app decoded, without content-encoding or content-length (decodedUpstreamResponse drops them).
 function copyResponseHeaders(upstream: IncomingHttpHeaders): Headers {
   const headers = new Headers();
   for (const [key, value] of Object.entries(upstream)) {
     const name = key.toLowerCase();
-    if (value === undefined || HOP_BY_HOP_HEADERS.has(name) || name === "content-length") continue;
+    if (value === undefined || HOP_BY_HOP_HEADERS.has(name)) continue;
     for (const item of Array.isArray(value) ? value : [value]) headers.append(name, item);
   }
   return headers;
@@ -138,11 +142,12 @@ async function proxy(request: NextRequest) {
     }
   }
 
-  return new Response(upstream.body, {
+  return decodedUpstreamResponse({
     status: upstream.status,
     statusText: upstream.statusText,
     headers: copyResponseHeaders(upstream.headers),
-  });
+    body: upstream.body,
+  }, request.method, request.signal);
 }
 
 export const GET = proxy;

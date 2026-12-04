@@ -136,6 +136,21 @@ Failure goes to `recovering`, then `rolled_back` or `recovery_required`.
 - The commit receipt survives cleanup errors; committed data is never rolled back because a temporary checkpoint
   could not be deleted.
 - Reservations are released one by one, each with its own intent; cleanup is complete only when all are released.
+- **Unused images** (since 0.6.22): once cleanup is complete (committed or rolled back), the image one side of the
+  update used may have no container left; about a minute later the Control Panel deletes every app image that
+  nothing uses (`control-panel/src/lib/incus/image-prune.ts`). An image stays while it has an alias (the system base
+  `youeye-debian-12`), while any instance or instance snapshot in any project names it in `volatile.base_image`
+  (stopped apps, kept-data copies `ye-retained-*` and rollback copies `ye-rollback-*` included, so two apps that share
+  an image keep it until both are gone), while it was uploaded or last used less than an hour ago (a restore imports
+  before it creates; an install downloads before it creates), and while any app operation runs (an app lifecycle
+  held, an app update record not cleaned up, a container maintenance, a tracked install), while an app update or a
+  System container update (Caddy, Pi-hole, PostgreSQL) holds the image store (`image-store-use.ts`: from its image
+  lookup through its rebuild and its way back, so the image a container ran before its rebuild stays while it may
+  be rebuilt back onto it) or a System update owns the platform. Each deletion runs alone: an update that starts
+  meanwhile waits until Incus has finished it before it looks up its images, and a deletion Incus has not finished
+  within about ten minutes is reported as left, never as done. A busy run is tried again every 5 minutes, up to 6 times; it also runs 15 minutes after the Control
+  Panel starts and daily. It logs one line, `[image-prune] deleted N unused app image(s), X GB: <fingerprint>
+  (<image>) …`. Best effort: an error never fails the update.
 
 ## Locks
 
@@ -214,15 +229,41 @@ plan's is used and that is logged), the plan's (old) one after a rollback.
 
 ## How the provider runs an update
 
+Before the operation starts, while the app still runs, `updater.ts` downloads every new OCI image (pinned to its
+digest by `freezeUpdateOCIImage`) into Incus's image store with `fetchImage` (`lib/incus/snapshot.ts`): `POST
+/1.0/images` with an OCI `pull` source, its operation followed for its progress text, brief network failures
+retried (`retryImageFetch`), at most 60 minutes. An image the store already has (matched by the identity Incus gives
+every OCI image: its alias and `<registry>/<repository> (OCI)`; a digest only, never a tag) is not downloaded again.
+The storage pools of the rebuilt containers' roots need four times the image's compressed size free beside the
+recovery set's own reserve (`assertImageDownloadRoom`, `insufficient-recovery-capacity`). A failed download throws
+`image-download-failed` with no journal operation and nothing stopped. Each rebuild, and a database move's `check`
+stage, then takes the local image by its fingerprint (`source: {type: image, fingerprint}`): no registry is read
+while the app is down. An image found in the store that Incus had cached for an earlier container can expire before
+the rebuild; Incus would not refuse that rebuild up front but fail its operation ("Image not provided for instance
+rebuild"), so the rebuild first asks the store for the fingerprint and downloads a missing image again, and a rebuild
+whose operation fails that way with the image gone is downloaded and run once more. The downloaded images are not marked `cached`, so Incus never expires
+them; the box's image pruning removes them once no container uses them. System containers (Caddy, Pi-hole,
+PostgreSQL) download the same way before their stop (`system-updater.ts`). Both hold the image store from the lookup
+until the update ends, so the pruning never deletes an image between the lookup and the rebuild, or the previous
+image before a way back has run.
+
 1. Persist the frozen recovery plan. Turn off app autostart and add an ingress denial owned by the operation.
 2. Stop every container cleanly in stop order, the database last. Fence a database in the shared PostgreSQL and
    prove no one else writes to it.
 3. Checkpoint: stopped runtime copies (their NIC and proxy devices masked as `none`), volume snapshots, a validated
    logical archive of a shared-PostgreSQL database, and the scoped metadata.
 4. Run hooks and migrations under a temporary idle init with services stopped. All code is replaced before any new
-   code starts; the app's own database engine is not rebuilt and keeps its image, environment and configuration.
+   code starts; the app's own database engine is not rebuilt and keeps its image, environment and configuration,
+   unless the new version moves it to a new engine image (`database.engine_upgrade: dump-restore`, see
+   [Moving to a newer PostgreSQL](#moving-an-apps-own-postgresql-to-a-newer-major)): then the move runs here, after
+   the other containers are replaced and before the generated configuration is written.
    Generated config, env and commands are applied under the checkpoint; existing credentials and settings are
-   kept, not regenerated. A secret new in the release (never declared by the installed version) is generated first, one journal step
+   kept, not regenerated. A rebuilt OCI container takes its new image's own variables (its `Env`, read from the
+   registry with the image's configuration before anything changes): Incus copies them into the instance at create
+   and keeps the old image's on a rebuild (since 0.6.22; before, a `PATH` or `PG_MAJOR` of the old image stayed). A
+   variable the manifest declares, a platform variable and the trust bundle's keep their values; one only the old
+   image had stays. An image `VOLUME` above a data path gets an empty tmpfs device
+   ([app-manifest.md](app-manifest.md#image-volumes-above-a-data-path)). A secret new in the release (never declared by the installed version) is generated first, one journal step
    each (`generate-secret-<name>`, since 0.6.20). Config in custom volumes is written through the volume API while
    stopped.
 5. Start the new version in start order with ingress still fenced. Re-point the app's connection ACLs and check
@@ -239,7 +280,13 @@ On an uncommitted interruption, recovery restores the whole set instead of re-ru
 
 - every container is stopped (recovery stops above);
 - each runtime copy is copied again and swapped in under the container's name with the original devices and
-  profiles;
+  profiles. Between the delete of the failed container and the rename, Spine clears what the failed rebuild may have
+  left at its path (`POST /api/appliance/incus/leftover-instance-path`): a rebuild that fails can leave the old root
+  dataset mounted at `/var/lib/incus/storage-pools/<pool>/containers/<name>`, and no rename succeeds onto it. Spine
+  unmounts only datasets of the pool's own ZFS pool and removes the then empty directory; anything else there stops
+  the rollback with "`<path>` blocks the restore: `<reason>`" (`recovery_required`; see
+  [troubleshooting.md](troubleshooting.md#an-app-update-rollback-says-blocks-the-restore)). A Spine without the
+  route (404), or a box that is not a sealed appliance (409 `appliance_required`), leaves the path as before. `youeye app recover` runs the same restore;
 - the restored container gets the original MAC addresses (`volatile.<nic>.hwaddr`) in a write of their own:
   putting a masked NIC back makes Incus clear that NIC's volatile keys, a MAC set in the same request included. The
   container keeps its address on the app network, so Caddy routes, doorways and connections keep working. A MAC
@@ -294,10 +341,10 @@ setup and extension set works (Immich: PostgreSQL 14, one `immich` superuser, ve
 
 - The engine's files must be in declared volumes (its `data:`), at least one writable, that no other container
   mounts (`own-database-storage-undeclared`, `unsupported-shared-resource`).
-- The engine's image never changes inside an app update (`postgres-runtime-change-excluded`): its files open only
-  with the same engine version and extensions. The engine container is not rebuilt and keeps its environment and
-  configuration. A major-version change (Immich's PostgreSQL 14 → 18) needs a declared migration step of its own,
-  which does not exist yet.
+- The engine's image never changes inside an app update unless the new version declares how its data moves
+  (`postgres-runtime-change-excluded`): its files open only with the same engine version and extensions. Without
+  `database.engine_upgrade` the engine container is not rebuilt and keeps its environment and configuration. With
+  `engine_upgrade: dump-restore` (since 0.6.22) the update moves the data to the new image, as below.
 - SQL migrations run in the shared PostgreSQL only; with the app's own database they are refused
   (`sql-migration-own-database-unsupported`).
 - Any other sidecar with volumes (MariaDB, Valkey, SQLite in a volume) needs nothing more: it is a container with
@@ -311,6 +358,43 @@ survive a version change and a snapshot does not.
 - Restoring an app's own database creates the app owner only from the frozen manifest's `PGUSER` and private
   `PGPASSWORD` secret; the container's `POSTGRES_USER` (default `postgres`) replaces the database. The app role
   gets no superuser or create-database rights. Missing or ambiguous owners are refused.
+
+### Moving an app's own PostgreSQL to a newer major
+
+A new version whose database sidecar runs a newer PostgreSQL (Immich's 14 → 18) declares
+`database: { sidecar: …, engine_upgrade: dump-restore }`. The update then accepts the new sidecar image when the
+container keeps its name and type (OCI) and the database stays the app's own; anything else is still
+`postgres-runtime-change-excluded`. The move runs inside the app update, after its restore point (the runtime copies
+and the volume snapshots of the stopped app), with every other container stopped. Each stage is one journal step
+(`database-move-<stage>`) and the update's progress says "Moving the database to PostgreSQL <n>":
+
+| Stage | What it does |
+|---|---|
+| `inspect` | Mounts the update's staging volume, starts the old engine alone and reads its version, its databases, their extensions and the exact row count of every table (tables that belong to an extension are left out). The engine's `POSTGRES_USER` must be a superuser. |
+| `dump` | `pg_dumpall` of the whole engine (roles and every database) into the staging volume, its size and sha256 recorded; the old engine stops. |
+| `check` | Rebuilds the container on the new image (with the new image's variables, its `PATH` among them, the manifest's `PGDATA` kept, and an empty tmpfs at an image `VOLUME` above the data volume, as PostgreSQL 18's `/var/lib/postgresql`: [app-manifest.md](app-manifest.md#image-volumes-above-a-data-path)) and starts it idle, its entrypoint replaced, on the old files: its PostgreSQL major and the extensions it carries. An older major (`database-engine-downgrade`) or an extension a database uses that the image lacks (`database-extension-missing`) is refused here, before anything is emptied. |
+| `empty` | Empties the data volume (PGDATA), still idle. |
+| `initialize` | Writes the new version's environment for the database container and starts it: its own entrypoint initialises the empty PGDATA (`initdb`, `POSTGRES_INITDB_ARGS`). It must answer on TCP, keep its files in the data volume (`data_directory` is the old PGDATA or a folder in it, as Immich's image makes `$PGDATA/18`: an image that moved its default, as PostgreSQL 18's official image did, needs `PGDATA` set in the manifest) and run the major the image said, with every extension the databases use. |
+| `restore` | Drops the empty databases the fresh engine made (`POSTGRES_DB`), checks the dump's sha256 and loads it with `psql -v ON_ERROR_STOP=1`. The fresh engine already has its bootstrap superuser, so the dump's `CREATE ROLE <it>;` line, and only that one, is left out; its `ALTER ROLE` (password, attributes) still applies. |
+| `verify` | `vacuumdb --all --analyze-in-stages`, then every database, extension and table row count must match what `inspect` read. The engine stops and the staging volume is unmounted. |
+
+- **Space.** The dump goes to a custom volume of the update's own in the data volume's pool
+  (`<data volume>-move-<update id>`, labelled `user.youeye.kind: app-update-staging` and the update's id), never
+  through the Control Panel. The preflight reserves 1.2 × what the data volume holds + 64 MB for the dump and as much
+  again for the restored files (the snapshot keeps the old ones) in that pool, on top of the update's checkpoints;
+  an update the pool can't hold is refused before anything stops (`insufficient-recovery-capacity`). The data
+  volume's usage is an upper bound of `pg_database_size`, and it is known with the engine stopped.
+- **Failure and restarts.** Any failure, at any stage, rolls the whole update back: the runtime copy brings back
+  the old image, environment and devices (the staging volume's mount with them), the snapshot the old files. A
+  Control Panel restart during a move is a failure too: recovery rolls back, it never resumes a move. The cleanup of
+  the update, committed or rolled back, deletes the staging volume (proven by its labels).
+- **What the preflight checks** (`database-move-unsupported`): PGDATA (the container's `environment.PGDATA`, default
+  `/var/lib/postgresql/data`) is the mount point of a writable data volume of the database container's own; the new
+  version keeps the same `POSTGRES_USER` and, when it sets `PGDATA`, the same path.
+- The app's backups record the engine's major (`ownPostgresMajor` in `backup-meta.json`, since 0.6.22). A backup
+  made with a newer major than the app's database runs is refused on restore: "This backup was made with PostgreSQL
+  <n>; the app's database runs PostgreSQL <m>. Update the app first, then restore the backup." Older backups, and
+  ones without the field, restore as before (a dump loads into a newer engine).
 
 ### The shared PostgreSQL
 
@@ -333,7 +417,9 @@ Refusals for databases and stops, with their messages from `lib/market/update-ht
 |---|---|---|
 | `writer-stop-timeout` | a container did not stop within its timeout while the update quiesced the app, and the app was brought back | "Update not started: `<container>` did not stop in time. Nothing was changed." (the provider's message, naming the container) |
 | `recovery_required` | an update failed (for any reason, a stop timeout included) and its rollback could not be verified | "The update failed and the app could not be brought back: it stays in maintenance and its recovery points are kept. Retry recovery (youeye app recover <app>); the cause is in the Control Panel journal." |
-| `postgres-runtime-change-excluded` | the new version changes the image or type of the app's own database container | "Update not possible in place: the new version changes the app's own database engine. Nothing was changed." |
+| `postgres-runtime-change-excluded` | the new version changes the image of the app's own database container without `database.engine_upgrade`, or renames or retypes it | "Update not possible in place: the new version changes the app's own database engine without declaring how to move its data. Nothing was changed." |
+| `database-move-unsupported` | the new version moves the app's own database (`engine_upgrade: dump-restore`), and PGDATA is not on a writable data volume of the database container's own, or the new version changes `POSTGRES_USER` or `PGDATA` | "Update not possible in place: the new version moves the app's own database to a new engine, and this installation's database can't be moved automatically (see the Control Panel journal). Nothing was changed." |
+| `database-engine-downgrade`, `database-extension-missing` | the new image's PostgreSQL is an older major, or lacks an extension a database uses; found in the move's `check` (or `initialize`) stage, before anything is emptied, and rolled back | the refusal itself (it names the majors or the extensions), then "The update was rolled back: the app runs its previous version, its database unchanged." |
 | `sql-migration-own-database-unsupported` | an SQL migration for an app with its own database (no manifest field declares SQL migrations today) | "Update not possible in place: it runs an SQL migration, which an app with its own database can't use. Nothing was changed." |
 | `own-database-storage-undeclared` | the app's own database engine has no writable declared volume of its own | "Update not possible in place: this app's own database does not keep its files in a declared volume of its own, so no restore point can be taken. Nothing was changed." |
 
@@ -388,6 +474,34 @@ stops its writers for the dump and file capture, then restores its running state
 - A paired core and app restore keeps the managed Pointer installation, routing owner, group and acknowledged app
   credential. Every identity and credential preview must match the archive; a mismatch fails the restore instead
   of creating a duplicate or rotating the key.
+
+## Automatic updates
+
+The nightly automatic app updates ([market.md](market.md#automatic-app-updates)) run this same transaction,
+unchanged, through `updateMarketApp` as a background caller (it waits its turn in the one-update-at-a-time queue,
+with no user time budget). It asks for exactly the version it decided on (`expectVersion`): when the market offers
+another one by the time the update starts, nothing is changed (`version-changed`) and a later night takes the new
+version a day after it appeared. Before it starts, the job reads that version's manifest for `manual_update`; when the
+manifest can't be read, or is another version, it does not start the update that night (`manifest-unavailable`,
+skipped). Only an operation made after the update took the app counts as its own: an owner's update that ran while
+it waited is not. How an update ended decides what happens next (`auto-update/classify.ts`):
+
+| Ended | How it is told | Next |
+|---|---|---|
+| committed (also `committed-reopen-pending`) | **installed**: an update-history entry with the release notes | — |
+| the catalog's `manual_update` applies; `input-required`, `input-invalid`, `setup-changed`, `source-changed`, `source-not-accepted`, `source-unavailable`, `web-page-changed` (nothing changed) | **held**, one notice | waits for the owner or another version |
+| no operation, or an operation rolled back before its apply phase (no `applying`/`verifying` step), `insufficient-recovery-capacity`, `image-download-failed`, `version-changed` and `manifest-unavailable` among them | **skipped** | the next night; held with a notice after three (`skipped-nights-space` when the restore point was the reason, else `skipped-nights`) |
+| rolled back after its apply phase (`rolled_back` with an apply step) | **failed**, one notice, a `rolled-back` history entry | that version is not tried again automatically |
+| `recovery_required`, or still pending | **failed**, one notice; the existing recovery issue stays | the owner recovers the app |
+| `operation_in_progress`, the app's lifecycle busy | not counted; the apps after it go on | the next tick |
+
+A failure before the apply phase restores nothing and starts what was running ([How the provider runs an
+update](#how-the-provider-runs-an-update)), so a skipped night leaves the app as it was. The job never starts an
+update while a backup set or a restore holds the backup operation lock, or while an earlier update of the app is
+unfinished. Each version on offer is tried at most once a night; a newer version that becomes due later in the same night is still taken. An app whose install record can't be read is passed over (logged), not the apps after it. The job's
+state (`app-auto-updates.json`) that is damaged starts over; one that can't be read stops the job until it can, so
+a held or failed update is never forgotten and retried. Notices waiting to be sent go out in the same turn as the
+updates, so the two never write the state over each other.
 
 ## URL changes and automatic starts
 

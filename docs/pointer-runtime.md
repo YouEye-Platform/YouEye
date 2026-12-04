@@ -8,7 +8,7 @@ product of the channel, managed by the Control Panel (CP). The CP side lives in 
 
 | | |
 |---|---|
-| Container | Incus system container `youeye-pointer` from `images:debian/12` (`pointerContainerSpec` in `src/lib/infrastructure/manifests.ts`) |
+| Container | Incus system container `youeye-pointer` from the local image `youeye-debian-12`, the Debian 12 base image pinned in the System image (`pointerContainerSpec` in `src/lib/infrastructure/manifests.ts`; [architecture.md](architecture.md)) |
 | Program | `/opt/pointer/bun /opt/pointer/server.js` as `youeye-pointer.service`, env file `/etc/youeye-pointer.env` |
 | Listeners | `4001` management (CP only), `4002` inference |
 | Database | `pointer` in the shared YouEye PostgreSQL |
@@ -16,7 +16,7 @@ product of the channel, managed by the Control Panel (CP). The CP side lives in 
 
 **Install.** Pointer is **built at first boot** and **configured in setup**. Infra step 5 without a domain
 (`buildPointerForSetup` in `src/lib/infrastructure/deployer.ts`) stages the verified release, deploys the container
-from `debian/12` with its service disabled (`deferPointerServiceUntilSetup`) and records release state `built`
+from `youeye-debian-12` with its service disabled (`deferPointerServiceUntilSetup`) and records release state `built`
 (`pointer/release-metadata.ts`). The Preparing page shows it as "Building the AI service". A failed build never
 fails first deployment: step 5 reports `skipped` and setup builds it later. Setup's `ai` step
 (`configurePointerForPlatform`, from `/api/setup/run`): `built` → configure → healthy → publish; a container with no
@@ -51,7 +51,8 @@ never hidden.
 
 The Pointer repository has one migration, `apps/server/drizzle/0001_baseline.sql`; it is schema version **1**
 (`LATEST_POINTER_SCHEMA_VERSION` in `apps/server/src/db/latest-schema.mjs`). Every applied version is recorded in
-`pointer_schema_versions`.
+`pointer_schema_versions`. Model kinds and the media routes added no migration: an update that rolls Pointer back
+still finds schema 1.
 
 The migration runner (`apps/server/scripts/migrate.ts`, `migration-state.ts`) accepts only an empty database or one
 it created itself. It refuses:
@@ -98,9 +99,20 @@ Every inference call needs a Pointer key. App networks never reach the managemen
 owned by the installing YouEye ID user and bound to one of their model groups, and passes the key as
 `${ai.api_key}` (`src/lib/market/managed-ai.ts`, `src/lib/pointer/managed-apps.ts`). The model names
 `${ai.default_model}` and `${ai.utility_model}` are the aliases `default` and `utility`; Pointer maps them to the
-first and third model of the group (`apps/server/src/services/model-aliases.ts`), so changing the group needs no
+first and third chat model of the group (`apps/server/src/services/model-aliases.ts`), so changing the group needs no
 app change. Stopping the app disables the installation, starting enables it, and uninstall archives it and
 revokes its key.
+
+**Model kinds.** Each model has a kind: `chat`, `image`, `speech` (transcription), `video` or `tts` (text to
+speech: listed, but no route serves it yet), kept in the model's `raw_metadata` (no schema change). `/v1/models` lists it per model; Settings → AI shows it on the Models
+screen (with a "Makes" filter) and puts media models in their own section of a group. The chat routes and the
+`default`/`utility` aliases and routing rules take chat models only. A model whose reference entry answers in
+text is a chat model even with "image" in its name. Media requests go to their own routes, with the same key and
+group checks: `POST /v1/images/generations` and `/v1/images/edits` (an image model from the ChatGPT sign-in: the
+engine sends these jobs there and never to an OpenAI API key while that connection is on, which it always is),
+`POST /v1/audio/transcriptions` (a speech model, the same way), `POST /v1/videos` and
+`GET /v1/videos/{id}[/content]` (a video model, through a custom endpoint marked for OpenAI video jobs). A
+model of the wrong kind is refused with `400 model_kind_mismatch`, naming the route that serves it.
 
 ## Identity
 
@@ -126,6 +138,7 @@ exist, there is no `pointer` database and the state directory is empty; any othe
 
 In the Pointer repository (Node 22.23.2, pnpm 10.6.2, Bun 1.4.2): the entrypoint `.youeye/build/pointer` with
 `.youeye/build/manifests/pointer.json` (`youeye.build.v1`, build kit `youeye-pointer-build-kit`, kind
-`bun-standalone`, network denied). The engine package pins OpenCodex 2.79.0 (`packages/engine/package.json`). The
+`bun-standalone`, network denied). The engine package pins OpenCodex 2.100.12 (`packages/engine/package.json`); its state in `/var/lib/pointer/engine`
+stays readable by the 2.79.0 engine of earlier releases. The
 output `standalone.tar` carries the Bun runtime, `server.js`, the migrations, provider manifests and the UI.
 Builds and promotion follow [releases.md](releases.md): versions `X.Y.Z-dev.N`, promoted without a rebuild.

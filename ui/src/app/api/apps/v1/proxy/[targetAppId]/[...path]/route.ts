@@ -7,6 +7,7 @@ import { resolveServiceAuth } from "@/lib/auth/service";
 import { checkPermission } from "@/lib/db/queries/permissions";
 import { evaluateUiUserAdmission } from '@/lib/admission/store';
 import { requestManagedProxy } from '../../../../../../../../../shared/managed-proxy';
+import { decodedUpstreamResponse, upstreamAcceptEncoding } from "@/lib/internet/decoded-body";
 
 export const dynamic = "force-dynamic";
 
@@ -74,6 +75,8 @@ function copyRequestHeaders(request: NextRequest, token: string | null): Headers
     if (key.toLowerCase() === "authorization") continue;
     headers.set(key, value);
   }
+  // The app's own Accept-Encoding is never forwarded: the gateway asks for what it decodes (decoded-body.ts).
+  headers.set("Accept-Encoding", upstreamAcceptEncoding(headers.has("range")));
 
   const appId = request.headers.get("x-youeye-app") || "";
   if (appId) headers.set("X-YouEye-App", appId);
@@ -83,18 +86,17 @@ function copyRequestHeaders(request: NextRequest, token: string | null): Headers
   return headers;
 }
 
-// fetch() decompresses upstream bodies but leaves the original
-// content-encoding/content-length headers in place; forwarding them makes
-// compliant clients inflate plain bytes (Z_DATA_ERROR).
+// The app always gets a plain body: fetch() decodes it itself, a managed transport's raw bytes are decoded by
+// decodedUpstreamResponse. Either way content-encoding and content-length no longer describe it (and Next drops
+// them from a route response anyway), so neither is passed on.
 const DECODED_BODY_HEADERS = new Set(["content-encoding", "content-length"]);
 
-function copyResponseHeaders(upstream: Response, decoded = true): Headers {
+function copyResponseHeaders(upstream: Response, dropped: Set<string> = DECODED_BODY_HEADERS): Headers {
   const headers = new Headers();
   upstream.headers.forEach((value, key) => {
     const name = key.toLowerCase();
-    if (HOP_BY_HOP_HEADERS.has(name)) return;
-    if (decoded && DECODED_BODY_HEADERS.has(name)) return;
-    headers.set(key, value);
+    if (HOP_BY_HOP_HEADERS.has(name) || dropped.has(name)) return;
+    headers.append(key, value);
   });
   return headers;
 }
@@ -197,10 +199,19 @@ async function proxy(request: NextRequest, context: { params: Promise<{ targetAp
   } catch {
     return NextResponse.json({ error: 'Managed connection transport unavailable' }, { status: 502 });
   }
+  if (connection.transport) {
+    // Raw HTTP bytes: decoded here (an encoding the gateway cannot decode answers 502).
+    return decodedUpstreamResponse({
+      status: upstream.status,
+      statusText: upstream.statusText,
+      headers: copyResponseHeaders(upstream, new Set()),
+      body: upstream.body,
+    }, request.method, request.signal);
+  }
   return new Response(upstream.body, {
     status: upstream.status,
     statusText: upstream.statusText,
-    headers: copyResponseHeaders(upstream, !connection.transport),
+    headers: copyResponseHeaders(upstream),
   });
 }
 

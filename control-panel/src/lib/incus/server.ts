@@ -156,6 +156,87 @@ async function incusRawRequest(
   });
 }
 
+/** The bytes of the first part of a `multipart/form-data` body, once the boundary after it has arrived; else null. */
+export function firstMultipartPart(body: Buffer, boundary: string): { name: string; data: Buffer } | null {
+  const open = Buffer.from(`--${boundary}\r\n`);
+  if (body.length < open.length) return null;
+  if (!body.subarray(0, open.length).equals(open)) throw new Error('The Incus image export is not in the expected form');
+  const headersEnd = body.indexOf('\r\n\r\n', open.length);
+  if (headersEnd === -1) return null;
+  const headers = body.subarray(open.length, headersEnd).toString('latin1');
+  const end = body.indexOf(`\r\n--${boundary}`, headersEnd + 4);
+  if (end === -1) return null;
+  return { name: /name="([^"]*)"/.exec(headers)?.[1] ?? '', data: body.subarray(headersEnd + 4, end) };
+}
+
+/**
+ * The metadata file of a split Incus image (`metadata.yaml`, and an OCI image's `config.json`), as Incus exports it:
+ * the first part of the export, read without the rootfs that follows it (the connection is closed once it is in).
+ * Refused for a unified image or a metadata file over `maxBytes`.
+ */
+export async function incusImageMetadataFile(fingerprint: string, maxBytes = 8 * 1024 * 1024): Promise<Buffer> {
+  if (!/^[a-f0-9]{12,64}$/.test(fingerprint)) throw new Error('Invalid image fingerprint');
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let received = 0;
+    let done = false;
+    const finish = (error: Error | null, data?: Buffer) => {
+      if (done) return;
+      done = true;
+      socket.destroy();
+      if (error) reject(error); else resolve(data!);
+    };
+    const socket = openIncus(() => {
+      socket.write([`GET /1.0/images/${fingerprint}/export HTTP/1.1`, 'Host: localhost', 'Connection: close', '', ''].join('\r\n'));
+    });
+    const look = (ended: boolean) => {
+      const raw = Buffer.concat(chunks);
+      const bodyStart = raw.indexOf('\r\n\r\n');
+      if (bodyStart === -1) {
+        if (ended || raw.length > 64 * 1024) finish(new Error('Incus response is missing headers'));
+        return;
+      }
+      const head = raw.subarray(0, bodyStart).toString('latin1');
+      const status = Number(head.split('\r\n')[0]?.split(' ')[1] ?? 0);
+      const rawBody = raw.subarray(bodyStart + 4);
+      const body = /\r\ntransfer-encoding:\s*chunked/i.test(head) ? parseChunkedBuffer(rawBody) : rawBody;
+      if (status !== 200) {
+        if (!ended) return;
+        let message = `status ${status}`;
+        try { message = (JSON.parse(body.toString('utf8')) as Partial<IncusResponse>).error || message; } catch { /* not JSON */ }
+        finish(new Error(`Image ${fingerprint.slice(0, 12)} could not be read: ${message}`));
+        return;
+      }
+      const boundary = /\r\ncontent-type:\s*multipart\/form-data;\s*boundary="?([^"\r\n;]+)"?/i.exec(head)?.[1];
+      if (!boundary) {
+        finish(new Error(`Image ${fingerprint.slice(0, 12)} is not a split image`));
+        return;
+      }
+      try {
+        const part = firstMultipartPart(body, boundary);
+        if (part) {
+          if (part.name !== 'metadata') throw new Error(`Image ${fingerprint.slice(0, 12)} has no metadata part first`);
+          finish(null, Buffer.from(part.data));
+        } else if (ended || body.length > maxBytes) {
+          finish(new Error(`The metadata of image ${fingerprint.slice(0, 12)} could not be read`));
+        }
+      } catch (error) {
+        finish(error as Error);
+      }
+    };
+    socket.on('data', (chunk) => {
+      chunks.push(Buffer.from(chunk));
+      received += chunk.length;
+      if (received > maxBytes + 64 * 1024) { look(true); return; }
+      look(false);
+    });
+    socket.on('end', () => look(true));
+    socket.on('error', (error) => finish(new Error(`Socket error: ${error.message}`)));
+    socket.setTimeout(30_000);
+    socket.on('timeout', () => finish(new Error('Socket timeout')));
+  });
+}
+
 async function incusRawGetBuffer(path: string): Promise<Buffer> {
   return (await incusRawRequest('GET', path)).body;
 }

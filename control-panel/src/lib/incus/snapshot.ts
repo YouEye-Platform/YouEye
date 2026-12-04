@@ -284,34 +284,167 @@ export async function getContainerOCIImageReference(name: string): Promise<strin
   }
 }
 
-export function buildOCIRebuildRequest(image: string) {
-  const source = parseOCIImage(image);
-  return {
-    source: {
-      type: 'image',
-      mode: 'pull',
-      ...source,
-    },
-  };
+/**
+ * An image in this box's Incus store, ready for a rebuild that makes no registry call: what `fetchImage` returns.
+ * `reference` is the image reference it was fetched for.
+ */
+export interface LocalImage { readonly fingerprint: string; readonly reference: string }
+
+/** How long a download into the store may take (a large image on a slow line), and how often its progress is read. */
+export const IMAGE_FETCH_TIMEOUT_MS = 60 * 60_000;
+const IMAGE_FETCH_POLL_MS = 2_000;
+
+/** `host/repository@sha256:…` or `host/repository:tag`, the form `resolveOCIImageReference` gives back. */
+function ociReference(image: string): string {
+  const { server, alias } = parseOCIImage(image);
+  return `${new URL(server).host}/${alias}`;
+}
+
+interface StoreImage { fingerprint?: string; properties?: Record<string, string> }
+
+/**
+ * The image a digest-pinned reference names, when Incus already has it (an earlier download, or the image a container
+ * runs): matched by the identity Incus gives every OCI image (`properties.id` = the alias, `description` =
+ * `<registry>/<repository> (OCI)`), the one `resolveOCIImageReference` reads. A tag can move, so a tag is never
+ * matched here (Incus itself reuses a tag's image when the registry still names it).
+ */
+export async function findLocalImage(image: string): Promise<LocalImage | null> {
+  if (!/@sha256:[a-f0-9]{64}$/.test(image)) return null;
+  const wanted = ociReference(image);
+  const response = await incusRequest<StoreImage[]>('GET', '/1.0/images?recursion=1');
+  if (response.type === 'error' || response.status_code >= 400 || response.error) {
+    throw new Error(`The image store could not be read: ${response.error || response.status || response.status_code}`);
+  }
+  for (const stored of Array.isArray(response.metadata) ? response.metadata : []) {
+    const properties = stored.properties ?? {};
+    if (properties.type !== 'oci' || !stored.fingerprint) continue;
+    if (resolveOCIImageReference(properties.id, properties.description) === wanted) {
+      return { fingerprint: stored.fingerprint, reference: image };
+    }
+  }
+  return null;
+}
+
+export interface FetchImageOptions {
+  /** Incus's progress text, each time it changes ("Retrieving OCI image from registry", "Generating rootfs tarball: …"). */
+  onProgress?: (text: string) => void;
+  signal?: AbortSignal;
+  /** Tests: the progress poll and the overall limit. */
+  pollMs?: number;
+  timeoutMs?: number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 /**
- * Rebuild an existing container with a new OCI image.
- * Uses Incus 6.x rebuild API — preserves volumes and config.
+ * Download an OCI image into Incus's image store (`POST /1.0/images`, pulled from its registry), or find it there
+ * already, so that a container can be rebuilt from it (`rebuildContainer`) with no registry call. Brief network
+ * failures are retried (`retryImageFetch`); the download may take up to an hour. An image fetched this way is not
+ * marked `cached`: Incus never expires it, and the box's image pruning removes it once no container uses it.
+ */
+export async function fetchImage(image: string, options: FetchImageOptions = {}): Promise<LocalImage> {
+  // A finished download is confirmed from the store once Incus has forgotten its operation, and the store is matched
+  // by digest: a tag (which can move) is never downloaded here.
+  if (!/@sha256:[a-f0-9]{64}$/.test(image)) throw new Error(`Image download needs a digest-pinned reference, not ${image}`);
+  const found = await findLocalImage(image);
+  if (found) return found;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  const deadline = Date.now() + (options.timeoutMs ?? IMAGE_FETCH_TIMEOUT_MS);
+  const fingerprint = await retryImageFetch(async () => {
+    const response = await incusRequest<Record<string, unknown>>(
+      'POST', '/1.0/images', { source: { type: 'image', mode: 'pull', ...parseOCIImage(image) } }, { timeout: 120_000 },
+    );
+    if (response.type === 'error' || response.status_code >= 400 || response.error) {
+      throw new Error(`Image download failed: ${response.error || response.status || response.status_code}`);
+    }
+    if (response.type !== 'async' || !response.operation) throw new Error('Image download failed: Incus started no operation');
+    let shown = '';
+    for (;;) {
+      const read = await incusRequest<{ status?: string; err?: string; metadata?: Record<string, unknown> | null }>(
+        'GET', response.operation, undefined, { timeout: 30_000 });
+      if (read.status_code === 404 || read.error_code === 404) {
+        // Incus forgets a finished operation after a few seconds: the store says whether it ended well.
+        const stored = await findLocalImage(image);
+        if (stored) return stored.fingerprint;
+        throw new Error('Image download failed: its operation ended without an image');
+      }
+      if (read.type === 'error' || read.error) throw new Error(`Image download could not be followed: ${read.error || read.status}`);
+      const operation = read.metadata ?? {};
+      if (operation.status === 'Success') {
+        const value = operation.metadata?.fingerprint;
+        if (typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)) return value;
+        const stored = await findLocalImage(image);
+        if (stored) return stored.fingerprint;
+        throw new Error('Image download finished without a fingerprint');
+      }
+      if (operation.status === 'Failure' || operation.status === 'Cancelled') {
+        throw new Error(`Image download failed: ${operation.err || operation.status}`);
+      }
+      const progress = operation.metadata?.download_progress;
+      if (typeof progress === 'string' && progress !== shown) {
+        shown = progress;
+        options.onProgress?.(progress);
+      }
+      if (options.signal?.aborted || Date.now() >= deadline) {
+        await incusRequest('DELETE', response.operation).catch(() => undefined);
+        throw new Error(options.signal?.aborted
+          ? 'Image download cancelled'
+          : `Image download did not finish within ${Math.round((options.timeoutMs ?? IMAGE_FETCH_TIMEOUT_MS) / 60_000)} minutes`);
+      }
+      await sleep(options.pollMs ?? IMAGE_FETCH_POLL_MS);
+    }
+  }, { label: `Image download of ${image}`, signal: options.signal });
+  return { fingerprint, reference: image };
+}
+
+export function buildImageRebuildRequest(local: LocalImage) {
+  return { source: { type: 'image', fingerprint: local.fingerprint } };
+}
+
+/** Whether the store still holds this image. A store that cannot be read fails the rebuild: it is not a "no". */
+async function imageInStore(fingerprint: string): Promise<boolean> {
+  const resp = await incusRequest<Record<string, unknown>>('GET', `/1.0/images/${encodeURIComponent(fingerprint)}`);
+  if (resp.status_code === 404 || resp.error_code === 404) return false;
+  if (resp.type === 'error' || resp.status_code >= 400) {
+    throw new Error(`Rebuild failed: the image store could not be read (${resp.error || resp.status_code})`);
+  }
+  return true;
+}
+
+async function rebuildFrom(name: string, from: LocalImage): Promise<void> {
+  const resp = await incusRequest<Record<string, unknown>>(
+    'POST', `/1.0/instances/${name}/rebuild`, buildImageRebuildRequest(from), { timeout: 660_000 });
+  if (resp.type === 'error' || resp.status_code >= 400 || (resp.error && resp.error !== '')) {
+    throw new Error(`Rebuild failed: ${resp.error || resp.status || resp.status_code}`);
+  }
+  if (resp.type === 'async' && resp.operation) await waitForOperation(resp.operation, 600);
+}
+
+/**
+ * Rebuild an existing container from an image already in the store (`fetchImage`): no registry call happens while the
+ * container is down. Incus 6.x rebuild API: keeps volumes, devices and configuration, and copies the image's identity
+ * (`image.*`) as a rebuild from the registry would.
+ *
+ * An image the store had cached for an earlier container (an install's own pull) expires once unused for Incus's
+ * cache expiry, and can do so between the download step and this rebuild. Incus does not refuse a rebuild from a
+ * fingerprint it no longer has: its operation fails later ("Image not provided for instance rebuild"). So the store is
+ * asked first, and an image that is gone is downloaded again, as a rebuild from the registry would; a rebuild whose
+ * operation still fails for a missing image (it expired in between) is tried once more after a new download.
  * IMPORTANT: Snapshots must be deleted before rebuild (Incus requirement).
  */
-export async function rebuildContainer(name: string, image: string): Promise<void> {
-  // Rebuilding from an image is repeatable, so brief DNS/registry failures are retried.
-  await retryImageFetch(async () => {
-    const resp = await incusRequest<Record<string, unknown>>(
-      'POST', `/1.0/instances/${name}/rebuild`,
-      buildOCIRebuildRequest(image),
-      { timeout: 660_000 } // 11 min for image download
-    );
-
-    if (resp.error && resp.error !== '') throw new Error(`Rebuild failed: ${resp.error}`);
-    if (resp.type === 'async' && resp.operation) await waitForOperation(resp.operation, 600);
-  }, { label: `Image fetch for rebuilding ${name}` });
+export async function rebuildContainer(name: string, local: LocalImage): Promise<void> {
+  const downloadAgain = async (image: LocalImage) => {
+    console.warn(`[Snapshot] The image for ${name} left the store before its rebuild; downloading it again`);
+    return fetchImage(image.reference);
+  };
+  let from = await imageInStore(local.fingerprint) ? local : await downloadAgain(local);
+  try {
+    await rebuildFrom(name, from);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!/image not provided|image not found/i.test(message) || await imageInStore(from.fingerprint)) throw error;
+    from = await downloadAgain(from);
+    await rebuildFrom(name, from);
+  }
   // The new image may keep its tools elsewhere: what an exec read during the rebuild is not kept.
   forgetExecPath(name);
 }
@@ -340,34 +473,6 @@ export function buildRollbackCopyRequest(sourceName: string, backupName: string)
   };
 }
 
-export function buildRollbackRenameRequest(canonicalName: string) {
-  return { name: canonicalName };
-}
-
-/** A stopped, independent rootfs copy that survives rebuilding the source. */
-export async function createRollbackInstanceBackup(sourceName: string, backupName: string): Promise<void> {
-  if (!/^ye-rollback-[a-f0-9]{12}-\d+$/.test(backupName)) {
-    throw new Error('Invalid rollback instance backup name');
-  }
-  if ((await containerState(sourceName)) === 'Running') {
-    throw new Error(`Rollback backup source ${sourceName} must be stopped`);
-  }
-  const response = await incusRequest<Record<string, unknown>>(
-    'POST',
-    '/1.0/instances',
-    buildRollbackCopyRequest(sourceName, backupName),
-    { timeout: 660_000 },
-  );
-  assertInstanceOperation(response, `Copy ${sourceName} to rollback instance ${backupName}`);
-  if (response.type === 'async' && response.operation) await waitForOperation(response.operation, 600);
-
-  const observed = await incusRequest<Record<string, unknown>>('GET', `/1.0/instances/${backupName}`);
-  assertInstanceOperation(observed, `Verify rollback instance ${backupName}`);
-  if ((await containerState(backupName)) !== 'Stopped') {
-    throw new Error(`Rollback instance ${backupName} did not verify as Stopped`);
-  }
-}
-
 export async function deleteInstance(name: string): Promise<void> {
   if (!(await instanceExistsStrict(name))) return;
   const state = await containerState(name);
@@ -384,31 +489,6 @@ export async function deleteInstance(name: string): Promise<void> {
   if (response.type === 'async' && response.operation) await waitForOperation(response.operation, 300);
   if (await instanceExistsStrict(name)) {
     throw new Error(`Instance ${name} remains after deletion`);
-  }
-}
-
-/**
- * Replace a failed canonical instance by renaming its verified independent
- * rollback copy. The backup remains intact unless canonical deletion succeeds.
- */
-export async function restoreRollbackInstanceBackup(
-  canonicalName: string,
-  backupName: string,
-): Promise<void> {
-  if (!(await instanceExistsStrict(backupName))) {
-    throw new Error(`Rollback instance ${backupName} is missing`);
-  }
-  await deleteInstance(canonicalName);
-  const response = await incusRequest<Record<string, unknown>>(
-    'POST',
-    `/1.0/instances/${backupName}`,
-    buildRollbackRenameRequest(canonicalName),
-    { timeout: 330_000 },
-  );
-  assertInstanceOperation(response, `Restore ${canonicalName} from ${backupName}`);
-  if (response.type === 'async' && response.operation) await waitForOperation(response.operation, 300);
-  if (!(await instanceExistsStrict(canonicalName))) {
-    throw new Error(`Restored instance ${canonicalName} is missing after rename`);
   }
 }
 

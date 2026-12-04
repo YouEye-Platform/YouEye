@@ -9,7 +9,6 @@
  */
 import { setTimeout as sleep } from 'node:timers/promises';
 import { tlsStorage, type StoredCert } from '@/lib/acme/storage';
-import * as caddy from '@/lib/caddy/client';
 import { withCaddyMutation } from '@/lib/caddy/serial';
 import { withIndependentCopyExclusion } from '@/lib/market/update-admission';
 import { spineClient } from '@/lib/spine/client';
@@ -35,6 +34,7 @@ import {
   type HeartbeatInput,
 } from './client';
 import { generateCsr } from './csr';
+import { loadCertificateIntoCaddy } from './fallback';
 import { validateStoredIdentity } from './identity';
 import { privateNamesAddress } from './setup-request';
 import { discoverNamesService, namesServiceBinding, validateManagedName, type NamesService } from './service';
@@ -83,7 +83,7 @@ export const defaultNamesJobIO: NamesJobIO = {
   requestCertificate: async (name, csrPem, termsVersion) => { await requestCertificate(name, csrPem, termsVersion, true); },
   currentCertificate: (name) => getCurrentCertificate(name),
   validate: (input) => validateCertificateMaterial(input),
-  loadIntoCaddy: (certPem, keyPem, domains) => caddy.loadExternalCert(certPem, keyPem, domains),
+  loadIntoCaddy: async (certPem, keyPem, domains) => { await loadCertificateIntoCaddy(certPem, keyPem, domains); },
   store: (cert) => tlsStorage.storeCert(cert),
   storedCertificate: () => tlsStorage.getCert(),
   heartbeat: async (name, input) => { await heartbeat(name, input); },
@@ -118,21 +118,24 @@ function serialStart<T>(work: () => Promise<T>): Promise<T> {
 }
 
 /** Record a failure; a provisioning lease stays `provisioning`, never released. */
-export async function markNamesFailure(error: unknown): Promise<void> {
+export async function markNamesFailure(
+  error: unknown,
+  options: { now?: number; retryMs?: number } = {},
+): Promise<void> {
   const brokerError = error instanceof NamesBrokerError ? error : null;
   const code = brokerError?.code
     || (error instanceof NamesJobError ? error.code : error instanceof Error ? error.message.slice(0, 256) : 'maintenance_failed');
+  const now = options.now ?? Date.now();
+  const retryMs = options.retryMs ?? Math.max(15 * 60_000, (brokerError?.retryAfterSeconds || 0) * 1000);
   await updateNamesLifecycleState((state) => state.status === 'released' ? state : ({
     ...state,
     status: state.provisioning ? 'provisioning' : 'attention',
-    nextCheckAt: new Date(
-      Date.now() + Math.max(15 * 60_000, (brokerError?.retryAfterSeconds || 0) * 1000),
-    ).toISOString(),
+    nextCheckAt: new Date(now + retryMs).toISOString(),
     lastError: {
       code: code || 'maintenance_failed',
       requestId: brokerError?.requestId || null,
       retryAfterSeconds: brokerError?.retryAfterSeconds || null,
-      at: new Date().toISOString(),
+      at: new Date(now).toISOString(),
     },
   }));
 }
@@ -477,7 +480,7 @@ export async function activateStagedNamesBundle(name: string, fqdn: string): Pro
   }
   const identity = validateStoredIdentity(staged.identity).identity;
   const domains = [fqdn, `*.${fqdn}`];
-  await withCaddyMutation(() => caddy.loadExternalCert(staged.tls.certPem, staged.tls.keyPem, domains));
+  await withCaddyMutation(() => loadCertificateIntoCaddy(staged.tls.certPem, staged.tls.keyPem, domains));
   await tlsStorage.storeCert({
     mode: 'manual', certPem: staged.tls.certPem, keyPem: staged.tls.keyPem,
     issuer: 'YouEye Names', domains,

@@ -6,26 +6,7 @@ import { Check, Loader2 } from "lucide-react";
 import { languages as LANGUAGES } from "@/i18n/config";
 import { PageHeader } from "./page-header";
 import { uiSettingsApi } from "./api-base";
-
-const FALLBACK_ZONES = ["UTC", "America/New_York", "Europe/London", "Europe/Berlin", "Asia/Tokyo", "Australia/Sydney"];
-
-function deviceZone(): string {
-  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch { return "UTC"; }
-}
-
-/** "America/Argentina/Buenos_Aires" reads as "Argentina / Buenos Aires" under the "America" group. */
-function zoneCity(zone: string): string {
-  const slash = zone.indexOf("/");
-  return (slash < 0 ? zone : zone.slice(slash + 1)).replace(/_/g, " ").replace(/\//g, " / ");
-}
-
-/** The current offset of a zone, like "GMT+2"; empty when the browser cannot say. */
-function zoneOffset(zone: string, locale: string): string {
-  try {
-    return new Intl.DateTimeFormat(locale, { timeZone: zone, timeZoneName: "shortOffset" })
-      .formatToParts(new Date()).find((part) => part.type === "timeZoneName")?.value ?? "";
-  } catch { return ""; }
-}
+import { deviceZone, timeZoneGroups } from "./time-zones";
 
 /** Language & region: your language, your time zone, and how dates and times then read. Each choice saves at once. */
 export function LanguageClient() {
@@ -116,19 +97,7 @@ export function LanguageClient() {
 
   // Zones grouped by region, so the list of about 400 can be scanned (and typed into: the browser's own type-ahead).
   // Built in the browser only (after mount), as the server's list of zones can differ from the browser's.
-  const zoneGroups = useMemo(() => {
-    if (!device) return [];
-    let zones: string[];
-    try { zones = Intl.supportedValuesOf("timeZone"); } catch { zones = FALLBACK_ZONES; }
-    if (timezone && !zones.includes(timezone)) zones = [timezone, ...zones];
-    const groups = new Map<string, Array<{ zone: string; label: string }>>();
-    for (const zone of zones) {
-      const region = zone.includes("/") ? zone.slice(0, zone.indexOf("/")) : "";
-      const offset = zoneOffset(zone, "en");
-      groups.set(region, [...(groups.get(region) ?? []), { zone, label: `${zoneCity(zone)}${offset ? ` (${offset})` : ""}` }]);
-    }
-    return [...groups.entries()].sort(([a], [b]) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)));
-  }, [timezone, device]);
+  const zoneGroups = useMemo(() => (device ? timeZoneGroups(timezone) : []), [timezone, device]);
 
   // Formats follow the language; the clock follows the time zone. Worked out in the browser, once both are known.
   const formats = useMemo(() => {

@@ -94,3 +94,112 @@ func TestPlaceForCaddyOnlyWhenCaddyHasNoRoot(t *testing.T) {
 		t.Fatalf("existing Caddy root replaced: %v, %v", placed, err)
 	}
 }
+
+// caddyWithRoot gives a Caddy data directory a root of its own (as Caddy, or a
+// core restore, would have left it), made at made.
+func caddyWithRoot(t *testing.T, made time.Time) (string, *Root) {
+	t.Helper()
+	caddyData := t.TempDir()
+	root, err := Ensure(filepath.Join(caddyData, CaddyAuthorityDir), made)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return caddyData, root
+}
+
+func TestFollowCaddyReplacesDifferingMissingAndExpiredState(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	caddyData, caddyRoot := caddyWithRoot(t, now.Add(-365*24*time.Hour))
+	for name, prepare := range map[string]func(state string){
+		"differing": func(state string) {
+			if _, err := Ensure(state, now); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"missing": func(string) {},
+		"expired": func(state string) {
+			// A root made more than its lifetime ago.
+			if _, err := Ensure(state, now.Add(-RootLifetime-48*time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"broken": func(state string) {
+			if err := os.MkdirAll(state, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(state, "root.crt"), []byte("junk"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := filepath.Join(t.TempDir(), "tls")
+			prepare(state)
+			changed, err := FollowCaddy(state, caddyData, now)
+			if err != nil || !changed {
+				t.Fatalf("FollowCaddy = %v, %v", changed, err)
+			}
+			got, err := Load(state)
+			if err != nil || !got.Cert.Equal(caddyRoot.Cert) {
+				t.Fatalf("State's root is not Caddy's: %v", err)
+			}
+			for _, file := range []string{"root.crt", "root.key"} {
+				info, err := os.Stat(filepath.Join(state, file))
+				if err != nil || info.Mode().Perm() != 0600 {
+					t.Fatalf("%s mode = %v, %v", file, info.Mode(), err)
+				}
+			}
+			if Fingerprint(got.Cert) != Fingerprint(caddyRoot.Cert) {
+				t.Fatal("fingerprints differ")
+			}
+			// Once equal, nothing changes.
+			if changed, err := FollowCaddy(state, caddyData, now); err != nil || changed {
+				t.Fatalf("second FollowCaddy = %v, %v", changed, err)
+			}
+		})
+	}
+}
+
+func TestFollowCaddyLeavesStateWithoutAUsableCaddyRoot(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	state := filepath.Join(t.TempDir(), "tls")
+	own, err := Ensure(state, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No Caddy root yet (first boot): nothing to follow.
+	if changed, err := FollowCaddy(state, t.TempDir(), now); err != nil || changed {
+		t.Fatalf("no Caddy root: %v, %v", changed, err)
+	}
+	// An expired Caddy root is not copied.
+	expiredCaddy, _ := caddyWithRoot(t, now.Add(-RootLifetime-48*time.Hour))
+	if changed, err := FollowCaddy(state, expiredCaddy, now); err != nil || changed {
+		t.Fatalf("expired Caddy root: %v, %v", changed, err)
+	}
+	if got, _ := Load(state); !got.Cert.Equal(own.Cert) {
+		t.Fatal("State's root changed")
+	}
+}
+
+func TestEnsureNeverMakesARootWhileCaddyHasOne(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	caddyData, caddyRoot := caddyWithRoot(t, now.Add(-24*time.Hour))
+	state := filepath.Join(t.TempDir(), "tls")
+	root, err := EnsureFollowing(state, caddyData, now)
+	if err != nil || !root.Cert.Equal(caddyRoot.Cert) {
+		t.Fatalf("EnsureFollowing made its own root: %v", err)
+	}
+	// A differing State root is replaced by Caddy's too.
+	other := filepath.Join(t.TempDir(), "tls")
+	if _, err := Ensure(other, now); err != nil {
+		t.Fatal(err)
+	}
+	root, err = EnsureFollowing(other, caddyData, now)
+	if err != nil || !root.Cert.Equal(caddyRoot.Cert) {
+		t.Fatalf("EnsureFollowing kept State's own root: %v", err)
+	}
+	// PlaceForCaddy still leaves Caddy's root alone.
+	if placed, err := PlaceForCaddy(other, caddyData, now); err != nil || placed {
+		t.Fatalf("PlaceForCaddy = %v, %v", placed, err)
+	}
+}

@@ -776,7 +776,15 @@ func fsTypeOf(path string) string {
 // so the Preparing page and Caddy's setup certificates chain to one root
 // (GET /api/setup/ca-cert serves it).
 func placeBoxCAForCaddy() {
-	placed, err := boxca.PlaceForCaddy(boxca.DefaultDir, "/var/lib/youeye/caddy/data", time.Now())
+	// One box CA root: when Caddy already has one (devices trust it), State's copy follows it.
+	followed, err := boxca.FollowCaddy(boxca.DefaultDir, boxca.DefaultCaddyDataDir, time.Now())
+	switch {
+	case err != nil:
+		fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: could not copy Caddy's root to State: %v\n", err)
+	case followed:
+		fmt.Println("✓ State's box CA root now matches Caddy's")
+	}
+	placed, err := boxca.PlaceForCaddy(boxca.DefaultDir, boxca.DefaultCaddyDataDir, time.Now())
 	switch {
 	case err != nil:
 		fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: could not give Caddy the box CA: %v\n", err)

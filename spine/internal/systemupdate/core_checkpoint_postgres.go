@@ -4,12 +4,18 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/youeye-platform/YouEye/spine/internal/logging"
 )
 
 type CoreCheckpointDatabase struct {
@@ -56,15 +62,147 @@ func (p NativeCoreCheckpoint) InspectDatabases(ctx context.Context) ([]CoreCheck
 	return databases, nil
 }
 
+// coreWriterSettleWait bounds how long a writer check waits for the platform databases' sessions to end. Right after
+// the checkpoint stops the writers' containers, PostgreSQL may still be ending their backends; right after a boot
+// it may still be answering "starting up". Tests replace it.
+var coreWriterSettleWait = 60 * time.Second
+
+// coreWriterSettlePoll: how often the wait asks again.
+var coreWriterSettlePoll = 2 * time.Second
+
+// coreCheckpointNotice writes one line to standard error at the level given: in the unit that runs the update's
+// step, that is the system journal, with the level as its priority. A line that says why a step failed is a warning,
+// so it stays in the warnings a support report collects; progress is info. Only kinds and counts, never addresses,
+// SQL or rows. Tests replace it.
+var coreCheckpointNotice = func(level slog.Level, line string) {
+	logging.LineTo(os.Stderr, level, "core update", logging.ProcessOp(), "%s", line)
+}
+
+// coreWriterSessions are the sessions that may change a platform database: every session on one of them except an
+// autovacuum worker, which changes no row a logical dump keeps and which PostgreSQL starts on its own (after a boot it
+// visits every table). A client backend, a replication sender or an extension's background worker all count.
+const coreWriterSessions = `FROM pg_stat_activity WHERE datname IN ('youeye','youeye_ui','pointer') AND pid <> pg_backend_pid() AND backend_type IS DISTINCT FROM 'autovacuum worker'`
+
+var errCoreWritersOpen = errors.New("platform database writers are not closed")
+
+// requireClosedDatabaseWriters waits (bounded by coreWriterSettleWait and ctx) until no writer session is left on the
+// platform databases. It passes only on an answer of exactly zero; an unanswered question is asked again within the
+// same bound, and is never taken for "closed". When the wait ends with sessions left, the journal names their kinds.
+//
 // Writer settlement is independent of capture size/schema support. A failed
 // preflight must remain recoverable without requiring the archive that failed
 // preflight. Actual capture and restoration additionally inspect full authority.
 func (p NativeCoreCheckpoint) requireClosedDatabaseWriters(ctx context.Context) error {
-	writers, err := p.postgres(ctx, "postgres", `SELECT count(*) FROM pg_stat_activity WHERE datname IN ('youeye','youeye_ui','pointer') AND pid <> pg_backend_pid()`)
-	if err != nil || strings.TrimSpace(string(writers)) != "0" {
-		return fmt.Errorf("platform database writers are not closed")
+	start := time.Now()
+	deadline := start.Add(coreWriterSettleWait)
+	waited := false
+	for {
+		count, err := p.databaseWriterCount(ctx)
+		if err == nil && count == 0 {
+			if waited {
+				coreCheckpointNotice(slog.LevelInfo, fmt.Sprintf("platform database sessions ended after %s", time.Since(start).Round(time.Second)))
+			}
+			return nil
+		}
+		if !time.Now().Before(deadline) || ctx.Err() != nil {
+			p.noticeOpenDatabaseWriters(ctx, count, err, time.Since(start))
+			return errCoreWritersOpen
+		}
+		if !waited {
+			if err != nil {
+				coreCheckpointNotice(slog.LevelInfo, "platform database sessions could not be read yet; waiting")
+			} else {
+				coreCheckpointNotice(slog.LevelInfo, fmt.Sprintf("waiting for %d platform database session(s) to end", count))
+			}
+			waited = true
+		}
+		timer := time.NewTimer(coreWriterSettlePoll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			p.noticeOpenDatabaseWriters(ctx, count, err, time.Since(start))
+			return errCoreWritersOpen
+		case <-timer.C:
+		}
 	}
-	return nil
+}
+
+func (p NativeCoreCheckpoint) databaseWriterCount(ctx context.Context) (int, error) {
+	raw, err := p.postgres(ctx, "postgres", `SELECT count(*) `+coreWriterSessions)
+	if err != nil {
+		return -1, err
+	}
+	count, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || count < 0 {
+		return -1, fmt.Errorf("platform database sessions are unreadable")
+	}
+	return count, nil
+}
+
+// noticeOpenDatabaseWriters names what is left, grouped by kind, application and role (each cut short), so the next
+// failure is diagnosed from the journal. A context already ended gets no further question.
+func (p NativeCoreCheckpoint) noticeOpenDatabaseWriters(ctx context.Context, count int, err error, waited time.Duration) {
+	after := waited.Round(time.Second).String()
+	if ctx.Err() != nil {
+		after += " (the wait was cancelled)"
+	}
+	if err != nil {
+		coreCheckpointNotice(slog.LevelWarn, "platform database sessions could not be read after "+after)
+		return
+	}
+	line := fmt.Sprintf("%d platform database session(s) still open after %s", count, after)
+	if ctx.Err() == nil {
+		raw, err := p.postgres(ctx, "postgres", `SELECT COALESCE(json_agg(json_build_array(backend_type, application_name, usename, datname, state)), '[]'::json) `+coreWriterSessions)
+		var rows [][]*string
+		if err == nil && json.Unmarshal(raw, &rows) == nil {
+			kinds := map[string]int{}
+			for _, row := range rows {
+				fields := []string{}
+				for _, field := range row {
+					value := "-"
+					if field != nil && *field != "" {
+						value = coreNoticeField(*field)
+					}
+					fields = append(fields, value)
+				}
+				kinds[strings.Join(fields, " ")]++
+			}
+			groups := make([]string, 0, len(kinds))
+			for kind := range kinds {
+				groups = append(groups, kind)
+			}
+			// The most frequent first, so the cut keeps what matters most.
+			sort.Slice(groups, func(i, j int) bool {
+				if kinds[groups[i]] != kinds[groups[j]] {
+					return kinds[groups[i]] > kinds[groups[j]]
+				}
+				return groups[i] < groups[j]
+			})
+			names := make([]string, 0, len(groups))
+			for _, kind := range groups {
+				names = append(names, fmt.Sprintf("%dx %s", kinds[kind], kind))
+			}
+			if len(names) > 10 {
+				names = append(names[:10], "…")
+			}
+			line += ": " + strings.Join(names, "; ") + " (kind application role database state)"
+		}
+	}
+	coreCheckpointNotice(slog.LevelWarn, line)
+}
+
+// coreNoticeField keeps a journal field short and on one line.
+func coreNoticeField(value string) string {
+	value = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == ' ' {
+			return '_'
+		}
+		return r
+	}, value)
+	if len([]rune(value)) > 40 {
+		value = string([]rune(value)[:40]) + "…"
+	}
+	return value
 }
 
 // Size/owner observation is safe while writers are live. It authorizes neither

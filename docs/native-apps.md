@@ -84,8 +84,11 @@ fails.
 
 - **Container.** One Incus system container `app-<id>` from `images:debian/12`, Node `<22|24>.x` from NodeSource,
   the app in `/opt/app` (`src/lib/infrastructure/lxd-deployer.ts`). A systemd unit named after the container runs
-  `/usr/bin/node /opt/app/server.js` with `EnvironmentFile=-/etc/app-<id>.env`; the CP writes that file from the
-  manifest's env and restarts the unit.
+  `/usr/bin/node --network-family-autoselection-attempt-timeout=2000 /opt/app/server.js` with
+  `EnvironmentFile=-/etc/app-<id>.env`; the CP writes that file from the manifest's env and restarts the unit. The
+  flag gives each address of a far host 2 s to connect instead of Node's 250 ms (as the UI and the CP do); it is on
+  the command line because the app's own `NODE_OPTIONS` in the environment file would replace one set in the unit.
+  A unit written before 0.6.22 gets the flag at the app's next update (`src/lib/infrastructure/node-unit.ts`).
 - **Network.** Like every app it has its own `yeapp<N>` network. At the network's gateway, Incus proxy devices
   ("doorways") lead to the UI (`:3001`, always), and to YouEye ID (`:3002`) and PostgreSQL (`:5432`) when the app
   uses them. The app has no host port: it is reached only through Caddy and the YouEye gate (`port:` is where Caddy
@@ -161,8 +164,17 @@ dashboard session, as without them; before 0.6.21 the bare headers opened every 
   The peer address is checked again once connected.
 - Redirects are never followed: a 3xx is passed back to the app only when its `Location` is on the same declared
   host and resolves to public addresses (else 403), and the app asks again through the same checks.
-- The app's headers are passed on except `Content-Length`, `X-UI-Bridge-Token` and `X-App-Slug`; the answer keeps
-  its `Content-Encoding` body as sent. A host that does not answer: 502; 60 s without data: the call is cut.
+- The app's headers are passed on except `Content-Length`, `X-UI-Bridge-Token`, `X-App-Slug` and `Accept-Encoding`:
+  the gateway asks the host for `gzip, deflate, br` itself and hands the app a plain body
+  (`ui/src/lib/internet/decoded-body.ts`): decoded as it streams (`gzip`/`x-gzip`, `deflate` zlib-wrapped or raw,
+  `br`, and a list of them), without `Content-Encoding` or `Content-Length`. Next.js drops `Content-Encoding` from
+  every route response, so an encoded body passed on as it came reached the app as bytes it could not read (0.6.21:
+  Wiki and Weather got no data). A request with `Range` asks for no encoding (a part of an encoded body cannot be
+  decoded). Another encoding, or a body that fails before its first decoded byte, answers 502 with a JSON `error`;
+  one that fails later ends the answer early, and one cut short at its end is passed on as far as it decodes (as
+  browsers do). HEAD, 204 and 304 pass without a body. A host that does not answer: 502; 60 s without data: the call
+  is cut. A connection with a managed transport (`/api/apps/v1/proxy/<app>/…` to an app behind Caddy) is decoded the
+  same way.
 
 There is no AI route on the gateway; an app that wants Pointer declares `ai:` like a Market app.
 
@@ -180,6 +192,23 @@ A native app is a YouEye ID OAuth client like any Market app (client `youeye-app
   before a revocation is refused; the user signs in again.
 - **Admins are members of the exact group `admin`** (`src/lib/auth/admin.ts`). Never match a substring
   (`includes("admin")` also matches `sysadmins-readonly`).
+- **Sign-out.** The callback keeps the token response's ID token in an httpOnly cookie `<APP_ID>-id-token` (path
+  `/api/auth/logout`, 30 days). `POST /api/auth/logout` clears the app's cookies and answers `{ok, redirect}`; the page
+  follows `redirect`: `<IDENTITY_URL>/application/o/<IDENTITY_CLIENT_ID>/end-session/` with
+  `post_logout_redirect_uri=https://<domain>/` (the dashboard, trailing slash included, exactly as the Market registers
+  it) and the kept ID token as `id_token_hint` when its `sid` is the session's and that session is still live
+  (`/identity/session/check`), so YouEye ID signs out without a confirmation page. When the YouEye ID session has
+  already ended (a sign-out elsewhere, or expiry), `redirect` is the dashboard itself, with nothing left to end.
+  End-session takes a valid hint for a session that has already ended as a finished sign-out (a 303 to the registered
+  `post_logout_redirect_uri`, or the dashboard); a hint for another person or another live session is `400
+  session_mismatch`, and older releases answered that for an ended session too. Ending the YouEye ID session signs the
+  person out of every app, because every app checks the session on each request; there is no shared logout cookie.
+- **Writes come from the app's own origin.** Every app on a box is same-site with every other, so SameSite cookies
+  alone would let another app's page post with the person's cookie. Canvas's middleware refuses a `POST`, `PUT`,
+  `PATCH` or `DELETE` before anything else (public routes included) with `403 {"error":"Cross-site request refused"}`
+  unless `Origin` is the app's own (`X-Forwarded-Proto` + `Host`); without `Origin`, `Sec-Fetch-Site` must be
+  `same-origin` or `none`, and a request with neither (a server call: back-channel logout, inter-app, the gateway)
+  passes (`src/lib/security/same-origin.ts`).
 
 ## Widgets and the dashboard
 
@@ -192,8 +221,13 @@ A native app is a YouEye ID OAuth client like any Market app (client `youeye-app
   `ui/src/components/embeds/unified-embed.tsx` (sandbox `allow-scripts allow-same-origin allow-forms`, 5 s load
   timeout).
 - **Protocol.** The embed page posts to its parent: `{type: "youeye:ready"}` once it paints,
-  `{type: "youeye:resize", height}` when its height changes, and `{type: "youeye:action", action, data?}`. The UI
-  accepts messages only from that iframe and from the app's own origin. Canvas has the helpers in
+  `{type: "youeye:resize", height}` when its height changes, `{type: "youeye:action", action, data?}`, and
+  `{type: "youeye:open", url}` for a link. The UI accepts messages only from that iframe and from the app's own
+  origin.
+- **Links.** The frame may not navigate the dashboard (no `allow-top-navigation`), so Canvas's embed layout turns a
+  plain left click on an `<a target="_top">` into `youeye:open` with the link's absolute URL, and the dashboard opens
+  it when it is on the app's own origin (anything else is ignored). A widget or card links to its app with
+  `target="_top"`. Canvas has the helpers in
   `src/lib/embed/` and working examples of all five kinds under `src/app/embed/`.
 - Embed routes must stay public in the app's middleware (Canvas: `publicRoutes: ["/embed/"]`), because the
   dashboard frames them.

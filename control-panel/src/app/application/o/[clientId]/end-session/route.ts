@@ -31,18 +31,23 @@ async function readEndSession(request: NextRequest, context: Context): Promise<E
   return { client, clientId, query, requestedRedirect };
 }
 
+/** A 303 to the client's checked post-logout redirect (with its `state`), else to `fallback`. */
+function finishedRedirect({ query, requestedRedirect }: EndSessionRequest, fallback: string) {
+  const redirect = new URL(requestedRedirect || fallback);
+  const state = query.get('state');
+  if (state && requestedRedirect) redirect.searchParams.set('state', state);
+  // 303: after the confirmation's POST the browser follows with a GET.
+  return NextResponse.redirect(redirect, 303);
+}
+
 /** End the current YouEye ID session (if any) and send the browser on. */
-async function endSession(request: NextRequest, { query, requestedRedirect }: EndSessionRequest, currentSessionId: string | null) {
+async function endSession(request: NextRequest, checked: EndSessionRequest, currentSessionId: string | null) {
   const config = await getIdentityConfig();
   if (currentSessionId) {
     await queueSessionLogout(currentSessionId);
     await revokeIdentitySession(currentSessionId);
   }
-  const redirect = new URL(requestedRedirect || config.externalUrl);
-  const state = query.get('state');
-  if (state && requestedRedirect) redirect.searchParams.set('state', state);
-  // 303: after the confirmation's POST the browser follows with a GET.
-  const response = NextResponse.redirect(redirect, 303);
+  const response = finishedRedirect(checked, config.externalUrl);
   response.cookies.set(SESSION_COOKIE, '', {
     domain: config.cookieDomain, path: '/', maxAge: 0,
     httpOnly: true, secure: secureCookieFor(request), sameSite: 'lax',
@@ -53,7 +58,9 @@ async function endSession(request: NextRequest, { query, requestedRedirect }: En
 /**
  * RP-initiated logout. With a valid `id_token_hint` for the current session (expired is fine) it signs out at once
  * (the client proved it holds that session's token). Without one, while someone is signed in, it asks first:
- * signing out on a bare GET let any page end the user's session with a link or an image.
+ * signing out on a bare GET let any page end the user's session with a link or an image. A valid hint when no session
+ * is left goes on to the redirect (a tab left open after signing out elsewhere); a hint for another person or another
+ * live session is refused.
  */
 export async function GET(request: NextRequest, context: Context) {
   const checked = await readEndSession(request, context);
@@ -72,7 +79,9 @@ export async function GET(request: NextRequest, context: Context) {
     return NextResponse.json({ error: 'session_mismatch' }, { status: 400 });
   }
   if (hinted && !currentSessionId) {
-    return NextResponse.json({ error: 'session_mismatch' }, { status: 400 });
+    // Nothing left to end: the person signed out elsewhere (another app, another tab) or the session expired. The
+    // sign-out the client asked for has already happened, so it finishes like one, without touching any cookie.
+    return finishedRedirect(checked, (await getIdentityConfig()).dashboardUrl);
   }
   // Ask only for a live session (`currentUser` is the verified one): a revoked or expired cookie has nothing to end.
   if (!hinted && currentUser && currentSessionId) {

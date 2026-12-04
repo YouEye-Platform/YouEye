@@ -1211,11 +1211,47 @@ test('an install whose data came back does not run setup/install.yaml; sso runs 
   assert.deepEqual(installSetupPlan({ setups: [] }, { ssoEnabled: true, dataCameBack: true }), []);
 });
 
+test('a restore with its own database dump leaves sso.yaml to the restore, after the dump is loaded', () => {
+  const { manifest } = firstAccountApp(true);
+  const plan = installSetupPlan(manifest, { ssoEnabled: true, dataCameBack: true, ssoAfterDatabase: true });
+  assert.deepEqual(plan.map(step => [step.file.name, step.run, step.afterDatabase ?? false]),
+    [['setup/install.yaml', false, false], ['setup/sso.yaml', false, true]]);
+  // Only data that came back can wait for its database: a first install always runs it.
+  assert.deepEqual(installSetupPlan(manifest, { ssoEnabled: true, dataCameBack: false, ssoAfterDatabase: true })
+    .map(step => [step.purpose, step.run]), [['install', true], ['sso', true]]);
+});
+
 test('the installer follows installSetupPlan: data that came back skips install, and a failing sso is reported', () => {
   const engine = readFileSync(path.join(root, 'src/lib/market/engine.ts'), 'utf8');
-  assert.match(engine, /installSetupPlan\(manifest, \{ ssoEnabled, dataCameBack: Boolean\(restoreOptions\) \}\)/);
-  assert.match(engine, /if \(!run\) \{\s*emit\(onEvent, step, totalSteps, 'skipped'/);
+  assert.match(engine, /installSetupPlan\(manifest, \{\s*ssoEnabled, dataCameBack: Boolean\(restoreOptions\), ssoAfterDatabase: restoreOptions\?\.ssoSetupAfterDatabase,\s*\}\)/);
+  assert.match(engine, /if \(!run\) \{\s*emit\(onEvent, step, totalSteps, 'skipped', afterDatabase\s*\? `\$\{file\.name\} runs after the database is restored`/);
   assert.match(engine, /if \(!mustSucceed\) \{[\s\S]{0,400}'warning'[\s\S]{0,200}continue;/);
   // No setup file runs outside the plan.
   assert.doesNotMatch(engine, /for \(const purpose of \['install', 'sso'\]/);
+});
+
+// ─── The GPU setup file ───────────────────────────────────
+
+test('the gpu file reads ${gpu.*}: the app is set for the GPU it uses (or none) and restarted', async () => {
+  const { gpuVariables } = await import('../src/lib/market/gpu');
+  const steps = [
+    { http: { method: 'GET', path: '/System/Configuration/encoding', save: { encoding: '$' } } },
+    { http: { method: 'POST', path: '/System/Configuration/encoding', body_from: 'encoding',
+      set: { HardwareAccelerationType: '${gpu.vendor}', VaapiDevice: '${gpu.render}', Enabled: '${gpu.on}' } } },
+    { restart: 'main' },
+  ];
+  const respond: Responder = (call) => call.method === 'GET' ? { body: { HardwareAccelerationType: 'none', EncoderAppPath: '/usr/lib/ffmpeg' } } : undefined;
+  for (const [vendor, expected] of [['intel', { HardwareAccelerationType: 'intel', VaapiDevice: '/dev/dri/renderD128', Enabled: 'true' }],
+    [null, { HardwareAccelerationType: 'none', VaapiDevice: '/dev/dri/renderD128', Enabled: 'false' }]] as const) {
+    const { fake, ran } = await run(steps, respond, {
+      for: 'gpu', context: { variables: { ...VARIABLES, gpu: gpuVariables(vendor) } },
+    });
+    assert.equal(ran, true);
+    const post = fake.http.find((call) => call.method === 'POST')!;
+    assert.deepEqual(JSON.parse(post.body!), { EncoderAppPath: '/usr/lib/ffmpeg', ...expected });
+    assert.deepEqual(fake.restarts, ['app-demo-main']);
+  }
+  // Another purpose does not run it.
+  const fake = fakeTransport(respond);
+  assert.equal(await runSetup(manifestWith(steps, { for: 'gpu' }), 'sso', context(fake)), false);
 });

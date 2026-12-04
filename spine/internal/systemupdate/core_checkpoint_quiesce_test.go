@@ -113,8 +113,10 @@ func TestNativeCoreQuiesceRetainsIntentAndReconcilesWithoutRestartingWriters(t *
 	if err := m.saveCore(&j); err != nil {
 		t.Fatal(err)
 	}
+	// An update with no host part leaves Caddy and Pi-hole running: only the Control Panel and the UI stop here
+	// (app-notes, with no databaseMode, is fenced but was stopped already).
 	record, err := p.Quiesce(context.Background(), j)
-	if err != nil || record.Phase != "quiesced" || stops != 4 || holds != 2 {
+	if err != nil || record.Phase != "quiesced" || stops != 2 || holds != 2 {
 		t.Fatal(record.Phase, stops, holds, err)
 	}
 	for _, c := range record.Inventory.Containers {
@@ -123,7 +125,7 @@ func TestNativeCoreQuiesceRetainsIntentAndReconcilesWithoutRestartingWriters(t *
 		}
 	}
 	again, err := p.Quiesce(context.Background(), j)
-	if err != nil || again.Phase != "quiesced" || stops != 4 || holds != 2 {
+	if err != nil || again.Phase != "quiesced" || stops != 2 || holds != 2 {
 		t.Fatal("quiesce replay restarted/re-stopped writers", stops, holds, err)
 	}
 	before := effects
@@ -146,5 +148,420 @@ func TestCoreIngressRefusesForeignMaintenanceTable(t *testing.T) {
 	}}
 	if err := p.CloseIngress(context.Background(), CoreCheckpointInventory{RequestID: "request", ManifestSHA256: strings.Repeat("a", 64), Bridge: "incusbr0", IngressPorts: []uint16{80}}); err == nil {
 		t.Fatal("adopted foreign table")
+	}
+}
+
+// keptBox is a fake appliance for the checkpoint of an update with no host part: the platform containers, Pointer,
+// and apps of each databaseMode. It records every effect per container.
+type keptRow struct {
+	Name            string                       `json:"name"`
+	Status          string                       `json:"status"`
+	Config          map[string]string            `json:"config"`
+	ExpandedDevices map[string]map[string]string `json:"expanded_devices"`
+	Devices         map[string]map[string]string `json:"devices"`
+}
+
+type keptBox struct {
+	t       *testing.T
+	data    string
+	rows    map[string]*keptRow
+	stops   map[string]int
+	starts  map[string]int
+	configs map[string]int
+	holds   map[string]int
+	zfs     map[string]string // snapshot name -> guid and owner
+	zholds  map[string]bool
+}
+
+// keptApps: app id -> install.json fields beside appId/containers, and its containers.
+var keptApps = []struct {
+	id         string
+	fields     string
+	containers []string
+	running    bool
+	kept       bool
+}{
+	{"notes", `"databaseMode":"none"`, []string{"app-notes"}, true, true},
+	{"photos", `"databaseMode":"own"`, []string{"app-photos", "app-photos-db"}, true, true},
+	{"paused", `"databaseMode":"none"`, []string{"app-paused"}, false, true},
+	{"memos", `"databaseMode":"shared","databaseName":"memos","databaseUser":"memos"`, []string{"app-memos"}, true, false},
+	{"legacy", ``, []string{"app-legacy"}, true, false},
+	{"leftover", `"databaseMode":"none","databaseName":"leftover"`, []string{"app-leftover"}, true, false},
+	{"runner", `"databaseMode":"none","execSidecars":["worker"]`, []string{"app-runner", "app-runner-worker"}, true, false},
+}
+
+// keptExpectation: which containers an update with no host part keeps (true) and fences (false).
+func keptExpectation() map[string]bool {
+	want := map[string]bool{"youeye-control": false, "youeye-ui": false, "youeye-postgres": false, "youeye-pointer": false, "youeye-caddy": true, "youeye-pihole": true}
+	for _, app := range keptApps {
+		for _, c := range app.containers {
+			want[c] = app.kept
+		}
+	}
+	return want
+}
+
+func newKeptBox(t *testing.T) *keptBox {
+	t.Helper()
+	b := &keptBox{t: t, data: t.TempDir(), rows: map[string]*keptRow{}, stops: map[string]int{}, starts: map[string]int{}, configs: map[string]int{}, holds: map[string]int{}, zfs: map[string]string{}, zholds: map[string]bool{}}
+	if err := os.MkdirAll(filepath.Join(b.data, "control"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	add := func(name string, running bool, autostart string) {
+		status := "Stopped"
+		if running {
+			status = "Running"
+		}
+		row := &keptRow{Name: name, Status: status, Config: map[string]string{"volatile.uuid": "fixture-" + name}, ExpandedDevices: map[string]map[string]string{"root": {"type": "disk", "path": "/", "pool": "default"}}}
+		if autostart != "" {
+			row.Config["boot.autostart"] = autostart
+		}
+		if name == "youeye-pihole" {
+			row.Devices = map[string]map[string]string{"proxy0": {"type": "proxy", "listen": "tcp:192.0.2.10:53", "connect": "tcp:127.0.0.1:53"}, "proxy1": {"type": "proxy", "listen": "udp:192.0.2.10:53", "connect": "udp:127.0.0.1:53"}}
+		}
+		b.rows[name] = row
+	}
+	for _, name := range []string{"youeye-control", "youeye-ui", "youeye-postgres", "youeye-caddy", "youeye-pointer"} {
+		add(name, true, "true")
+	}
+	add("youeye-pihole", true, "false") // Spine starts Pi-hole itself at boot
+	for _, app := range keptApps {
+		containers := []string{}
+		for _, c := range app.containers {
+			containers = append(containers, `{"containerName":"`+c+`"}`)
+			autostart := "true"
+			if !app.running {
+				autostart = "false"
+			}
+			add(c, app.running, autostart)
+		}
+		fields := app.fields
+		if fields != "" {
+			fields += ","
+		}
+		meta := `{"appId":"` + app.id + `",` + fields + `"containers":[` + strings.Join(containers, ",") + `]}`
+		if err := atomicWrite(filepath.Join(b.data, "app-"+app.id, "install.json"), []byte(meta), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return b
+}
+
+// boot is a power cut: every container stops, then Incus starts those whose boot.autostart is true.
+func (b *keptBox) boot() {
+	for _, r := range b.rows {
+		r.Status = "Stopped"
+		if r.Config["boot.autostart"] == "true" {
+			r.Status = "Running"
+		}
+	}
+}
+
+func (b *keptBox) checkpoint(m CoreManager, j CoreJournal) NativeCoreCheckpoint {
+	return NativeCoreCheckpoint{Root: m.Root, DataRoot: b.data, StatePath: filepath.Join(b.data, "state.json"), Bridge: "incusbr0", IngressPorts: []uint16{80, 443, 3000, 3001}, MachineObservation: func() (CoreMachineIdentity, error) { return j.Previous.Machine, nil }, Capture: b.capture}
+}
+
+func (b *keptBox) capture(_ context.Context, program string, args ...string) ([]byte, error) {
+	t := b.t
+	switch program {
+	case "nft":
+		if args[0] == "--json" {
+			return []byte(`{"nftables":[]}`), nil
+		}
+		return nil, nil
+	case "zfs":
+		switch args[0] {
+		case "list":
+			if strings.Contains(strings.Join(args, " "), "snapshot") {
+				lines := []string{}
+				for name, guid := range b.zfs {
+					lines = append(lines, name+"\t"+guid)
+				}
+				return []byte(strings.Join(lines, "\n")), nil
+			}
+			return []byte("pool/data\t" + b.data), nil
+		case "snapshot":
+			b.zfs[args[len(args)-1]] = fmt.Sprint(len(b.zfs)+1) + "\t" + strings.TrimPrefix(args[2], "org.youeye:core-request=")
+			return nil, nil
+		case "holds":
+			if b.zholds[args[2]] {
+				parts := strings.SplitN(args[2], "@", 2)
+				return []byte(args[2] + "\t" + parts[1] + "\tnow"), nil
+			}
+			return nil, nil
+		case "hold":
+			b.zholds[args[2]] = true
+			return nil, nil
+		}
+	case "incus":
+		switch args[0] {
+		case "list":
+			list := []*keptRow{}
+			for _, r := range b.rows {
+				list = append(list, r)
+			}
+			return json.Marshal(list)
+		case "query":
+			if args[1] == "/1.0/operations?recursion=1" {
+				return []byte(coreProviderResponse(`{}`)), nil
+			}
+			return json.Marshal(b.rows[strings.TrimPrefix(args[1], "/1.0/instances/")])
+		case "config":
+			name := args[2]
+			b.configs[name]++
+			if args[1] == "set" {
+				b.rows[name].Config[args[3]] = args[4]
+			} else {
+				delete(b.rows[name].Config, args[3])
+			}
+			return nil, nil
+		case "stop":
+			if b.rows[args[1]].Status != "Running" {
+				t.Fatal("stopped a stopped container", args[1])
+			}
+			b.stops[args[1]]++
+			b.rows[args[1]].Status = "Stopped"
+			return nil, nil
+		case "start":
+			b.starts[args[1]]++
+			b.rows[args[1]].Status = "Running"
+			return nil, nil
+		case "exec":
+			if b.rows[args[1]].Status != "Running" {
+				t.Fatal("executed code in a stopped container", args[1])
+			}
+			if args[1] != "youeye-postgres" {
+				if strings.Contains(strings.Join(args, " "), "core-update-hold.json") {
+					b.holds[args[1]]++
+				}
+				return nil, nil
+			}
+			query := args[len(args)-1]
+			if strings.Contains(query, "pg_stat_activity") {
+				return []byte("0"), nil
+			}
+			if strings.Contains(query, "pg_database_size") {
+				return []byte(`[{"name":"youeye","owner":"youeye","size_bytes":1000},{"name":"youeye_ui","owner":"youeye","size_bytes":1000}]`), nil
+			}
+			if strings.Contains(query, "FROM pg_tables") {
+				return []byte(`[]`), nil
+			}
+			return []byte("unchanged security fixture"), nil
+		}
+	}
+	return nil, fmt.Errorf("unexpected native fixture command %s %v", program, args)
+}
+
+// keptJournal prepares an update of the given kind with its checkpoint step started.
+func keptJournal(t *testing.T, kind string) (CoreManager, CoreJournal) {
+	t.Helper()
+	m, _, target := coreJournalFixture(t)
+	for i := range target.Members {
+		if (kind == "spine" && target.Members[i].Role == "spine") || (kind == "host" && target.Members[i].Role == "system-root") {
+			target.Members[i].Artifact.SHA256 = strings.Repeat("f", 64)
+		}
+	}
+	j := prepareCoreFixture(t, m, target)
+	if j.RestartRequired != (kind == "host") || j.SpineChanged != (kind == "spine") {
+		t.Fatal("fixture update kind", kind, j.RestartRequired, j.SpineChanged)
+	}
+	j.Phase, j.ActivationRequested = "applying", kind == "host"
+	for i := range j.Steps {
+		if j.Steps[i].Name == "checkpoint" {
+			j.Steps[i].State = "started"
+			break
+		}
+		j.Steps[i].State, j.Steps[i].Evidence = "succeeded", "fixture"
+	}
+	if err := m.saveCore(&j); err != nil {
+		t.Fatal(err)
+	}
+	return m, j
+}
+
+// assertKept checks the box after writer closure: kept containers untouched, fenced ones held and stopped.
+func (b *keptBox) assertKept(t *testing.T, record NativeCoreCheckpointRecord, keepAny bool) {
+	t.Helper()
+	want := keptExpectation()
+	if len(record.Inventory.Containers) != len(want) {
+		t.Fatal("inventory size", len(record.Inventory.Containers))
+	}
+	for _, c := range record.Inventory.Containers {
+		kept := want[c.Name] && keepAny
+		row := b.rows[c.Name]
+		if c.Kept != kept {
+			t.Fatalf("%s: kept=%v, want %v", c.Name, c.Kept, kept)
+		}
+		switch {
+		case c.Name == "youeye-postgres":
+			if row.Status != "Running" || b.configs[c.Name] != 0 {
+				t.Fatal("shared PostgreSQL was touched")
+			}
+		case kept:
+			original := "true"
+			if c.Name == "youeye-pihole" || c.Name == "app-paused" {
+				original = "false"
+			}
+			if b.configs[c.Name] != 0 || b.stops[c.Name] != 0 || b.holds[c.Name] != 0 || row.Config["user.youeye.core-request"] != "" || row.Config["boot.autostart"] != original {
+				t.Fatalf("%s: kept container was touched: configs=%d stops=%d %v", c.Name, b.configs[c.Name], b.stops[c.Name], row.Config)
+			}
+			if (row.Status == "Running") != (c.Name != "app-paused") {
+				t.Fatalf("%s: kept container power changed: %s", c.Name, row.Status)
+			}
+		default:
+			if row.Status != "Stopped" || row.Config["user.youeye.core-request"] != record.Inventory.RequestID || row.Config["boot.autostart"] != "false" {
+				t.Fatalf("%s: fenced container not held: %s %v", c.Name, row.Status, row.Config)
+			}
+			if c.Running && b.stops[c.Name] != 1 {
+				t.Fatalf("%s: stops=%d", c.Name, b.stops[c.Name])
+			}
+		}
+	}
+}
+
+func TestCoreQuiesceKeepsAppsCaddyAndPiholeRunningWithoutAHostPart(t *testing.T) {
+	for _, kind := range []string{"service", "spine", "host"} {
+		t.Run(kind, func(t *testing.T) {
+			m, j := keptJournal(t, kind)
+			b := newKeptBox(t)
+			if err := (CoreLifecycleBarrier{Root: filepath.Join(b.data, "state", "app-updates")}).Begin(j); err != nil {
+				t.Fatal(err)
+			}
+			p := b.checkpoint(m, j)
+			record, err := p.Quiesce(context.Background(), j)
+			if err != nil || record.Phase != "quiesced" {
+				t.Fatal(record.Phase, err)
+			}
+			b.assertKept(t, record, kind != "host")
+			if b.holds["youeye-control"] != 1 || b.holds["youeye-ui"] != 1 {
+				t.Fatal("core service holds", b.holds)
+			}
+			// The record freezes the decision: the retained file names exactly the kept containers.
+			raw, err := os.ReadFile(p.recordPath(j.RequestID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kept := strings.Count(string(raw), `"kept":true`); (kind == "host") != (kept == 0) || (kind != "host" && kept != 6) {
+				t.Fatal("kept containers in the record", kept)
+			}
+			// A replay changes nothing.
+			again, err := p.Quiesce(context.Background(), j)
+			if err != nil || again.Phase != "quiesced" {
+				t.Fatal(err)
+			}
+			b.assertKept(t, again, kind != "host")
+		})
+	}
+}
+
+// A power cut after writer closure: the kept apps and Caddy come back by their own autostart, Pi-hole (Spine starts
+// it) and the fenced containers stay stopped. The resumed checkpoint accepts the kept ones running and never touches
+// them; a fenced container that runs again is refused as before.
+func TestCoreResumedCheckpointAcceptsKeptContainersRunningAfterABoot(t *testing.T) {
+	m, j := keptJournal(t, "service")
+	b := newKeptBox(t)
+	if err := (CoreLifecycleBarrier{Root: filepath.Join(b.data, "state", "app-updates")}).Begin(j); err != nil {
+		t.Fatal(err)
+	}
+	p := b.checkpoint(m, j)
+	record, err := p.Quiesce(context.Background(), j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.boot()
+	for name, kept := range keptExpectation() {
+		running := b.rows[name].Status == "Running"
+		if want := (kept && name != "youeye-pihole" && name != "app-paused") || name == "youeye-postgres"; running != want {
+			t.Fatalf("%s after boot: running=%v", name, running)
+		}
+	}
+	b.rows["youeye-pihole"].Status = "Running" // Spine's host-IP check, or not: both are accepted
+	record, err = p.Quiesce(context.Background(), j)
+	if err != nil || record.Phase != "quiesced" {
+		t.Fatal("resumed quiesce refused kept containers running", err)
+	}
+	for name, kept := range keptExpectation() {
+		if kept && (b.stops[name] != 0 || b.configs[name] != 0) {
+			t.Fatal("resumed quiesce touched a kept container", name)
+		}
+	}
+	record.Phase = "roots-captured"
+	if err = p.saveRecord(record); err != nil {
+		t.Fatal(err)
+	}
+	record, err = p.CaptureFiles(context.Background(), j)
+	if err != nil || record.Phase != "files-captured" {
+		t.Fatal("file capture refused kept containers running", err)
+	}
+	b.rows["app-notes"].Status = "Stopped" // a kept app may stop by itself
+	if err = p.verifyContainerIdentities(context.Background(), record.Inventory, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{"Stopping", "Error", "Frozen"} { // or be caught on its way, or fail by itself
+		b.rows["app-photos-db"].Status = state
+		if err = p.verifyContainerIdentities(context.Background(), record.Inventory, true); err != nil {
+			t.Fatal("a kept container in state", state, err)
+		}
+		b.rows["youeye-pointer"].Status = state // a fenced one may not
+		if err = p.verifyContainerIdentities(context.Background(), record.Inventory, true); err == nil {
+			t.Fatal("accepted a fenced container in state", state)
+		}
+		b.rows["youeye-pointer"].Status = "Stopped"
+	}
+	b.rows["app-photos-db"].Status = "Running"
+	b.rows["app-memos"].Status = "Running" // a fenced one may not run
+	if err = p.verifyContainerIdentities(context.Background(), record.Inventory, true); err == nil {
+		t.Fatal("accepted a fenced app running during the checkpoint")
+	}
+	b.rows["app-memos"].Status = "Stopped"
+	b.rows["app-notes"].Config["user.youeye.core-request"] = j.RequestID // a kept container never carries the hold
+	if err = p.verifyContainerIdentities(context.Background(), record.Inventory, false); err == nil {
+		t.Fatal("accepted a hold on a kept container")
+	}
+	delete(b.rows["app-notes"].Config, "user.youeye.core-request")
+	b.rows["app-photos"].Config["volatile.uuid"] = "replaced" // identity still counts
+	if err = p.verifyContainerIdentities(context.Background(), record.Inventory, false); err == nil {
+		t.Fatal("accepted a replaced kept container")
+	}
+}
+
+// keptFenced freezes the box's inventory for j and closes its writers, as the checkpoint does. legacy strips `kept`
+// first: a record an earlier Spine wrote, which fences every container.
+func (b *keptBox) keptFenced(t *testing.T, p NativeCoreCheckpoint, j CoreJournal, legacy bool) NativeCoreCheckpointRecord {
+	t.Helper()
+	ctx := context.Background()
+	inventory, err := p.Inspect(ctx, j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy {
+		for i := range inventory.Containers {
+			inventory.Containers[i].Kept = false
+		}
+	}
+	record := NativeCoreCheckpointRecord{Schema: "youeye.core-checkpoint.v1", Inventory: inventory, Phase: "prepared"}
+	if err = p.saveRecord(record); err != nil {
+		t.Fatal(err)
+	}
+	if legacy {
+		raw, _ := os.ReadFile(p.recordPath(j.RequestID))
+		if strings.Contains(string(raw), `"kept"`) {
+			t.Fatal("a record without kept containers names the field")
+		}
+	}
+	if err = p.closeCheckpointWriters(ctx, j, inventory); err != nil {
+		t.Fatal(err)
+	}
+	return record
+}
+
+// keptSteps marks every step before name succeeded and name started.
+func keptSteps(steps []CoreStep, name string) {
+	for i := range steps {
+		steps[i].State, steps[i].Evidence = "succeeded", "fixture"
+		if steps[i].Name == name {
+			steps[i].State, steps[i].Evidence = "started", ""
+			return
+		}
 	}
 }

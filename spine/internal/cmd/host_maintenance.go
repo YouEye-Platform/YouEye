@@ -27,6 +27,7 @@ const (
 const stageTreeSweepDelay = 15 * time.Minute
 
 func startHostMaintenance() {
+	startDiskCare() // hourly: scrub and TRIM at night, the disks' health (disk_care.go)
 	go func() {
 		for first := true; ; first = false {
 			runHostMaintenance()
@@ -61,8 +62,8 @@ func runHostMaintenance() {
 		util.LogSuccess(fmt.Sprintf("Removed %d old Incus exec output files", removed))
 	}
 	// Last: it may wait for Incus, which can still be starting when the API service comes up.
-	if err := disableIncusImageRefresh(incusConfig, incusImageRefreshAttempts, incusImageRefreshWait); err != nil {
-		util.LogError("Incus cached-image refresh not disabled: " + err.Error())
+	if err := settleIncusImageKeys(incusConfig, incusImageKeysAttempts, incusImageKeysWait); err != nil {
+		util.LogError("Incus cached-image refresh and expiry not disabled: " + err.Error())
 	}
 	sweepFinishedCoreStageTrees()
 	runLogRetention()
@@ -110,10 +111,22 @@ func removeFinishedCoreStageTrees() []string {
 	return runtime.Services.RemoveFinishedStageTrees(context.Background())
 }
 
+// incusImageKeys are the Incus server keys Spine keeps at 0, with what the change does, for the journal.
+//   - images.auto_update_interval: App and system images are pinned by digest and the Debian base is a local image
+//     that never refreshes, so the periodic refresh (default every 6 hours, one registry request per cached image)
+//     can only waste requests.
+//   - images.remote_cache_expiry: Incus deletes a cached image (an app's OCI image pulled at install) that no new
+//     instance used for that many days (default 10), even while a running container was made from it: a reinstall
+//     or a rollback then downloads it again. At 0 Incus never expires them; the Control Panel's image pruning removes
+//     the ones nothing uses.
+var incusImageKeys = []struct{ key, done string }{
+	{"images.auto_update_interval", "Incus cached-image refresh disabled (images are pinned by digest)"},
+	{"images.remote_cache_expiry", "Incus cached-image expiry disabled (unused images are pruned by YouEye)"},
+}
+
 const (
-	incusImageRefreshKey      = "images.auto_update_interval"
-	incusImageRefreshAttempts = 10
-	incusImageRefreshWait     = 30 * time.Second
+	incusImageKeysAttempts = 10
+	incusImageKeysWait     = 30 * time.Second
 )
 
 func incusConfig(args ...string) (string, error) {
@@ -121,24 +134,38 @@ func incusConfig(args ...string) (string, error) {
 	return string(out), err
 }
 
-// disableIncusImageRefresh sets images.auto_update_interval to 0 on a box installed before the preseed carried it.
-// App and system images are pinned by digest and the Debian base is a local image that never refreshes, so the
-// periodic refresh (default every 6 hours, one registry request per cached image) can only waste requests.
-func disableIncusImageRefresh(config func(args ...string) (string, error), attempts int, wait time.Duration) error {
+// settleIncusImageKeys sets each of incusImageKeys to 0 on a box installed before the preseed carried it, and on a
+// box where it was changed since. A key already at 0 is only read. Incus can still be starting: each attempt goes on
+// with the keys not yet settled, up to attempts, wait apart.
+func settleIncusImageKeys(config func(args ...string) (string, error), attempts int, wait time.Duration) error {
+	settled := make([]bool, len(incusImageKeys))
 	var err error
 	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			time.Sleep(wait)
 		}
-		var current string
-		if current, err = config("get", incusImageRefreshKey); err != nil {
-			continue // Incus not ready yet
+		err = nil
+		for i, image := range incusImageKeys {
+			if settled[i] {
+				continue
+			}
+			current, getErr := config("get", image.key)
+			if getErr != nil {
+				err = getErr // Incus not ready yet
+				continue
+			}
+			if strings.TrimSpace(current) == "0" {
+				settled[i] = true
+				continue
+			}
+			if _, setErr := config("set", image.key, "0"); setErr != nil {
+				err = setErr
+				continue
+			}
+			settled[i] = true
+			util.LogSuccess(image.done)
 		}
-		if strings.TrimSpace(current) == "0" {
-			return nil
-		}
-		if _, err = config("set", incusImageRefreshKey, "0"); err == nil {
-			util.LogSuccess("Incus cached-image refresh disabled (images are pinned by digest)")
+		if err == nil {
 			return nil
 		}
 	}

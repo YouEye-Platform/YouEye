@@ -194,6 +194,11 @@ function restoreRoute(directory: string, moments: {
       importBackupSet: async () => { await moments.importSet?.(); return { backup_path: '/nowhere/backup-1' }; },
     } },
     '@/lib/market/install-tracker': { logOperationFailure() {} },
+    '@/lib/market/metadata': { listInstalledApps: async () => [] },
+    '@/lib/backup/shared-restore': {
+      parseSharedFolderSelection: () => [], restorableSharedFolders: () => [], prepareSharedFolderCopies: async () => [],
+      restoreSharedFolders: async () => {}, discardSharedFolderCopies: async () => {},
+    },
   });
 }
 

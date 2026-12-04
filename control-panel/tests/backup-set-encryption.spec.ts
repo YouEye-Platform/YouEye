@@ -34,11 +34,11 @@ async function fixture(t: test.TestContext, appEncryption: unknown, spineClient:
     '@/lib/market/metadata': { listInstalledApps: async () => [{ appId: 'memos' }] },
     './app-backup': { backupApp: async () => appEncryption },
     './core-backup': { backupCore: async () => encryption },
-    '@/lib/spine/client': { spineClient, SpineAPIError: class extends Error {}, SpineTransportError },
+    '@/lib/spine/client': { spineClient: { getBackupConfig: async () => ({ enabled: false }), ...spineClient }, SpineAPIError: class extends Error {}, SpineTransportError },
     './workspace': { BACKUP_ROOT: root },
     './compatibility': { readCurrentBackupSourceIdentity: async () => ({ schema: 'youeye.backup.source.v1' }) },
     '@/lib/market/update-executor-lock': { AppUpdateExecutorLock: { acquire: () => ({ release() {} }) } },
-    '@/lib/market/update-admission': { isAppUpdateReserved: () => false },
+    '@/lib/market/update-admission': { isAppUpdateReserved: () => false, isAppUpdateRunning: () => false },
   });
   return { backup, root };
 }
@@ -181,13 +181,13 @@ test('a set whose store found no Spine socket, or got no answer in time, is kept
       './app-backup': { backupApp: async () => encryption },
       './core-backup': { backupCore: async () => encryption },
       '@/lib/spine/client': {
-        spineClient: { storeBackupSet: (request: never) => spine.storeBackupSet(request) },
+        spineClient: { getBackupConfig: async () => ({ enabled: false }), storeBackupSet: (request: never) => spine.storeBackupSet(request) },
         SpineAPIError: client.SpineAPIError, SpineTransportError: client.SpineTransportError,
       },
       './workspace': { BACKUP_ROOT: root },
       './compatibility': { readCurrentBackupSourceIdentity: async () => ({ schema: 'youeye.backup.source.v1' }) },
       '@/lib/market/update-executor-lock': { AppUpdateExecutorLock: { acquire: () => ({ release() {} }) } },
-      '@/lib/market/update-admission': { isAppUpdateReserved: () => false },
+      '@/lib/market/update-admission': { isAppUpdateReserved: () => false, isAppUpdateRunning: () => false },
     });
     await assert.rejects(backup.createPlatformBackup({ passphrase: 'a recovery key of length', mediaId: 'drive-1' }, () => {}), message);
     const left = (await readdir(path.join(root, 'sets'))).sort();
@@ -222,11 +222,11 @@ test('a set of fewer apps does not supersede a set whose store never finished', 
     '@/lib/market/metadata': { listInstalledApps: async () => installed.map(appId => ({ appId })) },
     './app-backup': { backupApp: async () => encryption },
     './core-backup': { backupCore: async () => encryption },
-    '@/lib/spine/client': { spineClient: { async storeBackupSet() {} }, SpineAPIError: class extends Error {}, SpineTransportError },
+    '@/lib/spine/client': { spineClient: { getBackupConfig: async () => ({ enabled: false }), async storeBackupSet() {} }, SpineAPIError: class extends Error {}, SpineTransportError },
     './workspace': { BACKUP_ROOT: root },
     './compatibility': { readCurrentBackupSourceIdentity: async () => ({ schema: 'youeye.backup.source.v1' }) },
     '@/lib/market/update-executor-lock': { AppUpdateExecutorLock: { acquire: () => ({ release() {} }) } },
-    '@/lib/market/update-admission': { isAppUpdateReserved: (appId: string) => appId === 'photos' },
+    '@/lib/market/update-admission': { isAppUpdateReserved: (appId: string) => appId === 'photos', isAppUpdateRunning: () => false },
   });
   const sets = path.join(root, 'sets');
   const { mkdir, writeFile } = await import('node:fs/promises');
@@ -277,11 +277,11 @@ test('a kept set whose record cannot be read neither goes nor supersedes another
     '@/lib/market/metadata': { listInstalledApps: async () => [{ appId: 'memos' }] },
     './app-backup': { backupApp: async () => encryption },
     './core-backup': { backupCore: async () => encryption },
-    '@/lib/spine/client': { spineClient: { async storeBackupSet() { throw new Error('the drive is not attached'); } }, SpineAPIError: class extends Error {}, SpineTransportError },
+    '@/lib/spine/client': { spineClient: { getBackupConfig: async () => ({ enabled: false }), async storeBackupSet() { throw new Error('the drive is not attached'); } }, SpineAPIError: class extends Error {}, SpineTransportError },
     './workspace': { BACKUP_ROOT: root },
     './compatibility': { readCurrentBackupSourceIdentity: async () => ({ schema: 'youeye.backup.source.v1' }) },
     '@/lib/market/update-executor-lock': { AppUpdateExecutorLock: { acquire: () => ({ release() {} }) } },
-    '@/lib/market/update-admission': { isAppUpdateReserved: () => false },
+    '@/lib/market/update-admission': { isAppUpdateReserved: () => false, isAppUpdateRunning: () => false },
   });
   const sets = path.join(root, 'sets');
   const coreOnly = 'backup-20261121T010201Z-00001111';

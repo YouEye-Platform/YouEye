@@ -38,6 +38,7 @@ Under `youeye-report/` in the archive:
 | `apps/apps.json` | installed apps, their install records and the latest install operations (failed ones are kept 14 days) |
 | `incus/instances.json`, `incus/incus.txt` | each container's state and a short list of its config keys (no environment, no devices) |
 | `storage/storage.txt` | `zpool status/list`, `zfs list`, State and Data use |
+| `storage/disk-health.json` | `youeye storage health --json`: the pool's state, its last scrub and TRIM, each disk's health readings (serial numbers removed) |
 | `network/network.json`, `network/network.txt` | the saved host network, the site settings that matter (no secrets), the YouEye Names state (no keys), a TLS probe of the box's own address; addresses and routes |
 | `logs/*-warnings.txt`, `logs/*-recent.txt` | the last 7 days at warning and above (at most the newest 40,000 lines), and the last 500 lines, for Spine and its units (`youeye`, `youeye-first-deploy`, `youeye-core-update`, …), the Control Panel and YouEye ID, and the dashboard UI |
 | `logs/system-warnings.txt`, `logs/platform-consoles.txt` | the rest of the host's warnings; the end of Caddy's and PostgreSQL's consoles |

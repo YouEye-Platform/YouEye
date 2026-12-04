@@ -6,39 +6,34 @@ import Link from 'next/link';
 import { AlertCircle, Download, Loader2, Search, Store, X } from 'lucide-react';
 import type { MarketApp, AppStatusInfo, MarketCategory, MarketCuration, MarketBundle } from '@/lib/market/types';
 import { Button } from '@/components/ui/button';
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { AppCard, MarketIcon, categoryLookup, lucideByName } from '@/components/market/market-parts';
-import { bundleProblems, type BundleProblem } from '@/components/market/bundle-outcome';
 import { byPopularity } from '@/lib/market/popularity-view';
+import { BundleAdoption, BundleProblems, useBundleInstall } from '@/components/market/bundle-install';
+import { RowApp, ScrollRow, TrendingCard } from '@/components/market/market-rows';
+import { categoryParts, rowLines, trendingApps } from '@/lib/market/home-order';
 
 /**
  * The Market: finding and installing apps. What an installed app does on this server (its health, updates, access
  * and data) is on its page in Settings → Apps; the Market only says it is installed and opens it.
  *
- * Home: every app is shown at work (its first screenshot). The catalog's picks lead (the apps built for YouEye and
- * its collections, the first one large), then bundles, then one shelf per category; a category chip or a search
- * shows a full grid. Search and the category are in the address (?q=, ?category=), so they survive back and reload.
+ * Home: Trending leads (the apps rising fastest by the market's popularity, each at work in its first screenshot),
+ * then the categories, each its own trending apps as big cards and the rest of its apps as icons in rows that scroll
+ * sideways (by popularity, by name without it). The apps built for YouEye, the bundles and the catalog's collections
+ * come after the first categories (`BUILT_FOR_AFTER`). A category's "See all", a chip or a search shows a full grid.
+ * Search and the category are in the address (?q=, ?category=), so they survive back and reload.
  */
+
+/** How many categories come before the apps built for YouEye: lower on the home, not at its top. */
+const BUILT_FOR_AFTER = 2;
+
 export default function MarketPage() {
   const translateInterface = useInterfaceTranslations("interface");
   const market = useInterfaceTranslations("marketStore");
-  const common = useInterfaceTranslations("common");
 
   const [apps, setApps] = useState<MarketApp[]>([]);
   const [categoryDefs, setCategoryDefs] = useState<MarketCategory[]>([]);
   const [curation, setCuration] = useState<MarketCuration | null>(null);
   const [bundles, setBundles] = useState<MarketBundle[]>([]);
-  const [installingBundle, setInstallingBundle] = useState<string | null>(null);
-  const [bundleMsg, setBundleMsg] = useState<string>('');
-  // What the last bundle install left undone (a member, a connection, a connection whose setup failed): kept
-  // beside that bundle until the next install, never replaced by "Done — wired and ready."
-  const [bundleOutcome, setBundleOutcome] = useState<{ bundleId: string; problems: BundleProblem[] } | null>(null);
-  // A bundle whose members kept data from an earlier install: the single install's adoption question, per member,
-  // answered before the bundle installs.
-  const [bundleAdoption, setBundleAdoption] = useState<{
-    bundleId: string; sourceId?: string; adopt: string[];
-    members: { id: string; name: string; version?: string; canAdopt: boolean }[];
-  } | null>(null);
   const [statuses, setStatuses] = useState<Record<string, AppStatusInfo>>({});
   const [sourceCount, setSourceCount] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -90,78 +85,9 @@ export default function MarketPage() {
     }
   }, []);
 
-  // Install and wire a bundle: POST and read the progress stream, showing the latest message.
-  const handleInstallBundle = useCallback(async (bundleId: string, sourceId?: string, adoptRetainedData: string[] = []) => {
-    setBundleAdoption(null);
-    setBundleOutcome(null);
-    setInstallingBundle(bundleId);
-    setBundleMsg(translateInterface("m530bcc355f0a"));
-    let problems: BundleProblem[] = [];
-    try {
-      const query = sourceId ? `?source=${encodeURIComponent(sourceId)}` : '';
-      const res = await fetch(`/api/market/bundles/${bundleId}/install${query}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ adoptRetainedData }),
-      });
-      if (!res.ok || !res.body) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(typeof data.error === 'string' ? data.error : `HTTP ${res.status}`);
-      }
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const parts = buf.split('\n\n');
-        buf = parts.pop() || '';
-        for (const part of parts) {
-          const line = part.replace(/^data: /, '').trim();
-          if (!line) continue;
-          try {
-            const evt = JSON.parse(line);
-            // The final event carries the result: what it left undone stays on screen.
-            if (evt.detail && /^done/.test(evt.message ?? '')) problems = bundleProblems(evt.detail);
-            if (evt.message && !/^done/.test(evt.message)) setBundleMsg(evt.message);
-            if (evt.status === 'error') setBundleMsg(evt.message || translateInterface("m33b4717bdc2f"));
-          } catch {
-            /* a partial frame */
-          }
-        }
-      }
-      if (problems.length > 0) {
-        setBundleOutcome({ bundleId, problems });
-        setBundleMsg(translateInterface("md5afe78ac488"));
-      } else {
-        setBundleMsg(translateInterface("m256c43047177"));
-      }
-      await Promise.all([fetchStatuses(), fetchCatalog()]);
-    } catch (err) {
-      setBundleMsg(`${translateInterface("m33b4717bdc2f")}: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setTimeout(() => setInstallingBundle(null), 2500);
-    }
-  }, [fetchStatuses, fetchCatalog, translateInterface]);
-
-  // Before a bundle installs: a member removed with its data kept asks the single install's adoption question.
-  const startBundleInstall = useCallback(async (bundle: MarketBundle, memberApps: MarketApp[]) => {
-    setInstallingBundle(bundle.id);
-    const retained = await Promise.all(bundle.members.map(async (id) => {
-      try {
-        const response = await fetch(`/api/market/app/${encodeURIComponent(id)}/retained`);
-        if (!response.ok) return { id, retained: true, canAdopt: false };
-        const data = await response.json();
-        return { id, retained: data.retained === true, canAdopt: data.canAdopt === true, version: data.version as string | undefined };
-      } catch {
-        return { id, retained: true, canAdopt: false };
-      }
-    }));
-    const members = retained.filter((member) => member.retained).map((member) => ({ ...member,
-      name: memberApps.find((app) => app.id === member.id)?.name ?? member.id }));
-    if (members.length === 0) return handleInstallBundle(bundle.id, bundle.sourceId);
-    setInstallingBundle(null);
-    setBundleAdoption({ bundleId: bundle.id, sourceId: bundle.sourceId, adopt: [], members });
-  }, [handleInstallBundle]);
+  // A bundle's install reads the apps' state again when it ends.
+  const bundleFinished = useCallback(() => Promise.all([fetchStatuses(), fetchCatalog()]), [fetchStatuses, fetchCatalog]);
+  const { installingBundle, bundleMsg, bundleResult, bundleAdoption, setBundleAdoption, startBundleInstall, handleInstallBundle } = useBundleInstall(bundleFinished);
 
   useEffect(() => {
     setLoading(true);
@@ -232,15 +158,14 @@ export default function MarketPage() {
     .filter((app) => category === 'all' || category === 'added' || (app.category || 'other') === category)
     .sort(query ? (a, b) => a.name.localeCompare(b.name) : byPopularity);
 
-  // Curation (only decoration: without it the plain shelves show). The catalog's own picks lead the page: the apps
-  // built for YouEye, then its collections. The first non-empty one is shown large. Nothing is "featured" unless the
-  // catalog says so.
+  // Curation (only decoration: without it the plain rows show): the apps built for YouEye (shown large), and the
+  // catalog's collections. Nothing is "featured" unless the catalog says so.
   const builtFor = curation?.spotlight?.apps?.length ? byId(curation.spotlight.apps) : unique.filter((app) => app.integration === 'native');
   const builtForTitle = curation?.spotlight?.title || translateInterface("m0fffd883a159");
-  const picks = [
-    ...(builtFor.length ? [{ id: 'built-for', label: builtForTitle, hint: market("builtForHint"), apps: builtFor }] : []),
-    ...(curation?.collections ?? []).map((c) => ({ id: c.id, label: c.label, hint: undefined as string | undefined, apps: byId(c.apps) })),
-  ].filter((pick) => pick.apps.length > 0);
+  const collections = (curation?.collections ?? []).map((c) => ({ id: c.id, label: c.label, apps: byId(c.apps) }))
+    .filter((collection) => collection.apps.length > 0);
+  // Trending: by the market's trend (its score until it knows the trend); hidden when the market gives neither.
+  const trending = trendingApps(unique);
   const bundleCards = bundles.map((b) => ({ ...b, memberApps: byId(b.members) })).filter((b) => b.memberApps.length > 0);
   const appName = (id: string) => apps.find((app) => app.id === id)?.name || id;
   const shelves = usedCategories
@@ -249,6 +174,24 @@ export default function MarketPage() {
   const card = (app: MarketApp, size?: 'large') => (
     <AppCard key={`${app.id}-${app.sourceId ?? ''}`} app={app} installed={isInstalled(app)} tile={categories.tile(app.category)} size={size} />
   );
+  const rowApp = (app: MarketApp) => (
+    <RowApp key={`${app.id}-${app.sourceId ?? ''}`} app={app} status={statuses[app.id]} tile={categories.tile(app.category)} />
+  );
+  const trendCard = (app: MarketApp) => (
+    <TrendingCard key={`${app.id}-${app.sourceId ?? ''}`} app={app} status={statuses[app.id]} tile={categories.tile(app.category)} />
+  );
+  const seeAll = (id: string) => { setCategory(id); window.scrollTo({ top: 0 }); };
+  // A category: its trending apps as big cards, then the rest of its apps as icons.
+  const categoryRow = (shelf: { id: string; apps: MarketApp[] }) => {
+    const { lead, rest } = categoryParts(shelf.apps);
+    return (
+      <ScrollRow key={shelf.id} id={`category-${shelf.id}`} title={categories.label(shelf.id)} count={shelf.apps.length}
+        onSeeAll={shelf.apps.length > 6 ? () => seeAll(shelf.id) : undefined}
+        cards={lead.length > 0 ? lead.map(trendCard) : undefined} lines={rowLines(rest.length)}>
+        {rest.length > 0 ? rest.map(rowApp) : undefined}
+      </ScrollRow>
+    );
+  };
 
   return (
     <div className="mx-auto max-w-[1120px] pb-20">
@@ -320,18 +263,25 @@ export default function MarketPage() {
         </section>
       ) : (
         <div className="space-y-14 md:space-y-16">
-          {picks.map((pick, index) => (
-            <section key={pick.id} aria-labelledby={`market-pick-${pick.id}`} className="space-y-5">
+          {trending.length > 0 && (
+            <ScrollRow id="trending" title={market("trending")} hint={market("trendingHint")} large wide cards={trending.map(trendCard)} />
+          )}
+
+          {/* The first categories, then what is built for YouEye, the bundles and the collections, then the other
+              categories. */}
+          {shelves.slice(0, BUILT_FOR_AFTER).map(categoryRow)}
+
+          {builtFor.length > 0 && (
+            <section aria-labelledby="market-pick-built-for" className="space-y-5">
               <div>
-                <h2 id={`market-pick-${pick.id}`} className={`${index === 0 ? 'text-2xl' : 'text-xl'} font-semibold tracking-tight`}>{pick.label}</h2>
-                {pick.hint && <p className="mt-1 text-[14px] text-muted-foreground">{pick.hint}</p>}
+                <h2 id="market-pick-built-for" className="text-xl font-semibold tracking-tight">{builtForTitle}</h2>
+                <p className="mt-1 text-[14px] text-muted-foreground">{market("builtForHint")}</p>
               </div>
-              <div className={`market-shelf${index === 0 ? ' market-shelf-large' : ''}`}
-                style={index === 0 ? ({ '--market-cols': Math.min(3, pick.apps.length) } as CSSProperties) : undefined}>
-                {pick.apps.map((app) => card(app, index === 0 ? 'large' : undefined))}
+              <div className="market-shelf market-shelf-large" style={{ '--market-cols': Math.min(3, builtFor.length) } as CSSProperties}>
+                {builtFor.map((app) => card(app, 'large'))}
               </div>
             </section>
-          ))}
+          )}
 
           {bundleCards.length > 0 && (
             <section aria-labelledby="market-bundles" className="space-y-5">
@@ -357,57 +307,13 @@ export default function MarketPage() {
                         {busy ? <Loader2 className="animate-spin" /> : <Download />}
                         {busy ? translateInterface("m530bcc355f0a") : translateInterface("me860b43c8a66")}
                       </Button>
-                      {bundleOutcome?.bundleId === b.id && (
-                        <Alert variant="destructive" className="basis-full" role="status">
-                          <AlertTitle>{translateInterface("md5afe78ac488")}</AlertTitle>
-                          <AlertDescription>
-                            <ul className="space-y-2">
-                              {bundleOutcome.problems.map((problem, index) => (
-                                <li key={index} className="[overflow-wrap:anywhere]">
-                                  {problem.kind === "member"
-                                    ? translateInterface("mb86b1d2cc7fc", { app: appName(problem.app), error: problem.error })
-                                    : problem.kind === "setup-failed"
-                                    ? <>
-                                        {problem.reason
-                                          ? translateInterface("md8a9501945c8", { from: appName(problem.from), to: appName(problem.to), reason: problem.reason })
-                                          : translateInterface("m504894c7fa38", { from: appName(problem.from), to: appName(problem.to) })}
-                                        <span className="block text-muted-foreground">{translateInterface("m354f56c0e57a", { from: appName(problem.from) })}</span>
-                                      </>
-                                    : translateInterface("mf48e11a365e5", { from: appName(problem.from), to: appName(problem.to) })}
-                                </li>
-                              ))}
-                            </ul>
-                          </AlertDescription>
-                        </Alert>
+                      {bundleResult?.bundleId === b.id && bundleResult.problems.length > 0 && (
+                        <BundleProblems problems={bundleResult.problems} appName={appName} />
                       )}
                       {bundleAdoption?.bundleId === b.id && (
-                        <Alert className="basis-full">
-                          <AlertTitle>{translateInterface("m9d7821eaa7d7")}</AlertTitle>
-                          <AlertDescription className="space-y-3">
-                            {bundleAdoption.members.map((member) => (
-                              <div key={member.id}>
-                                <p className="font-medium text-foreground">{member.name}</p>
-                                <p>{translateInterface("m502211a79754", { version: member.version || translateInterface("ma191bf55dd89") })}</p>
-                                {member.canAdopt ? (
-                                  <label className="mt-2 flex items-center gap-2">
-                                    <input type="checkbox" checked={bundleAdoption.adopt.includes(member.id)}
-                                      onChange={(event) => setBundleAdoption({ ...bundleAdoption, adopt: event.target.checked
-                                        ? [...bundleAdoption.adopt, member.id]
-                                        : bundleAdoption.adopt.filter((id) => id !== member.id) })} />
-                                    {translateInterface("mc6c504da789d")}</label>
-                                ) : <p className="mt-2">{translateInterface("mb6d7676c3f6f")}</p>}
-                              </div>
-                            ))}
-                            <div className="flex gap-2">
-                              <Button className="rounded-full"
-                                disabled={bundleAdoption.members.some((member) => !member.canAdopt || !bundleAdoption.adopt.includes(member.id))}
-                                onClick={() => handleInstallBundle(b.id, bundleAdoption.sourceId, bundleAdoption.adopt)}>
-                                <Download />{translateInterface("me860b43c8a66")}
-                              </Button>
-                              <Button variant="outline" className="rounded-full" onClick={() => setBundleAdoption(null)}>{common("cancel")}</Button>
-                            </div>
-                          </AlertDescription>
-                        </Alert>
+                        <BundleAdoption adoption={bundleAdoption} onChange={setBundleAdoption}
+                          onInstall={() => handleInstallBundle(b.id, bundleAdoption.sourceId, bundleAdoption.adopt)}
+                          onCancel={() => setBundleAdoption(null)} />
                       )}
                     </li>
                   );
@@ -416,23 +322,12 @@ export default function MarketPage() {
             </section>
           )}
 
-          {/* One shelf per category. Small ones sit side by side (each as wide as its apps), packed into the grid. */}
-          <div className="market-mosaic">
-            {shelves.map((shelf) => (
-              <section key={shelf.id} aria-labelledby={`market-shelf-${shelf.id}`} className="min-w-0 space-y-5"
-                style={{ '--span-d': Math.min(4, shelf.apps.length), '--span-t': Math.min(3, shelf.apps.length) } as CSSProperties}>
-                <div className="flex items-baseline justify-between gap-4">
-                  <h2 id={`market-shelf-${shelf.id}`} className="text-xl font-semibold tracking-tight">
-                    {categories.label(shelf.id)}<span className="ml-2 font-normal text-muted-foreground tabular-nums">{shelf.apps.length}</span>
-                  </h2>
-                  {shelf.apps.length > 4 && (
-                    <button type="button" className="settings-link shrink-0" onClick={() => { setCategory(shelf.id); window.scrollTo({ top: 0 }); }}>{market("seeAll")}</button>
-                  )}
-                </div>
-                <div className="market-shelf">{shelf.apps.slice(0, 8).map((app) => card(app))}</div>
-              </section>
-            ))}
-          </div>
+          {collections.map((collection) => (
+            <ScrollRow key={collection.id} id={`collection-${collection.id}`} title={collection.label} lines={rowLines(collection.apps.length)}>
+              {collection.apps.map(rowApp)}
+            </ScrollRow>
+          ))}
+          {shelves.slice(BUILT_FOR_AFTER).map(categoryRow)}
         </div>
       )}
 

@@ -157,6 +157,13 @@ export interface SpineUsbDevice {
   serial_ports: string[];
 }
 
+export interface SpineLeftoverInstancePath {
+  /** `absent`: nothing was at the path. `removed`: what was there is gone (after `unmounted` unmounts). */
+  state: 'absent' | 'removed';
+  path?: string;
+  unmounted?: number;
+}
+
 export interface SpineUsbDevices {
   schema: 'youeye.usb-devices.v1';
   devices: SpineUsbDevice[];
@@ -188,6 +195,81 @@ export interface SpineDnsCheck {
     resolvers: Array<SpineDnsAnswer & { resolver: string; result: SpineDnsCheckResult }>;
   }>;
   checked_at: string;
+}
+
+/** The pool's and the disks' health (Spine `GET /api/appliance/disk`, contracts/spine-cp/disk-health.json). */
+export type SpineDiskLevel = 'ok' | 'warning' | 'error' | 'critical';
+
+export interface SpineDiskReason {
+  /** Stable (worded by the Control Panel); `text` is Spine's English line. */
+  code: string;
+  level: SpineDiskLevel;
+  value?: number;
+  state?: string;
+  text: string;
+}
+
+export interface SpineDiskHealth {
+  schema: 'youeye.disk-health.v1';
+  read_at: string;
+  level: SpineDiskLevel;
+  /** Set when the pool could not be read (the rest says nothing then). */
+  error?: string;
+  pool: {
+    name: string;
+    state: string;
+    level: SpineDiskLevel;
+    reasons: SpineDiskReason[];
+    read_errors: number;
+    write_errors: number;
+    checksum_errors: number;
+    data_errors: number;
+    size_bytes: number;
+    alloc_bytes: number;
+    scrub: {
+      state: 'never' | 'running' | 'paused' | 'finished' | 'cancelled';
+      started_at?: string;
+      finished_at?: string;
+      progress?: number;
+      repaired_bytes: number;
+      errors: number;
+      next_due?: string;
+    };
+    trim: {
+      state: 'never' | 'running' | 'paused' | 'cancelled' | 'complete' | 'unsupported';
+      completed_at?: string;
+      next_due?: string;
+    };
+  };
+  disks: Array<{
+    device: string;
+    name: string;
+    kind: 'nvme' | 'ata' | 'other';
+    model?: string;
+    serial?: string;
+    firmware?: string;
+    size_bytes?: number;
+    readable: boolean;
+    /** Why the health can't be read: virtual, pass-through-refused, unsupported, not-found, open-failed, read-failed (the disk answered with an error). */
+    not_readable?: string;
+    not_readable_detail?: string;
+    level: SpineDiskLevel;
+    reasons: SpineDiskReason[];
+    temperature_c?: number;
+    percent_used?: number;
+    available_spare?: number;
+    available_spare_threshold?: number;
+    power_on_hours?: number;
+    unsafe_shutdowns?: number;
+    media_errors?: number;
+    data_written_bytes?: number;
+    critical_warning?: number;
+    smart_status?: 'passed' | 'failing';
+    reallocated_sectors?: number;
+    pending_sectors?: number;
+    offline_uncorrectable?: number;
+    reported_uncorrectable?: number;
+  }>;
 }
 
 /** The interface apps on the home network join (Spine `hostdevices.LANParent`). */
@@ -306,9 +388,12 @@ export interface CoreUpdateStatus {
     machine_bound: boolean;
     payload_observation: 'not-observed';
   };
-  transaction?: { request_id: string; manifest_sha256: string; phase: string; restart_required: boolean; activation_requested: boolean; target_version: string; complete: boolean; steps: { name: string; state: string; action_state?: string; stage?: string; code?: string; effect_state?: string;
+  transaction?: { request_id: string; manifest_sha256: string; phase: string; restart_required: boolean; activation_requested: boolean; target_version: string;
+    /** The release the request started from (Spine 0.6.22 and later). */
+    from_version?: string; complete: boolean; steps: { name: string; state: string; action_state?: string; stage?: string; code?: string; effect_state?: string;
     /** Why the step failed, as one short line from Spine. Present only for a `failed` step, or for a `started` step
-     * whose outcome is uncertain (phase `needs-recovery`) when its action recorded an error. */
+     * whose outcome is uncertain (phase `needs-recovery`) when its action recorded an error, and for a finished
+     * `move-postgres` (what became of the system database: "moved …" or "kept PostgreSQL n: why"). */
     evidence?: string }[]; error?: string;
     /** Once recovery owns the request, `steps` is the recovery graph; this is the apply step that stopped the update
      * (`failed`, or `started` with an uncertain outcome) and its reason, if Spine has one. */
@@ -322,6 +407,8 @@ export interface CoreUpdateCandidate {
   /** The channel head is older than the installed version; the box waits for it to catch up. */
   behind?: boolean;
   message?: string;
+  /** A request for this release moves the system database when that is due (it installs something). */
+  postgres_move?: boolean;
 }
 export interface CoreUpdateRequest { request_id: string; command_id: string; manifest_sha256: string }
 export type CoreUpdateAction = 'stage' | 'activate' | 'resume' | 'recover' | 'cancel';
@@ -362,6 +449,19 @@ export interface SpineReleaseIndex {
   channel: string;
   index: unknown;
   index_sha256: string;
+}
+
+/**
+ * Spine's release notes answer: the lines of the channel's notes.json (newest first), or none; `unavailable` when
+ * Spine has no copy and the release host failed. Read with lib/releases/release-notes.ts.
+ */
+export interface SpineReleaseNotes {
+  repository?: string;
+  channel?: string;
+  published_at?: string;
+  fetched_at?: string;
+  lines: unknown[];
+  unavailable?: boolean;
 }
 
 /** Console access calls run inside identity requests; never hold one for long. */
@@ -487,7 +587,12 @@ export class SpineClient {
               resolve(parsed as T);
             }
           } catch {
-            reject(new Error(`Failed to parse response: ${data}`));
+            // An answer that is not JSON: Go's own 404 for a route this Spine does not have, among others.
+            if (res.statusCode && res.statusCode >= 400) {
+              reject(new SpineAPIError(`Request failed with status ${res.statusCode}: ${data.trim().slice(0, 200)}`, res.statusCode));
+            } else {
+              reject(new Error(`Failed to parse response: ${data}`));
+            }
           }
         });
       });
@@ -611,6 +716,11 @@ export class SpineClient {
     return this.request('/api/releases/index');
   }
 
+  /** The release notes of the box's channel, fetched and kept by Spine (docs/release-notes.md). */
+  async getReleaseNotes(): Promise<SpineReleaseNotes> {
+    return this.request('/api/releases/notes', 'GET', undefined, 15_000);
+  }
+
   async getRemoteAccessKeys(): Promise<SpineRemoteAccessKeysResponse> {
     return this.request('/api/appliance/remote-access/keys');
   }
@@ -641,6 +751,24 @@ export class SpineClient {
 
   async getHostNetworkStatus(): Promise<SpineHostNetworkStatus> {
     return this.request('/api/appliance/network');
+  }
+
+  /**
+   * Clear what a deleted instance left at its path in an Incus storage pool (`/var/lib/incus/storage-pools/<pool>/
+   * containers/<name>`): a mount of that pool's own datasets is unmounted and the empty directory removed. Refused
+   * (409) while Incus has an instance of that name, for a mount of anything else and for a directory that is not
+   * empty. A Spine before this call answers 404.
+   */
+  async clearLeftoverInstancePath(pool: string, name: string): Promise<SpineLeftoverInstancePath> {
+    return this.request('/api/appliance/incus/leftover-instance-path', 'POST', { pool, name }, 60_000);
+  }
+
+  /**
+   * The pool's and the disks' health as Spine read it last (at its start, then hourly). An older Spine has no such
+   * route (404): the disk's health is not available then, and nothing is warned.
+   */
+  async diskHealth(): Promise<SpineDiskHealth> {
+    return this.request('/api/appliance/disk');
   }
 
   async getUsbDevices(): Promise<SpineUsbDevices> {
@@ -847,8 +975,10 @@ export class SpineClient {
     incus_volumes?: Array<{ pool: string; name: string }>;
     staging_dir: string;
     hostname: string;
-    backup_type: 'core' | 'app';
+    backup_type: 'core' | 'app' | 'shared';
     app_id?: string;
+    /** The group of a `shared` backup (`ye-shared-<group>`). */
+    shared_group?: string;
   }): Promise<{ status: string; backup_id: string }> {
     return this.request('/api/backup/run', 'POST', params, ARCHIVE_STEP_TIMEOUT_MS);
   }
@@ -885,6 +1015,20 @@ export class SpineClient {
     return this.request('/api/backup/restore', 'POST', params, BACKUP_STEP_TIMEOUT_MS);
   }
 
+  /**
+   * Puts a shared folder's decrypted copy in place of the live folder, with the box's share identity; the apps on
+   * it are stopped by the caller. A failure leaves the live folder as it was.
+   */
+  async restoreSharedFolder(params: {
+    staging_dir: string;
+    pool: string;
+    group: string;
+    share_id?: string;
+    data_owner_id?: string;
+  }): Promise<{ status: 'restored'; volume: string; replaced: boolean; instances: string[]; leftover?: string }> {
+    return this.request('/api/backup/shared/restore', 'POST', params, BACKUP_STEP_TIMEOUT_MS);
+  }
+
   async applyBackupVolumes(stagingDir: string): Promise<{ status: string; restored: number }> {
     return this.request('/api/backup/apply-volumes', 'POST', { staging_dir: stagingDir }, BACKUP_STEP_TIMEOUT_MS);
   }
@@ -892,6 +1036,9 @@ export class SpineClient {
   async prepareIncusRecovery(
     stagingDir: string,
     poolMap: Record<string, string> = {},
+    /** Volumes of the archive not to import (shared folders). Sent only when there are some: an older Spine
+     * refuses the field, so a restore without shared folders works with any Spine. */
+    excludeVolumes: Array<{ pool: string; name: string }> = [],
   ): Promise<{
     status: 'prepared' | 'not-present';
     runtimes: Array<{ name: string; type: 'oci' | 'lxd'; fingerprint?: string; archive_path?: string }>;
@@ -904,6 +1051,7 @@ export class SpineClient {
     }>('/api/backup/incus/prepare', 'POST', {
       staging_dir: stagingDir,
       pool_map: poolMap,
+      ...(excludeVolumes.length ? { exclude_volumes: excludeVolumes } : {}),
     }, BACKUP_STEP_TIMEOUT_MS);
     return {
       ...response,

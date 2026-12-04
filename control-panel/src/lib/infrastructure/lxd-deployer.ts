@@ -11,6 +11,7 @@ import { spineClient } from '../spine/client';
 import { incusRequest, execShell, incusUploadFile, incusUploadLocalFile } from '../incus/server';
 import { applyStaticIP, getSystemStaticIP } from '../incus/static-ips';
 import type { LXDContainerSpec } from './types';
+import { appExecStart } from './node-unit';
 import { containerExists } from './oci-deployer';
 import { releaseArtifactVerificationShell, releaseDownloadShell, verifyReleaseArtifactBuffer } from '@/lib/releases/artifact';
 import { verifyInstalledProductReceipt } from '@/lib/releases/product-release';
@@ -32,9 +33,10 @@ export const NATIVE_NODE_VERSIONS = ['22.x', '24.x'] as const;
 export function assertMarketNativeSpec(spec: LXDContainerSpec): void {
   assertInstanceName(spec.containerName);
   if (spec.appDir !== NATIVE_APP_DIR) throw new Error('Native app directory must be /opt/app');
-  if (!(NATIVE_NODE_VERSIONS as readonly string[]).includes(spec.nodeVersion)) {
+  if (!(NATIVE_NODE_VERSIONS as readonly string[]).includes(spec.nodeVersion ?? '')) {
     throw new Error(`Native app Node.js version must be one of ${NATIVE_NODE_VERSIONS.join(', ')}`);
   }
+  if (spec.bundledNode) throw new Error('Native apps install Node.js from their manifest line');
   if (spec.runtime !== undefined && spec.runtime !== 'node') throw new Error('Native apps run on Node.js');
   if (spec.entryFile !== undefined) throw new Error('Native apps start server.js');
   if (spec.postInstallCommands?.length) throw new Error('Native apps cannot run post-install commands');
@@ -138,12 +140,7 @@ async function deployLXDContainerInternal(
   } } : {};
   const createPayload: Record<string, unknown> = {
     name: spec.containerName,
-    source: {
-      type: 'image',
-      server: spec.imageServer,
-      protocol: spec.imageProtocol,
-      alias: spec.image,
-    },
+    source: imageSource(spec),
     config: {
       'boot.autostart': 'false',
       'security.privileged': 'false',
@@ -399,11 +396,52 @@ export async function resolveUIRelease(): Promise<LXDRelease> {
   };
 }
 
+/** The create request's image: a remote alias on the spec's server, or a local alias (the System base image). */
+export function imageSource(spec: LXDContainerSpec): Record<string, string> {
+  return spec.imageServer
+    ? { type: 'image', server: spec.imageServer, protocol: spec.imageProtocol ?? 'simplestreams', alias: spec.image }
+    : { type: 'image', alias: spec.image };
+}
+
+/** binarySHA256 of a bundle's .youeye-runtime/manifest.json (youeye.node-runtime.v1); throws when it has none. */
+export function bundledNodeSHA256(manifestText: string): string {
+  let manifest: unknown;
+  try {
+    manifest = JSON.parse(manifestText);
+  } catch {
+    throw new Error('The bundled Node runtime manifest is not JSON');
+  }
+  const { schema, binarySHA256 } = (manifest ?? {}) as { schema?: unknown; binarySHA256?: unknown };
+  if (schema !== 'youeye.node-runtime.v1') throw new Error('The bundled Node runtime manifest is not youeye.node-runtime.v1');
+  if (typeof binarySHA256 !== 'string' || !/^[0-9a-f]{64}$/.test(binarySHA256)) {
+    throw new Error('The bundled Node runtime manifest has no valid binarySHA256');
+  }
+  return binarySHA256;
+}
+
+/** Copies <appDir>/.youeye-runtime/node to /usr/bin/node when the copy's sha256 is the given one; refuses otherwise. */
+export function bundledNodeShell(appDir: string, sha256: string): string {
+  if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error('Bundled Node sha256 must be 64 hex characters');
+  return `
+    set -e
+    rm -f /usr/bin/.node.youeye-new
+    install -m 0755 ${shellQuote(`${appDir}/.youeye-runtime/node`)} /usr/bin/.node.youeye-new
+    got=$(sha256sum /usr/bin/.node.youeye-new | cut -d' ' -f1)
+    if [ "$got" != ${shellQuote(sha256)} ]; then
+      rm -f /usr/bin/.node.youeye-new
+      echo "ERROR: the bundled Node runtime has sha256 $got, its manifest says ${sha256}"
+      exit 1
+    fi
+    mv -f /usr/bin/.node.youeye-new /usr/bin/node
+    /usr/bin/node --version
+  `;
+}
+
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'"'"'`)}'`;
 }
 
-/** Install Node.js and deploy the app from the configured release source. */
+/** Install Node.js (NodeSource, or the bundle's own runtime) and deploy the app from the configured release source. */
 async function installNodeAndApp(
   spec: LXDContainerSpec,
   release: LXDRelease,
@@ -438,10 +476,12 @@ async function installNodeAndApp(
   // generating a throwaway password that would have to cross a shell argv.
   await execShell(cn, 'passwd --lock root', { timeout: 10_000 });
 
-  // Node applications use the established repository install. Bun applications
-  // carry their exact runtime inside the digest-verified release artifact so deployment
-  // never executes an unpinned runtime installer from the network.
-  if (spec.runtime !== 'bun') {
+  // Native Node apps use the NodeSource line their manifest names. The UI
+  // (bundledNode) and Bun applications carry their exact runtime inside the
+  // digest-verified release artifact, so deployment never executes an unpinned
+  // runtime installer from the network.
+  if (spec.runtime !== 'bun' && !spec.bundledNode) {
+    if (!spec.nodeVersion) throw new Error(`${cn} names no Node.js line`);
     await execShell(cn, `curl -fsSL https://deb.nodesource.com/setup_${spec.nodeVersion} | bash -`, {
       timeout: 60_000,
     });
@@ -514,6 +554,15 @@ async function installNodeAndApp(
     );
   }
 
+  if (spec.bundledNode) {
+    const manifest = await execShell(cn, `cat ${shellQuote(`${spec.appDir}/.youeye-runtime/manifest.json`)}`, { timeout: 10_000 });
+    if (manifest.exitCode !== 0) throw new Error(`${cn} has no bundled Node runtime manifest: ${manifest.stderr}`.trim());
+    const node = await execShell(cn, bundledNodeShell(spec.appDir, bundledNodeSHA256(manifest.stdout)), { timeout: 60_000 });
+    if (node.exitCode !== 0) {
+      throw new Error(`Bundled Node runtime refused for ${cn}: ${node.stdout} ${node.stderr}`.trim());
+    }
+  }
+
   if (spec.postInstallCommands?.length) {
     for (const cmd of spec.postInstallCommands) {
       await execShell(cn, `cd ${spec.appDir} && ${cmd}`, { timeout: 120_000 });
@@ -545,7 +594,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=${spec.appDir}
-ExecStart=${spec.runtime === 'bun' ? `${spec.appDir}/bun` : '/usr/bin/node'} ${spec.appDir}/${spec.entryFile ?? 'server.js'}
+ExecStart=${appExecStart(spec)}
 EnvironmentFile=-/etc/${spec.containerName}.env
 Environment=NODE_ENV=production
 Environment=PORT=${spec.port}

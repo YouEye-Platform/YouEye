@@ -27,6 +27,10 @@ type CoreUpdateCandidate struct {
 	// to ChannelHead, which this box can't install directly.
 	SteppingStone bool   `json:"stepping_stone,omitempty"`
 	ChannelHead   string `json:"channel_head,omitempty"`
+	// PostgresMove is set when a request for Release has the move-postgres
+	// step (it installs something): the Control Panel's offer then says the
+	// system database moves when that move is due.
+	PostgresMove bool `json:"postgres_move,omitempty"`
 }
 type CoreUpdateRequest struct {
 	RequestID      string `json:"request_id"`

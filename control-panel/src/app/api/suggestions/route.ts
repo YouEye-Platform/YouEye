@@ -2,11 +2,13 @@
  * Suggestions API
  *
  * GET  /api/suggestions — list active suggestions
- * POST /api/suggestions — actions: dismiss, remove, approve
+ * POST /api/suggestions — actions: dismiss, remove, approve. `{ action, id }` names a stored suggestion; `approve`
+ * also takes `{ action: 'approve', from, to }`, the pair (the Market's Connect on an app's page): its stored
+ * suggestion, dismissed or not, else the connection `from`'s installed `connects:` asks for (404 when it asks for none).
  */
 
 import { NextResponse } from 'next/server';
-import { listSuggestions, dismissSuggestion, removeSuggestion } from '@/lib/bridges/suggestions';
+import { listSuggestions, dismissSuggestion, removeSuggestion, suggestionForPair } from '@/lib/bridges/suggestions';
 import { connectApps, loadBridges } from '@/lib/bridges/manager';
 import { requireAdminCsrf, requireAdmin } from '@/lib/auth/rbac';
 import { withUserOperationLockWait } from '@/lib/market/update-admission';
@@ -25,11 +27,17 @@ export async function POST(request: Request) {
   const auth = await requireAdminCsrf(request);
   if (auth.error) return auth.error;
 
-  const body = await request.json();
-  const { action, id, suggestionId } = body;
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== 'object') return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+  const { action, id, suggestionId, from, to } = body;
   const sid = id || suggestionId;
+  const appIdPattern = /^[a-z0-9][a-z0-9-]{0,62}$/;
+  const pair = !sid && action === 'approve' && typeof from === 'string' && typeof to === 'string';
 
-  if (!sid) {
+  if (pair && (!appIdPattern.test(from) || !appIdPattern.test(to))) {
+    return NextResponse.json({ error: 'from and to must be app ids' }, { status: 400 });
+  }
+  if (!sid && !pair) {
     return NextResponse.json({ error: 'id or suggestionId is required' }, { status: 400 });
   }
 
@@ -44,21 +52,26 @@ export async function POST(request: Request) {
   }
 
   if (action === 'approve') {
-    // Find the suggestion
-    const all = await listSuggestions(true);
     // An approved pair has no suggestion any more: approving it again sets it up again (`youeye app connect` after a
     // failed setup), through the same activation. App ids hold dashes, so the id alone can name two pairs (a → b-c and
     // a-b → c): the pair is taken from `from` and `to` when the caller sends them (the CLI does), else only when one
-    // connection has that id.
-    const named = typeof body.from === 'string' && typeof body.to === 'string' && `bridge-${body.from}-${body.to}` === sid
-      ? { from: body.from as string, to: body.to as string } : undefined;
-    const matches = all.some(s => s.id === sid) ? []
-      : (await loadBridges()).filter((b) => named ? b.from === named.from && b.to === named.to : `bridge-${b.from}-${b.to}` === sid);
-    const connected = matches.length === 1 ? matches[0] : undefined;
-    const suggestion = all.find(s => s.id === sid)
-      ?? (connected ? { id: sid, type: 'bridge' as const, fromAppId: connected.from, targetAppId: connected.to } : undefined);
+    // connection has that id. The pair alone (the Market's Connect) is looked up by its two apps.
+    let connected: Awaited<ReturnType<typeof loadBridges>>[number] | undefined;
+    let suggestion;
+    if (pair) {
+      suggestion = await suggestionForPair(from, to);
+    } else {
+      const all = await listSuggestions(true);
+      const named = typeof from === 'string' && typeof to === 'string' && `bridge-${from}-${to}` === sid
+        ? { from: from as string, to: to as string } : undefined;
+      const matches = all.some(s => s.id === sid) ? []
+        : (await loadBridges()).filter((b) => named ? b.from === named.from && b.to === named.to : `bridge-${b.from}-${b.to}` === sid);
+      connected = matches.length === 1 ? matches[0] : undefined;
+      suggestion = all.find(s => s.id === sid)
+        ?? (connected ? { id: sid, type: 'bridge' as const, fromAppId: connected.from, targetAppId: connected.to } : undefined);
+    }
     if (!suggestion) {
-      return NextResponse.json({ error: 'Suggestion not found' }, { status: 404 });
+      return NextResponse.json({ error: pair ? `${from} does not connect to ${to}` : 'Suggestion not found' }, { status: 404 });
     }
 
     if (suggestion.type !== 'bridge' || !suggestion.targetAppId) {
@@ -74,7 +87,7 @@ export async function POST(request: Request) {
         // says whether it is wired now, or waits for an app to start or the target to be installed, or is
         // connected but its setup failed (`setup-failed` with `step` and `reason`).
         const { bridge, waitingFor, setupFailed } = await connectApps(suggestion.fromAppId, targetAppId, 'settings');
-        if (!connected) await removeSuggestion(sid);
+        if (!connected) await removeSuggestion(suggestion.id);
         const state = waitingFor ? 'waiting-start' : !bridge.active ? 'waiting-install' : setupFailed ? 'setup-failed' : 'connected';
         return NextResponse.json({
           ok: true, bridgeId: bridge.id, state,

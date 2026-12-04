@@ -493,6 +493,10 @@ function uiFixture(op: ReturnType<typeof operation> | null, updateAvailable = fa
     '@/components/ui/switch': {},
     '@/components/ui/input': {},
     '@/components/market/app-access-settings': {},
+    '@/components/market/auto-update-standing': {
+      useAutoUpdateOverview: () => ({ overview: null, reload: async () => {} }),
+      useAutoUpdateStandingText: () => () => null,
+    },
     '@/components/market/app-management': {},
     '@/components/market/app-devices': { AppDevices: () => null },
     '@/components/market/app-inputs': {
@@ -501,6 +505,7 @@ function uiFixture(op: ReturnType<typeof operation> | null, updateAvailable = fa
     '@/components/market/app-ports': { AppPorts: () => null },
     './app-section': { AppSection: ({ children }: any) => React.createElement('section', null, children), groupClass: '', selectClass: '' },
     './app-connections': { AppConnections: stub },
+    './shared-folders-section': { SharedFoldersSection: () => null },
     './app-connections-model': { approvableCount: () => 0 },
     // The Apps list's shared suggestion list: empty, never fetched here.
     './connection-suggestions-store': { connectionSuggestions: { current: () => null, refresh: async () => null, subscribe: () => () => {} } },

@@ -23,8 +23,13 @@ const nodeRequire = createRequire(import.meta.url);
 const PINS = {
   caddy: { version: '2.11.4', image: 'docker.io/library/caddy@sha256:0c994536bddb66445885237f1a5dcc1916bccea922661c76b4e9fc24061f9b52', containerName: 'youeye-caddy' },
   pihole: { version: '2026.05.0', image: 'docker.io/pihole/pihole@sha256:70a9c11171ded2eee735d88c127996da209284a329d50f5ae59c06b861d401b3', containerName: 'youeye-pihole' },
-  postgresql: { version: '17.10', image: 'docker.io/library/postgres@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193', containerName: 'youeye-postgres' },
+  postgresql: { version: '18.7', image: 'docker.io/library/postgres@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71', containerName: 'youeye-postgres' },
 };
+/** PostgreSQL keeps a pin per major: a box's files stay on theirs until a System update moves them. */
+const POSTGRES_PINS = [
+  { major: 17, version: '17.10', image: 'docker.io/library/postgres@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193' },
+  { major: 18, version: '18.7', image: PINS.postgresql.image },
+];
 
 function readControl(path: string): string {
   return readFileSync(join(controlRoot, path), 'utf8');
@@ -63,9 +68,14 @@ function infrastructure(configs: Partial<Record<string, Record<string, string> |
     execCommand: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
   };
   const images = load('src/lib/infrastructure/system-images.ts', { '@/lib/incus/server': incus });
+  // No PG_VERSION on the test machine: empty data, the newest pin.
+  const majors = load('src/lib/infrastructure/postgres-major.ts', { './system-images': images });
   const updater = load('src/lib/infrastructure/system-updater.ts', {
+    './postgres-major': majors,
     '@/lib/incus/server': incus,
     '@/lib/incus/snapshot': {},
+    '@/lib/incus/image-store-use': { withImageStoreUse: (_what: string, work: () => unknown) => work() },
+    '@/lib/market/update-oci': {},
     './resource-policy': {},
     './secrets': {},
     './health-checks': {},
@@ -79,8 +89,10 @@ const recorded = (image: string, version: string) => ({ 'user.youeye.market.imag
 test('the three core images are pinned by digest in the Control Panel', () => {
   const { images } = infrastructure({});
   assert.deepEqual(images.SYSTEM_IMAGES, PINS);
+  assert.deepEqual(images.POSTGRES_PINS, POSTGRES_PINS);
+  assert.deepEqual(images.NEWEST_POSTGRES, POSTGRES_PINS[1]);
   assert.deepEqual([...images.SYSTEM_IMAGE_IDS].sort(), ['caddy', 'pihole', 'postgresql']);
-  for (const pin of Object.values(images.SYSTEM_IMAGES) as Array<{ image: string }>) {
+  for (const pin of [...Object.values(images.SYSTEM_IMAGES), ...images.POSTGRES_PINS] as Array<{ image: string }>) {
     assert.match(pin.image, /^docker\.io\/[a-z0-9/._-]+@sha256:[0-9a-f]{64}$/);
   }
 });
@@ -134,10 +146,12 @@ test('a deployed container records only its pinned image and version', async () 
 test('the deployer and the updater take the images from the pins, never from the Market', () => {
   const deployer = readControl('src/lib/infrastructure/deployer.ts');
   for (const id of ['postgresql', 'caddy', 'pihole']) {
-    assert.match(deployer, new RegExp(`recordSystemContainerImage\\('${id}'\\)`));
+    // PostgreSQL records the pin of its files' major (postgresPinForData).
+    assert.match(deployer, new RegExp(`recordSystemContainerImage\\('${id}'${id === 'postgresql' ? ', pin' : ''}\\)`));
   }
+  // The registry reader (update-oci: an image's size, for the room its download needs) is not the Market.
   for (const file of ['system-images.ts', 'system-updater.ts', 'manifests.ts']) {
-    assert.doesNotMatch(readControl(`src/lib/infrastructure/${file}`), /from ['"](@\/lib\/market|\.\.\/market)\//, file);
+    assert.doesNotMatch(readControl(`src/lib/infrastructure/${file}`), /from ['"](@\/lib\/market|\.\.\/market)\/(?!update-oci['"])/, file);
   }
   assert.doesNotMatch(deployer, /from ['"](@\/lib\/market|\.\.\/market)\/(catalog|source)['"]/);
   assert.equal(existsSync(join(controlRoot, 'src/lib/infrastructure/system-market-manifests.ts')), false);

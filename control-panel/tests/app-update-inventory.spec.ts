@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   AppUpdatePreflightError, planAppUpdateInventory, type UpdateInventoryObservations,
 } from '../src/lib/market/update-inventory';
+import { reserveDatabaseMove } from '../src/lib/market/update-database-move';
 import type { AppManifest, InstallMetadata } from '../src/lib/market/types';
 
 function fixture() {
@@ -268,4 +269,15 @@ test('a sidecar mounting main\'s volume (from: main) is one volume on two of the
   };
   const result = planAppUpdateInventory(metadata, old, structuredClone(old), observations);
   assert.deepEqual(result.resources.filter(r => r.kind === 'volume').map(r => r.name), ['ye-gramps-main-gramps']);
+});
+
+test("an own database's move reserves its dump in the pool, and the update is refused when the pool can't hold it", () => {
+  const f = fixture();
+  planAppUpdateInventory(f.metadata, f.old, f.target, f.observations);
+  // 1000 bytes free hold the 500-byte checkpoint and the 100-byte cleanup reserve, not 401 more for the move.
+  reserveDatabaseMove(f.observations.pools, { pool: 'default', reservedBytes: 401 });
+  assert.equal(f.observations.pools[0].checkpointBytes, 901);
+  rejected(f, 'insufficient-recovery-capacity');
+  assert.throws(() => reserveDatabaseMove(f.observations.pools, { pool: 'elsewhere', reservedBytes: 1 }),
+    (error: unknown) => error instanceof AppUpdatePreflightError && error.code === 'unknown-recovery-capacity');
 });

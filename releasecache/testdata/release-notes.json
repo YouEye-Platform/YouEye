@@ -1,0 +1,86 @@
+{
+  "schema": "youeye.release-notes.v1",
+  "channel": "stable",
+  "published_at": "2026-12-10T09:00:00Z",
+  "publisher_hint": "an unknown key: readers ignore it",
+  "lines": [
+    {
+      "line": "0.6.21",
+      "version": "0.6.21",
+      "sequence": 1796100000,
+      "published_at": "2026-12-02T09:00:00Z",
+      "internal_count": 4,
+      "notes": {
+        "en": {
+          "summary": "Faster app updates and clearer messages when something needs your attention.",
+          "new": ["Apps can ask for values like API keys when you install them."],
+          "improved": ["App updates finish sooner and show what they are doing."],
+          "fixed": ["A renamed box now shows its new name on the sign-in page."]
+        },
+        "de": {
+          "summary": "Schnellere App-Updates und klarere Hinweise, wenn etwas deine Aufmerksamkeit braucht.",
+          "new": ["Apps können bei der Installation nach Werten wie API-Schlüsseln fragen."],
+          "improved": ["App-Updates sind schneller fertig und zeigen, was sie gerade tun."],
+          "fixed": ["Eine umbenannte Box zeigt ihren neuen Namen jetzt auch auf der Anmeldeseite."]
+        },
+        "ru": {
+          "summary": "Более быстрые обновления приложений и понятные сообщения, когда нужно ваше внимание.",
+          "new": ["Приложения могут запросить значения, например ключи API, при установке."],
+          "improved": ["Обновления приложений завершаются быстрее и показывают, что они делают."],
+          "fixed": ["Переименованная коробка теперь показывает новое имя на странице входа."]
+        },
+        "fr": null
+      }
+    },
+    {
+      "line": "0.6.22",
+      "version": "0.6.22",
+      "sequence": 1796700000,
+      "published_at": "2026-12-09T09:00:00Z",
+      "internal_count": 0,
+      "notes": {
+        "en": {
+          "summary": "Release notes on your box, in your language.",
+          "new": ["Settings, System shows what's new before and after an update."],
+          "improved": [],
+          "fixed": ["Checking for updates no longer waits for a slow release host."]
+        },
+        "de": {
+          "summary": "Versionshinweise auf deiner Box, in deiner Sprache.",
+          "new": ["Einstellungen, System zeigt vor und nach einem Update, was neu ist."],
+          "improved": [],
+          "fixed": ["Die Suche nach Updates wartet nicht mehr auf einen langsamen Release-Server."]
+        },
+        "ru": {
+          "summary": "Примечания к выпуску на вашей коробке, на вашем языке.",
+          "new": ["Настройки, Система показывает, что нового, до и после обновления."],
+          "improved": [],
+          "fixed": ["Проверка обновлений больше не ждёт медленный сервер выпусков."]
+        },
+        "Not a language": {
+          "summary": "An invalid language code: this language is skipped, the line stays."
+        }
+      }
+    },
+    {
+      "line": "0.6.23",
+      "version": "0.6.24-dev.1",
+      "sequence": 1797300000,
+      "published_at": "2026-12-16T09:00:00Z",
+      "notes": {
+        "en": {
+          "summary": "An invalid line: its version is not on its line, so readers skip it."
+        }
+      }
+    },
+    {
+      "line": "0.6.20",
+      "version": "0.6.20",
+      "sequence": 1795500000,
+      "published_at": "2026-11-25T09:00:00Z",
+      "notes": {
+        "en": null
+      }
+    }
+  ]
+}

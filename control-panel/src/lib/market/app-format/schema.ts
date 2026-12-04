@@ -147,6 +147,26 @@ const UsbList = z.array(xobject({
   if (device.kind === 'raw' && device.path) ctx.addIssue({ code: 'custom', path: ['path'], message: 'a raw device appears under /dev/bus/usb; it has no path' });
 })).min(1).max(4);
 
+/**
+ * `gpu:`: the container uses the box's GPU: AMD or Intel, its render node at /dev/dri/renderD128, when the box has
+ * one and the owner leaves "Uses the GPU" on. `use` says what for (shown to the owner); `need: required` refuses the
+ * install on a box without a GPU. `images` (sidecars only): the image the container runs instead on a box with that
+ * vendor's GPU. `gid`/`mode`: the render node's group and mode in the container, for an image that runs as a user.
+ * `memory` (MiB): the box's memory this container needs before it uses the GPU; on a box with less it runs as if there
+ * were none (its own image, no render node). Not with `need: required`.
+ */
+const Gpu = xobject({
+  use: z.array(z.enum(['video', 'compute'])).min(1).max(2)
+    .refine((list) => new Set(list).size === list.length, 'use lists video and compute at most once each'),
+  need: z.enum(['optional', 'required']).optional(),
+  images: xobject({ intel: ImageRef.optional(), amd: ImageRef.optional() })
+    .refine((images) => Boolean(images.intel || images.amd), 'images names an image for intel or amd').optional(),
+  gid: z.number().int().min(0).max(65535).optional(),
+  mode: OctalMode.optional(),
+  memory: z.number().int().min(512).max(1048576).optional(),
+}).refine((gpu) => !(gpu.memory && gpu.need === 'required'),
+  { message: 'memory is for a container that can do without the GPU; it cannot go with need: required', path: ['memory'] });
+
 /** Most host ports an app may declare (`ports:` on the app and its sidecars together). */
 export const MAX_APP_PORTS = 16;
 export const PortName = z.string().regex(/^[a-z][a-z0-9-]{0,23}$/, 'a port name is 1–24 chars of [a-z0-9-] and starts with a letter');
@@ -192,11 +212,19 @@ const Listing = xobject({
   how_to_connect: z.string().min(1).max(1000).optional(),
 });
 
+/**
+ * `database.engine_upgrade`: how an update moves the app's own database to the engine image a new version declares.
+ * `dump-restore` dumps it with the old engine, starts the new image on an emptied data volume and loads the dump (a
+ * newer PostgreSQL major). Checked with the whole app below, for messages that name the field: only an own database
+ * (`sidecar:`) has one, since the shared server is YouEye's.
+ */
+const ENGINE_UPGRADES = ['dump-restore'];
+
 const Database = z.union([
   z.literal('none'),
   z.literal('postgres'),
-  xobject({ postgres: xobject({ name: DbIdentifier, user: DbIdentifier }) }),
-  xobject({ sidecar: ContainerName, name: DbIdentifier, user: DbIdentifier.optional() }),
+  xobject({ postgres: xobject({ name: DbIdentifier, user: DbIdentifier }), engine_upgrade: z.string().optional() }),
+  xobject({ sidecar: ContainerName, name: DbIdentifier, user: DbIdentifier.optional(), engine_upgrade: z.string().optional() }),
 ]);
 
 const ClaimValue = z.string().regex(/^[A-Za-z0-9_.:-]{1,64}$/);
@@ -235,6 +263,7 @@ const Sidecar = xobject({
   health: SidecarHealth.optional(),
   usb: UsbList.optional(),
   ports: PortList.optional(),
+  gpu: Gpu.optional(),
 });
 
 const SurfaceSize = z.tuple([z.number().positive(), z.number().positive()]);
@@ -308,6 +337,12 @@ export const AppSchema = xobject({
   version: Version,
   name: Text,
   requires: xobject({ youeye: z.string().regex(/^>=\d+\.\d+\.\d+$/, 'requires.youeye must be ">=X.Y.Z"') }).optional(),
+  /**
+   * An update from a version below `before` needs a person (a manual data move, a step the app can't do by itself): an
+   * automatic update holds it and tells the owner `reason`; the owner's own Update still runs it. Kept on later
+   * versions, so a box that skips versions is still held.
+   */
+  manual_update: xobject({ before: Version, reason: Text }).optional(),
   subdomain: z.string().regex(/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/).optional(),
   listing: Listing.optional(),
 
@@ -320,8 +355,14 @@ export const AppSchema = xobject({
   command: Argv.optional(),
   internet: z.boolean().optional(),
   lan: Lan.optional(),
+  /**
+   * The app needs devices on the home network (a NAS share, a printer, a media player): "Can reach devices on your
+   * home network" starts on at install. The reason is shown next to the switch.
+   */
+  lan_access: xobject({ reason: Text }).optional(),
   usb: UsbList.optional(),
   ports: PortList.optional(),
+  gpu: Gpu.optional(),
 
   database: Database.optional(),
   data: DataList.optional(),
@@ -354,6 +395,8 @@ export const AppSchema = xobject({
   // The app protects itself (its own password, PINs or accounts): install with public access on, shown to the
   // owner as a pre-selected choice. Market catalog installs only; apps added by URL default to off.
   public_access: z.boolean().optional(),
+  // Who may use a new install: `owner` starts the install on "Only me" (an agent that acts for one person).
+  default_access: z.enum(['owner']).optional(),
 
   sidecars: z.array(Sidecar).optional(),
   /**
@@ -410,6 +453,8 @@ export const AppSchema = xobject({
   if (app.source && sidecars.size > 0) issue(['sidecars'], 'native apps have no sidecars');
   if (app.source && app.lan) issue(['lan'], 'lan: is for container apps (image:); native apps cannot join the home network');
   if (app.source && app.usb) issue(['usb'], 'usb: is for container apps (image:)');
+  if (app.source && app.gpu) issue(['gpu'], 'gpu: is for container apps (image:)');
+  if (app.gpu?.images) issue(['gpu', 'images'], 'images is for sidecars: the app\'s own container runs its image');
   // On the home network the app's replies to a device in the house leave by lan0, not back through the box, so a
   // port forwarded by the box would never answer: devices reach such an app at its own home-network address.
   if (app.lan && app.ports?.length) {
@@ -483,6 +528,17 @@ export const AppSchema = xobject({
   const ownDatabase = app.database && typeof app.database === 'object' && 'sidecar' in app.database
     ? String(app.database.sidecar) : undefined;
   if (ownDatabase && !sidecars.has(ownDatabase)) issue(['database', 'sidecar'], `unknown sidecar "${ownDatabase}"`);
+  // The app's own database keeps its image across every update and restore: it never takes the GPU.
+  for (const [index, sidecar] of (app.sidecars ?? []).entries()) {
+    if (sidecar.name === ownDatabase && sidecar.gpu) issue(['sidecars', index, 'gpu'], 'the app\'s own database sidecar does not use the GPU');
+  }
+  const engineUpgrade = app.database && typeof app.database === 'object' ? app.database.engine_upgrade : undefined;
+  if (engineUpgrade !== undefined && !ownDatabase) {
+    issue(['database', 'engine_upgrade'], 'engine_upgrade is for a database the app runs itself (database: { sidecar: … }); '
+      + 'the shared PostgreSQL is YouEye\'s');
+  } else if (engineUpgrade !== undefined && !ENGINE_UPGRADES.includes(engineUpgrade)) {
+    issue(['database', 'engine_upgrade'], `unknown engine_upgrade "${engineUpgrade}" (the one way is "dump-restore")`);
+  }
   const ids = new Set<string>();
   for (const [index, surface] of (app.surfaces ?? []).entries()) {
     if (ids.has(surface.id)) issue(['surfaces', index, 'id'], `duplicate surface "${surface.id}"`);
@@ -589,11 +645,11 @@ const Step = z.record(z.string(), z.unknown()).transform((value, ctx): SetupStep
   return { [kind]: parsed.data } as SetupStep;
 });
 
-export const SETUP_FOR = /^(sso|install|url-change|connect:[a-z][a-z0-9-]{0,31})$/;
+export const SETUP_FOR = /^(sso|install|url-change|gpu|connect:[a-z][a-z0-9-]{0,31})$/;
 
 export const SetupSchema = xobject({
   schema: z.literal('youeye.setup.v1'),
-  for: z.string().regex(SETUP_FOR, 'for is sso, install, url-change or connect:<app>'),
+  for: z.string().regex(SETUP_FOR, 'for is sso, install, url-change, gpu or connect:<app>'),
   steps: z.array(Step).min(1),
   remove: z.array(Step).optional(),
 });

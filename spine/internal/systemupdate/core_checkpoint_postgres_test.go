@@ -51,7 +51,8 @@ func TestCoreDatabasePreflightRequiresWriterClosureAndPreservesChangedAuthority(
 	}
 	writers = "1"
 	calls = 0
-	if _, err := p.InspectDatabases(context.Background()); err == nil || calls != 1 {
+	// The count, then the question naming what is left for the journal; nothing else is read.
+	if _, err := p.InspectDatabases(context.Background()); err == nil || calls != 2 {
 		t.Fatal("captured checkpoint with a live database writer", calls, err)
 	}
 	writers = "0"

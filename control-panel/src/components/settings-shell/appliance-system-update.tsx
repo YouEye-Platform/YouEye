@@ -4,12 +4,12 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 import { useEffect, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { CoreSystemUpdate } from "./core-system-update";
-import type { CoreUpdateStatus } from "@/lib/spine/client";
+import type { CoreUpdateStatusWithPostgres } from "@/lib/infrastructure/postgres-cleanup";
 
 export function ApplianceSystemUpdate() {
   const translateInterface = useInterfaceTranslations("interface");
 
-  const [core, setCore] = useState<CoreUpdateStatus | null>(null);
+  const [core, setCore] = useState<CoreUpdateStatusWithPostgres | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
     const controller = new AbortController();

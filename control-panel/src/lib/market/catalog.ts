@@ -19,8 +19,9 @@
  */
 
 import { loadApp } from './app-format/compile';
-import { parseBundle } from './app-format/parse';
-import { youeyeRequirementProblem } from './app-format/requires';
+import { AppFormatError, parseBundle } from './app-format/parse';
+import { minimumYouEye, youeyeRequirementProblem } from './app-format/requires';
+import { compareLines, parseReleaseVersion } from '../version';
 import { describeReleaseError } from '../releases/channel-index';
 import { isKnownAppKind, requiredYouEye, type MarketAppBundle, type MarketIndexEntry } from './market-format';
 import { popularityOf } from './popularity-view';
@@ -29,6 +30,7 @@ import { nativePackageOf } from './native-artifact';
 import type { CatalogWarning } from './partial-catalog';
 import { gateOnlyReason } from './public-access';
 import { usbSlots } from './usb-devices';
+import { appNeedsGpu, appUsesGpu, gpuHeldByMemory, gpuUses } from './gpu';
 import { inputPrompt } from './app-format/inputs';
 import type { AppManifest, Catalog, CatalogEntry, MarketApp, MarketBundle, MarketCategory, MarketCuration } from './types';
 import {
@@ -68,6 +70,8 @@ export interface ManifestFetchResult {
 export interface ResolvedCatalogApp extends ManifestFetchResult {
   source: MarketSource;
   entry: CatalogEntry;
+  /** The accepted market state's `sequence` (its commit time in seconds): when the box first saw a version. */
+  sequence?: number;
 }
 
 /**
@@ -145,6 +149,26 @@ function entryBlock(entry: MarketIndexEntry, version: string | null): MarketAppU
 }
 
 /**
+ * A manifest this box's build refuses, from an entry that asks for the box's own line, on a pre-release box
+ * (`X.Y.Z-dev.N`, `-alpha.N`, `-beta.N`): written for a later build of the same line (a field the line adds later),
+ * not a broken one. Null for anything else: on a box with the line's final release no later build of its line exists,
+ * and an entry without `requires`, or whose requirement is below the box's line, keeps its format error. The line
+ * decides which builds are the same: builds are promoted without rebuilding, so labels never order them.
+ */
+function newerBuildBlock(entry: MarketIndexEntry, version: string | null): MarketAppUnavailableError | null {
+  const release = version ? parseReleaseVersion(version) : null;
+  if (!release || !release.token || !entry.requires) return null;
+  const line = release.core.join('.');
+  try {
+    if (compareLines(minimumYouEye(entry.requires.youeye), line) !== 0) return null;
+  } catch {
+    return null;
+  }
+  return new MarketAppUnavailableError(`This app needs a newer build of YouEye ${line} than this box runs (${version}).`,
+    line, entry.version);
+}
+
+/**
  * Point the listing icon and screenshots at this box's image route. A manifest names its pictures by their file
  * names in the app folder; the bundle's `files` map gives each its hashed path in the market.
  */
@@ -167,8 +191,13 @@ const MANIFESTS = Symbol.for('youeye.market-compiled-manifests');
 const manifestHolder = globalThis as typeof globalThis & { [MANIFESTS]?: Map<string, AppManifest> };
 const compiledManifests = manifestHolder[MANIFESTS] ??= new Map();
 const MAX_COMPILED_MANIFESTS = 2000;
+/** Bundles already logged as written for a newer build of the box's line (`newerBuildBlock`). */
+const newerBuildLogged = new Set<string>();
 
-/** The app of an index entry, from its stored bundle, parsed strictly. Throws `MarketAppUnavailableError` for an entry this box cannot use. */
+/**
+ * The app of an index entry, from its stored bundle, parsed strictly. Throws `MarketAppUnavailableError` for an entry
+ * this box cannot use: one that asks for a later line, or a manifest a later build of the box's own line reads.
+ */
 function manifestOfEntry(accepted: AcceptedMarket, source: MarketSource, entry: MarketIndexEntry, version: string | null): ManifestFetchResult {
   const blocked = entryBlock(entry, version);
   if (blocked) throw blocked;
@@ -183,7 +212,20 @@ function manifestOfEntry(accepted: AcceptedMarket, source: MarketSource, entry: 
     // Bundles name setup files by their file name; the parser knows them as `setup/<file name>`. Every file is
     // passed, so a file the app does not name is refused.
     const setups = Object.fromEntries(Object.entries(stored.bundle.setups ?? {}).map(([name, text]) => [`setup/${name}`, text]));
-    manifest = loadApp({ manifest: stored.bundle.manifest, setups }, { market: true });
+    try {
+      manifest = loadApp({ manifest: stored.bundle.manifest, setups }, { market: true });
+    } catch (error) {
+      const newer = error instanceof AppFormatError ? newerBuildBlock(entry, version) : null;
+      if (!newer) throw error;
+      // The parser's own words stay in the journal (once per bundle): a manifest that is broken rather than newer is
+      // found there.
+      if (!newerBuildLogged.has(key)) {
+        if (newerBuildLogged.size >= MAX_COMPILED_MANIFESTS) newerBuildLogged.clear();
+        newerBuildLogged.add(key);
+        console.warn(`[market] ${source.id}/${entry.id}: held back for a newer build of YouEye ${newer.needsYouEye}: ${(error as Error).message}`);
+      }
+      throw newer;
+    }
     resolveManifestPaths(manifest, source, stored.bundle.files);
     if (compiledManifests.size >= MAX_COMPILED_MANIFESTS) compiledManifests.clear();
     compiledManifests.set(key, manifest);
@@ -260,7 +302,7 @@ export async function resolveCatalogApp(appId: string, sourceId?: string | null)
     throw fail(`app manifest could not be loaded: ${describeReleaseError(error)}`);
   }
   if (!found) throw fail('app is not present');
-  return { source, ...found };
+  return { source, ...found, sequence: accepted.pointer.sequence };
 }
 
 // ─── MarketApp Conversion ─────────────────────────────────
@@ -347,6 +389,10 @@ export function manifestToMarketApp(manifest: AppManifest, source?: MarketSource
     // The home network and USB devices: the install dialog's rows.
     ...(manifest.lan ? { lan: { reason: manifest.lan.reason, discovery: [...manifest.lan.discovery],
       ...(gateOnlyReason(manifest, sourceTakesPublicAccess(source?.id)) ? { refused: true as const } : {}) } } : {}),
+    // Reaching devices on the home network: the dialog's row starts on for an app that asks (`lan_access:`, `lan:`).
+    ...(manifest.lanAccess || manifest.lan ? { lanAccess: manifest.lanAccess ? { reason: manifest.lanAccess.reason } : {} } : {}),
+    ...(manifest.defaultAccess ? { defaultAccess: manifest.defaultAccess } : {}),
+    ...(appUsesGpu(manifest) ? { gpu: catalogGpu(manifest) } : {}),
     ...(usbSlots(manifest).length ? { usb: usbSlots(manifest).map((slot) => ({ name: slot.name, container: slot.container,
       kind: slot.kind, label: slot.label, match: slot.match ?? [] })) } : {}),
     // The values the owner types (`inputs:`): the dialog asks for them; a value is never part of a listing.
@@ -360,7 +406,22 @@ export function manifestToMarketApp(manifest: AppManifest, source?: MarketSource
     ...(manifest.howToConnect ? { howToConnect: manifest.howToConnect } : {}),
     capabilities,
     surfaces: manifest.surfaces,
+    // What it connects to and provides: an app's page lists the apps it works with from these (app-peers.ts).
+    ...(manifest.wants.length ? { connects: manifest.wants.map((want) => ({
+      ...(want.appId ? { app: want.appId } : {}), ...(want.type ? { type: want.type } : {}),
+      ...(want.description ? { description: want.description } : {}) })) } : {}),
+    ...(manifest.provides.length ? { provides: [...new Set(manifest.provides.map((provide) => provide.type))] } : {}),
     ...(manifest.integration === 'native' ? { nativeAccess: nativeAccessOf(manifest, capabilities?.notifications) } : {}),
+  };
+}
+
+/** The install dialog's "Uses the GPU": what for, whether the app needs it, and what stays on the processor of a small box. */
+function catalogGpu(manifest: AppManifest): NonNullable<MarketApp['gpu']> {
+  const memory = gpuHeldByMemory(manifest, 0);
+  return {
+    use: gpuUses(manifest),
+    ...(appNeedsGpu(manifest) ? { required: true as const } : {}),
+    ...(memory ? { memory: { use: memory.use, mib: memory.neededMiB } } : {}),
   };
 }
 
@@ -424,8 +485,14 @@ export async function fetchAvailableApps(onWarning?: (warning: CatalogWarning) =
         const popularity = popularityOf(entry);
         const blocked = entryBlock(entry, version);
         const app = blocked ? blockedMarketApp(entry, source, blocked) : (() => {
-          const result = manifestOfEntry(accepted, source, entry, version);
-          return manifestToMarketApp(result.manifest, source, result.reference);
+          try {
+            const result = manifestOfEntry(accepted, source, entry, version);
+            return manifestToMarketApp(result.manifest, source, result.reference);
+          } catch (error) {
+            // A manifest written for a later build of this line: listed as "needs a newer YouEye", not dropped.
+            if (error instanceof MarketAppUnavailableError) return blockedMarketApp(entry, source, error);
+            throw error;
+          }
         })();
         return [popularity ? { ...app, popularity } : app];
       } catch (error) {

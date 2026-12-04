@@ -44,6 +44,10 @@ func (s NativeCoreServices) RemoveFinishedStageTrees(ctx context.Context) []stri
 	return s.removeFinishedStageTrees(ctx, nativeCoreContainerPID)
 }
 
+// NoUnfinishedRequest reports that no System update request is unfinished and the platform is not reserved (the
+// guard the pruning of finished updates uses); disk care starts a scrub or TRIM only then.
+func (r NativeCoreRuntime) NoUnfinishedRequest() bool { return r.Services.coreNoUnfinishedRequest() }
+
 // coreNoUnfinishedRequest: nothing owns the platform lifecycle and the current
 // request, if any, has ended. Unreadable state counts as unfinished.
 func (s NativeCoreServices) coreNoUnfinishedRequest() bool {

@@ -59,6 +59,7 @@ function fixture(options: {
   readinessFailure?: boolean;
   termsFailure?: boolean;
   certificateDomains?: string[];
+  fallback?: { on: boolean; reason: 'expiring' | 'owner' | null; since: string | null };
 } = {}) {
   const state = options.state === undefined ? lifecycle() : options.state;
   const session = options.session === undefined ? { isAdmin: true } : options.session;
@@ -86,6 +87,10 @@ function fixture(options: {
         },
       };
       if (id === '@/lib/youeye-names/maintenance') return {};
+      if (id === '@/lib/youeye-names/fallback') return { namesFallbackFor: async () => ({
+        fqdn: 'quiet-forest.example.test',
+        state: { schemaVersion: 1, fqdn: 'quiet-forest.example.test', warning: null, ...(options.fallback ?? { on: false, reason: null, since: null }) },
+      }) };
       if (id === '@/lib/setup/dns-check') return { peekDnsCheck: () => { calls.dnsCheck++; return dnsCheck; }, refreshDnsCheck: async () => dnsCheck };
       if (id === '@/lib/youeye-names/state') return { readNamesLifecycleState: async () => {
         calls.state++;
@@ -111,6 +116,7 @@ test('Names status excludes provisioning credentials', async () => {
     const body = JSON.parse(text);
     assert.deepEqual(body, {
       active: true,
+      fallback: { on: false, reason: null, since: null },
       state: {
         name: 'quiet-forest', fqdn: 'quiet-forest.example.test', status: 'provisioning',
         termsVersion: null, certificateTransparencyAcceptedAt: now, certificate,
@@ -138,7 +144,7 @@ test('Names status retains inactive state and certificate mismatch behavior', as
   const response = await f.get();
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), {
-    active: false, state: null, certificateMatches: false,
+    active: false, fallback: null, state: null, certificateMatches: false,
     currentTerms: null, serviceReachable: true, readiness, dnsCheck: null,
   });
   assert.equal(f.calls.terms, 0);
@@ -190,4 +196,14 @@ test('Names status keeps provider failures separate from damaged local state', a
   const failure = await damaged.get();
   assert.equal(failure.status, 500);
   assert.deepEqual(await failure.json(), { error: 'YouEye Names lifecycle state is damaged or has unsafe permissions.' });
+});
+
+// `youeye tls status` and Settings → Network say whether the box's own certificate serves the name.
+test('Names status says whether the box certificate is in use', async () => {
+  const since = '2026-06-01T13:00:00.000Z';
+  const body = await (await fixture({ fallback: { on: true, reason: 'expiring', since } }).get()).json();
+  assert.deepEqual(body.fallback, { on: true, reason: 'expiring', since });
+  const released = lifecycle();
+  released.status = 'released';
+  assert.equal((await (await fixture({ state: released, fallback: { on: true, reason: 'owner', since } }).get()).json()).fallback, null);
 });

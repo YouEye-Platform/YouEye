@@ -66,7 +66,10 @@ func (p NativeCoreCheckpoint) Fence(ctx context.Context, request string, runner 
 	} else if err != nil {
 		return "", err
 	}
-	if err = p.verifyContainerIdentities(ctx, record.Inventory, false); err != nil {
+	// A PostgreSQL move of this request may have left youeye-postgres stopped (from its stop to its start, or an
+	// undo that failed): recovery-postgres, the next step, starts it. Its SQL writers are then closed by definition.
+	postgresMove := p.postgresMoveMayHaveStopped(j)
+	if err = p.verifyContainerIdentitiesWith(ctx, record.Inventory, false, postgresMove); err != nil {
 		return "", err
 	}
 	_, digest, err := p.installedOwners()
@@ -79,10 +82,18 @@ func (p NativeCoreCheckpoint) Fence(ctx context.Context, request string, runner 
 	if err = p.requireProviderSettled(ctx); err != nil {
 		return "", err
 	}
-	if err = p.requireClosedDatabaseWriters(ctx); err != nil {
-		return "", err
+	postgresStopped := false
+	if postgresMove {
+		if postgresStopped, err = p.corePostgresStopped(ctx); err != nil {
+			return "", err
+		}
 	}
-	if err = p.verifyContainerIdentities(ctx, record.Inventory, true); err != nil {
+	if !postgresStopped {
+		if err = p.requireClosedDatabaseWriters(ctx); err != nil {
+			return "", err
+		}
+	}
+	if err = p.verifyContainerIdentitiesWith(ctx, record.Inventory, true, postgresMove); err != nil {
 		return "", err
 	}
 	if err = p.requireProviderSettled(ctx); err != nil {

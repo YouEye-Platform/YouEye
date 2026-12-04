@@ -4,7 +4,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { NextIntlClientProvider } from "next-intl";
 import { readFileSync } from "node:fs";
-import { CoreSystemUpdate } from "../src/components/settings-shell/core-system-update";
+import { CoreSystemUpdate, postgresMoveOffer } from "../src/components/settings-shell/core-system-update";
 import type { CoreUpdateStatus } from "../src/lib/spine/client";
 
 type Step = NonNullable<CoreUpdateStatus["transaction"]>["steps"][number];
@@ -218,3 +218,14 @@ for (const [locale, label] of [
     }
   });
 }
+
+test("the offer says the system database moves only when the update installs something", () => {
+  const status = { schema: "youeye.core-status.v1" as const, managed: true, postgres_move: { from: 17 } };
+  const candidate = { release: { version: "0.6.30", tag: "youeye-v0.6.30", sequence: 30 }, manifest_sha256: "d".repeat(64), restart_required: false };
+  assert.equal(postgresMoveOffer(status, { ...candidate, postgres_move: true }), 17);
+  // A promotion of the installed build (or a Spine that has no move step) moves nothing.
+  assert.equal(postgresMoveOffer(status, candidate), null);
+  assert.equal(postgresMoveOffer(status, { ...candidate, postgres_move: true, behind: true }), null);
+  assert.equal(postgresMoveOffer({ ...status, postgres_move: undefined }, { ...candidate, postgres_move: true }), null);
+  assert.equal(postgresMoveOffer(status, null), null);
+});

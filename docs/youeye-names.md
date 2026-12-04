@@ -84,16 +84,45 @@ Timing: the CP logs `[youeye-names] certificate for <name> issued in N s` (`jour
 
 ## Maintenance
 
-`maintenance.ts` runs in the Control Panel 90–150 seconds after start, then every 6 hours:
+`maintenance.ts` runs in the Control Panel 90–150 seconds after start. Then it wakes every 15 minutes and runs a
+check once `nextCheckAt` in `lifecycle.json` has passed: about 6 hours after a healthy check, an hour after a failed
+one, or later when the service sent `Retry-After` (honoured up to a day, so a long value can't keep the box from
+checking before the certificate's last day). A `nextCheckAt` further away than any of these (a clock that jumped
+back) counts as due. A check:
 
-- resume an interrupted setup from its recorded stage (the setup-time job resumes at once, above);
-- check that the certificate Caddy serves matches `lifecycle.json`;
-- heartbeat (`/v1/leases/<name>/heartbeat`) with the box's primary IP, certificate fingerprint and expiry, version
-  (`youeyeVersion`: the installed release's version, [control-panel.md](control-panel.md#the-installed-release)) and
-  Caddy health;
-- renew the certificate when it expires within 30 days or the broker asks for a new CSR, then swap it in Caddy.
+- resumes an interrupted setup from its recorded stage (the setup-time job resumes at once, above);
+- checks that the certificate Caddy serves matches `lifecycle.json`;
+- sends the heartbeat (`/v1/leases/<name>/heartbeat`) with the box's primary IP, certificate fingerprint and expiry,
+  version (`youeyeVersion`: the installed release's version,
+  [control-panel.md](control-panel.md#the-installed-release)) and Caddy health. A failed heartbeat is recorded, but
+  a due renewal is still tried;
+- renews the certificate when it expires within 30 days or the broker asks for a new CSR, then swaps it in Caddy.
   Renewal needs the current certificate terms version to have been accepted;
-- then ask whether the home network's DNS answers the name ([below](#routers-that-block-private-answers)).
+- then asks whether the home network's DNS answers the name ([below](#routers-that-block-private-answers)).
+
+`youeye tls status` shows the name, the certificate's expiry and days left, the last contact with the service, the
+next check, the last error with its reference, and whether the box certificate is in use.
+
+### The box certificate
+
+When renewal keeps failing (the Names service is down for long), the box keeps its name:
+
+- Admins get a dashboard notice when renewal is failing with 14 days left, and again at 3 days.
+- In the last 24 hours before the Names certificate expires (or once it has expired), Caddy serves the name and its
+  subdomains with a certificate from the box's own CA (`lib/youeye-names/fallback.ts`), with a notice. Devices that
+  trust the box CA (the profile or `ca-cert` download) see no warning; others warn, as on the setup pages.
+- The stored Names certificate and key stay. After the next successful renewal the new Names certificate is served
+  again by itself, with a notice.
+- The owner can switch at any time: `youeye tls fallback on|off`, or Settings → Network → **Use the box
+  certificate** / **Use the YouEye Names certificate** (`POST /api/tls/youeye-names/fallback {"on": true|false}`,
+  an admin session with CSRF or the CLI token; 409 without an active name). A box certificate the owner turned on
+  stays on until the owner turns it off: a renewal meanwhile is stored, not served.
+- The choice lives in `names-fallback.json` ([Saved state](#saved-state)). Every path that loads the stored Names
+  certificate into Caddy (maintenance, setup, the server URL change, a restore) goes through one helper that respects
+  it, and Control Panel start and every check apply it. A release without this file (after a rollback) ignores it: Caddy keeps the
+  box certificate until that release's next renewal loads the Names certificate.
+- This is not `youeye domain set <same name> --tls selfsigned` (which changes nothing for the same name) nor
+  `DELETE /api/tls/status`: both would delete the stored Names certificate.
 
 When the host's IP changes, Spine calls the Control Panel's `POST /api/host-ip/migrate`, which updates the name's
 DNS record (`/v1/leases/<name>/ip`).
@@ -169,6 +198,7 @@ The files live inside the `youeye-control` container under `/opt/youeye-control-
 |---|---|
 | `install-identity.json` | the Ed25519 identity |
 | `lifecycle.json` | `schemaVersion: 1`: service ID, origin, API and zone; name and FQDN; status (`provisioning`, `healthy`, `renewing`, `attention`, `released`); setup stage (`lease_claimed` … `activating`) with the pending key and CSR; consent; certificate metadata; last contact, heartbeat and next check |
+| `names-fallback.json` | `schemaVersion: 1`: the name it is for, whether the box certificate is in use (`on`), why (`expiring` or `owner`), since when, and the last "renewal is failing" notice. Absent until the first switch or notice; a file for another name is ignored |
 
 All Names files must be regular files with mode `0600`; anything else is refused. Records in any other format are
 refused, never reinterpreted.
@@ -202,4 +232,6 @@ The recovery bundle lets a reinstalled box keep its name and certificate without
 | `dns-check` says `wrong-address` | The network's DNS answers another address: after an IP change wait for the next heartbeat (or `youeye network refresh`); a router with its own entry for the name needs it corrected. |
 | Lost name after reinstall | Restore the exported bundle with `youeye names import`. Without it, the name cannot be recovered. |
 | `lifecycle.json` invalid | The file was edited, has the wrong mode or an old format. It is refused on purpose; restore it from a backup or the bundle. |
+| Names service down | What keeps working: the name resolves (ns1–ns3 keep answering, and on the LAN the box's Pi-hole answers its own names), and the certificate is served until it expires. The box retries every hour from 30 days before expiry, notifies admins at 14 and 3 days, serves the box certificate in the last 24 hours, and goes back after the next renewal ([The box certificate](#the-box-certificate)). `youeye tls status` shows the last error and the days left; `youeye tls fallback on` switches early. |
+| Box certificate in use | Settings → Network says since when; devices that don't trust the box CA warn. Automatic (`expiring`): it ends after the next renewal. The owner's (`owner`): `youeye tls fallback off` serves the stored (or renewed) Names certificate again. |
 | IP changed but DNS did not follow | The host IP migration (`/api/host-ip/migrate`) updates DNS; check its result in the Control Panel log. |

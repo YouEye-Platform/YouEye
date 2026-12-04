@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { recoverableRestoreSelection, waitForSetupRestoreStatus, type SetupRestoreStatus } from '../src/components/setup/restore-status';
+import { recoverableRestoreSelection, sharedFoldersNotRestored, waitForSetupRestoreStatus, type SetupRestoreStatus } from '../src/components/setup/restore-status';
 
 test('routing interruption and a missing early status cannot replay restore or imply success', async () => {
   let reads = 0, pauses = 0;
@@ -44,4 +44,13 @@ test('a foreign terminal receipt is uncertain and rejected admission can be chec
     pause: async () => { pauses++; },
   }), /before starting another/);
   assert.equal(pauses, 0);
+});
+
+test('the wizard names only well-formed shared folders a completed restore went on without', () => {
+  const done: SetupRestoreStatus = { operationId: 'fixture', status: 'completed', message: 'Restore complete.' };
+  assert.deepEqual(sharedFoldersNotRestored(done), [], 'a status from before names none');
+  assert.deepEqual(sharedFoldersNotRestored({ ...done, sharedFoldersNotRestored: [
+    { group: 'media', reason: 'no-space' }, { group: '<b>x</b>', reason: 'failed' },
+    { group: 'books', reason: 'unknown' as 'failed' }, { group: 'photos', reason: 'no-copy' },
+  ] }), [{ group: 'media', reason: 'no-space' }, { group: 'photos', reason: 'no-copy' }]);
 });

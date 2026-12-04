@@ -5,6 +5,8 @@ import { listInstalledApps } from '@/lib/market/metadata';
 import { readInstalledAppManifest } from '@/lib/market/frozen-manifest';
 import { spineClient } from '@/lib/spine/client';
 import { assessBackupCompatibility, readCurrentBackupSourceIdentity } from '@/lib/backup/compatibility';
+import { restorableSharedFolders } from '@/lib/backup/shared-restore';
+import { listSharedFolderVolumes } from '@/lib/market/storage';
 
 export const dynamic = 'force-dynamic';
 
@@ -30,6 +32,10 @@ export async function GET() {
     spineClient.getBackupConfig().catch(() => ({ enabled: false, targetPath: '', schedule: { core: { frequency: 'daily' as const, retention: 7, time: '03:00' }, defaultApp: { frequency: 'daily' as const, retention: 7 }, overrides: {} } })),
     readCurrentBackupSourceIdentity().catch(() => null),
   ]);
+  // The shared folders the box has now: one a point holds and the box lacks is picked for a restore. Unknown when
+  // Incus does not answer (nothing is picked then).
+  const liveGroups = await listSharedFolderVolumes()
+    .then(folders => new Set(folders.map(folder => folder.group))).catch(() => undefined);
   const external = (await Promise.all(mediaResult.media
 	.filter(item => item.state === 'available' || item.state === 'ready')
 	.map(async item => {
@@ -43,6 +49,9 @@ export async function GET() {
 		apps: point.apps,
 		mediaId: item.id,
 		sizeBytes: point.size_bytes,
+		// What a restore can give back besides apps: the point's shared folders, or for an older point the ones
+		// its apps use here.
+		sharedFolders: restorableSharedFolders(point, apps, liveGroups),
 		reason: point.reason,
 		verifiedAt: point.verified_at,
 		source: point.source,

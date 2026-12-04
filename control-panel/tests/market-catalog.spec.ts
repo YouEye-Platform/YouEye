@@ -240,6 +240,48 @@ test('the install route refuses an app that needs a newer YouEye, with the reaso
   assert.equal(installs[0].sourceRepoUrl, undefined);
 }));
 
+test('a pre-release box lists an app whose manifest a later build of its own line reads as "needs a newer YouEye"', withMarketState(async () => {
+  // The market's manifest has a field this build does not know yet (a later build of the line adds it). Builds are
+  // promoted without rebuilding, so the line decides: an entry that asks for the box's own line is refused as "a newer
+  // build", one that asks for an earlier line (or nothing) is a broken manifest and stays a load warning.
+  const newer = (id: string, requires?: string) => ({ id,
+    manifest: appYAML({ id, name: id, ...(requires ? { requires: { youeye: requires } } : {}), hologram: { projector: true } }),
+    entry: requires ? { requires: { youeye: requires } } : {} });
+  const built = buildFixtureMarket({
+    sequence: 1795000000,
+    apps: [{ id: 'fine', entry: { requires: { youeye: '>=0.6.22' } }, changes: { requires: { youeye: '>=0.6.22' } } },
+      newer('jellyfin', '>=0.6.22'), newer('older', '>=0.6.21'), newer('plain')],
+  });
+  const world = marketWorld({ [OFFICIAL]: built.files }, { boxVersion: '0.6.22-dev.4' });
+  const warnings: any[] = [];
+  const apps = await world.catalog.fetchAvailableApps((warning: unknown) => warnings.push(warning));
+  assert.deepEqual(apps.map((app: any) => [app.id, app.installBlocked?.code ?? null, app.needsYouEye ?? null]), [
+    ['fine', null, null], ['jellyfin', 'requires-newer-youeye', '0.6.22'],
+  ]);
+  const jellyfin = apps.find((app: any) => app.id === 'jellyfin');
+  assert.equal(jellyfin.installBlocked.message, 'This app needs a newer build of YouEye 0.6.22 than this box runs (0.6.22-dev.4).');
+  assert.equal(jellyfin.requiresYouEye, '>=0.6.22');
+  assert.deepEqual(warnings.map((warning) => warning.itemId).sort(), ['older', 'plain']);
+  assert.match(warnings.find((warning) => warning.itemId === 'older').message, /older could not be loaded: youeye-app\.yaml: .*hologram/);
+  // Install, update and the source switch resolve through the same refusal.
+  await assert.rejects(world.catalog.resolveCatalogApp('jellyfin'), (error: any) =>
+    error.name === 'MarketAppUnavailableError' && error.code === 'requires-newer-youeye' && error.needsYouEye === '0.6.22'
+    && error.version === '1.0.0');
+  await assert.rejects(world.catalog.resolveCatalogApp('older'), /could not be resolved .*hologram/);
+  assert.equal((await world.catalog.resolveCatalogApp('fine')).manifest.version, '1.0.0');
+  // The line's final release has no later build: the same manifest is a broken one there, and on a later line.
+  const final = marketWorld({ [OFFICIAL]: built.files }, { boxVersion: '0.6.22' });
+  const finalWarnings: any[] = [];
+  const finalApps = await final.catalog.fetchAvailableApps((warning: unknown) => finalWarnings.push(warning));
+  assert.deepEqual(finalApps.map((app: any) => app.id), ['fine']);
+  assert.deepEqual(finalWarnings.map((warning) => warning.itemId).sort(), ['jellyfin', 'older', 'plain']);
+  const later = marketWorld({ [OFFICIAL]: built.files }, { boxVersion: '0.6.23-dev.1' });
+  const laterWarnings: any[] = [];
+  const laterApps = await later.catalog.fetchAvailableApps((warning: unknown) => laterWarnings.push(warning));
+  assert.deepEqual(laterApps.map((app: any) => app.id), ['fine']);
+  assert.deepEqual(laterWarnings.map((warning) => warning.itemId).sort(), ['jellyfin', 'older', 'plain']);
+}));
+
 test('a malformed index entry is skipped with a warning; a manifest that does not parse says why; the others are listed', withMarketState(async () => {
   const badManifest = appYAML({ id: 'broken', name: 'Broken', frobnicate: true });
   const built = buildFixtureMarket({

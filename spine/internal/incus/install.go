@@ -353,16 +353,17 @@ func manualZFSCreateArgs(opts InstallOptions) []string {
 	return base
 }
 
-// initializeWithPreseed initializes Incus using preseed configuration.
-func initializeWithPreseed(opts InstallOptions) error {
-	driver, driverConfig := planPreseedStorage(opts)
-
-	// images.auto_update_interval 0: every app and system image is pinned by digest, so Incus's periodic refresh
-	// of cached images (default every 6 hours) only costs registry requests. Existing boxes get the same value from
-	// host maintenance (cmd/host_maintenance.go).
-	preseed := fmt.Sprintf(`config:
+// preseedText is the `incus admin init --preseed` document for a new box.
+// images.auto_update_interval 0: every app and system image is pinned by digest, so Incus's periodic refresh
+// of cached images (default every 6 hours) only costs registry requests. images.remote_cache_expiry 0: Incus
+// never deletes a cached image that running apps were made from (default after 10 days unused); YouEye's own
+// pruning removes the ones nothing uses. Existing boxes get the same values from host maintenance
+// (cmd/host_maintenance.go).
+func preseedText(driver, driverConfig string) string {
+	return fmt.Sprintf(`config:
   core.https_address: '[::]:8443'
   images.auto_update_interval: '0'
+  images.remote_cache_expiry: '0'
 networks:
 - config:
     ipv4.address: auto
@@ -393,6 +394,13 @@ profiles:
 projects: []
 cluster: null
 `, driverConfig, driver)
+}
+
+// initializeWithPreseed initializes Incus using preseed configuration.
+func initializeWithPreseed(opts InstallOptions) error {
+	driver, driverConfig := planPreseedStorage(opts)
+
+	preseed := preseedText(driver, driverConfig)
 
 	cmd := exec.Command("incus", "admin", "init", "--preseed")
 	cmd.Stdin = strings.NewReader(preseed)

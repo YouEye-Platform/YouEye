@@ -259,6 +259,23 @@ export function cidrComplement(poolCIDR: string, excludedCIDR: string): string[]
   return output;
 }
 
+/**
+ * `baseCIDR` without every range in `excludedCIDRs`, as the fewest aligned CIDRs (in address order). Exclusions
+ * outside the base are ignored; overlapping exclusions are fine.
+ */
+export function cidrSubtract(baseCIDR: string, excludedCIDRs: readonly string[]): string[] {
+  let blocks = [parseCIDR(baseCIDR).cidr];
+  for (const excludedCIDR of excludedCIDRs) {
+    const excluded = parseCIDR(excludedCIDR).cidr;
+    blocks = blocks.flatMap((block) => {
+      if (!cidrOverlaps(block, excluded)) return [block];
+      if (cidrContains(excluded, block)) return [];
+      return cidrComplement(block, excluded);
+    });
+  }
+  return blocks.sort((left, right) => parseCIDR(left).network - parseCIDR(right).network);
+}
+
 export function validateAppNetworkConfig(config: AppNetworkConfig): AppNetworkConfig {
   if (!Number.isInteger(config.allocationPrefix) || config.allocationPrefix < 8 || config.allocationPrefix > 30) {
     throw new AppNetworkStateError(`App network allocation prefix must be between /8 and /30, got /${config.allocationPrefix}`);

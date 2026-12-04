@@ -20,6 +20,7 @@ import {removeExternalCert} from '../caddy/client';
 import {parseNamesBundle,applyBundleIdentity,NAMES_IMPORT_FILE_PATH} from '../youeye-names/bundle';
 import {getStoredInstallIdentity,validateStoredIdentity} from '../youeye-names/identity';
 import {NAMES_LIFECYCLE_FILE_PATH,writeNamesLifecycleState} from '../youeye-names/state';
+import {NAMES_FALLBACK_FILE_PATH} from '../youeye-names/fallback';
 import {validateCertificateMaterial} from '../youeye-names/certificate';
 import {identityRows,identitySql as sql} from '../identity/store';
 
@@ -72,7 +73,7 @@ export async function prepareIndependentPlatform(native:NativeRequest,inventoryI
     // revoking the source registration. No ordinary source data is removed.
     await removeExternalCert();await tlsStorage.revertToInternal();
     await settingsService.setRaw({tls_acme_account_key_file:''});
-    for(const path of ['/var/lib/youeye/config/tls/acme-account-key.enc','/var/lib/youeye/config/tls/external-cert.pem','/var/lib/youeye/config/tls/external-key.enc',NAMES_LIFECYCLE_FILE_PATH,NAMES_IMPORT_FILE_PATH])await removeCopiedAuthorityFile(path);
+    for(const path of ['/var/lib/youeye/config/tls/acme-account-key.enc','/var/lib/youeye/config/tls/external-cert.pem','/var/lib/youeye/config/tls/external-key.enc',NAMES_LIFECYCLE_FILE_PATH,NAMES_FALLBACK_FILE_PATH,NAMES_IMPORT_FILE_PATH])await removeCopiedAuthorityFile(path);
     await applyBundleIdentity(bundle);
     record.sourceAuthorityRemoved=true;await journal.write(record);
    }

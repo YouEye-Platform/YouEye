@@ -149,6 +149,29 @@ async function createNotificationInUI(
   }
 }
 
+export interface AdminUser { id: string; timezone?: string | null; createdAt?: string | null }
+
+/**
+ * The admins as YE-UI lists them: id, and (from releases that send them) their profile's time zone and when they
+ * were created; a field this UI does not send is absent.
+ */
+export async function fetchAdminUsers(): Promise<AdminUser[]> {
+  const res = await fetch(`${await getUIBaseUrl()}/api/v1/users?role=admin`, {
+    headers: { 'X-UI-Bridge-Token': await getBridgeToken() },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) throw new Error(`YE-UI admin lookup failed with HTTP ${res.status}`);
+  const data = await res.json();
+  const users = Array.isArray(data) ? data : data.users || [];
+  return users
+    .filter((u: { isAdmin?: boolean; is_admin?: boolean }) => u.isAdmin || u.is_admin)
+    .map((u: { id: string; timezone?: string | null; createdAt?: string | null }) => ({
+      id: u.id,
+      ...('timezone' in u ? { timezone: u.timezone ?? null } : {}),
+      ...('createdAt' in u ? { createdAt: u.createdAt ?? null } : {}),
+    }));
+}
+
 /**
  * Fetch admin user IDs from YE-UI's users API.
  */

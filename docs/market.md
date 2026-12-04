@@ -103,25 +103,45 @@ official Market).
 
 ### What the Market shows
 
-- **A store.** The Market home is one grid of apps: search, category chips (and "Added by address" for apps added by
-  URL, all of them), the catalog's own picks and collections, then one shelf per category. An app's page has its one
-  action in the header (Install; Open and Manage in Settings once installed), its facts, screenshots, what installing
-  it adds, and links. The install dialog asks where (address) and who (sign-in, access) first, folds the rest and
+- **A store.** The Market home has search and category chips (and "Added by address" for apps added by URL, all of
+  them), then **Trending**: up to eight apps by the market's popularity trend (its score until it knows the trend;
+  native apps left out; the official Market's apps before other markets', whose numbers are on their own scale), each
+  a large card with its first screenshot (its icon on its category's tile when it has none), one line and one fact
+  ("121K stars · rising fast"; "rising fast" only from real 90-day star growth). A market without popularity numbers
+  shows no Trending. Then one section per category: first its own trending apps as large cards (about a third of
+  its apps, one to three, by the same trend), then the rest of its apps as icons: icon, name, one line and **Get**
+  (the app's page with its install dialog open, `?install=1`) or **Open** (an installed app, in a new tab), in up to
+  three stacked lines that scroll sideways, ordered by the popularity score (apps without one after the others, by
+  name; a category without numbers is icons only). After the first two categories come the apps built for YouEye
+  (the catalog's `spotlight`), the bundles and the catalog's `collections`, then the other categories. Empty
+  categories are left out; "See all N", a chip or a search shows the full grid (`?category=`, `?q=`). Rows scroll to
+  the item that takes keyboard focus and have back and forward buttons where a mouse cannot swipe (by the heading for
+  icons, on the pictures for cards). An app's page has its one action in the header (Install; Open and Manage in
+  Settings once installed), its facts, screenshots, what installing it adds, the apps it works with and the bundles
+  that add to it ([Connections and bundles](#connections-and-bundles)), and links. The install dialog asks where
+  (address) and who (sign-in, access) first, folds the rest and
   keeps Install in view. Everything that changes an installed app (update source, manifest sync, default sign-in,
   uninstall) is on its page in Settings → Apps ([control-panel.md](control-panel.md#settings-pages)).
 - **One card per app.** The Market home shows one entry per id, the official Market's first. An app's page lists the
   other enabled markets (and apps added by URL) that carry the same id ("Also available from …", with their
   version). For an installed app, Settings → Apps → the app → Updates says where it takes its updates from
   ("Updates from: …") with **Change**: the guarded source switch below. Nothing switches by itself. `GET /api/market/app/<id>[?source=<id>]` answers
-  `{app, variants, installed}`: `app` is the app in the named market (else the first enabled market that has it),
+  `{app, variants, installed, worksWith, packs}`: `app` is the app in the named market (else the first enabled market that has it),
   `variants` the other markets' entries, `installed` the source the install recorded (id, name, address, version,
   `updateBlocked`), or null.
 - **Needs a newer YouEye.** An index entry whose `requires.youeye` is above the box, or whose `kind` this box does
   not know, is listed from the index alone with "Needs YouEye X.Y.Z or newer" (or "Needs a newer YouEye")
   instead of Install (`MarketApp.installBlocked`, `needsYouEye`); its bundle is never parsed. Install and switch
-  answer 409 `{error, code: "requires-newer-youeye", needsYouEye}`. An entry this box should understand but whose
-  manifest fails the strict parse is left out with the parser's own reason on the Market page and in the log; so is
-  an entry whose bundle holds another app's manifest (the id is checked on every read, also of a cached manifest).
+  answer 409 `{error, code: "requires-newer-youeye", needsYouEye}`. **A manifest newer than the build:** when the
+  strict parse refuses the manifest of an entry whose `requires.youeye` names the box's own line (a pre-release box,
+  and a field a later build of the line adds), the app is listed, installed, updated and switched the same way, with
+  "This app needs a newer build of YouEye X.Y.Z than this box runs (X.Y.Z-dev.N)." and `needsYouEye` the line; the
+  parser's own reason goes to the log once (`held back for a newer build of YouEye …`). Only on a pre-release box
+  (`-dev.N`, `-alpha.N`, `-beta.N`): a box with the line's final release has no later build of its line. The line
+  decides, never the label (builds are promoted without rebuilding). Since 0.6.22; before, such an app was left out. Any other entry this
+  box should understand but whose manifest fails the strict parse (no `requires`, one below the box's line, or a final release) is left
+  out with the parser's own reason on the Market page and in the log; so is an entry whose bundle holds another app's
+  manifest (the id is checked on every read, also of a cached manifest).
 - **Listing.** Cards of apps that are not from the official Market show the source's name ("Added" for an app added
   by URL). A bundle id found in several markets is shown once, the official Market's first.
 - **Popularity.** A market may give each app a popularity score and trend and the public numbers behind them
@@ -311,7 +331,10 @@ gate held by a waiting System update is waited for up to 30 s (then 409 `operati
   (`["youeye-id"]` turns YouEye ID sign-in on for an app with `setup/sso.yaml`; on by default), `aiSettings`,
   `allowInternet`, `publicAccess`, `adoptRetainedData`, `ports` (`{ <name>: <number> | "closed" }` for an app with
   ports on the box: a port another app holds or the box keeps is refused with 409 before anything is created,
-  [app-manifest.md](app-manifest.md#ports-on-the-box-and-apps-with-no-web-page)), and for an "Added" (`direct:`) app
+  [app-manifest.md](app-manifest.md#ports-on-the-box-and-apps-with-no-web-page)), `gpu` (`true`/`false`: "Uses the
+  GPU" for an app with `gpu:`; left out, on where the box has a GPU. 409 `gpu-refused` for `true` on a box without one
+  and for an app that needs a GPU the box does not have, [app-manifest.md](app-manifest.md#the-gpu-gpu)), and for an
+  "Added" (`direct:`) app
   `acceptUnverifiedPublisher` and `allowSetup`. Without `sourceId` the app comes from the official Market; a named
   custom market must be accepted (see [Markets and consent](#markets-and-consent)). The CP sets the
   record's source, catalog key and manifest fields itself, and fills in the subdomain (the manifest's `subdomain:`,
@@ -327,6 +350,10 @@ gate held by a waiting System update is waited for up to 30 s (then 409 `operati
   Without an install record (a removal that half finished on 0.6.20-alpha.4 or earlier) it rebuilds the map from
   what Incus holds with the app's tags, its instances (never a `ye-retained-*` kept copy) and its own volumes, all of
   one installation, else it refuses. It refuses an app still listed as installed.
+- **Unused images are deleted after a removal** (since 0.6.22): about a minute after a removal (either mode) the
+  Control Panel deletes the app images no instance, kept-data copy or snapshot uses, with no alias and more than an
+  hour old; an image another app (or the kept copy of this one) still uses stays. The rules are in
+  [app-update-transactions.md](app-update-transactions.md#phases), "Unused images".
 - **Kept data is never deleted by a forced or delete-data removal**, with or without an install record: when
   the app has `retained.json`, or its admission policy is `retained` or `quarantined` (or either cannot be read), every
   `--force`, every delete-data uninstall and every delete-data cleanup (also the reconcile pass) refuses before it
@@ -387,7 +414,7 @@ on, a failure rolls the install back (`rollbackInstall`).
 4. **Native packages** (native apps only) are downloaded from the manifest's `source.package` and checked against
    its size and SHA-256 (and that the archive is a safe app tree with a `server.js`).
 5. **Network.** The app gets its own Incus bridge `yeapp<N>` with a /27 subnet, NAT on for the install, and an
-   egress ACL. Custom volumes are created. `install.json` is written now as the recovery map.
+   egress ACL (which keeps the home network out unless the install allows it: below). Custom volumes are created. `install.json` is written now as the recovery map.
 6. **Secrets** are generated and stored in `/var/lib/youeye/app-<id>/secrets/<name>` (directory 0700, files 0600).
    Existing secrets are kept, so a reinstall reuses them.
 7. **Pointer key** (apps with `ai:` and AI Settings on), then the **database**: with `database: postgres` the CP
@@ -414,8 +441,9 @@ on, a failure rolls the install back (`rollbackInstall`).
     the installed-apps record, and the dashboard registration, which holds the frozen copy of the manifest and
     setup files. From then on the installed app is read from these, not from the live catalog.
 14. **Suggestions** for new connections are made (see Connections).
-15. NAT is turned off unless the app has `internet: true` (or the install set `allowInternet`), the network
-    lease becomes active and the install is committed.
+15. NAT is turned off unless the app may reach the internet (`internet: true`, or the install's `allowInternet`)
+    or the home network (`lanAccess`), the network lease becomes active and the install is committed.
+    `install.json` records both choices (`internet`, `lanAccess`; see "The home network" below).
 16. **Credential and access.** The app's gateway credential is activated (for a native app, after a probe from
     inside the container), and public access is turned on when the install asked for it (see below).
 17. **Connections** approved earlier while this app was not installed are activated and wired. This needs the new
@@ -423,6 +451,26 @@ on, a failure rolls the install back (`rollbackInstall`).
 
 Only one operation per app runs at a time. Progress is also kept on disk, so a browser can reconnect with
 `GET /api/market/install-status?app=<id>`.
+
+### The internet and the home network
+
+An app reaches the internet when its manifest says `internet: true` (the installer may turn it off under "Name,
+address and more"). It reaches **devices on the home network** (a NAS, a printer, a media player) only when the
+installer allows it: "Can reach devices on your home network" starts on for an app whose manifest has `lan_access:`
+or `lan:` (shown with the manifest's reason), and off for every other app (under "Name, address and more"; the
+install API's `lanAccess`). Both choices are kept in install.json (`internet`, `lanAccess`); updates keep them and a
+restore brings them back as the backed-up record held them. The owner changes the home network part later in
+Settings → Apps → the app ("Home network and devices"), with `youeye app network <id> --lan on|off`, or
+`GET`/`POST /api/apps/<id>/network` (`{ lanAccess }`, admins); it applies at once, without a restart. While the
+install runs, the app reaches the internet whatever its choice (setup steps and first starts download through it);
+the choice applies when the install is done.
+
+Off, the app still reaches its Connections (their own NIC and ACL), its gateway (DNS, YouEye ID, the UI bridge,
+Pointer), Caddy and the box's own address, so its web page, its sign-in and links to other apps through the box's
+names keep working. Apps installed before 0.6.22 keep reaching the home network whenever they reach the internet,
+as before: their settings say so, and the switch turns it off. An app that joined the home network itself (`lan:`,
+"Join your home network") shows "On your home network" instead. How the egress ACL does it:
+[architecture.md](architecture.md#networks).
 
 ## Sign-in (YouEye ID) and admins
 
@@ -443,8 +491,10 @@ admins and `default_value` to everyone else, in both the ID token and userinfo.
 
 ## Who may open an app
 
-Every new app is for **all active household users** (since 0.6.20); the installing admin can choose
-"Only me" under the install dialog's "Name, address and more" (`accessMode: "owner"`), and then only the admission
+Every new app is for **all active household users** (since 0.6.20), unless its manifest says `default_access: owner`
+(0.6.22; an agent that acts for one person): then a new install is "Only me". The installing admin can choose either
+under the install dialog's "Name, address and more" (`accessMode: "owner"` or `"all_users"`); a CLI or Pointer install
+that sends no choice takes the manifest's default, and its owner is the box's owner. With "Only me" only the admission
 owner is admitted. Being a YouEye admin alone does not admit anyone. A reinstall keeps the policy it had; apps
 installed before 0.6.20 stay owner-only until an admin changes them. An admin can change the policy to owner only,
 all users, selected users or selected groups (in the app's Market settings, or `GET`/`PUT
@@ -473,7 +523,11 @@ sign-in runs ([youeye-id.md](youeye-id.md#endpoints)).
 
 - **Suggestions.** After an install, the CP suggests connections both ways: from the new app to installed apps it
   wants, and from installed apps that want the new one. A suggestion whose target is not installed waits.
-  `GET /api/suggestions` lists them; `POST /api/suggestions` with `{ action: approve | dismiss | remove, id }` acts.
+  `GET /api/suggestions` lists them; `POST /api/suggestions` with `{ action: approve | dismiss | remove, id }` acts;
+  `{ action: approve, from, to }` approves the pair named by its apps, both installed (its stored suggestion, a
+  dismissed one too, else the connection `from`'s installed `connects:` asks for): the Market's Connect below. 404
+  when the installed apps declare no such connection, and when it would add a second provider of a type `from`
+  already takes from another installed app (switching is Settings' "Use …").
   An admin approves or dismisses them in Settings → Apps → either app → Connections (the app's row in the list
   says how many wait); from the box, `youeye app suggestions` lists them and `youeye app connect <from> <to>`
   approves one. It waits for the answer, which comes once the consumer's connect setup has run (up to 30 minutes;
@@ -578,8 +632,10 @@ sign-in runs ([youeye-id.md](youeye-id.md#endpoints)).
     Control Panel starts. While the stream is down, the sweep runs every 30 s. A stream quiet for 5 minutes is pinged,
     and one that doesn't answer is reopened. A newly connected interface is checked right after it comes up.
   - An app operation's own starts are repaired by the operation itself: an update's first start, a rollback's
-    and a recovery's restart (`update-provider.ts` `startRuntime`, `verifyRestored`) call `repairAfterOperationStart`
-    right after the container starts and before any readiness or health wait. The operation holds the app, and the
+    and a recovery's restart (`update-provider.ts` `startRuntime`, `verifyRestored`), and an install's restart after
+    its container joins the home network (`home-network-join.ts`, also when an app restore installs the app) call `repairAfterOperationStart` (through `lib/incus/default-route-repair.ts`) right after the container starts
+    and before any readiness or health wait. Before 0.6.22 an app with `lan:` (Home Assistant) failed its install:
+    after the restart `lan0` held its default route, and the health check's answers had no way back. The operation holds the app, and the
     event-driven repair waits for that hold to end, so before 0.6.20 a connected app whose start needs the internet
     (Bazarr, with Sonarr and Radarr) failed its health on the connection NIC's default route and rolled back. The repair
     is the same as every other start (leases waited for, eth0 never touched); its late check runs only while the
@@ -688,6 +744,28 @@ sign-in runs ([youeye-id.md](youeye-id.md#endpoints)).
   (the app as the consumer, and as the app another one connects to) before it stops the app, so they can reach
   both apps and read both apps' secrets; it then deletes the connections before the containers. Before 0.6.20
   the app was stopped first, so the steps failed (SABnzbd stayed in Sonarr's download clients).
+- **An app's page in the Market** shows two sections from these declarations, worked out on the box from the
+  manifests and bundles of its markets (`lib/market/app-peers.ts`; nothing in the market formats is only for them),
+  served by `GET /api/market/app/<id>` as `worksWith` and `packs`. The catalog's apps carry their `connects`
+  (`app`, `type`, `description`) and `provides` (types) for this.
+  - **Works with:** the apps it connects to (`connects[].app`, or `connects[].type` against another app's
+    `provides:`) and the apps that connect to it, each with the connection's description and its state: Get (not
+    installed: opens its page), Installed (nothing to connect here: this app is not installed, the installed releases
+    do not declare the connection, or it would be a second provider of a type already connected), Connect (both
+    installed, a connection the installed apps declare not made: approves it as above, so the consumer's connect
+    file runs), Connected, or "Connected, but setup failed" (a made connection whose connect file failed the last
+    time it ran, `lastWiring`: the reason, and Try again, which runs it again as Settings' Try again does). Which
+    connections are made is only told to an admin; anyone else sees Installed. The
+    page reads the states again after its own actions and when it is looked at again. Each app is taken once, from the
+    official Market when it lists it; an app no market of the box lists, and an app added by URL, is left out. The
+    section is hidden when empty.
+  - **Add to <app>:** every bundle the app is a member of, with the members the box does not have and one button
+    that installs the bundle (as on the Market's home: the kept-data question first, then the progress); it adds
+    only those members and wires the bundle's connections. Hidden once every member is installed; a bundle just
+    installed from the page stays there with its result until the page is left. What an install left undone (a
+    member that failed, a connection not made, a connection whose setup failed, with the reason) is listed under the
+    bundle, here and on the Market's home, until the next install. A pack for an app is a bundle that contains the
+    app.
 - **Bundles.** `POST /api/market/bundles/<id>/install[?source=<id>]` installs the missing members in the listed
   order, then approves and wires the bundle's `connections`. The bundle comes from the named source, else the
   official Market; a custom source must be accepted. Every member installs from the bundle's source and is recorded
@@ -716,6 +794,13 @@ reads `GET /api/market/updates` and calls the same route for each app with an up
 `--set`, which are only for one named app). `youeye app check-updates` calls `POST /api/apps/check-updates`. `POST /api/market/update`
 (SSE, used by Settings → Apps) and `POST /settings/api/apps/<id>/update` (JSON for a Market app, used by the
 dashboard's Apps panel) end in the same `updateMarketApp`.
+
+The progress stream (the CLI prints each event's `message`, Settings → Apps shows it) says "Updating
+application..." for most steps, since the engine's own messages can carry command output, paths or secrets. Steps
+the updater writes only from fixed words and names it knows are shown as they are (`InstallEvent.shown`): the new
+image's download ("Downloading the new version of `<app>`... 45%") and an own-database move's stages ("Moving the
+database to PostgreSQL 18: saving the database...", then "Moved the database from PostgreSQL 16 to PostgreSQL 18").
+Since 0.6.22; before, a database move of several minutes showed only "Updating application...".
 
 The CLI's progress stream is only a view: a dropped stream of a Market app's update (`unexpected EOF`, a reset, or
 a stream that ends without `completed`, `failed` or `pending`) does not fail the command. It prints "Lost the live
@@ -759,11 +844,22 @@ Control Panel reads).
   (`input-invalid`): it is changed in Settings → Apps → the app.
 - Only a newer `version` is installed (`src/lib/version.ts`): a new image digest under the same version is never
   offered. An update that needs a newer YouEye is refused (`requires-newer-youeye`) and waits. Checks run 45 s after
-  the CP starts and then every 6 hours (plus up to 10 % jitter), and ask the markets first; nothing is applied
-  automatically.
+  the CP starts and then every 6 hours (plus up to 10 % jitter), and ask the markets first. Updates are installed
+  automatically at night a day after they appear ([Automatic app updates](#automatic-app-updates)).
+- **The new version is downloaded first, while the app still runs.** Each new OCI image, pinned to the digest its
+  registry gives, goes into the box's image store (`POST /1.0/images`; one already there is used as it is) before
+  anything stops; the update shows the download's progress in its own words ("Downloading the new version of
+  `<app>`... 45%", "... from its registry", "... unpacking"; never Incus's own text), retries brief network failures and gives a download up to 60 minutes. Its storage pool needs about
+  four times the image's compressed size free beside the restore point, else `insufficient-recovery-capacity`. A
+  download that fails ends the update before it starts (`image-download-failed`; the journal says "The new version of
+  `<app>` could not be downloaded: …. Nothing was changed; `<app>` kept running.", the CLI and the page "Update not
+  started: the new version could not be downloaded."); there is no journal operation, and the nightly update counts
+  it as a skipped night. Since 0.6.22; before, the image was pulled during the rebuild, with the app already stopped. The images stay in the store until the box's image pruning removes those no container
+  uses.
 - Before the change the update takes a checkpoint: scoped metadata, a stopped runtime copy of each container,
-  Incus volume snapshots and a logical dump of the app's PostgreSQL database. OCI images are pinned to the fetched
-  digest, containers are stopped, rebuilt (env and `files:` written again) and health-checked. A failure restores
+  Incus volume snapshots and a logical dump of the app's PostgreSQL database. Containers are then stopped, rebuilt
+  from the downloaded image by its fingerprint (no registry is read while the app is down; env and `files:` written
+  again) and health-checked. A failure restores
   the checkpoint. Database migrations are the app's own, on first start.
 - Refused: a changed container set (sidecars added, removed or renamed), changed storage (a `data:` path added or
   removed) and a changed database mode or name (`update-inventory.ts`). An update also fails when a new env value
@@ -797,6 +893,74 @@ Control Panel reads).
   new `standalone.tar` replaces `/opt/app` (see [native-apps.md](native-apps.md)). A native app installed from the
   channel before 0.6.20 first moves to its market the same way, record only, when the market pins the package it runs
   (the update check, 45 s after every start, and `youeye app update` do both).
+
+### Automatic app updates
+
+Installed apps update by themselves at night, majors included, a day after the update reached the box's market
+(since 0.6.22; on by default, new and existing boxes alike). Code: `control-panel/src/lib/market/auto-update/`.
+
+- **When.** The update check records, per app, the version on offer, the `sequence` of the market state in which the
+  box first saw it (the market's commit time; for an app added by URL, the time of the check) and the box's own time
+  (`installed-apps.json` `candidateSeenVersion`, `candidateSeenSequence`, `candidateSeenAt`). They stay while the
+  same version is on offer, are set again for a newer one and are cleared when nothing is offered (an app its market
+  no longer lists has no update source, `not-in-market`). An update is **due** when `now ≥ candidateSeenSequence +
+  24 h`.
+- **The job.** A Control Panel timer ticks once a minute (`startAppAutoUpdates`, after app update recovery). It acts
+  only inside the update window of Settings → Updates (03:00–05:00 box time by default; the `updates:` block of
+  youeye.yaml, `apps: false` turns it off), after the System job of that night has finished or was not needed, and
+  never starts an update while a backup set or a restore runs (a set that starts during the job's update backs that app up
+  once the update has ended). An app update that waits for recovery holds the System job every night
+  (`busy`) until the owner recovers that app; the other apps don't wait for it (any other unfinished work is waited
+  for, so the System job keeps its turn first). At the start of each night it reads the markets again (the update
+  check). Then it takes **one app per tick**, in app id order, through the ordinary update
+  ([app-update-transactions.md](app-update-transactions.md#automatic-updates)): restore points first, rollback on a
+  failure. An update that started inside the window finishes after it; no new one starts after the window ends.
+  Native apps are included; Pointer and the system containers update with the System.
+- **Left alone:** an app whose own switch is off (install.json `autoUpdate: false`; Settings → Apps → the app →
+  Updates, `PATCH /api/apps/<id>/auto-update {autoUpdate}`, `youeye app auto-update <id> on|off`; a restore keeps
+  it), an update that is blocked (`updateBlocked`) or a pending channel switch, and an app whose earlier update waits
+  for recovery.
+- **Held** (one bell notice to admins; never tried again until the owner updates the app or the market offers another
+  version): the catalog says the update needs a person (`manual_update:` with the installed version below its
+  `before`, [app-manifest.md](app-manifest.md#updates-that-need-a-person-manual_update)), or the update needs
+  something from the owner (`input-required`, `setup-changed`, `source-changed`).
+- **Skipped** (tried again the next night, no notice): the update could not start or failed before its apply phase,
+  mostly because there was no room for the download and the restore point (`insufficient-recovery-capacity`) or the
+  new version could not be downloaded (`image-download-failed`); nothing was changed. After
+  three nights in a row it is held with a notice (`skipped-nights`).
+- **Failed** (one notice): the update failed after its apply phase and was rolled back, or its recovery waits for the
+  owner. That version is not tried again automatically; a newer one is.
+- **Installed:** a quiet entry in the update history (`/var/lib/youeye/state/update-history.json`, Settings → Updates
+  → Recently updated) with the new version's `listing.release_notes`, folded under "What's new" on its row; no notice.
+- What the job remembers is in `/var/lib/youeye/state/app-auto-updates.json` (`youeye.app-auto-updates.v1`: the
+  night, the apps tried that night, and per app the held, skipped or failed update with its from and to versions; an
+  entry stops counting when either version changes). `GET /api/market/auto-updates` (admin) lists where each app with
+  an update stands: `due` (tonight), `waiting` (a later night), `held`, `skipped`, `failed`, `off`, `box-off`,
+  `pending`. The health monitor's "Updates available for N apps" counts only apps the job does not take care of.
+- A Control Panel rolled back to a release before 0.6.22 has no job: it lists updates as before and ignores the new
+  fields.
+
+## The GPU
+
+An app whose manifest says `gpu:` uses the box's AMD or Intel GPU ([app-manifest.md](app-manifest.md#the-gpu-gpu)).
+Its "Uses the GPU" switch is in the install dialog and in Settings → Apps → the app; Settings → System shows the box's
+GPU under the meters ("No GPU: apps use the processor" without one).
+
+- **`GET /api/system/gpu`** (admin): the box's GPUs, `[{ vendor, driver, pci, render, product?, supported, used }]`,
+  read again from Incus; `used` marks the one apps use; `[]` without a GPU; 503 when the box could not read them.
+  `?with=memory` answers `{ gpus: [...], memoryMiB }`, the box's memory too (null when Incus did not say), for the
+  install dialog's line on what stays on the processor of a small box (`gpu.memory`).
+- **`GET /api/apps/<id>/gpu`** (admin): `{ use, required, on, active, host, known, lowMemory? }`; `lowMemory`
+  `{ use, neededMiB }` when the box has a GPU but less memory than some of the app's containers need to use it (those
+  uses stay on the processor); 404 for an app without `gpu:`.
+- **`PATCH /api/apps/<id>/gpu`** `{ on }` (admin, CSRF): turns the switch on or off while holding the app. A change
+  that keeps every image plugs `gpu0` in or out of the running containers and runs `setup/gpu.yaml`; one that swaps a
+  sidecar's image runs the update transaction with the installed release and answers when it is done. A stopped app
+  gets its device now and its setup file once it runs again. Refused: 409
+  for an app still installing, for turning off a GPU the app needs, and for turning it on where the box has none; 503
+  when the box could not tell.
+- **CLI:** `youeye gpu`; `youeye app gpu <app>` shows the switch, `youeye app gpu <app> on|off` changes it (it waits for
+  an image change as long as for an update).
 
 ## Start, stop and restart
 
@@ -841,10 +1005,33 @@ Retrying the uninstall deletes them as usual.
   database and role, but only if this installation created them.
 - **Keep data:** volumes, database and secrets stay; the admission record becomes `retained`. A later install
   can adopt the data only through the app's active owner (`adoptRetainedData`).
+- **Shared folders** (`shared:` in the manifest, the Incus volume `ye-shared-<group>`) belong to the household, not
+  to one app: no removal deletes one, in either mode and also when the last app on it goes, and neither does a
+  restore's removal of the app or an install's rollback (a folder that install made may already hold files). The
+  removal counts a shared folder left behind as removed, and `youeye orphans` never lists or cleans one. One no app
+  uses is deleted only on purpose ([Shared folders](#shared-folders)).
 
 Left behind on purpose: the app's revoked gateway credential in `/var/lib/youeye/state/app-service-credentials/<id>/`
-(no secret; it keeps the revision the UI expects, so a reinstall continues from it) and the operation record in
-`/var/lib/youeye/networks/operations/<id>.json` (pruned 24 hours after the operation ends).
+(no secret; it keeps the revision the UI expects, so a reinstall continues from it). A delete-data removal, once
+its delete is verified, also deletes the operation record `/var/lib/youeye/networks/operations/<id>.json` and the
+app's lifecycle lock `/var/lib/youeye/state/app-updates/executors/app-<id>.lock`, so nothing of the app is left in
+the Control Panel's state and a reinstall right after starts clean; after a keep-data removal the operation record
+stays until it is pruned, 24 hours after the operation ends. A removal that went through but found an instance
+already stopped no longer logs that as a failed stop.
+
+### Shared folders
+
+`GET /api/shared-folders` (admin; Settings → Apps → Shared folders, `youeye shared-folders`) lists each shared
+folder on the box with its size, the installed apps that mount it and the removed apps whose kept data still counts
+it. `POST /api/shared-folders` with `{ action: "delete", name, confirm: true }` (`youeye shared-folders delete
+<name>`, which asks first unless `--yes` is given) deletes one with all its files. It holds the backup operation lock (as a
+backup set, which may be copying the folder, and every restore do), then the app inventory (as installs, removals
+and restores do) and the update journal's admission. It refuses (409, naming why) while a backup or restore runs, an
+app mounts it, the kept data of a removed app counts it, an install runs or an unfinished app update holds it. Then it
+deletes the Incus volume and reads that it is gone. The folder's share identity (`admission_shares`) stays: a share
+marked deleted can't be made again, so a later install of an app on that folder makes a new empty one under the
+same share. Settings → Apps offers Delete only on an unused folder, behind a confirmation that names it and its
+size and says it cannot be undone.
 
 If any step fails, `install.json` stays with `cleanupPending: true`, the network lease is kept, and the next uninstall
 or cleanup retries. Since 0.6.20:

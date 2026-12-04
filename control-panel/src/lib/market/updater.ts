@@ -25,9 +25,12 @@ import { runAppUpdateTransaction } from './update-transaction';
 import { updateDigest } from './update-workspace';
 import { logOperationFailure } from './install-tracker';
 import { freezeUpdateOCIImage } from './update-oci';
+import { DATABASE_MOVE_STAGES, DATABASE_MOVE_STAGE_LABELS } from './update-database-move';
 import { execShell, incusRequest, incusUploadFile } from '@/lib/incus/server';
+import { withNodeConnectFlag } from '@/lib/infrastructure/node-unit';
 import { readFile } from 'fs/promises';
-import { stopContainer, rebuildContainer } from '@/lib/incus/snapshot';
+import { stopContainer, rebuildContainer, fetchImage, findLocalImage, type LocalImage } from '@/lib/incus/snapshot';
+import { withImageStoreUse } from '@/lib/incus/image-store-use';
 import { clearCatalogCache, isMarketAppUnavailable, resolveCatalogApp } from './catalog';
 import { readInstallMetadata, saveInstallMetadata } from './metadata';
 import {
@@ -36,6 +39,8 @@ import {
 } from './installed-apps';
 import { getContainerName } from './engine-helpers';
 import { applyContainerDevices, updatedAppDevices } from './app-devices';
+import { appliedGpu, appUsesGpu, containerImage, readHostGpus } from './gpu';
+import { setupFor } from './setup-runner';
 import { applyAppPorts, updatedAppPorts } from './app-ports';
 import { assertYouEyeRequirement, buildCanonicalContext, generateAppToken } from './platform-env';
 import { withAppNetworkOperationLock } from '../incus/app-network';
@@ -74,10 +79,23 @@ export interface UpdateConfig {
   /** The owner allows changed setup files of an app added by URL (asked again on every such change). */
   allowSetup?: boolean;
   /**
+   * The GPU switch (`app-gpu.ts`), when it changes an image (`gpu.images`), which only a rebuild can: the installed
+   * release again, with the switch set to this, through the same transaction (checkpoint and rollback). The app's
+   * source is not read, and nothing else of the app changes.
+   */
+  gpu?: boolean;
+  /**
    * Values for inputs the new version declares and the app has none for (`inputs:`; an update that adds a required
    * input waits for it). In memory only; written inside the update transaction.
    */
   inputs?: Record<string, string>;
+  /**
+   * The version the caller decided on (the nightly automatic update): when the market offers another one by the time
+   * the update starts, nothing is changed and the result says `version-changed`.
+   */
+  expectVersion?: string;
+  /** Called once the update holds the app (its turn in the queue came and the app's lock is taken). */
+  onLocked?: () => void;
 }
 
 export interface UpdateResult {
@@ -106,6 +124,21 @@ export interface UpdateResult {
   inputs?: InputPrompt[];
 }
 
+/**
+ * A download needs room for the compressed layers, their unpacked copy and the image Incus makes of them; only the
+ * last stays. Four times the compressed size covers ordinary images.
+ */
+export const IMAGE_DOWNLOAD_ROOM_FACTOR = 4;
+
+/** An image of the new version could not be downloaded before the update: nothing was stopped or changed. */
+export class ImageDownloadError extends Error {
+  readonly code = 'image-download-failed';
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'ImageDownloadError';
+  }
+}
+
 // ─── Emit Helper ──────────────────────────────────────────
 
 function emit(
@@ -117,6 +150,30 @@ function emit(
   detail?: string
 ) {
   cb({ step, totalSteps, status, message, detail });
+}
+
+/** An event the update's stream shows as it is (`InstallEvent.shown`): only fixed words and names the updater knows. */
+function emitShown(cb: InstallEventCallback, step: number, totalSteps: number, status: InstallEvent['status'], message: string) {
+  cb({ step, totalSteps, status, message, shown: true });
+}
+
+/**
+ * What an app update shows of Incus's download progress: the percentage of its text ("rootfs: 45% (12.3MB/s)"; a
+ * split image's "metadata: …" part is left out), or
+ * fixed words for the OCI pull's stages ("Retrieving OCI image from registry", "Unpacking the OCI image"); null for
+ * anything else. Incus's own text is never passed on.
+ */
+export function downloadProgress(text: string): string | null {
+  // A split image's small metadata file reaches 100% before its rootfs starts at 0%: only the rootfs counts.
+  if (/^metadata\b/i.test(text)) return null;
+  const match = /(\d{1,3}(?:\.\d+)?)\s*%/.exec(text);
+  if (match) {
+    const value = Math.floor(Number(match[1]));
+    return value >= 0 && value <= 100 ? `${value}%` : null;
+  }
+  if (/^retrieving\b/i.test(text)) return 'from its registry';
+  if (/^unpacking\b/i.test(text)) return 'unpacking';
+  return null;
 }
 
 async function pushFileToContainer(
@@ -191,42 +248,41 @@ async function updateLXDContainer(
   }
   emit(onEvent, step, totalSteps, 'success', 'Files extracted');
 
+  // A unit written before the Node connect flag gets it now (systemd is not running here; the container's next start
+  // reads the file).
+  const raisedUnit = withNodeConnectFlag(unit.stdout);
+  if (raisedUnit !== null) {
+    const unitPath = `/etc/systemd/system/${serviceName}.service`;
+    await incusUploadFile(containerName, `${unitPath}.youeye-new`, Buffer.from(raisedUnit), { mode: '0644' });
+    const moved = await execShell(containerName, `mv -f -- '${unitPath}.youeye-new' '${unitPath}'`, { timeout: 10_000 });
+    if (moved.exitCode !== 0) throw new Error('Native service unit could not be brought up to date');
+  }
+
   return { step, version: artifact.version };
 }
 
 // ─── Main Update Function ─────────────────────────────────
 
-/**
- * Update an installed app to the latest version from the catalog.
- * Handles both OCI (Market-installed) and LXD (native) apps through a unified flow.
- *
- * Resolve immutable target artifacts under lifecycle exclusion, prepare a
- * verified quiesced recovery set, apply and verify, then publish metadata and
- * durably commit. The transaction owns coherent rollback and restart recovery.
- */
-async function updateMarketAppUnderLifecycle(
-  config: UpdateConfig,
-  onEvent: InstallEventCallback
-): Promise<UpdateResult> {
-  return withAppNetworkOperationLock(config.appId, 'update', () => updateMarketAppLocked(config, onEvent));
+interface UpdateCandidate {
+  directUpdate: Awaited<ReturnType<typeof fetchDirectMarketAppUpdate>> | null;
+  directEntry: { sourceId: string; manifestUrl: string; manifestDigest: string; manifest: AppManifest } | null;
+  resolvedCatalog: Awaited<ReturnType<typeof resolveCatalogApp>> | null;
+  routing: ReturnType<typeof classifyAppUpdateRouting> | null;
+  manifest: AppManifest;
+  sourceId: string;
 }
 
-async function updateMarketAppLocked(
-  config: UpdateConfig,
-  onEvent: InstallEventCallback
-): Promise<UpdateResult> {
-  const { appId } = config;
-
-  // ── Preflight checks ────────────────────────────────────
-
-  const installedApp = await getInstalledApp(appId);
-  if (!installedApp) throw new Error(`App "${appId}" is not installed`);
-
-  const installMeta = await readInstallMetadata(appId);
-  if (!installMeta) throw new Error(`No install metadata found for "${appId}"`);
-  if (installMeta.serviceCredentialState !== 'ready') throw new Error('App credentials require reconciliation before update');
-  const originalInstallMeta = structuredClone(installMeta);
-
+/**
+ * The update's candidate: the app's market (or its URL) read again. `early`: the update ends here (already up to date,
+ * not in its market, waiting for a newer YouEye, or a native app that took its market's manifest without a restart).
+ */
+async function resolveUpdateCandidate(
+  appId: string,
+  installedApp: NonNullable<Awaited<ReturnType<typeof getInstalledApp>>>,
+  installMeta: NonNullable<Awaited<ReturnType<typeof readInstallMetadata>>>,
+  originalInstallMeta: NonNullable<Awaited<ReturnType<typeof readInstallMetadata>>>,
+  onEvent: InstallEventCallback,
+): Promise<{ early: UpdateResult } | { target: UpdateCandidate }> {
   // The app's own recorded source, else the official Market; never another one (resolveCatalogApp refuses a
   // custom source the owner has not accepted). An app added by URL re-reads its URL, without saving it yet.
   const recordedSourceId = recordedCatalogSourceIds(installedApp, installMeta)[0];
@@ -249,14 +305,14 @@ async function updateMarketAppLocked(
       // The market's version needs a newer YouEye: the update waits for the platform, like any such manifest.
       if (isMarketAppUnavailable(err)) {
         emit(onEvent, 1, 1, 'error', message);
-        return { success: false, previousVersion: installedApp.installedVersion || '0.0.0', newVersion: err.version || '0.0.0',
-          migrationsRun: 0, error: message, errorCode: 'requires-newer-youeye' };
+        return { early: { success: false, previousVersion: installedApp.installedVersion || '0.0.0', newVersion: err.version || '0.0.0',
+          migrationsRun: 0, error: message, errorCode: 'requires-newer-youeye' } };
       }
       if (/\(app is not present\)$/.test(message)) {
         const notListed = `No update source: ${appId} is not in ${recordedSourceId && recordedSourceId !== OFFICIAL_MARKET_SOURCE_ID ? `the Market source "${recordedSourceId}"` : 'the YouEye Market'}; it keeps running as it is`;
         emit(onEvent, 1, 1, 'error', notListed);
-        return { success: false, previousVersion: installedApp.installedVersion || '0.0.0', newVersion: installedApp.installedVersion || '0.0.0',
-          migrationsRun: 0, error: notListed, errorCode: 'not-in-market' };
+        return { early: { success: false, previousVersion: installedApp.installedVersion || '0.0.0', newVersion: installedApp.installedVersion || '0.0.0',
+          migrationsRun: 0, error: notListed, errorCode: 'not-in-market' } };
       }
       throw new Error(`Failed to resolve Market source for "${appId}": ${message}`);
     }
@@ -282,7 +338,6 @@ async function updateMarketAppLocked(
   const manifest: AppManifest = directEntry?.manifest ?? resolvedCatalog!.manifest;
   const installedVersion = installedApp.installedVersion || '0.0.0';
   const targetVersion = manifest.version || '0.0.0';
-  const containerSpecs = manifest.containers || [];
   const sourceId = directEntry?.sourceId ?? resolvedCatalog!.source.id;
   const candidatePackage = resolvedCatalog?.reference.artifactSHA256 ?? null;
   const samePackage = sameBuild(installMeta.nativeArtifacts?.map((artifact) => artifact.sha256), candidatePackage);
@@ -298,8 +353,8 @@ async function updateMarketAppLocked(
         emit(onEvent, 1, 1, 'success', adopted.fromChannel
           ? `${appId} now takes its updates from ${resolvedCatalog.source.name} (${adopted.version}); nothing was downloaded or restarted`
           : `${appId} now runs ${resolvedCatalog.source.name}'s new manifest (${adopted.version}) for the same package; nothing was downloaded or restarted`);
-        return { success: true, previousVersion: adopted.previousVersion, newVersion: adopted.version, migrationsRun: 0,
-          unchanged: true, ...(adopted.fromChannel ? { moved: true } : { manifestUpdated: true }) };
+        return { early: { success: true, previousVersion: adopted.previousVersion, newVersion: adopted.version, migrationsRun: 0,
+          unchanged: true, ...(adopted.fromChannel ? { moved: true } : { manifestUpdated: true }) } };
       }
       if (adopted.reason !== 'package-differs') console.warn(`[Market] ${appId} keeps its recorded manifest for now: ${adopted.detail}`);
     } catch (error) {
@@ -312,12 +367,70 @@ async function updateMarketAppLocked(
   // record's is never applied, as for any app.
   if (samePackage && (!nativeManifestChanged(installMeta, resolvedCatalog?.reference.digest) || olderMarketVersion(installMeta, targetVersion))) {
     emit(onEvent, 1, 1, 'success', `${appId} is already up to date (${installedVersion})`);
-    return { success: true, previousVersion: installedVersion, newVersion: installedVersion, migrationsRun: 0, unchanged: true };
+    return { early: { success: true, previousVersion: installedVersion, newVersion: installedVersion, migrationsRun: 0, unchanged: true } };
   }
   if (!samePackage && !isNewer(targetVersion, installedVersion)) {
     emit(onEvent, 1, 1, 'success', `${appId} is already up to date (v${installedVersion})`);
-    return { success: true, previousVersion: installedVersion, newVersion: installedVersion, migrationsRun: 0, unchanged: true };
+    return { early: { success: true, previousVersion: installedVersion, newVersion: installedVersion, migrationsRun: 0, unchanged: true } };
   }
+  return { target: { directUpdate, directEntry, resolvedCatalog, routing, manifest, sourceId } };
+}
+
+
+/**
+ * Update an installed app to the latest version from the catalog.
+ * Handles both OCI (Market-installed) and LXD (native) apps through a unified flow.
+ *
+ * Resolve immutable target artifacts under lifecycle exclusion, prepare a
+ * verified quiesced recovery set, apply and verify, then publish metadata and
+ * durably commit. The transaction owns coherent rollback and restart recovery.
+ */
+async function updateMarketAppUnderLifecycle(
+  config: UpdateConfig,
+  onEvent: InstallEventCallback
+): Promise<UpdateResult> {
+  return withAppNetworkOperationLock(config.appId, 'update', () => updateMarketAppLocked(config, onEvent));
+}
+
+async function updateMarketAppLocked(
+  config: UpdateConfig,
+  onEvent: InstallEventCallback
+): Promise<UpdateResult> {
+  const { appId } = config;
+  config.onLocked?.();
+
+  // ── Preflight checks ────────────────────────────────────
+
+  const installedApp = await getInstalledApp(appId);
+  if (!installedApp) throw new Error(`App "${appId}" is not installed`);
+
+  const installMeta = await readInstallMetadata(appId);
+  if (!installMeta) throw new Error(`No install metadata found for "${appId}"`);
+  if (installMeta.serviceCredentialState !== 'ready') throw new Error('App credentials require reconciliation before update');
+  const originalInstallMeta = structuredClone(installMeta);
+
+  // The candidate: the market's manifest, or for the GPU switch (`config.gpu`) the installed one again.
+  let candidate: UpdateCandidate;
+  if (config.gpu !== undefined) {
+    candidate = { directUpdate: null, directEntry: null, resolvedCatalog: null, routing: null,
+      manifest: await readFrozenUpdateManifest(appId, installMeta.installedVersion),
+      sourceId: installMeta.sourceId ?? recordedCatalogSourceIds(installedApp, installMeta)[0] ?? OFFICIAL_MARKET_SOURCE_ID };
+    // The switch as the owner set it: the release's devices, images and record follow it below.
+    installMeta.gpu = { on: config.gpu, applied: installMeta.gpu?.applied ?? 'none',
+      ...(installMeta.gpu?.held ? { held: installMeta.gpu.held } : {}) };
+  } else {
+    const resolved = await resolveUpdateCandidate(appId, installedApp, installMeta, originalInstallMeta, onEvent);
+    if ('early' in resolved) return resolved.early;
+    candidate = resolved.target;
+  }
+  const { directUpdate, directEntry, resolvedCatalog, routing, manifest, sourceId } = candidate;
+  const installedVersion = installedApp.installedVersion || '0.0.0';
+  const targetVersion = config.gpu !== undefined ? installedVersion : manifest.version || '0.0.0';
+  if (config.expectVersion && targetVersion !== config.expectVersion) {
+    return { success: false, previousVersion: installedVersion, newVersion: targetVersion, migrationsRun: 0,
+      error: `The market now offers ${targetVersion}, not ${config.expectVersion}; nothing was changed`, errorCode: 'version-changed' };
+  }
+  const containerSpecs = manifest.containers || [];
 
   // An app added by URL whose new version changes its setup files asks again (decision 7). Compared with the installed
   // copy; nothing is written before the owner allows it.
@@ -398,8 +511,9 @@ async function updateMarketAppLocked(
 
   const containerTypes = containerSpecs.map((c) => c.type).join(', ');
   step++;
-  emit(onEvent, step, totalSteps, 'running',
-    `Updating ${appId} from v${installedVersion} to v${targetVersion} (containers: ${containerTypes})`);
+  emit(onEvent, step, totalSteps, 'running', config.gpu !== undefined
+    ? `Turning the GPU of ${appId} ${config.gpu ? 'on' : 'off'}: its images change, so v${installedVersion} is set up again (containers: ${containerTypes})`
+    : `Updating ${appId} from v${installedVersion} to v${targetVersion} (containers: ${containerTypes})`);
 
   // Build variable context — preserves existing secrets
   let ctx = await buildCanonicalContext(
@@ -430,6 +544,14 @@ async function updateMarketAppLocked(
   const stagedNativeArtifacts = await stageMarketNativeArtifacts(manifest, { appId });
 
   let attemptedOperation: string | undefined;
+  // A release that no longer uses the GPU: the installed release's setup file, told `none`, before the update.
+  let gpuDroppedFrom: AppManifest | null = null;
+  const restoreDroppedGpuSetup = async () => {
+    if (!gpuDroppedFrom) return;
+    const { runGpuSetup } = await import('./app-gpu');
+    await runGpuSetup(appId, gpuDroppedFrom, appliedGpu(originalInstallMeta))
+      .catch((error) => logOperationFailure(`setup/gpu.yaml of ${appId} after its update was undone`, error));
+  };
   try {
     const preflight = await prepareIncusAppUpdate(originalInstallMeta, manifest);
     ctx = await preflight.provider.configurationContext(ctx);
@@ -437,11 +559,75 @@ async function updateMarketAppLocked(
     // (an install before 0.6.3 kept it elsewhere): its data was made with the old value. Stop before any change.
     const lost = lostInstalledSecrets(manifest, preflight.old, ctx.secret ?? {});
     if (lost.length) throw new InstalledSecretMissingError(appId, lost);
+    // The release's devices: USB, the home network NIC and the GPU (read again now; a GPU the box could not read
+    // leaves the GPU device, images and record as they are).
+    const hostGpuNow = await readHostGpus({ refresh: true }).then((state) => state, () => undefined);
+    const devices = updatedAppDevices(installMeta, manifest, sourceId, hostGpuNow?.chosen, hostGpuNow?.memoryMiB ?? null);
     const frozenOCI = new Map<string, Awaited<ReturnType<typeof freezeUpdateOCIImage>>>();
+    // The app's own database keeps its image, unless this version moves it to a new engine (database.engine_upgrade).
+    const databaseMove = preflight.databaseMove;
     for (const spec of ociContainers) {
-      if (installMeta.databaseMode === 'own' && installMeta.containers.find(c => c.name === spec.name)?.role === 'database') continue;
-      frozenOCI.set(spec.name, await freezeUpdateOCIImage(spec.image));
+      if (installMeta.databaseMode === 'own' && installMeta.containers.find(c => c.name === spec.name)?.role === 'database'
+        && databaseMove?.spec !== spec.name) continue;
+      frozenOCI.set(spec.name, await freezeUpdateOCIImage(containerImage(spec, devices.gpuPlacement)));
     }
+    // Each new image's configuration, read before anything changes: its environment replaces the old image's after
+    // the rebuild (Incus keeps it), its VOLUMEs decide the tmpfs devices.
+    const { imageConfigFor } = await import('@/lib/incus/oci-image-volumes');
+    const imageEnvironments: Record<string, Record<string, string>> = {};
+    for (const [name, artifact] of frozenOCI) imageEnvironments[name] = (await imageConfigFor(artifact.image)).env;
+    // Every new image is downloaded into the box's image store now, while the app still runs: the rebuilds below take
+    // it from there, so no registry is read while the app is down. A download that fails changes nothing.
+    const localImages = new Map<string, LocalImage>();
+    // image → the containers (by their manifest names) that take it
+    const downloads = new Map<string, string[]>();
+    for (const [specName, artifact] of frozenOCI) {
+      if (downloads.has(artifact.image)) { downloads.get(artifact.image)!.push(specName); continue; }
+      if (localImages.has(artifact.image)) continue;
+      const found = await findLocalImage(artifact.image);
+      if (found) localImages.set(artifact.image, found);
+      else downloads.set(artifact.image, [specName]);
+    }
+    const appName = manifest.metadata?.name || appId;
+    let downloadBytes = 0;
+    for (const image of downloads.keys()) downloadBytes += IMAGE_DOWNLOAD_ROOM_FACTOR * (await imageConfigFor(image)).compressedBytes;
+    await preflight.provider.assertImageDownloadRoom(
+      [...frozenOCI.keys()].map(specName => containerNames[containerSpecs.findIndex(c => c.name === specName)]), downloadBytes);
+    totalSteps += downloads.size;
+    for (const [image, specs] of downloads) {
+      step++;
+      const what = `the new version of ${appName}${containerSpecs.length > 1 ? ` (${specs.join(', ')})` : ''}`;
+      emitShown(onEvent, step, totalSteps, 'running', `Downloading ${what}...`);
+      let shownProgress: string | null = null;
+      try {
+        localImages.set(image, await fetchImage(image, {
+          onProgress: text => {
+            const progress = downloadProgress(text);
+            if (progress === null || progress === shownProgress) return;
+            shownProgress = progress;
+            emitShown(onEvent, step, totalSteps, 'running', `Downloading ${what}... ${progress}`);
+          },
+        }));
+      } catch (error) {
+        throw new ImageDownloadError(`${what[0].toUpperCase()}${what.slice(1)} could not be downloaded: `
+          + `${error instanceof Error ? error.message : String(error)}. Nothing was changed; ${appName} kept running.`, { cause: error });
+      }
+      emitShown(onEvent, step, totalSteps, 'success', `Downloaded ${what}`);
+    }
+    // The new release drops `gpu:`: its device goes with the update, so the app is told to use the processor first,
+    // while the installed release (and its setup file) still runs. An update that is undone sets it up again.
+    if (!appUsesGpu(manifest) && appUsesGpu(preflight.old) && appliedGpu(originalInstallMeta) !== null
+      && originalInstallMeta.desiredState !== 'stopped' && setupFor(preflight.old, 'gpu')) {
+      gpuDroppedFrom = preflight.old;
+      const { runGpuSetup } = await import('./app-gpu');
+      await runGpuSetup(appId, preflight.old, null)
+        .catch((error) => logOperationFailure(`setup/gpu.yaml of ${appId} before an update without the GPU`, error));
+    }
+    const localImage = (image: string): LocalImage => {
+      const local = localImages.get(image);
+      if (!local) throw new Error(`The image ${image} was not downloaded before the update`);
+      return local;
+    };
     const result = await runAppUpdateTransaction(appUpdateJournalStore(), {
       appId, resources: preflight.inventory.resources,
       originalRunning: preflight.inventory.originalRunning,
@@ -462,7 +648,8 @@ async function updateMarketAppLocked(
       const spec = containerSpecs[i];
       const name = containerNames[i];
       if (installMeta.databaseMode === 'own' && installMeta.containers.find(c => c.containerName === name)?.role === 'database') {
-        emit(onEvent, step, totalSteps, 'success', `${name} keeps its database engine`);
+        // A database that moves to a new engine moves once the new version's secrets and inputs exist (below).
+        if (databaseMove?.container !== name) emit(onEvent, step, totalSteps, 'success', `${name} keeps its database engine`);
         continue;
       }
 
@@ -486,23 +673,25 @@ async function updateMarketAppLocked(
         emit(onEvent, step, totalSteps, 'success', `${name} stopped`);
 
         step++;
-        emit(onEvent, step, totalSteps, 'running', `Rebuilding ${name} with ${spec.image}...`);
+        emit(onEvent, step, totalSteps, 'running', `Rebuilding ${name} with ${containerImage(spec, devices.gpuPlacement)}...`);
         const artifact = frozenOCI.get(spec.name);
         if (!artifact) throw new Error('OCI update artifact is not frozen');
         await transaction.mutate(`oci-replace-${i}`, async () => {
-          await rebuildContainer(name, artifact.image);
+          await rebuildContainer(name, localImage(artifact.image));
           // The new image may link the network files Incus mounts over.
           const { replaceSymlinkedNetworkFiles } = await import('@/lib/infrastructure/oci-network-files');
           await replaceSymlinkedNetworkFiles(name);
+          // An image VOLUME above a data mount gets an empty tmpfs device, or Incus's own tmpfs covers the mount.
+          const { applyImageVolumeDevices } = await import('@/lib/incus/oci-image-volumes');
+          await applyImageVolumeDevices(name, artifact.image);
         });
         emit(onEvent, step, totalSteps, 'success', `${name} rebuilt`);
 
       }
     }
-    // The rebuild keeps the containers' devices: set the release's USB devices and home network NIC again
-    // (an app that was given neither has no step).
-    const devices = updatedAppDevices(installMeta, manifest, sourceId);
-    if (installMeta.lan || installMeta.usbDevices?.length) {
+    // The rebuild keeps the containers' devices: set the release's USB devices, home network NIC and GPU again
+    // (an app that was given none of them has no step).
+    if (installMeta.lan || installMeta.usbDevices?.length || originalInstallMeta.gpu || devices.gpu) {
       await transaction.mutate('apply-app-devices', async () => {
         for (const container of devices.containers) await applyContainerDevices(container.containerName, container.wanted);
       });
@@ -531,7 +720,23 @@ async function updateMarketAppLocked(
       ctx = { ...ctx, input: { ...ctx.input, [name]: value } };
       emit(onEvent, step, totalSteps, 'success', `Saved the value for ${name}`);
     }
-    await transaction.mutate('apply-generated-configuration', () => preflight.provider.applyConfiguration(transaction.record(), manifest, ctx));
+    // The app's own database moves to the new version's engine: dumped by the old one, loaded into the new one on an
+    // emptied data volume, compared. One journal step per stage; any failure rolls the update back (old image, old
+    // files).
+    if (databaseMove) {
+      const image = frozenOCI.get(databaseMove.spec)?.image;
+      if (!image) throw new Error('The new database engine image is not frozen');
+      let majors: { from?: number; to?: number } = {};
+      for (const stage of DATABASE_MOVE_STAGES) {
+        const engine = majors.to ? `PostgreSQL ${majors.to}` : 'a newer PostgreSQL';
+        emitShown(onEvent, step, totalSteps, 'running', `Moving the database to ${engine}: ${DATABASE_MOVE_STAGE_LABELS[stage]}...`);
+        majors = await transaction.mutate(`database-move-${stage}`, () => preflight.provider.moveOwnDatabase(
+          transaction.record(), stage, { image, local: localImage(image), target: manifest, context: ctx,
+            imageEnv: imageEnvironments[databaseMove.spec] }));
+      }
+      emitShown(onEvent, step, totalSteps, 'success', `Moved the database from PostgreSQL ${majors.from} to PostgreSQL ${majors.to}`);
+    }
+    await transaction.mutate('apply-generated-configuration', () => preflight.provider.applyConfiguration(transaction.record(), manifest, ctx, imageEnvironments));
     // Start order: the app's database and caches are ready before its workers and the app itself start.
     for (const name of preflight.provider.startOrder(transaction.record())) {
       const i = containerNames.indexOf(name);
@@ -581,20 +786,23 @@ async function updateMarketAppLocked(
     // one that drops `credentials:` lists none). A rollback restores the previous ones.
     installMeta.credentials = credentialRecords(manifest);
     // productReleaseFloors are not written for native apps any more; a record's old floors stay, unread.
-    installMeta.catalogKey = `${sourceId}:app:${appId}`;
-    installMeta.itemKind = 'app';
-    installMeta.sourceId = sourceId;
-    installMeta.sourceName = directEntry ? 'Added' : resolvedCatalog!.source.name;
-    installMeta.sourceRepoUrl = directEntry?.manifestUrl ?? resolvedCatalog!.source.url;
-    installMeta.manifestSource = directEntry?.manifestUrl ?? resolvedCatalog!.source.url;
-    if (directEntry) {
-      installMeta.manifestPath = directEntry.manifestUrl;
-      installMeta.manifestDigest = directEntry.manifestDigest;
-    } else if (routing) {
-      installMeta.manifestPath = resolvedCatalog!.reference.path;
-      installMeta.manifestRepo = resolvedCatalog!.reference.repo;
-      installMeta.manifestBranch = resolvedCatalog!.reference.branch;
-      installMeta.manifestDigest = resolvedCatalog!.reference.digest;
+    // Where the release came from (the GPU switch applies the installed release again: its source stays).
+    if (directEntry || resolvedCatalog) {
+      installMeta.catalogKey = `${sourceId}:app:${appId}`;
+      installMeta.itemKind = 'app';
+      installMeta.sourceId = sourceId;
+      installMeta.sourceName = directEntry ? 'Added' : resolvedCatalog!.source.name;
+      installMeta.sourceRepoUrl = directEntry?.manifestUrl ?? resolvedCatalog!.source.url;
+      installMeta.manifestSource = directEntry?.manifestUrl ?? resolvedCatalog!.source.url;
+      if (directEntry) {
+        installMeta.manifestPath = directEntry.manifestUrl;
+        installMeta.manifestDigest = directEntry.manifestDigest;
+      } else if (routing) {
+        installMeta.manifestPath = resolvedCatalog!.reference.path;
+        installMeta.manifestRepo = resolvedCatalog!.reference.repo;
+        installMeta.manifestBranch = resolvedCatalog!.reference.branch;
+        installMeta.manifestDigest = resolvedCatalog!.reference.digest;
+      }
     }
     installMeta.nativeArtifacts = [...stagedNativeArtifacts.byContainerName.values()].map((artifact) => ({
       containerName: artifact.containerName,
@@ -608,6 +816,8 @@ async function updateMarketAppLocked(
     }));
     // What the app was given: a dropped USB slot's device goes, and the home network NIC follows the release.
     if (devices.lan) installMeta.lan = devices.lan;
+    if (devices.gpu) installMeta.gpu = devices.gpu;
+    else delete installMeta.gpu;
     if (devices.usbDevices) installMeta.usbDevices = devices.usbDevices;
     else delete installMeta.usbDevices;
     // The host ports the app keeps (absent when none is open).
@@ -631,7 +841,7 @@ async function updateMarketAppLocked(
     });
     await transaction.mutate('publish-install-metadata', () => saveInstallMetadata(installMeta));
     // Provenance: the market version installed now (a native app's channel release tag and repository are cleared).
-    await transaction.mutate('publish-provenance', () => recordCatalogAppUpdate(appId, targetVersion));
+    if (config.gpu === undefined) await transaction.mutate('publish-provenance', () => recordCatalogAppUpdate(appId, targetVersion));
     emit(onEvent, step, totalSteps, 'success', 'Version updated');
 
     const saved = await readInstallMetadata(appId);
@@ -650,8 +860,30 @@ async function updateMarketAppLocked(
     await bindInstalledAdmission(installMeta);
     const { reconcileAdmissionProjections } = await import('@/lib/admission/projection');
     await reconcileAdmissionProjections();
+    // The app's hardware acceleration follows the GPU it has now (Jellyfin resets its own on an upgrade): its `gpu`
+    // setup file runs after every update. A failure leaves the update in place, is reported, and leaves the setup
+    // pending in the record: the GPU watch runs the file again within five minutes.
+    if (!result.success) await restoreDroppedGpuSetup();
+    if (result.success && setupFor(manifest, 'gpu') && originalInstallMeta.desiredState === 'stopped') {
+      // A stopped app stays stopped after its update: its setup file (which talks to the running app) is left
+      // pending, and the GPU watch runs it once the app runs again.
+      const { markGpuSetupPending } = await import('./app-gpu');
+      await markGpuSetupPending(appId)
+        .catch((failure) => logOperationFailure(`Recording the pending GPU setup of ${appId}`, failure));
+      emit(onEvent, step, totalSteps, 'success', `${appId} is set up for the GPU when it runs again`);
+    } else if (result.success && setupFor(manifest, 'gpu')) {
+      const { markGpuSetupPending, runGpuSetup } = await import('./app-gpu');
+      await runGpuSetup(appId, manifest, devices.gpuPlacement.vendor).then(() => {
+        emit(onEvent, step, totalSteps, 'success', devices.gpuPlacement.vendor ? `${appId} uses the GPU` : `${appId} uses the processor`);
+      }, async (error) => {
+        logOperationFailure(`setup/gpu.yaml of ${appId} after its update`, error);
+        await markGpuSetupPending(appId)
+          .catch((failure) => logOperationFailure(`Recording the pending GPU setup of ${appId}`, failure));
+        emit(onEvent, step, totalSteps, 'warning', `${appId} could not be set up for the GPU yet; the box tries again within five minutes`);
+      });
+    }
     // Connection suggestions follow the release's `connects`: dropped ones go, new ones appear.
-    if (result.success) {
+    if (result.success && config.gpu === undefined) {
       const { refreshSuggestionsForUpdatedApp } = await import('@/lib/bridges/suggestions');
       await refreshSuggestionsForUpdatedApp(manifest)
         .catch((error) => logOperationFailure(`Refreshing the connection suggestions of ${appId}`, error));
@@ -670,6 +902,14 @@ async function updateMarketAppLocked(
     const reopened = !!record?.steps.some(s => s.id === 'reopen-compatible-app' && s.state === 'completed');
     // Not committed and its rollback not verified: recovery failed. The app is in maintenance, whatever failed first.
     const recoveryFailed = !!record && !committed && !record.rollbackVerifiedAt;
+    if (!committed && !recoveryFailed) await restoreDroppedGpuSetup();
+    // Installed, but a step after the commit failed before the `gpu` setup file ran: it is left pending, and the GPU
+    // watch runs it once the app runs.
+    if (committed && setupFor(manifest, 'gpu')) {
+      const { markGpuSetupPending } = await import('./app-gpu');
+      await markGpuSetupPending(appId)
+        .catch((failure) => logOperationFailure(`Recording the pending GPU setup of ${appId}`, failure));
+    }
     const message = committed
       ? reopened
         ? `Version ${targetVersion} is installed and the app is open, but a step after the update failed `
@@ -745,7 +985,9 @@ async function oneUpdateAtATime<T>(work: () => Promise<T>): Promise<T> {
     await previous.catch(() => undefined);
   }
   updateQueue.__youeyeAppUpdateRunning = (updateQueue.__youeyeAppUpdateRunning ?? 0) + 1;
-  try { return await work(); } finally {
+  // From its image lookup through the rebuild and the way back, no image is pruned under it (and a pruning's deletion
+  // under way ends before the update looks up its images).
+  try { return await withImageStoreUse('an app update', work); } finally {
     updateQueue.__youeyeAppUpdateRunning = Math.max(0, (updateQueue.__youeyeAppUpdateRunning ?? 1) - 1);
     release();
   }
@@ -826,5 +1068,6 @@ function moveAttempts(): Map<string, string> {
 }
 
 export async function updateMarketApp(config: UpdateConfig, onEvent: InstallEventCallback): Promise<UpdateResult> {
-  return oneUpdateAtATime(() => withAppLifecycle(config.appId, () => updateMarketAppUnderLifecycle(config, onEvent)));
+  return oneUpdateAtATime(() => withAppLifecycle(config.appId, () => updateMarketAppUnderLifecycle(config, onEvent),
+    { update: true }));
 }

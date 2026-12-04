@@ -94,6 +94,25 @@ export interface ContainerSpec {
   usb?: UsbDeviceSpec[];
   /** Ports this container serves on the box's address (manifest `ports:`). */
   ports?: PortSpec[];
+  /** The container uses the box's GPU (manifest `gpu:`, `gpu.ts`). */
+  gpu?: GpuSpec;
+}
+
+/** One `gpu:` of the manifest (the app's or a sidecar's): the container gets the box's render node. */
+export interface GpuSpec {
+  use: Array<'video' | 'compute'>;
+  /** `required`: the app does not install on a box without a GPU. */
+  need: 'optional' | 'required';
+  /** Sidecars only: the image this container runs on a box with that vendor's GPU while the app uses it. */
+  images?: { intel?: string; amd?: string };
+  /** The render node's group and mode in the container (default 0 and 0660). */
+  gid?: number;
+  mode?: string;
+  /**
+   * The memory (MiB) the box needs before this container uses the GPU: on a box with less it runs as if there were
+   * none (its own image, no render node). For a GPU model compile that takes more than the processor's path.
+   */
+  memory?: number;
 }
 
 /** One `ports:` entry of the manifest: a port the app serves on the box's own address, outside the YouEye gate. */
@@ -164,6 +183,11 @@ export interface DatabaseSpec {
   user?: string;
   /** Own database: the sidecar that runs it. */
   container?: string;
+  /**
+   * Own database: this version's engine image may differ from the installed one, and an update moves the data by
+   * dump and restore (`database.engine_upgrade`, read since 0.6.22). Without it an engine change is refused.
+   */
+  engineUpgrade?: 'dump-restore';
 }
 
 export interface ConfigFileSpec {
@@ -319,6 +343,11 @@ export interface AppManifest {
   integration: 'native' | 'basic';
   version: string;
   requires?: { youeye: string };
+  /**
+   * Manifest `manual_update:`: an update from an installed version below `before` needs a person; automatic updates
+   * hold it with `reason` (the owner's Update runs it as before).
+   */
+  manualUpdate?: { before: string; reason: string };
   metadata: AppMetadata;
   database?: DatabaseSpec;
   /** Declaration of app-enforced UUID namespaces, never an admission grant. */
@@ -340,6 +369,13 @@ export interface AppManifest {
   internet?: InternetSpec;
   /** Manifest `lan:`: the app may join the home network. */
   lan?: LanSpec;
+  /**
+   * Manifest `lan_access:`: the app needs devices on the home network (a NAS share, a printer, a media player), so
+   * "Can reach devices on your home network" starts on at install. An app with `lan:` asks for it too.
+   */
+  lanAccess?: { reason: string };
+  /** Manifest `default_access: owner`: a new install is for its installer only ("Only me") unless they choose otherwise. */
+  defaultAccess?: 'owner';
   /** The manifest has no `port`: the app has no web address (no route, no HTTP health); people connect to its ports. */
   noWebAddress?: true;
   /** `listing.web_page: false`: the app's address answers, but has no page for people. */
@@ -469,8 +505,20 @@ export interface InstallConfig {
    * Applies only when the app's access policy is created; a reinstall that kept a policy keeps it.
    */
   accessMode?: 'all_users' | 'owner';
-  /** User's explicit internet/LAN access choice at install time */
+  /** The installer's internet choice (bridge NAT). Undefined: what the manifest's `internet:` says. */
   allowInternet?: boolean;
+  /**
+   * The installer's "Can reach devices on your home network". Undefined: on only when the manifest asks for it
+   * (`lan_access:` or `lan:`).
+   */
+  lanAccess?: boolean;
+  /**
+   * Server-set only (restore): the backed-up record's `lanAccess` and `internet`, each present only when that record
+   * held it. When set, the install records exactly these (a record from before the switch stays without them).
+   */
+  restoredReach?: { lanAccess?: boolean; internet?: boolean };
+  /** Server-set only (restore): the backed-up record's `autoUpdate: false`, kept on the restored app. */
+  autoUpdate?: false;
   /**
    * AI Settings choice. The route overwrites owner identity and all runtime
    * fields server-side; callers may select only enabled/modelGroupId.
@@ -506,9 +554,15 @@ export interface InstallConfig {
    * (`app-inputs.ts`), never to metadata, events or logs.
    */
   inputs?: Record<string, string>;
+  /**
+   * "Uses the GPU", for an app whose manifest has `gpu:` (`gpu.ts`). Undefined = on when the box has a GPU.
+   */
+  gpu?: boolean;
   /** Server-set only (restore): the `lan0` MAC address and the USB devices of the backed-up record. */
   restoredLanHwaddr?: string;
   restoredUsbDevices?: unknown[];
+  /** Server-set only (restore): the backed-up record's GPU switch (`gpu.on`). */
+  restoredGpu?: boolean;
   /**
    * The owner's port choices at install: port name → the box's port to use instead of the manifest's, or `closed`
    * (not opened). Ports not named open on the manifest's number (on a reinstall from kept data: as the kept record had
@@ -771,8 +825,32 @@ export interface InstallMetadata {
    * MAC address its `lan0` keeps, so the household router gives it the same address after a restore.
    */
   lan?: { enabled: boolean; hwaddr?: string };
+  /**
+   * "Can reach devices on your home network" (its egress policy, `appEgressRuleList`). Absent: installed before the
+   * switch existed; the home network stays reachable whenever the bridge NATs, as it always was.
+   */
+  lanAccess?: boolean;
+  /**
+   * The install's internet choice: the bridge NATs when this or `lanAccess` is true (the reconciler keeps it so).
+   * Absent: installed before it was recorded; the bridge keeps the NAT it has.
+   */
+  internet?: boolean;
+  /**
+   * "Update automatically": `false` keeps the app out of the nightly automatic updates. Absent: the app follows the
+   * box's switch (Settings → Updates).
+   */
+  autoUpdate?: boolean;
   /** The USB devices the owner gave the app. */
   usbDevices?: UsbAssignment[];
+  /**
+   * The GPU (only for a manifest with `gpu:`): `on` is the owner's switch (absent record = off); `applied` the GPU the
+   * app's devices, images and `gpu` setup file were last set for (`none` while it used none), so a change of the box's
+   * GPU is noticed (`gpu-watch.ts`). `setupPending`: the `gpu` setup file still has to run for `applied` (it failed,
+   * the app was stopped, or a restored database brought back another setting); the GPU watch runs it while the app runs.
+   * `held`: the containers that stayed on the processor when `applied` was set, the box having less memory than they
+   * need for the GPU (`gpu.memory`): their own image, no GPU device. Absent: none.
+   */
+  gpu?: { on: boolean; applied?: 'amd' | 'intel' | 'none'; held?: string[]; setupPending?: true };
   /** The app's open ports on the box's address (manifest `ports:` and the owner's own). */
   ports?: AppPortRecord[];
   /** The app has no web address (its manifest has no `port`): no route, no HTTP health. */
@@ -789,6 +867,12 @@ export interface InstallEvent {
   detail?: string;
   /** A refusal the screen shows in the owner's language (`home-network-*`); `message` stays for the CLI. */
   code?: string;
+  /**
+   * `message` is written only from fixed words and names the updater knows (a database move's stages, an image
+   * download's percentage): an app update's stream passes it on. Without it the stream shows a generic text, since
+   * other messages can carry command output, paths or secrets.
+   */
+  shown?: true;
   phase?: 'install' | 'verify';
   duration?: number;
   errorContext?: {
@@ -852,6 +936,45 @@ export interface MarketAppInstalledSource {
   sourceAddress: string | null;
   version: string | null;
   updateBlocked: UpdateBlocked | null;
+}
+
+/**
+ * An app this one works with (`GET /api/market/app/<id>`, field `worksWith`): one this app connects to (its
+ * `connects:` names it, or a `type` it `provides:`), or one that connects to this app. Only apps in a market of the
+ * box are listed.
+ */
+export interface MarketAppPeer {
+  appId: string;
+  /** The market the peer is listed from (the official one first). */
+  sourceId?: string;
+  /**
+   * The declared connections between the two apps, consumer first: `from` connects to `to`. With both apps installed
+   * (and an admin asking): `connected` when the connection is made (`bridgeId` names it, and `setupFailed` says why
+   * its connect file failed the last time it ran), `connectable` when Connect may make it (the installed apps declare
+   * it and it adds no second provider of a type the consumer already uses).
+   */
+  connections: {
+    from: string; to: string; description?: string;
+    connected?: true; bridgeId?: string; setupFailed?: { reason: string };
+    connectable?: true;
+  }[];
+  /**
+   * `get`: the peer is not installed. `installed`: the peer is, and there is nothing to connect here (this app is not
+   * installed, the installed releases do not declare the connection, or the asker is not an admin). `connect`: both
+   * are, and a connection Connect may make is not made. `setup-failed`: a connection is made but its connect file
+   * failed the last time it ran (Try again runs it again). `connected`: both are, a declared connection is made
+   * (approved, whether or not its setup has run yet) and none is left to make.
+   */
+  state: 'get' | 'installed' | 'connect' | 'setup-failed' | 'connected';
+}
+
+/**
+ * A bundle this app is a member of (`GET /api/market/app/<id>`, field `packs`): the bundle, and its members this box
+ * does not have. Listed only while one is missing.
+ */
+export interface MarketAppPack {
+  bundle: MarketBundle;
+  missing: string[];
 }
 
 /** Another enabled market (or an Added app) that carries the same app id (`GET /api/market/app/<id>`, field `variants`). */
@@ -944,6 +1067,8 @@ export interface VariableContext {
   };
   /** Apps with `exec:` only: the Docker API stand-in on the app's gateway. */
   exec?: { docker_host: string };
+  /** Setup files of apps with `gpu:` only: the GPU the app uses now (`gpu.ts` gpuVariables). */
+  gpu?: { vendor: 'amd' | 'intel' | 'none'; render: string; on: 'true' | 'false' };
   /** Setup files only: values saved by earlier steps. */
   vars?: Record<string, unknown>;
   /** Setup files only: the current item of a for_each step. */
@@ -1013,6 +1138,19 @@ export interface MarketApp {
    * only by the YouEye gate, so it cannot join (the switch is off and locked).
    */
   lan?: { reason: string; discovery: string[]; refused?: true };
+  /**
+   * Whether the app asks to reach devices on the home network (manifest `lan_access:`, or `lan:`): the install
+   * dialog's "Can reach devices on your home network" row starts on. `reason`: the manifest's, when it gave one.
+   */
+  lanAccess?: { reason?: string };
+  /** Manifest `default_access: owner`: the install dialog starts on "Only me". */
+  defaultAccess?: 'owner';
+  /**
+   * The manifest's `gpu:`: the install dialog's "Uses the GPU" row. `use`: what for; `required`: the app does not
+   * install on a box without a GPU; `memory`: what its containers with `gpu.memory` use it for, and the most memory
+   * one of them needs (MiB): on a box with less, those uses stay on the processor.
+   */
+  gpu?: { use: Array<'video' | 'compute'>; required?: true; memory?: { use: Array<'video' | 'compute'>; mib: number } };
   /** The app's USB device slots: the install dialog's "USB device" pickers. */
   usb?: { name: string; container: string; kind: 'serial' | 'raw'; label: string; match: { vendorid: string; productid?: string }[] }[];
   /** The values the owner types at install (`inputs:`): what the dialog asks for. */
@@ -1048,6 +1186,10 @@ export interface MarketApp {
     link_handlers?: Array<{ type: string; description: string; endpoint?: string; triggers: string[] }>;
   };
   surfaces?: SurfaceSpec[];
+  /** What the app can connect to (`connects:`): another app by id, or any app that provides a type. */
+  connects?: { app?: string; type?: string; description?: string }[];
+  /** The types the app provides to apps that connect to it (`provides:`). */
+  provides?: string[];
   /**
    * A native app: what it gets beyond a container app, for the install screen (shown for a native app from any market
    * other than the official one). `surfaces`: names of its dashboard surfaces; `gatewayToken`: it holds a
@@ -1071,6 +1213,14 @@ export interface RestoreOptions {
   restoredManagedAI?: NonNullable<InstallMetadata['aiConnection']>;
   desiredState?: 'running' | 'stopped';
   runtimeImages?: Record<string, string>;
+  /**
+   * The GPU the kept containers' images were chosen for (`gpu.applied` of the backed-up or retained record; `none`
+   * without one): a restore runs the backed-up images and a reinstall from kept data the kept copies, whatever this
+   * box's GPU is. The new record says so (with `held`, the containers then on the processor for lack of memory), and
+   * the GPU watch swaps the images through an update when they differ. As the record had them: the install checks
+   * them (`recordedGpuPlacement`).
+   */
+  keptImageGpu?: { applied?: unknown; held?: unknown };
   runtimeInstances?: Record<string, { archivePath: string; pool: string }>;
   /** Verified offline root copies; never accepted from an HTTP request body. */
   retainedRuntimes?: Record<string, { name: string; ownerId: string; pool: string }>;
@@ -1080,6 +1230,17 @@ export interface RestoreOptions {
   recoveryCreatedStorage?: string[];
   /** The shared database and role (skipped by `skipDatabase`) were created for this app. */
   sharedDatabaseCreated?: boolean;
+  /**
+   * The restore checked the install gate (no open critical Health issue) before it changed anything: an issue that
+   * opens while it runs refuses neither its reinstall nor its rollback, which would leave the app removed. In memory
+   * only.
+   */
+  criticalIssuesChecked?: boolean;
+  /**
+   * The app's own database is loaded from the backup after the install (an own-database dump): `sso.yaml` is not run
+   * by the install, against the empty database, but by the restore once the dump is in and the app is healthy.
+   */
+  ssoSetupAfterDatabase?: boolean;
 }
 
 // ─── Uninstall Options ────────────────────────────────────

@@ -110,10 +110,10 @@ test('HTTPS requests reuse TLS connections and honor inactivity and explicit abs
     if (req.url === '/burst') { setTimeout(() => res.end('{"metadata":"ok"}'), 100); return; }
     if (req.url === '/stall') return;
     if (req.url === '/stream') {
-      // 8 writes 100 ms apart: 800 ms in all, each gap well inside the 500 ms inactivity timeout below
+      // 20 writes 100 ms apart: 2 s in all, each gap far inside the 1.5 s inactivity timeout below
       res.write('{"metadata":"');
       let count = 0;
-      const timer = setInterval(() => { if (++count === 8) { clearInterval(timer); res.end('"}'); } else res.write('a'); }, 100);
+      const timer = setInterval(() => { if (++count === 20) { clearInterval(timer); res.end('"}'); } else res.write('a'); }, 100);
       res.on('close', () => clearInterval(timer));
       return;
     }
@@ -133,10 +133,14 @@ test('HTTPS requests reuse TLS connections and honor inactivity and explicit abs
     assert.equal(connections, 16, 'a full bounded audit burst should reuse its idle connections');
     assert.equal((await transport.request<{ metadata: string }>('GET', '/reset')).metadata, 'ok');
     assert.equal(resetReads, 2, 'TLS reused-connection reads have the same bounded recovery');
-    // The inactivity timeout (500 ms) is shorter than the whole stream (800 ms) but 5x each gap: a stream that
-    // keeps writing outlives it; an explicit absolute deadline (300 ms) still ends it; a silent request trips it.
-    assert.equal((await transport.request<{ metadata: string }>('GET', '/stream', undefined, { timeout: 500 })).metadata, 'aaaaaaa');
-    await assert.rejects(transport.request('GET', '/stream', undefined, { timeout: 500, deadlineMs: 300 }), /absolute timeout/);
+    // The inactivity timeout (1.5 s) is shorter than the whole stream (2 s) but 15x each gap: a stream that keeps
+    // writing outlives it; an explicit absolute deadline (300 ms) still ends it; a silent request trips it. Server and
+    // client share one event loop, so every margin is over 1 s: a stalled loop (a loaded machine) cannot reorder them.
+    assert.equal((await transport.request<{ metadata: string }>('GET', '/stream', undefined, { timeout: 1500 })).metadata, 'a'.repeat(19));
+    const streamed = Date.now();
+    await assert.rejects(transport.request('GET', '/stream', undefined, { timeout: 1500, deadlineMs: 300 }), /absolute timeout/);
+    // Ended by its own 300 ms, not at the 1.5 s of another timer (that one never fires early: over 1 s of slack).
+    assert.ok(Date.now() - streamed < 1400, `the absolute deadline ended the stream after ${Date.now() - streamed} ms`);
     await assert.rejects(transport.request('GET', '/stall', undefined, { timeout: 500 }), /Socket timeout/);
     assert.equal((await transport.request<{ metadata: string }>('GET', '/')).metadata, 'ok');
   } finally { transport.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(root, { recursive: true }); }

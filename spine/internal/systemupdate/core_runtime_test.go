@@ -88,7 +88,7 @@ func TestCoreRuntimeCannotAdmitWorkWithoutPolicyHealthAndRecovery(t *testing.T) 
 func TestCoreRuntimeRecoversUnappliedCheckpointWithoutRestoringDatabases(t *testing.T) {
 	p, j := abortedCheckpointFixture(t)
 	r := NativeCoreRuntime{Root: p.Root, Checkpoint: p}
-	got, err := r.execute(context.Background(), j, j.RecoverySteps[1])
+	got, err := r.execute(context.Background(), j, j.RecoverySteps[recoveryStepIndex(t, j, "recovery-paired-restore")])
 	if err != nil || got.State != "succeeded" || !strings.Contains(got.Evidence, "current data preserved") {
 		t.Fatal(got, err)
 	}

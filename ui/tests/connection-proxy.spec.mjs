@@ -37,3 +37,12 @@ test('app connection proxy validates app token and enforces approved route scope
   assert.match(discovery, /evaluateUiUserAdmission/);
   assert.match(discovery, /active_app_user_required/);
 });
+
+test('app connection proxy hands apps plain bodies on the managed-transport path too', () => {
+  const route = read('src/app/api/apps/v1/proxy/[targetAppId]/[...path]/route.ts');
+  assert.match(route, /headers\.set\("Accept-Encoding", upstreamAcceptEncoding\(headers\.has\("range"\)\)\)/);
+  // A managed transport returns raw HTTP bytes: decoded before the app gets them.
+  assert.match(route, /if \(connection\.transport\) \{[\s\S]*?return decodedUpstreamResponse\([\s\S]*?\}, request\.method, request\.signal\)/);
+  // The fetch() path decodes by itself; the stale content-encoding and content-length are dropped.
+  assert.match(route, /DECODED_BODY_HEADERS = new Set\(\["content-encoding", "content-length"\]\)/);
+});

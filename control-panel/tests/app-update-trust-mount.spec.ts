@@ -16,7 +16,7 @@ function moduleAt(name: string, require: (name: string) => unknown) {
 const trust = moduleAt('caddy-ca', () => ({}));
 const device = { type: 'disk', source: '/var/lib/youeye/apps/fixture/trust',
   path: '/etc/youeye/trust', readonly: 'true', shift: 'true' };
-async function observe(mount: Record<string, string>) {
+async function observe(mount: Record<string, string>, deviceName = 'trust') {
   const provider = moduleAt('update-provider', name => {
     if (name === './caddy-ca') return trust;
     if (name === './update-inventory') return inventory;
@@ -27,7 +27,7 @@ async function observe(mount: Record<string, string>) {
       const metadata = url === '/1.0/instances/app-fixture'
         ? { config: { 'volatile.uuid': 'runtime' }, expanded_devices: {
           root: { type: 'disk', path: '/', pool: 'default' },
-          eth0: { type: 'nic', network: 'owned' }, trust: mount } }
+          eth0: { type: 'nic', network: 'owned' }, [deviceName]: mount } }
         : url === '/1.0/networks/owned'
           ? { config: { 'user.youeye.kind': 'app-network', 'user.youeye.app_id': 'fixture' } }
           : url === '/1.0/storage-pools/default' ? { driver: 'dir' }
@@ -58,4 +58,17 @@ test('foreign, writable, alternate-path and extended host mounts still refuse be
       (error: unknown) => error instanceof inventory.AppUpdatePreflightError && error.code === 'unknown-mutable-volume');
   }
   assert.equal(trust.isManagedTrustMount('../fixture', device), false);
+});
+
+test('the empty tmpfs YouEye puts at an image VOLUME holds no app data: not a volume to checkpoint', async () => {
+  const tmpfs = { type: 'disk', source: 'tmpfs:', path: '/var/lib/postgresql' };
+  const result = await observe(tmpfs, 'image-volume-var-lib-postgresql');
+  assert.deepEqual(result.observations.containers[0].volumes, []);
+  // Only under its own name and only an empty tmpfs.
+  for (const [name, changed] of [
+    ['scratch', tmpfs], ['image-volume-var-lib-postgresql', { ...tmpfs, source: '/srv/data' }],
+  ] as const) {
+    await assert.rejects(observe(changed, name),
+      (error: unknown) => error instanceof inventory.AppUpdatePreflightError && error.code === 'unknown-mutable-volume');
+  }
 });

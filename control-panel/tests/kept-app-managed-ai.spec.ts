@@ -33,7 +33,7 @@ function box(pointer: Record<string, any>, connection = saved, groups = [{ id: '
       capabilities: { ai_api: true }, env_mapping: { OPENAI_API_KEY: '${ai.api_key}' }, configFiles: [] }) },
     './platform-env': { buildCanonicalContext: async () => ({}), resolveEnvMapping: () => ({ OPENAI_API_KEY: secrets.pointer_api_key }) },
     './config-writer': {},
-    '@/lib/incus/app-network': { getAppBridgeGatewayIP: async () => '10.0.0.1', addSystemProxyDevices: async () => calls.push('proxy'),
+    '@/lib/incus/app-network': { appReachOf: () => ({}), getAppBridgeGatewayIP: async () => '10.0.0.1', addSystemProxyDevices: async () => calls.push('proxy'),
       getSystemServices: async () => [], applyAppEgressAcl: async () => undefined, removeSystemProxyServiceDevices: async () => undefined },
     '@/lib/incus/server': { incusRequest: async (method: string) => { calls.push(`incus:${method}`); return { type: 'sync', metadata: {} }; } },
     '@/lib/infrastructure/oci-deployer': { restartContainerAndWait: async () => calls.push('restart') },

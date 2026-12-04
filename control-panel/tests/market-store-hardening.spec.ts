@@ -14,7 +14,7 @@ import {
   refreshMarketForReader, removeMarketStoresExcept, requestMarketRefresh, resetMarketStoreMemory,
 } from '../src/lib/market/market-store';
 import { OFFICIAL_MARKET_ADDRESSES, OFFICIAL_MARKET_AS_CUSTOM, customMarketSource, setOfficialMarketLane } from '../src/lib/market/source';
-import { buildFixtureMarket, fakeMarketHosts, type FixtureMarket } from './fixtures/market';
+import { buildFixtureMarket, expiredWaits, fakeMarketHosts, type FixtureMarket } from './fixtures/market';
 
 const ADDRESS = 'https://markets.example.org/friend/';
 const OLD = 'https://old.example/';
@@ -165,25 +165,34 @@ test('a reader that asked for a fresh copy waits a bounded time, then gets the s
   const door = gate();
   const hosts = fakeMarketHosts(sites, { before: () => (hold ? door.held : undefined) });
   let now = Date.parse('2026-11-18T12:00:00Z');
-  const options = { deps: hosts.deps, now: () => now, random: () => 0, readerWaitMs: 120, refreshDeadlineMs: 5000 };
-  await currentMarket(custom, options);
+  // The store's first state, read with no reader waiting: only what follows is under the 120 ms wait.
+  await refreshMarket(custom, { deps: hosts.deps, now: () => now, random: () => 0 });
+  // The refresh's deadline is far beyond any wait of the reader: a reader that waited for the refresh shows.
+  const options = { deps: hosts.deps, now: () => now, random: () => 0, readerWaitMs: 120, refreshDeadlineMs: 20_000 };
 
   now += 60_000;
   sites[ADDRESS] = buildFixtureMarket(one({ sequence: 1795000100, commit: 'bbbb2222' })).files;
   hold = true;
   requestMarketRefresh(null, now);
-  const started = Date.now();
-  const stale = await currentMarket(custom, options);
-  const waited = Date.now() - started;
-  assert.equal(stale.pointer.commit, 'aaaa1111', 'the store answers when the market does not');
-  assert.ok(waited >= 100 && waited < 1000, `the reader waited ${waited} ms`);
-  // The next readers of the same check do not wait at all.
-  const again = Date.now();
-  await currentMarket(custom, options);
-  assert.ok(Date.now() - again < 80);
-  // The refresh was not given up: when the market answers, the store has the new state.
+  // What the claim stands for is counted, not timed (a loaded machine): the readers' waits that ran out.
+  const waits = expiredWaits(options.readerWaitMs);
+  try {
+    const started = Date.now();
+    const stale = await currentMarket(custom, options);
+    const waited = Date.now() - started;
+    assert.equal(stale.pointer.commit, 'aaaa1111', 'the store answers when the market does not');
+    assert.equal(waits.count(), 1, 'the reader waited once, and the wait ran out');
+    // At least its 120 ms wait (a timer never fires early); at most a bound that only catches a hang.
+    assert.ok(waited >= 100 && waited < 4000, `the reader waited its bounded time (${waited} ms)`);
+    // The next readers of the same check do not wait at all.
+    assert.equal((await currentMarket(custom, options)).pointer.commit, 'aaaa1111');
+    assert.equal(waits.count(), 1, 'the next reader did not wait');
+  } finally { waits.restore(); }
+  // The refresh was not given up: when the market answers, that same refresh brings the new state.
+  assert.deepEqual(hosts.take().slice(-1), [MARKET_POINTER_FILE], 'the refresh is held at the market\'s pointer');
   door.open();
-  await pause(50);
+  assert.equal((await refreshMarket(custom, options)).pointer.commit, 'bbbb2222', 'the running refresh, joined');
+  assert.ok(!hosts.take().includes(MARKET_POINTER_FILE), 'no second refresh was started');
   assert.equal((await readAcceptedMarket(custom))!.pointer.commit, 'bbbb2222');
 }));
 

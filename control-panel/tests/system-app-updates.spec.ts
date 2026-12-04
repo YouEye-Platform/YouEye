@@ -1,7 +1,12 @@
 import { readFileSync, existsSync } from 'node:fs';
+import * as nodeCrypto from 'node:crypto';
+import * as nodeFs from 'node:fs/promises';
+import * as nodePath from 'node:path';
 import { join } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { loadSource } from './fixtures/update-provider-harness';
+import * as imageStore from '../src/lib/incus/image-store-use';
 
 // Source-regression checks: Caddy/Pi-Hole/Postgres update to the images pinned by the Control Panel.
 // Run: CONTROL_PANEL_ROOT="$PWD" pnpm exec node --import tsx --test tests/system-app-updates.spec.ts
@@ -116,4 +121,157 @@ test('the UI is never updated by the Control Panel; it updates with the System r
   const updater = read('src/lib/apps/lxd-updater.ts');
   assert.match(updater, /if \(appDef\.id !== 'pointer'\) \{\s*throw new Error\(`\$\{appDef\.displayName\} updates with the System release\.`\);/);
   assert.doesNotMatch(updater, /PERSISTENT_UI_ENV_PATH|getLatestRelease|release_branch/);
+});
+
+// ── PostgreSQL majors and the way back (behaviour, over fakes) ──────────────────────────────────────────────────────
+
+const PG17 = { major: 17, version: '17.10', image: 'docker.io/library/postgres@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193' };
+const PG18 = { major: 18, version: '18.7', image: 'docker.io/library/postgres@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71' };
+const OLD_FP = '1'.repeat(64);
+const NEW_FP = '2'.repeat(64);
+
+/**
+ * system-updater.ts over a fake Incus and fake PostgreSQL files: `events` in order. `dataMajor` is PG_VERSION (null:
+ * empty); `open` an open move; `healthy` answers each health check in turn; `rebuildFails` the first rebuild.
+ */
+function guardedUpdater(options: { id: 'postgresql' | 'caddy'; recordedVersion: string; recordedImage?: string; dataMajor?: number | null;
+  open?: boolean; healthy?: boolean[]; rebuildFails?: boolean; baseInStore?: boolean }) {
+  const events: string[] = [];
+  const caddy = { version: '2.11.4', image: 'docker.io/library/caddy@sha256:0c994536bddb66445885237f1a5dcc1916bccea922661c76b4e9fc24061f9b52', containerName: 'youeye-caddy' };
+  const container = options.id === 'postgresql' ? 'youeye-postgres' : 'youeye-caddy';
+  const recordedImage = options.recordedImage ?? (options.id === 'postgresql' ? PG17.image : 'docker.io/library/caddy@sha256:' + 'c'.repeat(64));
+  const incusRequest = async (method: string, path: string, body?: any) => {
+    if (path === `/1.0/instances/${container}` && method === 'GET') {
+      return { metadata: { config: { 'user.youeye.market.image': recordedImage, 'user.youeye.market.version': options.recordedVersion,
+        'volatile.base_image': OLD_FP }, expanded_devices: { root: { type: 'disk', path: '/', pool: 'default' } } } };
+    }
+    if (path === `/1.0/images/${OLD_FP}`) return options.baseInStore === false ? { type: 'error', error: 'not found', status_code: 404 } : { type: 'sync', status_code: 200, metadata: {} };
+    if (path.endsWith('/state')) return { metadata: { status: 'Running' } };
+    if (path === '/1.0/storage-pools/default/resources') return { metadata: { space: { total: 100e9, used: 1e9 } } };
+    if (method === 'PATCH') { events.push(`record:${body.config['user.youeye.market.version']}`); return {}; }
+    if (method === 'GET') return { error: 'not found' };
+    return {};
+  };
+  const health = [...(options.healthy ?? [true])];
+  let rebuilds = 0;
+  /** Who held the image store at each rebuild (the unused image pruning deletes nothing while one does). */
+  const holders: Array<string | null> = [];
+  const images = loadSource('lib/infrastructure/system-images.ts', (name) => name === '@/lib/incus/server' ? { incusRequest } : {});
+  const realMajors = loadSource('lib/infrastructure/postgres-major.ts', (name) => name === './system-images' ? images
+    : name === 'node:crypto' ? nodeCrypto : name === 'node:fs/promises' ? nodeFs : name === 'node:path' ? nodePath : {});
+  const openError = () => { const e = new realMajors.PostgresMajorError('The system database is moving to a newer PostgreSQL', 'move-open'); return e; };
+  const majors = {
+    postgresPinFor: realMajors.postgresPinFor,
+    readPostgresDataMajor: async () => options.dataMajor ?? null,
+    postgresPinForData: async () => { if (options.open) throw openError(); return realMajors.postgresPinFor(options.dataMajor ?? null); },
+  };
+  const updater = loadSource('lib/infrastructure/system-updater.ts', (name) => ({
+    '@/lib/incus/server': { incusRequest, execCommand: async () => ({ exitCode: 0 }) },
+    '@/lib/incus/snapshot': {
+      findLocalImage: async (image: string) => ({ fingerprint: image === recordedImage ? OLD_FP : NEW_FP, reference: image }),
+      fetchImage: async () => { throw new Error('no download expected'); },
+      stopContainer: async (name: string) => { events.push(`stop:${name}`); },
+      stopContainerOrForce: async (name: string) => { events.push(`stop:${name}`); },
+      rebuildContainer: async (name: string, from: { fingerprint: string }) => {
+        events.push(`rebuild:${name}>${from.fingerprint.slice(0, 1)}`);
+        holders.push(imageStore.imageStoreUser());
+        if (options.rebuildFails && rebuilds++ === 0) throw new Error('Rebuild failed: no space left');
+      },
+      startContainer: async (name: string) => { events.push(`start:${name}`); },
+      waitForRunning: async () => {},
+      stopTimeoutSec: () => 60,
+    },
+    '@/lib/incus/image-store-use': imageStore,
+    '@/lib/market/update-oci': { readOCIImageConfig: async () => ({ compressedBytes: 20e6 }) },
+    './resource-policy': { applyResourcePolicy: async () => {} },
+    './secrets': { readSecret: async () => 'pw' },
+    './health-checks': { waitForCaddy: async () => health.shift() ?? true, waitForPostgres: async () => health.shift() ?? true },
+    './system-images': { ...images, SYSTEM_IMAGES: { ...images.SYSTEM_IMAGES, caddy } },
+    './postgres-major': majors,
+  } as Record<string, unknown>)[name] ?? {});
+  const messages: string[] = [];
+  const run = () => updater.updateSystemContainer({ systemId: options.id, hostIP: '192.0.2.1', confirmMaintenanceWindow: true,
+    confirmContainerName: container, allowDatabaseUpdate: true }, (event: { message: string }) => messages.push(event.message));
+  return { updater, run, events, messages, majors, holders };
+}
+
+test('PostgreSQL is offered the pin of its files\' major only; the move to the newest is due, never offered here', async () => {
+  const older = guardedUpdater({ id: 'postgresql', recordedVersion: '17.9', recordedImage: 'docker.io/library/postgres@sha256:' + '9'.repeat(64), dataMajor: 17 });
+  const plan = (await older.updater.planSystemUpdates()).find((p: any) => p.id === 'postgresql');
+  assert.equal(plan.desiredImage, PG17.image);
+  assert.equal(plan.desiredVersion, '17.10');
+  assert.equal(plan.updateAvailable, true);
+  assert.equal(plan.dataMajor, 17);
+  assert.equal(plan.newestMajor, 18);
+  assert.equal(plan.moveDue, true);
+  const current = guardedUpdater({ id: 'postgresql', recordedVersion: '17.10', dataMajor: 17 });
+  const same = (await current.updater.planSystemUpdates()).find((p: any) => p.id === 'postgresql');
+  assert.equal(same.updateAvailable, false);
+  const moved = guardedUpdater({ id: 'postgresql', recordedVersion: '18.7', recordedImage: PG18.image, dataMajor: 18 });
+  const after = (await moved.updater.planSystemUpdates()).find((p: any) => p.id === 'postgresql');
+  assert.equal(after.updateAvailable, false);
+  assert.equal(after.moveDue, false);
+});
+
+test('PostgreSQL is never rebuilt for files of an unknown or newer major, or while a move is open', async () => {
+  for (const [options, refusal] of [
+    [{ dataMajor: 19 }, /made by a newer PostgreSQL \(19\)/],
+    [{ dataMajor: 15 }, /PostgreSQL 15, which this System has no image for/],
+    [{ dataMajor: 17, open: true }, /is moving to a newer PostgreSQL/],
+  ] as const) {
+    const s = guardedUpdater({ id: 'postgresql', recordedVersion: '17.9', recordedImage: 'docker.io/library/postgres@sha256:' + '9'.repeat(64), ...options });
+    const plan = (await s.updater.planSystemUpdates()).find((p: any) => p.id === 'postgresql');
+    assert.equal(plan.updateAvailable, false);
+    assert.match(plan.reason, refusal);
+    const result = await s.run();
+    assert.equal(result.success, false);
+    assert.match(result.error, refusal);
+    assert.deepEqual(s.events, [], 'nothing stopped or rebuilt');
+  }
+});
+
+test('a container is never rebuilt onto a lower version than it runs', async () => {
+  const s = guardedUpdater({ id: 'caddy', recordedVersion: '2.12.0' });
+  const plan = (await s.updater.planSystemUpdates()).find((p: any) => p.id === 'caddy');
+  assert.equal(plan.updateAvailable, false);
+  assert.match(plan.reason, /runs 2\.12\.0, newer than the 2\.11\.4 pinned/);
+  const result = await s.run();
+  assert.equal(result.success, false);
+  assert.match(result.error, /never rebuilt onto the older 2\.11\.4/);
+  assert.deepEqual(s.events, []);
+});
+
+test('an update that fails its health check, or its rebuild, is rebuilt on the previous image and started again', async () => {
+  const unhealthy = guardedUpdater({ id: 'caddy', recordedVersion: '2.10', healthy: [false, true] });
+  const result = await unhealthy.run();
+  assert.equal(result.success, false);
+  assert.match(result.error, /did not pass its post-update health check\. youeye-caddy was rebuilt on its previous image \(2\.10\) and runs again\./);
+  assert.deepEqual(unhealthy.events, ['stop:youeye-caddy', 'rebuild:youeye-caddy>2', 'start:youeye-caddy',
+    'stop:youeye-caddy', 'rebuild:youeye-caddy>1', 'start:youeye-caddy']);
+  assert.ok(!unhealthy.events.some(e => e.startsWith('record:')), 'the new pin is not recorded');
+  // The old image stays held through the way back: the pruning can't delete it while no container names it.
+  assert.deepEqual(unhealthy.holders, ['the update of caddy', 'the update of caddy']);
+  assert.equal(imageStore.imageStoreUser(), null);
+
+  const broken = guardedUpdater({ id: 'postgresql', recordedVersion: '17.9', recordedImage: 'docker.io/library/postgres@sha256:' + '9'.repeat(64), dataMajor: 17, rebuildFails: true });
+  const failed = await broken.run();
+  assert.match(failed.error, /Rebuild failed: no space left\. youeye-postgres was rebuilt on its previous image \(17\.9\) and runs again\./);
+  assert.deepEqual(broken.events, ['stop:youeye-postgres', 'rebuild:youeye-postgres>2', 'stop:youeye-postgres', 'rebuild:youeye-postgres>1', 'start:youeye-postgres']);
+
+  const twice = guardedUpdater({ id: 'caddy', recordedVersion: '2.10', healthy: [false, false] });
+  assert.match((await twice.run()).error, /Rebuilding youeye-caddy on its previous image failed too: youeye-caddy did not pass its health check on its previous image/);
+});
+
+test('PostgreSQL records the pin of its own major after an update', async () => {
+  const s = guardedUpdater({ id: 'postgresql', recordedVersion: '17.9', recordedImage: 'docker.io/library/postgres@sha256:' + '9'.repeat(64), dataMajor: 17 });
+  const result = await s.run();
+  assert.equal(result.success, true, result.error);
+  assert.ok(s.events.includes('record:17.10'), s.events.join());
+});
+
+test('with no previous image to be had the update goes on as before', async () => {
+  const s = guardedUpdater({ id: 'caddy', recordedVersion: '2.10', recordedImage: 'docker.io/library/caddy:2.10', baseInStore: false, healthy: [false] });
+  const result = await s.run();
+  assert.match(result.error, /had no previous image to go back to/);
+  assert.deepEqual(s.events, ['stop:youeye-caddy', 'rebuild:youeye-caddy>2', 'start:youeye-caddy']);
 });

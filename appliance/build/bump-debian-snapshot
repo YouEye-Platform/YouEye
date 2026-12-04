@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""bump-debian-snapshot: move the System image to a newer Debian snapshot.
+
+  bump-debian-snapshot [TIMESTAMP] [--packages LIST] [--dry-run]
+
+appliance/recipe.json pins one snapshot.debian.org timestamp (debian_snapshot)
+for every Debian suite the image is built from: trixie, trixie-updates and
+trixie-backports from the debian archive, trixie-security from the
+debian-security archive (for a timestamp that is not one of its own, the
+snapshot service answers with the newest snapshot taken before it).
+
+Without TIMESTAMP the newest debian snapshot at least six hours old is taken,
+so the security snapshot it resolves to has finished importing (the same pin
+must always give the same packages); a timestamp in the future is refused. The
+script checks that
+every suite answers at the new timestamp, writes recipe.json (unless
+--dry-run) and prints the packages whose version changes, read from the
+suites' package indices (no build needed).
+
+--packages LIST names the packages to compare: a package list written by an
+image build (debian-packages.tsv: package, version, source, source version,
+tab-separated) or one package name per line. Without it the packages the
+image build installs by name are compared (their dependencies are not).
+Network only; nothing is built. A new timestamp means a new image: every box
+updates into it with one reboot.
+"""
+import argparse
+import datetime
+import gzip
+import json
+import lzma
+import pathlib
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+
+SNAPSHOT = "https://snapshot.debian.org/archive"
+COMPONENTS = ("main", "contrib", "non-free-firmware")
+# (archive, suite): the suites the image build reads, in the build's order.
+SUITES = (("debian", "trixie"), ("debian", "trixie-updates"), ("debian-security", "trixie-security"))
+BACKPORTS = ("debian", "trixie-backports")
+TIMESTAMP = re.compile(r"^\d{8}T\d{6}Z$")
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+RECIPE = ROOT / "appliance" / "recipe.json"
+BUILD = ROOT / "appliance" / "build" / "build-appliance.sh"
+
+
+def fetch(url, attempts=4):
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "youeye-bump-debian-snapshot"}),
+                                        timeout=120) as response:
+                return response.read()
+        except urllib.error.HTTPError as err:
+            if err.code == 404:
+                return None
+            if attempt == attempts - 1:
+                raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if attempt == attempts - 1:
+                raise
+        time.sleep(5 * (attempt + 1))
+    return None
+
+
+SETTLE = datetime.timedelta(hours=6)  # a snapshot import is long finished by then
+
+
+def newest_timestamp():
+    """The newest snapshot of the debian archive taken at least SETTLE ago (this month's listing, else earlier)."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    latest = (now - SETTLE).strftime("%Y%m%dT%H%M%SZ")
+    for back in range(3):
+        year, month = now.year, now.month - back
+        while month < 1:
+            year, month = year - 1, month + 12
+        page = fetch(f"{SNAPSHOT}/debian/?year={year}&month={month}")
+        found = sorted(t.decode() for t in set(re.findall(rb'href="(\d{8}T\d{6}Z)/"', page or b"")))
+        found = [t for t in found if t <= latest]
+        if found:
+            return found[-1]
+    sys.exit("bump-debian-snapshot: snapshot.debian.org lists no recent debian snapshot")
+
+
+def release_date(timestamp, archive, suite):
+    """The Date of the suite's Release file at the timestamp, or None when the snapshot does not answer."""
+    raw = fetch(f"{SNAPSHOT}/{archive}/{timestamp}/dists/{suite}/Release")
+    if raw is None:
+        return None
+    match = re.search(rb"^Date: (.+)$", raw, re.M)
+    if not match or not re.search(rb"^Codename: ", raw, re.M):
+        return None
+    return match.group(1).decode().strip()
+
+
+def packages(timestamp, archive, suite):
+    """{package: version} of one suite at the timestamp (amd64 and all, every component)."""
+    versions = {}
+    for component in COMPONENTS:
+        base = f"{SNAPSHOT}/{archive}/{timestamp}/dists/{suite}/{component}/binary-amd64/Packages"
+        raw = fetch(base + ".xz")
+        text = lzma.decompress(raw) if raw is not None else None
+        if text is None:
+            raw = fetch(base + ".gz")
+            text = gzip.decompress(raw) if raw is not None else None
+        if text is None:
+            sys.exit(f"bump-debian-snapshot: no package index for {archive} {suite} {component} at {timestamp}")
+        name = None
+        for line in text.decode("utf-8", "replace").splitlines():
+            if line.startswith("Package: "):
+                name = line[9:].strip()
+            elif line.startswith("Version: ") and name:
+                version = line[9:].strip()
+                if name not in versions or compare(version, versions[name]) > 0:
+                    versions[name] = version
+            elif not line:
+                name = None
+    return versions
+
+
+def _order(char):
+    if char == "~":
+        return -1
+    if char.isalpha():
+        return ord(char)
+    return ord(char) + 256 if char else 0
+
+
+def _compare_part(a, b):
+    """dpkg's comparison of an upstream version or a Debian revision."""
+    while a or b:
+        prefix_a = re.match(r"^[^0-9]*", a).group(0)
+        prefix_b = re.match(r"^[^0-9]*", b).group(0)
+        for i in range(max(len(prefix_a), len(prefix_b))):
+            ca = prefix_a[i] if i < len(prefix_a) else ""
+            cb = prefix_b[i] if i < len(prefix_b) else ""
+            if _order(ca) != _order(cb):
+                return -1 if _order(ca) < _order(cb) else 1
+        a, b = a[len(prefix_a):], b[len(prefix_b):]
+        digits_a = re.match(r"^[0-9]*", a).group(0)
+        digits_b = re.match(r"^[0-9]*", b).group(0)
+        if int(digits_a or 0) != int(digits_b or 0):
+            return -1 if int(digits_a or 0) < int(digits_b or 0) else 1
+        a, b = a[len(digits_a):], b[len(digits_b):]
+    return 0
+
+
+def compare(a, b):
+    """dpkg --compare-versions: negative, zero or positive."""
+    def split(v):
+        epoch, _, rest = v.partition(":") if ":" in v else ("0", "", v)
+        upstream, _, revision = rest.rpartition("-") if "-" in rest else (rest, "", "")
+        return int(epoch or 0), upstream, revision
+    ea, ua, ra = split(a)
+    eb, ub, rb = split(b)
+    if ea != eb:
+        return -1 if ea < eb else 1
+    return _compare_part(ua, ub) or _compare_part(ra, rb)
+
+
+def newest(indices, name):
+    """(version, suite) of the newest version of a package across the suites."""
+    best = (None, None)
+    for suite, versions in indices.items():
+        version = versions.get(name)
+        if version and (best[0] is None or compare(version, best[0]) > 0):
+            best = (version, suite)
+    return best
+
+
+def wanted_packages(path):
+    """{package: (from backports, version in the list or None)} from a package list, else from the build script."""
+    names = {}
+    if path:
+        for line in pathlib.Path(path).read_text().splitlines():
+            if not line.strip() or line.startswith("#"):
+                continue
+            fields = line.split("\t")
+            version = fields[1].strip() if len(fields) > 1 and fields[1].strip() else None
+            names[fields[0].strip()] = ("~bpo" in (version or ""), version)
+        return names
+    script = BUILD.read_text()
+    for variable in ("base_packages", "hardware_packages"):
+        match = re.search(rf'^{variable}="([^"]+)"', script, re.M)
+        if not match:
+            sys.exit(f"bump-debian-snapshot: {BUILD} has no {variable}")
+        names.update({name: (False, None) for name in match.group(1).split(",")})
+    names["incus-base"] = (True, None)
+    return names
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("timestamp", nargs="?", help="snapshot timestamp YYYYMMDDTHHMMSSZ (default: the newest)")
+    parser.add_argument("--packages", help="package list to compare (debian-packages.tsv of an image build)")
+    parser.add_argument("--dry-run", action="store_true", help="check and compare only; leave recipe.json as it is")
+    options = parser.parse_args()
+
+    recipe = json.loads(RECIPE.read_text())
+    old = recipe.get("debian_snapshot", "")
+    new = options.timestamp or newest_timestamp()
+    if not TIMESTAMP.match(new):
+        sys.exit(f"bump-debian-snapshot: {new!r} is not a snapshot timestamp (YYYYMMDDTHHMMSSZ)")
+    if not TIMESTAMP.match(old):
+        sys.exit(f"bump-debian-snapshot: {RECIPE} has no valid debian_snapshot")
+    if new < old:
+        sys.exit(f"bump-debian-snapshot: {new} is older than the pinned {old}; the image never moves back")
+    if new > datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ"):
+        sys.exit(f"bump-debian-snapshot: {new} is in the future; a pin must name a snapshot that exists")
+    print(f"pinned snapshot {old}, new {new}")
+
+    for archive, suite in SUITES + (BACKPORTS,):
+        date = release_date(new, archive, suite)
+        if date is None:
+            sys.exit(f"bump-debian-snapshot: snapshot.debian.org does not answer {archive} {suite} at {new}")
+        print(f"  {archive}/{new} {suite}: Release of {date}")
+
+    names = wanted_packages(options.packages)
+    before = {suite: packages(old, archive, suite) for archive, suite in SUITES}
+    after = {suite: packages(new, archive, suite) for archive, suite in SUITES}
+    before_bpo = {BACKPORTS[1]: packages(old, *BACKPORTS)}
+    after_bpo = {BACKPORTS[1]: packages(new, *BACKPORTS)}
+    changes, missing = [], []
+    for name in sorted(names):
+        backports, listed = names[name]
+        old_version = listed or newest(before_bpo if backports else before, name)[0]
+        new_version, suite = newest(after_bpo if backports else after, name)
+        if new_version is None:
+            missing.append(name)
+        elif old_version != new_version:
+            changes.append((name, old_version or "-", new_version, suite))
+    width = max([len(c[0]) for c in changes] + [8])
+    origin = "the package list" if options.packages else f"the suites at {old}"
+    print(f"\n{len(changes)} of {len(names)} packages change (before: {origin}):")
+    for name, old_version, new_version, suite in changes:
+        print(f"  {name:<{width}}  {old_version} -> {new_version}  ({suite})")
+    # Kernel packages carry the kernel's version in their name: the metapackages above bring the new ones.
+    kernel = [name for name in missing if re.match(r"^linux-[a-z-]+-\d+\.\d+\.\d+\+deb\d+", name)]
+    if kernel:
+        print(f"\nreplaced by the new kernel's packages: {', '.join(kernel)}")
+    missing = [name for name in missing if name not in kernel]
+    if missing:
+        print(f"\nnot in the new suites (renamed or removed: check the build): {', '.join(missing)}")
+
+    if options.dry_run or new == old:
+        print("\nrecipe.json unchanged" + (" (dry run)" if options.dry_run else ""))
+        return
+    recipe["debian_snapshot"] = new
+    RECIPE.write_text(json.dumps(recipe, indent=2) + "\n")
+    print(f"\nwrote {RECIPE.relative_to(ROOT)}: debian_snapshot {new}")
+
+
+if __name__ == "__main__":
+    main()
