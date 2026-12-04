@@ -97,11 +97,12 @@ export const apps = {
   'home-assistant': {
     sub: 'home-assistant',
     // Needs YouEye 0.6.21 (a home-network app gets only the app network's DNS server, so it finds id.youeye).
-    // Home Assistant 2026.11 with hass-oidc-auth 1.3.0 (setup/sso.yaml): a new user in YouEye ID's admin group is
+    // Home Assistant 2026.12 with hass-oidc-auth 1.4.0 (setup/sso.yaml): a new user in YouEye ID's admin group is
     // made system-admin, everyone else system-users, when the user is first created (never changed at a later
     // sign-in). The frontend sends / to /auth/authorize, which the integration turns into its welcome page.
     start: { path: '/', click: /^Login with /i },
-    // signIn() stops at the integration's "Logged in!" page (/auth/oidc/finish), which waits for a click.
+    // hass-oidc-auth 1.4.0 goes straight back into Home Assistant; 1.3.0 stopped at a "Logged in!" page
+    // (/auth/oidc/finish) that waited for a click, which whoami still clicks when it shows.
     timeout: 20_000,
     settle: 2000,
     whoami: async ({ page, who }) => {

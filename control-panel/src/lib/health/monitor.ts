@@ -24,6 +24,8 @@ import { sendNotificationToUI } from './notification-bridge';
 import { spineClient } from '@/lib/spine/client';
 import { readFileSync } from 'fs';
 import { observeIssue, resolveIssue, recordTimelineEvent } from './issues';
+import { createMemoryThrottle, memInfoKB } from './memory-throttle';
+import { isAppHeld } from '@/lib/market/update-admission';
 import { isContainerHeldByOperation, isContainerMaintenanceActive } from '@/lib/maintenance/container-maintenance';
 import { appReconciler, shouldSuppressAppRecovery, startWatchdogContainer } from '@/lib/apps/app-reconciler';
 import { startJitteredLoop } from './jittered-timer';
@@ -84,14 +86,8 @@ const CRASH_LOOP_THRESHOLD = 3;           // restarts within window
 const CRASH_LOOP_WINDOW_MS = 5 * 60_000;  // 5 minutes
 const CRASH_LOOP_CLEAR_MS = 10 * 60_000;  // 10 minutes of stability
 
-// ─── Memory Throttle State ───────────────────────────────────
+// ─── Memory Throttle ─────────────────────────────────────────
 
-let isThrottled = false;
-const throttledContainers = new Set<string>();
-let throttleCheckRunning = false;
-
-const THROTTLE_ENTER_KB = 1_048_576;  // 1 GB in KB
-const THROTTLE_EXIT_KB = 2_097_152;   // 2 GB in KB
 const THROTTLE_INTERVAL_MS = 15_000;  // 15 seconds
 
 // ─── Notification Helpers ─────────────────────────────────────
@@ -559,7 +555,7 @@ async function checkMemory(): Promise<void> {
       return; // Host meminfo not mounted yet
     }
 
-    const memAvailableKB = parseMemInfoValue(meminfo, 'MemAvailable');
+    const memAvailableKB = memInfoKB(meminfo, 'MemAvailable');
     if (memAvailableKB === 0) return;
 
     const availableMB = Math.floor(memAvailableKB / 1024);
@@ -601,109 +597,30 @@ async function checkMemory(): Promise<void> {
   }
 }
 
-// ─── Swap-Aware Memory Throttling ────────────────────────────
+// ─── Swap-Aware Memory Throttling (`./memory-throttle`) ──────
 
-function parseMemInfoValue(meminfo: string, key: string): number {
-  const match = meminfo.match(new RegExp(`^${key}:\\s+(\\d+)`, 'm'));
-  return match ? parseInt(match[1], 10) : 0;
-}
+let memoryThrottle: ReturnType<typeof createMemoryThrottle> | null = null;
 
-async function checkMemoryThrottle(): Promise<void> {
-  if (throttleCheckRunning) return;
-  throttleCheckRunning = true;
-
-  try {
-    // Read host /proc/meminfo mounted at /host/proc/meminfo.
-    // The Control Panel container's own /proc/meminfo shows cgroup-limited values (~8 GB)
-    // regardless of actual host memory state. The host meminfo is bind-mounted
-    // by Spine during Control Panel deployment.
-    let meminfo: string;
-    try {
-      meminfo = readFileSync('/host/proc/meminfo', 'utf-8');
-    } catch {
-      return; // procfs not available
-    }
-
-    const memAvailableKB = parseMemInfoValue(meminfo, 'MemAvailable');
-    const swapFreeKB = parseMemInfoValue(meminfo, 'SwapFree');
-    const totalAvailableKB = memAvailableKB + swapFreeKB;
-
-    if (totalAvailableKB < THROTTLE_ENTER_KB && !isThrottled) {
-      // Enter throttle mode — apply soft memory limits to app containers
-      isThrottled = true;
-      console.log(`[throttle] Entering throttle mode — available: ${Math.round(totalAvailableKB / 1024)} MB`);
-
+function serverMemoryThrottle(): ReturnType<typeof createMemoryThrottle> {
+  memoryThrottle ??= createMemoryThrottle({
+    incus: async (method, path, body) => {
       const { incusRequest } = await import('@/lib/incus/server');
-      const resp = await incusRequest<any[]>('GET', '/1.0/instances?recursion=1');
-      if (!resp.metadata) return;
-
-      for (const instance of resp.metadata) {
-        const name: string = instance.name;
-        if (!name.startsWith('app-') && !name.startsWith('ye-app-')) continue; // Only throttle app containers
-        if (instance.status !== 'Running') continue;
-
-        try {
-          // Read current memory usage
-          const stateResp = await incusRequest<any>('GET', `/1.0/instances/${name}/state`);
-          const currentUsageBytes = stateResp.metadata?.memory?.usage ?? 0;
-          if (currentUsageBytes === 0) continue;
-
-          // Set soft limit to current usage
-          const limitMB = Math.max(64, Math.ceil(currentUsageBytes / (1024 * 1024)));
-          await incusRequest('PATCH', `/1.0/instances/${name}`, {
-            config: {
-              'limits.memory': `${limitMB}MiB`,
-              'limits.memory.enforce': 'soft',
-            },
-          });
-          throttledContainers.add(name);
-        } catch (err) {
-          console.error(`[throttle] Failed to throttle ${name}:`, err);
-        }
+      return incusRequest(method as never, path, body) as never;
+    },
+    // The host's /proc/meminfo, bind-mounted by Spine when it deploys the Control Panel: the container's own shows
+    // cgroup-limited values whatever the host's state.
+    meminfo: () => {
+      try {
+        return readFileSync('/host/proc/meminfo', 'utf-8');
+      } catch {
+        return null;
       }
-
-      if (throttledContainers.size > 0) {
-        await notify(
-          'Server memory is low',
-          'Apps are running slower to stay stable. Consider closing unused apps or adding more RAM.',
-          'warning',
-          '/settings/system/health'
-        );
-      }
-    } else if (totalAvailableKB > THROTTLE_EXIT_KB && isThrottled) {
-      // Exit throttle mode — remove soft limits
-      isThrottled = false;
-      console.log(`[throttle] Exiting throttle mode — available: ${Math.round(totalAvailableKB / 1024)} MB`);
-
-      const { incusRequest } = await import('@/lib/incus/server');
-
-      for (const name of throttledContainers) {
-        try {
-          await incusRequest('PATCH', `/1.0/instances/${name}`, {
-            config: {
-              'limits.memory': '',
-              'limits.memory.enforce': '',
-            },
-          });
-        } catch (err) {
-          console.error(`[throttle] Failed to unthrottle ${name}:`, err);
-        }
-      }
-
-      throttledContainers.clear();
-
-      await notify(
-        'Memory recovered',
-        'All apps running at full speed again.',
-        'info',
-        '/settings/system/health'
-      );
-    }
-  } catch (err) {
-    console.error('[throttle] Check failed:', err);
-  } finally {
-    throttleCheckRunning = false;
-  }
+    },
+    busy: (appId) => isAppHeld(appId),
+    notify: (title, message, type) => notify(title, message, type, '/settings/system/health'),
+    log: (message) => console.log(`[throttle] ${message}`),
+  });
+  return memoryThrottle;
 }
 
 // ─── Certificate Expiry ───────────────────────────────────────
@@ -769,7 +686,11 @@ async function checkCertExpiry(): Promise<void> {
 async function checkAppUpdates(): Promise<void> {
   try {
     const { getLastVersionCheckResults } = await import('@/lib/market/version-checker');
-    const updates = getLastVersionCheckResults();
+    // Apps the automatic updates take care of (installed tonight or later, or held or failed with their own notice)
+    // are not news: only the others are counted.
+    const { appsUpdatingThemselves } = await import('@/lib/market/auto-update/server');
+    const automatic = await appsUpdatingThemselves().catch(() => new Set<string>());
+    const updates = getLastVersionCheckResults().filter((u) => !automatic.has(u.appId));
 
     if (updates.length === 0) {
       if (lastUpdateNotificationHash !== '' && lastUpdateNotificationHash !== 'none') {
@@ -812,6 +733,7 @@ async function runHealthChecks(): Promise<void> {
     await checkContainerWatchdog();
     // Caddy's proxy devices never send PROXY headers to a server without the wrappers.
     await (await import('@/lib/caddy/client-address')).checkClientAddressDevices();
+    await (await import('./disk-health')).checkDiskHealth(); // the disk's health: at start, then hourly
 
     // Every 5 ticks: disk + memory
     if (tickCount % DISK_CHECK_INTERVAL_TICKS === 0) {
@@ -821,9 +743,12 @@ async function runHealthChecks(): Promise<void> {
       await syncControlRestartHeldIssue(() => spineClient.controlRestartStatus());
     }
 
-    // Every 360 ticks (6 hours): cert expiry
+    // Every 360 ticks (6 hours): cert expiry, PostgreSQL move cleanup
     if (tickCount % CERT_CHECK_INTERVAL_TICKS === 0) {
       await checkCertExpiry();
+      // The old PostgreSQL files 14 days after a move of the system database, the dumps of one that was kept.
+      await (await import('@/lib/infrastructure/postgres-cleanup')).cleanPostgresMovesOnBox()
+        .catch(error => console.warn('[health-monitor] PostgreSQL move cleanup:', error));
     }
 
     // Every 30 ticks (30 minutes): check for app update notifications
@@ -855,12 +780,10 @@ export function startHealthMonitor(): void {
     });
   }, { periodMs: SERVICE_CHECK_INTERVAL_MS });
 
-  // Memory throttle check runs on a faster 15-second interval
-  throttleTimer = setInterval(() => {
-    checkMemoryThrottle().catch((err) => {
-      console.error('[health-monitor] Throttle check failed:', err);
-    });
-  }, THROTTLE_INTERVAL_MS);
+  // Memory throttle: its first check (at once) clears the limits a previous run left; then every 15 s.
+  const throttle = serverMemoryThrottle();
+  void throttle.check();
+  throttleTimer = setInterval(() => { void throttle.check(); }, THROTTLE_INTERVAL_MS);
 
   console.log('[health-monitor] Started — health about every 60s, throttle every 15s');
 }

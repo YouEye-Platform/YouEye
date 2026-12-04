@@ -29,6 +29,9 @@ type RecoveryPoint struct {
 	Reason     string                `json:"reason,omitempty"`
 	VerifiedAt string                `json:"verified_at,omitempty"`
 	Source     *BackupSourceIdentity `json:"source,omitempty"`
+	// SharedFolders lists the shared folders the point holds (its youeye/shared/<group>/ entries). Null on a
+	// point made before shared folders had their own entry: the Control Panel tells the two apart.
+	SharedFolders []string `json:"shared_folders"`
 }
 
 // BackupSourceIdentity says what made a backup. The Control Panel writes it
@@ -57,6 +60,9 @@ type BackupSourceIdentity struct {
 	ControlPanel        *BackupRelease `json:"control_panel,omitempty"`
 	UI                  *BackupRelease `json:"ui,omitempty"`
 	Pointer             *BackupRelease `json:"pointer,omitempty"`
+	// PostgresMajor is the system database's PostgreSQL major the apps' databases were dumped from; the Control
+	// Panel refuses to restore it on a box still on an older major. Zero on an older backup.
+	PostgresMajor int `json:"postgres_major,omitempty"`
 }
 
 // BackupRelease is a release in a backup's identity: its name (shown), its
@@ -99,6 +105,8 @@ type RepositoryStoreRequest struct {
 	SizeBytes           int64                `json:"size_bytes"`
 	Reason              string               `json:"reason"`
 	Source              BackupSourceIdentity `json:"source"`
+	// SharedFolders: see RecoveryPoint. A Control Panel of this release always sends it (empty when none).
+	SharedFolders []string `json:"shared_folders,omitempty"`
 }
 
 type RepositoryImportRequest struct {
@@ -239,6 +247,9 @@ func validateBackupSource(source BackupSourceIdentity) error {
 			return fmt.Errorf("backup source identity field is too long")
 		}
 	}
+	if source.PostgresMajor != 0 && (source.PostgresMajor < 10 || source.PostgresMajor > 999) {
+		return fmt.Errorf("invalid backup PostgreSQL major")
+	}
 	for _, release := range []*BackupRelease{source.Release, source.ControlPanel, source.UI, source.Pointer} {
 		if release == nil {
 			continue
@@ -263,6 +274,14 @@ func StoreBackupSet(ctx context.Context, request RepositoryStoreRequest) error {
 	}
 	if err := validateBackupSource(request.Source); err != nil {
 		return err
+	}
+	if len(request.SharedFolders) > 64 {
+		return fmt.Errorf("too many shared folders")
+	}
+	for _, group := range request.SharedFolders {
+		if !incusNamePattern.MatchString(group) {
+			return fmt.Errorf("invalid shared folder name")
+		}
 	}
 	source := filepath.Join(backupSetsRoot, request.BackupID)
 	if !pathWithin(backupSetsRoot, source) {
@@ -314,6 +333,7 @@ func StoreBackupSet(ctx context.Context, request RepositoryStoreRequest) error {
 	point := RecoveryPoint{
 		BackupID: request.BackupID, CreatedAt: request.CreatedAt, Apps: append([]string{}, request.Apps...),
 		SizeBytes: request.SizeBytes, Reason: reason, VerifiedAt: verifiedAt, Source: &sourceIdentity,
+		SharedFolders: request.SharedFolders,
 	}
 	replaced := false
 	for index := range catalog.Backups {

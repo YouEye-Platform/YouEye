@@ -111,10 +111,29 @@ export async function dumpPostgresDatabase(options: {
   return result.stdout;
 }
 
-/** Caller holds the owning app lifecycle; never start a foreign/system database. */
+/**
+ * The `server_version_num` of an app's own PostgreSQL (140019 for 14.19), read as `user`; undefined when it can't be
+ * read (the value is a record for later restores, never a reason to fail a backup).
+ */
+export async function readPostgresServerVersion(container: string, user: string, database: string): Promise<number | undefined> {
+  try {
+    const result = await execCommand(container, ['psql', '--username', checkedIdentifier(user, 'Database user'),
+      '--dbname', checkedIdentifier(database, 'Database name'), '--tuples-only', '--no-align', '--command', 'SHOW server_version_num'],
+    { timeout: 10_000 });
+    const value = result.stdout.trim();
+    return result.exitCode === 0 && /^\d{5,7}$/.test(value) ? Number(value) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Caller holds the owning app lifecycle; never start a foreign/system database. The dump, and the engine's
+ * `server_version_num` it was made with (see readPostgresServerVersion).
+ */
 export async function dumpAppOwnedPostgresDatabase(options: {
   container: string; database: string; user: string; ownedContainers: string[];
-}): Promise<string> {
+}): Promise<{ dump: string; serverVersion?: number }> {
   if (!options.ownedContainers.includes(options.container)
     || options.container.startsWith('youeye-')) throw new Error('Application database is not an owned backup target');
   const database = checkedIdentifier(options.database, 'Database name');
@@ -124,7 +143,10 @@ export async function dumpAppOwnedPostgresDatabase(options: {
     if (response.type === 'error') throw new Error('Application database backup state transition failed');
     if (response.type === 'async' && response.operation) await waitForOperation(response.operation, 90);
   };
-  return runOwnedPostgresBackup(() => dumpPostgresDatabase({ ...options, database, user }), {
+  return runOwnedPostgresBackup(async () => ({
+    dump: await dumpPostgresDatabase({ ...options, database, user }),
+    serverVersion: await readPostgresServerVersion(options.container, user, database),
+  }), {
     state: async () => {
       const response = await getInstanceState(options.container);
       const state = (response.metadata as { status?: unknown } | undefined)?.status;

@@ -78,6 +78,8 @@ interface NamesStatus {
     nextCheckAt: string | null;
     lastError: null | { code: string; requestId: string | null; at: string };
   };
+  /** The box's own certificate serves the name (`youeye tls fallback`). */
+  fallback?: null | { on: boolean; reason: "expiring" | "owner" | null; since: string | null };
 }
 
 // FTL puts its status string in `reply`; treat gravity/deny/black/regex/block as blocked.
@@ -753,6 +755,21 @@ function stepLabel(step: string): string {
     finally { setNamesBusy(null); }
   }
 
+  async function namesFallback(on: boolean) {
+    setNamesBusy("fallback"); setError(""); setSaved("");
+    try {
+      const response = await fetch("/api/tls/youeye-names/fallback", {
+        method: "POST",
+        headers: await csrfHeaders(),
+        body: JSON.stringify({ on }),
+      });
+      if (!response.ok) throw new Error("fallback");
+      setSaved(on ? translateInterface("m6fe3f11822ba") : translateInterface("mb3500b259c3c"));
+      await load();
+    } catch { setError(translateInterface("mf594b1d573e7")); }
+    finally { setNamesBusy(null); }
+  }
+
   // The status answers at once with the last DNS check; with none yet (the first page after a restart) ask for one.
   const [dnsChecking, setDnsChecking] = useState(false);
   // Set once the first ask is over: with still no result the section says so and offers "check again".
@@ -1028,6 +1045,12 @@ function stepLabel(step: string): string {
               {names.state.lastError.requestId ? translateInterface("m6c205d570cce", {reference: names.state.lastError.requestId}) : ""}
             </div>
           )}
+          {names.fallback?.on && names.state.status !== "released" && (
+            <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-sm text-amber-700 dark:text-amber-400">
+              {translateInterface("m614678682609", {date: fmtDateTime(names.fallback.since)})}
+              {names.fallback.reason === "expiring" ? ` ${translateInterface("mb178ffd1b220")}` : ""}
+            </div>
+          )}
           {names.currentTerms && (
             <div className="mt-3 rounded-lg border bg-muted/30 p-3">
               <p className="text-sm font-medium">{translateInterface("m5cdb07c69226")}</p>
@@ -1046,6 +1069,11 @@ function stepLabel(step: string): string {
               {(!names.state.termsVersion || names.state.lastError?.code === "certificate_terms_version_required") && (
                 <Button size="sm" variant="outline" className="h-8" disabled={!!namesBusy || !namesNoticeAccepted || !names.currentTerms} onClick={() => namesAction("accept-current-terms")}>
                   <Shield className="h-3.5 w-3.5" />{translateInterface("m8839f06e85b7")}</Button>
+              )}
+              {names.state.certificate && (
+                <Button size="sm" variant="outline" className="h-8" disabled={!!namesBusy} onClick={() => namesFallback(!names.fallback?.on)}>
+                  {namesBusy === "fallback" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Shield className="h-3.5 w-3.5" />}
+                  {names.fallback?.on ? translateInterface("m668f75978825") : translateInterface("m2b341925e766")}</Button>
               )}
               <Button size="sm" variant="outline" className="h-8" disabled={!!namesBusy} onClick={() => downloadNamesFile("export")}>
                 <Download className="h-3.5 w-3.5" />{translateInterface("m3af396c523a5")}</Button>

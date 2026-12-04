@@ -128,8 +128,12 @@ export function directMarketAppToMarketApp(entry: DirectMarketApp): MarketApp {
     sourceRepoUrl: entry.manifestUrl,
     manifestPath: entry.manifestUrl,
     manifestDigest: entry.manifestDigest,
-    // The one install confirmation names where the app comes from and what it runs.
-    images: entry.manifest.containers.filter((container) => container.type === 'oci').map((container) => container.image),
+    // The one install confirmation names where the app comes from and what it runs: a sidecar's image for a GPU too
+    // (`gpu.images`), which it runs on a box with that GPU.
+    images: entry.manifest.containers.filter((container) => container.type === 'oci').flatMap((container) => [
+      container.image,
+      ...Object.values(container.gpu?.images ?? {}).filter((image): image is string => typeof image === 'string'),
+    ]),
   };
 }
 

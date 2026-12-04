@@ -101,13 +101,17 @@ test('the bundle route passes the administrator and the adoption answers, and re
 });
 
 test('the Market asks the single install\'s adoption question before a bundle installs', () => {
-  const page = readFileSync(path.join(root, 'src/app/market/page.tsx'), 'utf8');
+  // The Market's home and an app's page install bundles through the one hook and show its one question.
+  const page = readFileSync(path.join(root, 'src/components/market/bundle-install.tsx'), 'utf8');
+  for (const user of ['src/app/market/page.tsx', 'src/app/market/[appId]/page.tsx']) {
+    assert.match(readFileSync(path.join(root, user), 'utf8'), /useBundleInstall\([\s\S]*<BundleAdoption adoption=\{bundleAdoption\}/, user);
+  }
   // Each member's retained data is read first; the bundle installs at once when none kept any.
   assert.match(page, /bundle\.members\.map\(async \(id\) => \{[\s\S]*?\/api\/market\/app\/\$\{encodeURIComponent\(id\)\}\/retained/);
   assert.match(page, /if \(members\.length === 0\) return handleInstallBundle\(bundle\.id, bundle\.sourceId\);/);
   // The install dialog's words, and its rule: every member with kept data must be adoptable and adopted.
   for (const key of ['m9d7821eaa7d7', 'm502211a79754', 'mc6c504da789d', 'mb6d7676c3f6f']) assert.ok(page.includes(`"${key}"`), key);
-  assert.match(page, /disabled=\{bundleAdoption\.members\.some\(\(member\) => !member\.canAdopt \|\| !bundleAdoption\.adopt\.includes\(member\.id\)\)\}/);
+  assert.match(page, /disabled=\{adoption\.members\.some\(\(member\) => !member\.canAdopt \|\| !adoption\.adopt\.includes\(member\.id\)\)\}/);
   assert.match(page, /body: JSON\.stringify\(\{ adoptRetainedData \}\)/);
 });
 

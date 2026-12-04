@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { spineClient } from '@/lib/spine/client';
+import { updateBackupConfig } from '@/lib/backup/backup-config';
 
 export const dynamic = 'force-dynamic';
 
@@ -27,22 +28,28 @@ export async function POST(request: NextRequest) {
         passphrase: body.passphrase,
       }));
     }
+    if (body.action === 'shared-folders' && typeof body.enabled === 'boolean') {
+      // The owner's choice ends the update's rule (shared-folder-choice.ts): it never changes a written value.
+      const enabled: boolean = body.enabled;
+      await updateBackupConfig(current => ({ ...current, sharedFolders: enabled }));
+      return NextResponse.json({ status: 'saved', sharedFolders: body.enabled });
+    }
     if (body.action === 'schedule' && body.enabled === false) {
-	  const current = await spineClient.getBackupConfig().catch(() => null);
-	  if (current) await spineClient.setBackupConfig({ ...current, enabled: false });
+	  await updateBackupConfig(current => ({ ...current, enabled: false })).catch(() => null);
 	  return NextResponse.json({ status: 'saved' });
 	}
     if (body.action === 'schedule' && typeof body.mediaId === 'string' && typeof body.passphrase === 'string' && Array.isArray(body.appIds) && body.appIds.every((id: unknown) => typeof id === 'string')) {
       if (body.passphrase.length < 12 || body.passphrase.length > 256) return new Response('Recovery key must contain 12 to 256 characters', { status: 400 });
 	  const appFrequencies = body.appFrequencies && typeof body.appFrequencies === 'object' ? body.appFrequencies as Record<string, unknown> : {};
 	  if (body.appIds.some((id: string) => appFrequencies[id] !== 'daily' && appFrequencies[id] !== 'weekly')) return new Response('Each selected app needs a backup frequency', { status: 400 });
-	  const existing = await spineClient.getBackupConfig().catch(() => null);
       await spineClient.storeBackupRecoveryKey(body.passphrase);
       const frequency = body.frequency === 'weekly' ? 'weekly' : 'daily';
       const time = typeof body.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(body.time) ? body.time : '03:00';
-      await spineClient.setBackupConfig({
+      await updateBackupConfig(existing => ({
         enabled: true,
         targetPath: '',
+        // The shared-folders choice is its own; saving the schedule keeps it.
+        ...(typeof existing?.sharedFolders === 'boolean' ? { sharedFolders: existing.sharedFolders } : {}),
         mediaId: body.mediaId,
         selectedApps: body.appIds,
         recoveryKeyStored: true,
@@ -51,7 +58,7 @@ export async function POST(request: NextRequest) {
           defaultApp: { frequency, retention: 7 },
 		overrides: Object.fromEntries(body.appIds.map((id: string) => [id, { ...existing?.schedule?.overrides?.[id], frequency: appFrequencies[id] as 'daily' | 'weekly', retention: 7 }])),
         },
-      });
+      }));
       return NextResponse.json({ status: 'saved' });
     }
   } catch (error) {

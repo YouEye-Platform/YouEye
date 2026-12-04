@@ -42,6 +42,8 @@ async function platformFixture(t: { after: (work: () => Promise<void>) => void }
   return { directory, platform };
 }
 
+type SharedFolderResult = { restored: string[]; notRestored: Array<{ group: string; reason: 'no-space' | 'no-copy' | 'failed' }> };
+
 async function fixture(t: { after: (work: () => Promise<void>) => void }) {
   const f = await platformFixture(t);
   const state = {
@@ -51,6 +53,9 @@ async function fixture(t: { after: (work: () => Promise<void>) => void }) {
     csrf: true, machine: 'fixture-machine', setupCompleted: false,
     imports: 0, restores: 0, patches: 0, restarts: 0,
     restore: async (_config: FullRestoreConfig) => {},
+    shared: [] as string[],
+    sharedFolders: async (_config: { backupPath: string; passphrase: string }): Promise<SharedFolderResult> =>
+      ({ restored: [], notRestored: [] }),
     patch: async () => {}, restart: async () => {}, importBackup: async () => '/protected/input',
   };
   class SpineAPIError extends Error {}
@@ -83,6 +88,12 @@ async function fixture(t: { after: (work: () => Promise<void>) => void }) {
         await config.setupRecovery!.step('restore-app:notes', 'never', () => state.restore(config));
       },
     },
+    '@/lib/backup/shared-restore': {
+      restoreSetSharedFolders: async (config: { backupPath: string; passphrase: string }) => {
+        state.shared.push(`after ${state.restores} restore(s)`);
+        return state.sharedFolders(config);
+      },
+    },
     '@/lib/backup/platform-backup': f.platform,
     '@/lib/setup/restore-recovery': { ...recovery, SetupRestoreStore: BoundStore },
     '@/lib/setup/restore-source': {
@@ -111,6 +122,7 @@ test('route status keeps owner, session and VM binding and returns only safe pub
     operationId, status: 'completed', phase: 'completed', active: false, recovery: 'none',
     mediaId: body.mediaId, backupId, appIds: body.appIds,
     messageCode: 'restore-completed', message: 'Restore complete. Sign in with a restored account.',
+    sharedFoldersNotRestored: [],
   });
   const original = f.state.session!;
   f.state.session = { ...original, setupOwnerId: 'foreign-owner' };
@@ -252,4 +264,37 @@ test('a backup restore status with the same id blocks setup restore, and a damag
   // O_NOFOLLOW must distinguish a broken symlink from a missing receipt.
   assert.equal((await f.post()).status, 503);
   assert.equal(f.state.imports, 0);
+});
+
+test('a shared folder that can\'t be restored never holds up setup: the restore completes and its status names it', async t => {
+  const f = await fixture(t);
+  f.state.sharedFolders = async (config) => {
+    assert.equal(config.backupPath, '/protected/input');
+    assert.equal(config.passphrase, body.passphrase);
+    return { restored: ['books'], notRestored: [{ group: 'media', reason: 'no-space' }] };
+  };
+  assert.match(await (await f.post()).text(), /"complete":true/);
+  assert.equal(f.state.setupCompleted, true);
+  assert.deepEqual(f.state.shared, ['after 1 restore(s)'], 'after the apps');
+  const status = await (await f.get()).json();
+  assert.equal(status.status, 'completed');
+  assert.deepEqual(status.sharedFoldersNotRestored, [{ group: 'media', reason: 'no-space' }],
+    'named with a stable reason, so the owner can restore it later from Settings → Backup');
+});
+
+test('a shared folders step stopped by something else (not one folder) runs again on resume; the apps do not', async t => {
+  const f = await fixture(t);
+  let attempts = 0;
+  f.state.sharedFolders = async () => {
+    attempts++;
+    if (attempts === 1) throw new Error('fixture: the app list could not be read');
+    return { restored: ['media'], notRestored: [] };
+  };
+  const failed = await (await f.post()).text();
+  assert.match(failed, /"code":"restore-failed"/);
+  assert.doesNotMatch(failed, /app list/);
+  assert.match(await (await f.post({ action: 'resume' })).text(), /"complete":true/);
+  assert.deepEqual(f.state.shared, ['after 1 restore(s)', 'after 2 restore(s)']);
+  assert.equal(attempts, 2);
+  assert.deepEqual((await (await f.get()).json()).sharedFoldersNotRestored, []);
 });

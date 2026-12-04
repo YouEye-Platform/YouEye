@@ -15,11 +15,13 @@ import {
   Users,
   Server,
   ArchiveRestore,
+  CalendarClock,
   Sparkles,
   Shield,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { AI_SECTIONS, isAISectionActive } from "./ai-navigation";
+import { ReleaseNotesDot, useReleaseNotesUnread } from "./release-notes";
 
 // You: what only affects the person signed in. This server: what affects everyone (admins).
 const USER_SECTIONS = [
@@ -37,6 +39,7 @@ const ADMIN_SECTIONS = [
   { id: "users", icon: Users, href: "/settings/users" },
   { id: "network", icon: Globe, href: "/settings/network" },
   { id: "backup", icon: ArchiveRestore, href: "/settings/backup" },
+  { id: "updates", icon: CalendarClock, href: "/settings/updates" },
   { id: "system", icon: Server, href: "/settings/system" },
 ] as const;
 
@@ -59,6 +62,8 @@ export function SettingsShell({ children, isAdmin, username, hasUserContext = tr
   const aiNavigation = useInterfaceTranslations("aiNavigation");
 
   const pathname = usePathname();
+  // A dot on System while this admin has release notes of the installed version to read.
+  const releaseNotesUnread = useReleaseNotesUnread(isAdmin, pathname);
   const searchParams = useSearchParams();
   const atRoot = pathname === "/settings";
   // A page inside a section (/settings/system/health, /settings/apps/notes) leads back to its section, on every
@@ -104,6 +109,7 @@ export function SettingsShell({ children, isAdmin, username, hasUserContext = tr
         >
           <Icon className="h-4 w-4" />
           <span>{navigation(section.id)}</span>
+          {section.id === "system" && releaseNotesUnread && <ReleaseNotesDot />}
         </Link>
         {section.id === "ai" && inAI && (
           <nav aria-label={aiNavigation("settings")} className="my-1 ml-5 space-y-0.5 border-l pl-3">
@@ -133,6 +139,7 @@ export function SettingsShell({ children, isAdmin, username, hasUserContext = tr
             <span className="block font-medium text-foreground">{navigation(section.id)}</span>
             <span className="block truncate text-[13px] text-muted-foreground">{navigation(`hint.${section.id}`)}</span>
           </span>
+          {section.id === "system" && releaseNotesUnread && <ReleaseNotesDot />}
           <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
         </Link>
       </li>

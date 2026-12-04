@@ -330,7 +330,7 @@ test('a keep request records keep before waiting; a failing attempt never turns 
   // A keep-data request that is refused because the app is busy has still recorded keep (before the lock).
   const uninstaller = readFileSync(path.join(root, 'src/lib/market/uninstaller.ts'), 'utf8');
   // Whether it was recorded goes with the busy error, for the reply.
-  assert.match(uninstaller, /return withRemovalRequest\(appId, async \(\) => \{\s*const keep = \(options\.keepData \?\? true\) && !options\.preserveAdmission;\s*const recorded = keep \? await recordRemovalMode\(appId, true\)\.catch\(\(\) => false\) : undefined;\s*try \{\s*return await withAppInventory\([\s\S]{0,200}\} catch \(error\) \{\s*if \(recorded !== undefined\) noteKeepRecorded\(error, recorded\);/);
+  assert.match(uninstaller, /return withRemovalRequest\(appId, async \(\) => \{\s*const keep = \(options\.keepData \?\? true\) && !options\.preserveAdmission;\s*const recorded = keep \? await recordRemovalMode\(appId, true\)\.catch\(\(\) => false\) : undefined;\s*try \{\s*const result = await withAppInventory\([\s\S]{0,400}return result;\s*\} catch \(error\) \{\s*if \(recorded !== undefined\) noteKeepRecorded\(error, recorded\);/);
   const reconcilerSource = readFileSync(path.join(root, 'src/lib/market/reconciler.ts'), 'utf8');
   assert.match(reconcilerSource, /return withRemovalRequest\(appId, async \(\) => \{\s*\/\/[^\n]*\n\s*const recorded = options\.keepData !== false \? await recordRemovalMode\(appId, true\)\.catch\(\(\) => false\) : undefined;\s*try \{\s*return await withAppLifecycle\(appId[\s\S]{0,160}noteKeepRecorded\(error, recorded\)/);
   // The delete attempt that was running then fails: its end mark keeps the newer keep.

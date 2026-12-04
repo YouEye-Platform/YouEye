@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  BOX_ADDRESS_UNKNOWN, createDefaultRouteGuard, defaultRouteRepairScript, hasLanInterface, type GuardDeps, type GuardInstance,
+  BOX_ADDRESS_UNKNOWN, createDefaultRouteGuard, defaultRouteRepairScript, hasLanInterface, networkOf, type GuardDeps, type GuardInstance,
 } from '../src/lib/incus/default-route-guard';
 import {
   createHomeNetworkRepair, ensureHomeNetwork, homeNetworkRefusal, installJoinsHomeNetwork, isLanNic, lanNicDevice, newLanHwaddr, readLanParent,
@@ -177,7 +177,7 @@ test('applying devices touches only lan0 and usb-* devices, and nothing when the
 });
 
 // The repair script for an app on the home network, in a real shell with a fake `ip` keeping the table in a file.
-function runLanRepair(routes: string[], options: { lanAddressed?: boolean; boxAddress?: string | null; gateway?: string; previousBoxAddress?: string } = {}) {
+function runLanRepair(routes: string[], options: { lanAddressed?: boolean; boxAddress?: string | null; gateway?: string; previousBoxAddress?: string; systemNetwork?: string } = {}) {
   const { lanAddressed = true } = options;
   const dir = mkdtempSync(join(tmpdir(), 'ye296-'));
   try {
@@ -210,6 +210,7 @@ function runLanRepair(routes: string[], options: { lanAddressed?: boolean; boxAd
       ...(options.boxAddress === null ? {} : { boxAddress: options.boxAddress ?? '192.0.2.10' }),
       gateway: options.gateway ?? '192.0.2.1',
       ...(options.previousBoxAddress ? { previousBoxAddress: options.previousBoxAddress } : {}),
+      ...(options.systemNetwork ? { systemNetwork: options.systemNetwork } : {}),
     };
     const run = spawnSync('/bin/sh', ['-c', defaultRouteRepairScript([], '10.76.0.33', lan)], { env: { PATH: dir }, encoding: 'utf8' });
     return { exit: run.status, stdout: run.stdout.trim(), routes: readFileSync(table, 'utf8').split('\n').filter(Boolean) };
@@ -234,6 +235,29 @@ test('on the home network the default goes through lan0 and the box is reached t
   assert.throws(() => defaultRouteRepairScript([], '10.76.0.33', { boxAddress: '192.0.2.10; reboot' }));
 });
 
+test("on the home network the system network's answers go back through eth0 (the Control Panel's health checks)", () => {
+  const start = ['default via 192.0.2.1 dev lan0', '10.76.0.32/27 dev eth0 scope link', '192.0.2.0/24 dev lan0 scope link'];
+  const repaired = runLanRepair(start, { systemNetwork: '10.23.221.0/24' });
+  assert.equal(repaired.exit, 0);
+  assert.deepEqual(repaired.routes, [...start, '10.23.221.0/24 via 10.76.0.33 dev eth0', '192.0.2.10 via 10.76.0.33 dev eth0']);
+  assert.equal(repaired.stdout, 'added the route to the system network through eth0\nadded the route to the box through eth0');
+  const again = runLanRepair(repaired.routes, { systemNetwork: '10.23.221.0/24' });
+  assert.deepEqual([again.exit, again.stdout, again.routes], [0, '', repaired.routes]);
+  // The box's address unknown: the system network's route is there, the repair is tried again for the rest.
+  const unknown = runLanRepair(start, { systemNetwork: '10.23.221.0/24', boxAddress: null });
+  assert.equal(unknown.exit, BOX_ADDRESS_UNKNOWN);
+  assert.deepEqual(unknown.routes, [...start, '10.23.221.0/24 via 10.76.0.33 dev eth0']);
+  // Without a lease on lan0 yet the route is there already: a lease that comes after the last repair moves the default
+  // to lan0 by itself, and the Control Panel's checks still get their answers.
+  const unleased = runLanRepair(['10.76.0.32/27 dev eth0 scope link'], { lanAddressed: false, systemNetwork: '10.23.221.0/24' });
+  assert.deepEqual(unleased.routes, ['10.76.0.32/27 dev eth0 scope link', '10.23.221.0/24 via 10.76.0.33 dev eth0', 'default via 10.76.0.33 dev eth0']);
+  assert.throws(() => defaultRouteRepairScript([], '10.76.0.33', { boxAddress: '192.0.2.10', systemNetwork: '10.23.221.0/24; reboot' }));
+  assert.equal(networkOf('10.23.221.1/24'), '10.23.221.0/24');
+  assert.equal(networkOf('10.76.0.33/27'), '10.76.0.32/27');
+  assert.equal(networkOf('10.23.221.1'), undefined);
+  assert.equal(networkOf('300.1.1.1/24'), undefined);
+});
+
 test('the guard repairs a container on the home network even without side NICs, with the box address from Spine', async () => {
   const instance: GuardInstance = {
     name: 'homeassistant', type: 'container', status: 'Running',
@@ -243,6 +267,7 @@ test('the guard repairs a container on the home network even without side NICs, 
   const scripts: string[] = [];
   const deps: GuardDeps = {
     incus: async <T,>(_method: string, path: string) => {
+      if (path === '/1.0/networks/incusbr0') return { type: 'sync', metadata: { config: { 'ipv4.address': '10.23.221.1/24' } } as T };
       if (path.startsWith('/1.0/networks/')) return { type: 'sync', metadata: { config: { 'ipv4.address': '10.76.0.33/27' } } as T };
       if (path.endsWith('/state')) {
         return { type: 'sync', metadata: { pid: 7, network: {
@@ -260,6 +285,47 @@ test('the guard repairs a container on the home network even without side NICs, 
   assert.ok(scripts.length > 0);
   assert.match(scripts[0], /route replace '192\.0\.2\.10' via '10\.76\.0\.33' dev eth0/);
   assert.match(scripts[0], /route replace default via '192\.0\.2\.1' dev lan0/);
+  assert.match(scripts[0], /route replace '10\.23\.221\.0\/24' via '10\.76\.0\.33' dev eth0/);
+});
+
+test("the system network unknown: the rest of the repair still runs, and the repair is tried again", async () => {
+  const instance: GuardInstance = {
+    name: 'homeassistant', type: 'container', status: 'Running',
+    expanded_devices: { eth0: { type: 'nic', network: 'yeapp4', name: 'eth0' }, lan0: lanNicDevice('10:66:6a:00:00:01') },
+  };
+  const scripts: string[] = [];
+  const logs: string[] = [];
+  let incusbr0Reads = 0;
+  const deps: GuardDeps = {
+    incus: async <T,>(_method: string, path: string) => {
+      if (path === '/1.0/networks/incusbr0') {
+        incusbr0Reads += 1;
+        return incusbr0Reads === 1
+          ? { type: 'error', error: 'not ready', error_code: 503 } as never
+          : { type: 'sync', metadata: { config: { 'ipv4.address': '10.23.221.1/24' } } as T };
+      }
+      if (path.startsWith('/1.0/networks/')) return { type: 'sync', metadata: { config: { 'ipv4.address': '10.76.0.33/27' } } as T };
+      if (path.endsWith('/state')) {
+        return { type: 'sync', metadata: { pid: 7, network: {
+          eth0: { addresses: [{ family: 'inet', address: '10.76.0.34' }] }, lan0: { addresses: [{ family: 'inet', address: '192.0.2.57' }] },
+        } } as T };
+      }
+      return { type: 'sync', metadata: instance as T };
+    },
+    exec: async (_name, script) => { scripts.push(script); return { exitCode: 0, stdout: '', stderr: '' }; },
+    sleep: async () => undefined,
+    log: (line) => { logs.push(line); },
+    lanParent: async () => ({ address: '192.0.2.10', gateway: '192.0.2.1' }),
+  };
+  await createDefaultRouteGuard(deps).settleAndRepair('homeassistant', 'instance-started');
+  // The first try ran without the route (the eth0 default and the box's route never wait on it) and counted as failed.
+  assert.ok(scripts.length >= 2);
+  assert.doesNotMatch(scripts[0], /10\.23\.221/);
+  assert.match(scripts[0], /route replace '192\.0\.2\.10' via '10\.76\.0\.33' dev eth0/);
+  assert.match(scripts[0], /restored the default route through eth0/);
+  assert.ok(logs.some((line) => /no IPv4 subnet for incusbr0/.test(line)));
+  // The next try has it.
+  assert.match(scripts[1], /route replace '10\.23\.221\.0\/24' via '10\.76\.0\.33' dev eth0/);
 });
 
 test('the box address unknown: with a lease on lan0 nothing changes and the repair fails; without one it is the usual repair', () => {

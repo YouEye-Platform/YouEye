@@ -18,6 +18,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
 import { UpdateBlockedNote } from "@/components/market/update-blocked";
+import { useAutoUpdateOverview, useAutoUpdateStandingText } from "@/components/market/auto-update-standing";
 import { AppAccessSettings } from "@/components/market/app-access-settings";
 import { AppDefaultCredentials, AppUninstall, AppUpdateSource } from "@/components/market/app-management";
 import { AppDevices } from "@/components/market/app-devices";
@@ -28,6 +29,7 @@ import type { UpdateBlocked } from "@/lib/market/types";
 import { uiSettingsApi } from "./api-base";
 import { AppSection, groupClass, selectClass } from "./app-section";
 import { AppConnections } from "./app-connections";
+import { SharedFoldersSection } from "./shared-folders-section";
 import { approvableCount, type ConnectionSuggestion } from "./app-connections-model";
 import { connectionSuggestions } from "./connection-suggestions-store";
 
@@ -296,6 +298,10 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
   const translateInterface = useInterfaceTranslations("interface");
   const t = useInterfaceTranslations("settingsApps");
   const marketStoreText = useInterfaceTranslations("marketStore");
+  const autoText = useInterfaceTranslations("appAutoUpdates");
+  const autoStandingText = useAutoUpdateStandingText();
+  // Where each waiting update stands with the nightly automatic app updates (tonight, held, failed).
+  const { overview: autoOverview, reload: reloadAutoOverview } = useAutoUpdateOverview();
 
   const [apps, setApps] = useState<UnifiedApp[]>([]);
   const [loading, setLoading] = useState(true);
@@ -323,7 +329,8 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
     const data = res.ok ? await res.json() : { apps: [] };
     setApps(data.apps || []);
     setLoading(false);
-  }, []);
+    void reloadAutoOverview();
+  }, [reloadAutoOverview]);
 
   const loadStatuses = useCallback(async () => {
     const res = await fetch("/settings/api/updates/status");
@@ -690,14 +697,22 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
                 && !!status && !["idle", "completed", "failed"].includes(status.status);
               const statusUnavailable = app.category === "user"
                 && (!operations.has(app.id) || operationErrors.has(app.id));
+              const auto = autoOverview?.items.find((item) => item.appId === app.id);
+              const autoNote = auto && ["held", "failed", "skipped"].includes(auto.standing) ? autoStandingText(auto) : null;
               return (
                 <div key={app.id} className="min-w-0 px-4 py-3">
                   <div className="flex w-full min-w-0 items-center gap-3">
                     <button type="button" onClick={() => onOpen(app.id)} className="flex min-h-11 min-w-0 flex-1 items-center gap-3 rounded-md text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
                       <AppIcon app={app} />
                       <div className="min-w-0 flex-1">
-                        <p className="truncate text-[15px] font-medium text-foreground">{app.displayName}</p>
+                        <p className="flex min-w-0 items-center gap-2">
+                          <span className="truncate text-[15px] font-medium text-foreground">{app.displayName}</span>
+                          {auto?.standing === "due" && !operation?.pending && (
+                            <Badge variant="secondary" title={autoText("tonightMarkTitle")}>{autoText("tonightMark")}</Badge>
+                          )}
+                        </p>
                         <p className="text-[13px] text-muted-foreground tabular-nums [overflow-wrap:anywhere]">{app.updateInfo || translateInterface("mff8b555d818f")}</p>
+                        {autoNote && <p className="mt-0.5 text-[13px] text-foreground [overflow-wrap:anywhere]">{autoNote}</p>}
                       </div>
                     </button>
                     <Button size="sm" className="shrink-0" onClick={() => (app.systemManaged ? openConfirm(app) : updateApp(app.id))} disabled={isUpdating || !!operation?.pending || statusUnavailable}>
@@ -1669,6 +1684,7 @@ export function AppsClient({ isAdmin, hasUserContext = true, initialAppId }: { i
       <PageHeader title={translateInterface("m89dd748442c1")} description={translateInterface("mbc5dbd212da8")} />
       {hasUserContext && <InstalledAppsList isAdmin={isAdmin} />}
       {isAdmin && <AdminAppSections part="updates" onOpen={open} />}
+      {isAdmin && <SharedFoldersSection />}
     </div>
   );
 }

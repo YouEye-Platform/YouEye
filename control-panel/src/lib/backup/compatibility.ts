@@ -65,6 +65,12 @@ export function parseBackupSourceIdentity(value: unknown): BackupSourceIdentity 
     const release = optionalRelease(candidate[field], label);
     if (release) parsed[field] = release;
   }
+  if (candidate.postgres_major !== undefined && candidate.postgres_major !== null) {
+    if (!Number.isSafeInteger(candidate.postgres_major) || Number(candidate.postgres_major) < 10 || Number(candidate.postgres_major) > 999) {
+      throw new Error('Backup PostgreSQL major is invalid.');
+    }
+    parsed.postgres_major = Number(candidate.postgres_major);
+  }
   if (parsed.runtime_kind === 'appliance-image'
     && (!parsed.image_version || !parsed.source_tree || !parsed.state_schema_version || !parsed.data_schema_version)) {
     throw new Error('Recovery point has an incomplete appliance compatibility identity.');
@@ -92,7 +98,8 @@ function backupRelease(release: { version: string; sequence: number; source_tree
  * older Control Panel, by their old build names (a new-shape release has
  * none: its version stands in).
  */
-export function backupSourceIdentityFromStatus(status: SpineStatusResponse, pointerVersion?: string, releases: BackupReleases = {}): BackupSourceIdentity {
+export function backupSourceIdentityFromStatus(status: SpineStatusResponse, pointerVersion?: string, releases: BackupReleases = {},
+  postgresMajor?: number | null): BackupSourceIdentity {
   if (status.runtime.kind === 'appliance-image') {
     if (!status.runtime.manifest_valid || status.runtime.repair_required
       || !status.persistent_state?.compatibility.compatible
@@ -119,6 +126,7 @@ export function backupSourceIdentityFromStatus(status: SpineStatusResponse, poin
     ...(core && cp ? { control_panel: backupRelease(core, cp.source_tree) } : {}),
     ...(core && ui ? { ui: backupRelease(core, ui.source_tree) } : {}),
     ...(pointer ? { pointer: backupRelease(pointer.release) } : {}),
+    ...(postgresMajor ? { postgres_major: postgresMajor } : {}),
   });
 }
 
@@ -130,7 +138,10 @@ export async function readCurrentBackupSourceIdentity(): Promise<BackupSourceIde
   // Not an appliance (no accepted release): the Control Panel and UI are named as Spine reports them.
   let core: CoreRelease | null = null;
   try { core = loadSelectedCore(); } catch { /* no accepted System release */ }
-  return backupSourceIdentityFromStatus(await spineClient.status(), undefined, { core, pointer });
+  // The system database's major (PG_VERSION); unreadable (no database yet) leaves it out.
+  const { readPostgresDataMajor } = await import('@/lib/infrastructure/postgres-major');
+  const postgresMajor = await readPostgresDataMajor().catch(() => null);
+  return backupSourceIdentityFromStatus(await spineClient.status(), undefined, { core, pointer }, postgresMajor);
 }
 
 const COMPONENTS = [
@@ -192,6 +203,15 @@ export function assessBackupCompatibility(
       const versions = made && running ? ` (${made}; this box runs ${running})` : '';
       return { compatible: false, summary: `This recovery point was created by a newer ${label}${versions}. Update this box before restoring it.` };
     }
+  }
+  // Dumps from a newer PostgreSQL major do not load into an older one. The box moves with its next System update
+  // (a box that took this release from an older one moves on the update after). Unknown on either side: no check.
+  if (source.postgres_major && current.postgres_major && source.postgres_major > current.postgres_major) {
+    return {
+      compatible: false,
+      summary: `This backup was made with PostgreSQL ${source.postgres_major}; this box runs ${current.postgres_major}. `
+        + `The box moves to PostgreSQL ${source.postgres_major} with its next System update; restore the backup after it.`,
+    };
   }
   const made = backupYouEyeVersion(source), running = backupYouEyeVersion(current);
   return {

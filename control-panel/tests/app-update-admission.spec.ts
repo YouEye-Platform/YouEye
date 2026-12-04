@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -8,7 +8,8 @@ import {
   AppUpdateJournalStore, updateResourceKey, type NewAppUpdate, type UpdateResource,
 } from '../src/lib/market/update-journal';
 import {
-  AppLifecycleAdmissionError, assertRecoveryCopyAdmission, withAppInventory, withAppLifecycle, withContainerLifecycle,
+  AppLifecycleAdmissionError, assertRecoveryCopyAdmission, forgetAppLifecycleLock, withAppInventory, withAppLifecycle,
+  withContainerLifecycle,
 } from '../src/lib/market/update-admission';
 import { AppUpdateExecutorLock } from '../src/lib/market/update-executor-lock';
 import { isContainerMaintenanceActive } from '../src/lib/maintenance/container-maintenance';
@@ -65,6 +66,44 @@ test('lifecycle and updater share an OS app lock across awaits and separate proc
     await assert.rejects(withAppLifecycle('fixture', () => { entered = true; }, { store }),
       AppLifecycleAdmissionError);
     assert.equal(entered, false);
+  }));
+
+test('a removed app\'s lifecycle lock file is deleted only when nothing holds it, and the app can be locked again', () =>
+  temporary(async (directory, store) => {
+    const file = path.join(directory, 'executors', 'app-fixture.lock');
+    await withAppLifecycle('fixture', async () => {
+      // The removal itself (or anything else) still holds the app: the file stays.
+      assert.equal(forgetAppLifecycleLock('fixture', store), false);
+      child(`
+        const { forgetAppLifecycleLock } = require(${JSON.stringify(admissionModule)});
+        const { AppUpdateJournalStore } = require(${JSON.stringify(journalModule)});
+        if (forgetAppLifecycleLock('fixture', new AppUpdateJournalStore(process.argv[1])) !== false) process.exit(3);
+      `, directory);
+    }, { store });
+    assert.ok(existsSync(file));
+    // A reinstall right after works with the file present.
+    await withAppLifecycle('fixture', () => undefined, { store });
+    assert.equal(forgetAppLifecycleLock('fixture', store), true);
+    assert.equal(existsSync(file), false);
+    assert.equal(forgetAppLifecycleLock('fixture', store), false, 'nothing left to delete');
+    // ... and without it: the next operation makes a new one, and still excludes another process.
+    await withAppLifecycle('fixture', async () => {
+      assert.ok(existsSync(file));
+      child(`
+        const { withAppLifecycle } = require(${JSON.stringify(admissionModule)});
+        const { AppUpdateJournalStore } = require(${JSON.stringify(journalModule)});
+        withAppLifecycle('fixture', () => { throw new Error('must not enter'); },
+          { store: new AppUpdateJournalStore(process.argv[1]) })
+          .then(() => process.exit(1), error => {
+            if (!error.message.includes('lock is busy')) { console.error(error); process.exit(2); }
+          });
+      `, directory);
+    }, { store });
+    // An unfinished update of the app keeps it (its recovery takes the same lock).
+    const lease = store.create(input);
+    lease.release();
+    assert.equal(forgetAppLifecycleLock('fixture', store), false);
+    assert.ok(existsSync(file));
   }));
 
 test('nested restore/uninstall/storage work reuses admission, and ordinary failure releases OS lock', () =>

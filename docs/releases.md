@@ -212,6 +212,21 @@ Panel never did since 0.6.11), and the entry is taken out of every channel index
 is published and promoted. Boxes up to 0.6.10 then have no Market until they update YouEye, after which they read
 the Market by address.
 
+## Release notes file
+
+Beside `index.json`, release `channel-<channel>` carries `notes.json` (`youeye.release-notes.v1`): one entry per line
+with what changed for box owners, in every language it was translated into. The official beta and stable copies are
+also at `https://releases.youeye.me/v1/notes/<channel>.json`, tried first. It is a separate file, so the release
+documents and the index are unchanged and boxes from before it never read it. Spine fetches it like the index and
+keeps the last good copy on Data (`GET /api/releases/notes`, [spine.md](spine.md)); the Control Panel shows it in
+Settings, System. The format, the reading rules and what the box shows: [release-notes.md](release-notes.md).
+
+The tools write it (`Tools/release/notes`): publish puts the line's draft on dev, promote writes the alpha draft, the
+checked beta text (the line's notes are then frozen in HQ) and, for stable, beta's text of the same build. The text is
+HQ's (`hq plans notes <line>`), kept to the work the build really holds: from the previous stable release's build to
+this build, through the documents' source trees. Beta and stable are refused when the notes miss shipped work, claim
+unshipped work, claim a part change the build lacks, or leak plan numbers or private names.
+
 ## The box's channel
 
 The channel decides the System and Pointer. It does not decide native apps (they come from their market) or the
@@ -228,10 +243,10 @@ The installer writes `/var/lib/youeye-state/bootstrap/release-policy.json`:
 - `repository` is set at install. The only built-in default is the official public repository; any other one (for
   example a development forge) is used only because `--repository` was given at install, or because an admin
   switched to it (below). The product never suggests another host.
-- `youeye channel get|set <channel>` (or Settings → System in the Control Panel, through Spine
+- `youeye channel get|set <channel>` (or Settings → Updates in the Control Panel, through Spine
   `PUT /api/releases/channel`) switches between channels of the same repository.
 - **Switching repository** (since 0.6.16): `youeye channel set <channel> --repository
-  <url>` as root on the box, or Settings → System → Change… (admins; Spine `PUT /api/releases/channel` with
+  <url>` as root on the box, or Settings → Updates → Change… (admins; Spine `PUT /api/releases/channel` with
   `{"channel":…,"repository":…}`). Both run `systemupdate.SetReleaseSource`, which:
   - refuses before `/var/lib/youeye-state/first-deploy/complete` exists (first boot binds the install-time
     repository);
@@ -264,6 +279,13 @@ The installer writes `/var/lib/youeye-state/bootstrap/release-policy.json`:
     ([troubleshooting.md](troubleshooting.md#waiting-for-the-channel-to-catch-up));
   - the same build under another channel's name (`0.6.13-dev.5` → `0.6.13-alpha.1`) is not older; taking it only
     records the new document (a metadata-only update, no file changes).
+
+**Boxes install their channel's releases by themselves.** From the release with automatic updates on, a box
+checks its channel every night in its update window (03:00–05:00 box time unless the owner changed it) and installs
+what the channel offers, stepping stones included ([core-release-contract.md](core-release-contract.md#automatic-updates)).
+So a release promoted to a channel reaches its boxes the next night, and a dev or alpha box takes each night's build.
+A box whose owner wants to watch an update turns it off (Settings → Updates, or `youeye updates auto system off`);
+test boxes turn it off before their checks.
 
 ## Stepping stones: from 0.6.11 to 0.6.13
 
@@ -368,6 +390,36 @@ Two checks guard every promotion, patch or not, and pass for a build that follow
   patch line; a later dev build that still reuses an image built before it is refused at promotion. Publish that
   build again with `--rebuild-image`.
 
+## Debian security updates
+
+The System image is Debian trixie from one snapshot of snapshot.debian.org, pinned as `debian_snapshot` in
+`appliance/recipe.json`. The snapshot pins every suite the image uses at that time: `trixie`, `trixie-updates`,
+`trixie-security` and `trixie-backports` (Incus only). APT installs the newest version any of them offers, and the
+build refuses an image (or an installer system) that still has an older package than they offer
+([appliance/build/README.md](../appliance/build/README.md#inputs)). So the image's Debian packages, security fixes
+included, move only with the snapshot, in an ordinary image build that every box takes through the normal System
+update. Debian's fixes for the kernel, OpenSSH, OpenSSL, the C library and ZFS reach boxes this way.
+
+- **Every month.** On the first working day of the month the snapshot moves to the newest one
+  (`appliance/build/bump-debian-snapshot`, which takes the newest snapshot at least six hours old and prints what
+  changes), and the build goes the usual way: dev,
+  alpha, beta, stable.
+- **The package list.** Each image build prints the image's Debian packages in its log (package, version, source
+  package and source version); the build tools keep it as `debian-packages.tsv` beside the outputs, and publishing
+  attaches it to the dev release as an extra file. It is not one of the release's files: release documents do not
+  name it, promotion does not copy it, and no box reads it.
+- **The advisory check.** `Tools/release/debian-advisories <channel | version | list>` compares a release's source
+  package versions with Debian's security tracker for trixie and lists, by urgency, the issues Debian has fixed at a
+  newer version than the image's: the next snapshot bump fixes them. A release without a package list (before
+  0.6.22) is read from its System image. It is run by hand for now: before each bump, and against the newest stable
+  release when Debian announces a security advisory.
+- **Hotfix.** When the check finds an issue of urgency **high** fixed upstream (`--fail-on high` exits with 3), the
+  snapshot moves at once instead of waiting for the month: the bump, a dev build, then the full release gate, after
+  which the build may go on to beta and stable without waiting for the project owner's word on that release; the
+  project owner is told when it goes. The tracker has no higher urgency than high, and leaves most security updates
+  unrated ("not yet assigned"); those come with the monthly bump. A box on a release that `dev` has moved past gets
+  the fix as a [patch release](#patch-releases) with the bumped recipe.
+
 ## Install
 
 ```sh
@@ -412,7 +464,8 @@ fix the app or its configuration. Never loosen the guard.
 
 ## Publishing and promotion (tools in the YouEye Mega workspace)
 
-- `Tools/release/publish` — next `dev.N`, build, `core-release.json`, Forgejo prerelease, dev index. The
+- `Tools/release/publish` — next `dev.N`, build, `core-release.json`, Forgejo prerelease, dev index. The image's
+  Debian package list (`debian-packages.tsv`) goes on the Forgejo prerelease too, as an extra file no box reads. The
   document's `sequence` must be higher than every earlier YouEye release; `minimum_release` comes from
   `.youeye/minimum-release`: the line `0.6.12` since 0.6.13 (0.6.12 itself, a reader-1 document, needed a build name
   there and had `0.6.5-dev.2`). The repository's `scripts/assemble-core-release.py` writes the document: since
@@ -426,6 +479,9 @@ fix the app or its configuration. Never loosen the guard.
   commit messages name the version and tree only. `--stone-previous` as for publish. **Promote `youeye` alone**
   until the native apps and Pointer are rebuilt in the new shape: `all` would carry their old-shape dev heads to
   every channel, and refuses to move any product besides YouEye without `--yes`.
+  Release titles are "YouEye 0.6.22", "… Beta 1", "… Alpha 3", "… Dev 5"; the release text is the release notes
+  with the machine lines folded under "Build details". Plan and item numbers in a published tree stop a beta or
+  stable promotion.
   - **alpha:** a promotion commit with the build's exact tree on the development forge's `main`; the alpha release
     and index on the development forge. An alpha System document names the Forgejo dev release that holds its files
     (`release` of each blob); that is an address, not a name shown anywhere.
@@ -434,6 +490,12 @@ fix the app or its configuration. Never loosen the guard.
     GitHub index and the `releases.youeye.me` copy (`install.sh` too on stable).
 - `Tools/release/patch start` and `Tools/release/promote <product> <channel> --release <tag>` — a fix for a
   released version from its own branch straight to its channel ([Patch releases](#patch-releases)).
+- `Tools/release/notes show|check <version>`, `notes translate <line> --export|--import`, `notes publish <channel>`
+  — the release notes of a line: show them, check them against what the build holds (promote runs the same check and
+  refuses a failing beta or stable), translate them, and publish `notes.json` again after a fix in HQ
+  ([Release notes file](#release-notes-file)).
+- `Tools/release/debian-advisories <channel|version|list>` — the Debian issues a newer snapshot would fix in a
+  release's System image ([Debian security updates](#debian-security-updates)).
 - `Tools/release/index show <channel>` prints each product's version, tree, sequence and shape (and, for a promoted
   release, the dev build it came from); `index clean-check` reports build names (`-dev.`) in published files
   outside the listed exceptions. Details in the workspace's `Tools/README.md`.

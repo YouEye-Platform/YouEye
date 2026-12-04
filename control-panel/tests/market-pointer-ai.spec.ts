@@ -34,7 +34,7 @@ test('AI app networks expose inference only and reject direct Pointer access', (
   );
   assert.match(network, /block direct Pointer access/i);
   assert.match(network, /needsAI/);
-  const acl = network.slice(network.indexOf('async function buildAppEgressRules'), network.indexOf('export async function prepareAppEgressAcl'));
+  const acl = network.slice(network.indexOf('export function appEgressRuleList'), network.indexOf('export async function prepareAppEgressAcl'));
   assert.doesNotMatch(acl, /action: 'allow'[^\n]*destination_port: '4002'/);
   assert.match(acl, /action: 'reject'[^\n]*block direct Pointer access/);
 });

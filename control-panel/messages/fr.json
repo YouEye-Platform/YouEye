@@ -1303,8 +1303,6 @@
     "m8b198f2376e2": "Certaines routes de ce groupe nécessitent une connexion à un fournisseur.",
     "mdfa2817fb222": "Options avancées",
     "m06b77df118c5": "Accès Internet et réseau local",
-    "m605a35f5d0ad": "Autoriser l’accès Internet et au réseau local",
-    "m5deb703324dd": "Autoriser cette application à effectuer des requêtes réseau sortantes",
     "ma58a94b9a403": "Saisissez une URL",
     "mdfcd25c74dda": "Impossible de valider l’URL",
     "mc7d5009dc83d": "Installer depuis une URL",
@@ -2664,7 +2662,17 @@
     "m3082c20c50d3": "Cette connexion ne vient pas de cette page. Connectez-vous ici.",
     "m45b71fe98efe": "Nom d'utilisateur ou mot de passe incorrect.",
     "m499cbe9b6e0a": "{seconds, plural, one {Trop de tentatives de connexion. Réessayez dans # seconde.} other {Trop de tentatives de connexion. Réessayez dans # secondes.}}",
-    "m707923c60ecb": "Trop de tentatives de connexion. Réessayez plus tard."
+    "m707923c60ecb": "Trop de tentatives de connexion. Réessayez plus tard.",
+    "m614678682609": "Le certificat propre de la box est utilisé depuis le {date} ; les appareils qui ne font pas confiance à l’AC de la box affichent un avertissement.",
+    "mb178ffd1b220": "Le certificat YouEye Names n’a pas pu être renouvelé à temps. Il revient après le prochain renouvellement.",
+    "m2b341925e766": "Utiliser le certificat de la box",
+    "m668f75978825": "Utiliser le certificat YouEye Names",
+    "m6fe3f11822ba": "Le certificat de la box est utilisé.",
+    "mb3500b259c3c": "Le certificat YouEye Names est de nouveau utilisé.",
+    "mf594b1d573e7": "Impossible de changer de certificat. Réessaie.",
+    "m661f83fb2504": "Passage de la base de données système à un PostgreSQL plus récent",
+    "m8a10e3134962": "Remise en place de la base de données système",
+    "mda90c9827552": "Cette mise à jour fait aussi passer la base de données système de PostgreSQL {from} à une version plus récente. Cela prend quelques minutes de plus, et les apps qui utilisent la base de données restent arrêtées jusqu’à la fin."
   },
   "settingsNavigation": {
     "profile": "Profil",
@@ -2695,12 +2703,14 @@
       "network": "Adresse, YouEye Names et HTTPS",
       "backup": "Disque de sauvegarde et points de restauration",
       "about": "Version et licences",
-      "general": "Nom, adresse, version et réglages par défaut"
+      "general": "Nom, adresse, version et réglages par défaut",
+      "updates": "Mises à jour automatiques, leur horaire et leur historique"
     },
     "you": "Vous",
     "thisServer": "Ce serveur",
     "general": "Général",
-    "back": "Retour"
+    "back": "Retour",
+    "updates": "Mises à jour"
   },
   "aiNavigation": {
     "models": "Modèles",
@@ -2720,7 +2730,15 @@
     "needsReconciliation": "Un opérateur doit vérifier cette restauration. Gardez la sauvegarde initiale connectée et vérifiez son état avant de continuer.",
     "boundSelection": "Continuez avec le même disque, le même point de restauration et les mêmes applications. Saisissez à nouveau la clé ; les étapes terminées ne seront pas répétées.",
     "finish": "Terminer la restauration initiale",
-    "resume": "Reprendre la restauration initiale"
+    "resume": "Reprendre la restauration initiale",
+    "sharedFoldersNotRestored": "Ces dossiers partagés n'ont pas été restaurés. Les apps qui les utilisent démarrent avec des dossiers vides :",
+    "sharedFolderReason": {
+      "no-space": "(pas assez d'espace libre sur Data)",
+      "no-copy": "(la sauvegarde n'en contient aucune copie lisible)",
+      "failed": "(sa restauration a échoué)"
+    },
+    "sharedFoldersLater": "Vous pourrez les restaurer plus tard dans Paramètres → Sauvegarde, où vous pouvez choisir chacun.",
+    "continue": "Continuer"
   },
   "marketStore": {
     "manageInSettings": "Gérer dans les Réglages",
@@ -2786,6 +2804,22 @@
       "surfaces": "Apparaît dans {site}",
       "surfacesHint": "Son contenu apparaît à {count, plural, one {# endroit} other {# endroits}} dans {site}."
     },
+    "worksWith": {
+      "title": "Fonctionne avec",
+      "hint": "Les apps auxquelles {app} se connecte, et celles qui se connectent à elle.",
+      "get": "Obtenir",
+      "connect": "Connecter",
+      "connecting": "Connexion…",
+      "connected": "Connectée",
+      "installed": "Installée",
+      "failed": "{app} n’a pas pu être connectée."
+    },
+    "packs": {
+      "title": "Ajouter à {app}",
+      "hint": "Des lots qui installent les apps qui manquent encore et les connectent.",
+      "adds": "Ajoute {apps}",
+      "install": "Ajouter {count, plural, one {# app} other {# apps}}"
+    },
     "links": {
       "title": "Liens",
       "website": "Site web",
@@ -2816,7 +2850,18 @@
       "nativeNotifications": "Des notifications aux personnes qui l’utilisent",
       "nativeProxy": "Des appels à ces sites via YouEye, une fois que chaque personne les autorise : {hosts}"
     },
-    "seeAll": "Tout voir",
+    "trending": "Tendances",
+    "trendingHint": "Les apps populaires et celles qui gagnent le plus vite des étoiles, d’après leurs chiffres publics.",
+    "risingFast": "en forte hausse",
+    "get": "Obtenir",
+    "getApp": "Obtenir {app}",
+    "openApp": "Ouvrir {app}",
+    "seeAllCount": "Voir les {count}",
+    "scrollPrevious": "Apps précédentes dans {section}",
+    "scrollNext": "Apps suivantes dans {section}",
+    "cardsList": "Tendances dans {section}",
+    "scrollCardsPrevious": "Apps tendance précédentes dans {section}",
+    "scrollCardsNext": "Apps tendance suivantes dans {section}",
     "sources": {
       "officialLane": "Market officiel : voie {lane}",
       "laneChange": "Changer…",
@@ -2834,6 +2879,15 @@
       "joinHomeNoNetwork": "Ce serveur n'est pas relié par câble à votre réseau domestique, les apps ne peuvent donc pas le rejoindre.",
       "joinHomeUnknown": "Le serveur n'a pas pu déterminer sur quel réseau il se trouve. Réessayez dans un instant.",
       "joinHomeRestart": "L'activer ou le désactiver redémarre {app}.",
+      "lanAccess": "Peut accéder aux appareils de votre réseau domestique",
+      "lanAccessOnHome": "Sur votre réseau domestique",
+      "lanAccessAsks": "{app} utilise des appareils de votre domicile, comme un NAS, une imprimante ou un lecteur multimédia.",
+      "lanAccessOff": "{app} ne demande pas d’accès aux appareils de votre domicile, comme un NAS ou une imprimante. Activez-le seulement si vous voulez qu’elle en atteigne un.",
+      "lanAccessOld": "C’est activé parce que {app} a été installée avant que ce choix existe.",
+      "lanAccessKept": "Ses connexions aux autres apps et sa propre page web fonctionnent dans les deux cas.",
+      "lanAccessJoined": "{app} a rejoint votre réseau domestique avec sa propre adresse, elle atteint donc ses appareils. Pour choisir ici, désactivez « Rejoindre votre réseau domestique ».",
+      "internet": "Accès à internet",
+      "internetHint": "{app} peut accéder aux sites sur internet.",
       "lanAddress": "Adresse sur votre réseau domestique : {address}",
       "lanNoAddress": "{app} n'a pas encore d'adresse sur votre réseau domestique. Si cela dure, redémarrez-la.",
       "usbHint": "Branchez votre appareil ; vous pourrez le choisir plus tard.",
@@ -2921,6 +2975,22 @@
       "downloadsMonthly": "{n, plural, one {{count} téléchargement} other {{count} téléchargements}} par mois",
       "lastRelease": "dernière version {time}",
       "archived": "dépôt archivé"
+    },
+    "gpu": {
+      "title": "Utilise le GPU",
+      "checking": "Recherche d’un GPU sur ce serveur…",
+      "unknown": "Le serveur n’a pas pu savoir s’il a un GPU. Réessayez dans un instant.",
+      "none": "Ce serveur n’a pas de GPU ; {app} utilise le processeur.",
+      "neededNone": "{app} a besoin d’un GPU (AMD ou Intel), et ce serveur n’en a pas.",
+      "hintVideo": "{app} convertit les vidéos sur le GPU {vendor} du serveur : plus vite, et le processeur reste libre pour le reste.",
+      "hintCompute": "{app} exécute son apprentissage automatique sur le GPU {vendor} du serveur, plus rapide que le processeur.",
+      "hintBoth": "{app} convertit les vidéos et exécute son apprentissage automatique sur le GPU {vendor} du serveur : plus vite, et le processeur reste libre.",
+      "lowMemoryAll": "{app} utilise le processeur, car ce serveur a moins de {gb} Go de mémoire.",
+      "lowMemoryCompute": "Son apprentissage automatique reste sur le processeur, car ce serveur a moins de {gb} Go de mémoire.",
+      "lowMemoryVideo": "Sa conversion vidéo reste sur le processeur, car ce serveur a moins de {gb} Go de mémoire.",
+      "restart": "Ce changement peut redémarrer {app}.",
+      "onWithoutGpu": "{app} utilisera de nouveau le GPU dès que le serveur en aura un.",
+      "setupPurpose": "Réglages du GPU"
     }
   },
   "systemPages": {
@@ -2931,8 +3001,8 @@
     },
     "machine": {
       "title": "Cette machine",
-      "description": "Son adaptateur réseau et qui peut se connecter sur son propre écran.",
-      "hint": "Adaptateur réseau et connexion à la console"
+      "description": "Son disque, son adaptateur réseau et qui peut se connecter sur son propre écran.",
+      "hint": "Disque, adaptateur réseau et connexion à la console"
     },
     "health": {
       "hint": "Vérifications et réparations en un clic"
@@ -3118,7 +3188,63 @@
       "description": "Vous seul voyez ce titre. Enregistrez quand il vous plaît.",
       "defaultDescription": "Tout le monde voit ce titre tant qu’il n’a pas créé le sien.",
       "back": "Retour à {app}"
+    },
+    "sharedFolders": {
+      "title": "Dossiers partagés",
+      "description": "Dossiers utilisés par plusieurs apps, comme les médias du foyer. Retirer une app n'en supprime jamais ; supprimez-en un ici quand plus aucune app ne l'utilise.",
+      "usedBy": "utilisé par {apps}",
+      "keptBy": "compté par les données conservées de {apps}",
+      "unused": "aucune app ne l'utilise",
+      "sizeUnknown": "taille inconnue",
+      "empty": "vide",
+      "delete": "Supprimer",
+      "cancel": "Annuler",
+      "confirmTitle": "Supprimer le dossier partagé {name} ?",
+      "confirmDescription": "{name} ({size}) et tous ses fichiers sont supprimés. Impossible d'annuler.",
+      "deleted": "Le dossier partagé {name} a été supprimé.",
+      "deleteFailed": "Le dossier partagé n'a pas pu être supprimé."
     }
+  },
+  "appAutoUpdates": {
+    "switchLabel": "Mettre à jour automatiquement",
+    "switchHint": "Les nouvelles versions s'installent la nuit, un jour après leur sortie, après la création d'un point de restauration.",
+    "boxOff": "Les mises à jour automatiques des apps sont désactivées sur ce serveur.",
+    "openUpdates": "Réglages des mises à jour",
+    "turnedOn": "Cette app se met maintenant à jour toute seule la nuit.",
+    "turnedOff": "Cette app n'est maintenant mise à jour que lorsque vous la mettez à jour.",
+    "saveFailed": "Le réglage n'a pas pu être modifié. Réessayez.",
+    "loadFailed": "Le réglage des mises à jour automatiques n'a pas pu être lu.",
+    "retry": "Réessayer",
+    "tonight": "{version} s'installe toute seule cette nuit.",
+    "later": "{version} s'installe toute seule une nuit, une fois âgée d'un jour.",
+    "skipped": "La mise à jour vers {version} n'a pas pu démarrer : pas assez d'espace libre pour son téléchargement et son point de restauration. Elle est réessayée la nuit suivante.",
+    "pending": "Une mise à jour de cette app est encore en train de se terminer.",
+    "heldManual": "{version} a besoin de vous : {reason}",
+    "heldInput": "{version} a besoin d'une valeur de votre part. Mettez l'app à jour vous-même pour la saisir.",
+    "heldSetup": "{version} exécute de nouvelles étapes de configuration qui demandent votre accord. Mettez l'app à jour vous-même pour les approuver.",
+    "heldSource": "La source de l'app pointe maintenant vers un autre market. Vérifiez sa source sur la page de l'app.",
+    "heldSourceNotAccepted": "Le market de l'app n'est pas accepté. Acceptez-le ou choisissez une autre source sur la page de l'app.",
+    "heldNoSource": "L'app n'a pas de source de mises à jour. Choisissez-en une sur la page de l'app.",
+    "heldSkippedNights": "{version} n'a pas pu démarrer trois nuits de suite : pas assez d'espace libre pour son téléchargement et son point de restauration. Libérez de l'espace, puis mettez l'app à jour vous-même.",
+    "heldOther": "{version} attend que vous mettiez l'app à jour vous-même.",
+    "failedRolledBack": "La mise à jour vers {version} a échoué et l'app a été remise comme avant. Elle n'est pas réessayée automatiquement.",
+    "failedRecovery": "La mise à jour vers {version} a échoué et l'app attend une récupération.",
+    "failedOther": "La mise à jour vers {version} ne s'est pas terminée. Elle n'est pas réessayée automatiquement.",
+    "boxSwitchLabel": "Installer automatiquement les mises à jour des apps",
+    "boxSwitchHint": "Les apps reçoivent les nouvelles versions la nuit, dans la fenêtre de mise à jour, une fois qu'une version a un jour : une app à la fois, chacune avec un point de restauration avant. Une mise à jour qui a besoin de vous vous attend, avec une notification.",
+    "boxTurnedOn": "Les apps se mettent maintenant à jour toutes seules la nuit.",
+    "boxTurnedOff": "Les apps ne sont maintenant mises à jour que lorsque vous les mettez à jour.",
+    "tonightCount": "{count, plural, one {# app se met à jour cette nuit.} other {# apps se mettent à jour cette nuit.}}",
+    "attentionTitle": "Mises à jour d'apps qui vous attendent",
+    "update": "Mettre à jour…",
+    "tonightMark": "Cette nuit",
+    "tonightMarkTitle": "Se met à jour toute seule cette nuit, avec un point de restauration avant",
+    "sectionTitle": "Apps",
+    "skippedOther": "La mise à jour vers {version} n'a pas pu démarrer. Elle est réessayée la nuit suivante.",
+    "skippedDownload": "La mise à jour vers {version} n'a pas pu être téléchargée ; l'application a continué de fonctionner. Elle est réessayée la nuit suivante.",
+    "heldSkippedNightsOther": "{version} n'a pas pu démarrer trois nuits de suite. Mettez l'app à jour vous-même pour en voir la raison.",
+    "heldWebPage": "{version} change la façon d'accéder à l'app et a besoin de vous. Mettez l'app à jour vous-même.",
+    "whatsNew": "Nouveautés"
   },
   "settingsSystem": {
     "update": {
@@ -3150,7 +3276,9 @@
       "noIssues": "Aucun problème",
       "servicesHint": "Ce qui fait tourner ce serveur et l’état de chaque partie",
       "cores": "{count, plural, one {# cœur} other {# cœurs}}",
-      "ofTotal": "sur {total}"
+      "ofTotal": "sur {total}",
+      "gpu": "GPU : {gpu}, utilisé par les apps qui le prennent en charge",
+      "noGpu": "Pas de GPU : les apps utilisent le processeur"
     },
     "services": {
       "title": "Services",
@@ -3187,6 +3315,12 @@
         "error": "Ne répond pas",
         "notInstalled": "Non installé",
         "unknown": "Inconnu"
+      },
+      "postgres": {
+        "major": "PostgreSQL {major}",
+        "moveDue": "Passera à PostgreSQL {major} avec la prochaine mise à jour du système",
+        "lastKept": "Le dernier passage n’a pas eu lieu : {reason}. Il sera retenté à la prochaine mise à jour du système.",
+        "previousKept": "Anciens fichiers de PostgreSQL {major} conservés jusqu’au {date} ({size})"
       }
     },
     "images": {
@@ -3297,6 +3431,27 @@
       "points": {
         "restoreOpen": "Restaurer…",
         "restoreFrom": "Restaurer depuis le {date}"
+      },
+      "shared": {
+        "title": "Dossiers partagés",
+        "description": "Dossiers utilisés par plusieurs apps, comme les médias du foyer. Activé, chaque point de restauration en garde une copie ; les sauvegardes propres aux apps ne les incluent jamais.",
+        "large": "Les dossiers partagés peuvent être volumineux et remplir le disque de sauvegarde.",
+        "usedBy": "utilisé par {apps}",
+        "unused": "aucune app ne l’utilise",
+        "sizeUnknown": "taille inconnue",
+        "empty": "vide",
+        "savedOn": "Les dossiers partagés sont désormais sauvegardés.",
+        "savedOff": "Les dossiers partagés ne sont plus sauvegardés.",
+        "saveFailed": "Le choix des dossiers partagés n’a pas pu être enregistré.",
+        "restoreTitle": "Dossiers partagés",
+        "restoreHint": "Restaurés seulement si vous les choisissez. Un dossier choisi remplace celui de ce serveur, et les apps qui l'utilisent sont arrêtées pendant ce temps.",
+        "fromApp": "copie issue de la sauvegarde de {app}",
+        "stopsApps": "arrête {apps} pendant la restauration",
+        "restoreConfirmTitle": "Restaurer les dossiers partagés sélectionnés ?",
+        "restoreConfirm": "{folders} sera remplacé par la copie de ce point de restauration ; les fichiers ajoutés depuis seront perdus.",
+        "restored": "Dossiers partagés sélectionnés restaurés.",
+        "appsAndFoldersRestored": "Applications et dossiers partagés sélectionnés restaurés.",
+        "notOnBox": "absent de ce serveur pour l'instant : choisi pour vous"
       }
     },
     "people": {
@@ -3320,5 +3475,184 @@
     "checkedWith": "Vérifié {time} avec {resolvers}.",
     "checkAgain": "Vérifier à nouveau",
     "unavailable": "Le serveur n'a pas pu vérifier le DNS de votre réseau pour le moment."
+  },
+  "autoUpdates": {
+    "noticeTitle": "Les mises à jour automatiques sont activées",
+    "noticeSystem": "Ce serveur installe désormais lui-même les mises à jour de YouEye chaque nuit entre {start} et {end} (heure de {zone}). Vous pouvez changer l'horaire ou désactiver cela dans Paramètres → Mises à jour.",
+    "noticeApps": "Ce serveur installe désormais lui-même les mises à jour des apps un jour après leur sortie, la nuit entre {start} et {end} (heure de {zone}). Vous pouvez changer l'horaire ou désactiver cela dans Paramètres → Mises à jour.",
+    "noticeBoth": "Ce serveur installe désormais lui-même les mises à jour de YouEye chaque nuit entre {start} et {end} (heure de {zone}), et celles des apps un jour après leur sortie. Vous pouvez changer l'horaire ou désactiver cela dans Paramètres → Mises à jour.",
+    "failedTitle": "Une mise à jour de nuit ne s'est pas installée",
+    "rolledBackBody": "YouEye {version} a été installé cette nuit mais n'a pas démarré correctement, le serveur est donc revenu à {from}. Il ne réessaiera pas {version} ; la prochaine version plus récente s'installera comme d'habitude. Raison : {reason}",
+    "failedBody": "YouEye {version} n'a pas pu être installé cette nuit ; le serveur fonctionne toujours avec {from}. Il ne réessaiera pas {version} ; la prochaine version plus récente s'installera comme d'habitude. Raison : {reason}",
+    "retryTitle": "Une mise à jour nocturne sera retentée",
+    "retryBody": "YouEye {version} n'a pas pu être installé cette nuit. Rien n'a changé : le serveur fonctionne toujours avec {from} et réessaiera {version} la nuit prochaine. Raison : {reason}",
+    "retrySpaceBody": "YouEye {version} a besoin de plus d'espace disque libre que n'en a le serveur. Rien n'a changé : il fonctionne toujours avec {from} et réessaiera {version} la nuit prochaine. Libérez de l'espace d'ici là. Raison : {reason}",
+    "noReason": "aucune n'a été enregistrée",
+    "recoveryTitle": "Une mise à jour de nuit attend votre décision",
+    "recoveryBody": "La mise à jour vers YouEye {version} s'est arrêtée en cours de route. Ouvrez Paramètres → Système pour la poursuivre ou l'annuler.",
+    "awaitingRestartTitle": "Une mise à jour attend son redémarrage",
+    "awaitingRestartBody": "YouEye {version}, lancé par un administrateur, est prêt et attend son redémarrage dans Paramètres → Système. Les mises à jour de nuit attendent qu'il soit terminé."
+  },
+  "settingsUpdates": {
+    "title": "Mises à jour",
+    "description": "Ce que ce serveur installe lui-même, et quand.",
+    "loading": "Chargement…",
+    "loadFailed": "Les réglages de mise à jour n'ont pas pu être chargés. Rechargez la page pour réessayer.",
+    "saveFailed": "La modification n'a pas pu être enregistrée. Réessayez.",
+    "save": "Enregistrer",
+    "automatic": {
+      "title": "Mises à jour automatiques",
+      "system": "Installer automatiquement les mises à jour de YouEye",
+      "systemHint": "Les nouvelles versions de YouEye s'installent la nuit, dans la plage ci-dessous. Si l'une d'elles demande un redémarrage, le serveur ne redémarre que s'il reste au moins 30 minutes dans la plage.",
+      "systemOn": "Les mises à jour de YouEye s'installent maintenant automatiquement.",
+      "systemOff": "Les mises à jour de YouEye ne s'installent plus d'elles-mêmes. Installez-les dans Paramètres → Système."
+    },
+    "window": {
+      "label": "Plage de mise à jour",
+      "hint": "Chaque nuit, à l'heure du serveur ({zone}).",
+      "start": "Début de la plage",
+      "end": "Fin de la plage",
+      "saved": "Plage de mise à jour enregistrée.",
+      "now": "La plage est ouverte maintenant : {range}.",
+      "next": "Prochaine plage : {day}, {range}.",
+      "yourTime": "Chez vous, c'est {range}."
+    },
+    "timezone": {
+      "label": "Fuseau horaire du serveur",
+      "hint": "La plage de mise à jour le suit. Le fuseau horaire de chaque personne se trouve dans Langue et région.",
+      "saved": "Le fuseau horaire du serveur est maintenant {zone}.",
+      "other": "Autres"
+    },
+    "system": {
+      "title": "YouEye",
+      "installed": "Installé : YouEye {version}",
+      "installedUnknown": "La version installée n'est pas encore connue.",
+      "current": "La mise à jour de nuit installe YouEye {version}.",
+      "checkedUpToDate": "Vérifié {date} : c'est la dernière version.",
+      "checkedAvailable": "Vérifié {date} : YouEye {version} est disponible et s'installe dans la prochaine plage.",
+      "checkFailed": "La dernière vérification, {date}, n'a pas joint le serveur des versions. Elle sera refaite plus tard.",
+      "off": "Les mises à jour automatiques de YouEye sont désactivées. Recherchez et installez les mises à jour dans <link>Paramètres → Système</link>.",
+      "notRetried": "YouEye {version} ne s'est pas installé le {date} et ne sera pas réessayé. Une version plus récente le sera."
+    },
+    "held": {
+      "owner-request": "En attente : une mise à jour vers YouEye {version} lancée par un administrateur n'est pas terminée dans Paramètres → Système.",
+      "owner-request-awaiting-restart": "En attente : YouEye {version}, lancé par un administrateur, attend son redémarrage dans Paramètres → Système.",
+      "busy": "En attente de la fin d'un autre travail sur le serveur ({detail}). Nouvel essai dans cette plage.",
+      "backup": "En attente de la fin d'une sauvegarde ou d'une restauration. Nouvel essai dans cette plage.",
+      "setup": "En attente de la fin de la configuration.",
+      "failed-before": "YouEye {version} ne s'est déjà pas installé ici et ne sera pas réessayé. Une version plus récente le sera.",
+      "window-short": "YouEye {version} demande un redémarrage et il restait trop peu de la plage. Il s'installe la nuit prochaine.",
+      "check-failed": "La recherche de mises à jour a échoué : {detail}. Elle sera refaite plus tard.",
+      "start-failed": "La mise à jour n'a pas pu commencer : {detail}. Nouvel essai plus tard.",
+      "admission": "D'autres travaux sur le serveur ont empêché YouEye {version} de démarrer ; rien n'a changé. Nouvel essai la nuit prochaine.",
+      "waiting-restart": "YouEye {version} est prêt et redémarre dans la prochaine plage, tant qu'il reste au moins 30 minutes."
+    },
+    "recent": {
+      "title": "Mis à jour récemment",
+      "empty": "Rien n'a été mis à jour depuis le début de cette liste.",
+      "fromTo": "{name} {from} → {to}",
+      "to": "{name} {to}",
+      "automatic": "Automatiquement",
+      "byHand": "Lancée par un administrateur",
+      "reason": "Raison : {reason}",
+      "installed": "Installée",
+      "rolledBack": "Annulée",
+      "failed": "Échec",
+      "notYet": "Pas encore installée",
+      "retryHint": "Rien n'a changé ; nouvel essai la nuit prochaine."
+    },
+    "summary": {
+      "on": "Les mises à jour s'installent automatiquement chaque nuit, {start}–{end} ({zone}).",
+      "off": "Les mises à jour automatiques sont désactivées.",
+      "unknown": "Mises à jour automatiques",
+      "change": "Réglages des mises à jour"
+    }
+  },
+  "releaseNotes": {
+    "whatsNew": "Nouveautés",
+    "whatsNewIn": "Nouveautés de YouEye {version}",
+    "lineTitle": "YouEye {line}",
+    "new": "Nouveau",
+    "improved": "Amélioré",
+    "fixed": "Corrigé",
+    "internal": "{count, plural, one {Et # amélioration interne} other {Et # améliorations internes}}",
+    "shownIn": "Affiché en {language}",
+    "historyLink": "Notes de version",
+    "historyTitle": "Notes de version",
+    "historyDescription": "Ce qui a changé dans chaque version de YouEye sur le canal de ce serveur, de la plus récente à la plus ancienne.",
+    "empty": "Ce canal n’a pas encore de notes de version.",
+    "unavailable": "Les notes de version ne peuvent pas être chargées pour le moment. Elles apparaîtront dès que le serveur des versions répondra.",
+    "loading": "Chargement des notes de version…",
+    "unreadDot": "Nouvelles notes de version"
+  },
+  "diskHealth": {
+    "title": "Disque",
+    "description": "Le disque sur lequel ce serveur garde tout, et les vérifications qu'il y fait la nuit.",
+    "reading": "Lecture du disque…",
+    "statusOk": "Bon",
+    "statusWarning": "Demande de l'attention",
+    "statusFailing": "En train de lâcher",
+    "notReadable": "Illisible sur ce disque",
+    "notAvailable": "Ce serveur ne sait pas encore lire l'état de son disque. Il le pourra après la prochaine mise à jour du système.",
+    "notReadYet": "Le disque n'a pas encore été lu. Regardez à nouveau dans une minute.",
+    "unavailable": "L'état du disque ne peut pas être lu pour le moment.",
+    "model": "Modèle",
+    "size": "Taille",
+    "health": "État",
+    "wear": "Usure",
+    "wearValue": "{percent} % de sa durée de vie prévue utilisés",
+    "temperature": "Température",
+    "temperatureValue": "{celsius} °C",
+    "poweredOn": "Sous tension",
+    "poweredOnValue": "{hours, plural, one {# heure} other {# heures}}",
+    "unreadableBlocks": "Blocs illisibles",
+    "notReadableHint": "Ce disque ne communique pas ses mesures d'état au serveur, comme dans la plupart des machines virtuelles et de nombreux boîtiers USB. La vérification mensuelle des données stockées trouve quand même les dommages.",
+    "notReadableFailedHint": "Le disque a reçu la lecture de son état mais a répondu par une erreur. Si cela dure, assurez-vous que votre sauvegarde est récente : un disque qui lâche peut faire cela.",
+    "pool": "Données stockées",
+    "poolState": "Pas en bon état ({state})",
+    "lastCheck": "Dernière vérification complète",
+    "checkNever": "Pas encore : la première a lieu la nuit",
+    "checkRunning": "En cours ({percent} %)",
+    "checkPaused": "En pause : elle reprend la nuit",
+    "checkCancelled": "Arrêtée avant la fin : elle recommence la nuit",
+    "checkClean": "aucun dommage trouvé",
+    "checkRepaired": "dommages réparés",
+    "checkErrors": "{errors, plural, one {# erreur non réparée} other {# erreurs non réparées}}",
+    "lastTrim": "Dernier trim",
+    "trimNever": "Pas encore : le premier a lieu la nuit",
+    "trimRunning": "En cours",
+    "trimStopped": "Arrêté avant la fin : il recommence la nuit",
+    "trimUnsupported": "Non pris en charge par ce disque",
+    "schedule": "Une fois par mois, le serveur relit toutes ses données stockées pour trouver les dommages et réparer ce qu'il peut, et une fois par semaine il indique au disque quel espace est libre (un trim). Les deux ont lieu entre 01:00 et 06:00.",
+    "adviceWarning": "Gardez votre sauvegarde à jour et prévoyez de remplacer le disque.",
+    "adviceFailing": "Sauvegardez maintenant, puis remplacez le disque.",
+    "backUpNow": "Sauvegarder maintenant",
+    "issueDetails": "Paramètres → Système → Cette machine montre l'état du disque.",
+    "poolIssueWarning": "Le serveur a réparé des données endommagées sur son disque",
+    "poolIssueError": "Le serveur a trouvé des données endommagées sur son disque",
+    "poolIssueCritical": "Le stockage du serveur n'est pas en bon état ({state})",
+    "diskIssueWarning": "Le disque {model} demande de l'attention",
+    "diskIssueFailing": "Le disque {model} est en train de lâcher",
+    "reasons": {
+      "pool_state": "Le stockage est {state} : un disque manque ou lâche.",
+      "pool_data_errors": "{value, plural, one {# erreur permanente} other {# erreurs permanentes}} : des données stockées sont endommagées et n'ont pas pu être réparées.",
+      "pool_io_errors": "Le disque a renvoyé {value, plural, one {# erreur de lecture, d'écriture ou de somme de contrôle} other {# erreurs de lecture, d'écriture ou de somme de contrôle}} depuis le démarrage du serveur.",
+      "scrub_errors": "La dernière vérification complète a trouvé {value, plural, one {# erreur} other {# erreurs}} qu'elle n'a pas pu réparer.",
+      "scrub_repaired": "La dernière vérification complète a réparé des données endommagées ({value} octets).",
+      "spare_low": "Le disque manque de blocs de réserve ({value} % restants).",
+      "reliability_degraded": "Le disque signale que sa fiabilité est dégradée.",
+      "read_only": "Le disque s'est mis en lecture seule.",
+      "worn_out": "Le disque a utilisé {value} % de sa durée de vie prévue.",
+      "wear_high": "Le disque a utilisé {value} % de sa durée de vie prévue.",
+      "media_errors": "Le disque signale {value, plural, one {# erreur de support} other {# erreurs de support}}.",
+      "temperature": "Le disque signale une température hors de ses limites.",
+      "backup_failed": "La protection contre les coupures de courant du disque a lâché.",
+      "smart_failing": "La vérification propre du disque indique qu'il est en train de lâcher.",
+      "attribute_failing": "L'attribut SMART {value} a atteint la limite de défaillance du disque.",
+      "pending_sectors": "{value, plural, one {# bloc ne peut pas être lu} other {# blocs ne peuvent pas être lus}}.",
+      "offline_uncorrectable": "L'analyse propre du disque a trouvé {value, plural, one {# bloc illisible} other {# blocs illisibles}}.",
+      "reallocated_sectors": "Le disque a remplacé {value, plural, one {# bloc usé} other {# blocs usés}} par des blocs de réserve.",
+      "reported_uncorrectable": "Le disque signale {value, plural, one {# erreur} other {# erreurs}} qu'il n'a pas pu corriger."
+    }
   }
 }

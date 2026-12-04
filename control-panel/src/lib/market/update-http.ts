@@ -22,6 +22,9 @@ const COMMITTED_CLEANUP_PENDING = 'The new version is installed and the app is o
 const ROLLED_BACK = 'The update failed and was rolled back: the app runs its previous version. The cause is in the '
   + 'Control Panel journal.';
 
+/** Database moves the new engine refused (update-provider.ts `moveOwnDatabase`), before any data was emptied. */
+const MOVE_REFUSALS = new Set(['database-extension-missing', 'database-engine-downgrade']);
+
 const RECOVERY_REQUIRED = 'The update failed and the app could not be brought back: it stays in maintenance and its '
   + 'recovery points are kept. Retry recovery (youeye app recover <app>); the cause is in the Control Panel journal.';
 
@@ -48,7 +51,8 @@ export function completedMessage(result: { sharedFolders?: string[]; unchanged?:
 
 function publicUpdateFailure(code: unknown): string {
   if (code === 'unsupported-shared-resource') return 'Update blocked: app storage or its database has writers outside this app.';
-  if (code === 'insufficient-recovery-capacity') return 'Update blocked: insufficient space for recovery checkpoints and cleanup.';
+  if (code === 'insufficient-recovery-capacity') return 'Update blocked: insufficient space for the new version\'s download, recovery checkpoints and cleanup.';
+  if (code === 'image-download-failed') return 'Update not started: the new version could not be downloaded. Nothing was changed; the app kept running. The cause is in the Control Panel journal.';
   if (code === 'foreign-or-missing-container') return 'Update blocked: an app container has a network interface or owner the update cannot verify (see the Control Panel journal).';
   if (code === 'foreign-volume' || code === 'unknown-mutable-volume') return 'Update blocked: app storage ownership could not be verified.';
   if (code === 'unknown-security-state') return 'Update blocked: the app\'s security files could not be read safely (see the Control Panel journal).';
@@ -58,7 +62,8 @@ function publicUpdateFailure(code: unknown): string {
   if (code === 'committed-post-update-failed') return 'The new version is installed and the app is open, but a step after the update failed; the cause is in the Control Panel journal.';
   if (code === 'recovery_required') return RECOVERY_REQUIRED;
   if (code === 'writer-stop-timeout') return 'Update not started: a container of this app did not stop in time. Nothing was changed.';
-  if (code === 'postgres-runtime-change-excluded') return 'Update not possible in place: the new version changes the app\'s own database engine. Nothing was changed.';
+  if (code === 'postgres-runtime-change-excluded') return 'Update not possible in place: the new version changes the app\'s own database engine without declaring how to move its data. Nothing was changed.';
+  if (code === 'database-move-unsupported') return 'Update not possible in place: the new version moves the app\'s own database to a new engine, and this installation\'s database can\'t be moved automatically (see the Control Panel journal). Nothing was changed.';
   if (code === 'own-database-storage-undeclared') return 'Update not possible in place: this app\'s own database does not keep its files in a declared volume of its own, so no restore point can be taken. Nothing was changed.';
   if (code === 'sql-migration-own-database-unsupported') return 'Update not possible in place: it runs an SQL migration, which an app with its own database can\'t use. Nothing was changed.';
   if (code === 'connection-interface-missing') return 'Update blocked: a connection of this app lost its network interface. Re-activate the connection, then update.';
@@ -83,6 +88,11 @@ export function resultFailureMessage(result: { errorCode?: string; error?: strin
     || (own && !own.rolledBack && own.committed === false)) return RECOVERY_REQUIRED;
   if (result.errorCode === 'writer-stop-timeout') {
     return result.error?.startsWith('Update not started: ') ? result.error : publicUpdateFailure(result.errorCode);
+  }
+  // A database move refused once the new engine ran: its own message names the extension or the majors (no data, no
+  // address); the rollback put the old engine and files back before the database was touched.
+  if (own?.rolledBack && MOVE_REFUSALS.has(result.errorCode ?? '') && result.error) {
+    return `${result.error} The update was rolled back: the app runs its previous version, its database unchanged.`;
   }
   return own?.rolledBack ? ROLLED_BACK : publicUpdateFailure(result.errorCode);
 }
@@ -285,8 +295,9 @@ export async function handleMarketUpdate(req: NextRequest, routeAppId?: string, 
               try { streamedOperation = getAppUpdateOperation(appId)?.pending ? getAppUpdateOperation(appId)?.id : undefined; }
               catch { /* the next event tries again */ }
             }
-            // Provider messages can contain command output, paths or secrets.
-            emit('rebuilding', 'Updating application...', event.totalSteps > 0
+            // Provider messages can contain command output, paths or secrets: only the updater's own fixed texts
+            // (a database move's stages, an image download's percentage) are shown as they are.
+            emit('rebuilding', event.shown ? event.message : 'Updating application...', event.totalSteps > 0
               ? Math.max(0, Math.min(99, Math.round(event.step / event.totalSteps * 100)))
               : 0, streamedOperation ? { operationId: streamedOperation } : undefined);
           },

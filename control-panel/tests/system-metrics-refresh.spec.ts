@@ -40,6 +40,8 @@ test('System cards refresh without loading flashes, overlapping requests or time
         useEffect(fn: () => (() => void) | void) { effects.push(fn); },
       };
       if (id === 'react/jsx-runtime') return { jsx() { return null; }, jsxs() { return null; } };
+      // The GPU line reads the box's GPU once (its own spec); here the box has none.
+      if (id === '@/components/market/app-gpu') return { useHostGpu: () => ({ gpu: null, loading: false }), gpuLabel: () => '' };
       return new Proxy({}, { get(_target, name) { return String(name); } });
     },
   });

@@ -36,14 +36,15 @@ func runSetupPage(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	return setuppage.Run(ctx, setuppage.Config{
-		StateRoot:  applianceStateRoot,
-		CADir:      boxca.DefaultDir,
-		HTTPAddr:   "0.0.0.0:47080",
-		HTTPSAddr:  "0.0.0.0:47443",
-		Journal:    firstDeployJournal,
-		Retry:      retryFirstDeploy,
-		LocalName:  publishedLocalName,
-		LANAddress: lanIPv4Address,
+		StateRoot:    applianceStateRoot,
+		CADir:        boxca.DefaultDir,
+		CaddyDataDir: boxca.DefaultCaddyDataDir,
+		HTTPAddr:     "0.0.0.0:47080",
+		HTTPSAddr:    "0.0.0.0:47443",
+		Journal:      firstDeployJournal,
+		Retry:        retryFirstDeploy,
+		LocalName:    publishedLocalName,
+		LANAddress:   lanIPv4Address,
 	})
 }
 

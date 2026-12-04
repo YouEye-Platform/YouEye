@@ -979,3 +979,140 @@ func TestDropUndescribedFallbacksKeepsDescribedEntries(t *testing.T) {
 		t.Fatal("an unknown slot was accepted")
 	}
 }
+
+// age makes a staged payload look staged d ago.
+func age(t *testing.T, root, digest string, d time.Duration) {
+	t.Helper()
+	when := time.Now().Add(-d)
+	for _, path := range []string{PayloadPath(root, digest), filepath.Join(root, digest)} {
+		if err := os.Chtimes(path, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func payloads(t *testing.T, root string) map[string]bool {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]bool{}
+	for _, entry := range entries {
+		if digestRE.MatchString(entry.Name()) {
+			out[entry.Name()] = true
+		}
+	}
+	return out
+}
+
+func TestPruneUnselectedKeepsOnlyWhatTheSelectionNames(t *testing.T) {
+	root := t.TempDir()
+	var all []Entry
+	for i := 0; i < 11; i++ {
+		e := staged(t, root, "spine "+string(rune('a'+i)), "0.6."+string(rune('0'+i)))
+		age(t, root, e.SHA256, 3*time.Hour)
+		all = append(all, e)
+	}
+	// A: an image update selected all[7], then all[8] ran as a trial and was
+	// committed (previous all[7]); B: all[9] current, all[10] on trial.
+	selectThenCommit(t, root, "A", all[7], all[8])
+	if err := Select(root, "B", all[9], ThisHost(), testNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := BeginTrial(root, "B", all[10], ThisHost(), testNow); err != nil {
+		t.Fatal(err)
+	}
+	// Probe, temporary and download files are not payloads.
+	for _, name := range []string{".contract-" + all[0].SHA256, ".download-" + all[1].SHA256, ".selection-123"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removed, err := PruneUnselected(root, time.Now())
+	if err != nil || removed != 7 {
+		t.Fatalf("removed %d, err %v; want 7", removed, err)
+	}
+	want := map[string]bool{all[7].SHA256: true, all[8].SHA256: true, all[9].SHA256: true, all[10].SHA256: true}
+	if got := payloads(t, root); len(got) != len(want) || !got[all[7].SHA256] || !got[all[8].SHA256] || !got[all[9].SHA256] || !got[all[10].SHA256] {
+		t.Fatalf("payloads left %v, want %v", got, want)
+	}
+	for _, name := range []string{selectionFile, ".contract-" + all[0].SHA256, ".download-" + all[1].SHA256, ".selection-123"} {
+		if _, err := os.Lstat(filepath.Join(root, name)); err != nil {
+			t.Fatalf("%s is gone: %v", name, err)
+		}
+	}
+	// The selection still resolves on both slots.
+	for slot, digest := range map[string]string{"A": all[8].SHA256, "B": all[10].SHA256} {
+		res, err := Resolve(root, slot, ThisHost(), false, testNow)
+		if err != nil || res.Entry == nil || res.Entry.SHA256 != digest {
+			t.Fatalf("slot %s resolves to %+v, %v", slot, res.Entry, err)
+		}
+	}
+}
+
+func TestPruneUnselectedKeepsUnreadableEntriesFreshAndRunningPayloads(t *testing.T) {
+	root := t.TempDir()
+	current := staged(t, root, "current", "0.6.20")
+	unreadable := staged(t, root, "written by another Spine", "0.6.30")
+	fresh := staged(t, root, "adopted a moment ago", "0.6.21")
+	running := staged(t, root, "running", "0.6.19")
+	old := staged(t, root, "old", "0.6.18")
+	for _, e := range []Entry{current, unreadable, running, old} {
+		age(t, root, e.SHA256, 3*time.Hour)
+	}
+	age(t, root, fresh.SHA256, 50*time.Minute)
+	// B's entry has no version: Load drops it, but the Spine that wrote it may
+	// still run it.
+	record := `{"schema":"` + selectionSchema + `","slots":{"A":{"current":{"sha256":"` + current.SHA256 + `","version":"0.6.20","helper_contract":1,"disk_layout":1}},` +
+		`"B":{"current":{"sha256":"` + unreadable.SHA256 + `","helper_contract":9}}},"updated_at":"2026-11-12T12:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(root, selectionFile), []byte(record), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := Load(root); err != nil || s.Slots["B"] != nil && s.Slots["B"].Current != nil {
+		t.Fatalf("the fixture's B entry is readable: %+v %v", s.Slots["B"], err)
+	}
+	removed, err := PruneUnselected(root, time.Now(), running.SHA256)
+	if err != nil || removed != 1 {
+		t.Fatalf("removed %d, err %v; want only the old one", removed, err)
+	}
+	got := payloads(t, root)
+	if got[old.SHA256] || !got[current.SHA256] || !got[unreadable.SHA256] || !got[fresh.SHA256] || !got[running.SHA256] {
+		t.Fatalf("payloads left %v", got)
+	}
+	// Staging an existing payload again (spine adopt) makes it fresh.
+	age(t, root, current.SHA256, 3*time.Hour)
+	if err := os.WriteFile(filepath.Join(root, selectionFile), []byte(`{"schema":"`+selectionSchema+`","slots":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staged(t, root, "current", "0.6.20")
+	if removed, err := PruneUnselected(root, time.Now(), running.SHA256); err != nil || removed != 1 || !payloads(t, root)[current.SHA256] {
+		t.Fatalf("removed %d, err %v; a payload staged again was not kept", removed, err)
+	}
+}
+
+func TestPruneUnselectedWithoutAReadableRecordRemovesNothing(t *testing.T) {
+	for name, record := range map[string]string{
+		"missing":        "",
+		"not JSON":       "{",
+		"another schema": `{"schema":"youeye.spine-selection.v9","slots":{}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			e := staged(t, root, "old", "0.6.18")
+			age(t, root, e.SHA256, 3*time.Hour)
+			if record != "" {
+				if err := os.WriteFile(filepath.Join(root, selectionFile), []byte(record), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			removed, err := PruneUnselected(root, time.Now())
+			if removed != 0 || (record == "") != (err == nil) {
+				t.Fatalf("removed %d, err %v", removed, err)
+			}
+			if !payloads(t, root)[e.SHA256] {
+				t.Fatal("payload removed")
+			}
+		})
+	}
+}

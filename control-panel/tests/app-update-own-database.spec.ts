@@ -153,14 +153,28 @@ test('any database sidecar is covered without engine code: a MariaDB container s
   assert.ok(f.events.every(e => !e.startsWith('pg_isready:')));
 });
 
-test("an update that changes the own database engine's image is still refused", () => {
+test("an update that changes the own database engine's image is refused unless it declares how to move the data", () => {
   const f = ownDatabaseApp();
-  const old = f.plan.manifest as never as { containers: Array<{ name: string; image: string; type: string }> };
+  const old = f.plan.manifest as never as { database: Record<string, unknown>; containers: Array<{ name: string; image: string; type: string }> };
   const target = structuredClone(old);
   target.containers[0].image = 'app:2';
-  f.assertOwnDatabaseEngineUnchanged(old, target);
+  assert.equal(f.ownDatabaseEngineChange(old, target), 'unchanged');
   target.containers[3].image = 'postgres:18-vector';
   assert.throws(() => f.assertOwnDatabaseEngineUnchanged(old, target), preflight('postgres-runtime-change-excluded'));
+  // Declared: the update moves the data to the new image.
+  target.database.engineUpgrade = 'dump-restore';
+  assert.equal(f.ownDatabaseEngineChange(old, target), 'move');
+  // Never with another container name or type, nor once the database is no longer the app's own.
+  const renamed = structuredClone(target);
+  renamed.containers[3].name = 'db';
+  renamed.database.container = 'db';
+  assert.throws(() => f.ownDatabaseEngineChange(old, renamed), preflight('postgres-runtime-change-excluded'));
+  const retyped = structuredClone(target);
+  retyped.containers[3].type = 'native';
+  assert.throws(() => f.ownDatabaseEngineChange(old, retyped), preflight('postgres-runtime-change-excluded'));
+  const shared = structuredClone(target);
+  shared.database = { mode: 'shared', name: 'fixture', user: 'fixture' };
+  assert.throws(() => f.ownDatabaseEngineChange(old, shared), preflight('postgres-runtime-change-excluded'));
   target.containers.pop();
   assert.throws(() => f.assertOwnDatabaseEngineUnchanged(old, target), preflight('postgres-runtime-change-excluded'));
 });

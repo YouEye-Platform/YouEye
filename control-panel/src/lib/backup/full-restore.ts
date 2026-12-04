@@ -24,7 +24,7 @@ import {
 } from '@/lib/caddy/client';
 import { withAppInventory, withAppLifecycles } from '@/lib/market/update-admission';
 import { logOperationFailure } from '@/lib/market/install-tracker';
-import { restoreApp } from './app-restore';
+import { reportAppNotRestored, restoreApp } from './app-restore';
 import { listInstalledApps, listRetainedApps, readInstallMetadata, saveInstallMetadata } from '@/lib/market/metadata';
 import { uninstallApp, deregisterAppFromUI } from '@/lib/market/uninstaller';
 import { getAdmissionPolicy } from '@/lib/admission/store';
@@ -48,6 +48,7 @@ import {
 } from './postgres';
 import { assessBackupCompatibility, readCurrentBackupSourceIdentity } from './compatibility';
 import * as caddy from '@/lib/caddy/client';
+import { loadCertificateIntoCaddy } from '@/lib/youeye-names/fallback';
 import { getDNSRecords, setDomainDNS, setIdentityHostDNS } from '@/lib/apps/pihole-api';
 import { getIdentityConfig } from '@/lib/identity/config';
 import {
@@ -260,7 +261,7 @@ async function reconcileSetupRuntime(spineConfig: Record<string, unknown>): Prom
   try {
     const storedCert = await tlsStorage.getCert();
     if (storedCert && (storedCert.mode === 'acme' || storedCert.mode === 'manual')) {
-      await caddy.loadExternalCert(storedCert.certPem, storedCert.keyPem, storedCert.domains);
+      await loadCertificateIntoCaddy(storedCert.certPem, storedCert.keyPem, storedCert.domains);
     }
   } catch (error) {
     // TLS private keys at rest are authenticated with the source appliance's
@@ -550,23 +551,28 @@ const ROLLBACK_ATTEMPTS = 2;
  * attempt starts the services either attempt left stopped and writes back the same YouEye ID clients.
  *
  * Returns 'unchanged' when the failed restore had changed nothing. Throws when every attempt failed, with each
- * attempt's own error (also logged with its cause).
+ * attempt's own error (also logged with its cause). After the last attempt failed, each app the rollback was to put
+ * back that is not installed gets the `app.<id>.restore-failed` Health issue. A rollback whose only failures are apps
+ * it installed again whose later step failed is recovered, with those apps named (`keptAppWarnings`).
  */
 export async function rollBackRestore(
   failed: Pick<FullRestoreConfig, 'passphrase' | 'appIds'> & { progress: FullRestoreProgress },
   preRestore: { backupPath: string; apps: string[] },
   onEvent: BackupEventCallback,
   run: (config: FullRestoreConfig) => Promise<void> = config => fullRestore(config, onEvent),
-): Promise<'unchanged' | 'recovered'> {
+  isInstalled: (appId: string) => Promise<boolean> = async appId => Boolean(await readInstallMetadata(appId)),
+): Promise<'unchanged' | 'recovered' | { recovered: true; keptAppWarnings: string[] }> {
   let state = failed.progress;
   const errors: string[] = [];
+  let returning: string[] = [];
   for (let attempt = 1; attempt <= ROLLBACK_ATTEMPTS; attempt++) {
     const config = rollbackRestoreConfig({ ...failed, progress: state }, preRestore);
     if (!config) return 'unchanged';
+    returning = config.appIds;
     const progress: FullRestoreProgress = { changed: false, stoppedServices: [] };
     try {
       await run({ ...config, progress });
-      return 'recovered';
+      return progress.keptAppWarnings?.length ? { recovered: true, keptAppWarnings: progress.keptAppWarnings } : 'recovered';
     } catch (error) {
       logOperationFailure(`Rollback of the server restore (attempt ${attempt} of ${ROLLBACK_ATTEMPTS})`, error);
       const message = error instanceof Error ? error.message : String(error);
@@ -577,6 +583,12 @@ export async function rollBackRestore(
         keptAppClients: state.keptAppClients ?? progress.keptAppClients,
       };
     }
+  }
+  for (const appId of returning) {
+    if (await isInstalled(appId).catch(() => true)) continue;
+    await reportAppNotRestored(appId, `A server restore failed, and its rollback could not put ${appId} back `
+      + `(${errors.join('; then: ')}). Its state from before the restore is in the pre-restore backup, kept as a `
+      + 'recovery point (the restore\'s message names where).');
   }
   throw new Error(errors.join('; then: '));
 }
@@ -602,6 +614,7 @@ export function rollbackRestoreConfig(
     discardAppIds: failed.appIds.filter(appId => !before.has(appId)),
     stoppedServices: [...failed.progress.stoppedServices],
     keptAppClients: failed.progress.keptAppClients,
+    rollback: true,
   };
 }
 
@@ -655,7 +668,8 @@ export async function fullRestore(
   if (discardIds.some(appId => config.appIds.includes(appId))) {
     throw new Error('Restore selection names an app both to restore and to remove.');
   }
-  if (config.progress) Object.assign(config.progress, { changed: false, stoppedServices: [], keptAppClients: undefined });
+  if (config.progress) Object.assign(config.progress, { changed: false, stoppedServices: [], keptAppClients: undefined,
+    keptAppWarnings: undefined });
   return withAppInventory(async () => {
     const current = await listInstalledApps();
     // Refuse before anything changes, naming the app: a full restore replaces every app, so none may be mid-update,
@@ -847,6 +861,15 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
         || archived.ssoClientId !== app.ssoClientId || archived.ssoSlug !== app.ssoSlug) {
         throw new Error(`Retained ${app.appId} requires a matching core identity or its app archive`);
       }
+    }
+    // An open critical Health issue (a full system disk, a degraded pool, a failing disk) refuses every app's
+    // reinstall: a restore that reinstalls apps is refused here, before the pre-restore backup and before any app is
+    // removed. The apps' restores below are not refused by it again. A core-only restore reinstalls nothing and is
+    // not asked (it is one way back from such a state). A rollback is not refused: its restore already passed. Setup
+    // starts from an empty box, and its apps' reinstalls keep their own gate.
+    if (!config.rollback && !config.setupMode) {
+      const { assertServerRestoreGate } = await import('./app-restore-preflight');
+      await assertServerRestoreGate(appArchives.map(({ appId }) => appId));
     }
     // Everything above only read the backup and the box.
     if (config.checkOnly) return;
@@ -1105,6 +1128,8 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
     // restore fails at the end naming every app that did not come back. (This matters most in a rollback, where
     // each remaining app is one the box had.) Setup restore keeps its durable step order and stops at the first.
     const appFailures: string[] = [];
+    // A rollback's app that is installed again but failed a later step (`RestoredAppKeptError`): it stays.
+    const keptAfterFailure: string[] = [];
     for (const { appId, archivePath } of appArchives) {
       await runStep(`restore-app:${appId}`, 'never', async () => {
         emit('restore-app', `Restoring app: ${appId}...`);
@@ -1123,8 +1148,10 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
               });
             },
             false,
+            { criticalIssuesChecked: !config.setupMode, keepReinstalled: config.rollback === true },
           );
         } catch (err) {
+          if ((err as Error | undefined)?.name === 'RestoredAppKeptError') keptAfterFailure.push(appId);
           onEvent({
             step,
             totalSteps,
@@ -1139,7 +1166,14 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
         appFailures.push(error instanceof Error ? error.message : String(error));
       });
     }
-    if (appFailures.length > 0) throw new Error(appFailures.join('; '));
+    // A rollback whose only failures are apps it installed again (a later step of theirs failed) has put the box
+    // back: it ends recovered, those apps stay as they are, and the kept apps stay reopened. Failing here would stop
+    // every kept app, and a second attempt would start by removing those apps.
+    if (appFailures.length > 0 && config.rollback && keptAfterFailure.length === appFailures.length) {
+      progress.keptAppWarnings = appFailures;
+    } else if (appFailures.length > 0) {
+      throw new Error(appFailures.join('; '));
+    }
 
     // Final completion
     onEvent({

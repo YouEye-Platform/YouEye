@@ -32,7 +32,7 @@ function fixture(credential: string | null = 'protected-existing-key', failEnvir
         assert.equal(id, 'original-install'); assert.equal(enabled, true);
         effects.push({ name: 'enable' }); return { ...installation, state: 'active' };
       } },
-    '@/lib/incus/app-network': { getAppBridgeGatewayIP: async () => '10.0.0.1',
+    '@/lib/incus/app-network': { appReachOf: () => ({}), getAppBridgeGatewayIP: async () => '10.0.0.1',
       addSystemProxyDevices: async () => {}, getSystemServices: async () => [], applyAppEgressAcl: async () => {} },
     '@/lib/incus/server': { incusRequest: async (method: string, _path: string, value: any) => {
       if (method === 'GET') return { metadata: { config: {} } };

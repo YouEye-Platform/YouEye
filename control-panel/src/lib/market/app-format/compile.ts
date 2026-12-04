@@ -6,7 +6,7 @@
 import { getContainerName } from '../engine-helpers';
 import type {
   AppManifest, ConfigFileSpec, ContainerSpec, FrozenAppSource, HealthCheckSpec, InputSpec, PortSpec, SecretSpec, SetupFile,
-  SurfaceSpec, UsbDeviceSpec, VolumeSpec,
+  SurfaceSpec, UsbDeviceSpec, GpuSpec, VolumeSpec,
 } from '../types';
 import { manifestDigest } from './digest';
 import { AppFormatError, parseAppSource, readAppSource, type AppSource, type ParseOptions, type ParsedApp } from './parse';
@@ -112,6 +112,23 @@ function usb(list: UsbDocument | undefined): UsbDeviceSpec[] | undefined {
   }));
 }
 
+type GpuDocument = NonNullable<AppDocument['gpu']>;
+function gpu(value: GpuDocument | undefined): GpuSpec | undefined {
+  if (!value) return undefined;
+  const images = value.images ? {
+    ...(value.images.intel ? { intel: value.images.intel } : {}),
+    ...(value.images.amd ? { amd: value.images.amd } : {}),
+  } : undefined;
+  return {
+    use: [...value.use],
+    need: value.need ?? 'optional',
+    ...(images ? { images } : {}),
+    ...(value.gid !== undefined ? { gid: value.gid } : {}),
+    ...(value.mode ? { mode: value.mode.padStart(4, '0') } : {}),
+    ...(value.memory !== undefined ? { memory: value.memory } : {}),
+  };
+}
+
 function env(map: Record<string, string> | undefined): Record<string, string> {
   return { ...(map ?? {}) };
 }
@@ -215,6 +232,7 @@ export function compileApp(parsed: ParsedApp): AppManifest {
     network,
     ...(app.usb ? { usb: usb(app.usb) } : {}),
     ...(app.ports ? { ports: ports(app.ports) } : {}),
+    ...(app.gpu ? { gpu: gpu(app.gpu) } : {}),
   };
   // Sidecars (database, cache, workers) come first, in their declared order, and
   // `main` last: the engine creates, starts and health-checks containers in this
@@ -233,6 +251,7 @@ export function compileApp(parsed: ParsedApp): AppManifest {
     network,
     ...(sidecar.usb ? { usb: usb(sidecar.usb) } : {}),
     ...(sidecar.ports ? { ports: ports(sidecar.ports) } : {}),
+    ...(sidecar.gpu ? { gpu: gpu(sidecar.gpu) } : {}),
   })), main];
 
   const database = (() => {
@@ -244,8 +263,9 @@ export function compileApp(parsed: ParsedApp): AppManifest {
       const postgres = value.postgres as { name: string; user: string };
       return { mode: 'shared' as const, name: postgres.name, user: postgres.user };
     }
-    const own = value as { sidecar: string; name: string; user?: string };
-    return { mode: 'own' as const, container: own.sidecar, name: own.name, user: own.user ?? own.name };
+    const own = value as { sidecar: string; name: string; user?: string; engine_upgrade?: string };
+    return { mode: 'own' as const, container: own.sidecar, name: own.name, user: own.user ?? own.name,
+      ...(own.engine_upgrade === 'dump-restore' ? { engineUpgrade: 'dump-restore' as const } : {}) };
   })();
 
   const configFiles: ConfigFileSpec[] = (app.files ?? []).map((file) => ({
@@ -275,6 +295,7 @@ export function compileApp(parsed: ParsedApp): AppManifest {
     integration: native ? 'native' : 'basic',
     version: app.version,
     requires: app.requires ? { youeye: app.requires.youeye } : undefined,
+    ...(app.manual_update ? { manualUpdate: { before: app.manual_update.before, reason: app.manual_update.reason } } : {}),
     metadata: {
       id: app.id,
       name: app.name,
@@ -333,6 +354,8 @@ export function compileApp(parsed: ParsedApp): AppManifest {
     })),
     apiKey: app.api_key ? { secret: app.api_key.secret } : undefined,
     ...(app.lan ? { lan: { reason: app.lan.reason, discovery: [...(app.lan.discovery ?? [])] } } : {}),
+    ...(app.lan_access ? { lanAccess: { reason: app.lan_access.reason } } : {}),
+    ...(app.default_access ? { defaultAccess: app.default_access } : {}),
     ...(app.port === undefined ? { noWebAddress: true as const } : {}),
     ...(listing.web_page === false ? { webPage: false as const } : {}),
     ...(listing.how_to_connect ? { howToConnect: listing.how_to_connect } : {}),

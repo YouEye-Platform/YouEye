@@ -35,7 +35,6 @@ test('actual store SQL preserves grants, enforces administration and restores im
   const { verifyRetainedAuthority } = await import('../src/lib/admission/retained-data');
   const { quarantineAdmissionData } = await import('../src/lib/admission/management');
   const { exportAppAdmission, validateAppAdmissionRestore } = await import('../src/lib/admission/backup');
-  const { hasOtherShareConsumers } = await import('../src/lib/market/storage');
 
   const owner = '10000000-0000-4000-8000-000000000001';
   const household = '10000000-0000-4000-8000-000000000002';
@@ -281,12 +280,9 @@ test('actual store SQL preserves grants, enforces administration and restores im
     await saveResourceOwnership({ schemaVersion: 1, appId: 'app-b', installationId: second.installationId,
       resourceId: 'volume:shared-fixture', scope: 'shared', enforcement: 'platform', ownerId: owner,
       identityUserId: null, uiUserId: null, shareId, consumerIds: [second.installationId], state: 'retained' });
-    assert.equal(await hasOtherShareConsumers({ appId: 'app-a', shareId, sharedGroup: 'shared-fixture' }), true,
-      'an offline retained app still owns its shared content');
     await identityCommand(`UPDATE admission_resources SET state='deleted',
       declaration=jsonb_set(declaration,'{state}','"deleted"'::jsonb)
       WHERE installation_id='${second.installationId}' AND resource_id='volume:shared-fixture';`);
-    assert.equal(await hasOtherShareConsumers({ appId: 'app-a', shareId, sharedGroup: 'shared-fixture' }), false);
     await identityCommand(`UPDATE admission_policies SET state='deleted',revision=revision+1 WHERE app_id='app-b';`);
     await assert.rejects(ensureAppAdmission({ appId: 'app-b', routes: [] }),
       /explicit owner adoption/, 'fresh CLI reinstall must carry its resolved authenticated actor');

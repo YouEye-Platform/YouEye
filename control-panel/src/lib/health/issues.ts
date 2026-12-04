@@ -120,8 +120,8 @@ export const INSTALL_GATE_IGNORED_ISSUES: readonly string[] = ['service.pointer.
 /** The refusal of `assertNoCriticalIssues`; routes answer it with 423 (its message names the issue). */
 export class CriticalIssueBlockedError extends Error {
   readonly code = 'critical-issue-open';
-  constructor(operation: string, readonly issue: HealthIssue) {
-    super(`${operation} blocked while critical health issue is open: ${issue.title}`);
+  constructor(operation: string, readonly issue: HealthIssue, message?: string) {
+    super(message ?? `${operation} blocked while critical health issue is open: ${issue.title}`);
     this.name = 'CriticalIssueBlockedError';
   }
 }
@@ -141,7 +141,8 @@ export function issueAppId(id: string): string | null {
   const match = /^market\.app-network\.([a-z0-9][a-z0-9-]*)$/.exec(id)
     ?? /^market\.install\.rollback\.([a-z0-9][a-z0-9-]*)$/.exec(id)
     ?? /^app\.([a-z0-9][a-z0-9-]*)\.update-recovery$/.exec(id)
-    ?? /^app\.([a-z0-9][a-z0-9-]*)\.install-record$/.exec(id);
+    ?? /^app\.([a-z0-9][a-z0-9-]*)\.install-record$/.exec(id)
+    ?? /^app\.([a-z0-9][a-z0-9-]*)\.restore-failed$/.exec(id);
   if (!match || match[1] === 'state') return null;
   return match[1];
 }

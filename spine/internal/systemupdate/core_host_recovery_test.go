@@ -200,7 +200,7 @@ func TestCoreHostRecoveryRejectsForeignOrCommittedState(t *testing.T) {
 				state.Transaction = appliance.TransactionState{}
 				state.Slots.Candidate, state.Slots.CandidateImageVersion = "", ""
 			case "pair-incomplete":
-				j.RecoverySteps[1].State = "pending"
+				j.RecoverySteps[recoveryStepIndex(t, j, "recovery-paired-restore")].State = "pending"
 				if err := cm.saveCore(&j); err != nil {
 					t.Fatal(err)
 				}

@@ -36,3 +36,12 @@ test("internet proxy validates app token, user permission, scope, and SSRF guard
   assert.match(route, /Upstream redirect leaves allowed internet scope/);
   assert.doesNotMatch(route, /http:\/\/youeye-ui\.youeye/);
 });
+
+test("internet proxy hands apps plain bodies (Next drops content-encoding from route responses)", () => {
+  const route = read("src/app/api/apps/v1/internet/route.ts");
+  // The app's own Accept-Encoding is never forwarded; the gateway asks for what it decodes.
+  assert.match(route, /DROPPED_REQUEST_HEADERS = new Set\(\[[^\]]*"accept-encoding"/);
+  assert.match(route, /headers\["accept-encoding"\] = upstreamAcceptEncoding\("range" in headers\)/);
+  assert.match(route, /return decodedUpstreamResponse\(\{[\s\S]*?\}, request\.method, request\.signal\)/);
+  assert.doesNotMatch(route, /new Response\(upstream\.body/);
+});

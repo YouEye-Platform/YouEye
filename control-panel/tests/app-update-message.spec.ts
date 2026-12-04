@@ -31,6 +31,17 @@ test('a stop that timed out names its container and says nothing was changed, ev
     assert.match(resultFailureMessage({ errorCode: code }, null), /^Update not possible in place: .*Nothing was changed\.$/);
   }
   assert.match(resultFailureMessage({ errorCode: 'own-database-storage-undeclared' }, null), /own database does not keep its files in a declared volume/);
+  assert.match(resultFailureMessage({ errorCode: 'postgres-runtime-change-excluded' }, null), /without declaring how to move its data/);
+  assert.match(resultFailureMessage({ errorCode: 'database-move-unsupported' }, null), /^Update not possible in place: .*Nothing was changed\.$/);
+  // A move refused once the new engine is known (before anything was emptied) says why, and that it was rolled back.
+  const refusal = "The app's database uses the extension vchord, which the new version's PostgreSQL 18 does not have.";
+  for (const errorCode of ['database-extension-missing', 'database-engine-downgrade']) {
+    assert.equal(resultFailureMessage({ errorCode, error: refusal, operationId: 'op' }, { id: 'op', rolledBack: true }),
+      `${refusal} The update was rolled back: the app runs its previous version, its database unchanged.`);
+  }
+  // Not rolled back (yet): never a claim that the database is unchanged.
+  assert.doesNotMatch(resultFailureMessage({ errorCode: 'database-extension-missing', error: refusal, operationId: 'op' },
+    { id: 'op', rolledBack: false, committed: false, recoveryRequired: true }), /database unchanged/);
   const source = readFileSync(new URL('../src/lib/market/update-http.ts', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /own-postgres-update-unsupported|own-postgres-storage-undeclared/);
 });
@@ -61,14 +72,18 @@ test('a recovery that failed is never reported as "Nothing was changed"', () => 
 });
 
 /** The real update handler over a stubbed updater: `operation` is what the app's update record says once it returned. */
-function updateHandler(result: Record<string, unknown>, operation: Record<string, unknown> | null) {
+function updateHandler(result: Record<string, unknown>, operation: Record<string, unknown> | null, events: Record<string, unknown>[] = []) {
   let returned = false;
   const stubs: Record<string, unknown> = {
     'next/server': { NextResponse: { json: (body: unknown, init?: { status?: number }) => Response.json(body, init) } },
     '@/lib/auth/rbac': { requireAdmin: async () => ({}) },
     '@/lib/auth/session': { verifyCSRFToken: async () => true },
     '@/lib/market/installed-apps': { getInstalledApp: async () => ({ appId: 'immich' }) },
-    '@/lib/market/updater': { updateMarketApp: async () => { returned = true; return result; } },
+    '@/lib/market/updater': { updateMarketApp: async (_config: unknown, onEvent: (event: unknown) => void) => {
+      for (const event of events) onEvent(event);
+      returned = true;
+      return result;
+    } },
     // Nothing is pending before the update; afterwards the record is the update's own.
     '@/lib/market/update-operations': { getAppUpdateOperation: () => returned ? operation : null },
     '@/lib/market/update-admission': { withUserOperationLockWait: (work: () => unknown) => work() },
@@ -144,4 +159,33 @@ test('the update API tells the owner that recovery is required: an uncommitted, 
   } finally {
     console.error = error;
   }
+});
+
+test('the update stream shows the database move and the download as they are, and every other step as a generic text', async () => {
+  const handler = updateHandler({ success: true, previousVersion: '3.4.2', newVersion: '3.4.2.3', operationId: 'op' }, null, [
+    { step: 2, totalSteps: 10, status: 'running', message: 'Downloading the new version of Immich (server)... 45%', shown: true },
+    { step: 4, totalSteps: 10, status: 'running', message: 'Rebuilding app-immich-postgres with ghcr.io/example/postgres@sha256:abc...' },
+    { step: 4, totalSteps: 10, status: 'running', message: 'Moving the database to PostgreSQL 18: saving the database...', shown: true },
+    { step: 4, totalSteps: 10, status: 'error', message: 'pg_dump: error: connection to /var/run/postgresql failed: password=secret' },
+    { step: 4, totalSteps: 10, status: 'success', message: 'Moved the database from PostgreSQL 16 to PostgreSQL 18', shown: true },
+  ]);
+  const events = (await handler.stream()).filter((event: { stage: string }) => event.stage === 'rebuilding');
+  assert.deepEqual(events.map((event: { message: string; progress: number }) => [event.message, event.progress]), [
+    ['Downloading the new version of Immich (server)... 45%', 20],
+    ['Updating application...', 40],
+    ['Moving the database to PostgreSQL 18: saving the database...', 40],
+    ['Updating application...', 40],
+    ['Moved the database from PostgreSQL 16 to PostgreSQL 18', 40],
+  ]);
+});
+
+test('the updater marks only its fixed texts as shown: the database move\'s stages and result, the download', () => {
+  const updater = readFileSync(new URL('../src/lib/market/updater.ts', import.meta.url), 'utf8');
+  const shown = [...updater.matchAll(/emitShown\(onEvent, step, totalSteps, '\w+', `([^`]*)`\)/g)].map((match) => match[1]);
+  assert.deepEqual(shown, [
+    'Downloading ${what}...', 'Downloading ${what}... ${progress}', 'Downloaded ${what}',
+    'Moving the database to ${engine}: ${DATABASE_MOVE_STAGE_LABELS[stage]}...',
+    'Moved the database from PostgreSQL ${majors.from} to PostgreSQL ${majors.to}',
+  ]);
+  assert.equal(updater.match(/emitShown\(/g)?.length, shown.length + 1, 'plus its definition');
 });

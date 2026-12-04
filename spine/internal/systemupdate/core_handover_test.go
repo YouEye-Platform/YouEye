@@ -36,7 +36,7 @@ func TestCoreAdvanceYieldsOnceAfterTheSpineStep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"verify-members=succeeded", "checkpoint=succeeded", "apply-spine=succeeded", "apply-cp=pending", "apply-ui=pending", "authenticated-health=pending"}
+	want := []string{"verify-members=succeeded", "checkpoint=succeeded", "apply-spine=succeeded", "apply-cp=pending", "move-postgres=pending", "apply-ui=pending", "authenticated-health=pending"}
 	if after.Phase != "applying" || after.Error != "" || !reflect.DeepEqual(journalStepStates(after), want) || e.starts["apply-cp"] != 0 {
 		t.Fatalf("yield after the Spine step: %s %q %v %v", after.Phase, after.Error, journalStepStates(after), e.starts)
 	}

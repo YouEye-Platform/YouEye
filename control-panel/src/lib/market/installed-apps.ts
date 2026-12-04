@@ -29,6 +29,7 @@ import {
   recordedSourceAddressChange,
 } from './update-routing';
 import type { AppManifest } from './types';
+import { candidateSeenAfterCheck } from './auto-update/seen';
 
 const STORE_PATH = process.env.YOUEYE_INSTALLED_APPS_PATH ?? statePath('installed-apps.json');
 
@@ -85,6 +86,13 @@ export interface InstalledApp {
   candidateTag?: string | null;
   updatePath?: string | null;
   /**
+   * When the box first saw the update on offer (`auto-update/seen.ts`): its version, the market `sequence` of that
+   * state and the box's time. Kept while the same version stays on offer; cleared when nothing is offered.
+   */
+  candidateSeenVersion?: string | null;
+  candidateSeenSequence?: number | null;
+  candidateSeenAt?: string | null;
+  /**
    * Why the last update check offers no update, when the reason is not "nothing newer". Null when nothing blocks.
    * - `source-changed`: the app's source id now names another market address than the app was installed from
    *   (`recordedSourceAddressChange`).
@@ -93,7 +101,8 @@ export interface InstalledApp {
    * - `source-not-accepted`: the owner has not accepted the app's custom market.
    * - `requires-newer-youeye`: the market's version of the app needs a newer YouEye than this box runs.
    */
-  /** `not-in-market`: a native app installed from the channel (before 0.6.20) whose market does not list it. */
+  /** `not-in-market`: the app's market does not list it (a native app installed from the channel before 0.6.20, or an
+   * app the market removed). */
   updateBlocked?: { code: 'source-changed' | 'source-unavailable' | 'source-not-accepted' | 'requires-newer-youeye' | 'not-in-market'; message: string } | null;
   migrationsRequired?: number;
   migrationGates?: Array<{
@@ -468,6 +477,7 @@ export async function checkForUpdates(): Promise<InstalledApp[]> {
         Object.assign(app, {
           catalogVersion: version, updateAvailable: false, switchPending: false, candidateVersion: null, candidateBranch: null,
           candidateTag: null, updatePath: null, migrationsRequired: 0, migrationGates: [],
+          candidateSeenVersion: null, candidateSeenSequence: null, candidateSeenAt: null,
           updateBlocked: { code, message },
         } satisfies Partial<InstalledApp>);
         return app;
@@ -481,8 +491,9 @@ export async function checkForUpdates(): Promise<InstalledApp[]> {
         }
         // The market's version needs a newer YouEye: it is never offered as an update.
         if (isMarketAppUnavailable(error)) return blocked('requires-newer-youeye', error.message, error.version ?? null);
-        // A native app installed from the channel whose market does not list it keeps running, without updates.
-        if (installMeta?.integration === 'native' && error instanceof Error && /\(app is not present\)$/.test(error.message)) {
+        // An app its market does not list (any more) keeps running, without updates: nothing stays on offer, and no
+        // automatic update waits for it.
+        if (error instanceof Error && /\(app is not present\)$/.test(error.message)) {
           return blocked('not-in-market', `No update source: ${app.appId} is not in ${recordedSourceId && recordedSourceId !== 'official'
             ? `the Market source "${recordedSourceId}"` : 'the YouEye Market'}`);
         }
@@ -543,6 +554,7 @@ export async function checkForUpdates(): Promise<InstalledApp[]> {
     if (hasUpdate && catalogVersion && app.installedVersion) {
       app.updatePath = `${app.installedVersion} -> ${catalogVersion}`;
     }
+    Object.assign(app, candidateSeenAfterCheck(app, hasUpdate ? catalogVersion : null, resolvedCatalog?.sequence, new Date()));
 
     return app;
   }
@@ -582,6 +594,7 @@ export async function mergeInstalledAppPreviews(
         'candidateVersion', 'candidateBranch', 'candidateTag',
         'updatePath', 'updateBlocked', 'migrationsRequired', 'migrationGates',
         'sourceId', 'sourceName', 'sourceRepoUrl', 'catalogKey',
+        'candidateSeenVersion', 'candidateSeenSequence', 'candidateSeenAt',
       ] as const) {
         if (Object.hasOwn(preview, field)) Object.assign(latest, { [field]: structuredClone(preview[field]) });
       }

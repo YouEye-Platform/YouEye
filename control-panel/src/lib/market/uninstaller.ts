@@ -6,7 +6,7 @@
  * A failed deletion keeps install.json with `cleanupPending: true`; the next uninstall retries.
  */
 
-import { describeErrorChainForLog } from './install-tracker';
+import { describeErrorChainForLog, forgetInstallOperation } from './install-tracker';
 import { execCommand } from '../incus/server';
 import { containerExists } from '../infrastructure/oci-deployer';
 import { getRoutes, removeRoute } from '../caddy/client';
@@ -35,9 +35,10 @@ import { removeCaddyTrustBundle } from './caddy-ca';
 import { deleteOwnedInstance } from './instance-ownership';
 import { assertRestoredManagedAI, type RestoredManagedAI } from './restored-managed-ai';
 import { deleteAppStorage, verifyAppStorageRemoval } from './storage';
-import { withAppInventory, withAppLifecycle } from './update-admission';
+import { forgetAppLifecycleLock, withAppInventory, withAppLifecycle } from './update-admission';
 import { revokeAppCredential } from '../apps/service-credential-bridge';
 import { quiesceAppCredentialRuntime } from '../apps/service-credential-probe';
+import { requestImagePrune } from '../incus/image-prune-trigger';
 
 const POSTGRES_CONTAINER = 'youeye-postgres';
 
@@ -99,13 +100,36 @@ export async function uninstallApp(
     const keep = (options.keepData ?? true) && !options.preserveAdmission;
     const recorded = keep ? await recordRemovalMode(appId, true).catch(() => false) : undefined;
     try {
-      return await withAppInventory(() => withAppLifecycle(appId, () =>
+      const result = await withAppInventory(() => withAppLifecycle(appId, () =>
         withAppNetworkOperationLock(appId, 'remove', () => uninstallAppLocked(appId, options, requestedAt))));
+      if (result.success && result.verification.dataRemoved === true && !options.preserveAdmission) {
+        forgetRemovedAppState(appId);
+      }
+      return result;
     } catch (error) {
       if (recorded !== undefined) noteKeepRecorded(error, recorded);
       throw error;
     }
   });
+}
+
+/**
+ * A removal with its data, verified, leaves nothing of the app in the Control Panel's state: its finished install
+ * record (`networks/operations/<id>.json`) and its lifecycle lock file (`executors/app-<id>.lock`, deleted only once
+ * the removal released it). Neither is needed by a reinstall, which makes them again; a failure is only logged.
+ *
+ * The service credential record (`state/app-service-credentials/<id>/`) stays on purpose: the removal revoked it (no
+ * secret is left in it), and it carries the revision the dashboard's verifier holds for this app. A reinstall
+ * continues from it (`prepareReinstall`); without it the reinstall's first publication would be refused, and a core
+ * restore relies on it to fence the dashboard's copy (`fenceAbsentAppCredential`).
+ */
+function forgetRemovedAppState(appId: string): void {
+  try { forgetInstallOperation(appId); } catch (error) {
+    console.warn(`[Market] Removal of ${appId}: its install record stays: ${describeErrorChainForLog(error)}`);
+  }
+  try { forgetAppLifecycleLock(appId); } catch (error) {
+    console.warn(`[Market] Removal of ${appId}: its lifecycle lock file stays: ${describeErrorChainForLog(error)}`);
+  }
 }
 
 type UninstallOptions = {
@@ -129,6 +153,9 @@ async function uninstallAppLocked(appId: string, options: UninstallOptions, requ
     throw error;
   }
   if (progress.unwired && !result.success) await markForRewire(appId);
+  // Its image may have no user now (a copy kept with the data still uses it). The pruning runs once the removal has
+  // let go of the app.
+  if (result.success && !options.preserveAdmission) requestImagePrune(`the removal of ${appId}`);
   return result;
 }
 

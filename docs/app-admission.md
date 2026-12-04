@@ -8,7 +8,9 @@ Ordinary installs start with access for all active household users (since
 0.6.20); the installing administrator can pick "Only me" (owner-only)
 under the install dialog's "Name, address and more" (`accessMode: "owner"` in
 `POST /api/market/install` and `install-url`; CLI and Pointer installs take the
-default). The choice applies only when the policy is created: a reinstall keeps
+default). An app whose manifest says `default_access: owner` (0.6.22; an agent
+that acts for one person) starts owner-only instead, in the dialog and for CLI
+and Pointer installs; the administrator can still choose everyone. The choice applies only when the policy is created: a reinstall keeps
 the policy it had, and the dialog does not show the choice then. A policy
 created for an app that is already installed (a recovery path) stays
 owner-only. The creation is audited as `install_baseline` with its mode

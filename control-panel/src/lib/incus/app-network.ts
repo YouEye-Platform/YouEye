@@ -16,11 +16,12 @@
  */
 
 import { describeErrorChainForLog } from '@/lib/market/install-tracker';
+import type { InstallMetadata } from '@/lib/market/types';
 import { incusRequest as providerIncusRequest, execShell } from './server';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { sameIncusFields, sameIncusAcl } from './config-equality';
 import { getContainerIP, hostSideNICAddress } from './container-ip';
-import { getSystemStaticIP } from './static-ips';
+import { getSubnetBase, getSystemStaticIP } from './static-ips';
 import {
   caddyAppNICActivationScript,
   caddyAppNICIsActive,
@@ -65,6 +66,7 @@ import {
   cidrComplement,
   cidrContains,
   cidrOverlaps,
+  cidrSubtract,
   cidrUsableAddresses,
   formatIPv4,
   mutateIpamState,
@@ -801,9 +803,13 @@ async function bridgeExists(name: string): Promise<boolean> {
  */
 export async function createAppNetwork(
   appId: string,
-  options: { nat?: boolean; operationId?: string; requiredAddresses?: number; installationId?: string } = {},
+  options: {
+    nat?: boolean; operationId?: string; requiredAddresses?: number; installationId?: string;
+    /** A restore checked the install gate before it changed anything (`RestoreOptions.criticalIssuesChecked`). */
+    criticalIssuesChecked?: boolean;
+  } = {},
 ): Promise<{ bridgeName: string; subnet: number; subnetCIDR: string }> {
-  await assertNoCriticalIssues(`Install ${appId}`, appId, INSTALL_GATE_IGNORED_ISSUES);
+  if (!options.criticalIssuesChecked) await assertNoCriticalIssues(`Install ${appId}`, appId, INSTALL_GATE_IGNORED_ISSUES);
   const observation = await observeAppNetworkState();
 
   // Use static IP for pihole DNS forwarding (deterministic, survives restarts)
@@ -917,9 +923,9 @@ export async function createAppNetwork(
 
 export async function preflightAppNetwork(
   appId: string,
-  options: { requiredAddresses: number },
+  options: { requiredAddresses: number; criticalIssuesChecked?: boolean },
 ): Promise<{ bridgeName: string; subnetCIDR: string; gateway: string }> {
-  await assertNoCriticalIssues(`Install ${appId}`, appId, INSTALL_GATE_IGNORED_ISSUES);
+  if (!options.criticalIssuesChecked) await assertNoCriticalIssues(`Install ${appId}`, appId, INSTALL_GATE_IGNORED_ISSUES);
   const observation = await observeAppNetworkState();
   const existing = observation.state.leases.find((lease) => lease.appId === appId);
   if (existing) {
@@ -1282,6 +1288,18 @@ export async function releaseAbsentAppNetwork(appId: string): Promise<boolean> {
 export async function setAppNetworkNAT(appId: string, enable: boolean): Promise<void> {
   const bridgeName = await getAppBridgeName(appId);
   if (!bridgeName) throw new AppNetworkStateError(`Cannot change NAT for ${appId}: no app bridge lease exists`);
+  await setProvedBridgeNat(bridgeName, enable);
+}
+
+/** Whether an app's bridge NATs now (null: the app has no bridge). */
+export async function readAppNetworkNAT(appId: string): Promise<boolean | null> {
+  const bridgeName = await getAppBridgeName(appId);
+  if (!bridgeName) return null;
+  const network = assertIncusSuccess(await incusRequest<IncusNetwork>('GET', `/1.0/networks/${bridgeName}`), `Read NAT on ${bridgeName}`);
+  return network.config?.['ipv4.nat'] === 'true';
+}
+
+async function setProvedBridgeNat(bridgeName: string, enable: boolean): Promise<void> {
   const updated = await incusRequest('PATCH', `/1.0/networks/${bridgeName}`, {
     config: { 'ipv4.nat': enable ? 'true' : 'false' },
   });
@@ -1689,9 +1707,141 @@ function canonicalAclRules(rules: Array<Record<string, string>>): string[] {
     .sort();
 }
 
+/** What an app's egress policy lets it reach, besides the paths every app has. */
+export interface AppEgressOptions {
+  needsSharedDb: boolean;
+  needsSSO: boolean;
+  needsAI?: boolean;
+  /**
+   * The owner's "Can reach devices on your home network" (install.json `lanAccess`). Undefined: the app was
+   * installed before the switch existed and keeps the policy it had (the home network reachable when NAT is on).
+   */
+  lanAccess?: boolean;
+  /** The install's internet choice (install.json `internet`); undefined: not recorded (installed before it was). */
+  internet?: boolean;
+}
+
+/** The address ranges of home networks: what "the home network" means for an app's egress policy. */
+export const HOME_NETWORK_RANGES = [
+  '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10',
+] as const;
+
+/** Destinations that stay on the app's own link (multicast, the broadcast address): never internet rejects. */
+const LOCAL_ONLY_RANGES = ['224.0.0.0/4', '255.255.255.255/32'] as const;
+
+/** The reach fields of an install record, for `AppEgressOptions` (absent fields stay absent). */
+export function appReachOf(meta: { lanAccess?: unknown; internet?: unknown } | null | undefined): Pick<AppEgressOptions, 'lanAccess' | 'internet'> {
+  return {
+    ...(typeof meta?.lanAccess === 'boolean' ? { lanAccess: meta.lanAccess } : {}),
+    ...(typeof meta?.internet === 'boolean' ? { internet: meta.internet } : {}),
+  };
+}
+
+/** An installed app's egress options, from its install record (the reconciler and the home network switch). */
+export function appEgressOptionsOf(metadata: Pick<InstallMetadata, 'databaseMode' | 'hasSSO' | 'enableSSO' | 'aiConnection' | 'lanAccess' | 'internet'>): AppEgressOptions {
+  return {
+    needsSharedDb: metadata.databaseMode === 'shared',
+    needsSSO: metadata.hasSSO ?? metadata.enableSSO,
+    needsAI: metadata.aiConnection?.state !== undefined,
+    ...appReachOf(metadata),
+  };
+}
+
+/**
+ * Whether an app's bridge NATs, from its install record: the internet, or the home network (which is reached
+ * through the same NAT). Null when the record holds no internet choice (installed before it was recorded): the
+ * bridge keeps the NAT it has.
+ */
+export function appNatWanted(meta: { lanAccess?: unknown; internet?: unknown } | null | undefined): boolean | null {
+  const reach = appReachOf(meta);
+  if (reach.internet === undefined) return null;
+  return reach.internet || reach.lanAccess === true;
+}
+
+/** The box's own LAN address (`HOST_IP`, which Spine keeps right; the Control Panel restarts when it changes). */
+function hostLanAddress(): string | null {
+  const value = (process.env.HOST_IP ?? '').trim();
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(value) ? value : null;
+}
+
+export interface AppEgressInputs {
+  appId: string;
+  leaseCIDR: string;
+  pools: readonly string[];
+  core: { ui: string; postgres: string; control: string; caddy?: string | null; pihole?: string | null; pointer?: string | null };
+  /** incusbr0's subnet (the core containers). Needed only when `lanAccess` is false or the internet is off. */
+  coreSubnet?: string | null;
+  /** The box's own LAN address. */
+  boxAddress?: string | null;
+}
+
+/**
+ * The egress rules of an app's own NIC (`eth0`), without their `state`. Incus applies every reject before any allow
+ * (see `applyAppEgressAcl`), so a reject never covers what an allow must let through: the home network rules are
+ * written as complements that leave out the app's own network (its gateway's DNS, the doorways, Caddy's NIC and
+ * callbacks inside it), incusbr0 (whose core addresses keep their own rules) and the box's own address (Caddy and
+ * the apps' ports through the box's names).
+ */
+export function appEgressRuleList(input: AppEgressInputs, opts: AppEgressOptions): Array<Record<string, string>> {
+  const { leaseCIDR, core } = input;
+  const egress: Array<Record<string, string>> = [
+    { action: 'allow', destination: leaseCIDR, description: 'own app subnet: peers, gateway DNS, and proxied doorways' },
+    { action: 'allow', protocol: 'tcp', destination: `${core.ui}/32`, destination_port: '3000', description: 'UI bridge' },
+  ];
+  if (opts.needsSSO) {
+    egress.push({ action: 'allow', protocol: 'tcp', destination: `${core.control}/32`, destination_port: '3001', description: 'identity service' });
+  }
+  if (opts.needsSharedDb) {
+    egress.push({ action: 'allow', protocol: 'tcp', destination: `${core.postgres}/32`, destination_port: '5432', description: 'shared Postgres' });
+  }
+  if (opts.needsAI) {
+    if (!core.pointer) throw new Error(`Cannot resolve Pointer inference IP for ${input.appId} egress ACL`);
+  }
+  egress.push({ action: 'reject', protocol: 'tcp', destination: `${core.control}/32`, destination_port: '3000', description: 'block CP dashboard' });
+  if (!opts.needsSharedDb) {
+    egress.push({ action: 'reject', destination: `${core.postgres}/32`, description: 'block Postgres (non-DB app)' });
+  }
+  if (core.caddy) egress.push({ action: 'reject', destination: `${core.caddy}/32`, description: 'block Caddy administration' });
+  if (core.pihole) egress.push({ action: 'reject', destination: `${core.pihole}/32`, description: 'block Pi-Hole administration' });
+  if (core.pointer) egress.push({ action: 'reject', destination: `${core.pointer}/32`, description: 'block direct Pointer access; use the app gateway' });
+
+  for (const pool of input.pools) {
+    const denied = cidrContains(pool, leaseCIDR) ? cidrComplement(pool, leaseCIDR) : [pool];
+    for (const destination of denied) {
+      egress.push({
+        action: 'reject',
+        destination,
+        description: `default-deny routed traffic to app pool outside ${leaseCIDR}`,
+      });
+    }
+  }
+
+  // The home network, and the internet, by the owner's choices. An app installed before the switch (no `lanAccess`)
+  // keeps exactly the list above.
+  const homeOff = opts.lanAccess === false;
+  const internetOnly = opts.lanAccess === true && opts.internet === false;
+  if (homeOff || internetOnly) {
+    if (!input.coreSubnet) throw new AppNetworkStateError(`Cannot build the home network policy for ${input.appId}: incusbr0's subnet is unknown`);
+    const kept = [leaseCIDR, input.coreSubnet, ...(input.boxAddress ? [`${input.boxAddress}/32`] : [])];
+    if (homeOff) {
+      for (const range of HOME_NETWORK_RANGES) {
+        for (const destination of cidrSubtract(range, kept)) {
+          egress.push({ action: 'reject', destination, description: `home network ${range}: not allowed for this app` });
+        }
+      }
+    } else {
+      // Multicast and the broadcast address never reach the internet; DHCP's discovery goes to 255.255.255.255.
+      for (const destination of cidrSubtract('0.0.0.0/0', [...HOME_NETWORK_RANGES, ...kept, ...LOCAL_ONLY_RANGES])) {
+        egress.push({ action: 'reject', destination, description: 'internet: not allowed for this app' });
+      }
+    }
+  }
+  return egress;
+}
+
 async function buildAppEgressRules(
   appId: string,
-  opts: { needsSharedDb: boolean; needsSSO: boolean; needsAI?: boolean },
+  opts: AppEgressOptions,
 ): Promise<Array<Record<string, string>>> {
   const config = await loadAppNetworkConfig();
   const state = await readIpamState({ config, allowInitialize: false });
@@ -1705,38 +1855,19 @@ async function buildAppEgressRules(
   if (!uiIP || !pgIP || !controlIP) {
     throw new Error(`Cannot resolve core IPs for ${appId} egress ACL`);
   }
-
-  const egress: Array<Record<string, string>> = [
-    { action: 'allow', destination: lease.cidr, description: 'own app subnet: peers, gateway DNS, and proxied doorways' },
-    { action: 'allow', protocol: 'tcp', destination: `${uiIP}/32`, destination_port: '3000', description: 'UI bridge' },
-  ];
-  if (opts.needsSSO) {
-    egress.push({ action: 'allow', protocol: 'tcp', destination: `${controlIP}/32`, destination_port: '3001', description: 'identity service' });
+  const restricted = opts.lanAccess === false || (opts.lanAccess === true && opts.internet === false);
+  const boxAddress = restricted ? hostLanAddress() : null;
+  if (restricted && !boxAddress) {
+    console.warn(`[app-network] The box's LAN address is unknown: ${appId}'s policy leaves no address of it reachable`);
   }
-  if (opts.needsSharedDb) {
-    egress.push({ action: 'allow', protocol: 'tcp', destination: `${pgIP}/32`, destination_port: '5432', description: 'shared Postgres' });
-  }
-  if (opts.needsAI) {
-    if (!pointerIP) throw new Error(`Cannot resolve Pointer inference IP for ${appId} egress ACL`);
-  }
-  egress.push({ action: 'reject', protocol: 'tcp', destination: `${controlIP}/32`, destination_port: '3000', description: 'block CP dashboard' });
-  if (!opts.needsSharedDb) {
-    egress.push({ action: 'reject', destination: `${pgIP}/32`, description: 'block Postgres (non-DB app)' });
-  }
-  if (caddyIP) egress.push({ action: 'reject', destination: `${caddyIP}/32`, description: 'block Caddy administration' });
-  if (piholeIP) egress.push({ action: 'reject', destination: `${piholeIP}/32`, description: 'block Pi-Hole administration' });
-  if (pointerIP) egress.push({ action: 'reject', destination: `${pointerIP}/32`, description: 'block direct Pointer access; use the app gateway' });
-
-  for (const pool of config.pools) {
-    const denied = cidrContains(pool, lease.cidr) ? cidrComplement(pool, lease.cidr) : [pool];
-    for (const destination of denied) {
-      egress.push({
-        action: 'reject',
-        destination,
-        description: `default-deny routed traffic to app pool outside ${lease.cidr}`,
-      });
-    }
-  }
+  const egress = appEgressRuleList({
+    appId,
+    leaseCIDR: lease.cidr,
+    pools: config.pools,
+    core: { ui: uiIP, postgres: pgIP, control: controlIP, caddy: caddyIP, pihole: piholeIP, pointer: pointerIP },
+    coreSubnet: restricted ? `${await getSubnetBase()}.0/24` : null,
+    boxAddress,
+  }, opts);
   // Incus requires an explicit state on every ACL rule. Omitting it is not a
   // default-enabled shorthand: current Incus rejects the complete ACL write.
   return egress.map((rule) => ({ state: 'enabled', ...rule }));
@@ -1744,7 +1875,7 @@ async function buildAppEgressRules(
 
 export async function prepareAppEgressAcl(
   appId: string,
-  opts: { needsSharedDb: boolean; needsSSO: boolean; needsAI?: boolean },
+  opts: AppEgressOptions,
 ): Promise<string> {
   const name = appAclName(appId);
   const egress = await buildAppEgressRules(appId, opts);
@@ -1797,7 +1928,7 @@ export async function prepareAppEgressAcl(
 export async function applyAppEgressAcl(
   appId: string,
   containerNames: string[],
-  opts: { needsSharedDb: boolean; needsSSO: boolean; needsAI?: boolean },
+  opts: AppEgressOptions,
 ): Promise<void> {
   const bridgeName = await getAppBridgeName(appId);
   if (!bridgeName) throw new AppNetworkStateError(`Cannot apply policy for ${appId}: app bridge lease not found`);
@@ -1807,7 +1938,7 @@ export async function applyAppEgressAcl(
 async function applyEgressAclToProvedBridge(
   appId: string,
   containerNames: string[],
-  opts: { needsSharedDb: boolean; needsSSO: boolean; needsAI?: boolean },
+  opts: AppEgressOptions,
   bridgeName: string,
 ): Promise<void> {
   const name = await prepareAppEgressAcl(appId, opts);
@@ -2626,8 +2757,11 @@ async function reconcileActiveAppNetwork(
     .map(container => container.containerName)
     .filter((name): name is string => Boolean(name));
   if (containerNames.length === 0) throw new AppNetworkStateError(`Active lease ${lease.appId} has no recorded containers`);
-  const options = { needsSharedDb: metadata.databaseMode === 'shared', needsSSO: metadata.hasSSO ?? metadata.enableSSO, needsAI: metadata.aiConnection?.state !== undefined };
+  const options = appEgressOptionsOf(metadata);
   await reconcileAppBridgeDns(network, lease);
+  // The bridge's NAT follows the record's internet and home network choices (an app installed before they were
+  // recorded keeps the NAT it has).
+  await reconcileAppBridgeNat(network, lease, appNatWanted(metadata));
   await addCaddyToProvedAppNetwork(lease.appId, lease.bridgeName);
   await addSystemProxiesToProvedGateway(lease.appId, await getSystemServices(options), lease.gateway);
   await applyEgressAclToProvedBridge(lease.appId, containerNames, options, lease.bridgeName);
@@ -2636,6 +2770,13 @@ async function reconcileActiveAppNetwork(
     const { reconcileAppExec } = await import('../market/app-exec');
     await reconcileAppExec(metadata, lease.bridgeName, { audit: Boolean(readOnlyAudit.getStore()) });
   }
+}
+
+async function reconcileAppBridgeNat(network: IncusNetwork, lease: AppNetworkLease, wanted: boolean | null): Promise<void> {
+  if (wanted === null) return;
+  assertOwnedNetworkMatchesLease(network, lease);
+  if ((network.config?.['ipv4.nat'] === 'true') === wanted) return;
+  await setProvedBridgeNat(lease.bridgeName, wanted);
 }
 
 /** A fresh visibility gate under app admission, not allocation/repair authority.

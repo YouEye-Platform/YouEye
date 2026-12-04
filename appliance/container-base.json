@@ -1,0 +1,18 @@
+{
+  "schema": "youeye.container-base.v1",
+  "product": "debian:bookworm:amd64:default",
+  "version": "20261202_05:30",
+  "fingerprint": "a2e3cf84c9205e5a0a9d5fcb7f0cec83af38d6dcdbfdd893b7fc80169316c370",
+  "files": {
+    "incus.tar.xz": {
+      "path": "images/debian/bookworm/amd64/default/20261202_05:30/incus.tar.xz",
+      "sha256": "828643a68393fa09771de74a67be35e6872a76c28e62638ad95ed12bf3d05d89",
+      "size": 696
+    },
+    "root.squashfs": {
+      "path": "images/debian/bookworm/amd64/default/20261202_05:30/rootfs.squashfs",
+      "sha256": "e132cf9aa4c89b72b9aa0bb6983eb75217dc5f49722c546073da7b5be2eec133",
+      "size": 111554560
+    }
+  }
+}

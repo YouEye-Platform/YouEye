@@ -8,11 +8,15 @@ import (
 	"os/exec"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/youeye-platform/YouEye/spine/internal/api"
+	"github.com/youeye-platform/YouEye/spine/internal/backup"
+	"github.com/youeye-platform/YouEye/spine/internal/incus"
 	"github.com/youeye-platform/YouEye/spine/internal/logging"
 	"github.com/youeye-platform/YouEye/spine/internal/supportreport"
+	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 )
 
 var apiCmd = &cobra.Command{
@@ -45,6 +49,7 @@ func startAPIServer() error {
 	fmt.Printf("Starting Spine API server %s...\n", Version)
 	startHostMaintenance()
 	startCoreContinuationWatchdog()
+	startSystemAutoUpdates()
 
 	// Get config
 	cfg := GetConfig()
@@ -92,6 +97,8 @@ func startAPIServer() error {
 	// our socket to exist before bringing up containers, and the host-IP
 	// migration depends on those containers being up.
 	go runHostIPCheck(cfg)
+	go recoverSharedFolderRestores()
+	go convergeSystemBaseImage()
 
 	// Start server with config
 	server := api.NewServer(Version, cfg)
@@ -116,4 +123,42 @@ func stopAPIServer() error {
 
 	fmt.Println("API server stopped")
 	return nil
+}
+
+// convergeSystemBaseImage points the youeye-debian-12 alias at the base image this System image pins, once a
+// set-up box's Spine starts: that is how a box updated from an older release gets it (first setup imports it
+// itself). It never blocks the API; Incus may still be starting, so it tries a few times, and again at the next
+// start.
+func convergeSystemBaseImage() {
+	if _, err := os.Stat(systemupdate.FirstDeployCompletePath); err != nil {
+		return
+	}
+	const attempts = 5
+	for attempt := 1; attempt <= attempts; attempt++ {
+		err := incus.EnsureSystemBaseImage()
+		if err == nil {
+			return
+		}
+		if attempt == attempts {
+			fmt.Printf(logging.Prefix(slog.LevelWarn)+"Base image: %v; trying again at the next start\n", err)
+			return
+		}
+		fmt.Printf(logging.Prefix(slog.LevelWarn)+"Base image: %v; trying again in 30 s\n", err)
+		time.Sleep(30 * time.Second)
+	}
+}
+
+// recoverSharedFolderRestores puts right a shared folder restore that a stopped Spine left halfway (its files moved
+// aside, the apps without their device on it). Incus may still be starting: it tries again for a while.
+func recoverSharedFolderRestores() {
+	for attempt := 0; attempt < 20; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		err := backup.RecoverSharedFolderRestores(ctx)
+		cancel()
+		if err == nil {
+			return
+		}
+		fmt.Printf(logging.Prefix(slog.LevelWarn)+"%v; trying again in 30 s\n", err)
+		time.Sleep(30 * time.Second)
+	}
 }

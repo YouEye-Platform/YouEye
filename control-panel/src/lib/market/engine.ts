@@ -31,6 +31,7 @@ import type {
   RestoreOptions,
   StorageVolumeMeta,
 } from './types';
+import { installAccessMode, installReach } from './app-reach';
 import { existsSync } from 'fs';
 import { createHash, randomUUID } from 'crypto';
 import path from 'path';
@@ -48,10 +49,12 @@ import {
 } from './metadata';
 import { getInstalledApp, upsertInstalledApp, removeInstalledApp, updateForwardAuthEnabled } from './installed-apps';
 import { explicitInstallPublicAccess, gateOnlyReason } from './public-access';
-import { deployOCIContainer, restartContainerAndWait, startOCIContainer } from '../infrastructure/oci-deployer';
-import { joinHomeNetworkDevice, type AppDevicePlan } from './app-devices';
+import { deployOCIContainer, startOCIContainer } from '../infrastructure/oci-deployer';
+import type { AppDevicePlan } from './app-devices';
+import { joinHomeNetworkAndWait } from './home-network-join';
 import type { InstallInputPlan } from './app-inputs';
 import { usbDevicesFor } from './usb-devices';
+import { containerImage, gpuDevicesFor, gpuPlacementRecord, gpuVariables, recordedGpuPlacement } from './gpu';
 import { adoptRestoredLXDContainer, deployMarketLXDContainer } from '../infrastructure/lxd-deployer';
 import { execCommand, incusRequest, incusUploadFile, incusDownloadFile } from '../incus/server';
 import { applyResourcePolicy } from '../infrastructure/resource-policy';
@@ -538,6 +541,18 @@ async function preflightManagedAISelection(
   };
 }
 
+/**
+ * The managed AI refusals of an install (Pointer not answering, the model group gone or empty, the owner no longer
+ * an administrator), asked without installing: an app restore asks them before it removes the app.
+ */
+export async function assertManagedAISelectable(
+  manifest: AppManifest,
+  aiSettings: InstallConfig['aiSettings'],
+): Promise<void> {
+  if (!aiSettings) return;
+  await preflightManagedAISelection(manifest, { aiSettings: { ...aiSettings } } as InstallConfig);
+}
+
 function managedAIConnection(
   config: InstallConfig,
   installation: PointerManagedInstallation
@@ -659,6 +674,8 @@ function countSteps(manifest: AppManifest, ssoEnabled: boolean, managedAI = fals
   if (ssoEnabled && hasSSOSetup(manifest)) steps++;
   // Install setup file
   if (setupFor(manifest, 'install')) steps++;
+  // The GPU setup file
+  if (setupFor(manifest, 'gpu')) steps++;
 
   steps += 2; // Save metadata + register with UI
   return steps;
@@ -796,6 +813,7 @@ function buildInstallRecoveryMetadata(
     sourceId: config.sourceId,
     sourceName: config.sourceName,
     sourceRepoUrl: config.sourceRepoUrl,
+    ...(config.autoUpdate === false ? { autoUpdate: false } : {}),
     manifestPath: config.manifestPath,
     manifestRepo: config.manifestRepo,
     manifestBranch: config.manifestBranch,
@@ -849,7 +867,7 @@ function sharedFoldersOf(manifest: AppManifest): string[] | undefined {
   return groups.length ? groups : undefined;
 }
 
-function preflightManifestStorage(manifest: AppManifest): void {
+export function preflightManifestStorage(manifest: AppManifest): void {
   const containers = new Map(manifest.containers.map((container) => [container.name, container]));
   for (const container of manifest.containers) {
     const names = new Set<string>();
@@ -1361,7 +1379,7 @@ export async function installApp(
     // ownership identity; rollback cannot delete retained data it did not create.
     await preflightInstallResources(manifest, config, ssoEnabled, restoreOptions);
     preflightManifestStorage(manifest);
-    await preflightAppNetwork(appId, { requiredAddresses });
+    await preflightAppNetwork(appId, { requiredAddresses, criticalIssuesChecked: restoreOptions?.criticalIssuesChecked });
     // The home network and USB devices: refused here, before anything is created.
     const { planAppDevices } = await import('./app-devices');
     const devicePlan = await planAppDevices(manifest, config, {
@@ -1376,7 +1394,7 @@ export async function installApp(
     const { ensureAppAdmission, getAdmissionResourceOwners } = await import('@/lib/admission/store');
     const admission = await ensureAppAdmission({ appId, actorId: config.admissionActorId,
       // Only when the policy is created: a reinstall keeps the policy it had.
-      mode: config.accessMode ?? 'all_users',
+      mode: installAccessMode(manifest, config),
       restoredIdentity: restoreOptions?.restoredIdentity,
       adoptRetainedData: Boolean(restoreOptions?.retainedRuntimes), routes: [
       { host: `${config.subdomain}.${config.domain}` },
@@ -1406,11 +1424,13 @@ export async function installApp(
           operationId,
           requiredAddresses,
           installationId: admission.installationId,
+          criticalIssuesChecked: restoreOptions?.criticalIssuesChecked,
         });
         await prepareAppEgressAcl(appId, {
           needsSharedDb: dbMode === 'shared',
           needsSSO,
           needsAI: usesManagedAI(manifest, config),
+          ...installReach(manifest, config).installing,
         });
         // Persist the exact recovery map before secrets, databases, identity clients,
         // containers, routes, or UI state can be created. Reconciliation treats this
@@ -1475,6 +1495,17 @@ export async function installApp(
       await stagedNativeArtifacts.cleanup();
     }
   }))));
+}
+
+/**
+ * The install's GPU record: the plan's, or for kept images (a restore, a reinstall from kept data) the GPU and the
+ * containers on the processor they were chosen for. The containers it keeps on the processor get no GPU device.
+ */
+function installGpuRecord(devicePlan: AppDevicePlan, restoreOptions: RestoreOptions | undefined): InstallMetadata['gpu'] {
+  if (!devicePlan.gpuRecord) return undefined;
+  const kept = restoreOptions?.keptImageGpu && (restoreOptions.runtimeImages || restoreOptions.retainedRuntimes)
+    ? restoreOptions.keptImageGpu : undefined;
+  return kept ? { on: devicePlan.gpuRecord.on, ...gpuPlacementRecord(recordedGpuPlacement({ gpu: kept })) } : devicePlan.gpuRecord;
 }
 
 async function installAppLocked(
@@ -1681,8 +1712,11 @@ async function installAppLocked(
 
   // ── Step 5: Build canonical context for the pre-reserved bridge ──
 
-  // `internet: true` is NAT on for the app network; there is no per-host allowlist.
-  const wantsInternet = manifest.containers.some(c => c.network === 'internet');
+  // `internet: true` is NAT on for the app network; there is no per-host allowlist. The home network goes through the
+  // same NAT; the app's egress policy keeps it out unless the install allows it (app-reach.ts).
+  const reach = installReach(manifest, config);
+  // The policy the app keeps after the install (written then when it differs from the install-time one).
+  let finalEgress: Parameters<typeof applyAppEgressAcl>[2] | null = null;
 
   await prepareCredentialForAppInstall(appId, appServiceCredentials);
   rollbackCtx.credentialProvisioned = true;
@@ -1690,6 +1724,8 @@ async function installAppLocked(
   const ctx = await buildCanonicalContext(manifest, config, ssoResult, dbPassword, appToken, !!appBridgeName);
   ctx.secret = secrets;
   ctx.input = inputPlan.values;
+  if (devicePlan.gpuRecord) ctx.gpu = gpuVariables(devicePlan.gpu?.vendor ?? null);
+  const gpuRecord = installGpuRecord(devicePlan, restoreOptions);
 
   // Resolve env_mapping once — used for all containers
   const envFromMapping = manifest.env_mapping
@@ -1826,11 +1862,14 @@ async function installAppLocked(
             if (!fullEnv.REQUESTS_CA_BUNDLE) fullEnv.REQUESTS_CA_BUNDLE = caPath;
             if (!fullEnv.NODE_EXTRA_CA_CERTS) fullEnv.NODE_EXTRA_CA_CERTS = caPath;
           }
+          // The image for the box's GPU where the manifest names one (`gpu.images`) and the container uses the GPU
+          // (kept images are the kept ones, whatever this says).
+          const imageSpec = { ...containerSpec, image: containerImage(containerSpec, recordedGpuPlacement({ gpu: devicePlan.gpuRecord })) };
           const ociManifest = buildOCIManifest(
             // `${…}` in a command resolve at install as they do on update (update-provider.ts), one argument at a time.
             containerSpec.command
-              ? { ...containerSpec, command: resolveCommand(containerSpec.command, (word) => resolveVariables(word, ctx)) }
-              : containerSpec,
+              ? { ...imageSpec, command: resolveCommand(containerSpec.command, (word) => resolveVariables(word, ctx)) }
+              : imageSpec,
             containerName,
             appId,
             fullEnv,
@@ -1839,9 +1878,10 @@ async function installAppLocked(
             identityTrustBundle,
           );
           const retainedRuntime = restoreOptions?.retainedRuntimes?.[containerName];
-          // The owner's USB devices are there from the container's first start.
+          // The owner's USB devices and the GPU are there from the container's first start.
           const usbDevices = usbDevicesFor(containerSpec.name, devicePlan.slots, devicePlan.usb);
-          await deployOCIContainer(ociManifest, '', { ...appNIC, ...usbDevices }, { start: !appBridgeName, owner, signal,
+          const gpuDevices = gpuDevicesFor(containerSpec, devicePlan.gpu ?? null, recordedGpuPlacement({ gpu: gpuRecord }).held);
+          await deployOCIContainer(ociManifest, '', { ...appNIC, ...usbDevices, ...gpuDevices }, { start: !appBridgeName, owner, signal,
             ...(retainedRuntime ? { retainedRuntime: { appId,
               installationId: config.admissionInstallationId!, ownerId: retainedRuntime.ownerId,
               sourceName: containerName, retainedName: retainedRuntime.name, pool: retainedRuntime.pool } } : {}) });
@@ -1974,11 +2014,9 @@ async function installAppLocked(
       // arrives with a core-IP destination). Throws on failure — caught by the
       // outer network-config handler and logged, never silently skipped (the old
       // ye-app-infra-block was swallowed and never actually applied).
-      await applyAppEgressAcl(appId, containerNames, {
-        needsSharedDb,
-        needsSSO,
-        needsAI: usesManagedAI(manifest, config),
-      });
+      const egressNeeds = { needsSharedDb, needsSSO, needsAI: usesManagedAI(manifest, config) };
+      finalEgress = { ...egressNeeds, ...reach.record };
+      await applyAppEgressAcl(appId, containerNames, { ...egressNeeds, ...reach.installing });
 
       // Manifest `exec:`: Spine's Docker API stand-in on the app's gateway, for main only.
       if (manifest.exec?.length) {
@@ -2023,12 +2061,16 @@ async function installAppLocked(
     containerSpec.name, getContainerName(appId, containerSpec.name, manifest.containers.length),
   ]));
   // With `restoreOptions` the app's data came back (a restore, or kept data taken over): see installSetupPlan.
-  for (const { purpose, file, run, mustSucceed } of installSetupPlan(manifest, { ssoEnabled, dataCameBack: Boolean(restoreOptions) })) {
+  for (const { purpose, file, run, mustSucceed, afterDatabase } of installSetupPlan(manifest, {
+    ssoEnabled, dataCameBack: Boolean(restoreOptions), ssoAfterDatabase: restoreOptions?.ssoSetupAfterDatabase,
+  })) {
     checkCancelled();
     step++;
     const label = purpose === 'sso' ? `${manifest.metadata.name} SSO` : manifest.metadata.name;
     if (!run) {
-      emit(onEvent, step, totalSteps, 'skipped', `${file.name} not run: ${manifest.metadata.name} came back with its data`);
+      emit(onEvent, step, totalSteps, 'skipped', afterDatabase
+        ? `${file.name} runs after the database is restored`
+        : `${file.name} not run: ${manifest.metadata.name} came back with its data`);
       continue;
     }
     emit(onEvent, step, totalSteps, 'running', `Configuring ${label} (${file.name})...`);
@@ -2058,6 +2100,32 @@ async function installAppLocked(
     }
   }
 
+  // ── Step 7a: The GPU setup file ──────────────────
+  // The app's hardware acceleration follows the GPU it was given (or none): also after a restore, whose data may say
+  // otherwise. A failure leaves the app on its own setting and the install goes on (the switch in its settings runs
+  // the file again).
+  let gpuSetupFailed = false;
+  if (setupFor(manifest, 'gpu')) {
+    checkCancelled();
+    step++;
+    emit(onEvent, step, totalSteps, 'running', `Setting up ${manifest.metadata.name} for the GPU...`);
+    try {
+      await runSetup(manifest, 'gpu', {
+        appId,
+        containers: setupContainers,
+        variables: ctx,
+        onProgress: (message) => emit(onEvent, step, totalSteps, 'running', message),
+      });
+      emit(onEvent, step, totalSteps, 'success', devicePlan.gpu
+        ? `${manifest.metadata.name} uses the GPU` : `${manifest.metadata.name} uses the processor`);
+    } catch (err) {
+      logOperationFailure(`setup/gpu.yaml of ${appId} (the install goes on)`, err);
+      gpuSetupFailed = true;
+      emit(onEvent, step, totalSteps, 'warning',
+        `${manifest.metadata.name} could not be set up for the GPU yet: it is tried again in a few minutes`);
+    }
+  }
+
   // ── Step 7b: The home network ──────────────────
   // After the setup files, which talk to the app through its own network: the app's own container gets `lan0` and
   // restarts (an OCI container's DHCP client runs only at start), and is healthy again before its route is added.
@@ -2065,14 +2133,9 @@ async function installAppLocked(
   if (devicePlan.lan) {
     checkCancelled();
     emit(onEvent, step, totalSteps, 'running', 'Joining the home network...');
-    await joinHomeNetworkDevice(primaryContainerName, devicePlan.lan);
     const primarySpec = manifest.containers.find((containerSpec) =>
       getContainerName(appId, containerSpec.name, manifest.containers.length) === primaryContainerName);
-    await restartContainerAndWait(primaryContainerName, 120);
-    if (primarySpec?.healthCheck && primarySpec.healthCheck.type !== 'postgres') {
-      const healthy = await waitForHealthCheck(primaryContainerName, primarySpec.healthCheck, primarySpec.port);
-      if (!healthy) throw new Error(`Health check failed for ${primaryContainerName} after it joined the home network`);
-    }
+    await joinHomeNetworkAndWait(primaryContainerName, devicePlan.lan, primarySpec);
     emit(onEvent, step, totalSteps, 'success', 'Joined the home network');
   }
 
@@ -2158,6 +2221,7 @@ async function installAppLocked(
     sourceId: config.sourceId,
     sourceName: config.sourceName,
     sourceRepoUrl: config.sourceRepoUrl,
+    ...(config.autoUpdate === false ? { autoUpdate: false } : {}),
     manifestPath: config.manifestPath,
     manifestRepo: config.manifestRepo,
     manifestBranch: config.manifestBranch,
@@ -2200,7 +2264,9 @@ async function installAppLocked(
     aiConnection,
     usePerAppBridge: !!appBridgeName,
     ...(devicePlan.lanRecord ? { lan: devicePlan.lanRecord } : {}),
+    ...reach.record,
     ...(devicePlan.usb.length ? { usbDevices: devicePlan.usb } : {}),
+    ...(gpuRecord ? { gpu: { ...gpuRecord, ...(gpuSetupFailed ? { setupPending: true as const } : {}) } } : {}),
     ...(portPlan.ports.length ? { ports: portPlan.ports } : {}),
     ...(manifest.noWebAddress ? { noWebAddress: true as const } : {}),
   };
@@ -2256,14 +2322,16 @@ async function installAppLocked(
     throw err;
   }
 
-  // Post-install: disable NAT on the app bridge if the app doesn't need internet/LAN.
+  // Post-install: disable NAT on the app bridge if the app may reach neither the internet nor the home network.
   // NAT was enabled during install so containers could pull packages/images.
-  // User's explicit choice (config.allowInternet) overrides manifest default.
   // internet.proxy scopes are handled through the UI gateway, not bridge NAT.
   try {
-    const grantInternet = config.allowInternet ?? wantsInternet;
-    if (appBridgeName && !grantInternet) {
+    if (appBridgeName && !reach.nat) {
       await setAppNetworkNAT(appId, false);
+    }
+    // The home network without the internet: the internet rejects, now that setup no longer downloads.
+    if (finalEgress && reach.internetClosedAfterInstall) {
+      await applyAppEgressAcl(appId, containerNames, finalEgress);
     }
 
     await markAppNetworkActive(appId);
@@ -2303,6 +2371,9 @@ async function installAppLocked(
     );
     const { isAppRegisteredWithUI } = await import('./reconciler');
     if (!await isAppRegisteredWithUI(appId)) throw new Error('Dashboard registration did not read back after commit');
+    // The app is installed again: a restore that had left it removed is over (`app.<id>.restore-failed`).
+    await import('@/lib/health/issues').then(({ resolveIssue }) => resolveIssue(`app.${appId}.restore-failed`))
+      .catch((error) => logOperationFailure(`Resolving the failed restore of ${appId}`, error));
     if (restoreOptions?.deferServiceCredentialReadiness) {
       finalMetadata.serviceCredentialDesiredState = finalMetadata.desiredState;
       await saveInstallMetadata(finalMetadata);

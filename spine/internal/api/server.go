@@ -20,6 +20,7 @@ import (
 	"github.com/youeye-platform/YouEye/releasecache"
 	"github.com/youeye-platform/YouEye/spine/internal/appexec"
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
+	"github.com/youeye-platform/YouEye/spine/internal/autoupdate"
 	"github.com/youeye-platform/YouEye/spine/internal/backup"
 	"github.com/youeye-platform/YouEye/spine/internal/config"
 	"github.com/youeye-platform/YouEye/spine/internal/consoleaccess"
@@ -53,6 +54,7 @@ type Server struct {
 	consoleAccess           consoleAccessService
 	networkStatus           networkStatusService
 	hostDevices             hostDevicesService
+	leftoverClearer         leftoverClearer
 	dnsCheck                dnsCheckService
 	controlRestart          *controlRestarter
 	supportReportBuild      SupportReportBuilder
@@ -73,23 +75,27 @@ type Server struct {
 	updatesMu    sync.Mutex
 	updatesCache map[string]interface{}
 	releaseIndex releaseIndexCache
-	updatesTime  time.Time
+	releaseNotes releaseNotesCache
+	// releaseNotesPath replaces DefaultReleaseNotesPath in tests.
+	releaseNotesPath string
+	updatesTime      time.Time
 }
 
 func NewServer(version string, cfg *config.Config) *Server {
 	s := &Server{
-		version:       version,
-		socketPath:    cfg.API.SocketPath,
-		mux:           http.NewServeMux(),
-		cfg:           cfg,
-		pamGate:       newPAMGate(cfg),
-		runtimeDetect: appliance.Detect,
-		systemUpdate:  systemupdate.NewDefault(),
-		remoteAccess:  remoteaccess.NewDefault(),
-		consoleAccess: consoleaccess.Default(),
-		networkStatus: networkstatus.NewDefault(),
-		hostDevices:   hostdevices.NewDefault(),
-		dnsCheck:      NewBoxDNSCheck(),
+		version:         version,
+		socketPath:      cfg.API.SocketPath,
+		mux:             http.NewServeMux(),
+		cfg:             cfg,
+		pamGate:         newPAMGate(cfg),
+		runtimeDetect:   appliance.Detect,
+		systemUpdate:    systemupdate.NewDefault(),
+		remoteAccess:    remoteaccess.NewDefault(),
+		consoleAccess:   consoleaccess.Default(),
+		networkStatus:   networkstatus.NewDefault(),
+		hostDevices:     hostdevices.NewDefault(),
+		leftoverClearer: defaultLeftoverClearer,
+		dnsCheck:        NewBoxDNSCheck(),
 	}
 	s.controlRestart = newControlRestarter(cfg.Deployment.Container.Name)
 	s.appExecManager = appexec.NewManager(appexec.CLIRuntime{}, appexec.DefaultStatePath)
@@ -178,6 +184,7 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api/config", s.handleYouEyeConfig)
 	s.mux.HandleFunc("/api/releases/channel", s.handleReleaseChannel)
 	s.mux.HandleFunc("/api/releases/index", s.handleReleaseIndex)
+	s.mux.HandleFunc("/api/releases/notes", s.handleReleaseNotes)
 	s.mux.HandleFunc("/api/spine/status", s.handleSpineStatus)
 	s.mux.HandleFunc("/api/update/status", s.handleUpdateStatus)
 	s.mux.HandleFunc("/api/appliance/core-update/status", s.handleCoreUpdateStatus)
@@ -194,6 +201,8 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api/appliance/usb", s.handleHostUSB)
 	s.mux.HandleFunc("/api/appliance/lan", s.handleHostLAN)
 	s.mux.HandleFunc("/api/appliance/dns-check", s.handleDNSCheck)
+	s.mux.HandleFunc("/api/appliance/incus/leftover-instance-path", s.handleIncusLeftoverPath)
+	s.mux.HandleFunc("/api/appliance/disk", s.handleDiskHealth)
 	s.mux.HandleFunc("/api/backup/run", s.handleBackupRun)
 	s.mux.HandleFunc("/api/backup/status", s.handleBackupStatus)
 	s.mux.HandleFunc("/api/backup/storage-driver", s.handleStorageDriver)
@@ -201,6 +210,7 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api/backup/restore", s.handleBackupRestore)
 	s.mux.HandleFunc("/api/backup/apply-volumes", s.handleBackupApplyVolumes)
 	s.mux.HandleFunc("/api/backup/incus/prepare", s.handleBackupIncusPrepare)
+	s.mux.HandleFunc("/api/backup/shared/restore", s.handleBackupSharedRestore)
 	s.mux.HandleFunc("/api/backup/incus/import-instance", s.handleBackupIncusImportInstance)
 	s.mux.HandleFunc("/api/backup/media", s.handleBackupMedia)
 	s.mux.HandleFunc("/api/backup/media/prepare", s.handleBackupMediaPrepare)
@@ -1278,6 +1288,9 @@ type YouEyeConfig struct {
 	Subdomains     map[string]string `yaml:"subdomains" json:"subdomains"`
 	SetupCompleted bool              `yaml:"setup_completed" json:"setup_completed"`
 	Language       string            `yaml:"language,omitempty" json:"language"`
+	// Timezone is the box's time zone (an IANA name such as Europe/Berlin): the automatic update window is box
+	// time. Empty: none set yet (UTC).
+	Timezone string `yaml:"timezone,omitempty" json:"timezone,omitempty"`
 	// Extra holds arbitrary key-value pairs that the Control Panel needs
 	// to persist (settings it owns). Spine doesn't
 	// interpret these — it just stores and returns them.
@@ -1294,7 +1307,7 @@ type YouEyeConfig struct {
 var structOwnedConfigKeys = map[string]bool{
 	"site_name": true, "domain": true, "subdomains": true,
 	"setup_completed": true, "language": true,
-	"extra": true,
+	"extra": true, "timezone": true,
 }
 
 var youeyeConfigPath = "/var/lib/youeye/config/youeye.yaml"
@@ -1533,6 +1546,25 @@ func (s *Server) handleYouEyeConfig(w http.ResponseWriter, r *http.Request) {
 		if v, ok := patch["language"].(string); ok {
 			existing.Language = v
 		}
+		if raw, present := patch["timezone"]; present {
+			zone, ok := raw.(string)
+			if !ok {
+				errorResponse(w, "timezone must be a time zone name", http.StatusBadRequest)
+				return
+			}
+			zone = strings.TrimSpace(zone)
+			if _, err := autoupdate.Location(zone); err != nil {
+				errorResponse(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			existing.Timezone = zone
+		}
+		if raw, present := patch["updates"]; present && raw != nil {
+			if err := validateUpdatesBlock(raw); err != nil {
+				errorResponse(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
 
 		// Store unrecognized keys so the Control Panel can persist arbitrary
 		// settings without Spine knowing each field: strings go to Extra
@@ -1541,7 +1573,7 @@ func (s *Server) handleYouEyeConfig(w http.ResponseWriter, r *http.Request) {
 		// block, and an explicit null deletes the foreign key.
 		knownKeys := map[string]bool{
 			"site_name": true, "domain": true, "subdomains": true,
-			"setup_completed": true, "language": true, "extra": true,
+			"setup_completed": true, "language": true, "extra": true, "timezone": true,
 			// Retired release settings: the box's repository and channel live
 			// only in protected State (youeye channel / /api/releases/channel).
 			"release_branch": true, "release_source": true, "repo_url": true, "release_channels": true,
@@ -1614,9 +1646,15 @@ func (s *Server) handleBackupRun(w http.ResponseWriter, r *http.Request) {
 		errorResponse(w, "staging_dir is required", http.StatusBadRequest)
 		return
 	}
-	if cfg.BackupType != "core" && cfg.BackupType != "app" {
-		errorResponse(w, "backup_type must be core or app", http.StatusBadRequest)
+	if cfg.BackupType != "core" && cfg.BackupType != "app" && cfg.BackupType != "shared" {
+		errorResponse(w, "backup_type must be core, app or shared", http.StatusBadRequest)
 		return
+	}
+	if cfg.BackupType == "shared" {
+		if err := backup.ValidateSharedBackup(cfg); err != nil {
+			errorResponse(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 	}
 	if cfg.BackupType == "app" && cfg.AppID == "" {
 		errorResponse(w, "app_id is required for app backups", http.StatusBadRequest)
@@ -1934,6 +1972,28 @@ func (s *Server) handleBackupIncusPrepare(w http.ResponseWriter, r *http.Request
 	result, err := backup.PrepareIncusRecovery(stepRequestContext(r), request)
 	if err != nil {
 		errorResponse(w, fmt.Sprintf("Incus recovery preparation failed: %v", err), http.StatusBadRequest)
+		return
+	}
+	jsonResponse(w, result)
+}
+
+// handleBackupSharedRestore puts a shared folder's copy from a backup in place of the live folder
+// (backup.RestoreSharedFolder). The Control Panel has stopped the apps on it and starts them again.
+func (s *Server) handleBackupSharedRestore(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		errorResponse(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var request backup.SharedFolderRestoreRequest
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 64*1024))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil || request.StagingDir == "" {
+		errorResponse(w, "invalid shared folder restore request", http.StatusBadRequest)
+		return
+	}
+	result, err := backup.RestoreSharedFolder(stepRequestContext(r), request)
+	if err != nil {
+		errorResponse(w, fmt.Sprintf("Shared folder restore failed: %v", err), http.StatusBadRequest)
 		return
 	}
 	jsonResponse(w, result)

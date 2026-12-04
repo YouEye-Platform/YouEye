@@ -5,7 +5,7 @@
  * Market is now a store (browse, read, install, open) and everything that changes an installed app lives in Settings.
  *
  * - AppUpdateSource: which market the app takes its updates from, switching it (with the owner's consent for an app
- *   added by URL), and reading its manifest again from that source.
+ *   added by URL), reading its manifest again from that source, and its "Update automatically" switch.
  * - AppDefaultCredentials: the sign-in an app was installed with, for apps that have one.
  * - AppUninstall: removing the app, keeping or deleting its data.
  */
@@ -16,6 +16,8 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { Copy, Eye, EyeOff, KeyRound, Loader2, RefreshCw, Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Switch } from '@/components/ui/switch';
+import { useAutoUpdateOverview, useAutoUpdateStandingText } from '@/components/market/auto-update-standing';
 import { AppSection, groupClass, rowClass } from '@/components/settings-shell/app-section';
 import { UninstallDialog } from '@/components/market/uninstall-dialog';
 import { UpdateBlockedNote, installBlockedLabel } from '@/components/market/update-blocked';
@@ -168,6 +170,7 @@ export function AppUpdateSource({ appId, updateInfo }: { appId: string; updateIn
             </Button>
           </div>
         </div>
+        <AppAutoUpdateRow appId={appId} />
         {installed.updateBlocked && (
           <div className="px-4 py-3.5"><UpdateBlockedNote blocked={installed.updateBlocked} appId={appId} /></div>
         )}
@@ -223,6 +226,92 @@ export function AppUpdateSource({ appId, updateInfo }: { appId: string; updateIn
         {message && <p role="status" className="px-4 py-3.5 text-sm text-foreground">{message}</p>}
       </div>
     </AppSection>
+  );
+}
+
+/**
+ * The app's "Update automatically" switch (on: it follows the box's automatic app updates; off: only the owner
+ * updates it), and where its waiting update stands with them.
+ */
+function AppAutoUpdateRow({ appId }: { appId: string }) {
+  const t = useInterfaceTranslations('appAutoUpdates');
+  const standingText = useAutoUpdateStandingText();
+  const { overview, reload: reloadOverview } = useAutoUpdateOverview();
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setFailed(false);
+    try {
+      const res = await fetch(`/api/apps/${encodeURIComponent(appId)}/auto-update`, { cache: 'no-store' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || typeof data.autoUpdate !== 'boolean') throw new Error();
+      setEnabled(data.autoUpdate);
+    } catch {
+      setFailed(true);
+    }
+  }, [appId]);
+  useEffect(() => { void load(); }, [load]);
+
+  const save = async (next: boolean) => {
+    if (busy) return;
+    setBusy(true);
+    setNote(null);
+    try {
+      const res = await authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/auto-update`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoUpdate: next }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || typeof data.autoUpdate !== 'boolean') throw new Error(typeof data.error === 'string' ? data.error : '');
+      setEnabled(data.autoUpdate);
+      setNote(data.autoUpdate ? t('turnedOn') : t('turnedOff'));
+      await reloadOverview();
+    } catch (error) {
+      setNote(error instanceof Error && error.message ? error.message : t('saveFailed'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const view = overview?.items.find((item) => item.appId === appId);
+  const boxOff = overview ? !overview.apps : false;
+  const standing = enabled && view ? standingText(view) : null;
+  return (
+    <div className="min-w-0">
+      <label className={`${rowClass} cursor-pointer`}>
+        <span className="min-w-0">
+          <span className="block text-sm font-medium text-foreground">{t('switchLabel')}</span>
+          <span className="block text-[13px] leading-relaxed text-muted-foreground">{boxOff ? t('boxOff') : t('switchHint')}</span>
+        </span>
+        <Switch
+          checked={enabled ?? false}
+          disabled={enabled === null || busy}
+          onCheckedChange={(next) => void save(next)}
+          aria-label={t('switchLabel')}
+        />
+      </label>
+      {(failed || boxOff || standing || note) && (
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-4 pb-3.5">
+          {standing && !boxOff && <p className="min-w-0 flex-1 basis-60 text-[13px] text-foreground [overflow-wrap:anywhere]">{standing}</p>}
+          {note && <p role="status" className="min-w-0 flex-1 basis-60 text-[13px] text-muted-foreground">{note}</p>}
+          {failed && (
+            <>
+              <p className="min-w-0 flex-1 text-[13px] text-muted-foreground">{t('loadFailed')}</p>
+              <Button variant="outline" size="sm" onClick={() => void load()}>{t('retry')}</Button>
+            </>
+          )}
+          {boxOff && (
+            <Button variant="outline" size="sm" asChild>
+              <Link href="/settings/updates">{t('openUpdates')}</Link>
+            </Button>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 

@@ -276,6 +276,34 @@ export async function deployOCIContainer(
     Object.assign(devices, nicDevices);
   }
 
+  // An image VOLUME above a data mount (PostgreSQL 18 declares /var/lib/postgresql, the data is mounted below it)
+  // gets an empty tmpfs device of its own, or Incus's tmpfs for that VOLUME covers the mount. A registry image is read
+  // from its registry; an image already on the box (an app backup's runtime image, on restore) from its Incus metadata,
+  // so a restore needs no registry, and from the registry only when that metadata cannot be read.
+  {
+    const { diskMountPaths, imageVolumeDevicesFor, localImageVolumes } = await import('@/lib/incus/oci-image-volumes');
+    const mountPaths = diskMountPaths(devices);
+    if (remoteImage) {
+      Object.assign(devices, await imageVolumeDevicesFor(manifest.image, mountPaths));
+    } else if (manifest.imageFingerprint) {
+      const fingerprint = manifest.imageFingerprint;
+      let wanted: Record<string, Record<string, string>>;
+      try {
+        wanted = await imageVolumeDevicesFor(fingerprint, mountPaths, localImageVolumes);
+      } catch (localError) {
+        console.warn(`[oci-deployer] ${manifest.containerName}: the local image's metadata could not be read `
+          + `(${(localError as Error).message}); reading ${manifest.image} from its registry`);
+        try {
+          wanted = await imageVolumeDevicesFor(manifest.image, mountPaths);
+        } catch (registryError) {
+          throw new Error(`The image volumes of ${manifest.containerName} could not be read: `
+            + `${(localError as Error).message}; ${(registryError as Error).message}`);
+        }
+      }
+      Object.assign(devices, wanted);
+    }
+  }
+
   if (options?.retainedRuntime) {
     const { copyRetainedRuntime } = await import('@/lib/admission/retained-runtime');
     if (options.retainedRuntime.sourceName !== manifest.containerName) throw new Error('Retained runtime target mismatch');

@@ -231,3 +231,22 @@ test('readers cannot receive a secret while its durable commit is still pending'
   await writing;
   assert.ok(await new AppServiceCredentialStore(directory).runtimeSecret('wiki'));
 });
+
+test('the revoked record a removal leaves holds no secret and is what lets a reinstall publish', async t => {
+  const { checkAppCredentialTransition } = await import('../../shared/app-service-credential');
+  const { directory, store } = await fixture(t);
+  await store.provisionForInstall('hedgedoc');
+  const active = await store.activate('hedgedoc', 1);
+  // The removal revokes and publishes the revocation: the dashboard's verifier now holds this revoked record.
+  const revoked = await store.revoke('hedgedoc', active.revision);
+  const left = JSON.parse(await readFile(path.join(directory, 'hedgedoc', 'credential.json'), 'utf8'));
+  assert.equal(left.secret, null);
+  // A reinstall continues from it, and the dashboard accepts that step.
+  const reinstall = await store.prepareReinstall('hedgedoc', revoked.revision);
+  assert.equal(checkAppCredentialTransition(revoked, reinstall, revoked.revision), 'apply');
+  // Had the removal deleted the record, the reinstall would start over at revision 1, which the dashboard refuses.
+  const other = await mkdtemp(path.join(os.tmpdir(), 'app-credential-fresh-'));
+  t.after(() => rm(other, { recursive: true, force: true }));
+  const fresh = await new AppServiceCredentialStore(other).provisionForInstall('hedgedoc');
+  assert.throws(() => checkAppCredentialTransition(revoked, fresh, fresh.revision - 1), /revision conflict/);
+});

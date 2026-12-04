@@ -49,7 +49,14 @@ type CoreJournal struct {
 	// SpineChanged: the release selects another Spine. Without a host change
 	// it is applied as a trial without reboot (apply-spine); with one, the new
 	// slot boots with it.
-	SpineChanged        bool       `json:"spine_changed,omitempty"`
+	SpineChanged bool `json:"spine_changed,omitempty"`
+	// PostgresMove: the graph has move-postgres after apply-cp (the target
+	// release's Control Panel moves the system database to its newest
+	// PostgreSQL major, or keeps it) and recovery-postgres before
+	// recovery-paired-restore. Set at staging by every Spine that has the step,
+	// for service and host requests; a journal without it keeps the graph it
+	// was staged with. Every later Spine must read it and keep both steps.
+	PostgresMove        bool       `json:"postgres_move,omitempty"`
 	ActivationRequested bool       `json:"activation_requested"`
 	Steps               []CoreStep `json:"steps"`
 	Error               string     `json:"error,omitempty"`
@@ -330,6 +337,14 @@ func (m CoreManager) readCoreJournal(path string) (CoreJournal, error) {
 }
 
 func coreStepNames(restart, spine bool) []string {
+	return coreStepNamesWith(restart, spine, false)
+}
+
+// coreStepNamesWith is the apply graph. postgres puts move-postgres right
+// after apply-cp: the target release's Control Panel, just started and its
+// schema done, moves the system database while every other writer is still
+// held by the checkpoint.
+func coreStepNamesWith(restart, spine, postgres bool) []string {
 	names := []string{"verify-members"}
 	if restart {
 		names = append(names, "stage-host")
@@ -342,7 +357,11 @@ func coreStepNames(restart, spine bool) []string {
 	} else if spine {
 		names = append(names, "apply-spine")
 	}
-	names = append(names, "apply-cp", "apply-ui", "authenticated-health")
+	names = append(names, "apply-cp")
+	if postgres {
+		names = append(names, "move-postgres")
+	}
+	names = append(names, "apply-ui", "authenticated-health")
 	if restart {
 		names = append(names, "commit-host")
 	}
@@ -353,7 +372,7 @@ func coreJournalStepNames(j CoreJournal) []string {
 	if j.NoOp || j.MetadataOnly {
 		return []string{"verify-members", "authenticated-health"}
 	}
-	return coreStepNames(j.RestartRequired, j.SpineChanged)
+	return coreStepNamesWith(j.RestartRequired, j.SpineChanged, j.PostgresMove)
 }
 
 // A promoted assembly may change its release/source/channel identity, but not
@@ -365,6 +384,16 @@ func sameCorePayloads(previous, target releasecache.CoreRelease) bool {
 	return previous.PayloadSHA256() == target.PayloadSHA256()
 }
 
+// CoreRequestMovesPostgres says whether a request from the installed release
+// to target has the move-postgres step: the target's Control Panel then moves
+// the system database to its newest PostgreSQL, or keeps it when that is not
+// due. A request that installs nothing (the same document, or a promotion with
+// the same payloads) has no step. The update check reports it, so the offer
+// says the database moves only when it can.
+func CoreRequestMovesPostgres(installed CoreReceipt, target releasecache.CoreRelease, digest string) bool {
+	return installed.ManifestSHA256 != digest && !sameCorePayloads(installed.Release, target)
+}
+
 func validateCoreSteps(j CoreJournal) error {
 	names := coreJournalStepNames(j)
 	if j.NoOp && (j.ManifestSHA256 != j.Previous.ManifestSHA256 || !reflect.DeepEqual(j.Target, j.Previous.Release) || j.RestartRequired) {
@@ -372,6 +401,9 @@ func validateCoreSteps(j CoreJournal) error {
 	}
 	if j.MetadataOnly && (j.NoOp || j.ManifestSHA256 == j.Previous.ManifestSHA256 || j.RestartRequired || !sameCorePayloads(j.Previous.Release, j.Target)) {
 		return fmt.Errorf("invalid metadata-only core selection")
+	}
+	if j.PostgresMove && (j.NoOp || j.MetadataOnly) {
+		return fmt.Errorf("a core selection that installs nothing cannot move the database")
 	}
 	if len(names) != len(j.Steps) {
 		return fmt.Errorf("core journal step graph changed")
@@ -493,6 +525,7 @@ func (m CoreManager) Prepare(ctx context.Context, requestID string, raw []byte, 
 	}
 	j := CoreJournal{Schema: CoreJournalSchema, RequestID: requestID, ManifestSHA256: digest, Target: target, Previous: previous, Phase: "prepared", NoOp: previous.ManifestSHA256 == digest}
 	j.MetadataOnly = !j.NoOp && sameCorePayloads(previous.Release, target)
+	j.PostgresMove = CoreRequestMovesPostgres(previous, target, digest)
 	// Spine is not a host part: it lives on State per slot and changes without a reboot.
 	if before, ok := previous.Release.Member("spine"); ok {
 		if after, ok := target.Member("spine"); ok {

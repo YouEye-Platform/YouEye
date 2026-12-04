@@ -138,6 +138,9 @@ exact text of an old-shape member and compatibility block.
 4. Prints `release`, `manifest_sha256` and `channel`, plus `"stepping_stone": true`, `channel_head` and
    `head_refused` for a stone, or `"behind": true` and a message when the channel's release is older than the
    installed one (`channel stable offers 0.6.13; this box has 0.6.13-dev.7; waiting for it to catch up`).
+   Spine's `GET` also says `"postgres_move": true` when a request for the release has the `move-postgres` step
+   (it installs something; a promotion of the installed build does not): Settings says the update also moves the
+   system database only then ([The PostgreSQL move](#the-postgresql-move)).
 
 What the box holds comes from the committed receipt: its key (line and sequence) and its version, for messages.
 Only a box with no receipt yet is a fresh install, which considers the channel head alone and ignores its
@@ -203,8 +206,8 @@ name). Since 0.6.13 nothing built carries a build name: Spine's own `version` an
 |---|---|---|
 | no-op | the target is the installed document | `verify-members`, `authenticated-health` |
 | metadata-only | different document, same payload digest (a promotion of the installed build) | `verify-members`, `authenticated-health` |
-| service | Spine, CP or UI changed, no host part | `verify-members`, `checkpoint`, [`apply-spine`], `apply-cp`, `apply-ui`, `authenticated-health` |
-| host | a host part changed | `verify-members`, `stage-host`, `checkpoint`, `activate-host`, `host-health`, `apply-cp`, `apply-ui`, `authenticated-health`, `commit-host` |
+| service | Spine, CP or UI changed, no host part | `verify-members`, `checkpoint`, [`apply-spine`], `apply-cp`, [`move-postgres`], `apply-ui`, `authenticated-health` |
+| host | a host part changed | `verify-members`, `stage-host`, `checkpoint`, `activate-host`, `host-health`, `apply-cp`, [`move-postgres`], `apply-ui`, `authenticated-health`, `commit-host` |
 
 - `stage-host` writes the image to the inactive slot and checks it; nothing restarts yet.
 - `checkpoint` runs only when the owner activates, not at staging time.
@@ -214,6 +217,10 @@ name). Since 0.6.13 nothing built carries a build name: Spine's own `version` an
   known-good default.
 - `apply-cp` and `apply-ui` replace the container payloads from the verified archives and run their schema step
   once; a completed schema receipt is never replayed.
+- `move-postgres` moves the system database to a newer PostgreSQL major when its files are on an older one (see
+  [The PostgreSQL move](#the-postgresql-move)). Every service and host request staged by a Spine from this release
+  on has the step (the journal's `postgres_move`); a journal staged by an earlier Spine has none and keeps its
+  graph, so the first update **to** this release never moves the database, and the next System update does.
 - A metadata-only request installs nothing and downloads nothing. Its `authenticated-health` action first gives
   the Control Panel the promoted document (see [The recorded selection](#the-recorded-selection)) and then runs the
   health checks.
@@ -407,15 +414,118 @@ appends `; installed <role> differs: …` the same way.
   source that is `modified` (extra files are fine) and say so with the counts; `release-source` accepts `verified`
   and `modified`, so a source can always release its hold; `commit` checks the destination strictly.
 
+### The PostgreSQL move
+
+The system database (`youeye-postgres`) runs the PostgreSQL major its files were made by (`PG_VERSION`); the
+Control Panel pins one image per major (`POSTGRES_PINS` in `lib/infrastructure/system-images.ts`) and every path
+that creates or rebuilds the container takes the pin of that major (`postgres-major.ts`). Only `move-postgres`
+moves the files to the newest pin, by dump and restore:
+
+1. Spine starts it once with `POST /api/appliance/core-postgres` (the request ID, CLI token) to the **new**
+   Control Panel, after `apply-cp`, while the checkpoint still holds the platform and the apps on the shared
+   server. Then it only reads `GET /api/appliance/core-postgres?request=<id>` and the record the Control Panel
+   writes before each stage: `/var/lib/youeye/postgres/upgrade/<sha256(request)>/move.json`
+   (`youeye.postgres-move.v1`, snake_case; `spine/internal/systemupdate/core_postgres_move.go`). A step that is
+   observed again (after a power cut, by another coordinator) never starts a second move. A Control Panel without
+   the endpoint (404) cannot move it: the step succeeds as "kept".
+2. The Control Panel checks first and changes nothing when the move is not due or cannot be done: already on the
+   newest major, no image for the files' major, files of an earlier move (any `data-<n>`) still on the disk, an image that cannot
+   be downloaded, PostgreSQL not running, a program still connected, or too little room on Data (twice the
+   databases plus 512 MB), or a database too large for the time a System update gives the move (below). The record
+   ends `kept` with the reason, the step **succeeds** and the update goes on; the next System update tries again.
+   Settings → System → Services shows the reason.
+3. Then it dumps every database and the globals into the request's folder, stops the container, renames `data` to
+   `data-<old major>`, rebuilds `youeye-postgres` on the new image, starts it, restores, analyzes, and compares
+   every table's row count and the extensions with the old database. Any failure is undone the same way (the old
+   files and image back, PostgreSQL started) and the record ends `kept`; only a failed undo ends `failed`, which
+   fails the step and starts the update's recovery.
+4. `moved` records the new pin on the container and keeps `data-<old major>` and the dumps for 14 days; the
+   health monitor's six-hour pass removes them after that (`postgres-cleanup.ts`), never while a move or a
+   System update is open. A record whose old major a later move moved from again (after a way back by hand) has
+   only its dumps removed: `data-<old major>` is then the later move's way back.
+
+**Time.** Each step runs in an action process that systemd stops after 2 hours (`RuntimeMaxSec`,
+`core_runner.go`). So Spine waits 110 minutes for the move and then fails the step ("did not end within 110
+minutes"); the Control Panel stays inside that: it keeps a database it expects to need more than 80 minutes for
+(5 minutes plus 4 MB a second over the databases' size, `postgresMoveEstimateMs`), before it changes anything, and
+undoes a move that is not done 100 minutes after it began (`kept`, "the move was not done 100 minutes after it
+began"). A large database therefore stays on its major and never rolls an update back; the docs for the owner say
+so ([troubleshooting.md](troubleshooting.md#the-system-database-did-not-move-to-the-newer-postgresql)).
+
+A Control Panel that stops in the middle leaves the record `started` with nothing behind it: Spine fails the step
+(`interrupted at <stage>`). The recovery graph then has `recovery-postgres` before `recovery-paired-restore`. Its
+fence accepts a stopped `youeye-postgres` in this request when the record shows the move got past its checks (the
+move stops it between its stop and its start, and a failed undo may leave it stopped; no SQL writer can be open
+then) and checks every other container as before. `recovery-postgres` stops the container, puts
+`data-<old major>` back, rebuilds on the old image's fingerprint (still in the local image store: the move
+downloaded the new image and never removed the old one), puts the recorded config and devices back, starts
+PostgreSQL, checks `PG_VERSION` and readiness, and marks the record `rolled-back`; a record that changed nothing is
+only closed. Inside one run each of its actions checks what is already done, so the step can be started again by
+the watchdog or `resume` when its action process never got to run (`retryable`). A `recovery-postgres` that ended
+failed or unknown is not run again, as for every recovery step: the request stays in `needs-recovery`, and a person
+puts PostgreSQL back by hand ([troubleshooting.md](troubleshooting.md#going-back-to-the-previous-postgresql-by-hand)).
+The databases are then restored from the checkpoint's archives on the old major, as before.
+
+After a move commits, the old image is no longer used and the image prune removes it within a day; a way back after
+that downloads it again (the record keeps its digest-pinned reference in `from.image`).
+
+While a move is open the Control Panel answers database work with "the database is moving" and refuses to
+rebuild `youeye-postgres` (Settings' image update included). A backup records the major its dumps came from
+(`postgres_major` in the source identity); a box on an older major refuses to restore it until it has moved.
+
 ### Checkpoint and recovery
 
 The checkpoint lets a failed update return to the previous release:
 
 1. **Fence:** settle running native actions, close ingress, hold autostart.
-2. **Quiesce:** record each container's power state, stop the owned platform and app containers. PostgreSQL keeps
-   running for the database capture.
+2. **Quiesce:** record each container's power state and stop the writers of what the checkpoint captures. Which
+   containers stop depends on the update:
+   - **An update with no host part** (Control Panel, UI and/or Spine) stops the Control Panel, the UI, Pointer,
+     the apps with a database in the shared PostgreSQL and the apps with `exec:` sidecars. It leaves Caddy, Pi-hole
+     and every other app running: their containers are marked `kept` in the checkpoint record and get no hold, no
+     autostart change and no stop. The checkpoint captures and restores only platform state (the `youeye-control`
+     and `youeye-ui` roots, the platform files, the databases `youeye`, `youeye_ui` and `pointer`), and a kept
+     container writes none of it. Apps with a shared database stay fenced because the rollback's security
+     fingerprint covers the roles and databases of the whole cluster: a change such an app made to its own role or
+     database during the update would refuse the rollback. An app whose `install.json` has no `databaseMode` (older
+     installs) is fenced too. So is an app with `exec:` sidecars: Spine runs its commands as Incus operations
+     ([architecture.md](architecture.md#app-doorways)), and the checkpoint, health and release steps wait for every
+     Incus operation to settle. Caddy and Pi-hole keep running because the apps resolve names through Pi-hole (and
+     many households use the box as their LAN DNS).
+   - **A host update** (it reboots) stops every owned container except PostgreSQL, as before.
+
+   PostgreSQL keeps running for the database capture. A kept app may stop by itself; the checkpoint leaves it
+   stopped and never starts it. For a kept container the checkpoint checks only that it is the same instance and
+   carries no hold, whatever its power state (a container caught stopping, or in error, never fails the update). After a power cut in the middle of an update, kept containers come back by their
+   own autostart and the checkpoint accepts them running; Pi-hole, which has no autostart (Spine starts it at
+   boot), comes back when Spine's start-up check runs once the update ends (it retries at least every minute while
+   the update holds the platform or its lifecycle lock is busy).
+
+   **What a running app sees while the Control Panel is down:** YouEye ID sign-in, token refresh and the YouEye gate
+   (Caddy's `forward_auth` to the Control Panel) fail, and so do its calls to the UI's app API and to Pointer. Web access
+   over the LAN through Caddy (ports 80 and 443) is held by the ingress gate as before. An app's own LAN address,
+   its own host ports, outgoing traffic, DNS and app-to-app traffic keep working.
+
+   **The first update to a release with `kept`** still stops every app: the installed Spine takes that checkpoint,
+   and an earlier Spine fences every container. A record without `kept` (written by an earlier Spine) means every
+   container is fenced, in every Spine that reads it ([development.md](development.md#compatibility-rules-for-later-changes)).
 3. **Capture:** root snapshots of `youeye-control` and `youeye-ui`, ZFS snapshots of the datasets that hold platform
    files, and logical PostgreSQL archives on Data. Capacity is checked first.
+
+**Closed SQL writers.** Before it reads the databases, the checkpoint checks that no session is left on the platform
+databases (`youeye`, `youeye_ui`, `pointer`); the recovery fence and an abort make the same check. PostgreSQL's
+autovacuum workers do not count: they change no row a logical archive keeps, and right after a boot PostgreSQL runs
+them on its own. Every other session counts (a client of any container, a replication sender, an extension's
+background worker). A session that was running a statement when its container stopped ends only when PostgreSQL
+notices its client is gone, after the statement; right after a boot, when the apps are busy starting and the disk is
+cold, that can take a few seconds. So the check asks again every 2 s for up to 60 s
+(`requireClosedDatabaseWriters`, `core_checkpoint_postgres.go`). It passes only when PostgreSQL answers with zero
+sessions. If sessions are still there after the wait, the step fails with "platform database writers are not closed"
+and the system journal says how many sessions were left and of what kind (kind, application name, role, database,
+state; never addresses or SQL), as a warning, so a support report keeps it with the week's warnings; e.g.
+`journalctl -b | grep "platform database"`. Before
+0.6.22 the check asked once, with no wait, and counted autovacuum workers too: an update started in the first minute
+after a boot could fail there and roll back, and the same update started again later went through.
 
 The preflight only reads. It walks the installed trees in record mode, so it refuses only when a container's tree
 cannot be reached, never because of what the tree holds.
@@ -495,6 +605,29 @@ continuation receipts and payload indexes. Earlier Spines never removed any of i
 - A snapshot is deleted only when it carries the request's own mark (`user.youeye.core-request` on the Incus
   snapshot, `org.youeye:core-request` on the ZFS snapshot). One that does not, or that cannot be deleted, is left
   with its record and tried again the next time (`left` in the answer).
+- **What host and Spine updates leave** (since 0.6.22), removed in the run's last hold, under the same conditions:
+  - **System update folders** on Data (`/var/lib/youeye/system-update/update-<24 hex>/`, about 590 MB each: the
+    root image and both UKIs a host update downloaded). Only the folder of the host journal's own transaction
+    (State `system-update/journal.json`) can be read again, so every other one goes. The journal's own folder is
+    kept whole while it is failed or rolled back (a retry of the same update reuses its downloads); once it is
+    `healthy` its downloads go and `system-update-manifest.json` and `core-release.json` stay (a few KB). This runs
+    only with the host updater's own lock (taken without waiting; busy means "left") and only while its journal is
+    `healthy`, `failed` or `rolled-back`: during a host update nothing is touched. No journal, or one that cannot be
+    read: nothing removed. `incoming/` and any name that is not `update-<24 hex>` stay.
+  - **Boot backups** on State (`/var/lib/youeye-state/system-update/boot/<a|b>/<image version>/`, a UKI and its
+    manifest, about 70 MB each). Kept: for each slot, the versions `appliance-state.json` names for it (current,
+    previous and candidate), which is exactly what Recovery reads to rebuild the boot entries (`select_slot_asset` in
+    `youeye-recovery`) and what `Activate` checks. Every other version folder goes. An appliance state that cannot
+    be read removes nothing; links and names that do not look like a version stay.
+  - **Spine binaries** on State (`/var/lib/youeye-state/spine/<sha256>/`, about 15 MB each). Kept: every digest
+    `selection.json` holds (both slots; current, previous and trial; entries this Spine cannot read included), the
+    Spines running now (the command's own and the API service's) and a payload written within the last hour (`youeye
+    spine adopt` stages before it selects, outside the coordinator lock; staging an existing payload again marks it
+    fresh). Every other payload goes, so a box keeps two to four. A missing selection record removes nothing; an
+    unreadable one removes nothing and is "left".
+  - The answer of `youeye update core prune` (and the log line) counts them: `system_update_folders` (folders removed
+    or emptied of their downloads), `boot_backups` (version folders) and `spine_binaries` (payloads). New fields
+    only; older readers ignore them.
 
 Rules that hold throughout:
 
@@ -689,11 +822,62 @@ one line of printable text of at most 600 characters, with absolute paths (words
 Other steps' evidence is not shown. Once recovery owns the request, `transaction.stopped_step`
 (`{ name, state, evidence? }`) names the apply step that stopped the update: the first one that `failed` or was left
 `started` (uncertain), with its reason as above. So a rolled-back update still says which step stopped it and why.
+The nightly job records the same step and reason for its own attempts (`api.CoreStoppedStep`). Since 0.6.22
+`transaction.from_version` names the release the request started from.
 
 The update panel (Settings → System, `core-system-update.tsx`) shows the reason next to an uncertain step and below
 a failed one. After a request ended `rolled-back`, or `cancelled` with a failed step, it shows a notice that the
 installed release is unchanged, with the step that stopped the update and its reason (`stopped_step`, else the
 failed step).
+
+## Automatic updates
+
+From this release a box installs System updates by itself at night (on by default, for new boxes and for boxes
+that update to it). Spine's nightly job (`spine/internal/cmd/system_auto_update.go`, started by `api serve`) looks
+once a minute and acts only inside the box's **update window**, read in the box's **time zone**:
+
+- **Settings** (`youeye.yaml`, every key optional, `spine/internal/autoupdate`): a top-level `timezone` (an IANA
+  name; absent or unknown means UTC, with a log line) and a block
+  `updates: { system, apps, window: { start: "HH:MM", end: "HH:MM" }, notice_shown }`. Absent `system`/`apps` means
+  on; an absent or unusable window means 03:00–05:00. A window may cross midnight (23:00–01:00). It keeps its clock
+  times across a daylight-saving change, so that night it is an hour shorter or longer; a time the clocks skip
+  moves later by the skipped length (02:30 is 03:30), east and west of UTC. Spine embeds `time/tzdata`, so the
+  image needs no zone files. `PATCH /api/config` refuses an unknown zone or a block it can't use (unknown keys, a
+  window of two equal times). Older Spines keep both keys untouched.
+- **What it does**, with `updates.system` on and setup completed: the same `Check` and `Submit` as the owner's
+  buttons, under a request id starting with `auto-`. It checks at most every 30 minutes; when the channel offers a
+  release (stepping stones included, never a downgrade) it `stage`s it. Service parts (Spine, Control Panel,
+  dashboard) finish there, without a restart. For a release with an image part the coordinator waits at
+  `awaiting-restart`; the job `activate`s it only while at least 30 minutes of the window are left, and does not
+  stage such a release at all with less left (`window-short`). A staged release that missed the margin waits for the
+  next night. The checkpoint, the counted trial boot and the automatic rollback are the update's own.
+- **What it skips:** it never starts beside an unfinished request it did not start (an owner's update, including one waiting for
+  its restart), while the System lifecycle barrier is not quiet (setup or restore, container maintenance, an
+  unsettled app update, a backup status other than idle or completed), or while the backup operation lock is held. It
+  goes on in the same window once that work ends.
+- **Back-off:** a target whose automatic update failed or rolled back, that the owner cancelled, or whose update
+  by hand rolled back (seen as the current request when the job looks), is not tried again by the job (`failed[]`);
+  a newer release is. These end with nothing changed and are tried again in the next window (the one after the
+  night the attempt started in, `deferred_night`): an admission of the checkpoint or of `verify-members` that
+  ended before any launch (the job cancels the request, asking again on every tick until Spine has ended it), and a
+  checkpoint preflight refusal (Spine cancels it itself; the attempt is recorded `failed` with the preflight's
+  reason, which is usually free space). A preparation step (`verify-members`, `stage-host`: download and checks,
+  nothing on the box changed yet) that failed, or that was left `started` with an unknown outcome (the phase
+  `needs-recovery`), is cancelled the same way (`failed`, its evidence as the reason) and tried again the next
+  night: a lost connection or a full download directory is not a reason to skip a release. Such attempts carry
+  `retry: true` and stay out of `failed[]`. The owner can still install any of them by hand. A request of the job's own that is
+  missing from the record (a lost or unreadable file) is followed again from journal.json.
+- **Record:** `/var/lib/youeye/state/updates/system-auto.json` (`youeye.system-auto.v1`, 0644, written only on a
+  change): the job's `current` request, the last 30 finished `attempts` (request, from and target versions,
+  the night it started in, times, phase and step reached, `result`: installed, rolled-back, failed, cancelled, deferred, unknown, a
+  reason, and `retry` when the same release is tried again the next night), `failed[]`, `last_check` and `held` (why the latest window did nothing: `owner-request`,
+  `owner-request-awaiting-restart`, `busy`, `backup`, `setup`, `failed-before`, `window-short`, `check-failed`,
+  `start-failed`, `admission`, `waiting-restart`, with the night it is for).
+
+The Control Panel turns the record into the update history, notices and Health issues
+([control-panel.md](control-panel.md#automatic-updates)); `youeye updates` shows and changes the settings
+([spine.md](spine.md#automatic-updates)). A box rolled back to an older release has no job and updates by hand as
+before; the settings stay in youeye.yaml for when it comes back.
 
 ## Read-only observation
 

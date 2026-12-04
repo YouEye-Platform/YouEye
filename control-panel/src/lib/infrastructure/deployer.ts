@@ -53,6 +53,7 @@ function warnClientAddresses(error: unknown): void {
 import { execShell, incusUploadFile, incusDownloadFile } from '../incus/server';
 import { applyResourcePolicy } from './resource-policy';
 import { recordSystemContainerImage } from './system-images';
+import { postgresPinForData } from './postgres-major';
 import { repairControlPanelProxy, repairUIEgressAcl } from './security-posture';
 import { sanitizeDeploymentDetail } from './deployment-safety';
 import { getCoreProvenance, recordCoreProvenance } from '@/lib/updates/provenance';
@@ -383,9 +384,11 @@ async function _deployInfrastructureInner(
   emit(onEvent, 1, 'running', 'Deploying PostgreSQL database...');
   try {
     const pgPassword = await getOrCreateSecret('postgres', '.pg_password', () => generatePassword(32));
-    const manifest = postgresManifest(pgPassword);
+    // The image of the major the files were made by (the newest for empty data): never initdb or start on another.
+    const pin = await postgresPinForData();
+    const manifest = postgresManifest(pgPassword, pin.image);
     await deployOCIContainer(manifest, '');
-    await recordSystemContainerImage('postgresql');
+    await recordSystemContainerImage('postgresql', pin);
     await applyResourcePolicy('youeye-postgres', 'critical');
     await reconcilePostgresCredential(pgPassword);
 
@@ -580,9 +583,10 @@ export async function reconcileInfrastructure(
     remit(2, 'running', 'Deploying missing PostgreSQL database...');
     try {
       const pgPassword = await getOrCreateSecret('postgres', '.pg_password', () => generatePassword(32));
-      const manifest = postgresManifest(pgPassword);
+      const pin = await postgresPinForData();
+      const manifest = postgresManifest(pgPassword, pin.image);
       await deployOCIContainer(manifest, '');
-      await recordSystemContainerImage('postgresql');
+      await recordSystemContainerImage('postgresql', pin);
       await applyResourcePolicy('youeye-postgres', 'critical');
       await reconcilePostgresCredential(pgPassword);
       const healthy = await waitForPostgres(pgPassword);
@@ -603,10 +607,12 @@ export async function reconcileInfrastructure(
         'PostgreSQL',
         (stage) => waitForPostgres(pgPassword, 'youeye-postgres', stage === 'initial' ? 10_000 : 60_000),
         async () => {
-          const manifest = postgresManifest(pgPassword);
+          // Refused (and nothing recreated) while a move is open or for files of a major this release can't run.
+          const pin = await postgresPinForData();
+          const manifest = postgresManifest(pgPassword, pin.image);
           remit(2, 'running', 'PostgreSQL exists but is unhealthy; recreating its container around persistent data...');
           await deployOCIContainer(manifest, '');
-          await recordSystemContainerImage('postgresql');
+          await recordSystemContainerImage('postgresql', pin);
           await applyResourcePolicy('youeye-postgres', 'critical');
           await reconcilePostgresCredential(pgPassword);
         },

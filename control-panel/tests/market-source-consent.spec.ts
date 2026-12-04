@@ -15,7 +15,7 @@ import * as routing from '../src/lib/market/update-routing';
 import * as urlApp from '../src/lib/market/url-app';
 import * as version from '../src/lib/version';
 import { OFFICIAL_MARKET_ADDRESSES } from '../src/lib/market/source';
-import { appFixture } from './fixtures/app-format';
+import { appFixture, appYAML } from './fixtures/app-format';
 import { buildFixtureMarket } from './fixtures/market';
 import { load, marketWorld, root, withMarketState } from './fixtures/market-world';
 import { freeLifecycle } from './fixtures/free-lifecycle';
@@ -72,8 +72,8 @@ const market = (demo: string, bundle = true) => buildFixtureMarket({
 const marketSites = () => ({ [OFFICIAL]: market('1.0.0', false), [LEGACY]: market('3.0.0'), [TRUSTED]: market('2.0.0'), [FOREIGN]: market('4.0.0') });
 
 /** The real store and catalog reader over those markets and the given source module. */
-function worldOf(sources: Record<string, any>, now?: () => number) {
-  return marketWorld(marketSites(), { sources, boxVersion: '99.0.0', now });
+function worldOf(sources: Record<string, any>, now?: () => number, boxVersion = '99.0.0') {
+  return marketWorld(marketSites(), { sources, boxVersion, now });
 }
 const catalogModule = (sources: Record<string, any>) => worldOf(sources).catalog;
 
@@ -434,7 +434,7 @@ test('the source switch saves inside the app lock over the record it reads there
  * App "demo" 1.0.0 installed from `installedFrom` under source id `sourceId`, with the real source list, store,
  * catalog, update check, updater, source routes and source switch route over it.
  */
-function addressScenario(directory: string, installedFrom: { sourceId: string; sourceName: string; address: string } = { sourceId: 'custom-1', sourceName: 'Friend', address: TRUSTED }) {
+function addressScenario(directory: string, installedFrom: { sourceId: string; sourceName: string; address: string } = { sourceId: 'custom-1', sourceName: 'Friend', address: TRUSTED }, boxVersion?: string) {
   mkdirSync(path.join(directory, 'state'), { recursive: true, mode: 0o700 });
   let metadata: Record<string, any> = { appId: 'demo', integration: 'basic', itemKind: 'app', lifecycleState: 'active',
     sourceId: installedFrom.sourceId, sourceName: installedFrom.sourceName, catalogKey: `${installedFrom.sourceId}:app:demo`, sourceRepoUrl: installedFrom.address,
@@ -451,7 +451,7 @@ function addressScenario(directory: string, installedFrom: { sourceId: string; s
   // The box's clock starts an hour ago and moves a minute with every "check for updates" (which itself uses the wall
   // clock): each check is an explicit one, later than the last attempt.
   let clock = Date.now() - 3_600_000;
-  const world = worldOf(sources, () => clock);
+  const world = worldOf(sources, () => clock, boxVersion);
   const catalog = world.catalog;
   apps = load('src/lib/market/installed-apps.ts', {
     '@/lib/storage/json-store': {
@@ -701,6 +701,24 @@ test('an update that needs a newer YouEye is not offered and says why', withDire
   assert.equal(result.success, false);
   assert.equal(result.errorCode, 'requires-newer-youeye');
   assert.equal(result.newVersion, '9.0.0');
+}));
+
+test('an update whose manifest a later build of the box\'s line reads is not offered and says why', withDirectory(async (directory) => {
+  seedFriend(directory);
+  const scenario = addressScenario(directory, undefined, '99.0.0-dev.4');
+  await scenario.install({ catalogVersion: '1.5.0', updateAvailable: true });
+  // This box runs a pre-release of 99.0.0; the market's new version asks for the same line and has a field this build
+  // does not know.
+  scenario.world.sites[TRUSTED] = buildFixtureMarket({ sequence: 1795000900, apps: [{ id: 'demo', version: '9.0.0',
+    entry: { requires: { youeye: '>=99.0.0' } },
+    manifest: appYAML({ id: 'demo', name: 'demo', version: '9.0.0', requires: { youeye: '>=99.0.0' }, hologram: { projector: true } }) }] }).files;
+  const checked = await scenario.check();
+  assert.equal(checked.updateAvailable, false);
+  assert.equal(checked.updateBlocked.code, 'requires-newer-youeye');
+  assert.equal(checked.updateBlocked.message, 'This app needs a newer build of YouEye 99.0.0 than this box runs (99.0.0-dev.4).');
+  const result = await scenario.update();
+  assert.equal(result.success, false);
+  assert.equal(result.errorCode, 'requires-newer-youeye');
 }));
 
 test('the update API answers source-changed with 403 and the refusal\'s own message', async () => {

@@ -408,6 +408,28 @@ export function reconcileCompletedInstallOperation(appId: string): boolean {
   return true;
 }
 
+/**
+ * Forget the finished install operation of an app that was just removed with its data (nothing of the app is left
+ * to diagnose). A running install's record (one that started tracking while the removal waited for the app's lock)
+ * is never touched. Synchronous from read to unlink, so no tracking call of this process can come in between.
+ */
+export function forgetInstallOperation(appId: string): boolean {
+  assertAppId(appId);
+  const active = activeInstalls.get(appId);
+  if (active && !active.done) return false;
+  const file = operationPath(appId);
+  if (!existsSync(file)) {
+    activeInstalls.delete(appId);
+    return false;
+  }
+  const persisted = readPersisted(appId);
+  if (persisted && !persisted.done) return false;
+  unlinkSync(file);
+  fsyncDirectory();
+  activeInstalls.delete(appId);
+  return true;
+}
+
 /** A failed install's record is the evidence a diagnostics report names its cause by: kept 14 days, at most 50. */
 export const FAILED_INSTALL_OPERATION_KEEP_MS = 14 * 24 * 60 * 60_000;
 export const FAILED_INSTALL_OPERATIONS_MAX = 50;

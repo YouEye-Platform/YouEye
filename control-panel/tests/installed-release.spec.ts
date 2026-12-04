@@ -23,7 +23,9 @@ test('the details line is the release version and the short git tree', () => {
 
 test('what the box reports outside uses the installed release, never version.json or Spine\'s baked version', () => {
   // The Names broker heartbeat, the app platform context (requires.youeye, Market messages, app environment).
-  assert.match(read('src/lib/youeye-names/maintenance.ts'), /youeyeVersion: \(await installedRelease\(\)\)\?\.version/);
+  const maintenance = read('src/lib/youeye-names/maintenance.ts');
+  assert.match(maintenance, /version: async \(\) => \(await installedRelease\(\)\)\?\.version/);
+  assert.match(maintenance, /youeyeVersion: await io\.version\(\)/);
   const platform = read('src/lib/market/platform-env.ts');
   assert.match(platform, /await installedRelease\(\)/);
   assert.doesNotMatch(platform, /spineClient\.version\(\)/);

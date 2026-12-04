@@ -29,6 +29,9 @@ func activatePairedRecoveryFixture(t *testing.T, p NativeCoreCheckpoint, j CoreJ
 			step.State = "succeeded"
 			step.Evidence = "fixture fenced writers"
 		}
+		if name == "recovery-postgres" {
+			step.State, step.Evidence = "succeeded", "fixture: no PostgreSQL move was recorded"
+		}
 		if name == "recovery-paired-restore" {
 			step.State = "started"
 		}

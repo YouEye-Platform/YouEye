@@ -22,6 +22,11 @@ Spine is the host agent and the `youeye` CLI. An appliance has two kinds of Spin
   describe, because an older Spine that replaces an entry keeps keys it does not know, and they are dropped unless
   it equals the entry's `sha256`.
 
+  Payloads the record no longer names are removed by the System update pruning (since 0.6.22;
+  `spineselect.PruneUnselected`): it keeps every digest the record holds (entries it cannot read included), the
+  Spines running now and a payload written within the last hour, so a box keeps two to four Spine binaries
+  ([core-release-contract.md](core-release-contract.md#checkpoint-and-recovery), "Old checkpoints").
+
 ## Launching
 
 `cmd/youeye/main.go` calls `spineselect.MaybeDelegate` before anything else. The seed runs these commands itself:
@@ -75,24 +80,29 @@ the start of its sha256. `youeye channel get` prints only the repository and cha
 
 Other commands people use on a box: `youeye status`, `youeye doctor`, `youeye logs [control|ui|<app>]`,
 `youeye support report` (the diagnostics report, [diagnostics.md](diagnostics.md)),
-`youeye network refresh|dns-check` (`dns-check`: does the home network's DNS answer the box's name,
-[youeye-names.md](youeye-names.md#routers-that-block-private-answers)), `youeye channel get|set`, `youeye update core …` (see [core-release-contract.md](core-release-contract.md)),
+`youeye updates …` (automatic updates, [below](#automatic-updates)), `youeye network refresh|dns-check` (`dns-check`: does the home network's DNS answer the box's name,
+[youeye-names.md](youeye-names.md#routers-that-block-private-answers)), `youeye tls status|fallback on|off` (the
+certificate, and where a YouEye Names name stands; the box certificate for it,
+[youeye-names.md](youeye-names.md#the-box-certificate)), `youeye channel get|set`, `youeye update core …` (see [core-release-contract.md](core-release-contract.md)),
 `youeye appliance health|ssh-key`, `youeye app …` (for example `app install <id> [--source <id>]`,
-`app update <id> [--allow-setup] [--set name=value]`, `app inputs <id> [--set name=value]` (the values an app asked
+`app update <id> [--allow-setup] [--set name=value]`, `app auto-update <id> [on|off]` (whether the nightly job updates the app,
+[market.md](market.md#automatic-app-updates)), `app inputs <id> [--set name=value]` (the values an app asked
 for at install; `name=-` types one without echo, [app-manifest.md](app-manifest.md#values-the-owner-types-inputs)),
 `app usb [<id>]`: the box's USB devices and whether it can put apps on the home
 network, or what an app was given; see [market.md](market.md) and
-[app-manifest.md](app-manifest.md#the-home-network-and-usb-devices); `app ports <id> [--open <name>[=<port>]]
+[app-manifest.md](app-manifest.md#the-home-network-and-usb-devices); `youeye gpu` and `app gpu <id> [on|off]`: the
+box's GPU and whether an app uses it, [market.md](market.md#the-gpu); `app ports <id> [--open <name>[=<port>]]
 [--close <name>] [--add <container>:<tcp|udp|both>:<app port>=<box port>]` and `app install <id> --port
 <name>=<number>|closed`: an app's ports on the box,
 [app-manifest.md](app-manifest.md#ports-on-the-box-and-apps-with-no-web-page)), `youeye market list|add|remove|accept|refresh|search|info|official-lane`
 (markets by address, [market.md](market.md#markets-and-consent); `youeye market source …` and `repo …` no longer
-exist) and `youeye backup …`. `youeye --help` lists all of them;
+exist), `youeye shared-folders [delete <name> [--yes]]` (the household's shared folders, and deleting one no app
+uses; [market.md](market.md#shared-folders)) and `youeye backup …`. `youeye --help` lists all of them;
 [troubleshooting.md](troubleshooting.md) shows them in use.
 
 The commands that talk to the Control Panel (`spine/internal/controlapi`) give an ordinary request 2 minutes. A
 request the Control Panel answers only when its work is done gets 30 minutes: `youeye orphans clean`,
-`app remove`, `app start|stop|restart` and `app recover`. Streamed operations (install, update, backup, restore)
+`shared-folders delete`, `app remove`, `app start|stop|restart`, `app recover` and `app gpu <id> on|off`. Streamed operations (install, update, backup, restore)
 bound only the wait for the first answer. When the bound passes, the command says the operation may still be
 running, not that the Control Panel is unreachable.
 
@@ -109,11 +119,13 @@ groups are:
 | `/api/health`, `/api/version`, `/api/status`, `/api/metrics`, `/api/spine/status` | status |
 | `/api/config` | the platform config (`/var/lib/youeye/config/youeye.yaml`) |
 | `/api/postgres/credentials`, `/api/pihole/credentials`, `/api/control/sso`, `/api/ui/sso` | credentials the Control Panel needs |
-| `/api/releases/index`, `/api/releases/channel` | the box's channel index (for native apps and Pointer) and its channel (the official Market's lane is not taken from it: every box reads `main`, and `dev` only by the owner's choice, `youeye market official-lane dev`; [market.md](market.md)) |
+| `/api/releases/index`, `/api/releases/channel`, `/api/releases/notes` | the box's channel index (for native apps and Pointer), its release notes ([release-notes.md](release-notes.md)) and its channel (the official Market's lane is not taken from it: every box reads `main`, and `dev` only by the owner's choice, `youeye market official-lane dev`; [market.md](market.md)) |
 | `/api/appliance/core-update/{status,check,stage,activate,resume,recover,cancel}` | System updates |
 | `/api/appliance/remote-access/keys`, `/api/console…` (console access), `/api/appliance/network` | host access and network |
 | `/api/appliance/dns-check` (GET) | whether the home network's DNS servers answer the box's name, compared with a public answer ([youeye-names.md](youeye-names.md#routers-that-block-private-answers)) |
+| `/api/appliance/incus/leftover-instance-path` (POST `{pool, name}`; sealed appliances only, elsewhere 409 `appliance_required`) | an app update's rollback clears what a failed rebuild left mounted at `/var/lib/incus/storage-pools/<pool>/containers/<name>` once Incus has no instance of that name: every mount there of a dataset of that pool's own ZFS pool is unmounted (plain unmounts), then the empty directory is removed (`{state: "absent" \| "removed", path, unmounted}`). Another file system or a mount inside is refused before anything is unmounted, and files left after the unmounts are left as they are: 409 `leftover_refused` with the reason (which says what was done) ([app-update-transactions.md](app-update-transactions.md#how-the-provider-runs-an-update)) |
 | `/api/appliance/usb`, `/api/appliance/lan` (GET) | the host's USB devices and serial ports; the wired interface apps join the home network on |
+| `/api/appliance/disk` (GET) | the pool's and the disks' health ([Disk care](#disk-care-api-service)); 503 `not_read_yet` before the first read, no such route (404) on a Spine older than it |
 | `/api/backup/*` | backups and restore |
 | `/api/support/report`, `/api/support/report/<id>` | the diagnostics report ([diagnostics.md](diagnostics.md)) |
 | `/api/app-exec`, `/api/app-exec/<app>` (`GET`, `PUT`, `DELETE`) | the apps' Docker API stand-ins for manifest `exec:` ([architecture.md](architecture.md#app-doorways)) |
@@ -179,10 +191,13 @@ nothing is left `creating`, no half set lists as a recovery point and nothing go
 lock is released; a scheduled backup records the reason (`lastError`), no `last_run`, and is tried again 30 minutes
 later, or 30 s after the Control Panel restarts (`lib/backup/scheduler.ts`;
 `control-panel/tests/backup-set-refused-archive.spec.ts`). The Control Panel waits 150 s for the start of a backup
-archive (`ARCHIVE_STEP_TIMEOUT_MS`; the archive is then made in the background and polled). Six steps are
+archive (`ARCHIVE_STEP_TIMEOUT_MS`; the archive is then made in the background and polled). Seven steps are
 different: Spine does the whole work before it answers. They are the archive restore (`/api/backup/restore`:
 verify, decrypt, extract), the volume restore (`/api/backup/apply-volumes`), the Incus prepare and instance import
-(`/api/backup/incus/prepare`, `/api/backup/incus/import-instance`) and the drive store and import
+(`/api/backup/incus/prepare`, `/api/backup/incus/import-instance`), a shared folder's restore
+(`/api/backup/shared/restore`, see [control-panel.md](control-panel.md#backups); a swap a stopped Spine left
+halfway is put right when `api serve` starts, tried again every 30 s while Incus is not answering) and the drive
+store and import
 (`/api/backup/repository/store`, `/api/backup/repository/import`). Their time grows with the data, and the Control
 Panel holds the lifecycle lock and the backup operation lock while it waits.
 
@@ -299,6 +314,23 @@ only with no good copy yet is the answer the error (502 with `code`). Changing t
 check (`youeye update core check`, `ChooseCoreRelease`) reads the index through the same conditional fetch, without
 the 5-minute copy.
 
+**The release notes answer** (`spine/internal/api/release_notes.go`). `GET /api/releases/notes` answers the
+`notes.json` of the box's channel ([release-notes.md](release-notes.md)) as `{repository, channel, published_at,
+fetched_at, lines}`, `lines` newest first as `releasecache.ParseReleaseNotes` read them. It is refreshed like the
+index (5 minutes plus jitter, `If-None-Match` with the copy's ETag, back-off from 30 s up to 10 minutes, both counted
+from when the fetch ended) and a `GET` never gets an error status. The fetch runs in the background, one at a time,
+for up to a minute: a request answers at once from what Spine has, and only one with nothing yet (no copy, the host
+not answered since the start or a channel change) waits up to 10 s for it, below the Control Panel's 15 s.
+- the last good copy is kept on Data at `/var/lib/youeye/state/release-notes.json` (`youeye.release-notes-copy.v1`:
+  repository, channel, fetched time, address, ETag and the file as published; readers ignore unknown keys), so it is
+  answered after a restart and while the release host fails;
+- when every address answers 404 the channel has no notes: the answer has no lines and the copy is deleted;
+- any other failure (host down, a broken file, a file of another channel) answers the copy, or with none
+  `{"lines": [], "unavailable": true}`; so does a release policy that cannot be read;
+- a channel or repository change drops the copy (also one found on Data after a restart).
+
+The update journal's `release_notes` field (`systemupdate`) is older, unused and not this.
+
 ## Host maintenance (API service)
 
 `youeye api serve` runs `internal/cmd/host_maintenance.go` at start and then daily, so it ships with Spine updates:
@@ -309,17 +341,84 @@ the 5-minute copy.
 - **Exec output sweep:** deletes `incus exec` output files older than a day (longer than any exec) under
   `/var/lib/incus/containers/*/exec-output/` (running containers; a stopped one's dataset is unmounted). Incus keeps
   them for ever; the Control Panel deletes what it reads since 0.6.9, the sweep removes what older versions left.
-- **Incus cached-image refresh off:** `images.auto_update_interval` is `0`. Every app and core image is pinned by
-  digest, so Incus's periodic refresh of cached images (by default every 6 hours) only costs registry requests. New
-  boxes get it from the Incus preseed (`spine/internal/incus/install.go`); host maintenance sets it on existing
-  boxes, retrying up to 10 times 30 s apart because Incus may still be starting. The Debian base of the system
-  containers is the local image `youeye-debian-12`, which does not refresh by itself either: it is downloaded and
-  checked only when that alias is missing (`EnsureSystemBaseImage` in `spine/internal/incus/images.go`).
+- **Incus cached-image refresh and expiry off:** `images.auto_update_interval` and `images.remote_cache_expiry` are
+  `0`. Every app and core image is pinned by digest, so Incus's periodic refresh of cached images (by default every 6
+  hours) only costs registry requests. Incus would also delete a cached image (an app's image pulled at its install)
+  once no new container used it for `images.remote_cache_expiry` days (by default 10), even while the app's running
+  container was made from it, so a reinstall or a rollback downloaded it again; at `0` Incus never expires them, and
+  the Control Panel's unused-image pruning removes the images nothing uses. New boxes get both from the Incus preseed
+  (`spine/internal/incus/install.go`); host maintenance sets either one that is not `0` on existing boxes, retrying
+  up to 10 times 30 s apart because Incus may still be starting (`✓ Incus cached-image refresh disabled …`, `✓ Incus
+  cached-image expiry disabled …` in `journalctl -u youeye` when it changed one). The Debian base of the system
+  containers is the local image `youeye-debian-12`, which does not refresh by itself either: Spine imports it from
+  the System image, checked against its pin, and moves the alias only when a new System image pins another build
+  (`EnsureSystemBaseImage` in `spine/internal/incus/images.go`; [architecture.md](architecture.md)).
 - **Old service trees:** removes the `/opt/.youeye-core-<hash>` trees that finished System updates left in
   `youeye-control` and `youeye-ui`, only while no System request is unfinished. Besides the start and daily runs it
   runs once more 15 minutes after start (at boot the containers are not up yet, and a Spine update restarts the
   service in the middle of its own request). Rules in
   [core-release-contract.md](core-release-contract.md#checkpoint-and-recovery).
+- **Old checkpoints and update leftovers:** the same start, 15-minute and daily runs call the System update pruning
+  (`youeye update core prune`): besides old checkpoints it removes the System update folders and boot backups that
+  nothing reads again and the Spine binaries the selection does not name (since 0.6.22; "Old checkpoints" in
+  [core-release-contract.md](core-release-contract.md#checkpoint-and-recovery)).
+
+## Disk care (API service)
+
+`youeye api serve` looks after the pool `default` every hour (`internal/cmd/disk_care.go`), only on an installed
+appliance whose pool carries the YouEye marker:
+
+- **Scrub, monthly:** ZFS reads back every block and finds what a checksum shows damaged; it repairs a block from a
+  second copy where it keeps one (metadata always; file data only with redundancy, which a one-disk pool lacks).
+  Due when the last finished scrub is 30 days old, there was none, or the last one was paused or cancelled (a
+  paused one is resumed).
+- **TRIM, weekly:** tells the disk which blocks are free, which keeps an SSD fast and spreads its wear. Due when the
+  last completed TRIM is 7 days old or there was none; never on a pool where a disk does not support TRIM.
+  `autotrim` stays off: no pool property is set, and nothing is stored besides what ZFS keeps in the pool.
+- **When:** one at a time (a TRIM first: it is short), started only between 01:00 and 06:00 box time (the time zone
+  of [Automatic updates](#automatic-updates), else UTC), never while a System update request is unfinished or a
+  resilver runs. A scrub or TRIM that is still running at 06:00 goes on; ZFS resumes both after a reboot. A restart
+  of the API service starts nothing that is not due.
+- **Health:** the same tick reads the pool (`zpool status -j`) and each of its disks (`internal/diskhealth`): NVMe
+  through the SMART / Health log page (02h), SATA through ATA SMART over SG_IO. A disk that does not answer (virtual
+  disks, most USB enclosures) is "not readable", never a warning; so is an NVMe disk whose controller answers the
+  read with an error status (`read-failed`: its readings are unknown, not zero). Levels:
+
+| Level | Pool | Disk |
+|---|---|---|
+| critical | not ONLINE (DEGRADED, FAULTED, SUSPENDED, …) | NVMe spare below its threshold, reliability degraded, read-only; ATA SMART says failing or a pre-fail attribute is at its threshold |
+| error | permanent data errors, read/write/checksum errors, the last scrub could not repair everything | NVMe 100 % of rated life used; ATA pending or offline-uncorrectable sectors |
+| warning | the last scrub repaired data | NVMe 90 % of rated life used, media errors, temperature, power-loss protection failed; ATA reallocated sectors, reported uncorrectable errors |
+
+The report is `GET /api/appliance/disk` (schema `youeye.disk-health.v1`, `contracts/spine-cp/disk-health.json`); a
+report older than a minute is read again when asked for. The journal says when a scrub or TRIM starts and ends and
+when the level changes (component `disk-care`). The Control Panel shows it on Settings → System → This machine and
+raises Health issues from it ([control-panel.md](control-panel.md#disk-health)).
+
+| Command | Does |
+|---|---|
+| `youeye storage care [--json]` | whether the scrub and TRIM are due and why, the night window, what holds the next one |
+| `youeye storage care --now [--json]` | starts what is due now, outside the night window, and waits until nothing is due (Ctrl-C stops the waiting, not the scrub) |
+| `youeye storage health [--json]` | reads the pool and the disks now |
+| `youeye doctor disk` | the same as doctor checks; the support report carries it as `storage/disk-health.json` |
+
+## Automatic updates
+
+`youeye api serve` also runs the nightly System job (`internal/cmd/system_auto_update.go`): once a minute, inside
+the box's update window in its time zone, it checks and installs what the channel offers through the same calls as
+the owner's buttons. What it does, skips and records is in
+[core-release-contract.md](core-release-contract.md#automatic-updates). It runs only on an installed appliance.
+
+| Command | Does |
+|---|---|
+| `youeye updates` | the settings (System and apps on or off, the window, the box's time zone) and what the nightly job last did: its current request, the last update, the last check, why it waits, versions it will not try again |
+| `youeye updates auto system\|apps on\|off` | turn automatic System or app updates on or off |
+| `youeye updates window 03:00-05:00` | the nightly window, box time (it may cross midnight; two different times) |
+| `youeye updates timezone Europe/Berlin` | the box's time zone (an IANA name) |
+
+The changes go through Spine's `PATCH /api/config` (the same as Settings → Updates) and keep the keys nobody changed;
+an unknown zone or an unusable window is refused. Test boxes turn both switches off before a check that must not see
+an update (`youeye updates auto system off`, `youeye updates auto apps off`).
 
 ## Spine-only update (no reboot)
 

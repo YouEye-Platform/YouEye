@@ -16,6 +16,7 @@ import * as partialCatalog from '../../src/lib/market/partial-catalog';
 import * as popularityView from '../../src/lib/market/popularity-view';
 import * as publicAccess from '../../src/lib/market/public-access';
 import * as usbDevices from '../../src/lib/market/usb-devices';
+import * as gpu from '../../src/lib/market/gpu';
 import * as sources from '../../src/lib/market/source';
 import * as routing from '../../src/lib/market/update-routing';
 import * as realVersion from '../../src/lib/version';
@@ -25,6 +26,8 @@ import { fakeMarketHosts } from './market';
 import * as realLog from '../../src/lib/log';
 import * as inputRules from '../../src/lib/market/app-format/inputs';
 import * as appInputs from '../../src/lib/market/app-inputs';
+import * as candidateSeen from '../../src/lib/market/auto-update/seen';
+import * as imageStoreUse from '../../src/lib/incus/image-store-use';
 
 export const root = process.env.CONTROL_PANEL_ROOT || path.join(import.meta.dirname, '..', '..');
 const nodeRequire = createRequire(import.meta.url);
@@ -55,6 +58,10 @@ export function load(file: string, mocks: Record<string, unknown>): Record<strin
     // The rules for the values the owner types are pure; the store is read only for kept data (absent here).
     if (/(^|\/)app-format\/inputs$/.test(name)) return inputRules;
     if (/(^|\/)market\/app-inputs$/.test(name)) return appInputs;
+    // When the box first saw an update is pure bookkeeping on the record.
+    if (/(^|\/)auto-update\/seen$/.test(name)) return candidateSeen;
+    // Who holds the image store is in-process bookkeeping (the image pruning reads it).
+    if (/(^|\/)incus\/image-store-use$/.test(name)) return imageStoreUse;
     // Ports on the box have their own spec (app-ports): the routes here see a box where every port is free.
     if (name === '@/lib/market/app-ports') return portsOnAFreeBox;
     return new Proxy({}, { get: (_target, property) => {
@@ -145,6 +152,8 @@ export function marketWorld(sites: Record<string, Map<string, Buffer>>, options:
     './popularity-view': popularityView,
     './public-access': publicAccess,
     './usb-devices': usbDevices,
+    // What an app uses the GPU for (the install dialog's row): pure manifest reads.
+    './gpu': gpu,
     './source': sourceModule,
     './platform-env': { getPlatformContext: async () => ({ version: options.boxVersion ?? '0.6.11' }) },
   });

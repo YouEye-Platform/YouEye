@@ -245,9 +245,10 @@ test('one control in the dialog and in Access settings, in plain words in every 
   for (const route of ['src/app/api/market/install/route.ts', 'src/app/api/market/install-url/route.ts']) {
     assert.match(read(route), /accessMode !== undefined && [a-z.]*accessMode !== 'all_users' && [a-z.]*accessMode !== 'owner'\) \{\s*return Response\.json\(\{ error: 'Invalid access choice: use all_users or owner' \}, \{ status: 400 \}\)/, route);
   }
-  assert.match(read('src/lib/market/engine.ts'), /mode: config\.accessMode \?\? 'all_users',/);
-  // The install dialog's household choice: everyone by default, "Only me", not shown when a kept policy decides.
-  assert.match(dialog, /useState<'all_users' \| 'owner'>\('all_users'\)/);
+  // The engine: the choice made, else the manifest's `default_access`, else everyone (app-reach.spec.ts).
+  assert.match(read('src/lib/market/engine.ts'), /mode: installAccessMode\(manifest, config\),/);
+  // The install dialog's household choice: everyone unless the app says "Only me", not shown when a kept policy decides.
+  assert.match(dialog, /useState<'all_users' \| 'owner'>\(\(\) => app\.defaultAccess === 'owner' \? 'owner' : 'all_users'\)/);
   assert.match(dialog, /accessMode: existingAccess \? undefined : accessMode,/);
   assert.match(dialog, /\{!existingAccess && \(\s*<div className="space-y-1\.5">\s*<Label htmlFor="access-mode">/);
 

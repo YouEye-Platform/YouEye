@@ -102,7 +102,7 @@ test('the updater generates missing secrets inside the transaction before render
   assert.equal(engine.match(/credentials: credentialRecords\(manifest\),/g)?.length, 2);
   // The rollback restores the shown credentials and deletes the generated secrets before comparing security state.
   const provider = readFileSync(new URL('../src/lib/market/update-provider.ts', import.meta.url), 'utf8');
-  assert.match(provider, /'nativeArtifacts', 'containers', 'credentials', 'lan', 'usbDevices', 'execSidecars', 'ports'\] as const/);
+  assert.match(provider, /'nativeArtifacts', 'containers', 'credentials', 'lan', 'usbDevices', 'gpu', 'execSidecars', 'ports'\] as const/);
   assert.ok(provider.indexOf('await removeGeneratedSecrets(record)') < provider.indexOf('await this.securityChanges(record)'));
 });
 

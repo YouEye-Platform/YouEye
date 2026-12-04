@@ -7,7 +7,11 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 import ts from 'typescript';
 
+// The restore's checks before the removal pass (tests/app-restore-keeps-app.spec.ts covers them).
+const passingPreflight = { assertRestoreGate: async () => {}, assertManifestRestorable: async () => {},
+  archivedNativeRuntimes: async () => ({}) };
 function loadModule(file: string, mocks: Record<string, unknown>, globals: Record<string, unknown> = {}) {
+  if (file === 'backup/app-restore.ts') mocks = { './app-restore-preflight': passingPreflight, ...mocks };
   const exports: Record<string, any> = {};
   vm.runInNewContext(ts.transpileModule(readFileSync(path.join(process.cwd(), 'src/lib', file), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -121,12 +125,14 @@ for (const currentMode of ['none', 'own', 'shared']) test(`historical restore re
       seen.push(options); throw Error('Fixture stops before destructive effects');
     } },
     './workspace': { BACKUP_STAGING_ROOT: '/fixture-only' },
+    '@/lib/market/storage': { listStorageLocations: async () => [{ id: 'default' }] },
     './compatibility': { readCurrentBackupSourceIdentity: async () => ({}), assessBackupCompatibility: () => ({ compatible: true }) },
     '@/lib/market/update-admission': { withAppInventory: async (fn: () => unknown) => fn(),
       withAppLifecycle: async (_id: string, fn: () => unknown) => fn() },
     './app-restore-intent': { readAppRestoreIntent: () => ({}) },
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
     '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
+    '@/lib/market/app-reach': { restoredReachOf: () => undefined },
     '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
     './app-connections': noConnections,
     // The backed-up registration's frozen source is compiled; the fixture supplies the model.
@@ -161,6 +167,7 @@ for (const variant of ['no-manifest', 'digest-mismatch']) test(`restore refuses 
     './app-restore-intent': { readAppRestoreIntent: () => ({}) },
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
     '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
+    '@/lib/market/app-reach': { restoredReachOf: () => undefined },
     '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
     './app-connections': noConnections,
     '@/lib/market/frozen-manifest': { appFromFrozenRegistration: () =>
@@ -221,6 +228,7 @@ for (const installRecordLeft of [false, true]) test(`a restore whose reinstall f
     './app-restore-intent': { readAppRestoreIntent: () => ({ desiredState: 'running' }) },
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
     '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
+    '@/lib/market/app-reach': { restoredReachOf: () => undefined },
     '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
     './app-connections': noConnections,
     '@/lib/market/frozen-manifest': { appFromFrozenRegistration: (registration: Record<string, unknown>) =>
@@ -259,4 +267,104 @@ test('retrying a delete-data uninstall accepts containers the first attempt alre
   await assert.rejects(cleanupVerifier({ type: 'error', error_code: 503 })({ cleanupPending: true }), /missing or mismatched/);
   await assert.rejects(cleanupVerifier({ type: 'sync', metadata: { name: binding.name, config: {} } })({ cleanupPending: true }),
     /unknown or foreign/);
+});
+
+// An app archive written before shared folders left app backups lists `ye-shared-media` (qBittorrent's /data), on
+// `archivePool`; `live` is where the box has the folder now.
+class FixtureSpineAPIError extends Error {
+  constructor(message: string, readonly statusCode: number) { super(message); }
+}
+function sharedArchiveRestore({ prepared, live = [{ pool: 'default' }], archivePool = 'default', prepareError }: {
+  prepared: Array<{ pool: string; name: string; created?: boolean }>; live?: Array<{ pool: string }>; archivePool?: string;
+  prepareError?: Error;
+}) {
+  const effects: string[] = [];
+  const events: string[] = [];
+  const prepares: unknown[][] = [];
+  const loadedModule = loadModule('backup/app-restore.ts', {
+    'fs/promises': { mkdir: async () => {}, rm: async () => {}, readFile: async (file: string) => {
+      if (file.endsWith('backup-meta.json')) return JSON.stringify({ schema: 'youeye.backup.app-meta.v1', appId: 'qbittorrent' });
+      if (file.endsWith('install.json')) return JSON.stringify({ appId: 'qbittorrent', storageVolumes: [
+        { pool: 'default', name: 'ye-app-qbittorrent-config', logicalName: 'config' },
+        { pool: archivePool, name: 'ye-shared-media', logicalName: 'media', sharedGroup: 'media' },
+        { pool: archivePool, name: 'ye-shared-media', logicalName: 'media', sharedGroup: 'media', containerName: 'app-qbittorrent-2' },
+      ] });
+      if (file.endsWith('admission.json') || file.endsWith('connections.json')) return '{}';
+      if (file.endsWith('manifest.json')) return JSON.stringify({});
+      throw Error('Unexpected file');
+    } },
+    fs: { existsSync: (file: string) => !file.endsWith('.sql') },
+    '@/lib/spine/client': { SpineAPIError: FixtureSpineAPIError, spineClient: {
+      restoreArchive: async () => {},
+      prepareIncusRecovery: async (...args: unknown[]) => {
+        prepares.push(args);
+        if (prepareError) throw prepareError;
+        return { status: 'prepared', volumes: prepared, runtimes: [] };
+      },
+      applyBackupVolumes: async () => { effects.push('apply-volumes'); },
+    } },
+    '@/lib/market/metadata': { readInstallMetadata: async () => null, removeInstallMetadata: async () => {},
+      removeInstallMetadataRecord: async () => {} },
+    '@/lib/market/uninstaller': { uninstallApp: async () => { throw Error('Unexpected effect'); } },
+    '@/lib/market/storage': { listStorageLocations: async () => [{ id: 'default' }, { id: 'tank' }],
+      listSharedFolderVolumes: async () => live.map(({ pool }) => ({ group: 'media', pool, name: 'ye-shared-media', usedBy: [], sizeBytes: 1 })),
+      deleteCreatedRecoveryStorage: async (_appId: string, refs: Array<{ name: string }>) => {
+        effects.push(`delete-created:${refs.map(ref => ref.name).join(',')}`);
+      } },
+    '@/lib/market/install-tracker': { startTracking: () => ({ signal: undefined }), finishTracking: () => {}, trackEvent: () => {},
+      sanitiseInstallEvent: (event: unknown) => event, logOperationFailure: () => {} },
+    '@/lib/apps/service-credential-bridge': { prepareRestoredAppCredential: async () => {} },
+    '@/lib/market/engine': { installApp: async () => { effects.push('install'); throw Error('fixture stops after the install starts'); } },
+    './workspace': { BACKUP_STAGING_ROOT: '/fixture-only' },
+    './compatibility': { readCurrentBackupSourceIdentity: async () => ({}), assessBackupCompatibility: () => ({ compatible: true }) },
+    '@/lib/market/update-admission': { withAppInventory: async (fn: () => unknown) => fn(),
+      withAppLifecycle: async (_id: string, fn: () => unknown) => fn() },
+    './app-restore-intent': { readAppRestoreIntent: () => ({ desiredState: 'running' }) },
+    '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
+    '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
+    '@/lib/market/app-reach': { restoredReachOf: () => undefined },
+    '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
+    './app-connections': noConnections,
+    '@/lib/market/frozen-manifest': { appFromFrozenRegistration: () =>
+      ({ metadata: { id: 'qbittorrent', name: 'qBittorrent' }, containers: [], secrets: [] }) },
+  });
+  const run = loadedModule.restoreApp({ appId: 'qbittorrent', archivePath: '/fixture-only.tar.enc', passphrase: 'fixture-only' },
+    (event: { message: string }) => { events.push(event.message); }, false);
+  return { run, effects, events, prepares };
+}
+
+test('an app restore leaves the box\'s shared folder alone: Spine skips it where it is, and is told to leave it elsewhere', async () => {
+  const here = sharedArchiveRestore({ prepared: [{ pool: 'default', name: 'ye-app-qbittorrent-config', created: true }] });
+  await assert.rejects(here.run, /fixture stops/);
+  assert.equal(JSON.stringify(here.prepares[0].slice(1)), JSON.stringify([{}, []]), 'Spine imports only what is not there');
+  assert.ok(here.events.includes('The shared folder media is not restored with qbittorrent; pick it under Shared folders to restore it'),
+    here.events.join('\n'));
+  assert.deepEqual(here.effects.slice(0, 2), ['apply-volumes', 'install']);
+
+  const elsewhere = sharedArchiveRestore({ prepared: [{ pool: 'default', name: 'ye-app-qbittorrent-config', created: true }], archivePool: 'tank' });
+  await assert.rejects(elsewhere.run, /fixture stops/);
+  assert.equal(JSON.stringify(elsewhere.prepares[0].slice(1)), JSON.stringify([{}, [{ pool: 'tank', name: 'ye-shared-media' }]]),
+    'a second copy on another storage location is left out (once)');
+});
+
+test('an app restore onto a box that lost the shared folder brings the folder back from the app\'s archive', async () => {
+  const f = sharedArchiveRestore({ prepared: [{ pool: 'default', name: 'ye-shared-media', created: true }], live: [] });
+  await assert.rejects(f.run, /fixture stops/);
+  assert.equal(JSON.stringify(f.prepares[0].slice(1)), JSON.stringify([{}, []]));
+  assert.ok(f.events.includes('The shared folder media is not on this box, so it comes back from the backup of qbittorrent'), f.events.join('\n'));
+  assert.deepEqual(f.effects.slice(0, 2), ['apply-volumes', 'install']);
+});
+
+test('an older Spine that refuses the exclusion, or imports what was excluded, stops the restore before any volume is applied', async () => {
+  const refused = sharedArchiveRestore({ prepared: [], archivePool: 'tank',
+    prepareError: new FixtureSpineAPIError('invalid Incus recovery request', 400) });
+  await assert.rejects(refused.run, /cannot leave the shared folder ye-shared-media out of the restore of qbittorrent; restore refused/);
+  assert.deepEqual(refused.effects, []);
+
+  const imported = sharedArchiveRestore({ archivePool: 'tank', prepared: [
+    { pool: 'default', name: 'ye-app-qbittorrent-config', created: true },
+    { pool: 'tank', name: 'ye-shared-media', created: true },
+  ] });
+  await assert.rejects(imported.run, /would restore a shared folder/);
+  assert.deepEqual(imported.effects, ['delete-created:ye-app-qbittorrent-config,ye-shared-media']);
 });

@@ -14,6 +14,8 @@ import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { spineClient, SpineAPIError } from '@/lib/spine/client';
 import { withSetupMutation } from '@/lib/setup/lifecycle';
 import { fullRestore } from '@/lib/backup/full-restore';
+import { restoreSetSharedFolders } from '@/lib/backup/shared-restore';
+import type { BackupEvent } from '@/lib/backup/types';
 import { validateBackupPassphrase, validateRestoreOperationId,
   readRestoreStatus, withRestoreLock } from '@/lib/backup/platform-backup';
 import { assertSameSetupRestore, runSetupRestore, SetupRestoreError, SetupRestoreStore,
@@ -170,16 +172,29 @@ export async function POST(request: NextRequest) {
               completeSetup: async () => { await spineClient.patchConfig({ setup_completed: true }); },
               restartControl: async () => { await spineClient.restartControl(5); },
               restore: async (checkpoint) => {
-                await fullRestore({
-                  backupPath, passphrase: body.passphrase, appIds: body.appIds!,
-                  setupMode: true, setupRecovery: checkpoint,
-                }, (event) => {
+                const relay = (event: BackupEvent) => {
                   // Driver errors and details can contain secrets.
                   send({
                     step: event.step, totalSteps: event.totalSteps, status: event.status,
                     stage: event.stage, progress: event.progress,
                     message: event.status === 'error' ? 'Restore step failed.' : 'Restoring your platform…',
                   });
+                };
+                await fullRestore({
+                  backupPath, passphrase: body.passphrase, appIds: body.appIds!,
+                  setupMode: true, setupRecovery: checkpoint,
+                }, relay);
+                // The set's shared folders, after the apps that made them empty: a new box has no files of its own
+                // in them yet. One that can't be restored (no room, a damaged copy) never holds up setup: the restore
+                // completes, and its status names it so the owner can restore it later from Settings → Backup.
+                await checkpoint.step('shared-folders', 'replace', async () => {
+                  const { restored, notRestored } = await restoreSetSharedFolders({ backupPath, passphrase: body.passphrase }, relay);
+                  if (restored.length) console.log(`[restore] setup ${body.operationId}: shared folders restored: ${restored.join(', ')}`);
+                  if (notRestored.length) {
+                    console.warn(`[restore] setup ${body.operationId}: shared folders not restored: ${
+                      notRestored.map(entry => `${entry.group} (${entry.reason})`).join(', ')}`);
+                  }
+                  await checkpoint.rememberSharedFoldersNotRestored?.(notRestored);
                 });
               },
             });

@@ -2,32 +2,51 @@ package incus
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/youeye-platform/YouEye/spine/internal/progress"
 )
 
 const (
-	SystemBaseImageSource        = "images:debian/12"
-	SystemBaseImageAlias         = "youeye-debian-12"
-	imageMetadataDir             = "/var/lib/youeye/images"
-	officialSimpleStreamsIndex   = "https://images.linuxcontainers.org/streams/v1/images.json"
-	debian12SimpleStreamsProduct = "debian:bookworm:amd64:default"
+	SystemBaseImageAlias = "youeye-debian-12"
+	containerBaseSchema  = "youeye.container-base.v1"
+	containerBaseProduct = "debian:bookworm:amd64:default"
+	containerBasePinFile = "container-base.json"
 )
+
+// containerBaseFiles are the two files of the pinned image, in the order Incus
+// hashes them into the image fingerprint.
+var containerBaseFiles = []string{"incus.tar.xz", "root.squashfs"}
+
+// ContainerBaseDir is where the System image carries the pinned base image of
+// the system containers: its two files and the pin (appliance/container-base.json).
+var ContainerBaseDir = "/usr/share/youeye/container-base/debian-12"
+
+// imageMetadataDir holds debian-12.json, a record of the image the alias names.
+var imageMetadataDir = "/var/lib/youeye/images"
+
+// baseImageLockPath serialises the import between a deploy and the start-up
+// converge of a running Spine.
+var baseImageLockPath = "/run/youeye/base-image.lock"
+
+var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type imageInfo struct {
 	Fingerprint  string            `json:"fingerprint"`
 	Architecture string            `json:"architecture"`
 	Type         string            `json:"type"`
+	Cached       bool              `json:"cached"`
 	Properties   map[string]string `json:"properties"`
 	Aliases      []struct {
 		Name string `json:"name"`
@@ -44,315 +63,276 @@ type storedImageMetadata struct {
 	VerifiedAt   string            `json:"verified_at"`
 }
 
-type simpleStreamsIndex struct {
-	Products map[string]simpleStreamsProduct `json:"products"`
+// containerBasePin is appliance/container-base.json as the System image carries it.
+type containerBasePin struct {
+	Schema      string                       `json:"schema"`
+	Product     string                       `json:"product"`
+	Version     string                       `json:"version"`
+	Fingerprint string                       `json:"fingerprint"`
+	Files       map[string]containerBaseFile `json:"files"`
 }
 
-type simpleStreamsProduct struct {
-	Arch         string                          `json:"arch"`
-	OS           string                          `json:"os"`
-	Release      string                          `json:"release"`
-	ReleaseTitle string                          `json:"release_title"`
-	Variant      string                          `json:"variant"`
-	Versions     map[string]simpleStreamsVersion `json:"versions"`
+type containerBaseFile struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
 }
 
-type simpleStreamsVersion struct {
-	Items map[string]simpleStreamsItem `json:"items"`
+// baseImageStore is what EnsureSystemBaseImage needs from Incus.
+type baseImageStore interface {
+	// Alias returns the image an alias names, or nil when there is no such alias.
+	Alias(name string) (*imageInfo, error)
+	// Image returns the image with this fingerprint, or nil when there is none.
+	Image(fingerprint string) (*imageInfo, error)
+	// Import imports an unaliased image from its metadata and rootfs files.
+	Import(metadataPath, rootfsPath string) error
+	// SetAlias points an alias at an image, creating the alias or moving it.
+	SetAlias(name, fingerprint string, exists bool) error
+	// Delete deletes an image, with its aliases. Containers created from it keep
+	// their own copy of its file system.
+	Delete(fingerprint string) error
 }
 
-type simpleStreamsItem struct {
-	FType                  string `json:"ftype"`
-	SHA256                 string `json:"sha256"`
-	Size                   int64  `json:"size"`
-	Path                   string `json:"path"`
-	CombinedSquashfsSHA256 string `json:"combined_squashfs_sha256"`
-}
-
-type verifiedBaseImage struct {
-	Product          string
-	Version          string
-	MetadataPath     string
-	MetadataSHA256   string
-	RootfsPath       string
-	RootfsSHA256     string
-	CombinedSHA256   string
-	DownloadBaseURL  string
-	MetadataFilePath string
-	RootfsFilePath   string
-}
-
-// EnsureSystemBaseImage makes the supported Debian 12 base image available as a
-// local Incus alias. System containers must be created from this local alias so
-// repeated deploy attempts do not depend on a regional image mirror.
+// EnsureSystemBaseImage makes the pinned Debian 12 image that the System image
+// carries (ContainerBaseDir) the local Incus alias youeye-debian-12, from which
+// the system containers are created. There is no network source: a System image
+// without the pinned files is an error. An alias already on the pinned image is
+// left as it is; an alias on another image (an older release's) is moved to the
+// pinned image, and the old image stays, unaliased, for the Control Panel's
+// unused-image pruning.
+//
+// The pinned image must not be a cached download: Incus deletes cached images,
+// aliases and all, once they go unused for images.remote_cache_expiry. A box
+// that created a container from images:debian/12 on a day the pinned build was
+// the newest holds it as cached under the same fingerprint, so a cached copy is
+// deleted and imported again from the System image.
 func EnsureSystemBaseImage() error {
-	fmt.Println("Ensuring YouEye base image is available locally...")
+	unlock, err := lockBaseImage()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return ensureSystemBaseImage(cliBaseImageStore{}, ContainerBaseDir)
+}
 
-	info, err := localImageInfo(SystemBaseImageAlias)
-	if err == nil {
-		if err := validateDebian12Image(info); err != nil {
+func ensureSystemBaseImage(store baseImageStore, dir string) error {
+	fmt.Println("Ensuring YouEye base image is available locally...")
+	pin, err := readContainerBasePin(dir)
+	if err != nil {
+		return err
+	}
+
+	current, err := store.Alias(SystemBaseImageAlias)
+	if err != nil {
+		return fmt.Errorf("read local image alias %s: %w", SystemBaseImageAlias, err)
+	}
+	if current != nil && current.Fingerprint == pin.Fingerprint && !current.Cached {
+		if err := validateDebian12Image(current); err != nil {
 			return fmt.Errorf("local image %s failed validation: %w", SystemBaseImageAlias, err)
 		}
-		if err := writeImageMetadata(info); err != nil {
+		if err := writeImageMetadata(current, pin); err != nil {
 			return err
 		}
-		fmt.Printf("✓ Base image %s already available (%s)\n", SystemBaseImageAlias, shortFingerprint(info.Fingerprint))
+		fmt.Printf("✓ Base image %s already pinned (%s, %s)\n", SystemBaseImageAlias, pin.Version, shortFingerprint(pin.Fingerprint))
 		return nil
 	}
-
-	progress.Report("incus", "Downloading the Debian container image", 44)
-	fmt.Printf("Base image %s not found locally; copying %s...\n", SystemBaseImageAlias, SystemBaseImageSource)
-	if err := copyBaseImageWithRetry(SystemBaseImageSource, SystemBaseImageAlias, 3); err != nil {
-		fmt.Printf("Official Incus image copy failed; trying verified public mirror fallback...\n")
-		if fallbackErr := importVerifiedBaseImageFromMirrors(SystemBaseImageAlias); fallbackErr != nil {
-			return fmt.Errorf("failed to copy base image %s into local Incus store: %w; verified mirror fallback also failed: %w", SystemBaseImageSource, err, fallbackErr)
-		}
+	if current != nil && current.Fingerprint != pin.Fingerprint {
+		fmt.Printf("Base image %s is %s; moving it to the pinned %s (%s)\n", SystemBaseImageAlias,
+			shortFingerprint(current.Fingerprint), pin.Version, shortFingerprint(pin.Fingerprint))
 	}
 
-	info, err = localImageInfo(SystemBaseImageAlias)
+	existing, err := store.Image(pin.Fingerprint)
 	if err != nil {
-		return fmt.Errorf("base image copy completed but local alias %s is unavailable: %w", SystemBaseImageAlias, err)
+		return fmt.Errorf("look up image %s: %w", shortFingerprint(pin.Fingerprint), err)
+	}
+	aliasExists := current != nil
+	if existing == nil || existing.Cached {
+		progress.Report("incus", "Importing the Debian container image", 44)
+		// Checked before a cached copy is deleted: a System image with bad files
+		// leaves the box's image as it was.
+		if err := verifyContainerBase(dir, pin); err != nil {
+			return err
+		}
+	}
+	if existing != nil && existing.Cached {
+		fmt.Printf("Image %s is a cached download, which Incus expires; importing it again from the System image\n",
+			shortFingerprint(pin.Fingerprint))
+		if err := store.Delete(pin.Fingerprint); err != nil {
+			return fmt.Errorf("delete the cached copy of the pinned base image: %w", err)
+		}
+		if current != nil && current.Fingerprint == pin.Fingerprint {
+			aliasExists = false // the alias went with the image
+		}
+		existing = nil
+	}
+	if existing == nil {
+		if err := store.Import(filepath.Join(dir, "incus.tar.xz"), filepath.Join(dir, "root.squashfs")); err != nil {
+			return fmt.Errorf("import the pinned base image %s: %w", pin.Version, err)
+		}
+	}
+	if err := store.SetAlias(SystemBaseImageAlias, pin.Fingerprint, aliasExists); err != nil {
+		return fmt.Errorf("point %s at the pinned base image: %w", SystemBaseImageAlias, err)
+	}
+
+	info, err := store.Alias(SystemBaseImageAlias)
+	if err != nil || info == nil {
+		return fmt.Errorf("base image import completed but local alias %s is unavailable: %v", SystemBaseImageAlias, err)
+	}
+	if info.Fingerprint != pin.Fingerprint {
+		return fmt.Errorf("local alias %s names %s, want the pinned %s", SystemBaseImageAlias, info.Fingerprint, pin.Fingerprint)
+	}
+	if info.Cached {
+		return fmt.Errorf("local alias %s names a cached image, which Incus would expire", SystemBaseImageAlias)
 	}
 	if err := validateDebian12Image(info); err != nil {
-		return fmt.Errorf("copied base image %s failed validation: %w", SystemBaseImageAlias, err)
+		return fmt.Errorf("imported base image %s failed validation: %w", SystemBaseImageAlias, err)
 	}
-	if err := writeImageMetadata(info); err != nil {
+	if err := writeImageMetadata(info, pin); err != nil {
 		return err
 	}
-
-	fmt.Printf("✓ Base image %s ready (%s)\n", SystemBaseImageAlias, shortFingerprint(info.Fingerprint))
+	fmt.Printf("✓ Base image %s ready (%s, %s)\n", SystemBaseImageAlias, pin.Version, shortFingerprint(pin.Fingerprint))
 	return nil
 }
 
-func importVerifiedBaseImageFromMirrors(alias string) error {
-	specs, err := debian12ImageSpecs()
+func readContainerBasePin(dir string) (containerBasePin, error) {
+	var pin containerBasePin
+	data, err := os.ReadFile(filepath.Join(dir, containerBasePinFile))
 	if err != nil {
-		return err
+		return pin, fmt.Errorf("the System image carries no pinned container base in %s: %w", dir, err)
 	}
-
-	tmpDir, err := os.MkdirTemp("", "youeye-base-image-*")
-	if err != nil {
-		return fmt.Errorf("failed to create temporary image directory: %w", err)
+	if err := json.Unmarshal(data, &pin); err != nil {
+		return pin, fmt.Errorf("read the container base pin in %s: %w", dir, err)
 	}
-	defer os.RemoveAll(tmpDir)
-
-	var lastErr error
-	for _, spec := range specs {
-		for _, baseURL := range verifiedImageMirrorBaseURLs() {
-			candidate := spec
-			candidate.DownloadBaseURL = baseURL
-			candidate.MetadataFilePath = filepath.Join(tmpDir, "incus.tar.xz")
-			candidate.RootfsFilePath = filepath.Join(tmpDir, "rootfs.squashfs")
-
-			if err := downloadVerifiedImage(candidate); err != nil {
-				lastErr = fmt.Errorf("%s %s: %w", baseURL, candidate.Version, err)
-				continue
-			}
-			if err := importVerifiedImage(alias, candidate); err != nil {
-				lastErr = fmt.Errorf("%s %s: %w", baseURL, candidate.Version, err)
-				continue
-			}
-			fmt.Printf("✓ Imported verified base image %s from %s (%s)\n", candidate.Version, baseURL, shortFingerprint(candidate.CombinedSHA256))
-			return nil
+	if pin.Schema != containerBaseSchema || pin.Product != containerBaseProduct {
+		return pin, fmt.Errorf("the container base pin in %s is %q for %q, want %s for %s", dir, pin.Schema, pin.Product, containerBaseSchema, containerBaseProduct)
+	}
+	if !sha256Hex.MatchString(pin.Fingerprint) {
+		return pin, fmt.Errorf("the container base pin in %s has no valid fingerprint", dir)
+	}
+	for _, name := range containerBaseFiles {
+		file, ok := pin.Files[name]
+		if !ok || !sha256Hex.MatchString(file.SHA256) || file.Size <= 0 {
+			return pin, fmt.Errorf("the container base pin in %s has no valid entry for %s", dir, name)
 		}
 	}
-
-	if lastErr == nil {
-		lastErr = fmt.Errorf("no verified image mirrors configured")
-	}
-	return lastErr
+	return pin, nil
 }
 
-func debian12ImageSpecs() ([]verifiedBaseImage, error) {
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Get(officialSimpleStreamsIndex)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch official image metadata: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("official image metadata returned HTTP %d", resp.StatusCode)
-	}
-
-	var index simpleStreamsIndex
-	if err := json.NewDecoder(resp.Body).Decode(&index); err != nil {
-		return nil, fmt.Errorf("failed to decode official image metadata: %w", err)
-	}
-	product, ok := index.Products[debian12SimpleStreamsProduct]
-	if !ok {
-		return nil, fmt.Errorf("official image metadata does not contain %s", debian12SimpleStreamsProduct)
-	}
-	return selectVerifiedBaseImages(product)
-}
-
-func selectLatestVerifiedBaseImage(product simpleStreamsProduct) (verifiedBaseImage, error) {
-	specs, err := selectVerifiedBaseImages(product)
-	if err != nil {
-		return verifiedBaseImage{}, err
-	}
-	return specs[0], nil
-}
-
-func selectVerifiedBaseImages(product simpleStreamsProduct) ([]verifiedBaseImage, error) {
-	if product.Arch != "amd64" || !strings.EqualFold(product.OS, "debian") || product.Release != "bookworm" || product.Variant != "default" {
-		return nil, fmt.Errorf("unexpected image product metadata: os=%q release=%q arch=%q variant=%q", product.OS, product.Release, product.Arch, product.Variant)
-	}
-	if len(product.Versions) == 0 {
-		return nil, fmt.Errorf("official image metadata has no Debian 12 versions")
-	}
-
-	versions := make([]string, 0, len(product.Versions))
-	for version := range product.Versions {
-		versions = append(versions, version)
-	}
-	sort.Strings(versions)
-
-	specs := make([]verifiedBaseImage, 0, len(versions))
-	for i := len(versions) - 1; i >= 0; i-- {
-		version := versions[i]
-		items := product.Versions[version].Items
-		metadata := items["incus.tar.xz"]
-		rootfs := items["root.squashfs"]
-		if metadata.Path == "" || metadata.SHA256 == "" || metadata.CombinedSquashfsSHA256 == "" || rootfs.Path == "" || rootfs.SHA256 == "" {
-			continue
-		}
-		specs = append(specs, verifiedBaseImage{
-			Product:        debian12SimpleStreamsProduct,
-			Version:        version,
-			MetadataPath:   metadata.Path,
-			MetadataSHA256: metadata.SHA256,
-			RootfsPath:     rootfs.Path,
-			RootfsSHA256:   rootfs.SHA256,
-			CombinedSHA256: metadata.CombinedSquashfsSHA256,
-		})
-	}
-
-	if len(specs) == 0 {
-		return nil, fmt.Errorf("official image metadata has no complete Incus squashfs container image")
-	}
-	return specs, nil
-}
-
-func verifiedImageMirrorBaseURLs() []string {
-	return []string{
-		"https://images.linuxcontainers.org",
-		"https://fra1lxdmirror01.do.letsbuildthe.cloud",
-	}
-}
-
-func downloadVerifiedImage(image verifiedBaseImage) error {
-	if err := downloadVerifiedFile(imageURL(image.DownloadBaseURL, image.MetadataPath), image.MetadataFilePath, image.MetadataSHA256); err != nil {
-		return err
-	}
-	if err := downloadVerifiedFile(imageURL(image.DownloadBaseURL, image.RootfsPath), image.RootfsFilePath, image.RootfsSHA256); err != nil {
-		return err
-	}
-	combined, err := combinedFileSHA256(image.MetadataFilePath, image.RootfsFilePath)
-	if err != nil {
-		return err
-	}
-	if combined != image.CombinedSHA256 {
-		return fmt.Errorf("combined image fingerprint is %s, want %s", combined, image.CombinedSHA256)
-	}
-	return nil
-}
-
-func downloadVerifiedFile(url, destination, expectedSHA256 string) error {
-	client := &http.Client{Timeout: 3 * time.Minute}
-	resp, err := client.Get(url)
-	if err != nil {
-		return fmt.Errorf("failed to download %s: %w", url, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("download %s returned HTTP %d", url, resp.StatusCode)
-	}
-
-	tmpPath := destination + ".tmp"
-	out, err := os.Create(tmpPath)
-	if err != nil {
-		return fmt.Errorf("failed to create %s: %w", tmpPath, err)
-	}
-	hasher := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(out, hasher), resp.Body); err != nil {
-		out.Close()
-		os.Remove(tmpPath)
-		return fmt.Errorf("failed to write %s: %w", destination, err)
-	}
-	if err := out.Close(); err != nil {
-		os.Remove(tmpPath)
-		return fmt.Errorf("failed to close %s: %w", destination, err)
-	}
-
-	actualSHA256 := fmt.Sprintf("%x", hasher.Sum(nil))
-	if actualSHA256 != expectedSHA256 {
-		os.Remove(tmpPath)
-		return fmt.Errorf("downloaded %s sha256 is %s, want %s", url, actualSHA256, expectedSHA256)
-	}
-	if err := os.Rename(tmpPath, destination); err != nil {
-		os.Remove(tmpPath)
-		return fmt.Errorf("failed to move verified download into place: %w", err)
-	}
-	return nil
-}
-
-func combinedFileSHA256(paths ...string) (string, error) {
-	hasher := sha256.New()
-	for _, path := range paths {
+// verifyContainerBase checks both files against the pin: size, sha256 and the
+// combined fingerprint Incus gives the image.
+func verifyContainerBase(dir string, pin containerBasePin) error {
+	combined := sha256.New()
+	for _, name := range containerBaseFiles {
+		want := pin.Files[name]
+		path := filepath.Join(dir, name)
 		file, err := os.Open(path)
 		if err != nil {
-			return "", fmt.Errorf("failed to open %s: %w", path, err)
+			return fmt.Errorf("the pinned container base is incomplete: %w", err)
 		}
-		if _, err := io.Copy(hasher, file); err != nil {
-			file.Close()
-			return "", fmt.Errorf("failed to hash %s: %w", path, err)
+		own := sha256.New()
+		n, err := io.Copy(io.MultiWriter(own, combined), file)
+		file.Close()
+		if err != nil {
+			return fmt.Errorf("read %s: %w", path, err)
 		}
-		if err := file.Close(); err != nil {
-			return "", fmt.Errorf("failed to close %s: %w", path, err)
+		if n != want.Size {
+			return fmt.Errorf("%s is %d bytes, the pin says %d", path, n, want.Size)
+		}
+		if got := hex.EncodeToString(own.Sum(nil)); got != want.SHA256 {
+			return fmt.Errorf("%s has sha256 %s, the pin says %s", path, got, want.SHA256)
 		}
 	}
-	return fmt.Sprintf("%x", hasher.Sum(nil)), nil
-}
-
-func importVerifiedImage(alias string, image verifiedBaseImage) error {
-	out, err := exec.Command("incus", "image", "import", image.MetadataFilePath, image.RootfsFilePath, "--alias", alias).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to import verified image: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	info, err := localImageInfo(alias)
-	if err != nil {
-		return fmt.Errorf("imported image is not available as local:%s: %w", alias, err)
-	}
-	if info.Fingerprint != image.CombinedSHA256 {
-		return fmt.Errorf("imported image fingerprint is %s, want %s", info.Fingerprint, image.CombinedSHA256)
+	if got := hex.EncodeToString(combined.Sum(nil)); got != pin.Fingerprint {
+		return fmt.Errorf("the container base in %s has fingerprint %s, the pin says %s", dir, got, pin.Fingerprint)
 	}
 	return nil
 }
 
-func imageURL(baseURL, imagePath string) string {
-	return strings.TrimRight(baseURL, "/") + "/" + strings.TrimLeft(imagePath, "/")
+func lockBaseImage() (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(baseImageLockPath), 0755); err != nil {
+		return nil, fmt.Errorf("create %s: %w", filepath.Dir(baseImageLockPath), err)
+	}
+	file, err := os.OpenFile(baseImageLockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", baseImageLockPath, err)
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
+		file.Close()
+		return nil, fmt.Errorf("lock %s: %w", baseImageLockPath, err)
+	}
+	return func() {
+		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		file.Close()
+	}, nil
 }
 
-func copyBaseImageWithRetry(source, alias string, attempts int) error {
-	var lastErr error
-	for i := 1; i <= attempts; i++ {
-		args := []string{"image", "copy", source, "local:", "--alias", alias, "--copy-aliases=false"}
-		out, err := exec.Command("incus", args...).CombinedOutput()
-		if err == nil {
-			return nil
-		}
-		lastErr = fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
-		if i < attempts {
-			time.Sleep(time.Duration(i) * 2 * time.Second)
+type cliBaseImageStore struct{}
+
+func (cliBaseImageStore) Alias(name string) (*imageInfo, error) {
+	return localImageInfo(name)
+}
+
+func (cliBaseImageStore) Image(fingerprint string) (*imageInfo, error) {
+	out, err := exec.Command("incus", "image", "list", fingerprint, "--format", "json").Output()
+	if err != nil {
+		return nil, incusError(err)
+	}
+	var images []imageInfo
+	if err := json.Unmarshal(out, &images); err != nil {
+		return nil, err
+	}
+	for i := range images {
+		if images[i].Fingerprint == fingerprint {
+			return &images[i], nil
 		}
 	}
-	return lastErr
+	return nil, nil
 }
 
+func (cliBaseImageStore) Import(metadataPath, rootfsPath string) error {
+	out, err := exec.Command("incus", "image", "import", metadataPath, rootfsPath).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (cliBaseImageStore) SetAlias(name, fingerprint string, exists bool) error {
+	var cmd *exec.Cmd
+	if exists {
+		// One request moves the alias: there is no moment without it.
+		body, _ := json.Marshal(map[string]string{"target": fingerprint, "description": ""})
+		cmd = exec.Command("incus", "query", "-X", "PUT", "/1.0/images/aliases/"+name, "--data", string(body))
+	} else {
+		cmd = exec.Command("incus", "image", "alias", "create", name, fingerprint)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (cliBaseImageStore) Delete(fingerprint string) error {
+	out, err := exec.Command("incus", "image", "delete", fingerprint).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func incusError(err error) error {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(exitErr.Stderr)))
+	}
+	return err
+}
+
+// localImageInfo returns the image a local alias names, or nil when no image has it.
 func localImageInfo(alias string) (*imageInfo, error) {
 	out, err := exec.Command("incus", "image", "list", alias, "--format", "json").Output()
 	if err != nil {
-		return nil, err
+		return nil, incusError(err)
 	}
 	return parseLocalImageList(alias, out)
 }
@@ -362,13 +342,22 @@ func parseLocalImageList(alias string, out []byte) (*imageInfo, error) {
 	if err := json.Unmarshal(out, &images); err != nil {
 		return nil, err
 	}
-	if len(images) == 0 {
-		return nil, fmt.Errorf("local image alias %s was not found", alias)
+	var found []imageInfo
+	for _, image := range images {
+		for _, a := range image.Aliases {
+			if a.Name == alias {
+				found = append(found, image)
+				break
+			}
+		}
 	}
-	if len(images) > 1 {
-		return nil, fmt.Errorf("local image alias %s matched %d images", alias, len(images))
+	if len(found) == 0 {
+		return nil, nil
 	}
-	return &images[0], nil
+	if len(found) > 1 {
+		return nil, fmt.Errorf("local image alias %s matched %d images", alias, len(found))
+	}
+	return &found[0], nil
 }
 
 func validateDebian12Image(info *imageInfo) error {
@@ -394,13 +383,13 @@ func validateDebian12Image(info *imageInfo) error {
 	return nil
 }
 
-func writeImageMetadata(info *imageInfo) error {
+func writeImageMetadata(info *imageInfo, pin containerBasePin) error {
 	if err := os.MkdirAll(imageMetadataDir, 0700); err != nil {
 		return fmt.Errorf("failed to create image metadata directory: %w", err)
 	}
 	metadata := storedImageMetadata{
 		Alias:        SystemBaseImageAlias,
-		Source:       SystemBaseImageSource,
+		Source:       "system image " + pin.Product + " " + pin.Version,
 		Fingerprint:  info.Fingerprint,
 		Architecture: info.Architecture,
 		Type:         info.Type,

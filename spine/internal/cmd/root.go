@@ -107,7 +107,9 @@ func init() {
 	rootCmd.AddCommand(spineCmd)
 	rootCmd.AddCommand(bootCmd)
 	rootCmd.AddCommand(languageCmd)
+	rootCmd.AddCommand(updatesCmd)
 	rootCmd.AddCommand(networkCmd)
+	rootCmd.AddCommand(gpuCmd)
 
 	// Platform management commands (merged from CLI)
 	rootCmd.AddCommand(appCmd)
@@ -119,6 +121,7 @@ func init() {
 	rootCmd.AddCommand(containerMgmtCmd)
 	rootCmd.AddCommand(setupCmd)
 	rootCmd.AddCommand(orphansCmd)
+	rootCmd.AddCommand(sharedFoldersCmd)
 	rootCmd.AddCommand(tlsCmd)
 	rootCmd.AddCommand(namesCmd)
 	rootCmd.AddCommand(backupCmd)

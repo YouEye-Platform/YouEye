@@ -29,8 +29,10 @@ var assets embed.FS
 type Config struct {
 	StateRoot string
 	CADir     string
-	HTTPAddr  string
-	HTTPSAddr string
+	// CaddyDataDir: when Caddy already has a root there, the page uses it ("" for none).
+	CaddyDataDir string
+	HTTPAddr     string
+	HTTPSAddr    string
 	// Journal returns the last lines of the first-deploy journal.
 	Journal func(ctx context.Context) []string
 	// Retry starts first deployment again after needs_attention.
@@ -242,7 +244,7 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	root, err := boxca.Ensure(cfg.CADir, cfg.Now())
+	root, err := boxca.EnsureFollowing(cfg.CADir, cfg.CaddyDataDir, cfg.Now())
 	if err != nil {
 		return err
 	}

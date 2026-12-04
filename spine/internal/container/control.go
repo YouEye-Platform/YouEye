@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
@@ -113,9 +114,9 @@ func DeployControlPanel(cfg *config.Config) error {
 		return err
 	}
 
-	// Install Node.js
-	progress.Report("server_interface", "Installing system packages and Node.js for the Control Panel", 52)
-	if err := installNodeJS(containerName); err != nil {
+	// System packages; Node comes with the application bundle (installBundledNode).
+	progress.Report("server_interface", "Installing system packages for the Control Panel", 52)
+	if err := installControlPrerequisites(containerName); err != nil {
 		return err
 	}
 	if err := writeControlProvisionJournal(containerName, "runtime-ready"); err != nil {
@@ -476,12 +477,14 @@ func VerifyControlPanelPortProxy(containerName string, port int) error {
 	return nil
 }
 
-// installNodeJS installs Node.js in the container.
-func installNodeJS(containerName string) error {
-	util.LogStep(4, 7, "Installing Node.js in container...")
+// installControlPrerequisites installs the system packages the Control Panel
+// needs. Node is not installed from a package: installBundledNode copies the
+// application bundle's own pinned runtime to /usr/bin/node.
+func installControlPrerequisites(containerName string) error {
+	util.LogStep(4, 7, "Installing system packages in container...")
 	if exec.Command("incus", "exec", containerName, "--", "sh", "-c",
-		"test -x /usr/bin/node && command -v curl >/dev/null && command -v pamtester >/dev/null").Run() == nil {
-		util.LogSuccess("Node.js and Control Panel prerequisites are already installed")
+		"command -v curl >/dev/null && command -v pamtester >/dev/null").Run() == nil {
+		util.LogSuccess("Control Panel prerequisites are already installed")
 		return nil
 	}
 
@@ -505,21 +508,71 @@ func installNodeJS(containerName string) error {
 		return fmt.Errorf("failed to set container root password in %s: %w", containerName, err)
 	}
 
-	util.LogSubStep("Adding NodeSource repository...")
-	if err := util.RunIncusExec(containerName, "bash", "-c",
-		"curl -4 -fsSL https://deb.nodesource.com/setup_22.x | bash -"); err != nil {
-		return fmt.Errorf("failed to add NodeSource repository in %s: %w", containerName, err)
-	}
+	util.LogSuccess("System packages installed")
+	return nil
+}
 
-	util.LogSubStep("Installing Node.js 22...")
-	if err := util.RunIncusExec(containerName, "apt-get", "install", "-y", "nodejs"); err != nil {
-		return fmt.Errorf("failed to install Node.js in %s: %w", containerName, err)
-	}
-	if err := util.RunIncusExec(containerName, "bash", "-c", "test -x /usr/bin/node && /usr/bin/node --version"); err != nil {
-		return fmt.Errorf("Node.js install verification failed in %s: %w", containerName, err)
-	}
+// nodeRuntimeManifest is <appDir>/.youeye-runtime/manifest.json, written by the
+// bundle build (scripts/bundle-node-runtime.mjs) beside the pinned Node binary.
+type nodeRuntimeManifest struct {
+	Schema       string `json:"schema"`
+	Version      string `json:"version"`
+	BinarySHA256 string `json:"binarySHA256"`
+}
 
-	util.LogSuccess("Node.js installed")
+var nodeRuntimeSHA256 = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func parseNodeRuntimeManifest(data []byte) (nodeRuntimeManifest, error) {
+	var manifest nodeRuntimeManifest
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return manifest, fmt.Errorf("read the bundled Node runtime manifest: %w", err)
+	}
+	if manifest.Schema != "youeye.node-runtime.v1" {
+		return manifest, fmt.Errorf("the bundled Node runtime manifest is %q, want youeye.node-runtime.v1", manifest.Schema)
+	}
+	if !nodeRuntimeSHA256.MatchString(manifest.BinarySHA256) {
+		return manifest, fmt.Errorf("the bundled Node runtime manifest has no valid binarySHA256")
+	}
+	return manifest, nil
+}
+
+// bundledNodeScript copies <appDir>/.youeye-runtime/node to the target (in the
+// container: /usr/bin/node) when the copy's sha256 is the manifest's, and
+// refuses otherwise. $1 is the app directory, $2 the sha256, $3 the target.
+const bundledNodeScript = `set -eu
+src="$1/.youeye-runtime/node"
+target="$3"
+tmp="$(dirname "$target")/.node.youeye-new"
+rm -f "$tmp"
+install -m 0755 "$src" "$tmp"
+got=$(sha256sum "$tmp" | cut -d' ' -f1)
+if [ "$got" != "$2" ]; then
+	rm -f "$tmp"
+	echo "$src has sha256 $got, its manifest says $2" >&2
+	exit 1
+fi
+mv -f "$tmp" "$target"
+"$target" --version`
+
+// installBundledNode makes /usr/bin/node the application bundle's own pinned
+// Node runtime. The bundle's server.js launcher re-executes itself with that
+// runtime anyway; host node runs the launcher and Spine's System update hold
+// script (incus exec <container> -- node -e ...).
+func installBundledNode(containerName, appDir string) error {
+	util.LogSubStep("Installing the bundled Node runtime as /usr/bin/node...")
+	data, err := exec.Command("incus", "exec", containerName, "--", "cat", appDir+"/.youeye-runtime/manifest.json").Output()
+	if err != nil {
+		return fmt.Errorf("read the bundled Node runtime manifest in %s: %w", containerName, err)
+	}
+	manifest, err := parseNodeRuntimeManifest(data)
+	if err != nil {
+		return err
+	}
+	out, err := exec.Command("incus", "exec", containerName, "--", "sh", "-c", bundledNodeScript, "bundled-node", appDir, manifest.BinarySHA256, "/usr/bin/node").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("install the bundled Node runtime in %s: %w: %s", containerName, err, strings.TrimSpace(string(out)))
+	}
+	util.LogSuccess(fmt.Sprintf("Node %s installed from the application bundle", strings.TrimSpace(string(out))))
 	return nil
 }
 
@@ -652,6 +705,9 @@ func DeployControlPanelApp(cfg *config.Config) error {
 
 	util.LogSubStep("Verifying bundled runtime dependencies...")
 	if err := verifyControlPanelArtifact(containerName, appDir); err != nil {
+		return err
+	}
+	if err := installBundledNode(containerName, appDir); err != nil {
 		return err
 	}
 

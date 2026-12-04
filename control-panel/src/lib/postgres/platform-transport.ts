@@ -10,6 +10,11 @@ export interface PlatformDatabaseOptions {
   waitTimeoutMs?: number;
   /** Driver factory; tests substitute a fake. */
   driver?: (options: postgres.Options<Record<string, never>>) => Pool;
+  /**
+   * Why database work must wait now (the system database is moving to a newer PostgreSQL), or null. Checked before
+   * every command; while it answers, the connection is closed and commands fail with its words.
+   */
+  paused?: () => Promise<string | null>;
 }
 
 /** Plenty for a browser burst (one forward-auth check per asset) on top of normal traffic. */
@@ -78,6 +83,11 @@ export function createPlatformDatabase(
    * Existing multi-statement migrations retain the single admitted connection. Failed
    * commands are never retried: their commit outcome may be uncertain. */
   async function command(command: string): Promise<string> {
+    const pause = await options.paused?.().catch(() => null);
+    if (pause) {
+      await close().catch(() => undefined);
+      throw new Error(pause);
+    }
     const release = await admit();
     let database: Pool | undefined;
     try {
@@ -109,5 +119,7 @@ export function createPlatformDatabase(
     }
   }
 
-  return { command, async close() { const current = state.pool; state.pool = undefined; if (current) await (await current).end({ timeout: 20 }); } };
+  async function close() { const current = state.pool; state.pool = undefined; if (current) await (await current).end({ timeout: 20 }); }
+
+  return { command, close };
 }

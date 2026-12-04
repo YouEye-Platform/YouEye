@@ -94,8 +94,12 @@ test('every Pi-hole deploy turns the check off before the first start, and the C
   assert.match(deployer, /\{ start: false \}\);\n\s*await turnOffPiholeUpdateCheck\(manifest\.containerName\);\n\s*await startOCIContainer/);
   assert.match(readFileSync(path.join(root, 'src/instrumentation.ts'), 'utf8'), /turnOffPiholeUpdateCheck\(\)/);
   const updater = readFileSync(path.join(root, 'src/lib/infrastructure/system-updater.ts'), 'utf8');
-  const afterRebuild = updater.slice(updater.indexOf('await rebuildContainer(plan.containerName, plan.desiredImage);'));
+  const afterRebuild = updater.slice(updater.indexOf('await rebuildContainer(plan.containerName, local);'));
   const edit = afterRebuild.slice(0, afterRebuild.indexOf('await startContainer(plan.containerName);'));
-  assert.match(edit, /if \(plan\.id === 'pihole'\) \{\s*await import\('\.\/pihole-update-check'\)\.then\(m => m\.turnOffPiholeUpdateCheck\(plan\.containerName\)\)\s*\.catch\(/);
-  assert.ok(edit.length < 600, 'the edit sits between the rebuild and the start');
+  assert.match(edit, /^await rebuildContainer\(plan\.containerName, local\);\s*await afterRebuild\(plan\);\s*(emit\([^\n]*\n\s*)?$/);
+  // The same before the first start on the previous image, when a failed update rebuilds it back.
+  const back = updater.slice(updater.indexOf('async function rebuildBack('));
+  assert.match(back.slice(0, back.indexOf('await startContainer(')), /await rebuildContainer\(plan\.containerName, previous\);\s*await afterRebuild\(plan\);\s*$/);
+  const after = updater.slice(updater.indexOf('async function afterRebuild('), updater.indexOf('async function rebuildBack('));
+  assert.match(after, /if \(plan\.id === 'pihole'\) \{\s*await import\('\.\/pihole-update-check'\)\.then\(m => m\.turnOffPiholeUpdateCheck\(plan\.containerName\)\)\s*\.catch\(/);
 });

@@ -183,6 +183,9 @@ export async function getAdminUsers() {
       name: users.name,
       email: users.email,
       isAdmin: users.isAdmin,
+      // The Control Panel takes the box's time zone from the first admin's profile when none was set.
+      timezone: users.timezone,
+      createdAt: users.createdAt,
     })
     .from(users)
     .where(eq(users.isAdmin, true));

@@ -23,7 +23,7 @@ import type { SetupStep } from './app-format/schema';
 import type { AppManifest, SetupFile, VariableContext } from './types';
 
 /** What a setup file is for: `sso`, `install`, `url-change` or `connect:<app>`. */
-export type SetupPurpose = 'sso' | 'install' | 'url-change' | `connect:${string}`;
+export type SetupPurpose = 'sso' | 'install' | 'url-change' | 'gpu' | `connect:${string}`;
 
 // ─── Limits ───────────────────────────────────────────────
 
@@ -201,6 +201,8 @@ export interface InstallSetupStep {
   run: boolean;
   /** False: a failure is logged and reported, and the install goes on. */
   mustSucceed: boolean;
+  /** Not run by the install: the restore runs it once the app's own database is back (`ssoAfterDatabase`). */
+  afterDatabase?: boolean;
 }
 
 /**
@@ -218,13 +220,15 @@ export interface InstallSetupStep {
  */
 export function installSetupPlan(
   manifest: Pick<AppManifest, 'setups'>,
-  options: { ssoEnabled: boolean; dataCameBack: boolean },
+  options: { ssoEnabled: boolean; dataCameBack: boolean; ssoAfterDatabase?: boolean },
 ): InstallSetupStep[] {
   const plan: InstallSetupStep[] = [];
   const install = setupFor(manifest, 'install');
   if (install) plan.push({ purpose: 'install', file: install, run: !options.dataCameBack, mustSucceed: true });
   const sso = options.ssoEnabled ? setupFor(manifest, 'sso') : undefined;
-  if (sso) plan.push({ purpose: 'sso', file: sso, run: true, mustSucceed: !options.dataCameBack });
+  const afterDatabase = Boolean(options.dataCameBack && options.ssoAfterDatabase);
+  if (sso) plan.push({ purpose: 'sso', file: sso, run: !afterDatabase, mustSucceed: !options.dataCameBack,
+    ...(afterDatabase ? { afterDatabase } : {}) });
   return plan;
 }
 

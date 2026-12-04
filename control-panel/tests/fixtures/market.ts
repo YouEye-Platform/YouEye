@@ -2,6 +2,7 @@
  * Markets for tests: files in the published format (`youeye.market.v1`), built with the format module's own
  * helpers, and a fake transport that serves them to the market fetcher (no network, every request recorded).
  */
+import assert from 'node:assert/strict';
 import { stringify } from 'yaml';
 import {
   MARKET_INDEX_SCHEMA, MARKET_POINTER_FILE, MARKET_SCHEMA, bundlePath, filePath, indexPath, sha256Hex,
@@ -161,4 +162,29 @@ export function fakeMarketHosts(sites: Record<string, Map<string, Buffer>>, opti
     /** Paths requested since the last call (or since the start), in order. */
     take(): string[] { return requests.splice(0).map((request) => request.path); },
   };
+}
+
+/**
+ * The reader's waits that ran out: timers of at most `waitMs` (the store's reader wait, `within`) whose callback ran.
+ * A wait that its answer ended first is cleared and never counts. `count()` reads the total so far; `restore()` puts
+ * the real `setTimeout` back (call it in a `finally`).
+ */
+export function expiredWaits(waitMs: number) {
+  const real = globalThis.setTimeout;
+  let expired = 0;
+  const spy = ((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => real((...given: unknown[]) => {
+    if (typeof ms === 'number' && ms > 0 && ms <= waitMs) expired += 1;
+    callback(...given);
+  }, ms, ...args)) as typeof setTimeout;
+  globalThis.setTimeout = spy;
+  return { count: () => expired, restore: () => { globalThis.setTimeout = real; } };
+}
+
+/** Wait until `check` holds, at most `hangMs` (a bound that only catches a hang). */
+export async function eventually(check: () => Promise<boolean>, what: string, hangMs = 5000) {
+  const until = Date.now() + hangMs;
+  while (!await check()) {
+    if (Date.now() > until) assert.fail(`${what}: not within ${hangMs} ms`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 }

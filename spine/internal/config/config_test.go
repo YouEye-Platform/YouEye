@@ -192,6 +192,35 @@ logging:
 	}
 }
 
+func TestLoadFromFileIgnoresRetiredKeys(t *testing.T) {
+	// Keys an older release wrote, read by nothing since the base image and Node are pinned.
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	content := `
+deployment:
+  container:
+    name: "test-container"
+    image: "images:debian/12"
+  control_panel:
+    port: 8080
+    node_version: "22.x"
+  ui:
+    app_dir: "/opt/test-ui"
+    node_version: "22.x"
+`
+	if err := os.WriteFile(cfgPath, []byte(content), 0644); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+	Reset()
+	cfg, err := LoadFromFile(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadFromFile() with retired keys: %v", err)
+	}
+	if cfg.Deployment.Container.Name != "test-container" || cfg.Deployment.ControlPanel.Port != 8080 || cfg.Deployment.UI.AppDir != "/opt/test-ui" {
+		t.Errorf("config beside the retired keys = %+v", cfg.Deployment)
+	}
+}
+
 func TestLoadFromFileInvalidYAML(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")

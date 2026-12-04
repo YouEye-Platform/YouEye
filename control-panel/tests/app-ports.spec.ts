@@ -523,7 +523,7 @@ test('update, rollback, restore, reconciler, domain change and status know about
   assert.match(updater, /const ports = updatedAppPorts\(installMeta, manifest\);\n\s+if \(installMeta\.ports\?\.length\) \{\n\s+await transaction\.mutate\('apply-app-ports'/);
   assert.match(updater, /if \(ports\.length\) installMeta\.ports = ports;\n\s+else delete installMeta\.ports;/);
   assert.match(updater, /errorCode: 'web-page-changed'/);
-  assert.match(source('src/lib/market/update-provider.ts'), /'lan', 'usbDevices', 'execSidecars', 'ports'\] as const;/);
+  assert.match(source('src/lib/market/update-provider.ts'), /'lan', 'usbDevices', 'gpu', 'execSidecars', 'ports'\] as const;/);
   assert.match(source('src/lib/backup/app-restore.ts'), /restoredPorts: Array\.isArray\(backedUpInstallMeta\?\.ports\) \? backedUpInstallMeta\.ports : \[\],/);
   assert.match(source('src/lib/market/reconciler.ts'), /if \(meta\.noWebAddress \|\| routesPresent\(meta, routes\)\) continue;/);
   assert.match(source('src/lib/reconfigure/index.ts'), /if \(primaryPort <= 0 && primary\?\.healthCheck\?\.type === 'tcp'\)/);

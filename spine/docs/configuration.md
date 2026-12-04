@@ -70,7 +70,6 @@ Configure container and application settings:
 deployment:
   container:
     name: "youeye-control"       # Container name
-    image: "images:debian/12"    # Base image for container
   control_panel:
     app_dir: "/opt/app"          # App directory inside container
     port: 3000                   # Port to expose
@@ -158,7 +157,6 @@ releases:
 deployment:
   container:
     name: "youeye-control"
-    image: "images:debian/12"
   control_panel:
     app_dir: "/opt/app"
     port: 3000

@@ -8,6 +8,15 @@ export interface SetupRestoreStatus {
   backupId?: string;
   appIds?: string[];
   messageCode?: string;
+  /** The point's shared folders a completed restore went on without (since 0.6.22). */
+  sharedFoldersNotRestored?: Array<{ group: string; reason: 'no-space' | 'no-copy' | 'failed' }>;
+}
+
+/** The shared folders a completed restore went on without, as the status names them; malformed entries are left out. */
+export function sharedFoldersNotRestored(status: SetupRestoreStatus): Array<{ group: string; reason: 'no-space' | 'no-copy' | 'failed' }> {
+  if (!Array.isArray(status.sharedFoldersNotRestored)) return [];
+  return status.sharedFoldersNotRestored.filter(entry => !!entry && typeof entry.group === 'string'
+    && /^[a-z0-9][a-z0-9-]{0,62}$/.test(entry.group) && ['no-space', 'no-copy', 'failed'].includes(entry.reason)).slice(0, 100);
 }
 
 export interface SetupRestoreSelection { mediaId: string; backupId: string; appIds: string[] }

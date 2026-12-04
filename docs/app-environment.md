@@ -43,6 +43,9 @@ The validator refuses an unknown name, and a name the file cannot get (for examp
 | `${ai.api_key}` | the app's Pointer key | `ai:` set; manifest only |
 | `${ai.default_model}` / `${ai.utility_model}` | the aliases `default` / `utility` (first / third model of the chosen group) | `ai:` set; manifest only |
 | `${exec.docker_host}` | the app's Docker API stand-in, `tcp://<gateway>:2375` (set it as `DOCKER_HOST`); from YouEye 0.6.21 | `exec:` set; manifest only |
+| `${gpu.vendor}` | the GPU the app uses now: `amd`, `intel`, or `none` (the box has none, or the app's switch is off); from YouEye 0.6.22 | `gpu:` set; `setup/gpu.yaml` only |
+| `${gpu.render}` | the GPU's render node in the container, always `/dev/dri/renderD128` (whatever its name on the host) | `gpu:` set; `setup/gpu.yaml` only |
+| `${gpu.on}` | `true` while the app uses the GPU, else `false` | `gpu:` set; `setup/gpu.yaml` only |
 | `${youeye.gateway_url}` | the UI gateway, `http://<gateway>:3001/api/apps/v1` (native apps) | always |
 | `${youeye.app_token}` | the app's gateway token | manifest only |
 

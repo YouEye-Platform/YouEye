@@ -11,8 +11,8 @@ Spine creates the CP during first deploy (`youeye deploy`; `spine/internal/conta
 
 | Item | Value |
 |---|---|
-| Incus container | `youeye-control`, a system container from `images:debian/12` |
-| App bundle | `/opt/app` (Next.js standalone). `server.js` starts the bundled Node 24.22.3 in `.youeye-runtime/` (see [web-runtime.md](web-runtime.md)) |
+| Incus container | `youeye-control`, a system container from the local image `youeye-debian-12`, the Debian 12 base image pinned in the System image ([architecture.md](architecture.md)) |
+| App bundle | `/opt/app` (Next.js standalone). `server.js` starts the bundled Node 24.22.3 in `.youeye-runtime/`; `/usr/bin/node` is a checked copy of it made at first deployment (see [web-runtime.md](web-runtime.md)) |
 | Services | `youeye-control.service` (CP, port 3000) and `youeye-id.service` (YouEye ID, port 3001, `IDENTITY_SERVICE=true`); same bundle |
 | Host data | the host's `/var/lib/youeye` is mounted at the same path |
 | Spine API | the host socket `/var/run/youeye/youeye.sock` is proxied into the container (`lib/spine/client.ts`) |
@@ -56,6 +56,11 @@ Background jobs start in `src/instrumentation.ts`, only in the CP process (not i
   prober (about every 30 s); see [App health and automatic restarts](#app-health-and-automatic-restarts);
 - the Market version checker (45 s after start, then every 6 hours plus jitter), the UI and Pointer update checks
   (`lib/apps/update-cache.ts`, every 3 hours plus jitter), the backup scheduler;
+- automatic app updates (`lib/market/auto-update/`, a look every minute): inside the update window, once the night's
+  System job is settled and no backup or restore runs, one app at a time; see
+  [Automatic app updates](market.md#automatic-app-updates). `GET /api/market/auto-updates` lists what it will do
+  tonight and what it held, skipped or failed; `GET|PATCH /api/apps/<id>/auto-update` is the per-app switch
+  (`youeye app auto-update <id> on|off`);
 - admission reconciliation and the 20 s admission push to the dashboard ([app-admission.md](app-admission.md));
 - startup reconciliation of Incus containers.
 
@@ -128,10 +133,44 @@ more try 10 minutes after the last, cleared after 10 minutes without a restart.
 60–90 s after the Control Panel starts, then every period ±15 % (30 s and 60 s). Their ticks never line up for
 long. The memory throttle check runs every 15 s on a plain interval.
 
+**Memory throttle** (`lib/health/memory-throttle.ts`): when the host's available memory and free swap together fall
+under 1 GB, each running app container (`app-*`, `ye-app-*`) gets a soft memory limit at its current use (`limits.memory` with
+`limits.memory.enforce=soft`, the cgroup's `memory.high`: the kernel reclaims from it first), never under 256 MiB, and
+the notice "Server memory is low". Over 2 GB the limits go again ("Memory recovered"). It skips the containers of an
+app an operation holds (an install, an update, a restore: a container that has just started would be starved at its
+first few MiB), and lifts the limit of an app an operation takes while the box is throttled; a hard limit someone set
+by hand is left alone. Each limit it sets carries `user.youeye.memory_throttle`, and the release clears every
+container with the mark, read from Incus, whatever its name (an update's rollback copy keeps its app's config). Its
+first check after each Control Panel start clears the marked limits and the unmarked soft limits on app containers
+that versions before 0.6.22 left (a container Incus refused is tried again at the next three checks, that one only,
+so a limit the throttle has set since stays; they
+kept their list in memory only, so a Control Panel restart left the limits on; a freshly installed app could keep
+64 MiB), one `[throttle] lifted the memory limit of …` line per container.
+
 The queue logs every action as `[app-reconciler] <app>: …`: "started `<container>` (`<reason>`)", "restarted
 (`<reason>`)", "busy, retrying in N s", "a user operation goes first, retrying in N s", "automatic recovery
 failed: …", "`<container>` keeps crashing; automatic starts paused, one more try in 10 minutes". An automatic
 restart is also written to the Timeline.
+
+## Disk health
+
+Spine reads the pool and its disks at its start and hourly ([spine.md](spine.md#disk-care-api-service)); the Control
+Panel reads its report through `GET /api/appliance/disk` (admins; the settings shell proxies it).
+
+- **Settings → System → This machine** (`components/settings-shell/disk-health-card.tsx`): each disk's model, size,
+  health in words (Good, Needs attention, Failing, Not readable on this disk), wear, temperature, powered-on time and
+  unreadable blocks; the stored data's state; the last full check (scrub) and the last trim. At warning or worse it
+  says what to do, with a link to Settings → Backup. On Settings → System the Disk card turns amber and leads there.
+- **Health issues** (`lib/health/disk-health.ts`, called by the health monitor at its first tick and then hourly;
+  source `disk-watcher`): `host.pool.state` for the pool and `host.disk.health.<disk>` per disk, with the reasons and
+  what to do, in the box language. The severity is Spine's level (warning, error, critical); a critical one holds app
+  installs and system-container updates like any critical issue, until it clears or the owner ignores it. An issue
+  resolves when Spine's report no longer has it.
+- **Notices:** admins get one when an issue is new or its level rises, compared with the issue store, so a Control
+  Panel restart never sends it again. An ignored issue stays ignored; only a higher level notifies.
+- No report, no change: an older Spine (404), one not read yet (503), one Spine could not read, or Spine away leave
+  the issues as they are; the monitor asks again after 5 minutes. A disk that does not pass its readings through is
+  never a warning.
 
 ## Deploy job
 
@@ -144,7 +183,8 @@ dropped stream and retry with the same ID without starting a second job.
 `deployInfrastructure` (`lib/infrastructure/deployer.ts`) runs five steps:
 
 1. **PostgreSQL** (`youeye-postgres`, OCI): password from `/var/lib/youeye/postgres/.pg_password`; waits until it
-   accepts connections.
+   accepts connections. The image is the pin of the major the files were made by (`PG_VERSION`), the newest pin for
+   an empty folder (`lib/infrastructure/postgres-major.ts`).
 2. **Caddy** (`youeye-caddy`, OCI): writes a base Caddyfile (admin API on its `incusbr0` address only,
    on-demand TLS asking the CP at `/api/setup/config`, internal issuer, everything proxied to the CP), then adds
    the default, ping and header-stripping routes.
@@ -159,6 +199,16 @@ ship with the Control Panel and change only with a System release; no Market sou
 first deployment does not need the Market for them. Each container records its image in the Incus keys
 `user.youeye.market.image` and `user.youeye.market.version` (the names are older than the pins and are kept so that
 existing containers stay tracked). Each container gets the `critical` resource policy.
+
+PostgreSQL has one pin per major (`POSTGRES_PINS`: 17 and 18). PostgreSQL refuses to start on files of another
+major, so a first deploy, a missing or unhealthy container's repair and Settings' image update all take the pin of
+the files' major, refuse a major this release has no image for, and refuse while a move is open. Only the System
+update's `move-postgres` step moves the files to the newest major
+([core-release-contract.md](core-release-contract.md#the-postgresql-move); `lib/infrastructure/postgres-system-move.ts`,
+`POST`/`GET /api/appliance/core-postgres`, CLI token only). Settings → System → Services shows the major on the
+PostgreSQL row with one line: the move is due with the next System update, the last move did not happen (its
+reason), or until when the previous files are kept. The health monitor's six-hour pass removes those files 14 days
+after a move (`lib/infrastructure/postgres-cleanup.ts`).
 
 Pi-hole's own update check is off: Pi-hole changes only with a System release. The pinned image has no setting for
 it (its `start.sh` runs `pihole updatechecker` at every start and its crontab daily, and that script asks
@@ -285,6 +335,18 @@ re-checks the security posture; it never replaces running ones.
   Panel's dial changed, and leaves any other endpoint alone. The Caddyfile is built in
   `lib/caddy/caddyfile.ts`. `GET /api/setup/ca-fingerprint` (setup hosts only) gives the root's SHA-256, which the
   "Use a secure connection" panel shows next to the download; tty1 and the Preparing page show the same value.
+  **State's root follows Caddy's** (`spine/internal/boxca`): Caddy's root is the one devices trust, so when Caddy
+  already has a usable root and State's copy (`/var/lib/youeye-state/tls/root.{crt,key}`, which tty1 and the
+  Preparing page read) differs, is missing or has expired, `youeye deploy` copies Caddy's pair into State, and no new
+  root is made while Caddy has one. After a core restore onto a new box (the backup brings Caddy's root back) all
+  three then show the same root.
+- **The bare IP:** `https://<box IP>` (no SNI) gets a certificate for that address (`IP Address:<ip>`) under the box
+  CA: the proxy devices send a PROXY header, so Caddy knows the address the client connected to, and the on-demand
+  permission allows the box's own addresses. A device that trusts the box CA opens it without a warning.
+- **The box certificate for a YouEye Names name:** `POST /api/tls/youeye-names/fallback {"on": true|false}` (an admin
+  session with CSRF, or the CLI token: `youeye tls fallback on|off`; 409 without an active name) serves the name and
+  its subdomains under the box CA and keeps the stored Names certificate, or loads it again; maintenance switches it
+  in the last day before an unrenewable certificate expires ([youeye-names.md](youeye-names.md#the-box-certificate)).
 - HTTP pages aren't a secure context: the setup pages avoid the Clipboard API (`lib/copy-text.ts` falls back to a
   selected text field), `crypto.subtle`, service workers and WebAuthn.
 
@@ -303,12 +365,16 @@ Keys the CP uses:
 | `subdomains` | `identity` (YouEye ID host, setup proposes `id`), `control`, `dns`, optional `ui` |
 | `setup_completed` | the setup wizard finished |
 | `language` | instance default language |
+| `timezone` | the box's time zone (IANA name): its nightly update window is read in it ([automatic updates](#automatic-updates)) |
+| `updates` | automatic updates: `system`, `apps`, `window: {start, end}`, `notice_shown`; every key optional, absent means on, 03:00–05:00 |
 | `smtp_host`, `smtp_port`, `smtp_username`, `smtp_from`, `smtp_require_tls` | outgoing mail (password in `/var/lib/youeye/control/.secret_smtp_password`) |
 | `identity` | `provider: youeye-id`, optional display `name` |
 | `extra` | free key/value settings |
 
 Every app container starts with the platform variables `YOUEYE_SITE_NAME`, `YOUEYE_TIMEZONE`, `YOUEYE_LOCALE` and
-`YOUEYE_PLATFORM_VERSION` (`platformVariables` in `lib/market/platform-env.ts`): the install engine sets them on each
+`YOUEYE_PLATFORM_VERSION` (`platformVariables` in `lib/market/platform-env.ts`; `YOUEYE_TIMEZONE` and the manifest's
+`platform.timezone` are the host's `/etc/timezone`, UTC, at install and at a reconfigure alike, not the box's
+`timezone` key): the install engine sets them on each
 container it creates (a fresh install, a reinstall from kept data or a backup), and an app update sets them again with
 the values of the moment. An OCI container has them in its environment, so its processes see them. A native
 container has them only in its instance environment (`environment.*`), not in its env file (`/etc/<container>.env`),
@@ -342,14 +408,20 @@ The release channel and repository are Spine's host policy (`youeye channel get|
 ### Settings pages
 
 `app/settings/(shell)/` and `components/settings-shell/`. The menu has two groups: **You** (Profile,
-Appearance, Language, Privacy, Apps, AI; every user) and **This server** (General, Users, Network, Backup, System;
-admins). On a phone it is a list of sections, each page with a back link.
+Appearance, Language, Privacy, Apps, AI; every user) and **This server** (General, Users, Network, Backup, Updates,
+System; admins). On a phone it is a list of sections, each page with a back link.
 
 - **General** (`/settings/general`): the installed release (below), the server title studio (`general/title`: the
   server's name and title for everyone) and the licences (`general/licenses`).
-- **System** (`/settings/system`): one list of the platform's services and their updates (`system/services`), grouped
-  health (`system/health`), the release channel as one line (Change… switches the channel, or the repository after
-  a confirmation: `components/settings-shell/release-channel.tsx`), this machine's network adapter and console access
+- **Updates** (`/settings/updates`, `components/settings-shell/updates-client.tsx`): automatic updates
+  ([below](#automatic-updates)): the "Install YouEye updates automatically" switch, the nightly window, the server's
+  time zone, the next window (also in the reader's own time when theirs differs), the installed version, what the
+  nightly update last found or why it waits, versions it will not try again, the release channel as one line
+  (Change… switches the channel, or the repository after a confirmation: `release-channel.tsx`), automatic app
+  updates (a slot for that part), and Recently updated.
+- **System** (`/settings/system`): the installed version with Check for updates and the update itself, a line
+  saying whether updates install automatically (linking to Updates), one list of the platform's services and their
+  updates (`system/services`), grouped health (`system/health`), this machine's disk, network adapter and console access
   (`system/machine`), AI and SSH keys.
 - **Network** (`/settings/network`): among its sections, Open ports lists every port apps hold on the box's address,
   each linking to its app's Ports section ([app-manifest.md](app-manifest.md#ports-on-the-box-and-apps-with-no-web-page)).
@@ -408,7 +480,7 @@ selection (`/var/lib/youeye-state/core-selection/core-release.json` in `youeye-c
 | `/var/lib/youeye/<service>/` | secrets and data of `postgres`, `caddy`, `pihole`, `ui`, `ui-data`, `pointer` |
 | `/var/lib/youeye/networks/` | app network allocations (`ipam.json`, operations) |
 | `/var/lib/youeye/backups/` | backup staging, imports from a drive, restore status |
-| `/opt/youeye-control-data/` (inside the container) | YouEye Names and own-domain state |
+| `/opt/youeye-control-data/` (inside the container) | YouEye Names and own-domain state; `release-notes/seen.json`, per person the version whose release notes they have seen (`{<YouEye ID user id>: <version>}`, [release-notes.md](release-notes.md#what-the-box-shows)) |
 
 YouEye ID and the admission tables are in PostgreSQL (`youeye` database); the dashboard uses `youeye_ui`, Pointer
 `pointer`.
@@ -418,12 +490,52 @@ YouEye ID and the admission tables are in PostgreSQL (`youeye` database); the da
 | What | How |
 |---|---|
 | Spine, CP, dashboard, image (Incus and the host packages with it) | the System release, applied by Spine. Settings → System; `GET /api/appliance/core-update/check`, then `POST …/core-update/{stage,activate,resume,recover,cancel}` with exact request, command and manifest IDs. The CP only forwards; see [releases.md](releases.md) and [spine.md](spine.md). |
+| Release notes | `GET /settings/api/appliance/release-notes[?candidate=<version>]` (admins): Spine's `notes.json` lines for that update, the installed line, the history and whether this person has unread notes, in their language; `POST …/release-notes/seen` (CSRF) marks the installed version's notes seen for them. [release-notes.md](release-notes.md#what-the-box-shows). |
 | Release channel and repository | `GET`/`PUT /api/releases/channel` (admins; `{"channel"}` with `dev`, `alpha`, `beta`, `stable`, and optionally `"repository"`, which Spine checks first: [releases.md](releases.md#the-boxs-channel)). The form offers only the official repository; any other is typed. The box never downgrades. |
 | PostgreSQL, Caddy, Pi-hole | Settings → System: `GET`/`POST /api/deploy/infrastructure/system-updates` compares each container with the image pinned in `system-images.ts` and rebuilds it on that image (`lib/infrastructure/system-updater.ts`). Settings → Apps and the `/embed/apps` page use `POST /settings/api/apps/{postgres,caddy,pihole}/update` with the same acknowledgements (`confirmMaintenanceWindow`, `confirmContainerName`, and `allowDatabaseUpdate` for PostgreSQL). `POST /api/apps/{postgres,caddy,pihole}/update` (the progress stream behind `youeye app update <id>`) runs the same action (`lib/apps/system-container-update.ts`) when the body carries those acknowledgements; without them, as from the CLI, which has no flags for them, its stream ends `failed` with "… is a system container … Update it in Settings → Apps" before anything is touched. The two JSON routes answer HTTP 423 naming the issue while a critical health issue is open. The `/settings/api/apps/<id>/update` route ignores that container's own issue (`service.<id>.down`, `container.<name>.crash-loop`), which the update may repair; `system-updates` makes no such exception. There is no moving-tag update path (`updateOCIApp`, which no built-in app could use, was deleted in 0.6.15). |
 | Incus, host packages | only with the image of a System release. There is no apt route: `/settings/api/apps/<id>/update` and `/api/apps/<id>/update` answer that Spine, the Control Panel, the UI and Incus have no app update (HTTP 404, nothing recorded). |
 | Market apps | `POST /api/market/update`; a journaled, recoverable transaction. Status and recovery: `GET /api/market/update/status?appId=…`, `POST /api/market/update/recovery`. See [app-update-transactions.md](app-update-transactions.md). |
 
 All update routes need an admin session; changes also need a CSRF token.
+
+### Automatic updates
+
+Spine installs System updates by itself in a nightly window, read in the box's time zone
+([core-release-contract.md](core-release-contract.md#automatic-updates)). The Control Panel's part:
+
+- **Settings** (`lib/updates/auto-settings.ts`): reads `timezone` and the `updates` block with their defaults and
+  writes them through `PATCH /api/config`, keeping the keys nobody changed. `GET`/`PATCH
+  /settings/api/settings/updates` (admins, CSRF; `{system?, apps?, window?: {start, end}, timezone?}`) serve
+  Settings → Updates (`lib/updates/updates-view.ts`). `windowAt` places a moment against the window in the zone.
+- **The box's time zone:** setup sends the browser's zone with its first step (`/api/setup/run`), written unless one
+  is set; a zone that can't be written never stops setup. Only an IANA name both the panel and Spine read is taken
+  (`validTimeZone`: no offsets such as `+05:00`). On a box set up before this release, the first start after setup takes the first admin's profile zone (from
+  the dashboard's admin list, by creation time), else UTC; it waits while the dashboard can't say. An explicit zone is
+  never replaced. Each person's own zone (Language & region) is separate.
+- **The watch** (`lib/updates/auto-update-watch.ts`, started by `instrumentation.ts` 30 s after start, then every 10
+  minutes, once setup is completed): the zone above; the one-time notice "Automatic updates are on" to admins (in
+  the box's language, naming the window and the zone), then `updates.notice_shown: true` (with every switch off it is
+  marked without a notice; a notice that could not be sent is tried again). It waits until the box's zone is set, so
+  it never names UTC while an older dashboard during the update can't say the admins' zone yet. And the update
+  history.
+- **Update history** (`/var/lib/youeye/state/update-history.json`, `lib/updates/history.ts`, newest first, 100
+  entries): each finished attempt of the nightly job (`system-auto.json`) and each finished System request someone
+  started by hand (marked so). An installed update is a quiet entry. A failed or rolled-back one also sends one bell
+  notice to admins (once per release, result and reason: a release refused for the same reason night after night
+  is told once) and opens the Health issue `updates.system-auto.failed` (warning), resolved once a later update
+  installs or the installed version changes. An attempt the job tries again the next night (`retry`: nothing changed,
+  e.g. no space or no connection) is worded so, in the notice, the issue and the history row ("Not installed yet").
+  The job's own request left at `needs-recovery` sends one notice and opens `updates.system-auto.needs-recovery`
+  (error) until it ends; not while only its download and checks have run, since the job cancels that one itself. An update an admin started that waits for its
+  restart, holding the nightly job, is told once. Each notice is sent once (its key is kept in the history file).
+- **For the automatic app updates:** `lib/updates/system-auto.ts` reads the job's record (`systemJobSettled`,
+  `systemJobDoneSince`), so app work starts only once the System side is done with the night.
+- **Automatic app updates** (`lib/market/auto-update/`): the job that installs app updates in the same window, after
+  the System side; its outcomes are in [app-update-transactions.md](app-update-transactions.md#automatic-updates) and
+  what the owner sees in [market.md](market.md#automatic-app-updates). Its installed updates are app entries in the
+  same history (with the release's notes); held and failed ones send one notice each. Settings → Updates gets its
+  apps part from `components/settings-shell/app-auto-updates-section.tsx` (the `apps` switch through the route
+  above, tonight's count, the app updates that wait for the owner).
 
 ## Backups
 
@@ -447,7 +559,33 @@ key and the backups cannot be read.
   containers are frozen briefly while their volumes are copied. (`networks` is in the archive as a record of the
   box; no restore applies it.)
 - one archive per selected app (`app-backup.ts`): its frozen manifest, `install.json`, secrets, database dump,
-  volumes and admission metadata.
+  volumes and admission metadata. Its shared folders (`shared:`, `ye-shared-<group>`) are never in it, nor in the
+  rollback point an app restore makes first: they belong to the household, not to one app.
+  An app whose update is unfinished (it waits for recovery) is left out with its reason (`skippedApps`). An update
+  that runs now holds its app from the start and downloads the new images for minutes before it records anything
+  (an automatic update at night as well). The core archive holds every installed app, so a set that starts during
+  an update waits for it to end before it makes anything; an app whose update starts later (the owner's) is backed
+  up after the other apps, once that update has ended, and so is a shared folder one of whose apps is being updated.
+  A set waits up to an hour in all: an update still running then fails the set before the core archive ("… was still
+  running after an hour of waiting"; a scheduled backup tries again 30 minutes later), or leaves that app or folder
+  out with its reason, and the set still completes. Until 0.6.22 the set failed on the app's lock after ten seconds.
+  A **scheduled** backup counts only the apps its set holds (`scheduler.ts`): an app it left out keeps its last
+  run, so it stays due, and the backup's error names it ("photos was not backed up: its update had not finished. It
+  is tried again once that update has ended."). It is tried again, alone if nothing else is due, an hour later at
+  the soonest and once its update no longer holds it (an update that waits for `youeye app recover` would leave it
+  out of every set); the error clears once a set holds it, or once it is no longer selected. (Before, the run was recorded for every app it was asked
+  for, so a left-out app waited for its next day or week with no word.) The hour is kept in memory: after a restart
+  the app is tried at the next check.
+- with the **Shared folders** choice on, one archive per shared folder on the box under `youeye/shared/<group>/`
+  (`shared-backup.ts`; Spine's backup run with `backup_type: "shared"` and `shared_group`), made after the apps; the
+  running apps that mount it are frozen while its volume is snapshotted, as for an app. The copy holds those apps'
+  lifecycles (no update, removal, restore or device change of them), not the app inventory, so installs and removals
+  of other apps go on; the set's backup operation lock keeps restores and shared folder deletes out. One that Data lacks the room
+  to copy (about three times its size plus 1 GiB free) is left out with its reason (`skippedSharedFolders`, like
+  `skippedApps`), and the set still completes. The set's record lists the folders it holds (`sharedFolders`), and so
+  does the drive's catalog (`shared_folders`). Both are always written since 0.6.22: an empty list when the
+  choice is off and in the pre-restore backup of a restore, which never holds shared folders; missing (or `null` in
+  the catalog) means the point was made before, when each app's archive held its shared folders.
 
 Each archive is encrypted by Spine (`openssl enc`, AES-256-CBC, the key from the passphrase by PBKDF2-SHA256 with
 10,000 iterations; `spine/internal/backup/encryption.go`) and authenticated by an HMAC-SHA256 file beside it
@@ -472,7 +610,7 @@ do: a store holds only the backup operation lock; its socket was not there or re
 not answer within the step's limit; all three are a `SpineTransportError` of the Spine client): the backup fails, but the set is kept as such a set instead of
 being deleted as a failed one (since 0.6.15; a store that Spine refuses, or that fails on the drive, still deletes
 it). Every set holds the core, so "holds" means each of the kept set's apps that is still installed (its
-`backup-set.json` lists them); a set of fewer apps (a scheduled backup of the apps that are due, a selection, a
+`backup-set.json` lists them) and each of its shared folders still on the box (kept when Incus can't be read); a set of fewer apps (a scheduled backup of the apps that are due, a selection, a
 set that skipped an app with an unfinished update) leaves it alone (the first cut let any successful set delete
 it, and with it the only complete copy of the other apps). A backup that fails
 keeps it (before that, it was deleted before anything was written, and a backup that then failed left no complete
@@ -492,12 +630,22 @@ still written next to them until the Release cleanup. A backup shows the YouEye 
 daily or weekly. The CP checks every minute whether a backup is due. `action: schedule, enabled: false` turns it
 off. A manual backup: `POST /api/backup/core` with the key, the drive and the app IDs.
 
+**The Shared folders choice** (Settings → Backup, under the apps; `POST /api/backup/media` with `action:
+shared-folders, enabled`) is `sharedFolders` in Spine's backup config (`youeye.yaml` `backup.shared_folders`). The
+switch lists each shared folder with its size and the apps that use it, and says they can be large. New boxes start
+with no value, which reads as off. While there is none, the Control Panel looks once per drive and Control Panel
+start (and again before a scheduled backup) at the recovery points of each backup drive it sees and at the local
+completed sets: when a point made before 0.6.22 (no `sharedFolders`) lists an app that mounts a shared folder
+on this box, its backups already held that folder, and it writes `sharedFolders: true` so they keep doing so. The
+owner's switch writes true or false and ends that rule; `schedule` and every other writer keep the value (the
+writers of the backup config take turns, `backup-config.ts`).
+
 **Restore** (`POST /api/backup/restore`, admin) needs:
 
 - the drive (`mediaId`) and the recovery point (`backupId`) on it;
 - the recovery key;
 - `confirm: true` and a fresh `operationId` (UUID v4);
-- `restoreCore: true` and/or `appIds`.
+- `restoreCore: true` and/or `appIds`, and/or `sharedFolders` (the shared folders to restore, by name).
 
 Rules:
 
@@ -554,10 +702,59 @@ Rules:
     them and the health monitor does not report them as down (`holdContainersForOperation` in
     `lib/maintenance/container-maintenance.ts`; in memory only, so it ends with the Control Panel process). Each
     step of the restore and of the rollback is written to the Control Panel's log (`[restore] …`).
-- **App restore** (`app-restore.ts`) replaces one app: uninstall, restore secrets and database, reinstall in restore
-  mode, restore volumes, restart and health-check. Ownership and admission are checked against the current box;
-  see [app-admission.md](app-admission.md). App service credentials are never taken from the archive
-  ([app-service-credentials.md](app-service-credentials.md)).
+- **App restore** (`app-restore.ts`) replaces one app: refusals first, then a rollback point of the installed app,
+  uninstall, restore secrets and database, reinstall in restore mode, restore volumes, restart and health-check.
+  Ownership and admission are checked against the current box; see [app-admission.md](app-admission.md). App service
+  credentials are never taken from the archive ([app-service-credentials.md](app-service-credentials.md)).
+  - **Refused before anything is removed.** Everything the reinstall would refuse is asked before the rollback point
+    and the removal (`app-restore-preflight.ts`): the install's gate (an open critical Health issue of the box, a
+    full system disk or a degraded pool, or of this app; the issues an install does not wait for, such as Pointer
+    down, do not refuse), the YouEye version the backup's manifest needs, its storage declarations and a
+    storage location other than `default`, for an app with a native runtime whether the archive carries it (from
+    its `incus/recovery.json`), and for an app with managed AI whether Pointer answers and its model group is still
+    there. A refusal reads "Restore of immich refused, nothing was changed: <issue> is
+    open in Health. Fix it, or ignore it in Health, then restore again." The reinstall does not ask the gate a
+    second time (`criticalIssuesChecked`, in memory only), so an issue raised while the restore runs does not
+    stop it half way. Before, the gate was asked by the reinstall, after the app was removed, and the rollback was
+    refused by the same issue: the restore ended with the app gone. A server restore asks the gate for each app
+    it reinstalls, before its `checkOnly` answer and before its pre-restore backup ("Restore refused, nothing on
+    the server was changed: … is open in Health, and this restore reinstalls immich. …"); a core-only restore
+    reinstalls nothing and is not asked (it is one way back from such a state); its rollback is not refused.
+  - **A slow app is not a failed restore.** After each container starts, its default route is repaired (as after
+    an install on a home network), then each container that has a health check is waited for, in start order,
+    with the manifest's own timeout, and the app's own health probe is asked up to three times. The progress says
+    how long it took ("immich answered its health checks after 48 s"). Before, the app had a fixed 3 s and one probe of every app, and a restore of Immich on a 3 GB box failed
+    and was rolled back while Immich was still starting. Caddy's root certificate is put into an app's containers
+    with 15 s to read it and 60 s to write it, each tried once more after 5 s (`caddy-ca.ts`).
+  - **`sso.yaml` after the database.** An app whose own database comes back from a dump (Immich's `pg_dumpall`)
+    runs its `setup/sso.yaml` after the dump is loaded and the app is healthy: run before, the dump replaced what
+    it had set (the restore reported sign-in set up, and YouEye ID sign-in did not work). An app on the shared
+    database runs it in the reinstall as before. An app restored stopped runs once more after the dump, until its
+    credential check stops it: its `sso.yaml` runs then, once it answers its health checks.
+  - **A failed rollback keeps the app.** When the restore fails after the app was removed, it is reinstalled from
+    its rollback point, tried twice. A rollback that brought the app back is never removed again, even when a later
+    step of it (its health check, its connections) fails: the message says so and keeps the rollback point ("…
+    immich is back from its state before the restore, but its health check failed: … Its state from before the
+    restore is also kept in <archive>."). When both attempts fail before they removed the app the failed restore
+    installed, that app stays as the restore left it, and the message says so. When both fail with the app gone, an
+    error issue `app.<id>.restore-failed` opens in Health, naming the archive kept in
+    `/var/lib/youeye/backups/.rollback`; the next install or restore of the app resolves it. A server restore's
+    rollback keeps the apps it reinstalled in the same way: when those are all that failed, the rollback ends
+    recovered (the kept apps are reopened, it is not run a second time, which would start by removing them), its
+    message names those apps ("Some apps are back from their state before the restore, but not checked: …"), and
+    the pre-restore backup is kept as a recovery point. When its last attempt fails, each app it was putting back
+    that is not installed gets the same issue.
+  - **Shared folders stay as they are.** An app archive made before 0.6.22 still holds the app's shared
+    folders. When the box has the folder, that copy never comes back with the app: Spine's Incus prepare imports
+    only a volume that is not there, and a folder the box keeps on another storage location than the archive's is
+    left out by name (`exclude_volumes`). The progress says so ("The shared folder media is not restored with
+    qbittorrent; pick it under Shared folders to restore it"). When the box has lost the folder (a new box, or the
+    folder was deleted), the app's copy is the only one, so it comes back as before ("…is not on this box, so it
+    comes back from the backup of qbittorrent"). An older Spine (the other boot slot) reads its requests strictly
+    and refuses `exclude_volumes`: that restore stops before it changes anything ("This system's backup service
+    cannot leave the shared folder … out of the restore of …"); one whose answer still names an excluded volume
+    stops before it applies any volume and deletes what the prepare made. The same holds for the apps of a
+    platform restore.
   - The reinstall does not run `setup/install.yaml`: the app's first-run state is in the restored data. It runs
     `setup/sso.yaml` when sign-in is on, and a failure there is reported without failing the restore
     ([app-manifest.md](app-manifest.md#setup-files-setupyaml)).
@@ -578,11 +775,34 @@ Rules:
     still in the archive.
   - With several apps and no core (`restoreCore` false), an app that cannot be restored does not stop the apps
     after it; the request fails at the end with "Failed to restore `<app>`: …" for each and "(restored: …)".
+- **Shared folder restore** (`shared-restore.ts`), only for the folders picked in `sharedFolders`, alone or with apps
+  and the core. Settings → Backup's restore dialog lists what the point can give back: its `shared_folders`, or
+  for a point made before, the shared folders its apps use on this box now, each marked as coming from that app's
+  backup; each names the apps that are stopped while it is restored (`/api/backup/core` answers them per point as
+  `sharedFolders`, with `onBox: false` for one the box does not have now). Those the box has start unticked; one it
+  does not have starts ticked, marked "not on this server now: picked for you". The copy is the set's own `youeye/shared/<group>/` archive or, for a
+  set made before, the first archive of an app that uses the folder here whose `install.json` lists it. Every
+  picked copy is decrypted and checked first: a set that holds none of a picked folder, or a copy whose archive
+  needs more room than Data has free (three times the archive and 1 GB), is refused before anything changes. A
+  folder an unfinished app update holds (its volume reserved in the update journal) is refused too. After the apps and the core, for each folder the apps that mount it are stopped and held from the
+  watchdog, and Spine (`POST /api/backup/shared/restore`, `spine/internal/backup/shared_restore.go`) imports the
+  copy under a one-use name, gives it the box's current share identity (never the backup's), takes the stopped
+  instances' disk devices off, renames the live folder to `ye-replaced-<random>` and the copy to its name, reads it
+  back, puts the devices back, and only then deletes the old folder. Any failure before that puts the live folder,
+  its name and the devices back and deletes the copy. Spine writes the swap down first
+  (`/var/lib/youeye/backups/.shared-restore/<group>.json`: the folder's moved name and the devices it took off),
+  so a Spine that stops halfway (a crash, a restart, power lost) leaves nothing under a one-use name: the next start
+  of Spine, or the next restore of that folder, finishes a swap whose copy had read back (devices on, old folder
+  deleted) and undoes any other (live folder back under its name, devices back). The apps that were running start
+  again either way, except after a failure that left an app without its device on the folder: that app stays off,
+  and the restore says the folder's files are kept whole and put back at the next restore of the folder or the next
+  start of the system service. A shared folder that fails after the apps and the core rolls nothing back: the
+  restore fails saying the rest was restored and that folder is as it was.
 - Progress streams as SSE; the result is kept in `/var/lib/youeye/backups/.restore-status/<operationId>.json`.
   Only one backup or restore runs at a time (a kernel lock).
 
-The setup wizard can also restore from a drive on a fresh box; that path is in
-[setup-readiness.md](setup-readiness.md).
+The setup wizard can also restore from a drive on a fresh box, the point's shared folders included; that path is
+in [setup-readiness.md](setup-readiness.md).
 
 ## The dashboard
 

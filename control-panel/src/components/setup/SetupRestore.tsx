@@ -9,7 +9,7 @@ import { Loader2, CheckCircle2, XCircle, HardDrive, Lock, RotateCw } from 'lucid
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { recoverableRestoreSelection, waitForSetupRestoreStatus, type SetupRestoreSelection } from './restore-status';
+import { recoverableRestoreSelection, sharedFoldersNotRestored, waitForSetupRestoreStatus, type SetupRestoreSelection } from './restore-status';
 import { randomBrowserUUID } from '@/lib/browser-random';
 import { useLatestRef } from '@/lib/use-latest-ref';
 
@@ -48,6 +48,8 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
   const [restoring, setRestoring] = useState(false);
   const [steps, setSteps] = useState<RestoreStep[]>([]);
   const [isComplete, setIsComplete] = useState(false);
+  // Shared folders the restore went on without: shown, and setup waits for the owner to go on.
+  const [foldersLeft, setFoldersLeft] = useState<ReturnType<typeof sharedFoldersNotRestored>>([]);
   const [error, setError] = useState('');
   const [recovery, setRecovery] = useState<'resume' | 'finalize' | null>(null);
   const retainedSelection = useRef<SetupRestoreSelection | null>(null);
@@ -66,6 +68,7 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
       const status = await waitForSetupRestoreStatus(id, { attempts });
       if (status.status === 'completed') {
         sessionStorage.removeItem('youeye-setup-restore-operation');
+        setFoldersLeft(sharedFoldersNotRestored(status));
         setIsComplete(true);
         setPassphrase('');
       } else {
@@ -109,14 +112,14 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
 
   // Auto-advance on completion
   useEffect(() => {
-    if (isComplete && !hasCompleted.current) {
+    if (isComplete && !hasCompleted.current && foldersLeft.length === 0) {
       const timer = setTimeout(() => {
         hasCompleted.current = true;
         onComplete();
       }, 2000);
       return () => clearTimeout(timer);
     }
-  }, [isComplete, onComplete]);
+  }, [isComplete, foldersLeft, onComplete]);
 
   const choices = [...recoveryPoints];
   if (retainedChoice && !choices.some(point => point.mediaId === retainedChoice.mediaId && point.backupId === retainedChoice.backupId)) {
@@ -377,6 +380,24 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
           </div>
         )}
       </div>
+
+      {isComplete && foldersLeft.length > 0 && (
+        <div className="w-full max-w-md space-y-3 rounded-lg border p-4 text-sm animate-in fade-in duration-300">
+          <p className="font-medium">{recoveryText('sharedFoldersNotRestored')}</p>
+          <ul className="space-y-1">
+            {foldersLeft.map(entry => (
+              <li key={entry.group}>
+                <span className="font-medium">{entry.group}</span>
+                {' '}<span className="text-muted-foreground">{recoveryText(`sharedFolderReason.${entry.reason}`)}</span>
+              </li>
+            ))}
+          </ul>
+          <p className="text-muted-foreground">{recoveryText('sharedFoldersLater')}</p>
+          <Button onClick={() => { if (!hasCompleted.current) { hasCompleted.current = true; onComplete(); } }}>
+            {recoveryText('continue')}
+          </Button>
+        </div>
+      )}
 
       {/* Error retry */}
       {error && (

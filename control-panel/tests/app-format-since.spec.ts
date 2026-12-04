@@ -26,9 +26,16 @@ const EXAMPLES: Record<string, { manifest: Record<string, unknown>; setups?: Rec
     }),
   },
   'app:lan': { manifest: appDocument({ lan: { reason: 'Finds devices on your network', discovery: ['mdns'] } }) },
+  'app:lan_access': { manifest: appDocument({ lan_access: { reason: 'Reads films from your NAS' } }) },
+  'app:default_access': { manifest: appDocument({ default_access: 'owner' }) },
+  'app:manual_update': { manifest: appDocument({ manual_update: { before: '2.0.0', reason: 'Move the uploads by hand first' } }) },
   'app:usb': { manifest: appDocument({ usb: [{ name: 'zigbee', kind: 'serial', label: 'Zigbee stick', path: '/dev/ttyUSB0' }] }) },
   'app:sidecars[].usb': {
     manifest: appDocument({ sidecars: [{ name: 'radio', image: `ghcr.io/example/radio${PIN}`, usb: [{ name: 'sdr', kind: 'raw', label: 'Radio' }] }] }),
+  },
+  'app:gpu': { manifest: appDocument({ gpu: { use: ['video'] } }) },
+  'app:sidecars[].gpu': {
+    manifest: appDocument({ sidecars: [{ name: 'ml', image: `ghcr.io/example/ml${PIN}`, gpu: { use: ['compute'], images: { intel: `ghcr.io/example/ml-openvino${PIN}` } } }] }),
   },
   'app:ports': { manifest: appDocument({ ports: [{ name: 'peers', protocol: 'both', container: 6881, host: 6881 }] }) },
   'app:sidecars[].ports': {
@@ -51,6 +58,12 @@ const EXAMPLES: Record<string, { manifest: Record<string, unknown>; setups?: Rec
     }),
   },
   'app:inputs': { manifest: appDocument({ inputs: { api_key: { label: 'API key', secret: true, required: true } }, env: { KEY: '${input.api_key}' } }) },
+  'app:database.engine_upgrade': {
+    manifest: appDocument({
+      database: { sidecar: 'postgres', name: 'demo', user: 'demo', engine_upgrade: 'dump-restore' },
+      sidecars: [{ name: 'postgres', image: `ghcr.io/example/postgres${PIN}`, port: 5432, data: ['/var/lib/postgresql/data'] }],
+    }),
+  },
   'app:source.package': {
     manifest: appDocument({ image: undefined, source: { node: '24', package: {
       url: 'https://github.com/YouEye-Platform/Notes/releases/download/v0.6.4/standalone.tar', sha256: 'b'.repeat(64), size: 1000,
@@ -155,6 +168,9 @@ test('a variable newer than the first format needs its YouEye version, like a fi
   assert.deepEqual(VARIABLES_SINCE, [
     { variable: 'app.network_cidr', since: '0.6.15' },
     { variable: 'exec.docker_host', since: '0.6.21' },
+    { variable: 'gpu.vendor', since: '0.6.22' },
+    { variable: 'gpu.render', since: '0.6.22' },
+    { variable: 'gpu.on', since: '0.6.22' },
   ]);
   for (const row of VARIABLES_SINCE) assert.ok(findVariable(row.variable), row.variable);
   const example = { manifest: appDocument({ env: { ND_REVERSEPROXYWHITELIST: '${app.network_cidr}' } }) };

@@ -138,6 +138,47 @@ export function suggestAgainAfterDisconnect(fromAppId: string, targetAppId: stri
 }
 
 /**
+ * The connection `from` → `target` to approve, named by its two apps (the Market's Connect on an app's page). Both
+ * apps are installed and `from`'s installed `connects:` reaches `target` (names it, or a type it provides): the
+ * stored suggestion of the pair, a dismissed one included, else the suggestion the install would have made. Null
+ * when the installed apps do not declare it, and when it would be a second provider of a type `from` already takes
+ * from another installed app: switching providers is Settings' ("Use …"), never a second connection.
+ */
+export async function suggestionForPair(fromAppId: string, targetAppId: string): Promise<Suggestion | null> {
+  if (fromAppId === targetAppId) return null;
+  const installed = await listReadableInstalledApps();
+  const consumer = installed.find((m) => m.appId === fromAppId);
+  const target = installed.find((m) => m.appId === targetAppId);
+  if (!consumer || !target) return null;
+  const targetProvides = await installedProvides(target);
+  const wants = await installedWants(consumer);
+  // The entry that names the target first (Search names SearXNG and wants any search engine).
+  const want = wants.find((w) => w.appId === targetAppId) ?? wants.find((w) => wantResolvesToApp(w, targetAppId, targetProvides));
+  if (!want) return null;
+  if (!want.appId && want.type) {
+    for (const bridge of await loadBridges()) {
+      if (bridge.from !== fromAppId || bridge.to === targetAppId) continue;
+      const other = installed.find((m) => m.appId === bridge.to);
+      if (other && (await installedProvides(other)).some((p) => p.type === want.type)) return null;
+    }
+  }
+  const stored = (await readStore()).find((s) => s.type === 'bridge' && s.fromAppId === fromAppId && s.targetAppId === targetAppId);
+  if (stored) return stored;
+  return {
+    id: `bridge-${fromAppId}-${targetAppId}`,
+    type: 'bridge',
+    fromAppId,
+    fromAppName: fromAppId,
+    targetAppId,
+    targetAppName: targetAppId,
+    targetInstalled: true,
+    scope: want.scope ?? 'user',
+    dismissed: false,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+/**
  * A connection `from` → `target` was approved without its suggestion (a bundle, a restore putting it back):
  * drop that pair's bridge suggestion, as approving it in Settings does, so it is not listed as waiting for approval.
  */

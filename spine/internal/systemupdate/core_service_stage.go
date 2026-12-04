@@ -23,6 +23,8 @@ type NativeCoreServices struct {
 	CPAppDir   string
 	UIAppDir   string
 	CPPort     int
+	// PostgresMoveAPI replaces the Control Panel's core-postgres endpoint in tests.
+	PostgresMoveAPI func(context.Context, CoreJournal, bool) (corePostgresMoveReceipt, error)
 }
 
 type CoreServiceStage struct {

@@ -52,7 +52,7 @@ var doctorDNSDialContext = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
 var doctorCmd = &cobra.Command{
 	Use:   "doctor [section]",
 	Short: "Run read-only recovery diagnostics",
-	Long: `Run CP-down-safe diagnostics for host, Incus, platform services, apps, storage, backup, hardware, and network.
+	Long: `Run CP-down-safe diagnostics for host, Incus, platform services, apps, storage, disk health, backup, hardware, and network.
 
 By default doctor is read-only and prints one line per check. Use --json for
 agent/UI consumption and -v for drilldown. --fix is opt-in and currently only
@@ -100,7 +100,7 @@ func runDoctor(section string) doctorReport {
 	validSections := map[string]bool{
 		"all": true, "host": true, "incus": true, "platform": true,
 		"apps": true, "storage": true, "backup": true, "hardware": true,
-		"network": true,
+		"network": true, "disk": true,
 	}
 	if !validSections[section] {
 		return doctorReport{
@@ -110,7 +110,7 @@ func runDoctor(section string) doctorReport {
 				Name:    "section",
 				Status:  doctorFail,
 				Summary: "unknown doctor section",
-				Detail:  "Valid sections: host, incus, platform, apps, storage, backup, hardware, network.",
+				Detail:  "Valid sections: host, incus, platform, apps, storage, disk, backup, hardware, network.",
 			}},
 			Failures: 1,
 		}
@@ -129,6 +129,9 @@ func runDoctor(section string) doctorReport {
 	add(doctorPlatformChecks()...)
 	add(doctorAppChecks()...)
 	add(doctorDeferred("storage", "storage section", "Storage-specific checks are not implemented in this build."))
+	if section == "all" || section == "disk" {
+		add(doctorDiskChecks()...)
+	}
 	add(doctorDeferred("backup", "backup section", "Backup-specific checks are not implemented in this build."))
 	add(doctorDeferred("hardware", "hardware section", "Hardware-specific checks are not implemented in this build."))
 	add(doctorNetworkChecks()...)

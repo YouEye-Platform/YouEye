@@ -128,8 +128,12 @@ func (p NativeCoreCheckpoint) releaseCompletedOnce(ctx context.Context, request 
 		return "", err
 	}
 	// Verify all identities and ownership before any setting changes. Power is
-	// not a condition: see ReleaseCompleted.
+	// not a condition: see ReleaseCompleted. A kept container had no setting
+	// changed and no hold (verifyContainerIdentities checked it carries none).
 	for _, c := range record.Inventory.Containers {
+		if c.Kept {
+			continue // identity and no hold: verifyContainerIdentities above, whatever its power state
+		}
 		actual, err := p.completionContainer(ctx, c)
 		if err != nil {
 			return "", err
@@ -152,7 +156,7 @@ func (p NativeCoreCheckpoint) releaseCompletedOnce(ctx context.Context, request 
 		}
 	}
 	for _, c := range record.Inventory.Containers {
-		if c.Name == "youeye-postgres" {
+		if c.Name == "youeye-postgres" || c.Kept {
 			continue
 		}
 		actual, err := p.completionContainer(ctx, c)
@@ -190,10 +194,16 @@ func (p NativeCoreCheckpoint) releaseCompletedOnce(ctx context.Context, request 
 		return "", err
 	}
 	for _, c := range record.Inventory.Containers {
+		if c.Kept {
+			continue
+		}
 		actual, err := p.completionContainer(ctx, c)
 		if err != nil || (c.Name != "youeye-postgres" && (actual.Config["user.youeye.core-request"] != "" || !coreOriginalAutostart(actual.Config, c))) {
 			return "", fmt.Errorf("platform release postconditions changed before reopening")
 		}
+	}
+	if err = p.verifyContainerIdentities(ctx, record.Inventory, false); err != nil {
+		return "", err
 	}
 	if err = p.requireProviderSettled(ctx); err != nil {
 		return "", err
@@ -224,16 +234,18 @@ func (p NativeCoreCheckpoint) releaseCompletedOnce(ctx context.Context, request 
 	return evidence, p.saveRecord(record)
 }
 
-// startCompletedPower starts every container that ran at the checkpoint and is
-// stopped now (see ReleaseCompleted), the Control Panel and the dashboard
-// first. It returns the names it started and the names that still do not run.
+// startCompletedPower starts every fenced container that ran at the checkpoint
+// and is stopped now (see ReleaseCompleted), the Control Panel and the
+// dashboard first. A kept container is left as it is: the checkpoint never
+// stopped it, so one that stopped by itself stays stopped. It returns the
+// names it started and the names that still do not run.
 // The container's state after the command decides, not the command's answer.
 // Only an unreadable or replaced container is an error.
 func (p NativeCoreCheckpoint) startCompletedPower(ctx context.Context, inventory CoreCheckpointInventory) (started, stopped []string, err error) {
 	order := []CoreCheckpointContainer{}
 	for _, first := range []bool{true, false} {
 		for _, c := range inventory.Containers {
-			if c.Running && (c.Name == "youeye-control" || c.Name == "youeye-ui") == first {
+			if c.Running && !c.Kept && (c.Name == "youeye-control" || c.Name == "youeye-ui") == first {
 				order = append(order, c)
 			}
 		}

@@ -78,11 +78,15 @@ export function piholeManifest(hostIP: string): OCIManifest {
   };
 }
 
-export function postgresManifest(password: string): OCIManifest {
+/**
+ * `image` is the pin of the major the data's files belong to (postgres-major.ts, postgresPinForData): PostgreSQL never
+ * starts on another major's files. The default, the newest pin, is only right for empty data.
+ */
+export function postgresManifest(password: string, image: string = SYSTEM_IMAGES.postgresql.image): OCIManifest {
   return {
     name: 'postgres',
     displayName: 'PostgreSQL',
-    image: SYSTEM_IMAGES.postgresql.image,
+    image,
     containerName: SYSTEM_IMAGES.postgresql.containerName,
     ports: [], // Internal only — no host exposure
     environment: {
@@ -97,15 +101,19 @@ export function postgresManifest(password: string): OCIManifest {
   };
 }
 
+/**
+ * The local Incus alias of the Debian 12 image pinned in the System image
+ * (Spine imports it at setup and after each System update).
+ */
+export const SYSTEM_BASE_IMAGE_ALIAS = 'youeye-debian-12';
+
 export function uiContainerSpec(): LXDContainerSpec {
   return {
     name: 'ui',
     displayName: 'YouEye UI',
     containerName: 'youeye-ui',
-    image: 'debian/12',
-    imageServer: 'https://images.linuxcontainers.org',
-    imageProtocol: 'simplestreams',
-    nodeVersion: '22.x',
+    image: SYSTEM_BASE_IMAGE_ALIAS,
+    bundledNode: true,
     appDir: '/opt/youeye-ui',
     port: 3000,
     volumes: [{ kind: 'bind', host: '/var/lib/youeye/ui-data', container: '/var/lib/youeye/ui-data' }],
@@ -117,10 +125,7 @@ export function pointerContainerSpec(): LXDContainerSpec {
     name: 'pointer',
     displayName: 'YouEye AI service',
     containerName: 'youeye-pointer',
-    image: 'debian/12',
-    imageServer: 'https://images.linuxcontainers.org',
-    imageProtocol: 'simplestreams',
-    nodeVersion: '22.x',
+    image: SYSTEM_BASE_IMAGE_ALIAS,
     appDir: '/opt/pointer',
     port: 4001,
     entryFile: 'server.js',

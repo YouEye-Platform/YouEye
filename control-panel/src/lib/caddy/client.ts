@@ -771,7 +771,9 @@ function removeAutomatedTLSSubjects(config: CaddyConfig, subjects: string[]): vo
  * subjects are skipped to avoid redundant per-subdomain certificates.
  */
 function ensureTLSSubject(config: CaddyConfig, hostname: string): void {
-  // Skip IP addresses - Caddy's internal CA can't issue certs for IPs
+  // IP addresses are not automation subjects: the on-demand internal policy
+  // issues them (a client without SNI gets a certificate for the address it
+  // connected to, which the PROXY header tells Caddy).
   if (isIPAddress(hostname)) {
     console.log(`[Caddy] Skipping TLS subject for IP address: ${hostname}`);
     return;

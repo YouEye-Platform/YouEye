@@ -43,6 +43,8 @@
       "line": "0.6.3",
       "sequence": 1795000000,
       "source_tree": "2222222222222222222222222222222222222222"
-    }
-  }
+    },
+    "postgres_major": 18
+  },
+  "shared_folders": []
 }

@@ -8,15 +8,23 @@ import {
 } from './usb-devices';
 import type { AppManifest, InstallConfig, InstallMetadata, UsbAssignment } from './types';
 import { appNetworkDns, lanDnsRawLxc } from './home-network-dns';
+import {
+  appNeedsGpu, appUsesGpu, GPU_DEVICE, gpuDevicesFor, gpuPlacement, gpuPlacementRecord, isGpuDevice, readHostGpus,
+  recordedGpuPlacement, type GpuPlacement, type HostGpuState,
+} from './gpu';
 
 /**
- * What an install, a restore or a settings change does with an app's home network NIC and USB devices:
- * decided before anything is created, so a refusal (a Wi-Fi box asked to join, a USB device no longer plugged in)
- * changes nothing.
+ * What an install, a restore or a settings change does with an app's home network NIC, USB devices and GPU:
+ * decided before anything is created, so a refusal (a Wi-Fi box asked to join, a USB device no longer plugged in, an
+ * app that needs a GPU on a box without one) changes nothing.
  */
 export interface AppDevicePlan {
   slots: UsbSlot[];
   usb: UsbAssignment[];
+  /** The GPU the app uses from the start (null: none); only for a manifest with `gpu:`. */
+  gpu?: HostGpuState['chosen'];
+  /** What install.json keeps (only for a manifest with `gpu:`). */
+  gpuRecord?: InstallMetadata['gpu'];
   /** Set when the app joins the home network. */
   lan?: { parent: LanParent; hwaddr: string };
   /** What install.json keeps (only for a manifest with `lan:`). */
@@ -28,6 +36,59 @@ export interface AppDevicePlan {
 export interface DevicePlanDeps {
   lanParent?: () => Promise<LanParent>;
   usbDevices?: () => Promise<HostUsbDevice[]>;
+  gpus?: () => Promise<HostGpuState>;
+}
+
+/** An install the GPU decides against: the app needs one the box does not have, or the owner's choice is not possible. */
+export class GpuRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'GpuRefusedError';
+  }
+}
+
+/**
+ * The GPU part of the plan. `on` is the owner's switch (`config.gpu`, on by default); the app uses the GPU from the
+ * start when the switch is on and the box has one. An install of an app that needs a GPU (`need: required`) is refused
+ * without one, and so is the switch turned on explicitly on a box without one. A restore (`config.restoredGpu` or
+ * `restoring`) is never refused: on a box without a GPU the app comes back using the processor (its `gpu` setup file
+ * says so to the app), with the switch as it was, so a GPU added later is used.
+ */
+export async function planAppGpu(
+  manifest: Pick<AppManifest, 'containers' | 'metadata'>,
+  config: Pick<InstallConfig, 'gpu' | 'restoredGpu'>,
+  options: { restoring: boolean; gpus?: () => Promise<HostGpuState> },
+): Promise<Pick<AppDevicePlan, 'gpu' | 'gpuRecord'> & { warning?: string }> {
+  const name = manifest.metadata.name;
+  if (!appUsesGpu(manifest)) {
+    if (config.gpu === true) throw new GpuRefusedError(`${name} does not use a GPU`);
+    return {};
+  }
+  let state: HostGpuState | null = null;
+  try {
+    state = await (options.gpus ?? (() => readHostGpus()))();
+  } catch {
+    state = null;
+  }
+  const chosen = state?.chosen ?? null;
+  const restoring = options.restoring || config.restoredGpu !== undefined;
+  const on = (restoring ? config.restoredGpu ?? config.gpu : config.gpu) ?? true;
+  if (!restoring) {
+    if (appNeedsGpu(manifest)) {
+      if (!state) throw new GpuRefusedError(`The box could not tell whether it has a GPU, which ${name} needs; try again in a moment`);
+      if (!chosen) throw new GpuRefusedError(`${name} needs a GPU (AMD or Intel), and this box has none`);
+      if (!on) throw new GpuRefusedError(`${name} needs the GPU: it can't be installed with the GPU off`);
+    }
+    if (config.gpu === true && !chosen) {
+      throw new GpuRefusedError(state ? 'This box has no GPU (AMD or Intel)' : 'The box could not tell whether it has a GPU; try again in a moment');
+    }
+  }
+  const active = on ? chosen : null;
+  const warning = !restoring || !on || chosen ? undefined
+    : state ? `This box has no GPU: ${name} uses the processor.`
+      : `The box could not tell whether it has a GPU: ${name} uses the processor for now.`;
+  const placement = gpuPlacement(manifest, active?.vendor ?? null, state?.memoryMiB ?? null);
+  return { gpu: active, gpuRecord: { on, ...gpuPlacementRecord(placement) }, ...(warning ? { warning } : {}) };
 }
 
 /**
@@ -36,11 +97,24 @@ export interface DevicePlanDeps {
  */
 export async function planAppDevices(
   manifest: Pick<AppManifest, 'lan' | 'sso' | 'credentials' | 'publicAccess' | 'env_mapping' | 'containers' | 'metadata'>,
-  config: Pick<InstallConfig, 'joinHomeNetwork' | 'usb' | 'sourceId' | 'restoredLanHwaddr' | 'restoredUsbDevices'>,
+  config: Pick<InstallConfig, 'joinHomeNetwork' | 'usb' | 'sourceId' | 'restoredLanHwaddr' | 'restoredUsbDevices' | 'gpu' | 'restoredGpu'>,
   options: { restoring: boolean; retainedHwaddr?: string } & DevicePlanDeps,
 ): Promise<AppDevicePlan> {
   const slots = usbSlots(manifest);
   const warnings: string[] = [];
+  const { warning: gpuWarning, ...gpu } = await planAppGpu(manifest, config, { restoring: options.restoring, gpus: options.gpus });
+  if (gpuWarning) warnings.push(gpuWarning);
+  const plan = await planUsbAndLan(manifest, config, options, slots, warnings);
+  return { ...plan, ...gpu };
+}
+
+async function planUsbAndLan(
+  manifest: Pick<AppManifest, 'lan' | 'sso' | 'credentials' | 'publicAccess' | 'env_mapping' | 'containers' | 'metadata'>,
+  config: Pick<InstallConfig, 'joinHomeNetwork' | 'usb' | 'sourceId' | 'restoredLanHwaddr' | 'restoredUsbDevices'>,
+  options: { restoring: boolean; retainedHwaddr?: string } & DevicePlanDeps,
+  slots: UsbSlot[],
+  warnings: string[],
+): Promise<AppDevicePlan> {
   let usb: UsbAssignment[] = [];
   if (config.restoredUsbDevices !== undefined) {
     usb = parseUsbAssignments(config.restoredUsbDevices, slots);
@@ -95,15 +169,16 @@ async function serverDeviceDeps(): Promise<DeviceDeps> {
 }
 
 /**
- * Make the container's home network NIC and USB devices what `wanted` says, leaving every other device as it is:
+ * Make the container's home network NIC, USB devices and GPU what `wanted` says, leaving every other device as it is:
  * a full PUT (Incus merges a PATCH's devices, so a device left out would stay), then a read-back. Returns true when
  * something changed. `wanted.usb`: the container's USB devices (`usbDevicesFor`); `wanted.lan`: its `lan0`, or
- * null for none. With `lan0` comes the hook that keeps the router's DNS server out of its resolv.conf
- * (`home-network-dns.ts`), with its own app network's server; without `lan0`, no hook.
+ * null for none; `wanted.gpu`: its `gpu0` (`gpuDevicesFor`, `{}` for none), or left out to keep it as it is. With
+ * `lan0` comes the hook that keeps the router's DNS server out of its resolv.conf (`home-network-dns.ts`), with its
+ * own app network's server; without `lan0`, no hook.
  */
 export async function applyContainerDevices(
   containerName: string,
-  wanted: { usb: Devices; lan: Record<string, string> | null },
+  wanted: { usb: Devices; lan: Record<string, string> | null; gpu?: Devices },
   deps?: DeviceDeps,
 ): Promise<boolean> {
   const call = deps ?? await serverDeviceDeps();
@@ -114,13 +189,15 @@ export async function applyContainerDevices(
   const devices: Devices = {};
   for (const [name, device] of Object.entries(before)) {
     if (isUsbDevice(name, device) || isLanNic(name, device)) continue;
-    if (name === LAN_DEVICE || /^usb-/.test(name)) {
+    if (isGpuDevice(name, device) && wanted.gpu) continue;
+    if (name === LAN_DEVICE || /^usb-/.test(name) || (name === GPU_DEVICE && !isGpuDevice(name, device))) {
       throw new Error(`${containerName} has a device named ${name} that YouEye did not make; it is left as it is`);
     }
     devices[name] = device;
   }
   Object.assign(devices, wanted.usb);
   if (wanted.lan) devices[LAN_DEVICE] = wanted.lan;
+  if (wanted.gpu) Object.assign(devices, wanted.gpu);
   const config = { ...(current.metadata.config ?? {}) };
   // Only with eth0 on a YouEye app network (as every app container is); otherwise raw.lxc stays as it is.
   const dns = wanted.lan ? await appNetworkDns(devices, call.incus) : null;
@@ -144,11 +221,20 @@ function sorted(devices: Devices): Array<[string, Array<[string, string]>]> {
   return Object.keys(devices).sort().map((name) => [name, Object.entries(devices[name]).sort(([a], [b]) => a.localeCompare(b))]);
 }
 
-/** The container's wanted devices from a plan (or a record): its USB devices, and `lan0` on the app's own container. */
+/**
+ * The container's wanted devices from a plan (or a record): its USB devices, `lan0` on the app's own container, and
+ * `gpu0` where its manifest says `gpu:` and the app uses the GPU (`gpu`: the container's devices from
+ * `gpuDevicesFor`; left out, the GPU device is kept as it is).
+ */
 export function wantedDevices(
   containerSpecName: string, primary: boolean, slots: UsbSlot[], usb: UsbAssignment[], lanHwaddr: string | undefined,
-): { usb: Devices; lan: Record<string, string> | null } {
-  return { usb: usbDevicesFor(containerSpecName, slots, usb), lan: primary && lanHwaddr ? lanNicDevice(lanHwaddr) : null };
+  gpu?: Devices,
+): { usb: Devices; lan: Record<string, string> | null; gpu?: Devices } {
+  return {
+    usb: usbDevicesFor(containerSpecName, slots, usb),
+    lan: primary && lanHwaddr ? lanNicDevice(lanHwaddr) : null,
+    ...(gpu ? { gpu } : {}),
+  };
 }
 
 /**
@@ -156,31 +242,56 @@ export function wantedDevices(
  * before it starts. A USB slot the release dropped (or whose kind changed) loses its device; a moved `path` moves; the
  * home network NIC stays only while the release still asks for it (`lan:`) and still has a sign-in of its own (a
  * release that dropped its own sign-in leaves the home network, which it would otherwise reach past the YouEye gate).
- * Nothing changes for an app without either. A rollback puts the old devices and record back.
+ * The GPU follows the release's `gpu:` and the owner's switch; a release that adds `gpu:` turns the switch on where the
+ * box has a GPU (`hostGpu`: the box's GPU, null for none, undefined when the box could not tell: then the GPU device,
+ * record and images stay as they are). Nothing changes for an app without any of them. A rollback puts the old devices
+ * and record back.
  */
 export function updatedAppDevices(
-  meta: Pick<InstallMetadata, 'containers' | 'lan' | 'usbDevices'>, manifest: Parameters<typeof homeNetworkRefusal>[0],
+  meta: Pick<InstallMetadata, 'containers' | 'lan' | 'usbDevices' | 'gpu'>, manifest: Parameters<typeof homeNetworkRefusal>[0],
   sourceId: string | undefined,
+  hostGpu?: HostGpuState['chosen'],
+  memoryMiB: number | null = null,
 ): {
   containers: Array<{ containerName: string; wanted: ReturnType<typeof wantedDevices> }>;
   lan: InstallMetadata['lan'];
   usbDevices: UsbAssignment[] | undefined;
+  gpu: InstallMetadata['gpu'];
+  /** The GPU the release's images are chosen for, and the containers on the processor for lack of memory. */
+  gpuPlacement: GpuPlacement;
 } {
   const slots = usbSlots(manifest);
   const usb = parseUsbAssignments(meta.usbDevices, slots);
   const stays = recordJoinsHomeNetwork(meta) && Boolean(manifest.lan) && !homeNetworkRefusal(manifest, sourceId);
   const hwaddr = isLanHwaddr(meta.lan?.hwaddr) ? meta.lan.hwaddr : undefined;
+  const usesGpu = appUsesGpu(manifest);
+  const known = hostGpu !== undefined;
+  // A release that adds `gpu:` turns the switch on.
+  const gpuOn = usesGpu && (meta.gpu?.on ?? true);
+  const active = known && gpuOn ? hostGpu ?? null : null;
+  const recorded = recordedGpuPlacement(meta);
+  // The box's GPU known: the release's containers placed for it (an unknown memory keeps them where they are); not
+  // known: the record's placement, for the release's containers.
+  const placement: GpuPlacement = !usesGpu ? { vendor: null, held: [] }
+    : known ? gpuPlacement(manifest, active?.vendor ?? null, memoryMiB, recorded)
+      : { vendor: recorded.vendor, held: recorded.held.filter((name) => manifest.containers.some((spec) => spec.name === name && spec.gpu)) };
+  const gpuRecord: InstallMetadata['gpu'] = !usesGpu ? undefined
+    : known ? { on: gpuOn, ...gpuPlacementRecord(placement) }
+      : { on: gpuOn, applied: meta.gpu?.applied ?? 'none', ...(placement.held.length ? { held: [...placement.held] } : {}) };
   const containers = meta.containers
     .filter((container) => container.type === 'oci' && manifest.containers.some((spec) => spec.name === container.name))
     .map((container) => ({
       containerName: container.containerName,
-      wanted: wantedDevices(container.name, isPrimaryContainer(meta, container), slots, usb, stays ? hwaddr : undefined),
+      wanted: wantedDevices(container.name, isPrimaryContainer(meta, container), slots, usb, stays ? hwaddr : undefined,
+        known || !usesGpu ? gpuDevicesFor(manifest.containers.find((spec) => spec.name === container.name), active, placement.held) : undefined),
     }));
   return {
     containers,
     // The MAC is kept when it leaves, so turning it on again gives the app its old address.
     lan: meta.lan ? { enabled: stays, ...(hwaddr ? { hwaddr } : {}) } : undefined,
     usbDevices: usb.length ? usb : undefined,
+    gpu: gpuRecord,
+    gpuPlacement: placement,
   };
 }
 

@@ -43,6 +43,28 @@ test('recovery-point compatibility rejects newer persistent schemas before resto
   assert.throws(() => parseBackupSourceIdentity({ ...current, source_tree: undefined }), /incomplete appliance/);
 });
 
+test('restore refuses a backup made with a newer PostgreSQL major until the box moves', () => {
+  const current = {
+    schema: 'youeye.backup.source.v1', runtime_kind: 'appliance-image', image_version: '0.6.5-dev.2',
+    source_tree: 'a'.repeat(40), state_schema_version: 1, data_schema_version: 1, disk_layout_version: 1,
+    spine_version: '0.6.5-dev.2', control_panel_version: '0.6.5-dev.2', ui_version: '0.6.5-dev.2', postgres_major: 17,
+  } as const;
+  const refused = assessBackupCompatibility({ ...current, postgres_major: 18 }, current);
+  assert.equal(refused.compatible, false);
+  assert.equal(refused.summary, 'This backup was made with PostgreSQL 18; this box runs 17. '
+    + 'The box moves to PostgreSQL 18 with its next System update; restore the backup after it.');
+  // The same or an older major restores; so does a backup or a box that does not say.
+  assert.equal(assessBackupCompatibility(current, { ...current, postgres_major: 18 }).compatible, true);
+  assert.equal(assessBackupCompatibility(current, current).compatible, true);
+  const { postgres_major: _major, ...unknown } = current;
+  assert.equal(assessBackupCompatibility(unknown, current).compatible, true);
+  assert.equal(assessBackupCompatibility({ ...current, postgres_major: 18 }, unknown).compatible, true);
+  assert.equal(parseBackupSourceIdentity(current).postgres_major, 17);
+  assert.equal(parseBackupSourceIdentity(unknown).postgres_major, undefined);
+  assert.throws(() => parseBackupSourceIdentity({ ...current, postgres_major: 9 }), /PostgreSQL major is invalid/);
+  assert.throws(() => parseBackupSourceIdentity({ ...current, postgres_major: '18' }), /PostgreSQL major is invalid/);
+});
+
 test('restore refuses a recovery point made by a newer Control Panel, UI or Pointer build', () => {
   const current = {
     schema: 'youeye.backup.source.v1', runtime_kind: 'appliance-image', image_version: '0.6.5-dev.2',
@@ -144,7 +166,9 @@ test('Backups keeps core mandatory and makes app selection explicit', () => {
   const platform = read('src/lib/backup/platform-backup.ts');
   const settings = read('src/components/settings-shell/backup-client.tsx');
   const setup = read('src/components/setup/SetupRestore.tsx');
-  assert.match(platform, /await backupCore\(/);
+  // Every set makes the core archive (once no app update holds an app), or fails without it.
+  assert.match(platform, /await updates\.after\(everyApp, \(\) => \{[\s\S]*?return backupCore\(/);
+  assert.match(platform, /if \(core === 'still-running'\) \{\s*throw new Error/);
   assert.match(platform, /selectedAppIds/);
   assert.match(platform, /Backup selection contains an app that is not installed/);
   assert.match(settings, /YouEye server[\s\S]*Always included/);
@@ -294,7 +318,7 @@ test('automatic backups use the protected key and removable-drive identity', () 
   assert.match(scheduler, /useStoredPassphrase: true/);
   assert.match(scheduler, /Waiting for the configured backup drive/);
 	assert.match(scheduler, /selectedAppIds,/);
-	assert.match(scheduler, /dueApps\(config, now\)/);
+	assert.match(scheduler, /dueApps\(config, now, /);
   assert.match(mediaRoute, /storeBackupRecoveryKey/);
   assert.doesNotMatch(`${scheduler}\n${mediaRoute}`, /searchParams.*passphrase/);
 });
@@ -328,8 +352,18 @@ test('a 0.6.11 Spine (the other slot) that refuses the release keys gets the bac
   // 0.6.11's strict decoder answers 400 "invalid repository store request" (it does not name the field).
   const spine = oldSpine(new SpineAPIError('invalid repository store request', 400));
   await storeBackupSet(request, spine.store);
-  assert.equal(spine.sent.length, 2);
-  assert.deepEqual(Object.keys(spine.sent[1]), ['schema', 'runtime_kind', 'spine_version', 'control_panel_version', 'ui_version', 'pointer_version']);
+  // Without shared_folders first (still refused for the release keys), then with only its source fields.
+  assert.equal(spine.sent.length, 3);
+  assert.deepEqual(Object.keys(spine.sent[2]), ['schema', 'runtime_kind', 'spine_version', 'control_panel_version', 'ui_version', 'pointer_version']);
+  // A Spine with the release keys but from before shared folders had their own entry: only shared_folders goes.
+  const bodies: Array<Record<string, unknown>> = [];
+  await storeBackupSet({ ...request, shared_folders: ['media'] }, async body => {
+    bodies.push(structuredClone(body) as unknown as Record<string, unknown>);
+    if ('shared_folders' in body) throw new SpineAPIError('invalid repository store request', 400);
+  });
+  assert.equal(bodies.length, 2);
+  assert.equal('shared_folders' in bodies[1], false);
+  assert.ok((bodies[1].source as Record<string, unknown>).release, 'the release keys stay');
   // The same Spine as the Control Panel: one request with everything.
   const same = oldSpine(new SpineAPIError('unused', 400));
   const { release: _release, control_panel: _cp, ...oldShape } = source;
@@ -344,7 +378,7 @@ test('a 0.6.11 Spine (the other slot) that refuses the release keys gets the bac
   // Refused again with the old fields: that refusal is reported.
   let calls = 0;
   await assert.rejects(storeBackupSet(request, async () => { calls++; throw new SpineAPIError('invalid repository store request', 400); }), /invalid repository store request/);
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
 });
 
 test('after a failed rollback the pre-restore backup goes to the backup drive, or stays on the server', async () => {

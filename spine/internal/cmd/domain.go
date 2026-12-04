@@ -56,7 +56,10 @@ var domainSetCmd = &cobra.Command{
 		"  selfsigned  fresh self-signed certificate for the new name (any name)\n" +
 		"  provider    re-issue via the connected DNS provider (Let's Encrypt)\n\n" +
 		"To move to a saved YouEye Name or exported domain instead, use\n" +
-		"'youeye names import <bundle>' or 'youeye domain import <bundle>'.",
+		"'youeye names import <bundle>' or 'youeye domain import <bundle>'.\n\n" +
+		"The same name with --tls selfsigned changes nothing: it would delete the\n" +
+		"YouEye Names certificate. To serve a YouEye Names name with the box's own\n" +
+		"certificate and keep the Names certificate, use 'youeye tls fallback on'.",
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if err := requireCP(); err != nil {

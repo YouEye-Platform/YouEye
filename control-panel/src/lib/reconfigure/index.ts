@@ -80,6 +80,7 @@ import {
 } from '@/lib/youeye-names/client';
 import type { InstallIdentity } from '@/lib/youeye-names/identity';
 import { generateCsr } from '@/lib/youeye-names/csr';
+import { loadCertificateIntoCaddy } from '@/lib/youeye-names/fallback';
 import {
   sameCertificateInstant,
   validateCertificateMaterial,
@@ -388,9 +389,13 @@ async function buildRenderContext(
   try {
     const raw = await settingsService.getRaw() as Record<string, unknown>;
     locale = (raw.language as string) || 'en';
-    timezone = (raw.timezone as string) || 'UTC';
     siteName = (raw.site_name as string) || 'YouEye';
   } catch { /* defaults */ }
+  // The zone apps get at install (youeye.yaml's `timezone` is the box's update window zone, not the apps').
+  try {
+    const { getPlatformContext } = await import('@/lib/market/platform-env');
+    timezone = (await getPlatformContext()).timezone || 'UTC';
+  } catch { /* UTC */ }
 
   // SSO client (existing credentials, never rotated here)
   let ssoClientSecret = '';
@@ -905,7 +910,7 @@ async function applyTlsTarget(
 
     if (bundleCertStillValid(bundle)) {
       onEvent({ step: 'tls', status: 'running', message: 'Installing your saved YouEye Names certificate...' });
-      await caddy.loadExternalCert(bundle.tls.certPem, bundle.tls.keyPem, domains);
+      await loadCertificateIntoCaddy(bundle.tls.certPem, bundle.tls.keyPem, domains);
       await tlsStorage.storeCert({
         mode: 'manual',
         certPem: bundle.tls.certPem,
@@ -953,7 +958,7 @@ async function applyTlsTarget(
       ) {
         throw new Error('youeye_names_certificate_metadata_mismatch');
       }
-      await caddy.loadExternalCert(validated.certificateChain, generated.keyPem, domains);
+      await loadCertificateIntoCaddy(validated.certificateChain, generated.keyPem, domains);
       await tlsStorage.storeCert({
         mode: 'manual',
         certPem: validated.certificateChain,
@@ -1239,7 +1244,7 @@ async function reconfigureLocked(
       // issuer — restore a stored external cert so it keeps being served.
       const stored = await tlsStorage.getCert();
       if (stored && (stored.mode === 'acme' || stored.mode === 'manual')) {
-        await caddy.loadExternalCert(stored.certPem, stored.keyPem, stored.domains);
+        await loadCertificateIntoCaddy(stored.certPem, stored.keyPem, stored.domains);
       }
     }
   }

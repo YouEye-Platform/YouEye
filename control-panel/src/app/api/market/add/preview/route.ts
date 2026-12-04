@@ -107,7 +107,11 @@ async function previewOf(parameter: AddLinkParameter): Promise<Response> {
     id: manifest.metadata.id,
     name: manifest.metadata.name,
     version: manifest.version ?? null,
-    images: manifest.containers.filter((container) => container.type === 'oci').map((container) => container.image),
+    // Every image it may run: a sidecar's image for a GPU too (`gpu.images`), run on a box with that GPU.
+    images: manifest.containers.filter((container) => container.type === 'oci').flatMap((container) => [
+      container.image,
+      ...Object.values(container.gpu?.images ?? {}).filter((image): image is string => typeof image === 'string'),
+    ]),
     setups: manifest.setups.map((setup) => setup.name),
     // What it asks of the box: to join the home network (refused for an app only the YouEye sign-in
     // protects) and the USB devices it takes; the owner chooses both when installing.

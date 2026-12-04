@@ -180,7 +180,7 @@ test('a disconnect does not bring back a suggestion the admin dismissed', async 
 // from the connection projection (the target's primary container).
 test('approving a suggestion and wiring a bundle both connect through connectApps, with no port lookup', () => {
   const route = readFileSync(new URL('../src/app/api/suggestions/route.ts', import.meta.url), 'utf8');
-  assert.match(route, /const \{ bridge, waitingFor, setupFailed \} = await connectApps\(suggestion\.fromAppId, targetAppId, 'settings'\);\s*if \(!connected\) await removeSuggestion\(sid\);/);
+  assert.match(route, /const \{ bridge, waitingFor, setupFailed \} = await connectApps\(suggestion\.fromAppId, targetAppId, 'settings'\);\s*if \(!connected\) await removeSuggestion\(suggestion\.id\);/);
   const bundle = readFileSync(new URL('../src/lib/market/bundle-installer.ts', import.meta.url), 'utf8');
   assert.match(bundle, /await connectApps\(conn\.from, conn\.to, 'bundle'\)/);
   for (const source of [route, bundle]) {

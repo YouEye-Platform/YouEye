@@ -1,0 +1,55 @@
+#!/bin/sh
+# Wait for the Incus daemon to answer its API.
+#
+#   youeye-incus-wait answering <seconds>
+#       until the daemon answers its API (its setup is done), at most <seconds>; exit 1 after that. incus.service runs
+#       this after starting incusd, in place of `incusd waitready`: waitready also waits for every instance with
+#       boot.autostart to start, and the daemon starts them a few at a time (one at a time on four CPU cores), each
+#       OCI container taking up to five seconds for its first DHCP answer. A box with more apps then outlasted any
+#       fixed bound, systemd restarted a daemon that was working, and the restart left an app container it was
+#       starting unmanageable. A daemon that does not answer at all is still restarted after <seconds>.
+#
+# What changes instances right after boot waits for the daemon's full readiness itself (Spine's host-IP check,
+# `youeye update core resume --boot`).
+#
+# Every probe has its own limit (10 s), so a daemon that died behind its activation socket never holds a probe. The
+# limit is longer than a starting daemon takes to take the probe's connection from that socket: a probe that left
+# earlier makes the daemon log "Failed writing error for HTTP response ... broken pipe" when it answers.
+set -eu
+
+socket=${YOUEYE_INCUS_SOCKET:-/var/lib/incus/unix.socket}
+interval=${YOUEYE_INCUS_WAIT_INTERVAL:-1}
+
+# Seconds since boot: the bounds are measured on it, not on the wall clock, which timesyncd may still move forward
+# on a box whose hardware clock was behind.
+now() {
+    read -r up _ < /proc/uptime
+    printf '%s\n' "${up%%.*}"
+}
+
+probe() {
+    curl --silent --fail --output /dev/null --max-time 10 --unix-socket "$socket" "http://incus$1"
+}
+
+usage() {
+    printf '%s\n' "usage: youeye-incus-wait answering <seconds>" >&2
+    exit 2
+}
+
+case "${1:-}" in
+answering)
+    [ "$#" -eq 2 ] || usage
+    case "$2" in '' | *[!0-9]*) usage ;; esac
+    start=$(now)
+    while ! probe /1.0; do
+        if [ $(($(now) - start)) -ge "$2" ]; then
+            printf '%s\n' "youeye-incus-wait: the Incus daemon did not answer within $2 s" >&2
+            exit 1
+        fi
+        sleep "$interval"
+    done
+    ;;
+*)
+    usage
+    ;;
+esac

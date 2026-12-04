@@ -27,7 +27,8 @@ import type { MarketApp, InstallConfig } from '@/lib/market/types';
 import { defaultOnlyUsers, installAccessFields, installSwitchLocked } from '@/lib/market/public-access';
 import type { ConnectionsResponse } from '@/app/api/market/app/[appId]/connections/route';
 import { homeNetworkInstallChoice } from '@/lib/market/usb-choices';
-import { NO_DEVICE, UsbSlotPicker, useHomeNetworkHint, useHostDevices } from '@/components/market/app-devices';
+import { NO_DEVICE, UsbSlotPicker, useHomeNetworkHint, useHostDevices, useLanAccessHint } from '@/components/market/app-devices';
+import { gpuInstallChoice, gpuLowMemory, useGpuHint, useHostGpu } from '@/components/market/app-gpu';
 import { InputFields, inputProblem, missingInputs, typedInputs, useInputProblemText, type InputValues } from '@/components/market/app-inputs';
 import { InstallPorts, installPortChoices, installPortsReady, keptOwnerPorts, keptPortChoices, useBoxPorts, useProtocolText, type KeptPort, type PortChoices } from '@/components/market/app-ports';
 
@@ -126,7 +127,9 @@ function formatBytes(value: number | null): string {
   const [onlyUsers, setOnlyUsers] = useState(() => defaultOnlyUsers(app));
   // Who in the household may use a new install: everyone unless the administrator picks "Only me". A reinstall
   // that kept a policy keeps it, so the choice is not shown then.
-  const [accessMode, setAccessMode] = useState<'all_users' | 'owner'>('all_users');
+  const [accessMode, setAccessMode] = useState<'all_users' | 'owner'>(() => app.defaultAccess === 'owner' ? 'owner' : 'all_users');
+  // "Can reach devices on your home network": on only for an app that asks (`lan_access:` or `lan:`).
+  const [lanAccess, setLanAccess] = useState(() => Boolean(app.lanAccess));
   // Apps with their own YouEye ID login (native, or through a setup file) also get the "Sign in with YouEye ID" row.
   const appHasOwnLogin = app.supportsSSO || !!identityIntegration(app);
   const supportsAI = app.capabilities?.ai_api === true;
@@ -148,15 +151,22 @@ function formatBytes(value: number | null): string {
     if (purpose === 'install') return translateInterface("m3214819b16f1");
     if (purpose === 'sso') return translateInterface("mfb7ed10de1ed");
     if (purpose === 'url-change') return translateInterface("m18bac77ed792");
+    if (purpose === 'gpu') return marketStore('gpu.setupPurpose');
     if (purpose.startsWith('connect:')) return translateInterface("m7c07160bf0db", { app: purpose.slice('connect:'.length) });
     return purpose;
   };
   // The home network and USB devices: the switch starts on unless the app is protected only by
   // the YouEye sign-in or the box is not wired; a USB device may be picked now or later in the app's settings.
   const usbSlotsOfApp = app.usb ?? [];
-  const wantsDevices = Boolean(app.lan) || usbSlotsOfApp.length > 0;
-  const hostDevices = useHostDevices(wantsDevices);
+  const wantsDevices = Boolean(app.lan) || usbSlotsOfApp.length > 0 || Boolean(app.gpu);
+  const hostDevices = useHostDevices(Boolean(app.lan) || usbSlotsOfApp.length > 0);
+  // The GPU: on by default when the box has one; off and locked when it has none (an app that needs one can't install).
+  const hostGpu = useHostGpu(Boolean(app.gpu));
+  const gpuHint = useGpuHint();
+  const [useGpu, setUseGpu] = useState(true);
+  const gpuChoice = gpuInstallChoice({ asks: Boolean(app.gpu), required: app.gpu?.required, gpu: hostGpu.gpu, on: useGpu });
   const homeNetworkHint = useHomeNetworkHint();
+  const lanAccessHint = useLanAccessHint();
   const [joinHomeNetwork, setJoinHomeNetwork] = useState(true);
   const [usbPicks, setUsbPicks] = useState<Record<string, string>>({});
   // The values the app asks the owner for (`inputs:`); required ones must be typed before Install.
@@ -184,6 +194,8 @@ function formatBytes(value: number | null): string {
     setIntegrationToggles(toggles);
     setProtectWithAccountLogin(defaultAccountLogin(app));
     setOnlyUsers(defaultOnlyUsers(app));
+    setAccessMode(app.defaultAccess === 'owner' ? 'owner' : 'all_users');
+    setLanAccess(Boolean(app.lanAccess));
   }, [app]);
   // A reinstall starts from the policy the app kept. The install waits for this answer, so what is sent is
   // what the dialog showed.
@@ -268,6 +280,7 @@ function formatBytes(value: number | null): string {
     !directConsent ||
     (supportsAI && useAISettings && (aiGroupsLoading || !aiGroupId || Boolean(aiGroupsError))) ||
     (appPorts.length > 0 && (boxPorts.loading || !installPortsReady(app, portChoices, boxPorts.box))) ||
+    hostGpu.loading || gpuChoice.blocked ||
     storageLoading || !storagePool || Boolean(storageError);
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -300,7 +313,9 @@ function formatBytes(value: number | null): string {
       ...installAccessFields(app, { onlyUsers, youEyeSignIn: protectWithAccountLogin, existing: existingAccess }),
       accessMode: existingAccess ? undefined : accessMode,
       allowInternet,
+      lanAccess,
       ...homeNetworkFields(),
+      ...gpuChoice.fields,
       ...(appPorts.length && installPortChoices(portChoices) ? { ports: installPortChoices(portChoices) } : {}),
       ...(usbSlotsOfApp.length ? { usb: Object.fromEntries(Object.entries(usbPicks).filter(([, value]) => value !== NO_DEVICE)) } : {}),
       ...(app.inputs?.length ? { inputs: typedInputs(inputValues) } : {}),
@@ -530,13 +545,19 @@ function formatBytes(value: number | null): string {
             </section>
           )}
 
-          {wantsDevices && (
+          {(wantsDevices || app.lanAccess) && (
             <section aria-labelledby="install-devices" className="settings-section">
               <h3 id="install-devices" className="settings-section-title">{marketStore("devices.title")}</h3>
               <ul className="settings-group">
+                {app.lanAccess && row('lan-access', marketStore('devices.lanAccess'),
+                  lanAccessHint({ app: app.name, asks: true, reason: app.lanAccess.reason }), lanAccess, setLanAccess)}
                 {app.lan && row('home-network', marketStore('devices.joinHome'),
                   homeNetworkHint({ app: app.name, reason: app.lan.reason, refused: homeNetworkRefused, kind: homeNetworkKind }),
                   joinHomeNetwork && !homeNetworkLocked, setJoinHomeNetwork, homeNetworkLocked || hostDevices.loading)}
+                {app.gpu && row('gpu', marketStore('gpu.title'),
+                  gpuHint({ app: app.name, use: app.gpu.use, required: app.gpu.required, gpu: hostGpu.gpu, loading: hostGpu.loading,
+                    lowMemory: gpuLowMemory(app.gpu.memory, hostGpu.memoryMiB) }),
+                  gpuChoice.checked, setUseGpu, gpuChoice.locked || hostGpu.loading)}
                 {usbSlotsOfApp.map((slot) => (
                   <li key={`usb-${slot.name}`} className="settings-item">
                     <div className="min-w-0 flex-1">
@@ -624,9 +645,12 @@ function formatBytes(value: number | null): string {
                 </div>
               )}
 
-              {internetChoice && (
+              {(internetChoice || !app.lanAccess) && (
                 <ul className="settings-group">
-                  {row('internet', translateInterface("m605a35f5d0ad"), translateInterface("m5deb703324dd"), allowInternet, setAllowInternet)}
+                  {internetChoice && row('internet', marketStore('devices.internet'), marketStore('devices.internetHint', { app: app.name }),
+                    allowInternet, setAllowInternet)}
+                  {!app.lanAccess && row('lan-access', marketStore('devices.lanAccess'),
+                    lanAccessHint({ app: app.name, asks: false }), lanAccess, setLanAccess)}
                 </ul>
               )}
 

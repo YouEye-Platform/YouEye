@@ -400,6 +400,7 @@ export default function SetupPage() {
           icon_config: iconConfig,
           identity_name: identityName || `${siteName} ID`,
           language: selectedLanguage || 'en',
+          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
           tls_choice: tlsChoice,
           yen_name: tlsChoice === 'youeye-names' ? yenName : undefined,
           byo_dns_provider: tlsChoice === 'byo-provider'

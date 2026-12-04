@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fixtureManifest } from './fixtures/app-update-appliance';
-import { resolveOwnPostgresRestore } from '../src/lib/backup/own-postgres-restore';
+import { ownPostgresBackupProblem, resolveOwnPostgresRestore } from '../src/lib/backup/own-postgres-restore';
 
 type Manifest = ReturnType<typeof fixtureManifest>;
 const container = (manifest: Manifest, name: string) => manifest.containers.find(spec => spec.name === name)!;
@@ -60,4 +60,16 @@ test('owner reconstruction requires one exact private manifest-declared password
   ambiguous.secrets.push({ name: 'other', file: 'secrets/other', generator: 'password', length: 32 });
   container(ambiguous, 'worker').environment.PGPASSWORD = '${secret.other}';
   assert.throws(() => resolveOwnPostgresRestore(ambiguous, ambiguous.metadata.id));
+});
+
+test("a backup from a newer PostgreSQL major is refused on an older engine; older backups and ones that don't say restore", () => {
+  assert.equal(ownPostgresBackupProblem(18, 140019),
+    "This backup was made with PostgreSQL 18; the app's database runs PostgreSQL 14. Update the app first, then restore the backup.");
+  // Older or the same major loads (a dump restores into a newer engine).
+  assert.equal(ownPostgresBackupProblem(14, 180001), null);
+  assert.equal(ownPostgresBackupProblem(18, 180003), null);
+  // Backups made before the major was recorded, and an engine that does not say, restore as before.
+  assert.equal(ownPostgresBackupProblem(undefined, 140019), null);
+  assert.equal(ownPostgresBackupProblem('18', 140019), null);
+  assert.equal(ownPostgresBackupProblem(18, undefined), null);
 });

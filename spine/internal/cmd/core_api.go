@@ -35,6 +35,7 @@ func (o coreAPIOperations) Check(ctx context.Context) (api.CoreUpdateCandidate, 
 			fmt.Sprintf("%s is a stepping stone: the channel's %s can't be installed from %s yet (%s)", release.Version, choice.Head.Version, installed.Release.Version, choice.HeadRefused)
 	}
 	out.Release, out.ManifestSHA256 = release, digest
+	out.PostgresMove = systemupdate.CoreRequestMovesPostgres(installed, release, digest)
 	if err := systemupdate.RefuseDowngrade(policy.Channel, installed.Release, release); err != nil {
 		out.Behind, out.Message = true, err.Error()
 		return out, nil

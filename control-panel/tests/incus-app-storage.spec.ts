@@ -85,3 +85,16 @@ test('backup and restore carry exact Incus runtime and volume assets', async () 
   assert.match(spine, /image.*set-property.*type=oci/s);
   assert.match(spine, /storage.*volume.*export/s);
 });
+
+test('a new app backup exports the app\'s own volumes once each and never a shared folder', async () => {
+  const { appBackupVolumes } = await import('../src/lib/backup/app-backup');
+  const volume = (name: string, extra: Record<string, unknown> = {}) => ({ appId: 'qbittorrent', pool: 'default', name,
+    logicalName: name, containerName: 'app-qbittorrent', containerPath: '/x', type: 'data', backup: true, ...extra }) as any;
+  assert.deepEqual(appBackupVolumes([
+    volume('ye-app-qbittorrent-config'),
+    volume('ye-app-qbittorrent-config', { containerName: 'app-qbittorrent-2' }),
+    volume('ye-shared-media', { sharedGroup: 'media', shareId: 'x' }),
+    volume('ye-app-other-data', { attachmentOnly: true }),
+    volume('ye-app-qbittorrent-db', { containerName: 'app-qbittorrent-postgres' }),
+  ], 'app-qbittorrent-postgres'), [{ pool: 'default', name: 'ye-app-qbittorrent-config' }]);
+});

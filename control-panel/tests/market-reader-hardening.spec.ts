@@ -15,7 +15,7 @@ import { MARKET_POINTER_FILE, sha256Hex } from '../src/lib/market/market-format'
 import { OFFICIAL_MARKET_ADDRESSES, OFFICIAL_MARKET_AS_CUSTOM } from '../src/lib/market/source';
 import { URL_APP_DEADLINE_MS, URL_APP_FILE_DEADLINE_MS, UrlAppError, fetchUrlApp, type PinnedGet } from '../src/lib/market/url-app';
 import { appYAML, nativeFixture } from './fixtures/app-format';
-import { buildFixtureMarket } from './fixtures/market';
+import { buildFixtureMarket, eventually, expiredWaits } from './fixtures/market';
 import { load, marketWorld, withMarketState, type WorldOptions } from './fixtures/market-world';
 
 const nodeRequire = createRequire(import.meta.url);
@@ -27,30 +27,6 @@ const ACCEPTED_AT = '2026-11-18T10:00:00.000Z';
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 /** A generous bound that only catches a hang; what a test stands for is counted, never timed (a loaded builder). */
 const HANG_MS = 5000;
-
-/**
- * The reader's waits that ran out: timers of at most `waitMs` (the store's reader wait, `within`) whose callback ran.
- * A wait that its answer ended first is cleared and never counts. `count()` reads the total so far.
- */
-function expiredWaits(waitMs: number) {
-  const real = globalThis.setTimeout;
-  let expired = 0;
-  const spy = ((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => real((...given: unknown[]) => {
-    if (typeof ms === 'number' && ms > 0 && ms <= waitMs) expired += 1;
-    callback(...given);
-  }, ms, ...args)) as typeof setTimeout;
-  globalThis.setTimeout = spy;
-  return { count: () => expired, restore: () => { globalThis.setTimeout = real; } };
-}
-
-/** Wait until `check` holds, at most `HANG_MS`. */
-async function eventually(check: () => Promise<boolean>, what: string) {
-  const until = Date.now() + HANG_MS;
-  while (!await check()) {
-    if (Date.now() > until) assert.fail(`${what}: not within ${HANG_MS} ms`);
-    await pause(20);
-  }
-}
 
 const json = (body: unknown, init?: ResponseInit) => Response.json(body, init);
 const session = async () => ({ session: { username: 'cli', isAdmin: true, authMethod: 'cli' } });

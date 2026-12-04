@@ -47,13 +47,38 @@ test('the USB picker lists the devices the app expects first, and every serial p
 
 test('the install dialog shows the section only for apps that ask, and sends both choices', () => {
   const dialog = read('src/components/market/install-dialog.tsx');
-  assert.match(dialog, /const wantsDevices = Boolean\(app\.lan\) \|\| usbSlotsOfApp\.length > 0;/);
-  assert.match(dialog, /useHostDevices\(wantsDevices\)/);
-  assert.match(dialog, /\{wantsDevices && \(\s*<section aria-labelledby="install-devices"/);
+  assert.match(dialog, /const wantsDevices = Boolean\(app\.lan\) \|\| usbSlotsOfApp\.length > 0 \|\| Boolean\(app\.gpu\);/);
+  assert.match(dialog, /useHostDevices\(Boolean\(app\.lan\) \|\| usbSlotsOfApp\.length > 0\)/);
+  assert.match(dialog, /\{\(wantsDevices \|\| app\.lanAccess\) && \(\s*<section aria-labelledby="install-devices"/);
   assert.match(dialog, /\.\.\.homeNetworkFields\(\),/);
   assert.match(dialog, /usb: Object\.fromEntries\(Object\.entries\(usbPicks\)\.filter\(\(\[, value\]\) => value !== NO_DEVICE\)\)/);
   // A USB device can be picked later: the empty choice says so.
   assert.match(dialog, /noneLabel=\{marketStore\('devices\.usbPickLater'\)\}/);
+});
+
+test('the install dialog: "Can reach devices on your home network" on for apps that ask, in the advanced options for the others', () => {
+  const dialog = read('src/components/market/install-dialog.tsx');
+  assert.match(dialog, /useState\(\(\) => Boolean\(app\.lanAccess\)\)/);
+  assert.match(dialog, /useState<'all_users' \| 'owner'>\(\(\) => app\.defaultAccess === 'owner' \? 'owner' : 'all_users'\)/);
+  assert.match(dialog, /\{app\.lanAccess && row\('lan-access', marketStore\('devices\.lanAccess'\),\n\s+lanAccessHint\(\{ app: app\.name, asks: true, reason: app\.lanAccess\.reason \}\), lanAccess, setLanAccess\)\}/);
+  assert.match(dialog, /\{!app\.lanAccess && row\('lan-access', marketStore\('devices\.lanAccess'\),\n\s+lanAccessHint\(\{ app: app\.name, asks: false \}\), lanAccess, setLanAccess\)\}/);
+  assert.match(dialog, /internetChoice && row\('internet', marketStore\('devices\.internet'\)/);
+  assert.match(dialog, /allowInternet,\n\s+lanAccess,\n/);
+  assert.doesNotMatch(dialog, /LAN Access|m605a35f5d0ad/);
+});
+
+test('the app settings: the home network reach switch for every app, "On your home network" for one that joined it', () => {
+  const settings = read('src/components/market/app-devices.tsx');
+  assert.match(settings, /\/api\/apps\/\$\{encodeURIComponent\(appId\)\}\/network/);
+  assert.match(settings, /body: JSON\.stringify\(\{ lanAccess \}\)/);
+  assert.match(settings, /\{network\.joined \? t\('devices\.lanAccessOnHome'\) : t\('devices\.lanAccess'\)\}/);
+  assert.match(settings, /\{!network\.joined && \(\n\s+<Switch/);
+  assert.match(settings, /old: !network\.recorded && network\.lanAccess/);
+  // The route: admins, CSRF, the app held while it changes.
+  const route = read('src/app/api/apps/[name]/network/route.ts');
+  assert.match(route, /if \(!session\.isAdmin\) return NextResponse\.json\(\{ error: 'Admin access required' \}, \{ status: 403 \}\);/);
+  assert.match(route, /verifyCSRFToken/);
+  assert.match(route, /withUserOperationLockWait\(\(\) => withAppLifecycle\(name, \(\) =>\n\s+changeAppLanAccess\(name/);
 });
 
 test('the app settings show the switch with its address, the pickers and a missing device', () => {
@@ -152,4 +177,38 @@ test('a box that could not tell its network is "unknown", never "no cable"', asy
   assert.equal(homeNetworkUnavailable({ kind: 'unknown' }).code, 'home-network-unknown');
   assert.equal(homeNetworkUnavailable({ kind: 'none' }).code, 'home-network-none');
   assert.match(homeNetworkUnavailable({ kind: 'unknown' }).message, /try again in a moment/);
+});
+
+test('the GPU: the install row (on where the box has one, locked off where it has none) and the switch in the app settings', async () => {
+  const { gpuInstallChoice, gpuLabel, gpuLowMemory } = await import('../src/components/market/app-gpu');
+  const intel = { vendor: 'intel' as const, product: 'UHD Graphics 620' };
+  assert.deepEqual(gpuInstallChoice({ asks: true, gpu: intel, on: true }), { fields: { gpu: true }, locked: false, checked: true, blocked: false });
+  assert.deepEqual(gpuInstallChoice({ asks: true, gpu: intel, on: false }), { fields: { gpu: false }, locked: false, checked: false, blocked: false });
+  assert.deepEqual(gpuInstallChoice({ asks: true, required: true, gpu: intel, on: false }), { fields: { gpu: true }, locked: true, checked: true, blocked: false });
+  // No GPU: off and locked, nothing sent (the app uses the processor); an app that needs one cannot be installed.
+  assert.deepEqual(gpuInstallChoice({ asks: true, gpu: null, on: true }), { fields: {}, locked: true, checked: false, blocked: false });
+  assert.equal(gpuInstallChoice({ asks: true, required: true, gpu: null, on: true }).blocked, true);
+  // Not known: the install decides by itself.
+  assert.deepEqual(gpuInstallChoice({ asks: true, gpu: undefined, on: true }).fields, {});
+  assert.deepEqual(gpuInstallChoice({ asks: false, gpu: intel, on: true }).fields, {});
+  assert.equal(gpuLabel(intel), 'Intel UHD Graphics 620');
+  assert.equal(gpuLabel({ vendor: 'amd', product: 'Advanced Micro Devices, Inc. [AMD/ATI]' }), 'Advanced Micro Devices, Inc. [AMD/ATI]');
+  assert.equal(gpuLabel({ vendor: 'amd' }), 'AMD');
+  // A box with less memory than the machine learning needs on the GPU: the line says it stays on the processor.
+  const memory = { use: ['compute' as const], mib: 6144 };
+  assert.deepEqual(gpuLowMemory(memory, 3796), memory);
+  assert.equal(gpuLowMemory(memory, 8192), undefined);
+  assert.equal(gpuLowMemory(memory, null), undefined, 'memory not known: nothing said');
+  assert.equal(gpuLowMemory(undefined, 3796), undefined);
+
+  const dialog = read('src/components/market/install-dialog.tsx');
+  assert.match(dialog, /lowMemory: gpuLowMemory\(app\.gpu\.memory, hostGpu\.memoryMiB\)/);
+  assert.match(dialog, /\.\.\.gpuChoice\.fields,/);
+  assert.match(dialog, /hostGpu\.loading \|\| gpuChoice\.blocked \|\|/, 'Install waits for the GPU and is off for a required one on a box without');
+  assert.match(dialog, /row\('gpu', marketStore\('gpu\.title'\)/);
+  const settings = read('src/components/market/app-devices.tsx');
+  assert.match(settings, /<AppGpuRow status=\{gpu\.status\}/);
+  const row = read('src/components/market/app-gpu.tsx');
+  assert.match(row, /method: 'PATCH', headers: \{ 'Content-Type': 'application\/json' \}, body: JSON\.stringify\(\{ on \}\)/);
+  assert.match(row, /const locked = pending \|\| !status\.host \|\| \(status\.required && status\.on\);/);
 });

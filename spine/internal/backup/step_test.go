@@ -87,17 +87,21 @@ func TestStepCommandEndsWhenTheRequestEnds(t *testing.T) {
 
 // With a caller that stays, the ceiling ends it.
 func TestStepCommandEndsAtTheCeiling(t *testing.T) {
-	shortStepTimes(t, 300*time.Millisecond, 5*time.Second, 5*time.Second)
+	// 2 s: on a loaded machine the shell has written its PID before the ceiling ends it.
+	shortStepTimes(t, 2*time.Second, 5*time.Second, 5*time.Second)
+	pidFile, args := hangingCommand(t, "exec sleep 600")
+	// Taken before the step's context, so stepCeiling from here is never after its deadline (a loaded machine can
+	// run a while between the two): the bound cannot come out short, and it is stepCeiling's own.
+	before := time.Now()
 	ctx, cancel := stepContext(context.Background())
 	defer cancel()
-	pidFile, args := hangingCommand(t, "exec sleep 600")
-	started := time.Now()
 	_, err := runStep(ctx, "sh", args...)
+	elapsed := time.Since(before)
 	if err == nil || !strings.Contains(err.Error(), "longer than its time limit") {
 		t.Fatalf("error = %v, want one that names the time limit", err)
 	}
-	if elapsed := time.Since(started); elapsed < 300*time.Millisecond || elapsed > 4*time.Second {
-		t.Fatalf("ended after %s, want about the 300 ms ceiling", elapsed)
+	if elapsed < stepCeiling || elapsed > stepCeiling+3*time.Second {
+		t.Fatalf("ended after %s, want about the %s ceiling", elapsed, stepCeiling)
 	}
 	assertGone(t, waitForPID(t, pidFile))
 	if stepEnded(context.Background()) != nil {
@@ -108,17 +112,20 @@ func TestStepCommandEndsAtTheCeiling(t *testing.T) {
 // A command that ignores SIGTERM is killed after the grace time, and a child that keeps its output pipe open
 // does not hold the step.
 func TestStepCommandThatIgnoresTermIsKilled(t *testing.T) {
-	shortStepTimes(t, 200*time.Millisecond, 300*time.Millisecond, 5*time.Second)
+	// A 2 s ceiling: on a loaded machine the shell has set its trap before SIGTERM comes.
+	shortStepTimes(t, 2*time.Second, 300*time.Millisecond, 5*time.Second)
+	pidFile, args := hangingCommand(t, "trap '' TERM; sleep 20 & wait; sleep 20")
+	// Taken before the step's context (see TestStepCommandEndsAtTheCeiling).
+	before := time.Now()
 	ctx, cancel := stepContext(context.Background())
 	defer cancel()
-	pidFile, args := hangingCommand(t, "trap '' TERM; sleep 20 & wait; sleep 20")
-	started := time.Now()
 	_, err := runStep(ctx, "sh", args...)
+	elapsed := time.Since(before)
 	if err == nil {
 		t.Fatal("a killed command must be an error")
 	}
-	if elapsed := time.Since(started); elapsed < 500*time.Millisecond || elapsed > 4*time.Second {
-		t.Fatalf("ended after %s, want the ceiling plus the grace time", elapsed)
+	if elapsed < stepCeiling+stepStopGrace || elapsed > stepCeiling+3*time.Second {
+		t.Fatalf("ended after %s, want the %s ceiling plus the %s grace time", elapsed, stepCeiling, stepStopGrace)
 	}
 	assertGone(t, waitForPID(t, pidFile))
 }

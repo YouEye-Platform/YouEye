@@ -8,13 +8,17 @@ import (
 
 // ScheduleConfig represents the backup schedule section in youeye.yaml.
 type ScheduleConfig struct {
-	Enabled           bool            `yaml:"enabled" json:"enabled"`
-	TargetPath        string          `yaml:"target_path" json:"targetPath"`
-	MediaID           string          `yaml:"media_id,omitempty" json:"mediaId,omitempty"`
-	SelectedApps      []string        `yaml:"selected_apps,omitempty" json:"selectedApps,omitempty"`
-	RecoveryKeyStored bool            `yaml:"recovery_key_stored,omitempty" json:"recoveryKeyStored,omitempty"`
-	LastError         string          `yaml:"last_error,omitempty" json:"lastError,omitempty"`
-	Schedule          ScheduleEntries `yaml:"schedule" json:"schedule"`
+	Enabled           bool     `yaml:"enabled" json:"enabled"`
+	TargetPath        string   `yaml:"target_path" json:"targetPath"`
+	MediaID           string   `yaml:"media_id,omitempty" json:"mediaId,omitempty"`
+	SelectedApps      []string `yaml:"selected_apps,omitempty" json:"selectedApps,omitempty"`
+	RecoveryKeyStored bool     `yaml:"recovery_key_stored,omitempty" json:"recoveryKeyStored,omitempty"`
+	LastError         string   `yaml:"last_error,omitempty" json:"lastError,omitempty"`
+	// SharedFolders is the owner's "Shared folders" choice: each backup set also holds one copy of every shared
+	// folder. Absent means not decided yet: it reads as off, and the Control Panel may still turn it on for a box
+	// whose earlier backups already held one; once written it is the owner's.
+	SharedFolders *bool           `yaml:"shared_folders,omitempty" json:"sharedFolders,omitempty"`
+	Schedule      ScheduleEntries `yaml:"schedule" json:"schedule"`
 }
 
 // ScheduleEntries holds the core schedule, default app schedule, and per-app overrides.

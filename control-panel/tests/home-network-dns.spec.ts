@@ -153,7 +153,8 @@ test('which message each result shows, and where', () => {
 
 test('the heartbeat, the Names status and the setup pages use the check', () => {
   const maintenance = source('src/lib/youeye-names/maintenance.ts');
-  assert.match(maintenance, /finally \{\s*checkInFlight = null;[\s\S]*?await refreshDnsCheck\(\);/, 'every maintenance run ends with a check');
+  assert.match(maintenance, /finally \{\s*checkInFlight = null;\s*await io\.afterCheck\(\)/, 'every maintenance run ends with a check');
+  assert.match(maintenance, /afterCheck: async \(\) => \{ await refreshDnsCheck\(\); \}/, 'the check is the DNS check');
 
   const status = source('src/app/api/tls/youeye-names/status/route.ts');
   assert.match(status, /const dnsCheck = state && state\.status !== 'released' \? peekDnsCheck\(\) : null;/, 'the status never waits for the check');

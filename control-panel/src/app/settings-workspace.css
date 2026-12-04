@@ -277,7 +277,6 @@ button.settings-row:disabled { opacity: .6; }
 @layer components {
   .market-shelf { display: grid; grid-template-columns: repeat(var(--market-cols, 4), minmax(0, 1fr)); gap: 2rem 1.25rem; }
   .market-shelf-large { --market-cols: 3; gap: 2rem 1.5rem; }
-  @media (max-width: 1023px) { .market-shelf:not(.market-shelf-large) { --market-cols: 3; } }
   @media (max-width: 767px) {
     .market-shelf {
       display: flex;
@@ -362,21 +361,103 @@ button.settings-row:disabled { opacity: .6; }
   .market-search input::-webkit-search-cancel-button { appearance: none; }
   .market-workspace ::selection { background: color-mix(in srgb, var(--primary) 22%, transparent); }
 }
+/* Market home rows that scroll sideways: Trending's big cards (one and the edge of the next on a phone), and the
+   collections' and categories' apps in up to three stacked lines of icons. The name is each item's link and covers the
+   item; Get or Open sits above it. Back and forward buttons show where a mouse cannot swipe. */
 @layer components {
-  .market-mosaic { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); grid-auto-flow: row dense; gap: 3.5rem 1.25rem; }
-  .market-mosaic > section { grid-column: span var(--span-d); }
-  .market-mosaic .market-shelf { --market-cols: var(--span-d); }
-  @media (max-width: 1023px) {
-    .market-mosaic { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    .market-mosaic > section { grid-column: span var(--span-t); }
-    .market-mosaic .market-shelf { --market-cols: var(--span-t); }
+  .market-trending, .market-row {
+    display: grid;
+    grid-auto-flow: column;
+    margin: -4px;
+    padding: 4px;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scroll-snap-type: x mandatory;
+    scroll-padding-inline: 4px;
+    scrollbar-width: none;
   }
+  .market-trending::-webkit-scrollbar, .market-row::-webkit-scrollbar { display: none; }
   @media (max-width: 767px) {
-    .market-mosaic { grid-template-columns: minmax(0, 1fr); gap: 3rem; }
-    .market-mosaic > section { grid-column: auto; }
+    .market-trending, .market-row { margin-inline: -1rem; padding-inline: 1rem; scroll-padding-inline: 1rem; }
   }
-}
-@media (min-width: 768px) and (max-width: 1023px) {
-  /* Three columns: two full rows; "See all" has the rest. */
-  .market-mosaic .market-shelf > :nth-child(n + 7) { display: none; }
+  /* Trending's cards: two and a half across on a desktop. A category's trending apps: up to three, which fit. */
+  .market-trending { grid-auto-columns: 86%; gap: 1rem; }
+  @media (min-width: 640px) { .market-trending { grid-auto-columns: calc(50% - 1.75rem); gap: 1.25rem; } }
+  @media (min-width: 1024px) {
+    .market-trending { grid-auto-columns: calc((100% - 3rem) / 3); gap: 1.5rem; }
+    .market-trending[data-wide] { grid-auto-columns: calc(40% - 1rem); }
+  }
+  .market-cards { position: relative; }
+  /* Back and forward over the pictures (where no button is), each shown only when there is more that way. */
+  .market-row-arrow.market-cards-arrow { position: absolute; top: 34%; z-index: 2; width: 2.5rem; height: 2.5rem; translate: 0 -50%; background: var(--background); box-shadow: 0 2px 10px -2px rgb(36 42 48 / .28); }
+  .market-row-arrow.market-cards-arrow svg { width: 1.125rem; height: 1.125rem; }
+  .market-cards-arrow[data-side="start"] { inset-inline-start: -.75rem; }
+  .market-cards-arrow[data-side="end"] { inset-inline-end: -.75rem; }
+  .market-trend { position: relative; display: flex; min-width: 0; flex-direction: column; gap: .875rem; border-radius: 1.125rem; scroll-snap-align: start; }
+  .market-trend .market-card-shot { border-radius: 1.125rem; }
+  .market-trend-text { display: flex; min-width: 0; align-items: center; gap: .75rem; }
+  .market-trend .market-card-name { font-size: 16px; }
+  .market-trend-line { display: -webkit-box; margin-top: .125rem; overflow: hidden; color: var(--muted-foreground); font-size: 13.5px; line-height: 1.45; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+  .market-trend-fact { display: block; margin-top: .125rem; overflow: hidden; color: var(--muted-foreground); font-size: 12.5px; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+
+  .market-row { grid-template-rows: repeat(3, auto); grid-auto-columns: 85%; column-gap: 1rem; }
+  .market-row[data-lines="2"] { grid-template-rows: repeat(2, auto); }
+  .market-row[data-lines="1"] { grid-template-rows: auto; }
+  @media (min-width: 640px) { .market-row { grid-auto-columns: calc(50% - 1.5rem); column-gap: 1.5rem; } }
+  @media (min-width: 1024px) { .market-row { grid-auto-columns: calc(33.333% - 1.5rem); } }
+  .market-row-app { position: relative; display: flex; min-width: 0; align-items: center; gap: .875rem; border-radius: .875rem; scroll-snap-align: start; }
+  .market-row-app-body { display: flex; min-width: 0; flex: 1; align-items: center; gap: .75rem; align-self: stretch; padding-block: .75rem; border-top: 1px solid var(--border); }
+  /* No line above the first app of each column. */
+  .market-row[data-lines="3"] > :nth-child(3n + 1) .market-row-app-body,
+  .market-row[data-lines="2"] > :nth-child(2n + 1) .market-row-app-body,
+  .market-row[data-lines="1"] .market-row-app-body { border-top-color: transparent; }
+  .market-row-app-line { display: block; margin-top: .125rem; overflow: hidden; color: var(--muted-foreground); font-size: 13.5px; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+
+  .market-item-link { display: block; min-width: 0; overflow: hidden; color: inherit; text-overflow: ellipsis; white-space: nowrap; }
+  .market-item-link::after { position: absolute; inset: 0; z-index: 0; border-radius: inherit; content: ""; }
+  .market-trend .market-item-link::after, .market-row-app .market-item-link::after { border-radius: 1rem; }
+  .market-item-link:focus-visible { outline: none; }
+  .market-item-link:focus-visible::after { outline: 2px solid var(--ring); outline-offset: 2px; }
+  @media (hover: hover) {
+    .market-trend:hover .market-card-shot { border-color: color-mix(in srgb, var(--foreground) 22%, var(--border)); box-shadow: 0 1px 2px rgb(36 42 48 / .05), 0 12px 24px -12px rgb(36 42 48 / .28); }
+    .market-trend:hover .market-item-link, .market-row-app:hover .market-item-link { text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; }
+  }
+
+  .market-action {
+    position: relative;
+    z-index: 1;
+    display: inline-flex;
+    flex: none;
+    min-width: 4.25rem;
+    height: 2rem;
+    align-items: center;
+    justify-content: center;
+    padding-inline: .875rem;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--primary) 12%, var(--muted));
+    color: var(--primary);
+    font-size: 13.5px;
+    font-weight: 600;
+    touch-action: manipulation;
+  }
+  @media (hover: hover) { .market-action:hover { background: color-mix(in srgb, var(--primary) 20%, var(--muted)); } }
+  .market-action:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+  @media (pointer: coarse) { .market-action { height: 2.5rem; } }
+  .market-action-state { position: relative; z-index: 1; flex: none; color: var(--muted-foreground); font-size: 12.5px; font-weight: 500; }
+
+  .market-row-arrow {
+    display: inline-flex;
+    width: 2rem;
+    height: 2rem;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    color: var(--foreground);
+  }
+  .market-row-arrow svg { width: 1rem; height: 1rem; }
+  .market-row-arrow:disabled { opacity: .35; }
+  @media (hover: hover) { .market-row-arrow:not(:disabled):hover { background: var(--muted); } }
+  .market-row-arrow:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+  @media (hover: none) { .market-row-arrow { display: none; } }
 }

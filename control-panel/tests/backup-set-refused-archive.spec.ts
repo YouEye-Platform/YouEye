@@ -75,11 +75,13 @@ async function fixture(t: test.TestContext) {
     './workspace': { BACKUP_ROOT: backupRoot },
     './compatibility': { readCurrentBackupSourceIdentity: async () => ({ schema: 'youeye.backup.source.v1' }) },
     '@/lib/market/update-executor-lock': { AppUpdateExecutorLock: { acquire: () => { state.locks++; return { release() { state.releases++; } }; } } },
-    '@/lib/market/update-admission': { isAppUpdateReserved: () => false },
+    '@/lib/market/update-admission': { isAppUpdateReserved: () => false, isAppUpdateRunning: () => false },
   });
   const scheduler = load('src/lib/backup/scheduler.ts', {
     './platform-backup': backup,
     '@/lib/spine/client': { spineClient },
+    './backup-config': load('src/lib/backup/backup-config.ts', { '@/lib/spine/client': { spineClient } }),
+    './shared-folder-choice': { applySharedFolderRule: async () => false },
     '@/lib/health/notification-bridge': { sendNotificationToUI: async () => {} },
   });
   return { state, backup, scheduler, sets };

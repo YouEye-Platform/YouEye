@@ -12,6 +12,44 @@ The Debian snapshot and the oldest image this image may update from
 into `system-update-manifest.json`; tooling copies the snapshot into the build
 inputs below.
 
+The snapshot (`debian_snapshot`, a snapshot.debian.org timestamp) pins every
+Debian suite the image uses at that time: `trixie`, `trixie-updates`,
+`trixie-security` (from `archive/debian-security/<snapshot>`, which serves the
+newest security snapshot before it) and `trixie-backports` (Incus only). APT
+installs the newest version any of them offers. Both `mmdebstrap` (the System
+image) and `live-build` (the installer system) use the first three, and the build
+refuses an image or an installer system in which APT would still upgrade a
+package from the pinned suites.
+
+`bump-debian-snapshot [TIMESTAMP] [--packages LIST] [--dry-run]` moves the
+recipe to a newer snapshot (by default the newest one at least six hours old,
+so its security snapshot has finished importing). It checks that the four
+suites answer at that time, refuses a snapshot older than the pinned one or in
+the future, and
+prints the packages that change: those of the image's package list (`--packages`,
+see Outputs) or, without one, the packages the build names. Changing the
+snapshot builds a new image, which every box takes through an ordinary System
+update; see `docs/releases.md` ("Debian security updates").
+
+The base image of the Control Panel, dashboard and AI service containers is pinned
+in `appliance/container-base.json`: one build of the official Incus image
+`debian:bookworm:amd64:default`, with its build version, combined fingerprint
+(the Incus image fingerprint) and the SHA-256, size and server path of
+`incus.tar.xz` and `root.squashfs`. `fetch-container-base.sh --into DIR` takes
+both files from a cache folder (`CONTAINER_BASE_CACHE`, default
+`container-base-cache` in the work directory; `<cache>/<fingerprint>/`), filling
+it from `images.linuxcontainers.org` while that build is still listed there, and
+refuses any byte that differs from the pin. The image server keeps a build only
+for a few days: when the pinned one is neither cached nor listed, the script
+stops and asks for `fetch-container-base.sh --bump`, which writes the newest
+listed build into the pin and fills the cache (like `bump-debian-snapshot`, it
+never moves back). Commit the pin, then build. The build copies the two files and
+the pin into the System image at `/usr/share/youeye/container-base/debian-12/`
+(about 110 MB) and prints the fingerprint; the Recovery image is made without
+them. A new pin means a new image, and boxes move to it with their next System
+update: Spine imports it and moves the `youeye-debian-12` alias, and only
+containers created afterwards use it.
+
 `BUILD_INPUTS_PATH` (default `appliance/build-inputs.json`, absent from source)
 names a `youeye.build-inputs.v1` file, validated by `build-inputs.sh`. It names
 the exact Spine, Control Panel and UI artifacts by git tree and sha256, and no
@@ -42,7 +80,7 @@ its ldflags, like `.youeye/build/spine`, and refuses to continue unless its sha2
 equals `components.spine.artifact_sha256`. Control Panel and UI hashes are pinned
 in the image so first deployment fetches exactly those bytes. `ARTIFACT_KIND=test`
 marks a build as test-only. Other optional variables: `OUTPUT_DIR`, `WORK_DIR`,
-`LIVE_BUILD_APT_PROXY`, `LIVE_BUILD_ATTEMPTS`, `APPLIANCE_TEST_FAULT`.
+`LIVE_BUILD_APT_PROXY`, `LIVE_BUILD_ATTEMPTS`, `PACKAGE_LIST_PATH`, `APPLIANCE_TEST_FAULT`.
 
 ## Outputs
 
@@ -55,6 +93,15 @@ Exactly eleven files: `system-root.img.zst`, `internal-recovery.img.zst`,
 and list their image assets by sha256 and size. The ISO carries the manifests
 and build inputs in its `appliance/` payload directory. `core-release.json`
 binds the manifests by sha256, so no detached signature exists.
+
+Beside them (never one of the eleven), the build writes the image's Debian
+package list, `debian-packages.tsv`: a comment line with the snapshot, then one
+line per installed package with its version, source package and source version,
+tab-separated. It goes to `PACKAGE_LIST_PATH` (an absolute path outside the
+output and work directories; default `debian-packages.tsv` in the output
+directory's parent), and the build log prints it between
+`== Debian packages in the System image (snapshot …) ==` and
+`== end of Debian packages ==`.
 
 ## Reproducibility
 

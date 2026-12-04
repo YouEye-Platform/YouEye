@@ -1,9 +1,12 @@
 package cmd
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -145,8 +148,8 @@ func TestStartupIsConvergenceLoop(t *testing.T) {
 	if !strings.Contains(source, "startup retry %d") {
 		t.Fatalf("runHostIPCheck must retry failed startup attempts")
 	}
-	if !strings.Contains(source, "bootRetryDelay(attempt)") {
-		t.Fatalf("startup retries must use the bootRetryDelay backoff schedule")
+	if !strings.Contains(source, "startupRetryDelay(err, attempt)") {
+		t.Fatalf("startup retries must use the startupRetryDelay backoff schedule")
 	}
 	if !strings.Contains(source, "runSteadyStateGuard()") {
 		t.Fatalf("boot convergence must hand off to the steady-state guard")
@@ -232,6 +235,31 @@ func TestBootRetryDelaySchedule(t *testing.T) {
 	}
 }
 
+// While a System update holds the platform the startup check retries at least every minute: after a power cut in
+// an update that left Pi-hole running, it is what starts Pi-hole again once the update ends. Other errors keep the
+// full backoff.
+func TestStartupRetryDelayWhileHeld(t *testing.T) {
+	barrier := systemupdate.CoreLifecycleBarrier{Root: filepath.Join(t.TempDir(), "app-updates")}
+	if err := barrier.Begin(systemupdate.CoreJournal{RequestID: "held-system-update", ManifestSHA256: strings.Repeat("a", 64)}); err != nil {
+		t.Fatal(err)
+	}
+	_, held := runHostIPMigrationWithLifecycle(hostIPMigrationOptions{Startup: true}, barrier)
+	if held == nil {
+		t.Fatal("held lifecycle admitted the startup check")
+	}
+	other := os.ErrPermission
+	busy := fmt.Errorf("lifecycle lock: %w", syscall.EWOULDBLOCK)
+	for _, tt := range []struct {
+		err     error
+		attempt int
+		want    string
+	}{{held, 1, "5s"}, {held, 4, "1m0s"}, {held, 16, "1m0s"}, {held, 100, "1m0s"}, {busy, 16, "1m0s"}, {other, 16, "5m0s"}, {other, 3, "30s"}} {
+		if got := startupRetryDelay(tt.err, tt.attempt).String(); got != tt.want {
+			t.Fatalf("startupRetryDelay(%v, %d) = %s, want %s", tt.err, tt.attempt, got, tt.want)
+		}
+	}
+}
+
 func readHostIPCheckSource(t *testing.T) string {
 	t.Helper()
 	sourceBytes, err := os.ReadFile("hostipcheck.go")
@@ -278,5 +306,71 @@ func TestUnchangedPathVerifiesUnitHostIP(t *testing.T) {
 
 	if !strings.Contains(source, "readUnitHostIP(service)") {
 		t.Fatalf("checkSteadyState must probe unit HOST_IP drift via readUnitHostIP")
+	}
+}
+
+// Ready is the daemon's own readiness, not only an answered query: the daemon
+// answers queries once its setup is done but holds every instance change until
+// its autostart is done, and a box with apps outlasted the 1-minute pihole
+// start that way.
+func TestWaitForIncusReadyWaitsForTheDaemonsReadiness(t *testing.T) {
+	saved := incusProbe
+	t.Cleanup(func() { incusProbe = saved })
+
+	var calls []string
+	readyAfter := 3
+	incusProbe = func(_ time.Duration, name string, args ...string) ([]byte, error) {
+		call := name + " " + strings.Join(args, " ")
+		calls = append(calls, call)
+		if call == "incus query /internal/ready" {
+			readyAfter--
+			if readyAfter > 0 {
+				return []byte("Error: Daemon not ready yet"), errors.New("exit status 1")
+			}
+		}
+		return nil, nil
+	}
+	if err := waitForIncusReadyEvery(time.Minute, time.Millisecond); err != nil {
+		t.Fatalf("waitForIncusReadyEvery: %v", err)
+	}
+	ready := 0
+	for i, call := range calls {
+		if call == "incus query /internal/ready" {
+			ready++
+			if i == 0 || !strings.HasPrefix(calls[i-1], "incus list ") {
+				t.Fatalf("each readiness probe follows an instances query: %q", calls)
+			}
+		}
+	}
+	if ready != 3 {
+		t.Fatalf("readiness probed %d times, want 3: %q", ready, calls)
+	}
+
+	// A daemon that never gets ready runs out the budget and says what it waited for.
+	incusProbe = func(_ time.Duration, name string, args ...string) ([]byte, error) {
+		if args[0] == "query" {
+			return []byte("Error: Daemon not ready yet"), errors.New("exit status 1")
+		}
+		return nil, nil
+	}
+	err := waitForIncusReadyEvery(10*time.Millisecond, time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "still starting its instances") || !strings.Contains(err.Error(), "Daemon not ready yet") {
+		t.Fatalf("a daemon that never gets ready: %v", err)
+	}
+
+	// A daemon that does not answer at all is not probed for readiness.
+	calls = nil
+	incusProbe = func(_ time.Duration, name string, args ...string) ([]byte, error) {
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		return []byte("Error: EOF"), errors.New("exit status 1")
+	}
+	err = waitForIncusReadyEvery(10*time.Millisecond, time.Millisecond)
+	if err == nil || strings.Contains(err.Error(), "still starting") {
+		t.Fatalf("a daemon that does not answer: %v", err)
+	}
+	for _, call := range calls {
+		if strings.HasPrefix(call, "incus query") {
+			t.Fatalf("readiness probed although the daemon did not answer: %q", calls)
+		}
 	}
 }

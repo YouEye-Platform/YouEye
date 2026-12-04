@@ -2,13 +2,22 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
-import type { SetupRestoreCheckpoint } from '../backup/types';
+import type { SetupRestoreCheckpoint, SharedFolderNotRestored } from '../backup/types';
 import { AppUpdateExecutorLock } from '../market/update-executor-lock';
 
 const OPERATION = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 const APP = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const SCHEMA = 'youeye.setup-restore/1';
+const GROUP = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const NOT_RESTORED_REASONS = ['no-space', 'no-copy', 'failed'] as const;
+
+
+function validNotRestored(value: unknown): value is SharedFolderNotRestored[] {
+  return Array.isArray(value) && value.length <= 1000 && value.every(entry => !!entry && typeof entry === 'object'
+    && typeof entry.group === 'string' && GROUP.test(entry.group)
+    && (NOT_RESTORED_REASONS as readonly string[]).includes(entry.reason));
+}
 
 export class SetupRestoreError extends Error {
   constructor(public readonly code: 'identity-mismatch' | 'resume-required' | 'operation-missing'
@@ -38,6 +47,8 @@ export interface SetupRestoreRecord {
   quiesced: string[];
   restart: 'pending' | 'requested' | 'acknowledged';
   operatorRequired?: boolean;
+  /** The set's shared folders this restore did not give back, and why (since 0.6.22; absent when none). */
+  sharedFoldersNotRestored?: SharedFolderNotRestored[];
   startedAt: string;
   updatedAt: string;
 }
@@ -138,6 +149,7 @@ export class SetupRestoreStore {
           || !['running', 'failed', 'completed'].includes(record.status)
           || !['pending', 'requested', 'acknowledged'].includes(record.restart)
           || (record.operatorRequired !== undefined && typeof record.operatorRequired !== 'boolean')
+          || (record.sharedFoldersNotRestored !== undefined && !validNotRestored(record.sharedFoldersNotRestored))
           || !record.steps || typeof record.steps !== 'object' || Array.isArray(record.steps)
           || Object.entries(record.steps).some(([name, step]) => !/^[a-z][a-z0-9:-]{0,127}$/.test(name)
             || !step || !['started', 'completed'].includes(step.state) || !['replace', 'never'].includes(step.retry))
@@ -187,6 +199,8 @@ export function setupRestoreStatus(record: SetupRestoreRecord, active = false) {
       : ['restored', 'finalizing'].includes(record.phase) ? 'finalize' : 'resume',
     // UI translates this stable code; no untrusted exception or backup content.
     messageCode,
+    // Shared folders the restore went on without; the owner restores them from Settings → Backup.
+    sharedFoldersNotRestored: (record.sharedFoldersNotRestored ?? []).map(entry => ({ ...entry })),
     message: completed ? 'Restore complete. Sign in with a restored account.'
       : active ? 'Restoring your platform…' : uncertain ? 'Restore needs operator reconciliation before continuing.'
       : 'The original restore can be resumed.',
@@ -289,6 +303,12 @@ async function runUnderLock(
           await save();
         },
         quiesced: () => [...state.quiesced],
+        rememberSharedFoldersNotRestored: async entries => {
+          if (!validNotRestored(entries)) throw new SetupRestoreError('state-unavailable');
+          if (entries.length) state.sharedFoldersNotRestored = entries.map(entry => ({ group: entry.group, reason: entry.reason }));
+          else delete state.sharedFoldersNotRestored;
+          await save();
+        },
       };
       await io.restore(checkpoint);
       state.phase = 'restored';

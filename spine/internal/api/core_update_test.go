@@ -295,6 +295,13 @@ func TestCoreStatusShowsWhyACancelledOrRolledBackRequestStopped(t *testing.T) {
 	if !reflect.DeepEqual(status.StoppedStep, want) {
 		t.Fatal(status.StoppedStep)
 	}
+	// The nightly System job records the same step and reason, and the answer names the release it started from.
+	if name, evidence := CoreStoppedStep(s.coreRoot(), j); name != "apply-cp" || evidence != want["evidence"] {
+		t.Fatal(name, evidence)
+	}
+	if want := `"from_version":"` + j.Previous.Release.Version + `"`; j.Previous.Release.Version == "" || !strings.Contains(body, want) {
+		t.Fatal("no from_version", body)
+	}
 	if strings.Contains(body, "invocation is active") || strings.Contains(body, "native action entered") {
 		t.Fatal("private or generic evidence exposed", body)
 	}
@@ -313,6 +320,9 @@ func TestCoreStatusShowsWhyAnUncertainStepStopped(t *testing.T) {
 	j := coreStatusJournal(t, s, receipt, target, digest, "needs-recovery", states, nil)
 	refusal := "cp payload health: installed payload differs from its recorded files: 1 unrecorded, 4 changed, 0 missing (changed-bytes 4)"
 	coreStatusRunnerResult(t, s, j, "authenticated-health", refusal)
+	if name, evidence := CoreStoppedStep(s.coreRoot(), j); name != "authenticated-health" || evidence != refusal {
+		t.Fatal(name, evidence)
+	}
 	status, body := readCoreStatusTransaction(t, s)
 	if evidence := coreStatusEvidenceOf(status.Steps); len(evidence) != 1 || evidence["authenticated-health"] != refusal {
 		t.Fatal(evidence, body)
@@ -361,5 +371,20 @@ func TestCoreStatusObservationReportsStatesWithoutPaths(t *testing.T) {
 	}
 	if strings.Contains(body, "owner-file") || strings.Contains(body, `"paths"`) {
 		t.Fatal("file names reached the status answer", body)
+	}
+}
+
+// The PostgreSQL move says what became of the system database even when it
+// passed; other succeeded steps still say nothing.
+func TestCoreStatusShowsWhatThePostgresMoveDid(t *testing.T) {
+	runner := systemupdate.CoreSystemdRunner{Root: t.TempDir()}
+	j := systemupdate.CoreJournal{RequestID: "update-1", PostgresMove: true}
+	moved := systemupdate.CoreStep{Name: "move-postgres", State: "succeeded", Evidence: "moved 17.10 → 18.7: 3 databases, 41 tables, rows match (12 s)"}
+	if got := coreStatusEvidence(runner, j, moved, false); got != moved.Evidence {
+		t.Fatalf("%q", got)
+	}
+	other := systemupdate.CoreStep{Name: "apply-cp", State: "succeeded", Evidence: "schema done"}
+	if got := coreStatusEvidence(runner, j, other, false); got != "" {
+		t.Fatalf("%q", got)
 	}
 }

@@ -64,6 +64,10 @@ export async function register() {
     const { startUsbWatch } = await import("@/lib/market/usb-watch");
     startUsbWatch();
 
+    // The box's GPU, read at start and every few minutes: apps that use it follow a changed render node or GPU.
+    const { startGpuWatch } = await import("@/lib/market/gpu-watch");
+    startGpuWatch();
+
     // An app's open host ports listen on the box's address: after the address changed (Spine restarts the Control
     // Panel with the new one), they move to it.
     const { startPortAddressKeeper } = await import("@/lib/market/app-ports");
@@ -159,6 +163,9 @@ export async function register() {
     startServerNameSync();
     const { startVersionChecker } = await import("@/lib/market/version-checker");
     startVersionChecker();
+    // Automatic app updates: due apps update one at a time in the night window (after app update recovery above).
+    const { startAppAutoUpdates } = await import("@/lib/market/auto-update/server");
+    startAppAutoUpdates();
     const { startHealthChecker } = await import("@/lib/market/health-checker");
     startHealthChecker();
     // App starts that asked for their connections to be wired again, served without the reconcile round.
@@ -166,6 +173,13 @@ export async function register() {
     startRewireWatch();
     const { startBackupScheduler } = await import("@/lib/backup/scheduler");
     startBackupScheduler();
+    // App images no container uses any more: after app updates and removals, 15 minutes from now and daily.
+    const { startImagePruning } = await import("@/lib/incus/image-prune");
+    startImagePruning();
+    // Automatic updates: the box's time zone on a box set up before it had one, the notice that they are on, and
+    // the nightly System job's results in the update history, the bell and Health.
+    const { startAutomaticUpdatesWatch } = await import("@/lib/updates/auto-update-watch");
+    startAutomaticUpdatesWatch();
     const { reconcileInstalledAdmission } = await import('@/lib/admission/lifecycle');
     const { startAdmissionProjectionLoop } = await import('@/lib/admission/projection');
     const { getIdentityIssuerOrigin } = await import('@/lib/identity/config');

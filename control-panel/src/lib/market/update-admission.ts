@@ -6,7 +6,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
-import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, openSync, readFileSync, unlinkSync } from 'node:fs';
 import { AppUpdateExecutorLock, isAppUpdateExecutorLockBusy } from './update-executor-lock';
 import {
   AppUpdateJournalStore, updateNeedsRecovery, updateResourceKey, type UpdateResource,
@@ -20,6 +20,8 @@ export interface AppLifecycleOptions {
   recoveryOperationId?: string;
   /** The reconcile queue's own hold: the app is marked held, but no operation is announced. */
   automatic?: boolean;
+  /** The app's update: `isAppUpdateRunning` says so while the work runs. */
+  update?: boolean;
 }
 
 interface HeldApp {
@@ -153,6 +155,35 @@ const heldApps = heldGlobal[heldKey] ??= new Map<string, number>();
 /** An operation of this process holds this app's lifecycle lock: it is busy, not failing. */
 export function isAppHeld(appId: string): boolean {
   return heldApps.has(appId);
+}
+
+// Apps whose update runs in this process now, from taking the app until letting go of it.
+const updatingKey = Symbol.for('youeye.lifecycle-updating-apps');
+const updatingGlobal = globalThis as typeof globalThis & { [updatingKey]?: Map<string, number> };
+const updatingApps = updatingGlobal[updatingKey] ??= new Map<string, number>();
+
+/**
+ * An update of this app runs now and holds the app. It can hold it for many minutes (the new images are downloaded
+ * while the app still runs, before anything is recorded), so a backup set waits for it instead of failing on the lock.
+ */
+export function isAppUpdateRunning(appId: string): boolean {
+  return updatingApps.has(appId);
+}
+
+/** Marks `work` as the app's update (`isAppUpdateRunning`); `withAppLifecycle(…, { update: true })` runs it so. */
+export async function runAsAppUpdate<T>(appId: string, work: () => T | Promise<T>): Promise<T> {
+  updatingApps.set(appId, (updatingApps.get(appId) ?? 0) + 1);
+  try {
+    return await work();
+  } finally {
+    const left = (updatingApps.get(appId) ?? 1) - 1;
+    if (left > 0) updatingApps.set(appId, left); else updatingApps.delete(appId);
+  }
+}
+
+/** An operation of this process holds some app's lifecycle lock (an install, update, removal or restore). */
+export function anyAppHeld(): boolean {
+  return heldApps.size > 0;
 }
 
 /** Who took the app: a user's request (inside `withUserOperationLockWait`) or a background pass. */
@@ -324,6 +355,34 @@ export function appUpdateJournalStore(directory?: string): AppUpdateJournalStore
   return new AppUpdateJournalStore(directory ?? process.env.YOUEYE_APP_UPDATE_JOURNAL_DIR);
 }
 
+/**
+ * Delete the lifecycle lock file of an app that was just removed with its data (`executors/app-<id>.lock`), once its
+ * lifecycle is released. Safe the way `AppUpdateJournalStore.prune` is: under admission (every acquisition of this
+ * lock happens under admission and never blocks), holding the lock itself, so no contender holds or is opening the
+ * old inode; a later one creates a new file. A busy lock (another operation on this app already started), an
+ * unfinished update of the app or the caller still holding the app keeps the file. Returns whether it was deleted.
+ */
+export function forgetAppLifecycleLock(appId: string, store = appUpdateJournalStore()): boolean {
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(appId)) throw new Error('Invalid app lifecycle ID');
+  if (isAppHeldByCaller(appId, store)) return false;
+  const file = path.join(store.directory, 'executors', `app-${appId}.lock`);
+  return store.withAdmission(() => {
+    if (!existsSync(file)) return false;
+    if (store.list(appId).some(record => record.appId === appId && updateNeedsRecovery(record))) return false;
+    let lock: AppUpdateExecutorLock;
+    try { lock = AppUpdateExecutorLock.acquire(file); } catch (error) {
+      if (isAppUpdateExecutorLockBusy(error)) return false;
+      throw error;
+    }
+    try {
+      unlinkSync(file);
+      const directory = openSync(path.dirname(file), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+      try { fsyncSync(directory); } finally { closeSync(directory); }
+      return true;
+    } finally { lock.release(); }
+  });
+}
+
 /** The calling operation itself holds this app, e.g. a restore checking the health of what it restored. */
 export function isAppHeldByCaller(appId: string, store = appUpdateJournalStore()): boolean {
   return context.getStore()?.get(`${path.resolve(store.directory)}:${appId}`)?.active === true;
@@ -362,7 +421,8 @@ export function assertRecoveryCopyAdmission(
  */
 export async function withAppLifecycle<T>(appId: string, work: () => T | Promise<T>, options: AppLifecycleOptions = {}): Promise<T> {
   const store = options.store ?? appUpdateJournalStore();
-  return withCoreLifecycle(store.directory, () => withAppLifecycleUnderCore(appId, work, { ...options, store }));
+  const run = options.update ? () => runAsAppUpdate(appId, work) : work;
+  return withCoreLifecycle(store.directory, () => withAppLifecycleUnderCore(appId, run, { ...options, store }));
 }
 
 async function withAppLifecycleUnderCore<T>(

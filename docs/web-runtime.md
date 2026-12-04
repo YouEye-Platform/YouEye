@@ -39,6 +39,15 @@ signals. Updating or recovering an application switches its runtime with its
 digest-bound payload. No guest-wide Node replacement is required. Docker builds use
 the same pinned upstream runtime and frozen pnpm lockfile.
 
+The `youeye-control` and `youeye-ui` containers have no Node package: at first
+deployment Spine (CP) and the Control Panel (UI) copy the bundle's
+`.youeye-runtime/node` to `/usr/bin/node` once the copy's SHA-256 equals
+`binarySHA256` in `.youeye-runtime/manifest.json`, and refuse the deployment
+otherwise. That copy runs only the `server.js` launcher and Spine's System
+update hold script (`incus exec … -- node -e`); it is not refreshed by later
+updates, which is fine for both. Containers deployed by earlier releases keep
+the Node 22 package they were given then.
+
 The CP and UI never write into their installed trees: both set
 `experimental.isrFlushToDisk: false`, and the build guard fails a build whose
 server adds or changes a file there ([releases.md](releases.md#build-guard-control-panel-and-ui)).
@@ -91,8 +100,12 @@ issued certificates. No TLS-verification bypass or host-file override is used.
 Installed-app reconciliation refreshes this transport projection after updates
 and recovery. Failed required projection remains unresolved. Existing user and
 application admission, service consent and scoped route checks still run before
-network access. Test real connections, wrong CA/hostname rejection, compressed
-responses, redirects and cancellation when changing this transport.
+network access. The transport returns the raw HTTP bytes; the connection proxy
+asks for `gzip, deflate, br` in place of the app's own Accept-Encoding and
+decodes the body before the app gets it (`ui/src/lib/internet/decoded-body.ts`),
+because Next.js drops Content-Encoding from route responses. Test real
+connections, wrong CA/hostname rejection, compressed responses, redirects and
+cancellation when changing this transport.
 
 ## Dependency holds
 

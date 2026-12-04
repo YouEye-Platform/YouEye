@@ -129,12 +129,24 @@ async function admittedInstall(
     return Response.json({ error: 'Invalid access choice: use all_users or owner' }, { status: 400 });
   }
   // The home network and USB picks; what a restore carries over is never taken from a request.
+  delete config.restoredReach;
+  delete config.autoUpdate;
   delete config.restoredLanHwaddr;
   delete config.restoredUsbDevices;
+  delete config.restoredGpu;
   delete config.restoredPorts;
   delete config.keptPorts;
+  if (config.allowInternet !== undefined && typeof config.allowInternet !== 'boolean') {
+    return Response.json({ error: 'Invalid internet choice' }, { status: 400 });
+  }
+  if (config.lanAccess !== undefined && typeof config.lanAccess !== 'boolean') {
+    return Response.json({ error: 'Invalid home network access choice' }, { status: 400 });
+  }
   if (config.joinHomeNetwork !== undefined && typeof config.joinHomeNetwork !== 'boolean') {
     return Response.json({ error: 'Invalid home network choice' }, { status: 400 });
+  }
+  if (config.gpu !== undefined && typeof config.gpu !== 'boolean') {
+    return Response.json({ error: 'Invalid GPU choice' }, { status: 400 });
   }
   if (config.usb !== undefined && (!config.usb || typeof config.usb !== 'object' || Array.isArray(config.usb)
     || Object.keys(config.usb).length > 8
@@ -271,6 +283,17 @@ async function admittedInstall(
   // Every required input has a value before the install starts (the engine checks again before creating anything).
   const inputRefusal = await installInputsRefusal(manifest, config);
   if (inputRefusal) return inputRefusal;
+
+  // The GPU: an app that needs one on a box without one is refused here, before anything starts (the engine decides
+  // again before creating anything). Only for an app that uses the GPU, or a request that names it.
+  if (config.gpu !== undefined || (manifest.containers ?? []).some((container) => container.gpu)) {
+    try {
+      const { planAppGpu } = await import('@/lib/market/app-devices');
+      await planAppGpu(manifest, config, { restoring: false });
+    } catch (error) {
+      return Response.json({ error: error instanceof Error ? error.message : 'The GPU choice is not possible', code: 'gpu-refused' }, { status: 409 });
+    }
+  }
 
   // Start tracking this install for reconnection support (returns AbortController)
   let abortController: AbortController;

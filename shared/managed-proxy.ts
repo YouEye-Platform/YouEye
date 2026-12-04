@@ -34,8 +34,9 @@ export function managedProxyTransport(value: unknown, destination: string): Mana
 
 /**
  * Dial the managed gateway without public DNS, retaining the original TLS name,
- * Host header and certificate verification. The returned body is raw HTTP bytes;
- * callers must preserve its Content-Encoding and Content-Length headers.
+ * Host header and certificate verification. The returned body is raw HTTP bytes
+ * (still content-encoded) with the upstream's headers; the UI's connection proxy
+ * decodes it before an app gets it (ui/src/lib/internet/decoded-body.ts).
  */
 export function requestManagedProxy(
   destination: string,

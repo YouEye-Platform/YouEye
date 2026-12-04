@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
 import { spineClient } from "@/lib/spine/client";
 import { incusRequest, getServerInfo } from "@/lib/incus/server";
+import { readPostgresSystemStatus } from "@/lib/infrastructure/postgres-cleanup";
 
 export async function GET() {
   const session = await getSession();
@@ -10,11 +11,12 @@ export async function GET() {
   }
 
   try {
-    const [metricsResult, statusResult, serverInfoResult, instancesResult] = await Promise.allSettled([
+    const [metricsResult, statusResult, serverInfoResult, instancesResult, postgresResult] = await Promise.allSettled([
       spineClient.getMetrics(),
       spineClient.status(),
       getServerInfo(),
       incusRequest<string[]>("GET", "/1.0/instances"),
+      readPostgresSystemStatus(),
     ]);
 
     const metrics = metricsResult.status === "fulfilled" ? metricsResult.value : null;
@@ -63,6 +65,8 @@ export async function GET() {
       },
     },
     persistent_state: spineStatus?.persistent_state ?? null,
+      // The system database's PostgreSQL major and its move (Settings → System → Services).
+      postgres: postgresResult.status === "fulfilled" ? postgresResult.value : null,
       containers: {
         total: containers.length,
         running: containers.filter((container) => container.status === "running").length,

@@ -25,6 +25,12 @@ type CoreCheckpointContainer struct {
 	Running   bool    `json:"running"`
 	Autostart *string `json:"autostart,omitempty"`
 	Snapshot  string  `json:"snapshot,omitempty"`
+	// Kept: the checkpoint leaves this container alone (no hold, no stop, no start). Set once by Inspect and frozen
+	// in the record, only for an update with no host part, and only for a container that writes nothing the
+	// checkpoint captures or restores: Caddy, Pi-hole and the containers of an app with no database in the shared
+	// PostgreSQL (coreCheckpointKeepable). Absent (records of earlier Spines, and every host update) means fenced,
+	// as it always was; every later Spine must keep reading it that way.
+	Kept bool `json:"kept,omitempty"`
 }
 
 type CoreCheckpointFiles struct {
@@ -147,10 +153,25 @@ func coreCheckpointSnapshot(request string) string {
 // containers of an app whose uninstall already deleted them and left `cleanupPending` for a retry, and the retained
 // app roots below.
 func (p NativeCoreCheckpoint) installedOwners() (map[string]bool, string, error) {
+	owned, _, digest, err := p.installedOwnersKeepable()
+	return owned, digest, err
+}
+
+// installedOwnersKeepable is installedOwners, plus the app containers the checkpoint of an update with no host part
+// may leave running: those of an app whose install.json says `databaseMode` `none` or `own` and names no shared
+// database or role. Such an app writes nothing the checkpoint captures (its volumes are its own datasets, an own
+// PostgreSQL is its own container, its install.json is written by the Control Panel). An app with a database in the
+// shared PostgreSQL stays fenced: its role and database are in the cluster-wide catalogs the rollback's security
+// fingerprint covers (databaseSecurity), so a change it made during the update would refuse the rollback. An app
+// with no `databaseMode` (older installs) stays fenced too, and so does one whose uninstall is pending. So does an
+// app with `exec:` sidecars: Spine runs its commands as Incus exec operations (spine/internal/appexec), and the
+// checkpoint, health and release steps wait for every Incus operation to settle (requireProviderSettled).
+func (p NativeCoreCheckpoint) installedOwnersKeepable() (map[string]bool, map[string]bool, string, error) {
 	owned := map[string]bool{"youeye-control": true, "youeye-ui": true, "youeye-postgres": true, "youeye-caddy": true, "youeye-pihole": true, "youeye-pointer": false}
+	keepable := map[string]bool{}
 	entries, err := os.ReadDir(p.DataRoot)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	hash := sha256.New()
 	for _, entry := range entries {
@@ -158,21 +179,25 @@ func (p NativeCoreCheckpoint) installedOwners() (map[string]bool, string, error)
 			continue
 		}
 		if !entry.IsDir() {
-			return nil, "", fmt.Errorf("application ownership path is not a directory")
+			return nil, nil, "", fmt.Errorf("application ownership path is not a directory")
 		}
 		if err := p.retainedOwners(entry.Name(), owned, hash); err != nil {
-			return nil, "", err
+			return nil, nil, "", err
 		}
 		raw, err := ReadCoreState(filepath.Join(p.DataRoot, entry.Name(), "install.json"), 4<<20)
 		if os.IsNotExist(err) {
 			continue
 		} // retained-only data is not a live writer
 		if err != nil {
-			return nil, "", err
+			return nil, nil, "", err
 		}
 		var meta struct {
-			AppID          string `json:"appId"`
-			CleanupPending bool   `json:"cleanupPending"`
+			AppID          string   `json:"appId"`
+			CleanupPending bool     `json:"cleanupPending"`
+			DatabaseMode   string   `json:"databaseMode"`
+			DatabaseName   string   `json:"databaseName"`
+			DatabaseUser   string   `json:"databaseUser"`
+			ExecSidecars   []string `json:"execSidecars"`
 			Containers     []struct {
 				ContainerName string `json:"containerName"`
 			} `json:"containers"`
@@ -181,22 +206,26 @@ func (p NativeCoreCheckpoint) installedOwners() (map[string]bool, string, error)
 			} `json:"lifecycleOperation"`
 		}
 		if json.Unmarshal(raw, &meta) != nil || entry.Name() != "app-"+meta.AppID || meta.AppID == "" || len(meta.Containers) == 0 {
-			return nil, "", fmt.Errorf("application ownership metadata is invalid")
+			return nil, nil, "", fmt.Errorf("application ownership metadata is invalid")
 		}
 		if meta.Lifecycle != nil && meta.Lifecycle.State != "completed" {
-			return nil, "", fmt.Errorf("application lifecycle must settle before core checkpoint")
+			return nil, nil, "", fmt.Errorf("application lifecycle must settle before core checkpoint")
 		}
+		keep := (meta.DatabaseMode == "none" || meta.DatabaseMode == "own") && meta.DatabaseName == "" && meta.DatabaseUser == "" && len(meta.ExecSidecars) == 0 && !meta.CleanupPending
 		for _, c := range meta.Containers {
 			if _, taken := owned[c.ContainerName]; !coreContainerName.MatchString(c.ContainerName) || taken {
-				return nil, "", fmt.Errorf("application container ownership is ambiguous")
+				return nil, nil, "", fmt.Errorf("application container ownership is ambiguous")
 			}
 			owned[c.ContainerName] = !meta.CleanupPending
+			if keep {
+				keepable[c.ContainerName] = true
+			}
 		}
 		_, _ = hash.Write([]byte(entry.Name() + "\x00"))
 		_, _ = hash.Write(raw)
 		_, _ = hash.Write([]byte{0})
 	}
-	return owned, fmt.Sprintf("%x", hash.Sum(nil)), nil
+	return owned, keepable, fmt.Sprintf("%x", hash.Sum(nil)), nil
 }
 
 // retainedOwners adds the stopped `ye-retained-*` root copies that a keep-data uninstall records in the Control
@@ -392,7 +421,7 @@ func (p NativeCoreCheckpoint) Inspect(ctx context.Context, j CoreJournal) (CoreC
 	if machine != j.Previous.Machine || machine.Validate() != nil {
 		return inventory, fmt.Errorf("installed machine changed before checkpoint")
 	}
-	owned, digest, err := p.installedOwners()
+	owned, keepable, digest, err := p.installedOwnersKeepable()
 	if err != nil {
 		return inventory, err
 	}
@@ -409,6 +438,11 @@ func (p NativeCoreCheckpoint) Inspect(ctx context.Context, j CoreJournal) (CoreC
 	if err != nil {
 		return inventory, err
 	}
+	if !j.RestartRequired {
+		for i := range containers {
+			containers[i].Kept = coreCheckpointKeepable(containers[i].Name, keepable)
+		}
+	}
 	datasets, err := p.capture(ctx, "zfs", "list", "-H", "-o", "name,mountpoint", "-t", "filesystem")
 	if err != nil {
 		return inventory, err
@@ -418,6 +452,21 @@ func (p NativeCoreCheckpoint) Inspect(ctx context.Context, j CoreJournal) (CoreC
 		return inventory, err
 	}
 	return CoreCheckpointInventory{Schema: "youeye.core-checkpoint-inventory.v1", RequestID: j.RequestID, ManifestSHA256: j.ManifestSHA256, Machine: machine, Containers: containers, Files: files, AppInventorySHA256: digest, Bridge: p.Bridge, IngressPorts: append([]uint16{}, p.IngressPorts...)}, nil
+}
+
+// coreCheckpointKeepable: the containers an update with no host part leaves running. Caddy and Pi-hole hold no state
+// the checkpoint captures; Pi-hole keeps answering the apps' and the household's DNS. The Control Panel, the UI,
+// Pointer (their databases and files are captured and restored), the shared PostgreSQL (it runs for the capture
+// anyway), retained roots and recovery copies (stopped and held) are never kept. A host update reboots, so it keeps
+// nothing (Inspect).
+func coreCheckpointKeepable(name string, keepableApps map[string]bool) bool {
+	switch name {
+	case "youeye-caddy", "youeye-pihole":
+		return true
+	case "youeye-control", "youeye-ui", "youeye-postgres", "youeye-pointer":
+		return false
+	}
+	return keepableApps[name] && !strings.HasPrefix(name, "ye-retained-") && !strings.HasPrefix(name, "ye-rollback-")
 }
 
 func (p NativeCoreCheckpoint) observeMachine() (CoreMachineIdentity, error) {

@@ -230,7 +230,7 @@ func TestCoreContinuationHandsOverAfterSpineStep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{"verify-members": "succeeded", "checkpoint": "succeeded", "apply-spine": "succeeded", "apply-cp": "pending", "apply-ui": "pending", "authenticated-health": "pending"}
+	want := map[string]string{"verify-members": "succeeded", "checkpoint": "succeeded", "apply-spine": "succeeded", "apply-cp": "pending", "move-postgres": "pending", "apply-ui": "pending", "authenticated-health": "pending"}
 	if onDisk.Phase != "applying" || !reflect.DeepEqual(stepStates(onDisk), want) || !reflect.DeepEqual(stepStates(old.handOvers[0]), want) {
 		t.Fatalf("journal at hand-over: %s %v", onDisk.Phase, stepStates(onDisk))
 	}

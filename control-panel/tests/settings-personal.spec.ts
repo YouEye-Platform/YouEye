@@ -19,7 +19,7 @@ test('settings nav has the groups You and This server, in the redesign order', (
   assert.match(shell, /group\("you", userSections\)/);
   assert.match(shell, /group\("thisServer", adminSections\)/);
   const ids = [...shell.matchAll(/\{ id: "([a-z]+)", icon: /g)].map((match) => match[1]);
-  assert.deepEqual(ids, ['profile', 'appearance', 'language', 'privacy', 'apps', 'ai', 'general', 'users', 'network', 'backup', 'system']);
+  assert.deepEqual(ids, ['profile', 'appearance', 'language', 'privacy', 'apps', 'ai', 'general', 'users', 'network', 'backup', 'updates', 'system']);
   for (const id of ids) assert.equal(typeof navigation.hint[id], 'string', `hint for ${id}`);
   assert.equal(navigation.language, 'Language & region');
 });

@@ -31,6 +31,11 @@ async function withFakeIncus(image: Image, run: (execs: Array<{ command: string[
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
     response.setHeader('content-type', 'application/json');
+    if (request.method === 'GET' && request.url!.startsWith('/1.0/images/')) {
+      // The rebuild asks the store for its image first.
+      response.end(JSON.stringify({ type: 'sync', status_code: 200, metadata: {} }));
+      return;
+    }
     if (request.method === 'GET') {
       assert.equal(request.url, '/1.0/instances/app-fixture');
       reads.push(request.url!);
@@ -181,7 +186,7 @@ test('the exec PATH is read once per instance for 60 s, and again after a rebuil
     assert.equal(reads.length, 1, '35 execs, one instance read');
 
     const { rebuildContainer } = await import('../src/lib/incus/snapshot');
-    await rebuildContainer('app-fixture', 'docker.io/library/example:2');
+    await rebuildContainer('app-fixture', { fingerprint: 'f'.repeat(64), reference: 'docker.io/library/example:2' });
     await execShell('app-fixture', 'true');
     assert.equal(reads.length, 2, 'the rebuild drops it');
 

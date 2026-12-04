@@ -30,6 +30,9 @@ func abortedCheckpointFixture(t *testing.T) (NativeCoreCheckpoint, CoreJournal) 
 		if name == "recovery-fence" {
 			step.State, step.Evidence = "succeeded", "fixture owns settled provider and native fence"
 		}
+		if name == "recovery-postgres" {
+			step.State, step.Evidence = "succeeded", "fixture: no PostgreSQL move was recorded"
+		}
 		if name == "recovery-paired-restore" {
 			step.State = "started"
 		}
@@ -89,7 +92,9 @@ func TestCoreCheckpointAbortRequiresFenceUnchangedBaselineAndPendingPayloadActio
 			switch condition {
 			case "unfenced":
 				j.RecoverySteps[0].State, j.RecoverySteps[0].Evidence = "started", ""
-				j.RecoverySteps[1].State = "pending"
+				for i := 1; i < len(j.RecoverySteps); i++ {
+					j.RecoverySteps[i].State, j.RecoverySteps[i].Evidence = "pending", ""
+				}
 			case "changed-commit":
 				receipt := j.Previous
 				receipt.AcceptedAt = "2026-10-14T00:00:00Z"

@@ -12,6 +12,7 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { AppUpdateExecutorLock, isAppUpdateExecutorLockBusy, withAppUpdateExecutorLock } from './update-executor-lock';
+import { requestImagePrune } from '../incus/image-prune-trigger';
 
 export const APP_UPDATE_SCHEMA = 'youeye.app-update.v1';
 export const DEFAULT_DIRECTORY = '/var/lib/youeye/state/app-updates';
@@ -583,6 +584,8 @@ export class AppUpdateJournalLease {
       this.save({ cleanupComplete: true });
     });
     this.release();
+    // The rollback copy is gone (committed) or the update was undone: the image one side used may have no user now.
+    requestImagePrune('an app update');
   }
 }
 

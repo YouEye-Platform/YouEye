@@ -4,6 +4,7 @@ import { tlsStorage } from '@/lib/acme/storage';
 import { getCertificateTerms, getNamesReadiness, namesErrorMessage } from '@/lib/youeye-names/client';
 import { runNamesMaintenance } from '@/lib/youeye-names/maintenance';
 import { peekDnsCheck, refreshDnsCheck } from '@/lib/setup/dns-check';
+import { namesFallbackFor } from '@/lib/youeye-names/fallback';
 import {
   readNamesLifecycleState,
   updateNamesLifecycleState,
@@ -56,9 +57,18 @@ export async function GET() {
     ) {
       currentTerms = await getCertificateTerms().catch(() => null);
     }
+    // Whether the box's own certificate serves the name (`youeye tls fallback`).
+    const fallback = state && state.status !== 'released'
+      ? await namesFallbackFor().then((current) => current ? {
+        on: current.state.on,
+        reason: current.state.reason,
+        since: current.state.since,
+      } : null).catch(() => null)
+      : null;
     return NextResponse.json(
       {
         active: !!state && state.status !== 'released',
+        fallback,
         state: lifecycleStatus(state),
         certificateMatches:
           !!state && !!certificate && certificate.domains.includes(state.fqdn),

@@ -38,6 +38,12 @@ type NativeCoreRuntime struct {
 	// update was staged from: it removes the Spines that slot may fall back to
 	// and that cannot read what the committed release writes.
 	SettleSpine func(context.Context, CoreJournal, string) error
+	// SpineRoot holds the selected Spine payloads and their selection record
+	// (spineselect.DefaultRoot); PruneFinished removes the payloads the record
+	// does not name. Empty: none are removed. SpineRunning returns the digests
+	// of the Spines running now, which stay whatever the record says.
+	SpineRoot    string
+	SpineRunning func() []string
 	// containerPID observes a running core container for the wait before
 	// verify-members. Nil means Incus (nativeCoreContainerPID); tests set it.
 	containerPID func(context.Context, string) (int, error)
@@ -358,6 +364,9 @@ func (r NativeCoreRuntime) execute(ctx context.Context, j CoreJournal, s CoreSte
 			return CoreActionObservation{}, err
 		}
 		return r.waitSchema(ctx, j, role)
+	case "move-postgres":
+		// The new Control Panel moves the system database; this follows it.
+		return r.Services.MovePostgres(ctx, j, true)
 	case "authenticated-health":
 		if j.MetadataOnly {
 			// A promotion installs nothing; its one effect is that the Control Panel
@@ -386,6 +395,9 @@ func (r NativeCoreRuntime) execute(ctx context.Context, j CoreJournal, s CoreSte
 		return r.Host.CommitCoreHost(ctx, j.RequestID, false)
 	case "recovery-fence":
 		return coreActionPassed(r.Checkpoint.Fence(ctx, j.RequestID, r.Runner))
+	case "recovery-postgres":
+		// Before the paired restore: its archives belong to the old cluster.
+		return coreActionPassed(r.Checkpoint.RecoverPostgres(ctx, j))
 	case "recovery-paired-restore":
 		if coreCheckpointUnapplied(j) {
 			_, err := r.Checkpoint.AbortCheckpoint(ctx, j.RequestID)
@@ -528,6 +540,10 @@ func (r NativeCoreRuntime) Observe(ctx context.Context, j CoreJournal, s CoreSte
 	switch s.Name {
 	case "apply-cp", "apply-ui":
 		return r.Services.Schema(ctx, j.RequestID, strings.TrimPrefix(s.Name, "apply-"), false)
+	case "move-postgres":
+		// Never starts the move: only its durable record and the Control
+		// Panel's word that it still runs it.
+		return r.Services.MovePostgres(ctx, j, false)
 	case "activate-host":
 		result, err := r.Host.Reconcile(ctx, ReconcileOptions{})
 		if err != nil {

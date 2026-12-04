@@ -20,12 +20,12 @@ containers. This page says what lives where and how the parts talk. Install and 
 | Part | Where it runs | Source |
 |---|---|---|
 | **Spine** | on the host, `youeye.service` (`youeye api serve`) | `spine/` |
-| **Control Panel** + **YouEye ID** | Incus system container `youeye-control` (Debian 12); two systemd units, `youeye-control` (port 3000) and `youeye-id` (port 3001), running the same `/opt/app` bundle | `control-panel/` |
-| **Dashboard UI** | Incus system container `youeye-ui` (Debian 12), `youeye-ui.service`, port 3000 | `ui/` |
+| **Control Panel** + **YouEye ID** | Incus system container `youeye-control` (Debian 12, from the System image's pinned base image); two systemd units, `youeye-control` (port 3000) and `youeye-id` (port 3001), running the same `/opt/app` bundle | `control-panel/` |
+| **Dashboard UI** | Incus system container `youeye-ui` (Debian 12, from the System image's pinned base image), `youeye-ui.service`, port 3000 | `ui/` |
 | **Caddy** | OCI container `youeye-caddy`; host ports 80 and 443 | image pinned in the Control Panel |
 | **PostgreSQL** | OCI container `youeye-postgres`; no host port | image pinned in the Control Panel |
 | **Pi-hole** | OCI container `youeye-pihole`; host port 53 (TCP and UDP) | image pinned in the Control Panel |
-| **Pointer** (AI) | Incus system container `youeye-pointer`, Bun, ports 4001 and 4002 | Pointer repository |
+| **Pointer** (AI) | Incus system container `youeye-pointer` (the same base image), Bun, ports 4001 and 4002 | Pointer repository |
 | **Apps** | `app-<id>` or `app-<id>-<container>`, one network per app | native app repos, YE-AppMarket |
 
 - Spine creates Incus storage and `youeye-control`, and deploys the Control Panel into it (`youeye deploy`). Spine
@@ -39,7 +39,18 @@ containers. This page says what lives where and how the parts talk. Install and 
   `/var/lib/youeye/markets/` ([market.md](market.md), [market-format.md](market-format.md)). Native apps and Pointer
   come from the channel index through Spine. No box path calls a release-listing or GitHub API.
 - Both web apps are Next.js 16 and ship with their own Node runtime (Node 24.22.3, copied in by
-  `scripts/bundle-node-runtime.mjs` in each app).
+  `scripts/bundle-node-runtime.mjs` in each app). The containers' `/usr/bin/node` is that same runtime, copied from
+  the bundle's `.youeye-runtime/node` at first deployment once its SHA-256 matches the bundle's manifest; it runs only
+  the bundle's launcher and Spine's System update hold script. Nothing installs Node from a package repository.
+- **The base image is pinned.** `youeye-control`, `youeye-ui` and `youeye-pointer` start from one build of the
+  official Debian 12 container image, pinned in `appliance/container-base.json` (its fingerprint and the SHA-256 and
+  size of both files) and carried in the System image at `/usr/share/youeye/container-base/debian-12/` (about
+  110 MB; not in the Recovery image). Spine imports it as the local Incus alias `youeye-debian-12` after checking it
+  against the pin, at first deployment and when a set-up box's Spine starts (`EnsureSystemBaseImage`,
+  `spine/internal/incus/images.go`); the Control Panel creates the UI and Pointer from that alias with no image
+  server. A System update moves the alias to the new release's image; running containers are never rebuilt, so only
+  containers created afterwards use it, and the old image stays until no container names it. Native apps still
+  start from the image server's `debian/12` ([native-apps.md](native-apps.md)).
 - The Control Panel is served at `https://<domain>/settings`. YouEye ID has its own subdomain
   (`subdomains.identity` in the platform config). The dashboard is the domain itself, or a `subdomains.ui`
   subdomain.
@@ -59,7 +70,10 @@ The installer writes one disk (layout 1, `installer/internal/installer/appliance
 **Image** (System slot). Debian trixie built with `mmdebstrap` (`appliance/build/build-appliance.sh`), with ZFS,
 nftables, Incus (`incus-base` from trixie-backports), the systemd units in `appliance/systemd/` (they only call
 `youeye …` or the scripts in `appliance/scripts/`), the initramfs hooks, and the **seed Spine** at
-`/usr/local/bin/youeye`. It changes only with an image build.
+`/usr/local/bin/youeye`. It changes only with an image build. Its Debian packages come from one snapshot of
+trixie with trixie-updates and trixie-security (Debian's stable and security updates), pinned in
+`appliance/recipe.json` and moved every month, and at once for a high-urgency security fix
+([releases.md](releases.md#debian-security-updates)); APT never changes the read-only System on a box.
 
 The image also carries what ordinary hardware needs (since 0.6.16): early CPU microcode for every AMD and
 Intel CPU (`amd64-microcode`, `intel-microcode`; the initrd starts with it, and the build refuses an initrd without
@@ -67,7 +81,8 @@ both), device firmware under `/usr/lib/firmware` (`firmware-amd-graphics`, `firm
 `firmware-misc-nonfree`, `firmware-realtek`, `firmware-bnx2`, `firmware-bnx2x`, `wireless-regdb`) and
 `/etc/locale.conf` with `LANG=C.UTF-8` (`/etc/default/locale`, which pam_env reads at login, links to it). NVIDIA GPU and Wi-Fi-only firmware are not in the image. The firmware
 lets the hardware start (a GPU initialises, a Realtek NIC loads its blob); GPU drivers load from the System root,
-not the initrd. Apps can't use the GPU: no `/dev/dri` is passed into app containers.
+not the initrd. Apps whose manifest asks (`gpu:`) get the render node of the box's AMD or Intel GPU, never more
+of `/dev/dri` ([app-manifest.md](app-manifest.md#the-gpu-gpu)).
 
 **State.** The initramfs mounts it and bind-mounts these into the read-only root
 (`appliance/initramfs/youeye-state`): `/etc/machine-id`, `/etc/hostid`, `/etc/shadow`, `/etc/ssh`,
@@ -100,7 +115,12 @@ in containers on Data. See [spine.md](spine.md).
 ## Boot
 
 1. The initramfs mounts State (`youeye-state` hook).
-2. `youeye appliance prepare` (state, then storage) imports the ZFS pool and mounts the datasets.
+2. `youeye appliance prepare` (state, then storage) imports the ZFS pool and mounts the datasets. `incus.service`
+   counts as started once the Incus daemon answers its API (`youeye-incus-wait answering 60`; a daemon that does not
+   answer in 60 s is restarted). The daemon then starts the containers with `boot.autostart` a few at a time and holds
+   every instance change until it has started them all, which takes longer the more apps a box has: what changes
+   instances at boot (the Pi-hole and Control Panel step below, `youeye update core resume --boot`) waits for
+   that readiness itself.
 3. `youeye.service` runs `youeye api serve`. The seed hands this to the slot's selected Spine.
 4. On the first boot, `youeye-setup-gate.service` redirects ports 80/443 to `youeye-setup-page.service` (the
    Preparing page), and `youeye-first-deploy.service` runs `youeye boot first-deploy` (see [install.md](install.md)).
@@ -138,6 +158,17 @@ and checks are in `control-panel/src/lib/incus/app-network-ipam.ts` and `app-net
 - **Egress ACL** `ye-app-<id>-egress`: an app may reach its own subnet, the UI bridge port, and only the core
   services it is entitled to. It is refused the Control Panel dashboard (`:3000`), Caddy's and Pi-hole's addresses,
   direct Pointer access, PostgreSQL unless it uses the shared database, and every other app's /27.
+- **The home network** (0.6.22): the bridge NATs when the app may reach the internet or the home network
+  (install.json `internet`, `lanAccess`). With "Can reach devices on your home network" off (`lanAccess: false`, the
+  default for an app whose manifest has neither `lan_access:` nor `lan:`), the egress ACL also rejects 10/8,
+  172.16/12, 192.168/16, 169.254/16 and 100.64/10; with the home network on and the internet off, it rejects every
+  address outside them. Incus applies every reject before any allow, so these rejects are complements that leave out
+  the app's own /27 (its gateway's DNS and doorways, Caddy's NIC, connection callbacks), `incusbr0` (whose core
+  addresses keep their own rules) and the box's own address (`HOST_IP`: Caddy and app ports through the box's names).
+  An app installed before 0.6.22 has neither field and keeps its rule list and NAT exactly until the owner changes the
+  switch (Settings → Apps → the app, or `youeye app network <id> --lan on|off`); the change rewrites the ACL and NAT
+  at once, without a restart. The app reconciler rebuilds the rules on every pass (so a new box address is picked up
+  when the Control Panel restarts with it) and sets the bridge's NAT from the record when it holds `internet`.
 - **Connections** between two apps add a second, filtered NIC on the peer's bridge (see [market.md](market.md)).
 - DNS for apps goes to the bridge's dnsmasq, which forwards to Pi-hole. A bridge hands its DNS server only to the
   app's own containers, never to a connected app's NIC or Caddy's, so a container with several NICs resolves through
@@ -152,11 +183,13 @@ kept in install.json so the address survives restarts, updates, rollbacks, reins
 own container joins, and only apps with a sign-in of their own (an app the YouEye sign-in alone protects would be
 open at its home-network address). The host cannot reach its own macvlan children, so the default-route guard
 (`lib/incus/default-route-guard.ts`) moves the container's default route to `lan0` and adds a host route to the box's
-address through `eth0`: Caddy still reaches the app on its own bridge, and the app reaches the internet, the household
-and the box. While Spine can't tell the box's address, the guard's repair of a LAN app fails and is tried again
+address and a route to the system network (`incusbr0`, where the Control Panel checks the app's health) through
+`eth0`: Caddy and the Control Panel still reach the app on its own bridge, and the app reaches the internet, the
+household and the box. An install repairs these routes right after the app joins the home network and before its
+health check. While Spine can't tell the box's address, the guard's repair of a LAN app fails and is tried again
 (each sweep, every minute) instead of leaving the app without its route to the box; when the box's address changes,
 the sweep replaces the route. The egress ACL is not on `lan0`; on the home network the app reaches what any device in
-the house reaches. The app update check accepts exactly this NIC (on a `home-network` network, on the primary
+the house reaches (its settings show "On your home network" instead of the reach switch). The app update check accepts exactly this NIC (on a `home-network` network, on the primary
 container, with the recorded MAC) and refuses any other `lan0`. `yelan` keeps the interface it was made on; when
 that interface is gone (a new network card, the disk in another machine), the route watch moves `yelan` to Spine's
 wired interface before its next sweep (at Control Panel start, then every minute), logs it, and asks the app

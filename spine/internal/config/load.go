@@ -136,19 +136,16 @@ func setDefaults(v *viper.Viper) {
 
 	// Deployment - Container
 	v.SetDefault("deployment.container.name", defaults.Deployment.Container.Name)
-	v.SetDefault("deployment.container.image", defaults.Deployment.Container.Image)
 	v.SetDefault("deployment.container.privileged", defaults.Deployment.Container.Privileged)
 
 	// Deployment - Control Panel
 	v.SetDefault("deployment.control_panel.port", defaults.Deployment.ControlPanel.Port)
 	v.SetDefault("deployment.control_panel.app_dir", defaults.Deployment.ControlPanel.AppDir)
-	v.SetDefault("deployment.control_panel.node_version", defaults.Deployment.ControlPanel.NodeVersion)
 
 	// Deployment - UI
 	v.SetDefault("deployment.ui.container_name", defaults.Deployment.UI.ContainerName)
 	v.SetDefault("deployment.ui.port", defaults.Deployment.UI.Port)
 	v.SetDefault("deployment.ui.app_dir", defaults.Deployment.UI.AppDir)
-	v.SetDefault("deployment.ui.node_version", defaults.Deployment.UI.NodeVersion)
 
 	// Deployment - Incus
 	v.SetDefault("deployment.incus.network", defaults.Deployment.Incus.Network)

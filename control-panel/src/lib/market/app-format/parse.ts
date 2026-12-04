@@ -121,6 +121,7 @@ export function variableScope(app: AppDocument, setupFor?: string): VariableScop
     smtp: Boolean(app.smtp),
     ai: Boolean(app.ai),
     exec: Boolean(app.exec?.length),
+    gpu: appAsksGpu(app),
     inputs: new Set(Object.keys(app.inputs ?? {})),
     setupFor,
   };
@@ -132,10 +133,12 @@ export function parseApp(text: string, options: ParseOptions = {}): AppDocument 
   const app = validate(AppSchema, readYAML(text, 'youeye-app.yaml'), 'youeye-app.yaml');
   if (options.lenient) return app;
   const issues: string[] = [];
-  const images = [
+  const images: Array<[string, string | undefined]> = [
     ['image', app.image],
-    ...(app.sidecars ?? []).map((sidecar, index) => [`sidecars[${index}].image`, sidecar.image]),
-  ] as const;
+    ...(app.sidecars ?? []).map((sidecar, index): [string, string | undefined] => [`sidecars[${index}].image`, sidecar.image]),
+    ...(app.sidecars ?? []).flatMap((sidecar, index) => Object.entries(sidecar.gpu?.images ?? {})
+      .map(([vendor, image]): [string, string | undefined] => [`sidecars[${index}].gpu.images.${vendor}`, image as string | undefined])),
+  ];
   if (!options.allowUnpinned) {
     for (const [path, image] of images) {
       if (image && !PINNED_IMAGE.test(image)) issues.push(`${path}: image must be pinned by digest (@sha256:…)`);
@@ -230,6 +233,13 @@ export interface ParsedApp {
 
 /** Setup files for purposes other than connections are named after their purpose. */
 export const PURPOSE_SETUP_FILES = ['setup/sso.yaml', 'setup/install.yaml', 'setup/url-change.yaml'] as const;
+/** `for: gpu`: only for an app whose manifest has `gpu:` (an older box never fetches it). */
+export const GPU_SETUP_FILE = 'setup/gpu.yaml';
+
+/** The app or one of its sidecars says `gpu:`. */
+export function appAsksGpu(app: Pick<AppDocument, 'gpu' | 'sidecars'>): boolean {
+  return Boolean(app.gpu || (app.sidecars ?? []).some((sidecar) => sidecar.gpu));
+}
 
 /**
  * Every setup file an app can have: `setup/<for>.yaml` for sso, install and url-change,
@@ -237,6 +247,7 @@ export const PURPOSE_SETUP_FILES = ['setup/sso.yaml', 'setup/install.yaml', 'set
  */
 export function setupFileNames(app: AppDocument): string[] {
   const names = new Set<string>(PURPOSE_SETUP_FILES);
+  if (appAsksGpu(app)) names.add(GPU_SETUP_FILE);
   for (const connect of app.connects ?? []) if (connect.setup) names.add(connect.setup);
   return [...names];
 }
@@ -265,6 +276,8 @@ export function parseAppSource(source: AppSource, options: ParseOptions = {}): P
       }
     } else if (name !== `setup/${setup.for}.yaml`) {
       issues.push(`${name}: a for: ${setup.for} file is named setup/${setup.for}.yaml`);
+    } else if (setup.for === 'gpu' && !appAsksGpu(app)) {
+      issues.push(`${name}: a for: gpu file needs gpu: in the manifest (on the app or a sidecar)`);
     }
     setups.push({ name, setup, raw: readYAML(setupTexts[name], name) });
   }

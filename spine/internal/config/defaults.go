@@ -7,19 +7,16 @@ func Default() *Config {
 		Deployment: DeploymentConfig{
 			Container: ContainerConfig{
 				Name:       "youeye-control",
-				Image:      "images:debian/12",
 				Privileged: false,
 			},
 			ControlPanel: ControlPanelConfig{
-				Port:        3000,
-				AppDir:      "/opt/app",
-				NodeVersion: "22.x",
+				Port:   3000,
+				AppDir: "/opt/app",
 			},
 			UI: UIConfig{
 				ContainerName: "youeye-ui",
 				Port:          3000,
 				AppDir:        "/opt/youeye-ui",
-				NodeVersion:   "22.x",
 			},
 			Incus: IncusConfig{
 				Network:       "incusbr0",

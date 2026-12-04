@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fakeIncus, loadSource, loadUpdateProvider } from './fixtures/update-provider-harness';
+import * as imageVolumes from '../src/lib/incus/oci-image-volumes';
 
 // Every app container holds the platform variables from its first start, not only after the next settings change:
 // a fresh install, a reinstall (from kept data or a backup: the same container loop) and an update.
@@ -101,6 +102,7 @@ function updateProvider() {
     './platform-env': { ...platformEnv(), platformVariables: async () => PLATFORM },
     './update-configuration': loadSource('lib/market/update-configuration.ts', (name) => name === './variables' ? variables : {}),
     './config-writer': { writeAllConfigFiles: async () => undefined },
+    '@/lib/incus/oci-image-volumes': imageVolumes,
     '@/lib/incus/server': { incusRequest: incus.incusRequest,
       incusDownloadFile: async () => Buffer.from('PORT=3000\n'),
       incusUploadFile: async (name: string, path: string, bytes: Buffer) => { uploads.set(`${name}:${path}`, bytes.toString()); } },
@@ -119,6 +121,21 @@ test('update: every container starts with the platform variables as they are now
   assert.equal(worker['environment.QUEUE'], 'on');
   assert.equal(worker['environment.YOUEYE_LOCALE'], 'en', 'a key the manifest declares keeps the manifest\'s value');
   assert.equal(worker['environment.YOUEYE_SITE_NAME'], 'Cabin');
+});
+
+test('update: a rebuilt container takes its new image\'s variables; the manifest\'s and the platform\'s still win', async () => {
+  const f = updateProvider();
+  f.incus.instances.get('app-memos')!.config['environment.PATH'] = '/usr/bin:/opt/old/bin';
+  await f.provider.applyConfiguration(f.record('memos'), f.memos.manifest, {}, {
+    main: { PATH: '/usr/bin:/opt/new/bin', MEMOS_PORT: '8080', YOUEYE_SITE_NAME: 'Image default', MEMOS_MODE: 'prod' },
+  });
+  const main = f.incus.instances.get('app-memos')!.config;
+  assert.equal(main['environment.PATH'], '/usr/bin:/opt/new/bin');
+  assert.equal(main['environment.MEMOS_MODE'], 'prod');
+  assert.equal(main['environment.MEMOS_PORT'], '5230', 'the manifest declares it');
+  assert.equal(main['environment.YOUEYE_SITE_NAME'], 'Cabin', 'a platform variable');
+  // A container whose image gives nothing keeps its environment.
+  assert.equal(f.incus.instances.get('app-memos-worker')!.config['environment.QUEUE'], 'on');
 });
 
 test('update: a native runtime gets them in its instance environment, its env file stays the app\'s own', async () => {

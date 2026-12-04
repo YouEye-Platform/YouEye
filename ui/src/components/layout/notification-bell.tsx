@@ -18,7 +18,7 @@
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { Bell, Check } from "lucide-react";
 import { useTranslations } from "next-intl";
 import {
@@ -55,9 +55,6 @@ export function NotificationBell({
   // the 30s poll rather than masking as empty (no silent failure).
   const [loaded, setLoaded] = useState(false);
   const t = useTranslations("notifications");
-
-  // Track in-flight installs so we can update the loading notification on completion
-  const activeInstalls = useRef<Map<string, string>>(new Map()); // appId -> notificationId
 
   const warmOverlay = useCallback(() => {
     setOverlayMode(getCurrentThemeMode());
@@ -124,46 +121,6 @@ export function NotificationBell({
     window.addEventListener("message", handleVisibility);
     return () => window.removeEventListener("message", handleVisibility);
   }, [embedded, fetchNotifications]);
-
-  // Listen for app install postMessage events and create proper notifications
-  // (dashboard market flow; harmless in the embed — no such messages arrive).
-  useEffect(() => {
-    const handleMessage = async (e: MessageEvent) => {
-      if (e.data?.type === "youeye-app-install-started") {
-        const { appId, appName } = e.data;
-        try {
-          const res = await fetch("/api/v1/notifications", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ type: "info", title: translateInterface("mb73a0cdd95b8", { value0: String(appName) }), message: translateInterface("me840f9876043"), app_id: appId }),
-          });
-          if (res.ok) {
-            const notif = await res.json();
-            activeInstalls.current.set(appId, notif.id);
-            fetchNotifications();
-          }
-        } catch { /* best effort */ }
-      }
-      if (e.data?.type === "youeye-app-install-complete") {
-        const { appId, appName, error } = e.data;
-        const existingNotifId = activeInstalls.current.get(appId);
-        if (existingNotifId) {
-          try { await fetch(`/api/v1/notifications/${existingNotifId}`, { method: "DELETE" }); } catch { /* best effort */ }
-          activeInstalls.current.delete(appId);
-        }
-        try {
-          await fetch("/api/v1/notifications", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ type: error ? "error" : "success", title: error ? translateInterface("mbeb615ae57ba", { value0: String(appName) }) : translateInterface("mdff25660bd09", { value0: String(appName) }), message: error || null, app_id: appId }),
-          });
-          fetchNotifications();
-        } catch { /* best effort */ }
-      }
-    };
-    window.addEventListener("message", handleMessage);
-    return () => window.removeEventListener("message", handleMessage);
-  }, [fetchNotifications]);
 
   // In an iframe, navigate the top window so links open at the top level.
   const go = (url: string) => {
