@@ -42,23 +42,25 @@ export async function renderEndSessionConfirmation(opts: {
 <meta name="referrer" content="same-origin" />
 <title>${escapeHtml(t("mdc88bc1ad6f4", { brand }))}</title>
 <style>
-  :root{ --bg:#fafafa; --surface:#fff; --border:#e4e4e7; --text:#18181b; --muted:#71717a; --accent:#2563eb; --accent-hover:#1d4ed8; }
-  @media (prefers-color-scheme: dark){ :root{ --bg:#0a0a0a; --surface:#171717; --border:#27272a; --text:#fafafa; --muted:#a1a1aa; --accent:#3b82f6; --accent-hover:#60a5fa; } }
+@font-face{font-family:"YouEye Plex Sans";src:url("/onboarding-fonts/IBMPlexSans-Regular.woff2") format("woff2");font-weight:400 500;font-display:swap}@font-face{font-family:"YouEye Plex Sans";src:url("/onboarding-fonts/IBMPlexSans-SemiBold.woff2") format("woff2");font-weight:600 900;font-display:swap}@font-face{font-family:"YouEye Plex Mono";src:url("/onboarding-fonts/IBMPlexMono-Regular.woff2") format("woff2");font-weight:400;font-display:swap}
+  :root{ --bg:#f1f4f5; --surface:#ffffff; --border:#dce2e6; --text:#242a30; --muted:#5e6b75; --accent:#2c617f; --accent-hover:#234f68; --on-accent:#ffffff; }
+  @media (prefers-color-scheme: dark){ :root{ --bg:#11171b; --surface:#191f24; --border:#3a454e; --text:#e9eff2; --muted:#afbbc4; --accent:#a8d3eb; --accent-hover:#c2e1f2; --on-accent:#163043; } }
   *{box-sizing:border-box}
   body{ margin:0; min-height:100vh; display:grid; place-items:center; padding:24px; color:var(--text); background:var(--bg);
-    font-family:"Geist Sans",ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
+    font-family:"YouEye Plex Sans", ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
   main{display:grid; justify-items:center; gap:22px; width:min(440px,100%)}
   .brand{font-size:24px; font-weight:700; letter-spacing:-.02em}
   .panel{ width:100%; padding:28px; display:grid; gap:16px; text-align:center; background:var(--surface);
-    border:1px solid var(--border); border-radius:12px; box-shadow:0 1px 2px rgba(0,0,0,.05); }
+    border:1px solid var(--border); border-radius:8px; box-shadow:none; }
   h1{font-size:19px; font-weight:600; margin:0}
   p{color:var(--muted); font-size:13.5px; line-height:1.5; margin:0}
   form{display:flex; gap:10px; justify-content:center; margin:4px 0 0}
   .btn{ font:inherit; font-size:13.5px; font-weight:500; padding:9px 16px; border-radius:8px; border:1px solid transparent;
-    cursor:pointer; text-decoration:none; display:inline-block; }
-  .btn-primary{background:var(--accent); color:#fff}
+    cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; justify-content:center; min-height:44px; }
+  .btn-primary{background:var(--accent); color:var(--on-accent, #fff)}
   .btn-primary:hover{background:var(--accent-hover)}
   .btn-secondary{background:var(--surface); color:var(--text); border-color:var(--border)}
+  a:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
 </style>
 </head>
 <body>

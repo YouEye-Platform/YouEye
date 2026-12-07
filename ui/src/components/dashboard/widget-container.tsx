@@ -7,7 +7,8 @@
  *
  * Auto-fit widgets (autoFit: true in WidgetMeta) have height managed by the
  * widget component itself — only width resize handles are shown in edit mode,
- * and the widget reports its ideal height via onAutoSize.
+ * and the widget reports its ideal height via onAutoSize. Fixed-size widgets
+ * (fixedSize: true, the home title) report width too and have no handles.
  */
 "use client";
 
@@ -45,6 +46,12 @@ interface WidgetContainerProps {
   onSizeChange: (id: string, w: number, h: number) => void;
   onRemove: (id: string) => void;
   onSettingsOpen?: (id: string) => void;
+  /**
+   * Phone layout: the widget sits in a one-column flow at this height (px)
+   * instead of its saved percentage box. Nothing is dragged, resized or saved
+   * here, so the saved desktop layout stays as it is.
+   */
+  flowHeight?: number;
 }
 
 export function WidgetContainer({
@@ -55,7 +62,9 @@ export function WidgetContainer({
   onSizeChange,
   onRemove,
   onSettingsOpen,
+  flowHeight,
 }: WidgetContainerProps) {
+  const flow = flowHeight !== undefined;
   const containerRef = useRef<HTMLDivElement>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isResizing, setIsResizing] = useState(false);
@@ -63,6 +72,7 @@ export function WidgetContainer({
 
   const meta = getWidgetMeta(widget.widgetType);
   const isAutoFit = meta?.autoFit ?? false;
+  const isFixedSize = meta?.fixedSize ?? false;
   const allowOverflow = meta?.allowOverflow ?? false;
 
   const pxX = (widget.positionX / 100) * containerSize.width;
@@ -81,15 +91,26 @@ export function WidgetContainer({
 
   // Auto-fit: widget reports its ideal content height in pixels
   const handleAutoSize = useCallback(
-    (size: { height: number }) => {
+    (size: { height: number; width?: number }) => {
       if (!isAutoFit || containerSize.height <= 0) return;
       const heightPct = toPercent(size.height, "y");
+      if (isFixedSize && size.width !== undefined && containerSize.width > 0) {
+        // The box hugs the widget in both directions and keeps its centre where it was saved.
+        const widthPct = toPercent(size.width, "x");
+        if (Math.abs(widthPct - widget.width) > 0.5 || Math.abs(heightPct - widget.height) > 0.5) {
+          const cx = widget.positionX + widget.width / 2;
+          const x = Math.max(0, Math.min(100 - widthPct, cx - widthPct / 2));
+          onPositionChange(widget.id, x, widget.positionY);
+          onSizeChange(widget.id, widthPct, heightPct);
+        }
+        return;
+      }
       // Only adjust if meaningfully different to avoid save loops
       if (Math.abs(heightPct - widget.height) > 0.5) {
         onSizeChange(widget.id, widget.width, heightPct);
       }
     },
-    [isAutoFit, containerSize.height, widget.id, widget.width, widget.height, toPercent, onSizeChange]
+    [isAutoFit, isFixedSize, containerSize.height, containerSize.width, widget.id, widget.width, widget.height, widget.positionX, widget.positionY, toPercent, onSizeChange, onPositionChange]
   );
 
   const handleDragStart = useCallback(
@@ -201,7 +222,11 @@ export function WidgetContainer({
   // AutoFit widgets get minimal padding (p-1) even with non-transparent backgrounds
   const paddingClass = isAutoFit ? "p-1" : "p-4";
 
-  const inlineStyle: React.CSSProperties = {
+  const inlineStyle: React.CSSProperties = flow ? {
+    width: "100%",
+    height: `${flowHeight}px`,
+    ...(bgStyle === "custom" && customBgColor ? { backgroundColor: customBgColor } : {}),
+  } : {
     left: `${pxX}px`,
     top: `${pxY}px`,
     width: `${pxW}px`,
@@ -214,7 +239,7 @@ export function WidgetContainer({
     <div
       ref={containerRef}
       className={cn(
-        "absolute group",
+        flow ? "relative group shrink-0" : "absolute group",
         !isTransparent && "rounded-xl border shadow-lg",
         bgClasses,
         isDragging || isResizing ? "z-50 shadow-xl scale-[1.01]" : "z-10",
@@ -236,24 +261,34 @@ export function WidgetContainer({
       {/* Remove button — above overlay and resize handles */}
       {isEditMode && (
         <button
-          className="absolute -top-2 right-2 z-50 w-6 h-6 rounded-full bg-destructive text-white flex items-center justify-center shadow-md opacity-0 group-hover:opacity-100 transition-opacity"
+          aria-label={t('removeWidget')}
+          className={flow
+            ? "absolute -top-3 right-2 z-50 size-11 rounded-full grid place-items-center"
+            : "absolute -top-2 right-2 z-50 w-6 h-6 rounded-full bg-destructive text-white flex items-center justify-center shadow-md opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"}
           onClick={() => onRemove(widget.id)}
           onMouseDown={(e) => e.stopPropagation()}
           title={t('removeWidget')}
         >
-          <X className="w-3.5 h-3.5" />
+          {flow
+            ? <span className="grid size-7 place-items-center rounded-full bg-destructive text-white shadow-md"><X className="size-4" /></span>
+            : <X className="w-3.5 h-3.5" />}
         </button>
       )}
 
       {/* Settings button — above overlay and resize handles */}
       {isEditMode && onSettingsOpen && (
         <button
-          className="absolute -top-2 left-2 z-50 w-6 h-6 rounded-full bg-primary text-primary-foreground flex items-center justify-center shadow-md opacity-0 group-hover:opacity-100 transition-opacity"
+          aria-label={t('widgetSettings')}
+          className={flow
+            ? "absolute -top-3 left-2 z-50 size-11 rounded-full grid place-items-center"
+            : "absolute -top-2 left-2 z-50 w-6 h-6 rounded-full bg-primary text-primary-foreground flex items-center justify-center shadow-md opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"}
           onClick={() => onSettingsOpen(widget.id)}
           onMouseDown={(e) => e.stopPropagation()}
           title={t('widgetSettings')}
         >
-          <Settings2 className="w-3.5 h-3.5" />
+          {flow
+            ? <span className="grid size-7 place-items-center rounded-full bg-primary text-primary-foreground shadow-md"><Settings2 className="size-4" /></span>
+            : <Settings2 className="w-3.5 h-3.5" />}
         </button>
       )}
 
@@ -265,7 +300,7 @@ export function WidgetContainer({
         <WidgetCard
           widgetType={widget.widgetType}
           settings={widget.settings}
-          onAutoSize={isAutoFit ? handleAutoSize : undefined}
+          onAutoSize={isAutoFit && !flow ? handleAutoSize : undefined}
         />
       </div>
 
@@ -273,15 +308,17 @@ export function WidgetContainer({
           Without this, iframes inside app widgets steal mousemove events,
           making it impossible to resize or drag when cursor is over the iframe.
           Also acts as the drag surface so the entire widget body is draggable. */}
-      {isEditMode && (
+      {isEditMode && flow && <div className="absolute inset-0 z-[25]" aria-hidden="true" />}
+
+      {isEditMode && !flow && (
         <div
           className="absolute inset-0 z-[25] cursor-grab active:cursor-grabbing"
           onMouseDown={handleDragStart}
         />
       )}
 
-      {/* Resize handles — visible in edit mode with corner dots */}
-      {isEditMode && (
+      {/* Resize handles — visible in edit mode with corner dots (none for widgets that size themselves) */}
+      {isEditMode && !flow && !isFixedSize && (
         <>
           {/* Edge handles — invisible hit areas along each edge */}
           {/* Right edge */}

@@ -77,7 +77,7 @@ export const OFFICIAL_MARKET_NAME = 'Official YouEye Market';
 
 /**
  * The official Market's two lanes. Every box reads `main` unless its owner chose `dev` (`youeye market official-lane
- * dev`, "Change…" on Market → Sources); the lane no longer follows the release channel (owner, 2026-11-23).
+ * dev`, "Change…" on Market → Sources); the lane does not follow the release channel.
  */
 export const OFFICIAL_MARKET_ADDRESSES = {
   main: 'https://market.youeye.me/',

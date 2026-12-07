@@ -426,6 +426,40 @@
     "readDocs": "Lire la documentation",
     "readDocsDesc": "Apprenez à tirer le meilleur parti de votre serveur"
   },
+  "firstRun": {
+    "setupSteps": "Étapes de la configuration",
+    "personalSteps": "Premiers pas",
+    "stepOf": "Étape {current} sur {total}",
+    "stepDone": "terminée",
+    "allStepsDone": "Toutes les étapes sont terminées",
+    "loading": "Chargement…",
+    "copyCommands": "Copier les commandes",
+    "steps": {
+      "account": "Compte propriétaire",
+      "language": "Langue",
+      "start": "Début",
+      "address": "Adresse",
+      "title": "Titre",
+      "review": "Vérifier",
+      "setUp": "Configurer",
+      "connect": "Se connecter",
+      "restore": "Restaurer",
+      "welcome": "Bienvenue",
+      "picture": "Icône de profil",
+      "timeline": "Chronologie",
+      "confirm": "Terminer"
+    },
+    "reviewTitle": "Prêt à configurer {name} ?",
+    "reviewAction": "Configurer {name}",
+    "start": {
+      "title": "Bienvenue dans YouEye",
+      "lead": "Faisons de ce serveur le vôtre. Cela prend environ cinq minutes.",
+      "action": "Configurer YouEye",
+      "restoreQuestion": "Vous venez d'un autre YouEye ?",
+      "restoreLink": "Restaurer une sauvegarde"
+    },
+    "showDetails": "Afficher les détails"
+  },
   "login": {
     "title": "Connexion",
     "controlPanel": "Panneau de contrôle",
@@ -2715,7 +2749,7 @@
   "aiNavigation": {
     "models": "Modèles",
     "providers": "Fournisseurs",
-    "instances": "Instances et API",
+    "instances": "Instances et clés",
     "groups": "Groupes de modèles",
     "routing": "Recherche et vision",
     "dashboard": "Vue d’ensemble",
@@ -3458,6 +3492,25 @@
       "tryAgain": "Réessayer",
       "manageNamed": "Gérer {name}"
     }
+  },
+  "shell": {
+    "navLabel": "Principale",
+    "home": "Accueil",
+    "apps": "Apps",
+    "timeline": "Chronologie",
+    "you": "Vous",
+    "youWithUnread": "Vous, {count, plural, one {# notification non lue} other {# notifications non lues}}",
+    "close": "Fermer",
+    "admin": "Administrateur",
+    "notifications": "Notifications",
+    "settings": "Réglages",
+    "theme": "Thème",
+    "themeLight": "Clair",
+    "themeDark": "Sombre",
+    "themeSystem": "Système",
+    "signOut": "Déconnexion",
+    "appList": "Liste des apps",
+    "appListUnavailable": "La liste des apps est indisponible pour le moment."
   },
   "dnsCheck": {
     "checking": "Vérification du DNS de votre réseau…",

@@ -14,7 +14,7 @@ import (
 )
 
 // Schema names the report's manifest format. It only ever grows: new files and new fields are added, nothing is
-// renamed or removed (decisions rule 2).
+// renamed or removed, so every older reader still reads it.
 const (
 	Schema          = "youeye.support-report.v1"
 	RedactionSchema = "youeye.support-report.redaction.v1"

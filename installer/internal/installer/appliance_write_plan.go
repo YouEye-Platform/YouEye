@@ -74,7 +74,7 @@ type applianceStageText struct {
 }
 
 var applianceStageTexts = map[applianceWriteStage]applianceStageText{
-	stageVerifyInputs:       {"Checking the installation files", "Making sure the files on the USB stick are complete and the drive is ready"},
+	stageVerifyInputs:       {"Checking the installation files", "Making sure the installation files are complete and the drive is ready"},
 	stagePartitionTarget:    {"Creating partitions", "Dividing the drive into the parts YouEye uses"},
 	stageFormatState:        {"Preparing the settings area", "Formatting the part of the drive that keeps this machine's settings"},
 	stageInitializeJournal:  {"Starting the installation record", "Keeping a record so that an interrupted installation can continue"},

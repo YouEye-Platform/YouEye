@@ -114,8 +114,8 @@ type proxmoxApplianceModel struct {
 }
 
 func newProxmoxApplianceModel(opts CLIOptions) proxmoxApplianceModel {
-	bar := progress.New(progress.WithDefaultGradient(), progress.WithoutPercentage())
-	bar.Width = 60
+	bar := newProgressBar()
+	bar.Width = proxmoxSideWidth - 5
 	return proxmoxApplianceModel{
 		opts: opts, phase: proxmoxPhaseLoading, inputs: make(map[string]textinput.Model), releaseAPIs: make(map[string]string),
 		bar: bar, game: tetris.New(), stage: "Inspecting Proxmox host",
@@ -132,13 +132,6 @@ func (m proxmoxApplianceModel) Init() tea.Cmd {
 func (m proxmoxApplianceModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if size, ok := msg.(tea.WindowSizeMsg); ok {
 		m.width, m.height = size.Width, size.Height
-		m.bar.Width = size.Width - 18
-		if m.bar.Width < 24 {
-			m.bar.Width = 24
-		}
-		if m.bar.Width > 72 {
-			m.bar.Width = 72
-		}
 		m.resizeAdvancedInputs()
 	}
 	if key, ok := msg.(tea.KeyMsg); ok && key.String() == "ctrl+c" {
@@ -222,9 +215,11 @@ func (m proxmoxApplianceModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case proxmoxPhaseReview:
 		if key, ok := msg.(tea.KeyMsg); ok {
-			if key.String() == "esc" {
+			// Esc, or Enter on "No, go back": back to the last settings page, nothing erased.
+			if key.String() == "esc" || (key.String() == "enter" && m.eraseChoice == 0) {
 				m.page, m.cursor = m.lastConfigPage(), 0
 				m.phase = proxmoxPhaseAdvanced
+				m.err = nil
 				m.focusAdvancedInput()
 				return m, nil
 			}
@@ -241,14 +236,11 @@ func (m proxmoxApplianceModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if key.String() == "enter" {
-				if m.eraseChoice == 0 {
-					m.err = fmt.Errorf("choose Yes to erase the installation drive, or Esc to go back")
-					return m, nil
-				}
 				m.config.EraseConfirmed = true
 				m.err = nil
 				m.phase = proxmoxPhaseProgress
 				m.stage = "Starting installation"
+				m.percent = 0
 				m.progressCh = startProxmoxApplianceProvision(m.config, m.inventory)
 				return m, tea.Batch(listenProxmoxProgress(m.progressCh), m.game.Init())
 			}
@@ -267,7 +259,8 @@ func (m proxmoxApplianceModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.stage = update.Progress.Stage
 			m.detail = update.Progress.Detail
-			m.percent = update.Progress.Percent
+			// The bar only moves forward, whatever order the stages report in.
+			m.percent = max(m.percent, update.Progress.Percent)
 			if update.Progress.Err != nil {
 				m.err = update.Progress.Err
 				m.phase = proxmoxPhaseError
@@ -313,6 +306,7 @@ func (m *proxmoxApplianceModel) initAdvancedInputs() {
 	}
 	for key, value := range values {
 		input := textinput.New()
+		styleTextInput(&input)
 		input.SetValue(value)
 		input.Width = 42
 		input.CharLimit = 256
@@ -823,46 +817,65 @@ func listenProxmoxProgress(channel <-chan proxmoxApplianceProgress) tea.Cmd {
 	}
 }
 
+// proxmoxPanelWidth is the width of the Proxmox installer's panels (72
+// columns with their frame), so every page fits an 80×24 terminal.
+const proxmoxPanelWidth = 70
+
+// proxmoxSideWidth is the column beside the Tetris well while installing.
+const proxmoxSideWidth = 52
+
 func (m proxmoxApplianceModel) View() string {
 	var content string
 	switch m.phase {
 	case proxmoxPhaseLoading:
-		content = m.centeredPanel("YouEye Installer", m.stage)
+		content = m.centeredPanel("YouEye Installer", m.stage, "")
 	case proxmoxPhaseChoice:
-		quick := "  Quick install"
-		advanced := "  Advanced"
-		if m.choice == 0 {
-			quick = theme.Selected.Render("› Quick install")
-		} else {
-			advanced = theme.Selected.Render("› Advanced")
-		}
 		body := strings.Join([]string{
 			theme.Title.Render("YouEye Installer"), "",
-			quick, theme.Dim.Render("  4 CPU · 8 GiB RAM · 128 GiB installation drive"), "",
-			advanced, theme.Dim.Render("  VM, storage, network, release source, and reinstall controls"),
+			theme.Row(m.choice == 0, "Quick install"), theme.Dim.Render("  4 CPU · 8 GiB RAM · 128 GiB installation drive"), "",
+			theme.Row(m.choice == 1, "Advanced"), theme.Dim.Render("  VM, storage, network, release source, and reinstall controls"),
+			"", proxmoxKeys("Up/Down select", "Enter continue", "Esc quit"),
 		}, "\n")
-		content = theme.BoxAccent.Render(body)
+		content = m.panel(body)
 	case proxmoxPhaseAdvanced:
 		content = m.advancedView()
 	case proxmoxPhaseReviewLoading:
-		content = m.centeredPanel("Review reinstall", "Inspecting the exact existing VM and installation-drive identity")
+		content = m.centeredPanel("Review reinstall", "Inspecting the exact existing VM and installation-drive identity", "")
 	case proxmoxPhaseReview:
 		content = m.reviewView()
 	case proxmoxPhaseProgress:
 		content = m.progressView()
 	case proxmoxPhaseDone:
-		content = m.centeredPanel("YouEye is ready", m.resultURL)
+		content = m.panel(strings.Join([]string{
+			theme.Done.Render("YouEye is ready"), "",
+			theme.Key.Render(m.resultURL), "",
+			proxmoxKeys("Enter close"),
+		}, "\n"))
 	case proxmoxPhaseError:
 		detail := "Installation failed"
 		if m.err != nil {
 			detail = m.err.Error()
 		}
-		content = theme.BoxAccent.Render(strings.Join([]string{theme.Danger.Render("YouEye Installer"), "", theme.Body.Render(detail)}, "\n"))
+		content = m.panel(strings.Join([]string{
+			theme.Danger.Render("YouEye Installer"), "",
+			strings.Join(wrapText(detail, proxmoxPanelWidth-2), "\n"), "",
+			proxmoxKeys("Enter close"),
+		}, "\n"))
 	}
 	if m.width > 0 {
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, content)
 	}
 	return content
+}
+
+// proxmoxKeys is a page's key line.
+func proxmoxKeys(keys ...string) string {
+	return theme.Hint.Render(strings.Join(keys, " · "))
+}
+
+// panel frames a page at the fixed panel width, so pages do not jump in size.
+func (m proxmoxApplianceModel) panel(body string) string {
+	return theme.Box.Width(proxmoxPanelWidth).Render(body)
 }
 
 func (m proxmoxApplianceModel) advancedView() string {
@@ -895,100 +908,140 @@ func (m proxmoxApplianceModel) advancedView() string {
 		totalPages = 6
 	}
 	rows := []string{theme.Title.Render(fmt.Sprintf("%s installation · %s · %d/%d", journey, pageTitles[m.page], m.page+1, totalPages)), ""}
+	if start > 0 {
+		rows = append(rows, theme.Dim.Render("  ↑ more"))
+	}
 	for index := start; index < end; index++ {
 		field := fields[index]
-		prefix := "  "
-		label := theme.Dim.Render(fmt.Sprintf("%-19s", field.Label))
+		focused := index == m.cursor
 		value := m.advancedFieldValue(field)
-		if index == m.cursor {
-			prefix = theme.Selected.Render("› ")
-			label = theme.Body.Render(fmt.Sprintf("%-19s", field.Label))
+		label := theme.Dim.Render(fmt.Sprintf("%-19s", field.Label))
+		switch {
+		case field.Kind == "continue" || field.Kind == "advanced-route":
+			// An action, not a setting: the row is its label.
+			rows = append(rows, "", theme.Row(focused, value))
+			continue
+		case focused && field.Kind != "input" && !strings.HasSuffix(field.Kind, "summary"):
+			// Left/Right changes a choice: show it.
+			value = theme.Key.Render("‹ ") + value + theme.Key.Render(" ›")
 		}
-		rows = append(rows, prefix+label+" "+value)
+		if focused {
+			label = theme.Selected.Render(fmt.Sprintf("%-19s", field.Label))
+		}
+		rows = append(rows, theme.Cursor(focused)+label+" "+value)
+	}
+	if end < len(fields) {
+		rows = append(rows, theme.Dim.Render("  ↓ more"))
 	}
 	if !m.quick && m.page == m.lastConfigPage() {
 		rows = append(rows, "", theme.Dim.Render("The owner and admins sign in on the console with their YouEye ID password."),
 			theme.Dim.Render("Root is locked unless you set a password; it is for emergencies."))
 	}
 	if m.err != nil {
-		rows = append(rows, "", theme.Danger.Render(m.err.Error()))
+		rows = append(rows, "", theme.Danger.Render(strings.Join(wrapText(m.err.Error(), proxmoxPanelWidth-2), "\n")))
 	}
-	return theme.BoxAccent.Render(strings.Join(rows, "\n"))
+	rows = append(rows, "", proxmoxKeys("Up/Down move", "Left/Right change", "Enter next", "Esc back"))
+	return m.panel(strings.Join(rows, "\n"))
 }
 
 func (m proxmoxApplianceModel) reviewView() string {
-	rows := []string{
-		theme.Title.Render(fmt.Sprintf("Review YouEye installation · %d/%d", m.lastConfigPage()+2, m.lastConfigPage()+2)), "",
-		fmt.Sprintf("Operation          %s", strings.Title(m.config.Operation)),
-		fmt.Sprintf("VM                 %d · %s", m.config.VMID, m.config.Name),
-		fmt.Sprintf("Resources          %d CPU · %d MiB", m.config.CPUCores, m.config.RAMMiB),
-		fmt.Sprintf("Drive              %s · %d GiB", m.config.TargetStorage, m.config.TargetDiskGiB),
-		fmt.Sprintf("Network            %s · %s", m.config.Bridge, strings.ToUpper(m.config.Network.Mode)),
-		fmt.Sprintf("Release source     %s", releaseProviderLabel(m.config.ReleaseProvider)),
-		fmt.Sprintf("Repository         %s", m.config.RepositoryURL),
-		fmt.Sprintf("Release channel    %s", strings.Title(m.config.Channel)),
+	const labelWidth = 19
+	// row is one labelled line; a long value wraps under the value column, so
+	// every entry of the lists below is one screen line.
+	row := func(label, value string) []string {
+		lines := wrapText(value, proxmoxPanelWidth-2-labelWidth)
+		out := []string{theme.Dim.Render(fmt.Sprintf("%-*s", labelWidth, label)) + lines[0]}
+		for _, line := range lines[1:] {
+			out = append(out, strings.Repeat(" ", labelWidth)+line)
+		}
+		return out
 	}
+	var general []string
+	add := func(lines ...[]string) {
+		for _, l := range lines {
+			general = append(general, l...)
+		}
+	}
+	add(
+		row("Operation", strings.Title(m.config.Operation)),
+		row("VM", fmt.Sprintf("%d · %s", m.config.VMID, m.config.Name)),
+		row("Resources", fmt.Sprintf("%d CPU · %d MiB", m.config.CPUCores, m.config.RAMMiB)),
+		row("Drive", fmt.Sprintf("%s · %d GiB", m.config.TargetStorage, m.config.TargetDiskGiB)),
+		row("Network", fmt.Sprintf("%s · %s", m.config.Bridge, strings.ToUpper(m.config.Network.Mode))),
+		row("Release source", releaseProviderLabel(m.config.ReleaseProvider)),
+		row("Repository", m.config.RepositoryURL),
+		row("Release channel", strings.Title(m.config.Channel)),
+	)
 	if m.config.ReleaseTag != "" {
-		rows = append(rows, fmt.Sprintf("Release            %s", m.config.ReleaseTag))
+		add(row("Release", m.config.ReleaseTag))
 	}
-	rows = append(rows,
-		fmt.Sprintf("SSH keys           %d compatible · %d skipped", len(m.keyPreflight.Accepted), m.keyPreflight.RejectedTotal()),
-		fmt.Sprintf("Console access     %s", consoleAccessSummary(m.config.ConsoleAccess)),
+	add(
+		row("SSH keys", fmt.Sprintf("%d compatible · %d skipped", len(m.keyPreflight.Accepted), m.keyPreflight.RejectedTotal())),
+		row("Console access", consoleAccessSummary(m.config.ConsoleAccess)),
 	)
 	if m.config.TargetDiskGiB < proxmoxLowCapacityGiB {
-		rows = append(rows, theme.Danger.Render(fmt.Sprintf("Low capacity       About %d GiB remains for apps and personal data.", estimatedProxmoxDataGiB(m.config.TargetDiskGiB))))
+		general = append(general, theme.Caution.Render(fmt.Sprintf("Low capacity       About %d GiB remains for apps and personal data.", estimatedProxmoxDataGiB(m.config.TargetDiskGiB))))
 	}
+	// What is on the existing drive always stays in view: it is what the
+	// erase confirmation is about.
+	var existing []string
 	if m.config.Operation == "reinstall" {
-		rows = append(rows,
-			"",
-			fmt.Sprintf("Drive target       %s · %d GiB", m.existing.TargetSerial, m.existing.TargetDiskGiB),
-			theme.Dim.Render("Drive contents      "+summarizeProxmoxDiskContents(m.existing.TargetContents)),
-		)
+		existing = append(existing, "")
+		existing = append(existing, row("Drive target", fmt.Sprintf("%s · %d GiB", m.existing.TargetSerial, m.existing.TargetDiskGiB))...)
+		existing = append(existing, row("Drive contents", summarizeProxmoxDiskContents(m.existing.TargetContents))...)
 		if m.existing.RecordedRelease != "" {
-			rows = append(rows, fmt.Sprintf("Recorded release    %s", m.existing.RecordedRelease))
+			existing = append(existing, row("Recorded release", m.existing.RecordedRelease)...)
 		}
 	}
-	no := "  No, go back"
-	yes := "  Yes, erase and install"
-	if m.eraseChoice == 0 {
-		no = theme.Selected.Render("› No, go back")
-	} else {
-		yes = theme.Selected.Render("› Yes, erase and install")
-	}
-	rows = append(rows,
+	footer := []string{
 		"",
 		theme.Danger.Render("The installation drive will be completely erased."),
-		no,
-		yes,
-	)
+		theme.Row(m.eraseChoice == 0, "No, go back"),
+		theme.Row(m.eraseChoice == 1, "Yes, erase and install"),
+	}
 	if m.err != nil {
-		rows = append(rows, "", theme.Danger.Render(m.err.Error()))
+		footer = append(footer, "")
+		footer = append(footer, theme.Danger.Render(strings.Join(wrapText(m.err.Error(), proxmoxPanelWidth-2), "\n")))
 	}
-	if available := m.height - 6; m.height > 0 && available >= 7 && len(rows) > available {
-		tail := 6
-		head := available - tail - 1
-		if head < 2 {
-			head = 2
+	footer = append(footer, "", proxmoxKeys("Up/Down choose", "Enter confirm", "Esc back"))
+	header := []string{theme.Title.Render(fmt.Sprintf("Review YouEye installation · %d/%d", m.lastConfigPage()+2, m.lastConfigPage()+2)), ""}
+	// The frame takes two rows; on a short console the general details give
+	// way first, with a line that says so.
+	if m.height > 0 {
+		fixed := len(header) + len(existing) + lipgloss.Height(strings.Join(footer, "\n"))
+		if available := m.height - 2 - fixed; available >= 3 && len(general) > available {
+			general = append(general[:available-1], theme.Dim.Render("… more verified details omitted on this short console …"))
 		}
-		rows = append(append(append([]string{}, rows[:head]...), theme.Dim.Render("… more verified details omitted on this short console …")), rows[len(rows)-tail:]...)
 	}
-	return theme.BoxAccent.Render(strings.Join(rows, "\n"))
+	rows := append(append(append(header, general...), existing...), footer...)
+	return m.panel(strings.Join(rows, "\n"))
 }
 
+// progressView is the installation's progress beside the Tetris well: the
+// progress first, the game for the wait. Both fit an 80×24 terminal.
 func (m proxmoxApplianceModel) progressView() string {
-	pct := theme.StatusBar.Render(fmt.Sprintf(" %3d%% ", int(m.percent*100)))
-	rows := []string{
+	pct := theme.StatusBar.Render(fmt.Sprintf("%3d%%", int(m.percent*100)))
+	side := []string{
 		theme.Title.Render("Installing YouEye"), "",
-		m.game.View(), "",
 		theme.Body.Render(m.stage),
-		theme.Dim.Render(m.detail), "",
-		pct + " " + m.bar.View(),
+		theme.Dim.Render(wrapFixed(m.detail, proxmoxSideWidth, 2)), "",
+		m.bar.View() + " " + pct,
+		"", "", "",
+		tetris.Header(), m.game.Stats(), "", m.game.Next(),
 	}
-	return strings.Join(rows, "\n")
+	if status := m.game.Status(); status != "" {
+		side = append(side, "", status)
+	}
+	side = append(side, "", theme.Hint.Render(strings.Join(wrapText(tetris.Keys(false), proxmoxSideWidth), "\n")))
+	return lipgloss.JoinHorizontal(lipgloss.Top, m.game.Board(), "   ", lipgloss.NewStyle().Width(proxmoxSideWidth).Render(strings.Join(side, "\n")))
 }
 
-func (m proxmoxApplianceModel) centeredPanel(title, detail string) string {
-	return theme.BoxAccent.Render(strings.Join([]string{theme.Title.Render(title), "", theme.Body.Render(detail)}, "\n"))
+func (m proxmoxApplianceModel) centeredPanel(title, detail, keys string) string {
+	rows := []string{theme.Title.Render(title), "", strings.Join(wrapText(detail, proxmoxPanelWidth-2), "\n")}
+	if keys != "" {
+		rows = append(rows, "", proxmoxKeys(keys))
+	}
+	return m.panel(strings.Join(rows, "\n"))
 }
 
 // RunProxmoxAppliance launches the appliance host provisioner TUI.

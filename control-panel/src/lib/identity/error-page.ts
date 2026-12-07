@@ -75,29 +75,30 @@ export async function renderIdentityErrorPage(opts: {
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>${escapeHtml(t("m9f5c0c20c831", { brand }))}</title>
 <style>
+@font-face{font-family:"YouEye Plex Sans";src:url("/onboarding-fonts/IBMPlexSans-Regular.woff2") format("woff2");font-weight:400 500;font-display:swap}@font-face{font-family:"YouEye Plex Sans";src:url("/onboarding-fonts/IBMPlexSans-SemiBold.woff2") format("woff2");font-weight:600 900;font-display:swap}@font-face{font-family:"YouEye Plex Mono";src:url("/onboarding-fonts/IBMPlexMono-Regular.woff2") format("woff2");font-weight:400;font-display:swap}
   :root{
-    --bg:#fafafa; --surface:#fff; --border:#e4e4e7; --text:#18181b; --muted:#71717a;
-    --faint:#a1a1aa; --accent:#2563eb; --accent-hover:#1d4ed8; --warn:#d97706; --warn-soft:#fef3c7;
+    --bg:#f1f4f5; --surface:#ffffff; --border:#dce2e6; --text:#242a30; --muted:#5e6b75;
+    --faint:#7a8792; --accent:#2c617f; --accent-hover:#234f68; --on-accent:#ffffff; --warn:#d97706; --warn-soft:#fef3c7;
   }
   @media (prefers-color-scheme: dark){
     :root{
-      --bg:#0a0a0a; --surface:#171717; --border:#27272a; --text:#fafafa; --muted:#a1a1aa;
-      --faint:#52525b; --accent:#3b82f6; --accent-hover:#60a5fa; --warn:#eab308; --warn-soft:rgba(234,179,8,.15);
+      --bg:#11171b; --surface:#191f24; --border:#3a454e; --text:#e9eff2; --muted:#afbbc4;
+      --faint:#83919b; --accent:#a8d3eb; --accent-hover:#c2e1f2; --on-accent:#163043; --warn:#eab308; --warn-soft:rgba(234,179,8,.15);
     }
   }
   *{box-sizing:border-box}
   body{
     margin:0; min-height:100vh; display:grid; place-items:center; padding:24px;
-    font-family:"Geist Sans",ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+    font-family:"YouEye Plex Sans", ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
     color:var(--text);
-    background:radial-gradient(1100px 500px at 80% -10%, color-mix(in srgb, var(--accent) 10%, transparent) 0%, transparent 60%), var(--bg);
+    background:var(--bg);
   }
   main{display:grid; justify-items:center; gap:22px; width:min(440px,100%)}
   .brand{font-size:24px; font-weight:700; letter-spacing:-.02em}
   .panel{
     width:100%; padding:28px; display:grid; gap:16px; text-align:center;
-    background:var(--surface); border:1px solid var(--border); border-radius:12px;
-    box-shadow:0 1px 2px rgba(0,0,0,.05);
+    background:var(--surface); border:1px solid var(--border); border-radius:8px;
+    box-shadow:none;
   }
   .glyph{
     width:52px;height:52px;border-radius:50%;margin:0 auto;
@@ -109,14 +110,15 @@ export async function renderIdentityErrorPage(opts: {
   .actions{display:flex; gap:10px; justify-content:center; margin-top:4px}
   .btn{
     font:inherit; font-size:13.5px; font-weight:500; padding:9px 16px; border-radius:8px;
-    border:1px solid transparent; cursor:pointer; text-decoration:none; display:inline-block;
+    border:1px solid transparent; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; justify-content:center; min-height:44px;
   }
-  .btn-primary{background:var(--accent); color:#fff}
+  .btn-primary{background:var(--accent); color:var(--on-accent, #fff)}
   .btn-primary:hover{background:var(--accent-hover)}
   .btn-secondary{background:var(--surface); color:var(--text); border-color:var(--border)}
   details{text-align:left; border-top:1px solid var(--border); padding-top:12px; margin-top:4px}
   summary{font-size:13px; color:var(--muted); cursor:pointer}
-  details code{font-size:12px; color:var(--faint); display:block; margin-top:6px; word-break:break-all; font-family:ui-monospace,monospace}
+  details code{font-size:12px; color:var(--faint); display:block; margin-top:6px; word-break:break-all; font-family:"YouEye Plex Mono",ui-monospace,monospace}
+  a:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
 </style>
 </head>
 <body>

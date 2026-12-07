@@ -123,8 +123,11 @@ never share commits.
 Boxes never list releases and never call a release API (`api.github.com` allows 60 anonymous requests per hour
 per public IP; a home with two boxes used that up within hours). No product code or default names a private host;
 the only built-in source is the official repository (`OfficialRepository` and `OfficialIndexHost` in
-`releasecache/repository.go`); `scripts/check-public-release-hygiene.sh` refuses a tree that names the development
-forge before it goes public. Boxes read one small file per channel (`releasecache/channel.go`,
+`releasecache/repository.go`). Before a tree goes public, `scripts/check-public-release-hygiene.sh` refuses one that
+tracks a worker instruction file (`AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`) or holds one of the private
+identifiers in its pattern (workspace paths, internal mail domains, development session names); a private host name,
+the development forge's included, is refused before that by the check every push to the repository passes, and
+again by the release gate. Boxes read one small file per channel (`releasecache/channel.go`,
 `control-panel/src/lib/releases/channel-index.ts`):
 
 ```json
@@ -206,8 +209,8 @@ next index write drops them on every channel.
 
 Up to 0.6.10 the Market was a product of the channel index (release `catalog-v<name>` with `catalog.tar`). Until
 0.6.13 every channel index carried that `market` entry, frozen at the 0.6.4 catalog (build `0.6.4-dev.3`, named for
-each channel), because boxes up to 0.6.10 read their Market only from it. It goes with 0.6.13 (owner decision, Plan
-12): Spine from 0.6.13 no longer lists `market` among the index products (`releasecache.Products`; the Control
+each channel), because boxes up to 0.6.10 read their Market only from it. It goes with 0.6.13: Spine
+from 0.6.13 no longer lists `market` among the index products (`releasecache.Products`; the Control
 Panel never did since 0.6.11), and the entry is taken out of every channel index with the release tools when 0.6.13
 is published and promoted. Boxes up to 0.6.10 then have no Market until they update YouEye, after which they read
 the Market by address.

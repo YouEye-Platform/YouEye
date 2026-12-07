@@ -57,7 +57,7 @@ export async function GET(request: NextRequest) {
       });
     }
 
-    // No preference set — return the default theme (Zinc)
+    // No preference set — return the default theme (YouEye)
     const defaultTheme = await getDefaultTheme();
     if (defaultTheme) {
       return NextResponse.json({

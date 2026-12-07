@@ -1,9 +1,10 @@
 /**
  * Built-in Theme Presets
  *
- * 8 preset themes using OKLCH color values matching shadcn/ui v4.
- * All themes share the same neutral base (Zinc) and vary in their
- * primary/accent/ring colors. The first theme (Zinc) is the default.
+ * YouEye's own look first (the Settings palette: ink blue on cool greys), then
+ * 8 preset themes using OKLCH color values matching shadcn/ui v4, which share
+ * a neutral base (Zinc) and vary in their primary/accent/ring colors.
+ * The first theme (YouEye) is the default.
  *
  * Color format: OKLCH values as used in CSS custom properties.
  * Example: "oklch(0.205 0 0)" for near-black, "oklch(0.985 0 0)" for near-white.
@@ -100,8 +101,56 @@ const SLATE_DARK_BASE = {
 
 // ─── Theme Definitions ───────────────────────────────────────────────
 
+/** The YouEye preset: the default look. */
+export const YOUEYE_PRESET_NAME = "YouEye";
+
 export const PRESET_THEMES: PresetTheme[] = [
-  // 1. Zinc — neutral gray, clean and modern (DEFAULT)
+  // 0. YouEye — the platform's own look, the same as Settings and the phone shell (DEFAULT)
+  {
+    name: YOUEYE_PRESET_NAME,
+    colors: {
+      background: "#ffffff",
+      foreground: "#242a30",
+      card: "#ffffff",
+      cardForeground: "#242a30",
+      popover: "#ffffff",
+      popoverForeground: "#242a30",
+      primary: "#2c617f",
+      primaryForeground: "#ffffff",
+      secondary: "#f1f4f5",
+      secondaryForeground: "#242a30",
+      muted: "#f1f4f5",
+      mutedForeground: "#5e6b75",
+      accent: "#eef3f6",
+      accentForeground: "#1d3f53",
+      destructive: "#b42318",
+      destructiveForeground: "#ffffff",
+      border: "#dce2e6",
+      input: "#dce2e6",
+      ring: "#2c617f",
+      darkBackground: "#11171b",
+      darkForeground: "#e9eff2",
+      darkCard: "#191f24",
+      darkCardForeground: "#e9eff2",
+      darkPopover: "#191f24",
+      darkPopoverForeground: "#e9eff2",
+      darkPrimary: "#a8d3eb",
+      darkPrimaryForeground: "#163043",
+      darkSecondary: "#252d33",
+      darkSecondaryForeground: "#e9eff2",
+      darkMuted: "#252d33",
+      darkMutedForeground: "#afbbc4",
+      darkAccent: "#22313a",
+      darkAccentForeground: "#e9eff2",
+      darkDestructive: "#f2a19a",
+      darkDestructiveForeground: "#3b0d09",
+      darkBorder: "#3a454e",
+      darkInput: "#3a454e",
+      darkRing: "#a8d3eb",
+    },
+  },
+
+  // 1. Zinc — neutral gray, clean and modern
   {
     name: "Zinc",
     colors: {
@@ -221,3 +270,17 @@ export const PRESET_THEMES: PresetTheme[] = [
     },
   },
 ];
+
+/** The built-in presets a box has not stored yet, by name. Presets cannot be renamed or deleted, so a
+ *  box set up before a preset existed (the YouEye one) gains it, and nothing stored is touched. */
+export function presetsMissing(storedNames: Iterable<string>): PresetTheme[] {
+  const have = new Set(storedNames);
+  return PRESET_THEMES.filter((preset) => !have.has(preset.name));
+}
+
+/** The default look for people who never chose one: the YouEye preset; before it was stored, the
+ *  first preset stored (oldest first). */
+export function defaultPreset<T extends { name: string }>(storedPresetsOldestFirst: T[]): T | null {
+  return storedPresetsOldestFirst.find((theme) => theme.name === YOUEYE_PRESET_NAME) ?? storedPresetsOldestFirst[0] ?? null;
+}
+

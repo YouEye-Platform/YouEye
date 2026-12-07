@@ -11,7 +11,6 @@ import {
   Bell,
   Clock,
   Home,
-  Package,
   LogOut,
   Settings,
   Shield,
@@ -27,7 +26,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { SiteName } from "@/components/control-surface/site-name";
-import { MobileAccountSheet } from "@/components/control-surface/mobile-account-sheet";
+import { YouEyeButton } from "@/components/control-surface/youeye-button";
+import { CORNER_BUTTON_CLASS } from "@/components/control-surface/tab-parts";
 import { applyThemeMode, THEME_MODE_EVENT, type ThemeMode } from "@/lib/theme";
 import type { SiteNameStyle } from "@/lib/wordart-presets";
 import { subscribeAppearanceChanges } from "@youeye/branding/appearance-events";
@@ -167,7 +167,6 @@ function PlatformOverlayFrame({
 
 export function ControlHeader({ username, isAdmin, hasUserContext = true }: ControlHeaderProps) {
   const translateInterface = useInterfaceTranslations("interface");
-
   const [config, setConfig] = useState<HeaderConfig | null>(null);
   const [platformOverlay, setPlatformOverlay] = useState<PlatformOverlayKind | null>(null);
   const [prewarmOverlays, setPrewarmOverlays] = useState(false);
@@ -376,7 +375,7 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true }: Cont
 
   return (
     <>
-      <header className="sticky top-0 z-50 flex h-14 items-center justify-between border-b border-border/40 bg-background/95 px-4 backdrop-blur-md">
+      <header className="sticky top-0 z-50 flex h-14 items-center max-[640px]:h-12 justify-between border-b border-border/40 bg-background/95 px-4 backdrop-blur-md">
         <div className="flex items-center gap-3">
           <Link href="/" className="flex items-center gap-2 transition-opacity hover:opacity-80">
             {logoUrl && <img src={logoUrl} alt="" className="h-6 w-6 object-contain" />}
@@ -555,28 +554,10 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true }: Cont
         </div>
       </header>
 
-      <div className="ye-mobile-shell-only fixed inset-x-0 bottom-0 z-50 items-center gap-2 border-t border-border/60 bg-background/95 px-2 py-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] backdrop-blur-xl">
-        <nav className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-          <Link
-            href="/settings"
-            className="inline-flex h-12 min-w-12 items-center justify-center gap-2 rounded-2xl px-3 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            title={translateInterface("m74a883a037bc")}
-          >
-            <Settings className="size-4" />
-            <span className="max-[420px]:hidden">{translateInterface("m74a883a037bc")}</span>
-          </Link>
-          {hasUserContext && (
-            <Link
-              href="/market"
-              className="inline-flex h-12 min-w-12 items-center justify-center gap-2 rounded-2xl px-3 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-              title={translateInterface("m5238d9bd03d5")}
-            >
-              <Package className="size-4" />
-              <span className="max-[420px]:hidden">{translateInterface("m5238d9bd03d5")}</span>
-            </Link>
-          )}
-        </nav>
-        <MobileAccountSheet
+      {/* On a phone: YouEye's one button, in the corner (Settings and the Market keep their own
+          navigation in the page). */}
+      <div className={CORNER_BUTTON_CLASS}>
+        <YouEyeButton
           displayName={displayName}
           email={email}
           isAdmin={headerIsAdmin}
@@ -586,7 +567,7 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true }: Cont
           uiBaseUrl={uiBaseUrl}
           uiBaseOrigin={uiBaseOrigin}
           themeMode={themeMode}
-          embedMode={embedMode}
+          resolveMode={resolveEmbedMode}
           onThemeChange={applyTheme}
           onLogout={logout}
         />

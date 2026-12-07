@@ -3,7 +3,7 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 
 
 import { useState, useEffect } from 'react';
-import { Loader2 } from 'lucide-react';
+import { FirstRunFrame, FirstRunLoading, SETUP_JOURNEY } from '@/components/first-run/first-run';
 import SetupDnsExplainer from '@/components/setup/SetupDnsExplainer';
 import type { TlsChoice } from '@/components/setup/SetupServerName';
 
@@ -87,21 +87,23 @@ export default function SetupCompletePage() {
 
   if (loading) {
     return (
-      <div className="flex items-center gap-2 text-muted-foreground">
-        <Loader2 className="h-5 w-5 animate-spin" />
-      </div>
+      <FirstRunFrame>
+        <FirstRunLoading />
+      </FirstRunFrame>
     );
   }
 
   return (
-    <SetupDnsExplainer
-      domain={config?.domain || ''}
-      siteName={config?.site_name || 'YouEye'}
-      tlsChoice={tlsChoice}
-      standalone
-      onContinue={continueToServer}
-      continuing={continuing}
-      continueError={continueError}
-    />
+    <FirstRunFrame journey={SETUP_JOURNEY} current="connect">
+      <SetupDnsExplainer
+        domain={config?.domain || ''}
+        siteName={config?.site_name || 'YouEye'}
+        tlsChoice={tlsChoice}
+        standalone
+        onContinue={continueToServer}
+        continuing={continuing}
+        continueError={continueError}
+      />
+    </FirstRunFrame>
   );
 }

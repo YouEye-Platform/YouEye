@@ -117,7 +117,7 @@ if [[ ! $ui_sha256 =~ ^[0-9a-f]{64}$ ]]; then
 	printf 'components.ui.artifact_sha256 must be the exact UI ui-standalone.tar SHA-256.\n' >&2
 	exit 1
 fi
-for command in git go mmdebstrap lb ukify jq tar mkfs.ext4 debugfs modinfo zstd sha256sum xorriso; do
+for command in git go mmdebstrap lb ukify jq tar mkfs.ext4 debugfs modinfo zstd sha256sum xorriso curl; do
     if ! command -v "$command" >/dev/null 2>&1; then
         printf 'Required build command is missing: %s\n' "$command" >&2
         exit 1
@@ -807,6 +807,36 @@ fi
 apt-get clean
 EOF
 chmod 0755 config/hooks/normal/0500-youeye-pinned-suites-upgrade.hook.chroot
+# cog 0.18.4 (trixie) hands WebKit the mouse buttons unmapped (a press as the
+# raw BTN_LEFT, a release as 0), so the graphical installer never saw a click.
+# Debian's cog 0.18.5-1 maps them again and needs nothing newer than trixie
+# has. The installer system takes that one package from the snapshot archive,
+# checked by its sha256, over the trixie cog the package list installed.
+cog_deb=cog_0.18.5-1_amd64.deb
+cog_deb_url="http://snapshot.debian.org/archive/debian/20250530T143637Z/pool/main/c/cog/$cog_deb"
+cog_deb_sha256=4d5a76480e2449185fd6b7dad88f0337f93882327b02d6e517ebf9d6b93a4f2b
+cog_curl_options=(--fail --silent --show-error --location --retry 5 --retry-all-errors --connect-timeout 30)
+if [[ -n $live_build_apt_proxy ]]; then
+    cog_curl_options+=(--proxy "$live_build_apt_proxy")
+fi
+install -d -m 0755 config/includes.chroot/usr/local/share/youeye-cog
+curl "${cog_curl_options[@]}" -o "config/includes.chroot/usr/local/share/youeye-cog/$cog_deb" "$cog_deb_url"
+if ! printf '%s  %s\n' "$cog_deb_sha256" "config/includes.chroot/usr/local/share/youeye-cog/$cog_deb" | sha256sum --check --status; then
+    printf 'Refusing %s: its sha256 is not %s.\n' "$cog_deb" "$cog_deb_sha256" >&2
+    exit 1
+fi
+cat > config/hooks/normal/0600-youeye-cog-buttons.hook.chroot <<EOF
+#!/bin/sh
+set -eu
+
+dpkg --install /usr/local/share/youeye-cog/$cog_deb
+rm -rf /usr/local/share/youeye-cog
+if [ "\$(dpkg-query -W -f='\${Version}' cog)" != 0.18.5-1 ]; then
+    echo 'Refusing installer system without cog 0.18.5-1 (mouse clicks).' >&2
+    exit 1
+fi
+EOF
+chmod 0755 config/hooks/normal/0600-youeye-cog-buttons.hook.chroot
 install -m 0755 "$bin_dir/youeye-installer" config/includes.chroot/usr/local/bin/youeye-installer
 install -m 0444 "$rootfs/usr/share/youeye/core-selection-required" config/includes.chroot/usr/share/youeye/core-selection-required
 # The launcher picks the silent (answer disk), graphical (serve + cog kiosk) or text installer.

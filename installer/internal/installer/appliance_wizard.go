@@ -13,7 +13,6 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/youeye-platform/YouEye/appliance/ordering"
 	"github.com/youeye-platform/YouEye/installer/internal/installer/theme"
 )
 
@@ -24,7 +23,6 @@ type applianceWizardStage int
 const (
 	applianceWizardLoading applianceWizardStage = iota
 	applianceWizardTarget
-	applianceWizardOperation
 	applianceWizardNetwork
 	applianceWizardRelease
 	applianceWizardSSH
@@ -58,7 +56,6 @@ type applianceWizardModel struct {
 	err              error
 
 	targetCur      int
-	operationCur   int
 	networkCur     int
 	networkAdapter int
 	releaseCur     int
@@ -109,6 +106,13 @@ func newApplianceWizardModel(cfg installConfig, runner applianceCommandRunner) a
 	password.Width = 36
 	password.CharLimit = 256
 	confirm := password
+	for _, input := range []*textinput.Model{&address, &gateway, &dns, &sshKey, &password, &confirm} {
+		styleTextInput(input)
+	}
+	for key, input := range releaseInputs {
+		styleTextInput(&input)
+		releaseInputs[key] = input
+	}
 	return applianceWizardModel{
 		config: cfg, runner: runner, answerPath: defaultInteractiveApplianceAnswerPath,
 		stage: applianceWizardLoading, networkInputs: []textinput.Model{address, gateway, dns},
@@ -117,6 +121,13 @@ func newApplianceWizardModel(cfg installConfig, runner applianceCommandRunner) a
 		consolePolicy: defaultConsoleAccessPolicy(),
 		consoleCur:    4,
 	}
+}
+
+// styleTextInput gives a field the screens' look: the row's marker shows focus,
+// so the field has no prompt of its own, and its example text is readable.
+func styleTextInput(input *textinput.Model) {
+	input.Prompt = ""
+	input.PlaceholderStyle = theme.Dim
 }
 
 func (w applianceWizardModel) Init() tea.Cmd {
@@ -157,7 +168,7 @@ func loadApplianceWizardInventory(manifestPath string, runner applianceCommandRu
 		}
 		identity, identityErr := inspectInstalledApplianceIdentity(runner, disk)
 		if identityErr != nil {
-			warnings[disk.Path] = "Existing YouEye metadata is unreadable; full erase remains available."
+			warnings[disk.Path] = "YouEye seems to be on this drive, but its details could not be read."
 			continue
 		}
 		if identity != nil {
@@ -204,8 +215,6 @@ func (w applianceWizardModel) handleKey(msg tea.KeyMsg) (applianceWizardModel, t
 	switch w.stage {
 	case applianceWizardTarget:
 		return w.handleDiskKey(key)
-	case applianceWizardOperation:
-		return w.handleOperationKey(key)
 	case applianceWizardNetwork:
 		return w.handleNetworkKey(msg)
 	case applianceWizardRelease:
@@ -218,9 +227,6 @@ func (w applianceWizardModel) handleKey(msg tea.KeyMsg) (applianceWizardModel, t
 		switch key {
 		case "esc":
 			w.stage = applianceWizardConsoleAccess
-			if w.isPreserveReinstall() {
-				w.stage = applianceWizardSSH
-			}
 		case "enter", " ":
 			w.stage = applianceWizardErase
 			w.eraseCur = 0
@@ -272,37 +278,10 @@ func (w applianceWizardModel) handleDiskKey(key string) (applianceWizardModel, t
 			w.inputErr = err.Error()
 			return w, nil
 		}
+		// A drive with YouEye on it is erased like any other: the installer
+		// no longer offers to keep an old installation.
 		w.inputErr = ""
-		if _, ok := w.installed[w.disks[*cur].Path]; ok {
-			w.stage = applianceWizardOperation
-			w.operationCur = 0
-			if w.preserveEligibility() != nil {
-				w.operationCur = 1
-			}
-		} else {
-			w.stage = applianceWizardNetwork
-		}
-	}
-	return w, nil
-}
-
-func (w applianceWizardModel) handleOperationKey(key string) (applianceWizardModel, tea.Cmd) {
-	switch key {
-	case "up", "down", "j", "k":
-		w.operationCur = 1 - w.operationCur
-		w.inputErr = ""
-	case "esc":
-		w.stage = applianceWizardTarget
-		w.inputErr = ""
-	case "enter", " ":
-		if w.operationCur == 0 {
-			if err := w.preserveEligibility(); err != nil {
-				w.inputErr = err.Error()
-				return w, nil
-			}
-		}
 		w.stage = applianceWizardNetwork
-		w.inputErr = ""
 	}
 	return w, nil
 }
@@ -333,11 +312,7 @@ func (w applianceWizardModel) handleNetworkKey(msg tea.KeyMsg) (applianceWizardM
 		}
 	case "esc":
 		w.blurNetworkInputs()
-		if _, ok := w.installed[w.disks[w.targetCur].Path]; ok {
-			w.stage = applianceWizardOperation
-		} else {
-			w.stage = applianceWizardTarget
-		}
+		w.stage = applianceWizardTarget
 		w.inputErr = ""
 	case "enter":
 		if _, err := w.currentAnswer(true, "00000000000000000000000000000000"); err != nil {
@@ -462,11 +437,7 @@ func (w applianceWizardModel) handleSSHKey(msg tea.KeyMsg) (applianceWizardModel
 			return w, nil
 		}
 		w.sshInput.Blur()
-		// A preserve reinstall keeps console access on State as it is.
 		w.stage = applianceWizardConsoleAccess
-		if w.isPreserveReinstall() {
-			w.stage = applianceWizardReview
-		}
 		w.inputErr = ""
 	default:
 		if w.sshCur == 1 {
@@ -670,12 +641,12 @@ func (w applianceWizardModel) selectedDisk() (applianceDisk, error) {
 // applianceChoices are the owner's installer choices. The text wizard reads
 // them from its widgets and the web installer receives them as JSON; both turn
 // them into the answer through answerFor, so the same choices always give the
-// same answer.
+// same answer. Installing always erases the drive: neither installer offers to
+// keep an existing YouEye (the engine still reads a preserve-reinstall answer
+// written some other way, and resumes such a journal).
 type applianceChoices struct {
 	// Disk is the installation drive's device path.
-	Disk string `json:"disk"`
-	// Preserve keeps settings and data on a drive with YouEye installed.
-	Preserve   bool   `json:"preserve"`
+	Disk       string `json:"disk"`
 	AdapterMAC string `json:"adapter_mac"`
 	// Network is "dhcp" or "static"; the static fields are ignored for DHCP.
 	Network string `json:"network"`
@@ -696,8 +667,6 @@ func (w applianceWizardModel) choices() applianceChoices {
 	c := applianceChoices{Network: "dhcp", Channel: wizardChannels[w.releaseCur]}
 	if w.targetCur >= 0 && w.targetCur < len(w.disks) {
 		c.Disk = w.disks[w.targetCur].Path
-		_, installed := w.installed[c.Disk]
-		c.Preserve = installed && w.operationCur == 0
 	}
 	if w.networkAdapter >= 0 && w.networkAdapter < len(w.adapters) {
 		c.AdapterMAC = w.adapters[w.networkAdapter].MAC
@@ -767,17 +736,8 @@ func (w applianceWizardModel) answerFor(c applianceChoices, console consoleAcces
 	if err != nil {
 		return applianceAnswer{}, err
 	}
-	operation := "erase-install"
-	if c.Preserve {
-		w.operationCur = 0
-		if err := w.preserveEligibility(); err != nil {
-			return applianceAnswer{}, err
-		}
-		operation = "preserve-reinstall"
-		eraseConfirmed = false
-	}
 	answer := applianceAnswer{
-		Schema: applianceAnswerSchema, Operation: operation, TransactionID: transactionID,
+		Schema: applianceAnswerSchema, Operation: "erase-install", TransactionID: transactionID,
 		TargetSerial: target.Serial, EraseConfirmed: eraseConfirmed, Network: c.networkAnswer(),
 		ReleasePolicy: c.releasePolicy(), ConsoleAccess: console,
 	}
@@ -788,21 +748,6 @@ func (w applianceWizardModel) answerFor(c applianceChoices, console consoleAcces
 		return applianceAnswer{}, err
 	}
 	return answer, nil
-}
-
-func (w applianceWizardModel) preserveEligibility() error {
-	target, err := w.selectedDisk()
-	if err != nil {
-		return err
-	}
-	installed, ok := w.installed[target.Path]
-	if !ok {
-		return fmt.Errorf("preserve reinstall requires a readable existing YouEye installation")
-	}
-	if err := ordering.RequireUpgradeIdentity(installed.ImageVersion, w.bundle.Manifest.ImageVersion); err != nil {
-		return fmt.Errorf("preserve reinstall is unavailable: %w", err)
-	}
-	return nil
 }
 
 func (w applianceWizardModel) targetIsNonBlank() bool {
@@ -886,97 +831,101 @@ func (w applianceWizardModel) View() string {
 		body = theme.Body.Render("Verifying the release and discovering target disks...")
 		hint = "No target disk has been changed"
 	case w.stage == applianceWizardTarget:
-		title, step = "Choose installation drive", "Step 1"
+		title, step = "Choose installation drive", wizardStep(1)
 		body = w.diskListView(w.targetCur)
-		hint = "Up/Down select | Enter continue | Esc turn off"
-	case w.stage == applianceWizardOperation:
-		title, step = "Choose installation type", "Step 2"
-		body = w.operationView()
-		hint = "Up/Down select | Enter continue | Esc back"
+		hint = "Up/Down select · Enter continue · Esc turn off"
 	case w.stage == applianceWizardNetwork:
-		title, step = "Network", "Next step"
+		title, step = "Network", wizardStep(2)
 		body = w.networkView()
-		hint = "A adapter | Up/Down mode | Tab fields | Enter continue | Esc back"
+		hint = "A adapter · Up/Down mode · Tab fields · Enter continue · Esc back"
 	case w.stage == applianceWizardRelease:
-		title, step = "Software", "Next step"
+		title, step = "Software", wizardStep(3)
 		body = w.releaseView()
-		hint = "Up/Down track | Left/Right source | F freshness | Tab fields | Enter continue"
+		hint = "Up/Down track · Left/Right source · Tab fields · Enter continue · Esc back"
 	case w.stage == applianceWizardSSH:
-		title, step = "SSH access", "Next step"
+		title, step = "SSH access", wizardStep(4)
 		body = w.sshView()
-		hint = "Up/Down select | Enter continue | Esc back"
+		hint = "Up/Down select · Enter continue · Esc back"
 	case w.stage == applianceWizardConsoleAccess:
-		title, step = "Console access", "Next step"
+		title, step = "Console access", wizardStep(5)
 		body = w.consoleAccessView()
-		hint = "Up/Down move | Space toggle | Enter continue | Esc back"
+		hint = "Up/Down move · Space toggle · Enter continue · Esc back"
 	case w.stage == applianceWizardReview:
-		title, step = "Review installation", "Final review"
+		title, step = "Review installation", wizardStep(6)
 		body = w.reviewView()
-		hint = "Enter confirms this plan | Esc back"
+		hint = "Enter confirms this plan · Esc back"
 	case w.stage == applianceWizardErase:
-		if w.isPreserveReinstall() {
-			title = "Confirm preserve reinstall"
-		} else {
-			title = "Confirm disk erasure"
-		}
+		title = "Erase this drive?"
 		body = w.eraseView()
-		hint = "Up/Down choose | Enter confirm | Esc back"
+		hint = "Up/Down choose · Enter confirm · Esc back"
 	}
-	parts := []string{}
+	return installerPanel(w.width, w.height, step, title, body, w.inputErr, hint)
+}
+
+// wizardSteps is how many steps the wizard has, from the drive to the review;
+// the graphical installer counts the same steps.
+const wizardSteps = 6
+
+func wizardStep(n int) string {
+	return fmt.Sprintf("Step %d of %d", n, wizardSteps)
+}
+
+// wizardWidth is the text installer's content width: its panel is 72 columns,
+// so it fits an 80×24 console with room to spare.
+const wizardWidth = 70
+
+// installerPanel frames one screen of the text installer: the step and title
+// on one line, the body, an error when there is one, and the keys at the bottom.
+func installerPanel(width, height int, step, title, body, inputErr, hint string) string {
+	heading := theme.Title.Render(title)
 	if step != "" {
-		parts = append(parts, theme.Dim.Render(step))
+		heading = theme.Dim.Render(step+" · ") + heading
 	}
-	parts = append(parts, theme.Title.Render(title), theme.Dim.Render(strings.Repeat("-", 68)), "", body)
-	if w.inputErr != "" {
-		parts = append(parts, "", theme.Danger.Render(strings.Join(wrapText(w.inputErr, 66), "\n")))
+	parts := []string{heading, "", body}
+	if inputErr != "" {
+		parts = append(parts, "", theme.Danger.Render(strings.Join(wrapText(inputErr, wizardWidth-2), "\n")))
 	}
-	parts = append(parts, "", theme.Dim.Render(strings.Repeat("-", 68)), theme.Hint.Render(hint))
-	boxed := theme.Box.Render(lipgloss.JoinVertical(lipgloss.Left, parts...))
-	if w.width > 0 {
-		return lipgloss.Place(w.width, w.height, lipgloss.Center, lipgloss.Center, boxed)
+	parts = append(parts, "", theme.Hint.Render(hint))
+	boxed := theme.Box.Width(wizardWidth + 2).Render(lipgloss.JoinVertical(lipgloss.Left, parts...))
+	if width > 0 {
+		return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, boxed)
 	}
 	return boxed
 }
 
-func (w applianceWizardModel) isPreserveReinstall() bool {
+// eraseWarning says plainly what installing does to the selected drive: it is
+// erased, and when YouEye is on it, that YouEye goes with everything else.
+func (w applianceWizardModel) eraseWarning() string {
 	target, err := w.selectedDisk()
 	if err != nil {
-		return false
+		return "Installing erases the drive."
 	}
-	_, installed := w.installed[target.Path]
-	return installed && w.operationCur == 0
+	if _, ok := w.installed[target.Path]; ok {
+		return installedEraseWarning
+	}
+	if w.identityWarnings[target.Path] != "" {
+		return installedEraseWarning
+	}
+	if w.targetIsNonBlank() {
+		return "This drive is not empty. Installing erases it, with everything on it."
+	}
+	return "Installing erases this drive."
 }
 
-func (w applianceWizardModel) operationView() string {
-	preserveDescription := "Replace System A/B and Recovery; retain settings, identity, SSH keys, apps, and data"
-	if err := w.preserveEligibility(); err != nil {
-		preserveDescription = err.Error()
-	}
-	rows := []string{
-		w.radioLine(0, w.operationCur, "Preserve settings and data", preserveDescription),
-		w.radioLine(1, w.operationCur, "Erase and install from scratch", "Permanently remove the existing system, settings, applications, and data"),
-	}
-	return strings.Join(rows, "\n")
-}
+const installedEraseWarning = "This drive has YouEye on it. Installing erases it, with everything on it."
 
 func (w applianceWizardModel) diskListView(cursor int) string {
-	rows := []string{theme.Dim.Render(fmt.Sprintf("Minimum %s | Recommended %s", formatBytes(applianceTargetMinBytes), formatBytes(applianceRecommendedBytes))), ""}
+	rows := []string{theme.Dim.Render(fmt.Sprintf("Minimum %s · Recommended %s", formatBytes(applianceTargetMinBytes), formatBytes(applianceRecommendedBytes))), ""}
 	for i, disk := range w.disks {
-		prefix := "  "
-		style := theme.Body
-		if i == cursor {
-			prefix = "> "
-			style = theme.Selected
-		}
 		model := strings.TrimSpace(disk.Model)
 		if model == "" {
 			model = "Unknown model"
 		}
-		rows = append(rows, style.Render(prefix+shortApplianceText(model, 26)+"  "+disk.Path))
-		identity := fmt.Sprintf("    %s | serial %s", formatBytes(disk.SizeBytes), shortApplianceText(disk.Serial, 28))
+		rows = append(rows, theme.Row(i == cursor, shortApplianceText(model, 26)+"  "+disk.Path))
+		identity := fmt.Sprintf("    %s · serial %s", formatBytes(disk.SizeBytes), shortApplianceText(disk.Serial, 28))
 		rows = append(rows, theme.Dim.Render(identity))
 		if contents := describeDiskContents(disk.Signatures); len(contents) > 0 {
-			rows = append(rows, theme.Danger.Render("    On this drive: "+shortApplianceText(strings.Join(contents, ", "), 52)))
+			rows = append(rows, theme.Caution.Render("    On this drive: "+shortApplianceText(strings.Join(contents, ", "), 52)))
 		} else {
 			rows = append(rows, theme.Dim.Render("    Empty drive"))
 		}
@@ -984,14 +933,19 @@ func (w applianceWizardModel) diskListView(cursor int) string {
 			rows = append(rows, theme.Dim.Render("    "+installed.label("Installed YouEye", ": ")))
 		}
 		if warning := w.identityWarnings[disk.Path]; warning != "" {
-			rows = append(rows, theme.Danger.Render("    "+shortApplianceText(warning, 58)))
+			rows = append(rows, theme.Caution.Render("    "+shortApplianceText(warning, 58)))
 		}
 		if err := w.diskCandidateError(i); err != nil {
 			rows = append(rows, theme.Danger.Render("    Unavailable: "+shortApplianceText(err.Error(), 52)))
 		}
 		rows = append(rows, "")
 	}
-	return strings.Join(rows, "\n")
+	return strings.TrimRight(strings.Join(rows, "\n"), "\n")
+}
+
+// fieldLine is a labelled text field; the marker shows where typing goes.
+func fieldLine(label string, width int, input textinput.Model) string {
+	return theme.Cursor(input.Focused()) + fmt.Sprintf("%-*s ", width, label) + input.View()
 }
 
 func (w applianceWizardModel) networkView() string {
@@ -1001,7 +955,7 @@ func (w applianceWizardModel) networkView() string {
 		adapter = fmt.Sprintf("%s · %s", selected.Name, selected.MAC)
 	}
 	rows := []string{
-		fmt.Sprintf("  Wired adapter  %s  (A to change)", adapter), "",
+		fmt.Sprintf("  Wired adapter  %s  %s", adapter, theme.Dim.Render("(")+theme.Key.Render("A")+theme.Dim.Render(" to change)")), "",
 		w.radioLine(0, w.networkCur, "Wired DHCP", "Recommended; configure automatically"),
 		w.radioLine(1, w.networkCur, "Static IPv4", "Set address, gateway, and DNS"),
 	}
@@ -1009,7 +963,7 @@ func (w applianceWizardModel) networkView() string {
 		labels := []string{"Address/CIDR", "Gateway", "DNS"}
 		rows = append(rows, "")
 		for i, label := range labels {
-			rows = append(rows, fmt.Sprintf("  %-13s %s", label+":", w.networkInputs[i].View()))
+			rows = append(rows, "  "+fieldLine(label+":", 13, w.networkInputs[i]))
 		}
 	}
 	return strings.Join(rows, "\n")
@@ -1023,16 +977,16 @@ func (w applianceWizardModel) releaseView() string {
 		{"Dev", "Every build; may break"},
 	}
 	rows := []string{
-		fmt.Sprintf("  Release source  %s  (Left/Right)", releaseProviderLabel(w.releaseProvider)), "",
+		fmt.Sprintf("  Release source  %s  %s", theme.Key.Render("‹ "+releaseProviderLabel(w.releaseProvider)+" ›"), theme.Dim.Render("(Left/Right)")), "",
 	}
 	for index, option := range labels {
 		rows = append(rows, w.radioLine(index, w.releaseCur, option.title, option.detail))
 	}
 	for _, key := range w.releaseInputKeys() {
 		label := map[string]string{"api": "Repository URL"}[key]
-		rows = append(rows, fmt.Sprintf("  %-17s %s", label+":", w.releaseInputs[key].View()))
+		rows = append(rows, "", fieldLine(label+":", 15, w.releaseInputs[key]))
 	}
-	rows = append(rows, "", theme.Dim.Render("The installed System comes from this media; first boot may update A/B before installing the Server interface."))
+	rows = append(rows, "", theme.Dim.Render(strings.Join(wrapText("The installed System comes from this media; first boot may update A/B before installing the Server interface.", wizardWidth), "\n")))
 	return strings.Join(rows, "\n")
 }
 
@@ -1042,7 +996,7 @@ func (w applianceWizardModel) sshView() string {
 		w.radioLine(1, w.sshCur, "Paste public key", "Authorize one public key for root SSH access"),
 	}
 	if w.sshCur == 1 {
-		rows = append(rows, "", "  "+w.sshInput.View())
+		rows = append(rows, "", "  "+theme.Cursor(w.sshInput.Focused())+w.sshInput.View())
 	}
 	return strings.Join(rows, "\n")
 }
@@ -1056,11 +1010,11 @@ func (w applianceWizardModel) consoleAccessView() string {
 	if w.consoleRoot {
 		rows = append(rows,
 			w.toggleLine(1, "Password SSH", w.consoleSSH, "Allow SSH with a password from the local network"),
-			fmt.Sprintf("%s%-20s %s", w.cursorPrefix(2), "New password", w.consoleInputs[0].View()),
-			fmt.Sprintf("%s%-20s %s", w.cursorPrefix(3), "Confirm password", w.consoleInputs[1].View()),
+			w.cursorPrefix(2)+fmt.Sprintf("%-22s %s", "New password", w.consoleInputs[0].View()),
+			w.cursorPrefix(3)+fmt.Sprintf("%-22s %s", "Confirm password", w.consoleInputs[1].View()),
 		)
 	}
-	rows = append(rows, w.cursorPrefix(4)+"Continue")
+	rows = append(rows, "", theme.Row(w.consoleCur == 4, "Continue"))
 	if w.consoleRoot {
 		rows = append(rows, "", theme.Dim.Render("Only a yescrypt hash of the root password is stored."))
 	}
@@ -1068,28 +1022,42 @@ func (w applianceWizardModel) consoleAccessView() string {
 }
 
 func (w applianceWizardModel) cursorPrefix(index int) string {
-	if w.consoleCur == index {
-		return theme.Selected.Render("> ")
-	}
-	return "  "
+	return theme.Cursor(w.consoleCur == index)
 }
 
 func (w applianceWizardModel) toggleLine(index int, label string, enabled bool, detail string) string {
-	state := "Off"
+	state := theme.Dim.Render("Off")
 	if enabled {
-		state = "Enabled"
+		state = theme.Key.Render("Enabled")
 	}
-	return fmt.Sprintf("%s%-24s %s\n%s", w.cursorPrefix(index), label, state, theme.Dim.Render("    "+detail))
+	name := fmt.Sprintf("%-22s", label)
+	if w.consoleCur == index {
+		name = theme.Selected.Render(name)
+	}
+	return fmt.Sprintf("%s%s %s\n%s", w.cursorPrefix(index), name, state, theme.Dim.Render("    "+detail))
 }
 
 func (w applianceWizardModel) radioLine(index, cursor int, label, description string) string {
-	prefix := "  "
-	style := theme.Body
-	if index == cursor {
-		prefix = "> "
-		style = theme.Selected
+	lines := wrapText(description, wizardWidth-4)
+	for i := range lines {
+		lines[i] = "    " + lines[i]
 	}
-	return style.Render(prefix+label) + "\n" + theme.Dim.Render("    "+description)
+	return theme.Row(index == cursor, label) + "\n" + theme.Dim.Render(strings.Join(lines, "\n"))
+}
+
+// reviewRow is one "Label: value" line of the review. The labels are aligned
+// on their colon, so the values form one column; long values wrap under
+// themselves.
+func reviewRow(label, value string) string {
+	const labelWidth = 12
+	lines := wrapText(value, wizardWidth-labelWidth-1)
+	for i := 1; i < len(lines); i++ {
+		lines[i] = strings.Repeat(" ", labelWidth+1) + lines[i]
+	}
+	if label != "" {
+		label += ":"
+	}
+	return theme.Dim.Render(fmt.Sprintf("%*s", labelWidth, label)) + " " + strings.Join(lines, "\n")
 }
 
 func (w applianceWizardModel) reviewView() string {
@@ -1102,43 +1070,28 @@ func (w applianceWizardModel) reviewView() string {
 	if w.sshCur == 1 {
 		ssh = "Public key " + shortApplianceText(w.sshInput.Value(), 24)
 	}
+	console := consoleAccessSummary(w.consolePolicy)
 	rows := []string{
-		fmt.Sprintf("Source tree: %s", shortApplianceText(w.bundle.Manifest.SourceTree, 40)),
-		fmt.Sprintf("Channel:     %s", w.releasePolicySummary()),
-		"",
-		fmt.Sprintf("Drive:       %s  %s  serial %s", target.Path, formatBytes(target.SizeBytes), shortApplianceText(target.Serial, 24)),
-		"",
-		"Layout: 1 GiB ESP | 4 GiB Recovery | 6 GiB A | 6 GiB B | 4 GiB State",
-		"        YE-DATA uses the remaining drive capacity",
-		"Network: " + network,
-		fmt.Sprintf("Software: %s · %s", releaseProviderLabel(w.releaseProvider), w.releasePolicySummary()),
-		"SSH:     " + ssh,
-		"Console: " + consoleAccessSummary(w.consolePolicy),
-	}
-	if w.isPreserveReinstall() {
-		rows[len(rows)-1] = "Console: kept as is (admins, root password, password SSH)"
+		reviewRow("Source tree", shortApplianceText(w.bundle.Manifest.SourceTree, 40)),
+		reviewRow("Channel", w.releasePolicySummary()),
+		reviewRow("Drive", fmt.Sprintf("%s  %s  serial %s", target.Path, formatBytes(target.SizeBytes), shortApplianceText(target.Serial, 24))),
+		reviewRow("Layout", "1 GiB ESP, 4 GiB Recovery, 6 GiB A, 6 GiB B, 4 GiB State"),
+		reviewRow("", "YE-DATA uses the remaining drive capacity"),
+		reviewRow("Network", network),
+		reviewRow("Software", fmt.Sprintf("%s · %s", releaseProviderLabel(w.releaseProvider), w.releasePolicySummary())),
+		reviewRow("SSH", ssh),
+		reviewRow("Console", console),
 	}
 	if w.networkAdapter >= 0 && w.networkAdapter < len(w.adapters) {
 		selected := w.adapters[w.networkAdapter]
-		rows = append(rows, fmt.Sprintf("Adapter: %s · %s", selected.Name, selected.MAC))
-	}
-	if w.isPreserveReinstall() {
-		rows = append(rows, "Operation: Preserve settings, identity, SSH keys, applications, and data")
-	} else {
-		rows = append(rows, "Operation: Full erase and fresh install")
+		rows = append(rows, reviewRow("Adapter", fmt.Sprintf("%s · %s", selected.Name, selected.MAC)))
 	}
 	if installed, ok := w.installed[target.Path]; ok {
-		rows = append(rows, "Existing: "+installed.label("YouEye", " "))
+		rows = append(rows, reviewRow("Existing", installed.label("YouEye", " ")+", erased"))
 	} else if warning := w.identityWarnings[target.Path]; warning != "" {
-		rows = append(rows, "Existing: unreadable YouEye metadata")
+		rows = append(rows, reviewRow("Existing", "YouEye (unreadable), erased"))
 	}
-	if w.isPreserveReinstall() {
-		rows = append(rows, "", theme.Danger.Render("System A/B, Recovery, and boot assets will be replaced. State and YE-DATA will remain."))
-	} else if w.targetIsNonBlank() {
-		rows = append(rows, "", theme.Danger.Render("This drive is not empty. The next step asks you to confirm erasing it."))
-	} else {
-		rows = append(rows, "", theme.Danger.Render("The selected drive will be repartitioned and erased."))
-	}
+	rows = append(rows, "", theme.Danger.Render(strings.Join(wrapText(w.eraseWarning(), wizardWidth), "\n")))
 	return strings.Join(rows, "\n")
 }
 
@@ -1148,36 +1101,16 @@ func (w applianceWizardModel) releasePolicySummary() string {
 
 func (w applianceWizardModel) eraseView() string {
 	target, _ := w.selectedDisk()
-	no := "  No, go back"
-	yes := "  Yes, erase and install"
-	if w.isPreserveReinstall() {
-		yes = "  Yes, reinstall and preserve data"
-	}
-	if w.eraseCur == 0 {
-		no = theme.Selected.Render("> No, go back")
-	} else {
-		yes = theme.Selected.Render("> Yes, erase and install")
-	}
-	if w.isPreserveReinstall() {
-		return strings.Join([]string{
-			theme.Danger.Render("This replaces the operating system on the selected installation drive:"),
-			fmt.Sprintf("  %s  %s  serial %s", target.Path, target.Model, target.Serial),
-			"",
-			"Machine identity, network settings, SSH keys, applications, and YE-DATA are preserved.",
-			"",
-			no,
-			yes,
-		}, "\n")
-	}
-	return strings.Join([]string{
-		theme.Danger.Render("This permanently erases the selected installation drive:"),
-		fmt.Sprintf("  %s  %s  serial %s", target.Path, target.Model, target.Serial),
+	choices := []string{theme.Row(w.eraseCur == 0, "No, go back"), theme.Row(w.eraseCur == 1, "Yes, erase and install")}
+	drive := "  " + theme.Title.Render(fmt.Sprintf("%s  %s  serial %s", target.Path, target.Model, target.Serial))
+	return strings.Join(append([]string{
+		theme.Danger.Render(strings.Join(wrapText(w.eraseWarning(), wizardWidth), "\n")),
 		"",
-		theme.Danger.Render("All existing systems, settings, applications, and data on this drive will be lost."),
+		drive,
 		"",
-		no,
-		yes,
-	}, "\n")
+		strings.Join(wrapText("Every system, setting, app and file on this drive is lost. This cannot be undone.", wizardWidth), "\n"),
+		"",
+	}, choices...), "\n")
 }
 
 func shortApplianceText(value string, limit int) string {

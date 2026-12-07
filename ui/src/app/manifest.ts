@@ -11,13 +11,13 @@ import { getBranding } from "@/lib/db/queries/branding";
 
 export default async function manifest(): Promise<MetadataRoute.Manifest> {
   let siteName = "YouEye";
-  let accentColor = "#8B5CF6";
+  let accentColor = "#13B38A"; // YouEye mint, from the logo kit, until the household picks its own
   let bgColor = "#0a0a0f";
 
   try {
     const branding = await getBranding();
     siteName = branding.site_name || "YouEye";
-    accentColor = branding.accent_color || "#8B5CF6";
+    accentColor = branding.accent_color || "#13B38A";
     // Use icon background as the PWA background for visual consistency
     if (branding.icon_config?.background?.color) {
       bgColor = branding.icon_config.background.color;

@@ -4,7 +4,6 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
-import { Loader2 } from 'lucide-react';
 import { useTranslations } from 'next-intl';
 import {
   type SiteNameStyle,
@@ -12,13 +11,13 @@ import {
   TLD_OPTIONS,
 } from '@/lib/wordart-presets';
 
-import SetupLanguage from '@/components/setup/SetupLanguage';
+import { locales } from '@/i18n/config';
 import SetupReadiness from '@/components/setup/SetupReadiness';
 import SetupChoice from '@/components/setup/SetupChoice';
 import SetupRestore from '@/components/setup/SetupRestore';
 import SetupServerName, { type TlsChoice } from '@/components/setup/SetupServerName';
 import { designSchema } from '@youeye/branding';
-import { TitleStudio, initialDesign } from '@youeye/branding/studio';
+import { TitleStudio, initialDesign, renameDesign, starterDesign } from '@youeye/branding/studio';
 import { Brand } from '@youeye/branding/brand';
 import SetupNamesVerification from '@/components/setup/SetupNamesVerification';
 import SetupNamesStatus from '@/components/setup/SetupNamesStatus';
@@ -28,6 +27,10 @@ import SetupDnsExplainer from '@/components/setup/SetupDnsExplainer';
 import { type IconConfig, DEFAULT_ICON_CONFIG } from '@/lib/icon-config';
 import { followSetupProgress, readSetupProgress, SetupProgressError } from '@/lib/setup/progress.mjs';
 import { useLatestRef } from "@/lib/use-latest-ref";
+import { Button } from '@/components/ui/button';
+import {
+  FirstRunActions, FirstRunFrame, FirstRunHeader, FirstRunLoading, RESTORE_JOURNEY, SETUP_JOURNEY, type FirstRunStep,
+} from '@/components/first-run/first-run';
 
 // ─── Types ────────────────────────────────────────────────────
 
@@ -61,10 +64,17 @@ function delay(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-// Order: -3=automatic readiness, -2=language, -1=new/restore, 0=address (name/TLS), 3=YouEye Names human
+// Order: -3=automatic readiness, -2=the browser's language (picked by itself, no screen), -1=new/restore, 0=address (name/TLS), 3=YouEye Names human
 // check (the Names job starts right after it), 1=title, 2=confirm, 4=provisioning, 5=tls (upload only),
 // 6=dns. The title comes after the check so the certificate is issued while the owner designs it.
 type WizardStep = -3 | -2 | -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 'restore';
+
+// Where each wizard step sits in the owner's journey (the step indicator): the readiness check belongs to the start,
+// the YouEye Names check to the address, and the certificate upload to setting up.
+const JOURNEY_STEP: Record<WizardStep, FirstRunStep> = {
+  [-2]: 'start', [-3]: 'start', [-1]: 'start', restore: 'restore', 0: 'address', 3: 'address', 1: 'title',
+  2: 'review', 4: 'setUp', 5: 'setUp', 6: 'connect',
+};
 
 // ─── Main Component ──────────────────────────────────────────
 
@@ -73,6 +83,7 @@ export default function SetupPage() {
   const interfaceTranslationRef = useLatestRef(translateInterface);
 
   const t = useTranslations('setup');
+  const firstRunText = useTranslations('firstRun');
   const router = useRouter();
   const [step, setStep] = useState<WizardStep>(-2);
   const [loading, setLoading] = useState(true);
@@ -111,7 +122,8 @@ export default function SetupPage() {
   // Step 1: WordArt
   const [brandingRevision, setBrandingRevision] = useState<string | null>(null);
   const [titleDesign, setTitleDesign] = useState(() => initialDesign('YouEye'));
-  const nameStyle: SiteNameStyle = useMemo(() => ({ ...DEFAULT_STYLE, mytitle: { ...titleDesign, name: siteName } }), [titleDesign, siteName]);
+  const starterApplied = useRef(false);
+  const nameStyle: SiteNameStyle = useMemo(() => ({ ...DEFAULT_STYLE, mytitle: renameDesign(titleDesign, siteName) }), [titleDesign, siteName]);
 
   // Step 2: Icon
   const iconConfig: IconConfig = DEFAULT_ICON_CONFIG;
@@ -192,7 +204,14 @@ export default function SetupPage() {
           router.replace(SETUP_COMPLETE_PATH);
           return;
         }
-        if (!design.success && config.site_name) setSiteName(config.site_name);
+        // Nothing saved yet: start from a new random title and its first icon, once (a retry keeps what was typed).
+        if (!design.success && config.site_name && config.site_name !== 'YouEye') setSiteName(config.site_name);
+        else if (!design.success && !starterApplied.current) {
+          const starter = starterDesign();
+          setTitleDesign(starter);
+          setSiteName(starter.name);
+        }
+        starterApplied.current = true;
         if (config.domain) {
           const lastDot = config.domain.lastIndexOf('.');
           if (lastDot > 0) {
@@ -248,16 +267,30 @@ export default function SetupPage() {
   const handleLanguageSelect = useCallback(async (code: string) => {
     setSelectedLanguage(code);
     try {
-      await fetch('/api/setup/language', {
+      const response = await fetch('/api/setup/language', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ language: code }),
       });
-      window.location.reload();
+      // Reload only when the cookie was set; otherwise carry on in the current language (no reload loop).
+      if (response.ok) window.location.reload();
+      else goToStep(-3);
     } catch {
       goToStep(-3);
     }
   }, [goToStep]);
+
+  // No language screen: setup takes the browser's first supported language and saves it like the
+  // old picker did (a cookie for this setup, then youeye.yaml); Settings changes it later.
+  const autoLanguage = useRef(false);
+  useEffect(() => {
+    if (!languageChecked || step !== -2 || autoLanguage.current) return;
+    autoLanguage.current = true;
+    const wanted = (navigator.languages?.length ? navigator.languages : [navigator.language]).map((code) => code.toLowerCase());
+    const pick = wanted.map((code) => locales.find((l) => l.toLowerCase() === code) ?? locales.find((l) => l.toLowerCase() === code.split('-')[0]))
+      .find(Boolean) ?? 'en';
+    void handleLanguageSelect(pick);
+  }, [languageChecked, step, handleLanguageSelect]);
 
   // Full domain string — resolve custom TLD sentinel
   const effectiveTld = tld === '__custom__' ? (customTld.startsWith('.') ? customTld : `.${customTld}`) : tld;
@@ -484,14 +517,18 @@ export default function SetupPage() {
   }, [step, handleRunSetup, handleFollowRunningSetup]);
 
   if (loading) {
-    return (
-      <div className="flex items-center gap-2 text-muted-foreground">
-        <Loader2 className="h-5 w-5 animate-spin" />
-      </div>
-    );
+    return <FirstRunFrame><FirstRunLoading /></FirstRunFrame>;
   }
 
-  if (configError) return <div className="mx-auto max-w-lg space-y-4"><h1 className="text-2xl font-semibold">{translateInterface("m522b1511b2bd")}</h1><p role="alert">{translateInterface("mf739af21ccc8")}</p><button type="button" onClick={() => void checkSetupStatus()} className="rounded-md border px-4 py-2">{translateInterface("m942087cc2d41")}</button></div>;
+  if (configError) return (
+    <FirstRunFrame>
+      <FirstRunHeader title={translateInterface("m522b1511b2bd")} />
+      <p role="alert" className="first-run-note" data-tone="danger">{translateInterface("mf739af21ccc8")}</p>
+      <FirstRunActions>
+        <Button type="button" className="first-run-primary" onClick={() => void checkSetupStatus()}>{translateInterface("m942087cc2d41")}</Button>
+      </FirstRunActions>
+    </FirstRunFrame>
+  );
 
   // Transition wrapper classes
   const getContentClass = () => {
@@ -500,16 +537,15 @@ export default function SetupPage() {
         ? 'opacity-0 -translate-x-4 transition-all duration-200 motion-reduce:transition-none motion-reduce:transform-none'
         : 'opacity-0 translate-x-4 transition-all duration-200 motion-reduce:transition-none motion-reduce:transform-none';
     }
-    return 'opacity-100 translate-x-0 transition-all duration-300 motion-reduce:transition-none motion-reduce:transform-none';
+    // Settled: no translate at all, so the title studio's bottom sheet (position: fixed) stays on the screen's edge.
+    return 'opacity-100 transition-all duration-300 motion-reduce:transition-none';
   };
 
   return (
-      <div className="onboarding-card my-6 w-full max-w-5xl p-5 sm:p-8">
+    <FirstRunFrame journey={step === 'restore' ? RESTORE_JOURNEY : SETUP_JOURNEY} current={JOURNEY_STEP[step]} wide={step === 1}>
       {/* Step content */}
       <div ref={contentRef} className={getContentClass()} inert={transitioning}>
-        {step === -2 && (
-          <SetupLanguage onSelect={handleLanguageSelect} />
-        )}
+        {step === -2 && <FirstRunLoading />}
 
         {step === -3 && (
           <SetupReadiness onReady={handleReady} />
@@ -577,7 +613,7 @@ export default function SetupPage() {
           <div className="space-y-4">
             {tlsChoice === 'youeye-names' && yenLeaseHeld && <SetupNamesStatus fqdn={yenFqdn} />}
             <TitleStudio
-              design={{ ...titleDesign, name: siteName }}
+              design={renameDesign(titleDesign, siteName)}
               onChange={(design) => { setTitleDesign(design); setSiteName(design.name); }}
               onContinue={() => goToStep(2)}
               onBack={() => goToStep(0, 'back')}
@@ -586,17 +622,22 @@ export default function SetupPage() {
         )}
 
         {step === 2 && (
-          <section className="mx-auto max-w-xl space-y-6 text-center">
-            <Brand design={nameStyle.mytitle} view="icon" />
-            <h1 className="text-2xl font-semibold">{translateInterface("mba865ad5a8d4")}{siteName}?</h1>
-            <Brand design={nameStyle.mytitle} />
-            <p className="font-mono text-sm break-all">{domain}</p>
-            {tlsChoice === 'youeye-names' && yenLeaseHeld && <SetupNamesStatus fqdn={yenFqdn} />}
-            <p className="text-sm text-muted-foreground">{translateInterface("mbbc34c1751ef")}</p>
-            <div className="flex flex-wrap justify-between gap-3">
-              <button type="button" className="rounded-lg border px-4 py-3" onClick={() => goToStep(1, 'back')}>{translateInterface("m1a38fb5df490")}</button>
-              <button type="button" className="rounded-lg bg-primary px-4 py-3 text-primary-foreground" onClick={() => goToStep(4)}>{translateInterface("m4da10f1fbb17")}{siteName}</button>
+          <section>
+            <FirstRunHeader title={firstRunText('reviewTitle', { name: siteName })} lead={translateInterface("mbbc34c1751ef")} />
+            <div className="first-run-group">
+              <div className="flex min-w-0 flex-wrap items-center gap-4 p-5">
+                <Brand design={nameStyle.mytitle} view="icon" />
+                <Brand design={nameStyle.mytitle} />
+              </div>
+              <div className="space-y-2 p-5">
+                <p className="font-mono text-[15px] break-all">{domain}</p>
+                {tlsChoice === 'youeye-names' && yenLeaseHeld && <SetupNamesStatus fqdn={yenFqdn} />}
+              </div>
             </div>
+            <FirstRunActions>
+              <Button type="button" variant="ghost" className="first-run-back" onClick={() => goToStep(1, 'back')}>{translateInterface("m76900f1bfd16")}</Button>
+              <Button type="button" className="first-run-primary" onClick={() => goToStep(4)}>{firstRunText('reviewAction', { name: siteName })}</Button>
+            </FirstRunActions>
           </section>
         )}
 
@@ -650,6 +691,6 @@ export default function SetupPage() {
           />
         )}
       </div>
-    </div>
+    </FirstRunFrame>
   );
 }

@@ -16,6 +16,8 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
 	"github.com/youeye-platform/YouEye/installer/internal/installer/theme"
 )
 
@@ -55,6 +57,8 @@ type applianceConsoleModel struct {
 	kind     string
 	snapshot applianceConsoleSnapshot
 	err      string
+	// width and height are the console's size, once the terminal told it.
+	width, height int
 }
 
 func newApplianceConsoleModel(kind string) applianceConsoleModel {
@@ -69,6 +73,9 @@ func applianceConsoleTick() tea.Cmd {
 
 func (model applianceConsoleModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	switch value := message.(type) {
+	case tea.WindowSizeMsg:
+		model.width, model.height = value.Width, value.Height
+		return model, nil
 	case consoleTick:
 		model.snapshot = readApplianceConsoleSnapshot()
 		return model, applianceConsoleTick()
@@ -150,102 +157,172 @@ func applianceConsoleSUCommand(rootCommand string, uid, gid uint32) *exec.Cmd {
 	return cmd
 }
 
+// consoleQRGap is the space between the QR code and the text beside it.
+const consoleQRGap = "   "
+
 func (model applianceConsoleModel) View() string {
 	snapshot := model.snapshot
 	status, statusStyle := "Installing YouEye…", theme.Title
 	if snapshot.Stage == "needs_attention" || snapshot.NetworkPhase == "needs_attention" {
 		status, statusStyle = "Needs attention", theme.Danger
 	} else if snapshot.Complete {
-		status, statusStyle = "Ready", theme.Selected
+		status, statusStyle = "Ready", theme.Done
 	}
 	address := snapshot.IPv4Address
 	if address == "" {
 		address = "waiting for wired IPv4"
 	}
 	localName := valueOr(snapshot.LocalName, "youeye.local")
-	setupRows := []string{}
+	setup := ""
 	switch {
 	case snapshot.IPv4Address == "":
-		setupRows = append(setupRows, "Setup       waiting for wired IPv4")
+		setup = "Setup       waiting for wired IPv4"
 	case !snapshot.Complete:
-		setupRows = append(setupRows, fmt.Sprintf("Watch at    http://%s or http://%s", localName, snapshot.IPv4Address))
+		setup = fmt.Sprintf("Watch at    http://%s or http://%s", localName, snapshot.IPv4Address)
 	case snapshot.ConsoleUnclaimed:
-		setupRows = append(setupRows, fmt.Sprintf("Set up at   http://%s or http://%s", localName, snapshot.IPv4Address))
+		setup = fmt.Sprintf("Set up at   http://%s or http://%s", localName, snapshot.IPv4Address)
 	default:
-		setupRows = append(setupRows, fmt.Sprintf("Setup       https://%s", address))
+		setup = fmt.Sprintf("Setup       https://%s", address)
 	}
+	// The box CA's fingerprint, to compare with what the setup page offers:
+	// two lines in the full layout, four of eight bytes beside the QR code.
+	var fingerprint []string
 	if snapshot.CAFingerprint != "" && (!snapshot.Complete || snapshot.ConsoleUnclaimed) && len(snapshot.CAFingerprint) == 95 {
-		setupRows = append(setupRows,
-			"Box CA      SHA-256 "+snapshot.CAFingerprint[:47],
-			"                    "+snapshot.CAFingerprint[48:])
+		fingerprint = []string{snapshot.CAFingerprint[:47], snapshot.CAFingerprint[48:]}
 	}
+	code := ""
 	if snapshot.IPv4Address != "" && (!snapshot.Complete || snapshot.ConsoleUnclaimed) {
 		// The IP always works on phones (.local often doesn't on Android).
-		if code := consoleQRCode("http://" + snapshot.IPv4Address); code != "" {
-			setupRows = append(setupRows, "", code, "")
-		}
+		code = consoleQRCode("http://" + snapshot.IPv4Address)
 	}
-	rows := []string{}
-	if len(setupRows) == 1 {
+
+	head := []string{}
+	if code == "" {
 		// The QR code takes the logo's place on small consoles.
-		rows = append(rows,
-			theme.Title.Render(" __   __          _____"),
-			theme.Title.Render(" \\ \\ / /__  _   _| ____|_   _  ___"),
-			theme.Title.Render("  \\ V / _ \\| | | |  _| | | | |/ _ \\"),
-			theme.Title.Render("   | | (_) | |_| | |___| |_| |  __/"),
-			theme.Title.Render("   |_|\\___/ \\__, |_____|\\__, |\\___|"),
-			theme.Title.Render("             |___/       |___/"), "")
+		head = append(head,
+			theme.Key.Render(" __   __          _____"),
+			theme.Key.Render(" \\ \\ / /__  _   _| ____|_   _  ___"),
+			theme.Key.Render("  \\ V / _ \\| | | |  _| | | | |/ _ \\"),
+			theme.Key.Render("   | | (_) | |_| | |___| |_| |  __/"),
+			theme.Key.Render("   |_|\\___/ \\__, |_____|\\__, |\\___|"),
+			theme.Key.Render("             |___/       |___/"), "")
 	} else {
-		rows = append(rows, theme.Title.Render("YouEye"), "")
+		head = append(head, theme.Key.Render("YouEye"), "")
 	}
-	rows = append(rows, statusStyle.Render(status))
+	head = append(head, statusStyle.Render(status))
 	if !snapshot.Complete && snapshot.Detail != "" && snapshot.Stage != "needs_attention" {
-		rows = append(rows, snapshot.Detail)
+		head = append(head, snapshot.Detail)
 	}
-	rows = append(rows, "")
-	rows = append(rows, setupRows...)
-	rows = append(rows,
-		"System      "+consoleSystemLine(snapshot),
+	head = append(head, "", setup)
+
+	info := []string{
+		"System      " + consoleSystemLine(snapshot),
 		fmt.Sprintf("Network     %s", valueOr(snapshot.NetworkPhase, "starting")),
-	)
+	}
 	if snapshot.OverlayArtifact != "" {
 		commit := snapshot.OverlayCommit
 		if len(commit) > 12 {
 			commit = commit[:12]
 		}
-		rows = append(rows, fmt.Sprintf("Development unsigned Installer %s · %s", commit, snapshot.OverlayArtifact))
+		info = append(info, theme.Caution.Render(fmt.Sprintf("Development unsigned Installer %s · %s", commit, snapshot.OverlayArtifact)))
 	}
 	if snapshot.Domain != "" {
-		rows = append(rows, fmt.Sprintf("Server      https://%s/", snapshot.Domain))
+		info = append(info, fmt.Sprintf("Server      https://%s/", snapshot.Domain))
 	}
 	if snapshot.NetworkDetail != "" {
-		rows = append(rows, "             "+snapshot.NetworkDetail)
+		info = append(info, "             "+snapshot.NetworkDetail)
 	}
-	rows = append(rows, "Console     Admins sign in on Ctrl+Alt+F2")
+	info = append(info, "Console     Admins sign in on Ctrl+Alt+F2")
 	if snapshot.ConsolePasswordSSH {
-		rows = append(rows, "            Password SSH on (local network)")
+		info = append(info, "            Password SSH on (local network)")
 	}
-	rows = append(rows, "")
+
+	tail := []string{}
 	if snapshot.OwnerResetCode != "" {
 		// The reset page answers only on the box's own address (not its name).
 		box := snapshot.IPv4Address
-		rows = append(rows,
-			theme.Selected.Render("Owner password reset code: "+snapshot.OwnerResetCode),
+		tail = append(tail,
+			theme.Key.Render("Owner password reset code: "+snapshot.OwnerResetCode),
 			fmt.Sprintf("Open https://%s/settings/reset-owner and enter it.", valueOr(box, "<this box's IP address>")),
 			"The code is valid 24 hours, once.", "")
 	}
 	if snapshot.ConsoleUnclaimed && !snapshot.ConsoleRootPassword {
-		rows = append(rows, theme.Selected.Render("N")+"  Configure and test wired network (until the box has an admin)")
+		tail = append(tail, theme.Key.Render("N")+"  Configure and test wired network (until the box has an admin)")
 	} else if snapshot.ConsoleRootPassword {
-		rows = append(rows, theme.Selected.Render("N")+"  Configure and test wired network (root password required)")
+		tail = append(tail, theme.Key.Render("N")+"  Configure and test wired network (root password required)")
 	} else {
-		rows = append(rows, "Net setup   on Ctrl+Alt+F2: sudo youeye-installer network")
+		tail = append(tail, "Net setup   on Ctrl+Alt+F2: sudo youeye-installer network")
 	}
-	rows = append(rows, "", "Recovery: choose YouEye Recovery from the UEFI boot menu")
+	tail = append(tail, "", theme.Dim.Render("Recovery: choose YouEye Recovery from the UEFI boot menu"))
 	if model.err != "" {
-		rows = append(rows, "", theme.Danger.Render(model.err))
+		tail = append(tail, "", theme.Danger.Render(strings.Join(wrapText(model.err, 72), "\n")))
 	}
-	return localPanelContent(rows)
+
+	// The full layout: everything in one column, the QR code under the
+	// addresses it opens.
+	rows := append([]string{}, head...)
+	if len(fingerprint) == 2 {
+		rows = append(rows,
+			theme.Dim.Render("Box CA      SHA-256")+" "+fingerprint[0],
+			"                    "+fingerprint[1])
+	}
+	if code != "" {
+		rows = append(rows, "", code, "")
+	} else {
+		rows = append(rows, "")
+	}
+	rows = append(rows, info...)
+	rows = append(rows, "")
+	rows = append(rows, tail...)
+	view := strings.Join(rows, "\n")
+
+	// A console too short for that (80×24) puts the fingerprint and the box's
+	// details beside the QR code instead.
+	if code != "" && model.height > 0 && lipgloss.Height(view) > model.height {
+		side := consoleQRSide(fingerprint, info, model.width-lipgloss.Width(code)-len(consoleQRGap)-2)
+		compact := append([]string{}, head...)
+		compact = append(compact, "", lipgloss.JoinHorizontal(lipgloss.Top, code, consoleQRGap, side), "")
+		compact = append(compact, tail...)
+		view = strings.Join(compact, "\n")
+	}
+	if model.width > 0 && model.height > 0 {
+		// One left-aligned column, centred as a block: Place alone centres each
+		// line on its own, which breaks the label column apart.
+		view = lipgloss.NewStyle().Width(lipgloss.Width(view)).Align(lipgloss.Left).Render(view)
+		return lipgloss.Place(model.width, model.height, lipgloss.Center, lipgloss.Center, view)
+	}
+	return view
+}
+
+// consoleQRSide is the column beside the QR code: the CA fingerprint in four
+// lines of eight bytes, then the box's details, long ones wrapped under their
+// value.
+func consoleQRSide(fingerprint, info []string, width int) string {
+	rows := []string{}
+	if len(fingerprint) == 2 {
+		all := fingerprint[0] + ":" + fingerprint[1]
+		rows = append(rows, theme.Dim.Render("Box CA      SHA-256"))
+		for start := 0; start+23 <= len(all); start += 24 {
+			rows = append(rows, "            "+all[start:start+23])
+		}
+		rows = append(rows, "")
+	}
+	for _, row := range info {
+		if width < 24 || lipgloss.Width(row) <= width {
+			rows = append(rows, row)
+			continue
+		}
+		indent := len(row) - len(strings.TrimLeft(row, " "))
+		if indent == 0 {
+			indent = 12
+		}
+		lines := wrapText(row, width)
+		for index := 1; index < len(lines); index++ {
+			lines[index] = strings.Repeat(" ", indent) + lines[index]
+		}
+		rows = append(rows, lines...)
+	}
+	return strings.Join(rows, "\n")
 }
 
 func readApplianceConsoleSnapshot() applianceConsoleSnapshot {

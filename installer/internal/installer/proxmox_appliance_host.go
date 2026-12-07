@@ -398,18 +398,8 @@ func provisionProxmoxAppliance(ctx context.Context, config proxmoxApplianceConfi
 	if err != nil {
 		return err
 	}
-	answer := applianceAnswer{
-		Schema: applianceAnswerSchema, Operation: "erase-install", EraseConfirmed: true,
-		TransactionID: transactionID, TargetSerial: targetSerial,
-		Network: config.Network, ReleasePolicy: config.releasePolicy(), ConsoleAccess: config.consoleAccessPolicy(),
-		AuthorizedKeys: keyFinal.Accepted,
-	}
-	if config.Operation != "create" {
-		return fmt.Errorf("core releases require a fresh installation")
-	}
-	answer.CoreRelease = coreAnswerFromRelease(release)
-	answer.ReleasePolicy.CoreManifestSHA256 = release.coreSHA256
-	if err := validateApplianceAnswer(answer); err != nil {
+	answer, err := proxmoxApplianceAnswer(config, keyFinal.Accepted, targetSerial, transactionID, release)
+	if err != nil {
 		return err
 	}
 	answerPath := filepath.Join(config.CacheRoot, safeReleaseCacheName(release.TagName), fmt.Sprintf("youeye-answer-%d.iso", config.VMID))
@@ -480,6 +470,24 @@ func provisionProxmoxAppliance(ctx context.Context, config proxmoxApplianceConfi
 	_ = isoHostPath
 	progress <- proxmoxApplianceProgress{Stage: "YouEye is ready", Detail: setupURL, Percent: 1, Done: true, URL: setupURL}
 	return nil
+}
+
+// proxmoxApplianceAnswer is the answer media's content: the ISO installer erases the target drive and
+// installs the verified core release on it. A new VM and a reinstall into an existing VM's drive (its
+// serial) take the same answer.
+func proxmoxApplianceAnswer(config proxmoxApplianceConfig, authorizedKeys []string, targetSerial, transactionID string, release applianceRelease) (applianceAnswer, error) {
+	answer := applianceAnswer{
+		Schema: applianceAnswerSchema, Operation: "erase-install", EraseConfirmed: true,
+		TransactionID: transactionID, TargetSerial: targetSerial,
+		Network: config.Network, ReleasePolicy: config.releasePolicy(), ConsoleAccess: config.consoleAccessPolicy(),
+		AuthorizedKeys: authorizedKeys,
+		CoreRelease:    coreAnswerFromRelease(release),
+	}
+	answer.ReleasePolicy.CoreManifestSHA256 = release.coreSHA256
+	if err := validateApplianceAnswer(answer); err != nil {
+		return applianceAnswer{}, err
+	}
+	return answer, nil
 }
 
 func newApplianceTransactionID() (string, error) {
@@ -1059,7 +1067,7 @@ func waitForProxmoxApplianceReady(ctx context.Context, vmid int, setupURL string
 		if guestProgress, ok := readProxmoxGuestProgress(vmid, runner); ok {
 			if guestProgress.Stage != lastStage {
 				lastStage = guestProgress.Stage
-				percent := 0.9 + (float64(guestProgress.Percent)/100)*0.09
+				percent := proxmoxGuestReadyPercent(guestProgress.Percent)
 				emitProxmoxProgress(progress, friendlyGuestProgressStage(guestProgress.Stage), guestProgress.Detail, percent)
 			}
 			if err := terminalProxmoxGuestProgressError(vmid, guestProgress); err != nil {
@@ -1069,6 +1077,12 @@ func waitForProxmoxApplianceReady(ctx context.Context, vmid int, setupURL string
 		time.Sleep(proxmoxReadyPollInterval)
 	}
 	return fmt.Errorf("installed appliance VM %d did not record a healthy first deployment and current-boot blessing within %s", vmid, timeout)
+}
+
+// proxmoxGuestReadyPercent places the installed box's own first-deployment progress (0–100) after
+// "Wait for YouEye setup" (94%) and before "YouEye is ready", so the bar never moves back.
+func proxmoxGuestReadyPercent(guestPercent int) float64 {
+	return 0.94 + (float64(min(max(guestPercent, 0), 100))/100)*0.05
 }
 
 func readProxmoxGuestProgress(vmid int, runner proxmoxCommandRunner) (proxmoxGuestProgress, bool) {

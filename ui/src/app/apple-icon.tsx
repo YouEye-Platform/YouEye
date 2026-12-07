@@ -8,6 +8,7 @@ import { ImageResponse } from "next/og";
 import { getRenderedIcon, renderIconPNGs } from "@/lib/icon-renderer";
 import { getBranding } from "@/lib/db/queries/branding";
 import type { IconConfig } from "@/lib/icon-config";
+import { YOUEYE_SYMBOL_DATA_URL } from "@/lib/youeye-symbol";
 
 export const dynamic = "force-dynamic";
 export const size = { width: 180, height: 180 };
@@ -38,24 +39,11 @@ export default async function AppleIcon() {
     });
   }
 
+  // No icon of its own yet: the YouEye symbol from the logo kit, unchanged (it was a purple "Y").
   return new ImageResponse(
     (
-      <div
-        style={{
-          width: "100%",
-          height: "100%",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          background: "#8B5CF6",
-          borderRadius: "36px",
-          color: "#fff",
-          fontSize: "110px",
-          fontWeight: 700,
-          fontFamily: "sans-serif",
-        }}
-      >
-        Y
+      <div style={{ width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <img src={YOUEYE_SYMBOL_DATA_URL} width={size.width} height={size.height} alt="" />
       </div>
     ),
     { ...size }

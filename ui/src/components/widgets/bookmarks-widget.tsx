@@ -59,10 +59,10 @@ export function BookmarksWidget({ settings }: BookmarksWidgetProps) {
   if (pages.length === 0 || !activePage) {
     return (
       <div className="flex h-full items-center justify-center rounded-xl bg-card/50 backdrop-blur-md border border-border/20 p-3">
-        <div className="text-center text-muted-foreground/50">
-          <Globe className="w-8 h-8 mx-auto mb-2 opacity-40" />
-          <p className="text-xs">{t("empty")}</p>
-          <p className="text-[10px] opacity-60 mt-0.5">{t("emptyHint")}</p>
+        <div className="text-center text-muted-foreground">
+          <Globe className="w-8 h-8 mx-auto mb-2 opacity-60" aria-hidden="true" />
+          <p className="text-sm font-medium text-foreground/80">{t("empty")}</p>
+          <p className="text-xs mt-0.5">{t("emptyHint")}</p>
         </div>
       </div>
     );
@@ -93,7 +93,7 @@ export function BookmarksWidget({ settings }: BookmarksWidgetProps) {
       {/* Bookmark rows */}
       <div className="flex-1 overflow-auto space-y-0.5">
         {activePage.bookmarks.length === 0 ? (
-          <div className="flex h-full items-center justify-center text-muted-foreground/40 text-xs">
+          <div className="flex h-full items-center justify-center text-muted-foreground text-xs">
             {t("emptyPage")}
           </div>
         ) : (
@@ -112,7 +112,7 @@ export function BookmarksWidget({ settings }: BookmarksWidgetProps) {
                     {bookmark.title}
                   </span>
                 )}
-                <span className="text-[11px] text-muted-foreground/60 truncate block leading-tight">
+                <span className="text-[11px] text-muted-foreground truncate block leading-tight">
                   {getDomain(bookmark.url)}
                 </span>
               </div>

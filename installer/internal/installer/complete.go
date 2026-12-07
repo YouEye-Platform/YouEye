@@ -21,25 +21,23 @@ func (model completeModel) Update(message tea.Msg) (completeModel, tea.Cmd) {
 }
 func (model completeModel) View() string {
 	rows := []string{
+		theme.Done.Render("YouEye installed"),
 		"",
-		theme.Title.Render("  YouEye installed"),
+		"YouEye is on the drive, with a second system for safe",
+		"updates and a Recovery system. Everything was checked.",
 		"",
-		theme.Body.Render("  YouEye is on the drive, with a second system for safe"),
-		theme.Body.Render("  updates and a Recovery system. Everything was checked."),
+		theme.Title.Render("Remove the USB stick or press Enter:"),
+		theme.Title.Render("the machine turns off."),
 		"",
-		theme.Selected.Render("  Remove the USB stick or press Enter:"),
-		theme.Selected.Render("  the machine turns off."),
+		theme.Dim.Render("First boot installs the exact platform release set."),
+		theme.Dim.Render("Web setup appears only after durable health checks pass."),
+		theme.Dim.Render("The owner and admins sign in on the console (Ctrl+Alt+F2)"),
+		theme.Dim.Render("with their YouEye ID password. Root is for emergencies and"),
+		theme.Dim.Render("stays locked unless you set a root password."),
 		"",
-		theme.Dim.Render("  First boot installs the exact platform release set."),
-		theme.Dim.Render("  Web setup appears only after durable health checks pass."),
-		theme.Dim.Render("  The owner and admins sign in on the console (Ctrl+Alt+F2)"),
-		theme.Dim.Render("  with their YouEye ID password. Root is for emergencies and"),
-		theme.Dim.Render("  stays locked unless you set a root password."),
-		"",
-		theme.Hint.Render("  Press Enter to turn off"),
-		"",
+		theme.Hint.Render("Press ") + theme.Key.Render("Enter") + theme.Hint.Render(" to turn off"),
 	}
-	boxed := theme.BoxAccent.Render(strings.Join(rows, "\n"))
+	boxed := theme.Box.Width(wizardWidth + 2).Render(strings.Join(rows, "\n"))
 	if model.width > 0 {
 		return lipgloss.Place(model.width, model.height, lipgloss.Center, lipgloss.Center, boxed)
 	}
@@ -61,17 +59,15 @@ func (model errorModel) Update(message tea.Msg) (errorModel, tea.Cmd) {
 }
 func (model errorModel) View() string {
 	rows := []string{
+		theme.Danger.Render("Installation failed"),
 		"",
-		theme.Danger.Render("  Installation failed"),
+		theme.Danger.Render(strings.Join(wrapText(model.err.Error(), wizardWidth), "\n")),
 		"",
-		theme.Danger.Render("  " + model.err.Error()),
+		theme.Dim.Render("The installer changes nothing more on the drive."),
 		"",
-		theme.Dim.Render("  The installer changes nothing more on the drive."),
-		"",
-		theme.Hint.Render("  Press Enter to turn off"),
-		"",
+		theme.Hint.Render("Press ") + theme.Key.Render("Enter") + theme.Hint.Render(" to turn off"),
 	}
-	boxed := theme.Box.Render(strings.Join(rows, "\n"))
+	boxed := theme.Box.Width(wizardWidth + 2).Render(strings.Join(rows, "\n"))
 	if model.width > 0 {
 		return lipgloss.Place(model.width, model.height, lipgloss.Center, lipgloss.Center, boxed)
 	}

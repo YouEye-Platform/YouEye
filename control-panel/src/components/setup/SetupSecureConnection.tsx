@@ -42,27 +42,27 @@ export default function SetupSecureConnection() {
   ];
 
   return (
-    <section className="w-full max-w-[420px] rounded-lg border bg-card p-4 text-sm shadow-sm">
+    <section className="first-run-aside rounded-lg border bg-card px-4 text-sm">
       <button
         type="button"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
-        className="flex w-full items-center gap-2 text-left font-medium"
+        className="flex min-h-12 w-full items-center gap-3 py-2 text-left font-medium"
       >
-        <Lock className="h-4 w-4 shrink-0 text-primary" />
+        <Lock aria-hidden="true" className="h-4 w-4 shrink-0 text-primary" />
         <span className="flex-1">{t('secureConnectionTitle')}</span>
-        <ChevronDown className={`h-4 w-4 shrink-0 transition-transform ${open ? 'rotate-180' : ''}`} />
+        <ChevronDown aria-hidden="true" className={`h-4 w-4 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none ${open ? 'rotate-180' : ''}`} />
       </button>
       {open && (
-        <div className="mt-3 space-y-3 text-muted-foreground">
+        <div className="space-y-4 border-t pb-4 pt-4 text-muted-foreground">
           <p>{t('secureConnectionWarning')}</p>
           <p>{t('secureConnectionTrust')}</p>
           <a
             href="/api/setup/ca-cert"
             download="youeye-ca.crt"
-            className="inline-flex items-center gap-2 rounded-lg border px-4 py-2 font-medium text-foreground transition-colors hover:bg-muted"
+            className="inline-flex min-h-11 items-center gap-2 rounded-lg border bg-card px-4 font-medium text-foreground transition-colors hover:bg-muted"
           >
-            <Download className="h-4 w-4" />
+            <Download aria-hidden="true" className="h-4 w-4" />
             {t('downloadCert')}
           </a>
           {fingerprint && (
@@ -74,7 +74,7 @@ export default function SetupSecureConnection() {
               </p>
             </div>
           )}
-          <dl className="space-y-2">
+          <dl className="space-y-3">
             {platforms.map(platform => (
               <div key={platform.id}>
                 <dt className="font-medium text-foreground">{platform.name}</dt>
@@ -84,9 +84,9 @@ export default function SetupSecureConnection() {
           </dl>
           <a
             href={httpsUrl}
-            className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 font-medium text-primary-foreground transition-colors hover:bg-primary/90"
+            className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-primary px-4 font-medium text-primary-foreground transition-colors hover:bg-primary/90"
           >
-            <Lock className="h-4 w-4" />
+            <Lock aria-hidden="true" className="h-4 w-4" />
             {t('secureConnectionOpen')}
           </a>
         </div>

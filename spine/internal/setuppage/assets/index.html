@@ -10,18 +10,45 @@
 <script src="/_preparing/preparing.js" defer></script>
 </head>
 <body>
-<main class="card" aria-live="polite">
-  <img class="logo" src="/_preparing/logo.svg" alt="" width="72" height="72">
+<main class="page" aria-live="polite">
+  <!-- The YouEye symbol from the logo kit (final/symbol: the open eye, its happy squint and its closed lid), drawn
+       inline so the pupil can watch the bar fill, as in the kit's "Loading bar" motion. Colours and geometry are
+       the kit's; only the pupil moves, inside the window. -->
+  <svg class="eye" id="eye" viewBox="0 0 256 256" width="128" height="128" aria-hidden="true" focusable="false">
+    <defs><clipPath id="window"><rect x="60" y="60" width="136" height="136" rx="24"/></clipPath></defs>
+    <rect x="28" y="28" width="200" height="200" rx="52" fill="#13B38A"/>
+    <g class="open">
+      <rect x="60" y="60" width="136" height="136" rx="24" fill="#FFFFFF"/>
+      <g clip-path="url(#window)">
+        <g class="look" id="look">
+          <g class="think">
+            <circle cx="128" cy="128" r="40" fill="#1B1B2F"/>
+            <circle cx="142" cy="114" r="11" fill="#FFFFFF"/>
+          </g>
+        </g>
+      </g>
+    </g>
+    <g class="happy">
+      <rect x="60" y="60" width="136" height="136" rx="24" fill="#FFFFFF"/>
+      <path d="M94 141.6 A34 34 0 0 1 162 141.6" fill="none" stroke="#1B1B2F" stroke-width="16.3" stroke-linecap="round"/>
+    </g>
+    <line class="closed" x1="82" y1="128" x2="174" y2="128" stroke="#1B1B2F" stroke-width="10" stroke-linecap="round"/>
+  </svg>
+
   <h1 id="title">Preparing YouEye</h1>
-  <p class="lead" id="lead">Your box is installing its services. This page moves on to setup by itself when it's ready.</p>
+  <p class="lead" id="lead">This usually takes 3 to 15 minutes. Setup opens here by itself.</p>
+
   <div class="bar" role="progressbar" aria-labelledby="stage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="bar"><span id="fill"></span></div>
-  <p class="stage"><span id="stage">Starting</span> <span class="percent" id="percent"></span></p>
+  <p class="stage"><span id="stage">Starting</span><span class="percent" id="percent"></span></p>
+
   <div class="notice hidden" id="notice" role="status"></div>
   <button type="button" class="hidden" id="retry">Try again</button>
-  <p class="hint" id="hint">The first start downloads the platform from the internet. It usually takes 3 to 15 minutes, depending on your connection.</p>
-  <p class="addresses hidden" id="addresses"></p>
-  <p class="fingerprint hidden" id="fingerprint"></p>
-  <details id="log"><summary>Details</summary><pre id="logtext">No details yet.</pre></details>
+
+  <footer class="more">
+    <p class="addresses hidden" id="addresses"></p>
+    <p class="fingerprint hidden" id="fingerprint"></p>
+    <details id="log"><summary>Details</summary><pre id="logtext">No details yet.</pre></details>
+  </footer>
 </main>
 <noscript><p class="noscript">This page needs JavaScript to follow the progress. Reload it in a few minutes to reach setup.</p></noscript>
 </body>

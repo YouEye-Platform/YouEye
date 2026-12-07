@@ -426,6 +426,40 @@
     "readDocs": "Read the documentation",
     "readDocsDesc": "Learn how to get the most out of your server"
   },
+  "firstRun": {
+    "setupSteps": "Setup steps",
+    "personalSteps": "Getting started",
+    "stepOf": "Step {current} of {total}",
+    "stepDone": "done",
+    "allStepsDone": "All steps done",
+    "loading": "Loading…",
+    "copyCommands": "Copy commands",
+    "steps": {
+      "account": "Owner account",
+      "language": "Language",
+      "start": "Start",
+      "address": "Address",
+      "title": "Title",
+      "review": "Review",
+      "setUp": "Set up",
+      "connect": "Connect",
+      "restore": "Restore",
+      "welcome": "Welcome",
+      "picture": "Profile icon",
+      "timeline": "Timeline",
+      "confirm": "Finish"
+    },
+    "reviewTitle": "Ready to set up {name}?",
+    "reviewAction": "Set up {name}",
+    "start": {
+      "title": "Welcome to YouEye",
+      "lead": "Let's make this server yours. It takes about five minutes.",
+      "action": "Set up YouEye",
+      "restoreQuestion": "Moving from another YouEye?",
+      "restoreLink": "Restore from a backup"
+    },
+    "showDetails": "Show details"
+  },
   "login": {
     "title": "Sign In",
     "controlPanel": "Control Panel",
@@ -2715,7 +2749,7 @@
   "aiNavigation": {
     "models": "Models",
     "providers": "Providers",
-    "instances": "Instances/API",
+    "instances": "Instances and keys",
     "groups": "Model groups",
     "routing": "Search and vision",
     "dashboard": "Overview",
@@ -3458,6 +3492,25 @@
       "tryAgain": "Try again",
       "manageNamed": "Manage {name}"
     }
+  },
+  "shell": {
+    "navLabel": "Main",
+    "home": "Home",
+    "apps": "Apps",
+    "timeline": "Timeline",
+    "you": "You",
+    "youWithUnread": "You, {count, plural, one {# unread notification} other {# unread notifications}}",
+    "close": "Close",
+    "admin": "Administrator",
+    "notifications": "Notifications",
+    "settings": "Settings",
+    "theme": "Theme",
+    "themeLight": "Light",
+    "themeDark": "Dark",
+    "themeSystem": "System",
+    "signOut": "Sign out",
+    "appList": "App list",
+    "appListUnavailable": "The app list can't be reached right now."
   },
   "dnsCheck": {
     "checking": "Checking your network's DNS…",

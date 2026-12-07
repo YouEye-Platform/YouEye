@@ -21,7 +21,11 @@ test('who() and addr() name a person and a client by a stable salted hash, never
   assert.match(addr('fd00::5'), /^private:/);
   assert.equal(addr('127.0.0.1'), 'loopback');
   assert.equal(addr(undefined), 'an unknown address');
-  assert.doesNotMatch(addr('192.168.1.23') + who('anna.miller'), /192|168|anna/);
+  // The hashes are random-salted hex, so digits such as "192" may turn up in them by chance: the test looks for the
+  // clear values themselves (an address with its dots, a name), which hex never holds.
+  const line = `${addr('192.168.1.23')} ${who('anna.miller')}`;
+  assert.match(line, /^private:[0-9a-f]{8} user:[0-9a-f]{8}$/);
+  assert.doesNotMatch(line, /192\.168|anna|miller/i);
 });
 
 test('errors and bodies are cut to a message and a code', () => {

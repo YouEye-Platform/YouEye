@@ -243,3 +243,55 @@ func TestApplianceWizardReleasePolicyOffersChannelsAndCustomRepository(t *testin
 		t.Fatal("releases API URL accepted as a repository")
 	}
 }
+
+// A drive with YouEye on it is erased like any other: no step offers to keep
+// it, and the review and the confirmation say plainly that it goes.
+func TestApplianceWizardErasesADriveWithYouEye(t *testing.T) {
+	bundle := writeTestApplianceBundle(t)
+	cfg := installConfig{}
+	bundle.apply(&cfg)
+	wizard := newApplianceWizardModel(cfg, &applianceExecutionRunner{})
+	wizard.answerPath = filepath.Join(t.TempDir(), "answer.json")
+	loaded, ok := wizard.Init()().(applianceWizardLoadedMsg)
+	if !ok || loaded.err != nil {
+		t.Fatalf("load = %v %v", ok, loaded.err)
+	}
+	loaded.installed = map[string]installedApplianceIdentity{loaded.disks[0].Path: {ImageVersion: "0.6.1", ReleaseVersion: "0.6.13"}}
+	wizard, _ = wizard.Update(loaded)
+	wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if wizard.stage != applianceWizardNetwork {
+		t.Fatalf("after the drive: stage = %v, want network: %s", wizard.stage, wizard.inputErr)
+	}
+	for range 4 {
+		wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	}
+	if wizard.stage != applianceWizardReview {
+		t.Fatalf("stage = %v, want review: %s", wizard.stage, wizard.inputErr)
+	}
+	if view := wizard.View(); !strings.Contains(view, "Step 6 of 6") || !strings.Contains(view, "This drive has YouEye on it.") || strings.Contains(view, "reserve") {
+		t.Fatalf("review = %s", view)
+	}
+	wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	view := wizard.View()
+	for _, want := range []string{"Erase this drive?", "This drive has YouEye on it. Installing erases it, with", "Yes, erase and install", "No, go back"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("confirmation lacks %q: %s", want, view)
+		}
+	}
+	wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyDown})
+	wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !wizard.done {
+		t.Fatalf("wizard did not finish: %s", wizard.inputErr)
+	}
+	raw, err := os.ReadFile(wizard.answerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer, err := parseApplianceAnswer(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if answer.Operation != "erase-install" || !answer.EraseConfirmed {
+		t.Fatalf("answer = %s %v, want a confirmed erase", answer.Operation, answer.EraseConfirmed)
+	}
+}

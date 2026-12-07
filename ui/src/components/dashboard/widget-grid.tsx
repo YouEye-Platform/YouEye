@@ -11,7 +11,7 @@
 
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { Paintbrush, Plus, RotateCcw, Check, Settings2, User, Clock, List, Package, Type, Bookmark } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { WidgetContainer, type WidgetPosition } from "./widget-container";
@@ -24,6 +24,8 @@ import { BackgroundSettingsDialog } from "@/components/backgrounds/background-se
 import { WIDGET_REGISTRY, WIDGET_CATALOG, getWidgetMeta } from "@/components/widgets";
 import { WidgetSettingsDialog } from "./widget-settings-dialog";
 import { AddWidgetDialog } from "./add-widget-dialog";
+import { PhoneHome } from "./phone-home";
+import type { PhoneHomeLayout } from "@/lib/phone-home";
 import type { AppWidgetDef } from "./widget-types";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
@@ -45,7 +47,13 @@ interface WidgetGridProps {
   widgets: WidgetData[];
   username: string;
   initialBackground?: BackgroundConfig;
+  /** The phone's own home layout (null until the phone is arranged). */
+  initialPhoneHome?: PhoneHomeLayout | null;
 }
+
+/** A key that names a widget on the phone's home and survives the widgets being saved again (their ids
+ *  do not: saving replaces every row). */
+const newHomeKey = () => Math.random().toString(36).slice(2, 12);
 
 /** Icon to show in the add-widget menu thumbnail for each built-in widget type */
 const WIDGET_PREVIEW_ICONS: Record<string, LucideIcon> = {
@@ -92,7 +100,21 @@ function clampWidgetSize(w: WidgetData, width: number, height: number): Size {
   return { width: cw, height: ch };
 }
 
-export function WidgetGrid({ widgets, username, initialBackground }: WidgetGridProps) {
+function usePhoneLayout() {
+  const [phone, setPhone] = useState(false);
+  useEffect(() => {
+    const query = window.matchMedia("(max-width: 640px)");
+    const update = () => setPhone(query.matches);
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  return phone;
+}
+
+export function WidgetGrid({ widgets, username, initialBackground, initialPhoneHome = null }: WidgetGridProps) {
+  const phone = usePhoneLayout();
+  const shell = useTranslations("shell");
   const containerRef = useRef<HTMLDivElement>(null);
   const [containerSize, setContainerSize] = useState({ width: 0, height: 0 });
   const [isEditMode, setIsEditMode] = useState(false);
@@ -106,9 +128,10 @@ export function WidgetGrid({ widgets, username, initialBackground }: WidgetGridP
   const [appWidgets, setAppWidgets] = useState<AppWidgetDef[]>([]);
   const t = useTranslations('widgetGrid');
 
-  // Fetch app-provided widgets from the single surfaces source when entering edit mode.
+  // Fetch app-provided widgets from the single surfaces source when entering edit mode (or, on the
+  // phone, when opening Add).
   useEffect(() => {
-    if (!isEditMode) return;
+    if (!isEditMode && !showAddMenu) return;
     fetch("/api/v1/apps/surfaces")
       .then((r) => r.json())
       .then((data) => {
@@ -135,15 +158,17 @@ export function WidgetGrid({ widgets, username, initialBackground }: WidgetGridP
         setAppWidgets(widgetsFromSurfaces);
       })
       .catch(() => setAppWidgets([]));
-  }, [isEditMode]);
+  }, [isEditMode, showAddMenu]);
 
-  // Local widget state (editable)
+  // Local widget state (editable). Every widget gets a home key once (see newHomeKey).
+  const missingHomeKey = useRef(widgets.some((w) => typeof w.settings?.homeKey !== "string"));
   const [localWidgets, setLocalWidgets] = useState<WidgetData[]>(() =>
     widgets.map((w) => {
+      const settings = typeof w.settings?.homeKey === "string" ? w.settings : { ...w.settings, homeKey: w.id };
       if (w.widgetType === "greeting") {
-        return { ...w, settings: { ...w.settings, name: username } };
+        return { ...w, settings: { ...settings, name: username } };
       }
-      return w;
+      return { ...w, settings };
     })
   );
 
@@ -164,7 +189,7 @@ export function WidgetGrid({ widgets, username, initialBackground }: WidgetGridP
 
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [phone]);
 
   // Auto-save widgets after changes (debounced)
   const saveWidgets = useCallback((widgetData: WidgetData[]) => {
@@ -193,6 +218,13 @@ export function WidgetGrid({ widgets, username, initialBackground }: WidgetGridP
       }
     }, 800);
   }, []);
+
+  useEffect(() => {
+    if (missingHomeKey.current && localWidgets.length) {
+      missingHomeKey.current = false;
+      saveWidgets(localWidgets);
+    }
+  }, [localWidgets, saveWidgets]);
 
   // Auto-save background after changes
   const saveBgConfig = useCallback((config: BackgroundConfig) => {
@@ -256,16 +288,17 @@ export function WidgetGrid({ widgets, username, initialBackground }: WidgetGridP
       const defaultH = appWidgetDef?.default_size?.height
         ?? (meta?.defaultSize.height ?? 12);
       const settings: Record<string, unknown> = widgetType === "greeting"
-        ? { name: username }
+        ? { name: username, homeKey: newHomeKey() }
         : widgetType === "app-widget" && appWidgetDef
           ? {
+              homeKey: newHomeKey(),
               appId: appWidgetDef.app_id,
               widgetId: appWidgetDef.widget_id,
               // Persist the app's declared bounds so resize can clamp later.
               ...(appWidgetDef.min_size ? { _minSize: appWidgetDef.min_size } : {}),
               ...(appWidgetDef.max_size ? { _maxSize: appWidgetDef.max_size } : {}),
             }
-          : {};
+          : { homeKey: newHomeKey() };
       const newWidget: WidgetData = {
         id: `temp-${Date.now()}`,
         widgetType,
@@ -293,7 +326,7 @@ export function WidgetGrid({ widgets, username, initialBackground }: WidgetGridP
     const resetWidgets: WidgetData[] = DEFAULT_WIDGETS.map((w, i) => ({
       ...w,
       id: `reset-${Date.now()}-${i}`,
-      settings: w.widgetType === "greeting" ? { ...w.settings, name: username } : w.settings,
+      settings: w.widgetType === "greeting" ? { ...w.settings, name: username, homeKey: newHomeKey() } : { ...w.settings, homeKey: newHomeKey() },
     }));
     setLocalWidgets(resetWidgets);
     saveWidgets(resetWidgets);
@@ -321,6 +354,58 @@ export function WidgetGrid({ widgets, username, initialBackground }: WidgetGridP
 
   // Available widgets for add menu
   const availableWidgets = Object.keys(WIDGET_REGISTRY);
+
+  const editButton = (
+    <Button
+      variant="outline"
+      size="icon"
+      aria-label={shell('editHome')}
+      title={shell('editHome')}
+      className="size-11 rounded-lg border-border bg-card/90 shadow-sm backdrop-blur-xl hover:bg-card sm:size-9"
+      onClick={() => setIsEditMode(true)}
+    >
+      <Paintbrush className="h-4 w-4" />
+    </Button>
+  );
+
+  const dialogs = (
+    <>
+      <BackgroundSettingsDialog open={showBgSettings} onOpenChange={setShowBgSettings} config={bgConfig} onConfigChange={saveBgConfig} />
+      {settingsWidgetData && (
+        <WidgetSettingsDialog
+          open={!!settingsWidget}
+          onOpenChange={(open) => { if (!open) setSettingsWidget(null); }}
+          widgetType={settingsWidgetData.widgetType}
+          currentSettings={settingsWidgetData.settings}
+          onSave={handleSettingsChange}
+        />
+      )}
+      <AddWidgetDialog
+        open={showAddMenu}
+        onClose={() => setShowAddMenu(false)}
+        builtInWidgets={WIDGET_CATALOG.filter((w) => w.category === "built-in")}
+        appWidgets={appWidgets}
+        onAddBuiltIn={(widgetType) => handleAddWidget(widgetType)}
+        onAddAppWidget={(aw) => handleAddWidget("app-widget", aw)}
+      />
+    </>
+  );
+
+  if (phone) {
+    return (
+      <div className="relative min-h-full w-full" ref={containerRef}>
+        <div className="fixed inset-0 -z-0" aria-hidden="true"><HomepageBackground config={bgConfig} /></div>
+        <PhoneHome
+          widgets={localWidgets}
+          initialLayout={initialPhoneHome}
+          onOpenAddWidget={() => setShowAddMenu(true)}
+          onOpenBackground={() => setShowBgSettings(true)}
+          onOpenSettings={setSettingsWidget}
+        />
+        {dialogs}
+      </div>
+    );
+  }
 
   return (
     <div className="relative w-full h-full" ref={containerRef}>
@@ -415,15 +500,7 @@ export function WidgetGrid({ widgets, username, initialBackground }: WidgetGridP
             </Button>
           </div>
         ) : (
-          <Button
-            variant="secondary"
-            size="icon"
-            className="h-9 w-9 rounded-full bg-card/80 backdrop-blur-xl border border-border/50 shadow-lg hover:bg-card"
-            onClick={() => setIsEditMode(true)}
-            title={t('editLayout')}
-          >
-            <Paintbrush className="h-4 w-4" />
-          </Button>
+          editButton
         )}
       </div>
 

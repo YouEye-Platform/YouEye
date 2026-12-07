@@ -2,8 +2,9 @@
 
 import { useState, useRef, useEffect } from 'react';
 import { useTranslations as useInterfaceTranslations } from "next-intl";
-import { ArrowLeft, Loader2, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, ChevronDown, Loader2, ShieldCheck } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { FirstRunActions, FirstRunHeader } from '@/components/first-run/first-run';
 import { bindVerifiedSetupChannel, requestVerifiedSetupChallenge } from '@/lib/youeye-names/verified-setup-channel';
 import type { VerifiedSetupChallenge } from '@/lib/youeye-names/verified-setup-contract';
 import { runNamesEnrollment } from '@/lib/youeye-names/popup';
@@ -83,53 +84,48 @@ export default function SetupNamesVerification({
   };
 
   return (
-    <div className="mx-auto w-full max-w-md space-y-6">
-      <div className="text-center">
-        <h1 className="text-2xl font-bold">{translateInterface("mfbb2288ca6b6")}</h1>
-        <p className="mt-2 text-sm text-muted-foreground">
-          {translateInterface("m4029c23fa6cb")}</p>
-      </div>
-      <p className="text-sm text-muted-foreground">
-        {useVerifiedSetup ? verifiedText("explanation") : translateInterface("m9df877e8ce4b")}</p>
+    <div>
+      <FirstRunHeader title={translateInterface("mfbb2288ca6b6")} lead={translateInterface("m4029c23fa6cb")} />
+      <div className="first-run-body">
+        <p className="text-muted-foreground">
+          {useVerifiedSetup ? verifiedText("explanation") : translateInterface("m9df877e8ce4b")}</p>
 
-      <div className="rounded-xl border bg-card p-4">
-        <div className="flex items-center gap-2">
-          <span className="h-2 w-2 rounded-full bg-blue-500" />
-          <span className="text-sm font-medium">{translateInterface("m4377586214cd")}</span>
+        <div className="first-run-box p-4">
+          <p className="text-sm font-medium text-muted-foreground">{translateInterface("m4377586214cd")}</p>
+          <p className="mt-2 truncate font-mono text-[15px] font-medium" title={fqdn}>{fqdn}</p>
+          <p className="first-run-hint mt-2">
+            {translateInterface("m3460df24b0cd")}</p>
         </div>
-        <p className="mt-3 truncate font-mono text-sm" title={fqdn}>{fqdn}</p>
-        <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
-          {translateInterface("m3460df24b0cd")}</p>
+
+        {challenge && useVerifiedSetup && <div className="space-y-3">
+          <p role="status" className="first-run-status">{verifiedText(channelState)}</p>
+          {!standalone && channelState!=="expired" && <iframe ref={frame} src={challenge.embeddedEnrollmentUrl} title={verifiedText("frameTitle")} referrerPolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" className="min-h-80 w-full rounded-lg border bg-background" />}
+          {channelState!=="expired" && <div className="space-y-2">
+            <Button type="button" variant="outline" className="min-h-11 w-full" onClick={()=>{if(channel.current?.openStandalone()){setStandalone(true);setChannelState("challenge");}else setChannelState("blocked");}}>{verifiedText("openPage")}</Button>
+            <details className="first-run-disclosure text-sm">
+              <summary>{verifiedText("manualFallback")}<ChevronDown aria-hidden="true" className="text-muted-foreground" /></summary>
+              <div className="space-y-3 pb-1">
+                <p className="text-muted-foreground">{verifiedText("pasteHelp")}</p>
+                <a href={challenge.enrollmentUrl} target="_blank" rel="noreferrer" className="first-run-link">{verifiedText("openPage")}</a>
+                <label className="block space-y-2"><span className="font-medium">{verifiedText("verificationCode")}</span><textarea value={pasted} onChange={event=>setPasted(event.target.value)} autoComplete="off" spellCheck={false} maxLength={8192} className="min-h-24 w-full rounded-md border bg-background p-3 font-mono text-sm" /></label>
+                <Button type="button" variant="outline" onClick={()=>{if(!channel.current?.acceptPasted(pasted))setError(verifiedText("invalidCode"));}} disabled={!pasted.trim()}>{verifiedText("useCode")}</Button>
+              </div>
+            </details>
+          </div>}
+        </div>}
+
+        {claiming && <p role="status" className="first-run-status"><Loader2 aria-hidden="true" className="h-4 w-4 animate-spin motion-reduce:animate-none" />{setupText("namesStarting")}</p>}
+        {(error || claimError) && <p role="alert" className="first-run-note" data-tone="danger">{error || claimError}</p>}
       </div>
 
-      {challenge && useVerifiedSetup && <div className="space-y-3">
-        <p role="status" className="text-sm text-muted-foreground">{verifiedText(channelState)}</p>
-        {!standalone && channelState!=="expired" && <iframe ref={frame} src={challenge.embeddedEnrollmentUrl} title={verifiedText("frameTitle")} referrerPolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" className="min-h-80 w-full rounded-lg border bg-background" />}
-        {channelState!=="expired" && <div className="space-y-3">
-          <Button type="button" variant="outline" className="min-h-11 w-full" onClick={()=>{if(channel.current?.openStandalone()){setStandalone(true);setChannelState("challenge");}else setChannelState("blocked");}}>{verifiedText("openPage")}</Button>
-          <details className="text-sm">
-            <summary className="cursor-pointer py-2">{verifiedText("manualFallback")}</summary>
-            <div className="space-y-3 pt-2">
-              <p className="text-muted-foreground">{verifiedText("pasteHelp")}</p>
-              <a href={challenge.enrollmentUrl} target="_blank" rel="noreferrer" className="inline-block min-h-11 py-3 underline">{verifiedText("openPage")}</a>
-              <label className="block space-y-2"><span>{verifiedText("verificationCode")}</span><textarea value={pasted} onChange={event=>setPasted(event.target.value)} autoComplete="off" spellCheck={false} maxLength={8192} className="min-h-24 w-full rounded-md border bg-background p-2 font-mono text-sm" /></label>
-              <Button type="button" onClick={()=>{if(!channel.current?.acceptPasted(pasted))setError(verifiedText("invalidCode"));}} disabled={!pasted.trim()}>{verifiedText("useCode")}</Button>
-            </div>
-          </details>
-        </div>}
-      </div>}
-
-      {claiming && <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 aria-hidden="true" className="h-4 w-4 animate-spin motion-reduce:animate-none" />{setupText("namesStarting")}</p>}
-      {(error || claimError) && <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">{error || claimError}</p>}
-
-      <div className="flex items-center justify-between">
-        <Button variant="ghost" onClick={()=>{verification.current?.abort();channel.current?.dispose();onBack();}} className="gap-2">
+      <FirstRunActions>
+        <Button variant="ghost" onClick={()=>{verification.current?.abort();channel.current?.dispose();onBack();}} className="first-run-back gap-2">
           <ArrowLeft className="h-4 w-4" /> {" "}{translateInterface("m76900f1bfd16")}</Button>
-        <Button onClick={() => void verify()} disabled={loading || claiming} className="gap-2">
-          {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
+        <Button onClick={() => void verify()} disabled={loading || claiming} className="first-run-primary gap-2">
+          {loading ? <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : <ShieldCheck className="h-4 w-4" />}
           {loading ? translateInterface("m2b69f6c546fd") : challenge ? verifiedText("retry") : translateInterface("m637845e0d3dc")}
         </Button>
-      </div>
+      </FirstRunActions>
     </div>
   );
 }

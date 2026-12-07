@@ -56,6 +56,8 @@ function browser() {
         react,'@/lib/use-latest-ref':latestRef,'react/jsx-runtime':{jsx,jsxs:jsx,Fragment:'fragment'},
         'next-intl':{useLocale:()=> 'en',useTranslations:()=> (key:string)=>key},
         'lucide-react':new Proxy({},{get:(_,key)=>String(key)}),
+        // The shared first-run frame, header and action bar render as plain elements here, like the icons.
+        '@/components/first-run/first-run':new Proxy({},{get:(_,key)=>String(key)}),
         '@/components/ui/button':{Button:'button'},'@/components/ui/input':{Input:'input'},'@/components/ui/label':{Label:'label'},
         '@/lib/browser-random':{randomBrowserUUID},...additions,
       };

@@ -33,10 +33,13 @@ import {
 
 export function NotificationBell({
   embedded = false,
+  inSheet = false,
   mode,
   onUnreadCountChange,
 }: {
   embedded?: boolean;
+  /** Inside the phone's You sheet: the sheet names the section and scrolls, so no title and no inner scroll. */
+  inSheet?: boolean;
   mode?: "light" | "dark";
   onUnreadCountChange?: (count: number) => void;
 }) {
@@ -155,15 +158,26 @@ export function NotificationBell({
   const content = (
     <div className={`flex flex-col ${embedded ? "w-full" : ""}`}>
       {/* Header */}
-      <div className="flex items-center justify-between border-b px-[18px] py-3.5">
-        <h2 className="text-[15px] font-semibold">{t("title")}</h2>
-        {unreadCount > 0 && (
-          <button onClick={markAllRead} className="flex items-center gap-1 text-[12.5px] text-muted-foreground transition-colors hover:text-foreground">
-            <Check className="h-3 w-3" />
-            {t("markAllRead")}
-          </button>
-        )}
-      </div>
+      {inSheet ? (
+        unreadCount > 0 && (
+          <div className="flex justify-end border-b px-2">
+            <button onClick={markAllRead} className="flex min-h-11 items-center gap-1.5 rounded-md px-2 text-[13px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">
+              <Check className="h-3.5 w-3.5" />
+              {t("markAllRead")}
+            </button>
+          </div>
+        )
+      ) : (
+        <div className="flex items-center justify-between border-b px-[18px] py-3.5">
+          <h2 className="text-[15px] font-semibold">{t("title")}</h2>
+          {unreadCount > 0 && (
+            <button onClick={markAllRead} className="flex items-center gap-1 text-[12.5px] text-muted-foreground transition-colors hover:text-foreground">
+              <Check className="h-3 w-3" />
+              {t("markAllRead")}
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Feed */}
       {!loaded ? (
@@ -179,21 +193,23 @@ export function NotificationBell({
           ))}
         </div>
       ) : notifications.length === 0 ? (
-        <div className="px-4 py-10 text-center text-sm text-muted-foreground">{t("noNotifications")}</div>
+        <div className={`px-4 text-center text-sm text-muted-foreground ${inSheet ? "py-6" : "py-10"}`}>{t("noNotifications")}</div>
       ) : (
-        <div className={`grid gap-3 overflow-y-auto px-3.5 py-3.5 ${embedded ? "max-h-[440px]" : "max-h-[60vh]"}`}>
-          {notifications.map((notif) => (
+        <div className={`grid gap-3 px-3.5 py-3.5 ${inSheet ? "" : `overflow-y-auto ${embedded ? "max-h-[440px]" : "max-h-[60vh]"}`}`}>
+          {(inSheet ? notifications.slice(0, 3) : notifications).map((notif) => (
             <NotificationItem key={notif.id} notif={notif} appMeta={appMeta} onAction={handleAction} onDismiss={dismiss} mode={mode} />
           ))}
         </div>
       )}
 
       {/* View all */}
-      <div className="border-t px-4 py-2.5">
+      <div className={`border-t ${inSheet ? "" : "px-4 py-2.5"}`}>
         <button
           type="button"
           onClick={() => { go("/notifications"); setOpen(false); }}
-          className="text-xs text-muted-foreground transition-colors hover:text-foreground"
+          className={inSheet
+            ? "flex min-h-11 w-full items-center px-4 text-left text-sm text-foreground transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+            : "text-xs text-muted-foreground transition-colors hover:text-foreground"}
         >
           {t("viewAll")}
         </button>

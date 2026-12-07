@@ -763,3 +763,87 @@ func TestProxmoxChannelAcceptsOnlyACompleteReleasePin(t *testing.T) {
 		}
 	}
 }
+
+func TestProxmoxReviewNoGoBackWithEnterReturnsToSettings(t *testing.T) {
+	opts, err := ParseOptions([]string{"proxmox"}, strings.NewReader(""), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := newProxmoxApplianceModel(opts)
+	updated, _ := model.Update(proxmoxInventoryMsg{Inventory: proxmoxApplianceInventory{
+		ImageStorages: []string{"local-lvm"}, ISOStorages: []string{"local"}, Bridges: []string{"vmbr0"}, NextVMID: 9002,
+	}})
+	model = updated.(proxmoxApplianceModel)
+	model.phase = proxmoxPhaseReview
+	model.eraseChoice = 0
+	updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(proxmoxApplianceModel)
+	if model.phase != proxmoxPhaseAdvanced || model.err != nil || model.config.EraseConfirmed || model.progressCh != nil {
+		t.Fatalf("Enter on No, go back: phase %v, err %v, erase confirmed %v, started %v", model.phase, model.err, model.config.EraseConfirmed, model.progressCh != nil)
+	}
+	if cmd != nil {
+		t.Fatalf("Enter on No, go back started something")
+	}
+	if model.page != model.lastConfigPage() {
+		t.Fatalf("Enter on No, go back went to page %d, want the last settings page %d", model.page, model.lastConfigPage())
+	}
+}
+
+func TestProxmoxProgressNeverMovesBack(t *testing.T) {
+	if got := proxmoxGuestReadyPercent(0); got < 0.94 {
+		t.Fatalf("guest progress 0 = %.2f, before the 94%% of Wait for YouEye setup", got)
+	}
+	if got := proxmoxGuestReadyPercent(100); got >= 1 {
+		t.Fatalf("guest progress 100 = %.2f, not below YouEye is ready", got)
+	}
+	opts, err := ParseOptions([]string{"proxmox"}, strings.NewReader(""), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := newProxmoxApplianceModel(opts)
+	model.phase = proxmoxPhaseProgress
+	ch := make(chan proxmoxApplianceProgress)
+	model.progressCh = ch
+	for _, percent := range []float64{0.90, 0.94, 0.90} {
+		updated, _ := model.Update(proxmoxProgressMsg{Open: true, Progress: proxmoxApplianceProgress{Stage: "Wait for YouEye setup", Percent: percent}})
+		model = updated.(proxmoxApplianceModel)
+	}
+	if model.percent != 0.94 {
+		t.Fatalf("bar at %.2f after 90%%, 94%%, 90%%; want it to stay at 94%%", model.percent)
+	}
+}
+
+func TestProxmoxReinstallTakesTheSameCoreAnswerAsANewVM(t *testing.T) {
+	raw, digest := fixtureCoreRelease(t)
+	files := map[string]string{
+		"forge.example.test/owner/YouEye/releases/download/channel-dev/index.json":                   testChannelIndex("dev", testForgeRepository, testFixtureTag, testFixtureVersion, digest),
+		"forge.example.test/owner/YouEye/releases/download/" + testFixtureTag + "/core-release.json": string(raw),
+	}
+	hosts := newReleaseHosts(t, files, nil)
+	release, err := resolveApplianceRelease(t.Context(), hosts.Client, testForgeRepository, "dev", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := proxmoxApplianceConfig{Operation: "create", RepositoryURL: testForgeRepository, Channel: "dev", Network: applianceAnswerNetwork{Mode: "dhcp"}}
+	created, err := proxmoxApplianceAnswer(config, nil, "YEIDISK9002ABCDEF", strings.Repeat("a", 32), release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.Operation = "reinstall"
+	reinstalled, err := proxmoxApplianceAnswer(config, nil, "YEIDISK9001FEDCBA", strings.Repeat("a", 32), release)
+	if err != nil {
+		t.Fatalf("a reinstall was refused: %v", err)
+	}
+	if reinstalled.CoreRelease == nil || reinstalled.ReleasePolicy.CoreManifestSHA256 != release.coreSHA256 || reinstalled.Operation != "erase-install" || !reinstalled.EraseConfirmed {
+		t.Fatalf("reinstall answer lacks the verified core release: %+v", reinstalled)
+	}
+	if reinstalled.TargetSerial != "YEIDISK9001FEDCBA" {
+		t.Fatalf("reinstall answer targets %q, not the existing VM's drive", reinstalled.TargetSerial)
+	}
+	reinstalled.TargetSerial = created.TargetSerial
+	a, _ := json.Marshal(created)
+	b, _ := json.Marshal(reinstalled)
+	if string(a) != string(b) {
+		t.Fatalf("reinstall and new VM answers differ beyond the drive:\n%s\n%s", a, b)
+	}
+}

@@ -15,7 +15,7 @@ the policy it had, and the dialog does not show the choice then. A policy
 created for an app that is already installed (a recovery path) stays
 owner-only. The creation is audited as `install_baseline` with its mode
 (before 0.6.20: `owner_only_baseline`, owner-only); apps installed before
-0.6.20 keep their owner-only policies (the owner's decision, 2026-11-25). The
+0.6.20 keep their owner-only policies. The
 verified installer becomes the application owner; unattended installs resolve
 the explicit appliance owner. An administrator may change it to all active
 household users, selected users or selected groups. The active application owner is included in every mode.

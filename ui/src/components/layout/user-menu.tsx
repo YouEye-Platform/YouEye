@@ -14,6 +14,7 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 
 
 import { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { useTheme } from "next-themes";
@@ -38,9 +39,11 @@ export function UserMenu({ username, email, isAdmin }: UserMenuProps) {
 
   const router = useRouter();
   const t = useTranslations("nav");
+  const shell = useTranslations("shell");
   const { theme, setTheme } = useTheme();
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const [displayName, setDisplayName] = useState(username);
+  const [open, setOpen] = useState(false);
 
   // Fetch avatar and name from profile.
   useEffect(() => {
@@ -100,9 +103,17 @@ export function UserMenu({ username, email, isAdmin }: UserMenuProps) {
   ];
 
   return (
-    <DropdownMenu>
+    <DropdownMenu open={open} onOpenChange={setOpen}>
+      {/* While the menu is open the page behind stays still, as it does under the Apps and
+          Notifications panels (their frames cover the page): the animated backgrounds take
+          pointer events themselves, so they would otherwise keep following the mouse. In a
+          portal, because the header's backdrop blur would hold a fixed cover inside it. */}
+      {open && createPortal(<div aria-hidden="true" className="fixed inset-0 z-40" style={{ pointerEvents: "auto" }} />, document.body)}
       <DropdownMenuTrigger asChild>
-        <button className="inline-flex items-center justify-center h-9 w-9 rounded-md hover:bg-accent transition-colors outline-none">
+        <button
+          aria-label={shell("you")}
+          className="inline-flex h-9 w-9 items-center justify-center rounded-md outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:bg-accent"
+        >
           <Avatar className="size-7">
             {avatarUrl && <AvatarImage src={avatarUrl} alt={displayName} />}
             <AvatarFallback className="text-xs">{initials}</AvatarFallback>
@@ -111,8 +122,8 @@ export function UserMenu({ username, email, isAdmin }: UserMenuProps) {
       </DropdownMenuTrigger>
       <DropdownMenuContent
         align="end"
-        sideOffset={8}
-        className="w-[340px] rounded-3xl p-0 overflow-hidden border-border/60 bg-popover/80 backdrop-blur-xl"
+        sideOffset={14}
+        className="w-[min(340px,calc(100vw-24px))] overflow-hidden rounded-2xl border-border/60 bg-popover/85 p-0 shadow-xl backdrop-blur-xl"
       >
         {/* Email, centered */}
         <p className="pt-4 pb-3 text-center text-xs text-muted-foreground truncate px-6">{email}</p>

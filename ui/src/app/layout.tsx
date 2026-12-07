@@ -9,7 +9,7 @@ import { getSiteName } from "@/lib/site-config";
 import { BrandingLocaleProvider } from "@youeye/branding/locale";
 
 export const viewport: Viewport = {
-  themeColor: "#8B5CF6",
+  themeColor: "#13B38A",
   width: "device-width",
   initialScale: 1,
 };

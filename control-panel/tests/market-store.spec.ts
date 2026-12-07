@@ -198,7 +198,7 @@ test('the official lane: the setting, else main; a lane this reader does not kno
   assert.deepEqual(officialMarketAddress(), { address: 'https://market.youeye.me/', lane: 'main', from: 'default' });
   assert.deepEqual(officialMarketAddress({ lane: 'dev' }), { address: 'https://market.youeye.me/dev/', lane: 'dev', from: 'setting' });
   assert.deepEqual(officialMarketAddress({ lane: 'main' }), { address: 'https://market.youeye.me/', lane: 'main', from: 'setting' });
-  // An alpha box from before 0.6.20 has no lane in its list: it reads main now (owner, 2026-11-23).
+  // An alpha box from before 0.6.20 has no lane in its list: it reads main.
   writeFileSync(path.join(directory, 'market-sources.json'), JSON.stringify({ active_sources: [{ id: 'official', enabled: true }] }));
   assert.equal((await getConfiguredMarketSources())[0].lane, undefined);
   writeFileSync(path.join(directory, 'market-sources.json'), JSON.stringify({ active_sources: [{ id: 'official', enabled: false, lane: 'test/native' }] }));

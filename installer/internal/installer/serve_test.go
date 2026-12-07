@@ -300,7 +300,7 @@ func TestServeRefusesForeignHostsOriginsAndForms(t *testing.T) {
 	if response.StatusCode != http.StatusOK || !strings.Contains(string(page), "/installer.js") || !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "form-action 'none'") {
 		t.Fatalf("index = %d csp %q", response.StatusCode, csp)
 	}
-	for _, asset := range []string{"/installer.js", "/installer.css", "/youeye-symbol.svg"} {
+	for _, asset := range []string{"/installer.js", "/installer.css", "/youeye-symbol.svg", "/youeye-symbol-happy.svg", "/youeye-symbol-closed.svg", "/youeye-wordmark-light.svg"} {
 		response, err := http.Get(h.base + asset)
 		if err != nil {
 			t.Fatal(err)
@@ -508,5 +508,23 @@ func TestServeRecordsThatThePagePainted(t *testing.T) {
 	}
 	if _, err := os.Stat(ready); err != nil {
 		t.Fatalf("ready file not written: %v", err)
+	}
+}
+
+// The graphical installer no longer takes a choice to keep an existing YouEye.
+func TestServeRefusesToKeepAnExistingYouEye(t *testing.T) {
+	h := newServeHarness(t)
+	choices := map[string]any{"disk": "/dev/vda", "preserve": true, "network": "dhcp", "channel": "stable"}
+	if status, body := h.post("/api/check", choices); status != http.StatusBadRequest {
+		t.Fatalf("check with preserve = %d %v", status, body)
+	}
+	script, err := installerWebFiles.ReadFile("web/installer.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{"preserve", "Preserve", "'operation'"} {
+		if strings.Contains(string(script), gone) {
+			t.Fatalf("installer.js still mentions %q", gone)
+		}
 	}
 }

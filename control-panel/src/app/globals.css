@@ -53,8 +53,8 @@
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: ui-sans-serif, system-ui, sans-serif;
-  --font-mono: ui-monospace, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --font-sans: "Settings Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Settings Plex Mono", ui-monospace, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -95,71 +95,71 @@
 
 :root {
   --radius: 0.5rem;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: #2563eb;
+  --background: #ffffff;
+  --foreground: #242a30;
+  --card: #ffffff;
+  --card-foreground: #242a30;
+  --popover: #ffffff;
+  --popover-foreground: #242a30;
+  --primary: #2c617f;
   --primary-foreground: #ffffff;
-  --secondary: oklch(0.97 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
-  --accent-foreground: oklch(0.205 0 0);
+  --secondary: #f1f4f5;
+  --secondary-foreground: #242a30;
+  --muted: #f1f4f5;
+  --muted-foreground: #5e6b75;
+  --accent: #eef3f6;
+  --accent-foreground: #1d3f53;
   --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-  --ring: #2563eb;
+  --border: #dce2e6;
+  --input: #dce2e6;
+  --ring: #2c617f;
   --chart-1: oklch(0.646 0.222 41.116);
   --chart-2: oklch(0.6 0.118 184.704);
   --chart-3: oklch(0.398 0.07 227.392);
   --chart-4: oklch(0.828 0.189 84.429);
   --chart-5: oklch(0.769 0.188 70.08);
-  --sidebar: oklch(0.985 0 0);
-  --sidebar-foreground: oklch(0.145 0 0);
-  --sidebar-primary: #2563eb;
+  --sidebar: #f7f9fa;
+  --sidebar-foreground: #242a30;
+  --sidebar-primary: #2c617f;
   --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: oklch(0.97 0 0);
-  --sidebar-accent-foreground: oklch(0.205 0 0);
-  --sidebar-border: oklch(0.922 0 0);
-  --sidebar-ring: #2563eb;
+  --sidebar-accent: #eef3f6;
+  --sidebar-accent-foreground: #1d3f53;
+  --sidebar-border: #dce2e6;
+  --sidebar-ring: #2c617f;
 }
 
 .dark {
-  --background: oklch(0.145 0 0);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.205 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.205 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: #3b82f6;
-  --primary-foreground: #ffffff;
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
-  --accent-foreground: oklch(0.985 0 0);
+  --background: #11171b;
+  --foreground: #e9eff2;
+  --card: #191f24;
+  --card-foreground: #e9eff2;
+  --popover: #191f24;
+  --popover-foreground: #e9eff2;
+  --primary: #a8d3eb;
+  --primary-foreground: #163043;
+  --secondary: #252d33;
+  --secondary-foreground: #e9eff2;
+  --muted: #252d33;
+  --muted-foreground: #afbbc4;
+  --accent: #22313a;
+  --accent-foreground: #e9eff2;
   --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: #3b82f6;
+  --border: #3a454e;
+  --input: #3a454e;
+  --ring: #a8d3eb;
   --chart-1: oklch(0.488 0.243 264.376);
   --chart-2: oklch(0.696 0.17 162.48);
   --chart-3: oklch(0.769 0.188 70.08);
   --chart-4: oklch(0.627 0.265 303.9);
   --chart-5: oklch(0.645 0.246 16.439);
-  --sidebar: oklch(0.205 0 0);
-  --sidebar-foreground: oklch(0.985 0 0);
-  --sidebar-primary: #3b82f6;
-  --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: oklch(0.269 0 0);
-  --sidebar-accent-foreground: oklch(0.985 0 0);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: #3b82f6;
+  --sidebar: #191f24;
+  --sidebar-foreground: #e9eff2;
+  --sidebar-primary: #a8d3eb;
+  --sidebar-primary-foreground: #163043;
+  --sidebar-accent: #22313a;
+  --sidebar-accent-foreground: #e9eff2;
+  --sidebar-border: #3a454e;
+  --sidebar-ring: #a8d3eb;
 }
 
 /* Fix tw-animate-css flash: apply start-state before animation runs */
@@ -304,6 +304,43 @@
   display: none;
 }
 
+/* The platform's phone shell (bottom bar and its sheets): YouEye's own type and colours, the same in
+   Settings, the Market, every native app and on the dashboard. */
+.ye-shell {
+  --background: #ffffff;
+  --foreground: #242a30;
+  --card: #ffffff;
+  --card-foreground: #242a30;
+  --popover: #ffffff;
+  --popover-foreground: #242a30;
+  --primary: #2c617f;
+  --primary-foreground: #ffffff;
+  --muted: #f1f4f5;
+  --muted-foreground: #5e6b75;
+  --accent: #eef3f6;
+  --accent-foreground: #1d3f53;
+  --border: #dce2e6;
+  --ring: #2c617f;
+  font-family: "Settings Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  color: var(--foreground);
+}
+.dark .ye-shell {
+  --background: #11171b;
+  --foreground: #e9eff2;
+  --card: #191f24;
+  --card-foreground: #e9eff2;
+  --popover: #191f24;
+  --popover-foreground: #e9eff2;
+  --primary: #a8d3eb;
+  --primary-foreground: #163043;
+  --muted: #252d33;
+  --muted-foreground: #afbbc4;
+  --accent: #22313a;
+  --accent-foreground: #e9eff2;
+  --border: #3a454e;
+  --ring: #a8d3eb;
+}
+
 @media (max-width: 640px), (display-mode: standalone) {
   .ye-mobile-shell-desktop,
   .ye-mobile-top-center,
@@ -318,8 +355,8 @@
   /* Room for the bottom bar at the end of the page, not at the top (where a spacer used to leave a gap under the
      header and the page's end stayed under the bar). */
   body:has(.ye-mobile-shell-only) {
-    padding-bottom: calc(64px + env(safe-area-inset-bottom));
-    scroll-padding-bottom: calc(72px + env(safe-area-inset-bottom));
+    padding-bottom: calc(90px + env(safe-area-inset-bottom));
+    scroll-padding-bottom: calc(98px + env(safe-area-inset-bottom));
   }
 
   .ye-mobile-top-header {
@@ -327,52 +364,297 @@
   }
 }
 
+/* First run (claim, setup, setup-complete and each person's onboarding): one journey in the Settings look. Plex from /onboarding-fonts/ (served before setup, unlike /settings/fonts/), ink-blue primary, neutral
+   greys, 8 px radius, borders over shadows, 2 px focus rings, 44 px targets and safe areas. Phone first: on a
+   narrow screen the card is the page and the actions stay reachable at the bottom. */
+@font-face { font-family: "Onboarding Plex Sans"; src: url("/onboarding-fonts/IBMPlexSans-Regular.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; }
+@font-face { font-family: "Onboarding Plex Sans"; src: url("/onboarding-fonts/IBMPlexSans-SemiBold.woff2") format("woff2"); font-weight: 600 900; font-style: normal; font-display: swap; }
+@font-face { font-family: "Onboarding Plex Mono"; src: url("/onboarding-fonts/IBMPlexMono-Regular.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; }
+.onboarding-shell {
+  --background: #fff;
+  --foreground: #242a30;
+  --card: #fff;
+  --card-foreground: #242a30;
+  --popover: #fff;
+  --popover-foreground: #242a30;
+  --primary: #2c617f;
+  --primary-foreground: #fff;
+  --secondary: #f1f4f5;
+  --secondary-foreground: #242a30;
+  --muted: #f1f4f5;
+  --muted-foreground: #5e6b75;
+  --accent: #f1f4f5;
+  --accent-foreground: #242a30;
+  --border: #dce2e6;
+  --input: #c9d2d8;
+  --ring: #2c617f;
+  --radius: 0.5rem;
+  --first-run-page: #fff;
+  --first-run-surface: #fff;
+  /* YouEye's mint (the logo kit's #13B38A) for the step marks, selection and icon chips; text-safe on white: #0b7a5e. */
+  --first-run-brand: #0b7a5e;
+  --first-run-brand-bright: #13b38a;
+  --first-run-brand-soft: #e4f5ee;
+  --first-run-on-brand: #ffffff;
+  --first-run-wash: radial-gradient(1100px 520px at 12% -8%, #d9f2e8 0%, transparent 62%), radial-gradient(900px 480px at 100% 0%, #e3eefb 0%, transparent 58%);
+  --first-run-success: #1d6b40;
+  --first-run-success-bg: #ebf6ef;
+  --first-run-success-border: #b9dfc8;
+  --first-run-warning: #7a4b00;
+  --first-run-warning-bg: #fdf5e6;
+  --first-run-warning-border: #f0d9a8;
+  --first-run-danger: #a12a2a;
+  --first-run-danger-bg: #fdeeee;
+  --first-run-danger-border: #f2c4c4;
+  color: var(--foreground);
+  font-size: 15px;
+  line-height: 1.55;
+}
+.dark .onboarding-shell {
+  --background: #11171b;
+  --foreground: #e9eff2;
+  --card: #191f24;
+  --card-foreground: #e9eff2;
+  --popover: #191f24;
+  --popover-foreground: #e9eff2;
+  --primary: #a8d3eb;
+  --primary-foreground: #163043;
+  --secondary: #252d33;
+  --secondary-foreground: #e9eff2;
+  --muted: #252d33;
+  --muted-foreground: #afbbc4;
+  --accent: #252d33;
+  --accent-foreground: #e9eff2;
+  --border: #3a454e;
+  --input: #4a5661;
+  --ring: #a8d3eb;
+  --first-run-page: #11171b;
+  --first-run-surface: #11171b;
+  --first-run-brand: #5fd3ae;
+  --first-run-brand-bright: #13b38a;
+  --first-run-brand-soft: #13302a;
+  --first-run-on-brand: #0b1f19;
+  --first-run-wash: radial-gradient(1100px 520px at 12% -8%, #123129 0%, transparent 62%), radial-gradient(900px 480px at 100% 0%, #15243a 0%, transparent 58%);
+  --first-run-success: #9fdcb8;
+  --first-run-success-bg: #15291f;
+  --first-run-success-border: #2a5a3f;
+  --first-run-warning: #f1cf8a;
+  --first-run-warning-bg: #2e2412;
+  --first-run-warning-border: #5c4720;
+  --first-run-danger: #f4b2b2;
+  --first-run-danger-bg: #2f1719;
+  --first-run-danger-border: #6a2c30;
+}
+@media (min-width: 640px) {
+  .onboarding-shell { --first-run-page: #f1f4f5; --first-run-surface: var(--card); }
+  .dark .onboarding-shell { --first-run-page: #11171b; }
+}
+.onboarding-shell, .onboarding-shell .mytitle-scope { font-family: "Onboarding Plex Sans", ui-sans-serif, system-ui, sans-serif; }
+.onboarding-shell :is(code, pre, kbd, .font-mono) { font-family: "Onboarding Plex Mono", ui-monospace, monospace; }
+:root:has(.onboarding-shell) { color-scheme: light; background-color: #fff; }
+:root.dark:has(.onboarding-shell) { color-scheme: dark; background-color: #11171b; }
+:root:has(.onboarding-shell) body { background-color: transparent; }
+@media (min-width: 640px) {
+  :root:has(.onboarding-shell) { background-color: #f1f4f5; }
+  /* A soft mint and sky wash behind the first run, so it reads as YouEye and not a blank form. */
+  .first-run-page { background-image: var(--first-run-wash); background-repeat: no-repeat; }
+}
+/* Unlayered, like Settings: a visible 2 px ring beats the primitives' outline-none. A heading focused to announce a
+   new step shows none. */
+.onboarding-shell :is(a, button, input, select, textarea, summary, iframe, [tabindex]:not([tabindex="-1"])):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+.onboarding-shell :is(h1, h2)[tabindex="-1"]:focus { outline: none; }
+
 /* Enter only after explicit navigation; reduced motion keeps focus changes. */
 @keyframes onboarding-enter {
-  from { opacity: 0; transform: translateX(24px) translateY(6px); }
+  from { opacity: 0; transform: translateX(12px); }
   to { opacity: 1; transform: none; }
 }
 @keyframes onboarding-back {
-  from { opacity: 0; transform: translateX(-24px) translateY(6px); }
+  from { opacity: 0; transform: translateX(-12px); }
   to { opacity: 1; transform: none; }
 }
-.onboarding-step { animation: onboarding-enter 420ms ease-out both; }
+.onboarding-step { animation: onboarding-enter 220ms ease-out both; }
 .onboarding-step.onboarding-back { animation-name: onboarding-back; }
 @media (prefers-reduced-motion: reduce) {
   .onboarding-step, .onboarding-step.onboarding-back { animation: none; }
 }
 
-@font-face { font-family: "Onboarding Plex Sans"; src: url("/onboarding-fonts/IBMPlexSans-Regular.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; }
-@font-face { font-family: "Onboarding Plex Sans"; src: url("/onboarding-fonts/IBMPlexSans-SemiBold.woff2") format("woff2"); font-weight: 600 900; font-style: normal; font-display: swap; }
-@font-face { font-family: "Onboarding Plex Mono"; src: url("/onboarding-fonts/IBMPlexMono-Regular.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; }
-.onboarding-shell, .onboarding-shell .mytitle-scope { font-family: "Onboarding Plex Sans", sans-serif; }
-.onboarding-shell .font-mono { font-family: "Onboarding Plex Mono", monospace; }
-.onboarding-shell {
-  --primary: #0f766e;
-  --primary-foreground: #ffffff;
-}
-.dark .onboarding-shell {
-  --primary: #5eead4;
-  --primary-foreground: #042f2e;
-}
-/* Focus announces the new step; interactive controls retain their focus rings. */
-.onboarding-step h1[tabindex="-1"]:focus { outline: none; }
-.onboarding-step label:has(input[type="radio"]:checked) {
-  border-color: var(--primary);
-  background: color-mix(in srgb, var(--primary) 7%, var(--background));
-}
-.onboarding-step input[type="radio"] { accent-color: var(--primary); }
+/* The parts sit in the components layer, so a Tailwind utility on the same element can still adjust them. */
+@layer components {
+  .onboarding-shell button { min-height: 44px; }
+  .onboarding-shell :where(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="range"]), select):not(.mytitle-scope *) {
+    min-height: 44px;
+    border-color: var(--input);
+    border-radius: var(--radius);
+  }
+  .onboarding-shell :where(textarea):not(.mytitle-scope *) { border-color: var(--input); border-radius: var(--radius); }
+  .onboarding-shell :where(input[type="checkbox"], input[type="radio"]):not(.mytitle-scope *) {
+    width: 18px;
+    height: 18px;
+    flex: none;
+    accent-color: var(--primary);
+  }
 
-/* MyTitle-inspired onboarding: readable product text and expressive task headings. */
-.onboarding-shell { background: #f8f4e9; --primary: #21685a; --primary-foreground: #fff; }
-.onboarding-card { border: 1px solid #c4c9bc; border-radius: 28px; background: #fffdf5; box-shadow: 0 7px 0 #d9dfd1; }
-.onboarding-kicker { display: block; font-size: 11px; font-weight: 600; letter-spacing: .16em; margin-bottom: 16px; }
-.onboarding-title { font-size: clamp(2rem, 5vw, 3.5rem); line-height: 1.05; font-weight: 800; letter-spacing: -.045em; }
-.onboarding-shell h1 { letter-spacing: -.035em; }
-.onboarding-shell input:not([type="checkbox"]):not([type="radio"]):not([type="file"]) { border-radius: 12px; }
-.onboarding-shell button { min-height: 44px; }
-.dark .onboarding-shell { background: #182a26; }
-.dark .onboarding-card { background: #203932; border-color: #4c6c61; box-shadow: 0 7px 0 #10221d; }
+  .first-run-page {
+    display: flex;
+    min-height: 100vh;
+    min-height: 100dvh;
+    width: 100%;
+    flex-direction: column;
+    align-items: center;
+    gap: 16px;
+    background: var(--first-run-page);
+    padding:
+      calc(16px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right))
+      calc(16px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));
+  }
+  .first-run-frame { width: 100%; min-width: 0; }
+  .first-run-card { min-width: 0; background: var(--first-run-surface); overflow-wrap: anywhere; }
+  .first-run-page > .first-run-aside { width: 100%; max-width: 560px; }
+  .first-run-center { display: flex; min-height: 50vh; align-items: center; justify-content: center; color: var(--muted-foreground); }
+
+  /* Step indicator: on a phone and tablet, "Address · Step 4 of 8" over one segment per step; on a wide screen, the
+     named list beside the card. */
+  .first-run-steps { margin-bottom: 24px; }
+  .first-run-steps-summary { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 8px; font-size: 13px; line-height: 1.4; }
+  .first-run-steps-name { min-width: 0; font-weight: 600; color: var(--foreground); }
+  .first-run-steps-count { flex: none; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+  .first-run-steps-list { display: flex; gap: 4px; }
+  .first-run-steps-list > li { position: relative; height: 4px; flex: 1 1 0; border-radius: 2px; background: var(--border); }
+  .first-run-steps-list > li:is([data-state="done"], [data-state="current"]) { background: var(--primary); }
+  .first-run-steps-list .first-run-step-mark { display: none; }
+  .first-run-side { display: grid; gap: 16px; margin-bottom: 24px; }
+  .first-run-side > .first-run-steps { margin: 0; }
+  .first-run-brand { display: block; width: 36px; height: 36px; }
+  .first-run-steps-list > li[data-state="done"] { background: var(--first-run-brand-bright); }
+  .first-run-steps-list > li[data-state="current"] { background: var(--first-run-brand); }
+  .first-run-row-icon[data-tone] { background: var(--first-run-tone-bg); color: var(--first-run-tone); }
+  .first-run-row-icon[data-tone="mint"] { --first-run-tone: var(--first-run-brand); --first-run-tone-bg: var(--first-run-brand-soft); }
+  .first-run-row-icon[data-tone="sky"] { --first-run-tone: #1f5f99; --first-run-tone-bg: #e3eefb; }
+  .first-run-row-icon[data-tone="amber"] { --first-run-tone: #8a5300; --first-run-tone-bg: #fdf1dc; }
+  .first-run-row-icon[data-tone="violet"] { --first-run-tone: #5b3fa3; --first-run-tone-bg: #eee8fb; }
+  .dark .first-run-row-icon[data-tone="sky"] { --first-run-tone: #9fc8f2; --first-run-tone-bg: #16263a; }
+  .dark .first-run-row-icon[data-tone="amber"] { --first-run-tone: #f1cf8a; --first-run-tone-bg: #2e2412; }
+  .dark .first-run-row-icon[data-tone="violet"] { --first-run-tone: #c9b6f5; --first-run-tone-bg: #241c38; }
+  .first-run-quiet-line { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; column-gap: 8px; margin-top: 20px; color: var(--muted-foreground); font-size: 14px; }
+  .first-run-text-link { display: inline-flex; min-height: 44px; align-items: center; color: var(--foreground); font-weight: 500; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); }
+  .first-run-text-link:hover { text-decoration-color: currentColor; }
+  .first-run-steps-list .first-run-step-name {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
+  }
+
+  .first-run-header { margin-bottom: 24px; }
+  .first-run-title { font-size: 22px; font-weight: 600; line-height: 1.3; letter-spacing: -0.015em; text-wrap: balance; }
+  .first-run-lead { margin-top: 8px; color: var(--muted-foreground); line-height: 1.55; }
+  .first-run-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
+  .first-run-field { display: grid; gap: 8px; }
+  .first-run-hint { color: var(--muted-foreground); font-size: 13px; line-height: 1.5; }
+  .first-run-section-title { font-size: 15px; font-weight: 600; line-height: 1.4; }
+
+  /* Grouped rows and choices. */
+  .first-run-group { overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); }
+  .first-run-group > * + * { border-top: 1px solid var(--border); }
+  .first-run-box { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); }
+  .first-run-row { display: flex; width: 100%; min-height: 56px; align-items: center; gap: 12px; padding: 10px 16px; text-align: start; }
+  :is(a, button).first-run-row { touch-action: manipulation; }
+  :is(a, button).first-run-row:focus-visible { outline-offset: -2px; }
+  @media (hover: hover) { :is(a, button).first-run-row:not(:disabled):hover { background: color-mix(in srgb, var(--muted) 70%, transparent); } }
+  :is(a, button).first-run-row:active { background: var(--muted); }
+  button.first-run-row:disabled { opacity: .6; }
+  .first-run-row-icon { display: grid; width: 36px; height: 36px; flex: none; place-items: center; border-radius: var(--radius); background: var(--muted); color: var(--foreground); }
+  .first-run-choice {
+    display: flex; width: 100%; min-height: 56px; align-items: flex-start; gap: 12px; padding: 14px 16px; text-align: start;
+    border: 1px solid var(--border); border-radius: var(--radius); background: var(--card);
+  }
+  @media (hover: hover) { .first-run-choice:not(:disabled):hover { border-color: color-mix(in srgb, var(--primary) 45%, var(--border)); } }
+  .first-run-choice:disabled { cursor: not-allowed; opacity: .55; }
+  .first-run-choice:is([aria-pressed="true"], [aria-checked="true"]) {
+    border-color: var(--primary);
+    background: color-mix(in srgb, var(--primary) 7%, var(--card));
+    box-shadow: inset 0 0 0 1px var(--primary);
+  }
+  .first-run-radio { display: grid; width: 18px; height: 18px; flex: none; place-items: center; margin-top: 2px; border: 1.5px solid var(--muted-foreground); border-radius: 999px; }
+  [aria-checked="true"] > .first-run-radio, [aria-pressed="true"] > .first-run-radio { border-color: var(--primary); }
+  [aria-checked="true"] > .first-run-radio::after, [aria-pressed="true"] > .first-run-radio::after { content: ""; width: 8px; height: 8px; border-radius: 999px; background: var(--primary); }
+  .first-run-check-row { display: flex; min-height: 44px; align-items: flex-start; gap: 12px; padding-block: 10px; cursor: pointer; }
+  .first-run-check-row > input { margin-top: 2px; }
+
+  /* Notes: neutral by default; state colour only for state. */
+  .first-run-note { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--muted); font-size: 14px; line-height: 1.5; }
+  .first-run-note > svg { width: 18px; height: 18px; flex: none; margin-top: 1px; }
+  .first-run-note[data-tone="success"] { border-color: var(--first-run-success-border); background: var(--first-run-success-bg); color: var(--first-run-success); }
+  .first-run-note[data-tone="warning"] { border-color: var(--first-run-warning-border); background: var(--first-run-warning-bg); color: var(--first-run-warning); }
+  .first-run-note[data-tone="danger"] { border-color: var(--first-run-danger-border); background: var(--first-run-danger-bg); color: var(--first-run-danger); }
+  .first-run-status { display: flex; align-items: center; gap: 10px; color: var(--muted-foreground); font-size: 14px; }
+  .first-run-dot { display: inline-block; width: 8px; height: 8px; flex: none; border-radius: 999px; background: var(--muted-foreground); }
+  .first-run-dot[data-tone="success"] { background: #2f8a55; }
+  .first-run-dot[data-tone="warning"] { background: #c98a12; }
+  .first-run-dot[data-tone="danger"] { background: #c73a3a; }
+  .first-run-code { position: relative; border: 1px solid var(--border); border-radius: var(--radius); background: var(--muted); }
+  /* The scroll box ends before the copy button: a long line scrolls instead of running under it. */
+  .first-run-code pre { overflow-x: auto; margin-right: 46px; padding: 12px 8px 12px 14px; font-size: 13px; line-height: 1.6; white-space: pre; }
+  .first-run-code > button { position: absolute; top: 2px; right: 2px; display: grid; width: 44px; height: 44px; place-items: center; border-radius: var(--radius); color: var(--muted-foreground); }
+  .first-run-code > button:hover { color: var(--foreground); }
+  .first-run-disclosure > summary { display: flex; min-height: 44px; align-items: center; gap: 8px; cursor: pointer; font-weight: 500; list-style: none; }
+  .first-run-disclosure > summary::-webkit-details-marker { display: none; }
+  .first-run-disclosure > summary > svg { width: 16px; height: 16px; flex: none; transition: transform 150ms; }
+  .first-run-disclosure[open] > summary > svg { transform: rotate(180deg); }
+  .first-run-link { display: inline-flex; min-height: 44px; align-items: center; gap: 6px; color: var(--primary); font-weight: 500; }
+  .first-run-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .first-run-file { position: relative; display: inline-flex; min-height: 44px; align-items: center; color: var(--primary); font-size: 14px; font-weight: 500; cursor: pointer; }
+  .first-run-file:has(input:focus-visible) { outline: 2px solid var(--ring); outline-offset: 2px; border-radius: 4px; }
+
+  /* One primary action. Phone: full width at the bottom, above the safe area (Back beside it, another choice above).
+     Wider: Back on the left, the primary action on the right. */
+  .first-run-actions {
+    position: sticky; bottom: 0; z-index: 10; display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    margin: 28px calc(-20px - env(safe-area-inset-right)) 0 calc(-20px - env(safe-area-inset-left));
+    padding: 12px calc(20px + env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));
+    border-top: 1px solid var(--border);
+    background: var(--first-run-surface);
+  }
+  .first-run-actions [data-slot="button"], .first-run-actions > a { min-height: 44px; padding-inline: 18px; font-size: 15px; }
+  .first-run-actions .first-run-primary { flex: 1 1 0; order: 2; font-weight: 600; }
+  .first-run-actions .first-run-back { flex: 0 0 auto; order: 1; }
+  .first-run-actions .first-run-secondary { flex: 1 1 100%; order: 0; }
+  .first-run-actions > .first-run-error { flex: 1 1 100%; order: -1; }
+
+  @media (min-width: 640px) {
+    .first-run-page { justify-content: center; padding: 40px 24px; }
+    .first-run-frame { max-width: 560px; }
+    .first-run-frame.first-run-wide { max-width: 1000px; }
+    .first-run-card { padding: 32px; border: 1px solid var(--border); border-radius: var(--radius); }
+    .first-run-title { font-size: 24px; }
+    .first-run-actions { position: static; justify-content: flex-end; margin: 32px 0 0; padding: 20px 0 0; background: none; }
+    .first-run-actions .first-run-primary, .first-run-actions .first-run-secondary { flex: 0 0 auto; order: 0; }
+    .first-run-actions .first-run-back { order: 0; margin-inline-end: auto; }
+    .first-run-actions > .first-run-error { order: 0; }
+  }
+  @media (min-width: 1024px) {
+    .first-run-frame[data-steps] { display: grid; max-width: 784px; grid-template-columns: 184px minmax(0, 1fr); column-gap: 40px; align-items: start; }
+    .first-run-frame[data-steps].first-run-wide { max-width: 1224px; }
+    .first-run-page > .first-run-frame[data-steps]:not(.first-run-wide) ~ .first-run-aside { margin-left: 224px; }
+    .first-run-frame[data-steps] .first-run-side { position: sticky; top: 40px; gap: 28px; margin: 0; padding-top: 4px; }
+    .first-run-frame[data-steps] .first-run-brand { width: 44px; height: 44px; }
+    .first-run-steps-summary { display: none; }
+    .first-run-steps-list { flex-direction: column; gap: 2px; }
+    .first-run-steps-list > li { display: flex; height: auto; min-height: 36px; flex: none; align-items: center; gap: 10px; background: none; color: var(--muted-foreground); font-size: 14px; line-height: 1.35; }
+    .first-run-steps-list > li:is([data-state="done"], [data-state="current"]) { background: none; color: var(--foreground); }
+    .first-run-steps-list > li[data-state="current"] { font-weight: 600; }
+    .first-run-steps-list .first-run-step-mark {
+      display: inline-grid; width: 24px; height: 24px; flex: none; place-items: center; border: 1px solid var(--border); border-radius: 999px;
+      font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums;
+    }
+    .first-run-steps-list > li[data-state="done"] { background: none; }
+    .first-run-steps-list > li[data-state="done"] .first-run-step-mark { border-color: var(--first-run-brand-soft); background: var(--first-run-brand-soft); color: var(--first-run-brand); }
+    .first-run-steps-list > li[data-state="current"] .first-run-step-mark { border-color: var(--first-run-brand); background: var(--first-run-brand); color: var(--first-run-surface); }
+    .first-run-steps-list .first-run-step-name { position: static; width: auto; height: auto; overflow: visible; clip: auto; clip-path: none; white-space: normal; }
+  }
+}
 .studio-save-bar { position: sticky; bottom: 1rem; z-index: 20; display: flex; align-items: center; gap: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 14px; background: var(--background); box-shadow: 0 4px 18px #0002; }
 @media (max-width: 767px) { .studio-save-bar { bottom: calc(5.5rem + env(safe-area-inset-bottom)); } }
 
@@ -383,3 +665,9 @@ html { -webkit-tap-highlight-color: transparent; }
 @media (pointer: coarse) {
   :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea, select) { font-size: 16px; }
 }
+
+/* The first run's own colour: YouEye mint for its main button and the Set up bar, like the step marks. Outside the
+   layers so it wins over the button's own utility classes. */
+.first-run-page .first-run-primary { background: var(--first-run-brand); color: var(--first-run-on-brand); }
+.first-run-page .first-run-primary:hover:not(:disabled) { background: var(--first-run-brand); filter: brightness(1.08); }
+.first-run-page .first-run-progress-fill { background: var(--first-run-brand-bright); }

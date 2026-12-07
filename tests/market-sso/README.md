@@ -18,7 +18,7 @@ the environment only (no password is kept in this repository).
 | `apps.spec.ts`, `playwright.config.ts` | The suite: per app, `admin` and `user` tests. Apps that are not installed are skipped |
 | `probe.mjs` | Same flow for one app, printed (for exploring a new app): `node probe.mjs <app> [admin\|user]` |
 | `explore.mjs` | Open a URL with a session, list buttons/links, screenshot |
-| `login.mjs` | Test boxes: signs the admin and the standard user in to YouEye ID with the accounts from the environment, saves `.auth/admin.json` and `.auth/user.json`, checks `admin=true` / `admin=false`. Run through `Tools/box/test-login` |
+| `login.mjs` | Test boxes: signs the admin and the standard user in to YouEye ID with the accounts from the environment, saves `.auth/admin.json` and `.auth/user.json`, checks `admin=true` / `admin=false` |
 | `save-session.mjs` | Opens a browser window; a person signs in to YouEye ID; the session goes to `.auth/<name>.json` (boxes without test accounts) |
 | `warm-sessions.mjs` | Re-establishes the Control Panel sessions from the saved YouEye ID sessions and prints `admin=` for each (the session check) |
 | `set-access.mjs` | `node set-access.mjs <app> all_users`: admit standard users (new apps are owner-only) |
@@ -42,21 +42,21 @@ the environment only (no password is kept in this repository).
   clone it would ask the LAN's DNS and send the saved session cookies to whichever box answers.
 - Two YouEye ID users: an admin (default username `tester`, override `ADMIN_USERNAME`) and a standard user
   (`tester2`, override `USER_USERNAME`).
-- Saved sessions (git-ignored, `.auth/`, files mode 0600; never print or commit them). On a test box an agent makes
-  them with the YouEye Tools wrapper, which holds the standard test accounts (`tester` admin, `tester2` standard) and
-  sets the variables:
+- Saved sessions (git-ignored, `.auth/`, files mode 0600; never print or commit them). On a test box with two
+  YouEye ID test accounts (an admin and a standard user), set the box and the accounts and run `login.mjs`:
 
   ```sh
-  Tools/box/test-login <box-ip|domain> [--vm <id>] [--domain <d>]   # e.g. 192.168.1.57 --vm <id> (a test box)
+  export BOX_DOMAIN=example.test BOX_IP=<box-ip>          # BOX_IP only for a domain that is not in DNS
+  export YOUEYE_TEST_ADMIN_USER=tester  YOUEYE_TEST_ADMIN_PASS=<password>
+  export YOUEYE_TEST_USER_USER=tester2  YOUEYE_TEST_USER_PASS=<password>
+  node login.mjs
   ```
 
-  It runs `node login.mjs` here with `YOUEYE_TEST_ADMIN_USER`/`_PASS` and `YOUEYE_TEST_USER_USER`/`_PASS`, one
-  attempt per account (YouEye ID locks a username for 15 minutes after 10 failed sign-ins: never loop it), and
-  prints `admin tester admin=true` and `user tester2 admin=false`.
+  It makes one attempt per account (YouEye ID locks a username for 15 minutes after 10 failed sign-ins: never loop
+  it), and prints `admin tester admin=true` and `user tester2 admin=false`.
 
-  **Rules:** test boxes only, YouEye ID test accounts only. An
-  app's own generated admin password stays off-limits. Never on the owner's box: the wrapper refuses it by name and
-  address. On a box without the test accounts a person signs in by hand instead:
+  **Rules:** test boxes only, YouEye ID test accounts only; never a box people use. An app's own generated admin
+  password stays off-limits. On a box without the test accounts a person signs in by hand instead:
 
   ```sh
   node save-session.mjs admin https://$BOX_DOMAIN   # sign in as the admin, close the window
@@ -86,7 +86,7 @@ Notes:
   instance admin (no upstream claim mapping; their listings tell the owner to sign in first). Open WebUI also makes
   its very first account admin, but corrects roles from YouEye ID at the next sign-in.
 - Apps with a known gap record it as `expect` in `apps.config.mjs` (Kavita, Memos, Miniflux, Vikunja: YouEye ID
-  admins are not app admins; HedgeDoc has no admin role). Results: `Notes/sessions/2026-11-13-sso-results.md`.
+  admins are not app admins; HedgeDoc has no admin role).
 - Some checks run on the box (FreshRSS, HedgeDoc): set `BOX_SSH`.
 - Actual Budget answers 429 when two OpenID sign-ins come within about a minute; rerun after a minute.
 - Not in the table: Vaultwarden (ends at the master-password form; use `vaultwarden-probe.mjs`).

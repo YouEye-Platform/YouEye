@@ -40,8 +40,8 @@ export default function SetupNamesStatus({ fqdn }: { fqdn: string }) {
   const ready = status.stage === 'ready';
   const Icon = ready ? CheckCircle2 : status.error ? AlertTriangle : Loader2;
   return (
-    <p role="status" className="mx-auto flex max-w-xl items-center justify-center gap-2 text-sm text-muted-foreground">
-      <Icon aria-hidden="true" className={`h-4 w-4 shrink-0 ${ready ? 'text-primary' : status.error ? 'text-amber-600' : 'animate-spin motion-reduce:animate-none'}`} />
+    <p role="status" className="flex items-start gap-2 text-sm text-muted-foreground">
+      <Icon aria-hidden="true" className={`mt-0.5 h-4 w-4 shrink-0 ${ready ? 'text-primary' : status.error ? 'text-amber-600 dark:text-amber-400' : 'animate-spin motion-reduce:animate-none'}`} />
       <span>{ready ? t('ready', { fqdn }) : status.error ? t('problem', { fqdn }) : t('waiting', { fqdn })}</span>
     </p>
   );

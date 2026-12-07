@@ -1,56 +1,35 @@
 'use client';
-import { useTranslations as useInterfaceTranslations } from "next-intl";
 
-
-import { Sparkles, ArchiveRestore } from 'lucide-react';
+import { useTranslations } from 'next-intl';
+import { ArchiveRestore, ArrowRight } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { FirstRunActions, FirstRunHeader } from '@/components/first-run/first-run';
 
 interface Props {
   onNewSetup: () => void;
   onRestore: () => void;
 }
 
+/**
+ * Start: one way forward. Most people set up a new server, so that is the one button; moving from another YouEye is a
+ * quiet line under it, so the backup does not crowd the start.
+ */
 export default function SetupChoice({ onNewSetup, onRestore }: Props) {
-  const translateInterface = useInterfaceTranslations("interface");
+  const t = useTranslations('firstRun.start');
 
   return (
-    <div className="w-full max-w-lg mx-auto">
-      <div className="text-center mb-10 animate-in fade-in slide-in-from-bottom-4 duration-500">
-        <h1 className="text-3xl font-bold mb-3">{translateInterface("m03d18c3e86dc")}</h1>
-        <p className="text-muted-foreground text-sm">
-          {translateInterface("m6bcfdf4dddf5")}</p>
-      </div>
-
-      <div className="grid gap-4 animate-in fade-in slide-in-from-bottom-6 duration-500 delay-100">
-        <button
-          onClick={onNewSetup}
-          className="flex items-start gap-5 px-6 py-5 rounded-xl border border-border bg-card hover:border-primary/40 hover:bg-accent/50 transition-colors text-left group"
-        >
-          <div className="flex items-center justify-center w-12 h-12 rounded-xl bg-primary/10 shrink-0 group-hover:bg-primary/20 transition-colors">
-            <Sparkles className="h-6 w-6 text-primary" />
-          </div>
-          <div>
-            <h2 className="text-base font-semibold group-hover:text-primary transition-colors">
-              {translateInterface("mf11b2b8dd77a")}</h2>
-            <p className="text-sm text-muted-foreground mt-1">
-              {translateInterface("m14eb93aa8d42")}</p>
-          </div>
-        </button>
-
-        <button
-          onClick={onRestore}
-          className="flex items-start gap-5 px-6 py-5 rounded-xl border border-border bg-card hover:border-primary/40 hover:bg-accent/50 transition-colors text-left group"
-        >
-          <div className="flex items-center justify-center w-12 h-12 rounded-xl bg-orange-500/10 shrink-0 group-hover:bg-orange-500/20 transition-colors">
-            <ArchiveRestore className="h-6 w-6 text-orange-600" />
-          </div>
-          <div>
-            <h2 className="text-base font-semibold group-hover:text-primary transition-colors">
-              {translateInterface("mb8903550fe8a")}</h2>
-            <p className="text-sm text-muted-foreground mt-1">
-              {translateInterface("m1b76c255e832")}</p>
-          </div>
-        </button>
-      </div>
+    <div>
+      <FirstRunHeader title={t('title')} lead={t('lead')} />
+      <FirstRunActions>
+        <Button type="button" className="first-run-primary" onClick={onNewSetup}>
+          {t('action')}<ArrowRight aria-hidden="true" className="h-4 w-4" />
+        </Button>
+      </FirstRunActions>
+      <p className="first-run-quiet-line">
+        <ArchiveRestore aria-hidden="true" className="h-4 w-4 shrink-0" />
+        <span>{t('restoreQuestion')}</span>
+        <button type="button" className="first-run-text-link" onClick={onRestore}>{t('restoreLink')}</button>
+      </p>
     </div>
   );
 }

@@ -11,7 +11,7 @@ const babel = require("next/dist/compiled/babel/core");
 const compiler = require("babel-plugin-react-compiler");
 const esbuild = require("esbuild");
 
-test("production-compiled Title Studio and Sticker Machine render with real React", async () => {
+test("production-compiled Title Studio and Icon studio render with real React", async () => {
   const compiledFiles = [];
   const result = await esbuild.build({
     stdin: {
@@ -19,12 +19,12 @@ test("production-compiled Title Studio and Sticker Machine render with real Reac
         import React from "react";
         import { renderToString } from "react-dom/server";
         import TitleBuilder from "./packages/branding/creative/TitleBuilder";
-        import StickerMachine from "./packages/branding/creative/StickerMachine";
+        import IconStudio from "./packages/branding/creative/IconStudio";
         import { defaultDesign } from "./packages/branding/lib/design";
         export function render() {
           const props = {d: defaultDesign, theme: "light", kind: "title",
             onChange() {}, onMark() {}, onColours() {}, onDetails() {}};
-          return renderToString(<><TitleBuilder {...props}/><StickerMachine {...props} kind="icon"/></>);
+          return renderToString(<><TitleBuilder {...props}/><IconStudio {...props} kind="icon"/></>);
         }
       `,
       resolveDir: root,
@@ -56,9 +56,9 @@ test("production-compiled Title Studio and Sticker Machine render with real Reac
   mod.paths = require.resolve.paths("react");
   mod._compile(result.outputFiles[0].text, import.meta.filename);
   const html = mod.exports.render();
-  assert.ok(compiledFiles.some((file) => file.endsWith("/StickerMachine.tsx")));
+  assert.ok(compiledFiles.some((file) => file.endsWith("/IconStudio.tsx")));
+  assert.ok(compiledFiles.some((file) => file.endsWith("/Rows.tsx")));
   assert.match(html, /Make a name for yourself/);
-  assert.match(html, /STICKER MACHINE/);
-  assert.match(html, /aria-label="Randomize sticker"/);
-  assert.doesNotMatch(html, /Make a new sticker/);
+  assert.match(html, /Now give it an icon/);
+  assert.match(html, /At its real size/);
 });

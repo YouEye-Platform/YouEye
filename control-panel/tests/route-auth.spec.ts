@@ -332,7 +332,7 @@ test('the proxy refuses a bogus X-CLI-Token and fails closed without a JWT secre
 });
 
 test('standard users read the Market; every Market change is an admin\'s', () => {
-  // Owner, 2026-11-21: install, update, uninstall, sources (and version checks, which read every market) stay admin-only.
+  // Install, update, uninstall, sources (and version checks, which read every market) stay admin-only.
   const market = Object.keys(STANDARD_USER_HANDLERS).filter(key => / \/api\/(market|apps\/check-updates)\b/.test(key));
   // POST /api/market/validate is an admin's too: its image check makes the box reach any registry a manifest names.
   assert.deepEqual(market.filter(key => !key.startsWith('GET ')), []);

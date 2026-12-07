@@ -302,13 +302,13 @@ func (model *localNetworkModel) focusNetworkInput() tea.Cmd {
 
 func (model localNetworkModel) View() string {
 	if model.complete {
-		return localPanel("Network ready", "The wired profile passed link, address, route, DNS, clock, and HTTPS checks.\n\nPress Enter to return.")
+		return localPanelDone("Network ready", "The wired profile passed link, address, route, DNS, clock, and HTTPS checks.\n\nPress Enter to return.")
 	}
 	rows := []string{
 		theme.Title.Render("Host network"), "",
 		"Configure the wired IPv4 connection used before the Server interface is available.",
 		"Wi-Fi is not supported by this appliance release.", "",
-		"Wired adapter  " + model.adapterLabel() + "  (A to change)",
+		"Wired adapter  " + model.adapterLabel() + "  " + theme.Dim.Render("(") + theme.Key.Render("A") + theme.Dim.Render(" to change)"),
 		localCursor(model.cursor, 0) + "Mode       " + strings.ToUpper(model.mode) + "  (Left/Right)",
 	}
 	if model.mode == "static" {
@@ -334,14 +334,15 @@ func (model localNetworkModel) adapterLabel() string {
 }
 
 func localCursor(cursor, row int) string {
-	if cursor == row {
-		return theme.Selected.Render("› ")
-	}
-	return "  "
+	return theme.Cursor(cursor == row)
 }
 
 func localPanel(title, detail string) string {
 	return localPanelContent([]string{theme.Title.Render(title), "", detail})
+}
+
+func localPanelDone(title, detail string) string {
+	return localPanelContent([]string{theme.Done.Render(title), "", detail})
 }
 
 func localPanelContent(rows []string) string {

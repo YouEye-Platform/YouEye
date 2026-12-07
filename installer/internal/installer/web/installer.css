@@ -1,24 +1,37 @@
-/* YouEye installer: plain CSS, no external assets. Mint #13B38A, ink #1B1B2F. */
+/* YouEye installer: plain CSS, no external assets. IBM Plex (fonts/, OFL-1.1). The logo files are the kit's,
+   unchanged. Mint (#13B38A) marks the brand, selection and progress; text is ink (#1B1B2F). White text never sits
+   on #13B38A (2.7:1): the main action is white on a deeper mint (#0B7A5E, 5.3:1), and the focus ring uses a mint
+   that keeps 3:1 against white (#0E9A76). Sizes follow the screen's height, so a TV across the room reads it. */
+@font-face { font-family: "YouEye Plex Sans"; src: url("fonts/IBMPlexSans-Regular.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "YouEye Plex Sans"; src: url("fonts/IBMPlexSans-SemiBold.woff2") format("woff2"); font-weight: 600 900; font-style: normal; font-display: block; }
+@font-face { font-family: "YouEye Plex Mono"; src: url("fonts/IBMPlexMono-Regular.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: block; }
+
 :root {
-  --mint: #13B38A;
-  --mint-dark: #0E8C6C;
-  --mint-soft: #E3F6F0;
+  --mint: #13B38A;         /* the logo's mint: selection, progress, steps */
+  --mint-deep: #0B7A5E;    /* the main action, white text on it */
+  --mint-ring: #0E9A76;    /* focus ring */
+  --mint-soft: #E9F7F2;    /* a selected choice */
   --ink: #1B1B2F;
-  --muted: #5B6170;
-  --line: #D9DEE3;
-  --bg: #F3F6F5;
+  --muted: #565A6D;
+  --quiet: #6E7284;
+  --line: #D9DDE3;
+  --page: #F3F5F4;
   --card: #FFFFFF;
-  --danger: #C0392B;
-  --danger-soft: #FCEDEB;
+  --danger: #B3261E;       /* erasing and failures only */
+  --danger-soft: #FBEDEC;
+  --radius: 0.9rem;
+  --ring: 0 0 0 3px var(--card), 0 0 0 6px var(--mint-ring);
+  --sans: "YouEye Plex Sans", "DejaVu Sans", sans-serif;
+  --mono: "YouEye Plex Mono", "DejaVu Sans Mono", monospace;
 }
 
 * { box-sizing: border-box; }
 
 html {
-  font-size: clamp(15px, 2.1vh, 22px);
-  background: var(--bg);
+  font-size: clamp(16px, 2.1vh, 28px);
+  background: var(--page);
   color: var(--ink);
-  font-family: "DejaVu Sans", "Verdana", sans-serif;
+  font-family: var(--sans);
   line-height: 1.45;
 }
 
@@ -37,98 +50,209 @@ html.no-pointer, html.no-pointer * { cursor: none !important; }
   html, html * { cursor: none !important; }
 }
 
-.brand {
-  width: min(52rem, 94vw);
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  padding: 1.4rem 0 0.8rem;
-}
-.brand img { width: 2.4rem; height: 2.4rem; }
-.brand-name { font-size: 1.5rem; font-weight: bold; letter-spacing: 0.01em; }
-.brand-sub { font-size: 1.1rem; color: var(--muted); }
+/* The symbol alone, small, top left; the welcome has the wordmark and the big eye screens have their own. */
+.top { position: fixed; top: 1.4rem; left: 1.6rem; line-height: 0; }
+.top img { width: 2.4rem; height: 2.4rem; }
+body[data-screen="loading"] .top, body[data-screen="welcome"] .top, body[data-screen="progress"] .top,
+body[data-screen="done"] .top, body[data-screen="off"] .top { display: none; }
 
-main { width: min(52rem, 94vw); flex: 1; }
+main {
+  width: min(48rem, 92vw);
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 4.4rem 0 0.6rem;
+}
 
 .card {
   background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 1rem;
-  padding: 1.6rem 1.8rem;
-  box-shadow: 0 0.2rem 1.2rem rgba(27, 27, 47, 0.06);
+  border-radius: 1.4rem;
+  padding: 2rem 2.4rem 2.1rem;
+  box-shadow: 0 1px 2px rgba(27, 27, 47, 0.06), 0 8px 28px rgba(27, 27, 47, 0.07);
 }
 
-.step { color: var(--mint-dark); font-size: 0.85rem; font-weight: bold; text-transform: uppercase; letter-spacing: 0.06em; margin: 0 0 0.2rem; }
-h1 { font-size: 1.6rem; margin: 0 0 1rem; }
-h2 { font-size: 1rem; margin: 1.2rem 0 0.5rem; }
+/* ---- Welcome ------------------------------------------------------------------ */
+.welcome { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 0.4rem; padding-bottom: 6vh; }
+.wordmark { width: min(30rem, 70vw); height: auto; margin-bottom: 1.6rem; }
+.lead { font-size: 1.25rem; margin: 0 0 1.8rem; max-width: 34rem; }
+.welcome .lead.muted { margin-bottom: 0; }
+.welcome button.primary { font-size: 1.3rem; min-height: 3.6rem; padding: 0 2.6rem; border-radius: 1.1rem; }
+.welcome .quiet { margin-top: 1.6rem; }
+
+/* ---- Steps -------------------------------------------------------------------- */
+.steps { display: flex; align-items: center; gap: 1rem; margin: 0 0 0.7rem; color: var(--muted); font-size: 0.9rem; }
+.dots { display: flex; gap: 0.35rem; }
+.dots i { display: block; width: 1.6rem; height: 0.32rem; border-radius: 0.2rem; background: var(--line); }
+.dots i.done, .dots i.now { background: var(--mint); }
+
+h1 { font-size: 1.75rem; font-weight: 600; line-height: 1.2; margin: 0 0 1rem; letter-spacing: -0.005em; }
+h2 { font-size: 1rem; font-weight: 600; margin: 1.3rem 0 0.55rem; }
 p { margin: 0 0 0.8rem; }
 .muted { color: var(--muted); }
 .small { font-size: 0.85rem; }
+.mono { font-family: var(--mono); font-size: 0.92em; }
+.intro { color: var(--muted); margin: -0.3rem 0 1.1rem; }
 
-.options { display: flex; flex-direction: column; gap: 0.5rem; margin: 0 0 0.6rem; }
+/* ---- Choices ------------------------------------------------------------------ */
+.options { display: flex; flex-direction: column; gap: 0.6rem; margin: 0 0 0.6rem; }
+/* Four or more short choices (channels, adapters) sit in two columns, so a step fits a 1024x768 screen. */
+.options:has(> .option:nth-child(4)) { display: grid; grid-template-columns: 1fr 1fr; }
 .option {
   display: flex;
-  gap: 0.8rem;
+  gap: 0.9rem;
   align-items: flex-start;
-  padding: 0.7rem 0.9rem;
+  min-height: 3rem;
+  padding: 0.75rem 1rem;
   border: 2px solid var(--line);
-  border-radius: 0.7rem;
+  border-radius: var(--radius);
   background: var(--card);
 }
-.option input { margin: 0.25rem 0 0; width: 1.1rem; height: 1.1rem; accent-color: var(--mint); flex: none; }
 .option:has(input:checked) { border-color: var(--mint); background: var(--mint-soft); }
-.option:focus-within { outline: 3px solid var(--mint); outline-offset: 2px; }
-.option.disabled { opacity: 0.6; }
+.option:focus-within { box-shadow: var(--ring); }
+.option.disabled { color: var(--muted); background: var(--page); border-style: dashed; }
 .option-body { display: flex; flex-direction: column; gap: 0.1rem; min-width: 0; }
-.option-title { font-weight: bold; overflow-wrap: anywhere; }
+.option-title { font-weight: 600; overflow-wrap: anywhere; }
 .option-detail { color: var(--muted); font-size: 0.9rem; overflow-wrap: anywhere; }
 .option-warn { color: var(--danger); font-size: 0.9rem; overflow-wrap: anywhere; }
 
-.fields { display: grid; grid-template-columns: max-content 1fr; gap: 0.6rem 1rem; align-items: center; margin: 0.6rem 0 0.6rem 2rem; }
+input[type="radio"], input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  width: 1.35rem;
+  height: 1.35rem;
+  margin: 0.08rem 0 0;
+  border: 2px solid var(--quiet);
+  background: var(--card);
+  display: grid;
+  place-content: center;
+}
+input[type="radio"] { border-radius: 50%; }
+input[type="checkbox"] { border-radius: 0.3rem; }
+input[type="radio"]:checked { border-color: var(--mint-deep); }
+input[type="radio"]:checked::after { content: ""; width: 0.65rem; height: 0.65rem; border-radius: 50%; background: var(--mint-deep); }
+input[type="checkbox"]:checked { border-color: var(--mint-deep); background: var(--mint-deep); }
+input[type="checkbox"]:checked::after {
+  content: ""; width: 0.34rem; height: 0.66rem; margin-top: -0.12rem;
+  border: solid #FFFFFF; border-width: 0 0.16rem 0.16rem 0; transform: rotate(45deg);
+}
+input[type="radio"]:focus, input[type="checkbox"]:focus { outline: none; }
+input:disabled { border-color: var(--line); }
+
+/* Drive cards: the size first and large, the model under it, path and serial in Plex Mono. */
+.drive { align-items: center; }
+.drive-size { flex: none; width: 7.2rem; font-size: 1.35rem; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.drive .option-title { font-size: 1rem; }
+.drive .mono { color: var(--muted); font-size: 0.82rem; }
+.drive-note { font-size: 0.88rem; color: var(--ink); }
+.drive-note.youeye { color: var(--mint-deep); font-weight: 600; }
+.drive.disabled .drive-note { color: var(--muted); }
+
+.fields { display: grid; grid-template-columns: max-content 1fr; gap: 0.6rem 1rem; align-items: center; margin: 0.7rem 0 0.6rem 2.3rem; }
 .fields label { color: var(--muted); }
 input[type="text"], input[type="password"] {
   font: inherit;
   width: 100%;
-  padding: 0.5rem 0.7rem;
+  min-height: 3rem;
+  padding: 0.5rem 0.8rem;
   border: 2px solid var(--line);
-  border-radius: 0.5rem;
-  background: #FFFFFF;
+  border-radius: 0.7rem;
+  background: var(--card);
   color: var(--ink);
 }
-input[type="text"]:focus, input[type="password"]:focus { border-color: var(--mint); outline: none; }
+input[type="text"] { font-family: var(--mono); font-size: 0.95rem; }
+input::placeholder { color: var(--quiet); }
+input[type="text"]:focus, input[type="password"]:focus { border-color: var(--mint-ring); outline: none; box-shadow: var(--ring); }
 
-.review { display: grid; grid-template-columns: max-content 1fr; gap: 0.35rem 1.2rem; margin: 0 0 1rem; }
+/* ---- Review ------------------------------------------------------------------- */
+.review { display: grid; grid-template-columns: max-content 1fr; gap: 0.55rem 1.6rem; margin: 0 0 1rem; }
 .review dt { color: var(--muted); }
 .review dd { margin: 0; overflow-wrap: anywhere; }
+.review dd .mono { display: block; color: var(--muted); font-size: 0.82rem; }
+details { margin: 0 0 1rem; border-top: 1px solid var(--line); }
+summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 3rem;
+  font-weight: 600;
+  color: var(--muted);
+  border-radius: 0.6rem;
+  width: max-content;
+  padding: 0 0.6rem 0 0.2rem;
+}
+summary::-webkit-details-marker { display: none; }
+summary::before {
+  content: ""; width: 0.5rem; height: 0.5rem; margin: 0 0.3rem 0 0.2rem;
+  border: solid currentColor; border-width: 0 0.14rem 0.14rem 0; transform: rotate(-45deg); transition: transform 0.15s;
+}
+details[open] summary::before { transform: rotate(45deg); }
+summary:focus { outline: none; }
+summary:focus-visible, summary:focus { box-shadow: var(--ring); }
+details .review { margin: 0.2rem 0 0.4rem; font-size: 0.9rem; }
 
-.notice { padding: 0.7rem 0.9rem; border-radius: 0.6rem; background: var(--danger-soft); color: var(--danger); margin: 0.8rem 0; }
-.notice.calm { background: var(--mint-soft); color: var(--ink); }
-.error { color: var(--danger); font-weight: bold; margin: 0.8rem 0 0; min-height: 1.4em; overflow-wrap: anywhere; }
+/* ---- Notices and the erase confirmation ----------------------------------------- */
+.notice { padding: 0.8rem 1rem; border-radius: 0.8rem; background: var(--danger-soft); color: var(--danger); margin: 0.8rem 0; font-weight: 600; }
+.notice.calm { background: var(--page); color: var(--ink); font-weight: 400; }
+.error { color: var(--danger); font-weight: 600; margin: 0.6rem 0 0; min-height: 1.4em; overflow-wrap: anywhere; }
+.error:empty { min-height: 0; margin: 0; }
 
-.actions { display: flex; justify-content: space-between; gap: 1rem; margin-top: 1.2rem; }
+.erase-drive {
+  display: flex; align-items: center; gap: 1.2rem;
+  border: 2px solid var(--danger); border-radius: var(--radius); padding: 1rem 1.2rem; margin: 0.4rem 0 1rem;
+}
+.erase-drive .drive-size { width: auto; font-size: 1.6rem; }
+.erase-drive .option-body .option-title { font-size: 1.1rem; }
+.erase-drive .mono { color: var(--muted); font-size: 0.85rem; }
+
+/* ---- Buttons ------------------------------------------------------------------ */
+.actions { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin-top: 1.4rem; }
 .actions .right { display: flex; gap: 0.8rem; margin-left: auto; }
 button {
   font: inherit;
-  font-weight: bold;
-  padding: 0.6rem 1.4rem;
-  border-radius: 0.6rem;
+  font-weight: 600;
+  min-height: 3rem;
+  padding: 0 1.5rem;
+  border-radius: 0.85rem;
   border: 2px solid var(--line);
   background: var(--card);
   color: var(--ink);
 }
-button.primary { background: var(--mint); border-color: var(--mint); color: #FFFFFF; }
+button.primary { background: var(--mint-deep); border-color: var(--mint-deep); color: #FFFFFF; min-width: 9rem; }
 button.danger { background: var(--danger); border-color: var(--danger); color: #FFFFFF; }
-button:focus-visible, button:focus { outline: 3px solid var(--ink); outline-offset: 3px; }
-button:disabled { opacity: 0.5; }
+button.quiet { border-color: transparent; background: transparent; color: var(--muted); font-weight: 400; }
+/* The kiosk has no mouse: every focus is a keyboard focus, so the ring always shows. */
+button:focus-visible, button:focus { outline: none; box-shadow: var(--ring); }
+button:disabled { color: var(--quiet); background: var(--page); border-color: var(--line); }
 
-.bar { height: 1rem; border-radius: 0.5rem; background: var(--line); overflow: hidden; margin: 1rem 0 0.4rem; }
-.bar-fill { height: 100%; width: 0; background: var(--mint); transition: width 0.4s ease; }
-.percent { font-weight: bold; }
+/* ---- Progress: the eye watches the bar ------------------------------------------- */
+.watch { display: flex; flex-direction: column; align-items: center; text-align: center; }
+.eye { width: 9rem; height: 9rem; margin: 0.2rem 0 0.2rem; line-height: 0; }
+.eye svg, .eye img { width: 100%; height: 100%; }
+.watch .bar { width: 100%; }
+.bar { height: 0.75rem; border-radius: 0.4rem; background: var(--line); overflow: hidden; margin: 0.6rem 0 0.9rem; }
+.bar-fill { height: 100%; width: 0; background: var(--mint); border-radius: 0.4rem; transition: width 0.6s ease; }
+.stage-line { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; width: 100%; text-align: left; }
+.stage { font-size: 1.25rem; font-weight: 600; margin: 0; }
+.percent { font-size: 1.25rem; font-weight: 600; font-variant-numeric: tabular-nums; margin: 0; color: var(--mint-deep); }
+.watch .detail { width: 100%; text-align: left; color: var(--muted); margin: 0.3rem 0 0.4rem; }
+.watch .notice { width: 100%; text-align: left; }
+.watch .actions { width: 100%; }
 
-.big { font-size: 1.25rem; font-weight: bold; }
+.big { font-size: 1.2rem; font-weight: 600; }
 
-.hints { width: min(52rem, 94vw); color: var(--muted); font-size: 0.85rem; padding: 0.8rem 0 1.2rem; text-align: center; }
-kbd { font: inherit; font-weight: bold; color: var(--ink); }
+/* ---- Keys: quiet, at the bottom ------------------------------------------------ */
+.hints { width: min(48rem, 92vw); color: var(--quiet); font-size: 0.78rem; padding: 0.6rem 0 1.1rem; text-align: center; }
+kbd {
+  font: inherit; font-weight: 600; color: var(--muted);
+  border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 0.3rem; padding: 0 0.35em; background: var(--card);
+}
 
 .overlay { position: fixed; inset: 0; background: rgba(27, 27, 47, 0.45); display: flex; align-items: center; justify-content: center; }
 .overlay .card { width: min(34rem, 90vw); }
+
+@media (prefers-reduced-motion: reduce) {
+  .bar-fill, summary::before { transition: none; }
+}

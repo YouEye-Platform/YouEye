@@ -30,7 +30,7 @@ const RECORDS = [['notes', '0.6.15', 'v0.6.4'], ['wiki', '0.6.16', 'v0.6.4'], ['
 const FAULTS = ['manifest', 'metadata', 'provenance', 'health', 'final-read'];
 
 /**
- * The market's manifest of the app as `Tools/market/native-pin` writes it: the release's own youeye-app.yaml with the
+ * The market's manifest of the app as the Market's release tooling writes it when it pins the release: the release's own youeye-app.yaml with the
  * stable version, `requires.youeye >=0.6.20` and `source.package`, read the way a box reads a market (strict).
  */
 function marketManifest(app: string, tag: string, changes: (doc: Record<string, any>) => void = () => undefined) {

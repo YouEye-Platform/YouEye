@@ -45,6 +45,9 @@ export interface WidgetMeta {
   autoFit?: boolean;
   /** Allow widget content (e.g. text-shadow effects) to paint beyond the container bounds. */
   allowOverflow?: boolean;
+  /** The widget sizes itself in both directions (the home title): its box hugs it around the saved centre,
+   *  and Edit home moves it but shows no resize handles. Implies autoFit. */
+  fixedSize?: boolean;
 }
 
 /** The generic app widget component used for all app-provided widgets */
@@ -58,8 +61,9 @@ export const WIDGET_CATALOG: WidgetMeta[] = [
     category: "built-in",
     component: ServerNameWidget,
     defaultSize: { width: 13, height: 4 },
-    minSize: { width: 8, height: 3 },
+    minSize: { width: 4, height: 3 },
     autoFit: true,
+    fixedSize: true,
     allowOverflow: true,
   },
   {

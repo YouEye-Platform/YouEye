@@ -23,7 +23,7 @@ test('B.2: error page module has human copy, dark mode, and token colors', () =>
   assert.match(ep, /invalid_redirect_uri: \{ title: 'm22fb776de749'/);
   assert.equal(JSON.parse(read('messages/en.json')).interface.m22fb776de749, 'That sign-in link didn’t work');
   assert.match(ep, /prefers-color-scheme: dark/);
-  assert.match(ep, /--accent:\s*#2563eb/);
+  assert.match(ep, /--accent:\s*#2c617f/);
   assert.match(ep, /<details>/);
 });
 
@@ -33,20 +33,20 @@ test('B.2: machine OAuth endpoints keep JSON errors (token + userinfo unchanged)
   assert.match(read('src/app/application/o/userinfo/route.ts'), /NextResponse\.json\(\{ error:/);
 });
 
-test('A: globals.css reconciles --primary to the blue accent (CP + UI)', () => {
-  assert.match(read('src/app/globals.css'), /--primary:\s*#2563eb/);
+test('A: globals.css reconciles --primary to the ink blue (CP + UI)', () => {
+  assert.match(read('src/app/globals.css'), /--primary:\s*#2c617f/);
   // UI lives in the sibling package within the monorepo.
   const ui = readFileSync(join(repoRoot, '..', 'ui', 'src', 'app', 'globals.css'), 'utf8');
-  assert.match(ui, /--primary:\s*#2563eb/);
+  assert.match(ui, /--primary:\s*#2c617f/);
 });
 
-test('B.3/B.4: identity login + consent use shared tokens + dark mode (no Inter, no hardcoded blue)', () => {
+test('B.3/B.4: identity login + consent use shared tokens + dark mode (Plex, no Inter)', () => {
   const login = read('src/app/identity/login/route.ts');
   const consent = read('src/app/application/o/authorize/route.ts');
   for (const src of [login, consent]) {
     assert.match(src, /prefers-color-scheme: dark/);
-    assert.match(src, /--accent: #2563eb/);
-    assert.match(src, /"Geist Sans"/);
+    assert.match(src, /--accent: #2c617f/);
+    assert.match(src, /"YouEye Plex Sans"/);
     assert.doesNotMatch(src, /font-family: Inter,/);
     assert.doesNotMatch(src, /#0b84ff/);
   }

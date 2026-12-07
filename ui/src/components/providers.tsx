@@ -3,7 +3,7 @@
  *
  * Wraps the app with:
  * 1. ThemeProvider (next-themes) — dark/light/system mode
- * 2. ColorThemeProvider — color theme selection (Zinc, Violet, Ocean, etc.)
+ * 2. ColorThemeProvider — color theme selection (YouEye, Zinc, Violet, Ocean, etc.)
  *
  * next-themes handles SSR hydration, system preference detection,
  * and localStorage persistence automatically.
