@@ -1,10 +1,10 @@
-# MyTitle — source and licence register
+# Title Studio — source and licence register
 
-Generated from the installed lockfile by `pnpm licenses:generate`. Do not edit generated tables by hand.
+The dependency tables below were generated from the lockfile of Title Studio's original source (commit 23cb46f6ff839622db75304d70d4aae18fcc1269). Do not edit them by hand.
 
 ## Original work
 
-MyTitle application, renderer, presets, five comparison layout pairs (Pocket, Lookbook, One at a time, Side by side, Spotlight), ten round-two creative workflows (Vibe finder, Title studio (formerly Type radio), Poster press, This or that, In the wild, Creature club, Sticker machine, Tile workshop, Icon safari, Tiny test lab), the 120-name suggestion registry, tests, and tooling are original code, licensed MIT (see LICENSE). No YouEye product code or Microsoft artwork was copied. The design follows the owner’s YouEye UX 2.0.1 guidance (source revision 2bd81720d561332efc473d08e655a72486c07626); no specimen source/assets are included.
+Title Studio's application, renderer, presets, five comparison layout pairs (Pocket, Lookbook, One at a time, Side by side, Spotlight), ten creative workflows (Vibe finder, Title studio, Poster press, This or that, In the wild, Creature club, Sticker machine, Tile workshop, Icon safari, Tiny test lab), the 120-name suggestion registry, tests, and tooling are YouEye's own code, under the YouEye licence (the repository's LICENSE file). No Microsoft artwork was copied, and no specimen source or assets are included.
 
 ## Code and assets actually used
 
@@ -18,7 +18,7 @@ MyTitle application, renderer, presets, five comparison layout pairs (Pocket, Lo
 - Google Fonts files listed below: self-hosted lettering. Original fonts are unmodified; exported logos contain derived glyph outlines.
 - Vite/TypeScript and test tooling: build/verification, not runtime editor features.
 
-No source from the reference clones was pasted/adapted into MyTitle. App Icon Generator informed the foreground/background workflow; Icônes informed search; Warp.js informed investigation of distortion; SVG-Edit and Fabric informed composition research. Faviator informed compact initials controls; schwa/icon-generator informed layered treatments; Patternomaly informed texture choices; Iconify informed symbol discovery. SuperTinyIcons was inspected for small-size legibility only: its individual assets have mixed licences, so none were imported. Iconify’s MIT framework licence does not cover every icon collection. No SF Symbols, third-party brand logos or new runtime packages were imported. MyTitle rendering/warps, icon patterns/recipes and UI are original. The ten round-two workflows draw interaction inspiration from Fontjoy, Coolors, Haikei, Canva, Adobe Express, LogoFast, IconKitchen, Figma and Nielsen Norman Group; see research/ROUND_TWO_UX.md for sources and design inferences. These websites are reference-only and are not asserted to be MIT-licensed; no code or assets from them were copied. The name registry and title selector are original code; research/SERVER_NAMES.md records the naming inspiration and sources. The dependency packages above are independently installed, versioned code.
+No source from the reference clones was pasted/adapted into Title Studio. App Icon Generator informed the foreground/background workflow; Icônes informed search; Warp.js informed investigation of distortion; SVG-Edit and Fabric informed composition research. Faviator informed compact initials controls; schwa/icon-generator informed layered treatments; Patternomaly informed texture choices; Iconify informed symbol discovery. SuperTinyIcons was inspected for small-size legibility only: its individual assets have mixed licences, so none were imported. Iconify’s MIT framework licence does not cover every icon collection. No SF Symbols, third-party brand logos or new runtime packages were imported. Title Studio rendering/warps, icon patterns/recipes and UI are original. The ten creative workflows draw interaction inspiration from Fontjoy, Coolors, Haikei, Canva, Adobe Express, LogoFast, IconKitchen, Figma and Nielsen Norman Group; see research/ROUND_TWO_UX.md for sources and design inferences. These websites are reference-only and are not asserted to be MIT-licensed; no code or assets from them were copied. The name registry and title selector are original code; research/SERVER_NAMES.md records the naming inspiration and sources. The dependency packages above are independently installed, versioned code.
 
 ## Font assets
 
@@ -228,4 +228,4 @@ Includes runtime and development transitive dependencies for a complete provenan
 
 ## Output and user uploads
 
-User-uploaded images are not relicensed by MyTitle. Emoji SVGs use platform emoji fonts; use PNG for the current appearance, or licensed Phosphor symbols/monograms for consistent portable artwork. Exported kits include notices. Font/icon licences do not grant rights to third-party trademarks.
+User-uploaded images are not relicensed by Title Studio. Emoji SVGs use platform emoji fonts; use PNG for the current appearance, or licensed Phosphor symbols/monograms for consistent portable artwork. Exported kits include notices. Font/icon licences do not grant rights to third-party trademarks.

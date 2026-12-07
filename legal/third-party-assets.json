@@ -98,18 +98,17 @@
     },
     {
       "id": "mytitle-studio",
-      "kind": "vendored-source-and-assets",
+      "kind": "bundled-assets",
       "paths": [
         "packages/branding",
         "control-panel/public/mytitle",
         "ui/public/mytitle",
         "legal/mytitle"
       ],
-      "upstream": "MyTitle",
+      "upstream": "Google Fonts, Phosphor Icons (lib/icons.json), Lucide, Zod, React (Title Studio itself is YouEye's own code; the original source's full register is legal/mytitle/LICENSES.md)",
       "version": "23cb46f6ff839622db75304d70d4aae18fcc1269",
       "license": "MIT AND ISC AND OFL-1.1 AND Apache-2.0",
       "notices": [
-        "legal/mytitle/LICENSE",
         "legal/mytitle/LICENSES.md",
         "legal/mytitle/THIRD_PARTY_NOTICES.txt"
       ],

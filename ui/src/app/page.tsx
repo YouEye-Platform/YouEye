@@ -8,7 +8,7 @@
 
 import { getSession } from "@/lib/auth";
 import { getUserWidgets } from "@/lib/db/queries/widgets";
-import { getUserBackground, getUserWordartOverride } from "@/lib/db/queries/settings";
+import { getPhoneHome, getUserBackground, getUserWordartOverride } from "@/lib/db/queries/settings";
 import { getBranding } from "@/lib/db/queries/branding";
 import { findUserById, hasCompletedOnboarding } from "@/lib/db/queries/users";
 import { WidgetGrid } from "@/components/dashboard/widget-grid";
@@ -25,12 +25,13 @@ export default async function HomePage() {
   const onboarded = await hasCompletedOnboarding(session.userId);
   if (!onboarded) redirect("/onboarding");
 
-  const [widgets, background, branding, user, wordartOverride] = await Promise.all([
+  const [widgets, background, branding, user, wordartOverride, phoneHome] = await Promise.all([
     getUserWidgets(session.userId),
     getUserBackground(session.userId),
     getBranding(),
     findUserById(session.userId),
     getUserWordartOverride(session.userId),
+    getPhoneHome(session.userId),
   ]);
 
   // Use firstName for greeting widget, fall back to display name or username
@@ -52,12 +53,14 @@ export default async function HomePage() {
         siteNameStyle={title.style}
         logoUrl={branding.logo_url}
         showLogo={branding.site_name_style?.showHeaderLogo === true}
+        hideOnPhone
       />
-      <main className="relative h-[calc(100vh-3.5rem)] overflow-hidden">
+      <main className="ye-phone-home relative h-[calc(100vh-3.5rem)] overflow-hidden max-[640px]:h-dvh">
         <WidgetGrid
           widgets={widgets}
           username={greetingName}
           initialBackground={background}
+          initialPhoneHome={phoneHome}
         />
       </main>
     </div>

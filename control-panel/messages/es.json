@@ -426,6 +426,40 @@
     "readDocs": "Lee la documentación",
     "readDocsDesc": "Aprende a sacar el máximo partido a tu servidor"
   },
+  "firstRun": {
+    "setupSteps": "Pasos de la configuración",
+    "personalSteps": "Primeros pasos",
+    "stepOf": "Paso {current} de {total}",
+    "stepDone": "hecho",
+    "allStepsDone": "Todos los pasos hechos",
+    "loading": "Cargando…",
+    "copyCommands": "Copiar comandos",
+    "steps": {
+      "account": "Cuenta de propietario",
+      "language": "Idioma",
+      "start": "Inicio",
+      "address": "Dirección",
+      "title": "Título",
+      "review": "Revisar",
+      "setUp": "Configurar",
+      "connect": "Conectar",
+      "restore": "Restaurar",
+      "welcome": "Bienvenida",
+      "picture": "Icono de perfil",
+      "timeline": "Cronología",
+      "confirm": "Terminar"
+    },
+    "reviewTitle": "¿Todo listo para configurar {name}?",
+    "reviewAction": "Configurar {name}",
+    "start": {
+      "title": "Te damos la bienvenida a YouEye",
+      "lead": "Hagamos tuyo este servidor. Tarda unos cinco minutos.",
+      "action": "Configurar YouEye",
+      "restoreQuestion": "¿Vienes de otro YouEye?",
+      "restoreLink": "Restaurar desde una copia de seguridad"
+    },
+    "showDetails": "Ver detalles"
+  },
   "login": {
     "title": "Iniciar sesión",
     "controlPanel": "Panel de control",
@@ -2715,7 +2749,7 @@
   "aiNavigation": {
     "models": "Modelos",
     "providers": "Proveedores",
-    "instances": "Instancias/API",
+    "instances": "Instancias y claves",
     "groups": "Grupos de modelos",
     "routing": "Búsqueda y visión",
     "dashboard": "Resumen",
@@ -3458,6 +3492,25 @@
       "tryAgain": "Reintentar",
       "manageNamed": "Gestionar a {name}"
     }
+  },
+  "shell": {
+    "navLabel": "Principal",
+    "home": "Inicio",
+    "apps": "Apps",
+    "timeline": "Cronología",
+    "you": "Tú",
+    "youWithUnread": "Tú, {count, plural, one {# notificación sin leer} other {# notificaciones sin leer}}",
+    "close": "Cerrar",
+    "admin": "Administrador",
+    "notifications": "Notificaciones",
+    "settings": "Ajustes",
+    "theme": "Tema",
+    "themeLight": "Claro",
+    "themeDark": "Oscuro",
+    "themeSystem": "Sistema",
+    "signOut": "Cerrar sesión",
+    "appList": "Lista de apps",
+    "appListUnavailable": "La lista de apps no está disponible ahora."
   },
   "dnsCheck": {
     "checking": "Comprobando el DNS de tu red…",

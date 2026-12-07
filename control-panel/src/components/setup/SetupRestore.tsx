@@ -5,10 +5,11 @@ import {useLocale} from "next-intl";
 
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 import { useState, useEffect, useRef } from 'react';
-import { Loader2, CheckCircle2, XCircle, HardDrive, Lock, RotateCw } from 'lucide-react';
+import { ArrowLeft, Loader2, CheckCircle2, XCircle, Lock, RotateCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { FirstRunActions, FirstRunHeader } from '@/components/first-run/first-run';
 import { recoverableRestoreSelection, sharedFoldersNotRestored, waitForSetupRestoreStatus, type SetupRestoreSelection } from './restore-status';
 import { randomBrowserUUID } from '@/lib/browser-random';
 import { useLatestRef } from '@/lib/use-latest-ref';
@@ -239,25 +240,17 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
     }
   };
 
-  const completedSteps = steps.filter(s => s.status === 'done').length;
-  const totalSteps = steps.length || 1;
-  const progress = totalSteps > 0 ? (completedSteps / totalSteps) * 100 : 0;
-
   // Input form (before restore starts)
   if (!restoring) {
     return (
-      <div className="w-full max-w-md mx-auto space-y-8">
-        <div className="text-center animate-in fade-in slide-in-from-bottom-4 duration-500">
-          <div className="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-primary/10 mb-5">
-            <HardDrive className="h-8 w-8 text-primary" />
-          </div>
-          <h1 className="text-2xl font-bold mb-2">{translateInterface("mbbeffac3e6f3")}</h1>
-          <p className="text-muted-foreground text-sm">
-            {recovery ? recoveryText('boundSelection') : translateInterface("mc3b19020e587")}</p>
-        </div>
+      <div>
+        <FirstRunHeader
+          title={translateInterface("mbbeffac3e6f3")}
+          lead={recovery ? recoveryText('boundSelection') : translateInterface("mc3b19020e587")}
+        />
 
-        <div className="space-y-4 animate-in fade-in slide-in-from-bottom-6 duration-500 delay-100">
-          <div className="space-y-2">
+        <div className="first-run-body">
+          <div className="first-run-field">
             <Label htmlFor="recoveryPoint">{translateInterface("mf62ce57b485b")}</Label>
             <select
               id="recoveryPoint"
@@ -268,152 +261,137 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
                 setSelectedKey(event.target.value);
                 setSelectedApps(point?.apps ?? []);
               }}
-              className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+              className="flex w-full rounded-md border bg-background px-3 py-2 text-base disabled:opacity-60"
             >
               {choices.length === 0 && <option value="">{translateInterface("m79c8a214bc8e")}</option>}
               {choices.map(point => <option key={JSON.stringify([point.mediaId, point.backupId])} value={JSON.stringify([point.mediaId, point.backupId])}>{point.createdAt ? new Date(point.createdAt).toLocaleString(locale) : point.backupId}{point.driveName ? ` — ${point.driveName}` : ''}</option>)}
             </select>
-            <p className="text-xs text-muted-foreground">{translateInterface("m95e51ec4b042")}</p>
+            <p className="first-run-hint">{translateInterface("m95e51ec4b042")}</p>
           </div>
 
-          {selectedPoint && selectedPoint.apps.length > 0 && <fieldset className="space-y-2 rounded-lg border p-4">
-            <legend className="px-1 text-sm font-medium">{translateInterface("m98e33b0f3104")}</legend>
-            {selectedPoint.apps.map(appId => <label key={appId} className="flex items-center gap-3 text-sm">
-              <input type="checkbox" checked={selectedApps.includes(appId)} disabled={recovery !== null || checking} onChange={event => setSelectedApps(current => event.target.checked ? [...current, appId] : current.filter(item => item !== appId))} className="size-4 rounded border-input accent-primary" />
-              <span>{appId}</span>
-            </label>)}
+          {selectedPoint && selectedPoint.apps.length > 0 && <fieldset>
+            <legend className="mb-2 text-sm font-medium">{translateInterface("m98e33b0f3104")}</legend>
+            <div className="first-run-group px-4">
+              {selectedPoint.apps.map(appId => <label key={appId} className="first-run-check-row text-sm">
+                <input type="checkbox" checked={selectedApps.includes(appId)} disabled={recovery !== null || checking} onChange={event => setSelectedApps(current => event.target.checked ? [...current, appId] : current.filter(item => item !== appId))} />
+                <span className="font-mono">{appId}</span>
+              </label>)}
+            </div>
           </fieldset>}
 
-          <div className="space-y-2">
+          <div className="first-run-field">
             <Label htmlFor="passphrase">{translateInterface("m8549ab8f37d7")}</Label>
             <div className="relative">
-              <Lock className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+              <Lock aria-hidden="true" className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
               <Input
                 id="passphrase"
                 type="password"
                 value={passphrase}
                 onChange={(e) => setPassphrase(e.target.value)}
                 placeholder={translateInterface("m2c5da8e37482")}
+                autoComplete="off"
                 className="pl-10"
               />
             </div>
           </div>
+
+          {error && <p role="alert" className="first-run-note" data-tone="danger">{error}</p>}
         </div>
 
-        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-        <div className="flex items-center justify-between pt-4 animate-in fade-in slide-in-from-bottom-8 duration-500 delay-200">
-          <Button variant="ghost" onClick={onBack} disabled={hasOperation}>
+        <FirstRunActions>
+          <Button variant="ghost" className="first-run-back gap-2" onClick={onBack} disabled={hasOperation}>
+            <ArrowLeft className="h-4 w-4" />
             {translateInterface("m76900f1bfd16")}</Button>
-          <Button onClick={handleStartRestore} disabled={!canStart || checking}>
+          <Button className="first-run-primary" onClick={handleStartRestore} disabled={!canStart || checking}>
             {recovery ? recoveryText(recovery === 'finalize' ? 'finish' : 'resume') : translateInterface("me91ee8913c7c")}</Button>
-        </div>
+        </FirstRunActions>
       </div>
     );
   }
 
-  // Progress display (during/after restore)
+  // Progress display (during/after restore). The restore reports its stages as it reaches them, so there is no total
+  // to measure against: the list shows each reported stage and its state, without a percentage.
   return (
-    <div className="w-full max-w-md mx-auto text-center space-y-8">
-      <div className="animate-in fade-in slide-in-from-bottom-4 duration-500">
-        <h1 className="text-2xl font-bold mb-2">{translateInterface("m1e5b2cdade84")}</h1>
-      </div>
+    <div>
+      <FirstRunHeader title={translateInterface("m1e5b2cdade84")} />
 
-      <div className="flex flex-col items-center gap-6 animate-in fade-in zoom-in-95 duration-500 delay-100">
-        {isComplete ? (
-          <div className="animate-in zoom-in-50 duration-300">
-            <CheckCircle2 className="h-20 w-20 text-green-500" />
-          </div>
-        ) : error ? (
-          <div className="animate-in zoom-in-50 duration-300">
-            <XCircle className="h-20 w-20 text-red-500" />
-          </div>
-        ) : (
-          <div className="relative">
-            <div className="w-24 h-24 rounded-full border-4 border-muted animate-spin border-t-primary" />
-            <div className="absolute inset-0 flex items-center justify-center">
-              <span className="text-sm font-bold text-foreground">{Math.round(progress)}%</span>
-            </div>
-          </div>
-        )}
-
-        <div className="min-h-8 flex items-center justify-center" role="status" aria-live="polite">
+      <div className="first-run-body">
+        <div className="flex items-start gap-3" role="status" aria-live="polite">
           {isComplete ? (
-			<p className="text-green-600 font-medium animate-in fade-in duration-300">{translateInterface("m615e618f33d1")}</p>
+            <CheckCircle2 aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-primary" />
           ) : error ? (
-            <p className="text-red-600 text-sm">{error}</p>
+            <XCircle aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-destructive" />
           ) : (
-            <p className="text-muted-foreground text-sm">{steps.at(-1)?.message || translateInterface("m01bee24a83ff")}</p>
+            <Loader2 aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 animate-spin text-primary motion-reduce:animate-none" />
           )}
-        </div>
-
-        {/* Progress bar */}
-        <div className="w-full max-w-xs">
-          <div className="h-2 rounded-full bg-muted overflow-hidden">
-            <div
-              className={`h-full rounded-full transition-all duration-500 ease-out ${
-                error ? 'bg-red-400' : isComplete ? 'bg-green-500' : 'bg-primary'
-              }`}
-              style={{ width: `${progress}%` }}
-            />
-          </div>
-          <p className="text-xs text-muted-foreground mt-2">
-            {completedSteps} / {steps.length} {" "}{translateInterface("ma14cafb98459")}</p>
+          {isComplete ? (
+            <p className="font-medium text-foreground">{translateInterface("m615e618f33d1")}</p>
+          ) : error ? (
+            <p className="text-destructive">{error}</p>
+          ) : (
+            <p className="text-muted-foreground">{steps.at(-1)?.message || translateInterface("m01bee24a83ff")}</p>
+          )}
         </div>
 
         {/* Step list */}
         {steps.length > 0 && (
-          <div className="w-full text-left space-y-2 mt-4">
+          <ol className="first-run-group text-sm">
             {steps.map((s) => (
-              <div key={s.stage} className="flex items-center gap-2 text-sm">
+              <li key={s.stage} className="flex items-center gap-3 px-4 py-3">
                 {s.status === 'done' ? (
-                  <CheckCircle2 className="h-4 w-4 text-green-500 shrink-0" />
+                  <CheckCircle2 aria-hidden="true" className="h-4 w-4 shrink-0 text-primary" />
                 ) : s.status === 'error' ? (
-                  <XCircle className="h-4 w-4 text-red-500 shrink-0" />
+                  <XCircle aria-hidden="true" className="h-4 w-4 shrink-0 text-destructive" />
                 ) : (
-                  <Loader2 className="h-4 w-4 animate-spin text-primary shrink-0" />
+                  <Loader2 aria-hidden="true" className="h-4 w-4 shrink-0 animate-spin text-primary motion-reduce:animate-none" />
                 )}
-                <span className={s.status === 'error' ? 'text-red-600' : 'text-foreground'}>
+                <span className={s.status === 'error' ? 'text-destructive' : 'text-foreground'}>
                   {s.message}
                 </span>
-              </div>
+              </li>
             ))}
-          </div>
+          </ol>
         )}
       </div>
 
       {isComplete && foldersLeft.length > 0 && (
-        <div className="w-full max-w-md space-y-3 rounded-lg border p-4 text-sm animate-in fade-in duration-300">
-          <p className="font-medium">{recoveryText('sharedFoldersNotRestored')}</p>
-          <ul className="space-y-1">
-            {foldersLeft.map(entry => (
-              <li key={entry.group}>
-                <span className="font-medium">{entry.group}</span>
-                {' '}<span className="text-muted-foreground">{recoveryText(`sharedFolderReason.${entry.reason}`)}</span>
-              </li>
-            ))}
-          </ul>
-          <p className="text-muted-foreground">{recoveryText('sharedFoldersLater')}</p>
-          <Button onClick={() => { if (!hasCompleted.current) { hasCompleted.current = true; onComplete(); } }}>
-            {recoveryText('continue')}
-          </Button>
-        </div>
+        <>
+          <div className="first-run-body mt-5 text-sm">
+            <div className="first-run-box space-y-3 p-4">
+              <p className="font-medium">{recoveryText('sharedFoldersNotRestored')}</p>
+              <ul className="space-y-1">
+                {foldersLeft.map(entry => (
+                  <li key={entry.group}>
+                    <span className="font-medium">{entry.group}</span>
+                    {' '}<span className="text-muted-foreground">{recoveryText(`sharedFolderReason.${entry.reason}`)}</span>
+                  </li>
+                ))}
+              </ul>
+              <p className="text-muted-foreground">{recoveryText('sharedFoldersLater')}</p>
+            </div>
+          </div>
+          <FirstRunActions>
+            <Button className="first-run-primary" onClick={() => { if (!hasCompleted.current) { hasCompleted.current = true; onComplete(); } }}>
+              {recoveryText('continue')}
+            </Button>
+          </FirstRunActions>
+        </>
       )}
 
       {/* Error retry */}
       {error && (
-        <div className="animate-in fade-in slide-in-from-bottom-4 duration-300">
+        <FirstRunActions>
           <Button
             onClick={() => {
               if (operationId.current && !checking) void checkRestoreStatus(operationId.current);
             }}
-            variant="outline"
             disabled={checking}
-            className="gap-2"
+            className="first-run-primary gap-2"
           >
             <RotateCw className="h-4 w-4" />
             {translateInterface("m113bb90da3d4")}
           </Button>
-        </div>
+        </FirstRunActions>
       )}
     </div>
   );

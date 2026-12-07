@@ -9,6 +9,7 @@ import { db, ensureSchema } from "@/db";
 import { themes, userThemePreferences } from "@/db/schema";
 import type { ThemeColors } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
+import { defaultPreset } from "@/lib/themes/presets";
 
 // ─── Types ──────────────────────────────────────────────────────────
 
@@ -64,11 +65,13 @@ export async function getThemeById(id: string): Promise<Theme | null> {
  */
 export async function getDefaultTheme(): Promise<Theme | null> {
   await ensureSchema();
-  const [row] = await db
+  // The YouEye preset is the default look; before it was seeded, the first preset stored.
+  const rows = await db
     .select()
     .from(themes)
     .where(eq(themes.isPreset, true))
-    .limit(1);
+    .orderBy(themes.createdAt);
+  const row = defaultPreset(rows);
   return row ? mapThemeRow(row) : null;
 }
 

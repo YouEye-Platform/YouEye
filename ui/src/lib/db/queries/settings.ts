@@ -11,6 +11,7 @@ import { db, ensureSchema } from "@/db";
 import { userSettings, systemSettings } from "@/db/schema";
 import type { SiteNameStyle } from "@/lib/db/queries/branding";
 import { locales, defaultLocale } from "@/i18n/config";
+import { parsePhoneHome, type PhoneHomeLayout } from "@/lib/phone-home";
 
 /** Default background: animated smooth-wavy with sunset preset */
 const DEFAULT_BACKGROUND = {
@@ -244,6 +245,39 @@ export async function saveDrawerPrefs(
   const existing = await getUserSettings(userId);
   const current = (existing.drawerPrefs as Partial<DrawerPrefs>) ?? {};
   const merged = { ...existing, drawerPrefs: { ...DEFAULT_DRAWER_PREFS, ...current, ...prefs } };
+
+  const rows = await db
+    .select()
+    .from(userSettings)
+    .where(eq(userSettings.userId, userId))
+    .limit(1);
+
+  if (rows.length === 0) {
+    await db.insert(userSettings).values({ userId, settings: merged });
+  } else {
+    await db
+      .update(userSettings)
+      .set({ settings: merged, updatedAt: new Date() })
+      .where(eq(userSettings.userId, userId));
+  }
+}
+
+// ============================================
+// The phone's home
+// ============================================
+
+/** The phone's own home layout, or null when the phone has not been arranged yet. */
+export async function getPhoneHome(userId: string): Promise<PhoneHomeLayout | null> {
+  const settings = await getUserSettings(userId);
+  return parsePhoneHome(settings.phoneHome);
+}
+
+/** Save (or, with null, forget) the phone's home layout; other preferences are kept. */
+export async function savePhoneHome(userId: string, layout: PhoneHomeLayout | null) {
+  await ensureSchema();
+  const existing = await getUserSettings(userId);
+  const { phoneHome: _old, ...rest } = existing;
+  const merged = layout ? { ...rest, phoneHome: layout } : rest;
 
   const rows = await db
     .select()

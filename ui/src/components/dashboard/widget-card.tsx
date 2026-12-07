@@ -13,7 +13,7 @@ import { useTranslations } from "next-intl";
 interface WidgetCardProps {
   widgetType: string;
   settings?: Record<string, unknown>;
-  onAutoSize?: (size: { height: number }) => void;
+  onAutoSize?: (size: { height: number; width?: number }) => void;
 }
 
 export function WidgetCard({ widgetType, settings, onAutoSize }: WidgetCardProps) {

@@ -1,5 +1,5 @@
 /**
- * Pi-hole's own update check, turned off (owner, 2026-11-21).
+ * Pi-hole's own update check, turned off: a System release updates Pi-hole.
  *
  * The pinned image (`SYSTEM_IMAGES.pihole`, 2026.05.0: Core 6.4.2, FTL 6.6.2) has no setting for it: its
  * `start.sh` runs `pihole updatechecker` at every container start and its crontab runs it daily. That script,

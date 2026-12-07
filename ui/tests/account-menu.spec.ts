@@ -14,7 +14,7 @@ test('account menu is the owner-approved structured panel', () => {
   assert.doesNotMatch(src, />Manage your account</);
   assert.doesNotMatch(src, />About this server</);
   assert.match(src, /size-\[76px\]/); // big avatar
-  assert.match(src, /w-\[340px\]/); // wide panel
+  assert.match(src, /w-\[min\(340px,calc\(100vw-24px\)\)\]/); // wide panel, inside a narrow window
 });
 
 test('theme is a Light/Dark/Auto segmented control, not a cycle button', () => {

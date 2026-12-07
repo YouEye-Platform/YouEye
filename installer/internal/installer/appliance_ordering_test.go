@@ -67,8 +67,7 @@ func TestInstalledIdentityShowsTheRecordedReleaseNeverTheImage(t *testing.T) {
 	}
 }
 
-// The image's own version is internal: no installer screen prints it, and the
-// preserve choice's refusal does not quote it.
+// The image's own version is internal: no installer screen prints it.
 func TestInstallerScreensNeverShowTheImageVersion(t *testing.T) {
 	bundle := writeTestApplianceBundle(t)
 	cfg := installConfig{}
@@ -82,15 +81,12 @@ func TestInstallerScreensNeverShowTheImageVersion(t *testing.T) {
 	if image == "" || len(loaded.disks) == 0 {
 		t.Fatalf("fixture: image %q, disks %d", image, len(loaded.disks))
 	}
-	// An existing installation of the same image: preserve is refused.
+	// An existing installation of the same image.
 	loaded.installed = map[string]installedApplianceIdentity{loaded.disks[0].Path: {ImageVersion: image, ReleaseVersion: "0.6.13"}}
 	wizard, _ = wizard.Update(loaded)
-	preserve := wizard.preserveEligibility()
-	if preserve == nil {
-		t.Fatal("preserve reinstall of the same image was offered")
-	}
-	disks, review := wizard.diskListView(0), wizard.reviewView()
-	for name, text := range map[string]string{"disk list": disks, "review": review, "preserve refusal": preserve.Error()} {
+	wizard.stage = applianceWizardErase
+	disks, review, erase := wizard.diskListView(0), wizard.reviewView(), wizard.View()
+	for name, text := range map[string]string{"disk list": disks, "review": review, "erase confirmation": erase} {
 		if strings.Contains(text, image) || strings.Contains(text, "Image:") {
 			t.Fatalf("%s shows the image version: %s", name, text)
 		}

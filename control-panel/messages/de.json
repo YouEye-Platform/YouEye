@@ -426,6 +426,40 @@
     "readDocs": "Dokumentation lesen",
     "readDocsDesc": "Erfahren Sie, wie Sie das Beste aus Ihrem Server herausholen"
   },
+  "firstRun": {
+    "setupSteps": "Schritte der Einrichtung",
+    "personalSteps": "Erste Schritte",
+    "stepOf": "Schritt {current} von {total}",
+    "stepDone": "erledigt",
+    "allStepsDone": "Alle Schritte erledigt",
+    "loading": "Wird geladen…",
+    "copyCommands": "Befehle kopieren",
+    "steps": {
+      "account": "Eigentümerkonto",
+      "language": "Sprache",
+      "start": "Start",
+      "address": "Adresse",
+      "title": "Titel",
+      "review": "Prüfen",
+      "setUp": "Einrichten",
+      "connect": "Verbinden",
+      "restore": "Wiederherstellen",
+      "welcome": "Willkommen",
+      "picture": "Profilsymbol",
+      "timeline": "Chronik",
+      "confirm": "Abschließen"
+    },
+    "reviewTitle": "Bereit, {name} einzurichten?",
+    "reviewAction": "{name} einrichten",
+    "start": {
+      "title": "Willkommen bei YouEye",
+      "lead": "Machen wir diesen Server zu deinem. Das dauert etwa fünf Minuten.",
+      "action": "YouEye einrichten",
+      "restoreQuestion": "Du ziehst von einem anderen YouEye um?",
+      "restoreLink": "Aus einer Sicherung wiederherstellen"
+    },
+    "showDetails": "Details anzeigen"
+  },
   "login": {
     "title": "Anmelden",
     "controlPanel": "Systemsteuerung",
@@ -2715,7 +2749,7 @@
   "aiNavigation": {
     "models": "Modelle",
     "providers": "Anbieter",
-    "instances": "Instanzen/API",
+    "instances": "Instanzen und Schlüssel",
     "groups": "Modellgruppen",
     "routing": "Suche und Bildverarbeitung",
     "dashboard": "Übersicht",
@@ -3458,6 +3492,25 @@
       "tryAgain": "Erneut versuchen",
       "manageNamed": "{name} verwalten"
     }
+  },
+  "shell": {
+    "navLabel": "Hauptnavigation",
+    "home": "Start",
+    "apps": "Apps",
+    "timeline": "Zeitleiste",
+    "you": "Du",
+    "youWithUnread": "Du, {count, plural, one {# ungelesene Benachrichtigung} other {# ungelesene Benachrichtigungen}}",
+    "close": "Schließen",
+    "admin": "Administrator",
+    "notifications": "Benachrichtigungen",
+    "settings": "Einstellungen",
+    "theme": "Thema",
+    "themeLight": "Hell",
+    "themeDark": "Dunkel",
+    "themeSystem": "System",
+    "signOut": "Abmelden",
+    "appList": "App-Liste",
+    "appListUnavailable": "Die App-Liste ist gerade nicht erreichbar."
   },
   "dnsCheck": {
     "checking": "DNS Ihres Netzwerks wird geprüft …",

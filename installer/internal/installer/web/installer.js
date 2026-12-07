@@ -18,10 +18,9 @@
     screen: 'loading',
     error: '',
     choices: {
-      disk: '', preserve: false, adapter_mac: '', network: 'dhcp', address: '', gateway: '', dns: '',
+      disk: '', adapter_mac: '', network: 'dhcp', address: '', gateway: '', dns: '',
       channel: 'stable', repository: '', ssh_key: '',
     },
-    operation: 'erase',
     customSource: false,
     sshPaste: false,
     rootPassword: false,
@@ -32,6 +31,7 @@
     events: null,
     dialog: null,
     rendered: '',
+    detailsOpen: false,
   };
 
   const app = document.getElementById('app');
@@ -76,10 +76,35 @@
     const input = el('input', { type: 'radio', name, value, checked, disabled });
     input.addEventListener('change', () => { if (input.checked) { ui.error = ''; onSelect(value); } });
     return el('label', { class: 'option' + (disabled ? ' disabled' : '') }, input,
-      el('span', { class: 'option-body' }, el('span', { class: 'option-title', text: title }),
+      el('span', { class: 'option-body' }, el('span', { class: 'option-title' }, title),
         (details || []).filter(Boolean).map((detail) => typeof detail === 'string'
           ? el('span', { class: 'option-detail', text: detail })
-          : el('span', { class: detail.warn ? 'option-warn' : 'option-detail', text: detail.text }))));
+          : el('span', { class: (detail.warn ? 'option-warn' : 'option-detail') + (detail.mono ? ' mono' : ''), text: detail.text }))));
+  }
+
+  // Sizes of 1000 GiB and more read better in TiB ("1.8 TiB", not "1863.0 GiB").
+  function friendlySize(size) {
+    const match = /^([0-9.]+) GiB$/.exec(size || '');
+    if (!match || Number(match[1]) < 1000) return size;
+    return `${(Number(match[1]) / 1024).toFixed(1)} TiB`;
+  }
+
+  // A drive card: its size large, the model under it, path and serial in Plex Mono, then what is on it.
+  function driveOption(disk) {
+    const input = el('input', { type: 'radio', name: 'disk', value: disk.path, checked: disk.path === ui.choices.disk, disabled: Boolean(disk.unavailable) });
+    input.addEventListener('change', () => { if (input.checked) { ui.error = ''; ui.choices.disk = disk.path; } });
+    let note;
+    if (disk.installed) note = el('span', { class: 'drive-note youeye', text: `YouEye ${disk.installed_release || ''} is on this drive`.replace('  ', ' ') });
+    else if (disk.warning) note = el('span', { class: 'drive-note youeye', text: disk.warning });
+    else if (disk.contents.length) note = el('span', { class: 'drive-note', text: `On this drive: ${disk.contents.join(', ')}` });
+    else note = el('span', { class: 'drive-note', text: 'Empty drive' });
+    return el('label', { class: 'option drive' + (disk.unavailable ? ' disabled' : '') }, input,
+      el('span', { class: 'drive-size', text: friendlySize(disk.size) }),
+      el('span', { class: 'option-body' },
+        el('span', { class: 'option-title', text: disk.model || 'Unknown model' }),
+        el('span', { class: 'mono', text: `${disk.path} · serial ${disk.serial || 'unknown'}` }),
+        note,
+        disk.unavailable ? el('span', { class: 'drive-note', text: `Cannot be used: ${disk.unavailable}` }) : null));
   }
 
   function checkbox(checked, title, detail, onChange) {
@@ -114,13 +139,182 @@
     if (node) node.textContent = ui.error;
   }
 
+  // The steps from the drive to the review; the text installer counts the same six.
+  const STEPS = 6;
+
+  function stepIndicator(n) {
+    const dots = [];
+    for (let i = 1; i <= STEPS; i++) dots.push(el('i', { class: i < n ? 'done' : (i === n ? 'now' : '') }));
+    return el('div', { class: 'steps' }, el('span', { text: `Step ${n} of ${STEPS}` }),
+      el('span', { class: 'dots', 'aria-hidden': 'true' }, dots));
+  }
+
+  function errorLine() {
+    return el('p', { id: 'error', class: 'error', role: 'alert', text: ui.error });
+  }
+
   function card(step, title, body, actions) {
     return el('section', { class: 'card' },
-      step ? el('p', { class: 'step', text: step }) : null,
+      step ? stepIndicator(step) : null,
       el('h1', { text: title }),
       body,
-      el('p', { id: 'error', class: 'error', role: 'alert', text: ui.error }),
+      errorLine(),
       actions ? el('div', { class: 'actions' }, actions) : null);
+  }
+
+  // The kit's symbols, read once at the start: after "Turn off" the installer stops serving files, and the
+  // closed eye must still show.
+  const symbols = {};
+  function loadSymbol(file) {
+    if (!symbols[file]) {
+      symbols[file] = fetch(file).then((response) => {
+        if (!response.ok) throw new Error(`${file}: ${response.status}`);
+        return response.text();
+      });
+      symbols[file].catch(() => { delete symbols[file]; });
+    }
+    return symbols[file];
+  }
+  for (const file of ['/youeye-symbol.svg', '/youeye-symbol-happy.svg', '/youeye-symbol-closed.svg']) loadSymbol(file).catch(() => {});
+
+  // The file's own SVG, parsed as SVG (no HTML parsing of fetched text).
+  function parseSymbol(text) {
+    const svg = new DOMParser().parseFromString(text, 'image/svg+xml').documentElement;
+    if (!svg || svg.nodeName !== 'svg') throw new Error('not an SVG file');
+    return document.importNode(svg, true);
+  }
+
+  function symbolNode(file) {
+    const box = el('div', { class: 'eye', 'aria-hidden': 'true' });
+    loadSymbol(file).then((text) => box.append(parseSymbol(text)))
+      .catch(() => box.append(el('img', { src: file, alt: '' })));
+    return box;
+  }
+
+  // A card led by one of the kit's symbols, large: the happy eye when installed, the closed eye when turning off.
+  function heroCard(symbol, title, body, actions) {
+    return el('section', { class: 'card watch' },
+      symbolNode(symbol),
+      el('h1', { text: title }),
+      body,
+      errorLine(),
+      actions ? el('div', { class: 'actions' }, actions) : null);
+  }
+
+  function turnOffButton() {
+    return [el('span'), el('div', { class: 'right' }, el('button', { type: 'button', class: 'primary', 'data-focus': true, onclick: powerOff, text: 'Turn off' }))];
+  }
+
+  function welcomeView(actions) {
+    return el('section', { class: 'welcome' },
+      el('img', { class: 'wordmark', src: '/youeye-wordmark-light.svg', alt: 'YouEye' }),
+      actions
+        ? el('p', { class: 'lead', text: 'Install YouEye on a drive in this machine. Nothing changes until you confirm.' })
+        : el('p', { class: 'lead muted', text: 'Checking the USB stick and finding drives…' }),
+      actions,
+      errorLine());
+  }
+
+  // ---- The eye watches the bar ---------------------------------------------------
+  // The kit's symbol file, inlined unchanged; only its pupil and catchlight move, together, as in the kit's
+  // "Loading bar" (the logo kit's animations/youeye-motion.js): lx = -0.8 + 1.6p, ly = 0.75, in units of the farthest
+  // the pupil may move, window/2 - 0.55 * pupil radius = 68 - 22 = 46 (view box 256). p is the installer's real
+  // progress, nothing else. The file's pupil rests at (140, 116). As in the kit's motion code, the pupil is
+  // seen through the window: pupil and catchlight go into one group clipped to the file's own window rect.
+  const reduceMotion = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+  const eye = { node: null, parts: null, at: [0, 0], to: [0, 0], frame: 0 };
+
+  function eyeNode() {
+    if (eye.node) return eye.node;
+    eye.node = el('div', { class: 'eye', 'aria-hidden': 'true' });
+    loadSymbol('/youeye-symbol.svg').then((text) => {
+      const svg = parseSymbol(text);
+      eye.node.append(svg);
+      const ns = svg.namespaceURI;
+      const windowRect = svg.querySelectorAll('rect')[1];
+      const clip = document.createElementNS(ns, 'clipPath');
+      clip.id = 'youeye-eye-window';
+      clip.append(windowRect.cloneNode(false));
+      const defs = document.createElementNS(ns, 'defs');
+      defs.append(clip);
+      const look = document.createElementNS(ns, 'g');
+      look.setAttribute('clip-path', 'url(#youeye-eye-window)');
+      const pupil = document.createElementNS(ns, 'g');
+      svg.querySelectorAll('circle').forEach((circle) => pupil.append(circle));
+      look.append(pupil);
+      svg.prepend(defs);
+      svg.append(look);
+      eye.parts = [pupil];
+      drawEye();
+    }).catch(() => eye.node.append(el('img', { src: '/youeye-symbol.svg', alt: '' })));
+    return eye.node;
+  }
+
+  function lookAt(fraction) {
+    const lx = -0.8 + 1.6 * fraction;
+    const ly = 0.75;
+    eye.to = [128 + 46 * lx - 140, 128 + 46 * ly - 116];
+    cancelAnimationFrame(eye.frame);
+    if (reduceMotion && reduceMotion.matches) {
+      eye.at = eye.to.slice();
+      drawEye();
+      return;
+    }
+    const from = eye.at.slice();
+    const to = eye.to.slice();
+    const start = performance.now();
+    const ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+    const step = (now) => {
+      const t = Math.min(1, (now - start) / 700);
+      const k = ease(t);
+      eye.at = [from[0] + (to[0] - from[0]) * k, from[1] + (to[1] - from[1]) * k];
+      drawEye();
+      if (t < 1) eye.frame = requestAnimationFrame(step);
+    };
+    eye.frame = requestAnimationFrame(step);
+  }
+
+  function drawEye() {
+    if (!eye.parts) return;
+    const move = `translate(${eye.at[0].toFixed(2)} ${eye.at[1].toFixed(2)})`;
+    for (const part of eye.parts) part.setAttribute('transform', move);
+  }
+
+  // The progress screen is built once and then only updated, so the bar and the eye move smoothly.
+  let progressView = null;
+
+  function progressNode() {
+    if (!progressView) {
+      const v = {};
+      v.stage = el('p', { class: 'stage' });
+      v.percent = el('p', { class: 'percent' });
+      v.fill = el('div', { class: 'bar-fill' });
+      v.bar = el('div', { class: 'bar', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100 }, v.fill);
+      v.detail = el('p', { class: 'detail' });
+      v.node = el('section', { class: 'card watch' },
+        el('h1', { text: 'Installing YouEye' }),
+        eyeNode(),
+        v.bar,
+        el('div', { class: 'stage-line' }, v.stage, v.percent),
+        v.detail,
+        el('p', { class: 'notice calm', text: 'Keep the machine on until the installation finishes.' }));
+      progressView = v;
+    }
+    updateProgress();
+    return progressView.node;
+  }
+
+  function updateProgress() {
+    const v = progressView;
+    if (!v) return;
+    const fraction = Math.min(1, Math.max(0, ui.progress.percent || 0));
+    const percent = Math.round(fraction * 100);
+    v.stage.textContent = ui.progress.stage || 'Working…';
+    v.percent.textContent = `${percent}%`;
+    v.fill.style.width = `${percent}%`;
+    v.bar.setAttribute('aria-valuenow', percent);
+    v.detail.textContent = ui.progress.detail || 'Nothing on the drive changes until every check has passed.';
+    lookAt(fraction);
   }
 
   function navButtons(backLabel, nextLabel, nextClass) {
@@ -159,7 +353,10 @@
     if (state.phase === 'error') return go('preflight');
     if (state.phase === 'installing') {
       if (state.progress) ui.progress = state.progress;
-      return go('progress');
+      go('progress');
+      // A reloaded page (or a restarted kiosk) keeps following the installation.
+      if (!ui.events) follow();
+      return;
     }
     if (state.phase === 'complete') return go('done');
     if (state.phase === 'failed') {
@@ -169,21 +366,15 @@
     if (!ui.choices.disk) ui.choices.disk = state.default_disk || (state.disks[0] && state.disks[0].path) || '';
     if (!ui.choices.adapter_mac && state.adapters.length) ui.choices.adapter_mac = state.adapters[0].mac;
     if (!state.default_disk) ui.error = 'No supported installation drive is available.';
-    go('disk');
+    go(ui.screen === 'loading' ? 'welcome' : 'disk');
   }
 
   function selectedDisk() {
     return (ui.server.disks || []).find((disk) => disk.path === ui.choices.disk);
   }
 
-  function preserving() {
-    const disk = selectedDisk();
-    return Boolean(disk && disk.installed && ui.operation === 'preserve');
-  }
-
   function choices() {
     const c = { ...ui.choices };
-    c.preserve = preserving();
     c.repository = ui.customSource ? c.repository : '';
     c.ssh_key = ui.sshPaste ? c.ssh_key : '';
     if (c.network !== 'static') { c.address = ''; c.gateway = ''; c.dns = ''; }
@@ -191,32 +382,27 @@
   }
 
   // ---- Screens -----------------------------------------------------------------
-  const ORDER = ['disk', 'operation', 'network', 'software', 'ssh', 'console', 'review', 'erase'];
+  // Installing always erases the drive: there is no step to keep an existing YouEye.
+  const ORDER = ['welcome', 'disk', 'network', 'software', 'ssh', 'console', 'review', 'erase'];
 
   function screenAfter(screen) {
-    let index = ORDER.indexOf(screen) + 1;
-    for (; index < ORDER.length; index++) {
-      const candidate = ORDER[index];
-      if (candidate === 'operation' && !(selectedDisk() || {}).installed) continue;
-      if (candidate === 'console' && preserving()) continue;
-      return candidate;
-    }
-    return null;
+    return ORDER[ORDER.indexOf(screen) + 1] || null;
   }
 
   function screenBefore(screen) {
-    let index = ORDER.indexOf(screen) - 1;
-    for (; index >= 0; index--) {
-      const candidate = ORDER[index];
-      if (candidate === 'operation' && !(selectedDisk() || {}).installed) continue;
-      if (candidate === 'console' && preserving()) continue;
-      return candidate;
-    }
-    return null;
+    return ORDER[ORDER.indexOf(screen) - 1] || null;
+  }
+
+  // The drive's warning in plain words: installing erases it, and says so when YouEye is on it.
+  function eraseWarning(disk) {
+    if (disk.installed || disk.warning) return 'This drive has YouEye on it. Installing erases it, with everything on it.';
+    if (disk.contents.length) return 'This drive is not empty. Installing erases it, with everything on it.';
+    return 'Installing erases this drive.';
   }
 
   function go(screen) {
     ui.screen = screen;
+    document.body.dataset.screen = screen;
     ui.rendered = '';
     render();
   }
@@ -258,51 +444,35 @@
 
   const SCREENS = {
     loading: () => ({
-      node: card('', 'YouEye Installer', el('p', { class: 'muted', text: 'Verifying the release and discovering drives…' })),
+      node: welcomeView(null),
       hint: 'Please wait · No drive has been changed',
     }),
 
+    welcome: () => ({
+      node: welcomeView([
+        el('button', { type: 'button', id: 'next', class: 'primary', onclick: next, text: 'Install YouEye' }),
+        el('button', { type: 'button', id: 'back', class: 'quiet', onclick: back, text: 'Turn off' }),
+      ]),
+      hint: 'Enter install · Esc turn off',
+      focus: '#next',
+    }),
+
     preflight: () => ({
-      node: card('', 'Installer preflight failed', [
+      node: card(0, 'The installer cannot start', [
         el('p', { class: 'notice', text: ui.server.error }),
         el('p', { class: 'muted', text: 'No drive has been changed.' }),
-      ], [el('span'), el('div', { class: 'right' }, el('button', { type: 'button', class: 'primary', 'data-focus': true, onclick: powerOff, text: 'Turn off' }))]),
+      ], turnOffButton()),
       hint: 'Enter turn off',
     }),
 
     disk: () => {
       const disks = ui.server.disks || [];
-      const list = el('div', { class: 'options', role: 'radiogroup', 'aria-label': 'Installation drive' },
-        disks.map((disk) => option('disk', disk.path, disk.path === ui.choices.disk,
-          `${disk.model || 'Unknown model'}   ${disk.path}`,
-          [
-            `${disk.size} · serial ${disk.serial || 'unknown'}`,
-            disk.contents.length ? { warn: true, text: `On this drive: ${disk.contents.join(', ')}` } : 'Empty drive',
-            disk.installed ? (disk.installed_release ? `Installed YouEye: ${disk.installed_release}` : 'Installed YouEye') : '',
-            disk.warning ? { warn: true, text: disk.warning } : '',
-            disk.unavailable ? { warn: true, text: `Unavailable: ${disk.unavailable}` } : '',
-          ],
-          (value) => { ui.choices.disk = value; ui.operation = defaultOperation(); },
-          Boolean(disk.unavailable))));
+      const list = el('div', { class: 'options', role: 'radiogroup', 'aria-label': 'Installation drive' }, disks.map(driveOption));
       return {
-        node: card('Step 1', 'Choose installation drive', [
-          el('p', { class: 'muted', text: `Minimum ${ui.server.minimum_size} · Recommended ${ui.server.recommended_size}` }),
+        node: card(1, 'Choose installation drive', [
+          el('p', { class: 'intro', text: `YouEye takes the whole drive and erases it. It needs at least ${ui.server.minimum_size}; ${ui.server.recommended_size} or more is better.` }),
           disks.length ? list : el('p', { class: 'notice', text: 'No drives were found.' }),
-        ], navButtons('Turn off', 'Continue')),
-        hint: '↑/↓ select · Enter continue · Esc turn off',
-      };
-    },
-
-    operation: () => {
-      const disk = selectedDisk();
-      const preserveDetail = disk.preserve_unavailable
-        || 'Replace System A/B and Recovery; retain settings, identity, SSH keys, apps, and data';
-      return {
-        node: card('Step 2', 'Choose installation type', el('div', { class: 'options', role: 'radiogroup' },
-          option('operation', 'preserve', ui.operation === 'preserve', 'Preserve settings and data', [preserveDetail], (value) => { ui.operation = value; }),
-          option('operation', 'erase', ui.operation === 'erase', 'Erase and install from scratch',
-            ['Permanently remove the existing system, settings, applications, and data'], (value) => { ui.operation = value; })),
-        navButtons('Back', 'Continue')),
+        ], navButtons('Back', 'Continue')),
         hint: '↑/↓ select · Enter continue · Esc back',
       };
     },
@@ -313,7 +483,7 @@
       if (adapters.length > 1) {
         adapterBlock = [el('h2', { text: 'Wired adapter' }), el('div', { class: 'options', role: 'radiogroup' },
           adapters.map((adapter) => option('adapter', adapter.mac, adapter.mac === ui.choices.adapter_mac,
-            adapter.name, [adapter.mac], (value) => { ui.choices.adapter_mac = value; })))];
+            adapter.name, [{ mono: true, text: adapter.mac }], (value) => { ui.choices.adapter_mac = value; })))];
       } else {
         const only = adapters[0];
         adapterBlock = el('p', { class: 'muted', text: only ? `Wired adapter: ${only.name} · ${only.mac}` : 'Automatic wired adapter' });
@@ -323,7 +493,7 @@
         textField('gateway', 'Gateway', ui.choices.gateway, '192.0.2.1', (value) => { ui.choices.gateway = value; }),
         textField('dns', 'DNS', ui.choices.dns, '192.0.2.53', (value) => { ui.choices.dns = value; })) : null;
       return {
-        node: card('Next step', 'Network', [
+        node: card(2, 'Network', [
           adapterBlock,
           el('h2', { text: 'Address' }),
           el('div', { class: 'options', role: 'radiogroup' },
@@ -336,7 +506,7 @@
     },
 
     software: () => ({
-      node: card('Next step', 'Software', [
+      node: card(3, 'Software', [
         el('h2', { text: 'Channel' }),
         el('div', { class: 'options', role: 'radiogroup' },
           CHANNELS.map((channel) => option('channel', channel.id, ui.choices.channel === channel.id, channel.title, [channel.detail], (value) => { ui.choices.channel = value; }))),
@@ -352,7 +522,7 @@
     }),
 
     ssh: () => ({
-      node: card('Next step', 'SSH access', [
+      node: card(4, 'SSH access', [
         el('div', { class: 'options', role: 'radiogroup' },
           option('ssh', 'none', !ui.sshPaste, 'No SSH key', ['Public-key SSH remains disabled unless added later'], () => { ui.sshPaste = false; render(); }),
           option('ssh', 'paste', ui.sshPaste, 'Paste public key', ['Authorize one public key for root SSH access'], () => { ui.sshPaste = true; render(); })),
@@ -380,7 +550,7 @@
         rows.push(el('p', { class: 'muted small', text: 'Only a yescrypt hash of the root password is stored. Leave both fields empty to keep a password set before.' }));
       }
       return {
-        node: card('Next step', 'Console access', rows, navButtons('Back', 'Continue')),
+        node: card(5, 'Console access', rows, navButtons('Back', 'Continue')),
         hint: 'Tab move · Space toggle · Enter continue · Esc back',
         // Like the text wizard, Continue is selected first: most people keep root locked.
         focus: '#next',
@@ -393,100 +563,82 @@
       const channel = CHANNELS.find((entry) => entry.id === c.channel);
       const adapter = (ui.server.adapters || []).find((entry) => entry.mac === c.adapter_mac);
       const rows = [
-        ['Source tree', ui.server.source_tree],
-        ['Drive', `${disk.path}  ${disk.size}  serial ${disk.serial}`],
-        ['Layout', '1 GiB ESP · 4 GiB Recovery · 6 GiB A · 6 GiB B · 4 GiB State; YE-DATA uses the rest'],
+        ['Drive', [`${disk.model || 'Unknown model'} · ${friendlySize(disk.size)}`, el('span', { class: 'mono', text: disk.path })]],
         ['Network', c.network === 'static' ? `Static IPv4 ${c.address}` : 'Wired DHCP'],
-        adapter ? ['Adapter', `${adapter.name} · ${adapter.mac}`] : null,
-        ['Software', `${ui.customSource ? 'Repository URL' : 'Official releases'} · ${channel ? channel.title : c.channel}`],
-        ui.customSource ? ['Repository', c.repository] : null,
+        ['Software', `${channel ? channel.title : c.channel} · ${ui.customSource ? 'Repository URL' : 'Official releases'}`],
         ['SSH', c.ssh_key ? `Public key ${c.ssh_key.trim().slice(0, 32)}…` : 'No SSH key'],
-        ['Console', c.preserve ? 'kept as is (admins, root password, password SSH)' : ui.consoleSummary],
-        ['Operation', c.preserve ? 'Preserve settings, identity, SSH keys, applications, and data' : 'Full erase and fresh install'],
-        disk.installed ? ['Existing', disk.installed_release ? `YouEye ${disk.installed_release}` : 'YouEye'] : (disk.warning ? ['Existing', 'unreadable YouEye metadata'] : null),
+        ['Console', ui.consoleSummary],
+      ];
+      const technical = [
+        ['Drive', `${disk.path} · ${disk.size} · serial ${disk.serial}`, 'mono'],
+        adapter ? ['Adapter', `${adapter.name} · ${adapter.mac}`, 'mono'] : null,
+        ui.customSource ? ['Repository', c.repository, 'mono'] : null,
+        ['Source tree', ui.server.source_tree, 'mono'],
+        ['Layout', '1 GiB ESP · 4 GiB Recovery · 6 GiB System A · 6 GiB System B · 4 GiB State; YE-DATA uses the rest'],
       ].filter(Boolean);
-      let warning = 'The selected drive will be repartitioned and erased.';
-      if (c.preserve) warning = 'System A/B, Recovery, and boot assets will be replaced. State and YE-DATA will remain.';
-      else if (disk.contents.length) warning = 'This drive is not empty. The next step asks you to confirm erasing it.';
+      const list = (entries) => el('dl', { class: 'review' },
+        entries.map(([term, value, kind]) => [el('dt', { text: term }), el('dd', { class: kind }, value)]));
+      const details = el('details', { open: ui.detailsOpen }, el('summary', { id: 'details', text: 'Details' }), list(technical));
+      details.addEventListener('toggle', () => { ui.detailsOpen = details.open; });
       return {
-        node: card('Final review', 'Review installation', [
-          el('dl', { class: 'review' }, rows.map(([term, value]) => [el('dt', { text: term }), el('dd', { text: value })])),
-          el('p', { class: 'notice', text: warning }),
+        node: card(6, 'Review installation', [
+          list(rows),
+          details,
+          el('p', { class: 'notice', text: eraseWarning(disk) }),
         ], navButtons('Back', 'Continue')),
         hint: 'Enter confirm this plan · Esc back',
+        focus: '#next',
       };
     },
 
     erase: () => {
       const disk = selectedDisk();
-      const preserve = preserving();
-      const body = preserve ? [
-        el('p', { class: 'notice', text: 'This replaces the operating system on the selected installation drive:' }),
-        el('p', { class: 'big', text: `${disk.path}  ${disk.model}  serial ${disk.serial}` }),
-        el('p', { text: 'Machine identity, network settings, SSH keys, applications, and YE-DATA are preserved.' }),
-      ] : [
-        el('p', { class: 'notice', text: 'This permanently erases the selected installation drive:' }),
-        el('p', { class: 'big', text: `${disk.path}  ${disk.model}  serial ${disk.serial}` }),
-        el('p', { class: 'option-warn', text: 'All existing systems, settings, applications, and data on this drive will be lost.' }),
-      ];
       return {
-        node: card('', preserve ? 'Confirm preserve reinstall' : 'Confirm disk erasure', body, [
+        node: card(0, 'Erase this drive?', [
+          el('p', { class: 'notice', text: eraseWarning(disk) }),
+          el('div', { class: 'erase-drive' },
+            el('span', { class: 'drive-size', text: friendlySize(disk.size) }),
+            el('span', { class: 'option-body' },
+              el('span', { class: 'option-title', text: disk.model || 'Unknown model' }),
+              el('span', { class: 'mono', text: `${disk.path} · serial ${disk.serial}` }))),
+          el('p', { text: 'Every system, setting, app and file on this drive is lost. This cannot be undone.' }),
+        ], [
           el('button', { type: 'button', id: 'back', 'data-focus': true, onclick: back, text: 'No, go back' }),
-          el('div', { class: 'right' }, el('button', {
-            type: 'button', id: 'next', class: 'danger', onclick: next,
-            text: preserve ? 'Yes, reinstall and preserve data' : 'Yes, erase and install',
-          })),
+          el('div', { class: 'right' }, el('button', { type: 'button', id: 'next', class: 'danger', onclick: next, text: 'Yes, erase and install' })),
         ]),
         hint: '←/→ choose · Enter confirm · Esc back',
       };
     },
 
-    progress: () => {
-      const percent = Math.round((ui.progress.percent || 0) * 100);
-      const fill = el('div', { class: 'bar-fill' });
-      fill.style.width = `${percent}%`;
-      return {
-        node: card('', 'Installing YouEye', [
-          el('p', { class: 'big', text: ui.progress.stage || 'Working…' }),
-          el('div', { class: 'bar', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': percent }, fill),
-          el('p', { class: 'percent', text: `${percent}%` }),
-          el('p', { class: 'muted', text: ui.progress.detail || 'Nothing on the drive changes until every check has passed.' }),
-          el('p', { class: 'notice calm', text: 'Keep the machine on until the installation finishes.' }),
-        ]),
-        hint: 'Please wait',
-      };
-    },
+    progress: () => ({
+      node: progressNode(),
+      hint: 'Please wait',
+    }),
 
     done: () => ({
-      node: card('', 'YouEye installed', [
-        el('p', { text: 'YouEye is on the drive, with a second system for safe updates and a Recovery system.' }),
-        el('p', { text: 'Everything that was written was read back and checked.' }),
+      node: heroCard('/youeye-symbol-happy.svg', 'YouEye installed', [
+        el('p', { text: 'YouEye is on the drive, with a second system for safe updates and a Recovery system. Everything that was written was read back and checked.' }),
         el('p', { class: 'notice calm big', text: 'Remove the USB stick or press Enter: the machine turns off.' }),
         el('p', { class: 'muted small', text: 'First boot installs the exact platform release set. Web setup appears only after durable health checks pass. The owner and admins sign in on the console (Ctrl+Alt+F2) with their YouEye ID password. Root is for emergencies and stays locked unless you set a root password.' }),
-      ], [el('span'), el('div', { class: 'right' }, el('button', { type: 'button', class: 'primary', 'data-focus': true, onclick: powerOff, text: 'Turn off' }))]),
+      ], turnOffButton()),
       hint: 'Enter turn off',
     }),
 
     failed: () => ({
-      node: card('', 'Installation failed', [
+      node: card(0, 'Installation failed', [
         el('p', { class: 'notice', text: ui.progress.error || 'The installer stopped.' }),
         el('p', { class: 'muted', text: 'The installer changes nothing more on the drive.' }),
-      ], [el('span'), el('div', { class: 'right' }, el('button', { type: 'button', class: 'primary', 'data-focus': true, onclick: powerOff, text: 'Turn off' }))]),
+      ], turnOffButton()),
       hint: 'Enter turn off',
     }),
 
     off: () => ({
-      node: card('', 'Turning off', el('p', { class: 'big', text: 'The machine is turning off. You can remove the USB stick.' })),
+      node: heroCard('/youeye-symbol-closed.svg', 'Turning off', el('p', { class: 'big', text: 'The machine is turning off. You can remove the USB stick.' })),
       hint: 'Goodbye',
     }),
   };
 
   // ---- Moving between screens --------------------------------------------------
-  function defaultOperation() {
-    const disk = selectedDisk();
-    return disk && disk.installed && !disk.preserve_unavailable ? 'preserve' : 'erase';
-  }
-
   async function check() {
     await api('/api/check', choices());
   }
@@ -497,12 +649,13 @@
     ui.error = '';
     try {
       switch (ui.screen) {
+        case 'welcome':
+          if (!ui.server || ui.server.phase !== 'choose') throw new Error('The installer is still getting ready.');
+          break;
         case 'disk':
           if (!ui.choices.disk) throw new Error('No disk is selected.');
           await check();
-          ui.operation = defaultOperation();
           break;
-        case 'operation':
         case 'network':
           await check();
           break;
@@ -551,7 +704,7 @@
   function back() {
     if (ui.busy) return;
     ui.error = '';
-    if (ui.screen === 'disk') return askPowerOff();
+    if (ui.screen === 'welcome') return askPowerOff();
     if (ui.screen === 'erase') {
       ui.error = 'Installation cancelled. No disks were changed.';
       return go('review');
@@ -597,7 +750,8 @@
         ui.events = null;
         go(event.error ? 'failed' : 'done');
       } else if (ui.screen === 'progress') {
-        render();
+        if (ui.rendered === 'progress') updateProgress();
+        else render();
       }
     });
     events.onerror = () => {
@@ -627,7 +781,7 @@
       return;
     }
     if (event.key === 'Enter') {
-      if (target && target.tagName === 'BUTTON') return; // the button itself acts
+      if (target && (target.tagName === 'BUTTON' || target.tagName === 'SUMMARY')) return; // it acts itself
       event.preventDefault();
       if (ui.dialog) return;
       if (target && target.type === 'checkbox') {
@@ -652,6 +806,7 @@
   });
 
   // A reload (or a restarted kiosk) resumes from the installer's own state.
+  go('loading');
   refresh();
   // Tell the launcher the page really painted; without this it falls back to
   // the text installer.

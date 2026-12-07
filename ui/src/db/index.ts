@@ -398,19 +398,19 @@ async function initSchema() {
 }
 
 /**
- * Seed the 8 built-in preset themes if none exist yet.
- * Uses OKLCH color values matching shadcn/ui v4 color system.
+ * Seed the built-in preset themes: every preset not stored yet, by name (so a
+ * box set up before the YouEye preset existed gains it; stored presets and
+ * people's own themes are left as they are).
  */
 async function seedPresetThemes() {
-  const [countRow] = await queryClient`SELECT count(*)::int as c FROM themes WHERE is_preset = true`;
-  if (countRow.c > 0) return;
-
-  const { PRESET_THEMES } = await import("@/lib/themes/presets");
-  for (const preset of PRESET_THEMES) {
+  const rows = await queryClient`SELECT name FROM themes WHERE is_preset = true`;
+  const { presetsMissing } = await import("@/lib/themes/presets");
+  const missing = presetsMissing(rows.map((row) => String(row.name)));
+  for (const preset of missing) {
     await queryClient`
       INSERT INTO themes (name, colors, is_preset)
       VALUES (${preset.name}, ${JSON.stringify(preset.colors)}::jsonb, true)
     `;
   }
-  console.log(`[themes] Seeded ${PRESET_THEMES.length} preset themes`);
+  if (missing.length) console.log(`[themes] Seeded ${missing.length} preset themes`);
 }

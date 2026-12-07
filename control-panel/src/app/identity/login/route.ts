@@ -294,19 +294,20 @@ async function html(returnTo: string, error?: LoginError, retryAfter?: number, s
   ${wordmark.fontLink}
   <title>${escapeHtml(provider.name)}</title>
   <style>
+@font-face{font-family:"YouEye Plex Sans";src:url("/onboarding-fonts/IBMPlexSans-Regular.woff2") format("woff2");font-weight:400 500;font-display:swap}@font-face{font-family:"YouEye Plex Sans";src:url("/onboarding-fonts/IBMPlexSans-SemiBold.woff2") format("woff2");font-weight:600 900;font-display:swap}@font-face{font-family:"YouEye Plex Mono";src:url("/onboarding-fonts/IBMPlexMono-Regular.woff2") format("woff2");font-weight:400;font-display:swap}
     :root {
       color-scheme: light dark;
-      font-family: "Geist Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      --bg: #fafafa; --surface: #ffffff; --border: #e4e4e7; --border-strong: #d4d4d8;
-      --text: #18181b; --muted: #71717a; --faint: #a1a1aa;
-      --accent: #2563eb; --accent-hover: #1d4ed8; --ring: rgba(37,99,235,.20);
+      font-family: "YouEye Plex Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --bg: #f1f4f5; --surface: #ffffff; --border: #dce2e6; --border-strong: #c5ced4;
+      --text: #242a30; --muted: #5e6b75; --faint: #7a8792;
+      --accent: #2c617f; --accent-hover: #234f68; --on-accent: #ffffff; --ring: rgba(44,97,127,.28);
       --danger: #dc2626;
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg: #0a0a0a; --surface: #171717; --border: #27272a; --border-strong: #3f3f46;
-        --text: #fafafa; --muted: #a1a1aa; --faint: #52525b;
-        --accent: #3b82f6; --accent-hover: #60a5fa; --ring: rgba(59,130,246,.30);
+        --bg: #11171b; --surface: #191f24; --border: #3a454e; --border-strong: #4a5661;
+        --text: #e9eff2; --muted: #afbbc4; --faint: #83919b;
+        --accent: #a8d3eb; --accent-hover: #c2e1f2; --on-accent: #163043; --ring: rgba(168,211,235,.32);
         --danger: #f87171;
       }
     }
@@ -319,7 +320,6 @@ async function html(returnTo: string, error?: LoginError, retryAfter?: number, s
       padding: 24px;
       color: var(--text);
       background:
-        radial-gradient(1100px 520px at 80% -10%, color-mix(in srgb, var(--accent) 9%, transparent) 0%, transparent 60%),
         var(--bg);
     }
     main {
@@ -331,7 +331,8 @@ async function html(returnTo: string, error?: LoginError, retryAfter?: number, s
     .brand {
       display: grid;
       place-items: center;
-      width: min(760px, calc(100vw - 28px));
+      width: 100%;
+      max-width: 760px;
       padding: 0 8px;
       overflow: visible;
       text-align: center;
@@ -341,13 +342,13 @@ async function html(returnTo: string, error?: LoginError, retryAfter?: number, s
       gap: 18px;
       width: min(400px, 100%);
       border: 1px solid var(--border);
-      border-radius: 12px;
+      border-radius: 8px;
       background: var(--surface);
-      box-shadow: 0 8px 30px rgba(0,0,0,.08);
+      box-shadow:none;
       padding: 28px;
     }
     .wordmark {
-      max-width: min(560px, calc(100vw - 28px));
+      max-width: min(560px, 100%);
       font-size: 38px !important; /* Size-cap the login wordmark (~30px line) so wordart never clips */
       overflow: visible;
       overflow-wrap: normal;
@@ -366,23 +367,24 @@ async function html(returnTo: string, error?: LoginError, retryAfter?: number, s
     form { display: grid; gap: 14px; }
     label { display: grid; gap: 7px; font-size: 13px; font-weight: 500; color: var(--text); }
     input {
-      height: 42px;
+      height: 44px;
       padding: 0 12px;
       border: 1px solid var(--border-strong);
       border-radius: 8px;
       background: var(--surface);
       color: var(--text);
       font: inherit;
+      font-size: 16px;
       outline: none;
       transition: border-color .16s ease, box-shadow .16s ease;
     }
     input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); }
     button {
-      height: 42px;
+      height: 44px;
       border: 0;
       border-radius: 8px;
       background: var(--accent);
-      color: #fff;
+      color: var(--on-accent, #fff);
       font: inherit;
       font-weight: 600;
       cursor: pointer;
@@ -414,7 +416,7 @@ async function html(returnTo: string, error?: LoginError, retryAfter?: number, s
       <form method="post" id="login-form">
         <input type="hidden" name="return_to" value="${escapeHtml(returnTo)}" />
         <label for="username">${escapeHtml(t('me3b89e9d33f8'))}
-          <input id="username" name="username" autocomplete="username" required autofocus />
+          <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required />
         </label>
         <label for="password">${escapeHtml(t('me7cf3ef4f17c'))}
           <input id="password" name="password" type="password" autocomplete="current-password" required />

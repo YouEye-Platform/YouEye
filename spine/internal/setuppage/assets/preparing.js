@@ -1,5 +1,8 @@
 // Preparing YouEye: polls /api/preparing every 2 s and, once the box is
 // ready, reloads the same address, which then shows the claim page.
+// The YouEye symbol watches the bar: its pupil follows the fill's end (the logo kit's "Loading bar" motion),
+// circles while the box restarts or has not answered yet ("Thinking"), blinks now and then, and smiles when
+// setup is ready.
 (function () {
   "use strict";
   var started = Date.now();
@@ -8,6 +11,7 @@
   var everAnswered = false;
   var switchingSince = 0;
   var openedLogForError = false;
+  var LEAD = "This usually takes 3 to 15 minutes. Setup opens here by itself.";
   var $ = function (id) { return document.getElementById(id); };
 
   var stageNames = {
@@ -18,9 +22,30 @@
     system_core: "Starting the system core", server_interface: "Installing the Control Panel",
     database: "Setting up the database", web_gateway: "Setting up the web gateway",
     network_shield: "Setting up the network shield", ui: "Installing the dashboard", ai: "Building the AI service",
-    verifying: "Running health checks", setup: "Opening setup", complete: "Ready", retrying: "Retrying",
-    needs_attention: "Needs attention"
+    verifying: "Running health checks", finalizing: "Finishing up", setup: "Opening setup", complete: "Ready",
+    retrying: "Retrying", needs_attention: "Needs attention"
   };
+
+  // The eye. Look offsets are in the kit's units: 1 = 44.4 of the symbol's 256 (its resting glance, 0.27 / -0.27,
+  // is the symbol's own pupil position).
+  var REST = [0.27, -0.27], MAX_OFFSET = 44.4;
+  var calm = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  function eye(mode, progress) {
+    var el = $("eye"), lx = REST[0], ly = REST[1];
+    el.classList.toggle("thinking", mode === "thinking" && !calm);
+    el.classList.toggle("happy", mode === "happy");
+    if (mode === "watching") { lx = -0.8 + 1.6 * Math.max(0, Math.min(1, progress)); ly = 0.75; }
+    else if (mode === "thinking") { lx = calm ? REST[0] : 0; ly = calm ? REST[1] : 0; }
+    else if (mode === "worried") { lx = 0; ly = 0.9; }
+    $("look").style.transform = "translate(" + (lx * MAX_OFFSET).toFixed(1) + "px, " + (ly * MAX_OFFSET).toFixed(1) + "px)";
+  }
+  function blink() {
+    if (calm) { return; }
+    window.setTimeout(function () {
+      $("eye").classList.add("blink");
+      window.setTimeout(function () { $("eye").classList.remove("blink"); blink(); }, 140);
+    }, 3500 + Math.random() * 3500);
+  }
 
   function text(id, value) { $(id).textContent = value; }
   function show(id, on) { $(id).classList.toggle("hidden", !on); }
@@ -35,6 +60,8 @@
   function render(s) {
     var waiting = s.state === "restarting";
     $("bar").classList.toggle("waiting", waiting);
+    $("bar").classList.toggle("error", s.state === "needs_attention");
+    eye(waiting ? "thinking" : s.state === "needs_attention" || (s.network && !s.network.online) ? "worried" : "watching", s.percent / 100);
     $("fill").style.width = waiting ? "" : Math.max(2, s.percent) + "%";
     $("bar").setAttribute("aria-valuenow", String(s.percent));
     text("stage", stageNames[s.stage] || s.detail || "Working");
@@ -74,7 +101,10 @@
   }
 
   function showSwitching() {
+    eye("happy");
+    $("bar").classList.remove("waiting", "error");
     text("title", "Almost ready");
+    text("lead", "Setup opens in a moment.");
     text("stage", "Opening setup");
     text("percent", "");
     $("fill").style.width = "100%";
@@ -108,11 +138,13 @@
       if (s.state === "complete") { showSwitching(); probe(); return; }
       switchingSince = 0;
       text("title", "Preparing YouEye");
+      text("lead", LEAD);
       render(s);
     }, function () {
       if (!everAnswered && Date.now() - started < GRACE_MS) {
         text("stage", "Starting");
         $("bar").classList.add("waiting");
+        eye("thinking");
         probe();
         return;
       }
@@ -130,5 +162,7 @@
     }, function () {}).then(function () { window.setTimeout(function () { button.disabled = false; }, 5000); });
   });
 
+  eye("thinking");
+  blink();
   tick();
 })();

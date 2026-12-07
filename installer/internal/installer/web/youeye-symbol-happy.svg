@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <title>YouEye (happy)</title>
+  <rect x="28" y="28" width="200" height="200" rx="52" fill="#13B38A"/>
+  <rect x="60" y="60" width="136" height="136" rx="24" fill="#FFFFFF"/>
+  <!-- A happy squint: an upward arc instead of the pupil. -->
+  <path d="M94 141.6 A34 34 0 0 1 162 141.6" fill="none" stroke="#1B1B2F" stroke-width="16.3" stroke-linecap="round"/>
+</svg>

@@ -1,8 +1,9 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
-import { Loader2, CheckCircle2, XCircle, RotateCw } from 'lucide-react';
+import { Loader2, CheckCircle2, ChevronDown, XCircle, RotateCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { FirstRunActions, FirstRunHeader } from '@/components/first-run/first-run';
 import { useTranslations } from 'next-intl';
 
 type StepStatus = 'pending' | 'running' | 'done' | 'error';
@@ -36,6 +37,7 @@ export default function SetupProvisioning({
   onComplete,
 }: Props) {
   const t = useTranslations('setup');
+  const tf = useTranslations('firstRun');
   const hasCompleted = useRef(false);
 
   // Only the actual completion receipt initiates the connection readback.
@@ -52,64 +54,64 @@ export default function SetupProvisioning({
   const progress = totalSteps > 0 ? (completedSteps / totalSteps) * 100 : 0;
 
   return (
-    <div className="w-full max-w-md mx-auto text-center space-y-8">
-      {/* Header */}
-      <div className="animate-in fade-in slide-in-from-bottom-4 duration-500">
-        <h1 className="text-2xl font-bold mb-2">{t('settingUpHome')}</h1>
-      </div>
+    <div>
+      <FirstRunHeader title={t('settingUpHome')} />
 
-      {/* Spinner / Status */}
-      <div className="flex flex-col items-center gap-6">
-        <div role={error ? 'alert' : 'status'} className="flex items-center gap-2">
-          {error ? <XCircle aria-hidden="true" className="h-5 w-5 shrink-0 text-destructive" />
-            : isComplete && !isRestarting ? <CheckCircle2 aria-hidden="true" className="h-5 w-5 shrink-0 text-primary" />
-              : <Loader2 aria-hidden="true" className="h-5 w-5 shrink-0 animate-spin motion-reduce:animate-none" />}
+      <div className="first-run-body">
+        <div role={error ? 'alert' : 'status'} className="flex items-start gap-3">
+          {error ? <XCircle aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-destructive" />
+            : isComplete && !isRestarting ? <CheckCircle2 aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-primary" />
+              : <Loader2 aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 animate-spin text-primary motion-reduce:animate-none" />}
           {isComplete && !error ? (
-            <p className="text-foreground font-medium">
+            <p className="font-medium text-foreground">
               {isRestarting ? t('restartingServerInterface') : t('allDone')}
             </p>
           ) : error ? (
-            <p className="text-destructive text-sm">{error}</p>
+            <p className="text-destructive">{error}</p>
           ) : (
-            <p className="text-muted-foreground text-sm">{isChecking ? t('checkingSetupStatus') : steps.find(step => step.status === 'running')?.label || t('settingUpHome')}</p>
+            <p className="text-muted-foreground">{isChecking ? t('checkingSetupStatus') : steps.find(step => step.status === 'running')?.label || t('settingUpHome')}</p>
           )}
         </div>
 
-        {/* Progress bar */}
-        <div className="w-full max-w-xs">
-          <div className="h-2 rounded-full bg-muted overflow-hidden">
+        {/* Progress: steps the server reported done, of the steps it runs. */}
+        <div>
+          <div className="h-1.5 overflow-hidden rounded-full bg-muted">
             <div
-              className={`h-full rounded-full transition-all duration-500 ease-out motion-reduce:transition-none ${
-                error ? 'bg-destructive' : 'bg-primary'
+              className={`h-full rounded-full transition-[width] duration-500 ease-out motion-reduce:transition-none ${
+                error ? 'bg-destructive' : 'first-run-progress-fill'
               }`}
               style={{ width: `${progress}%` }}
             />
           </div>
-          <p className="text-xs text-muted-foreground mt-2">
+          <p className="first-run-hint mt-2 tabular-nums">
             {completedSteps} / {totalSteps} {t('stepsComplete')}
           </p>
         </div>
-        <ol className="w-full space-y-2 text-left text-sm">
-          {steps.map(step => <li key={step.id} className="rounded-lg border bg-card px-3 py-2">
-            <div className="flex items-center gap-2">
-              {step.status === 'done' ? <CheckCircle2 aria-hidden="true" className="h-4 w-4 text-primary" />
-                : step.status === 'error' ? <XCircle aria-hidden="true" className="h-4 w-4 text-destructive" />
-                  : step.status === 'running' ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : <span aria-hidden="true" className="h-4 w-4 rounded-full border" />}
-              <span>{step.label}</span><span className="sr-only">: {step.status}</span>
+        {/* The bar and the current step say enough; the server's own step list folds away and opens on an error. */}
+        {steps.length > 0 && <details className="first-run-disclosure" open={error ? true : undefined}>
+          <summary>{tf('showDetails')}<ChevronDown aria-hidden="true" className="text-muted-foreground" /></summary>
+          <ol className="first-run-group mt-3 text-sm">
+          {steps.map(step => <li key={step.id} className="px-4 py-3">
+            <div className="flex items-center gap-3">
+              {step.status === 'done' ? <CheckCircle2 aria-hidden="true" className="h-4 w-4 shrink-0 text-primary" />
+                : step.status === 'error' ? <XCircle aria-hidden="true" className="h-4 w-4 shrink-0 text-destructive" />
+                  : step.status === 'running' ? <Loader2 aria-hidden="true" className="h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none" /> : <span aria-hidden="true" className="h-4 w-4 shrink-0 rounded-full border border-muted-foreground/40" />}
+              <span className={step.status === 'pending' ? 'text-muted-foreground' : 'text-foreground'}>{step.label}</span><span className="sr-only">: {step.status}</span>
             </div>
-            {step.message && <p className="mt-1 break-words text-xs text-muted-foreground">{step.message}</p>}
+            {step.message && <p className="mt-1 pl-7 break-words text-xs text-muted-foreground">{step.message}</p>}
           </li>)}
-        </ol>
+          </ol>
+        </details>}
       </div>
 
       {/* Error retry */}
       {error && (
-        <div className="animate-in fade-in slide-in-from-bottom-4 duration-300">
-          <Button onClick={onRetry} variant="outline" className="gap-2">
+        <FirstRunActions>
+          <Button onClick={onRetry} className="first-run-primary gap-2">
             <RotateCw className="h-4 w-4" />
             {statusOnlyRetry ? t('checkSetupStatus') : t('tryAgain')}
           </Button>
-        </div>
+        </FirstRunActions>
       )}
     </div>
   );

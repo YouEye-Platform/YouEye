@@ -104,7 +104,7 @@ type PointerCandidate = { version: string; tag: string; key: ReleaseKey; artifac
  * Releases are ordered by line and sequence, and only a newer build is an
  * update. The same build under another release name (the box changed channel,
  * or the build was promoted) is none: Pointer keeps showing the release it
- * installed until a newer build arrives (owner, 2026-11-23); it is
+ * installed until a newer build arrives; it is
  * never behind either. An install without a recorded release (an older
  * provenance record) is ordered by what the box sees of its build, like a
  * native app's (compareToInstalledNative: the same package, the line, a release

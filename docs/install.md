@@ -239,13 +239,17 @@ receipt's version, or before first deployment records one the version being inst
 (`appliance/scripts/youeye-console-status` in the image, from the 0.6.12 image on, and the installer's console in
 `installer/internal/installer/appliance_console.go`).
 
-The installers do not show the image's build name either (since 0.6.13). The graphical and the text installer list
-a drive that holds YouEye as `Installed YouEye: <release version>` and the review says `Existing: YouEye <release
-version>`: the version recorded on that drive's State (the committed receipt's, else the release selected when it
-was installed), or no version when State has none readable. The review has no line for the media's image: the
-release is chosen from the channel when the installation starts, and the progress then names it (`Select System
-release: YouEye 0.6.13`). Proxmox mode prints `Manifest and ISO verified by SHA-256 for YouEye <release version>`.
-A preserve reinstall still needs a newer image than the installed one; its refusal says so without naming either.
+The installers do not show the image's build name either (since 0.6.13). Installing always erases the drive (since
+0.6.23): neither the graphical nor the text installer offers to keep an existing YouEye. Both list a drive that holds
+YouEye as `Installed YouEye: <release version>`, and the review says `Existing: YouEye <release version>, erased`
+(`Existing: YouEye (unreadable), erased` when its State cannot be read): the version recorded on that drive's State
+(the committed receipt's, else the release selected when it was installed). The review has no line for the media's
+image: the release is chosen from the channel when the installation starts, and the progress then names it (`Select
+System release: YouEye 0.6.13`). Proxmox mode prints `Manifest and ISO verified by SHA-256 for YouEye <release
+version>`, and its confirmation says the installation drive will be completely erased. The engine still reads a
+preserve-reinstall answer written some other way and resumes such an installation after a reboot (the
+`preserve-reinstall` operation in `installer/internal/installer/appliance_answer.go`); nothing in the installers
+writes one.
 
 ### youeye.local and HTTP
 

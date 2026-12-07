@@ -18,6 +18,7 @@ import {
 import { iconStyles, applyIconStyle } from "../lib/icon-styles";
 import { effects, finish, paint, type Kind, type Locks } from "./data";
 import { useBrandingTranslations } from "../locale";
+import { renameDesign } from "./icon-options";
 import { paletteLabel } from "../labels";
 
 // This is default document content, not an interface label.
@@ -86,12 +87,12 @@ export function NameField({
         maxLength={64}
         onChange={(e) => {
           setValue(e.target.value);
-          if (e.target.value.trim()) onChange({ ...d, name: e.target.value });
+          if (e.target.value.trim()) onChange(renameDesign(d, e.target.value));
         }}
         onBlur={() => {
           const name = value.trim() || untitledArtworkName;
           setValue(name);
-          onChange({ ...d, name });
+          onChange(renameDesign(d, name));
         }}
         onKeyDown={(e) => {
           if (e.key === "Enter") e.currentTarget.blur();

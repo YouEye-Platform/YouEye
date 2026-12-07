@@ -73,11 +73,10 @@ type serveDisk struct {
 	Contents []string `json:"contents"`
 	// Installed: the drive holds a readable YouEye installation.
 	// InstalledRelease is the release version its State records, when readable.
-	Installed           bool   `json:"installed,omitempty"`
-	InstalledRelease    string `json:"installed_release,omitempty"`
-	Warning             string `json:"warning,omitempty"`
-	Unavailable         string `json:"unavailable,omitempty"`
-	PreserveUnavailable string `json:"preserve_unavailable,omitempty"`
+	Installed        bool   `json:"installed,omitempty"`
+	InstalledRelease string `json:"installed_release,omitempty"`
+	Warning          string `json:"warning,omitempty"`
+	Unavailable      string `json:"unavailable,omitempty"`
 }
 
 type serveAdapter struct {
@@ -298,11 +297,6 @@ func (s *installerServer) handleState(w http.ResponseWriter, _ *http.Request) {
 			}
 			if installed, ok := inv.installed[disk.Path]; ok {
 				entry.Installed, entry.InstalledRelease = true, installed.ReleaseVersion
-				candidate := inv
-				candidate.targetCur = index
-				if err := candidate.preserveEligibility(); err != nil {
-					entry.PreserveUnavailable = err.Error()
-				}
 			}
 			state.Disks = append(state.Disks, entry)
 		}

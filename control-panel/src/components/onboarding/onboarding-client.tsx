@@ -10,8 +10,11 @@ import { Input } from "@/components/ui/input";
 import { ProfileIconPicker } from "@/components/settings-shell/profile-icon-picker";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { randomBrowserUUID } from "@/lib/browser-random";
+import { FirstRunActions, FirstRunFrame, FirstRunLoading, PERSONAL_JOURNEY, type FirstRunStep } from "@/components/first-run/first-run";
 
 type Step = "welcome" | "icon" | "timeline" | "review" | "done";
+/** Where each step sits in the person's journey; "done" marks every step done. */
+const JOURNEY_STEP: Record<Step, FirstRunStep | "complete"> = { welcome: "welcome", icon: "picture", timeline: "timeline", review: "confirm", done: "complete" };
 type Snapshot = { completed: boolean; has_pin: boolean; timeline: { configured: boolean; enabled: boolean; revision: string | null } };
 export function OnboardingClient({ username }: { username: string }) {
   const translateInterface = useInterfaceTranslations("interface");
@@ -125,43 +128,62 @@ export function OnboardingClient({ username }: { username: string }) {
     } finally { setBusy(false); }
   }
   const siteName = branding?.site_name || "YouEye";
-  return <main className="onboarding-shell personal-onboarding flex min-h-screen items-center justify-center bg-background px-5 py-12">
-    <section key={step} className={`onboarding-step onboarding-card w-full max-w-2xl space-y-6 p-5 sm:p-10 ${backward ? "onboarding-back" : ""}`} aria-busy={busy || navigationPending}
+  const busyOrMoving = busy || navigationPending;
+  const errorNote = error ? <p role="alert" className="first-run-note" data-tone="danger">{error}</p> : null;
+  const brand = branding ? <div className="mb-5 flex items-center gap-3"><Brand design={branding.site_name_style?.mytitle} view="icon" /><Brand design={branding.site_name_style?.mytitle} name={siteName} /></div> : null;
+  const back = (to: Step, disabled: boolean) => <Button variant="ghost" className="first-run-back gap-2" onClick={() => go(to)} disabled={disabled}><ArrowLeft className="h-4 w-4" />{translateInterface("m76900f1bfd16")}</Button>;
+  return <main className="onboarding-shell first-run-page">
+    <FirstRunFrame journey={PERSONAL_JOURNEY} personal current={JOURNEY_STEP[step]}>
+    <section key={step} data-step={step} className={`onboarding-step${backward ? " onboarding-back" : ""}`} aria-busy={busyOrMoving}
       onClickCapture={(event) => { if (navigationPending) { event.preventDefault(); event.stopPropagation(); } }}>
-      {!snapshot || !branding ? <><p role="status">{error || translateInterface("m4ea4e289784f")}</p>{error && <Button onClick={() => void load()}>{translateInterface("m942087cc2d41")}</Button>}</> : <>
-        {step === "welcome" && <div className="space-y-7 text-center">
-          <div className="flex items-center justify-center gap-3"><Brand design={branding.site_name_style?.mytitle} view="icon" /><Brand design={branding.site_name_style?.mytitle} name={siteName} /></div>
-          <div><h1 ref={heading} tabIndex={-1} className="text-3xl font-semibold tracking-tight">{translateInterface("md509809659b4", { username })}</h1><p className="mt-3 text-muted-foreground">{translateInterface("m17d30d61d1fe")}</p></div>
-          <Button onClick={() => go("icon")} disabled={navigationPending}>{translateInterface("m31fbef162594")}<ArrowRight className="h-4 w-4" /></Button>
+      {!snapshot || !branding ? <>
+        {error ? errorNote : <FirstRunLoading label={translateInterface("m4ea4e289784f")} />}
+        {error && <FirstRunActions><Button className="first-run-primary" onClick={() => void load()}>{translateInterface("m942087cc2d41")}</Button></FirstRunActions>}
+      </> : <>
+        {step === "welcome" && <div>
+          <header className="first-run-header">{brand}<h1 ref={heading} tabIndex={-1} className="first-run-title">{translateInterface("md509809659b4", { username })}</h1><p className="first-run-lead">{translateInterface("m17d30d61d1fe")}</p></header>
+          {errorNote}
+          <FirstRunActions><Button className="first-run-primary gap-2" onClick={() => go("icon")} disabled={navigationPending}>{translateInterface("m31fbef162594")}<ArrowRight className="h-4 w-4" /></Button></FirstRunActions>
         </div>}
-        {step === "icon" && <div className="space-y-5">
-          <div><h1 ref={heading} tabIndex={-1} className="text-2xl font-semibold">{translateInterface("m0fa1be2c2372")}</h1><p className="mt-2 text-sm text-muted-foreground">{translateInterface("m2b30dc5a7e6a")}</p></div>
-          <ProfileIconPicker selectedId={selectedIcon} onChoose={(id) => void savePreset(id)} busy={busy || navigationPending} />
-          <input ref={uploadRef} type="file" accept="image/jpeg,image/png,image/webp,image/gif" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) void uploadPhoto(file); event.target.value = ""; }} />
-          <Button variant="outline" onClick={() => uploadRef.current?.click()} disabled={busy || navigationPending}><ImagePlus className="h-4 w-4" />{translateInterface("m32258ba63e80")}</Button>
-          <div className="flex justify-between gap-3 pt-4"><Button variant="ghost" onClick={() => go("welcome")} disabled={busy || navigationPending}><ArrowLeft className="h-4 w-4" />{translateInterface("m76900f1bfd16")}</Button><Button onClick={() => go("timeline")} disabled={busy || navigationPending}>{translateInterface("m31fbef162594")}<ArrowRight className="h-4 w-4" /></Button></div>
+        {step === "icon" && <div>
+          <header className="first-run-header"><h1 ref={heading} tabIndex={-1} className="first-run-title">{translateInterface("m0fa1be2c2372")}</h1><p className="first-run-lead">{translateInterface("m2b30dc5a7e6a")}</p></header>
+          <div className="first-run-body">
+            <ProfileIconPicker selectedId={selectedIcon} onChoose={(id) => void savePreset(id)} busy={busyOrMoving} />
+            <input ref={uploadRef} type="file" accept="image/jpeg,image/png,image/webp,image/gif" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) void uploadPhoto(file); event.target.value = ""; }} />
+            <div><Button variant="outline" className="gap-2" onClick={() => uploadRef.current?.click()} disabled={busyOrMoving}><ImagePlus className="h-4 w-4" />{translateInterface("m32258ba63e80")}</Button></div>
+            {errorNote}
+          </div>
+          <FirstRunActions>{back("welcome", busyOrMoving)}<Button className="first-run-primary gap-2" onClick={() => go("timeline")} disabled={busyOrMoving}>{translateInterface("m31fbef162594")}<ArrowRight className="h-4 w-4" /></Button></FirstRunActions>
         </div>}
-        {step === "timeline" && <div className="space-y-5">
-          <div><span className="onboarding-kicker">{translateInterface("m9fcb8c2dc544")}</span><h1 ref={heading} tabIndex={-1} className="onboarding-title">{translateInterface("m71d08801313d")}</h1><p className="mt-3 text-sm text-muted-foreground">{translateInterface("m759072fc5d13")}</p></div>
-          {!snapshot.has_pin && <div className="space-y-3">
-            <p className="text-sm">{translateInterface("m2313b408ef23")}{translateInterface("mbf545b6cf399")}</p>
-            <label className="block space-y-1 text-sm">{translateInterface("m8a8145177dc7")}<Input type={showSecret ? "text" : "password"} autoComplete="new-password" value={pin} onChange={(e) => setPin(e.target.value)} /></label>
-            <label className="block space-y-1 text-sm">{translateInterface("mdc82c94d38e3")}<Input type={showSecret ? "text" : "password"} autoComplete="new-password" value={repeatPin} onChange={(e) => setRepeatPin(e.target.value)} /></label>
-            <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={showSecret} onChange={(e) => setShowSecret(e.target.checked)} />{translateInterface("m5c7aaa27795a")}</label>
-          </div>}
-          {snapshot.has_pin && <p className="text-sm text-muted-foreground">{translateInterface("mdb1931586dc6")}</p>}
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-4"><Button variant="ghost" onClick={() => go("icon")} disabled={navigationPending}><ArrowLeft className="h-4 w-4" />{translateInterface("m76900f1bfd16")}</Button><div className="flex flex-wrap gap-3"><Button variant="outline" onClick={() => review(false)} disabled={navigationPending}>{translateInterface("m9b83b7e4c548")}</Button><Button onClick={() => review(true)} disabled={navigationPending}>{translateInterface("m1ff57a29d7c9")}<ArrowRight className="h-4 w-4" /></Button></div></div>
+        {step === "timeline" && <div>
+          <header className="first-run-header"><h1 ref={heading} tabIndex={-1} className="first-run-title">{translateInterface("m71d08801313d")}</h1><p className="first-run-lead">{translateInterface("m759072fc5d13")}</p></header>
+          <div className="first-run-body">
+            {!snapshot.has_pin && <>
+              <p id="onboarding-pin-rules" className="first-run-hint">{translateInterface("m2313b408ef23")} {translateInterface("mbf545b6cf399")}</p>
+              <div className="first-run-field"><label htmlFor="onboarding-pin" className="text-sm font-medium">{translateInterface("m8a8145177dc7")}</label><Input id="onboarding-pin" type={showSecret ? "text" : "password"} autoComplete="new-password" autoCapitalize="none" autoCorrect="off" spellCheck={false} aria-describedby="onboarding-pin-rules" value={pin} onChange={(e) => setPin(e.target.value)} /></div>
+              <div className="first-run-field"><label htmlFor="onboarding-pin-repeat" className="text-sm font-medium">{translateInterface("mdc82c94d38e3")}</label><Input id="onboarding-pin-repeat" type={showSecret ? "text" : "password"} autoComplete="new-password" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={repeatPin} onChange={(e) => setRepeatPin(e.target.value)} /></div>
+              <label className="first-run-check-row text-sm"><input type="checkbox" checked={showSecret} onChange={(e) => setShowSecret(e.target.checked)} />{translateInterface("m5c7aaa27795a")}</label>
+            </>}
+            {snapshot.has_pin && <p className="first-run-note">{translateInterface("mdb1931586dc6")}</p>}
+            {errorNote}
+          </div>
+          <FirstRunActions>{back("icon", navigationPending)}<Button variant="outline" className="first-run-secondary" onClick={() => review(false)} disabled={navigationPending}>{translateInterface("m9b83b7e4c548")}</Button><Button className="first-run-primary gap-2" onClick={() => review(true)} disabled={navigationPending}>{translateInterface("m1ff57a29d7c9")}<ArrowRight className="h-4 w-4" /></Button></FirstRunActions>
         </div>}
-        {step === "review" && <div className="space-y-5">
-          <div className="flex items-center justify-center gap-3"><Brand design={branding.site_name_style?.mytitle} view="icon" /><Brand design={branding.site_name_style?.mytitle} name={siteName} /></div>
-          <h1 ref={heading} tabIndex={-1} className="text-2xl font-semibold">{translateInterface("m297d779c3f82")}</h1>
-          <p>{translateInterface("m8f3ae4df112b", { state: choice ? translateInterface("m130011756125") : translateInterface("mca7981b46ecf") })}</p>
-          <p className="text-sm text-muted-foreground">{choice ? translateInterface("m6b7d7fc0ce25") : translateInterface("m440edb6adeb2")}</p>
-          <div className="flex justify-between gap-3"><Button variant="ghost" onClick={() => go("timeline")} disabled={busy || navigationPending}><ArrowLeft className="h-4 w-4" />{translateInterface("m76900f1bfd16")}</Button><Button onClick={() => void finish()} disabled={busy || navigationPending}>{busy && <Loader2 className="h-4 w-4 animate-spin" />}{busy ? translateInterface("m23e39291d613") : translateInterface("mbc01ae77f37c")}</Button></div>
+        {step === "review" && <div>
+          <header className="first-run-header">{brand}<h1 ref={heading} tabIndex={-1} className="first-run-title">{translateInterface("m297d779c3f82")}</h1></header>
+          <div className="first-run-body">
+            <div className="first-run-box p-4"><p className="font-medium">{translateInterface("m8f3ae4df112b", { state: choice ? translateInterface("m130011756125") : translateInterface("mca7981b46ecf") })}</p><p className="first-run-hint mt-1">{choice ? translateInterface("m6b7d7fc0ce25") : translateInterface("m440edb6adeb2")}</p></div>
+            {errorNote}
+          </div>
+          <FirstRunActions>{back("timeline", busyOrMoving)}<Button className="first-run-primary gap-2" onClick={() => void finish()} disabled={busyOrMoving}>{busy && <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />}{busy ? translateInterface("m23e39291d613") : translateInterface("mbc01ae77f37c")}</Button></FirstRunActions>
         </div>}
-        {step === "done" && <div className="space-y-5 text-center"><div className="flex items-center justify-center gap-3"><Brand design={branding.site_name_style?.mytitle} view="icon" /><Brand design={branding.site_name_style?.mytitle} name={siteName} /></div><h1 ref={heading} tabIndex={-1} className="text-2xl font-semibold">{translateInterface("m987bf1a0149b")}</h1><p>{translateInterface("m0807e986007d")}</p><Button onClick={() => window.location.replace("/")}>{translateInterface("m1cc6459d42c3", { siteName })} <ArrowRight className="h-4 w-4" /></Button></div>}
-        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+        {step === "done" && <div>
+          <header className="first-run-header">{brand}<h1 ref={heading} tabIndex={-1} className="first-run-title">{translateInterface("m987bf1a0149b")}</h1><p className="first-run-lead">{translateInterface("m0807e986007d")}</p></header>
+          {errorNote}
+          <FirstRunActions><Button className="first-run-primary gap-2" onClick={() => window.location.replace("/")}>{translateInterface("m1cc6459d42c3", { siteName })}<ArrowRight className="h-4 w-4" /></Button></FirstRunActions>
+        </div>}
       </>}
     </section>
+    </FirstRunFrame>
   </main>;
 }

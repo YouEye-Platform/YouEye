@@ -13,7 +13,7 @@ A public source tree may contain product source, public documentation, neutral t
 - personal information unrelated to public attribution;
 - third-party assets without an entry in `legal/third-party-assets.json`.
 
-`./scripts/check-public-release-hygiene.sh` enforces the mechanical portion of this policy. Human review remains required for screenshots, trademarks, and third-party license obligations.
+The hygiene script (`./scripts/check-public-release-hygiene.sh`), the check that runs on every push and the release gate together enforce the mechanical portion of this policy; private host names are refused by the last two. Human review remains required for screenshots, trademarks, and third-party license obligations.
 
 ## Operational records
 

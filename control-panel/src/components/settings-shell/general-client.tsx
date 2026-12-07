@@ -47,7 +47,7 @@ export function GeneralClient({ release }: { release?: { version: string; detail
     // All admin-gated reads. `/api/settings*` only resolves to CP under the
     // `/settings/api/*` prefix from the root-domain Settings surface; domain/tls/
     // health reach CP directly. Each piece degrades to an honest placeholder on
-    // failure (never a fabricated value), and logs — see pitfalls #23 / #28.
+    // failure (never a fabricated value), and logs.
     const [settingsR, sysR, domainR, tlsR, brandingR] = await Promise.allSettled([
       fetch("/settings/api/settings"),
       fetch("/settings/api/settings/system"),

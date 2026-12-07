@@ -25,7 +25,7 @@ export default async function manifest(): Promise<MetadataRoute.Manifest> {
     start_url: "/",
     display: "standalone",
     background_color: "#f9fafb",
-    theme_color: "#2563eb",
+    theme_color: "#13B38A", // YouEye mint, from the logo kit
     orientation: "any",
     icons: [
       {

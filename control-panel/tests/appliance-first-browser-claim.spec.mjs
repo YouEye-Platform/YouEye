@@ -27,7 +27,7 @@ test('first-browser claim has one atomic owner slot and no domain dependency', (
   assert.match(route, /lastName/);
   assert.match(client, /autoComplete="given-name"/);
   assert.match(client, /autoComplete="family-name"/);
-  assert.match(client, /min-h-screen/);
+  assert.match(client, /first-run-page/);
   assert.match(tokens, /given_name: user\.first_name/);
   assert.match(tokens, /family_name: user\.last_name/);
 });

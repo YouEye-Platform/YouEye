@@ -38,7 +38,7 @@ type shape [4][4]int
 // pieceDef bundles a piece's four rotations and its color.
 type pieceDef struct {
 	rotations [4]shape
-	color     lipgloss.Color
+	color     lipgloss.CompleteColor
 }
 
 // Piece definitions. Shape data is the standard 4-rotation table — kept
@@ -51,49 +51,49 @@ var pieces = []pieceDef{
 		{{0, 0, 1, 0}, {0, 0, 1, 0}, {0, 0, 1, 0}, {0, 0, 1, 0}},
 		{{0, 0, 0, 0}, {0, 0, 0, 0}, {1, 1, 1, 1}, {0, 0, 0, 0}},
 		{{0, 1, 0, 0}, {0, 1, 0, 0}, {0, 1, 0, 0}, {0, 1, 0, 0}},
-	}, color: lipgloss.Color("#00ffff")},
+	}, color: lipgloss.CompleteColor{TrueColor: "#5fb4d4", ANSI256: "74", ANSI: "6"}},
 	// O — yellow (rotation has no effect)
 	{rotations: [4]shape{
 		{{0, 1, 1, 0}, {0, 1, 1, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}},
 		{{0, 1, 1, 0}, {0, 1, 1, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}},
 		{{0, 1, 1, 0}, {0, 1, 1, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}},
 		{{0, 1, 1, 0}, {0, 1, 1, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}},
-	}, color: lipgloss.Color("#ffff00")},
+	}, color: lipgloss.CompleteColor{TrueColor: "#d8b44a", ANSI256: "179", ANSI: "3"}},
 	// T — purple
 	{rotations: [4]shape{
 		{{0, 1, 0, 0}, {1, 1, 1, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}},
 		{{0, 1, 0, 0}, {0, 1, 1, 0}, {0, 1, 0, 0}, {0, 0, 0, 0}},
 		{{0, 0, 0, 0}, {1, 1, 1, 0}, {0, 1, 0, 0}, {0, 0, 0, 0}},
 		{{0, 1, 0, 0}, {1, 1, 0, 0}, {0, 1, 0, 0}, {0, 0, 0, 0}},
-	}, color: lipgloss.Color("#cc00ff")},
+	}, color: lipgloss.CompleteColor{TrueColor: "#a783c9", ANSI256: "140", ANSI: "5"}},
 	// S — green
 	{rotations: [4]shape{
 		{{0, 1, 1, 0}, {1, 1, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}},
 		{{0, 1, 0, 0}, {0, 1, 1, 0}, {0, 0, 1, 0}, {0, 0, 0, 0}},
 		{{0, 1, 1, 0}, {1, 1, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}},
 		{{0, 1, 0, 0}, {0, 1, 1, 0}, {0, 0, 1, 0}, {0, 0, 0, 0}},
-	}, color: lipgloss.Color("#00ff00")},
+	}, color: lipgloss.CompleteColor{TrueColor: "#6cb77a", ANSI256: "72", ANSI: "2"}},
 	// Z — red
 	{rotations: [4]shape{
 		{{1, 1, 0, 0}, {0, 1, 1, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}},
 		{{0, 0, 1, 0}, {0, 1, 1, 0}, {0, 1, 0, 0}, {0, 0, 0, 0}},
 		{{1, 1, 0, 0}, {0, 1, 1, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}},
 		{{0, 0, 1, 0}, {0, 1, 1, 0}, {0, 1, 0, 0}, {0, 0, 0, 0}},
-	}, color: lipgloss.Color("#ff3030")},
+	}, color: lipgloss.CompleteColor{TrueColor: "#d9675f", ANSI256: "167", ANSI: "1"}},
 	// J — blue
 	{rotations: [4]shape{
 		{{1, 0, 0, 0}, {1, 1, 1, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}},
 		{{0, 1, 1, 0}, {0, 1, 0, 0}, {0, 1, 0, 0}, {0, 0, 0, 0}},
 		{{0, 0, 0, 0}, {1, 1, 1, 0}, {0, 0, 1, 0}, {0, 0, 0, 0}},
 		{{0, 1, 0, 0}, {0, 1, 0, 0}, {1, 1, 0, 0}, {0, 0, 0, 0}},
-	}, color: lipgloss.Color("#3060ff")},
+	}, color: lipgloss.CompleteColor{TrueColor: "#5a7fc9", ANSI256: "68", ANSI: "4"}},
 	// L — orange
 	{rotations: [4]shape{
 		{{0, 0, 1, 0}, {1, 1, 1, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}},
 		{{0, 1, 0, 0}, {0, 1, 0, 0}, {0, 1, 1, 0}, {0, 0, 0, 0}},
 		{{0, 0, 0, 0}, {1, 1, 1, 0}, {1, 0, 0, 0}, {0, 0, 0, 0}},
 		{{1, 1, 0, 0}, {0, 1, 0, 0}, {0, 1, 0, 0}, {0, 0, 0, 0}},
-	}, color: lipgloss.Color("#ff9000")},
+	}, color: lipgloss.CompleteColor{TrueColor: "#d8894a", ANSI256: "173", ANSI: "11"}},
 }
 
 // Active piece in flight.
@@ -343,15 +343,49 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 
 // View renders the playfield + side panel.
 func (m Model) View() string {
-	field := m.renderBoard()
-	side := m.renderSide()
+	main := lipgloss.JoinHorizontal(lipgloss.Top, m.Board(), "  ", theme.Box.Render(m.renderSide()))
+	parts := []string{Header(), "", main}
+	if status := m.Status(); status != "" {
+		parts = append(parts, status)
+	}
+	return lipgloss.JoinVertical(lipgloss.Left, append(parts, "", theme.Hint.Render(Keys(true)))...)
+}
 
-	main := lipgloss.JoinHorizontal(lipgloss.Top, theme.Box.Render(field), "  ", theme.Box.Render(side))
+// Board is the framed well: 24 columns by 22 rows, whatever the game's state.
+func (m Model) Board() string { return theme.Box.Render(m.renderBoard()) }
 
-	header := theme.Title.Render("TETRIS — block falling simulator")
-	hint := theme.Hint.Render("←→ move · ↓ soft drop · space hard drop · ↑/x rotate · z rotate ccw · p pause · r restart · q quit")
+// Header is the game's title line.
+func Header() string { return theme.Title.Render("TETRIS — block falling simulator") }
 
-	return lipgloss.JoinVertical(lipgloss.Left, header, "", main, "", hint)
+// Keys lists the game's keys; withQuit adds q, for hosts that leave the game
+// on q.
+func Keys(withQuit bool) string {
+	keys := "←→ move · ↓ soft drop · space hard drop · ↑/x rotate · z rotate ccw · p pause · r restart"
+	if withQuit {
+		keys += " · q quit"
+	}
+	return keys
+}
+
+// Stats is score, level, lines and drop speed on one line.
+func (m Model) Stats() string {
+	return theme.Dim.Render(fmt.Sprintf("score %d · level %d · lines %d · drop %dms", m.score, m.level, m.lines, m.dropMs))
+}
+
+// Next is the next piece, labelled.
+func (m Model) Next() string {
+	return lipgloss.JoinHorizontal(lipgloss.Top, theme.Dim.Render("next  "), m.renderNext())
+}
+
+// Status is the paused or game-over line, empty while playing.
+func (m Model) Status() string {
+	if m.paused {
+		return theme.Key.Render("[ PAUSED — press p to resume ]")
+	}
+	if m.gameOver {
+		return theme.Caution.Render("GAME OVER — r to restart, q to quit")
+	}
+	return ""
 }
 
 // renderBoard draws the well, current piece, and ghost/overlay messages.
@@ -378,7 +412,7 @@ func (m Model) renderBoard() string {
 		}
 	}
 
-	emptyStyle := lipgloss.NewStyle().Foreground(theme.AmberDim)
+	emptyStyle := lipgloss.NewStyle().Foreground(theme.Line)
 	var rows []string
 	for y := 0; y < boardH; y++ {
 		var sb strings.Builder
@@ -392,13 +426,7 @@ func (m Model) renderBoard() string {
 		}
 		rows = append(rows, sb.String())
 	}
-	out := strings.Join(rows, "\n")
-	if m.paused {
-		out += "\n" + theme.Selected.Render("[ PAUSED — press p to resume ]")
-	} else if m.gameOver {
-		out += "\n" + theme.Danger.Render("GAME OVER — r to restart, q to quit")
-	}
-	return out
+	return strings.Join(rows, "\n")
 }
 
 // renderSide draws score / level / lines / next-piece preview.
@@ -408,22 +436,7 @@ func (m Model) renderSide() string {
 	linesLine := theme.Body.Render(fmt.Sprintf("lines: %d", m.lines))
 	speedLine := theme.Dim.Render(fmt.Sprintf("drop:  %dms", m.dropMs))
 
-	// Render next piece in a 4x4 mini-grid.
-	preview := pieces[m.next].rotations[0]
-	color := pieces[m.next].color
-	var pr []string
-	for y := 0; y < 4; y++ {
-		var sb strings.Builder
-		for x := 0; x < 4; x++ {
-			if preview[y][x] == 1 {
-				sb.WriteString(lipgloss.NewStyle().Foreground(color).Bold(true).Render("██"))
-			} else {
-				sb.WriteString("  ")
-			}
-		}
-		pr = append(pr, sb.String())
-	}
-	previewBlock := strings.Join(pr, "\n")
+	previewBlock := m.renderNext()
 
 	return lipgloss.JoinVertical(lipgloss.Left,
 		theme.Title.Render("STATS"),
@@ -436,4 +449,23 @@ func (m Model) renderSide() string {
 		theme.Title.Render("NEXT"),
 		previewBlock,
 	)
+}
+
+// renderNext draws the next piece in a 4x2 grid (its first rotation fits).
+func (m Model) renderNext() string {
+	preview := pieces[m.next].rotations[0]
+	style := lipgloss.NewStyle().Foreground(pieces[m.next].color).Bold(true)
+	var rows []string
+	for y := 0; y < 2; y++ {
+		var sb strings.Builder
+		for x := 0; x < 4; x++ {
+			if preview[y][x] == 1 {
+				sb.WriteString(style.Render("██"))
+			} else {
+				sb.WriteString("  ")
+			}
+		}
+		rows = append(rows, sb.String())
+	}
+	return strings.Join(rows, "\n")
 }

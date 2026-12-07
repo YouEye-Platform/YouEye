@@ -70,12 +70,13 @@ for (const locale of locales) {
   test(`${locale}: renders studio chrome, accessibility and dynamic labels without changing artwork`, () => {
     const before = JSON.stringify(design);
     const t = b.createBrandingTranslator(locale);
-    const html = translated(locale, h(b.TitleStudio, { design, onChange: noop, onContinue: noop, onBack: noop }));
+    // The studio shows one step at a time: the title, then the Icon studio.
+    const props = { design, onChange: noop, onContinue: noop, onBack: noop };
+    const html = translated(locale, h(b.TitleStudio, props)) + translated(locale, h(b.TitleStudio, { ...props, initialStage: "icon" }));
     for (const key of ["title.heading", "title.nameLabel", "title.identity.label", "title.identity.random",
       "title.colour.label", "title.colour.choose", "title.finish.label", "title.finish.browse",
-      "title.keepHint", "title.next", "sticker.kicker", "sticker.match", "sticker.ownMark",
-      "sticker.identity.change", "mark.symbols", "mark.category.all", "common.closeDialog",
-      "studio.undo", "studio.smallPreviews", "studio.use"]) {
+      "title.keepHint", "title.next", "icon.kicker", "icon.heading", "icon.shuffle", "icon.keepHint", "icon.next",
+      "icon.places", "icon.picture.label", "icon.shape.label", "icon.colour.label", "studio.back", "studio.undo"]) {
       assert.ok(html.includes(escape(t(key))), `${locale}:${key}`);
     }
     assert.ok(html.includes(escape(t("artwork.identityLabel", { name: design.name }))));
@@ -88,7 +89,7 @@ for (const locale of locales) {
     assert.ok(html.includes("data-title-art"));
     assert.equal(JSON.stringify(design), before);
     if (locale !== "en") {
-      for (const key of ["title.heading", "sticker.intro", "studio.use", "title.identity.random"]) {
+      for (const key of ["title.heading", "icon.intro", "icon.next", "title.identity.random"]) {
         assert.ok(!html.includes(escape(b.brandingCatalogs.en[key])), `${locale}: leaked ${key}`);
       }
     }

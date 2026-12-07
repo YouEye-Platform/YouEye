@@ -1,6 +1,8 @@
 'use client';
 import { useEffect, useState } from 'react';
+import { Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { FirstRunActions } from '@/components/first-run/first-run';
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 import { useLatestRef } from "@/lib/use-latest-ref";
 
@@ -20,9 +22,15 @@ export default function SetupReadiness({ onReady }: { onReady: () => void }) {
     }).catch((cause) => { if (active) setError(cause instanceof Error ? cause.message : interfaceTranslationRef.current("m271f5f0219ba")); });
     return () => { active = false; };
   }, [attempt, interfaceTranslationRef, onReady]);
-  return <div className="mx-auto max-w-lg space-y-4">
-    <h1 className="text-2xl font-semibold">{error ? translateInterface("m39d845bcc1d7") : translateInterface("m479bdd96f73a")}</h1>
-    <p role={error ? 'alert' : 'status'} className="text-sm text-muted-foreground">{error || translateInterface("mf2ad191d4c91")}</p>
-    {error && <Button onClick={() => { setError(''); setAttempt((value) => value + 1); }}>{translateInterface("m0fec9a1fb3fa")}</Button>}
+  return <div>
+    <header className="first-run-header">
+      <h1 className="first-run-title">{error ? translateInterface("m39d845bcc1d7") : translateInterface("m479bdd96f73a")}</h1>
+    </header>
+    {error
+      ? <p role="alert" className="first-run-note" data-tone="danger">{error}</p>
+      : <p role="status" className="first-run-status"><Loader2 aria-hidden="true" className="h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none" />{translateInterface("mf2ad191d4c91")}</p>}
+    {error && <FirstRunActions>
+      <Button className="first-run-primary" onClick={() => { setError(''); setAttempt((value) => value + 1); }}>{translateInterface("m0fec9a1fb3fa")}</Button>
+    </FirstRunActions>}
   </div>;
 }

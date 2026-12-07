@@ -29,6 +29,7 @@ function NotificationsEmbedInner() {
       <div className="h-full w-full bg-transparent text-foreground">
         <NotificationBell
           embedded
+          inSheet
           mode={mode === "dark" ? "dark" : mode === "light" ? "light" : undefined}
           onUnreadCountChange={postUnreadCount}
         />

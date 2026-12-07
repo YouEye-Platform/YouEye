@@ -21,7 +21,7 @@ func installAppliance(cfg installConfig, ch chan<- engineMsg) {
 }
 
 func installApplianceWithRunner(cfg installConfig, ch chan<- engineMsg, runner applianceCommandRunner) {
-	send(ch, "Checking the installation files", "Making sure the files on the USB stick are complete and unchanged", 0.05)
+	send(ch, "Checking the installation files", "Making sure the installation files are complete and unchanged", 0.05)
 	bundle, err := verifyApplianceBundle(cfg.ApplianceManifestPath)
 	if err != nil {
 		sendErr(ch, err)

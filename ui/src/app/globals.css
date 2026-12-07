@@ -2,6 +2,11 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 
+/* ─── YouEye UI type: IBM Plex Sans and Plex Mono (as Settings; OFL, public/fonts/plex/LICENSE.txt) ─── */
+@font-face { font-family: "YouEye Plex Sans"; src: url("/fonts/plex/IBMPlexSans-Regular.woff2") format("woff2"); font-weight: 400 500; font-style: normal; font-display: swap; }
+@font-face { font-family: "YouEye Plex Sans"; src: url("/fonts/plex/IBMPlexSans-SemiBold.woff2") format("woff2"); font-weight: 600 900; font-style: normal; font-display: swap; }
+@font-face { font-family: "YouEye Plex Mono"; src: url("/fonts/plex/IBMPlexMono-Regular.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; }
+
 /* ─── Self-hosted display fonts for WordArt presets ─── */
 
 @font-face {
@@ -137,8 +142,8 @@
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: ui-sans-serif, system-ui, sans-serif;
-  --font-mono: ui-monospace, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --font-sans: "YouEye Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "YouEye Plex Mono", ui-monospace, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -179,22 +184,22 @@
 
 :root {
   --radius: 0.5rem;
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: #2563eb;
+  --card: #ffffff;
+  --card-foreground: #242a30;
+  --popover: #ffffff;
+  --popover-foreground: #242a30;
+  --primary: #2c617f;
   --primary-foreground: #ffffff;
-  --secondary: oklch(0.97 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
-  --accent-foreground: oklch(0.205 0 0);
+  --secondary: #f1f4f5;
+  --secondary-foreground: #242a30;
+  --muted: #f1f4f5;
+  --muted-foreground: #5e6b75;
+  --accent: #eef3f6;
+  --accent-foreground: #1d3f53;
   --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-  --ring: #2563eb;
+  --border: #dce2e6;
+  --input: #dce2e6;
+  --ring: #2c617f;
   --chart-1: oklch(0.646 0.222 41.116);
   --chart-2: oklch(0.6 0.118 184.704);
   --chart-3: oklch(0.398 0.07 227.392);
@@ -202,35 +207,35 @@
   --chart-5: oklch(0.769 0.188 70.08);
   --sidebar: oklch(0.985 0 0);
   --sidebar-foreground: oklch(0.145 0 0);
-  --sidebar-primary: #2563eb;
+  --sidebar-primary: #2c617f;
   --sidebar-primary-foreground: #ffffff;
   --sidebar-accent: oklch(0.97 0 0);
   --sidebar-accent-foreground: oklch(0.205 0 0);
   --sidebar-border: oklch(0.922 0 0);
-  --sidebar-ring: #2563eb;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.145 0 0);
+  --sidebar-ring: #2c617f;
+  --background: #ffffff;
+  --foreground: #242a30;
 }
 
 .dark {
-  --background: oklch(0.145 0 0);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.205 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.205 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: #3b82f6;
-  --primary-foreground: #ffffff;
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
-  --accent-foreground: oklch(0.985 0 0);
+  --background: #11171b;
+  --foreground: #e9eff2;
+  --card: #191f24;
+  --card-foreground: #e9eff2;
+  --popover: #191f24;
+  --popover-foreground: #e9eff2;
+  --primary: #a8d3eb;
+  --primary-foreground: #163043;
+  --secondary: #252d33;
+  --secondary-foreground: #e9eff2;
+  --muted: #252d33;
+  --muted-foreground: #afbbc4;
+  --accent: #22313a;
+  --accent-foreground: #e9eff2;
   --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: #3b82f6;
+  --border: #3a454e;
+  --input: #3a454e;
+  --ring: #a8d3eb;
   --chart-1: oklch(0.488 0.243 264.376);
   --chart-2: oklch(0.696 0.17 162.48);
   --chart-3: oklch(0.769 0.188 70.08);
@@ -238,12 +243,12 @@
   --chart-5: oklch(0.645 0.246 16.439);
   --sidebar: oklch(0.205 0 0);
   --sidebar-foreground: oklch(0.985 0 0);
-  --sidebar-primary: #3b82f6;
+  --sidebar-primary: #a8d3eb;
   --sidebar-primary-foreground: #ffffff;
   --sidebar-accent: oklch(0.269 0 0);
   --sidebar-accent-foreground: oklch(0.985 0 0);
   --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: #3b82f6;
+  --sidebar-ring: #a8d3eb;
 }
 
 /* Fix tw-animate-css flash: apply start-state before animation runs */
@@ -273,8 +278,7 @@ html:has([data-youeye-overlay-embed]) body {
   background: transparent;
 }
 
-.ye-mobile-shell-only,
-.ye-mobile-shell-spacer {
+.ye-mobile-shell-only {
   display: none;
 }
 
@@ -289,9 +293,10 @@ html:has([data-youeye-overlay-embed]) body {
     display: flex;
   }
 
-  .ye-mobile-shell-spacer {
-    display: block;
-    height: calc(64px + env(safe-area-inset-bottom));
+  /* Room for the floating bar at the end of the page, not a spacer under the header. */
+  body:has(.ye-mobile-shell-only) {
+    padding-bottom: calc(90px + env(safe-area-inset-bottom));
+    scroll-padding-bottom: calc(98px + env(safe-area-inset-bottom));
   }
 
   .ye-mobile-top-header {
@@ -299,7 +304,38 @@ html:has([data-youeye-overlay-embed]) body {
   }
 }
 
+/* The phone's home is its own full screen of pages: no header above it, nothing to scroll. */
+@media (max-width: 640px) {
+  .ye-phone-home-hide {
+    display: none !important;
+  }
+
+  body:has(.ye-phone-home) {
+    padding-bottom: 0;
+    overflow: hidden;
+  }
+}
+
+/* The phone's home while editing: each tile wobbles a little (on an inner element, so the tile's own
+   place and movement stay its own). Still with reduced motion. */
+@keyframes ye-jiggle {
+  0% { transform: rotate(-1.1deg); }
+  50% { transform: rotate(1.1deg) translateY(-0.5px); }
+  100% { transform: rotate(-1.1deg); }
+}
+
+.ye-jiggle {
+  animation: ye-jiggle 0.32s ease-in-out infinite;
+  transform-origin: 50% 45%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ye-jiggle {
+    animation: none;
+  }
+}
+
 /* Artwork fills the resizable title widget rather than inheriting header sizing. */
-.title-studio-widget { --mytitle-width: 100%; --mytitle-height: auto; }
+.title-studio-widget { --mytitle-width: var(--home-title-w, 100%); --mytitle-height: var(--home-title-h, auto); }
 
 .greeting-studio-title { --mytitle-width: 100%; --mytitle-height: auto; width: min(100%, 36rem); }

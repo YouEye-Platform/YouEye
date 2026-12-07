@@ -341,18 +341,19 @@ async function consentHtml(params: {
   ${appFontLink ? `<link rel="stylesheet" href="${escapeHtml(appFontLink)}" />` : ''}
   <title>${escapeHtml(t("m910aa8eb5048", { app: appName }))}</title>
   <style>
+@font-face{font-family:"YouEye Plex Sans";src:url("/onboarding-fonts/IBMPlexSans-Regular.woff2") format("woff2");font-weight:400 500;font-display:swap}@font-face{font-family:"YouEye Plex Sans";src:url("/onboarding-fonts/IBMPlexSans-SemiBold.woff2") format("woff2");font-weight:600 900;font-display:swap}@font-face{font-family:"YouEye Plex Mono";src:url("/onboarding-fonts/IBMPlexMono-Regular.woff2") format("woff2");font-weight:400;font-display:swap}
     :root {
       color-scheme: light dark;
-      font-family: "Geist Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      --bg: #fafafa; --surface: #ffffff; --border: #e4e4e7; --border-strong: #d4d4d8;
-      --text: #18181b; --muted: #71717a; --faint: #a1a1aa;
-      --accent: #2563eb; --accent-hover: #1d4ed8; --accent-soft: #eff6ff;
+      font-family: "YouEye Plex Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --bg: #f1f4f5; --surface: #ffffff; --border: #dce2e6; --border-strong: #c5ced4;
+      --text: #242a30; --muted: #5e6b75; --faint: #7a8792;
+      --accent: #2c617f; --accent-hover: #234f68; --on-accent: #ffffff; --accent-soft: #eef3f6;
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg: #0a0a0a; --surface: #171717; --border: #27272a; --border-strong: #3f3f46;
-        --text: #fafafa; --muted: #a1a1aa; --faint: #52525b;
-        --accent: #3b82f6; --accent-hover: #60a5fa; --accent-soft: rgba(59,130,246,.15);
+        --bg: #11171b; --surface: #191f24; --border: #3a454e; --border-strong: #4a5661;
+        --text: #e9eff2; --muted: #afbbc4; --faint: #83919b;
+        --accent: #a8d3eb; --accent-hover: #c2e1f2; --on-accent: #163043; --accent-soft: #22313a;
       }
     }
     * { box-sizing: border-box; }
@@ -364,15 +365,14 @@ async function consentHtml(params: {
       padding: 24px;
       color: var(--text);
       background:
-        radial-gradient(1100px 520px at 80% -10%, color-mix(in srgb, var(--accent) 9%, transparent) 0%, transparent 60%),
         var(--bg);
     }
     main {
       width: min(520px, 100%);
       border: 1px solid var(--border);
-      border-radius: 12px;
+      border-radius: 8px;
       background: var(--surface);
-      box-shadow: 0 8px 30px rgba(0,0,0,.08);
+      box-shadow:none;
       padding: 28px;
     }
     h1 { margin: 0; font-size: 19px; font-weight: 600; line-height: 1.18; letter-spacing: -.01em; text-align: center; }
@@ -448,8 +448,8 @@ async function consentHtml(params: {
     .runtime-permission small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; line-height: 1.35; }
     form { display: grid; gap: 0; }
     .actions { display: flex; gap: 10px; }
-    button { height: 42px; border-radius: 8px; font: inherit; font-weight: 600; cursor: pointer; padding: 0 16px; }
-    .approve { border: 0; background: var(--accent); color: #fff; flex: 1; }
+    button { height: 44px; border-radius: 8px; font: inherit; font-weight: 600; cursor: pointer; padding: 0 16px; }
+    .approve { border: 0; background: var(--accent); color: var(--on-accent, #fff); flex: 1; }
     .approve:hover { background: var(--accent-hover); }
     .deny { border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); }
     button[disabled] { cursor: wait; opacity: .82; }

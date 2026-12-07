@@ -10,15 +10,16 @@ function read(path) {
   return readFileSync(join(root, path), 'utf8');
 }
 
-test('navbar exposes the mobile bottom shell', () => {
+test('navbar exposes the phone bar: the Apps sheet and the one YouEye button with its sheet', () => {
   const navbar = read('src/components/layout/navbar.tsx');
-  const sheet = read('src/components/layout/mobile-account-sheet.tsx');
+  const bar = read('src/components/layout/mobile-tab-bar.tsx');
+  const button = read('src/components/layout/youeye-button.tsx');
   const css = read('src/app/globals.css');
 
-  assert.match(navbar, /ye-mobile-shell-only/);
-  assert.match(navbar, /<MobileAccountSheet/);
-  assert.match(sheet, /<NotificationBell embedded/);
-  assert.match(sheet, /<AppDrawer embedded/);
-  assert.match(sheet, /<Launcher embedded/);
+  assert.match(navbar, /<MobileTabBar /);
+  assert.match(bar, /<YouEyeButton/);
+  assert.match(bar, /<AppDrawer embedded layout="sheet"/);
+  assert.match(button, /<BottomSheet /);
+  assert.match(button, /<NotificationBell embedded inSheet/);
   assert.match(css, /display-mode: standalone/);
 });

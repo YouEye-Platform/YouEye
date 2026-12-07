@@ -2,12 +2,14 @@
  * Health Checker — Background periodic health monitoring for installed apps.
  *
  * Probes each installed app about every 30 seconds (jittered, so it never runs in step with the
- * health monitor) and publishes the result. Probes only read; restarts go to the app reconcile queue.
+ * health monitor) and publishes the result, to the drawer too when it changed. Probes only read; restarts go to the
+ * app reconcile queue.
  */
 
 import { APP_PROBER_DEFAULT_PERIOD_MS, getAppProbeResults, probeInstalledApps, resetHealthyBackoff } from './app-prober';
 import { reconcileApps } from './reconciler';
 import { startJitteredLoop } from '@/lib/health/jittered-timer';
+import { pushProbeStatusToUI } from '@/lib/ui/app-status';
 
 /** Whether a check is currently running */
 let isChecking = false;
@@ -49,8 +51,9 @@ export async function refreshHealthCheck(): Promise<void> {
   if (isChecking) return;
 
   isChecking = true;
+  let probeResults: Awaited<ReturnType<typeof probeInstalledApps>> = [];
   try {
-    const probeResults = await probeInstalledApps();
+    probeResults = await probeInstalledApps();
     for (const result of probeResults) {
       const status = result.state === 'running'
         ? 'healthy'
@@ -66,8 +69,18 @@ export async function refreshHealthCheck(): Promise<void> {
   } catch (err) {
     console.error('[health-checker] Check failed:', err);
   } finally {
+    // The drawer shows what the UI was told: without this a crash-looping app stayed "running" until a power action.
+    // After the restarts, never ahead of them, and all at once: each push gives up after its own short timeout, so
+    // a slow dashboard costs one check a few seconds, not a wait per app.
+    await pushProbeStatuses(probeResults);
     isChecking = false;
   }
+}
+
+async function pushProbeStatuses(probeResults: Array<{ appId: string; state: string }>): Promise<void> {
+  await Promise.all(probeResults.map((result) => pushProbeStatusToUI(result.appId, result.state).catch((err) => {
+    console.warn(`[health-checker] UI status push failed for ${result.appId}:`, err);
+  })));
 }
 
 // ─── Background Timer ─────────────────────────────────────────

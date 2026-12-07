@@ -2,6 +2,7 @@ package installer
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/charmbracelet/bubbles/progress"
 	tea "github.com/charmbracelet/bubbletea"
@@ -35,8 +36,8 @@ type progressModel struct {
 }
 
 func newProgressModel(config installConfig) progressModel {
-	bar := progress.New(progress.WithDefaultGradient(), progress.WithoutPercentage())
-	bar.Width = 60
+	bar := newProgressBar()
+	bar.Width = wizardWidth - 6
 	return progressModel{config: config, stepName: "Starting the installation", bar: bar}
 }
 
@@ -51,7 +52,6 @@ func (model progressModel) Update(message tea.Msg) (progressModel, tea.Cmd) {
 	switch message := message.(type) {
 	case tea.WindowSizeMsg:
 		model.width, model.height = message.Width, message.Height
-		model.bar.Width = max(20, min(80, model.width-20))
 		return model, nil
 	case engineMsg:
 		if message.Err != nil {
@@ -80,12 +80,23 @@ func (model progressModel) Update(message tea.Msg) (progressModel, tea.Cmd) {
 	return model, nil
 }
 
+// newProgressBar is the screens' bar: solid ink blue on a quiet track, in the
+// colour profile the rest of the screen uses (none with NO_COLOR).
+func newProgressBar() progress.Model {
+	return progress.New(
+		progress.WithColorProfile(theme.Profile()),
+		progress.WithSolidFill(theme.ColorValue(theme.Accent)),
+		progress.WithoutPercentage(),
+		func(bar *progress.Model) { bar.EmptyColor = theme.ColorValue(theme.Line) },
+	)
+}
+
 func (model progressModel) View() string {
-	status := theme.Body.Render(model.stepName)
+	status := theme.Title.Render(model.stepName)
 	if model.err != nil {
-		status = theme.Danger.Render("ERROR: " + model.err.Error())
+		status = theme.Danger.Render(strings.Join(wrapText("ERROR: "+model.err.Error(), wizardWidth), "\n"))
 	} else if model.done {
-		status = theme.Selected.Render("Complete: " + model.stepName)
+		status = theme.Done.Render("Complete: " + model.stepName)
 	}
 	detail := "Nothing on the drive changes until every check has passed."
 	if model.lastLog != "" {
@@ -96,19 +107,28 @@ func (model progressModel) View() string {
 		hint = "Press Enter to continue."
 	}
 	content := lipgloss.JoinVertical(lipgloss.Left,
-		theme.Title.Render("YouEye Installer"),
+		theme.Dim.Render("YouEye Installer"),
 		"",
 		status,
 		"",
-		model.bar.View(),
-		theme.StatusBar.Render(fmt.Sprintf(" %3d%% ", int(model.percent*100))),
-		"",
-		theme.Dim.Render(detail),
+		model.bar.View()+" "+theme.StatusBar.Render(fmt.Sprintf("%3d%%", int(model.percent*100))),
+		theme.Dim.Render(wrapFixed(detail, wizardWidth, 2)),
 		"",
 		theme.Hint.Render(hint),
 	)
+	boxed := theme.Box.Width(wizardWidth + 2).Render(content)
 	if model.width > 0 {
-		return lipgloss.Place(model.width, model.height, lipgloss.Center, lipgloss.Center, content)
+		return lipgloss.Place(model.width, model.height, lipgloss.Center, lipgloss.Center, boxed)
 	}
-	return content
+	return boxed
+}
+
+// wrapFixed wraps text and pads it to at least lines lines, so a stage with a
+// short detail does not make the screen jump.
+func wrapFixed(text string, width, lines int) string {
+	wrapped := wrapText(text, width)
+	for len(wrapped) < lines {
+		wrapped = append(wrapped, "")
+	}
+	return strings.Join(wrapped, "\n")
 }

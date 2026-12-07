@@ -19,4 +19,4 @@ update to 0.6.18, Search installed. Stable's update path never stops at 0.6.17.
 the Forgejo host is written `forgejo.example` (public release hygiene).
 
 `<app>-<tag>.product-release.json` and `.youeye-app.yaml` are the real release documents (GitHub v0.6.4; Forgejo
-Wiki v0.6.4-alpha.1); the market copies in the spec are made from them as `Tools/market/native-pin` makes them.
+Wiki v0.6.4-alpha.1); the market copies in the spec are made from them the way the Market's release tooling pins a native app's release.

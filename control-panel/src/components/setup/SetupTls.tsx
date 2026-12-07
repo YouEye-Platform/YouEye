@@ -9,6 +9,8 @@ import {
   ChevronDown, ArrowRight,
 } from 'lucide-react';
 import { useTranslations } from 'next-intl';
+import { Button } from '@/components/ui/button';
+import { FirstRunActions, FirstRunHeader } from '@/components/first-run/first-run';
 
 interface Props {
   domain: string;
@@ -73,129 +75,95 @@ export default function SetupTls({ domain, onComplete, onBack }: Props) {
 
   if (done) {
     return (
-      <div className="w-full max-w-md mx-auto space-y-6">
-        <div className="text-center animate-in fade-in slide-in-from-bottom-4 duration-500">
-          <div className="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-primary/10 mb-5">
-            <Upload className="h-8 w-8 text-primary" />
+      <div>
+        <FirstRunHeader title={t('uploadCertTitle')} />
+        <div role="status" className="first-run-note" data-tone="success">
+          <ShieldCheck aria-hidden="true" />
+          <div>
+            <h2 className="font-semibold">{t('uploadCertDone')}</h2>
+            <p className="mt-1">{t('uploadCertDoneDesc')}</p>
           </div>
-          <h1 className="text-2xl font-bold mb-2">{t('uploadCertTitle')}</h1>
         </div>
-        <div className="rounded-xl border bg-green-50 border-green-200 dark:bg-green-950/30 dark:border-green-800 p-5 space-y-3">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="h-5 w-5 text-green-600" />
-            <h3 className="font-semibold text-sm text-green-800 dark:text-green-300">{t('uploadCertDone')}</h3>
-          </div>
-          <p className="text-sm text-green-700 dark:text-green-400">{t('uploadCertDoneDesc')}</p>
-        </div>
-        <button
-          onClick={onComplete}
-          className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-primary text-white px-6 py-3 text-sm font-medium hover:bg-primary/90 transition-colors"
-        >
-          {t('continue')}
-          <ArrowRight className="h-4 w-4" />
-        </button>
+        <FirstRunActions>
+          <Button type="button" onClick={onComplete} className="first-run-primary gap-2">
+            {t('continue')}
+            <ArrowRight className="h-4 w-4" />
+          </Button>
+        </FirstRunActions>
       </div>
     );
   }
 
-  return (
-    <div className="w-full max-w-md mx-auto space-y-6">
-      {/* Header */}
-      <div className="text-center animate-in fade-in slide-in-from-bottom-4 duration-500">
-        <div className="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-primary/10 mb-5">
-          <Upload className="h-8 w-8 text-primary" />
-        </div>
-        <h1 className="text-2xl font-bold mb-2">{t('uploadCertTitle')}</h1>
+  const pemField = (id: string, label: string, accept: string, value: string, setter: (v: string) => void, placeholder: string, rows: string) => (
+    <div className="first-run-field">
+      <div className="flex flex-wrap items-center justify-between gap-x-3">
+        <label htmlFor={id} className="text-sm font-medium">{label}</label>
+        <label className="first-run-file">
+          {t('uploadCertBrowse')}
+          <input type="file" className="sr-only" accept={accept} onChange={e => readFile(e, setter)} />
+        </label>
       </div>
+      <textarea
+        id={id}
+        value={value}
+        onChange={e => setter(e.target.value)}
+        placeholder={placeholder}
+        spellCheck={false}
+        autoComplete="off"
+        className={`w-full ${rows} resize-y rounded-lg border bg-background px-3 py-2 font-mono text-xs`}
+      />
+    </div>
+  );
 
-      <div className="animate-in fade-in slide-in-from-bottom-4 duration-500 delay-75 space-y-4">
-        <p className="text-sm text-muted-foreground">{t('uploadCertDesc')}</p>
+  return (
+    <div>
+      <FirstRunHeader title={t('uploadCertTitle')} lead={t('uploadCertDesc')} />
 
+      <div className="first-run-body">
         {/* Certificate */}
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between">
-            <label className="text-xs font-medium">{t('uploadCertLabel')}</label>
-            <label className="text-xs text-primary cursor-pointer hover:underline">
-              {t('uploadCertBrowse')}
-              <input type="file" className="hidden" accept=".pem,.crt,.cer" onChange={e => readFile(e, setCertPem)} />
-            </label>
-          </div>
-          <textarea
-            value={certPem}
-            onChange={e => setCertPem(e.target.value)}
-            placeholder={"-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"}
-            className="w-full h-24 px-3 py-2 rounded-lg border text-xs font-mono bg-background focus:outline-none focus:ring-2 focus:ring-primary/30 resize-none"
-          />
-        </div>
+        {pemField('setup-certificate', t('uploadCertLabel'), '.pem,.crt,.cer', certPem, setCertPem, "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----", 'h-28')}
 
         {/* Private key */}
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between">
-            <label className="text-xs font-medium">{t('uploadKeyLabel')}</label>
-            <label className="text-xs text-primary cursor-pointer hover:underline">
-              {t('uploadCertBrowse')}
-              <input type="file" className="hidden" accept=".pem,.key" onChange={e => readFile(e, setKeyPem)} />
-            </label>
-          </div>
-          <textarea
-            value={keyPem}
-            onChange={e => setKeyPem(e.target.value)}
-            placeholder={"-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----"}
-            className="w-full h-24 px-3 py-2 rounded-lg border text-xs font-mono bg-background focus:outline-none focus:ring-2 focus:ring-primary/30 resize-none"
-          />
-        </div>
+        {pemField('setup-private-key', t('uploadKeyLabel'), '.pem,.key', keyPem, setKeyPem, "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----", 'h-28')}
 
         {/* Chain (optional) */}
-        <button
-          type="button"
-          onClick={() => setShowChain(!showChain)}
-          className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors"
-        >
-          <ChevronDown className={`h-3.5 w-3.5 transition-transform ${showChain ? 'rotate-180' : ''}`} />
-          {t('uploadChainOptional')}
-        </button>
+        <div>
+          <button
+            type="button"
+            aria-expanded={showChain}
+            onClick={() => setShowChain(!showChain)}
+            className="first-run-link text-sm text-muted-foreground hover:text-foreground"
+          >
+            <ChevronDown aria-hidden="true" className={`h-4 w-4 transition-transform motion-reduce:transition-none ${showChain ? 'rotate-180' : ''}`} />
+            {t('uploadChainOptional')}
+          </button>
 
-        {showChain && (
-          <div className="space-y-1.5 animate-in fade-in slide-in-from-top-2 duration-200">
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-medium">{t('uploadChainLabel')}</label>
-              <label className="text-xs text-primary cursor-pointer hover:underline">
-                {t('uploadCertBrowse')}
-                <input type="file" className="hidden" accept=".pem,.crt" onChange={e => readFile(e, setChainPem)} />
-              </label>
+          {showChain && (
+            <div className="mt-2">
+              {pemField('setup-chain', t('uploadChainLabel'), '.pem,.crt', chainPem, setChainPem, "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----", 'h-24')}
             </div>
-            <textarea
-              value={chainPem}
-              onChange={e => setChainPem(e.target.value)}
-              placeholder={"-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"}
-              className="w-full h-20 px-3 py-2 rounded-lg border text-xs font-mono bg-background focus:outline-none focus:ring-2 focus:ring-primary/30 resize-none"
-            />
-          </div>
-        )}
+          )}
+        </div>
 
         {error && (
-          <p className="text-sm text-red-600 bg-red-50 rounded-lg px-3 py-2 dark:bg-red-950/30 dark:text-red-400">{error}</p>
+          <p role="alert" className="first-run-note" data-tone="danger">{error}</p>
         )}
+      </div>
 
-        <button
+      <FirstRunActions>
+        <Button type="button" variant="ghost" onClick={onBack} className="first-run-back">
+          {t('tlsBackToChoice')}
+        </Button>
+        <Button
+          type="button"
           onClick={handleUpload}
           disabled={loading || !certPem.trim() || !keyPem.trim()}
-          className="inline-flex items-center gap-2 rounded-lg bg-primary text-white px-5 py-2.5 text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          className="first-run-primary gap-2"
         >
-          {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+          {loading ? <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : <Upload className="h-4 w-4" />}
           {t('uploadCertApply')}
-        </button>
-      </div>
-
-      {/* Back link */}
-      <div className="text-center">
-        <button
-          onClick={onBack}
-          className="text-xs text-muted-foreground hover:text-foreground transition-colors"
-        >
-          {t('tlsBackToChoice')}
-        </button>
-      </div>
+        </Button>
+      </FirstRunActions>
     </div>
   );
 }

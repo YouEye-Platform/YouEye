@@ -2,9 +2,8 @@
 // .auth/user.json (git-ignored, mode 0600), then completes the Control Panel sign-in and checks that the admin is
 // admin=true and the standard user admin=false. Replaces save-session.mjs (a person signing in by hand) on test boxes.
 //
-// Test boxes only, YouEye ID test accounts only. Normally run through Tools/box/test-login, which holds the standard
-// test accounts and refuses the owner's box. Usernames and passwords come only from the environment, never from
-// this repository:
+// Test boxes only, YouEye ID test accounts only: never a box people use. Usernames and passwords come only from the
+// environment, never from this repository:
 //   YOUEYE_TEST_ADMIN_USER, YOUEYE_TEST_ADMIN_PASS   the YouEye ID admin
 //   YOUEYE_TEST_USER_USER,  YOUEYE_TEST_USER_PASS    the standard user
 // BOX_DOMAIN: the box's domain. BOX_IP (optional): its address, for a domain that is not in DNS (example.test).
@@ -23,7 +22,7 @@ const accounts = {};
 for (const who of whos) {
   const username = process.env[`${ENV[who]}_USER`], password = process.env[`${ENV[who]}_PASS`];
   if (!username || !password) {
-    console.error(`Set ${ENV[who]}_USER and ${ENV[who]}_PASS (Tools/box/test-login does this for test boxes)`);
+    console.error(`Set ${ENV[who]}_USER and ${ENV[who]}_PASS (the test box's YouEye ID accounts)`);
     process.exit(2);
   }
   accounts[who] = { username, password };

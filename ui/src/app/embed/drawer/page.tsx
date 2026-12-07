@@ -26,8 +26,8 @@ function DrawerEmbedInner() {
 
   if (surface === "sheet") {
     return (
-      <div className="h-full w-full bg-transparent text-foreground">
-        <AppDrawer embedded isAdmin={isAdmin} onOpenLauncher={postOpenLauncher} />
+      <div className="min-h-full w-full bg-background px-4 text-foreground">
+        <AppDrawer embedded layout="sheet" isAdmin={isAdmin} />
       </div>
     );
   }

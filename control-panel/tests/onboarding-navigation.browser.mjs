@@ -20,8 +20,12 @@ test("rapid navigation cannot save a newly exposed avatar, including reduced mot
     stdin: { resolveDir: root, loader: "tsx", contents: `
       import React from "react";
       import {createRoot} from "react-dom/client";
+      import {NextIntlClientProvider} from "next-intl";
+      import messages from "./control-panel/messages/en.json";
       import {OnboardingClient} from "./control-panel/src/components/onboarding/onboarding-client";
-      createRoot(document.getElementById("root")).render(<OnboardingClient username="fixture"/>);
+      // The app's layout gives every page its messages; the fixture gives the English ones the same way.
+      createRoot(document.getElementById("root")).render(
+        <NextIntlClientProvider locale="en" messages={messages}><OnboardingClient username="fixture"/></NextIntlClientProvider>);
     ` },
     bundle: true, platform: "browser", format: "iife", write: false, jsx: "automatic",
     nodePaths: [join(root, "control-panel/node_modules")],
@@ -51,7 +55,7 @@ test("rapid navigation cannot save a newly exposed avatar, including reduced mot
     // Reproduce the real phone overlap: the first profile choice occupies the
     // old Continue target. The test must exercise trusted pointer events.
     res.end(`<!doctype html><html><head><style>${onboardingCss}
-      .onboarding-step > div > button:last-child,
+      .onboarding-step[data-step="welcome"] .first-run-actions > button,
       [aria-label="Profile icon presets"] [role="tabpanel"] button:first-child
       {position:fixed;left:20px;top:300px;width:120px;height:44px}
       </style></head><body><div id="root"></div><script src="/app.js"></script></body></html>`);

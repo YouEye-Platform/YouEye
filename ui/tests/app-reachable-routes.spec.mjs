@@ -76,6 +76,7 @@ const ROUTES = [
   ["/api/v1/branding", "public"],
   ["/api/v1/branding/upload", "public"],
   ["/api/v1/header/config", "public+app"],
+  ["/api/v1/home/phone", "session"],
   ["/api/v1/my-connections", "public+app"],
   ["/api/v1/notifications/[id]", "public"],
   ["/api/v1/notifications", "public+app+bridge"],

@@ -22,7 +22,8 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { createPortal } from "react-dom";
-import { Pencil, Check, Search, Plus, X, LayoutGrid } from "lucide-react";
+import { focusWithPointer } from "./focus-with-pointer";
+import { Pencil, Check, Search, Plus, X, LayoutGrid, Store, Settings as SettingsIcon, ChevronRight } from "lucide-react";
 import * as LucideIcons from "lucide-react";
 import type { ComponentType } from "react";
 
@@ -32,6 +33,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { useTranslations } from "next-intl";
 import Link from "next/link";
 import { useGridDrag } from "@/lib/hooks/use-grid-drag";
+import { appState, type AppState } from "./app-state";
 
 interface DrawerApp {
   id: string;
@@ -82,7 +84,7 @@ function getLucideIcon(name: string): ComponentType<{ className?: string; style?
   return undefined;
 }
 
-function AppIcon({ icon, customIconUrl, name, size = 40 }: { icon: string | null; customIconUrl: string | null; name: string; size?: number }) {
+export function AppIcon({ icon, customIconUrl, name, size = 40 }: { icon: string | null; customIconUrl: string | null; name: string; size?: number }) {
   const [imgError, setImgError] = useState(false);
   const displayIcon = customIconUrl ?? icon;
   if (displayIcon && displayIcon.startsWith("emoji:")) {
@@ -98,19 +100,39 @@ function AppIcon({ icon, customIconUrl, name, size = 40 }: { icon: string | null
   return <span className="text-foreground/80">{name.charAt(0).toUpperCase()}</span>;
 }
 
-function isAppUp(status: string | null): boolean {
-  return status !== "unhealthy" && status !== "stopped";
+/** The state line under a tile's name; nothing for a ready app. */
+function StateLine({ state, label }: { state: AppState; label: string }) {
+  if (state.kind === "ready") return null;
+  const tone = state.kind === "notResponding" ? "text-amber-700 dark:text-amber-300" : "text-muted-foreground";
+  return <span className={`mt-0.5 line-clamp-1 w-full text-center text-[11px] font-medium leading-tight ${tone}`}>{label}</span>;
 }
 
 export function AppDrawer({
   isAdmin = false,
   embedded = false,
+  layout = "popover",
   onOpenLauncher,
+  onNavigate,
+  focusSearch = false,
 }: {
   isAdmin?: boolean;
   embedded?: boolean;
+  /** Opened from a Search button: the field takes focus (the person asked to type, so the keyboard may open). */
+  focusSearch?: boolean;
+  /** "sheet": the phone's full-height app list (search, pinned, all apps A–Z, Market and Settings). */
+  layout?: "popover" | "sheet";
   onOpenLauncher?: () => void;
+  onNavigate?: () => void;
 }) {
+  const sheet = layout === "sheet";
+  const searchInput = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (!focusSearch) return;
+    const timer = setTimeout(() => searchInput.current?.focus({ preventScroll: true }), 80);
+    return () => clearTimeout(timer);
+  }, [focusSearch]);
+  const shell = useTranslations("shell");
+  const stateLabel = (state: AppState) => state.kind === "ready" ? "" : shell(`state.${state.kind}`);
   const translateInterface = useInterfaceTranslations("interface");
 
   const [open, setOpen] = useState(false);
@@ -208,9 +230,10 @@ export function AppDrawer({
 
   const handleAppClick = (app: DrawerApp) => {
     if (editMode || !app.url) return;
-    if (app.status === "stopped") return;
+    if (!appState(app.status).openable) return;
     go(app.url);
     setOpen(false);
+    onNavigate?.();
   };
 
   // ── Derived lists ──
@@ -301,13 +324,17 @@ export function AppDrawer({
     reorderDelayMs: 0,
   });
 
-  const cols = prefs.columns;
-  const iconPx = 40 * prefs.iconScale;
+  const cols = sheet ? 4 : prefs.columns;
+  const iconPx = sheet ? 52 : 40 * prefs.iconScale;
+  // The phone's list shows every app A–Z under the pinned ones (folders stay with the pinned).
+  // The sheet's second section: every app not already pinned above, A–Z (all of them when nothing is pinned).
+  const everyApp = useMemo(() => [...allApps].filter((a) => a.launcher_visible !== false && !a.visible).sort((a, b) => a.name.localeCompare(b.name)), [allApps]);
   const draggedItem = drag.draggingId ? gridItems.find((item) => item.id === drag.draggingId) : null;
 
   const renderTile = (app: DrawerApp, mode: "open" | "edit" | "add") => {
-    const up = isAppUp(app.status);
-    const off = app.status === "stopped";
+    const state = appState(app.status);
+    const up = state.openable;
+    const off = !state.openable;
     const dragging = drag.draggingId === app.id;
     const merge = drag.mergeTargetId === app.id;
     return (
@@ -316,10 +343,11 @@ export function AppDrawer({
         ref={mode === "edit" ? drag.register(app.id) : undefined}
         role={mode === "edit" ? undefined : "button"}
         tabIndex={mode === "edit" ? undefined : 0}
-        aria-label={mode === "add" ? translateInterface("m641cf33675f8", { value0: String(app.name) }) : mode === "open" ? translateInterface("m3dfbdb809ebf", { value0: String(app.name) }) : undefined}
+        aria-label={mode === "add" ? translateInterface("m641cf33675f8", { value0: String(app.name) }) : mode === "open" ? [translateInterface("m3dfbdb809ebf", { value0: String(app.name) }), stateLabel(state)].filter(Boolean).join(", ") : undefined}
+        aria-disabled={mode === "open" && !up ? true : undefined}
         className={`relative flex flex-col items-center rounded-xl p-2 transition-[transform,opacity] duration-150 ${
-          mode === "edit" ? "cursor-grab touch-none select-none active:cursor-grabbing hover:bg-accent/40" : "cursor-pointer hover:scale-105 hover:bg-accent/40"
-        }${up ? "" : " opacity-40 grayscale"}${dragging ? " scale-95 opacity-30" : ""}${merge ? " scale-110 ring-2 ring-primary" : ""}`}
+          mode === "edit" ? "cursor-grab touch-none select-none active:cursor-grabbing hover:bg-accent/40" : up ? "cursor-pointer hover:bg-accent" : "cursor-default"
+        } focus-visible:outline-2 focus-visible:outline-ring${sheet ? " min-h-[92px] justify-start" : ""}${dragging ? " scale-95 opacity-30" : ""}${merge ? " scale-110 ring-2 ring-primary" : ""}`}
         onPointerDown={mode === "edit" ? (e) => drag.startDrag(e, app.id) : undefined}
         onMouseDown={mode === "edit" ? (e) => drag.startDrag(e, app.id) : undefined}
         onClick={
@@ -335,9 +363,8 @@ export function AppDrawer({
           if (mode === "add") setPinned(app.id, true);
           else handleAppClick(app);
         }}
-        title={off ? translateInterface("m113d9f1f10ad", { value0: String(app.name) }) : app.name}
+        title={state.kind === "stopped" ? translateInterface("m113d9f1f10ad", { value0: String(app.name) }) : app.name}
       >
-        {off && <span className="absolute left-2 top-2 h-1.5 w-1.5 rounded-full bg-destructive"><span className="sr-only">{translateInterface("mca7981b46ecf")}</span></span>}
         {mode === "edit" && (
           <button
             type="button"
@@ -353,10 +380,11 @@ export function AppDrawer({
         {mode === "add" && (
           <span className="absolute -right-1 -top-1 z-10 grid h-5 w-5 place-items-center rounded-full bg-primary text-primary-foreground shadow-sm"><Plus className="h-3 w-3" /></span>
         )}
-        <div className="flex items-center justify-center overflow-hidden rounded-xl" style={{ width: iconPx, height: iconPx }}>
+        <div className={`flex items-center justify-center overflow-hidden rounded-xl${off ? " opacity-45 grayscale" : ""}`} style={{ width: iconPx, height: iconPx }}>
           <AppIcon icon={app.icon} customIconUrl={app.custom_icon_url} name={app.name} size={iconPx} />
         </div>
-        <span className="mt-1.5 line-clamp-1 w-full text-center text-[11px] leading-tight text-foreground/80">{app.name}</span>
+        <span className={`mt-1.5 w-full text-center leading-tight text-foreground ${sheet ? "line-clamp-2 text-[12.5px]" : "line-clamp-2 text-[11.5px]"}`}>{app.name}</span>
+        {mode === "open" && <StateLine state={state} label={stateLabel(state)} />}
       </div>
     );
   };
@@ -376,18 +404,40 @@ export function AppDrawer({
   const content = (
     <div className={`flex flex-col ${embedded ? "w-full" : ""}`}>
       {/* Top bar: search + edit toggle */}
-      <div className="flex items-center gap-2 p-3 pb-2">
+      <div className={`flex items-center gap-2 ${sheet ? "sticky top-0 z-10 -mx-4 bg-background px-4 pb-3 pt-1" : "p-3 pb-2"}`}>
         <div className="relative flex-1">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("searchApps")} className="h-9 w-full rounded-full border bg-card/60 pl-9 pr-3 text-sm outline-none focus:ring-2 focus:ring-ring" />
+          <Search className={`pointer-events-none absolute top-1/2 -translate-y-1/2 text-muted-foreground ${sheet ? "left-3.5 size-[18px]" : "left-3 h-3.5 w-3.5"}`} />
+          <input
+            type="search"
+            ref={searchInput}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter" && q && searchApps.length === 1) handleAppClick(searchApps[0]); }}
+            placeholder={t("searchApps")}
+            aria-label={t("searchApps")}
+            enterKeyHint="go"
+            className={sheet
+              ? "h-11 w-full rounded-lg border border-input bg-muted/60 pl-11 pr-3 text-base outline-none placeholder:text-muted-foreground focus:border-ring focus:bg-background focus:ring-2 focus:ring-ring/30"
+              : "h-9 w-full rounded-lg border border-input bg-card/60 pl-9 pr-3 text-sm outline-none focus:ring-2 focus:ring-ring"}
+          />
         </div>
-        <Button variant={editMode ? "default" : "ghost"} size="icon" className="h-9 w-9 shrink-0" onClick={() => { setEditMode((v) => !v); setAddMode(false); setQuery(""); }} title={editMode ? t("doneEditing") : t("manageApps")} aria-label={editMode ? t("doneEditing") : t("manageApps")}>
-          {editMode ? <Check className="h-4 w-4" /> : <Pencil className="h-3.5 w-3.5" />}
-        </Button>
+        {sheet ? (
+          <Button variant={editMode ? "default" : "outline"} className="h-11 shrink-0 px-3.5 text-[14px]" onClick={() => { setEditMode((v) => !v); setAddMode(false); setQuery(""); }}>
+            {editMode ? <Check className="size-4" /> : <Pencil className="size-4" />}
+            {editMode ? t("doneEditing") : shell("editPinned")}
+          </Button>
+        ) : (
+          <Button variant={editMode ? "default" : "ghost"} size="icon" className="h-9 w-9 shrink-0" onClick={() => { setEditMode((v) => !v); setAddMode(false); setQuery(""); }} title={editMode ? t("doneEditing") : t("manageApps")} aria-label={editMode ? t("doneEditing") : t("manageApps")}>
+            {editMode ? <Check className="h-4 w-4" /> : <Pencil className="h-3.5 w-3.5" />}
+          </Button>
+        )}
       </div>
 
-      <ScrollArea style={{ maxHeight: editMode ? (embedded ? 360 : "calc(100vh - 260px)") : prefs.maxHeight }}>
-        <div className="px-3 pb-2">
+      <ScrollArea style={sheet ? undefined : { maxHeight: editMode ? (embedded ? 360 : "calc(100vh - 260px)") : prefs.maxHeight }}>
+        <div className={sheet ? "pb-2" : "px-3 pb-2"}>
+          {sheet && appsLoaded && !appsError && !q && gridItems.length > 0 && (
+            <h3 className="mb-1 px-1 text-[13px] font-semibold text-muted-foreground">{shell("pinned")}</h3>
+          )}
           {!appsLoaded ? (
             <div className="grid gap-3 px-2 py-4" aria-busy="true">
               {[0, 1, 2].map((i) => (
@@ -417,6 +467,32 @@ export function AppDrawer({
             </div>
           )}
 
+          {sheet && appsLoaded && !appsError && !q && !editMode && everyApp.length > 0 && (
+            <section aria-labelledby="ye-apps-all" className="mt-5">
+              <h3 id="ye-apps-all" className="mb-1 px-1 text-[13px] font-semibold text-muted-foreground">{pinnedApps.length > 0 ? shell("moreApps") : t("allApps")}</h3>
+              <div className="grid gap-1" style={{ gridTemplateColumns: `repeat(${cols}, 1fr)` }}>
+                {everyApp.map((app) => renderTile(app, "open"))}
+              </div>
+            </section>
+          )}
+
+          {sheet && !editMode && (
+            <div className="mt-5 overflow-hidden rounded-lg border border-border bg-card">
+              {isAdmin && (
+                <a href="/market" target={embedded ? "_top" : undefined} onClick={() => onNavigate?.()} className="flex min-h-12 items-center gap-3 px-3.5 text-[15px] transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring">
+                  <Store className="size-[18px] text-muted-foreground" />
+                  <span className="flex-1">{shell("market")}</span>
+                  <ChevronRight className="size-4 text-muted-foreground" />
+                </a>
+              )}
+              <a href={isAdmin ? "/settings/apps" : "/settings"} target={embedded ? "_top" : undefined} onClick={() => onNavigate?.()} className={`flex min-h-12 items-center gap-3 px-3.5 text-[15px] transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring ${isAdmin ? "border-t border-border" : ""}`}>
+                <SettingsIcon className="size-[18px] text-muted-foreground" />
+                <span className="flex-1">{isAdmin ? shell("appSettings") : shell("settings")}</span>
+                <ChevronRight className="size-4 text-muted-foreground" />
+              </a>
+            </div>
+          )}
+
           {editMode && (
             <div className="mt-2 rounded-xl border border-dashed border-border/70">
               {!addMode ? (
@@ -425,8 +501,7 @@ export function AppDrawer({
                 <div className="p-2">
                   <div className="relative mb-2">
                     <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-                    {/* eslint-disable-next-line jsx-a11y/no-autofocus */}
-                    <input autoFocus value={addQuery} onChange={(e) => setAddQuery(e.target.value)} placeholder={t("searchApps")} className="h-8 w-full rounded-full border bg-background pl-9 pr-3 text-sm outline-none focus:ring-2 focus:ring-ring" />
+                    <input ref={focusWithPointer} value={addQuery} onChange={(e) => setAddQuery(e.target.value)} placeholder={t("searchApps")} className="h-8 w-full rounded-full border bg-background pl-9 pr-3 text-sm outline-none focus:ring-2 focus:ring-ring" />
                   </div>
                   {addCandidates.length === 0 ? (
                     <p className="py-4 text-center text-xs text-muted-foreground">{t("noAppsToAdd")}</p>
@@ -459,7 +534,7 @@ export function AppDrawer({
         </div>
       )}
 
-      {onOpenLauncher && (
+      {onOpenLauncher && !sheet && (
         <div className="border-t p-2">
           <button type="button" onClick={() => { onOpenLauncher(); setOpen(false); }} className="flex w-full items-center justify-center gap-2 rounded-lg py-2 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"><LayoutGrid className="h-4 w-4" /> {t("allApps")}</button>
         </div>

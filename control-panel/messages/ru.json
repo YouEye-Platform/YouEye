@@ -426,6 +426,40 @@
     "readDocs": "Читать документацию",
     "readDocsDesc": "Узнайте, как использовать ваш сервер на полную"
   },
+  "firstRun": {
+    "setupSteps": "Шаги настройки",
+    "personalSteps": "Первые шаги",
+    "stepOf": "Шаг {current} из {total}",
+    "stepDone": "готово",
+    "allStepsDone": "Все шаги пройдены",
+    "loading": "Загрузка…",
+    "copyCommands": "Копировать команды",
+    "steps": {
+      "account": "Учётная запись владельца",
+      "language": "Язык",
+      "start": "Начало",
+      "address": "Адрес",
+      "title": "Название",
+      "review": "Проверка",
+      "setUp": "Настройка",
+      "connect": "Подключение",
+      "restore": "Восстановление",
+      "welcome": "Приветствие",
+      "picture": "Значок профиля",
+      "timeline": "История",
+      "confirm": "Завершение"
+    },
+    "reviewTitle": "Готовы настроить {name}?",
+    "reviewAction": "Настроить {name}",
+    "start": {
+      "title": "Добро пожаловать в YouEye",
+      "lead": "Сделаем этот сервер вашим. Это займёт около пяти минут.",
+      "action": "Настроить YouEye",
+      "restoreQuestion": "Переезжаете с другого YouEye?",
+      "restoreLink": "Восстановить из резервной копии"
+    },
+    "showDetails": "Показать подробности"
+  },
   "login": {
     "title": "Вход",
     "controlPanel": "Панель управления",
@@ -2715,7 +2749,7 @@
   "aiNavigation": {
     "models": "Модели",
     "providers": "Поставщики",
-    "instances": "Экземпляры/API",
+    "instances": "Экземпляры и ключи",
     "groups": "Группы моделей",
     "routing": "Поиск и анализ изображений",
     "dashboard": "Обзор",
@@ -3458,6 +3492,25 @@
       "tryAgain": "Повторить",
       "manageNamed": "Управлять: {name}"
     }
+  },
+  "shell": {
+    "navLabel": "Основное меню",
+    "home": "Главная",
+    "apps": "Приложения",
+    "timeline": "Хроника",
+    "you": "Вы",
+    "youWithUnread": "Вы, {count, plural, one {# непрочитанное уведомление} few {# непрочитанных уведомления} many {# непрочитанных уведомлений} other {# непрочитанного уведомления}}",
+    "close": "Закрыть",
+    "admin": "Администратор",
+    "notifications": "Уведомления",
+    "settings": "Настройки",
+    "theme": "Тема",
+    "themeLight": "Светлая",
+    "themeDark": "Тёмная",
+    "themeSystem": "Системная",
+    "signOut": "Выйти",
+    "appList": "Список приложений",
+    "appListUnavailable": "Список приложений сейчас недоступен."
   },
   "dnsCheck": {
     "checking": "Проверка DNS вашей сети…",

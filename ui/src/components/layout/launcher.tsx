@@ -24,6 +24,7 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 
 import { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import { createPortal } from "react-dom";
+import { focusWithPointer } from "./focus-with-pointer";
 import * as LucideIcons from "lucide-react";
 import type { ComponentType } from "react";
 import { Check, Package, Pencil, Search, X } from "lucide-react";
@@ -163,6 +164,12 @@ export function Launcher({ embedded = false, onClose }: { embedded?: boolean; on
     fetchApps();
   }, [fetchApps]);
 
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  const setSearchRef = useCallback((el: HTMLInputElement | null) => {
+    searchRef.current = el;
+    focusWithPointer(el);
+  }, []);
+
   useEffect(() => {
     if (!embedded) return;
     const handleVisibility = (event: MessageEvent) => {
@@ -170,6 +177,10 @@ export function Launcher({ embedded = false, onClose }: { embedded?: boolean; on
       if (event.data?.type !== "youeye:overlay-visibility" || event.data?.kind !== "launcher") return;
       if (event.data.open === true) {
         fetchApps();
+        // Opened by the person: the search takes focus (with a mouse or trackpad only, see focusWithPointer).
+        requestAnimationFrame(() => {
+          if (window.matchMedia("(pointer: fine)").matches) searchRef.current?.focus({ preventScroll: true });
+        });
         return;
       }
       setQuery("");
@@ -382,8 +393,7 @@ export function Launcher({ embedded = false, onClose }: { embedded?: boolean; on
       <div className="flex w-[min(500px,90%)] items-center gap-2">
         <div className="relative flex-1">
           <Search className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          {/* eslint-disable-next-line jsx-a11y/no-autofocus */}
-          <input autoFocus value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("searchApps")} className="h-11 w-full rounded-full border bg-card/70 pl-11 pr-4 text-sm outline-none focus:ring-2 focus:ring-ring" />
+          <input ref={setSearchRef} value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("searchApps")} className="h-11 w-full rounded-full border bg-card/70 pl-11 pr-4 text-sm outline-none focus:ring-2 focus:ring-ring" />
         </div>
         {!finePointer && <button type="button" onClick={() => { setEditMode((value) => !value); setQuery(""); }} className={`grid h-11 w-11 place-items-center rounded-full border ${editMode ? "bg-primary text-primary-foreground" : "bg-card/70 text-muted-foreground"}`} aria-label={editMode ? translateInterface("m3a42c252b45b") : translateInterface("m836e7ea4b20a")}>{editMode ? <Check className="h-4 w-4" /> : <Pencil className="h-4 w-4" />}</button>}
       </div>

@@ -183,6 +183,13 @@ for package in cage cog libwpewebkit-2.0-1 libegl1 libgles2 libegl-mesa0 libgbm1
     firmware-amd-graphics firmware-intel-graphics firmware-misc-nonfree firmware-nvidia-graphics; do
     grep -qx "$package" <<<"$live_packages" || fail "live installer is missing $package"
 done
+# cog 0.18.4 drops mouse clicks: the installer system installs Debian's 0.18.5-1, checked by sha256, and refuses
+# to build without it.
+require_text "$build" 'cog_deb=cog_0.18.5-1_amd64.deb'
+require_text "$build" 'cog_deb_sha256=4d5a76480e2449185fd6b7dad88f0337f93882327b02d6e517ebf9d6b93a4f2b'
+require_text "$build" 'sha256sum --check --status'
+require_text "$build" 'config/hooks/normal/0600-youeye-cog-buttons.hook.chroot'
+require_text "$build" "Refusing installer system without cog 0.18.5-1"
 require_text "$build" '--archive-areas "$debian_components"'
 require_text "$build" "debian_components='main contrib non-free-firmware'"
 require_text "$build" '--firmware-chroot false'

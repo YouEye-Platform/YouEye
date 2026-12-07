@@ -42,7 +42,7 @@ const check = (label: string, run: () => string) => {
   catch (error) { failures += 1; console.log(`FAIL  ${label}\n      ${error instanceof Error ? error.message : String(error)}`); }
 };
 // An app folder of a market is read as a box reads it from a market: a native app there names its package
-// (source.package). An app repository's own youeye-app.yaml has none; its release adds it (Tools/market/native-pin).
+// (source.package). An app repository's own youeye-app.yaml has none; its release adds it when the Market's release tooling pins the release.
 const appIn = (repo: string, list: string[], dir: string) => {
   const prefix = dir ? `${dir}/` : '';
   const setups = Object.fromEntries(list.filter((file) => file.startsWith(`${prefix}setup/`) && file.endsWith('.yaml'))

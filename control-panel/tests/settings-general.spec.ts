@@ -36,7 +36,7 @@ test('General pulls real server identity, versions and reachability', () => {
   assert.doesNotMatch(c, /\/api\/health\/services|cpVersion/);
 });
 
-test('General degrades honestly: Promise.allSettled, logs failures, no fabricated values (pitfalls #23/#28)', () => {
+test('General degrades honestly: Promise.allSettled, logs failures, no fabricated values', () => {
   const c = general();
   assert.match(c, /Promise\.allSettled/);
   assert.match(c, /console\.error\("\[General\]/);

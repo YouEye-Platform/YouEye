@@ -71,7 +71,7 @@ func (s *Server) firstDeployMarker() string {
 
 // handleReleaseChannel shows and changes what the box follows. A PUT changes
 // the channel and, with "repository", the repository: the one path through
-// the API that changes the release root (owner, 2026-11-23). It is the CLI's
+// the API that changes the release root. It is the CLI's
 // `youeye channel set --repository` (systemupdate.SetReleaseSource): the
 // target's channel index is read first, the change is refused before the
 // first deploy, and the box never downgrades. The Control Panel lets only

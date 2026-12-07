@@ -1,32 +1,85 @@
-:root { --mint: #13B38A; --mint-dark: #0e8f6e; --ink: #1B1B2F; --bg: #f4f7f6; --card: #ffffff; --muted: #5b6270; --danger: #c2413b; --warn: #a36a00; }
+/* Preparing YouEye: the YouEye symbol watching the bar fill, on a soft mint wash. Colours are the brand's (mint
+   #13B38A, ink #1B1B2F); the symbol itself is drawn with the kit's own fills in index.html. */
+:root {
+  --mint: #13B38A; --mint-deep: #0b7a5e; --ink: #1B1B2F; --muted: #5b6270; --danger: #b8382f; --warn: #8a5a00;
+  --bg: #f4f7f6; --wash: radial-gradient(60rem 36rem at 15% -10%, #d9f2e8 0%, transparent 60%),
+    radial-gradient(50rem 32rem at 100% 110%, #e3eefb 0%, transparent 60%);
+  --track: rgba(19, 179, 138, .16); --panel: rgba(255, 255, 255, .72); --line: rgba(27, 27, 47, .08);
+}
 @media (prefers-color-scheme: dark) {
-  :root { --ink: #eef1f4; --bg: #12141c; --card: #1b1f2a; --muted: #a6adbb; --danger: #ff7b72; --warn: #e3b341; }
+  :root {
+    --mint-deep: #5fd3ae; --ink: #eef1f4; --muted: #a6adbb; --danger: #ff8a80; --warn: #e8b84a; --bg: #11151b;
+    --wash: radial-gradient(60rem 36rem at 15% -10%, rgba(19, 179, 138, .16) 0%, transparent 60%),
+      radial-gradient(50rem 32rem at 100% 110%, rgba(70, 120, 200, .14) 0%, transparent 60%);
+    --track: rgba(19, 179, 138, .22); --panel: rgba(27, 31, 42, .72); --line: rgba(255, 255, 255, .08);
+  }
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; min-height: 100%; }
-body { background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "DejaVu Sans", sans-serif; display: flex; align-items: center; justify-content: center; padding: 24px; min-height: 100vh; }
-.card { background: var(--card); border-radius: 20px; box-shadow: 0 8px 30px rgba(0,0,0,.08); max-width: 560px; width: 100%; padding: 32px; }
-.logo { display: block; margin: 0 0 12px; }
-h1 { font-size: 1.6rem; margin: 0 0 8px; }
-.lead { color: var(--muted); margin: 0 0 24px; }
-.bar { height: 10px; border-radius: 99px; background: rgba(19,179,138,.15); overflow: hidden; }
-.bar span { display: block; height: 100%; width: 0; background: var(--mint); border-radius: 99px; transition: width .6s ease; }
+body {
+  min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 32px 24px;
+  background: var(--wash), var(--bg); background-attachment: fixed; color: var(--ink);
+  font: 16px/1.5 "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, "DejaVu Sans", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+.page { width: 100%; max-width: 440px; text-align: center; }
+
+/* The eye. Only the pupil moves (translate set by preparing.js), clipped to the window like the kit's motion. */
+.eye { display: block; margin: 0 auto 20px; width: 128px; height: 128px; filter: drop-shadow(0 10px 24px rgba(19, 179, 138, .28)); }
+.eye .look { transition: transform .6s cubic-bezier(.3, .7, .3, 1); }
+.eye .think { transform-origin: 128px 128px; }
+.eye.thinking .think { animation: think 2.4s linear infinite; }
+@keyframes think { from { transform: rotate(0deg) translateX(24px) rotate(0deg); } to { transform: rotate(360deg) translateX(24px) rotate(-360deg); } }
+.eye .happy, .eye .closed { display: none; }
+.eye.happy .open { display: none; }
+.eye.happy .happy { display: inline; }
+.eye.blink:not(.happy) .open { display: none; }
+.eye.blink:not(.happy) .closed { display: inline; }
+.eye.happy { animation: hop .5s cubic-bezier(.3, 1.6, .5, 1); }
+@keyframes hop { 0% { transform: translateY(0); } 40% { transform: translateY(-8px); } 100% { transform: translateY(0); } }
+
+h1 { margin: 0; font-size: 1.75rem; line-height: 1.25; font-weight: 700; letter-spacing: -.01em; }
+.lead { margin: 8px 0 28px; color: var(--muted); text-wrap: balance; }
+
+.bar { height: 12px; border-radius: 99px; background: var(--track); overflow: hidden; }
+.bar span { display: block; height: 100%; width: 0; border-radius: 99px; background: linear-gradient(90deg, #0fa07b, var(--mint)); box-shadow: 0 0 12px rgba(19, 179, 138, .45); transition: width .6s cubic-bezier(.3, .7, .3, 1); }
 .bar.waiting span { width: 30%; animation: slide 1.6s ease-in-out infinite; }
 @keyframes slide { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
-@media (prefers-reduced-motion: reduce) { .bar span { transition: none; } .bar.waiting span { animation: none; width: 100%; opacity: .4; } }
+.bar.error span { background: var(--danger); box-shadow: none; }
 .stage { margin: 12px 0 0; font-weight: 600; }
-.percent { color: var(--muted); font-weight: 400; margin-left: 6px; }
-.notice { margin: 16px 0 0; padding: 12px 14px; border-radius: 12px; background: rgba(163,106,0,.1); color: var(--warn); }
-.notice.error { background: rgba(194,65,59,.1); color: var(--danger); }
-.fingerprint { color: var(--muted); font-size: .75rem; margin: 8px 0 0; word-break: break-all; font-family: ui-monospace, "DejaVu Sans Mono", monospace; }
-.hint, .addresses { color: var(--muted); font-size: .9rem; margin: 16px 0 0; }
-.addresses a { color: var(--mint-dark); }
-button { margin-top: 16px; font: inherit; font-weight: 600; color: #fff; background: var(--mint); border: 0; border-radius: 10px; padding: 10px 18px; cursor: pointer; }
-button:hover { background: var(--mint-dark); }
-button:focus-visible, summary:focus-visible { outline: 3px solid var(--mint); outline-offset: 2px; }
+.percent { margin-left: 8px; color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+
+.notice { margin: 20px 0 0; padding: 12px 16px; border-radius: 14px; background: rgba(232, 184, 74, .16); color: var(--warn); text-align: left; }
+.notice.error { background: rgba(229, 83, 75, .12); color: var(--danger); }
+button {
+  margin-top: 16px; min-height: 44px; padding: 10px 22px; border: 0; border-radius: 12px; cursor: pointer;
+  font: inherit; font-weight: 600; color: #fff; background: var(--mint);
+}
+button:hover { background: #0fa07b; }
 button[disabled] { opacity: .6; cursor: default; }
-details { margin-top: 20px; }
-summary { cursor: pointer; color: var(--muted); }
-pre { white-space: pre-wrap; word-break: break-word; font-size: .8rem; max-height: 280px; overflow: auto; background: rgba(127,127,127,.08); padding: 12px; border-radius: 10px; }
+button:focus-visible, summary:focus-visible { outline: 3px solid var(--mint); outline-offset: 2px; }
+
+.more { margin-top: 40px; color: var(--muted); font-size: .85rem; }
+.addresses, .fingerprint { margin: 0 0 8px; }
+.fingerprint { font-family: "IBM Plex Mono", ui-monospace, "DejaVu Sans Mono", monospace; font-size: .75rem; word-break: break-all; }
+details { margin-top: 4px; }
+summary { display: inline-block; padding: 6px 10px; border-radius: 8px; cursor: pointer; }
+summary:hover { color: var(--ink); }
+pre {
+  margin: 8px 0 0; padding: 12px 14px; max-height: 260px; overflow: auto; text-align: left; white-space: pre-wrap;
+  word-break: break-word; font: .78rem/1.5 "IBM Plex Mono", ui-monospace, "DejaVu Sans Mono", monospace;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+}
 .hidden { display: none; }
 .noscript { text-align: center; }
+
+@media (max-width: 480px) {
+  body { align-items: flex-start; padding-top: 18vh; }
+  .eye { width: 112px; height: 112px; }
+  h1 { font-size: 1.5rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .eye .look, .bar span { transition: none; }
+  .eye.thinking .think, .eye.happy { animation: none; }
+  .bar.waiting span { animation: none; width: 100%; opacity: .4; }
+}
