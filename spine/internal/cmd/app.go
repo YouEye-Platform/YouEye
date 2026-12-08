@@ -115,12 +115,13 @@ var appInfoCmd = &cobra.Command{
 }
 
 var (
-	appInstallURL      string
-	appInstallTrusted  bool
-	appInstallAllowSet bool
-	appInstallPublic   bool
-	appInstallSource   string
-	appInstallSets     []string
+	appInstallURL         string
+	appInstallTrusted     bool
+	appInstallAllowSet    bool
+	appInstallPublic      bool
+	appInstallSource      string
+	appInstallSets        []string
+	appInstallHomeNetwork bool
 )
 
 // installAccessFields adds the public-access choice to an install request only when --public-access was given, so
@@ -137,7 +138,7 @@ var appInstallCmd = &cobra.Command{
 	Short: "Install an app from a market",
 	Args:  cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if err := validateAppInstallArgs(args, appInstallURL, appInstallTrusted, appInstallAllowSet, appInstallSource); err != nil {
+		if err := validateAppInstallArgs(args, appInstallURL, appInstallTrusted, appInstallAllowSet || appInstallHomeNetwork, appInstallSource); err != nil {
 			return err
 		}
 		inputs, err := parseInputSets(appInstallSets, false)
@@ -162,11 +163,7 @@ var appInstallCmd = &cobra.Command{
 			output.Info("Installing from URL: " + appInstallURL)
 			// Not followed when the stream drops: the app's id is in the manifest the Control Panel reads, so the
 			// CLI can't name the install to poll for.
-			body := withInputs(installAccessFields(cmd, map[string]interface{}{
-				"url":                       appInstallURL,
-				"acceptUnverifiedPublisher": true,
-				"allowSetup":                appInstallAllowSet,
-			}), inputs)
+			body := withInputs(installAccessFields(cmd, urlInstallRequest(appInstallURL, appInstallAllowSet, appInstallHomeNetwork)), inputs)
 			if ports != nil {
 				body["ports"] = ports
 			}
@@ -184,6 +181,21 @@ var appInstallCmd = &cobra.Command{
 		}
 		return runAppInstall(args[0], body)
 	},
+}
+
+// urlInstallRequest is the body of POST /api/market/install-url for --url. --home-network (homeNetworkAddress) lets
+// the address be a private one on the owner's home network or VPN, never one of the box's own; the app remembers it
+// for its updates.
+func urlInstallRequest(url string, allowSetup, homeNetwork bool) map[string]interface{} {
+	body := map[string]interface{}{
+		"url":                       url,
+		"acceptUnverifiedPublisher": true,
+		"allowSetup":                allowSetup,
+	}
+	if homeNetwork {
+		body["homeNetworkAddress"] = true
+	}
+	return body
 }
 
 // withInputs adds the values given with --set (the app's `inputs:`) to a request body; none, nothing.
@@ -209,7 +221,7 @@ func installRequest(cmd *cobra.Command, appID, source string) map[string]interfa
 func validateAppInstallArgs(args []string, url string, trusted, allowSetup bool, source string) error {
 	if url == "" {
 		if allowSetup || trusted {
-			return fmt.Errorf("--allow-setup and --i-trust-this-publisher apply only to --url installs")
+			return fmt.Errorf("--allow-setup, --home-network and --i-trust-this-publisher apply only to --url installs")
 		}
 		if len(args) == 0 {
 			return fmt.Errorf("specify an app name or use --url")
@@ -677,6 +689,7 @@ func init() {
 	appInstallCmd.Flags().StringVar(&appInstallURL, "url", "", "Install the youeye-app.yaml at this HTTPS URL")
 	appInstallCmd.Flags().BoolVar(&appInstallTrusted, "i-trust-this-publisher", false, "Confirm you trust the publisher of a --url app (required with --url)")
 	appInstallCmd.Flags().BoolVar(&appInstallAllowSet, "allow-setup", false, "Allow the --url app's setup files to run (required when it has any)")
+	appInstallCmd.Flags().BoolVar(&appInstallHomeNetwork, "home-network", false, "The --url address is on your home network or VPN: allow its private address (never this box's own); remembered for its updates")
 	appInstallCmd.Flags().StringVar(&appInstallSource, "source", "", "Install from this market (an id from 'youeye market list'); default: the official Market")
 	appInstallCmd.Flags().BoolVar(&appInstallPublic, "public-access", false, "Open the app to anyone who can reach its address (--public-access=false keeps it household-only); default: the app's listing decides, from the official Market or a market you added, off for --url apps")
 	appInstallCmd.Flags().StringArrayVar(&appInstallSets, "set", nil, "A value the app asks for, name=value (repeat for each; name=- types it without echo)")

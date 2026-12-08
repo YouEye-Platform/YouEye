@@ -54,6 +54,7 @@ function recordedNames(record: InstallMetadata): string[] {
     ...(record.containers ?? []).map((container) =>
       container.containerName),
     ...(record.retainedRoots?.roots ?? []).flatMap((root) => [root.sourceName, root.retainedName]),
+    ...(record.jobContainers ?? []),
   ].filter((name): name is string => Boolean(name));
 }
 

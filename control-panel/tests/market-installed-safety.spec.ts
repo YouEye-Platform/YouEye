@@ -17,6 +17,7 @@ import { caddyTrustAppDirectory, removeCaddyTrustBundle } from '../src/lib/marke
 import { marketIconPicture, resolveAppIcon } from '../src/lib/market/app-icon';
 import type { InstallMetadata } from '../src/lib/market/types';
 import { routeServers } from '../src/lib/caddy/servers';
+import * as appRoutes from '../src/lib/market/app-routes';
 import * as marketSource from '../src/lib/market/source';
 import * as inputFormat from '../src/lib/market/app-format/inputs';
 import { installInputsRefusal } from '../src/lib/market/app-inputs';
@@ -193,6 +194,8 @@ function uninstallFixture(options: {
   const sql: string[][] = [];
   let bridges = structuredClone(options.bridges ?? []);
   const uninstaller = loadModule('lib/market/uninstaller.ts', {
+    // The app's web addresses (its own and its other ones) are the real module's.
+    './app-routes': appRoutes,
     '../incus/image-prune-trigger': { requestImagePrune: () => {} },
     '../incus/server': { execCommand: async (_container: string, args: string[]) => { sql.push(args); return { exitCode: 0, stdout: '' }; } },
     '../infrastructure/oci-deployer': { containerExists: async (name: string) => name === 'app-foo-bar'
@@ -212,7 +215,7 @@ function uninstallFixture(options: {
     './installed-apps': { removeInstalledApp: async () => {}, getInstalledApp: async () => null },
     '@/lib/identity/provider': { removeForwardAuth: async () => {}, removeOAuthClient: async () => {} },
     './reconciler': { isAppRegisteredWithUI: async () => false, cleanupAppByScan: async () => ({ repaired: [], unresolved: [] }),
-      keptDataRefusal: async () => options.kept ?? null },
+      keptDataRefusal: async () => options.kept ?? null, clearInstallBlock: async () => {} },
     './install-tracker': { describeErrorChainForLog: (error: unknown) => String(error),
       forgetInstallOperation: (appId: string) => { calls.push(`forget-install-record:${appId}`); return true; } },
     '../incus/app-network': {
@@ -697,6 +700,7 @@ function routeModule(file: string, setups: Array<{ name: string; for: string }>,
       trackEvent: () => {}, finishTracking: () => {}, logOperationFailure: () => {},
       sanitiseInstallEvent: (event: unknown) => event, sensitivitySafeInstallError: () => 'failed' },
     '@/lib/market/update-admission': freeLifecycle,
+    '@/lib/market/reconciler': { waitForInterruptedInstallCleanup: async () => {} },
     '@/lib/market/installed-apps': { updateInstalledAppSource: async () => {} },
     '@/lib/health/notification-bridge': { sendNotificationToUI: async () => {} },
     '@/lib/settings': { settingsService: { getRaw: async () => ({ domain: 'example.test' }) } },
@@ -838,6 +842,75 @@ test('the update ingress fence covers only routes to containers the install reco
   const fence = config.apps.http.servers.srv0.routes[0];
   assert.equal(fence['@id'], 'app-update-foo');
   assert.deepEqual(fence.match[0].host.sort(), ['alias.box.test', 'foo.box.test']);
+});
+
+test('an app\'s other web addresses: the fence covers them and the one an update writes; a rollback takes them back', async () => {
+  const route = (id: string, host: string, dial: string) => ({ '@id': id, match: [{ host: [host] }],
+    handle: [{ handler: 'reverse_proxy', upstreams: [{ dial }] }] });
+  let config: any = { apps: { http: { servers: { srv0: { routes: [
+    route('app-foo-main', 'foo.box.test', 'app-foo:8080'),
+    route('app-foo-docs', 'foo-docs.box.test', 'app-foo:8081'),
+    route('app-foo-api', 'foo-api.box.test', 'app-foo:9000'),
+    route('app-other', 'other.box.test', 'app-other:8080'),
+  ] } } } } };
+  const docs = { name: 'docs', containerName: 'app-foo', port: 8081 };
+  const old = { name: 'old', containerName: 'app-foo', port: 7000 };
+  const plan = { metadata: { appId: 'foo', subdomain: 'foo', domain: 'box.test', usePerAppBridge: true, routes: [docs, old],
+    containers: [{ name: 'main', containerName: 'app-foo', type: 'oci' }] } };
+  const calls: string[] = [];
+  const proxyRoutes = () => config.apps.http.servers.srv0.routes.filter((r: any) => r.handle?.[0]?.handler === 'reverse_proxy')
+    .map((r: any) => ({ id: r['@id'], hostname: r.match[0].host[0] }));
+  const provider = loadModule('lib/market/update-provider.ts', {
+    '@/lib/caddy/client': {
+      getConfig: async () => structuredClone(config),
+      setConfig: async (next: unknown) => { config = structuredClone(next); },
+      getRoutes: async () => proxyRoutes(),
+      removeRoute: async (id: string) => {
+        calls.push(`remove ${id}`);
+        config.apps.http.servers.srv0.routes = config.apps.http.servers.srv0.routes.filter((r: any) => r['@id'] !== id);
+      },
+      addRoute: async (data: any) => {
+        calls.push(`add ${data.hostname} -> ${data.upstream}:${data.port} ${data.forwardAuth.uri}`);
+        config.apps.http.servers.srv0.routes.push(route(`app-foo-${data.port}`, data.hostname, `${data.upstream}:${data.port}`));
+      },
+    },
+    '@/lib/caddy/servers': { routeServers },
+    '@/lib/caddy/serial': { withCaddyMutation: (work: () => Promise<unknown>) => work() },
+    '@/lib/admission/store': {
+      forgetAppAdmissionRoutes: async (appId: string, hosts: string[]) => { calls.push(`release ${appId} ${hosts.join(',')}`); },
+      ensureAppAdmission: async (input: any) => { calls.push(`hold ${input.appId} ${input.routes[0].host}`); },
+    },
+    '@/lib/admission/lifecycle': { admissionForwardAuth: async () => ({ upstreamDial: 'id:9000', uri: '/forward-auth/caddy', copyHeaders: [] }) },
+    '@/lib/incus/app-network': { appContainerAddress: async () => '10.9.0.2' },
+    './app-routes': appRoutes,
+    './update-workspace': {
+      AppUpdateWorkspace: class { get() { return Buffer.from(JSON.stringify(plan)); } },
+      updateDigest: () => 'digest',
+    },
+    './constants': { CONTAINER_DOMAIN: 'youeye' },
+  });
+  const instance = new provider.IncusAppUpdateProvider();
+  (instance as any).load = () => plan;
+  // The update wrote `api` (its step's intent is enough) and removed `old`.
+  const record = { id: 'u1', appId: 'foo', steps: [{ id: 'remove-route-old', state: 'completed' }, { id: 'add-route-api', state: 'intent' }] };
+  await instance.fenceIngress(record);
+  const fence = config.apps.http.servers.srv0.routes[0];
+  assert.equal(fence['@id'], 'app-update-foo');
+  assert.deepEqual(fence.match[0].host.sort(), ['foo-api.box.test', 'foo-docs.box.test', 'foo-old.box.test', 'foo.box.test']);
+
+  // The rollback takes back the address the update wrote; the restored release never had it, so the app lets go of it.
+  await (instance as any).removeAddedRoutes(record, plan);
+  assert.deepEqual(calls, ['remove app-foo-api', 'release foo foo-api.box.test']);
+  assert.ok(!proxyRoutes().some((r: any) => r.hostname === 'foo-api.box.test'));
+  // Then, before the fence lifts, it writes the restored release's address the update removed, with the gate.
+  calls.length = 0;
+  await (instance as any).restoreDroppedRoutes(record, plan);
+  assert.deepEqual(calls, ['hold foo foo-old.box.test', 'add foo-old.box.test -> 10.9.0.2:7000 /forward-auth/caddy']);
+  // An update that touched no route leaves routes alone.
+  calls.length = 0;
+  await (instance as any).removeAddedRoutes({ ...record, steps: [] }, plan);
+  await (instance as any).restoreDroppedRoutes({ ...record, steps: [] }, plan);
+  assert.deepEqual(calls, []);
 });
 
 test('admission reconciliation does not claim routes by an app-<id>- prefix', () => {

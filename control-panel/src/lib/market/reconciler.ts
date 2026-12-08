@@ -9,6 +9,7 @@ import {
   removeInstallMetadataRecord,
 } from './metadata';
 import { addRoute, getRoutes, removeRoute, resolveCaddyUpstreamDial } from '@/lib/caddy/client';
+import { routeHost, routeHosts, writeAppRoute } from './app-routes';
 import { APP_TAG, deleteOwnedInstance, INSTALLATION_TAG } from './instance-ownership';
 import { removeCaddyTrustBundle } from './caddy-ca';
 import { deleteAllAppSecrets } from '@/lib/infrastructure/secrets';
@@ -30,7 +31,10 @@ import { appContainerAddress, hasActiveAppNetwork, listAppNetworks, reconcileApp
 import {
   describeErrorChainForLog,
   getAllActiveInstalls,
+  finishInterruptedInstallCleanup,
   getTrackedInstall,
+  interruptedInstallCleanups,
+  isInterruptedInstallCleanupPending,
   pruneCompletedInstallOperations,
   reconcileCompletedInstallOperation,
   recoverInterruptedInstalls,
@@ -73,6 +77,9 @@ export async function reconcileApps(): Promise<ReconcileResult> {
     repaired.push(...recovered.map((appId) => `interrupted-operation:${appId}`));
     pruneCompletedInstallOperations();
     await resolveIssue('market.install-operation.state');
+    // Their leftovers go in the background: waiting out a create that runs on can take minutes, and this pass (at
+    // Control Panel start, before the routes are repaired) must not wait for it.
+    startInterruptedInstallCleanups();
   } catch (error) {
     const message = failed('install-operation-state', error);
     unresolved.push(message);
@@ -93,6 +100,15 @@ export async function reconcileApps(): Promise<ReconcileResult> {
   const networkResult = await reconcileAppNetworks();
   repaired.push(...networkResult.repaired);
   unresolved.push(...networkResult.unresolved);
+  skipped.push(...(networkResult.skipped ?? []));
+  // The platform's OCI containers (PostgreSQL, Caddy, Pi-hole): no DHCPv6 on eth0 once a committed System update on
+  // Incus 7.0.2 allows it (the apps' NICs are in the network pass above). A failure is tried again next pass.
+  try {
+    const { reconcilePlatformNicIpv6 } = await import('@/lib/incus/static-ips');
+    repaired.push(...(await reconcilePlatformNicIpv6()).map((name) => `nic-ipv6:${name}`));
+  } catch (error) {
+    console.warn('[reconcile] platform NICs (ipv6.address):', error instanceof Error ? error.message : String(error));
+  }
 
   let appNetworks: Awaited<ReturnType<typeof listAppNetworks>>;
   try {
@@ -110,11 +126,12 @@ export async function reconcileApps(): Promise<ReconcileResult> {
     if (match) networkProblemIds.add(match[1]);
   }
 
-  const [{ apps: metadata, damaged }, installedApps, instances] = await Promise.all([
+  const [{ apps: metadata, damaged }, installedApps, instanceRecords] = await Promise.all([
     scanInstalledApps(),
     getAllInstalledApps(),
-    listInstances(),
+    listInstanceRecords(),
   ]);
+  const instances = instanceRecords.map((instance) => instance.name);
   // A damaged record's app is left alone: its containers, routes and registration stay (route removal re-reads every
   // record under the inventory lock and refuses while one is damaged).
   for (const appId of damaged) unresolved.push(`install-record:${appId}`);
@@ -178,22 +195,24 @@ export async function reconcileApps(): Promise<ReconcileResult> {
           // the same ownership test before touching its reserved lease.
           return;
         }
+        // A fresh install that died before finishing (no live installer, checked above).
+        const unfinishedFreshInstall = meta.lifecycleState === 'installing'
+          && (await import('@/lib/admission/lifecycle')).isUnfinishedFreshInstall(meta);
+        // An install a Control Panel restart cut is its own cleanup's (it waits out the create first), whatever its
+        // network's state: the network pass leaves its lease alone too, and an installing record is never registered
+        // as an installed app below.
+        if (unfinishedFreshInstall && isInterruptedInstallCleanupPending(meta.appId)) return;
 
         if (!networkActive) {
           // A fresh install that died before finishing (no live installer, checked above) holds no user data: clean it
           // up completely (containers, routes, DNS, network, record), with backoff when cleanup itself fails.
-          const { isUnfinishedFreshInstall } = await import('@/lib/admission/lifecycle');
-          if (isUnfinishedFreshInstall(meta) && unfinishedCleanupDue(meta.appId)) {
+          if (unfinishedFreshInstall && unfinishedCleanupDue(meta.appId)) {
             try {
+              // A clean cleanup resolves the install's block itself (`cleanupAppByScanUnderLifecycle`).
               const cleaned = await cleanupAppByScan(meta.appId, { keepData: false });
               repaired.push(...cleaned.repaired.map((item) => `failed-install-cleanup:${item}`));
               unresolved.push(...cleaned.unresolved.map((item) => `failed-install-cleanup:${item}`));
               unfinishedCleanupResult(meta.appId, cleaned.unresolved.length === 0);
-              if (cleaned.unresolved.length === 0) {
-                for (const id of [`market.install.rollback.${meta.appId}`, `market.app-network.${meta.appId}`]) {
-                  await resolveIssue(id).catch(() => undefined);
-                }
-              }
             } catch (error) {
               unfinishedCleanupResult(meta.appId, false);
               console.error(`[reconcile] Cleanup of the failed install of ${meta.appId}: ${describeErrorChainForLog(error)}`);
@@ -292,6 +311,32 @@ export async function reconcileApps(): Promise<ReconcileResult> {
     }
   }
 
+  // A job's container (app-jobs.ts) lives only while its install or update runs it: one that is there now was left by
+  // a Control Panel restart. It is deleted under its app's admission (never while a run holds it), never started.
+  // One whose app has no record stays an orphan below.
+  const { JOB_TAG, deleteLeftoverJobs } = await import('./app-jobs');
+  const jobApps = new Set<string>();
+  for (const instance of instanceRecords) {
+    const appId = instance.config['user.youeye.app_id'];
+    if (!instance.config[JOB_TAG] || !appId || !metadataById.has(appId) || damagedIds.has(appId)) continue;
+    appInstanceNames.delete(instance.name);
+    jobApps.add(appId);
+  }
+  for (const appId of jobApps) {
+    try {
+      await withAppLifecycle(appId, async () => {
+        const current = await readInstallMetadata(appId);
+        if (!current?.installationId) return;
+        if (getAllActiveInstalls().some(operation => operation.appId === appId)) return;
+        const deleted = await deleteLeftoverJobs({ appId, installationId: current.installationId });
+        repaired.push(...deleted.map((name) => `job-leftover:${name}`));
+      });
+    } catch (error) {
+      if (admissionExcluded(error)) { skipped.push(appId); continue; }
+      unresolved.push(failed(`job-leftover:${appId}`, error));
+    }
+  }
+
   // Exact names only: an `app-*` instance no install record names is reported, never
   // attributed to an app by parsing its name (`app-foo-bar` is not `foo`'s).
   for (const name of Array.from(appInstanceNames)) {
@@ -321,7 +366,7 @@ export async function reconcileApps(): Promise<ReconcileResult> {
     });
   } else if (skipped.length > 0) {
     // A busy app was not checked: an open divergence stays open until a pass covers every app.
-    console.log(`[reconcile] skipped busy apps: ${skipped.join(', ')}`);
+    console.log(`[reconcile] skipped busy apps: ${[...new Set(skipped)].join(', ')}`);
   } else {
     await resolveIssue(ISSUE_ID);
     if (repaired.length > 0) {
@@ -334,7 +379,7 @@ export async function reconcileApps(): Promise<ReconcileResult> {
     }
   }
 
-  return { repaired, unresolved, skipped };
+  return { repaired, unresolved, skipped: [...new Set(skipped)] };
 }
 
 /**
@@ -478,8 +523,9 @@ async function cleanupAppByScanUnderLifecycle(
   const owner = recoveryMetadata.installationId
     ? { appId, installationId: recoveryMetadata.installationId }
     : undefined;
-  const matchingInstances = [...new Set((recoveryMetadata.containers ?? [])
-    .map((container) => container.containerName)
+  // A job's container (app-jobs.ts) left by a run that was cut goes with the app's own.
+  const matchingInstances = [...new Set([...(recoveryMetadata.containers ?? [])
+    .map((container) => container.containerName), ...(recoveryMetadata.jobContainers ?? [])]
     .filter((name): name is string => Boolean(name) && instances.includes(name)))];
   const matchingIPs = new Set<string>();
   for (const name of matchingInstances) {
@@ -488,6 +534,8 @@ async function cleanupAppByScanUnderLifecycle(
   }
   const hostname = recoveryMetadata.subdomain && recoveryMetadata.domain
     ? `${recoveryMetadata.subdomain}.${recoveryMetadata.domain}` : null;
+  // The app's own host and its other web addresses (`routes:`).
+  const appHostnames = new Set([...(hostname ? [hostname] : []), ...routeHosts(recoveryMetadata)]);
 
   // The app's Docker API stand-in (manifest `exec:`) goes first: Spine stops listening on the gateway this
   // cleanup frees, and forgets the registration, before another app can get that network. An app without one is not
@@ -560,7 +608,7 @@ async function cleanupAppByScanUnderLifecycle(
   try {
     const routes = await getRoutes();
     for (const route of routes) {
-      if ((hostname && route.hostname === hostname)
+      if ((route.hostname !== undefined && appHostnames.has(route.hostname))
         || matchingInstances.includes(route.upstream)
         || matchingIPs.has(route.upstream)) {
         await removeRoute(route.id);
@@ -711,7 +759,7 @@ async function cleanupAppByScanUnderLifecycle(
     if (dependenciesAfterCleanup.includes(name)) unresolved.push(`verify-instance:${name}`);
   }
   const routesAfterCleanup = await getRoutes();
-  if (routesAfterCleanup.some((route) => (hostname && route.hostname === hostname)
+  if (routesAfterCleanup.some((route) => (route.hostname !== undefined && appHostnames.has(route.hostname))
     || matchingInstances.includes(route.upstream)
     || matchingIPs.has(route.upstream))) {
     unresolved.push(`verify-routes:${appId}`);
@@ -747,7 +795,7 @@ async function cleanupAppByScanUnderLifecycle(
     if (remainingInstances.includes(name)) unresolved.push(`verify-instance:${name}`);
   }
   const remainingRoutes = await getRoutes();
-  if (remainingRoutes.some((route) => (hostname && route.hostname === hostname)
+  if (remainingRoutes.some((route) => (route.hostname !== undefined && appHostnames.has(route.hostname))
     || matchingInstances.includes(route.upstream)
     || matchingIPs.has(route.upstream))) {
     unresolved.push(`verify-routes:${appId}`);
@@ -780,6 +828,11 @@ async function cleanupAppByScanUnderLifecycle(
       if (preserveData) await removeInstallMetadataRecord(appId);
       else await removeInstallMetadata(appId);
       repaired.push(`metadata:${appId}`);
+      // The app is gone now (a removal finished here, by --force or the network pass, or an interrupted install):
+      // another app's link to it runs its remove: steps. In the background; nothing here waits for a link file.
+      void import('@/lib/bridges/link-manager')
+        .then(({ requestLinkReconcile }) => requestLinkReconcile())
+        .catch((error) => console.warn(`[links] Links could not be brought up to date: ${error instanceof Error ? error.message : String(error)}`));
     } catch (error) {
       unresolved.push(failed(`metadata:${appId}`, error));
     }
@@ -787,8 +840,149 @@ async function cleanupAppByScanUnderLifecycle(
   if (unresolved.length === 0 && await readInstallMetadata(appId)) {
     unresolved.push(`verify-metadata:${appId}`);
   }
+  if (unresolved.length === 0) await clearInstallBlock(appId);
 
   return { repaired, unresolved };
+}
+
+/**
+ * Nothing of the app is left (a clean removal or cleanup): the issues that block its next install go
+ * (`market.install.rollback.<app>`, the 423 of the install route, and `market.app-network.<app>`), and so does an
+ * interrupted install's pending cleanup. Best effort: a failure is logged.
+ */
+export async function clearInstallBlock(appId: string): Promise<void> {
+  for (const id of [`market.install.rollback.${appId}`, `market.app-network.${appId}`]) {
+    try {
+      await resolveIssue(id);
+    } catch (error) {
+      console.warn(`[cleanup] ${appId}: ${id} could not be resolved: ${describeErrorChainForLog(error)}`);
+    }
+  }
+  try {
+    finishInterruptedInstallCleanup(appId);
+  } catch (error) {
+    console.warn(`[cleanup] ${appId}: its interrupted install could not be marked clean: ${describeErrorChainForLog(error)}`);
+  }
+}
+
+/**
+ * The interrupted-install cleanups under way and their backoff (in memory; a Control Panel restart tries again at once).
+ * Process-wide: the start-up pass and the install routes load this module apart, and must join one run.
+ */
+const INTERRUPTED_CLEANUPS = Symbol.for('youeye.interrupted-install-cleanups');
+interface InterruptedCleanups { backoff: Map<string, { failures: number; nextAt: number }>; running?: Promise<void> }
+function interruptedCleanups(): InterruptedCleanups {
+  const shared = globalThis as typeof globalThis & { [INTERRUPTED_CLEANUPS]?: InterruptedCleanups };
+  return (shared[INTERRUPTED_CLEANUPS] ??= { backoff: new Map() });
+}
+
+/**
+ * Clean up after every install a Control Panel restart cut (`recoverInterruptedInstalls`), one at a time, in the
+ * background; a pass while one runs starts nothing. Returns the run (for tests).
+ */
+export function startInterruptedInstallCleanups(): Promise<void> {
+  const state = interruptedCleanups();
+  state.running ??= (async () => {
+    try {
+      for (const { appId, containers } of interruptedInstallCleanups()) {
+        const backoff = state.backoff.get(appId);
+        if (backoff && backoff.nextAt > Date.now()) continue;
+        let outcome: 'clean' | 'kept' | 'unclean';
+        try {
+          outcome = await cleanupInterruptedInstall(appId, containers);
+        } catch (error) {
+          console.error(`[reconcile] cleanup of the interrupted install of ${appId}: ${describeErrorChainForLog(error)}`);
+          outcome = 'unclean';
+        }
+        if (outcome !== 'unclean') { state.backoff.delete(appId); continue; }
+        const failures = (backoff?.failures ?? 0) + 1;
+        state.backoff.set(appId, { failures, nextAt: Date.now() + ([1, 5, 15][failures - 1] ?? 60) * 60_000 });
+      }
+    } catch (error) {
+      console.error(`[reconcile] interrupted install cleanups: ${describeErrorChainForLog(error)}`);
+    } finally {
+      state.running = undefined;
+    }
+  })();
+  return state.running;
+}
+
+/**
+ * Before a new install: the cleanups of interrupted installs that are due (of `appId`, or of any app when the request
+ * does not name one yet) are run, or the run under way is joined, and waited for, `timeoutMs` at most, so an install
+ * asked for right after the Control Panel came back starts once the leftovers are gone instead of being refused.
+ * Called before the install takes the platform lifecycle hold, which the cleanup's removal needs. A cleanup in its
+ * backoff is not started here: an install of that app is refused with how to remove the leftovers now (`startTracking`).
+ */
+export async function waitForInterruptedInstallCleanup(appId?: string, timeoutMs = 60_000): Promise<void> {
+  const state = interruptedCleanups();
+  const due = () => interruptedInstallCleanups().some((cleanup) => (!appId || cleanup.appId === appId)
+    && !((state.backoff.get(cleanup.appId)?.nextAt ?? 0) > Date.now()));
+  const deadline = Date.now() + timeoutMs;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // A run that started before a cleanup was due may not include it: a second run picks it up.
+  for (let pass = 0; pass < 2 && due(); pass++) {
+    const ended = await Promise.race([
+      startInterruptedInstallCleanups().then(() => true),
+      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now())); }),
+    ]);
+    clearTimeout(timer);
+    if (!ended) return;
+  }
+}
+
+/**
+ * One install a Control Panel restart cut: what still runs in Incus on its instances is waited out (bounded, then
+ * cancelled), then everything of it is removed with the forced cleanup, which works from its install record or, when
+ * the install died before writing one, from what carries the app's tags. A clean result clears the install's block.
+ * An install that got as far as an installed app, or a restore's install that keeps data, is left to the usual
+ * reconcile.
+ */
+export async function cleanupInterruptedInstall(
+  appId: string,
+  recorded: string[],
+  /** The forced cleanup (a spec gives its own). */
+  cleanup: typeof cleanupAppByScan = cleanupAppByScan,
+): Promise<'clean' | 'kept' | 'unclean'> {
+  const meta = await readInstallMetadata(appId);
+  const { isUnfinishedFreshInstall } = await import('@/lib/admission/lifecycle');
+  if (meta && !isUnfinishedFreshInstall(meta)) {
+    finishInterruptedInstallCleanup(appId);
+    console.log(`[reconcile] ${appId}: its interrupted install left an installed app (${meta.lifecycleState ?? 'active'}); nothing to clean up`);
+    return 'kept';
+  }
+  // Its jobs' containers too: a job's create cut the same way lands later with the old installation's tags.
+  const names = [...new Set([...recorded, ...(meta?.containers ?? []).map((container) => container.containerName),
+    ...(meta?.jobContainers ?? [])])];
+  const { waitOutInstanceOperations } = await import('@/lib/incus/operations');
+  const waited = await waitOutInstanceOperations(names);
+  if (waited.remaining.length) {
+    console.warn(`[reconcile] ${appId}: Incus operations still run on its instances (${waited.remaining.join(', ')}); its cleanup waits`);
+    return 'unclean';
+  }
+  if (waited.ended.length || waited.cancelled.length) {
+    console.log(`[reconcile] ${appId}: waited out ${waited.ended.length} Incus operation(s) of its interrupted install`
+      + (waited.cancelled.length ? `, cancelled ${waited.cancelled.length}` : ''));
+  }
+  // Data the owner kept from an earlier removal is never deleted here (the forced cleanup refuses it too): the
+  // install that would have taken it back is left as before, and the next install is not held up.
+  if (!meta) {
+    const kept = await keptDataRefusal(appId);
+    // Not readable yet (the database still starting with the Control Panel): tried again later.
+    if (kept && / could not be read; /.test(kept)) return 'unclean';
+    if (kept) {
+      finishInterruptedInstallCleanup(appId);
+      console.warn(`[reconcile] ${appId}: its interrupted install had kept data; nothing was removed (${kept})`);
+      return 'kept';
+    }
+  }
+  const cleaned = await cleanup(appId, { keepData: false, force: true });
+  if (cleaned.unresolved.length) {
+    console.warn(`[reconcile] ${appId}: the cleanup of its interrupted install left: ${cleaned.unresolved.join('; ')}`);
+    return 'unclean';
+  }
+  console.log(`[reconcile] ${appId}: its interrupted install was cleaned up (${cleaned.repaired.length} item(s))`);
+  return 'clean';
 }
 
 async function reconcileRoutes(
@@ -852,11 +1046,14 @@ async function reconcileRoutes(
   }
 }
 
+/** Every web address of the app has its route: its own and its other ones (`routes:`). */
 function routesPresent(meta: InstallMetadata, routes: Awaited<ReturnType<typeof getRoutes>>): boolean {
   const hostname = `${meta.subdomain}.${meta.domain}`;
-  return routes.some((route) => route.hostname === hostname);
+  const present = new Set(routes.map((route) => route.hostname));
+  return present.has(hostname) && routeHosts(meta).every((host) => present.has(host));
 }
 
+/** Write the missing routes of the app (its own, its other web addresses), each with the app's gate. */
 async function recreateRoutes(meta: InstallMetadata): Promise<void> {
   if (!meta.subdomain || !meta.domain) throw new Error('install metadata lacks subdomain or domain');
   const primary = pickPrimaryContainer(meta.containers, meta.appId);
@@ -864,12 +1061,27 @@ async function recreateRoutes(meta: InstallMetadata): Promise<void> {
   const { bindInstalledAdmission, admissionForwardAuth } = await import('@/lib/admission/lifecycle');
   await bindInstalledAdmission(meta);
   const forwardAuth = await admissionForwardAuth();
+  const present = new Set((await getRoutes()).map((route) => route.hostname));
 
-  let upstream = primary.containerName;
-  if (meta.usePerAppBridge) {
-    upstream = await appContainerAddress(primary.containerName, meta.appId);
+  if (!present.has(hostname)) {
+    let upstream = primary.containerName;
+    if (meta.usePerAppBridge) {
+      upstream = await appContainerAddress(primary.containerName, meta.appId);
+    }
+    await addRoute({
+      hostname, path: '/*', upstream, port: primary.port || 3000, forwardAuth, appId: meta.appId,
+      ...(meta.provides?.some((provided) => provided.type === 'page') ? { pageFrame: { domain: meta.domain } } : {}),
+    });
   }
-  await addRoute({ hostname, path: '/*', upstream, port: primary.port || 3000, forwardAuth, appId: meta.appId });
+  for (const route of meta.routes ?? []) {
+    const host = routeHost(meta.subdomain, route.name, meta.domain);
+    if (present.has(host)) continue;
+    // Its hold on the address first (a rolled-back update may have let go of it): the gate admits by these rows.
+    const { ensureAppAdmission } = await import('@/lib/admission/store');
+    await ensureAppAdmission({ appId: meta.appId, routes: [{ host }], installed: true });
+    await writeAppRoute({ appId: meta.appId, host, route, usePerAppBridge: meta.usePerAppBridge === true, forwardAuth },
+      { addRoute, address: appContainerAddress });
+  }
 }
 
 async function forwardAuthConfig(): Promise<{ upstreamDial: string; uri: string; copyHeaders: string[] }> {
@@ -997,8 +1209,13 @@ export async function leftoverRecoveryMap(appId: string): Promise<{ metadata: In
 }
 
 async function listInstances(): Promise<string[]> {
-  const resp = await incusRequest<Array<{ name?: unknown }>>('GET', '/1.0/instances?recursion=1');
-  return (resp.metadata ?? []).map((instance) => String(instance.name ?? '')).filter(Boolean);
+  return (await listInstanceRecords()).map((instance) => instance.name);
+}
+
+async function listInstanceRecords(): Promise<Array<{ name: string; config: Record<string, string> }>> {
+  const resp = await incusRequest<Array<{ name?: unknown; config?: Record<string, string> | null }>>('GET', '/1.0/instances?recursion=1');
+  return (resp.metadata ?? []).map((instance) => ({ name: String(instance.name ?? ''), config: instance.config ?? {} }))
+    .filter((instance) => instance.name);
 }
 
 function normalizeContainers(containers: ContainerMeta[] | undefined, appId: string): string[] {

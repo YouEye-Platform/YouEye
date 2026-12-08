@@ -47,8 +47,6 @@
   "[\"src/components/setup/SetupDnsExplainer.tsx\",\"Linux\"]": 1,
   "[\"src/components/setup/SetupDnsExplainer.tsx\",\"macOS\"]": 1,
   "[\"src/components/setup/SetupDnsExplainer.tsx\",\"Windows\"]": 1,
-  "[\"src/components/setup/SetupIcon.tsx\",\"Android\"]": 1,
-  "[\"src/components/setup/SetupIcon.tsx\",\"iOS\"]": 1,
   "[\"src/components/setup/SetupLanguage.tsx\",\"Выберите язык &middot; Wählen Sie Ihre Sprache &middot; Elige tu idioma &middot; Choisissez votre langue\"]": 1,
   "[\"src/components/setup/SetupServerName.tsx\",\"Cloudflare\"]": 1,
   "[\"src/components/setup/SetupServerName.tsx\",\"control\"]": 1,
@@ -59,6 +57,5 @@
   "[\"src/components/setup/SetupServerName.tsx\",\"myserver\"]": 1,
   "[\"src/components/setup/SetupTls.tsx\",\"-----BEGIN CERTIFICATE-----\\n...\\n-----END CERTIFICATE-----\"]": 2,
   "[\"src/components/setup/SetupTls.tsx\",\"-----BEGIN PRIVATE KEY-----\\n...\\n-----END PRIVATE KEY-----\"]": 1,
-  "[\"src/components/setup/SetupWordArt.tsx\",\"Aa\"]": 3,
   "[\"src/components/setup/WordArtPickerInline.tsx\",\"Aa\"]": 3
 }

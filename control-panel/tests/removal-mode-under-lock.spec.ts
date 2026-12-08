@@ -15,14 +15,15 @@ import ts from 'typescript';
 import * as ipam from '../src/lib/incus/app-network-ipam';
 import * as equality from '../src/lib/incus/config-equality';
 import * as caddy from '../src/lib/incus/app-network-caddy-nic';
+import * as nicIpv6 from '../src/lib/incus/nic-ipv6';
 const require = createRequire(import.meta.url);
 
 type Lease = { appId: string; bridgeId: number; bridgeName: string; cidr: string; gateway: string; state: string;
   operationId: string; failure?: { stage: string; message: string; observedAt: string } };
 
-function harness(stage: string) {
+function harness(stage: string, options: { state?: string; lifecycleState?: string; interrupted?: () => boolean } = {}) {
   const lease: Lease = { appId: 'sonarr', bridgeId: 1, bridgeName: 'yeapp1', cidr: '10.76.0.0/27', gateway: '10.76.0.1',
-    state: 'cleanup_pending', operationId: 'op-1', failure: { stage, message: 'Cleanup did not reach all verified postconditions', observedAt: 'then' } };
+    state: options.state ?? 'cleanup_pending', operationId: 'op-1', failure: { stage, message: 'Cleanup did not reach all verified postconditions', observedAt: 'then' } };
   const disk = { leases: [lease] } as { leases: Lease[] };
   const hooks: { beforeLifecycleWork?: () => void; insideMutate?: (state: { leases: Lease[] }) => void } = {};
   const cleanups: Array<{ appId: string; keepData?: boolean }> = [];
@@ -38,6 +39,8 @@ function harness(stage: string) {
     } },
     './config-equality': equality,
     './app-network-caddy-nic': caddy,
+    // Closed: the gate's own spec is boot-start-order.spec.ts.
+    './nic-ipv6': { ...nicIpv6, nicIpv6Gate: async () => ({ allowed: false, noIpv6Networks: new Set<string>() }) },
     './static-ips': { getSystemStaticIP: async () => '192.0.2.11' },
     'fs/promises': { readFile: async (p: string) => p.endsWith('route') ? 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n' : '{}' },
     'yaml': { parse: JSON.parse },
@@ -60,8 +63,10 @@ function harness(stage: string) {
     },
     '@/lib/health/issues': { resolveIssue: async () => {}, observeIssue: async () => {} },
     '@/lib/market/install-tracker': { describeErrorChainForLog: (error: unknown) => String(error) },
-    '../market/install-tracker': { getAllActiveInstalls: () => [] },
-    '../market/metadata': { readInstallMetadata: async (appId: string) => ({ appId, lifecycleState: 'installed', cleanupPending: true, containers: [] }) },
+    '../market/install-tracker': { getAllActiveInstalls: () => [], isInterruptedInstallCleanupPending: () => options.interrupted?.() ?? false },
+    '../market/metadata': { readInstallMetadata: async (appId: string) => (options.lifecycleState === 'installing'
+      ? { appId, lifecycleState: 'installing', containers: [] }
+      : { appId, lifecycleState: 'installed', cleanupPending: true, containers: [] }) },
     '../market/reconciler': { cleanupAppByScan: async (appId: string, options: { keepData?: boolean }, requestedAt?: number) => {
       cleanups.push({ appId, keepData: options?.keepData });
       cleanupTimes.push(requestedAt);
@@ -302,4 +307,26 @@ test('(review) the end mark keeps the time a keep was asked, so a delete asked l
   const before = Date.now();
   await plain.api.markAppNetworkCleanupPending('sonarr', 'uninstall-keep-data', 'x');
   assert.ok(Date.parse(plain.disk.leases[0].failure!.observedAt) >= before);
+});
+
+test('an install a Control Panel restart cut: its lease is left to its own cleanup, which waits out the create', async () => {
+  // At start the install's record says its cleanup is pending (recoverInterruptedInstalls); the cleanup runs in the
+  // background and waits out a create Incus may still be running. The same reconcile's network pass must not remove
+  // the network and the record first: that comes back clean and lifts the install's block while the create runs on.
+  let interrupted = true;
+  const reserved = harness('', { state: 'reserved', lifecycleState: 'installing', interrupted: () => interrupted });
+  delete reserved.disk.leases[0].failure;
+  const first = await reserved.api.reconcileAppNetworks();
+  assert.deepEqual(JSON.parse(JSON.stringify(first.unresolved)), []);
+  assert.deepEqual(reserved.cleanups, [], 'nothing removed while the interrupted cleanup is pending');
+  assert.equal(reserved.disk.leases[0].state, 'reserved', 'the lease is not touched either');
+  // A lease the install's rollback had marked pending: the same.
+  const pending = harness('reconcile-interrupted-reservation', { lifecycleState: 'installing', interrupted: () => true });
+  await pending.api.reconcileAppNetworks();
+  assert.deepEqual(pending.cleanups, []);
+  // Once that cleanup is done (or a forced removal ran), a reservation nobody owns is the pass's again.
+  interrupted = false;
+  await reserved.api.reconcileAppNetworks();
+  assert.deepEqual(reserved.cleanups, [{ appId: 'sonarr', keepData: true }]);
+  assert.equal(reserved.disk.leases[0].state, 'cleanup_pending');
 });

@@ -90,5 +90,5 @@ test('OCI instance creation, infrastructure deploys and image downloads share th
   const snapshot = readFileSync(path.join(root, 'src/lib/incus/snapshot.ts'), 'utf8');
   assert.match(snapshot, /const fingerprint = await retryImageFetch\(async \(\) => \{\s+const response = await incusRequest/);
   const engine = readFileSync(path.join(root, 'src/lib/market/engine.ts'), 'utf8');
-  assert.match(engine, /deployOCIContainer\(ociManifest, '', \{ \.\.\.appNIC, \.\.\.usbDevices, \.\.\.gpuDevices \}, \{ start: !appBridgeName, owner, signal,/);
+  assert.match(engine, /deployOCIContainer\(ociManifest, '', \{ \.\.\.ociAppNIC, \.\.\.usbDevices, \.\.\.gpuDevices \}, \{ start: !appBridgeName, owner, signal,/);
 });

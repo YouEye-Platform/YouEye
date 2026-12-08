@@ -1,12 +1,13 @@
 // An app operation's own container starts (an update's first start, a rollback's restore, a recovery's
-// reopen) get the route repair right after the start and before any health or readiness wait. The operation holds the
+// reopen) get the route repair right after the start and before any health or readiness wait: the shared start helper
+// makes it (tests/start-route-repair.spec.ts), with the operation's reason. The operation holds the
 // app, so the route guard's event-driven repair waits for the hold to end: a connected app whose start needs the
 // internet (Bazarr with Sonarr and Radarr) failed its health on the connection NIC's default route and rolled back.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { containerOrder, loadSource } from './fixtures/update-provider-harness';
 
-function fixture(options: { guardFails?: boolean; withDatabase?: boolean } = {}) {
+function fixture(options: { withDatabase?: boolean } = {}) {
   const app = 'app-bazarr';
   const db = 'app-bazarr-db';
   const containers = [
@@ -24,9 +25,15 @@ function fixture(options: { guardFails?: boolean; withDatabase?: boolean } = {})
   const exports = loadSource('lib/market/update-provider.ts', (module: string) => {
     if (module === '@/lib/apps/container-order') return containerOrder();
     if (module === '@/lib/apps/container-readiness') return loadSource('lib/apps/container-readiness.ts', () => ({}));
+    // The shared start helper repairs the route right after its start (tests/start-route-repair.spec.ts); here it
+    // records the reason the update gave it.
     if (module === '@/lib/incus/snapshot') return {
       containerState: async (name: string) => states.get(name),
-      startContainer: async (name: string) => { events.push(`start:${name}`); states.set(name, 'Running'); },
+      startContainer: async (name: string, opts: { reason?: string } = {}) => {
+        events.push(`start:${name}`);
+        states.set(name, 'Running');
+        events.push(`route:${name}:${opts.reason}`);
+      },
       stopContainer: async () => undefined,
       stopTimeoutSec: () => 60,
       waitForRunning: async (name: string) => { assert.equal(states.get(name), 'Running'); },
@@ -35,19 +42,8 @@ function fixture(options: { guardFails?: boolean; withDatabase?: boolean } = {})
     if (module === '@/lib/incus/server') return {
       incusRequest: async (_method: string, url: string) => ({ type: 'sync', metadata: { name: url.split('/').pop(), config: { 'volatile.base_image': 'image' } } }),
     };
-    if (module === '@/lib/incus/default-route-repair') return loadSource('lib/incus/default-route-repair.ts', (name: string) => {
-      assert.equal(name, './default-route-watch');
-      return {
-        defaultRouteGuard: async () => ({
-          repairAfterOperationStart: async (name: string, reason: string) => {
-            if (options.guardFails) throw new Error('Incus answered nothing');
-            assert.equal(states.get(name), 'Running', 'the repair runs on the started container');
-            events.push(`route:${name}:${reason}`);
-            return 'repaired';
-          },
-        }),
-      };
-    }, { console: { ...console, warn: (...args: unknown[]) => warnings.push(args.map(String).join(' ')) } });
+    // The update has no route repair of its own any more: its starts make it.
+    if (module === '@/lib/incus/default-route-repair') throw new Error('the update repairs routes only through its starts');
     if (module === './metadata') return { readInstallMetadata: async () => ({ installedVersion: '1.6.2.373' }) };
     if (module === './frozen-manifest') return { readFrozenUpdateManifest: async () => plan.manifest };
     return {};
@@ -74,8 +70,8 @@ test('update: the first start of a connected app repairs its default route befor
   await f.provider.startRuntime(f.record, f.db);
   await f.provider.startRuntime(f.record, f.app);
   assert.deepEqual(f.events, [
-    'start:app-bazarr-db', 'exec-ready:app-bazarr-db', 'route:app-bazarr-db:app update start', 'ready:app-bazarr-db',
-    'start:app-bazarr', 'exec-ready:app-bazarr', 'route:app-bazarr:app update start',
+    'start:app-bazarr-db', 'route:app-bazarr-db:app update start', 'exec-ready:app-bazarr-db', 'ready:app-bazarr-db',
+    'start:app-bazarr', 'route:app-bazarr:app update start', 'exec-ready:app-bazarr',
   ]);
 });
 
@@ -83,22 +79,21 @@ test('rollback: each restored container is repaired after its start and before i
   const f = fixture({ withDatabase: true });
   await f.provider.verifyRestored(f.record);
   assert.deepEqual(f.events, [
-    'start:app-bazarr-db', 'exec-ready:app-bazarr-db', 'route:app-bazarr-db:app rollback start', 'ready:app-bazarr-db',
-    'start:app-bazarr', 'exec-ready:app-bazarr', 'route:app-bazarr:app rollback start', 'ready:app-bazarr',
+    'start:app-bazarr-db', 'route:app-bazarr-db:app rollback start', 'exec-ready:app-bazarr-db', 'ready:app-bazarr-db',
+    'start:app-bazarr', 'route:app-bazarr:app rollback start', 'exec-ready:app-bazarr', 'ready:app-bazarr',
   ]);
 });
 
 test('recovery: reopening after a commit starts each container through the same repair', async () => {
   const f = fixture();
   await f.provider.reopen(f.record);
-  assert.deepEqual(f.events, ['start:app-bazarr', 'exec-ready:app-bazarr', 'route:app-bazarr:app update start']);
+  assert.deepEqual(f.events, ['start:app-bazarr', 'route:app-bazarr:app update start', 'exec-ready:app-bazarr']);
 });
 
-test('a route repair that fails never fails the update: it is logged and the health check decides', async () => {
-  const failing = fixture({ guardFails: true });
-  await failing.provider.startRuntime(failing.record, failing.app);
-  await failing.provider.verifyRestored(failing.record);
-  assert.deepEqual(failing.events, ['start:app-bazarr', 'exec-ready:app-bazarr', 'exec-ready:app-bazarr', 'ready:app-bazarr']);
-  assert.equal(failing.warnings.length, 2);
-  assert.match(failing.warnings[0], /\[default-route\] default route check of app-bazarr failed \(app update start\): Incus answered nothing/);
+test('a container that already runs is not started again, so it gets no second repair', async () => {
+  const f = fixture();
+  await f.provider.startRuntime(f.record, f.app);
+  await f.provider.startRuntime(f.record, f.app);
+  assert.deepEqual(f.events, ['start:app-bazarr', 'route:app-bazarr:app update start', 'exec-ready:app-bazarr', 'exec-ready:app-bazarr']);
+  assert.deepEqual(f.warnings, []);
 });

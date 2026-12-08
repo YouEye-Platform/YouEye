@@ -5,11 +5,16 @@ import {
   createIdentityUser,
   deleteIdentityUser,
   ensureClient,
+  getClient,
   getUserById,
   listIdentityUsers,
   removeClient,
+  setClientBackchannelLogoutUri,
   updateIdentityUser,
+  identityDispositionError,
+  isPersonRemoved,
   type IdentityRoleClaim,
+  type IdentityUser,
 } from './store';
 import { addForwardAuthToRoute, removeForwardAuthFromRoute, resolveCaddyUpstreamDial } from '@/lib/caddy/client';
 import { settingsService } from '@/lib/settings';
@@ -123,6 +128,49 @@ export async function getIdentityProviderConfig(): Promise<IdentityProviderConfi
   };
 }
 
+/**
+ * Where YouEye ID may send a client's back-channel logout: HTTPS on one of the box's names at a registered redirect
+ * origin, or a native app's or the dashboard's private address. A Market app's HTTPS endpoint may carry a query string
+ * (mod_auth_openidc's `<redirect URI>?logout=backchannel`); credentials and fragments never.
+ */
+async function checkBackchannelLogoutUri(clientId: string, value: string, redirectUris: string[]): Promise<void> {
+  const uri = new URL(value);
+  const marketApp = clientId.startsWith('youeye-app-');
+  if (!['https:', 'http:'].includes(uri.protocol) || uri.username || uri.password || uri.hash
+    || (uri.search && !(marketApp && uri.protocol === 'https:'))) {
+    throw new Error('Invalid back-channel logout URI');
+  }
+  const identity = await getIdentityConfig();
+  const managedHost = uri.hostname === identity.domain || uri.hostname.endsWith(`.${identity.domain}`);
+  const trustedApp = marketApp
+    && uri.protocol === 'http:'
+    && uri.hostname === `app-${clientId.slice('youeye-app-'.length)}.youeye` && uri.port === '3000';
+  const trustedCore = clientId === 'youeye-ui' && uri.protocol === 'http:'
+    && uri.hostname === 'youeye-ui.youeye' && uri.port === '3000';
+  if (uri.protocol !== 'https:' && !trustedApp && !trustedCore) {
+    throw new Error('Back-channel logout URI must use HTTPS or a managed private host');
+  }
+  if (uri.protocol === 'https:' && (!managedHost || uri.port || !redirectUris.some((redirect) => {
+    try { return new URL(redirect).origin === uri.origin; } catch { return false; }
+  }))) {
+    throw new Error('Back-channel logout URI must use a managed host and registered redirect origin');
+  }
+}
+
+/**
+ * Sets (or clears, with null) an existing client's back-channel logout URI, checked as at registration: an app update
+ * whose release adds, changes or drops `sso.backchannel_logout`, and its rollback.
+ */
+export async function setOAuthClientBackchannelLogout(clientId: string, uri: string | null): Promise<void> {
+  const client = await getClient(clientId);
+  if (!client) throw new Error(`YouEye ID has no client ${clientId}`);
+  if (uri) {
+    if (!client.client_secret) throw new Error('Public clients cannot register a back-channel endpoint');
+    await checkBackchannelLogoutUri(clientId, uri, client.redirect_uris || []);
+  }
+  await setClientBackchannelLogoutUri(clientId, uri);
+}
+
 export async function createOAuthClient(params: {
   clientId: string;
   name: string;
@@ -144,27 +192,7 @@ export async function createOAuthClient(params: {
         || (uri.protocol === 'http:' && !['127.0.0.1', '[::1]', 'localhost'].includes(uri.hostname));
     } catch { return true; }
   })) throw new Error('Public client redirects must use HTTPS or loopback HTTP');
-  if (params.backchannelLogoutUri) {
-    const uri = new URL(params.backchannelLogoutUri);
-    if (!['https:', 'http:'].includes(uri.protocol) || uri.username || uri.password || uri.hash || uri.search) {
-      throw new Error('Invalid back-channel logout URI');
-    }
-    const identity = await getIdentityConfig();
-    const managedHost = uri.hostname === identity.domain || uri.hostname.endsWith(`.${identity.domain}`);
-    const trustedApp = params.clientId.startsWith('youeye-app-')
-      && uri.protocol === 'http:'
-      && uri.hostname === `app-${params.clientId.slice('youeye-app-'.length)}.youeye` && uri.port === '3000';
-    const trustedCore = params.clientId === 'youeye-ui' && uri.protocol === 'http:'
-      && uri.hostname === 'youeye-ui.youeye' && uri.port === '3000';
-    if (uri.protocol !== 'https:' && !trustedApp && !trustedCore) {
-      throw new Error('Back-channel logout URI must use HTTPS or a managed private host');
-    }
-    if (uri.protocol === 'https:' && (!managedHost || uri.port || !params.redirectUris.some((redirect) => {
-      try { return new URL(redirect).origin === uri.origin; } catch { return false; }
-    }))) {
-      throw new Error('Back-channel logout URI must use a managed host and registered redirect origin');
-    }
-  }
+  if (params.backchannelLogoutUri) await checkBackchannelLogoutUri(params.clientId, params.backchannelLogoutUri, params.redirectUris);
   const clientSecret = params.publicClient ? '' : params.clientSecret || randomBytes(32).toString('hex');
   const client = await ensureClient({
     clientId: params.clientId,
@@ -224,6 +252,10 @@ export interface IdentityAdminUser {
   groups_obj: IdentityGroup[];
   type: string;
   last_login: string | null;
+  /** Set while a removal is not yet final: when it was removed, until when Restore works, why the final step waits. */
+  removedAt: string | null;
+  restorableUntil: string | null;
+  removalError: string | null;
 }
 
 function normalizeGroups(groups: string[] | undefined, isAdmin: boolean): string[] {
@@ -233,17 +265,13 @@ function normalizeGroups(groups: string[] | undefined, isAdmin: boolean): string
   return [...next];
 }
 
-function toAdminUser(user: {
-  id: string;
-  username: string;
-  name: string;
-  first_name: string;
-  last_name: string;
-  email: string;
-  groups: string[];
-  is_admin: boolean;
-  is_active: boolean;
-}): IdentityAdminUser {
+function isoOrNull(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function toAdminUser(user: IdentityUser): IdentityAdminUser {
   const groups = normalizeGroups(user.groups, user.is_admin);
   return {
     pk: user.id,
@@ -259,6 +287,9 @@ function toAdminUser(user: {
     groups_obj: groups.map((group) => ({ pk: group, name: group })),
     type: 'user',
     last_login: null,
+    removedAt: isPersonRemoved(user) ? isoOrNull(user.removed_at) : null,
+    restorableUntil: isPersonRemoved(user) ? isoOrNull(user.removal_due_at) : null,
+    removalError: isPersonRemoved(user) ? user.removal_error || null : null,
   };
 }
 
@@ -316,6 +347,10 @@ export async function updateUser(id: string, input: {
   is_active?: boolean;
 }): Promise<IdentityAdminUser> {
   const updated = await updateIdentityUser(id, async current => {
+    // A removed person comes back only through Restore, which also hands back the data their removal kept.
+    if (input.is_active === true && isPersonRemoved(current)) {
+      throw identityDispositionError(`${current.username} is removed: restore them instead`);
+    }
     if (input.is_active === false || input.isAdmin === false) {
       const { assertIdentityDisposition } = await import('./store');
       await assertIdentityDisposition(id, 'disable');

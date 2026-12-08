@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { englishInterfaceSource } from './helpers/localized-source.mjs';
 import {
-  approvableCount, connectionState, grantHosts, pendingSuggestionsFor, suggestionNames, switchTargets, type AppConnection, type ConnectionSuggestion,
+  approvableCount, connectionState, grantHosts, linkState, linkTitle, pendingSuggestionsFor, shownLinks, suggestionNames, switchTargets,
+  type AppConnection, type AppLink, type ConnectionSuggestion,
 } from '../src/components/settings-shell/app-connections-model';
 import { createSuggestionsStore } from '../src/components/settings-shell/connection-suggestions-store';
 import { load } from './fixtures/market-world';
@@ -60,16 +61,19 @@ test('the section approves, dismisses and disconnects through the existing APIs,
   assert.match(c, /JSON\.stringify\(\{ action: "dismiss", id: s\.id \}\)/);
   assert.match(c, /fetch\(`\/api\/bridges\/\$\{encodeURIComponent\(c\.id\)\}`, \{\s*method: "DELETE"/);
   // Every change carries the CSRF token the admin APIs require.
-  assert.equal((c.match(/"X-CSRF-Token": csrf/g) ?? []).length, 6);
+  assert.equal((c.match(/"X-CSRF-Token": csrf/g) ?? []).length, 7);
   // Disconnect asks first; approval is offered only when the target is installed.
   assert.match(c, /<ConfirmDialog/);
   assert.match(c, /\{installed && \(\s*<Button size="sm" onClick=\{\(\) => void approve\(s\)\}/);
   // A failure stays beside its row with the server's reason, and the lists are read again either way (the change
   // may have been made elsewhere, or half made).
-  assert.match(c, /if \(!res\.ok\) setRowError\(\{ id: target\.id, \.\.\.\(await failureReason\(res\)\) \}\);\s*(\/\/[^\n]*\n\s*)*await load\(\);/);
+  assert.match(c, /if \(!res\.ok\) setRowError\(\{ id: target\.id, \.\.\.\(await failureReason\(res\)\) \}\);\s*else await done\?\.\(res\);\s*(\/\/[^\n]*\n\s*)*await load\(\);/);
+  // An approval that restarted an app to finish the connection says so under the new connection.
+  assert.match(c, /if \(typeof answer\?\.bridgeId === "string" && apps\.length > 0\) setRestartNotice\(\{ id: answer\.bridgeId, apps \}\)/);
+  assert.match(c, /\{restartedFor\(c\.id\)\}/);
   assert.match(c, /Connections could not be loaded\. Try again later\./);
   // Each button is described by its row's title (both apps' names).
-  assert.equal((c.match(/aria-describedby=\{titleId\(/g) ?? []).length, 6);
+  assert.equal((c.match(/aria-describedby=\{titleId\(/g) ?? []).length, 9);
 
   const page = read('src/components/settings-shell/apps-client.tsx');
   assert.match(page, /\{isAdmin && isUserApp && \(\s*<AppConnections/);
@@ -237,6 +241,8 @@ test('a connection that fills a want by type offers the other installed provider
   assert.deepEqual(switchTargets('reader', toA, [...choices, images], [toA]).map((p) => p.appId), ['search-c']);
   // One provider only: nothing to switch to.
   assert.deepEqual(switchTargets('reader', toA, [{ ...choices[0], providers: choices[0].providers.slice(0, 1) }], [toA]), []);
+  // A want that takes every provider (`many`): each is its own connection, never switched for another.
+  assert.deepEqual(switchTargets('reader', toA, [{ ...choices[0], many: true }], [toA]), []);
 });
 
 test('the section reads the providers and switches with one request, after a confirmation', () => {
@@ -246,7 +252,10 @@ test('the section reads the providers and switches with one request, after a con
   assert.match(c, /const others = switchTargets\(appId, c, choices, connections\);/);
   // The providers only add "Use …": a failed read keeps the rest of the section.
   assert.match(c, /\{ cache: "no-store" \}\)\.catch\(\(\) => null\),/);
+  // Links have their own rows: a failed read shows none, and the network connections and grants stay.
+  assert.match(c, /fetch\(`\/api\/bridges\/links\?appId=\$\{encodeURIComponent\(appId\)\}`, \{ cache: "no-store" \}\)\.catch\(\(\) => null\),/);
   assert.match(c, /if \(!bridgesRes\.ok \|\| !grantsRes\.ok \|\| !all\) return null;/);
+  assert.match(c, /const links = linksRes\?\.ok \? await linksRes\.json\(\)\.catch\(\(\) => null\) : null;/);
   assert.match(c, /const providers = providersRes\?\.ok \? await providersRes\.json\(\)\.catch\(\(\) => null\) : null;/);
   // A half-made switch (new connected, old kept) shows the server's words alone, not "could not be changed".
   assert.match(c, /partial: body\?\.code === "previous_still_connected"/);
@@ -260,7 +269,7 @@ test('the section reads the providers and switches with one request, after a con
 type World = {
   installed: string[];
   provides: Record<string, string[]>;
-  wants: Record<string, Array<{ appId?: string; type?: string; name: string }>>;
+  wants: Record<string, Array<{ appId?: string; type?: string; name: string; many?: true; link?: true }>>;
   bridges: Array<{ id: string; from: string; to: string; active?: boolean }>;
   connectFails?: 'throw' | 'inactive' | 'setup';
   deleteFails?: string;
@@ -275,8 +284,8 @@ function providersModule(world: World) {
     './suggestions': {
       installedWants: async (m: { appId: string }) => world.wants[m.appId] ?? [],
       installedProvides: async (m: { appId: string }) => (world.provides[m.appId] ?? []).map((type) => ({ type, scope: 'user' })),
-      wantResolvesToApp: (want: { appId?: string; type?: string }, target: string, provides: Array<{ type: string }> = []) =>
-        (want.appId ? want.appId === target : !!want.type && provides.some((p) => p.type === want.type)),
+      wantResolvesToApp: (want: { appId?: string; type?: string; link?: true }, target: string, provides: Array<{ type: string }> = []) =>
+        (want.link ? false : want.appId ? want.appId === target : !!want.type && provides.some((p) => p.type === want.type)),
       removeSuggestion: async (id: string) => { calls.push(`unsuggest ${id}`); },
       suggestAgainAfterDisconnect: async (from: string, to: string) => { calls.push(`suggest ${from}-${to}`); return true; },
     },
@@ -316,6 +325,16 @@ test('the providers of an app\'s wants by type, with the ones it is connected to
   }]);
   assert.deepEqual(await mod.providerChoices('search-a'), [], 'wants nothing by type');
   assert.deepEqual(await mod.providerChoices('gone'), [], 'not installed');
+  // `many` is said; a link by type is no network connection and is not listed.
+  const many = providersModule(searchWorld({ wants: { reader: [
+    { type: 'search-engine', name: 'Search engine', many: true }, { type: 'page', name: 'Pages', link: true },
+  ] }, provides: { 'search-a': ['search-engine', 'page'], 'search-b': ['search-engine'] } }));
+  assert.deepEqual((await many.mod.providerChoices('reader')).map((c: { type: string; many?: true }) => [c.type, c.many]), [['search-engine', true]]);
+  // And a switch of such a want is refused: connect the other provider as well.
+  const refused = await many.mod.switchProvider('reader', 'search-a', 'search-b');
+  assert.deepEqual([refused.outcome, refused.status], ['refused', 400]);
+  assert.match(refused.error, /uses every app that provides this/);
+  assert.deepEqual(many.calls, []);
 });
 
 test('a switch connects the new provider first, then disconnects the old one', async () => {
@@ -648,4 +667,66 @@ test('a bundle install keeps what it left undone on screen instead of "Done — 
   assert.match(hook, /\{problem\.reason\s*\? "\{appName\(problem\.from\)\} is connected to \{appName\(problem\.to\)\}, but setup failed: \{problem\.reason\}"\s*: "\{appName\(problem\.from\)\} is connected to \{appName\(problem\.to\)\}, but setup failed\."\}/);
   assert.match(read('src/app/market/page.tsx'), /\{bundleResult\?\.bundleId === b\.id && bundleResult\.problems\.length > 0 && \(\s*<BundleProblems problems=\{bundleResult\.problems\} appName=\{appName\} \/>/);
   assert.match(read('src/app/market/[appId]/page.tsx'), /\{result && result\.problems\.length > 0 && <BundleProblems problems=\{result\.problems\} appName=\{peerName\} \/>\}/);
+});
+
+// ─── Links: made on their own, Turn off / Turn on ───
+
+const pageLink = (over: Partial<AppLink> = {}): AppLink => ({
+  id: 'link-home-assistant-to-zigbee2mqtt', from: 'home-assistant', to: 'zigbee2mqtt', entry: 'type:page', on: true, ...over,
+});
+
+test('a link is listed on both apps, by whose page is shown; one whose provider is gone is not', () => {
+  const link = pageLink();
+  assert.deepEqual(shownLinks('home-assistant', [link, pageLink({ id: 'link-home-assistant-to-music', to: 'music', gone: true })]), [link]);
+  assert.deepEqual(shownLinks('zigbee2mqtt', [link]), [link]);
+  assert.deepEqual(shownLinks('music', [link]), []);
+  assert.deepEqual(linkTitle('home-assistant', link), { kind: 'shows-page', to: 'zigbee2mqtt' });
+  assert.deepEqual(linkTitle('zigbee2mqtt', link), { kind: 'page-shown-by', from: 'home-assistant' });
+  assert.deepEqual(linkTitle('home-assistant', pageLink({ entry: 'app:zigbee2mqtt' })), { kind: 'uses', from: 'home-assistant', to: 'zigbee2mqtt' });
+});
+
+test('a link says whether it is set up, waits for its app, failed (with why), or is off', () => {
+  const failed = { state: 'failed' as const, at: '2026-12-07T10:00:00.000Z', reason: 'read-only file system' };
+  assert.deepEqual(linkState(pageLink({ lastWiring: { state: 'ok', at: failed.at } })), { kind: 'ok' });
+  assert.deepEqual(linkState(pageLink()), { kind: 'ok' });
+  assert.deepEqual(linkState(pageLink({ pending: 'wire', lastWiring: failed })), { kind: 'waiting' });
+  assert.deepEqual(linkState(pageLink({ lastWiring: failed })), { kind: 'failed', reason: 'read-only file system', at: failed.at });
+  assert.deepEqual(linkState(pageLink({ on: false })), { kind: 'off' });
+  assert.deepEqual(linkState(pageLink({ on: false, pending: 'remove' })), { kind: 'turning-off' });
+  assert.deepEqual(linkState(pageLink({ on: false, lastWiring: failed })), { kind: 'off-failed', reason: 'read-only file system', at: failed.at });
+});
+
+test('the section lists links with Turn off / Turn on and Try again, never Disconnect or "Use …", in every language', () => {
+  const c = read('src/components/settings-shell/app-connections.tsx');
+  assert.match(c, /fetch\(`\/api\/bridges\/links\?appId=\$\{encodeURIComponent\(appId\)\}`/);
+  assert.match(c, /const turn = \(l: AppLink, on: boolean, action: Busy\["action"\]\) => run\(\{ id: l\.id, action \}, \(csrf\) => fetch\("\/api\/bridges\/links", \{\s*method: "POST",[\s\S]*?body: JSON\.stringify\(\{ from: l\.from, to: l\.to, entry: l\.entry, on \}\)/);
+  assert.match(c, /title\.kind === "shows-page" \? "Shows \{label\(title\.to\)\}'s page"/);
+  assert.match(c, /title\.kind === "page-shown-by" \? "\{label\(title\.from\)\} shows this page"/);
+  assert.match(c, /onClick=\{\(\) => void turn\(l, l\.on, "retry"\)\}/);
+  // A link row has no Disconnect (it is made on its own) and no switch (it fills no want by type over the network).
+  const rows = c.slice(c.indexOf('{links.map((l) => {'), c.indexOf('{grants.map((g) => {'));
+  assert.doesNotMatch(rows, /disconnect|switchTargets|Use \{/);
+  const english: Record<string, string> = {
+    m3a1ff6a036c3: "Shows {to}'s page",
+    m0fe8545ad699: '{from} shows this page',
+    mb4d3046932d4: "Set up on its own. The apps don't reach each other over the network.",
+    m8ca232ac7a08: 'Set up as soon as {from} is running.',
+    m28078ce25d38: 'Turned off.',
+    md6f73a3d136a: 'Turned off. Its setup is undone as soon as {from} is running.',
+    meaabf74e3210: 'Turned off, but undoing its setup failed',
+    m06f0e210b27d: 'Turn off',
+    m5a1f096a0d8d: 'Turn on',
+    mc136f2c37d55: 'Connections to apps that provide {type}',
+  };
+  for (const language of ['en', 'ru', 'es', 'de', 'fr']) {
+    const catalogue = JSON.parse(readFileSync(join(ROOT, 'messages', `${language}.json`), 'utf8'));
+    for (const [key, text] of Object.entries(english)) {
+      const translated: string = catalogue.interface[key];
+      if (language === 'en') assert.equal(translated, text);
+      else assert.ok(translated && translated !== text, `${language} translates ${key}`);
+      for (const argument of text.match(/\{\w+\}/g) ?? []) assert.ok(translated.includes(argument), `${language} ${key} keeps ${argument}`);
+    }
+  }
+  // The install dialog names a setup file for connections by type.
+  assert.match(read('src/components/market/install-dialog.tsx'), /purpose\.startsWith\('connect-type:'\)\) return "Connections to apps that provide \{purpose\.slice\('connect-type:'\.length\)\}"/);
 });

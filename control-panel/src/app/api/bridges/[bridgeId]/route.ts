@@ -46,10 +46,11 @@ export async function PATCH(
 
     if (body.action === 'activate') {
       // Still 200 when the connect file failed: the connection is active. `wiring` says how its setup went in this
-      // run (`ok`, `failed` with the step and reason, or `waiting-start` for a stopped app).
-      const { bridge, wiring } = await activateBridge(bridgeId);
+      // run (`ok`, `failed` with the step and reason, or `waiting-start` for a stopped app). `restarted`: the apps
+      // restarted to finish it (an image with no DHCP client takes its connection NIC at its start).
+      const { bridge, wiring, restarted } = await activateBridge(bridgeId);
       if (!bridge) return NextResponse.json({ error: 'not found' }, { status: 404 });
-      return NextResponse.json({ bridge, ...(wiring ? { wiring } : {}) });
+      return NextResponse.json({ bridge, ...(wiring ? { wiring } : {}), ...(restarted ? { restarted } : {}) });
     }
 
     if (body.action === 'deactivate') {

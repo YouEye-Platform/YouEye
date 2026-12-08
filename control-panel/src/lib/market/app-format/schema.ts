@@ -93,8 +93,6 @@ const Scope = z.enum(['user', 'service']);
 const Health = z.union([HttpPath, xobject({ path: HttpPath, timeout: Seconds.optional() })]);
 /** The health of an app with no web page (no `port`): a TCP connect to one of its declared container ports. */
 const TcpHealth = xobject({ tcp: Port, timeout: Seconds.optional() });
-/** A sidecar's health: an HTTP path, or `{ postgres: <user> }` (pg_isready as that user). */
-const SidecarHealth = z.union([Health, xobject({ postgres: z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/), timeout: Seconds.optional() })]);
 const OctalMode = z.string().regex(/^0?[0-7]{3}$/, 'mode is an octal string like "0644"');
 
 /** A path on the app (may contain `${…}`, e.g. `${sso.slug}`). */
@@ -116,6 +114,13 @@ const SidecarDataList = z.array(z.union([
 ]));
 /** A command's argv. Any text reaches the process (compile.ts quoteArgv); only NUL, which no argv can hold, is refused. */
 const Argv = z.array(z.string().refine((arg) => !arg.includes('\0'), 'a command argument cannot hold the NUL character (U+0000)')).min(1);
+/**
+ * `health: { command: [...] }`: the argv run in the container, healthy on exit 0 (each try at most 10 s, every 2 s, until
+ * `timeout`). Waited for when the container starts (install, update, restore); never run while the app just runs.
+ */
+const CommandHealth = xobject({ command: Argv, timeout: Seconds.optional() });
+/** A sidecar's health: an HTTP path, `{ postgres: <user> }` (pg_isready as that user) or a command. */
+const SidecarHealth = z.union([Health, xobject({ postgres: z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/), timeout: Seconds.optional() }), CommandHealth]);
 
 /**
  * `lan:`: the app joins the household network with a second NIC (`lan0`, on the box's macvlan network
@@ -253,8 +258,20 @@ const Sso = xobject({
   env: EnvMap.optional(),
 }).refine((value) => !(value.admin_group && value.role_claim), 'sso has admin_group or role_claim, not both');
 
+/**
+ * `aliases:`: more names the app's other containers reach this one by, inside the app only (each container already
+ * answers to its own name: a sidecar's `name`, and `main`). Not `id` (YouEye ID), `localhost` or `main`.
+ */
+export const MAX_ALIASES = 4;
+const RESERVED_ALIASES = ['id', 'localhost', 'main'];
+const Aliases = z.array(ContainerName
+  .refine((name) => !RESERVED_ALIASES.includes(name), 'an alias cannot be id (YouEye ID), localhost or main')
+  .refine((name) => !/^(app|youeye)-/.test(name), 'an alias cannot start with app- or youeye- (the box\'s own container names)'))
+  .min(1).max(MAX_ALIASES);
+
 const Sidecar = xobject({
   name: ContainerName.refine((name) => name !== 'main', '"main" is reserved for the app itself'),
+  aliases: Aliases.optional(),
   image: ImageRef,
   port: Port.optional(),
   data: SidecarDataList.optional(),
@@ -264,6 +281,38 @@ const Sidecar = xobject({
   usb: UsbList.optional(),
   ports: PortList.optional(),
   gpu: Gpu.optional(),
+});
+
+/**
+ * `jobs:`: a container that runs to completion after the sidecars are healthy and before main starts, at install and at
+ * each update (`when`). Its own image and command (default: the image's), env and variables as a sidecar's, and main's
+ * data (`from: main`; a job keeps nothing of its own). A failure fails the install or rolls the update back.
+ */
+export const MAX_JOBS = 4;
+export const DEFAULT_JOB_TIMEOUT_SECONDS = 600;
+const Job = xobject({
+  name: ContainerName.refine((name) => name !== 'main', '"main" is reserved for the app itself'),
+  image: ImageRef,
+  command: Argv.optional(),
+  env: EnvMap.optional(),
+  data: z.array(xobject({ path: AbsPath, from: z.literal('main'), main_path: AbsPath.optional() })).min(1).optional(),
+  when: z.array(z.enum(['install', 'update'])).min(1).max(2)
+    .refine((list) => new Set(list).size === list.length, 'when lists install and update at most once each').optional(),
+  timeout: Seconds.optional(),
+});
+
+/**
+ * `routes:`: another web address of the app, `https://<subdomain>-<name>.<domain>`, to a port of main or a sidecar,
+ * behind the app's own sign-in rules (its gate, public access and who may use it apply to every address).
+ */
+export const MAX_ROUTES = 4;
+export const ROUTE_NAME = /^[a-z][a-z0-9-]{0,15}$/;
+const Route = xobject({
+  name: z.string().regex(ROUTE_NAME, 'a route name is 1–16 chars of [a-z0-9-] and starts with a letter')
+    .refine((name) => !name.endsWith('-'), 'a route name does not end with -'),
+  container: ContainerName.optional(),
+  port: Port,
+  description: z.string().max(200).optional(),
 });
 
 const SurfaceSize = z.tuple([z.number().positive(), z.number().positive()]);
@@ -329,7 +378,30 @@ const Connect = xobject({
   setup: SetupRef.optional(),
   port: Port.optional(),
   proxy: xobject({ paths: z.array(HttpPath.or(z.string().regex(/^\/[A-Za-z0-9._~/*-]*$/))).min(1), methods: Methods.optional() }).optional(),
-}).refine((value) => Boolean(value.app) !== Boolean(value.type), 'a connection names exactly one of app or type');
+  /**
+   * A link: the consumer's file configures the consumer alone (a page of the other app in its menu). No network
+   * path, no grant and no approval: made when both apps are installed; the owner can turn one off.
+   */
+  link: z.boolean().optional(),
+  /** A connection by type that takes every installed provider of the type (one approval each), not just one. */
+  many: z.boolean().optional(),
+}).superRefine((value, ctx) => {
+  const issue = (path: string[], message: string) => ctx.addIssue({ code: 'custom', path, message });
+  if (Boolean(value.app) === Boolean(value.type)) issue([], 'a connection names exactly one of app or type');
+  if (value.link) {
+    for (const field of ['scope', 'port', 'proxy', 'many'] as const) {
+      if (value[field] !== undefined) issue([field], `a link (link: true) has no ${field}: it makes no network path and needs no approval`);
+    }
+  }
+  if (value.many && !value.type) issue(['many'], 'many is for a connection by type (type:)');
+});
+
+/** What a page provider's page is called and who sees it in the app that shows it. */
+const PageSpec = xobject({
+  title: Text.optional(),
+  icon: z.string().regex(/^mdi:[a-z0-9-]{1,64}$/, 'icon is mdi:<name>').optional(),
+  audience: z.enum(['admins', 'everyone']).optional(),
+});
 
 export const AppSchema = xobject({
   schema: z.literal('youeye.app.v1'),
@@ -351,7 +423,9 @@ export const AppSchema = xobject({
   source: xobject({ node: z.enum(['22', '24']), package: NativePackage.optional() }).optional(),
   /** The app's web page (HTTP). Optional only for an app that declares `ports:` (it has no web page then). */
   port: Port.optional(),
-  health: z.union([Health, TcpHealth]).optional(),
+  /** More names main answers to inside the app (it always answers to `main`). */
+  aliases: Aliases.optional(),
+  health: z.union([Health, TcpHealth, CommandHealth]).optional(),
   command: Argv.optional(),
   internet: z.boolean().optional(),
   lan: Lan.optional(),
@@ -399,6 +473,8 @@ export const AppSchema = xobject({
   default_access: z.enum(['owner']).optional(),
 
   sidecars: z.array(Sidecar).optional(),
+  jobs: z.array(Job).min(1).max(MAX_JOBS).optional(),
+  routes: z.array(Route).min(1).max(MAX_ROUTES).optional(),
   /**
    * Sidecars the main container may run commands in, through the app's Docker API stand-in (`${exec.docker_host}`).
    * Only this app's own sidecars; Spine serves it on the app's gateway, to main alone.
@@ -410,7 +486,9 @@ export const AppSchema = xobject({
     description: z.string().optional(),
     port: Port.optional(),
     scope: Scope.optional(),
-  })).optional(),
+    /** `type: page` only: the app's page as another app shows it. */
+    page: PageSpec.optional(),
+  }).refine((value) => value.page === undefined || value.type === 'page', { path: ['page'], message: 'page: is for type: page' })).optional(),
   connects: z.array(Connect).optional(),
   /** The secret that holds this app's API key (`${peer.api_key}`/`${self.api_key}` in connect files). */
   api_key: xobject({ secret: SecretName }).optional(),
@@ -451,6 +529,34 @@ export const AppSchema = xobject({
     sidecars.add(sidecar.name);
   }
   if (app.source && sidecars.size > 0) issue(['sidecars'], 'native apps have no sidecars');
+  // Short names: every container's name and aliases are one set inside the app.
+  const shortNames = new Set<string>(['main', ...sidecars]);
+  const aliasesOf = (where: (string | number)[], list: string[] | undefined) => {
+    for (const [index, alias] of (list ?? []).entries()) {
+      if (shortNames.has(alias)) issue([...where, index], `the name "${alias}" is used twice in the app`);
+      shortNames.add(alias);
+    }
+  };
+  aliasesOf(['aliases'], app.aliases);
+  for (const [index, sidecar] of (app.sidecars ?? []).entries()) aliasesOf(['sidecars', index, 'aliases'], sidecar.aliases);
+  // Jobs: container apps only; their names (`app-<id>-<name>`) are unique with the sidecars'.
+  if (app.source && app.jobs) issue(['jobs'], 'jobs: are for container apps (image:)');
+  const jobNames = new Set<string>();
+  for (const [index, job] of (app.jobs ?? []).entries()) {
+    if (sidecars.has(job.name) || jobNames.has(job.name)) issue(['jobs', index, 'name'], `the name "${job.name}" is used twice in the app`);
+    jobNames.add(job.name);
+  }
+  // Routes: names unique; to main or a sidecar the app declares; only an app with a web page has more addresses.
+  const routeNames = new Set<string>();
+  for (const [index, route] of (app.routes ?? []).entries()) {
+    if (routeNames.has(route.name)) issue(['routes', index, 'name'], `duplicate route "${route.name}"`);
+    routeNames.add(route.name);
+    if (route.container && route.container !== 'main' && !sidecars.has(route.container)) {
+      issue(['routes', index, 'container'], `unknown container "${route.container}"`);
+    }
+  }
+  if (app.routes && app.port === undefined) issue(['routes'], 'routes needs a web page: an app without port has no web address');
+  if (app.aliases && sidecars.size === 0) issue(['aliases'], 'aliases are names main\'s sidecars reach it by: an app without sidecars has none');
   if (app.source && app.lan) issue(['lan'], 'lan: is for container apps (image:); native apps cannot join the home network');
   if (app.source && app.usb) issue(['usb'], 'usb: is for container apps (image:)');
   if (app.source && app.gpu) issue(['gpu'], 'gpu: is for container apps (image:)');
@@ -516,14 +622,20 @@ export const AppSchema = xobject({
       if (provided.port === undefined) issue(['provides', index, 'port'], 'an app without port is reached on the port of what it provides: provides needs port');
     }
   }
+  // A page another app shows is the app's web page.
+  for (const [index, provided] of (app.provides ?? []).entries()) {
+    if (provided.type !== 'page') continue;
+    if (app.port === undefined) issue(['provides', index, 'type'], 'type: page needs a web page: an app without port cannot provide one');
+    else if (app.listing?.web_page === false) issue(['provides', index, 'type'], 'type: page needs a web page: not with listing.web_page: false');
+  }
   const tcpHealth = app.health && typeof app.health === 'object' && 'tcp' in app.health ? Number(app.health.tcp) : undefined;
   if (tcpHealth !== undefined) {
     if (app.port !== undefined) issue(['health', 'tcp'], 'health.tcp is for an app without port; an app with a web page checks a path');
     else if (!declaredPorts.some((port) => port.container === 'main' && port.port === tcpHealth && port.protocol !== 'udp')) {
       issue(['health', 'tcp'], `health.tcp must be a TCP port of the app's own ports: (${tcpHealth} is not one)`);
     }
-  } else if (app.health && app.port === undefined) {
-    issue(['health'], 'an app without port has no web page to check: use health: { tcp: <one of its ports> }');
+  } else if (app.health && app.port === undefined && !(typeof app.health === 'object' && 'command' in app.health)) {
+    issue(['health'], 'an app without port has no web page to check: use health: { tcp: <one of its ports> } or { command: [...] }');
   }
   const ownDatabase = app.database && typeof app.database === 'object' && 'sidecar' in app.database
     ? String(app.database.sidecar) : undefined;
@@ -645,11 +757,11 @@ const Step = z.record(z.string(), z.unknown()).transform((value, ctx): SetupStep
   return { [kind]: parsed.data } as SetupStep;
 });
 
-export const SETUP_FOR = /^(sso|install|url-change|gpu|connect:[a-z][a-z0-9-]{0,31})$/;
+export const SETUP_FOR = /^(sso|install|url-change|gpu|connect:[a-z][a-z0-9-]{0,31}|connect-type:[a-z0-9-]{1,40})$/;
 
 export const SetupSchema = xobject({
   schema: z.literal('youeye.setup.v1'),
-  for: z.string().regex(SETUP_FOR, 'for is sso, install, url-change, gpu or connect:<app>'),
+  for: z.string().regex(SETUP_FOR, 'for is sso, install, url-change, gpu, connect:<app> or connect-type:<type>'),
   steps: z.array(Step).min(1),
   remove: z.array(Step).optional(),
 });

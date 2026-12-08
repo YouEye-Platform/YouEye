@@ -10,6 +10,7 @@ import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { createUser, listUsers } from '@/lib/identity/provider';
 import { validateIdentityPassword } from '@/lib/identity/password-policy';
 import { validateIdentityUsername } from '@/lib/identity/username-policy';
+import { personRefusal } from '@/lib/identity/refusals';
 
 export async function GET(request: NextRequest) {
   try {
@@ -31,6 +32,9 @@ export async function GET(request: NextRequest) {
       isAdmin: u.is_superuser,
       type: u.type,
       lastLogin: u.last_login || null,
+      removedAt: u.removedAt,
+      restorableUntil: u.restorableUntil,
+      removalError: u.removalError,
     }));
 
     return NextResponse.json({ users, adminGroupPk: 'admin' });
@@ -81,6 +85,8 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ user, success: true });
   } catch (error) {
+    const refused = personRefusal(error);
+    if (refused) return NextResponse.json(refused.body, { status: refused.status });
     console.error('Error creating user:', error);
     return NextResponse.json(
       { error: 'Failed to create user', details: error instanceof Error ? error.message : 'Unknown' },

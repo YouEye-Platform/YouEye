@@ -9,6 +9,7 @@ import {
   FIELDS_SINCE, FIRST_FORMAT_VERSION, OLDEST_MARKET_READER, compareVersions, hasField, newerFieldsUsed, requiresProblems, youeyeVersionNeeded,
 } from '../src/lib/market/app-format/since';
 import { PIN, appDocument } from './fixtures/app-format';
+import * as appRoutes from '../src/lib/market/app-routes';
 
 const yaml = (value: unknown) => stringify(value, { aliasDuplicateObjects: false });
 const installSetup = (extra: Record<string, unknown>) => ({ schema: 'youeye.setup.v1', for: 'install', steps: [{ wait: { http: '/health' } }], ...extra });
@@ -64,12 +65,35 @@ const EXAMPLES: Record<string, { manifest: Record<string, unknown>; setups?: Rec
       sidecars: [{ name: 'postgres', image: `ghcr.io/example/postgres${PIN}`, port: 5432, data: ['/var/lib/postgresql/data'] }],
     }),
   },
+  'app:aliases': { manifest: appDocument({ aliases: ['server'], sidecars: [{ name: 'redis', image: `docker.io/valkey/valkey${PIN}` }] }) },
+  'app:sidecars[].aliases': { manifest: appDocument({ sidecars: [{ name: 'redis', image: `docker.io/valkey/valkey${PIN}`, aliases: ['cache'] }] }) },
+  'app:health.command': { manifest: appDocument({ health: { command: ['/usr/local/bin/check'] } }) },
+  'app:sidecars[].health.command': {
+    manifest: appDocument({ sidecars: [{ name: 'redis', image: `docker.io/valkey/valkey${PIN}`, health: { command: ['valkey-cli', 'ping'] } }] }),
+  },
+  'app:jobs': {
+    manifest: appDocument({ data: ['/data'], jobs: [{ name: 'migrate', image: `docker.io/library/busybox${PIN}`, data: [{ path: '/data', from: 'main' }] }] }),
+  },
+  'app:routes': {
+    manifest: appDocument({ routes: [{ name: 'docs', port: 8081 }] }),
+  },
+  'app:connects[].link': { manifest: appDocument({ connects: [{ type: 'page', name: 'Pages of other apps', link: true }] }) },
+  'app:connects[].many': { manifest: appDocument({ connects: [{ type: 'pvr', name: 'Video managers', many: true }] }) },
+  'app:provides[].page': { manifest: appDocument({ provides: [{ type: 'page', page: { title: 'Demo', icon: 'mdi:zigbee' } }] }) },
+  'app:provides[].type=page': { manifest: appDocument({ provides: [{ type: 'page' }] }) },
+  'setup:for=connect-type:*': {
+    manifest: appDocument({ connects: [{ type: 'pvr', name: 'Video managers', setup: 'setup/connect-pvr.yaml' }] }),
+    setups: { 'setup/connect-pvr.yaml': { schema: 'youeye.setup.v1', for: 'connect-type:pvr', steps: [{ exec: { run: ['register', '${peer.id}'] } }] } },
+  },
   'app:source.package': {
     manifest: appDocument({ image: undefined, source: { node: '24', package: {
       url: 'https://github.com/YouEye-Platform/Notes/releases/download/v0.6.4/standalone.tar', sha256: 'b'.repeat(64), size: 1000,
     } } }),
   },
 };
+
+/** A row's key in EXAMPLES: a value row (`value`) names its value too. */
+const rowKey = (row: { document: string; field: string; value?: string }) => `${row.document}:${row.field}${row.value ? `=${row.value}` : ''}`;
 
 function parse(example: (typeof EXAMPLES)[string], requires?: string) {
   const manifest = requires ? { ...example.manifest, requires: { youeye: requires } } : example.manifest;
@@ -104,7 +128,7 @@ function renamed(example: (typeof EXAMPLES)[string], document: 'app' | 'setup', 
 test('every row of the table names a field of the strict schema, found where it is used', () => {
   assert.ok(FIELDS_SINCE.length >= 3);
   for (const row of FIELDS_SINCE) {
-    const key = `${row.document}:${row.field}`;
+    const key = rowKey(row);
     const example = EXAMPLES[key];
     assert.ok(example, `${key}: add an example document that uses the field`);
     assert.match(row.since, /^\d+\.\d+\.\d+$/, key);
@@ -112,7 +136,7 @@ test('every row of the table names a field of the strict schema, found where it 
 
     // The schema knows the field: an app that uses it parses strictly ...
     const parsed = parse(example, `>=${row.since}`);
-    assert.ok(newerFieldsUsed(parsed).some((use) => use.field === row.field && use.document === row.document), `${key}: not found`);
+    assert.ok(newerFieldsUsed(parsed).some((use) => use.field === row.field && use.document === row.document && use.value === row.value), `${key}: not found`);
     assert.deepEqual(requiresProblems(parsed), [], key);
     // ... and the same document with the key renamed is refused, so the key itself is what the schema reads.
     assert.throws(() => parse(renamed(example, row.document, row.field), `>=${row.since}`), AppFormatError, `${key}: renamed key accepted`);
@@ -142,7 +166,7 @@ test('public_access is a row: stable 0.6.3 (build 0.6.3-dev.20) did not read it,
 test('rows at or below the floor are not enforced: no box that old reads where the app is published', () => {
   assert.equal(OLDEST_MARKET_READER, '0.6.11');
   for (const row of FIELDS_SINCE) {
-    const parsed = parse(EXAMPLES[`${row.document}:${row.field}`]);
+    const parsed = parse(EXAMPLES[rowKey(row)]);
     assert.notDeepEqual(requiresProblems(parsed), [], `${row.field}: enforced from the first format version`);
     const enforced = compareVersions(row.since, OLDEST_MARKET_READER) > 0;
     assert.equal(requiresProblems(parsed, OLDEST_MARKET_READER).length > 0, enforced, row.field);
@@ -162,6 +186,28 @@ test('the walker reads only keys of objects, through lists', () => {
   assert.equal(hasField({ 'x-steps': [{ http: { form: {} } }] }, 'steps[].http.form'), false);
 });
 
+test('a value row counts only that value of a field older boxes read', () => {
+  assert.equal(hasField({ provides: [{ type: 'mqtt' }, { type: 'page' }] }, 'provides[].type', 'page'), true);
+  assert.equal(hasField({ provides: [{ type: 'mqtt' }, { type: 'pages' }] }, 'provides[].type', 'page'), false);
+  assert.equal(hasField({ for: 'connect-type:pvr' }, 'for', 'connect-type:*'), true);
+  assert.equal(hasField({ for: 'connect:sonarr' }, 'for', 'connect-type:*'), false);
+  assert.equal(hasField({ for: { x: 'connect-type:pvr' } }, 'for', 'connect-type:*'), false);
+  // An app that provides another type, or a connect file for an app, needs nothing new.
+  const mqtt = parseAppSource({ manifest: yaml(appDocument({ provides: [{ type: 'mqtt', port: 1883 }] })) });
+  assert.deepEqual(requiresProblems(mqtt), []);
+  const byApp = parseAppSource({
+    manifest: yaml(appDocument({ connects: [{ app: 'sonarr', name: 'Sonarr', setup: 'setup/connect-sonarr.yaml' }] })),
+    setups: { 'setup/connect-sonarr.yaml': yaml({ schema: 'youeye.setup.v1', for: 'connect:sonarr', steps: [{ exec: { run: ['true'] } }] }) },
+  });
+  assert.deepEqual(requiresProblems(byApp), []);
+  // A connect file for a type entry needs 0.6.24: an older box refuses a setup file on a type entry.
+  const byType = parse(EXAMPLES['setup:for=connect-type:*']);
+  assert.deepEqual(requiresProblems(byType, OLDEST_MARKET_READER), [
+    'setup/connect-pvr.yaml: for: connect-type:* needs YouEye 0.6.24, but requires.youeye is missing (write requires: { youeye: ">=0.6.24" })',
+  ]);
+  assert.deepEqual(requiresProblems(parse(EXAMPLES['setup:for=connect-type:*'], '>=0.6.24'), OLDEST_MARKET_READER), []);
+});
+
 test('a variable newer than the first format needs its YouEye version, like a field', async () => {
   const { VARIABLES_SINCE } = await import('../src/lib/market/app-format/since');
   const { findVariable } = await import('../src/lib/market/app-format/variables');
@@ -171,6 +217,11 @@ test('a variable newer than the first format needs its YouEye version, like a fi
     { variable: 'gpu.vendor', since: '0.6.22' },
     { variable: 'gpu.render', since: '0.6.22' },
     { variable: 'gpu.on', since: '0.6.22' },
+    { variable: 'peer.name', since: '0.6.24' },
+    { variable: 'peer.public_url', since: '0.6.24' },
+    { variable: 'peer.page.title', since: '0.6.24' },
+    { variable: 'peer.page.icon', since: '0.6.24' },
+    { variable: 'peer.page.audience', since: '0.6.24' },
   ]);
   for (const row of VARIABLES_SINCE) assert.ok(findVariable(row.variable), row.variable);
   const example = { manifest: appDocument({ env: { ND_REVERSEPROXYWHITELIST: '${app.network_cidr}' } }) };
@@ -206,6 +257,7 @@ test('the app network variable is the lease of the app; without a lease a templa
       './update-admission': { withAppLifecycle: async (_app: string, fn: () => unknown) => fn() },
       './variables': variables,
       './app-format/requires': { youeyeRequirementProblem: () => null },
+      './app-routes': appRoutes,
     };
     vm.runInNewContext(ts.transpileModule(readFileSync('src/lib/market/platform-env.ts', 'utf8'), {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },

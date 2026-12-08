@@ -5,6 +5,7 @@
 
 import { existsSync, readdirSync, statSync } from 'fs';
 import path from 'path';
+import type { ContainerMeta, ContainerSpec } from './types';
 
 /**
  * Host paths a previous install of `appId` leaves behind: the app directory (install.json,
@@ -36,4 +37,19 @@ export function getContainerName(appId: string, containerName: string, totalCont
     return `app-${appId}`;
   }
   return `app-${appId}-${containerName}`;
+}
+
+/** The record's copy of a container's health check (install.json `containers[].healthCheck`). */
+export function healthCheckMeta(spec: ContainerSpec['healthCheck']): ContainerMeta['healthCheck'] {
+  if (!spec) return undefined;
+  return {
+    type: spec.type,
+    path: spec.type === 'http' ? spec.path : undefined,
+    ...(spec.type === 'tcp' ? { port: spec.port } : {}),
+    ...(spec.type === 'command' ? { command: [...spec.command] } : {}),
+    timeout: spec.timeout,
+    retries: spec.retries,
+    startPeriod: spec.startPeriod,
+    autoRestart: spec.autoRestart,
+  };
 }

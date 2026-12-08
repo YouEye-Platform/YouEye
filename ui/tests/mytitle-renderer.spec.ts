@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test, before } from "node:test";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { defaultDesign, designSchema, fonts, presets, fitDesign } from "../../packages/branding/lib/design";
+import { defaultDesign, designSchema, fonts, fitDesign } from "../../packages/branding/lib/design";
+import { applyTitleStyle, titleStyles } from "../../packages/branding/creative/starter";
 import { registerFont } from "../../packages/branding/lib/fonts";
 import { supportsText } from "../../packages/branding/lib/coverage";
 import { renderSvg } from "../../packages/branding/lib/render";
@@ -26,8 +27,8 @@ test("the complete local font catalogue matches the retained upstream manifest a
   }
 });
 
-test("every pinned preset renders path geometry in both themes and all compositions", () => {
-  for (const { design } of presets) {
+test("every title style the studio offers renders path geometry in both themes and all compositions", () => {
+  for (const design of titleStyles.map((_, index) => applyTitleStyle(defaultDesign, index))) {
     assert.doesNotThrow(() => designSchema.parse(design));
     for (const theme of ["light", "dark"] as const) for (const view of ["title", "icon", "logo"] as const) {
       const svg = renderSvg(design, theme, view, "test", false);

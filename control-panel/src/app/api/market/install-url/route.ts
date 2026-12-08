@@ -2,8 +2,10 @@
  * Install App from URL — SSE endpoint
  *
  * POST /api/market/install-url
- * Body: { manifestUrl, subdomain?, domain? }. The supported Spine CLI sends
- * `{ url }`; that alias derives the subdomain from the validated manifest.
+ * Body: { manifestUrl, subdomain?, domain?, homeNetworkAddress? }. The supported Spine CLI sends
+ * `{ url }`; that alias derives the subdomain from the validated manifest. `homeNetworkAddress: true`: the owner typed
+ * the address and says it is on their home network (or VPN); it may then be a private address, never one of the box's
+ * own networks, and the Added app remembers it for its updates.
  *
  * Fetches a manifest from a URL, validates it, then installs the app
  * using the same engine as catalog-based installs. Tracks the source
@@ -54,6 +56,10 @@ export async function POST(request: NextRequest) {
     return Response.json({ error: 'Invalid CSRF token' }, { status: 403 });
   }
 
+  // The leftovers of installs a Control Panel restart cut are removed first, when that is under way or due: before the
+  // hold, which their removal needs. Rare (right after a restart that cut an install) and bounded (60 s).
+  await (await import('@/lib/market/reconciler')).waitForInterruptedInstallCleanup().catch(() => undefined);
+
   // Held from here until the install has ended, the manifest fetch included, as the catalog install holds it: Spine's
   // Control Panel restart waits for it instead of stopping the Control Panel under a request that is still fetching.
   let hold: PlatformLifecycleHold;
@@ -77,7 +83,7 @@ async function admittedUrlInstall(
   request: NextRequest, session: SessionPayload, hold: PlatformLifecycleHold, streaming: () => void,
 ): Promise<Response> {
   const auth = { session };
-  let body: { manifestUrl?: string; url?: string; subdomain?: string; domain?: string; acceptUnverifiedPublisher?: boolean; allowSetup?: boolean; adoptRetainedData?: boolean; publicAccess?: boolean; accessMode?: unknown; lanAccess?: unknown; inputs?: unknown; ports?: unknown };
+  let body: { manifestUrl?: string; url?: string; subdomain?: string; domain?: string; acceptUnverifiedPublisher?: boolean; allowSetup?: boolean; adoptRetainedData?: boolean; publicAccess?: boolean; accessMode?: unknown; lanAccess?: unknown; inputs?: unknown; ports?: unknown; homeNetworkAddress?: unknown };
   try {
     body = await request.json();
   } catch {
@@ -94,6 +100,10 @@ async function admittedUrlInstall(
   if (body.lanAccess !== undefined && typeof body.lanAccess !== 'boolean') {
     return Response.json({ error: 'Invalid home network access choice' }, { status: 400 });
   }
+  if (body.homeNetworkAddress !== undefined && typeof body.homeNetworkAddress !== 'boolean') {
+    return Response.json({ error: 'homeNetworkAddress must be true or false' }, { status: 400 });
+  }
+  const scope = { homeNetwork: body.homeNetworkAddress === true };
   // The values the owner typed (`inputs:`): at most 16 one-line strings; checked against the manifest below.
   let inputs: Record<string, string> | undefined;
   try {
@@ -144,7 +154,7 @@ async function admittedUrlInstall(
   }
 
   // Validate URL safety
-  const urlError = validateAppUrl(manifestUrl);
+  const urlError = validateAppUrl(manifestUrl, scope);
   if (urlError) {
     return new Response(JSON.stringify({ error: urlError }), {
       status: 400, headers: { 'Content-Type': 'application/json' },
@@ -154,7 +164,7 @@ async function admittedUrlInstall(
   // Fetch and parse the app (manifest + setup files) with the one app-format parser
   let manifest: AppManifest;
   try {
-    manifest = await fetchUrlApp(manifestUrl);
+    manifest = await fetchUrlApp(manifestUrl, undefined, scope);
   } catch (error) {
     const details = error instanceof UrlAppError ? error.details : [];
     return new Response(JSON.stringify({
@@ -195,7 +205,7 @@ async function admittedUrlInstall(
   console.log(`[Market] URL install started from ${sourceHost} — app: ${manifest.metadata.id} v${manifest.version || 'unknown'} — subdomain: ${subdomain}.${domain}`);
 
   const appName = manifest.metadata?.name || manifest.metadata.id;
-  const directEntry = await saveDirectMarketApp({ manifestUrl, manifest });
+  const directEntry = await saveDirectMarketApp({ manifestUrl, manifest, homeNetworkAddress: scope.homeNetwork });
   const config: InstallConfig = {
     appId: manifest.metadata.id,
     admissionActorId: actorId || undefined,

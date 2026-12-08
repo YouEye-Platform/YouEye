@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth/session';
 import { ensureClient, ensureUser } from '@/lib/identity/store';
 import { validateIdentityPassword } from '@/lib/identity/password-policy';
+import { personRefusal } from '@/lib/identity/refusals';
 
 export async function POST(request: NextRequest) {
   const session = await getSession();
@@ -21,14 +22,22 @@ export async function POST(request: NextRequest) {
 	const passwordError = validateIdentityPassword(body.password);
 	if (passwordError) return NextResponse.json({ error: passwordError }, { status: 400 });
 
-  const user = await ensureUser({
-    username: body.username,
-    password: body.password,
-    name: body.name || body.username,
-    email: body.email || '',
-    groups: Array.isArray(body.groups) ? body.groups : ['youeye-users'],
-    isAdmin: body.isAdmin === true,
-  });
+  let user: Awaited<ReturnType<typeof ensureUser>>;
+  try {
+    user = await ensureUser({
+      username: body.username,
+      password: body.password,
+      name: body.name || body.username,
+      email: body.email || '',
+      groups: Array.isArray(body.groups) ? body.groups : ['youeye-users'],
+      isAdmin: body.isAdmin === true,
+    });
+  } catch (error) {
+    // A removed person, or a removed person's held name: 409 with the reason, not a 500.
+    const refusal = personRefusal(error);
+    if (refusal) return NextResponse.json(refusal.body, { status: refusal.status });
+    throw error;
+  }
 
   const client = await ensureClient({
     clientId: body.clientId,

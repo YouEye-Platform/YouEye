@@ -8,9 +8,18 @@ import {
   MARKET_INDEX_SCHEMA, MARKET_POINTER_FILE, MARKET_SCHEMA, bundlePath, filePath, indexPath, sha256Hex,
 } from '../../src/lib/market/market-format';
 import type { MarketFetchDeps, MarketGet } from '../../src/lib/market/market-fetch';
+import type { BoxNetworks } from '../../../shared/public-address';
 import { appYAML, marketNativeYAML } from './app-format';
 
 export const PUBLIC_ADDRESS = '93.184.216.34';
+/**
+ * A box on a home network 192.168.1.0/24 at 192.168.1.10, with its core containers' bridge 10.0.3.0/24 (and an IPv6
+ * one) and one app's own bridge 10.210.0.0/24.
+ */
+export const FAKE_BOX_NETWORKS: BoxNetworks = {
+  addresses: ['127.0.0.1', '::1', '192.168.1.10', 'fe80::10'],
+  subnets: ['10.0.3.1/24', 'fd42:0:0:3::1/64', '10.210.0.1/24'],
+};
 const json = (value: unknown) => Buffer.from(`${JSON.stringify(value)}\n`, 'utf8');
 
 export interface FixtureApp {
@@ -132,6 +141,8 @@ export function fakeMarketHosts(sites: Record<string, Map<string, Buffer>>, opti
   replace?: Record<string, Buffer>;
   /** Called before each answer (to hold a request open). */
   before?: (url: string) => Promise<void> | void;
+  /** The box's own networks, for markets on the home network (`FAKE_BOX_NETWORKS` when not given). */
+  boxNetworks?: () => Promise<BoxNetworks>;
 } = {}) {
   const requests: FakeRequest[] = [];
   const state = { down: false, status: options.status ?? {}, replace: options.replace ?? {} };
@@ -156,6 +167,7 @@ export function fakeMarketHosts(sites: Record<string, Map<string, Buffer>>, opti
   const deps: MarketFetchDeps = {
     resolve: async (host) => options.resolve?.[host] ?? [PUBLIC_ADDRESS],
     get,
+    boxNetworks: options.boxNetworks ?? (async () => FAKE_BOX_NETWORKS),
   };
   return {
     deps, requests, state,

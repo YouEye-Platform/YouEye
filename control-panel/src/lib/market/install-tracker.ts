@@ -39,6 +39,17 @@ interface TrackedInstall {
   runtimeOwner?: string;
   error?: string;
   cancelled?: boolean;
+  /**
+   * The instances this install creates, recorded before the first create (added later: a record without it is read
+   * as before). After a Control Panel restart they are what the cleanup waits out and removes even when the install
+   * died before its install record existed.
+   */
+  containers?: string[];
+  /**
+   * Set when a Control Panel restart cut this install: its leftovers are cleaned up (`cleanupInterruptedInstalls`,
+   * reconciler.ts) and a new install of the app waits for that. Cleared once the cleanup (or a forced removal) is clean.
+   */
+  cleanupPending?: boolean;
   abortController?: AbortController;
 }
 
@@ -268,7 +279,10 @@ function validateRecord(value: unknown): TrackedInstall {
   if (typeof record.appName !== 'string' || !Array.isArray(record.events)
     || typeof record.done !== 'boolean' || typeof record.startedAt !== 'number'
     || typeof record.updatedAt !== 'number'
-    || (record.runtimeOwner !== undefined && !/^\d+:\d+$/.test(record.runtimeOwner))) {
+    || (record.runtimeOwner !== undefined && !/^\d+:\d+$/.test(record.runtimeOwner))
+    || (record.containers !== undefined && (!Array.isArray(record.containers)
+      || !record.containers.every((name) => typeof name === 'string' && /^[a-z0-9-]+$/.test(name))))
+    || (record.cleanupPending !== undefined && typeof record.cleanupPending !== 'boolean')) {
     throw new Error(`Install operation for ${record.appId} is invalid`);
   }
   return record as TrackedInstall;
@@ -298,6 +312,10 @@ export function startTracking(appId: string, appName: string): AbortController {
   if (prior && !prior.done) {
     throw new Error(`An install operation for ${appId} is already active; wait for reconciliation or use the supported repair path`);
   }
+  if (prior?.cleanupPending) {
+    throw new Error(`An earlier install of ${appId} was cut by a Control Panel restart and its leftovers are being removed; `
+      + `try again in a minute, or remove them now with: youeye app remove ${appId} --force`);
+  }
   const abortController = new AbortController();
   const now = Date.now();
   const install: TrackedInstall = {
@@ -314,6 +332,18 @@ export function startTracking(appId: string, appName: string): AbortController {
   persist(install);
   activeInstalls.set(appId, install);
   return abortController;
+}
+
+/**
+ * The instances the running install of `appId` creates, before its first create. Nothing happens without a running
+ * install of it (an install made by a restore, which tracks nothing).
+ */
+export function recordInstallContainers(appId: string, containers: string[]): void {
+  const install = activeInstalls.get(appId);
+  if (!install || install.done) return;
+  install.containers = [...new Set(containers)];
+  install.updatedAt = Date.now();
+  persist(install);
 }
 
 export function trackEvent(appId: string, event: InstallEvent): void {
@@ -388,11 +418,42 @@ export function recoverInterruptedInstalls(): string[] {
     if (install.done || activeInstalls.has(appId) || isRuntimeOwnerAlive(install.runtimeOwner)) continue;
     install.done = true;
     install.error = 'Control Panel restarted before the operation reached a terminal state; network reconciliation owns recovery.';
+    install.cleanupPending = true;
     install.updatedAt = Date.now();
     persist(install);
     recovered.push(appId);
   }
   return recovered;
+}
+
+/** The interrupted installs whose leftovers are still to be cleaned up, with the instances each recorded. */
+export function interruptedInstallCleanups(): Array<{ appId: string; containers: string[] }> {
+  ensureDirectory();
+  const pending: Array<{ appId: string; containers: string[] }> = [];
+  for (const entry of readdirSync(OPERATIONS_DIR)) {
+    if (!entry.endsWith('.json')) continue;
+    const appId = entry.slice(0, -5);
+    const install = load(appId)!;
+    if (install.done && install.cleanupPending) pending.push({ appId, containers: install.containers ?? [] });
+  }
+  return pending;
+}
+
+export function isInterruptedInstallCleanupPending(appId: string): boolean {
+  const install = load(appId);
+  return Boolean(install?.done && install.cleanupPending);
+}
+
+/** The interrupted install's leftovers are gone (its cleanup, or a forced removal, was clean). */
+export function finishInterruptedInstallCleanup(appId: string): boolean {
+  assertAppId(appId);
+  const install = load(appId);
+  if (!install?.done || !install.cleanupPending) return false;
+  install.cleanupPending = false;
+  install.updatedAt = Date.now();
+  activeInstalls.set(appId, install);
+  persist(install);
+  return true;
 }
 
 export function reconcileCompletedInstallOperation(appId: string): boolean {
@@ -401,6 +462,8 @@ export function reconcileCompletedInstallOperation(appId: string): boolean {
   install.done = true;
   install.error = undefined;
   install.cancelled = false;
+  // The install got as far as an installed app: nothing of it is left to clean up.
+  install.cleanupPending = false;
   install.updatedAt = Date.now();
   delete install.abortController;
   activeInstalls.set(appId, install);

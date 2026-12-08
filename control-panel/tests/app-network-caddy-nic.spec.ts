@@ -347,8 +347,11 @@ test('the other clean stops and restarts end the clients before they ask Incus',
   // A reinstall's retained copy of a running app, and a connection's restart of its consumer.
   before(await read('src/lib/admission/retained-runtime.ts'), "if (source.status !== 'Stopped')",
     'await endConnectionDhcpClients(binding.sourceName)', "action: 'stop'");
+  // A connection's restart of its consumer goes through the shared restart, whose clean stop ends them first.
   before(await read('src/lib/bridges/manager.ts'), 'async function restartInstanceExact',
-    'await endConnectionDhcpClients(containerName)', "action: 'restart'");
+    "await restartContainer(containerName, { timeoutSec: 30, clean: true, reason: 'connection restart' })", "'GET'");
+  before(await read('src/lib/incus/snapshot.ts'), 'export async function stopContainer(',
+    'await endConnectionDhcpClients(name)', "action: 'stop'");
   // The UI language reaching an app's environment.
   before(await read('src/lib/language/service.ts'), 'Restart the container so the new env var takes effect',
     'await endConnectionDhcpClients(containerName)', "action: 'restart'");

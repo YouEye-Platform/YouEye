@@ -73,6 +73,9 @@ var appConnectCmd = &cobra.Command{
 		if ok, _ := result["ok"].(bool); !ok {
 			return fmt.Errorf("the connection %s → %s was not approved", from, to)
 		}
+		for _, line := range connectRestartedLines(result) {
+			output.Info(line)
+		}
 		if err := connectSetupFailure(from, to, result); err != nil {
 			return err
 		}
@@ -95,6 +98,19 @@ func connectResultMessage(from, to string, result map[string]interface{}) string
 		return fmt.Sprintf("Connection approved; it is set up when %s is installed", waitingFor)
 	}
 	return fmt.Sprintf("Connected %s → %s", from, to)
+}
+
+// connectRestartedLines says which apps the approval restarted to finish the connection: an app whose image has no
+// DHCP client takes its connection's network interface when it starts (`restarted` in the answer, app ids).
+func connectRestartedLines(result map[string]interface{}) []string {
+	restarted, _ := result["restarted"].([]interface{})
+	var lines []string
+	for _, item := range restarted {
+		if app, ok := item.(string); ok && appIDPattern.MatchString(app) {
+			lines = append(lines, app+" restarted to finish the connection")
+		}
+	}
+	return lines
 }
 
 // connectSetupFailure is the error for a connection that was made but whose connect setup file failed: the

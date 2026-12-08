@@ -153,9 +153,10 @@ export async function suggestionForPair(fromAppId: string, targetAppId: string):
   const targetProvides = await installedProvides(target);
   const wants = await installedWants(consumer);
   // The entry that names the target first (Search names SearXNG and wants any search engine).
-  const want = wants.find((w) => w.appId === targetAppId) ?? wants.find((w) => wantResolvesToApp(w, targetAppId, targetProvides));
+  const want = wants.find((w) => w.appId === targetAppId && !w.link) ?? wants.find((w) => wantResolvesToApp(w, targetAppId, targetProvides));
   if (!want) return null;
-  if (!want.appId && want.type) {
+  // `many: true` takes every provider of its type, one approval each.
+  if (!want.appId && want.type && !want.many) {
     for (const bridge of await loadBridges()) {
       if (bridge.from !== fromAppId || bridge.to === targetAppId) continue;
       const other = installed.find((m) => m.appId === bridge.to);
@@ -217,12 +218,14 @@ export function forgetSuggestionsForApp(appId: string): Promise<void> {
  * @param skipTargetIds - target app IDs to skip (already approved at install time)
  */
 /** Does a consumer's `want` resolve to a given provider app — by explicit appId,
- *  or by capability type matching one of the provider's `provides` entries? */
+ *  or by capability type matching one of the provider's `provides` entries? A link (`link: true`) never does: it is
+ *  made on its own, never suggested or approved (`links.ts`). */
 export function wantResolvesToApp(
   want: WantSpec,
   targetAppId: string,
   targetProvides: ProvidesSpec[] | undefined,
 ): boolean {
+  if (want.link) return false;
   if (want.appId) return want.appId === targetAppId;
   if (want.type) return (targetProvides ?? []).some((p) => p.type === want.type);
   return false;
@@ -278,7 +281,7 @@ export function withoutDroppedWants(
     if (s.type !== 'bridge' || s.fromAppId !== appId || !s.targetAppId) return true;
     const target = s.targetAppId;
     const provides = providesOf(target);
-    return wants.some((want) => (provides === null && !want.appId && want.type ? true : wantResolvesToApp(want, target, provides ?? undefined)));
+    return wants.some((want) => (provides === null && !want.appId && want.type && !want.link ? true : wantResolvesToApp(want, target, provides ?? undefined)));
   });
 }
 
@@ -454,6 +457,7 @@ async function generateSuggestionsInStore(
   const wants = manifest.wants ?? [];
   for (const want of wants) {
     const scope = want.scope ?? 'user';
+    if (want.link) continue;
     if (want.appId) {
       if (skipTargetIds?.has(want.appId)) continue;
       upsertBridgeSuggestion({

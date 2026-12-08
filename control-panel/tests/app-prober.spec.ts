@@ -147,3 +147,13 @@ test('an inactive primary service still wins over a waiting dependency, as befor
   assert.equal(result.failingLevel, 'L2');
   assert.match(result.detail, /app-notes\.service is not active/);
 });
+
+test('a health command is never run at rest: a running container with one is running, with no exec and no fetch', async () => {
+  const p = prober({ containers: [{
+    name: 'main', containerName: 'app-notes', type: 'oci', primary: true, port: 3000,
+    healthCheck: { type: 'command', command: ['valkey-cli', 'ping'], retries: 3 },
+  }] });
+  assert.equal((await p.probe()).state, 'running');
+  assert.equal(p.calls.fetches, 0);
+  assert.deepEqual(p.calls.execs, []);
+});

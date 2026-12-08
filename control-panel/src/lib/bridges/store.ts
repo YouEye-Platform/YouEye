@@ -73,12 +73,17 @@ export interface LastWiring {
 }
 
 /** A stored `lastWiring` this release can show; anything else is dropped on read, never a reason to refuse the store. */
-function validLastWiring(value: unknown): value is LastWiring {
+export function validLastWiring(value: unknown): value is LastWiring {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const wiring = value as Partial<LastWiring>;
   const text = (field: unknown, max: number) => field === undefined || (typeof field === 'string' && field.length <= max);
   return (wiring.state === 'ok' || wiring.state === 'failed') && typeof wiring.at === 'string' && wiring.at.length <= 64
     && text(wiring.startedAt, 64) && text(wiring.step, 512) && text(wiring.reason, 4096);
+}
+
+/** The bridge store's directory, made with its rules (a real directory, 0700); the link store (`links.ts`) shares it. */
+export async function ensureBridgeStoreDir(): Promise<void> {
+  return ensureDir();
 }
 
 async function ensureDir(): Promise<void> {

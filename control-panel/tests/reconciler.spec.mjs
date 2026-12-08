@@ -46,3 +46,20 @@ test('reconcile database operations do not pass SQL through a shell parser', () 
   assert.match(uninstaller, /import \{ execCommand \} from '\.\.\/incus\/server'/);
   assert.match(uninstaller, /\/usr\/local\/bin\/pg_isready/);
 });
+
+// An app's other web addresses (manifest `routes:`, app-routes.ts) are in every place keyed on the app's host.
+test('other web addresses: install, rollback, reconciler and uninstaller handle every host of the app', () => {
+  const engine = fs.readFileSync(path.join(root, 'src/lib/market/engine.ts'), 'utf8');
+  // The install writes each with the app's gate and holds each address for the app, and records them.
+  assert.match(engine, /for \(const route of routeRecords\(manifest, appId\)\) \{\n\s+await writeAppRoute\(\{[^}]+forwardAuth: forwardAuthConfig \}\)/);
+  assert.match(engine, /\.\.\.\(rollbackCtx\.routeHosts \?\? \[\]\)\.map\(\(host\) => \(\{ host \}\)\)/);
+  assert.match(engine, /routes: routeRecordsOf\(manifest, appId\)/);
+  // Its preflight checks every host (label length, other apps' records, Caddy, DNS); its rollback removes them all.
+  assert.match(engine, /routeLabelProblem\(config\.subdomain, manifest\.routes\)/);
+  assert.match(engine, /const hostnames = \[`\$\{ctx\.subdomain\}\.\$\{ctx\.domain\}`, \.\.\.\(ctx\.routeHosts \?\? \[\]\)\]/);
+  // The reconciler writes a missing one, its address held first.
+  assert.match(reconciler, /return present\.has\(hostname\) && routeHosts\(meta\)\.every\(\(host\) => present\.has\(host\)\)/);
+  assert.match(reconciler, /ensureAppAdmission\(\{ appId: meta\.appId, routes: \[\{ host \}\], installed: true \}\);\n\s+await writeAppRoute\(/);
+  // The uninstaller removes and verifies every host.
+  assert.match(uninstaller, /const hostnames = new Set\(\[hostname, \.\.\.routeHosts\(metadata\)\]\)/);
+});

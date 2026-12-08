@@ -35,7 +35,7 @@ const marketSourcesFixture = `{
      "accepted_market_at": "2026-11-18T08:30:00.000Z", "refreshed_at": "2026-11-18T08:30:00.000Z",
      "checked_at": "2026-11-18T10:05:00.000Z", "refresh_error": "market.json could not be fetched (HTTP 503)"},
     {"id": "example", "name": "Example", "kind": "url", "url": "https://other.example.net/", "enabled": false,
-     "priority": 2, "address": "https://other.example.net/", "market": null, "accepted_market_at": null,
+     "priority": 2, "address": "https://other.example.net/", "home_network_address": true, "market": null, "accepted_market_at": null,
      "refreshed_at": null, "checked_at": null}
   ],
   "removed_sources": [
@@ -79,7 +79,7 @@ func TestMarketListRows(t *testing.T) {
 	want := [][]string{
 		{"official", "YouEye Market", "https://market.youeye.me/dev/", `"YouEye Market" by "YouEye"`, "0123456", "2025-11-18 10:00Z", "29", "yes", "official", "2026-11-18 10:05Z"},
 		{"custom-1", "apps.example.org", "https://apps.example.org/market/", `"Totally Official Apps" by "Example"`, "", "2025-11-18 07:13Z", "3", "yes", "2026-11-18 08:30Z", "failed (see below)"},
-		{"example", "Example", "https://other.example.net/", "-", "", "", "", "no", "no", "never"},
+		{"example", "Example", "https://other.example.net/ (home network)", "-", "", "", "", "no", "no", "never"},
 	}
 	if len(rows) != len(want) {
 		t.Fatalf("rows: %q", rows)
@@ -151,6 +151,15 @@ func TestMarketOfficialLane(t *testing.T) {
 	}
 	if got := officialLaneOf(list(map[string]interface{}{"id": "official", "kind": "official", "lane": "dev"})); got != "dev" {
 		t.Errorf("dev read as %s", got)
+	}
+	// The switch's answer carries the new lane's first read; only the official source's error is the lane's.
+	failed := list(map[string]interface{}{"id": "official", "kind": "official", "lane": "dev", "refresh_error": "market.json could not be fetched\x1b[2J (HTTP 503)"})
+	failed["sources"] = append(failed["sources"].([]interface{}), map[string]interface{}{"id": "custom-2", "kind": "url", "refresh_error": "other"})
+	if got := officialRefreshError(failed); got != "market.json could not be fetched (HTTP 503)" {
+		t.Errorf("official refresh error read as %q", got)
+	}
+	if got := officialRefreshError(list(map[string]interface{}{"id": "official", "kind": "official", "lane": "dev"})); got != "" {
+		t.Errorf("no error read as %q", got)
 	}
 	if officialLaneAddress("dev") != "https://market.youeye.me/dev/" || officialLaneAddress("main") != "https://market.youeye.me/" {
 		t.Error("lane addresses")
@@ -284,6 +293,16 @@ func TestMarketAddRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkSent(t, fake, `POST /api/market/source {"acceptRisk":true,"name":"Friends","url":"https://apps.example.org/market/"}`)
+
+	// --home-network: the owner says the market is on their home network; the request says so, nothing else changes.
+	t.Cleanup(func() { marketAddHomeNetwork = false })
+	marketAddName, marketAddHomeNetwork = "", true
+	captureStdout(t, func() { err = marketAddCmd.RunE(marketAddCmd, []string{"https://apps.example.org/market/"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSent(t, fake, `POST /api/market/source {"acceptRisk":true,"homeNetworkAddress":true,"url":"https://apps.example.org/market/"}`)
+	marketAddHomeNetwork = false
 
 	// A refusal is shown by its message, not as a response body.
 	fake.routes["POST /api/market/source"] = answer(400, `{"error":"This market is already a Market source"}`)

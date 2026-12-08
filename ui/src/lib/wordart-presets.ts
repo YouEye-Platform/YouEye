@@ -1,8 +1,8 @@
 /**
  * WordArt Building Blocks for YE-UI
  *
- * Mirrors the the Control Panel's wordart-presets.ts. Users pick from four categories:
- * Font, Effect, Shape, Colour — each with intensity controls.
+ * The presets of the title picker before Title Studio: Font, Effect, Shape, Colour. Styles saved with them are
+ * CSS-only `site_name_style` fields; the Control Panel's wordart-presets.ts keeps only what reads them.
  */
 
 import type { SiteNameStyle } from "@/lib/db/queries/branding";

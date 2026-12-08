@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import * as autostartOrder from '../src/lib/apps/autostart-order';
 import vm from 'node:vm';
 import ts from 'typescript';
 
@@ -30,6 +31,7 @@ function fixture(roots: Record<string, Record<string, string>>, config: Record<s
       execShell: async () => ({ stdout: 'ready' }),
     },
     '../incus/static-ips': { applyStaticIP: async () => {} },
+    '../apps/autostart-order': autostartOrder,
   };
   const exports: any = {};
   const source = readFileSync(path.join(process.env.CONTROL_PANEL_ROOT || process.cwd(),

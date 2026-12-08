@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { chmod, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
+import ts from 'typescript';
 
 let root: string;
 let tracker: typeof import('../src/lib/market/install-tracker');
@@ -261,4 +264,168 @@ test('a removal with data forgets the finished install record, never a running o
   assert.equal(tracker.forgetInstallOperation('removed-app'), false);
   tracker.startTracking('removed-app', 'Removed App');
   tracker.finishTracking('removed-app');
+});
+
+// ─── An install cut by a Control Panel restart (the instances it creates, its cleanup) ──────────────────────────
+
+test('an install records its instances before the first create; a restart that cuts it leaves a cleanup to do', async () => {
+  tracker.startTracking('cut-app', 'Cut App');
+  tracker.recordInstallContainers('cut-app', ['app-cut-app-db', 'app-cut-app', 'app-cut-app', 'app-cut-app-migrate']);
+  const persisted = JSON.parse(await readFile(path.join(root, 'cut-app.json'), 'utf8'));
+  assert.deepEqual(persisted.containers, ['app-cut-app-db', 'app-cut-app', 'app-cut-app-migrate']);
+  // The Control Panel restarted: the record on disk belongs to a process that is gone.
+  await writeFile(path.join(root, 'cut-app.json'), `${JSON.stringify({ ...persisted, runtimeOwner: '1:1' })}\n`, { mode: 0o600 });
+  const fresh = await import(`../src/lib/market/install-tracker?restart=${Date.now()}`) as typeof tracker;
+  assert.deepEqual(fresh.recoverInterruptedInstalls(), ['cut-app']);
+  assert.deepEqual(fresh.interruptedInstallCleanups().filter(c => c.appId === 'cut-app'),
+    [{ appId: 'cut-app', containers: ['app-cut-app-db', 'app-cut-app', 'app-cut-app-migrate'] }]);
+  assert.equal(fresh.isInterruptedInstallCleanupPending('cut-app'), true);
+  // A new install waits for the cleanup, and says how to finish it now.
+  assert.throws(() => fresh.startTracking('cut-app', 'Cut App'),
+    /was cut by a Control Panel restart and its leftovers are being removed; try again in a minute, or remove them now with: youeye app remove cut-app --force/);
+  assert.equal(fresh.finishInterruptedInstallCleanup('cut-app'), true);
+  assert.equal(fresh.finishInterruptedInstallCleanup('cut-app'), false);
+  assert.deepEqual(fresh.interruptedInstallCleanups().filter(c => c.appId === 'cut-app'), []);
+  fresh.startTracking('cut-app', 'Cut App');
+  fresh.finishTracking('cut-app');
+});
+
+test('a record from before the instances were recorded is read as before, and its cleanup knows no instance', async () => {
+  const now = Date.now();
+  await writeFile(path.join(root, 'older-app.json'), `${JSON.stringify({
+    schema: 'youeye.install-operation/1', appId: 'older-app', appName: 'Older App', events: [], done: false,
+    startedAt: now, updatedAt: now,
+  })}\n`, { mode: 0o600 });
+  assert.ok(tracker.recoverInterruptedInstalls().includes('older-app'));
+  assert.deepEqual(tracker.interruptedInstallCleanups().filter(c => c.appId === 'older-app'), [{ appId: 'older-app', containers: [] }]);
+  // A record whose instance names are not names is refused like any other damaged record.
+  await writeFile(path.join(root, 'damaged-app.json'), `${JSON.stringify({
+    schema: 'youeye.install-operation/1', appId: 'damaged-app', appName: 'Damaged', events: [], done: true,
+    startedAt: now, updatedAt: now, containers: ['../escape'],
+  })}\n`, { mode: 0o600 });
+  assert.throws(() => tracker.getTrackedInstall('damaged-app'), /corrupt or insecure/);
+  await rm(path.join(root, 'damaged-app.json'));
+  // An install that got as far as an installed app has nothing to clean up.
+  assert.equal(tracker.reconcileCompletedInstallOperation('older-app'), true);
+  assert.equal(tracker.isInterruptedInstallCleanupPending('older-app'), false);
+});
+
+/** The reconciler's interrupted-install cleanup, with Incus operations, the forced cleanup and the issues observed. */
+function interruptedCleanup(state: {
+  meta?: Record<string, unknown> | null; operations?: { remaining?: string[]; ended?: string[] };
+  cleanup?: { repaired: string[]; unresolved: string[] }; kept?: 'retained' | 'unreadable';
+  /** The cleanup is due (the install tracker's record); an Incus wait that never ends. */
+  pending?: boolean; hang?: boolean;
+}) {
+  const calls: string[] = [];
+  const exports: Record<string, any> = {};
+  const code = ts.transpileModule(readFileSync(path.join(import.meta.dirname, '../src/lib/market/reconciler.ts'), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+  }).outputText;
+  const mocks: Record<string, unknown> = {
+    './metadata': {
+      readInstallMetadata: async () => state.meta ?? null,
+      readRetainedInstallMetadata: async () => (state.kept === 'retained' ? { appId: 'jellyfin' } : null),
+    },
+    '@/lib/admission/store': { getAdmissionPolicy: async () => {
+      if (state.kept === 'unreadable') throw new Error('database starting');
+      return null;
+    } },
+    '@/lib/admission/lifecycle': {
+      isUnfinishedFreshInstall: (meta: { lifecycleState?: string; recoveryPreserveData?: boolean }) =>
+        meta.lifecycleState === 'installing' && meta.recoveryPreserveData !== true,
+    },
+    '@/lib/incus/operations': { waitOutInstanceOperations: async (names: string[]) => {
+      calls.push(`wait:${names.join(',')}`);
+      if (state.hang) await new Promise(() => {});
+      return { ended: state.operations?.ended ?? [], cancelled: [], remaining: state.operations?.remaining ?? [] };
+    } },
+    './install-tracker': {
+      describeErrorChainForLog: (error: unknown) => String(error),
+      finishInterruptedInstallCleanup: (appId: string) => { calls.push(`install-record:${appId}`); state.pending = false; return true; },
+      isInterruptedInstallCleanupPending: () => state.pending === true,
+      interruptedInstallCleanups: () => (state.pending ? [{ appId: 'jellyfin', containers: ['app-jellyfin'] }] : []),
+    },
+  };
+  vm.runInNewContext(code, { exports, module: { exports }, console: { ...console, log: () => {}, warn: () => {}, error: () => {} }, URL, setTimeout, clearTimeout,
+    require: (name: string) => (name in mocks ? mocks[name] : new Proxy({}, { get: (_t, property) => property === '__esModule' ? true
+      : () => { throw new Error(`Unexpected effect: ${name}.${String(property)}`); } })) });
+  const cleanup = async (appId: string, options: unknown) => {
+    calls.push(`cleanup:${appId}:${JSON.stringify(options)}`);
+    const result = state.cleanup ?? { repaired: ['instance:app-jellyfin'], unresolved: [] };
+    // The forced cleanup clears the install block itself when it is clean (cleanupAppByScanUnderLifecycle).
+    if (result.unresolved.length === 0) calls.push('block-cleared');
+    return result;
+  };
+  return {
+    run: (recorded: string[]) => exports.cleanupInterruptedInstall('jellyfin', recorded, cleanup), calls, state,
+    waitBeforeInstall: (timeoutMs?: number) => exports.waitForInterruptedInstallCleanup('jellyfin', timeoutMs) as Promise<void>,
+  };
+}
+
+test('an interrupted install with no install record: its running create is waited out, then it is cleaned and unblocked', async () => {
+  const f = interruptedCleanup({ meta: null, operations: { ended: ['create-1'] } });
+  assert.equal(await f.run(['app-jellyfin']), 'clean');
+  assert.deepEqual(f.calls, ['wait:app-jellyfin', 'cleanup:jellyfin:{"keepData":false,"force":true}', 'block-cleared']);
+});
+
+test('an interrupted install with its install record: the record\'s instances are waited out too', async () => {
+  const meta = { appId: 'jellyfin', lifecycleState: 'installing', containers: [{ containerName: 'app-jellyfin-db' }, { containerName: 'app-jellyfin' }] };
+  const f = interruptedCleanup({ meta });
+  assert.equal(await f.run(['app-jellyfin']), 'clean');
+  assert.equal(f.calls[0], 'wait:app-jellyfin,app-jellyfin-db');
+  // Its jobs' containers too (manifest `jobs:`): a job's create cut the same way would land after a clean cleanup.
+  const withJobs = interruptedCleanup({ meta: { ...meta, jobContainers: ['app-jellyfin-migrate'] } });
+  assert.equal(await withJobs.run(['app-jellyfin']), 'clean');
+  assert.equal(withJobs.calls[0], 'wait:app-jellyfin,app-jellyfin-db,app-jellyfin-migrate');
+});
+
+test('an unclean cleanup keeps the block and is tried again; a create still running holds the cleanup', async () => {
+  const unclean = interruptedCleanup({ meta: null, cleanup: { repaired: [], unresolved: ['instance:app-jellyfin:operation-or-verification-failed'] } });
+  assert.equal(await unclean.run(['app-jellyfin']), 'unclean');
+  assert.ok(!unclean.calls.includes('block-cleared') && !unclean.calls.some(call => call.startsWith('install-record:')));
+  const running = interruptedCleanup({ meta: null, operations: { remaining: ['create-1'] } });
+  assert.equal(await running.run(['app-jellyfin']), 'unclean');
+  assert.deepEqual(running.calls, ['wait:app-jellyfin']);
+});
+
+test('an interrupted install that left an installed app, or kept data, is never cleaned up', async () => {
+  const installed = interruptedCleanup({ meta: { appId: 'jellyfin', lifecycleState: 'active', containers: [] } });
+  assert.equal(await installed.run(['app-jellyfin']), 'kept');
+  assert.deepEqual(installed.calls, ['install-record:jellyfin']);
+  const restoring = interruptedCleanup({ meta: { appId: 'jellyfin', lifecycleState: 'installing', recoveryPreserveData: true, containers: [] } });
+  assert.equal(await restoring.run([]), 'kept');
+  const kept = interruptedCleanup({ meta: null, kept: 'retained' });
+  assert.equal(await kept.run(['app-jellyfin']), 'kept');
+  assert.ok(!kept.calls.some(call => call.startsWith('cleanup:')));
+  // Kept data that cannot be read yet: nothing is removed, and the cleanup is tried again.
+  const unreadable = interruptedCleanup({ meta: null, kept: 'unreadable' });
+  assert.equal(await unreadable.run(['app-jellyfin']), 'unclean');
+  assert.ok(!unreadable.calls.some(call => call.startsWith('cleanup:') || call.startsWith('install-record:')));
+});
+
+test('an install asked for while its interrupted install is cleaned up waits for the cleanup instead of a refusal', async () => {
+  // The cleanup is due: the install runs it and goes on once the leftovers are gone.
+  const due = interruptedCleanup({ pending: true, meta: { appId: 'jellyfin', lifecycleState: 'active', containers: [] } });
+  await due.waitBeforeInstall();
+  assert.equal(due.state.pending, false);
+  assert.deepEqual(due.calls, ['install-record:jellyfin']);
+  // Nothing to clean up: nothing runs.
+  const none = interruptedCleanup({ pending: false });
+  await none.waitBeforeInstall();
+  assert.deepEqual(none.calls, []);
+  // A cleanup that outlasts the bound: the install goes on to its refusal, which says how to finish it now.
+  const slow = interruptedCleanup({ pending: true, meta: null, hang: true });
+  const started = Date.now();
+  await slow.waitBeforeInstall(50);
+  assert.ok(Date.now() - started < 1_000);
+  assert.equal(slow.state.pending, true);
+  // An unclean cleanup waits its backoff: a second install does not run it again.
+  const unclean = interruptedCleanup({ pending: true, meta: null });
+  await unclean.waitBeforeInstall();
+  assert.equal(unclean.state.pending, true);
+  const waits = unclean.calls.filter(call => call.startsWith('wait:')).length;
+  assert.equal(waits, 1);
+  await unclean.waitBeforeInstall();
+  assert.equal(unclean.calls.filter(call => call.startsWith('wait:')).length, waits);
 });

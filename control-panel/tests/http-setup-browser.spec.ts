@@ -140,8 +140,8 @@ test('HTTP personal onboarding retains the same secure request UUID when retryin
   };
   const client=b.component('src/components/onboarding/onboarding-client.tsx',{'@youeye/branding/brand':{Brand:'brand'},'../../../../shared/timeline-secret':{validTimelineSecret:()=>true},'@/components/settings-shell/profile-icon-picker':{ProfileIconPicker:'icons'}});
   try {
-    client.render({username:'fixture'});await flush();
-    const click=async(label:string)=>{const tree=client.render({username:'fixture'});find(tree,node=>node.type==='button'&&text(node).includes(label)).props.onClick();await flush();client.render({username:'fixture'});b.tick();};
+    client.render({name:'fixture'});await flush();
+    const click=async(label:string)=>{const tree=client.render({name:'fixture'});find(tree,node=>node.type==='button'&&text(node).includes(label)).props.onClick();await flush();client.render({name:'fixture'});b.tick();};
     await click('m31fbef162594');await click('m31fbef162594');await click('m9b83b7e4c548');
     await click('mbc01ae77f37c');await click('mbc01ae77f37c');
     assert.equal(requests.length,2);assert.match(requests[0].request_id,uuid);assert.deepEqual(requests[0],requests[1]);assert.equal(b.randomCalls(),1);

@@ -156,3 +156,102 @@ test('Nextcloud manifest keeps trusted_domains on the platform domain through su
   assert.match(urlChange, /overwrite\.cli\.url\s*\n\s*- --value=https:\/\/\$\{app\.fqdn\}/);
   assert.doesNotMatch(manifest + urlChange, /zz-youeye\.config\.php/);
 });
+
+// ─── Connect files that use another app's address (`${peer.public_url}`) ───
+
+test('after the app pass, connect files that use ${peer.public_url} are set up again (links and connections)', () => {
+  const loop = engine.indexOf('await updateInstalledApp(app, oldDomain, newDomain');
+  const failures = engine.indexOf('App URL updates failed', loop);
+  const connections = engine.indexOf('await markConnectionsForAddressChange()', failures);
+  const links = engine.indexOf('await markLinksForAddressChange()', failures);
+  assert.ok(loop > 0 && failures > loop && connections > failures && links > failures,
+    'marked once every app record holds the new domain');
+});
+
+test('a domain change re-runs a link file that uses ${peer.public_url} with the new address, not one without it', async () => {
+  const { markLinksForAddressChange, reconcileLinks, runPendingLinks, startLinkPass } = await import('../src/lib/bridges/link-manager');
+  const { consumer, pageProvider, world } = await import('./fixtures/link-world');
+  const w = world([consumer(), consumer({ id: 'board', address: false }), pageProvider('zigbee')]);
+  await reconcileLinks([], w.deps);
+  await runPendingLinks(w.deps);
+  assert.equal(JSON.parse(w.files.get('/data/home/pages/zigbee.json')!).url, 'https://zigbee.box.example');
+  w.runs.length = 0;
+  w.setDomain('new.example');
+  assert.deepEqual(await markLinksForAddressChange(w.readManifest, w.deps), ['link-home-to-zigbee']);
+  await startLinkPass(w.deps);
+  assert.deepEqual(w.runs, ['wire home -> zigbee']);
+  assert.equal(JSON.parse(w.files.get('/data/home/pages/zigbee.json')!).url, 'https://zigbee.new.example');
+  // A stopped consumer runs it at its start.
+  w.running.delete('home');
+  w.setDomain('third.example');
+  assert.deepEqual(await markLinksForAddressChange(w.readManifest, w.deps), ['link-home-to-zigbee']);
+  await startLinkPass(w.deps);
+  assert.equal(JSON.parse(w.files.get('/data/home/pages/zigbee.json')!).url, 'https://zigbee.new.example');
+  assert.equal(w.stored().find((link) => link.from === 'home')?.pending, 'wire');
+  w.running.add('home');
+  await runPendingLinks(w.deps);
+  assert.equal(JSON.parse(w.files.get('/data/home/pages/zigbee.json')!).url, 'https://zigbee.third.example');
+});
+
+test('a domain change re-runs a network connection\'s file that uses ${peer.public_url}, once both apps run', async () => {
+  const { load } = await import('./fixtures/market-world');
+  const { appFixture } = await import('./fixtures/app-format');
+  const connectPeer = await import('../src/lib/market/connect-peer');
+  const manifests: Record<string, any> = {
+    // A download client that registers each video manager with its address, and a dashboard whose file does not use it.
+    sabnzbd: appFixture({ id: 'sabnzbd', connects: [{ type: 'pvr', name: 'Video managers', scope: 'service', setup: 'setup/connect-pvr.yaml' }] }, {
+      'setup/connect-pvr.yaml': { schema: 'youeye.setup.v1', for: 'connect-type:pvr', steps: [{ http: { method: 'POST', path: '/api/clients', target: 'peer', body: { open: '${peer.public_url}' } } }] },
+    }),
+    board: appFixture({ id: 'board', connects: [{ app: 'sonarr', name: 'Sonarr', scope: 'service', setup: 'setup/connect-sonarr.yaml' }] }, {
+      'setup/connect-sonarr.yaml': { schema: 'youeye.setup.v1', for: 'connect:sonarr', steps: [{ http: { method: 'POST', path: '/api/widgets', target: 'peer' } }] },
+    }),
+    sonarr: appFixture({ id: 'sonarr', port: 8989, provides: [{ type: 'pvr' }] }),
+  };
+  const record = (from: string, to: string) => ({ id: `${from}-to-${to}`, from, to, direction: 'one-way', approved: true, active: true,
+    envMappings: [], approvedBy: 'admin', approvedAt: '2026-12-07T00:00:00Z', accessMode: 'network' });
+  let bridges: any[] = [record('sabnzbd', 'sonarr'), record('board', 'sonarr')];
+  const running = new Set(['app-sonarr', 'app-board']);
+  const wired: string[] = [];
+  const store = {
+    loadBridges: async () => structuredClone(bridges),
+    getBridgesForApp: async (appId: string) => structuredClone(bridges.filter((b) => b.from === appId || b.to === appId)),
+    getBridge: async (id: string) => structuredClone(bridges.find((b) => b.id === id) ?? null),
+    updateBridge: async (id: string, updates: any) => { bridges = bridges.map((b) => (b.id === id ? { ...b, ...updates } : b)); return bridges.find((b) => b.id === id); },
+    updateBridgeIf: async (id: string, decide: (current: any) => any) => {
+      const updates = decide(structuredClone(bridges.find((b) => b.id === id)));
+      if (!updates) return null;
+      bridges = bridges.map((b) => (b.id === id ? { ...b, ...updates } : b));
+      return bridges.find((b) => b.id === id);
+    },
+  };
+  const manager = load('src/lib/bridges/manager.ts', {
+    './store': store,
+    '../market/frozen-manifest': { readInstalledAppManifest: async (appId: string) => manifests[appId] },
+    '../market/connect-peer': connectPeer,
+    '../market/metadata': { readInstallMetadata: async (appId: string) => ({ appId, containers: [{ name: 'main', containerName: `app-${appId}` }] }) },
+    '../market/update-admission': { isAppHeld: () => false, outsideOperation: (work: () => unknown) => work(), withAppLifecycle: async (_id: string, work: () => unknown) => work() },
+    '../incus/app-network': { withAppNetworkOperationLock: async (_lock: string, _op: string, work: () => unknown) => work() },
+    '../incus/server': {
+      incusRequest: async (_method: string, route: string) => {
+        const state = /^\/1\.0\/instances\/([^/]+)\/state$/.exec(route);
+        if (state) return { type: 'sync', metadata: { status: running.has(decodeURIComponent(state[1])) ? 'Running' : 'Stopped' } };
+        return { type: 'sync', metadata: [...running].map((name) => ({ name, status: 'Running' })) };
+      },
+    },
+    '../market/wire-runner': { runConnectionWiring: async (from: string, to: string) => { wired.push(`${from} -> ${to}`); return { ran: true }; } },
+    '../market/install-tracker': { describeErrorChainForLog: (error: Error) => error.message },
+  });
+  // sabnzbd is stopped: its connection is marked and waits; board's file does not use the address.
+  assert.deepEqual(await manager.markConnectionsForAddressChange(), ['sabnzbd-to-sonarr']);
+  await manager.startRewirePass();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(wired, []);
+  assert.equal(bridges.find((b) => b.id === 'sabnzbd-to-sonarr').rewirePending, true);
+  assert.equal(bridges.find((b) => b.id === 'board-to-sonarr').rewirePending, undefined);
+  // sabnzbd starts: its file runs whole, with the new address, and the marks go.
+  running.add('app-sabnzbd');
+  await manager.startRewirePass();
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(wired, ['sabnzbd -> sonarr']);
+  assert.equal(bridges.find((b) => b.id === 'sabnzbd-to-sonarr').rewirePending, undefined);
+});

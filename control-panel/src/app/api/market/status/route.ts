@@ -13,6 +13,7 @@ import { incusRequest } from '@/lib/incus/server';
 import { getInstalledApp, latestHealthCheckedAt } from '@/lib/market/installed-apps';
 import type { AppStatusInfo, ContainerStatusInfo, AppStatus } from '@/lib/market/types';
 import { inspectAppStorage } from '@/lib/market/storage';
+import { routeHosts } from '@/lib/market/app-routes';
 
 export const dynamic = 'force-dynamic';
 
@@ -91,6 +92,9 @@ async function getAppStatus(appId: string): Promise<AppStatusInfo> {
       ? `https://${metadata.subdomain}.${metadata.domain}`
       : undefined;
     const entryUrl = metadata.ssoEntryUrl;
+    // The app's other web addresses (`routes:`); the dashboard keeps opening the main one.
+    const otherUrls = baseUrl ? routeHosts(metadata).map((host, index) => ({
+      name: metadata.routes![index].name, url: `https://${host}` })) : [];
 
     return {
       appId,
@@ -99,6 +103,7 @@ async function getAppStatus(appId: string): Promise<AppStatusInfo> {
       subdomain: metadata.subdomain,
       domain: metadata.domain,
       url: baseUrl && entryUrl ? `${baseUrl}${entryUrl}` : baseUrl,
+      ...(otherUrls.length ? { otherUrls } : {}),
       installedAt: metadata.installedAt,
       installedVersion,
       catalogVersion,

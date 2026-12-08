@@ -7,6 +7,9 @@
  * a DNS answer that changes in between, or by a name with one public and one private answer. So: resolve once, check
  * every answer, connect to the checked one (`pinnedLookup`; TLS still verifies the name), and check the connected
  * peer again.
+ *
+ * Public addresses only, by default. A source the owner typed and marked as on their home network may also be on a
+ * private home or VPN address (`homeNetworkBlockedAddress`), never on one of the box's own networks.
  */
 import { BlockList, isIP, type LookupFunction } from 'node:net';
 
@@ -49,16 +52,94 @@ export function blockedAddress(address: string): string | null {
 export interface ResolvedHost {
   address: string;
   family: 4 | 6;
+  /** The policy the address was checked by, when not `PUBLIC_ADDRESSES`: the connected peer is checked by it again. */
+  policy?: AddressPolicy;
+}
+
+// ─── Home-network sources ───────────────────────────────────
+
+/**
+ * The ranges a home network or a VPN uses: private IPv4, CGNAT (VPNs such as Tailscale) and unique-local IPv6. A
+ * source the owner typed and marked as on their home network may be on one of them (`homeNetworkBlockedAddress`);
+ * nothing else of `BLOCKED` ever is.
+ */
+const HOME_RANGES = new BlockList();
+for (const [network, prefix] of [['10.0.0.0', 8], ['100.64.0.0', 10], ['172.16.0.0', 12], ['192.168.0.0', 16]] as const) {
+  HOME_RANGES.addSubnet(network, prefix, 'ipv4');
+}
+HOME_RANGES.addSubnet('fc00::', 7, 'ipv6');
+
+/**
+ * The box's own networks, which a home-network source may never be on: every address of the host (its home network
+ * address included) and the subnet of each of its own bridges (the core containers' bridge and every app's).
+ */
+export interface BoxNetworks {
+  /** Single addresses: the host's own. */
+  addresses: readonly string[];
+  /** CIDR subnets: the box's bridges (`10.0.3.1/24` reads as `10.0.3.0/24`). */
+  subnets: readonly string[];
+}
+
+/** A canonical form of `address` for comparing (IPv6 lower case; an IPv4-mapped IPv6 address as its IPv4). */
+function comparable(address: string): string {
+  const lower = address.toLowerCase().replace(/%.*$/, '');
+  return isIP(lower) === 6 ? (embeddedIPv4(lower) ?? lower) : lower;
+}
+
+function boxNetworkList(box: BoxNetworks): { list: BlockList; addresses: Set<string> } {
+  const list = new BlockList();
+  for (const subnet of box.subnets) {
+    const [network, prefixText] = subnet.split('/');
+    const family = isIP(network ?? '');
+    const prefix = Number(prefixText);
+    if (!family || !Number.isInteger(prefix)) continue;
+    try { list.addSubnet(network, prefix, family === 6 ? 'ipv6' : 'ipv4'); } catch { /* not a subnet: nothing to add */ }
+  }
+  return { list, addresses: new Set(box.addresses.map(comparable)) };
 }
 
 /**
- * The address to connect to for a host's resolved `addresses`, or why there is none: every answer must be public
- * (one private answer refuses the name, whichever comes first).
+ * Why `address` may not be connected to for a source the owner typed and marked as on their home network, or null.
+ * A public address may; so may a private home or VPN address (`HOME_RANGES`), unless it is one of the box's own
+ * (`box`): the host's addresses and its bridges' subnets. Loopback, link-local, cloud metadata, multicast and reserved
+ * addresses never may.
  */
-export function checkedAddress(host: string, addresses: readonly string[]): { pinned: ResolvedHost } | { refused: string } {
+export function homeNetworkBlockedAddress(address: string, box: BoxNetworks): string | null {
+  const family = isIP(address);
+  if (family === 0) return 'not an IP address';
+  const inner = family === 6 ? embeddedIPv4(address.toLowerCase()) : null;
+  if (inner) return homeNetworkBlockedAddress(inner, box);
+  const own = boxNetworkList(box);
+  const plain = comparable(address);
+  if (own.addresses.has(plain) || own.list.check(plain, family === 6 ? 'ipv6' : 'ipv4')) return "one of this box's own addresses";
+  const reason = blockedAddress(address);
+  if (!reason || reason === 'a cloud metadata address') return reason;
+  return HOME_RANGES.check(plain, family === 6 ? 'ipv6' : 'ipv4') ? null : reason;
+}
+
+/**
+ * Which addresses a fetch may connect to: `public` (the default: public unicast only), or `home-network` for a source
+ * the owner typed and marked as on their home network (`homeNetworkBlockedAddress`, with the box's own networks).
+ */
+export type AddressPolicy = { kind: 'public' } | { kind: 'home-network'; box: BoxNetworks };
+
+export const PUBLIC_ADDRESSES: AddressPolicy = { kind: 'public' };
+
+/** Why `address` may not be connected to under `policy`, or null. */
+export function refusedAddress(address: string, policy: AddressPolicy = PUBLIC_ADDRESSES): string | null {
+  return policy.kind === 'home-network' ? homeNetworkBlockedAddress(address, policy.box) : blockedAddress(address);
+}
+
+/**
+ * The address to connect to for a host's resolved `addresses`, or why there is none: every answer must be allowed by
+ * `policy` (public ones by default; one refused answer refuses the name, whichever comes first).
+ */
+export function checkedAddress(
+  host: string, addresses: readonly string[], policy: AddressPolicy = PUBLIC_ADDRESSES,
+): { pinned: ResolvedHost } | { refused: string } {
   if (addresses.length === 0) return { refused: `${host} does not resolve` };
   for (const address of addresses) {
-    const reason = blockedAddress(address);
+    const reason = refusedAddress(address, policy);
     if (reason) return { refused: `${host} resolves to ${address}, ${reason}` };
   }
   return { pinned: { address: addresses[0], family: isIP(addresses[0]) as 4 | 6 } };

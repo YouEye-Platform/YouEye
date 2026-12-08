@@ -236,21 +236,20 @@ func (p NativeCoreCheckpoint) releaseCompletedOnce(ctx context.Context, request 
 
 // startCompletedPower starts every fenced container that ran at the checkpoint
 // and is stopped now (see ReleaseCompleted), the Control Panel and the
-// dashboard first. A kept container is left as it is: the checkpoint never
+// dashboard first, then in the order Incus's autostart uses at boot
+// (coreStartOrder). A kept container is left as it is: the checkpoint never
 // stopped it, so one that stopped by itself stays stopped. It returns the
 // names it started and the names that still do not run.
 // The container's state after the command decides, not the command's answer.
 // Only an unreadable or replaced container is an error.
 func (p NativeCoreCheckpoint) startCompletedPower(ctx context.Context, inventory CoreCheckpointInventory) (started, stopped []string, err error) {
-	order := []CoreCheckpointContainer{}
-	for _, first := range []bool{true, false} {
-		for _, c := range inventory.Containers {
-			if c.Running && !c.Kept && (c.Name == "youeye-control" || c.Name == "youeye-ui") == first {
-				order = append(order, c)
-			}
+	held := []CoreCheckpointContainer{}
+	for _, c := range inventory.Containers {
+		if c.Running && !c.Kept {
+			held = append(held, c)
 		}
 	}
-	for _, c := range order {
+	for _, c := range p.coreStartOrderLive(ctx, held) {
 		actual, err := p.completionContainer(ctx, c)
 		if err != nil {
 			return started, stopped, err

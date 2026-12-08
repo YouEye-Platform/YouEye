@@ -21,12 +21,15 @@ import { incusRequest as providerIncusRequest, execShell } from './server';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { sameIncusFields, sameIncusAcl } from './config-equality';
 import { getContainerIP, hostSideNICAddress } from './container-ip';
+import { isOciInstance, nicIpv6Gate, withNicIpv6, NIC_IPV6_KEY } from './nic-ipv6';
 import { getSubnetBase, getSystemStaticIP } from './static-ips';
 import {
   caddyAppNICActivationScript,
   caddyAppNICIsActive,
   caddyAppNICReleaseScript,
+  connectionNICActivationScript,
   planCaddyAppNIC,
+  NO_DHCP_CLIENT_EXIT,
   stopConnectionDhcpClients,
   CADDY_APP_ACL,
   CADDY_APP_ACL_DESCRIPTION,
@@ -38,8 +41,11 @@ import {
   CONNECTION_DNS_OPTION,
   connectionDnsConfig,
   connectionDnsLine,
+  connectionRouteOption,
   connectionInterface,
   integrationAclName,
+  nativeConnectionNetworkScript,
+  NO_NETWORKD_EXIT,
 } from './connection-nic';
 import { stopContainerOrForce, stopTimeoutSec } from './snapshot';
 import { readFile } from 'fs/promises';
@@ -699,6 +705,57 @@ export function appIdentityDnsConfig(current: string | undefined, gateway: strin
   return next.join('\n');
 }
 
+/** A container of an app as its record (or manifest) names it, for its short names on the app's bridge. */
+export interface ShortNameContainer {
+  /** The manifest name: `main`, or the sidecar's name. */
+  name: string;
+  /** The Incus instance (`app-<id>-<name>`). */
+  containerName: string;
+  /** Manifest `aliases:`. */
+  aliases?: readonly string[];
+}
+
+const SHORT_NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/**
+ * The `cname=` lines that let an app's containers reach each other by their manifest names (`redis`, `db`, `main`) and
+ * aliases, inside the app only: they live in the app's own bridge's dnsmasq, which answers only its own containers
+ * (consumers of a connection and Caddy get no DNS server from it, `connectionDnsConfig`). A name and `<name>.youeye`
+ * each point at the container's DHCP name, so they follow its address. An app with one container gets none; `id`
+ * (id.youeye is YouEye ID), `localhost`, a box container's name (app-…, youeye-…) or a name given twice never.
+ */
+export function appShortNameLines(containers: readonly ShortNameContainer[]): string[] {
+  if (containers.length < 2) return [];
+  const full = new Set(containers.map((container) => container.containerName));
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const container of containers) {
+    if (!SHORT_NAME.test(container.containerName)) continue;
+    for (const short of [container.name, ...(container.aliases ?? [])]) {
+      if (!SHORT_NAME.test(short) || short === 'id' || short === 'localhost' || /^(app|youeye)-/.test(short)
+        || full.has(short) || seen.has(short)) continue;
+      seen.add(short);
+      lines.push(`cname=${short},${container.containerName}`, `cname=${short}.youeye,${container.containerName}.youeye`);
+    }
+  }
+  return lines;
+}
+
+/**
+ * An app bridge's raw.dnsmasq with its short names (`appShortNameLines`); null when they are already there. These own
+ * every `cname=` line of the bridge; every other line is kept as it is, in its order.
+ */
+export function appNameDnsConfig(current: string | undefined, containers: readonly ShortNameContainer[]): string | null {
+  if (!current || !current.split('\n').some((line) => line.startsWith('server='))) {
+    throw new AppNetworkStateError('App bridge has no DNS forwarding policy');
+  }
+  const lines = current.trimEnd().split('\n');
+  const wanted = appShortNameLines(containers);
+  const present = lines.filter((line) => line.startsWith('cname='));
+  if (present.length === wanted.length && present.every((line, index) => line === wanted[index])) return null;
+  return [...lines.filter((line) => !line.startsWith('cname=')), ...wanted].join('\n');
+}
+
 /**
  * This process's raw.dnsmasq writes, one at a time per bridge (each reads, changes, writes and reads back). One queue
  * per process, on `globalThis`: Next.js can load this module more than once (instrumentation and each route
@@ -756,12 +813,38 @@ async function updateAppBridgeDns(
   });
 }
 
-/** The ID host and Caddy's DNS rule (see `connectionDnsConfig`) on an app bridge that predates either. */
-async function reconcileAppBridgeDns(network: IncusNetwork, lease: AppNetworkLease): Promise<void> {
+/**
+ * The ID host, Caddy's DNS and route rules (see `connectionDnsConfig`) and the app's short names (`appShortNameLines`,
+ * from its record) on an app bridge that predates any of them.
+ */
+async function reconcileAppBridgeDns(
+  network: IncusNetwork,
+  lease: AppNetworkLease,
+  containers: readonly ShortNameContainer[],
+): Promise<void> {
   await updateAppBridgeDns(lease, (current) => {
     const identity = appIdentityDnsConfig(current, lease.gateway);
-    return connectionDnsConfig(identity ?? current, { add: [CADDY_CONTAINER] }) ?? identity;
+    const connection = connectionDnsConfig(identity ?? current, { add: [CADDY_CONTAINER] }, lease.gateway) ?? identity;
+    return appNameDnsConfig(connection ?? current, containers) ?? connection;
   }, 'App network DNS', network);
+}
+
+/**
+ * Write the app's short names on its bridge: `containers` (an update, before it starts the new release), else from its
+ * record (after an update, which may have rolled back). The health pass does the same for every app from its record.
+ * No active network: nothing to do. Returns true when the bridge changed.
+ */
+export async function writeAppShortNames(appId: string, containers?: readonly ShortNameContainer[]): Promise<boolean> {
+  const lease = await readRecordedAppNetworkLease(appId);
+  if (!lease || lease.state !== 'active') return false;
+  let wanted = containers;
+  if (!wanted) {
+    const { readInstallMetadata } = await import('../market/metadata');
+    wanted = (await readInstallMetadata(appId))?.containers;
+  }
+  if (!wanted?.length) return false;
+  const names = wanted;
+  return updateAppBridgeDns(lease, (current) => appNameDnsConfig(current, names), 'App short names');
 }
 
 /**
@@ -775,7 +858,7 @@ async function setConnectionDns(consumerContainer: string, targetAppId: string, 
   const change = withheld ? { add: [consumerContainer] } : { remove: [consumerContainer] };
   return updateAppBridgeDns(
     lease,
-    (current) => connectionDnsConfig(current, change),
+    (current) => connectionDnsConfig(current, change, lease.gateway),
     `${withheld ? 'Withhold' : 'Hand out'} DNS ${withheld ? 'from' : 'to'} ${consumerContainer}`,
   );
 }
@@ -807,6 +890,8 @@ export async function createAppNetwork(
     nat?: boolean; operationId?: string; requiredAddresses?: number; installationId?: string;
     /** A restore checked the install gate before it changed anything (`RestoreOptions.criticalIssuesChecked`). */
     criticalIssuesChecked?: boolean;
+    /** The app's containers, for their short names (`appShortNameLines`). */
+    containers?: readonly ShortNameContainer[];
   } = {},
 ): Promise<{ bridgeName: string; subnet: number; subnetCIDR: string }> {
   if (!options.criticalIssuesChecked) await assertNoCriticalIssues(`Install ${appId}`, appId, INSTALL_GATE_IGNORED_ISSUES);
@@ -854,10 +939,12 @@ export async function createAppNetwork(
   // app networks so per-app DNS policy and local rewrites are always applied.
   // Keep the app's OIDC issuer stable when IPAM reallocates its bridge. The
   // local dnsmasq answers this name before forwarding other names to Pi-hole.
-  // Caddy, on every app network, gets no DNS server from it (`connectionDnsConfig`).
+  // Caddy, on every app network, gets no DNS server and no default route from it (`connectionDnsConfig`).
   config['raw.dnsmasq'] = `server=${piholeIP}`;
   config['raw.dnsmasq'] += `\naddress=/id.youeye/${lease.gateway}\nlocal=/id.youeye/`;
-  config['raw.dnsmasq'] += `\n${connectionDnsLine(CADDY_CONTAINER)}\n${CONNECTION_DNS_OPTION}`;
+  config['raw.dnsmasq'] += `\n${connectionDnsLine(CADDY_CONTAINER)}\n${CONNECTION_DNS_OPTION}\n${connectionRouteOption(lease.gateway)}`;
+  // The app's containers reach each other by their manifest names (`redis`, `main`) and aliases.
+  for (const line of appShortNameLines(options.containers ?? [])) config['raw.dnsmasq'] += `\n${line}`;
 
   try {
     if (!(await bridgeExists(lease.bridgeName))) {
@@ -1329,11 +1416,14 @@ export async function addCaddyToAppNetwork(appId: string): Promise<void> {
 
 async function addCaddyToProvedAppNetwork(appId: string, bridgeName: string): Promise<void> {
   const res = await incusRequest<{
+    config?: Record<string, string>;
     devices: Record<string, Record<string, string>>;
   }>('GET', '/1.0/instances/youeye-caddy');
   const metadata = assertIncusSuccess(res, 'Read Caddy NICs');
   const devices = { ...metadata.devices };
-  const { deviceName, device: expected } = planCaddyAppNIC(appId, bridgeName, devices);
+  // Caddy is an OCI container: its app NICs carry ipv6.address=none once the gate allows it (nic-ipv6.ts).
+  const { deviceName, device: expected } = planCaddyAppNIC(appId, bridgeName, devices,
+    { gate: await nicIpv6Gate(), oci: isOciInstance(metadata) });
   const ifName = expected.name;
   await prepareCaddyAppAcl();
   // A NIC attached before the ingress ACL existed gets it here (live update).
@@ -1391,13 +1481,25 @@ async function readCaddyState(): Promise<CaddyInstanceState> {
  * to the app gets 502). Bring it up with a DHCP address now. A stopped Caddy
  * configures all its NICs when it starts, so there is nothing to do then.
  */
+/** How long Caddy's app NIC activation waits before its one retry. */
+const CADDY_NIC_RETRY_MS = 3_000;
+
 async function activateCaddyAppNIC(ifName: string, bridgeName: string): Promise<void> {
   const state = await readCaddyState();
   if (state.status !== 'Running' || caddyAppNICIsActive(state, ifName)) return;
   // The audit proves only that no action is needed; activation is a repair.
   if (readOnlyAudit.getStore()) throw new Error('Network audit requires a fresh admitted repair');
-  const activation = await execShell('youeye-caddy', caddyAppNICActivationScript(ifName), { timeout: 45_000 });
-  if (activation.exitCode !== 0 || !caddyAppNICIsActive(await readCaddyState(), ifName)) {
+  let activation = await execShell('youeye-caddy', caddyAppNICActivationScript(ifName), { timeout: 45_000 });
+  let active = activation.exitCode === 0 && caddyAppNICIsActive(await readCaddyState(), ifName);
+  if (!active && [0, 6, 7].includes(activation.exitCode)) {
+    // No lease (6), or none on the interface after it (7, or Incus does not show it yet): once more, with a fresh
+    // udhcpc, before the install fails. An install failed once this way and the same install right after worked.
+    console.warn(`[app-network] Caddy NIC ${ifName} on ${bridgeName} got no address (exit ${activation.exitCode}); trying again in ${CADDY_NIC_RETRY_MS / 1000} s`);
+    await new Promise((resolve) => setTimeout(resolve, CADDY_NIC_RETRY_MS));
+    activation = await execShell('youeye-caddy', caddyAppNICActivationScript(ifName), { timeout: 45_000 });
+    active = activation.exitCode === 0 && caddyAppNICIsActive(await readCaddyState(), ifName);
+  }
+  if (!active) {
     throw new AppNetworkStateError(
       `Caddy NIC ${ifName} on ${bridgeName} did not come up with an address (exit ${activation.exitCode})`,
     );
@@ -1942,9 +2044,10 @@ async function applyEgressAclToProvedBridge(
   bridgeName: string,
 ): Promise<void> {
   const name = await prepareAppEgressAcl(appId, opts);
+  const ipv6Gate = await nicIpv6Gate();
 
   for (const cn of containerNames) {
-    const res = await incusRequest<{ devices: Record<string, Record<string, string>> }>('GET', `/1.0/instances/${cn}`);
+    const res = await incusRequest<{ config?: Record<string, string>; devices: Record<string, Record<string, string>> }>('GET', `/1.0/instances/${cn}`);
     const metadata = assertIncusSuccess(res, `Read primary NIC for ${cn}`);
     const devices = { ...metadata.devices };
     if (devices.eth0) {
@@ -1953,23 +2056,37 @@ async function applyEgressAclToProvedBridge(
           `Container ${cn} primary NIC is on ${devices.eth0.network ?? 'no network'}, expected ${bridgeName}`,
         );
       }
-      devices.eth0 = {
+      // An OCI container's NICs on the box's bridges carry ipv6.address=none once the gate allows it: eth0 and its
+      // connection NICs (`net-<peer>`, on another app's bridge), in the same write (nic-ipv6.ts).
+      const oci = isOciInstance(metadata);
+      devices.eth0 = withNicIpv6({
         ...devices.eth0,
         'security.acls': name,
         'security.acls.default.egress.action': 'allow',
         'security.acls.default.ingress.action': 'allow',
         'security.mac_filtering': 'true',
         'security.ipv4_filtering': 'true',
-      };
-      if (sameIncusFields(metadata.devices.eth0, devices.eth0)) continue;
+      }, metadata.devices.eth0, ipv6Gate, oci);
+      const connectionNICs = Object.keys(devices).filter(key => key.startsWith('net-') && devices[key]?.type === 'nic');
+      for (const key of connectionNICs) devices[key] = withNicIpv6(devices[key], devices[key], ipv6Gate, oci);
+      const changed = ['eth0', ...connectionNICs].filter(key => !sameIncusFields(metadata.devices[key], devices[key]));
+      if (changed.length === 0) continue;
       const patched = await incusRequest('PATCH', `/1.0/instances/${cn}`, { devices });
       await waitForIncusOperation(patched, `Apply primary app NIC policy to ${cn}`);
       const readBack = await incusRequest<{ devices: Record<string, Record<string, string>> }>('GET', `/1.0/instances/${cn}`);
-      const eth0 = assertIncusSuccess(readBack, `Read back primary NIC policy on ${cn}`).devices?.eth0;
+      const observed = assertIncusSuccess(readBack, `Read back primary NIC policy on ${cn}`).devices;
       for (const [key, value] of Object.entries(devices.eth0)) {
-        if (eth0?.[key] !== value) {
+        if (observed?.eth0?.[key] !== value) {
           throw new AppNetworkStateError(`Primary NIC policy did not read back on ${cn}: ${key}`);
         }
+      }
+      for (const key of connectionNICs) {
+        if (devices[key][NIC_IPV6_KEY] && observed?.[key]?.[NIC_IPV6_KEY] !== devices[key][NIC_IPV6_KEY]) {
+          throw new AppNetworkStateError(`Connection NIC ${key} did not read back on ${cn}: ${NIC_IPV6_KEY}`);
+        }
+      }
+      if (changed.some(key => !metadata.devices[key]?.[NIC_IPV6_KEY] && devices[key][NIC_IPV6_KEY])) {
+        console.log(`[app-network] ${cn}: no DHCPv6 on ${changed.join(', ')} (ipv6.address=none)`);
       }
     } else {
       throw new AppNetworkStateError(`Container ${cn} has no primary eth0 NIC for isolation policy`);
@@ -2110,12 +2227,17 @@ export async function refreshBridgeAccess(
   targetContainerName: string,
 ): Promise<{ aclChanged: boolean; dnsRuleAdded: boolean }> {
   const name = integrationAclName(containerName, targetAppId);
-  const instance = await incusRequest<{ expanded_devices?: Record<string, Record<string, string>> }>(
-    'GET', `/1.0/instances/${containerName}`);
+  const instance = await incusRequest<{
+    status?: string;
+    config?: Record<string, string>;
+    expanded_devices?: Record<string, Record<string, string>>;
+  }>('GET', `/1.0/instances/${containerName}`);
   if (instance.type === 'error') return { aclChanged: false, dnsRuleAdded: false };
-  if (instance.metadata?.expanded_devices?.[`net-${targetAppId}`]?.['security.acls'] !== name) {
+  const nic = instance.metadata?.expanded_devices?.[`net-${targetAppId}`];
+  if (nic?.['security.acls'] !== name) {
     return { aclChanged: false, dnsRuleAdded: false };
   }
+  await refreshNativeConnectionNIC(containerName, instance.metadata, nic.name ?? connectionInterface(targetAppId));
   const aclChanged = await refreshIntegrationAcl(containerName, targetAppId, targetContainerName);
   // Connections made before 0.6.21 get their DNS rule here, on the first pass after the update; the consumer's next
   // start then lists only its own network's DNS server. A rule only ever withholds DNS from a container that is not
@@ -2123,6 +2245,45 @@ export async function refreshBridgeAccess(
   // `dnsRuleAdded`: the running consumer started without the rule, so it may list the target's DNS server first
   // until it restarts (the caller restarts it once).
   return { aclChanged, dnsRuleAdded: await setConnectionDns(containerName, targetAppId, true) };
+}
+
+/** The native app containers (name and Incus uuid) whose connection file this process has checked. */
+function nativeConnectionFilesChecked(): Set<string> {
+  const key = Symbol.for('youeye.app-network.native-connection-files');
+  const holder = globalThis as typeof globalThis & { [key: symbol]: Set<string> | undefined };
+  return holder[key] ??= new Set();
+}
+
+/**
+ * A running native app with a connection NIC: its networkd connection file is checked once per process and container
+ * (written when missing: native apps installed before 0.6.24 have none), and a connection NIC without an address is
+ * configured again (after a restart before the file was there). One state read per pass, no exec once it is in order.
+ * Never throws: the next pass tries again.
+ */
+async function refreshNativeConnectionNIC(
+  containerName: string,
+  metadata: { status?: string; config?: Record<string, string> } | undefined,
+  ifName: string,
+): Promise<void> {
+  if (!metadata || isOciInstance(metadata) || metadata.status !== 'Running') return;
+  if (readOnlyAudit.getStore()) return;
+  try {
+    const checked = nativeConnectionFilesChecked();
+    const key = `${containerName}:${metadata.config?.['volatile.uuid'] ?? ''}`;
+    const state = await incusRequest<CaddyInstanceState>('GET', `/1.0/instances/${encodeURIComponent(containerName)}/state`);
+    const hasAddress = state.type !== 'error' && caddyAppNICIsActive(state.metadata, ifName);
+    if (checked.has(key) && hasAddress) return;
+    const result = await execShell(containerName, nativeConnectionNetworkScript(hasAddress ? undefined : ifName), { timeout: 30_000 });
+    if (result.exitCode !== 0) {
+      console.warn(`[app-network] ${containerName}: the connection network file could not be set up (exit ${result.exitCode})`);
+      return;
+    }
+    checked.add(key);
+    if (/written/.test(result.stdout ?? '')) console.log(`[app-network] ${containerName}: connection network file written`);
+    if (!hasAddress) console.log(`[app-network] ${containerName}: ${ifName} had no address; networkd configures it again`);
+  } catch (error) {
+    console.warn(`[app-network] ${containerName}: checking its connection NIC failed: ${describeErrorChainForLog(error)}`);
+  }
 }
 
 async function refreshIntegrationAcl(
@@ -2156,12 +2317,19 @@ async function refreshIntegrationAcl(
  * the target's network hands out no DNS server to the consumer (`connectionDnsConfig`), so the consumer
  * keeps resolving its own names (sidecars, id.youeye) through its own network after every restart. A stopped
  * container gets the NIC in its config only; Incus brings it up at the container's start.
+ *
+ * Returns how the NIC stands: `active` (it holds its address now), `stopped` (the consumer is stopped: it comes up at
+ * its start) or `needs-restart` (a running OCI consumer whose image has no DHCP client: the NIC, its ACL and its DNS
+ * rule are kept, and the caller restarts the consumer once, `activateBridgeLocked`). Any other failure revokes the
+ * NIC and throws.
  */
+export type ConnectionGrant = 'active' | 'stopped' | 'needs-restart';
+
 export async function grantBridgeAccess(
   containerName: string,
   targetAppId: string,
   targetContainerName: string,
-): Promise<void> {
+): Promise<ConnectionGrant> {
   const targetBridge = await getAppBridgeName(targetAppId);
   if (!targetBridge) {
     throw new AppNetworkStateError(`No bridge found for target ${targetAppId}`);
@@ -2193,6 +2361,7 @@ export async function grantBridgeAccess(
   // Before the NIC exists, so no DHCP request of the consumer on the target's network ever gets its DNS server.
   await setConnectionDns(containerName, targetAppId, true);
   const res = await incusRequest<{
+    config?: Record<string, string>;
     devices: Record<string, Record<string, string>>;
   }>('GET', `/1.0/instances/${containerName}`);
   const metadata = assertIncusSuccess(res, `Read integration source ${containerName}`);
@@ -2209,7 +2378,9 @@ export async function grantBridgeAccess(
     'security.ipv4_filtering': 'true',
   };
   if (!devices[deviceName]) {
-    devices[deviceName] = expectedDevice;
+    // No DHCPv6 on the new NIC of an OCI consumer once the gate allows it; one written before gets it from the
+    // reconcile pass (applyEgressAclToProvedBridge).
+    devices[deviceName] = withNicIpv6(expectedDevice, undefined, await nicIpv6Gate(), isOciInstance(metadata));
     const patched = await incusRequest('PATCH', `/1.0/instances/${containerName}`, { devices });
     await waitForIncusOperation(patched, `Grant ${containerName} access to ${targetBridge}`);
   }
@@ -2224,37 +2395,108 @@ export async function grantBridgeAccess(
   // runs in it (an exec there fails: "Instance is not running"). Its connect file waits for that start.
   if (await instanceStopped(containerName)) {
     console.log(`[app-network] ${containerName} is stopped: ${deviceName} comes up when it starts`);
-    return;
+    return 'stopped';
   }
 
   try {
     await new Promise((resolve) => setTimeout(resolve, 1500));
-    // Incus brings up only the NICs present at start in an OCI container, so a hot-plugged one needs a DHCP
-    // client: busybox udhcpc with an address-only hook (as for Caddy's app NICs), else dhclient.
-    const activation = await execShell(
-      containerName,
-      `if command -v udhcpc >/dev/null 2>&1; then\n${caddyAppNICActivationScript(ifName)}\n` +
-      `else ip link set ${ifName} up && dhclient ${ifName}; fi`,
-      { timeout: 30_000 },
-    );
-    if (activation.exitCode !== 0) throw new Error('DHCP activation failed');
+    if (!isOciInstance(metadata)) {
+      // A native app: systemd-networkd brings the NIC up (and again at every start) from the connection file.
+      await activateNativeConnectionNIC(containerName, ifName);
+    } else if (await nicHasAddress(containerName, ifName)) {
+      // Already up: the NIC is shared with an active connection the other way (both ways on one peer network), or
+      // came up at a start. Nothing to run, and an image without a DHCP client needs no restart for it.
+      console.log(`[app-network] ${containerName}: ${deviceName} already has its address`);
+    } else {
+      // Incus brings up only the NICs present at start in an OCI container, so a hot-plugged one needs a DHCP
+      // client: busybox udhcpc with an address-only hook (as for Caddy's app NICs), else dhclient.
+      const activation = await execShell(containerName, connectionNICActivationScript(ifName), { timeout: 30_000 });
+      if (activation.exitCode === NO_DHCP_CLIENT_EXIT || activation.exitCode === 127) {
+        // No DHCP client in the image (or no shell): Incus's own client brings the NIC up at the consumer's next start,
+        // as for a stopped consumer. The NIC, its ACL and its DNS rule stay; the caller restarts the consumer once.
+        console.log(`[app-network] ${containerName} has no DHCP client: ${deviceName} comes up when it restarts`);
+        return 'needs-restart';
+      }
+      if (activation.exitCode !== 0) throw new Error(`DHCP activation failed (exit ${activation.exitCode})`);
+    }
     // No DNS for the peer network: its dnsmasq hands this consumer no server, and connections use
     // addresses. The consumer resolves only through its own network, so its sidecars and id.youeye stay its own.
-    // The dhclient path may set a default route through the peer; the udhcpc hook never does.
+    // The udhcpc hook and networkd's file take no route; dhclient takes the peer network's option 121 routes, so no
+    // default either (`connectionRouteOption`). The repair covers a network that had no such line yet.
     await (async () => {
       const { defaultRouteGuard } = await import('./default-route-watch');
       await (await defaultRouteGuard()).repairNow(containerName, 'connection activated');
     })().catch(() => undefined);
+    return 'active';
   } catch (error) {
     // Stopped while the NIC was brought up: it comes up at the next start, as above.
     if (await instanceStopped(containerName)) {
       console.warn(`[app-network] ${containerName} stopped while ${deviceName} was activated: it comes up when it starts`);
-      return;
+      return 'stopped';
     }
     console.error(`[app-network] Activating ${deviceName} on ${containerName} failed: ${error instanceof Error ? error.message : String(error)}`);
     await revokeBridgeAccess(containerName, targetAppId).catch(() => undefined);
     throw new Error(`Failed to activate scoped integration NIC ${deviceName}`);
   }
+}
+
+/**
+ * Wait until `containerName`'s connection NIC to `targetAppId` holds its IPv4 address (after the restart a
+ * `needs-restart` grant asked for). False when it has none after `timeoutMs`.
+ */
+export function waitForConnectionAddress(containerName: string, targetAppId: string, timeoutMs: number): Promise<boolean> {
+  return waitForNICAddress(containerName, connectionInterface(targetAppId), timeoutMs);
+}
+
+/** How long a native app's networkd may take to give a connection NIC its address. */
+const NATIVE_NIC_ADDRESS_WAIT_MS = 30_000;
+
+/**
+ * Bring up a connection NIC in a running native app: the networkd file (`nativeConnectionNetworkScript`), then wait
+ * for the address. A container where networkd does not run (none known; a native image is Debian with networkd) gets
+ * the OCI path's DHCP client, as before 0.6.24. Throws when the NIC gets no address.
+ */
+async function activateNativeConnectionNIC(containerName: string, ifName: string): Promise<void> {
+  const configured = await execShell(containerName, nativeConnectionNetworkScript(ifName), { timeout: 30_000 });
+  if (configured.exitCode === NO_NETWORKD_EXIT) {
+    const activation = await execShell(containerName, connectionNICActivationScript(ifName), { timeout: 30_000 });
+    if (activation.exitCode !== 0) throw new Error(`DHCP activation failed (exit ${activation.exitCode})`);
+    return;
+  }
+  if (configured.exitCode !== 0) throw new Error(`networkd configuration failed (exit ${configured.exitCode})`);
+  if (!(await waitForNICAddress(containerName, ifName, NATIVE_NIC_ADDRESS_WAIT_MS))) {
+    throw new Error(`${ifName} got no address within ${NATIVE_NIC_ADDRESS_WAIT_MS / 1000} s`);
+  }
+}
+
+/**
+ * Wait until the instance's interface `ifName` is up with an IPv4 address (`GET /1.0/instances/<name>/state`, as for
+ * Caddy's app NICs), polling every `pollMs`. False when it has none after `timeoutMs`, or the instance stopped.
+ */
+export async function waitForNICAddress(
+  containerName: string,
+  ifName: string,
+  timeoutMs: number,
+  pollMs = 1_000,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const state = await incusRequest<CaddyInstanceState>('GET', `/1.0/instances/${encodeURIComponent(containerName)}/state`)
+      .catch(() => null);
+    if (state && state.type !== 'error') {
+      if (caddyAppNICIsActive(state.metadata, ifName)) return true;
+      if (state.metadata?.status === 'Stopped') return false;
+    }
+    if (Date.now() + pollMs > deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+}
+
+/** Whether `containerName`'s interface `ifName` is up with an IPv4 address now (false when Incus could not say). */
+async function nicHasAddress(containerName: string, ifName: string): Promise<boolean> {
+  const state = await incusRequest<CaddyInstanceState>('GET', `/1.0/instances/${encodeURIComponent(containerName)}/state`)
+    .catch(() => null);
+  return !!state && state.type !== 'error' && caddyAppNICIsActive(state.metadata, ifName);
 }
 
 /** Whether Incus says the instance is stopped now (false while it runs, or when Incus could not say). */
@@ -2351,6 +2593,8 @@ export async function buildAppNIC(appId: string): Promise<Record<string, Record<
 export interface AppNetworkReconcileResult {
   repaired: string[];
   unresolved: string[];
+  /** Apps whose lock was held (an install, an update, a System update until it commits): not repaired this pass. */
+  skipped?: string[];
   observedNetworks?: AppNetworkSummary[];
 }
 
@@ -2467,12 +2711,15 @@ const APP_NETWORK_REOBSERVE_MS = 3_000;
 export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult> {
   const repaired: string[] = [];
   const unresolved: string[] = [];
+  const skipped: string[] = [];
   let observation: AppNetworkObservation;
   let activeInstalls: Set<string>;
+  let interruptedCleanupPending: (appId: string) => boolean;
 
   try {
-    const { getAllActiveInstalls } = await import('../market/install-tracker');
-    activeInstalls = new Set(getAllActiveInstalls().map((operation) => operation.appId));
+    const tracker = await import('../market/install-tracker');
+    activeInstalls = new Set(tracker.getAllActiveInstalls().map((operation) => operation.appId));
+    interruptedCleanupPending = tracker.isInterruptedInstallCleanupPending;
     try {
       observation = await observeAppNetworkState();
     } catch {
@@ -2592,8 +2839,16 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
               // A live installer owns this transitional lease.
               return;
             }
+            // An install a Control Panel restart cut is its own cleanup's (market/reconciler.ts
+            // cleanupInterruptedInstall), as in the app pass: it waits out a create that still runs in Incus before it
+            // removes anything. Removing the network and the record here first would come back clean while that
+            // create runs on, and lift the install's block before the instance lands with the old installation's tags.
+            // Read now, under the locks: the cleanup's end (or a forced removal) clears it. An installed app's network
+            // is never held up by it (only the transitional leases and an installing record below).
+            const leftToInterruptedCleanup = () => interruptedCleanupPending(originalLease.appId);
 
             if (originalLease.state === 'reserved' || originalLease.state === 'cleanup_pending') {
+              if (leftToInterruptedCleanup()) return;
               if (originalLease.state === 'reserved') {
                 await mutateIpamState({ config: observation.config, allowInitialize: false }, (state) =>
                   transitionLease(state, originalLease.appId, 'cleanup_pending', {
@@ -2658,6 +2913,7 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
               );
             }
             if (metadata.lifecycleState === 'installing' && !activeInstalls.has(originalLease.appId)) {
+              if (leftToInterruptedCleanup()) return;
               await mutateIpamState({ config: observation.config, allowInitialize: false }, (state) =>
                 transitionLease(state, originalLease.appId, 'cleanup_pending', {
                   operationId: originalLease.operationId,
@@ -2737,14 +2993,17 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
       // An unfinished receipt is never grounds for automatic network repair.
       if (error instanceof AppLifecycleAdmissionError
         || error instanceof AppNetworkOperationConflictError
-        || (error instanceof Error && error.message.includes('executor lock is busy'))) continue;
+        || (error instanceof Error && error.message.includes('executor lock is busy'))) {
+        skipped.push(originalLease.appId);
+        continue;
+      }
       unresolved.push(`app-network:${originalLease.appId}:${safeNetworkFailure(error)}`);
     }
   }
 
   // Only a wholly unchanged pass can lend its observation to the outer scan.
   // Repair, cleanup or an admission/ownership race invalidates that shortcut.
-  return { repaired, unresolved, observedNetworks: unchangedApps === initialLeaseCount
+  return { repaired, unresolved, skipped, observedNetworks: unchangedApps === initialLeaseCount
     ? summarizeAppNetworks(observation.state.leases) : undefined };
 }
 
@@ -2758,7 +3017,7 @@ async function reconcileActiveAppNetwork(
     .filter((name): name is string => Boolean(name));
   if (containerNames.length === 0) throw new AppNetworkStateError(`Active lease ${lease.appId} has no recorded containers`);
   const options = appEgressOptionsOf(metadata);
-  await reconcileAppBridgeDns(network, lease);
+  await reconcileAppBridgeDns(network, lease, metadata.containers ?? []);
   // The bridge's NAT follows the record's internet and home network choices (an app installed before they were
   // recorded keeps the NAT it has).
   await reconcileAppBridgeNat(network, lease, appNatWanted(metadata));

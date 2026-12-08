@@ -8,12 +8,13 @@ import {
 } from '@/lib/incus/snapshot';
 import { containerTargets, orderContainers, type ContainerTarget } from '@/lib/apps/container-order';
 import { ownDatabaseEngine, readinessCheck } from '@/lib/apps/container-readiness';
-import { getConfig, setConfig } from '@/lib/caddy/client';
+import { addRoute, getConfig, getRoutes, removeRoute, setConfig } from '@/lib/caddy/client';
 import { routeServers } from '@/lib/caddy/servers';
 import { withCaddyMutation } from '@/lib/caddy/serial';
 import { readInstallMetadata, saveInstallMetadata, listInstalledApps } from './metadata';
 import { removeGeneratedSecrets } from './manifest-secrets';
 import { removeSetInputs } from './app-inputs';
+import type { SsoBackchannelBefore } from './update-sso';
 import { appServiceCredentials } from '../apps/service-credential-store';
 import { getAdmissionSnapshot } from '../admission/store';
 import { identityRows, identitySql } from '../identity/store';
@@ -39,7 +40,7 @@ import {
 import { updateResourceKey, type AppUpdateRecord, type UpdateResource, type UpdateCheckpoint } from './update-journal';
 import type { AppUpdateProvider } from './update-transaction';
 import { AppUpdateWorkspace, updateDigest } from './update-workspace';
-import { waitForAppHealth, waitForPostgresHealth } from './health';
+import { waitForAppHealth, waitForCommandHealth, waitForPostgresHealth } from './health';
 import {
   createAppUpdatePostgresProvider, incusAppUpdatePostgresIO,
   type AppUpdatePostgresFence, type AppUpdatePostgresCheckpoint, type AppUpdatePostgresScope,
@@ -70,20 +71,11 @@ type RecoveryPlan = {
   volumeDescriptions: Array<{ pool: string; name: string; description: string }>;
   /** The update moves the app's own PostgreSQL to the target's engine image (`database.engine_upgrade`). */
   databaseMove?: DatabaseMovePlan;
+  /** The app's YouEye ID client and its back-channel logout URI before the update (null: no client); absent in
+   *  plans written before the update could set it (update-sso.ts). */
+  ssoBackchannel?: SsoBackchannelBefore | null;
 };
 function code(code: string, message: string): never { throw new AppUpdatePreflightError(code, message); }
-/**
- * The default route back on eth0 after the operation's own start, before any health wait
- * (`@/lib/incus/default-route-repair`, shared with the install). Best effort, as there.
- */
-async function repairDefaultRoute(name: string, reason: string): Promise<void> {
-  try {
-    const { repairDefaultRouteAfterStart } = await import('@/lib/incus/default-route-repair');
-    await repairDefaultRouteAfterStart(name, reason);
-  } catch (error) {
-    console.warn(`[app-update] default route check of ${name} failed: ${error instanceof Error ? error.message : String(error)}`);
-  }
-}
 /** The empty tmpfs YouEye puts at an image `VOLUME` above a data mount (`@/lib/incus/oci-image-volumes`): no data. */
 function isImageVolumeTmpfs(name: string, device: Record<string, string>): boolean {
   return name.startsWith('image-volume-') && device.type === 'disk' && device.source === 'tmpfs:' && !device.pool;
@@ -937,6 +929,10 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       }
     }
   }
+  /** Raise the app's maintenance fence again, now over the web address the current step writes (`add-route-`). */
+  async fenceIngress(record: AppUpdateRecord): Promise<void> {
+    await this.ingress(record, true);
+  }
   private async ingressOnce(record: AppUpdateRecord, blocked: boolean) {
     const plan = this.load(record);
     const config = await getConfig();
@@ -947,7 +943,12 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       if (blocked) {
         // Preserve every existing route and current auth/grants; insert only this app's deny.
         // The app's routes are the ones that proxy to a container its install record names.
-        const hosts = new Set<string>([`${plan.metadata.subdomain}.${plan.metadata.domain}`]);
+        // Its own host and its other web addresses (`routes:`, app-routes.ts), by their exact hosts.
+        // A web address this update writes is behind the fence from before it is written (its step's intent).
+        const routeNames = [...(plan.metadata.routes ?? []).map(route => route.name),
+          ...(record.steps ?? []).filter(s => s.id?.startsWith('add-route-')).map(s => s.id.slice('add-route-'.length))];
+        const hosts = new Set<string>([`${plan.metadata.subdomain}.${plan.metadata.domain}`,
+          ...routeNames.map(name => `${plan.metadata.subdomain}-${name}.${plan.metadata.domain}`)]);
         const upstreams = new Set(plan.metadata.containers.flatMap(c => [c.containerName, `${c.containerName}.${CONTAINER_DOMAIN}`]));
         for (const route of server.routes) {
           const ownRoute = (route.handle ?? []).some((handler: { handler?: string; upstreams?: Array<{ dial?: string }> }) =>
@@ -1015,10 +1016,10 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
   /** Start one container. A database or cache must accept work before the next container starts. */
   async startRuntime(record: AppUpdateRecord, name: string, manifest?: AppManifest): Promise<void> {
     const plan = this.load(record);
-    if (await containerState(name) !== 'Running') await startContainer(name);
+    // The start repairs the default route before anything waits on the container (`@/lib/incus/snapshot`).
+    if (await containerState(name) !== 'Running') await startContainer(name, { reason: 'app update start' });
     await waitForRunning(name);
     await waitForContainerExec(name);
-    await repairDefaultRoute(name, 'app update start');
     const role = containerTargets(plan.metadata.containers).find(c => c.name === name)?.role;
     if (role === 'database' || role === 'cache') await this.waitReady(plan, name, manifest ?? plan.manifest);
   }
@@ -1033,6 +1034,8 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       if (!await waitForPostgresHealth(name, check.user, check.timeoutMs)) throw new Error(`${name} did not accept database connections`);
     } else if (check?.type === 'http') {
       if (!await waitForAppHealth(name, check.port, check.path, check.timeoutMs)) throw new Error(`${name} did not pass its health check`);
+    } else if (check?.type === 'command') {
+      if (!await waitForCommandHealth(name, check.command, check.timeoutMs)) throw new Error(`${name} did not pass its health command`);
     }
   }
   async quiesce(record: AppUpdateRecord): Promise<void> {
@@ -1087,6 +1090,11 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       }
       await this.stopForRecovery(record, plan, name);
       if (await containerState(name) !== 'Stopped') throw new Error('Recovery writer fence did not verify');
+    }
+    // A job the update started and a Control Panel restart cut is a writer too: its container goes (app-jobs.ts).
+    if (record.steps.some(s => s.id.startsWith('job-')) && plan.metadata.installationId) {
+      const { deleteLeftoverJobs } = await import('./app-jobs');
+      await deleteLeftoverJobs({ appId: record.appId, installationId: plan.metadata.installationId });
     }
     const pg = await this.postgres(record);
     const fence = this.optionalFence(record);
@@ -1186,6 +1194,17 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     if (removedInputs.length) {
       console.log(`[app-update] ${record.appId} ${record.id}: removed the values given with this update: ${removedInputs.join(', ')}`);
     }
+    // The client's back-channel logout URI, when this update set it (update-sso.ts). Best effort, like the security
+    // check below: an unreadable identity database must not keep the app fenced. A URI left on the new release's path
+    // only makes the next sign-out's delivery to this app fail and be dropped.
+    const { restoreBackchannelLogout } = await import('./update-sso');
+    try {
+      if (await restoreBackchannelLogout(record, plan.ssoBackchannel)) {
+        console.log(`[app-update] ${record.appId} ${record.id}: restored the YouEye ID back-channel logout address`);
+      }
+    } catch (error) {
+      console.warn(`[app-update] ${record.appId} ${record.id}: could not restore the YouEye ID back-channel logout address: ${describeErrorChainForLog(error)}`);
+    }
     const securityChanged = await this.securityChanges(record);
     if (securityChanged.length) {
       console.warn(`[app-update] ${record.appId} ${record.id}: ${securityChanged.join(', ')} changed during the update; `
@@ -1193,6 +1212,7 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     }
     await this.ingress(record, true);
     await this.bootFence(record, true);
+    await this.removeAddedRoutes(record, plan);
     const mutated = this.mutated(record);
     // Nothing was changed before the apply phase: what still runs keeps running, and verifyRestored starts the rest.
     if (mutated) {
@@ -1293,7 +1313,8 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       const restored = { ...current };
       const keys = ['installedVersion', 'catalogKey', 'itemKind', 'sourceId', 'sourceName', 'sourceRepoUrl',
         'manifestSource', 'manifestPath', 'manifestRepo', 'manifestBranch', 'manifestDigest',
-        'nativeArtifacts', 'containers', 'credentials', 'lan', 'usbDevices', 'gpu', 'execSidecars', 'ports'] as const;
+        'nativeArtifacts', 'containers', 'credentials', 'lan', 'usbDevices', 'gpu', 'execSidecars', 'ports',
+        'jobContainers', 'jobImages', 'routes'] as const;
       for (const key of keys) {
         if (Object.hasOwn(plan.metadata, key)) Object.assign(restored, { [key]: plan.metadata[key] });
         else delete restored[key];
@@ -1318,10 +1339,9 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       const current = await read<Instance>(`/1.0/instances/${e(name)}`);
       if (current.config['volatile.base_image'] !== original.config['volatile.base_image']) throw new Error('Restored runtime differs from checkpoint');
       if (record.originalRunning[name]) {
-        if (await containerState(name) !== 'Running') await startContainer(name);
+        if (await containerState(name) !== 'Running') await startContainer(name, { reason: 'app rollback start' });
         await waitForRunning(name);
         await waitForContainerExec(name);
-        await repairDefaultRoute(name, 'app rollback start');
         await this.waitReady(plan, name, plan.manifest);
       } else if (await containerState(name) !== 'Stopped') throw new Error('Original stopped state was not restored');
     }
@@ -1370,8 +1390,55 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
         console.warn(`[app-exec] ${record.appId}: its Docker API stand-in could not follow the update yet:`, error);
       });
     }
+    if (!record.commit) await this.restoreDroppedRoutes(record, plan);
     await this.bootFence(record, false);
     await this.ingress(record, false);
+  }
+  /**
+   * A rollback takes back the web addresses the update wrote (`add-route-` steps): their routes go, and so does the
+   * app's hold on an address its restored release never had. The fence (raised before) still covers them.
+   */
+  private async removeAddedRoutes(record: AppUpdateRecord, plan: RecoveryPlan): Promise<void> {
+    if (!record.steps.some(s => s.id?.startsWith('add-route-'))) return;
+    const { ADD_ROUTE_STEP, routeHost, routeStepNames, removeHostRoutes } = await import('./app-routes');
+    const { subdomain, domain } = plan.metadata;
+    const names = routeStepNames(record.steps, ADD_ROUTE_STEP);
+    if (!names.length || !subdomain || !domain) return;
+    const hosts = names.map(name => routeHost(subdomain, name, domain));
+    await withCaddyMutation(() => removeHostRoutes(hosts, { getRoutes, removeRoute }));
+    const kept = new Set((plan.metadata.routes ?? []).map(route => route.name));
+    const { forgetAppAdmissionRoutes } = await import('@/lib/admission/store');
+    await forgetAppAdmissionRoutes(record.appId, names.filter(name => !kept.has(name)).map(name => routeHost(subdomain, name, domain)));
+  }
+  /**
+   * After a rollback, the restored release's web addresses that the update removed or rewrote are written again,
+   * before the fence lifts (the containers run again, so their addresses are known). One that cannot be written yet
+   * is logged: the reconciler writes every missing route of the record.
+   */
+  private async restoreDroppedRoutes(record: AppUpdateRecord, plan: RecoveryPlan): Promise<void> {
+    if (!plan.metadata.routes?.length || !record.steps.some(s => /^(add|remove)-route-/.test(s.id))) return;
+    const { ADD_ROUTE_STEP, REMOVE_ROUTE_STEP, routeHost, routeStepNames, writeAppRoute } = await import('./app-routes');
+    const { subdomain, domain } = plan.metadata;
+    const touched = new Set([...routeStepNames(record.steps, REMOVE_ROUTE_STEP), ...routeStepNames(record.steps, ADD_ROUTE_STEP)]);
+    const routes = (plan.metadata.routes ?? []).filter(route => touched.has(route.name));
+    if (!routes.length || !subdomain || !domain) return;
+    try {
+      const { admissionForwardAuth } = await import('@/lib/admission/lifecycle');
+      const { ensureAppAdmission } = await import('@/lib/admission/store');
+      const { appContainerAddress } = await import('@/lib/incus/app-network');
+      const forwardAuth = await admissionForwardAuth();
+      const present = new Set((await getRoutes()).map(route => route.hostname));
+      for (const route of routes) {
+        const host = routeHost(subdomain, route.name, domain);
+        if (present.has(host)) continue;
+        await ensureAppAdmission({ appId: record.appId, routes: [{ host }], installed: true });
+        await withCaddyMutation(() => writeAppRoute({ appId: record.appId, host, route,
+          usePerAppBridge: plan.metadata.usePerAppBridge === true, forwardAuth }, { addRoute, address: appContainerAddress }));
+      }
+    } catch (error) {
+      console.warn(`[app-update] ${record.appId} ${record.id}: a web address of the restored release could not be written `
+        + 'yet; the app reconciler writes it:', error);
+    }
   }
   async cleanup(record: AppUpdateRecord): Promise<void> {
     if (this.noProviderEffects(record)) {
@@ -1559,9 +1626,10 @@ export async function prepareIncusAppUpdate(metadata: InstallMetadata, target: A
   if (!installed) throw new Error('Installed app disappeared during preflight');
   const plan: RecoveryPlan = { metadata, installed: stateOf(installed), manifest: old, inventory, instances,
     postgres, securityParts: await securityParts(metadata), databaseMove,
+    ssoBackchannel: await import('./update-sso').then(({ ssoBackchannelBefore }) => ssoBackchannelBefore(metadata)),
     capacity: { pools: observations.pools.map(p => ({ name: p.name, requiredBytes: p.checkpointBytes + p.cleanupReserveBytes })), stateBytes },
     volumeDescriptions };
-  return { inventory, old, provider: new IncusAppUpdateProvider(plan), databaseMove,
+  return { inventory, old, provider: new IncusAppUpdateProvider(plan), databaseMove, ssoBackchannel: plan.ssoBackchannel ?? null,
     sourceArtifacts: [
       ...(metadata.nativeArtifacts?.map(a => a.sha256) ?? []),
       ...instances.flatMap(c => /@sha256:([a-f0-9]{64})/.exec(c.config['image.id'] ?? '')?.[1] ?? []),

@@ -48,8 +48,9 @@ var marketListCmd = &cobra.Command{
 }
 
 var (
-	marketAddTrusted bool
-	marketAddName    string
+	marketAddTrusted     bool
+	marketAddName        string
+	marketAddHomeNetwork bool
 )
 
 var marketAddCmd = &cobra.Command{
@@ -67,7 +68,7 @@ is not a market adds nothing.
 		if err := requireCP(); err != nil {
 			return err
 		}
-		data, err := controlClient.Post("/api/market/source", marketAddRequest(args[0], marketAddName))
+		data, err := controlClient.Post("/api/market/source", marketAddRequest(args[0], marketAddName, marketAddHomeNetwork))
 		if err != nil {
 			return cpPlainError(err)
 		}
@@ -92,11 +93,15 @@ func validateMarketAdd(trusted bool) error {
 }
 
 // marketAddRequest is the body of POST /api/market/source. The owner's consent is acceptRisk; without --name the
-// Control Panel names the market by its host.
-func marketAddRequest(address, name string) map[string]interface{} {
+// Control Panel names the market by its host. --home-network (homeNetworkAddress) lets the address be a private one on
+// the owner's home network or VPN, never one of the box's own; the market remembers it.
+func marketAddRequest(address, name string, homeNetwork bool) map[string]interface{} {
 	body := map[string]interface{}{"url": strings.TrimSpace(address), "acceptRisk": true}
 	if name = strings.TrimSpace(name); name != "" {
 		body["name"] = name
+	}
+	if homeNetwork {
+		body["homeNetworkAddress"] = true
 	}
 	return body
 }
@@ -524,6 +529,9 @@ func marketListRows(data map[string]interface{}) [][]string {
 		if address == "" {
 			address = "(not read yet)"
 		}
+		if home, ok := source["home_network_address"].(bool); ok && home {
+			address += " (home network)"
+		}
 		says, commit, date, apps := "-", "", "", ""
 		if market, ok := source["market"].(map[string]interface{}); ok {
 			says = marketSays(market)
@@ -790,6 +798,10 @@ main has a newer one.`,
 			return nil
 		}
 		output.Success(fmt.Sprintf("Official Market: %s lane (%s). Its apps are read from there from now on.", lane, officialLaneAddress(lane)))
+		// The Control Panel reads the new lane before it answers; a read that failed leaves the lane set.
+		if problem := officialRefreshError(data); problem != "" {
+			output.Warn("The " + lane + " lane could not be read yet: " + problem + ". Its apps are listed once it is read; 'youeye market refresh' asks again now.")
+		}
 		return nil
 	},
 }
@@ -814,6 +826,16 @@ func officialLaneOf(data map[string]interface{}) string {
 	return "main"
 }
 
+// officialRefreshError is the official source's refresh_error from GET/PATCH /api/market/source ("" when none).
+func officialRefreshError(data map[string]interface{}) string {
+	for _, source := range marketSources(data) {
+		if textOf(source, "kind") == "official" || textOf(source, "id") == officialMarketID {
+			return textOf(source, "refresh_error")
+		}
+	}
+	return ""
+}
+
 func officialLaneAddress(lane string) string {
 	if lane == "dev" {
 		return "https://market.youeye.me/dev/"
@@ -824,6 +846,7 @@ func officialLaneAddress(lane string) string {
 func init() {
 	marketAddCmd.Flags().BoolVar(&marketAddTrusted, "i-trust-this-market", false, "Confirm you trust this market (required)")
 	marketAddCmd.Flags().StringVar(&marketAddName, "name", "", "Your name for the market (default: its host)")
+	marketAddCmd.Flags().BoolVar(&marketAddHomeNetwork, "home-network", false, "The market is on your home network or VPN: allow its private address (never this box's own); remembered for its refreshes")
 	marketInfoCmd.Flags().StringVar(&marketInfoSource, "source", "", "The market to read the app from (an id from 'youeye market list'); default: the first that has it")
 
 	marketCmd.AddCommand(marketListCmd)

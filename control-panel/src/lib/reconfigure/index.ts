@@ -40,6 +40,7 @@ import {
 import { incusRequest, execShell } from '@/lib/incus/server';
 import { containerState } from '@/lib/incus/snapshot';
 import { getContainerName } from '@/lib/market/engine-helpers';
+import { routeVariables } from '@/lib/market/app-routes';
 import { restartContainerAndWait } from '@/lib/infrastructure/oci-deployer';
 import { containerRole } from '@/lib/apps/container-order';
 import { APP_EXEC_PORT, CONTAINER_DOMAIN } from '@/lib/market/constants';
@@ -200,6 +201,9 @@ async function updateCaddyDomain(
       }
     }
   }
+
+  // A page provider's frame headers name the box's domain (`pageFrameHandlers`): the new one now.
+  caddy.movePageFrameDomain(config, oldDomain, newDomain);
 
   // Update TLS subjects
   if (config.apps?.tls?.automation?.policies) {
@@ -430,6 +434,8 @@ async function buildRenderContext(
       ...(networkCidr ? { network_cidr: networkCidr } : {}),
     },
     sidecar,
+    // The app's other web addresses follow the domain like its own.
+    ...(manifest.routes?.length ? { route: routeVariables(manifest, meta.subdomain, newDomain) } : {}),
     secret: secrets,
     // The owner's values (`inputs:`), kept beside the secrets.
     input: await import('@/lib/market/app-inputs').then(({ readAppInputs }) => readAppInputs(meta.appId, manifest)).catch(() => ({})),
@@ -612,7 +618,7 @@ async function updateInstalledAppLocked(
   const intentionallyStopped = meta.desiredState === 'stopped' || meta.enabled === false;
   if (!intentionallyStopped) {
     for (const container of containers) {
-      await restartContainerAndWait(container.containerName, 60, { role: containerRole(meta.containers, container.containerName) });
+      await restartContainerAndWait(container.containerName, 60, { role: containerRole(meta.containers, container.containerName), reason: 'address change' });
       await envRestartDone(appId, container.containerName);
     }
 
@@ -697,7 +703,7 @@ async function updateInstalledAppLocked(
       // Restart so any cached OIDC client rebuilds from the re-applied config.
       for (const containerName of containerNames) {
         try {
-          await restartContainerAndWait(containerName, 60, { role: containerRole(meta.containers, containerName) });
+          await restartContainerAndWait(containerName, 60, { role: containerRole(meta.containers, containerName), reason: 'sign-in setup' });
         } catch (err) { warn(`${appId}: SSO restart failed for ${containerName}: ${err}`); }
       }
     }
@@ -731,6 +737,12 @@ async function waitForPrimary(appId: string, manifest: AppManifest): Promise<voi
       const ip = await getContainerIP(primaryContainerName).catch(() => null);
       if (ip && await tcpAccepts(ip, port, 3000)) break;
     }
+    return;
+  }
+  // No web page and a health command: the command passing (waited for at start only, never at rest).
+  if (primaryPort <= 0 && primary?.healthCheck?.type === 'command') {
+    const { waitForCommandHealth } = await import('@/lib/market/health');
+    await waitForCommandHealth(primaryContainerName, primary.healthCheck.command, 60_000);
     return;
   }
   if (primaryPort <= 0) return;
@@ -773,7 +785,7 @@ export async function runPendingUrlChangeSetup(meta: InstallMetadata): Promise<v
         });
         if (purpose === 'sso') {
           for (const name of Object.values(setupContainers(manifest, meta))) {
-            await restartContainerAndWait(name, 60, { role: containerRole(meta.containers, name) });
+            await restartContainerAndWait(name, 60, { role: containerRole(meta.containers, name), reason: 'sign-in setup' });
           }
         }
       } catch (error) {
@@ -1372,6 +1384,19 @@ async function reconfigureLocked(
       }
     }
     if (failures.length) throw new Error(`App URL updates failed: ${failures.join(', ')}. Retry the same URL change.`);
+    // Connect files that use another app's address (`${peer.public_url}`) run again with the new one, now that every
+    // app's record holds it: links and network connections alike, at once or at their app's start. Best-effort.
+    try {
+      const { markConnectionsForAddressChange } = await import('@/lib/bridges/manager');
+      const connections = await markConnectionsForAddressChange();
+      const { markLinksForAddressChange } = await import('@/lib/bridges/link-manager');
+      const links = await markLinksForAddressChange();
+      if (connections.length + links.length > 0) {
+        console.log(`[Reconfigure] ${connections.length + links.length} connection(s) set up again with the new address`);
+      }
+    } catch (error) {
+      console.warn(`[Reconfigure] Connections that use an app's address could not be set up again: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   // 11b. Propagate system language to installed Market-installed apps

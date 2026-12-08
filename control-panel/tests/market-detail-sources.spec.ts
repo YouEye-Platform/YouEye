@@ -206,8 +206,10 @@ test('the detail page offers other markets; Settings changes the update source w
 
 test('the sources page shows each market’s own words and state, adds by preview and tick, and lists removed git sources', () => {
   const page = read('src/app/market/sources/page.tsx');
-  assert.match(page, /authenticatedFetch\(`\/api\/market\/add\/preview\?market=\$\{encodeURIComponent\(newUrl\.trim\(\)\)\}`, \{ method: 'POST'/);
-  assert.match(page, /body: JSON\.stringify\(\{ url: preview\.address, name: newName\.trim\(\) \|\| undefined, acceptRisk: true \}\)/);
+  // A typed address has its own preview (it may be on the home network when the owner says so; a link's never is).
+  assert.match(page, /authenticatedFetch\('\/api\/market\/source\/preview', \{\s*method: 'POST'/);
+  assert.match(page, /body: JSON\.stringify\(\{ url: newUrl\.trim\(\), \.\.\.\(homeNetwork \? \{ homeNetworkAddress: true \} : \{\}\) \}\)/);
+  assert.match(page, /body: JSON\.stringify\(\{ url: preview\.address, name: newName\.trim\(\) \|\| undefined, acceptRisk: true, \.\.\.\(homeNetwork \? \{ homeNetworkAddress: true \} : \{\}\) \}\)/);
   assert.match(page, /disabled=\{!acceptRisk \|\| saving\}/);
   shows(page, 'Apps from this source are not checked by YouEye. They run their own setup steps on your box. Add only sources you trust.');
   shows(page, 'I trust this source');

@@ -10,9 +10,11 @@ import { spineClient } from '../spine/client';
 
 import { incusRequest, execShell, incusUploadFile, incusUploadLocalFile } from '../incus/server';
 import { applyStaticIP, getSystemStaticIP } from '../incus/static-ips';
+import { nativeConnectionNetworkScript } from '../incus/connection-nic';
 import type { LXDContainerSpec } from './types';
 import { appExecStart } from './node-unit';
-import { containerExists } from './oci-deployer';
+import { containerExists, waitOutEarlierOperations } from './oci-deployer';
+import { autostartPriorityConfig, platformAutostartPriority } from '../apps/autostart-order';
 import { releaseArtifactVerificationShell, releaseDownloadShell, verifyReleaseArtifactBuffer } from '@/lib/releases/artifact';
 import { verifyInstalledProductReceipt } from '@/lib/releases/product-release';
 import {
@@ -103,6 +105,8 @@ export async function deployMarketLXDContainer(
 ): Promise<LXDRelease | null> {
   assertMarketNativeSpec(spec);
   const tags = ownershipConfig(owner);
+  // A create of the same name still running (an install cut by a Control Panel restart) is waited out first.
+  await waitOutEarlierOperations(spec.containerName);
   // Never adopt or replace a same-name instance: it may belong to something else.
   if (await containerExists(spec.containerName)) {
     throw new Error(`An Incus instance named ${spec.containerName} already exists; refusing to reuse it`);
@@ -143,6 +147,8 @@ async function deployLXDContainerInternal(
     source: imageSource(spec),
     config: {
       'boot.autostart': 'false',
+      // The start order at boot (apps/autostart-order.ts); autostart itself is turned on once the app is installed.
+      ...autostartPriorityConfig(spec.autostartPriority ?? platformAutostartPriority(spec.containerName)),
       'security.privileged': 'false',
       ...ownerTags,
     },
@@ -211,6 +217,15 @@ async function deployLXDContainerInternal(
     // Non-fatal: sysctl may be restricted in some container setups.
   }
 
+  // Connection NICs (`eth-…`) take their address from networkd at every start, as eth0 does: the image configures
+  // only eth0. Best effort: the connection refresh pass writes the file too, once the app has a connection.
+  try {
+    const written = await execShell(spec.containerName, nativeConnectionNetworkScript(), { timeout: 15_000 });
+    if (written.exitCode !== 0) console.warn(`[lxd-deployer] ${spec.containerName}: connection network file not set up (exit ${written.exitCode})`);
+  } catch (error) {
+    console.warn(`[lxd-deployer] ${spec.containerName}: connection network file not set up:`, error instanceof Error ? error.message : error);
+  }
+
   // No host port: an app is reached through Caddy and the YouEye gate on its own
   // network, never on a port of every address of the box.
 
@@ -270,6 +285,7 @@ export async function adoptRestoredLXDContainer(
         ...currentConfig,
         ...tags,
         'boot.autostart': 'true',
+        ...autostartPriorityConfig(spec.autostartPriority ?? platformAutostartPriority(spec.containerName)),
         'security.privileged': 'false',
       },
       devices: { ...storageDevices(spec), ...(nicDevices ?? {}), root: roots[0] },

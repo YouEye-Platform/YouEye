@@ -169,6 +169,9 @@ func ParseOptions(args []string, _ io.Reader, stderr io.Writer) (CLIOptions, err
 	if !releasecache.ValidChannel(opts.ApplianceChannel) {
 		return opts, fmt.Errorf("--channel must be dev, alpha, beta or stable")
 	}
+	if err := releasecache.CheckSourceChannel(opts.ApplianceRepository, opts.ApplianceChannel); err != nil {
+		return opts, err
+	}
 	if (opts.ApplianceReleaseTag == "") != (opts.CoreManifestSHA256 == "") {
 		return opts, fmt.Errorf("--release-tag and --core-manifest-sha256 go together")
 	}

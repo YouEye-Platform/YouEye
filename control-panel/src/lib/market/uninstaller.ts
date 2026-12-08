@@ -13,7 +13,7 @@ import { getRoutes, removeRoute } from '../caddy/client';
 import { readInstallMetadata, saveInstallMetadata, removeInstallMetadata, removeInstallMetadataRecord } from './metadata';
 import { getInstalledApp, removeInstalledApp } from './installed-apps';
 import { removeForwardAuth, removeOAuthClient } from '@/lib/identity/provider';
-import { cleanupAppByScan, isAppRegisteredWithUI, keptDataRefusal } from './reconciler';
+import { cleanupAppByScan, clearInstallBlock, isAppRegisteredWithUI, keptDataRefusal } from './reconciler';
 import type { StorageVolumeMeta, UninstallVerification } from './types';
 import {
   deleteAppNetwork,
@@ -33,6 +33,7 @@ import { archivePointerManagedAppIfPresent, readPointerManagedApp } from '@/lib/
 import { deleteAllAppSecrets, readAppSecret } from '@/lib/infrastructure/secrets';
 import { removeCaddyTrustBundle } from './caddy-ca';
 import { deleteOwnedInstance } from './instance-ownership';
+import { routeHosts } from './app-routes';
 import { assertRestoredManagedAI, type RestoredManagedAI } from './restored-managed-ai';
 import { deleteAppStorage, verifyAppStorageRemoval } from './storage';
 import { forgetAppLifecycleLock, withAppInventory, withAppLifecycle } from './update-admission';
@@ -156,6 +157,8 @@ async function uninstallAppLocked(appId: string, options: UninstallOptions, requ
   // Its image may have no user now (a copy kept with the data still uses it). The pruning runs once the removal has
   // let go of the app.
   if (result.success && !options.preserveAdmission) requestImagePrune(`the removal of ${appId}`);
+  // Nothing of the app is left: an earlier failed or interrupted install no longer blocks the next one.
+  if (result.success && !options.preserveAdmission) await clearInstallBlock(appId);
   return result;
 }
 
@@ -269,7 +272,9 @@ async function uninstallAppSteps(
       && verification.leaseReleased;
     return {
       success,
-      errors: success ? [] : [`No install metadata found for app: ${appId}`, ...scanned.unresolved],
+      // What an install left without its record goes with --force (it removes what carries the app's tags).
+      errors: success ? [] : [`No install record for ${appId}; remove what is left of it with: youeye app remove ${appId} --force`,
+        ...scanned.unresolved],
       warnings,
       connectionsLeft,
       verification,
@@ -358,6 +363,16 @@ async function uninstallAppSteps(
       errors.push(cleanupFailure(appId, `Container ${c.containerName} cleanup or verification failed`, error));
     }
   }
+  // A job's container left by a run a Control Panel restart cut (app-jobs.ts): found by its tag, like the app's own.
+  if (containersGone && metadata.jobContainers?.length && owner) {
+    try {
+      const { deleteLeftoverJobs } = await import('./app-jobs');
+      await deleteLeftoverJobs(owner);
+    } catch (error) {
+      containersGone = false;
+      errors.push(cleanupFailure(appId, 'Job container cleanup or verification failed', error));
+    }
+  }
 
   // 1c. Remove Control-owned proxy and Caddy attachments. Retain the bridge
   // and lease as the durable cleanup owner until every later step succeeds. Not when a keep came in before the
@@ -371,14 +386,15 @@ async function uninstallAppSteps(
     }
   }
 
-  // 2. Remove Caddy routes
+  // 2. Remove Caddy routes (the app's own host and its other web addresses, `routes:`)
   let caddyRemoved = false;
   if (metadata.subdomain && metadata.domain) {
     try {
       const hostname = `${metadata.subdomain}.${metadata.domain}`;
+      const hostnames = new Set([hostname, ...routeHosts(metadata)]);
       const routes = await getRoutes();
       for (const route of routes) {
-        if (route.hostname === hostname) {
+        if (route.hostname && hostnames.has(route.hostname)) {
           await removeRoute(route.id);
           caddyRemoved = true;
         }
@@ -397,7 +413,7 @@ async function uninstallAppSteps(
       if (!caddyRemoved) caddyRemoved = true; // No route found = already clean
 
       const remaining = await getRoutes();
-      if (remaining.some((route) => route.hostname === hostname
+      if (remaining.some((route) => (route.hostname && hostnames.has(route.hostname))
         || containers.some((container) => route.upstream === container.containerName))) {
         throw new Error('one or more app routes remain');
       }
@@ -535,6 +551,10 @@ async function uninstallAppSteps(
       await markAppNetworkCleanupPending(appId, removalStage('uninstall-metadata', keepData), error).catch(() => undefined);
     }
   }
+  // Links: the app's own go without running anything; another app's link to it runs its remove: steps (stored values).
+  void import('@/lib/bridges/link-manager')
+    .then(({ requestLinkReconcile }) => requestLinkReconcile())
+    .catch((error) => console.warn(`[links] Links could not be brought up to date: ${error instanceof Error ? error.message : String(error)}`));
 
   // 10. Post-uninstall verification
   const verification = await verifyUninstall(

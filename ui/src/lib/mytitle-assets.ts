@@ -8,7 +8,7 @@ import { BRANDING_DIR } from "./persistent-assets";
 import { ICON_SIZES } from "./icon-config";
 
 // Bump when renderer or asset catalogue changes; prevents stale derived output.
-const RENDERER_REVISION = "mytitle-23cb46f6ff839622-v1";
+const RENDERER_REVISION = "mytitle-23cb46f6ff839622-v2";
 export async function prepareMyTitleAssets(input: Design): Promise<string> {
   const d = await prepareDesign(input, join(process.cwd(), "public/mytitle/fonts"));
   const revision = createHash("sha256").update(RENDERER_REVISION + JSON.stringify(d)).digest("hex");

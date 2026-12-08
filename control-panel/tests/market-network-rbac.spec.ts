@@ -15,6 +15,7 @@ const adminMutationRoutes = [
   'src/app/api/bridges/route.ts',
   'src/app/api/bridges/[bridgeId]/route.ts',
   'src/app/api/bridges/switch/route.ts',
+  'src/app/api/bridges/links/route.ts',
   'src/app/api/internet-grants/[id]/route.ts',
   'src/app/api/suggestions/route.ts',
   'src/app/api/suggestions/[id]/dismiss/route.ts',
@@ -36,6 +37,7 @@ test('app-network reads require an admin in the handler too', async () => {
     'src/app/api/bridges/[bridgeId]/route.ts',
     'src/app/api/bridges/resolve/route.ts',
     'src/app/api/bridges/providers/route.ts',
+    'src/app/api/bridges/links/route.ts',
     'src/app/api/internet-grants/route.ts',
     'src/app/api/suggestions/route.ts',
   ]) {

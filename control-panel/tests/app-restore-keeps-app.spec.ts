@@ -178,9 +178,14 @@ function box(script: Script, openIssues: Issue[] = []) {
       waitForPostgresHealth: async () => true,
     },
     '@/lib/market/app-prober': { probeInstalledApp: async (...args: unknown[]) => { probes.push(args); return { state: 'running' }; } },
-    '@/lib/incus/default-route-repair': { repairDefaultRouteAfterStart: async (name: string) => { effects.push(`route:${name}`); } },
     '@/lib/incus/snapshot': {
       containerState: async (name: string) => running.has(name) ? 'Running' : 'Stopped',
+      // The shared start, which repairs the default route after it (tests/start-route-repair.spec.ts).
+      startContainer: async (name: string, options: { reason?: string }) => {
+        assert.equal(options.reason, 'app restore start');
+        running.add(name);
+        effects.push(`route:${name}`);
+      },
       stopContainerOrForce: async (name: string) => { running.delete(name); },
       stopTimeoutSec: () => 30, waitForOperation: async () => {},
     },

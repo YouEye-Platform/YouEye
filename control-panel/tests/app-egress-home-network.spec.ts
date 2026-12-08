@@ -135,7 +135,7 @@ test('connections work with the home network off on both sides', async () => {
   const { readFileSync } = await import('node:fs');
   const network = readFileSync(new URL('../src/lib/incus/app-network.ts', import.meta.url), 'utf8');
   assert.match(network, /name: ifName,\n\s+'security\.acls': aclName,\n\s+'security\.acls\.default\.egress\.action': 'reject',/);
-  assert.match(network, /if \(devices\.eth0\) \{[\s\S]{0,400}'security\.acls': name,/);
+  assert.match(network, /if \(devices\.eth0\) \{[\s\S]{0,700}'security\.acls': name,/);
   // The target calls back the consumer's connection NIC, an address inside the target's own network: allowed, and
   // no reject of the target's (home network off) covers it.
   const target = appEgressRuleList(input, { ...needs, lanAccess: false, internet: false });

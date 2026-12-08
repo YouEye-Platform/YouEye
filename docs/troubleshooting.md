@@ -803,7 +803,15 @@ Market → Sources shows the same ("Last refreshed …", the error, Refresh now)
   `sequence` from the future, or this box's clock is behind. Check `date` on the box; once the clock is right, the
   next refresh accepts the market. The box keeps its copy meanwhile.
 - **"… a market must not redirect"** or **"must point to a public server"**: the address answers with a redirect or
-  resolves to a private address. Use the address the files are really served at.
+  resolves to a private address. Use the address the files are really served at. A market on a server in your home
+  or on your VPN (one added while its name still pointed at a public address, say): an address already in the list
+  cannot be added again, so remove it first (Market → Sources, or `youeye market remove <id>`), then add it with
+  "This is on my home network" ticked (`youeye market add <address> --i-trust-this-market --home-network`). Its
+  installed apps keep running meanwhile but get no updates; the market comes back with a new id, so point each app
+  at it with **Change** on the app's page in Settings → Apps (Updates), or `youeye app source <app> <new id>`.
+- **"… one of this box's own addresses"** or **"must not point to this box itself"**: even on the home network, a
+  market or an app cannot be read from the box itself or from the networks of its own apps. Serve the files from
+  another machine.
 - **"… has sequence N, lower than the M this box accepted from …"**: the market published an older state than the
   box already has; the box keeps its copy. The publisher fixes it with a new commit.
 - **"… is not the file its hash names"**: the market's files do not match each other (an interrupted upload, a

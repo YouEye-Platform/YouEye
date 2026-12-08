@@ -1,0 +1,31 @@
+{
+  "source": "https://github.com/IBM/plex",
+  "commit": "763c36ef9117782905ae010056dfbe8fd2653a25",
+  "licence": "OFL-1.1",
+  "files": [
+    {
+      "upstream": "https://raw.githubusercontent.com/IBM/plex/763c36ef9117782905ae010056dfbe8fd2653a25/packages/plex-sans-variable/fonts/complete/woff2/IBM%20Plex%20Sans%20Var-Roman.woff2",
+      "file": "plex-sans.woff2",
+      "bytes": 230368,
+      "sha256": "e978248b6b56da9e372975322a98dd9a51135d1b375e32ed6d5ca69f3aab792d"
+    },
+    {
+      "upstream": "https://raw.githubusercontent.com/IBM/plex/763c36ef9117782905ae010056dfbe8fd2653a25/packages/plex-sans-variable/LICENSE.txt",
+      "file": "plex-sans-LICENSE.txt",
+      "bytes": 4456,
+      "sha256": "7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da"
+    },
+    {
+      "upstream": "https://raw.githubusercontent.com/IBM/plex/763c36ef9117782905ae010056dfbe8fd2653a25/packages/plex-mono-variable/fonts/complete/woff2/IBM%20Plex%20Mono%20Var-Roman.woff2",
+      "file": "plex-mono.woff2",
+      "bytes": 83488,
+      "sha256": "ef55d69e81baa6523a9b6e015d746e707bc7e9579f18703a169cb18c36dd567b"
+    },
+    {
+      "upstream": "https://raw.githubusercontent.com/IBM/plex/763c36ef9117782905ae010056dfbe8fd2653a25/packages/plex-mono-variable/LICENSE.txt",
+      "file": "plex-mono-LICENSE.txt",
+      "bytes": 4456,
+      "sha256": "7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da"
+    }
+  ]
+}

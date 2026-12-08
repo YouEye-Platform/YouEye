@@ -21,6 +21,7 @@ import * as ipam from '../src/lib/incus/app-network-ipam';
 import * as maintenance from '../src/lib/maintenance/container-maintenance';
 import * as configEquality from '../src/lib/incus/config-equality';
 import * as caddyNic from '../src/lib/incus/app-network-caddy-nic';
+import * as nicIpv6 from '../src/lib/incus/nic-ipv6';
 import * as deviceMergePatch from '../src/lib/incus/device-merge-patch';
 import * as connectionNic from '../src/lib/incus/connection-nic';
 import * as credentialLifecycle from '../src/lib/apps/service-credential-lifecycle';
@@ -29,6 +30,7 @@ import * as sharedCredential from '../../shared/app-service-credential';
 import type { AppCredentialProjection } from '../../shared/app-service-credential';
 import { AppServiceCredentialStore } from '../src/lib/apps/service-credential-store';
 import type { FullRestoreConfig, FullRestoreProgress } from '../src/lib/backup/types';
+import * as appRoutes from '../src/lib/market/app-routes';
 
 const require = createRequire(import.meta.url);
 const DATABASES = ['youeye', 'youeye_ui', 'pointer'];
@@ -73,6 +75,8 @@ function load(file: string, dependencies: Record<string, unknown>, fetch: unknow
   const exports: Record<string, any> = {};
   new Function('require', 'exports', 'setTimeout', 'fetch', output)((name: string) => {
     if (name in dependencies) return dependencies[name];
+    // The app's web addresses are the real module's.
+    if (name === '@/lib/market/app-routes') return appRoutes;
     if (name.startsWith('node:') || ['fs', 'fs/promises', 'path', 'crypto', 'yaml'].includes(name)) return require(name);
     throw new Error(`Unexpected dependency ${name} in ${file}`);
   }, exports, (work: () => void) => setImmediate(work), fetch);
@@ -364,6 +368,8 @@ async function fixture(t: test.TestContext) {
   const appNetwork = load('incus/app-network.ts', {
     '@/lib/market/install-tracker': { describeErrorChainForLog: String },
     './server': incus, './config-equality': configEquality, './app-network-caddy-nic': caddyNic,
+    // Closed: the gate's own spec is boot-start-order.spec.ts.
+    './nic-ipv6': { ...nicIpv6, nicIpv6Gate: async () => ({ allowed: false, noIpv6Networks: new Set<string>() }) },
     './device-merge-patch': deviceMergePatch, './connection-nic': connectionNic, './app-network-ipam': ipam,
     './container-ip': { getContainerIP: async () => '10.0.0.2', hostSideNICAddress: async () => null },
     './static-ips': { getSystemStaticIP: async () => null },

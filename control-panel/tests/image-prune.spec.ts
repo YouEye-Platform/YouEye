@@ -65,8 +65,9 @@ function incus(images: FakeImage[], instances: FakeInstance[], options: { failSn
   const waited: string[] = [];
   return {
     deleted, waited,
-    deps: (busy: () => string | null = () => null, wait: () => Promise<void> = async () => {}) => ({
-      request, busy, now: () => NOW,
+    deps: (busy: () => string | null = () => null, wait: () => Promise<void> = async () => {},
+      jobImages: () => Promise<Set<string> | null> = async () => new Set()) => ({
+      request, busy, now: () => NOW, jobImages,
       waitFor: async (operation: string) => { waited.push(operation); await wait(); },
     }),
   };
@@ -105,6 +106,24 @@ test('only an image no container, copy or snapshot uses, with no alias, older th
   assert.match(line ?? '', /deleted 2 unused app image\(s\), 0\.20 GB: 090909090909 \(docker\.io\/example\/app:1\), 0a0a0a0a0a0a/);
   // A second run has nothing to say.
   assert.equal(prune.describeImagePrune(await prune.pruneUnusedImages(box.deps())), null);
+});
+
+test('an installed app\'s job image is kept between runs; the records unreadable, nothing is deleted', async () => {
+  const { prune } = await loaded;
+  const { ociReference } = await import('../src/lib/incus/snapshot');
+  const digest = `sha256:${'ab'.repeat(32)}`;
+  const oci = (id: string, description: string) => ({ type: 'oci', id, description });
+  const box = incus([
+    { fingerprint: fp(1), properties: oci(`library/busybox@${digest}`, 'docker.io/library/busybox (OCI)') }, // a job's
+    { fingerprint: fp(2), properties: oci(`library/busybox@sha256:${'cd'.repeat(32)}`, 'docker.io/library/busybox (OCI)') }, // its old one
+    { fingerprint: fp(3), properties: oci(`example/migrate@${digest}`, 'ghcr.io/example/migrate (OCI)') },   // removed app's job
+  ], []);
+  const recorded = async () => new Set([ociReference(`docker.io/library/busybox@${digest}`)]);
+  assert.equal((await prune.pruneUnusedImages(box.deps(() => null, async () => {}, async () => null))).skipped,
+    'the app records cannot be read');
+  assert.deepEqual(box.deleted, []);
+  await prune.pruneUnusedImages(box.deps(() => null, async () => {}, recorded));
+  assert.deepEqual(box.deleted, [fp(2), fp(3)]);
 });
 
 test('two apps that share an image keep it until both are gone', async () => {

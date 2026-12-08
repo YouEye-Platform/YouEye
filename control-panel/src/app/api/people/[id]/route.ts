@@ -2,18 +2,19 @@
  * Single User API
  *
  * PATCH  /api/people/[id] - Update user fields (isActive, isAdmin, name, email)
- * DELETE /api/people/[id] - Delete user. `?retainData=true` first retains (quarantines) the data apps keep private
- *   to the user, in every app (`retainUserPrivateData`); a user who administers or installed an app is still refused.
- *   A user with undecided apps or data is refused with 409 and the reason.
+ * DELETE /api/people/[id] - Remove a person: disabled, signed out everywhere, restorable for 7 days
+ *   (`lib/identity/removal.ts`). `?retainData=true` first keeps (quarantines) the data apps keep private to them, in
+ *   every app; without it a person with such data is refused. `?now=true` makes the removal final at once (for a
+ *   person already removed, only that). Refusals are 409 with the reason and a code, never 500.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
-import { deleteUser, getUser, updateUser } from '@/lib/identity/provider';
-import { assertIdentityDisposition, isIdentityDispositionError } from '@/lib/identity/store';
-import { admissionAdministrator, retainUserPrivateData } from '@/lib/admission/management';
-import { withUserOperationLockWait } from '@/lib/market/update-admission';
-import { lifecycleRefusalResponse } from '@/lib/http/lifecycle-busy';
+import { getUser, updateUser } from '@/lib/identity/provider';
+import { getUserById, isPersonRemoved, removalDate } from '@/lib/identity/store';
+import { admissionAdministrator } from '@/lib/admission/management';
+import { finishRemoval, removePerson } from '@/lib/identity/removal';
+import { personRefusal } from '@/lib/identity/refusals';
 
 export async function PATCH(
   request: NextRequest,
@@ -57,10 +58,8 @@ export async function PATCH(
     const updated = await updateUser(id, patch as Parameters<typeof updateUser>[1]);
     return NextResponse.json({ user: updated, success: true });
   } catch (error) {
-    if (isIdentityDispositionError(error)) {
-      return NextResponse.json({ error: error instanceof Error ? error.message : 'Refused', code: 'disposition_required' },
-        { status: 409 });
-    }
+    const refused = personRefusal(error);
+    if (refused) return NextResponse.json(refused.body, { status: refused.status });
     console.error('Error updating user:', error);
     return NextResponse.json(
       { error: 'Failed to update user', details: error instanceof Error ? error.message : 'Unknown' },
@@ -68,6 +67,8 @@ export async function PATCH(
     );
   }
 }
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function DELETE(
   request: NextRequest,
@@ -85,28 +86,44 @@ export async function DELETE(
     }
 
     const { id } = await params;
-    let retained: string[] = [];
-    if (request.nextUrl.searchParams.get('retainData') === 'true') {
-      const actorId = await admissionAdministrator(session);
-      if (!actorId) return NextResponse.json({ error: 'Active administrator required' }, { status: 403 });
-      // The appliance owner is refused before anything is retained.
-      await assertIdentityDisposition(id, 'disable');
-      // The deletion runs under the locks the retention took: a busy app refuses before anything is retained.
-      retained = await withUserOperationLockWait(() => retainUserPrivateData(id, actorId, () => deleteUser(id)));
-    } else {
-      await deleteUser(id);
+    const actorId = await admissionAdministrator(session);
+    if (!actorId) return NextResponse.json({ error: 'Active administrator required' }, { status: 403 });
+    const retainData = request.nextUrl.searchParams.get('retainData') === 'true';
+    const now = request.nextUrl.searchParams.get('now') === 'true';
+
+    const current = UUID.test(id) ? await getUserById(id) : null;
+    if (!current) return NextResponse.json({ error: 'Person not found', code: 'not_found' }, { status: 404 });
+    if (now && isPersonRemoved(current)) {
+      // Already removed: only the final step is left.
+      const final = await finishRemoval(id, actorId);
+      return NextResponse.json({ success: true, final: true, retainedDataApps: final.retainedDataApps, restorableUntil: null });
     }
-    return NextResponse.json({ success: true, retainedDataApps: retained });
+    const removal = await removePerson(id, actorId, { retainData });
+    if (!now) {
+      return NextResponse.json({
+        success: true, retainedDataApps: removal.retainedDataApps, restorableUntil: removal.restorableUntil,
+      });
+    }
+    // Remove, then make it final at once: what deleting a person did before removals could be undone.
+    const final = await finishRemoval(id, actorId).catch(error => {
+      const refused = personRefusal(error);
+      if (!refused) throw error;
+      // Removed, not final: say so, and that Restore still works.
+      return NextResponse.json({ ...refused.body, removed: true, restorableUntil: removal.restorableUntil,
+        error: `${refused.body.error}. They are removed and can be restored until ${removalDate(removal.restorableUntil)}` },
+      { status: refused.status });
+    });
+    if (final instanceof Response) return final;
+    return NextResponse.json({
+      success: true, final: true, restorableUntil: null,
+      retainedDataApps: [...new Set([...removal.retainedDataApps, ...final.retainedDataApps])].sort(),
+    });
   } catch (error) {
-    if (isIdentityDispositionError(error)) {
-      return NextResponse.json({ error: error instanceof Error ? error.message : 'Refused', code: 'disposition_required' },
-        { status: 409 });
-    }
-    const refused = lifecycleRefusalResponse(error);
-    if (refused) return refused;
-    console.error('Error deleting user:', error);
+    const refused = personRefusal(error);
+    if (refused) return NextResponse.json(refused.body, { status: refused.status });
+    console.error('Error removing a person:', error);
     return NextResponse.json(
-      { error: 'Failed to delete user', details: error instanceof Error ? error.message : 'Unknown' },
+      { error: 'Failed to remove this person', details: error instanceof Error ? error.message : 'Unknown' },
       { status: 500 },
     );
   }

@@ -181,7 +181,7 @@ test('exec runs argv only and file steps write absolute paths', () => {
   rejects(() => parseSetup(setup({ steps: [{ file: { path: '/x', text: 'a', json: {} } }] })), /exactly one of json, yaml, ini or text/);
   rejects(() => parseSetup(setup({ steps: [{ wait: { http: '/' }, exec: { run: ['ls'] } }] })), /exactly one of/);
   rejects(() => parseSetup(setup({ for: 'everything' })), /for is sso/);
-  rejects(() => parseSetup(setup({ for: 'ai' })), /for is sso, install, url-change, gpu or connect/);
+  rejects(() => parseSetup(setup({ for: 'ai' })), /for is sso, install, url-change, gpu, connect:<app> or connect-type:<type>/);
 });
 
 test('set and save keys never reach the prototype chain', () => {
@@ -269,7 +269,7 @@ test('a setup file may use only variables it is given', () => {
     assert.ok(parseSetup(header(ok, 'connect:prowlarr'), { app }), ok);
   }
   for (const name of ['app.internal_url', 'platform.domain', 'identity.internal_url', 'sso.client_id', 'youeye.gateway_url']) {
-    rejects(() => parseSetup(header(`\${${name}}`, 'connect:prowlarr'), { app }), /not available in connect:<app> setup files/);
+    rejects(() => parseSetup(header(`\${${name}}`, 'connect:prowlarr'), { app }), /not available in connect files/);
   }
 });
 
@@ -290,6 +290,107 @@ test('setup files: purpose names, connect references, implicit secrets', () => {
   rejects(() => parseAppSource({ manifest, setups: {} }), /connect-prowlarr\.yaml does not exist/);
   rejects(() => parseAppSource({ manifest: appYAML({ sso }), setups: { 'setup/connect-prowlarr.yaml': connect } }), /no connects entry/);
   rejects(() => parseAppSource({ manifest, setups: { '../sso.yaml': setup() } }), /setup files are named/);
+});
+
+// ─── Connections by type, links and pages ────────────────
+
+const typeFile = (type: string, steps: unknown[], extra: Record<string, unknown> = {}) =>
+  stringify({ schema: 'youeye.setup.v1', for: `connect-type:${type}`, steps, ...extra });
+
+test('a type entry may name a connect-type file: it parses and compiles, one entry per file', () => {
+  const manifest = appYAML({
+    connects: [
+      { type: 'pvr', name: 'Video managers', many: true, scope: 'service', setup: 'setup/connect-pvr.yaml' },
+      { type: 'page', name: 'Pages of other apps', link: true, setup: 'setup/connect-page.yaml' },
+    ],
+  });
+  const pvr = typeFile('pvr', [
+    { http: { method: 'POST', path: '/api/clients', target: 'peer', headers: { 'X-Api-Key': '${peer.api_key}' },
+      body: { id: '${peer.id}', name: '${peer.name}', url: '${peer.url}', open: '${peer.public_url}', back: '${self.url}' } } },
+  ]);
+  const page = typeFile('page', [
+    { file: { path: '/data/pages/${peer.id}.json', json: { title: '${peer.page.title}', icon: '${peer.page.icon}',
+      audience: '${peer.page.audience}', url: '${peer.public_url}', name: '${peer.name}' } } },
+  ], { remove: [{ exec: { run: ['rm', '-f', '/data/pages/${peer.id}.json'] } }] });
+  const compiled = loadApp({ manifest, setups: { 'setup/connect-pvr.yaml': pvr, 'setup/connect-page.yaml': page } });
+  assert.deepEqual(compiled.wants.map((want) => [want.type, want.setup, want.link, want.many]), [
+    ['pvr', 'setup/connect-pvr.yaml', undefined, true],
+    ['page', 'setup/connect-page.yaml', true, undefined],
+  ]);
+  assert.deepEqual(compiled.setups.map((file) => file.for).sort(), ['connect-type:page', 'connect-type:pvr']);
+  assert.deepEqual(setupFileNames(parseApp(manifest)).filter((name) => name.includes('connect')), ['setup/connect-pvr.yaml', 'setup/connect-page.yaml']);
+  // The file is tied to an entry of its type that names it.
+  rejects(() => parseAppSource({ manifest: appYAML({ connects: [{ type: 'mqtt', name: 'Broker', setup: 'setup/connect-pvr.yaml' }] }),
+    setups: { 'setup/connect-pvr.yaml': pvr } }), /no connects entry of type "pvr" names this file/);
+  // Two entries never share one file (its checks follow the entry: a link's file has no network path).
+  rejects(() => parseAppSource({
+    manifest: appYAML({ connects: [
+      { type: 'pvr', name: 'A', setup: 'setup/connect-pvr.yaml' }, { type: 'pvr', name: 'B', setup: 'setup/connect-pvr.yaml' },
+    ] }),
+    setups: { 'setup/connect-pvr.yaml': pvr },
+  }), /named by another connects entry too/);
+  // A frozen copy (lenient) is not refused for it: what is installed keeps loading.
+  assert.equal(loadFrozenApp({ manifest: appYAML({ connects: [
+    { type: 'pvr', name: 'A', setup: 'setup/connect-pvr.yaml' }, { type: 'pvr', name: 'B', setup: 'setup/connect-pvr.yaml' },
+  ] }), setups: { 'setup/connect-pvr.yaml': pvr } }).wants.length, 2);
+});
+
+test('link and many: what each refuses', () => {
+  for (const field of [{ scope: 'service' }, { port: 8123 }, { proxy: { paths: ['/api'] } }, { many: true }]) {
+    rejects(() => parseApp(appYAML({ connects: [{ type: 'page', name: 'Pages', link: true, ...field }] })),
+      new RegExp(`connects\\.0\\.${Object.keys(field)[0]}: a link \\(link: true\\) has no ${Object.keys(field)[0]}`));
+  }
+  rejects(() => parseApp(appYAML({ connects: [{ app: 'sonarr', name: 'Sonarr', many: true }] })), /many is for a connection by type/);
+  rejects(() => parseApp(appYAML({ connects: [{ app: 'sonarr', type: 'pvr', name: 'Sonarr' }] })), /names exactly one of app or type/);
+  // A link may name an app; false is the same as leaving it out.
+  assert.equal(parseApp(appYAML({ connects: [{ app: 'zigbee2mqtt', name: 'Zigbee2MQTT', link: true }] })).connects?.[0].link, true);
+  assert.equal(parseApp(appYAML({ connects: [{ app: 'sonarr', name: 'Sonarr', link: false, scope: 'service' }] })).connects?.[0].scope, 'service');
+});
+
+test('page: belongs to type: page, whose provider has a web page', () => {
+  const page = { title: 'Zigbee2MQTT', icon: 'mdi:zigbee', audience: 'everyone' };
+  const compiled = appFixture({ provides: [{ type: 'page', page }] });
+  assert.deepEqual(compiled.provides, [{ type: 'page', description: undefined, port: undefined, scope: 'user', page }]);
+  assert.equal(appFixture({ provides: [{ type: 'page' }] }).provides[0].page, undefined);
+  rejects(() => parseApp(appYAML({ provides: [{ type: 'mqtt', port: 1883, page: { title: 'Broker' } }] })), /provides\.0\.page: page: is for type: page/);
+  rejects(() => parseApp(appYAML({ provides: [{ type: 'page', page: { icon: 'zigbee' } }] })), /icon is mdi:<name>/);
+  rejects(() => parseApp(appYAML({ provides: [{ type: 'page', page: { audience: 'owner' } }] })), /audience/);
+  const noWebPage = { port: undefined, health: { tcp: 1883 }, ports: [{ name: 'mqtt', protocol: 'tcp', container: 1883, host: 1883 }] };
+  rejects(() => parseApp(appYAML({ ...noWebPage, provides: [{ type: 'page', port: 1883 }] })), /type: page needs a web page: an app without port/);
+  rejects(() => parseApp(appYAML({ listing: { description: 'Demo app', category: 'utilities', icon: 'box', web_page: false }, provides: [{ type: 'page' }] })),
+    /type: page needs a web page: not with listing\.web_page: false/);
+});
+
+test('connect-file variables: the public address in connect files only, no network values in a link, page values for pages', () => {
+  rejects(() => parseApp(appYAML({ env: { OPEN: '${peer.public_url}' } })), /only available in connect files/);
+  rejects(() => parseAppSource({ manifest: appYAML(), setups: { 'setup/install.yaml': stringify({ schema: 'youeye.setup.v1', for: 'install',
+    steps: [{ exec: { run: ['echo', '${peer.name}'] } }] }) } }), /only available in connect files/);
+  const link = (steps: unknown[], type = 'page') => () => parseAppSource({
+    manifest: appYAML({ connects: [{ type, name: 'Pages', link: true, setup: 'setup/connect-page.yaml' }] }),
+    setups: { 'setup/connect-page.yaml': typeFile(type, steps) },
+  });
+  for (const name of ['peer.host', 'peer.url', 'peer.api_key', 'self.host', 'self.url', 'self.api_key']) {
+    rejects(link([{ exec: { run: ['echo', `\${${name}}`] } }]), new RegExp(`\\$\\{${name.replace('.', '\\.')}\\} is not available in a link's file`));
+  }
+  rejects(link([{ http: { method: 'GET', path: '/x', target: 'peer' } }]), /target: peer is not allowed in a link's file/);
+  link([{ exec: { run: ['echo', '${peer.id}', '${peer.name}', '${peer.public_url}', '${peer.page.title}', '${secret.api_key}', '${app.url}'] } }])();
+  // A link by app (`connect:<app>`) is a link too.
+  rejects(() => parseAppSource({
+    manifest: appYAML({ connects: [{ app: 'zigbee2mqtt', name: 'Zigbee2MQTT', link: true, setup: 'setup/connect-zigbee2mqtt.yaml' }] }),
+    setups: { 'setup/connect-zigbee2mqtt.yaml': stringify({ schema: 'youeye.setup.v1', for: 'connect:zigbee2mqtt', steps: [{ http: { method: 'GET', path: '/x', target: 'peer' } }] }) },
+  }), /target: peer is not allowed in a link's file/);
+  // `${peer.page.*}` only in a type: page entry's file.
+  rejects(link([{ exec: { run: ['echo', '${peer.page.title}'] } }], 'mqtt'), /only available in the connect file of a type: page entry/);
+  rejects(() => parseAppSource({
+    manifest: appYAML({ connects: [{ app: 'sonarr', name: 'Sonarr', setup: 'setup/connect-sonarr.yaml' }] }),
+    setups: { 'setup/connect-sonarr.yaml': stringify({ schema: 'youeye.setup.v1', for: 'connect:sonarr', steps: [{ exec: { run: ['echo', '${peer.page.icon}'] } }] }) },
+  }), /only available in the connect file of a type: page entry/);
+  // A network file still has every value, the new ones included.
+  parseAppSource({
+    manifest: appYAML({ connects: [{ app: 'sonarr', name: 'Sonarr', setup: 'setup/connect-sonarr.yaml' }] }),
+    setups: { 'setup/connect-sonarr.yaml': stringify({ schema: 'youeye.setup.v1', for: 'connect:sonarr',
+      steps: [{ http: { method: 'POST', path: '/x', target: 'peer', body: { a: '${peer.url}', b: '${self.url}', c: '${peer.public_url}', d: '${peer.name}' } } }] }) },
+  });
 });
 
 test('the variable registry and docs/app-environment.md list exactly the same names', () => {
@@ -700,7 +801,7 @@ test('inputs: undeclared names, connect files, help variables, defaults and coun
   const connect = stringify({ schema: 'youeye.setup.v1', for: 'connect:prowlarr', steps: [
     { http: { target: 'peer', method: 'POST', path: '/api', body: { key: '${input.client_id}' } } },
   ] });
-  rejects(() => parseAppSource({ manifest, setups: { 'setup/connect-prowlarr.yaml': connect } }), /\$\{input\.client_id\} is not available in connect:<app> setup files/);
+  rejects(() => parseAppSource({ manifest, setups: { 'setup/connect-prowlarr.yaml': connect } }), /\$\{input\.client_id\} is not available in connect files/);
   // help: only the address and the box's name.
   rejects(() => parseApp(appYAML({ inputs: { a: { label: 'A', help: 'key ${secret.api_key}' } } })), /help may use only/);
   rejects(() => parseApp(appYAML({ inputs: { a: { label: 'A', help: 'see ${input.b}' }, b: { label: 'B' } } })), /help may use only/);
@@ -906,4 +1007,96 @@ test('setup/gpu.yaml: for an app with gpu:, the only file that reads ${gpu.*}', 
   // A source that cannot list folders fetches setup/gpu.yaml only for an app that asks.
   assert.ok(setupFileNames(parseApp(appYAML({ gpu: { use: ['video'] } }))).includes('setup/gpu.yaml'));
   assert.ok(!setupFileNames(parseApp(appYAML())).includes('setup/gpu.yaml'));
+});
+
+// ─── Compose features: short names, command health ─────────
+
+const valkey = (changes: Record<string, unknown> = {}) => ({ name: 'redis', image: `docker.io/valkey/valkey${PIN}`, ...changes });
+
+test('aliases: more short names for main and sidecars; id, localhost, main and a name used twice are refused', () => {
+  const compiled = appFixture({ aliases: ['server'], sidecars: [valkey({ aliases: ['cache'] })] });
+  assert.deepEqual(compiled.containers.find((c) => c.name === 'redis')?.aliases, ['cache']);
+  assert.deepEqual(compiled.containers.find((c) => c.name === 'main')?.aliases, ['server']);
+  assert.equal(appFixture({ sidecars: [valkey()] }).containers[0].aliases, undefined);
+  for (const reserved of ['id', 'localhost', 'main']) {
+    rejects(() => parseApp(appYAML({ sidecars: [valkey({ aliases: [reserved] })] })), /alias cannot be id/);
+  }
+  rejects(() => parseApp(appYAML({ sidecars: [valkey({ aliases: ['app-other'] })] })), /cannot start with app- or youeye-/);
+  rejects(() => parseApp(appYAML({ sidecars: [valkey(), { name: 'db', image: `postgres${PIN}`, aliases: ['redis'] }] })),
+    /sidecars\.1\.aliases\.0: the name "redis" is used twice/);
+  rejects(() => parseApp(appYAML({ aliases: ['cache'], sidecars: [valkey({ aliases: ['cache'] })] })), /"cache" is used twice/);
+  rejects(() => parseApp(appYAML({ sidecars: [valkey({ aliases: ['a', 'b', 'c', 'd', 'e'] })] })), /aliases/);
+  rejects(() => parseApp(appYAML({ aliases: ['server'] })), /an app without sidecars has none/);
+});
+
+test('health.command: on main (with or without a web page) and on sidecars; empty or with a NUL refused', () => {
+  const compiled = appFixture({ sidecars: [valkey({ health: { command: ['valkey-cli', 'ping'], timeout: 60 } })] });
+  assert.deepEqual(compiled.containers[0].healthCheck,
+    { type: 'command', command: ['valkey-cli', 'ping'], timeout: 60_000, retries: 3, startPeriod: 0, autoRestart: true });
+  assert.equal(appFixture({ health: { command: ['/bin/check'] } }).containers[0].healthCheck?.type, 'command');
+  const noPort = appFixture({ port: undefined, health: { command: ['mosquitto_sub', '-t', '$SYS/#', '-C', '1'] },
+    ports: [{ name: 'mqtt', protocol: 'tcp', container: 1883, host: 1883 }] });
+  assert.deepEqual(noPort.containers[0].healthCheck && 'command' in noPort.containers[0].healthCheck
+    ? noPort.containers[0].healthCheck.command : null, ['mosquitto_sub', '-t', '$SYS/#', '-C', '1']);
+  assert.equal(noPort.containers[0].healthCheck?.timeout, 120_000);
+  rejects(() => parseApp(appYAML({ health: { command: [] } })), /health/);
+  rejects(() => parseApp(appYAML({ sidecars: [valkey({ health: { command: ['a\0b'] } })] })), /health/);
+  rejects(() => parseApp(appYAML({ health: { command: ['x'], path: '/health' } })), /health/);
+});
+
+test('jobs: compile apart from the containers, with main\'s data at their own paths; pinned, from main only, unique names', () => {
+  const job = (changes: Record<string, unknown> = {}) => ({ name: 'migrate', image: `docker.io/library/busybox${PIN}`, ...changes });
+  const compiled = appFixture({
+    data: ['/data', { path: '/tmp/cache', kind: 'cache' }],
+    sidecars: [valkey()],
+    jobs: [job({ command: ['/bin/migrate', '${secret.key}'], env: { MODE: 'up' }, data: [{ path: '/srv', from: 'main', main_path: '/data' }], when: ['update'], timeout: 60 }),
+      job({ name: 'seed', data: [{ path: '/data', from: 'main' }] })],
+    secrets: { key: {} },
+  });
+  // Jobs never count as containers (names, inventory, backups and the prober see only main and the sidecars).
+  assert.deepEqual(compiled.containers.map((c) => c.name).sort(), ['main', 'redis']);
+  assert.deepEqual(compiled.jobs, [
+    { name: 'migrate', image: `docker.io/library/busybox${PIN}`, command: ['/bin/migrate', '${secret.key}'],
+      environment: { MODE: 'up' }, data: [{ path: '/srv', mainPath: '/data' }], when: ['update'], timeout: 60_000 },
+    { name: 'seed', image: `docker.io/library/busybox${PIN}`, environment: {}, data: [{ path: '/data', mainPath: '/data' }],
+      when: ['install', 'update'], timeout: 600_000 },
+  ]);
+  assert.equal(appFixture({}).jobs, undefined);
+  rejects(() => parseApp(appYAML({ jobs: [job({ image: 'docker.io/library/busybox:latest' })] })), /pin|digest|sha256/i);
+  rejects(() => parseApp(appYAML({ data: ['/data'], jobs: [job({ data: [{ path: '/data', from: 'redis' }] })] })), /jobs\.0\.data/);
+  rejects(() => parseApp(appYAML({ sidecars: [valkey()], jobs: [job({ name: 'redis' })] })), /"redis" is used twice/);
+  rejects(() => parseApp(appYAML({ jobs: [job(), job()] })), /"migrate" is used twice/);
+  rejects(() => parseApp(appYAML({ jobs: [job({ name: 'main' })] })), /reserved/);
+  rejects(() => parseApp(appYAML({ jobs: [job({ when: ['install', 'install'] })] })), /when/);
+  rejects(() => parseApp(appYAML({ jobs: [job({ timeout: 7200 })] })), /timeout/);
+  rejects(() => parseApp(appYAML({ jobs: [job(), job({ name: 'b' }), job({ name: 'c' }), job({ name: 'd' }), job({ name: 'e' })] })), /jobs/);
+  rejects(() => appFixture({ data: ['/data'], jobs: [job({ data: [{ path: '/data', from: 'main', main_path: '/elsewhere' }] })] }),
+    /main has no data volume at \/elsewhere/);
+  rejects(() => appFixture({ data: [{ path: '/tmp/cache', kind: 'cache' }], jobs: [job({ data: [{ path: '/c', from: 'main', main_path: '/tmp/cache' }] })] }),
+    /cache/);
+  rejects(() => parseApp(appYAML({ image: undefined, source: { node: '24', package: {
+    url: 'https://example.com/app.tar', sha256: 'b'.repeat(64), size: 1000 } }, jobs: [job()] })), /container apps/);
+});
+
+test('routes: other web addresses compile with main as the default container; unique names, a known container, a web page', () => {
+  const compiled = appFixture({
+    sidecars: [valkey()],
+    routes: [{ name: 'docs', port: 8081, description: 'The API documentation' }, { name: 'cache-ui', container: 'redis', port: 6380 }],
+    env: { DOCS_URL: '${route.docs.url}', DOCS_HOST: '${route.docs.fqdn}' },
+  });
+  assert.deepEqual(compiled.routes, [
+    { name: 'docs', container: 'main', port: 8081, description: 'The API documentation' },
+    { name: 'cache-ui', container: 'redis', port: 6380 },
+  ]);
+  assert.equal(appFixture({}).routes, undefined);
+  rejects(() => parseApp(appYAML({ routes: [{ name: 'docs', port: 8081 }], port: undefined })), /web page/);
+  rejects(() => parseApp(appYAML({ routes: [{ name: 'docs', container: 'nope', port: 8081 }] })), /nope/);
+  rejects(() => parseApp(appYAML({ routes: [{ name: 'docs', port: 8081 }, { name: 'docs', port: 8082 }] })), /docs/);
+  rejects(() => parseApp(appYAML({ routes: [{ name: 'a-much-too-long-name', port: 8081 }] })), /routes\.0\.name/);
+  rejects(() => parseApp(appYAML({ routes: [{ name: 'Docs', port: 8081 }] })), /routes\.0\.name/);
+  rejects(() => parseApp(appYAML({ routes: [{ name: 'docs-', port: 8081 }] })), /routes\.0\.name/);
+  rejects(() => parseApp(appYAML({ routes: ['a', 'b', 'c', 'd', 'e'].map((name) => ({ name, port: 8081 })) })), /routes/);
+  // A variable of a route the app does not declare is refused.
+  rejects(() => parseApp(appYAML({ env: { X: '${route.docs.url}' } })), /route\.docs\.url/);
+  rejects(() => parseApp(appYAML({ routes: [{ name: 'docs', port: 8081 }], env: { X: '${route.other.url}' } })), /route\.other\.url/);
 });

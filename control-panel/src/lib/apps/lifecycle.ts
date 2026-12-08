@@ -85,6 +85,7 @@ async function changeContainerState(
   name: string,
   action: 'start' | 'stop' | 'restart',
   force = false,
+  reason = `app ${action}`,
 ): Promise<boolean> {
   const status = await getContainerStatus(name);
   if (status === 'not-found') throw new Error(`Container ${name} does not exist`);
@@ -102,7 +103,19 @@ async function changeContainerState(
   );
   assertIncusOK(resp, `Failed to ${action} ${name}`);
   if (resp.type === 'async' && resp.operation) await waitForOperation(resp.operation);
+  // The owner's start or restart holds the app: the default route is repaired here, as `lib/incus/snapshot.ts` does
+  // after its own starts, before the pending URL change setup and any health wait.
+  if (action !== 'stop') await repairRouteAfterStart(name, reason);
   return true;
+}
+
+async function repairRouteAfterStart(name: string, reason: string): Promise<void> {
+  try {
+    const { repairDefaultRouteAfterStart } = await import('@/lib/incus/default-route-repair');
+    await repairDefaultRouteAfterStart(name, reason);
+  } catch (error) {
+    console.warn(`[default-route] default route check of ${name} failed (${reason}): ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 /**
@@ -412,7 +425,7 @@ async function controlInstalledAppLocked(
       }
       for (const container of stopOrder) await stopContainerCleanly(container);
       for (const container of startOrder) {
-        await changeContainerState(container.name, 'start', true);
+        await changeContainerState(container.name, 'start', true, 'app restart');
         await envRestartDone(meta.appId, container.name);
         await updateLifecycleProgress(meta, container.name, 'runtime');
       }

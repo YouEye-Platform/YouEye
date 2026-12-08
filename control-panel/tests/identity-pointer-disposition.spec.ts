@@ -39,6 +39,7 @@ function fixture(options: {busy?: boolean; sqlFails?: boolean; pointerFails?: bo
         return {...user};
       });
     },
+    isPersonRemoved: (current: any) => Boolean(current?.removed_at) && !current?.is_active,
     async deleteIdentityUser(_id: string, before?: (current: any) => Promise<void>) {
       return admission(async () => {await store.assertIdentityDisposition();await before?.({...user});events.push('delete');});
     },

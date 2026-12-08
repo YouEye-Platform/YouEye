@@ -7,6 +7,7 @@ import ts from 'typescript';
 import * as ipam from '../src/lib/incus/app-network-ipam';
 import * as equality from '../src/lib/incus/config-equality';
 import * as caddy from '../src/lib/incus/app-network-caddy-nic';
+import * as nicIpv6 from '../src/lib/incus/nic-ipv6';
 import * as connectionNic from '../src/lib/incus/connection-nic';
 import * as appExec from '../src/lib/market/app-exec';
 import { spineClient } from '../src/lib/spine/client';
@@ -60,6 +61,8 @@ function fixture(count = 1, options: { stopped?: boolean; exec?: boolean; reach?
     } },
     './config-equality': equality,
     './app-network-caddy-nic': caddy,
+    // Closed: the gate's own spec is boot-start-order.spec.ts.
+    './nic-ipv6': { ...nicIpv6, nicIpv6Gate: async () => ({ allowed: false, noIpv6Networks: new Set<string>() }) },
     './connection-nic': connectionNic,
     './static-ips': { getSystemStaticIP: async (name: string) => ips[name], getSubnetBase: async () => '192.0.2' },
     'fs/promises': { readFile: async (p: string) => p.endsWith('route') ? 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n' : '{}' },
@@ -74,7 +77,7 @@ function fixture(count = 1, options: { stopped?: boolean; exec?: boolean; reach?
     } },
     '@/lib/health/issues': { resolveIssue: async () => {}, observeIssue: async (issue: any) => { issues.push(issue); } },
     '../market/app-exec': appExec,
-    '../market/install-tracker': { getAllActiveInstalls: () => [] },
+    '../market/install-tracker': { getAllActiveInstalls: () => [], isInterruptedInstallCleanupPending: () => false },
     '../market/app-prober': { shouldSuppressAppRecovery: () => !!options.stopped },
     '../market/metadata': { readInstallMetadata: async (appId: string) => (options.exec
       ? { appId, installationId: 'inst-example', lifecycleState: 'installed', containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci', primary: true }, { name: 'ws', containerName: `app-${appId}-ws`, type: 'oci' }], execSidecars: ['ws'], databaseMode: 'none', hasSSO: false }
@@ -95,7 +98,7 @@ test('real network reconciler converges then performs zero unchanged writes with
   // A bridge made before 0.6.21 gets Caddy's DNS rule once, its other lines unchanged (connection-nic.ts).
   assert.equal(f.writes.filter((write) => write === 'PATCH /1.0/networks/yeapp1').length, 1);
   assert.equal(f.networks[0].config['raw.dnsmasq'], 'server=192.0.2.14\naddress=/id.youeye/10.76.0.1\nlocal=/id.youeye/'
-    + '\ndhcp-name-match=set:ye-connection,youeye-caddy\ndhcp-option=tag:ye-connection,6');
+    + '\ndhcp-name-match=set:ye-connection,youeye-caddy\ndhcp-option=tag:ye-connection,6\ndhcp-option=tag:ye-connection,121,10.76.0.1/32,0.0.0.0');
   f.writes.length = 0; const before = f.inventories(); const admissions = f.admitted();
   const unchanged = await f.reconcile();
   assert.equal(unchanged.unresolved.length, 0);
@@ -191,6 +194,9 @@ test('a read-only drift detection cannot bypass a reserved mutation lease', asyn
   assert.deepEqual(f.writes, []);
   assert.equal(f.acl.description, 'drift while updater owns the app');
   assert.equal(result.observedNetworks, undefined);
+  // Reported as busy, so the start-up pass looks at it again once the update lets go.
+  assert.deepEqual([...(result.skipped ?? [])], ['example']);
+  assert.deepEqual([...result.unresolved], []);
 });
 
 test('Spine not answering or refusing during a pass never stops an exec: app nor raises an isolation issue', async () => {
@@ -250,4 +256,18 @@ test('the reconciler keeps NAT and the home network rules as the record says, an
   const none = fixture(1, { nat: 'true', reach: { lanAccess: false, internet: false } });
   assert.equal((await none.reconcile()).unresolved.length, 0);
   assert.equal(none.networks[0].config['ipv4.nat'], 'false');
+});
+
+test('an installed app with sidecars gets its short names from its record in one pass, then no writes', async () => {
+  const f = fixture(1, { exec: true });
+  assert.equal((await f.reconcile()).unresolved.length, 0);
+  const dns = f.networks[0].config['raw.dnsmasq'];
+  assert.ok(dns.startsWith('server=192.0.2.14\naddress=/id.youeye/10.76.0.1\nlocal=/id.youeye/'), 'the other lines stay first');
+  assert.deepEqual(dns.split('\n').filter((line: string) => line.startsWith('cname=')), [
+    'cname=main,app-example', 'cname=main.youeye,app-example.youeye', 'cname=ws,app-example-ws', 'cname=ws.youeye,app-example-ws.youeye',
+  ]);
+  assert.equal(f.writes.filter((write) => write === 'PATCH /1.0/networks/yeapp1').length, 1, 'one DNS write for every line');
+  f.writes.length = 0;
+  await f.reconcile();
+  assert.deepEqual(f.writes.filter((write) => write.includes('/networks/')), []);
 });

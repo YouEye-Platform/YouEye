@@ -18,6 +18,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { fetchManifestFromSource, fetchAvailableApps, fetchBundles } from '@/lib/market/catalog';
 import { appPacks, appPeers, withPeerState, type MadeConnection } from '@/lib/market/app-peers';
 import { loadBridges } from '@/lib/bridges/store';
+import { loadLinks } from '@/lib/bridges/links';
 import { suggestionForPair } from '@/lib/bridges/suggestions';
 import { getSession } from '@/lib/auth/session';
 import { directMarketAppToMarketApp, getDirectMarketApp, listDirectMarketAppViews } from '@/lib/market/direct-apps';
@@ -27,6 +28,7 @@ import { listReadableInstalledApps, readInstallMetadata } from '@/lib/market/met
 import { getConfiguredMarketSources, OFFICIAL_MARKET_NAME, OFFICIAL_MARKET_SOURCE_ID } from '@/lib/market/source';
 import { recordedCatalogSourceIds } from '@/lib/market/update-routing';
 import type { MarketApp, MarketAppInstalledSource, MarketAppPack, MarketAppPeer, MarketAppVariant } from '@/lib/market/types';
+import { signsOutWithAccount } from '@/lib/market/signs-out';
 
 export const dynamic = 'force-dynamic';
 
@@ -78,13 +80,18 @@ async function installedSource(appId: string): Promise<MarketAppInstalledSource 
  */
 async function peersAndPacks(app: MarketApp, listing: MarketApp[]): Promise<{ worksWith: MarketAppPeer[]; packs: MarketAppPack[] }> {
   try {
-    const [installedApps, bridges, bundles, admin] = await Promise.all([
-      listReadableInstalledApps(), loadBridges(), fetchBundles(), getSession().then((session) => session?.isAdmin === true, () => false),
+    const [installedApps, bridges, links, bundles, admin] = await Promise.all([
+      listReadableInstalledApps(), loadBridges(), loadLinks().catch(() => []), fetchBundles(),
+      getSession().then((session) => session?.isAdmin === true, () => false),
     ]);
     const installed = new Set(installedApps.map((meta) => meta.appId));
     // A made connection, with the reason its connect file failed when it last ran (Settings shows the same).
     const made = (from: string, to: string): MadeConnection | undefined => {
       const bridge = admin ? bridges.find((b) => b.from === from && b.to === to) : undefined;
+      // A link (`connects: - link: true`) is made on its own: an installed pair shows as connected, never Connect
+      // (Settings shows whether it is on and how its file went).
+      const link = admin && !bridge ? links.find((l) => l.from === from && l.to === to && !l.gone) : undefined;
+      if (link) return { bridgeId: link.id };
       if (!bridge) return undefined;
       const failed = bridge.active && bridge.lastWiring?.state === 'failed';
       return { bridgeId: bridge.id, ...(failed ? { setupFailed: { reason: bridge.lastWiring?.reason ?? '' } } : {}) };
@@ -164,6 +171,7 @@ export async function GET(
         version: manifest.version,
         defaultSubdomain: manifest.metadata.defaultSubdomain,
         supportsSSO: !!manifest.sso,
+        signsOutWithAccount: signsOutWithAccount(manifest),
         website: manifest.metadata.website,
         tags: manifest.metadata.tags,
         detail: manifest.detail

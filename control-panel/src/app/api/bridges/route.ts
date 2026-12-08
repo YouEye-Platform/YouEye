@@ -63,8 +63,8 @@ export async function POST(request: Request) {
     });
 
     if (activate) {
-      const { bridge: activated, wiring } = await activateBridge(bridge.id);
-      return NextResponse.json({ bridge: activated, ...(wiring ? { wiring } : {}) });
+      const { bridge: activated, wiring, restarted } = await activateBridge(bridge.id);
+      return NextResponse.json({ bridge: activated, ...(wiring ? { wiring } : {}), ...(restarted ? { restarted } : {}) });
     }
 
     return NextResponse.json({ bridge });

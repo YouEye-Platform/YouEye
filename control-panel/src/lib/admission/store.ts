@@ -11,6 +11,7 @@ import {
 import { withAppLifecycle } from '../market/update-admission';
 import { clearForwardAuthCaches } from '../identity/forward-auth-cache';
 import { assertRestoredAdmission } from '../backup/app-restore-intent';
+import { reopenRetainedPolicySql } from './reopen-sql';
 
 export { evaluateAdmission };
 const POLICY_SELECT = `
@@ -143,54 +144,9 @@ export async function ensureAppAdmission(input: {
       throw new Error('Retained application data requires an explicit adoption request');
     }
     if (!actor || actor !== policy.ownerId) throw new Error('Retained application data requires explicit owner adoption');
-    const reopened = await statementRows<{ installation_id: string }>(`
-      changed AS (
-        UPDATE admission_policies SET state = 'ready', revision = revision + 1, updated_at = now()
-        WHERE installation_id = ${sql(policy.installationId)}::uuid AND state = ${sql(policy.state)}
-          AND revision = ${sql(policy.revision)}
-          AND EXISTS (SELECT 1 FROM identity_users WHERE id = ${sql(actor)}::uuid AND is_active)
-          AND NOT EXISTS (SELECT 1 FROM admission_resources
-            WHERE installation_id = ${sql(policy.installationId)}::uuid AND state = 'quarantined'
-              AND NOT COALESCE(
-                declaration->>'scope' = 'per_user' AND declaration->>'enforcement' = 'app_native'
-                AND resource_id = 'user-data:' || private_user_id::text AND owner_id = private_user_id
-                AND EXISTS (SELECT 1 FROM admission_user_data_contracts
-                  WHERE installation_id = ${sql(policy.installationId)}::uuid)
-                AND EXISTS (SELECT 1 FROM admission_principals a
-                  WHERE a.id = private_user_id AND a.deleted_at IS NOT NULL), false))
-          ${policy.state === 'deleted' ? `AND NOT EXISTS (SELECT 1 FROM admission_resources
-            WHERE installation_id = ${sql(policy.installationId)}::uuid AND (
-              (state <> 'deleted' AND NOT COALESCE(
-                state = 'quarantined' AND declaration->>'scope' = 'per_user'
-                AND declaration->>'enforcement' = 'app_native'
-                AND resource_id = 'user-data:' || private_user_id::text AND owner_id = private_user_id
-                AND EXISTS (SELECT 1 FROM admission_user_data_contracts
-                  WHERE installation_id = ${sql(policy.installationId)}::uuid)
-                AND EXISTS (SELECT 1 FROM admission_principals a
-                  WHERE a.id = private_user_id AND a.deleted_at IS NOT NULL), false)) OR (
-                (owner_id <> ${sql(actor)}::uuid OR (private_user_id IS NOT NULL AND private_user_id <> ${sql(actor)}::uuid))
-                AND NOT COALESCE(
-                  declaration->>'scope' = 'per_user' AND declaration->>'enforcement' = 'app_native'
-                  AND resource_id = 'user-data:' || private_user_id::text AND owner_id = private_user_id
-                  AND EXISTS (SELECT 1 FROM admission_user_data_contracts
-                    WHERE installation_id = ${sql(policy.installationId)}::uuid)
-                  AND EXISTS (SELECT 1 FROM admission_principals a WHERE a.id = private_user_id), false))))` : ''}
-        RETURNING installation_id, revision
-      ), resources AS (
-        UPDATE admission_resources r SET
-          state = CASE WHEN r.private_user_id IS NOT NULL AND EXISTS (
-            SELECT 1 FROM admission_principals a WHERE a.id = r.private_user_id AND a.deleted_at IS NOT NULL)
-            THEN 'quarantined' ELSE 'active' END,
-          declaration = jsonb_set(declaration, '{state}', CASE WHEN r.private_user_id IS NOT NULL AND EXISTS (
-            SELECT 1 FROM admission_principals a WHERE a.id = r.private_user_id AND a.deleted_at IS NOT NULL)
-            THEN '"quarantined"'::jsonb ELSE '"active"'::jsonb END)
-        WHERE installation_id IN (SELECT installation_id FROM changed) AND state = ${sql(policy.state)}
-      ), audited AS (
-        INSERT INTO admission_audit (installation_id, actor_id, action, revision, details)
-        SELECT installation_id, ${sql(actor)}::uuid,
-          ${sql(policy.state === 'retained' ? 'retained_data_adopted' : 'empty_data_reinstalled')},
-          revision, '{}'::jsonb FROM changed
-      )`, 'SELECT installation_id::text FROM changed');
+    const { ctes, output } = reopenRetainedPolicySql(
+      { installationId: policy.installationId, state: policy.state, revision: Number(policy.revision) }, actor);
+    const reopened = await statementRows<{ installation_id: string }>(ctes, output);
     if (!reopened.length) throw new Error('Reinstall requires active owner and explicit data disposition');
   } else if (policy.state !== 'ready' && !(input.installed && ['pending','quarantined'].includes(policy.state))
     && !(input.restoredIdentity && policy.state === 'pending')) {
@@ -219,6 +175,17 @@ export async function ensureAppAdmission(input: {
     if (verified[0]?.installation_id !== policy.installationId) throw new Error('Client belongs to another app');
   }
   return (await getAdmissionPolicy(input.appId))!;
+}
+
+/** Let go of these hosts of the app (a web address an update dropped, or added and then rolled back). */
+export async function forgetAppAdmissionRoutes(appId: string, hosts: readonly string[]): Promise<void> {
+  if (!hosts.length) return;
+  if (!isAppId(appId) || hosts.some((host) => !/^[a-z0-9.-]+$/.test(host))) throw new Error('Invalid installed route');
+  const policy = await getAdmissionPolicy(appId);
+  if (!policy) return;
+  await command(`DELETE FROM admission_routes WHERE installation_id = ${sql(policy.installationId)}::uuid
+    AND host IN (${hosts.map((host) => sql(host)).join(', ')})`);
+  clearForwardAuthCaches();
 }
 
 export async function resolveAdmissionRoute(host: string, path: string): Promise<AdmissionPolicy | null> {

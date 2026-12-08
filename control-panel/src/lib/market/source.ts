@@ -3,7 +3,7 @@ import { randomBytes } from 'crypto';
 import path from 'path';
 import { normalizeMarketAddress } from './market-format';
 import { sameMarketAddress } from './update-routing';
-import { isPrivateHostname } from './url-app';
+import { isBoxInternalHostname, isPrivateHostname, type AddressScope } from './url-app';
 
 /** Where the Market keeps its files. Tests point it at a temporary directory. */
 export function marketStateDir(): string {
@@ -41,6 +41,18 @@ export interface MarketSource {
    * never installed, updated or switched to (`marketSourceRefusal`). The official Market needs none.
    */
   accepted_at?: string;
+  /**
+   * A custom market the owner typed and marked as on their home network (or VPN): its address may be a private one,
+   * never one of the box's own networks (`AddressScope` in url-app.ts). Set only when the market is added
+   * (`POST /api/market/source` with `homeNetworkAddress: true`, `youeye market add --home-network`); a changed address
+   * drops it. Without it (every market added before it existed) the market must be on a public server.
+   */
+  home_network_address?: true;
+}
+
+/** Where a source's market may be fetched from (`AddressScope`): its home-network mark. */
+export function marketSourceScope(source: Pick<MarketSource, 'home_network_address'> | null | undefined): AddressScope {
+  return source?.home_network_address === true ? { homeNetwork: true } : {};
 }
 
 interface StoredMarketSource {
@@ -55,6 +67,8 @@ interface StoredMarketSource {
   enabled?: boolean;
   priority?: number;
   accepted_at?: string;
+  /** Only `true` counts; written only when set. */
+  home_network_address?: boolean;
 }
 
 /** A source this box had before 0.6.11 (a git repository read as raw files) that the Market can no longer read. */
@@ -135,7 +149,7 @@ const RESERVED_MARKET_SOURCE_IDS = new Set([OFFICIAL_MARKET_SOURCE_ID, 'direct']
 /** A custom market from its address. Throws when the address cannot be a market address. */
 export function customMarketSource(
   url: string,
-  options: { id: string; name?: string; enabled?: boolean; priority?: number; accepted_at?: string },
+  options: { id: string; name?: string; enabled?: boolean; priority?: number; accepted_at?: string; home_network_address?: boolean },
 ): MarketSource {
   const address = normalizeMarketAddress(url);
   return {
@@ -146,6 +160,7 @@ export function customMarketSource(
     enabled: options.enabled ?? true,
     priority: options.priority ?? 1,
     accepted_at: options.accepted_at,
+    ...(options.home_network_address === true ? { home_network_address: true as const } : {}),
   };
 }
 
@@ -159,7 +174,8 @@ async function atomicWriteJSON(filePath: string, value: unknown): Promise<void> 
 function stored(source: MarketSource): StoredMarketSource {
   return isOfficialMarketSource(source)
     ? { id: source.id, enabled: source.enabled, ...(source.lane ? { lane: source.lane } : {}) }
-    : { id: source.id, name: source.name, url: source.url, enabled: source.enabled, priority: source.priority, accepted_at: source.accepted_at };
+    : { id: source.id, name: source.name, url: source.url, enabled: source.enabled, priority: source.priority, accepted_at: source.accepted_at,
+      ...(source.home_network_address === true ? { home_network_address: true } : {}) };
 }
 
 interface SourceListState {
@@ -192,6 +208,7 @@ function marketSourcesFromStored(raw: StoredSourceList | null | undefined, now =
         enabled: entry.enabled !== false,
         priority: Math.max(1, Number.isFinite(Number(entry.priority)) ? Number(entry.priority) : index + 1),
         accepted_at: typeof entry.accepted_at === 'string' && entry.accepted_at ? entry.accepted_at : undefined,
+        home_network_address: entry.home_network_address === true,
       }));
     } catch {
       stale = true;
@@ -293,9 +310,9 @@ export interface MarketSourceListEntry {
 
 /**
  * The source list after a client's edit: sources can be enabled, disabled, renamed, reordered and removed. A source
- * cannot be created here (`addMarketSource` does that, with consent), and acceptance is never taken from the client.
- * A custom market whose address changes loses its acceptance, and cannot be pointed at an official lane. The official
- * Market is always kept (it may be turned off).
+ * cannot be created here (`addMarketSource` does that, with consent), and acceptance is never taken from the client,
+ * nor the home-network mark. A custom market whose address changes loses both (its new address must be public), and
+ * cannot be pointed at an official lane. The official Market is always kept (it may be turned off).
  */
 export function applyMarketSourceListEdit(current: MarketSource[], requested: MarketSourceListEntry[]): MarketSource[] {
   const seen = new Set<string>();
@@ -316,9 +333,13 @@ export function applyMarketSourceListEdit(current: MarketSource[], requested: Ma
     const name = typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : existing.name;
     const url = typeof entry.url === 'string' && entry.url.trim() ? checkedMarketAddress(entry.url) : existing.url;
     if (url !== existing.url && isOfficialMarketLane(url)) throw new Error(OFFICIAL_MARKET_AS_CUSTOM);
-    next.push(url !== existing.url
-      ? { ...existing, url, name, enabled, priority, accepted_at: undefined }
-      : { ...existing, name, enabled, priority });
+    if (url !== existing.url) {
+      const moved: MarketSource = { ...existing, url, name, enabled, priority, accepted_at: undefined };
+      delete moved.home_network_address;
+      next.push(moved);
+    } else {
+      next.push({ ...existing, name, enabled, priority });
+    }
   }
   if (!seen.has(OFFICIAL_MARKET_SOURCE_ID)) next.push(current.find(isOfficialMarketSource) ?? officialMarketSource());
   const addresses = next.filter((source) => !isOfficialMarketSource(source)).map((source) => source.url);
@@ -349,10 +370,19 @@ export async function setOfficialMarketLane(lane: unknown): Promise<MarketSource
   return sources.find(isOfficialMarketSource)!;
 }
 
-/** A normalised market address that is not an internal host by name (the fetcher checks what it resolves to). */
-export function checkedMarketAddress(input: string): string {
+/**
+ * A normalised market address that is not an internal host by name (the fetcher checks what it resolves to). With
+ * `scope.homeNetwork` (the owner typed it and said it is on their home network) a home network's names and private
+ * addresses pass; the box's own never do.
+ */
+export function checkedMarketAddress(input: string, scope: AddressScope = {}): string {
   const address = normalizeMarketAddress(input);
-  if (isPrivateHostname(new URL(address).hostname)) throw new Error('A market address must point to a public server');
+  const hostname = new URL(address).hostname;
+  if (scope.homeNetwork) {
+    if (isBoxInternalHostname(hostname)) throw new Error('A market address must not point to this box itself or to an address no home network uses');
+  } else if (isPrivateHostname(hostname)) {
+    throw new Error('A market address must point to a public server (for a market on your home network, say so)');
+  }
   return address;
 }
 
@@ -362,6 +392,8 @@ export interface NewMarketSource {
   name?: string;
   /** Optional id (lowercase letters, digits, hyphens); generated when omitted. */
   id?: string;
+  /** The owner typed the address and said the market is on their home network (`home_network_address`). */
+  homeNetworkAddress?: boolean;
 }
 
 /** A source id an installed app still records, with the market address it recorded (empty when none). */
@@ -380,7 +412,8 @@ export interface RecordedMarketSourceId {
 export function withAddedMarketSource(
   current: MarketSource[], input: NewMarketSource, acceptedAt: string, recorded: RecordedMarketSourceId[] = [],
 ): MarketSource[] {
-  const address = checkedMarketAddress(input.url);
+  const homeNetwork = input.homeNetworkAddress === true;
+  const address = checkedMarketAddress(input.url, { homeNetwork });
   if (isOfficialMarketLane(address)) throw new Error(OFFICIAL_MARKET_AS_CUSTOM);
   const requestedId = input.id?.trim();
   if (requestedId !== undefined && requestedId !== '' && (!MARKET_SOURCE_ID_PATTERN.test(requestedId) || RESERVED_MARKET_SOURCE_IDS.has(requestedId))) {
@@ -403,7 +436,7 @@ export function withAddedMarketSource(
     if (!taken(`custom-${n}`)) id = `custom-${n}`;
   }
   const priority = Math.max(0, ...current.map((source) => source.priority)) + 1;
-  return [...current, customMarketSource(address, { id, name: input.name, enabled: true, priority, accepted_at: acceptedAt })];
+  return [...current, customMarketSource(address, { id, name: input.name, enabled: true, priority, accepted_at: acceptedAt, home_network_address: homeNetwork })];
 }
 
 /** Source ids that installed apps record (installed-app store), with their market addresses. */

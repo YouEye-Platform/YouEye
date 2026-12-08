@@ -78,6 +78,8 @@ export default function AppDetailPage() {
   const [packs, setPacks] = useState<MarketAppPack[]>([]);
   const [connecting, setConnecting] = useState<string | null>(null);
   const [connectFailed, setConnectFailed] = useState<{ appId: string; detail: string } | null>(null);
+  // Apps an approval restarted to finish the connection (an app whose image has no DHCP client), said under the peer.
+  const [connectRestarted, setConnectRestarted] = useState<{ appId: string; apps: string[] } | null>(null);
   const [status, setStatus] = useState<AppStatusInfo | null>(null);
   const [catalog, setCatalog] = useState<{ apps: MarketApp[]; categories: MarketCategory[] }>({ apps: [], categories: [] });
   const [loading, setLoading] = useState(true);
@@ -333,6 +335,8 @@ export default function AppDetailPage() {
     if (connecting) return;
     setConnecting(peer.appId);
     setConnectFailed(null);
+    setConnectRestarted(null);
+    const restarted: string[] = [];
     try {
       for (const connection of peer.connections.filter((c) => c.connectable)) {
         const res = await authenticatedFetch('/api/suggestions', {
@@ -345,7 +349,12 @@ export default function AppDetailPage() {
           setConnectFailed({ appId: peer.appId, detail: typeof data.error === 'string' ? data.error : '' });
           break;
         }
+        const answer = await res.json().catch(() => ({})) as { restarted?: unknown };
+        if (Array.isArray(answer.restarted)) {
+          restarted.push(...answer.restarted.filter((app): app is string => typeof app === 'string' && !restarted.includes(app)));
+        }
       }
+      if (restarted.length > 0) setConnectRestarted({ appId: peer.appId, apps: restarted });
     } catch {
       setConnectFailed({ appId: peer.appId, detail: '' });
     } finally {
@@ -444,8 +453,13 @@ export default function AppDetailPage() {
   const everyone = !!app.publicAccess && !app.gateOnly;
   const signIn = ownAccountSignIn ? market("facts.signInAccount", { site: siteName }) : gate ? market("facts.signInGate", { site: siteName }) : market("facts.signInOwn");
   const access = everyone ? market("facts.accessAnyone") : market("facts.accessUsers", { site: siteName });
+  // Whether signing out of the box's account signs the person out of the app too (native apps and apps YouEye ID tells
+  // at once), or the app keeps its own session until its own Sign out.
+  const signOut = app.supportsSSO
+    ? market(app.signsOutWithAccount ? "facts.signOutTogether" : "facts.signOutSeparate", { site: siteName }) : null;
   const facts = [
     { label: market("facts.signIn"), value: signIn },
+    signOut ? { label: market("facts.signOut"), value: signOut } : null,
     { label: market("facts.access"), value: access },
     app.license ? { label: market("facts.licence"), value: app.license } : null,
     app.version ? { label: market("facts.version"), value: app.version } : null,
@@ -516,6 +530,12 @@ export default function AppDetailPage() {
           <a href={status.url} target="_blank" rel="noopener noreferrer">{translateInterface("med077f3d8125")}<ExternalLink /></a>
         </Button>
       )}
+      {/* The app's other web addresses (`routes:`), by the names its manifest gives them. */}
+      {status?.otherUrls?.map((other) => (
+        <Button key={other.name} asChild variant="outline" className="rounded-full">
+          <a href={other.url} title={other.url} target="_blank" rel="noopener noreferrer">{other.name}<ExternalLink /></a>
+        </Button>
+      ))}
       <Button asChild variant="outline" className="rounded-full">
         <Link href={`/settings/apps/${encodeURIComponent(app.id)}`}>{market("manageInSettings")}</Link>
       </Button>
@@ -605,7 +625,8 @@ export default function AppDetailPage() {
       {isDirectEntry && (
         <p className="mt-5 flex items-start gap-2.5 rounded-xl border bg-muted/40 p-4 text-sm text-muted-foreground">
           <Globe className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
-          <span><span className="font-medium text-foreground">{translateInterface("m8687edd1b0f6")}.</span> {translateInterface("m9ef0e4135980")}</span>
+          <span><span className="font-medium text-foreground">{translateInterface("m8687edd1b0f6")}.</span> {translateInterface("m9ef0e4135980")}
+            {app.sourceOnHomeNetwork ? <> {market("homeNetwork.appNote")}</> : null}</span>
         </p>
       )}
 
@@ -684,6 +705,11 @@ export default function AppDetailPage() {
                           <span className="block text-muted-foreground">{translateInterface("m8d4437d19b9e", { from: peerName(setupFailed.from), to: peerName(setupFailed.to) })}</span>
                         </span>
                       )}
+                      {connectRestarted?.appId === peer.appId && connectRestarted.apps.map((restartedApp) => (
+                        <span key={restartedApp} role="status" className="mt-1 block text-[13px] text-muted-foreground">
+                          {translateInterface("mf5d85a20829f", { app: peerName(restartedApp) })}
+                        </span>
+                      ))}
                       {failed && (
                         <span role="alert" className="mt-1 block text-[13px] text-destructive">
                           {market("worksWith.failed", { app: other.name })}

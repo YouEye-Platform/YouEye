@@ -1,6 +1,7 @@
 package releasecache
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -14,6 +15,46 @@ const OfficialRepository = "https://github.com/YouEye-Platform/YouEye"
 
 // OfficialIndexHost serves copies of the official public channel indexes.
 const OfficialIndexHost = "https://releases.youeye.me"
+
+// OfficialChannels are the channels the official repository publishes, in the
+// order to offer them. Dev and alpha builds stay on the development forge and
+// never reach it, so it has no channel-dev or channel-alpha index; a box can
+// follow those channels only from a repository given by URL.
+var OfficialChannels = []string{"stable", "beta"}
+
+// ErrChannelNotPublished refuses a channel the official repository does not
+// publish. Its text is shown as it is: plain words, no URL.
+var ErrChannelNotPublished = errors.New("The official source publishes Stable and Beta only. Choose one, or enter a repository URL.")
+
+// IsOfficialRepository says whether repository is the official one (host and
+// path compared without case, as GitHub does).
+func IsOfficialRepository(repository string) bool {
+	canonical, err := CanonicalRepository(repository)
+	return err == nil && strings.EqualFold(canonical, OfficialRepository)
+}
+
+// SourceChannels lists the channels repository can be followed on: the
+// official ones for the official repository, every channel for any other.
+func SourceChannels(repository string) []string {
+	if IsOfficialRepository(repository) {
+		return append([]string(nil), OfficialChannels...)
+	}
+	return append([]string(nil), Channels...)
+}
+
+// CheckSourceChannel refuses a channel repository does not publish with
+// ErrChannelNotPublished, before anything is read from it.
+func CheckSourceChannel(repository, channel string) error {
+	if !IsOfficialRepository(repository) {
+		return nil
+	}
+	for _, published := range OfficialChannels {
+		if channel == published {
+			return nil
+		}
+	}
+	return ErrChannelNotPublished
+}
 
 var repositoryPart = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]*$`)
 

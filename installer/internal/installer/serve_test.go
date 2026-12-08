@@ -20,6 +20,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/youeye-platform/YouEye/releasecache"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -178,7 +179,7 @@ func TestServeAndTextWizardWriteIdenticalAnswers(t *testing.T) {
 				press(tea.KeyMsg{Type: tea.KeyTab})
 				typeText("192.0.2.53")
 				press(tea.KeyMsg{Type: tea.KeyEnter})
-				press(tea.KeyMsg{Type: tea.KeyUp}, tea.KeyMsg{Type: tea.KeyRight}, tea.KeyMsg{Type: tea.KeyTab}) // dev, custom source
+				press(tea.KeyMsg{Type: tea.KeyRight}, tea.KeyMsg{Type: tea.KeyUp}, tea.KeyMsg{Type: tea.KeyTab}) // custom source, then dev
 				typeText("https://Forge.example.test/owner/YouEye.git")
 				press(tea.KeyMsg{Type: tea.KeyEnter})
 				press(tea.KeyMsg{Type: tea.KeyDown})
@@ -353,6 +354,19 @@ func TestServeStateDescribesDrivesAndAdapters(t *testing.T) {
 	}
 	if status, body := h.post("/api/check", applianceChoices{Disk: "/dev/vda", Network: "static", Address: "nope", Channel: "stable"}); status != http.StatusUnprocessableEntity || !strings.Contains(body["error"].(string), "static address") {
 		t.Fatalf("bad static address = %d %v", status, body)
+	}
+	// The page offers the channels the official source publishes, and the
+	// answer refuses the others there with a plain sentence.
+	if channels, _ := state["official_channels"].([]any); len(channels) != 2 || channels[0] != "stable" || channels[1] != "beta" {
+		t.Fatalf("official channels = %v", state["official_channels"])
+	}
+	for _, channel := range []string{"alpha", "dev"} {
+		if status, body := h.post("/api/check", applianceChoices{Disk: "/dev/vda", AdapterMAC: "02:00:00:00:00:01", Network: "dhcp", Channel: channel}); status != http.StatusUnprocessableEntity || body["error"] != releasecache.ErrChannelNotPublished.Error() {
+			t.Fatalf("official %s = %d %v", channel, status, body)
+		}
+		if status, body := h.post("/api/check", applianceChoices{Disk: "/dev/vda", AdapterMAC: "02:00:00:00:00:01", Network: "dhcp", Channel: channel, Repository: "https://forge.example.test/owner/YouEye"}); status != http.StatusOK {
+			t.Fatalf("repository URL %s = %d %v", channel, status, body)
+		}
 	}
 	if status, _ := h.post("/api/install", serveInstallRequest{Choices: applianceChoices{Disk: "/dev/vda", Network: "dhcp", Channel: "stable"}}); status != http.StatusUnprocessableEntity {
 		t.Fatalf("install without confirmation = %d", status)

@@ -1,12 +1,14 @@
 package installer
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/youeye-platform/YouEye/releasecache"
 )
 
 func TestApplianceWizardCreatesValidatedAnswerFromKeyboardJourney(t *testing.T) {
@@ -223,24 +225,84 @@ func TestApplianceWizardReleasePolicyOffersChannelsAndCustomRepository(t *testin
 	if policy := wizard.releasePolicyAnswer(); policy != defaultApplianceReleasePolicy() {
 		t.Fatalf("default wizard policy = %+v", policy)
 	}
-	for index, channel := range []string{"stable", "beta", "alpha", "dev"} {
-		wizard.releaseCur = index
-		policy := wizard.releasePolicyAnswer()
-		if policy.Channel != channel || validateApplianceReleasePolicy(policy) != nil {
-			t.Fatalf("channel %d = %+v", index, policy)
+	press := func(keys ...tea.KeyType) {
+		for _, key := range keys {
+			wizard, _ = wizard.handleReleaseKey(tea.KeyMsg{Type: key})
 		}
 	}
-	wizard.releaseProvider = "custom"
+	channels := func() []string {
+		var listed []string
+		for range len(wizardChannels) {
+			policy := wizard.releasePolicyAnswer()
+			if err := validateApplianceReleasePolicy(policy); err != nil {
+				t.Fatalf("%+v: %v", policy, err)
+			}
+			listed = append(listed, policy.Channel)
+			press(tea.KeyDown)
+		}
+		return listed
+	}
+	// The official source publishes Stable and Beta only; Down wraps between them.
+	if got := strings.Join(channels(), ","); got != "stable,beta,stable,beta" {
+		t.Fatalf("official channels = %s", got)
+	}
+	view := wizard.releaseView()
+	if strings.Contains(view, "Early builds") || strings.Contains(view, "Every build") || !strings.Contains(view, "choose Repository URL") {
+		t.Fatalf("official source view:\n%s", view)
+	}
+	press(tea.KeyRight)
+	if wizard.releaseProvider != "custom" {
+		t.Fatalf("provider = %s", wizard.releaseProvider)
+	}
 	input := wizard.releaseInputs["api"]
 	input.SetValue("https://Forge.example.test/owner/YouEye.git")
 	wizard.releaseInputs["api"] = input
+	if got := strings.Join(channels(), ","); got != "stable,beta,alpha,dev" {
+		t.Fatalf("repository URL channels = %s", got)
+	}
+	if view := wizard.releaseView(); !strings.Contains(view, "Early builds") || !strings.Contains(view, "Every build") || strings.Contains(view, "choose Repository URL") {
+		t.Fatalf("repository URL view:\n%s", view)
+	}
+	press(tea.KeyUp)
 	if policy := wizard.releasePolicyAnswer(); policy.Repository != "https://forge.example.test/owner/YouEye" || policy.Channel != "dev" {
 		t.Fatalf("custom repository policy = %+v", policy)
 	}
+	// Back to the official source: Dev moves to Stable, Beta stays.
+	press(tea.KeyLeft)
+	if policy := wizard.releasePolicyAnswer(); policy.Repository != releasecache.OfficialRepository || policy.Channel != "stable" {
+		t.Fatalf("official after dev = %+v", policy)
+	}
+	press(tea.KeyRight, tea.KeyDown, tea.KeyLeft)
+	if policy := wizard.releasePolicyAnswer(); policy.Channel != "beta" {
+		t.Fatalf("official after beta = %+v", policy)
+	}
+	press(tea.KeyRight)
 	input.SetValue("https://forge.example.test/api/v1/repos/owner/YouEye/releases")
 	wizard.releaseInputs["api"] = input
 	if err := validateApplianceReleasePolicy(wizard.releasePolicyAnswer()); err == nil {
 		t.Fatal("releases API URL accepted as a repository")
+	}
+}
+
+// An answer for the official source with a channel it does not publish is
+// refused with the plain sentence; the same channel from a repository URL is
+// accepted.
+func TestApplianceAnswerRefusesUnpublishedOfficialChannels(t *testing.T) {
+	for _, channel := range []string{"alpha", "dev"} {
+		policy := applianceReleasePolicy{Schema: releasePolicySchema, Repository: releasecache.OfficialRepository, Channel: channel}
+		err := validateApplianceReleasePolicy(policy)
+		if !errors.Is(err, releasecache.ErrChannelNotPublished) || strings.Contains(err.Error(), "http") {
+			t.Fatalf("official %s: %v", channel, err)
+		}
+		policy.Repository = "https://forge.example.test/owner/YouEye"
+		if err := validateApplianceReleasePolicy(policy); err != nil {
+			t.Fatalf("repository URL %s: %v", channel, err)
+		}
+	}
+	for _, channel := range []string{"stable", "beta"} {
+		if err := validateApplianceReleasePolicy(applianceReleasePolicy{Schema: releasePolicySchema, Repository: releasecache.OfficialRepository, Channel: channel}); err != nil {
+			t.Fatalf("official %s: %v", channel, err)
+		}
 	}
 }
 

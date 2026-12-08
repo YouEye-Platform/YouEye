@@ -16,6 +16,10 @@ import { integrationAclName } from './connection-nic';
  * restarts of a connected Sonarr did, and 5 of 8 with names sorting after `eth0`, so no naming fixes it. Renewals
  * never touch routes again, so one repair after each start holds until the next start.
  *
+ * Since 0.6.24 an app network gives those clients classless static routes (DHCP option 121, `connectionRouteOption`),
+ * with which Incus's client adds no default route through the side NIC at all: that also holds in an image without
+ * `ip`, which this guard cannot repair. The guard stays for leases taken before a network had that line.
+ *
  * So after every start (Incus lifecycle events, `default-route-watch.ts`), once the container's NICs hold their
  * addresses, the guard removes any default route through a side NIC and, when none is left, puts one back through
  * `eth0` via the gateway of the container's own bridge. The repair never touches a route through `eth0`, never

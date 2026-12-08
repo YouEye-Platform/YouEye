@@ -28,6 +28,8 @@ import * as inputRules from '../../src/lib/market/app-format/inputs';
 import * as appInputs from '../../src/lib/market/app-inputs';
 import * as candidateSeen from '../../src/lib/market/auto-update/seen';
 import * as imageStoreUse from '../../src/lib/incus/image-store-use';
+import * as appRoutes from '../../src/lib/market/app-routes';
+import * as signsOut from '../../src/lib/market/signs-out';
 
 export const root = process.env.CONTROL_PANEL_ROOT || path.join(import.meta.dirname, '..', '..');
 const nodeRequire = createRequire(import.meta.url);
@@ -64,6 +66,10 @@ export function load(file: string, mocks: Record<string, unknown>): Record<strin
     if (/(^|\/)incus\/image-store-use$/.test(name)) return imageStoreUse;
     // Ports on the box have their own spec (app-ports): the routes here see a box where every port is free.
     if (name === '@/lib/market/app-ports') return portsOnAFreeBox;
+    // The app's web addresses (its own and its other ones) are the real module's.
+    if (/(^|\/)market\/app-routes$/.test(name) || name === './app-routes') return appRoutes;
+    // Whether signing out reaches the app is read from its manifest: pure.
+    if (/(^|\/)market\/signs-out$/.test(name) || name === './signs-out') return signsOut;
     return new Proxy({}, { get: (_target, property) => {
       if (property === '__esModule') return true;
       return () => { throw new Error(`Unexpected use of ${name}.${String(property)} in ${file}`); };
@@ -131,7 +137,9 @@ export function marketWorld(sites: Record<string, Map<string, Buffer>>, options:
     refreshMarketForReader: (source: sources.MarketSource, extra: realStore.MarketStoreOptions = {}) => realStore.refreshMarketForReader(source, { ...defaults(), ...extra }),
     readMarketPicture: (source: sources.MarketSource, file: string, extra: realStore.MarketStoreOptions = {}) => realStore.readMarketPicture(source, file, { ...defaults(), ...extra }),
     readInstallIconPicture: (sourceId: string, file: string) => realStore.readInstallIconPicture(sourceId, file, defaults()),
-    previewMarket: (address: string) => realStore.previewMarket(address, hosts.deps, defaults()),
+    // The route's own options (its address scope) on top of the world's.
+    previewMarket: (address: string, _deps?: unknown, extra: Parameters<typeof realStore.previewMarket>[2] = {}) =>
+      realStore.previewMarket(address, hosts.deps, { ...defaults(), ...extra }),
   };
   const catalog = load('src/lib/market/catalog.ts', {
     './app-format/compile': compile,

@@ -165,7 +165,8 @@ async function probeOne(appId: string, meta: InstallMetadata | null, persistedSt
   // A passing HTTP check proves the service runs, so the service is asked (an exec into the container) only when the
   // app has no HTTP check or the check fails. The outcome order is unchanged: L2, then a dependency, then L3.
   // An app with no web address (no `port`) is asked over TCP (its `health.tcp`), or only whether it runs (UDP only).
-  const l3 = healthcheck === false ? null
+  // A command check (`health.command`) is waited for when the app starts, never run at rest: running is enough.
+  const l3 = healthcheck === false || healthcheck?.type === 'command' ? null
     : healthcheck?.type === 'tcp' ? await probeTCP(containerName, healthcheck)
       : meta.noWebAddress ? null
         : await probeHTTP(containerName, healthcheck, primary.port);

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -60,8 +61,19 @@ func TestParseOptionsRepositoryAndChannel(t *testing.T) {
 		t.Fatalf("repository or channel was not normalized: %+v", opts)
 	}
 	for _, channel := range []string{"dev", "alpha", "beta", "stable"} {
+		if _, err := ParseOptions([]string{"proxmox", "--repository", "https://code.example.test/owner/YouEye", "--channel", channel}, strings.NewReader(""), io.Discard); err != nil {
+			t.Fatalf("channel %s from a repository URL rejected: %v", channel, err)
+		}
+	}
+	for _, channel := range []string{"beta", "stable"} {
 		if _, err := ParseOptions([]string{"proxmox", "--channel", channel}, strings.NewReader(""), io.Discard); err != nil {
-			t.Fatalf("channel %s rejected: %v", channel, err)
+			t.Fatalf("official channel %s rejected: %v", channel, err)
+		}
+	}
+	// The official source publishes Stable and Beta only.
+	for _, channel := range []string{"dev", "alpha"} {
+		if _, err := ParseOptions([]string{"proxmox", "--channel", channel}, strings.NewReader(""), io.Discard); !errors.Is(err, releasecache.ErrChannelNotPublished) {
+			t.Fatalf("official channel %s: %v, want it refused", channel, err)
 		}
 	}
 	for _, args := range [][]string{
@@ -114,13 +126,34 @@ func TestProxmoxAdvancedReleaseSourceDefaults(t *testing.T) {
 	if model.config.ReleaseProvider != defaultApplianceProvider || model.config.RepositoryURL != releasecache.OfficialRepository {
 		t.Fatalf("official source was not restored: %+v", model.config)
 	}
-	var channels []string
-	for range 4 {
-		model.cycleAdvancedSelection("channel", true)
-		channels = append(channels, model.config.Channel)
+	cycleChannels := func() string {
+		var channels []string
+		for range 4 {
+			model.cycleAdvancedSelection("channel", true)
+			channels = append(channels, model.config.Channel)
+		}
+		return strings.Join(channels, ",")
 	}
-	if strings.Join(channels, ",") != "beta,alpha,dev,stable" {
-		t.Fatalf("channel choices = %v", channels)
+	// The official source offers Stable and Beta; a repository URL every channel.
+	if got := cycleChannels(); got != "beta,stable,beta,stable" {
+		t.Fatalf("official channel choices = %v", got)
+	}
+	model.cycleAdvancedSelection("release-provider", true)
+	if got := cycleChannels(); got != "beta,alpha,dev,stable" {
+		t.Fatalf("repository URL channel choices = %v", got)
+	}
+	// Dev chosen from a repository URL moves to Stable on the official source;
+	// Beta stays.
+	model.config.Channel = "dev"
+	model.cycleAdvancedSelection("release-provider", true)
+	if model.config.ReleaseProvider != defaultApplianceProvider || model.config.Channel != "stable" {
+		t.Fatalf("official source kept an unpublished channel: %+v", model.config)
+	}
+	model.cycleAdvancedSelection("release-provider", true)
+	model.config.Channel = "beta"
+	model.cycleAdvancedSelection("release-provider", true)
+	if model.config.Channel != "beta" {
+		t.Fatalf("beta did not stay on the official source: %+v", model.config)
 	}
 	model.config.ReleaseTag, model.config.CoreManifestSHA256 = "youeye-v0.6.1-dev.1", strings.Repeat("a", 64)
 	model.cycleAdvancedSelection("channel", true)

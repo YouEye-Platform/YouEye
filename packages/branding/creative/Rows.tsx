@@ -66,7 +66,7 @@ export type RowSpec = {
 };
 
 /**
- * MyTitle's rows (‹ choice ›, shuffle, keep tick) with the gallery opening next to the row it changes:
+ * Title Studio's rows (‹ choice ›, shuffle, keep tick) with the gallery opening next to the row it changes:
  * a panel under the rows with an arrow to its row, or a half-height bottom sheet on phones.
  * The big preview stays visible and shows what you hover or step to; a click commits;
  * Esc or clicking away puts back what was there before.
@@ -163,7 +163,10 @@ export function RowGroup({
         close();
       }
     };
-    const down = (e: PointerEvent) => {
+    // On the click, not the press: the panel under the rows takes room, and closing it on the press moved what was
+    // pressed (Next under an open gallery) away before the release, so that click was lost. Capture: the click that
+    // opened the gallery has passed the document by the time this listener is added.
+    const away = (e: MouseEvent) => {
       const target = e.target as Element;
       if (panelRef.current?.contains(target)) return;
       if (!sheet && rowsRef.current?.contains(target)) return;
@@ -171,10 +174,10 @@ export function RowGroup({
       close(false);
     };
     document.addEventListener("keydown", key);
-    document.addEventListener("pointerdown", down);
+    document.addEventListener("click", away, true);
     return () => {
       document.removeEventListener("keydown", key);
-      document.removeEventListener("pointerdown", down);
+      document.removeEventListener("click", away, true);
     };
   });
   // Before the scroll below: the open sheet adds room at the end of the page, so the page can scroll far enough to

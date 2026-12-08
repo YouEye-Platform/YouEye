@@ -123,19 +123,6 @@ export const iconStyles: { nameKey: BrandingMessageKey; icon: Partial<Icon> }[] 
     },
   },
 ];
-export function applyIconStyle(
-  c: Icon,
-  style: (typeof iconStyles)[number],
-): Icon {
-  return {
-    ...c,
-    ...style.icon,
-    match: false,
-    transparent: false,
-    border: 0,
-    radius: 30,
-  };
-}
 export const symbolGroups: Record<string, string[]> = {
   Favourites: [
     "planet",

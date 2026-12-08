@@ -87,8 +87,21 @@ checks them again before any effect. The inventory:
 
 A database in the shared PostgreSQL must prove its ownership: the actual owner, scoped logical recovery and every
 permitted writer. An empty session list does not prove that no one else can write. Client addresses are matched
-with `host(client_addr)` against the app's verified IPs. Security-definer triggers and other executable routines
-count as possible foreign writers.
+with `host(client_addr)` against the app's verified IPs. Another role that can execute a `SECURITY DEFINER` routine
+there, or a routine in an untrusted language (C, internal), counts as a possible foreign writer. Ordinary
+(`SECURITY INVOKER`) triggers, and invoker routines in a trusted language (`sql`, `plpgsql`), run with the caller's
+own privileges, which the table checks already cover: apps' migrations create such routines, executable by everyone by
+default, and they make no one a writer.
+
+Extensions the app's own role created in its database (its migrations' `CREATE EXTENSION pg_trgm`, `citext`,
+`unaccent`…) are accepted when PostgreSQL marks their installed version trusted
+(`pg_available_extension_versions.trusted`): that is exactly what the rollback, restoring as the app's role, can
+create again. Their members belong to the superuser that ran the extension's script, so they are left out of the
+owner check, and their functions (C ones included) out of the writer check unless one is `SECURITY DEFINER`; member
+tables keep their privilege check. Any other extension, such as `dblink` or `pageinspect`, still refuses the update with
+`dedicated-ownership-unproven`. A rollback leaves members' privileges as the extension's script sets them when the
+restore creates it again (they are neither cleared nor taken from the failed version's database, which may no longer
+have the extension).
 
 ## The journal
 
@@ -141,7 +154,9 @@ Failure goes to `recovering`, then `rolled_back` or `recovery_required`.
   nothing uses (`control-panel/src/lib/incus/image-prune.ts`). An image stays while it has an alias (the system base
   `youeye-debian-12`), while any instance or instance snapshot in any project names it in `volatile.base_image`
   (stopped apps, kept-data copies `ye-retained-*` and rollback copies `ye-rollback-*` included, so two apps that share
-  an image keep it until both are gone), while it was uploaded or last used less than an hour ago (a restore imports
+  an image keep it until both are gone), while an installed app's record names it as a job's image (`jobImages`,
+  YouEye 0.6.24+: a job's container exists only while it runs, and the next update would download it again), while
+  the app records cannot be read, while it was uploaded or last used less than an hour ago (a restore imports
   before it creates; an install downloads before it creates), and while any app operation runs (an app lifecycle
   held, an app update record not cleaned up, a container maintenance, a tracked install), while an app update or a
   System container update (Caddy, Pi-hole, PostgreSQL) holds the image store (`image-store-use.ts`: from its image
@@ -266,9 +281,16 @@ image before a way back has run.
    ([app-manifest.md](app-manifest.md#image-volumes-above-a-data-path)). A secret new in the release (never declared by the installed version) is generated first, one journal step
    each (`generate-secret-<name>`, since 0.6.20). Config in custom volumes is written through the volume API while
    stopped.
-5. Start the new version in start order with ingress still fenced. Re-point the app's connection ACLs and check
-   every connection NIC is still there (`verify-connections`). Run first-start migrations and health checks. The
-   whole recovery set is kept until the installed version and migrations commit.
+5. Start the new version in start order with ingress still fenced. The release's jobs (`jobs:` with `update` in
+   `when`, since 0.6.24) run after every container but main is started and healthy and before main starts, one
+   journal step each (`job-<name>`): a job's container is created, runs its command and is deleted whatever the result;
+   a failed job fails the update, whose restore points undo what it wrote. A job container a Control Panel restart
+   left behind is deleted by the recovery fence. Re-point the app's connection ACLs and check every connection NIC is
+   still there (`verify-connections`). Run first-start migrations and health checks. The app's other web addresses
+   (`routes:`) follow the release: a dropped one's route goes (`remove-route-<name>`), a new one's is written with the
+   app's gate and its address held for the app (`add-route-<name>`), and the ingress denial is raised again over it.
+   A new address another app already holds is skipped (the update goes on) and raised as a health issue. The whole
+   recovery set is kept until the installed version and migrations commit.
 6. Verify code identity, installed version, declared health and the original desired state.
 7. Reopen: give a shared-PostgreSQL database its original grants back while the app's containers are stopped, then
    restore the original running states in start order, autostart and ingress. The shared platform engine is never
@@ -296,6 +318,10 @@ On an uncommitted interruption, recovery restores the whole set instead of re-ru
   metadata to its checkpoint (the shown `credentials` included, since 0.6.20);
 - the secrets the journal's `generate-secret-<name>` steps name are deleted (intended or completed: an absent one is
   fine); no other secret is touched;
+- the routes the journal's `add-route-<name>` steps name are removed and the app lets go of an address its restored
+  release never had; before the ingress denial lifts, the restored release's routes that a `remove-route-` or
+  `add-route-` step touched are written again (one that cannot be written yet is left to the app reconciler, which
+  writes every missing route of the record);
 - the containers that ran before start again in start order.
 
 A failure before the apply phase restores nothing: what still runs keeps running, and the rest is started. A failed

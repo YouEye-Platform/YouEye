@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import {
-  AppUpdatePostgresError, appUpdatePostgresStagingBytes, createAppUpdatePostgresProvider,
+  AppUpdatePostgresError, appUpdatePostgresCatalogQuery, appUpdatePostgresStagingBytes, createAppUpdatePostgresProvider,
   type AppUpdatePostgresIO, type AppUpdatePostgresRuntime, type AppUpdatePostgresScope,
   type AppUpdatePostgresSecurity, type AppUpdatePostgresStaging,
 } from '../src/lib/market/update-postgres';
@@ -48,7 +48,7 @@ function fixture() {
   const commands: string[][] = [];
   const sqlSteps: string[] = [];
   const scripts: string[] = [];
-  const uploads: Array<{ path: string; mode: string }> = [];
+  const uploads: Array<{ path: string; mode: string; text?: string }> = [];
   const events: string[] = [];
   const stagingReceipts: AppUpdatePostgresStaging[] = [];
   const state = {
@@ -130,7 +130,7 @@ function fixture() {
       }
       files.set(path, Buffer.from(bytes));
       fileModes.set(path, options.mode.replace(/^0/, ''));
-      uploads.push({ path, mode: options.mode });
+      uploads.push({ path, mode: options.mode, text: path.endsWith('.sql') ? bytes.toString() : undefined });
     },
     download: async (_container, path) => {
       if (state.disconnected) throw new Error('CP disconnected');
@@ -341,6 +341,42 @@ test('actual role owner, membership/privilege restrictions and cluster dedicatio
   }
 });
 
+test('catalog accepts trusted extensions only, leaves their members out of the owner and writer checks, and invoker routines out of the writers', () => {
+  const query = appUpdatePostgresCatalogQuery({ database: 'fixture', ownerRole: 'fixture' });
+  const unsupported = query.slice(query.indexOf("'unsupported',"));
+  // The installed version must be one PostgreSQL marks trusted: exactly what the owner role can recreate on rollback.
+  assert.match(unsupported, /FROM pg_extension e WHERE e\.extname<>'plpgsql' AND NOT EXISTS\(\s*SELECT 1 FROM pg_available_extension_versions v WHERE v\.name=e\.extname AND v\.version=e\.extversion AND v\.trusted\)/);
+  // No allowlist of extension names.
+  assert.doesNotMatch(query, /pg_trgm|citext|unaccent|pgcrypto|uuid-ossp|fuzzystrmatch/);
+  assert.match(query, /members AS \(SELECT classid,objid FROM pg_depend WHERE deptype='e'\)/);
+  const objects = query.slice(query.indexOf(' objects AS ('), query.indexOf(' writers AS ('));
+  for (const [catalog, alias] of [['pg_namespace', 'n'], ['pg_class', 'c'], ['pg_proc', 'p'], ['pg_type', 't']]) {
+    assert.ok(objects.includes(`NOT EXISTS(SELECT 1 FROM members m WHERE m.classid='${catalog}'::regclass AND m.objid=${alias}.oid)`),
+      `${catalog} members are not foreign owners`);
+  }
+  const writers = query.slice(query.indexOf(' writers AS ('), query.indexOf('SELECT json_build_object'));
+  // Only invoker routines that are extension members or in a trusted language are left out; SECURITY DEFINER ones,
+  // untrusted-language ones outside an extension and member relations still count.
+  assert.match(writers, /AND \(p\.prosecdef OR \(p\.prorettype <> 'pg_catalog\.trigger'::regtype\s+AND NOT EXISTS\(SELECT 1 FROM members m WHERE m\.classid='pg_proc'::regclass AND m\.objid=p\.oid\)\s+AND NOT EXISTS\(SELECT 1 FROM pg_language l WHERE l\.oid=p\.prolang AND l\.lanpltrusted\)\)\)\s+AND has_function_privilege\(r\.oid,p\.oid,'EXECUTE'\)/);
+  assert.equal(writers.match(/members/g)?.length, 1, 'relations, schemas and the database keep their privilege checks');
+  // Members of foreign-owned extensions still show through the extension's own owner dependency.
+  assert.match(query, /FROM pg_shdepend s\s+WHERE s\.dbid=d\.oid AND s\.refclassid='pg_authid'::regclass AND s\.deptype='o'/);
+  assert.ok(query.includes("datname='fixture'") && query.includes("rolname='fixture'"));
+  assert.ok(appUpdatePostgresCatalogQuery({ database: "a'b", ownerRole: 'x' }).includes("datname='a''b'"));
+});
+
+test('an extension database still refuses when the catalog reports it unsupported, a foreign owner or a foreign writer', async () => {
+  const f = fixture();
+  f.catalog.unsupported = true;
+  await assert.rejects(f.fence(), error('dedicated-ownership-unproven'));
+  for (const field of ['foreignOwners', 'foreignWriters'] as const) {
+    const g = fixture();
+    g.catalog[field].push(field === 'foreignOwners' ? 'youeye_bootstrap_member_owner' : 'another_app');
+    await assert.rejects(g.fence(), error('foreign-writer'));
+    assert.equal(g.state.dropCount, 0);
+  }
+});
+
 test('foreign durable writers, foreign owners, untrusted superusers and unidentified sessions refuse', async () => {
   for (const field of ['foreignWriters', 'foreignOwners', 'superusers'] as const) {
     const f = fixture();
@@ -484,6 +520,25 @@ test('logical rollback persists CURRENT grants before drop and preserves current
   assert.ok(!f.sqlSteps.some(s => /\b(?:DROP|ALTER|CREATE) ROLE\b/.test(s)));
   assert.ok(f.scripts.some(s => s.includes("'--single-transaction'") && s.includes("'--no-privileges'") && s.includes("'--role' 'fixture'")));
   assert.ok(!f.commands.some(c => /pg_basebackup|\/var\/lib\/postgresql|snapshot/.test(c.join(' '))));
+});
+
+test('rollback leaves extension members to their extension: neither cleared nor captured', async () => {
+  // A member keeps the ACL its extension's script gave it when the restore recreates it, also when the failed new
+  // version dropped the extension and the current security has no line for it.
+  const f = fixture();
+  const { f: receipt, cp } = await f.checkpoint();
+  await f.provider.restore(receipt, cp, { persistSecurity: async () => undefined });
+  const member = (catalog: string, oid: string) =>
+    `NOT EXISTS(SELECT 1 FROM pg_depend e WHERE e.deptype='e' AND e.classid='${catalog}'::regclass AND e.objid=${oid})`;
+  const clear = f.sqlSteps.find(s => s.includes('DO $clear$'));
+  const capture = f.uploads.find(u => u.path.endsWith('/security-query.sql'))?.text;
+  assert.ok(clear && capture);
+  for (const [catalog, oid] of [['pg_namespace', 'pg_namespace.oid'], ['pg_class', 'c.oid'], ['pg_proc', 'p.oid'], ['pg_type', 't.oid']]) {
+    assert.ok(clear.includes(member(catalog, oid)), `clearObjectGrants leaves ${catalog} members alone`);
+    assert.ok(capture.includes(member(catalog, oid)), `the security capture leaves ${catalog} members out`);
+  }
+  // Column grants of member tables too.
+  assert.equal(capture.split(member('pg_class', 'c.oid')).length - 1, 2);
 });
 
 test('failed current-security persistence and corrupt checkpoint never drop the database', async () => {

@@ -58,6 +58,23 @@ test('a clean stop that times out throws and never kills', async () => {
   assert.equal(incus.instances.get('app-a')!.status, 'Running');
 });
 
+test('a clean restart that times out fails without a kill and leaves the container running', async () => {
+  const incus = fakeIncus();
+  incus.addInstance('app-a', 'Running');
+  incus.stuck.add('app-a');
+  const snapshot = loadSnapshot(incus);
+  await assert.rejects(snapshot.restartContainer('app-a', { timeoutSec: 30, clean: true }), (error: any) =>
+    error instanceof snapshot.ContainerStopTimeoutError && error.timeoutSec === 30);
+  assert.ok(!incus.log.some((line: string) => line.startsWith('kill:') || line.startsWith('start:')), incus.log.join(' '));
+  assert.equal(incus.instances.get('app-a')!.status, 'Running');
+  // The same restart without `clean` forces the stop after the timeout.
+  const forced = fakeIncus();
+  forced.addInstance('app-a', 'Running');
+  forced.stuck.add('app-a');
+  await loadSnapshot(forced).restartContainer('app-a', { timeoutSec: 30 });
+  assert.ok(forced.log.includes('kill:app-a'), forced.log.join(' '));
+});
+
 test('a stop that Incus refuses is not a timeout: the container keeps its whole time to stop', async () => {
   const incus = fakeIncus();
   incus.addInstance('app-a', 'Running');

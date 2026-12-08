@@ -210,7 +210,13 @@ test('the record dual-write: apps without their own login follow the switch; a 0
   assert.equal(await accessSwitch.installedGateOnlyReason('nextcloud'), 'no-sign-in', 'no readable model: locked (the safe side)');
   assert.equal(await accessSwitch.installedGateOnlyReason('missing'), null);
   assert.deepEqual(await accessSwitch.installedAccessFacts('open-webui'),
-    { gateOnly: null, host: null, youEyeSignIn: true, siteName: 'Home' });
+    { gateOnly: null, host: null, hosts: [], youEyeSignIn: true, siteName: 'Home' });
+  // Every web address of the app is listed: the switch applies to its other ones (`routes:`) too.
+  Object.assign(records['open-webui'], { subdomain: 'chat', domain: 'home.test',
+    routes: [{ name: 'api', containerName: 'app-open-webui', port: 8081 }] });
+  const facts = await accessSwitch.installedAccessFacts('open-webui');
+  assert.equal(facts.host, 'chat.home.test');
+  assert.deepEqual(facts.hosts, ['chat.home.test', 'chat-api.home.test']);
 });
 
 test('a 0.6.18 install record keeps its policy across the update', () => {
@@ -241,6 +247,11 @@ test('one control in the dialog and in Access settings, in plain words in every 
   // "Who may enter" shows for a public app too: it still decides the dashboard and YouEye ID sign-in.
   assert.doesNotMatch(access, /showWhoList/);
   assert.match(access, /publicWhoHint && <span[^>]*>\{settingsApps\('access\.whoPublic'/);
+  // Every web address (`routes:`) is listed whatever the switch: by this line when the app is gated, by the "open"
+  // hint otherwise; the Market page offers each one beside Open.
+  assert.match(access, /\(data\.hosts\?\.length \?\? 0\) > 1 && \(state\.locked \|\| state\.onlyUsers\) && <p[^>]*>\s*\{settingsApps\('access\.addresses', \{ app, hosts: \(data\.hosts \?\? \[\]\)\.join\(', '\) \}\)\}/);
+  assert.match(access, /marketStore\('install\.onlyUsersOff', \{ app, host: data\.hosts\?\.length \? data\.hosts\.join\(', '\)/);
+  assert.match(read('src/app/market/[appId]/page.tsx'), /status\?\.otherUrls\?\.map\(\(other\) => \(\s*<Button key=\{other\.name\}[^>]*>\s*<a href=\{other\.url\}/);
   // Both install routes refuse any other access choice; the engine defaults to everyone.
   for (const route of ['src/app/api/market/install/route.ts', 'src/app/api/market/install-url/route.ts']) {
     assert.match(read(route), /accessMode !== undefined && [a-z.]*accessMode !== 'all_users' && [a-z.]*accessMode !== 'owner'\) \{\s*return Response\.json\(\{ error: 'Invalid access choice: use all_users or owner' \}, \{ status: 400 \}\)/, route);
@@ -254,7 +265,7 @@ test('one control in the dialog and in Access settings, in plain words in every 
 
   const keys = { marketStore: ['onlyUsersOn', 'onlyUsersOnEveryone', 'onlyUsersOnKept', 'onlyUsersOff', 'onlyUsersOffSignIn',
     'onlyUsersLockedNoSignIn', 'onlyUsersLockedHeader', 'accessLabel', 'accessEveryone', 'accessOnlyMe', 'accessHint'],
-  settingsApps: ['onlyUsersOn', 'whoPublic', 'opening', 'notOpen', 'stillPending', 'retry'] };
+  settingsApps: ['onlyUsersOn', 'whoPublic', 'opening', 'notOpen', 'stillPending', 'retry', 'addresses'] };
   for (const language of ['en', 'de', 'es', 'fr', 'ru']) {
     const messages = JSON.parse(read(`messages/${language}.json`));
     const texts = [...keys.marketStore.map((key) => messages.marketStore.install[key]),

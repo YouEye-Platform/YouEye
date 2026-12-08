@@ -25,7 +25,6 @@ export function loadBranding() {
         export * from "./creative/shared";
         export * from "./components";
         export * from "./Studio";
-        export * from "./MarkLibrary";
         export { default as icons } from "./lib/icons.json";
       `,
       resolveDir: packageRoot,

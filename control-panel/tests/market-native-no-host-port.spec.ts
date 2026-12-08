@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import * as autostartOrder from '../src/lib/apps/autostart-order';
 import vm from 'node:vm';
 import ts from 'typescript';
 
@@ -40,7 +41,7 @@ test('deploying a container with a port adds no proxy device, at creation or aft
     const api = load('src/lib/infrastructure/lxd-deployer.ts', {
       '../incus/server': { incusRequest: request, execShell: async () => ({ stdout: 'ready', exitCode: 0 }) },
       '../incus/static-ips': { getSystemStaticIP: async () => null, applyStaticIP: async () => {} },
-      './oci-deployer': { containerExists: async () => false },
+      './oci-deployer': { containerExists: async () => false }, '../apps/autostart-order': autostartOrder,
       '../releases/core-release': {
         selectedCoreRole: () => ({ release: { tag: 'youeye-v0.1.0-dev.1' }, member: { build_version: '0.1.0-dev.1', artifact: { name: 'ui-standalone.tar', sha256: 'a'.repeat(64), size_bytes: 1 } } }),
         canonicalReleaseRepository: (repository: string) => repository,

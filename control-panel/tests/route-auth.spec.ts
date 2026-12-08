@@ -287,6 +287,16 @@ test('the orphans API needs an admin, and CSRF to clean up', () => {
   assert.match(source, /export async function POST\(request: NextRequest\) \{\s*const auth = await requireAdminCsrf\(request\);\s*if \(auth\.error\) return auth\.error;/);
 });
 
+test('removing and restoring a person need an admin, CSRF and an active administrator', () => {
+  for (const [file, handler] of [['app/api/people/[id]/route.ts', 'DELETE'], ['app/api/people/[id]/restore/route.ts', 'POST']]) {
+    const source = readFileSync(path.join(root, file), 'utf8');
+    const body = source.slice(source.indexOf(`export async function ${handler}(`));
+    assert.match(body, /if \(!session\?\.isAdmin\)/, file);
+    assert.match(body, /verifyCSRFToken\(csrf\)/, file);
+    assert.match(body, /const actorId = await admissionAdministrator\(session\);\s*if \(!actorId\) return NextResponse\.json\(\{ error: 'Active administrator required' \}, \{ status: 403 \}\);/, file);
+  }
+});
+
 test('the proxy refuses a bogus X-CLI-Token and fails closed without a JWT secret', async () => {
   const { NextRequest } = await import('next/server');
   const previousFetch = globalThis.fetch;

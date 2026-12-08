@@ -532,14 +532,6 @@
   .first-run-brand { display: block; width: 36px; height: 36px; }
   .first-run-steps-list > li[data-state="done"] { background: var(--first-run-brand-bright); }
   .first-run-steps-list > li[data-state="current"] { background: var(--first-run-brand); }
-  .first-run-row-icon[data-tone] { background: var(--first-run-tone-bg); color: var(--first-run-tone); }
-  .first-run-row-icon[data-tone="mint"] { --first-run-tone: var(--first-run-brand); --first-run-tone-bg: var(--first-run-brand-soft); }
-  .first-run-row-icon[data-tone="sky"] { --first-run-tone: #1f5f99; --first-run-tone-bg: #e3eefb; }
-  .first-run-row-icon[data-tone="amber"] { --first-run-tone: #8a5300; --first-run-tone-bg: #fdf1dc; }
-  .first-run-row-icon[data-tone="violet"] { --first-run-tone: #5b3fa3; --first-run-tone-bg: #eee8fb; }
-  .dark .first-run-row-icon[data-tone="sky"] { --first-run-tone: #9fc8f2; --first-run-tone-bg: #16263a; }
-  .dark .first-run-row-icon[data-tone="amber"] { --first-run-tone: #f1cf8a; --first-run-tone-bg: #2e2412; }
-  .dark .first-run-row-icon[data-tone="violet"] { --first-run-tone: #c9b6f5; --first-run-tone-bg: #241c38; }
   .first-run-quiet-line { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; column-gap: 8px; margin-top: 20px; color: var(--muted-foreground); font-size: 14px; }
   .first-run-text-link { display: inline-flex; min-height: 44px; align-items: center; color: var(--foreground); font-weight: 500; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); }
   .first-run-text-link:hover { text-decoration-color: currentColor; }
@@ -565,7 +557,6 @@
   @media (hover: hover) { :is(a, button).first-run-row:not(:disabled):hover { background: color-mix(in srgb, var(--muted) 70%, transparent); } }
   :is(a, button).first-run-row:active { background: var(--muted); }
   button.first-run-row:disabled { opacity: .6; }
-  .first-run-row-icon { display: grid; width: 36px; height: 36px; flex: none; place-items: center; border-radius: var(--radius); background: var(--muted); color: var(--foreground); }
   .first-run-choice {
     display: flex; width: 100%; min-height: 56px; align-items: flex-start; gap: 12px; padding: 14px 16px; text-align: start;
     border: 1px solid var(--border); border-radius: var(--radius); background: var(--card);
@@ -628,6 +619,8 @@
     .first-run-frame { max-width: 560px; }
     .first-run-frame.first-run-wide { max-width: 1000px; }
     .first-run-card { padding: 32px; border: 1px solid var(--border); border-radius: var(--radius); }
+    /* The title studio brings its own panel: no card around it (one container, as on the phone). */
+    .first-run-wide .first-run-card { padding: 0; border: 0; background: none; }
     .first-run-title { font-size: 24px; }
     .first-run-actions { position: static; justify-content: flex-end; margin: 32px 0 0; padding: 20px 0 0; background: none; }
     .first-run-actions .first-run-primary, .first-run-actions .first-run-secondary { flex: 0 0 auto; order: 0; }

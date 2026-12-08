@@ -86,6 +86,15 @@ owner (since 0.6.14):
   `youeye-*` containers itself (not `youeye-control` and `youeye-pihole`), with its own crash-loop rule (below).
   App containers it only observes: one that should run (the app not stopped by the owner, its storage reachable,
   `boot.autostart` not `false`, no container maintenance) and is Stopped is a start request for the app's queue.
+  Its first pass runs after the start-up reconciliation (`runWatchdogPassNow`,
+  `lib/incus/startup-reconciliation.ts`), also when that reconciliation gave up, once Incus's own autostart is done:
+  Incus answers its API long before it has started every `boot.autostart` container (one by one, by priority), and
+  holds a start sent meanwhile until it is done. So the pass first waits until no container Incus will still
+  autostart is Stopped (`waitForAutostartSettled`, `lib/incus/readiness.ts`; a container that never comes up ends the
+  wait after 30 s without progress, 3 minutes at most), then a container that did not come up at boot is started at
+  once, not a minute later. It runs in the background: the reconciliation, and a repair from System Health, do not
+  wait for it. A start that Incus refuses because the container is already running (anything else started it
+  meanwhile) is no start and no failure (`startWatchdogContainer`).
 - **One reconcile queue per app** (`lib/apps/app-reconciler.ts`, one per process) is the only part that starts or
   restarts app containers by itself. Requests merge (start and start is one start; anything with a restart is a
   restart). Every operation that takes the app with `withAppLifecycle` (the owner's stop or start, an update, a
@@ -313,6 +322,23 @@ re-checks the security posture; it never replaces running ones.
   Control Panel and redirects every other host to HTTPS (308). Caddy's own redirects are off only while `setup_http`
   exists; the CP adds it at every start (`lib/caddy/setup-http-startup.ts`), so updated boxes keep redirecting. Every writer of the live
   Caddy config picks the `:443` server by its listen address and never puts routes on `setup_http`.
+- **Caddy reloads** (`setConfig` in `lib/caddy/client.ts`, the one writer of the live config): every write is a full
+  reload of every server (every app install, start, stop, update and route change writes), so a write that changes
+  nothing is not sent. Every write sets two reload settings (`lib/caddy/servers.ts`):
+  - `apps.http.grace_period` 30 minutes (`HTTP_GRACE_PERIOD`; unset, it is eternal). On Caddy 2.11.4 it changes
+    nothing for running HTTP/1.1 and HTTP/2 transfers: a reload neither waits for them nor cuts them (caddy#8078).
+    From the Caddy release with caddy#8082 (2.12) it is what ends them, so a long download, upload, backup or film
+    has 30 minutes to finish.
+  - `stream_close_delay` 10 minutes on every `reverse_proxy` handler (`PROXY_STREAM_CLOSE_DELAY`,
+    `applyProxyStreamCloseDelay`): the apps', the Control Panel's and YouEye ID's, inside subroutes too; a forward-auth
+    check (`handle_response`) is left as it is. Unset, a reload closes every proxied stream at once, so a WebSocket
+    (Home Assistant's frontend, Immich, Jellyfin) dropped at every app operation; now it stays up to 10 minutes on the
+    config from before the reload. The `:80` setup server and the managed-route reconcile build their handlers with
+    it, so converging them writes nothing.
+  Caddy applies the previous config's settings to what it stops, so every Control Panel start also writes them when
+  the live config lacks either (`ensureReloadSettings`; "[Caddy] reload settings written" once in the journal): the
+  first reload after an update from an older release is the last one without them. Before 0.6.24 a reload had no
+  grace bound and closed every proxied stream, and a write that changed nothing reloaded Caddy all the same.
 - **Cookies** (`secureCookieFor`): on setup hosts (and loopback) `Secure` follows `X-Forwarded-Proto`, so a claim
   over HTTP keeps its session; named hosts always get `Secure`. No HSTS is sent anywhere. The dashboard decides its
   cookies (`ye-ui-session`, `ye-ui-csrf`, `ye-ui-id-token`, the sign-in attempt and the Timeline PIN session) the same
@@ -349,6 +375,22 @@ re-checks the security posture; it never replaces running ones.
   in the last day before an unrenewable certificate expires ([youeye-names.md](youeye-names.md#the-box-certificate)).
 - HTTP pages aren't a secure context: the setup pages avoid the Clipboard API (`lib/copy-text.ts` falls back to a
   selected text field), `crypto.subtle`, service workers and WebAuthn.
+
+### Pages shown inside another app
+
+A page provider (`provides: - type: page`, from 0.6.24; [app-manifest.md](app-manifest.md#connections-by-type-links-and-pages))
+lets another app on the box show its web page in a frame. Its Caddy route gets two `headers` handlers right before
+the app's `reverse_proxy` (after the sign-in check), both `deferred` so they act on the app's answer
+(`pageFrameHandlers` in `lib/caddy/client.ts`): one deletes `X-Frame-Options`; the other sets
+`Content-Security-Policy: frame-ancestors 'self' https://<domain> https://*.<domain>` only when the app sends no
+`Content-Security-Policy` of its own (`require` with a null header). An app that sends its own policy keeps it whole:
+it frames only where it allows. Every other route is written as before, byte for byte.
+
+Every writer of an app's route passes the setting: the install (`ensureRoute`), the route reconciler at start, a
+restore, and an update (which adds or removes the handlers when the release adds or drops `type: page`, and
+writes nothing when the route is already right, `setRoutePageFrame`). A domain change moves the handlers to the new
+domain in the same write as the routes (`movePageFrameDomain`, from `updateCaddyDomain`). On a box:
+`curl -sI https://<page app>.<domain>` shows no `X-Frame-Options` and the `frame-ancestors` line.
 
 ## Settings
 
@@ -417,7 +459,9 @@ System; admins). On a phone it is a list of sections, each page with a back link
   ([below](#automatic-updates)): the "Install YouEye updates automatically" switch, the nightly window, the server's
   time zone, the next window (also in the reader's own time when theirs differs), the installed version, what the
   nightly update last found or why it waits, versions it will not try again, the release channel as one line
-  (Change… switches the channel, or the repository after a confirmation: `release-channel.tsx`), automatic app
+  (Change… switches the channel, or the repository after a confirmation: `release-channel.tsx`; it lists Stable and
+  Beta for the official repository and every channel for another, `lib/releases/release-source.ts`
+  `offeredChannels`, and a box already on Alpha or Dev of the official one keeps it listed), automatic app
   updates (a slot for that part), and Recently updated.
 - **System** (`/settings/system`): the installed version with Check for updates and the update itself, a line
   saying whether updates install automatically (linking to Updates), one list of the platform's services and their
@@ -491,7 +535,7 @@ YouEye ID and the admission tables are in PostgreSQL (`youeye` database); the da
 |---|---|
 | Spine, CP, dashboard, image (Incus and the host packages with it) | the System release, applied by Spine. Settings → System; `GET /api/appliance/core-update/check`, then `POST …/core-update/{stage,activate,resume,recover,cancel}` with exact request, command and manifest IDs. The CP only forwards; see [releases.md](releases.md) and [spine.md](spine.md). |
 | Release notes | `GET /settings/api/appliance/release-notes[?candidate=<version>]` (admins): Spine's `notes.json` lines for that update, the installed line, the history and whether this person has unread notes, in their language; `POST …/release-notes/seen` (CSRF) marks the installed version's notes seen for them. [release-notes.md](release-notes.md#what-the-box-shows). |
-| Release channel and repository | `GET`/`PUT /api/releases/channel` (admins; `{"channel"}` with `dev`, `alpha`, `beta`, `stable`, and optionally `"repository"`, which Spine checks first: [releases.md](releases.md#the-boxs-channel)). The form offers only the official repository; any other is typed. The box never downgrades. |
+| Release channel and repository | `GET`/`PUT /api/releases/channel` (admins; `{"channel"}` with `dev`, `alpha`, `beta`, `stable`, and optionally `"repository"`, which Spine checks first: [releases.md](releases.md#the-boxs-channel)). The form offers only the official repository; any other is typed. The official repository publishes `stable` and `beta` only: Spine refuses `alpha` and `dev` there (400), unless the box already follows that channel and nothing changes. The box never downgrades. |
 | PostgreSQL, Caddy, Pi-hole | Settings → System: `GET`/`POST /api/deploy/infrastructure/system-updates` compares each container with the image pinned in `system-images.ts` and rebuilds it on that image (`lib/infrastructure/system-updater.ts`). Settings → Apps and the `/embed/apps` page use `POST /settings/api/apps/{postgres,caddy,pihole}/update` with the same acknowledgements (`confirmMaintenanceWindow`, `confirmContainerName`, and `allowDatabaseUpdate` for PostgreSQL). `POST /api/apps/{postgres,caddy,pihole}/update` (the progress stream behind `youeye app update <id>`) runs the same action (`lib/apps/system-container-update.ts`) when the body carries those acknowledgements; without them, as from the CLI, which has no flags for them, its stream ends `failed` with "… is a system container … Update it in Settings → Apps" before anything is touched. The two JSON routes answer HTTP 423 naming the issue while a critical health issue is open. The `/settings/api/apps/<id>/update` route ignores that container's own issue (`service.<id>.down`, `container.<name>.crash-loop`), which the update may repair; `system-updates` makes no such exception. There is no moving-tag update path (`updateOCIApp`, which no built-in app could use, was deleted in 0.6.15). |
 | Incus, host packages | only with the image of a System release. There is no apt route: `/settings/api/apps/<id>/update` and `/api/apps/<id>/update` answer that Spine, the Control Panel, the UI and Incus have no app update (HTTP 404, nothing recorded). |
 | Market apps | `POST /api/market/update`; a journaled, recoverable transaction. Status and recovery: `GET /api/market/update/status?appId=…`, `POST /api/market/update/recovery`. See [app-update-transactions.md](app-update-transactions.md). |

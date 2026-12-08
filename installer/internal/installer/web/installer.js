@@ -10,7 +10,18 @@
     { id: 'alpha', title: 'Alpha', detail: 'Early builds' },
     { id: 'dev', title: 'Dev', detail: 'Every build; may break' },
   ];
+  // Until the state arrives; then the list the installer serves.
+  let officialChannels = ['stable', 'beta'];
   const CUSTOM_REPOSITORY_REQUIRED = 'Enter the repository URL, or choose the official source.';
+  // The channels the chosen source publishes: Stable and Beta on the official
+  // one, every channel from a repository URL.
+  const offeredChannels = () => CHANNELS.filter((channel) => ui.customSource || officialChannels.includes(channel.id));
+  // Switching to the official source moves Alpha or Dev to Stable.
+  const chooseSource = (custom) => {
+    ui.customSource = custom;
+    if (!offeredChannels().some((channel) => channel.id === ui.choices.channel)) ui.choices.channel = 'stable';
+    render();
+  };
   const ZERO = '00000000000000000000000000000000';
 
   const ui = {
@@ -346,6 +357,7 @@
     }
     const state = ui.server;
     ui.consoleSummary = state.console;
+    if (Array.isArray(state.official_channels)) officialChannels = state.official_channels;
     if (state.phase === 'loading') {
       setTimeout(refresh, 500);
       return;
@@ -507,15 +519,16 @@
 
     software: () => ({
       node: card(3, 'Software', [
-        el('h2', { text: 'Channel' }),
-        el('div', { class: 'options', role: 'radiogroup' },
-          CHANNELS.map((channel) => option('channel', channel.id, ui.choices.channel === channel.id, channel.title, [channel.detail], (value) => { ui.choices.channel = value; }))),
         el('h2', { text: 'Release source' }),
         el('div', { class: 'options', role: 'radiogroup' },
-          option('source', 'official', !ui.customSource, 'Official releases', ['The public YouEye repository'], () => { ui.customSource = false; render(); }),
-          option('source', 'custom', ui.customSource, 'Repository URL', ['Follow releases from another repository'], () => { ui.customSource = true; render(); })),
+          option('source', 'official', !ui.customSource, 'Official releases', ['The public YouEye repository'], () => { chooseSource(false); }),
+          option('source', 'custom', ui.customSource, 'Repository URL', ['Follow releases from another repository'], () => { chooseSource(true); })),
         ui.customSource ? el('div', { class: 'fields' },
           textField('repository', 'Repository URL', ui.choices.repository, 'https://forge.example/owner/YouEye', (value) => { ui.choices.repository = value; })) : null,
+        el('h2', { text: 'Channel' }),
+        el('div', { class: 'options', role: 'radiogroup' },
+          offeredChannels().map((channel) => option('channel', channel.id, ui.choices.channel === channel.id, channel.title, [channel.detail], (value) => { ui.choices.channel = value; }))),
+        ui.customSource ? null : el('p', { class: 'muted small', text: 'For Alpha or Dev builds, choose Repository URL as the source.' }),
         el('p', { class: 'muted small', text: 'The installed System comes from this media; first boot may update A/B before installing the Server interface.' }),
       ], navButtons('Back', 'Continue')),
       hint: '↑/↓ select · Tab next group · Enter continue · Esc back',

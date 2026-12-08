@@ -1,7 +1,7 @@
-# Title Studio and Sticker Machine
+# Title Studio
 
-Title Studio is the editor for the server's title (styled lettering of the server name) and its sticker (the
-small mark that is also the favicon and app icon). The same editor is used in setup, personal Appearance, admin
+Title Studio is the editor for the server's title (styled lettering of the server name) and its icon (the
+small mark that is also the favicon and app icon; settings call it the sticker). The same editor is used in setup, personal Appearance, admin
 Branding, per-app branding and the greeting widget.
 
 ## The package
@@ -10,7 +10,10 @@ Branding, per-app branding and the greeting widget.
 
 - the MyTitle renderer (`lib/render.ts`) and the editable design schema, `version: 1` (`lib/design.ts`);
 - 49 local fonts with glyph coverage data (`lib/font-coverage.json`) and 1,512 Phosphor symbols (`lib/icons.json`);
-- the editors: `Studio.tsx` (`TitleStudio`), `creative/TitleBuilder.tsx`, `creative/StickerMachine.tsx`;
+- the editor, one step at a time: `Studio.tsx` (`TitleStudio`) shows the title step (`creative/TitleBuilder.tsx`),
+  then the icon step (`creative/IconStudio.tsx`, its galleries in `creative/icon-options.ts`); `creative/starter.ts`
+  draws a first design (a curated name from `creative/server-names.ts` with a look made for it), which setup opens
+  on (`control-panel/src/lib/setup/starter-title.ts`);
 - `resolveTitle` (`appearance.ts`), the shared rule for which title a person sees;
 - its own translations (`messages/`, five languages; see [localization.md](localization.md)).
 
@@ -86,9 +89,8 @@ Focus, visibility and history navigation also refresh it. Failed saves announce 
 
 - Locks and Undo are editor state only; Undo keeps the last 20 changes.
 - The monogram follows the name until the person picks their own letters or another mark.
-- **Match title** in the Sticker Machine uses the title's light and dark ink for the mark but keeps the saved
-  independent colours; unchecking it brings them back. Choosing a new colour pair switches back to independent
-  colours.
+- The icon step's colours start with the title's own (**Your title's colours**, and a dark version); any other
+  colour pair is the icon's own. **Surprise me** and **Shuffle** change only what is not ticked to keep.
 - Save buttons stay visible while scrolling. Appearance waits for both the shared and the personal design before
   showing the editor, so a slow first response cannot overwrite typing; a failed first read offers Retry.
 - Emoji look depends on the device's emoji font; the bundled fonts do not include colour emoji.
@@ -101,10 +103,19 @@ insert keeps the previous layout.
 
 ## Tests
 
-- `packages/branding/tests/`: renderer (font hashes, presets, glyph coverage, refusal of executable uploads,
-  unknown symbols, unknown versions and out-of-range values), title appearance, dashboard language rendering.
+- `packages/branding/tests/`: renderer (font hashes, glyph coverage, refusal of executable uploads, unknown
+  symbols, unknown versions and out-of-range values), title appearance, dashboard language rendering, catalogs in
+  five languages; an exported SVG's `<title>` is the name alone.
+- `ui/tests/mytitle-renderer.spec.ts`: every title style the studio offers renders path geometry.
+- `control-panel/tests/setup-starter-title.spec.ts`: a fresh box opens setup on a random curated name and look; a
+  name typed before a retry, a saved design and one restored from a backup are kept.
 - `control-panel/tests/title-appearance.browser.mjs` (opt-in): real Settings, header and widget components against
   a local fixture API (overrides, shared changes, reset, other tabs, failed saves, slow responses).
+- `control-panel/tests/title-studio-gallery.browser.mjs` (opt-in): the studio with its own CSS. On a tablet a click
+  away closes the open gallery, one press on Next below it reaches the icon step (the gallery closes on the click,
+  not the press, so what was pressed does not move away first), and the top bar's title fits its place. On a phone
+  the preview stays at the top while the page scrolls and Next at the bottom of a short screen (the builder clips
+  with `overflow: clip`, which unlike `hidden` does not hold sticky parts inside it), with nothing out sideways.
 - `ui/tests/integration/build-widgets.mjs` (opt-in): the greeting/widget replacement query against a disposable
   PostgreSQL schema.
 

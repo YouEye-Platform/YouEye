@@ -129,7 +129,7 @@ func (s *Server) handleReleaseChannel(w http.ResponseWriter, r *http.Request) {
 // releaseSourceStatus is the HTTP status of a refused release source change.
 func releaseSourceStatus(err error) int {
 	switch {
-	case errors.Is(err, systemupdate.ErrReleaseSourceInvalid):
+	case errors.Is(err, systemupdate.ErrReleaseSourceInvalid), errors.Is(err, releasecache.ErrChannelNotPublished):
 		return http.StatusBadRequest
 	case errors.Is(err, systemupdate.ErrReleaseSourceTooEarly), errors.Is(err, systemupdate.ErrReleaseSourceChanged):
 		return http.StatusConflict

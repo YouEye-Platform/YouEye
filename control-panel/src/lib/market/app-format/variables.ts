@@ -14,8 +14,10 @@ export type VariableAvailability =
   | 'exec'        // only when `exec:` is set
   | 'gpu'         // only in the `gpu` setup file of an app with `gpu:` (on the app or a sidecar)
   | 'input'       // only for an input the app declares (`inputs:`)
+  | 'routes'      // only for a route the app declares (`routes:`)
   | 'setup'       // only in setup files
-  | 'connect';    // only in `connect:<app>` setup files
+  | 'connect'     // only in connect files (`connect:<app>`, `connect-type:<type>`)
+  | 'page';       // only in the connect file of a `type: page` entry
 
 export interface VariableDefinition {
   /** The name as written in the docs, e.g. `sidecar.<name>.host`. */
@@ -47,6 +49,9 @@ export const APP_VARIABLES: readonly VariableDefinition[] = [
   define('app.network_cidr', 'the app network in CIDR form (its /27); Caddy reaches the app from it', 'always'),
   define('sidecar.<name>.host', "a sidecar's host name on the app network", 'sidecars', /^sidecar\.([a-z0-9-]{1,30})\.host$/),
   define('sidecar.<name>.url', 'http://<host>:<port> of a sidecar', 'sidecars', /^sidecar\.([a-z0-9-]{1,30})\.url$/),
+  define('route.<name>.url', 'https://<subdomain>-<name>.<domain>, another web address of the app (`routes:`)', 'routes',
+    /^route\.([a-z][a-z0-9-]{0,15})\.url$/),
+  define('route.<name>.fqdn', '<subdomain>-<name>.<domain>', 'routes', /^route\.([a-z][a-z0-9-]{0,15})\.fqdn$/),
   define('secret.<name>', 'a generated secret', 'always', /^secret\.([a-z0-9_]{1,40})$/),
   define('input.<name>', 'a value the owner typed (`inputs:`); an optional one without a value is its default or empty', 'input',
     /^input\.([a-z][a-z0-9_]{0,39})$/),
@@ -92,6 +97,11 @@ export const APP_VARIABLES: readonly VariableDefinition[] = [
   define('peer.host', 'the connected app host', 'connect'),
   define('peer.url', 'the connected app URL', 'connect'),
   define('peer.api_key', "the connected app's API key", 'connect'),
+  define('peer.name', "the connected app's name", 'connect'),
+  define('peer.public_url', "https://<subdomain>.<domain> of the connected app's web page (absent when it has none)", 'connect'),
+  define('peer.page.title', "the page's title (the provider's page.title, else its name)", 'page'),
+  define('peer.page.icon', "the page's icon, mdi:<name> (mdi:application when the provider names none)", 'page'),
+  define('peer.page.audience', 'who sees the page: admins (the default) or everyone', 'page'),
   define('self.host', 'this app host as seen by a peer', 'connect'),
   define('self.url', 'this app URL as seen by a peer', 'connect'),
   define('self.api_key', "this app's API key", 'connect'),
@@ -124,9 +134,21 @@ export interface VariableScope {
   gpu?: boolean;
   /** The names under `inputs:`. */
   inputs?: ReadonlySet<string>;
+  /** The names under `routes:`. */
+  routes?: ReadonlySet<string>;
   /** `undefined` for the manifest itself; the setup file's `for:` otherwise. */
   setupFor?: string;
+  /** A connect file: the `connects` entry that names it (a link has no network path; `type` of a type entry). */
+  connect?: { link: boolean; type?: string };
 }
+
+/** A connect file's `for:` (`connect:<app>` or `connect-type:<type>`). */
+export function isConnectPurpose(setupFor: string | undefined): boolean {
+  return Boolean(setupFor && (setupFor.startsWith('connect:') || setupFor.startsWith('connect-type:')));
+}
+
+/** Names a link's file never gets: a link makes no network path between the two apps. */
+export const NOT_IN_LINK = /^(peer|self)\.(host|url|api_key)$/;
 
 /**
  * Names no setup file gets: re-runs (url-change, the sign-in toggle) have no gateway token and no Pointer key, and the
@@ -144,9 +166,13 @@ export function checkVariable(name: string, scope: VariableScope): string | null
   const found = findVariable(name);
   if (!found) return `unknown variable \${${name}}`;
   const { definition, match } = found;
-  if (scope.setupFor?.startsWith('connect:') && definition.available !== 'setup' && definition.available !== 'connect'
+  const connect = isConnectPurpose(scope.setupFor);
+  if (connect && definition.available !== 'setup' && definition.available !== 'connect' && definition.available !== 'page'
     && !IN_CONNECT.test(name)) {
-    return `\${${name}} is not available in connect:<app> setup files (use \${self.*} and \${peer.*})`;
+    return `\${${name}} is not available in connect files (use \${self.*} and \${peer.*})`;
+  }
+  if (connect && scope.connect?.link && NOT_IN_LINK.test(name)) {
+    return `\${${name}} is not available in a link's file (link: true): it makes no network path between the apps`;
   }
   if (scope.setupFor && NOT_IN_SETUP.test(name)) return `\${${name}} is not available in setup files`;
   switch (definition.available) {
@@ -169,9 +195,13 @@ export function checkVariable(name: string, scope: VariableScope): string | null
       return scope.gpu ? null : `\${${name}} needs \`gpu:\` in the manifest`;
     case 'input':
       return scope.inputs?.has(match[1]) ? null : `\${${name}} names an input the app does not declare under inputs:`;
+    case 'routes':
+      return scope.routes?.has(match[1]) ? null : `\${${name}} names a route the app does not declare under routes:`;
     case 'setup':
       return scope.setupFor ? null : `\${${name}} is only available in setup files`;
     case 'connect':
-      return scope.setupFor?.startsWith('connect:') ? null : `\${${name}} is only available in connect:<app> setup files`;
+      return connect ? null : `\${${name}} is only available in connect files (connect:<app>, connect-type:<type>)`;
+    case 'page':
+      return connect && scope.connect?.type === 'page' ? null : `\${${name}} is only available in the connect file of a type: page entry`;
   }
 }

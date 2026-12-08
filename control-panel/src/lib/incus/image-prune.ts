@@ -4,6 +4,8 @@
  * can need it:
  *
  * - it has no alias (the system base image and anything named on purpose stay);
+ * - it is not the image of an installed app's job (`jobImages` of its record): a job's container exists only while
+ *   it runs, and the next update would download its image again;
  * - no instance and no instance snapshot in any project names it in `volatile.base_image` (stopped apps, the copies
  *   a removal keeps with the app's data `ye-retained-*` and an app update's rollback copy `ye-rollback-*` included);
  * - it was uploaded and last used more than an hour ago (a restore imports an image before it creates the container,
@@ -21,6 +23,7 @@
  * fails the update or removal; what is left is tried again next time.
  */
 import { incusRequest } from './server';
+import { ociReference, storedOCIReference } from './snapshot';
 import { setImagePruneRunner } from './image-prune-trigger';
 import { deleteWhenStoreUnused, imageStoreUser } from './image-store-use';
 import {
@@ -63,6 +66,8 @@ export interface ImagePruneDeps {
   /** Why pruning must wait now, or null. Asked before the listing and before every deletion. */
   busy: () => string | null;
   now: () => number;
+  /** The installed apps' job images (`ociReference` form); null when the records cannot be read (nothing is pruned). */
+  jobImages: () => Promise<Set<string> | null>;
 }
 
 export interface PrunedImage { fingerprint: string; project: string; size: number; description: string }
@@ -111,11 +116,26 @@ async function waitForDeletion(operation: string): Promise<void> {
   throw new Error('still being deleted after ten minutes');
 }
 
+/** The job images the installed apps' records name, in the form the store's images are matched by. */
+async function installedJobImages(): Promise<Set<string> | null> {
+  try {
+    const { listInstalledApps } = await import('../market/metadata');
+    const references = new Set<string>();
+    for (const record of await listInstalledApps()) {
+      for (const image of record.jobImages ?? []) references.add(ociReference(image));
+    }
+    return references;
+  } catch {
+    return null;
+  }
+}
+
 const defaultDeps: ImagePruneDeps = {
   request: <T>(method: string, path: string) => incusRequest<T>(method, path) as Promise<IncusAnswer<T>>,
   waitFor: waitForDeletion,
   busy: appOperationRunning,
   now: Date.now,
+  jobImages: installedJobImages,
 };
 
 function projectQuery(project: string | undefined): string {
@@ -160,11 +180,14 @@ export async function pruneUnusedImages(deps: ImagePruneDeps = defaultDeps): Pro
       }
       for (const snapshot of snapshots.metadata) baseImages(used, snapshot ?? {});
     }
+    const jobImages = await deps.jobImages();
+    if (!jobImages) return { ...result, skipped: 'the app records cannot be read' };
     const now = deps.now();
     const unused = images.metadata.filter((image) => typeof image?.fingerprint === 'string'
       && /^[0-9a-f]{64}$/.test(image.fingerprint)
       && (image.aliases ?? []).length === 0
       && !used.has(image.fingerprint)
+      && !jobImages.has(storedOCIReference(image.properties) ?? '')
       && age(now, image.uploaded_at) > IMAGE_PRUNE_MIN_AGE_MS
       && age(now, image.last_used_at) > IMAGE_PRUNE_MIN_AGE_MS);
     for (const image of unused) {

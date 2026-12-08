@@ -53,7 +53,8 @@ test('scoped app-token proxy routes deny unapproved app-token fallthrough', () =
   assert.match(manager, /accessMode: scopedGrant \? 'proxy' : 'network'/);
   assert.match(manager, /allowedMethods: b\.allowedMethods/);
   assert.match(manager, /allowedMethods: scopedGrant\?\.methods/);
-  assert.match(manager, /action: 'restart'/);
+  // The consumer restarts exactly (its connection NIC in place) through the shared restart helper, which repairs its route.
+  assert.match(manager, /restartContainer\(containerName, \{ timeoutSec: 30, clean: true, reason: 'connection restart' \}\)/);
   const addGrantIndex = manager.indexOf('await addScopedAppGrantRoute');
   const injectCaIndex = manager.indexOf('await injectCaddyRootCA(fromContainer)');
   const restartIndex = manager.indexOf('await restartInstanceExact(fromContainer)', injectCaIndex);

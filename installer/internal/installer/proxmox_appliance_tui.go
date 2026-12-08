@@ -470,6 +470,11 @@ func (m *proxmoxApplianceModel) validateAdvancedPage() error {
 		if !releasecache.ValidChannel(m.config.Channel) {
 			return fmt.Errorf("select Stable, Beta, Alpha or Dev")
 		}
+		if m.config.ReleaseProvider == defaultApplianceProvider {
+			if err := releasecache.CheckSourceChannel(releasecache.OfficialRepository, m.config.Channel); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	validateSSH := func() error {
@@ -745,8 +750,13 @@ func (m *proxmoxApplianceModel) cycleAdvancedSelection(kind string, forward bool
 			input.SetValue(value)
 			m.inputs["releases-api"] = input
 		}
+		// Alpha and Dev come only from a repository URL: on the official
+		// source they move to Stable.
+		if !containsString(m.offeredChannels(), m.config.Channel) {
+			m.config.Channel = "stable"
+		}
 	case "channel":
-		m.config.Channel = cycle(m.config.Channel, []string{"stable", "beta", "alpha", "dev"})
+		m.config.Channel = cycle(m.config.Channel, m.offeredChannels())
 		// A pinned release belongs to the channel it was chosen from.
 		m.config.ReleaseTag, m.config.CoreManifestSHA256 = "", ""
 	case "ssh-toggle":
@@ -1052,4 +1062,13 @@ func RunProxmoxAppliance(opts CLIOptions) error {
 		return err
 	}
 	return nil
+}
+
+// offeredChannels are the channels the chosen release source publishes, in the
+// order the channel field cycles through them.
+func (m proxmoxApplianceModel) offeredChannels() []string {
+	if m.config.ReleaseProvider == defaultApplianceProvider {
+		return releasecache.OfficialChannels
+	}
+	return []string{"stable", "beta", "alpha", "dev"}
 }

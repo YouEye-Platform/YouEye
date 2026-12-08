@@ -12,12 +12,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { controlPanelDials, setConfig } from '../src/lib/caddy/client';
+import { controlPanelDials, ensureReloadSettings, getConfig, setConfig } from '../src/lib/caddy/client';
 import {
   applyControlPanelRetry,
+  applyProxyStreamCloseDelay,
   canonicalJSON,
   CONTROL_PANEL_TRY_DURATION,
   CONTROL_PANEL_TRY_INTERVAL,
+  HTTP_GRACE_PERIOD,
+  PROXY_STREAM_CLOSE_DELAY,
   setupHttpServer,
 } from '../src/lib/caddy/servers';
 import type { CaddyConfig } from '../src/lib/caddy/types';
@@ -97,8 +100,10 @@ test('the :80 setup server is built with the retry, so converging it is still a 
 });
 
 /** A fake Caddy admin API (ETag/If-Match like the real one) and, when `incusUp`, a fake Incus for the subnet. */
-async function withCaddy(initial: CaddyConfig, incusUp: boolean, run: (current: () => CaddyConfig) => Promise<void>): Promise<void> {
+async function withCaddy(initial: CaddyConfig, incusUp: boolean,
+  run: (current: () => CaddyConfig, writes: () => number) => Promise<void>): Promise<void> {
   let body = canonicalJSON(initial);
+  let writes = 0;
   const caddy = http.createServer((req, res) => {
     const etag = `"${createHash('sha256').update(body).digest('hex')}"`;
     if (req.method === 'GET' && req.url === '/config/') {
@@ -112,7 +117,7 @@ async function withCaddy(initial: CaddyConfig, incusUp: boolean, run: (current: 
       let next = '';
       req.setEncoding('utf8');
       req.on('data', (chunk) => { next += chunk; });
-      req.on('end', () => { body = canonicalJSON(JSON.parse(next)); res.end(); });
+      req.on('end', () => { body = canonicalJSON(JSON.parse(next)); writes += 1; res.end(); });
       return;
     }
     res.statusCode = 404;
@@ -137,7 +142,7 @@ async function withCaddy(initial: CaddyConfig, incusUp: boolean, run: (current: 
   process.env.INCUS_SOCKET = socket;
   delete process.env.INCUS_HTTPS_URL;
   try {
-    await run(() => JSON.parse(body) as CaddyConfig);
+    await run(() => JSON.parse(body) as CaddyConfig, () => writes);
   } finally {
     for (const [key, value] of [['CADDY_ADMIN_URL', previous.admin], ['INCUS_SOCKET', previous.socket], ['INCUS_HTTPS_URL', previous.https]] as const) {
       if (value === undefined) delete process.env[key];
@@ -167,5 +172,87 @@ test('every write (any writer, a full config included) gives the Control Panel r
     assert.deepEqual(forwardAuth(current())[0].load_balancing, RETRY);
     for (const id of ['ui', 'pointer', 'mixed']) assert.equal(handler(current(), id).load_balancing, undefined, id);
     assert.deepEqual(handler(value, 'control').load_balancing, RETRY, "on the caller's object too, like the wrappers");
+  });
+});
+
+// Every write reloads every server. The grace period is what lets a running transfer finish once Caddy enforces it
+// (caddy#8082); the stream close delay keeps proxied WebSockets open through a reload (owner, 2026-12-08: 30 min and
+// 10 min).
+test('every write bounds the reload grace period, whatever the caller or the live config had', async () => {
+  assert.equal(HTTP_GRACE_PERIOD, '30m');
+  for (const before of [undefined, '1h', 0]) {
+    const live = config();
+    if (before !== undefined) live.apps!.http!.grace_period = before;
+    await withCaddy(live, true, async (current) => {
+      const value = config();
+      if (before !== undefined) value.apps!.http!.grace_period = before;
+      await setConfig(value);
+      assert.equal(current().apps?.http?.grace_period, '30m', `from ${String(before)}`);
+      // A writer that edits what it read gets the bound too.
+      const read = await getConfig();
+      read.apps!.http!.grace_period = '5m';
+      await setConfig(read);
+      assert.equal(current().apps?.http?.grace_period, '30m');
+    });
+  }
+});
+
+test('a write that changes nothing is not sent to Caddy (no reload)', async () => {
+  await withCaddy(config(), true, async (current, writes) => {
+    await setConfig(config());
+    assert.equal(writes(), 1, 'the first write adds the wrappers, the retry and the grace period');
+    // The same config again, as the caller built it and as read back: nothing to reload.
+    await setConfig(config());
+    await setConfig(await getConfig());
+    assert.equal(writes(), 1);
+    // A real change is written, once.
+    const read = await getConfig();
+    read.apps!.http!.servers!.srv0.routes!.push({ '@id': 'new-app', match: [{ host: ['new.box.test'] }], handle: [proxy('10.45.18.40:80')] });
+    await setConfig(read);
+    assert.equal(writes(), 2);
+    assert.ok(current().apps!.http!.servers!.srv0.routes!.some(route => route['@id'] === 'new-app'));
+  });
+});
+
+test('at every start the live config gets the reload settings once, so the first reload after an update has them', async () => {
+  // A box updated from a release without them: Caddy stops the previous servers and streams with the previous
+  // config's settings.
+  await withCaddy(config(), true, async (current, writes) => {
+    assert.equal(current().apps?.http?.grace_period, undefined);
+    assert.equal(await ensureReloadSettings(), true);
+    assert.equal(current().apps?.http?.grace_period, '30m');
+    assert.equal(handler(current(), 'ui').stream_close_delay, '10m');
+    assert.equal(await ensureReloadSettings(), false);
+    assert.equal(writes(), 1);
+  });
+  // A box from a development build with the grace period but no stream delay gets the delay.
+  const graced = config();
+  graced.apps!.http!.grace_period = '30m';
+  await withCaddy(graced, true, async (current, writes) => {
+    assert.equal(await ensureReloadSettings(), true);
+    assert.equal(handler(current(), 'pointer').stream_close_delay, '10m');
+    assert.equal(writes(), 1);
+  });
+});
+
+test('every proxy keeps its streams 10 minutes through a reload; a forward-auth check is left as it is', async () => {
+  assert.equal(PROXY_STREAM_CLOSE_DELAY, '10m');
+  const value = config();
+  // The real forward-auth check answers with handle_response (client.ts buildForwardAuthHandler).
+  forwardAuth(value)[0].handle_response = [{ match: { status_code: [2] }, routes: [] }];
+  assert.equal(applyProxyStreamCloseDelay(value), true);
+  for (const id of ['control', 'ping', 'id', 'ui', 'pointer', 'mixed', 'other-port']) {
+    assert.equal(handler(value, id).stream_close_delay, '10m', id);
+  }
+  assert.equal(forwardAuth(value)[1].stream_close_delay, '10m', 'the app behind its sign-in, inside a subroute');
+  assert.equal(forwardAuth(value)[0].stream_close_delay, undefined, 'the forward-auth check');
+  assert.equal(applyProxyStreamCloseDelay(value), false, 'a second pass changes nothing');
+  // Any other value is corrected; every write gives it, whatever the caller built.
+  handler(value, 'ui').stream_close_delay = '0s';
+  assert.equal(applyProxyStreamCloseDelay(value), true);
+  await withCaddy(config(), true, async (current) => {
+    await setConfig(config());
+    assert.equal(handler(current(), 'ui').stream_close_delay, '10m');
+    assert.equal(forwardAuth(current())[1].stream_close_delay, '10m');
   });
 });

@@ -83,6 +83,7 @@ test('the install route holds the lifecycle while it loads the catalog, through 
     const installing = deferred();
     const finishInstall = deferred();
     let heldDuringInstall: boolean | null = null;
+    let cleanupWaitFoundIdle: boolean | undefined;
     const session = async () => ({ session: { username: 'cli', isAdmin: true, authMethod: 'cli' } });
     const route = load('src/app/api/market/install/route.ts', {
       'next/server': {},
@@ -110,6 +111,8 @@ test('the install route holds the lifecycle while it loads the catalog, through 
           });
         },
       },
+      // The cleanup of an install a restart cut needs the app's lifecycle: it is waited for before the hold is taken.
+      '@/lib/market/reconciler': { waitForInterruptedInstallCleanup: async () => { cleanupWaitFoundIdle = restarterFindsIdle(directory); } },
       '@/lib/market/install-tracker': {
         startTracking: () => new AbortController(), trackEvent() {}, finishTracking() {}, logOperationFailure() {},
         sanitiseInstallEvent: (event: unknown) => event, sensitivitySafeInstallError: () => 'failed',
@@ -132,6 +135,7 @@ test('the install route holds the lifecycle while it loads the catalog, through 
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ appId: 'demo' }),
     }));
     await resolving.promise;
+    assert.equal(cleanupWaitFoundIdle, true, 'the wait for an interrupted install\'s cleanup came before the hold');
     assert.equal(restarterFindsIdle(directory), false, 'the restart waits while the install is loading the catalog');
     catalogAnswer.resolve();
     const response: Response = await answer;
@@ -153,6 +157,7 @@ test('an install refused before its stream lets go of the hold', () =>
       '@/lib/market/update-admission': admission,
       '@/lib/http/lifecycle-busy': { lifecycleRefusalResponse: () => null },
       '@/lib/market/install-tracker': { logOperationFailure() {} },
+      '@/lib/market/reconciler': { waitForInterruptedInstallCleanup: async () => {} },
       '@/lib/health/issues': { hasOpenCriticalIssue: async () => ({ title: 'Disk failing' }) },
       '@/lib/auth/rbac': { requireAdmin: session },
       '@/lib/auth/session': { verifyCSRFToken: async () => true },

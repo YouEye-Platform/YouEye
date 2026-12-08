@@ -7,8 +7,8 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { AppSection, groupClass, rowClass } from "./app-section";
 import {
-  type AppConnection, type ConnectionSuggestion, type InternetGrant, type ProviderChoice, connectionState, grantHosts,
-  pendingSuggestionsFor, suggestionNames, switchTargets,
+  type AppConnection, type AppLink, type ConnectionSuggestion, type InternetGrant, type ProviderChoice, connectionState, grantHosts,
+  linkState, linkTitle, pendingSuggestionsFor, shownLinks, suggestionNames, switchTargets,
 } from "./app-connections-model";
 import { connectionSuggestions } from "./connection-suggestions-store";
 
@@ -32,6 +32,7 @@ type ConnectionsRead = {
   suggestions: ConnectionSuggestion[];
   grants: InternetGrant[];
   choices: ProviderChoice[];
+  links: AppLink[];
 };
 
 /**
@@ -41,30 +42,34 @@ type ConnectionsRead = {
  */
 async function readConnections(appId: string): Promise<ConnectionsRead | null> {
   try {
-    const [bridgesRes, grantsRes, providersRes, all] = await Promise.all([
+    const [bridgesRes, grantsRes, providersRes, linksRes, all] = await Promise.all([
       fetch(`/api/bridges?appId=${encodeURIComponent(appId)}`, { cache: "no-store" }),
       fetch(`/api/internet-grants?appId=${encodeURIComponent(appId)}`, { cache: "no-store" }),
       fetch(`/api/bridges/providers?appId=${encodeURIComponent(appId)}`, { cache: "no-store" }).catch(() => null),
+      fetch(`/api/bridges/links?appId=${encodeURIComponent(appId)}`, { cache: "no-store" }).catch(() => null),
       connectionSuggestions.refresh(),
     ]);
     if (!bridgesRes.ok || !grantsRes.ok || !all) return null;
     const bridges = await bridgesRes.json();
     const grants = await grantsRes.json();
-    // The providers only add "Use …": a failed read shows the section without them, never "could not be loaded".
+    // The providers only add "Use …", and links have their own rows: a failed read shows the section without them,
+    // never "could not be loaded" (the network connections and grants stay).
     const providers = providersRes?.ok ? await providersRes.json().catch(() => null) : null;
+    const links = linksRes?.ok ? await linksRes.json().catch(() => null) : null;
     return {
       connections: ((Array.isArray(bridges) ? bridges : bridges.bridges) ?? [])
         .filter((b: AppConnection) => b.from === appId || b.to === appId),
       suggestions: pendingSuggestionsFor(appId, all),
       grants: (Array.isArray(grants) ? grants : []).filter((g: InternetGrant) => g.appId === appId),
       choices: Array.isArray(providers?.choices) ? providers.choices : [],
+      links: shownLinks(appId, Array.isArray(links?.links) ? links.links : []),
     };
   } catch {
     return null;
   }
 }
 
-type Busy = { id: string; action: "approve" | "dismiss" | "disconnect" | "revoke" | "switch" | "retry"; to?: string };
+type Busy = { id: string; action: "approve" | "dismiss" | "disconnect" | "revoke" | "switch" | "retry" | "turn-off" | "turn-on"; to?: string };
 /** What the confirmation asks about: disconnecting a connection, revoking an internet grant, or switching a provider. */
 type Confirming =
   | { kind: "disconnect"; connection: AppConnection }
@@ -81,6 +86,10 @@ type Confirming =
  * consumer's connect file. Nothing is shown as done before the server confirms it; a failure stays beside its row with the server's
  * reason. A connection whose connect file failed says so with the cause, and Try again runs it again (the same
  * activation, `PATCH /api/bridges/<id>`): the row then shows the new result.
+ *
+ * Links (connections that need no network path, made on their own) are listed on both apps, with Turn off / Turn on
+ * (`POST /api/bridges/links`): off undoes what the app's file set up, on runs it again; a failed run says why, and
+ * Try again repeats the same request.
  */
 export function AppConnections({ appId, appName, nameOf }: {
   appId: string;
@@ -98,11 +107,14 @@ export function AppConnections({ appId, appName, nameOf }: {
   const [suggestions, setSuggestions] = useState<ConnectionSuggestion[]>([]);
   const [grants, setGrants] = useState<InternetGrant[]>([]);
   const [choices, setChoices] = useState<ProviderChoice[]>([]);
+  const [links, setLinks] = useState<AppLink[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState<Busy | null>(null);
   // A failed change stays beside its row: our sentence, and the server's own words under it when it gave them.
   const [rowError, setRowError] = useState<{ id: string; detail: string; partial?: boolean } | null>(null);
+  // Apps an approval restarted to finish it (an app whose image has no DHCP client), said beside the new connection.
+  const [restartNotice, setRestartNotice] = useState<{ id: string; apps: string[] } | null>(null);
   const rowIds = useId();
   const [confirm, setConfirm] = useState<Confirming | null>(null);
 
@@ -112,6 +124,7 @@ export function AppConnections({ appId, appName, nameOf }: {
       setSuggestions(read.suggestions);
       setGrants(read.grants);
       setChoices(read.choices);
+      setLinks(read.links);
     }
     setLoadFailed(!read);
     setLoading(false);
@@ -125,13 +138,15 @@ export function AppConnections({ appId, appName, nameOf }: {
   }, [appId, show]);
 
   const fallback = translateInterface("m5b2cc4b8f41d");
-  async function run(target: Busy, request: (csrf: string) => Promise<Response>) {
+  async function run(target: Busy, request: (csrf: string) => Promise<Response>, done?: (res: Response) => Promise<void>) {
     if (busy) return;
     setBusy(target);
     setRowError(null);
+    setRestartNotice(null);
     try {
       const res = await request(await csrfToken());
       if (!res.ok) setRowError({ id: target.id, ...(await failureReason(res)) });
+      else await done?.(res);
       // Read the lists again even after a failure: the change may have been made elsewhere (the CLI, another
       // admin), or half made (a connection created whose activation failed).
       await load();
@@ -146,7 +161,11 @@ export function AppConnections({ appId, appName, nameOf }: {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
     body: JSON.stringify({ action: "approve", id: s.id }),
-  }));
+  }), async (res) => {
+    const answer = await res.clone().json().catch(() => null) as { bridgeId?: unknown; restarted?: unknown } | null;
+    const apps = Array.isArray(answer?.restarted) ? answer.restarted.filter((app): app is string => typeof app === "string") : [];
+    if (typeof answer?.bridgeId === "string" && apps.length > 0) setRestartNotice({ id: answer.bridgeId, apps });
+  });
   const dismiss = (s: ConnectionSuggestion) => run({ id: s.id, action: "dismiss" }, (csrf) => fetch("/api/suggestions", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
@@ -173,6 +192,12 @@ export function AppConnections({ appId, appName, nameOf }: {
     body: JSON.stringify({ from: c.from, replaces: c.to, to }),
   }));
 
+  const turn = (l: AppLink, on: boolean, action: Busy["action"]) => run({ id: l.id, action }, (csrf) => fetch("/api/bridges/links", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+    body: JSON.stringify({ from: l.from, to: l.to, entry: l.entry, on }),
+  }));
+
   const label = (id: string) => nameOf(id) ?? choices.flatMap((ch) => ch.providers).find((p) => p.appId === id)?.name ?? id;
   const errorFor = (id: string) => rowError?.id === id
     ? (
@@ -183,6 +208,13 @@ export function AppConnections({ appId, appName, nameOf }: {
         {rowError.detail && <p className="mt-0.5 text-muted-foreground [overflow-wrap:anywhere]">{rowError.detail}</p>}
       </div>
     )
+    : null;
+  const restartedFor = (id: string) => restartNotice?.id === id
+    ? restartNotice.apps.map((app) => (
+      <p key={app} role="status" className="mt-1 text-[13px] text-muted-foreground">
+        {translateInterface("mf5d85a20829f", { app: label(app) })}
+      </p>
+    ))
     : null;
   /** The row's title names both apps: each button of the row is described by it ("Approve", "Nextcloud can use …"). */
   const titleId = (id: string) => `${rowIds}-${id}`;
@@ -220,7 +252,7 @@ export function AppConnections({ appId, appName, nameOf }: {
         <div className="flex items-center gap-2 py-4 text-sm text-muted-foreground">{spinner}{translateInterface("m47d2a515ef2f")}</div>
       ) : loadFailed ? (
         <p role="alert" className="flex items-center gap-2 py-2 text-sm text-muted-foreground"><AlertCircle className="h-4 w-4 shrink-0" aria-hidden />{translateInterface("mb9db095f614a")}</p>
-      ) : suggestions.length === 0 && connections.length === 0 && grants.length === 0 ? (
+      ) : suggestions.length === 0 && connections.length === 0 && links.length === 0 && grants.length === 0 ? (
         <p className="text-sm text-muted-foreground">{translateInterface("mbc3c7686445c", { app: appName })}</p>
       ) : (
         <ul className={groupClass}>
@@ -276,6 +308,7 @@ export function AppConnections({ appId, appName, nameOf }: {
                   ) : (
                     <p className="mt-0.5 text-[13px] leading-relaxed text-muted-foreground">{state}</p>
                   )}
+                  {restartedFor(c.id)}
                   {errorFor(c.id)}
                 </div>
                 <div className="flex shrink-0 flex-wrap items-center gap-2 self-start sm:self-center">
@@ -295,6 +328,57 @@ export function AppConnections({ appId, appName, nameOf }: {
                   <Button size="sm" variant="outline" onClick={() => setConfirm({ kind: "disconnect", connection: c })} disabled={busy !== null} aria-describedby={titleId(c.id)} aria-busy={mine && busy?.action === "disconnect"}>
                     {mine && busy?.action === "disconnect" && spinner}{translateInterface("macfc5be785a9")}
                   </Button>
+                </div>
+              </li>
+            );
+          })}
+          {links.map((l) => {
+            const mine = busy?.id === l.id;
+            const title = linkTitle(appId, l);
+            const shown = linkState(l);
+            const failed = shown.kind === "failed" || shown.kind === "off-failed";
+            const state = shown.kind === "ok" ? translateInterface("mb4d3046932d4")
+              : shown.kind === "waiting" ? translateInterface("m8ca232ac7a08", { from: label(l.from) })
+              : shown.kind === "failed" ? translateInterface("m26b783a2ece1")
+              : shown.kind === "off" ? translateInterface("m28078ce25d38")
+              : shown.kind === "turning-off" ? translateInterface("md6f73a3d136a", { from: label(l.from) })
+              : translateInterface("meaabf74e3210");
+            return (
+              <li key={l.id} className={rowClass}>
+                <div className="min-w-0">
+                  <p id={titleId(l.id)} className="text-sm font-medium text-foreground [overflow-wrap:anywhere]">
+                    {title.kind === "shows-page" ? translateInterface("m3a1ff6a036c3", { to: label(title.to) })
+                      : title.kind === "page-shown-by" ? translateInterface("m0fe8545ad699", { from: label(title.from) })
+                      : translateInterface("m7b02fe45a8ef", { from: label(title.from), to: label(title.to) })}
+                  </p>
+                  {failed ? (
+                    <div className="mt-0.5 text-[13px] leading-relaxed">
+                      <p className="flex items-center gap-1.5 text-destructive"><AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden />{state}</p>
+                      {shown.reason && <p className="mt-0.5 text-muted-foreground [overflow-wrap:anywhere]">{shown.reason}</p>}
+                      <p className="mt-0.5 text-muted-foreground">{translateInterface("m8d4437d19b9e", { from: label(l.from), to: label(l.to) })}</p>
+                      {lastTried(shown.at) && <p className="mt-0.5 text-muted-foreground tabular-nums">{translateInterface("m003250c66ea6", { time: lastTried(shown.at) })}</p>}
+                    </div>
+                  ) : (
+                    <p className="mt-0.5 text-[13px] leading-relaxed text-muted-foreground">{state}</p>
+                  )}
+                  {errorFor(l.id)}
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-2 self-start sm:self-center">
+                  {/* Try again repeats what failed: the file (on) or the undo (off). */}
+                  {failed && (
+                    <Button size="sm" onClick={() => void turn(l, l.on, "retry")} disabled={busy !== null} aria-describedby={titleId(l.id)} aria-busy={mine && busy?.action === "retry"}>
+                      {mine && busy?.action === "retry" && spinner}{translateInterface("md8b8392e2c54")}
+                    </Button>
+                  )}
+                  {l.on ? (
+                    <Button size="sm" variant="outline" onClick={() => void turn(l, false, "turn-off")} disabled={busy !== null} aria-describedby={titleId(l.id)} aria-busy={mine && busy?.action === "turn-off"}>
+                      {mine && busy?.action === "turn-off" && spinner}{translateInterface("m06f0e210b27d")}
+                    </Button>
+                  ) : (
+                    <Button size="sm" variant="outline" onClick={() => void turn(l, true, "turn-on")} disabled={busy !== null} aria-describedby={titleId(l.id)} aria-busy={mine && busy?.action === "turn-on"}>
+                      {mine && busy?.action === "turn-on" && spinner}{translateInterface("m5a1f096a0d8d")}
+                    </Button>
+                  )}
                 </div>
               </li>
             );

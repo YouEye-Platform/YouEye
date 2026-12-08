@@ -527,7 +527,7 @@ test('target: peer reaches the approved peer\'s primary container in its connect
 
 test('target: peer is refused outside a connect file, for another peer, and with a container', async () => {
   const step = { http: { path: '/x', target: 'peer' } };
-  const outside = await refused([step], /only allowed in a connect:<app> setup file/, undefined, { context: { peer: PEER } });
+  const outside = await refused([step], /only allowed in a connect file/, undefined, { context: { peer: PEER } });
   assert.equal(outside.http.length, 0);
   await refused([step], /needs the approved connection to peer/, undefined, { for: 'connect:peer' });
   await refused([step], /needs the approved connection to peer/, undefined, { for: 'connect:peer', context: { peer: { ...PEER, appId: 'other' } } });

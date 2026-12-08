@@ -18,6 +18,8 @@ interface AccessData {
   /** Set when "Only <site> users" must stay on, with the reason. */
   gateOnly?: 'no-sign-in' | 'login-header' | null;
   host?: string | null;
+  /** Every web address of the app (its own and its other ones). */
+  hosts?: string[];
   youEyeSignIn?: boolean;
   siteName?: string;
   users: Array<{ id: string; label: string; username: string; active: boolean }>;
@@ -139,12 +141,16 @@ export function AppAccessSettings({ appId, appName }: { appId: string; appName?:
             ? marketStore(data.gateOnly === 'login-header' ? 'install.onlyUsersLockedHeader' : 'install.onlyUsersLockedNoSignIn', { app, site })
             : state.onlyUsers
               ? settingsApps("access.onlyUsersOn")
-              : `${marketStore('install.onlyUsersOff', { app, host: data.host || app })}${data.youEyeSignIn ? ` ${marketStore('install.onlyUsersOffSignIn', { site })}` : ''}`;
+              : `${marketStore('install.onlyUsersOff', { app, host: data.hosts?.length ? data.hosts.join(', ') : data.host || app })}${data.youEyeSignIn ? ` ${marketStore('install.onlyUsersOffSignIn', { site })}` : ''}`;
           const label = translateInterface("mc664ff9c2740", { site });
           return <div className="flex min-w-0 items-start justify-between gap-4">
             <div className="min-w-0">
               <p className="text-sm font-medium text-foreground">{label}</p>
               <p className={`${hint} mt-0.5`}>{hintText}</p>
+              {/* Every web address the app answers at (its other ones, `routes:`), whatever the switch: the hint lists them
+                  only when the app opens without sign-in. */}
+              {(data.hosts?.length ?? 0) > 1 && (state.locked || state.onlyUsers) && <p className={`${hint} mt-0.5 [overflow-wrap:anywhere]`}>
+                {settingsApps('access.addresses', { app, hosts: (data.hosts ?? []).join(', ') })}</p>}
               {state.opening && !switchError && <p role="status" className="mt-1 inline-flex items-center gap-1.5 text-[13px]">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />{settingsApps("access.opening")}</p>}
               {switchError && <div role="alert" className="mt-1 flex flex-wrap items-center gap-2 text-[13px] text-destructive">
