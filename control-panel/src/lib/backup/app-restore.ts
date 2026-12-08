@@ -22,8 +22,7 @@ import { existsSync } from 'fs';
 import path from 'path';
 import { randomUUID } from 'crypto';
 import { spineClient, SpineAPIError } from '@/lib/spine/client';
-import { incusRequest } from '@/lib/incus/server';
-import { containerState, stopContainerOrForce, stopTimeoutSec, waitForOperation } from '@/lib/incus/snapshot';
+import { containerState, startContainer, stopContainerOrForce, stopTimeoutSec } from '@/lib/incus/snapshot';
 import { containerTargets, orderContainers, type ContainerRole } from '@/lib/apps/container-order';
 import { readInstallMetadata, removeInstallMetadata, removeInstallMetadataRecord } from '@/lib/market/metadata';
 import { uninstallApp } from '@/lib/market/uninstaller';
@@ -31,7 +30,6 @@ import { installApp } from '@/lib/market/engine';
 import { getContainerName } from '@/lib/market/engine-helpers';
 import type { AppManifest, InstallConfig } from '@/lib/market/types';
 import { restoredReachOf } from '@/lib/market/app-reach';
-import { addRoute } from '@/lib/caddy/client';
 import type {
   AppRestoreConfig,
   BackupEvent,
@@ -54,7 +52,6 @@ import { prepareRestoredAppCredential } from '@/lib/apps/service-credential-brid
 import { operateAppCredential } from '@/lib/apps/service-credential-operations';
 import { logOperationFailure, sanitiseInstallEvent } from '@/lib/market/install-tracker';
 import { readAppRestoreIntent } from './app-restore-intent';
-import { repairDefaultRouteAfterStart } from '@/lib/incus/default-route-repair';
 import { getAdmissionPolicy } from '@/lib/admission/store';
 import { readRestoredManagedAI } from '@/lib/market/restored-managed-ai';
 import { ownPostgresBackupProblem, resolveOwnPostgresRestore } from './own-postgres-restore';
@@ -115,11 +112,10 @@ async function stopContainerForRestore(container: string, role?: ContainerRole):
 async function startContainerAfterRestore(container: string): Promise<void> {
   for (let attempt = 1; attempt <= RESTORE_CONTAINER_STATE_ATTEMPTS; attempt++) {
     try {
-      const response = await incusRequest('PUT', `/1.0/instances/${encodeURIComponent(container)}/state`, {
-        action: 'start', timeout: 60,
-      });
-      if (response.type === 'async' && response.operation) await waitForOperation(response.operation, 60);
-      if (response.type !== 'error' && (await runningContainers([container])).includes(container)) return;
+      // The start repairs the default route (a home-network app's DHCP client takes it at the start; the restore
+      // holds the app, so the route guard's own repair would wait for the hold to end, after the health checks).
+      await startContainer(container, { reason: 'app restore start' });
+      if ((await runningContainers([container])).includes(container)) return;
     } catch {
       // Incus can reject a start briefly while the old monitor cgroup drains.
     }
@@ -195,7 +191,11 @@ export async function restoreApp(
   protectCurrentState = true,
   run: AppRestoreRun = {},
 ): Promise<void> {
-  return withAppInventory(() => withAppLifecycle(config.appId, () => restoreAppOnce(config, onEvent, protectCurrentState, run)));
+  await withAppInventory(() => withAppLifecycle(config.appId, () => restoreAppOnce(config, onEvent, protectCurrentState, run)));
+  // Links (`connects: - link: true`) of the restored app run their file again, and those it reaches are made.
+  void import('@/lib/bridges/link-manager')
+    .then(({ requestLinkReconcile }) => requestLinkReconcile(config.appId))
+    .catch((error) => console.warn(`[links] Links could not be brought up to date: ${error instanceof Error ? error.message : String(error)}`));
 }
 
 async function restoreAppOnce(
@@ -596,7 +596,6 @@ async function restoreAppOnce(
         // Only its exact declared runtime may open under the complete app fence.
         if (await containerState(container) === 'Stopped') {
           await startContainerAfterRestore(container);
-          await repairDefaultRouteAfterStart(container, 'app restore start');
         }
         if (await containerState(container) !== 'Running') throw new Error('Application database is not running for logical restore');
         const { waitForPostgresHealth } = await import('@/lib/market/health');
@@ -619,9 +618,6 @@ async function restoreAppOnce(
         for (const containerName of [...stoppedContainers].reverse()) {
           try {
             await startContainerAfterRestore(containerName);
-            // A home-network app's DHCP client takes the default route at the start; the restore holds the app, so
-            // the route guard's own repair would wait for the hold to end, after the health checks below.
-            await repairDefaultRouteAfterStart(containerName, 'app restore start');
           } catch {
             startFailures.push(containerName);
           }
@@ -665,28 +661,9 @@ async function restoreAppOnce(
     emit('restore-routing', `Restoring routes for ${appId}...`);
     stepAfterInstall = 'restoring its routes';
 
-    // Restore any additional routes captured with the app. The installer has
-    // already recreated the primary manifest route.
-    const routesPath = path.join(stagingDir, 'caddy', 'routes.json');
-    if (existsSync(routesPath)) {
-      const routes = JSON.parse(await readFile(routesPath, 'utf-8')) as unknown;
-      if (!Array.isArray(routes)) throw new Error(`Backup routes for ${appId} are invalid`);
-      for (const route of routes) {
-        if (!route || typeof route !== 'object') throw new Error(`Backup routes for ${appId} are invalid`);
-        const candidate = route as { hostname?: unknown; path?: unknown; upstream?: unknown; port?: unknown };
-        try {
-          await addRoute({
-            hostname: String(candidate.hostname ?? ''),
-            path: String(candidate.path ?? ''),
-            upstream: String(candidate.upstream ?? ''),
-            port: Number(candidate.port),
-            appId,
-          });
-        } catch (err) {
-          if (!(err instanceof Error && err.message.includes('already exists'))) throw err;
-        }
-      }
-    }
+    // The install above wrote every route of the app from its manifest (its own and its other web addresses), each
+    // behind the app's gate. The routes kept in the backup (`caddy/routes.json`) are a record only: written again
+    // they would come back without the gate, to an old address.
 
     // ── Step 8: Verify the exact restored state ───────────────
     // Shared databases and volumes were restored before install. For an
@@ -873,7 +850,7 @@ export async function reportAppNotRestored(appId: string, detail: string): Promi
 }
 
 /**
- * After the restore restarted the app: each container with a web or TCP health check, in start order, waits for it
+ * After the restore restarted the app: each container with a web, TCP or command health check, in start order, waits for it
  * with its own manifest timeout. A database's `pg_isready` was already waited for before the dump was loaded.
  */
 export async function waitForRestoredContainers(

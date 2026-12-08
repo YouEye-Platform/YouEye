@@ -24,6 +24,8 @@ export interface OCIManifest {
   // wedged half-start state where every subsequent operation hangs.
   // See YE-Wiki/spine/host-ip-migration.md for the full story.
   autostart?: boolean;
+  /** boot.autostart.priority of an app container, by its role (apps/autostart-order.ts); the platform's by name. */
+  autostartPriority?: number;
 }
 
 /** Port mapping between host and container */
@@ -50,6 +52,8 @@ export type VolumeMapping = {
 /** LXD container spec — full OS containers (Debian) with manual app setup */
 export interface LXDContainerSpec {
   name: string;
+  /** boot.autostart.priority of an app container, by its role (apps/autostart-order.ts); the platform's by name. */
+  autostartPriority?: number;
   displayName: string;
   containerName: string;
   /** Image alias: on imageServer (e.g. "debian/12"), or a local alias when there is no server. */

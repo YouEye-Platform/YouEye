@@ -162,6 +162,8 @@ export function setupHttpServer(controlDial: string): HTTPServer {
         handler: 'reverse_proxy',
         upstreams: [{ dial: controlDial }],
         load_balancing: { try_duration: CONTROL_PANEL_TRY_DURATION, try_interval: CONTROL_PANEL_TRY_INTERVAL },
+        // As every write gives it (`applyProxyStreamCloseDelay`), so converging the server stays a no-op.
+        stream_close_delay: PROXY_STREAM_CLOSE_DELAY,
       }],
       terminal: true,
     },
@@ -231,6 +233,56 @@ export function applyControlPanelRetry(config: unknown, controlDials: ReadonlySe
         record.load_balancing = { ...current, try_duration: CONTROL_PANEL_TRY_DURATION, try_interval: CONTROL_PANEL_TRY_INTERVAL };
         changed = true;
       }
+    }
+    Object.values(record).forEach(visit);
+  };
+  visit(config);
+  return changed;
+}
+
+/**
+ * How long a config reload lets the previous config's servers finish their connections. Unset, Caddy's grace period
+ * is eternal. On Caddy 2.11.4 the value changes nothing for running HTTP/1.1 and HTTP/2 transfers: a reload neither
+ * waits for them nor cuts them (its stop only waits for the shutdowns to start, and cancels the grace context when it
+ * returns, caddy#8078). From the release with caddy#8082 (2.12) the bound is what ends them: 30 minutes lets a long
+ * download, upload, backup or film finish. Proxied streams (WebSockets) are the reverse proxy's
+ * (`PROXY_STREAM_CLOSE_DELAY`).
+ */
+export const HTTP_GRACE_PERIOD = '30m';
+
+/** Bound the reload grace period on a config that has the http app. Returns whether it changed the config. */
+export function applyHttpGracePeriod(config: CaddyConfig): boolean {
+  const http = config.apps?.http;
+  if (!http || http.grace_period === HTTP_GRACE_PERIOD) return false;
+  http.grace_period = HTTP_GRACE_PERIOD;
+  return true;
+}
+
+/**
+ * How long a reload keeps a stream a proxy handler of the previous config holds (a WebSocket: Home Assistant's
+ * frontend, Immich, Jellyfin, the dashboard's own) before it closes it. Unset, Caddy closes them all at once on every
+ * reload, and every app install, start, stop, update and route change reloads.
+ */
+export const PROXY_STREAM_CLOSE_DELAY = '10m';
+
+/**
+ * Give every `reverse_proxy` handler in `config` (routes, subroutes; the apps', the Control Panel's and YouEye ID's)
+ * the stream close delay above. A forward-auth check (a `reverse_proxy` with `handle_response`) is a short subrequest
+ * that never holds a stream: left as it is. Returns whether anything changed.
+ */
+export function applyProxyStreamCloseDelay(config: unknown): boolean {
+  let changed = false;
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      value.forEach(visit);
+      return;
+    }
+    if (!value || typeof value !== 'object') return;
+    const record = value as Record<string, unknown>;
+    if (record.handler === 'reverse_proxy' && !record.handle_response
+      && record.stream_close_delay !== PROXY_STREAM_CLOSE_DELAY) {
+      record.stream_close_delay = PROXY_STREAM_CLOSE_DELAY;
+      changed = true;
     }
     Object.values(record).forEach(visit);
   };

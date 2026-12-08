@@ -13,6 +13,7 @@ import { installedRelease } from '@/lib/releases/installed-release';
 import { getAppBridgeGatewayIP, getAppNetworkLease } from '@/lib/incus/app-network';
 import { APP_EXEC_PORT, CONTAINER_DOMAIN } from './constants';
 import { getContainerName } from './engine-helpers';
+import { routeVariables } from './app-routes';
 import type { AppManifest, InstallConfig, VariableContext } from './types';
 import { withAppLifecycle } from './update-admission';
 import { resolvePath } from './variables';
@@ -198,6 +199,7 @@ export async function buildCanonicalContext(
       ...(networkCidr ? { network_cidr: networkCidr } : {}),
     },
     sidecar,
+    ...(manifest.routes?.length ? { route: routeVariables(manifest, config.subdomain, domain) } : {}),
     secret: {},
     youeye: {
       // The per-app bridge gateway carries app→UI traffic. Control Panel owns

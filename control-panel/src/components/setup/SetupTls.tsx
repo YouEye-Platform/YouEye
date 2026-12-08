@@ -6,7 +6,7 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 import { useState } from 'react';
 import {
   Loader2, Upload, ShieldCheck,
-  ChevronDown, ArrowRight,
+  ChevronDown,
 } from 'lucide-react';
 import { useTranslations } from 'next-intl';
 import { Button } from '@/components/ui/button';
@@ -87,7 +87,6 @@ export default function SetupTls({ domain, onComplete, onBack }: Props) {
         <FirstRunActions>
           <Button type="button" onClick={onComplete} className="first-run-primary gap-2">
             {t('continue')}
-            <ArrowRight className="h-4 w-4" />
           </Button>
         </FirstRunActions>
       </div>

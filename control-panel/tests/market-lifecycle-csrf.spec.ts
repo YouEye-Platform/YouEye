@@ -23,6 +23,8 @@ function fixture(route: string, administrator = true) {
     '@/lib/events/emitter': { emitEvent: () => {} },
     '@/lib/market/update-admission': freeLifecycle,
     '@/lib/market/install-tracker': { logOperationFailure: () => {} },
+    // An install first waits for the cleanup of one a Control Panel restart cut (none here).
+    '@/lib/market/reconciler': { waitForInterruptedInstallCleanup: async () => {} },
   };
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,

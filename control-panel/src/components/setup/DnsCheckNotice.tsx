@@ -102,7 +102,7 @@ export default function DnsCheckNotice({ summary, serverIp, allResults, browserU
   }
   return (
     <div className="rounded-lg border bg-muted/40 p-4" data-dns-check="ok">
-      <p className="flex items-center gap-2 text-xs text-muted-foreground"><CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-green-600" />{t('ok', { domain })}</p>
+      <p className="flex items-center gap-2 text-xs text-muted-foreground"><CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-green-600 dark:text-green-400" />{t('ok', { domain })}</p>
       {browserUnreachable && <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{t('okButUnreachable', { ip })}</p>}
       {footer}
     </div>

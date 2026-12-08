@@ -60,6 +60,9 @@ type ReleaseSourceChange struct {
 // Spine API change the release root, so both refuse the same things:
 //   - a repository change before the first deploy finished (marker absent);
 //   - a URL that is not a canonical https://host/owner/repository;
+//   - a channel the target repository does not publish (Alpha or Dev on the
+//     official one: releasecache.ErrChannelNotPublished), unless the box
+//     already follows it there and nothing changes;
 //   - a repository whose channel index cannot be read, does not parse, has no
 //     youeye entry or names another repository;
 //   - a policy that another writer changed while the index was read.
@@ -80,11 +83,23 @@ func SetReleaseSource(ctx context.Context, change ReleaseSourceChange) (ReleaseS
 	}
 	before := policy
 	out := ReleaseSource{}
+	target := policy.Repository
 	if change.Repository != "" {
 		canonical, err := releasecache.CanonicalRepository(change.Repository)
 		if err != nil {
 			return ReleaseSource{}, fmt.Errorf("%w: %v", ErrReleaseSourceInvalid, err)
 		}
+		target = canonical
+	}
+	// A box set to an unpublished channel before this check keeps it (and may
+	// save it again unchanged); any change to one is refused before a read.
+	if unchanged := target == before.Repository && change.Channel == before.Channel; !unchanged {
+		if err := releasecache.CheckSourceChannel(target, change.Channel); err != nil {
+			return ReleaseSource{}, err
+		}
+	}
+	if change.Repository != "" {
+		canonical := target
 		if canonical != policy.Repository {
 			if info, err := os.Stat(change.FirstDeployMarker); err != nil || !info.Mode().IsRegular() {
 				return ReleaseSource{}, ErrReleaseSourceTooEarly

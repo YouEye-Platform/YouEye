@@ -90,11 +90,17 @@ func (f *channelFixture) policy(t *testing.T) systemupdate.ReleasePolicy {
 func TestChannelSetChangesOnlyTheChannel(t *testing.T) {
 	f := newChannelFixture(t)
 	want := f.policy(t)
-	for _, channel := range []string{"dev", "alpha", "beta", "stable"} {
+	for _, channel := range []string{"beta", "stable"} {
 		out, err := f.set(channel)
 		want.Channel = channel
 		if err != nil || f.policy(t) != want || !strings.Contains(out, "never downgrades") {
 			t.Fatalf("%s: %v %q %+v", channel, err, out, f.policy(t))
+		}
+	}
+	// The official repository publishes Stable and Beta only.
+	for _, channel := range []string{"dev", "alpha"} {
+		if _, err := f.set(channel); !errors.Is(err, releasecache.ErrChannelNotPublished) || f.policy(t) != want {
+			t.Fatalf("official %s: %v %+v", channel, err, f.policy(t))
 		}
 	}
 	// The same repository, spelled differently, is a channel change too: no

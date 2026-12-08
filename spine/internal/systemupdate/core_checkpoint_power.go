@@ -93,7 +93,8 @@ func (p NativeCoreCheckpoint) PrepareHealth(ctx context.Context, request string,
 		}
 		seen[start.Name] = true
 	}
-	for _, c := range record.Inventory.Containers {
+	// Started in the order Incus's autostart uses at boot: an app's database before the app (coreStartOrder).
+	for _, c := range p.coreStartOrderLive(ctx, record.Inventory.Containers) {
 		if c.Kept {
 			// Never stopped or held by the checkpoint: no start intent and no start. A kept app that stopped by
 			// itself stays stopped; Pi-hole's own start belongs to Spine's host-IP check. Its identity and the

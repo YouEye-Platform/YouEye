@@ -11,7 +11,7 @@ test('explicit integration lifecycle is locked, sensitivity-safe, and read-back 
     readFile(path.join(process.cwd(), 'src/lib/incus/app-network.ts'), 'utf8'),
   ]);
 
-  assert.match(manager, /withBridgeAdmission<Bridge \| null>\(bridgeId, 'bridge-activate'/);
+  assert.match(manager, /withBridgeAdmission\(bridgeId, 'bridge-activate', \{ bridge: null, restarted: \[\] as string\[\] \},\s*\(\) => activateBridgeLocked\(bridgeId\)\)/);
   assert.match(manager, /withBridgeAppLocks\(bridge\.from, bridge\.to, \(\) => withBridgeLifecycleLock/);
   // Every activation runs the connect file; deactivation and deletion run its remove: steps first.
   assert.match(manager, /export async function activateBridge[\s\S]*?runConnectionWiring\(bridge\.from, bridge\.to\)/);

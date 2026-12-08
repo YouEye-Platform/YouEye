@@ -18,8 +18,9 @@
 # HTTPS and SHA-256. The Installer then verifies every image artifact the same
 # way.
 #
-# Channels: dev, alpha, beta, stable (default). The box keeps following the
-# channel after installation. --release-tag with --core-manifest-sha256 installs
+# Channels: stable (default) and beta from the official repository; dev and
+# alpha only from another repository given with --repository. The box keeps
+# following the channel after installation. --release-tag with --core-manifest-sha256 installs
 # one exact release of the channel instead of its current one.
 #
 # The booted YouEye ISO runs the same binary as `youeye-installer install`.
@@ -56,6 +57,15 @@ case "$channel" in
     dev|alpha|beta|stable) ;;
     *) printf 'Installer channel must be dev, alpha, beta or stable, got %s\n' "$channel" >&2; exit 1 ;;
 esac
+# The official repository publishes Stable and Beta only: stop before any
+# download rather than look for an index it never has.
+official_repository="$(printf '%s' "$repository" | tr '[:upper:]' '[:lower:]' | sed -e 's#/*$##' -e 's#\.git$##')"
+if [ "$official_repository" = "https://github.com/youeye-platform/youeye" ]; then
+    case "$channel" in
+        beta|stable) ;;
+        *) printf '%s\n' 'The official source publishes Stable and Beta only. Choose one, or enter a repository URL.' >&2; exit 1 ;;
+    esac
+fi
 if { [ -n "$exact_tag" ] && [ -z "$core_manifest_sha256" ]; } || { [ -z "$exact_tag" ] && [ -n "$core_manifest_sha256" ]; }; then
     printf '%s\n' '--release-tag and --core-manifest-sha256 go together.' >&2
     exit 1

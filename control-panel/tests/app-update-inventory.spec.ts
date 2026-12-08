@@ -281,3 +281,13 @@ test("an own database's move reserves its dump in the pool, and the update is re
   assert.throws(() => reserveDatabaseMove(f.observations.pools, { pool: 'elsewhere', reservedBytes: 1 }),
     (error: unknown) => error instanceof AppUpdatePreflightError && error.code === 'unknown-recovery-capacity');
 });
+
+test('an update that adds a job passes the inventory: a job is no container of the app, its data is main\'s', () => {
+  const f = fixture();
+  const before = planAppUpdateInventory(f.metadata, f.old, f.target, f.observations);
+  f.target.jobs = [{ name: 'migrate', image: 'docker.io/library/busybox@sha256:' + 'a'.repeat(64), environment: {},
+    data: [{ path: '/srv', mainPath: '/data' }], when: ['update'], timeout: 600_000 }];
+  const after = planAppUpdateInventory(f.metadata, f.old, f.target, f.observations);
+  assert.deepEqual(after.resources, before.resources);
+  assert.deepEqual(after.originalRunning, before.originalRunning);
+});

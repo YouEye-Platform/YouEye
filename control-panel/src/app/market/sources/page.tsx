@@ -34,6 +34,8 @@ interface MarketSourceConfig {
   priority: number;
   /** Set by the Control Panel when the owner accepted this custom source; without it its apps are not installed. */
   accepted_at?: string;
+  /** The owner added it as on their home network: its address may be a private one. */
+  home_network_address?: boolean;
 }
 
 /** A source this box had before markets were read by address (a Git repository); it was removed. */
@@ -60,7 +62,9 @@ export default function MarketSourcesPage() {
   const [newName, setNewName] = useState('');
   const [newUrl, setNewUrl] = useState('');
   const [acceptRisk, setAcceptRisk] = useState(false);
-  // What the address is, read before anything is added (POST /api/market/add/preview writes nothing).
+  // The owner says the typed address is on their home network (or VPN): it may then be a private one.
+  const [homeNetwork, setHomeNetwork] = useState(false);
+  // What the address is, read before anything is added (POST /api/market/source/preview writes nothing).
   const [preview, setPreview] = useState<MarketPreviewData | null>(null);
   const [checking, setChecking] = useState(false);
   const [refreshing, setRefreshing] = useState<string | null>(null);
@@ -167,6 +171,7 @@ export default function MarketSourcesPage() {
     setNewName('');
     setNewUrl('');
     setAcceptRisk(false);
+    setHomeNetwork(false);
     setPreview(null);
   };
 
@@ -178,7 +183,13 @@ export default function MarketSourcesPage() {
     setPreview(null);
     setAcceptRisk(false);
     try {
-      const res = await authenticatedFetch(`/api/market/add/preview?market=${encodeURIComponent(newUrl.trim())}`, { method: 'POST', cache: 'no-store' });
+      // The address the owner typed (an "Add to YouEye" link has its own preview, which never reads the home network).
+      const res = await authenticatedFetch('/api/market/source/preview', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: newUrl.trim(), ...(homeNetwork ? { homeNetworkAddress: true } : {}) }),
+      });
       const d = await res.json().catch(() => ({}));
       if (!res.ok || d.kind !== 'market') throw new Error(typeof d.error === 'string' ? d.error : translateInterface("m5adf64deb21d"));
       setPreview(d as MarketPreviewData);
@@ -199,7 +210,7 @@ export default function MarketSourcesPage() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         // Without a name, the source is called by its host.
-        body: JSON.stringify({ url: preview.address, name: newName.trim() || undefined, acceptRisk: true }),
+        body: JSON.stringify({ url: preview.address, name: newName.trim() || undefined, acceptRisk: true, ...(homeNetwork ? { homeNetworkAddress: true } : {}) }),
       });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(typeof d.error === 'string' ? d.error : translateInterface("m3a1797265a2e"));
@@ -343,6 +354,12 @@ export default function MarketSourcesPage() {
               <Button size="sm" variant="ghost" className="h-9" onClick={resetAdding}>
                 {translateInterface("m19766ed6ccb2")}</Button>
             </div>
+            <div className="space-y-0.5">
+              <label className="flex cursor-pointer items-center gap-2 text-[13px] text-foreground">
+                <input type="checkbox" checked={homeNetwork} onChange={(e) => { setHomeNetwork(e.target.checked); setPreview(null); setAcceptRisk(false); }} />
+                {marketStore("homeNetwork.label")}</label>
+              <p className="pl-6 text-[12px] text-muted-foreground">{marketStore("homeNetwork.marketHint")}</p>
+            </div>
             {preview && (
               <>
                 <MarketPreview preview={preview} />
@@ -386,6 +403,7 @@ export default function MarketSourcesPage() {
                       <span className="truncate">{s.name}</span>
                       {official && <Badge variant="secondary" className="bg-primary/10 text-[10px] text-primary">{translateInterface("m4f7838402f37")}</Badge>}
                       {notAccepted && <Badge variant="outline" className="border-amber-500/40 text-[10px] text-amber-700 dark:text-amber-500">{translateInterface("m8ba391628be0")}</Badge>}
+                      {s.home_network_address && <Badge variant="outline" className="text-[10px]">{marketStore("homeNetwork.badge")}</Badge>}
                       <span className="text-[12.5px] font-normal text-muted-foreground">
                         {count != null ? translateInterface("m71287f6e69e3", {count}) : ''}
                         {s.enabled ? '' : translateInterface("m79fb364bd287")}

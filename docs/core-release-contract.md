@@ -512,6 +512,16 @@ The checkpoint lets a failed update return to the previous release:
 3. **Capture:** root snapshots of `youeye-control` and `youeye-ui`, ZFS snapshots of the datasets that hold platform
    files, and logical PostgreSQL archives on Data. Capacity is checked first.
 
+**The order Spine starts held containers in.** When the health step (`PrepareHealth`, after an update or in
+recovery) or the release after a reboot (`startCompletedPower`) starts the containers the checkpoint stopped, it
+starts them in the order Incus uses at boot ([architecture.md](architecture.md#boot)): `youeye-control` and
+`youeye-ui` first, as before; then the containers with neither `boot.autostart.priority` nor
+`boot.autostart.delay` (an app's database and cache); then the others, highest priority first, ties by name
+(`coreStartOrder`, `core_checkpoint_order.go`). The priorities are read from each container's configuration as
+Incus has it at that moment, so the checkpoint record is unchanged; a container whose configuration cannot be read
+counts as having no priority. On a box whose Control Panel has not written priorities yet, the order is by name, as
+before.
+
 **Closed SQL writers.** Before it reads the databases, the checkpoint checks that no session is left on the platform
 databases (`youeye`, `youeye_ui`, `pointer`); the recovery fence and an abort make the same check. PostgreSQL's
 autovacuum workers do not count: they change no row a logical archive keeps, and right after a boot PostgreSQL runs

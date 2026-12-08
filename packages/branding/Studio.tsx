@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { ArrowLeft, Moon, Sun, Undo2 } from "lucide-react";
+import { ArrowLeft, Undo2 } from "lucide-react";
 import { defaultDesign, designSchema, fitDesign, type Design, type Theme } from "./lib/design";
 import TitleBuilder from "./creative/TitleBuilder";
 import IconStudio from "./creative/IconStudio";
@@ -54,7 +54,6 @@ export function TitleStudio({
   }
   const props = {
     d: design, theme, kind: stage, onChange: change,
-    onMark: () => {}, onColours: () => {}, onDetails: () => {},
     onTheme: () => setTheme((value) => value === "light" ? "dark" : "light"),
     onNext: onNext ?? (() => setStage("icon")), titleLocks, onTitleLocks: setTitleLocks, subject,
   };
@@ -66,9 +65,6 @@ export function TitleStudio({
             <ArrowLeft size={16} />{t("studio.back")}
           </button>
           <button type="button" onClick={undo} disabled={!history.length}><Undo2 size={16} />{t("studio.undo")}</button>
-          <button type="button" className="studio-theme" onClick={props.onTheme} aria-label={t("studio.switchBackground")}>
-            {theme === "light" ? <Moon size={16} /> : <Sun size={16} />}{t("studio.background")}
-          </button>
         </div>
         {stage === "title" && <TitleBuilder {...props} kind="title" onNameTyped={onNameTyped} />}
         {stage === "icon" && <IconStudio {...props} kind="icon" onContinue={onContinue} />}

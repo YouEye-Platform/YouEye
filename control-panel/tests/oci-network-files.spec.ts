@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import * as autostartOrder from '../src/lib/apps/autostart-order';
 import { OCI_NETWORK_FILES, replaceSymlinkedNetworkFiles, type NetworkFileIO } from '../src/lib/infrastructure/oci-network-files';
 import { loadSource } from './fixtures/update-provider-harness';
 import * as imageVolumes from '../src/lib/incus/oci-image-volumes';
@@ -141,6 +142,7 @@ function retainedAdoption(replaceFails = false) {
     if (module === '../incus/snapshot') return {};
     if (module === '../incus/static-ips') return { applyStaticIP: async (container: string) => { events.push(`ip:${container}`); } };
     if (module === '../market/instance-ownership') return { ownershipConfig: () => ({ 'user.youeye.app_id': 'fixture' }) };
+    if (module === '../apps/autostart-order') return autostartOrder;
     if (module === './image-fetch-retry' || module === '../incus/container-ip') return {};
     if (module === '@/lib/admission/retained-runtime') return {
       copyRetainedRuntime: async (binding: { sourceName: string }) => { events.push(`copy:${binding.sourceName}`); exists = true; },

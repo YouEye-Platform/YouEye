@@ -183,6 +183,8 @@ test('the :80 setup server proxies the IP and youeye(-N).local to the Control Pa
   // A Control Panel restart is ridden out, not answered with 502.
   assert.deepEqual(local.handle, [{
     handler: 'reverse_proxy', upstreams: [{ dial: CONTROL_DIAL }], load_balancing: { try_duration: '10s', try_interval: '250ms' },
+    // Its streams outlive a reload, as every write gives every proxy (`applyProxyStreamCloseDelay`).
+    stream_close_delay: '10m',
   }]);
   assert.equal(local.terminal, true);
   assert.equal(redirect.match, undefined);

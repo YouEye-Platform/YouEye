@@ -21,10 +21,20 @@ The box fetches `<address>market.json` and every other file relative to the same
 - **HTTPS only**, no user name or password, no query and no fragment, no `.` or `..` segments. The box adds a missing
   trailing slash, takes the folder of a URL that ends in `market.json`, and lowercases the host
   (`normalizeMarketAddress`).
-- **Public addresses only.** An internal host name (`localhost`, `.local` and similar) or a private literal address
-  is refused before anything is fetched. The name is then resolved once per refresh; every address
-  it resolves to must be public, the connection is made to that checked address only, and the peer address is
-  checked again (the same rules as apps added by URL, `url-app.ts`).
+- **Public addresses only**, unless the owner says otherwise. An internal host name (`localhost`, `.local` and
+  similar) or a private literal address is refused before anything is fetched. The name is then resolved once per
+  refresh; every address it resolves to must be public, the connection is made to that checked address only, and
+  the peer address is checked again (the same rules as apps added by URL, `url-app.ts`).
+- **A market on the owner's home network.** When the owner types the address and ticks "This is on
+  my home network" (`youeye market add … --home-network`), the market may also be on a private home or VPN address:
+  `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` (Tailscale and other VPNs) and `fc00::/7`. The
+  same checks run (resolved once, connected to the checked address, the peer checked again), and these stay refused
+  even then: loopback, link-local and cloud metadata addresses, multicast and reserved ranges, the box's own
+  addresses, and the networks the box gives its own containers and apps (read from the box each time, so an app
+  installed later is covered too). A source added so remembers it (`home_network_address` in the source list) and
+  every refresh reads it the same way; a market added before, or by an "Add to YouEye" link, stays public-only.
+  Why: a web page could point a link at any private address, and a market on the box's own networks could reach
+  services that only the box itself should talk to.
 - **No redirects.** Every file must answer `200` at its own URL. A `3xx` is refused ("a market must not redirect").
   Any other status, or an empty body, is a failure.
 
@@ -339,8 +349,11 @@ A custom market is added by the box's owner, never by the market:
 
 - **Market → Sources** (`/market/sources`): enter the address, see what the market says about itself (name,
   publisher, number of apps and how many run setup steps), tick that you trust it, Add.
-- **CLI:** `youeye market add <address> --i-trust-this-market [--name <name>]`.
+- **CLI:** `youeye market add <address> --i-trust-this-market [--name <name>] [--home-network]`.
 - **An "Add to YouEye" link** (below).
+
+A market on a server in the owner's home or on their VPN needs "This is on my home network" ticked (on the CLI,
+`--home-network`); see "A market on the owner's home network" above. A link cannot add one.
 
 The box reads the market before it adds anything; an address that is not a market adds nothing. Consent, the store
 and what follows are in [market.md](market.md#markets-and-consent).

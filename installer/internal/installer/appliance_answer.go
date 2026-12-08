@@ -174,6 +174,9 @@ func validateApplianceReleasePolicy(policy applianceReleasePolicy) error {
 	if !releasecache.ValidChannel(policy.Channel) {
 		return fmt.Errorf("release policy channel must be dev, alpha, beta or stable")
 	}
+	if err := releasecache.CheckSourceChannel(policy.Repository, policy.Channel); err != nil {
+		return err
+	}
 	if policy.ServiceSelection != "" && policy.ServiceSelection != "sealed" && policy.ServiceSelection != "current" {
 		return fmt.Errorf("service selection must be sealed or current")
 	}

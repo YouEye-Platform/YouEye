@@ -5,7 +5,9 @@
  * apps added by URL (url-app.ts, whose resolver and pinned request this module uses): HTTPS only,
  * no credentials, internal host names refused, the host resolved first and every address it
  * resolves to public, the connection made to that checked address only, the peer address checked
- * again, and no redirect ever followed.
+ * again, and no redirect ever followed. A market the owner typed and marked as on their home network
+ * (`home_network_address` on its source) may also be on a private home or VPN address, never on one of the box's own
+ * networks (`AddressScope` in url-app.ts).
  *
  * Bodies are bytes. Each kind of file has its limit (`MARKET_LIMITS`): a larger `content-length`
  * is refused before the body is read, and a body without one is cut at the limit. Only the paths
@@ -15,8 +17,8 @@
 import { Agent } from 'node:https';
 import { MARKET_LIMITS, MARKET_POINTER_FILE, marketFileURL, normalizeMarketAddress } from './market-format';
 import {
-  pinnedHttpsRequest, resolvePublicHost, validateAppUrl,
-  type ResolvedHost, type Resolver,
+  addressPolicy, pinnedHttpsRequest, resolveAllowedHost, validateAppUrl,
+  type AddressScope, type BoxNetworksReader, type ResolvedHost, type Resolver,
 } from './url-app';
 
 export type MarketFileKind = keyof typeof MARKET_LIMITS;
@@ -57,6 +59,8 @@ export type MarketGet = (url: URL, pinned: ResolvedHost, request: MarketGetReque
 export interface MarketFetchDeps {
   resolve?: Resolver;
   get?: MarketGet;
+  /** The box's own networks, read for a home-network market (`lib/incus/box-networks.ts` when omitted). */
+  boxNetworks?: BoxNetworksReader;
 }
 
 const pinnedMarketGet: MarketGet = (url, pinned, request) => pinnedHttpsRequest(url, pinned, {
@@ -101,23 +105,30 @@ function header(headers: MarketGetResponse['headers'], name: string): string | u
 }
 
 /** Why a market at `address` (normalised) may not be fetched from, before resolving: an internal host by name or literal address. */
-function marketAddressProblem(address: string): string | null {
-  return validateAppUrl(address) ? 'A market address must point to a public server' : null;
+function marketAddressProblem(address: string, scope: AddressScope): string | null {
+  if (!validateAppUrl(address, scope)) return null;
+  return scope.homeNetwork
+    ? 'A market address must not point to this box itself or to an address no home network uses'
+    : 'A market address must point to a public server';
 }
 
-/** Open a session on the market at `address` (any form `normalizeMarketAddress` accepts). Throws `MarketFetchError`. */
-export async function openMarketSession(address: string, deps: MarketFetchDeps = {}): Promise<MarketSession> {
+/**
+ * Open a session on the market at `address` (any form `normalizeMarketAddress` accepts). `scope.homeNetwork`: the
+ * owner typed the address and marked the market as on their home network. Throws `MarketFetchError`.
+ */
+export async function openMarketSession(address: string, deps: MarketFetchDeps = {}, scope: AddressScope = {}): Promise<MarketSession> {
   let normalised: string;
   try { normalised = normalizeMarketAddress(address); }
   catch (error) { throw new MarketFetchError(error instanceof Error ? error.message : 'Invalid market address'); }
-  const problem = marketAddressProblem(normalised);
+  const problem = marketAddressProblem(normalised, scope);
   if (problem) throw new MarketFetchError(problem);
   const host = new URL(normalised).hostname;
   let pinned: ResolvedHost;
-  try { pinned = await resolvePublicHost(host, deps.resolve); }
+  try { pinned = await resolveAllowedHost(host, await addressPolicy(scope, deps.boxNetworks), deps.resolve); }
   catch (error) {
     throw new MarketFetchError((error instanceof Error ? error.message : `Could not resolve ${host}`)
-      .replace(/^URL must point to a public server/, 'A market must be on a public server'));
+      .replace(/^URL must point to a public server/, 'A market must be on a public server')
+      .replace(/^URL must point to a server on your home network or a public one/, 'A market must be on your home network or a public server'));
   }
   const get = deps.get ?? pinnedMarketGet;
   // The pool belongs to this one checked address; it is never shared with another resolution.

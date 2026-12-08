@@ -37,7 +37,6 @@ for (const locale of locales) {
       assert.doesNotMatch(t(key, values), /\{[a-zA-Z]+\}/, key);
       assert.equal(value.replace(/\{[a-zA-Z][a-zA-Z0-9]*\}/g, "").includes("{"), false, key);
     }
-    assert.equal(t("common.number", { value: 1234.5 }), new Intl.NumberFormat(locale).format(1234.5));
     assert.ok(t("common.range", { start: 1, end: 48, total: 1512 }).includes(new Intl.NumberFormat(locale).format(1512)));
     assert.throws(() => t("common.use"), /Missing branding message argument/);
   });
@@ -55,14 +54,9 @@ for (const locale of locales) {
       assert.equal(b.paletteLabel(t, name), catalog[`palette.${name}`]);
     }
     for (const category of ["all", ...Object.keys(b.symbolGroups)]) key(`mark.category.${category}`);
-    for (const [, labelKey] of [...b.effects, ...b.shapeNames]) key(labelKey);
+    for (const [, labelKey] of b.effects) key(labelKey);
     for (const { labelKey } of b.titleStyles) key(labelKey);
     for (const { nameKey } of b.iconStyles) key(nameKey);
-    for (const { nameKey, hintKey } of b.moods) { key(nameKey); key(hintKey); }
-    for (const experiment of b.experiments) {
-      for (const [field, value] of Object.entries(experiment)) if (field.endsWith("Key")) key(value);
-    }
-    for (const world of Object.keys(b.worlds)) key(world);
     for (const finish of b.designSchema.shape.icon.shape.finish.unwrap().options) key(`iconFinish.${finish}`);
     for (const shape of b.designSchema.shape.icon.shape.shape.options) key(`iconShape.${shape}`);
   });
@@ -75,13 +69,13 @@ for (const locale of locales) {
     const html = translated(locale, h(b.TitleStudio, props)) + translated(locale, h(b.TitleStudio, { ...props, initialStage: "icon" }));
     for (const key of ["title.heading", "title.nameLabel", "title.identity.label", "title.identity.random",
       "title.colour.label", "title.colour.choose", "title.finish.label", "title.finish.browse",
-      "title.keepHint", "title.next", "icon.kicker", "icon.heading", "icon.shuffle", "icon.keepHint", "icon.next",
+      "title.keepHint", "title.next", "icon.heading", "icon.shuffle", "icon.keepHint", "icon.next",
       "icon.places", "icon.picture.label", "icon.shape.label", "icon.colour.label", "studio.back", "studio.undo"]) {
       assert.ok(html.includes(escape(t(key))), `${locale}:${key}`);
     }
     assert.ok(html.includes(escape(t("artwork.identityLabel", { name: design.name }))));
     assert.ok(html.includes(escape(t("artwork.iconLabel", { name: design.name }))));
-    assert.ok(html.includes(escape(b.namedSymbol(design, t))));
+    assert.ok(html.includes(escape(b.symbolLabel(t, design.icon.symbol))));
     assert.ok(html.includes(escape(b.paletteLabel(t, b.palettes[0][0]))));
     assert.ok(html.includes(escape(t("effect.flat"))));
     assert.ok(html.includes('value="' + escape(design.name) + '"'));
@@ -93,31 +87,6 @@ for (const locale of locales) {
         assert.ok(!html.includes(escape(b.brandingCatalogs.en[key])), `${locale}: leaked ${key}`);
       }
     }
-  });
-
-  test(`${locale}: mark sources, upload hints, fonts and reusable controls render localized names`, () => {
-    const t = b.createBrandingTranslator(locale);
-    const entry = (mode) => translated(locale, h(b.MarkLibrary, { design: { ...design, icon: { ...design.icon, mode } }, onChange: noop, onClose: noop }));
-    assert.ok(entry("monogram").includes(escape(t("mark.useLetters"))));
-    assert.ok(entry("emoji").includes(escape(t("mark.customEmoji"))));
-    assert.ok(entry("upload").includes(escape(t("mark.imageHint"))));
-    const props = { d: design, kind: "title", theme: "light", onChange: noop, onColours: noop, onMark: noop, onDetails: noop };
-    const controls = translated(locale, h(React.Fragment, null,
-      h(b.FontSelect, props),
-      h(b.FinishTiles, props),
-      h(b.FinishTiles, { ...props, kind: "icon" }),
-      h(b.Swatches, props),
-      h(b.Lock, { locked: true, label: t("sticker.identity.label"), onChange: noop }),
-      h(b.LockButton, { locked: false, label: t("sticker.colour.label"), onClick: noop }),
-      h(b.ShuffleButton, { onClick: noop }),
-      h(b.RangeControl, { label: t("title.colour.label"), value: 1234, max: 2000, onChange: noop }),
-    ));
-    for (const key of ["font.lettering", "outfit.softServe", "common.remix"]) assert.ok(controls.includes(escape(t(key))), key);
-    assert.ok(controls.includes(escape(t("common.keep", { label: t("sticker.colour.label") }))));
-    assert.ok(controls.includes(escape(t("common.unlockShuffle", { label: t("sticker.identity.label") }))));
-    assert.ok(controls.includes(new Intl.NumberFormat(locale).format(1234)));
-    assert.equal(b.namedSymbol({ ...design, icon: { ...design.icon, mode: "upload" } }, t), t("mark.imageFallback"));
-    assert.equal(b.namedSymbol({ ...design, icon: { ...design.icon, mode: "monogram", letters: "Я" } }, t), "Я");
   });
 
   test(`${locale}: font coverage warnings and error messages have translations`, () => {
@@ -166,6 +135,21 @@ test("user placeholders and SVG accessible metadata escape safely without changi
   assert.equal(geometry(en), geometry(ru));
   assert.ok(ru.includes("&lt;img"));
   assert.ok(!ru.includes("<img"));
+});
+
+test("exported artwork is titled with the name alone, saved or shown in any language", () => {
+  const named = { ...design, name: "Maple House" };
+  // A saved file (the box renders it without interface text) and the studio's own render.
+  for (const svg of [
+    b.renderSvg(named, "light", "title", "saved", false),
+    b.renderSvg(named, "dark", "icon", "saved", false),
+    ...locales.map((locale) => b.renderSvg(named, "light", "title", "test", false, false, {
+      label: b.createBrandingTranslator(locale)("artwork.identityLabel", { name: named.name }),
+      title: b.createBrandingTranslator(locale)("artwork.documentTitle", { name: named.name }),
+    })),
+  ]) {
+    assert.equal(svg.match(/<title>(.*?)<\/title>/)?.[1], "Maple House");
+  }
 });
 
 test("upload failures retain typed message keys, not frozen display strings", async () => {

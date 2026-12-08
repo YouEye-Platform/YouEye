@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import ts from 'typescript';
-import { OFFICIAL_RELEASE_REPOSITORY, isSameRepository, repositoryAddress } from '../src/lib/releases/release-source';
+import { OFFICIAL_RELEASE_REPOSITORY, RELEASE_CHANNELS, isOfficialRepository, isSameRepository, offeredChannels, repositoryAddress } from '../src/lib/releases/release-source';
 import { englishInterfaceSource } from './helpers/localized-source.mjs';
 
 // Settings → System can switch the repository the box follows. Spine checks the target
@@ -117,4 +117,42 @@ test('the form confirms a repository switch and suggests no host but the officia
   const hosts = [...`${form}\n${JSON.stringify(english)}\n${helper}`.matchAll(/https:\/\/([a-z0-9.-]+\.[a-z]+)/gi)].map((m) => m[1].toLowerCase());
   assert.deepEqual([...new Set(hosts)].filter((host) => host !== 'github.com'), []);
   assert.doesNotMatch(form, /placeholder=/);
+});
+
+test('Settings lists Stable and Beta for the official repository, every channel for another', () => {
+  const forge = 'https://forge.example.org/team/YouEye';
+  assert.deepEqual(offeredChannels(OFFICIAL_RELEASE_REPOSITORY), ['beta', 'stable']);
+  assert.deepEqual(offeredChannels('https://GitHub.com/youeye-platform/YouEye.git'), ['beta', 'stable']);
+  assert.equal(isOfficialRepository('https://github.com/youeye-platform/youeye/'), true);
+  assert.equal(isOfficialRepository(forge), false);
+  assert.deepEqual(offeredChannels(forge), ['dev', 'alpha', 'beta', 'stable']);
+  assert.deepEqual(offeredChannels(forge, { repository: forge, channel: 'dev' }), ['dev', 'alpha', 'beta', 'stable']);
+  // A box set to Dev of the official repository before this rule keeps it, and the list shows it; no other is added.
+  assert.deepEqual(offeredChannels(OFFICIAL_RELEASE_REPOSITORY, { repository: OFFICIAL_RELEASE_REPOSITORY, channel: 'dev' }), ['dev', 'beta', 'stable']);
+  // Moving to the official repository from another one offers its own two only.
+  assert.deepEqual(offeredChannels(OFFICIAL_RELEASE_REPOSITORY, { repository: forge, channel: 'dev' }), ['beta', 'stable']);
+});
+
+test("the CP's channel lists match Spine's (releasecache)", () => {
+  const go = readFileSync(join(root, '../releasecache/repository.go'), 'utf8') + readFileSync(join(root, '../releasecache/channel.go'), 'utf8');
+  const list = (name: string) => {
+    const declared = new RegExp(`var ${name} = \\[\\]string\\{([^}]*)\\}`).exec(go);
+    assert.ok(declared, name);
+    return JSON.parse(`[${declared[1]}]`);
+  };
+  assert.deepEqual(offeredChannels(OFFICIAL_RELEASE_REPOSITORY).sort(), list('OfficialChannels').sort());
+  assert.deepEqual(list('Channels'), [...RELEASE_CHANNELS]);
+});
+
+test('the form offers only those channels and moves an unpublished one to Stable on the official repository', () => {
+  const form = readFileSync(join(root, 'src/components/settings-shell/release-channel.tsx'), 'utf8');
+  assert.match(form, /const channels = current \? offeredChannels\(repositoryAddress\(repository\) \?\? current\.repository, current\) : \[\];/);
+  assert.match(form, /<SelectContent>\{channels\.map\(/);
+  assert.doesNotMatch(form, /\["dev", "alpha", "beta", "stable"\]/);
+  assert.match(form, /!offeredChannels\(repositoryAddress\(value\) \?\? current\.repository, current\)\.includes\(selected\)\) setSelected\("stable"\)/);
+  assert.equal((form.match(/chooseRepository\(/g) ?? []).length, 3, 'typing and "Use the official repository" both go through chooseRepository');
+  for (const locale of ['en', 'ru', 'es', 'de', 'fr']) {
+    const channel = JSON.parse(readFileSync(join(root, `messages/${locale}.json`), 'utf8')).settingsSystem.channel;
+    assert.match(channel.officialChannels, /Stable.*Beta.*Alpha.*Dev/, locale);
+  }
 });

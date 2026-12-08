@@ -119,9 +119,15 @@ test('the official catalog: what Sonarr, Mosquitto and Search work with, and Sma
     const listing: MarketApp[] = await world.catalog.fetchAvailableApps();
     const bundles: MarketBundle[] = await world.catalog.fetchBundles();
     const peersOf = (id: string) => ids(appPeers(listing.find((entry) => entry.id === id)!, listing)).sort();
-    assert.deepEqual(peersOf('sonarr'), ['bazarr', 'jellyseerr', 'prowlarr', 'qbittorrent', 'sabnzbd']);
-    assert.deepEqual(peersOf('mosquitto'), ['home-assistant', 'zigbee2mqtt']);
-    assert.ok(peersOf('search').includes('searxng'), `Search works with ${peersOf('search').join(', ')}`);
+    // The peers each of these must have; the catalog grows (Sonarr works with Cleanuparr and Jellyfin too since), so
+    // an app added to the catalog never breaks this, only one of these leaving it.
+    const includes = (id: string, expected: string[]) => {
+      const peers = peersOf(id);
+      assert.deepEqual(expected.filter((peer) => !peers.includes(peer)), [], `${id} works with ${peers.join(', ')}`);
+    };
+    includes('sonarr', ['bazarr', 'jellyseerr', 'prowlarr', 'qbittorrent', 'sabnzbd']);
+    includes('mosquitto', ['home-assistant', 'zigbee2mqtt']);
+    includes('search', ['searxng']);
     // What Sonarr's page says of Prowlarr is Sonarr's own entry for it.
     const sonarr = appPeers(listing.find((entry) => entry.id === 'sonarr')!, listing);
     assert.deepEqual(sonarr.find((peer) => peer.appId === 'prowlarr')!.connections,
@@ -135,7 +141,7 @@ test('the official catalog: what Sonarr, Mosquitto and Search work with, and Sma
 // ─── the detail API ───
 
 function detailRoute(world: ReturnType<typeof marketWorld>, installed: string[], bridges: Array<{ from: string; to: string }>,
-  { admin = true, declared = (from: string, to: string) => from === 'sonarr' && to === 'prowlarr' } = {}) {
+  { admin = true, declared = (from: string, to: string) => from === 'sonarr' && to === 'prowlarr', links = [] as Array<{ from: string; to: string; gone?: true }> } = {}) {
   const json = (body: unknown, init?: ResponseInit) => Response.json(body, init);
   return load('src/app/api/market/app/[appId]/route.ts', {
     'next/server': { NextResponse: { json } },
@@ -145,6 +151,7 @@ function detailRoute(world: ReturnType<typeof marketWorld>, installed: string[],
     '@/lib/market/catalog': world.catalog,
     '@/lib/market/app-peers': peersModule,
     '@/lib/bridges/store': { loadBridges: async () => bridges },
+    '@/lib/bridges/links': { loadLinks: async () => links.map((link) => ({ id: `link-${link.from}-to-${link.to}`, ...link })) },
     '@/lib/market/direct-apps': {
       directMarketAppToMarketApp: () => { throw new Error('no Added apps here'); },
       getDirectMarketApp: async () => null,
@@ -196,6 +203,11 @@ test('the detail API serves each peer with its state on this box, and the packs 
   const household = await get(detailRoute(world, ['sonarr', 'prowlarr'], [{ from: 'sonarr', to: 'prowlarr' }], { admin: false }), 'sonarr');
   assert.deepEqual(states(household), ['prowlarr:installed', 'bazarr:get']);
   assert.deepEqual(household.worksWith[0].connections, [{ from: 'sonarr', to: 'prowlarr', description: 'Manage indexers for Sonarr in Prowlarr' }]);
+  // A link (made on its own, no approval) is connected, never Connect; one whose provider is gone is not.
+  assert.deepEqual(states(await get(detailRoute(world, ['sonarr', 'prowlarr'], [], { declared: () => false, links: [{ from: 'sonarr', to: 'prowlarr' }] }), 'sonarr')),
+    ['prowlarr:connected', 'bazarr:get']);
+  assert.deepEqual(states(await get(detailRoute(world, ['sonarr', 'prowlarr'], [], { declared: () => false, links: [{ from: 'sonarr', to: 'prowlarr', gone: true }] }), 'sonarr')),
+    ['prowlarr:installed', 'bazarr:get']);
 }));
 
 // ─── Connect: the approval, the pair named by its two apps ───

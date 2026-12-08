@@ -7,7 +7,9 @@
  * `MAX_RUNNING_PREVIEWS` run at once in this process; more answer 429. It reads the market (its market.json and
  * index, both checked against their hashes) or the app (its manifest and setup files) with the Market's fetchers
  * (HTTPS, public addresses only, no redirects, size limits) and writes NOTHING: no source, no store, no Added app.
- * Adding is the existing guarded calls (`POST /api/market/source`, `POST /api/market/validate-url`).
+ * Adding is the existing guarded calls (`POST /api/market/source`, `POST /api/market/validate-url`). A link never
+ * reaches the owner's home network: no parameter or body here allows a private address (an address the owner typed
+ * on Market → Sources is previewed by `POST /api/market/source/preview`).
  *
  * Answers (what a market or app says about itself is its own words, plain text):
  * - market: { kind: 'market', address, name, publisher, homepage? (only an https address), apps (its apps, the count
@@ -20,34 +22,14 @@
 import { NextResponse } from 'next/server';
 import { requireAdminCsrf } from '@/lib/auth/rbac';
 import { getDirectMarketApp, directSourceIdFor } from '@/lib/market/direct-apps';
-import { previewMarket } from '@/lib/market/market-store';
-import { getConfiguredMarketSources, isOfficialMarketAddress, OFFICIAL_MARKET_SOURCE_ID } from '@/lib/market/source';
 import { fetchUrlApp } from '@/lib/market/url-app';
 import { homeNetworkRefusal } from '@/lib/market/home-network';
 import { usbSlots } from '@/lib/market/usb-devices';
 import { declaredPorts } from '@/lib/market/app-ports';
 import { addLinkParameter, type AddLinkParameter } from '../link-parameter';
+import { marketPreviewAnswer, previewFailure as failure } from '../market-preview-answer';
 
 export const dynamic = 'force-dynamic';
-
-/** A market's homepage, only when it is a plain https address. */
-function httpsHomepage(value: string | undefined): string | undefined {
-  if (!value) return undefined;
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:' && !url.username && !url.password ? url.toString() : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-const failure = (error: unknown) => {
-  const details = (error as { details?: unknown })?.details;
-  return NextResponse.json({
-    error: error instanceof Error ? error.message : 'It could not be read',
-    ...(Array.isArray(details) && details.length ? { details: details.filter((detail) => typeof detail === 'string').slice(0, 20) } : {}),
-  }, { status: 502 });
-};
 
 /** Previews that may fetch at the same time in this process. */
 const MAX_RUNNING_PREVIEWS = 2;
@@ -72,28 +54,8 @@ export async function POST(request: Request) {
 }
 
 async function previewOf(parameter: AddLinkParameter): Promise<Response> {
-  if (parameter.kind === 'market') {
-    let summary: Awaited<ReturnType<typeof previewMarket>>;
-    try { summary = await previewMarket(parameter.address); }
-    catch (error) { return failure(error); }
-    // previewMarket reads an official lane only when it is the box's own (another lane is refused there).
-    const official = isOfficialMarketAddress(summary.address);
-    const existing = official
-      ? OFFICIAL_MARKET_SOURCE_ID
-      : (await getConfiguredMarketSources()).find((source) => source.url === summary.address)?.id ?? null;
-    const homepage = httpsHomepage(summary.homepage);
-    return NextResponse.json({
-      kind: 'market',
-      address: summary.address,
-      name: summary.name,
-      publisher: summary.publisher,
-      ...(homepage ? { homepage } : {}),
-      apps: summary.apps,
-      apps_with_setup: summary.apps_with_setup,
-      native: summary.native,
-      already_added: existing,
-    });
-  }
+  // Public addresses only (the default scope), whatever the link or request says.
+  if (parameter.kind === 'market') return marketPreviewAnswer(parameter.address);
 
   let manifest: Awaited<ReturnType<typeof fetchUrlApp>>;
   try { manifest = await fetchUrlApp(parameter.url); }

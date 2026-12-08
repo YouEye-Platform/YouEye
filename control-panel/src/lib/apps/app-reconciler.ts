@@ -15,11 +15,10 @@ import { isContainerMaintenanceActive } from '../maintenance/container-maintenan
 import { listInstalledApps, readInstallMetadata } from '../market/metadata';
 import { inspectAppStorage } from '../market/storage';
 import { incusRequest } from '../incus/server';
-import { waitForIncusOperation } from '../infrastructure/oci-deployer';
 import type { InstallMetadata } from '../market/types';
 import { containerRole, containerTargets, orderContainers, type ContainerTarget } from './container-order';
-import { readinessCheck } from './container-readiness';
-import { containerState, restartContainer, stopTimeoutSec } from '../incus/snapshot';
+import { readinessCheck, waitForReadiness } from './container-readiness';
+import { containerState, restartContainer, startContainer, stopTimeoutSec } from '../incus/snapshot';
 import { isIntendedRestart } from './intended-restarts';
 
 /**
@@ -390,10 +389,7 @@ async function waitUntilReady(appId: string, name: string, yieldNow: () => boole
     const { readFrozenUpdateManifest } = await import('../market/frozen-manifest');
     const check = readinessCheck(meta, await readFrozenUpdateManifest(appId), name);
     if (!check) return;
-    const { waitForAppHealth, waitForPostgresHealth } = await import('../market/health');
-    const ready = check.type === 'postgres'
-      ? await waitForPostgresHealth(name, check.user, check.timeoutMs, yieldNow)
-      : await waitForAppHealth(name, check.port, check.path, check.timeoutMs, yieldNow);
+    const ready = await waitForReadiness(name, check, yieldNow);
     if (!ready && !yieldNow()) console.warn(`[app-reconciler] ${appId}: ${name} is running but not ready; starting the rest anyway`);
   } catch (error) {
     console.warn(`[app-reconciler] ${appId}: could not check that ${name} is ready:`, error);
@@ -418,9 +414,15 @@ export async function startWatchdogContainer(name: string): Promise<boolean> {
       'GET', `/1.0/instances/${encodeURIComponent(name)}`);
     if (current.type === 'error') throw new Error('Cannot verify watchdog start state');
     if (current.metadata?.status !== 'Stopped' || current.metadata?.config?.['boot.autostart'] === 'false') return false;
-    const started = await incusRequest('PUT', `/1.0/instances/${encodeURIComponent(name)}/state`, { action: 'start', timeout: 30 });
-    if (started.type === 'error') throw new Error(started.error || 'Watchdog start failed');
-    if (started.operation) await waitForIncusOperation(started.operation, 60);
+    try {
+      await startContainer(name, { reason: 'automatic start' });
+    } catch (error) {
+      // Something else started it meanwhile (at boot: Incus's own autostart, which holds a start sent before it is
+      // done and then refuses it with "The instance is already running"). Nothing to do then, and nothing failed.
+      const now = await incusRequest<{ status: string }>('GET', `/1.0/instances/${encodeURIComponent(name)}`);
+      if (now.type !== 'error' && now.metadata?.status === 'Running') return false;
+      throw error;
+    }
     return true;
   }, { automatic: true });
 }
@@ -492,7 +494,9 @@ export async function restartApp(
     if (!now.autostart) return { started };
     if (now.status === 'Running') {
       await withContainerLifecycle(primary.name,
-        () => restartContainer(primary.name, { timeoutSec: Math.min(stopTimeoutSec(primary.role), AUTOMATIC_RESTART_STOP_SEC) }),
+        () => restartContainer(primary.name, {
+          timeoutSec: Math.min(stopTimeoutSec(primary.role), AUTOMATIC_RESTART_STOP_SEC), reason: 'automatic restart',
+        }),
         { automatic: true });
     } else if (!await startAppContainer(primary.name, appId, options.yieldNow)) {
       return { started };

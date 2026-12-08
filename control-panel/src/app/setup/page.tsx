@@ -27,6 +27,7 @@ import SetupDnsExplainer from '@/components/setup/SetupDnsExplainer';
 import { type IconConfig, DEFAULT_ICON_CONFIG } from '@/lib/icon-config';
 import { followSetupProgress, readSetupProgress, SetupProgressError } from '@/lib/setup/progress.mjs';
 import { useLatestRef } from "@/lib/use-latest-ref";
+import { setupStartingTitle } from '@/lib/setup/starter-title';
 import { Button } from '@/components/ui/button';
 import {
   FirstRunActions, FirstRunFrame, FirstRunHeader, FirstRunLoading, RESTORE_JOURNEY, SETUP_JOURNEY, type FirstRunStep,
@@ -196,7 +197,6 @@ export default function SetupPage() {
       const design = designSchema.safeParse(saved.site_name_style?.mytitle);
       if (saved.site_name_style?.mytitle !== undefined && !design.success) throw new Error(translateInterface("m6e8198402ff4"));
       setBrandingRevision(saved.site_name_style?.mytitleRevision ?? null);
-      if (design.success) { setTitleDesign(design.data); setSiteName(design.data.name); }
       setConfigError(false);
       if (res.ok) {
         const config: SetupConfig = await res.json();
@@ -204,13 +204,13 @@ export default function SetupPage() {
           router.replace(SETUP_COMPLETE_PATH);
           return;
         }
-        // Nothing saved yet: start from a new random title and its first icon, once (a retry keeps what was typed).
-        if (!design.success && config.site_name && config.site_name !== 'YouEye') setSiteName(config.site_name);
-        else if (!design.success && !starterApplied.current) {
-          const starter = starterDesign();
-          setTitleDesign(starter);
-          setSiteName(starter.name);
-        }
+        // A saved design or name, else a new random title and its first icon, once (a retry keeps what was typed).
+        const start = setupStartingTitle(
+          { saved: design.success ? design.data : null, configName: config.site_name, starterApplied: starterApplied.current },
+          starterDesign,
+        );
+        if (start.design) setTitleDesign(start.design);
+        if (start.siteName !== undefined) setSiteName(start.siteName);
         starterApplied.current = true;
         if (config.domain) {
           const lastDot = config.domain.lastIndexOf('.');

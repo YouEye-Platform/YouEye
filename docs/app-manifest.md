@@ -59,14 +59,22 @@ port: 9000                       # the web page; an app with only ports: has non
 health: /api/app/about           # or { path: /api/app/about, timeout: 120 }  (seconds; default 120)
                                  # healthy = 2xx, 3xx, 401 or 403 (market/health.ts): pick a route that needs
                                  # the app and its database, not one that only redirects to a login page
+                                 # or { command: [curl, -fs, localhost:9000/health], timeout: 120 } (exit 0 is
+                                 # healthy; YouEye 0.6.24+; see "Health commands")
 command: [/bin/bash, /kavita/config/youeye-entrypoint.sh]   # optional argv override (see "Commands")
 internet: true                   # outbound internet for the app's containers (default false)
+aliases: [web]                   # more short names of main for its sidecars (YouEye 0.6.24+; see "Short names")
+routes:                          # other web addresses of the app (YouEye 0.6.24+; see "Other web addresses")
+  - { name: docs, port: 9001, description: API documentation }   # https://mealie-docs.<domain>
 
 database: postgres               # none (default) | postgres | { postgres: { name, user } } | { sidecar: db, name, user }
                                  # an own database (sidecar:) may add engine_upgrade: dump-restore (see below)
                                  # `postgres`: the shared YouEye PostgreSQL, database and user named after the id
                                  # with "-" → "_" (paperless-ngx → paperless_ngx). Any database gets the generated
                                  # secret db_password (${database.password}; a sidecar database uses it as well).
+                                 # The app's migrations may create trusted extensions in it (pg_trgm, citext,
+                                 # unaccent, pgcrypto…; app updates check and roll them back); one that needs a
+                                 # superuser can't be created there: use a sidecar database
                                  # `{ sidecar: db, … }`: the app's own PostgreSQL in that sidecar (see below)
 data:                            # private volumes of the main container (named after the last path segment)
   - /app/data                    # short form: kind data
@@ -107,6 +115,11 @@ sso:                             # omit = no YouEye ID sign-in
     - /oauth2/callback           # (never http(s) URLs: those would name another host)
     - app.immich:///oauth-callback
   backchannel_logout: /api/auth/backchannel-logout
+                                 # optional: the app's OpenID back-channel logout endpoint (any app that has one;
+                                 # a query string is allowed from YouEye 0.6.24, e.g. /i/oidc/?logout=backchannel,
+                                 # with requires: { youeye: ">=0.6.24" }: older releases refuse it). Signing out of
+                                 # YouEye ID then signs the person out of the app at once, and the Market page says
+                                 # so; an update that adds, changes or drops it updates the installed app's client
   admin_group: admin             # group claim that marks admins (default: admin)
   # role_claim: { claim: immich_role, admin_value: admin, default_value: user }
   #                              # instead of admin_group: a per-app claim. YouEye ID sends it (in the ID token and
@@ -159,7 +172,9 @@ sidecars:                        # extra containers of the same app
     data: [/data]
     env: {}
     command: [valkey-server, --save, "60", "1"]
-    health: /health              # optional; or { postgres: <user> } (pg_isready as that user)
+    health: /health              # optional; or { postgres: <user> } (pg_isready as that user), or
+                                 # { command: [valkey-cli, ping] } (YouEye 0.6.24+)
+    aliases: [valkey]            # main reaches it as `redis` and `valkey` (YouEye 0.6.24+; see "Short names")
   - name: worker                 # a worker that reads and writes main's files (YouEye 0.6.9+)
     image: ghcr.io/…@sha256:…
     data:
@@ -169,19 +184,36 @@ sidecars:                        # extra containers of the same app
   - name: zwave                  # a sidecar may take USB devices too (`usb:`, as above; YouEye 0.6.21+)
     image: ghcr.io/…@sha256:…
     usb: [{ name: zwave, kind: serial, label: Z-Wave stick, path: /dev/zwave }]
+jobs:                            # containers that run to completion before main starts (YouEye 0.6.24+;
+                                 # see "Jobs")
+  - name: migrate
+    image: ghcr.io/mealie-recipes/mealie@sha256:36c2…
+    command: [python, -m, mealie.db.init_db]
+    data: [{ path: /app/data, from: main }]
+    when: [install, update]      # default both
 exec: [workspace]                # sidecars main may run commands in, through ${exec.docker_host} (0.6.21 on;
                                  # see "Commands in the app's own sidecars" below)
 
 provides:                        # what other apps can connect to
   - { type: indexer, description: Indexer manager, port: 9696, scope: service }
+  - type: page                   # its web page can be shown inside another app (YouEye 0.6.24+; needs `port`)
+    page: { title: Devices, icon: "mdi:zigbee", audience: admins }   # all optional (see "Connections by type, …")
 connects:                        # connections this app can make (approved by the user or a bundle)
   - app: prowlarr                # or `type: indexer`
     name: Prowlarr
     description: Manage indexers for Sonarr in Prowlarr
     scope: service               # user | service (default user)
-    setup: setup/connect-prowlarr.yaml    # optional; only for `app:` connections
+    setup: setup/connect-prowlarr.yaml    # optional: its connect file (an `app:` entry, or a `type:` entry from 0.6.24)
     port: 9696                   # optional: the peer's port (default 8080)
     proxy: { paths: [/api/*], methods: [GET] }   # optional: what a UI-gateway connection may call
+  - type: search-engine          # many: true takes every installed provider of the type, one connection each
+    name: Search engines         # (YouEye 0.6.24+; see "Connections by type, links and pages")
+    many: true
+    setup: setup/connect-search.yaml     # for: connect-type:search-engine
+  - type: page                   # link: true needs no network path and no approval: made on its own
+    name: Pages of other apps    # (YouEye 0.6.24+)
+    link: true
+    setup: setup/connect-page.yaml       # for: connect-type:page
 api_key: { secret: api_key }     # the secret that holds this app's API key (${peer.api_key} for peers)
 
 api:                             # groundwork for the YouEye API/MCP server; optional
@@ -266,7 +298,7 @@ settings after a URL change, and connection wiring.
 
 ```yaml
 schema: youeye.setup.v1
-for: sso                         # sso | install | url-change | gpu | connect:<app>
+for: sso                         # sso | install | url-change | gpu | connect:<app> | connect-type:<type>
 steps:
   - wait: { http: /health, timeout: 120 }
   - http:
@@ -321,13 +353,20 @@ remove:                          # optional: undo steps, run when the feature is
   In a `connect:<app>` file a step may set `target: peer` to call the connected app's API (its `${peer.*}` values
   are available); `exec`, `file` and `restart` always act on the app's own containers. Running anything inside
   another app is not possible.
+- `file:` makes the folders on its path that are missing (owned by root, mode 0755) and overwrites the file. Before
+  0.6.24 a file in a folder that did not exist yet failed with "Not Found".
 - `restart:` is the app's own restart: a clean stop (forced after the stop timeout, logged), then a start. While it
   runs and for 2 minutes after, the health prober takes no failure from the app and automatic recovery neither starts
   nor restarts it, so a setup restart never counts toward "keeps crashing" (`lib/apps/intended-restarts.ts`). A
   connect file needs no `restart:` for its connection: YouEye brings the new connection NIC up in a running app
   and ends its DHCP client before every clean stop (docs/market.md, "A connection NIC added to a running consumer";
   before 0.6.21 such a client held the app's stop up until it timed out, and a connect file restarted the app so
-  that Incus's own client brought the NIC up, a restart that was itself held up).
+  that Incus's own client brought the NIC up, a restart that was itself held up). From 0.6.24 an image without a DHCP
+  client (no busybox `udhcpc`, no `ip` and `dhclient`) needs no `restart:` either, nor a connection turned round to
+  make it the provider: YouEye restarts such a consumer once when the connection is approved while it runs (the
+  approval says so), and its connect file runs after that restart; its default route stays on its own network, so it
+  keeps its internet (no `ip` needed in the image). An app that relies on it says
+  `requires: { youeye: ">=0.6.24" }`; on an older box such an approval fails.
 - **A failing step says what it printed**: the last 20 lines of an `exec` step's stdout and stderr (labelled
   when both have some), or of an `http` step's response body (not for a redirect), each line cut at 300 characters
   and 2000 in all. The install error and `SetupStepError` get them on one line (at most 600 characters), the
@@ -363,8 +402,15 @@ remove:                          # optional: undo steps, run when the feature is
   address); the request connects to that checked address, redirects are refused and each file is at most 1 MiB.
   A file may take 20 s (5 s of silence end it earlier), and the manifest with all its setup files 60 s together
   (`url-app.ts`).
+- **An app on the owner's home network:** when the owner types the URL and ticks "This is on my
+  home network" (`youeye app install --url <URL> --home-network …`), the files may also come from a private home or
+  VPN address (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`), with the same
+  checks. Loopback, link-local, cloud metadata, multicast and reserved addresses, the box's own addresses and the
+  networks of its own containers and apps stay refused. The app remembers it, so its updates are read the same way;
+  an "Add to YouEye" link never allows it, so a web page cannot make the box read a private address.
 - **Names:** a file for `sso`, `install` or `url-change` is `setup/<for>.yaml`; a `connect:<app>` file is named
-  by the `connects[].setup` of that app. Any other file under `setup/` is an error, so every source (catalog,
+  by the `connects[].setup` of that app, a `connect-type:<type>` file by the `connects[].setup` of the entry of that
+  type (one entry per file). Any other file under `setup/` is an error, so every source (catalog,
   repository, URL) finds the same files.
 - `install` runs once after the containers are healthy; `sso` runs after it when YouEye ID sign-in is on (an app
   whose SSO needs a setup file shows a "YouEye ID sign-in" toggle at install); `url-change` and `sso` run again after
@@ -389,7 +435,76 @@ remove:                          # optional: undo steps, run when the feature is
   its `warnings`. A `remove:` step with `allow_failure` that fails does not stop the others, but it is still
   reported (on a disconnect in the log, on an uninstall in `warnings`), unless it ran against the app being
   uninstalled: what it should have undone may still be in the other app.
-  It sees only `${app.*}`, `${secret.*}`, `${self.*}` and `${peer.*}`.
+  It sees only `${app.*}`, `${secret.*}`, `${self.*}` and `${peer.*}`. A `connect-type:<type>` file runs the same
+  way, once for each provider it is connected to, with that provider's `${peer.*}`; a link's file runs differently
+  (next section).
+
+## Connections by type, links and pages
+
+From YouEye 0.6.24 (`requires: { youeye: ">=0.6.24" }`) a `type:` entry of `connects:` may have its own connect file,
+may take every provider of its type, and may be a link, a connection that needs no network path. With them one app
+can show another app's page (`type: page`).
+
+**Which file runs for a pair.** When the consumer connects to a provider, the file that runs is the one of the
+`app:` entry naming that provider when it has a file; else the one of the first `type:` entry (in manifest order)
+that the provider `provides:` and that has a file, as `for: connect-type:<type>`. Network entries and links are
+chosen apart: a link's file never runs for a network connection, nor the other way round. Each entry runs the file
+it names, never another entry's: a link entry and a network entry for one app (or two entries of one type) may each
+have a file with the same `for:`, and an entry that names none runs none. An app with only `app:` entries behaves as
+before.
+
+**`many: true`** (only on a `type:` entry, not with `link`): the consumer connects to every installed provider of
+the type, one connection each, each approved on its own (a suggestion per provider), and its file runs once per
+provider with that provider's `${peer.*}`. Disconnecting one runs `remove:` for that one only. Settings lists one row
+per provider and offers no "Use …" switch. Without `many` a type entry takes one provider, as before: a second is
+not suggested, and Settings offers "Use …" to switch.
+
+**`link: true`**: the consumer's file configures the consumer alone (a menu entry that opens the other app's page,
+a list of its addresses). No network path joins the apps: no connection NIC, no firewall rule, no gateway grant,
+so nothing is asked of the owner and no suggestion is made.
+- A link has no `scope`, `port`, `proxy` or `many`. Its file runs inside the consumer only: it may use `${peer.id}`,
+  `${peer.name}`, `${peer.public_url}` and, for `type: page`, `${peer.page.*}`, never `${peer.host}`, `${peer.url}`,
+  `${peer.api_key}` or `${self.*}`, and no step has `target: peer` (refused when the app is read).
+- It is made on its own for every installed consumer with a link entry × every installed app it reaches, after an
+  install, an update or a restore of either app and when the Control Panel starts. A stopped consumer runs its
+  file when it next starts.
+- An update of either app runs the file again (for a link that is on). A consumer release that no longer declares
+  the entry drops its links, running nothing.
+- Uninstalling the provider runs the consumer's `remove:` steps, with the values the file last ran with (a stopped
+  consumer runs them at its start). Uninstalling the consumer drops its links and runs nothing: its files go with it.
+- The owner can turn a link off in Settings → Apps → the app → Connections (it shows on both apps): its `remove:`
+  steps run, and it stays off across updates and restarts until turned on, which runs the file again. A failed run
+  shows its reason there, with Try again; it is not retried by itself until the consumer's next start or restart, or
+  an update of either app.
+- Links are kept apart from network connections ([market.md](market.md#links)).
+
+**Page providers** (`provides: - type: page`): the app's web page can be shown inside another app on the box. It
+needs a web page (`port`, and not `listing.web_page: false`). `page:` (only on `type: page`) says how the other app
+shows it: `title` (default the app's name), `icon` (`mdi:<name>`, default `mdi:application`) and `audience`
+(`admins`, the default, or `everyone`), as `${peer.page.title}`, `${peer.page.icon}` and `${peer.page.audience}`.
+YouEye lets the box's own pages frame it: its route drops `X-Frame-Options` and, when the app sends no
+`Content-Security-Policy`, allows `frame-ancestors` for the box's names
+([control-panel.md](control-panel.md#pages-shown-inside-another-app)).
+
+A consumer of pages is a link by type with a file, for example one that writes a menu entry per provider and
+deletes it when the provider goes:
+
+```yaml
+schema: youeye.setup.v1
+for: connect-type:page
+steps:
+  - file:
+      path: /config/pages/${peer.id}.json
+      json: { title: "${peer.page.title}", icon: "${peer.page.icon}", audience: "${peer.page.audience}", url: "${peer.public_url}" }
+remove:
+  - exec: { run: [rm, -f, "/config/pages/${peer.id}.json"] }
+```
+
+**`${peer.public_url}`** is the provider's address in the person's browser (`https://<subdomain>.<domain>`); it is
+absent for an app with no web page (a step that uses it fails; `if: { not_empty: "${peer.public_url}" }` tells).
+After the box's domain changes, every connect file that uses it (a link's or a network connection's) runs again
+with the new address, once every app's address has changed; a stopped consumer's runs at its start. Files that do
+not use it are not run again.
 
 ## Values the owner types (`inputs:`)
 
@@ -770,6 +885,87 @@ manual_update:
   on its own. `reason` is shown as it is: one or two plain sentences.
 - An app that uses it says `requires: { youeye: ">=0.6.22" }` (the row below): an older box refuses the field.
 
+## Short names (`aliases:`)
+
+In an app with sidecars, each container reaches the others by its manifest name: `main`, `redis`, `db`, and
+`<name>.youeye` (YouEye 0.6.24+). `aliases:` (on the app for main, and on each sidecar; at most 4 each) adds more
+names, so an app made for Docker Compose keeps its service names: `aliases: [valkey]` on the `redis` sidecar, and the
+app's `REDIS_URL: redis://valkey:6379` works. The names live in the app's own network and point at the container's
+current address; other apps, connections and Caddy never see them. `main`, `id` (YouEye ID's name), `localhost` and a
+name already used in the app (a sidecar's or another alias) are refused. An app with one container gets none.
+
+The variables keep the full names (`${sidecar.redis.host}`), which work on every box. **An app whose env or files use
+a short name says `requires: { youeye: ">=0.6.24" }`**: no row of the table below can see a name in a value. Installed
+apps get the names of their containers when the Control Panel starts after the YouEye update (an app the update still
+holds is looked at again every 5 seconds until it lets go), with no app update; aliases come with the app update that
+declares them.
+
+## Health commands (`health: { command: … }`)
+
+A health check may be a command run in the container (main's or a sidecar's; YouEye 0.6.24+):
+`health: { command: [valkey-cli, ping], timeout: 60 }`. Exit 0 is healthy. It is tried every 2 s, each try for at
+most 10 s, until `timeout` (seconds, default 120). An app with no web page may use it instead of `tcp:`. The command
+runs only when the container starts: at install, in an update, in a rollback and when the box restarts the app. It is
+never run at rest: between starts a running container counts as healthy. The image must have the command (a
+`healthcheck: test:` from Compose usually names one the image carries).
+
+## Jobs (`jobs:`)
+
+A job is a container that runs once to completion before main starts (YouEye 0.6.24+; container apps only): a
+database migration, a first-run seed, a permissions fix. At most 4:
+
+```yaml
+jobs:
+  - name: migrate                # like a sidecar's name, unique among sidecars and jobs; not `main`
+    image: ghcr.io/…@sha256:…    # pinned by digest
+    command: [/app/migrate, up]  # optional: default, the image's entrypoint and command
+    env: { DATABASE_URL: "${database.url}" }   # the variables of a sidecar's env
+    data: [{ path: /data, from: main, main_path: /app/data }]   # main's data volumes only (no volumes of its own)
+    when: [update]               # install | update (default both)
+    timeout: 600                 # seconds (default 600, at most 3600)
+```
+
+- **When it runs.** At install: after the sidecars are healthy and before main is created, in the listed order. In an
+  update: every container but main starts and gets healthy, then the `update` jobs run, then main starts. A restore
+  or a reinstall that keeps the data runs only the `update` jobs (the data is not new).
+- **How.** The job's container is `app-<id>-<name>`, on the app's own network with the app's internet setting and its
+  env and variables like a sidecar's. YouEye starts it with an idle init, runs the command as the image's user, and
+  deletes the container when it ends, whatever the result. The image needs `/bin/sh`. The event log keeps the exit
+  code and the last 50 lines of output.
+- **A failure** (a non-zero exit, or the timeout) fails the install, which is rolled back, or rolls the update back:
+  its restore point undoes what the job wrote.
+- A job is not a container of the app: backups, the dashboard and the health checks never see it, and an update may
+  add or drop one. A job left over from a Control Panel restart is deleted, never started. Its image stays on the box
+  while the app is installed, so the next update does not download it again.
+- **The box's services.** A job reaches the shared database, YouEye ID and the box's other services like the app's
+  containers: their doorways on the app's network are there before the first job runs, sidecars or not.
+
+Compose's `depends_on: { condition: service_completed_successfully }` is a job.
+
+## Other web addresses (`routes:`)
+
+An app may have up to 4 more web addresses (YouEye 0.6.24+), each to a port of main or a sidecar:
+
+```yaml
+routes:
+  - { name: docs, port: 9001, description: API documentation }   # https://<subdomain>-docs.<domain>
+  - { name: admin, container: worker, port: 8080 }               # container: main (default) or a sidecar
+```
+
+- The address is `https://<subdomain>-<name>.<domain>`: one name under the box's domain, which the box's DNS and
+  certificate already cover. `name` is `[a-z][a-z0-9-]`, at most 16 characters, unique in the app. The app needs a
+  web page (`port:`). An install refuses an address another app holds and a subdomain too long for its longest route
+  (63 characters in one part of a name).
+- Each address is behind the same rules as the app's own: "Only <site> users", "who can use it" and YouEye ID's
+  access check apply to all of them. Settings → Apps → the app → Access lists every address; the dashboard opens the
+  main one.
+- `${route.<name>.url}` and `${route.<name>.fqdn}` give the address to the app's env, files and setup
+  ([app-environment.md](app-environment.md)). A domain change moves every address.
+- **Updates** add the routes the new version adds and remove the ones it drops; a rollback undoes both. When another
+  app already holds a new address, the update goes on without it and the owner gets a health issue naming it.
+
+A second published web port in Compose (`ports: ["9001:9001"]` beside the app's own) is a route.
+
 ## Fields newer than the format
 
 `youeye.app.v1` first shipped with YouEye 0.6.3. A field added later is unknown to older boxes, whose strict parser
@@ -799,6 +995,17 @@ that reads it:
 | `youeye-app.yaml` | `sidecars[].gpu` | 0.6.22 |
 | `youeye-app.yaml` | `database.engine_upgrade` | 0.6.22 |
 | `youeye-app.yaml` | `manual_update` | 0.6.22 |
+| `youeye-app.yaml` | `aliases` | 0.6.24 |
+| `youeye-app.yaml` | `sidecars[].aliases` | 0.6.24 |
+| `youeye-app.yaml` | `health.command` | 0.6.24 |
+| `youeye-app.yaml` | `sidecars[].health.command` | 0.6.24 |
+| `youeye-app.yaml` | `jobs` | 0.6.24 |
+| `youeye-app.yaml` | `routes` (and the `${route.*}` variables, which need a route) | 0.6.24 |
+| `youeye-app.yaml` | `connects[].link` | 0.6.24 |
+| `youeye-app.yaml` | `connects[].many` | 0.6.24 |
+| `youeye-app.yaml` | `provides[].page` | 0.6.24 |
+| `youeye-app.yaml` | `provides[].type` of `page` | 0.6.24 |
+| setup file | `for` of `connect-type:<type>` | 0.6.24 |
 
 (`public_access` is 0.6.4: stable 0.6.3 is build 0.6.3-dev.20, made before the field.)
 
@@ -809,6 +1016,7 @@ Variables work the same way (`VARIABLES_SINCE`): an older box refuses an unknown
 | `${app.network_cidr}` | 0.6.15 |
 | `${exec.docker_host}` | 0.6.21 |
 | `${gpu.vendor}`, `${gpu.render}`, `${gpu.on}` | 0.6.22 |
+| `${peer.name}`, `${peer.public_url}`, `${peer.page.title}`, `${peer.page.icon}`, `${peer.page.audience}` | 0.6.24 |
 
 - **Only fields newer than 0.6.11 need `requires`.** A market is read only by YouEye 0.6.11 or later
   (`OLDEST_MARKET_READER` in `since.ts`), and every such box knows the fields above, so these rows are kept as a
@@ -820,6 +1028,11 @@ Variables work the same way (`VARIABLES_SINCE`): an older box refuses an unknown
 - **Whoever adds a field to `schema.ts`** adds its row in the same change, with the version of the release that
   first ships it (`tests/app-format-since.spec.ts` checks every row against the schema), and ships that YouEye
   release before any market uses the field.
+- **The features apps can adopt** (sign-in with YouEye ID, mail, AI, the sign-in gate, pages inside other apps) are
+  listed with their fields and first version in `app-format/integration-points.ts`;
+  `node --import tsx control-panel/scripts/integration-points.ts` prints them as JSON (`YOUEYE_ROOT` names the
+  checkout whose `VERSION` it adds), for market tooling that looks for apps that could adopt one. A plan that adds
+  such a feature adds its item (`tests/integration-points.spec.ts` checks each against the schema and this table).
 
 ## Other kinds
 - **Bundle** (`bundles/<id>/bundle.yaml`, `youeye.bundle.v1`): `id`, `name`, `description`, `icon`, `category`,
@@ -875,8 +1088,8 @@ An app container may come from an image with no shell or coreutils, a single sta
   `dir_mode` 0700; a `dir_mode` of 0755 there fails). The file's own mode is always exact.
 - **Still need tools in the image** (they run there by nature):
   - `setups:` exec steps run their own argv;
-  - a container that consumes a connection needs `ip` and `udhcpc` (or `dhclient`) to bring its connection
-    interface up;
+  - a running container that consumes a new connection brings its connection interface up with `udhcpc` (or `ip`
+    and `dhclient`); without them YouEye restarts it once instead (from 0.6.24, see `restart:` above);
   - a `{ postgres: … }` health check needs `pg_isready`;
   - the default-route guard needs `ip`, else it leaves the container alone with one log line.
 

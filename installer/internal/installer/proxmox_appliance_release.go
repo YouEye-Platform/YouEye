@@ -60,6 +60,9 @@ func resolveApplianceRelease(ctx context.Context, client *http.Client, repositor
 	if !releasecache.ValidChannel(channel) {
 		return applianceRelease{}, fmt.Errorf("release channel must be dev, alpha, beta or stable")
 	}
+	if err := releasecache.CheckSourceChannel(repository, channel); err != nil {
+		return applianceRelease{}, err
+	}
 	var raw []byte
 	var manifest releasecache.CoreRelease
 	var digest string

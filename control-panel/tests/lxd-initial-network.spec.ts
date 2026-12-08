@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
+import * as autostartOrder from '../src/lib/apps/autostart-order';
 
 const root = process.env.CONTROL_PANEL_ROOT || process.cwd();
 function load(file: string, mocks: Record<string, any>, extra = ''): any {
@@ -52,6 +53,7 @@ function fixture(mode = 'normal', system = true, spec?: any) {
       applyStaticIP: async () => { if (mode === 'static-error') throw Error('static configuration rejected'); },
     },
     './oci-deployer': { containerExists: async () => false },
+    '../apps/autostart-order': autostartOrder,
     '../releases/core-release': {
       selectedCoreRole: () => ({ release: { tag: 'youeye-v0.1.0-dev.1' }, member: { build_version: '0.1.0-dev.1', artifact: { name: 'ui-standalone.tar', sha256: 'a'.repeat(64), size_bytes: 1 } } }),
       canonicalReleaseRepository: (repository: string) => repository,

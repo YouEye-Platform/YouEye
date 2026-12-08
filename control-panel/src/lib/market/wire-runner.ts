@@ -2,9 +2,10 @@
  * Connection wiring.
  *
  * When an app→app connection is approved (by a bundle or by the owner), the consumer's
- * `connects[].setup` file (`for: connect:<app>`) configures the two apps to talk to each other,
- * e.g. register Sonarr as an application in Prowlarr. It runs through the setup runner with
- * `${peer.*}` (the connected app) and `${self.*}` (the consumer) values; only its `http` steps
+ * `connects[].setup` file configures the two apps to talk to each other, e.g. register Sonarr as an application in
+ * Prowlarr: the file of the `app:` entry naming the peer (`for: connect:<app>`), else of the first `type:` entry the
+ * peer provides (`for: connect-type:<type>`, once per provider; `connect-peer.ts`). It runs through the setup runner
+ * with `${peer.*}` (the connected app) and `${self.*}` (the consumer) values; only its `http` steps
  * with `target: peer` reach the connected app, and only its primary container's API.
  *
  * Both apps' manifests come from their frozen installed copies, never the live catalog. An app's
@@ -20,12 +21,15 @@ import { readAppSecret } from '@/lib/infrastructure/secrets';
 import { connectionInterface } from '@/lib/incus/connection-nic';
 import { loadBridges } from '../bridges/store';
 import { connectionPort } from './connection-port';
+import {
+  connectFile, connectPurpose, consumerAppValues, linkEntryOf, networkConnectEntry, peerValues, type LinkEntry, type PeerValues,
+} from './connect-peer';
 import { readFrozenUpdateManifest } from './frozen-manifest';
 import { describeErrorChainForLog } from './install-tracker';
 import { readInstallMetadata } from './metadata';
 import { setupContainers } from './setup-context';
 import { redactSetupText, secretTerms, SETUP_OUTPUT_LIMITS } from './setup-output';
-import { runSetup, setupFor, SetupStepError, type SetupTransport } from './setup-runner';
+import { runSetup, SetupStepError, type SetupTransport } from './setup-runner';
 import type { AppManifest, InstallMetadata, VariableContext } from './types';
 
 export interface WiringDeps {
@@ -38,7 +42,7 @@ export interface WiringDeps {
   transport?: SetupTransport;
 }
 
-async function readSecrets(deps: WiringDeps, manifest: AppManifest, appId: string): Promise<Record<string, string>> {
+async function readSecrets(deps: Pick<WiringDeps, 'readSecret'>, manifest: AppManifest, appId: string): Promise<Record<string, string>> {
   const secrets: Record<string, string> = {};
   for (const secret of manifest.secrets) {
     const value = await deps.readSecret(appId, secret.name);
@@ -166,10 +170,23 @@ export async function runConnectionWiring(
   } catch {
     return { ran: false, unread: true };
   }
-  const want = fromManifest.wants.find((w) => w.appId === toAppId);
-  if (!want?.setup) return { ran: false };
+  // An entry naming the peer is known without the peer's manifest; one by type needs what the peer provides.
+  let toManifest: AppManifest | undefined;
+  let entry = networkConnectEntry(fromManifest.wants.filter((w) => w.appId), toAppId, []);
+  if (!entry && fromManifest.wants.some((w) => !w.appId && !w.link && w.setup)) {
+    try {
+      toManifest = await deps.readManifest(toAppId);
+    } catch {
+      return { ran: false };
+    }
+    entry = networkConnectEntry(fromManifest.wants, toAppId, toManifest.provides);
+  }
+  if (!entry) return { ran: false };
+  const { want, purpose } = entry;
+  const file = connectFile(fromManifest, want, purpose);
+  if (!file) return { ran: false };
   // Nothing to undo: skip the address lookups.
-  if (options.remove && !(setupFor(fromManifest, `connect:${toAppId}`)?.remove?.length)) return { ran: false };
+  if (options.remove && !file.remove?.length) return { ran: false };
 
   // The secrets the file could see, for the reason's redaction: known once both apps' values are read.
   let terms: string[] = [];
@@ -180,33 +197,28 @@ export async function runConnectionWiring(
     }
     const [fromMeta, toMeta] = await Promise.all([deps.readMetadata(fromAppId), deps.readMetadata(toAppId)]);
     if (!fromMeta || !toMeta) return { ran: false, error: 'endpoint not installed', reason: `${fromMeta ? toAppId : fromAppId} is not installed` };
-    const toManifest = await deps.readManifest(toAppId);
+    toManifest ??= await deps.readManifest(toAppId);
     const removing = options.remove === true;
     const [self, peer] = await Promise.all([
       endpoint(fromAppId, fromManifest, fromMeta, deps, toAppId, connectionInterface(toAppId), removing),
       endpoint(toAppId, toManifest, toMeta, deps, toAppId, undefined, removing,
-        fromManifest.wants.flatMap((wanted) => (wanted.type ? [wanted.type] : []))),
+        want.type ? [want.type] : fromManifest.wants.flatMap((wanted) => (wanted.type && !wanted.link ? [wanted.type] : []))),
     ]);
     const variables: Partial<VariableContext> = {
-      app: {
-        id: fromAppId,
-        name: fromManifest.metadata.name,
-        subdomain: fromMeta.subdomain,
-        fqdn: `${fromMeta.subdomain}.${fromMeta.domain}`,
-        url: `https://${fromMeta.subdomain}.${fromMeta.domain}`,
-      } as VariableContext['app'],
+      app: consumerAppValues(fromAppId, fromManifest, fromMeta),
       secret: await readSecrets(deps, fromManifest, fromAppId),
       self: self.values as VariableContext['self'],
-      peer: { id: toAppId, ...peer.values } as VariableContext['peer'],
+      peer: { ...peerValues(toAppId, want, toManifest, toMeta), ...peer.values },
     };
     terms = secretTerms(variables);
     // A remove: step that failed with `allow_failure` did not block, but what it should have undone may still be
     // there: report it, unless it ran against the app that is leaving (being uninstalled) anyway.
     const missed: string[] = [];
-    const ran = await runSetup(fromManifest, `connect:${toAppId}`, {
+    const ran = await runSetup(fromManifest, purpose, {
       appId: fromAppId,
       containers: setupContainers(fromManifest, fromMeta),
       variables,
+      file,
       peer: { appId: toAppId, container: peer.container, port: peer.port },
       remove: options.remove,
       onAllowedFailure: removing
@@ -225,5 +237,72 @@ export async function runConnectionWiring(
     const failure = failureOf(err, terms);
     console.error(`[wire] Failed to ${action} ${fromAppId} → ${toAppId}: ${failure.step ? `${failure.step}: ` : ''}${failure.reason}`);
     return { ran: false, error: `Could not ${action} ${fromAppId} → ${toAppId}`, ...failure };
+  }
+}
+
+/** What one run of a link's file did, and the provider's values it ran with (kept for its `remove:` steps). */
+export interface LinkWiringResult extends WiringResult {
+  values?: PeerValues;
+}
+
+/**
+ * Run a link's file (`connects: - link: true`): the consumer's file of `entry` for `toAppId`, inside the consumer
+ * only (no peer endpoint, no address lookup). Its `steps:`, or its `remove:` steps (`options.remove`) with the values
+ * the last run kept (`options.values`), so they run once the provider is gone. Never throws; a consumer without the
+ * entry or its file runs nothing (`ran: false`).
+ */
+export async function runLinkWiring(
+  fromAppId: string,
+  toAppId: string,
+  entry: LinkEntry,
+  options: { remove?: boolean; values?: PeerValues; deadlineMs?: number } = {},
+  deps: Omit<WiringDeps, 'isApproved'> = defaultDeps,
+): Promise<LinkWiringResult> {
+  const action = options.remove ? 'unlink' : 'link';
+  let fromManifest: AppManifest;
+  try {
+    fromManifest = await deps.readManifest(fromAppId);
+  } catch {
+    return { ran: false, unread: true };
+  }
+  const want = linkEntryOf(fromManifest.wants, entry);
+  if (!want) return { ran: false };
+  const purpose = connectPurpose(want, toAppId);
+  const file = connectFile(fromManifest, want, purpose);
+  if (!file || (options.remove ? !file.remove?.length : file.steps.length === 0)) {
+    return { ran: false, ...(options.values ? { values: options.values } : {}) };
+  }
+  let terms: string[] = [];
+  let values = options.remove ? options.values : undefined;
+  try {
+    const fromMeta = await deps.readMetadata(fromAppId);
+    if (!fromMeta) return { ran: false, error: 'endpoint not installed', reason: `${fromAppId} is not installed` };
+    if (!values) {
+      const toMeta = await deps.readMetadata(toAppId);
+      if (toMeta) values = peerValues(toAppId, want, await deps.readManifest(toAppId), toMeta);
+      else if (options.remove) values = { id: toAppId, name: toAppId };
+      else return { ran: false, error: 'endpoint not installed', reason: `${toAppId} is not installed` };
+    }
+    const variables: Partial<VariableContext> = {
+      app: consumerAppValues(fromAppId, fromManifest, fromMeta),
+      secret: await readSecrets(deps, fromManifest, fromAppId),
+      peer: { ...values },
+    };
+    terms = secretTerms(variables);
+    const ran = await runSetup(fromManifest, purpose, {
+      appId: fromAppId,
+      containers: setupContainers(fromManifest, fromMeta),
+      variables,
+      file,
+      remove: options.remove,
+      transport: deps.transport,
+      deadlineMs: options.deadlineMs,
+    });
+    if (ran) console.log(`[links] ${options.remove ? 'Unlinked' : 'Linked'} ${fromAppId} → ${toAppId}`);
+    return { ran, values };
+  } catch (err) {
+    const failure = failureOf(err, terms);
+    console.error(`[links] Failed to ${action} ${fromAppId} → ${toAppId}: ${failure.step ? `${failure.step}: ` : ''}${failure.reason}`);
+    return { ran: false, error: `Could not ${action} ${fromAppId} → ${toAppId}`, ...failure, ...(values ? { values } : {}) };
   }
 }

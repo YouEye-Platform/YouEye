@@ -13,7 +13,7 @@ import {
   AppSchema, BundleSchema, CatalogSchema, PINNED_IMAGE, SetupSchema,
   type AppDocument, type BundleDocument, type CatalogDocument, type SetupDocument,
 } from './schema';
-import { checkVariable, variableReferences, type VariableScope } from './variables';
+import { checkVariable, isConnectPurpose, variableReferences, type VariableScope } from './variables';
 
 export const MAX_DOCUMENT_BYTES = 1024 * 1024;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -96,7 +96,7 @@ function* strings(value: unknown, path: string): Generator<[string, string]> {
  * Where an app document may use `${input.<name>}`: what a change in Settings renders again (env, `command`, file
  * templates). Setup files may use it anywhere; connect files never (variables.ts).
  */
-const INPUT_PLACES = /^(?:(?:sso|ai|smtp)\.)?env\.[^.[]+$|^(?:sidecars\[\d+\]\.)?(?:env\.[^.[]+|command\[\d+\])$|^files\[\d+\]\.template$/;
+const INPUT_PLACES = /^(?:(?:sso|ai|smtp)\.)?env\.[^.[]+$|^(?:(?:sidecars|jobs)\[\d+\]\.)?(?:env\.[^.[]+|command\[\d+\])$|^files\[\d+\]\.template$/;
 
 function checkVariables(value: unknown, scope: VariableScope): string[] {
   const issues: string[] = [];
@@ -113,7 +113,20 @@ function checkVariables(value: unknown, scope: VariableScope): string[] {
   return issues;
 }
 
-export function variableScope(app: AppDocument, setupFor?: string): VariableScope {
+/**
+ * The `connects` entry a connect file belongs to: the entry that names the file (`setup:`) for the file's peer
+ * (`connect:<app>`) or type (`connect-type:<type>`). Undefined for other files, and for a file no entry names.
+ */
+export function connectEntryOf(app: AppDocument, setupFor: string | undefined, name?: string): NonNullable<AppDocument['connects']>[number] | undefined {
+  if (!setupFor || !isConnectPurpose(setupFor)) return undefined;
+  const matches = (connect: NonNullable<AppDocument['connects']>[number]) => (setupFor.startsWith('connect-type:')
+    ? connect.type === setupFor.slice('connect-type:'.length) : connect.app === setupFor.slice('connect:'.length));
+  const entries = (app.connects ?? []).filter(matches);
+  return entries.find((connect) => name !== undefined && connect.setup === name) ?? entries.find((connect) => connect.setup) ?? entries[0];
+}
+
+export function variableScope(app: AppDocument, setupFor?: string, name?: string): VariableScope {
+  const entry = connectEntryOf(app, setupFor, name);
   return {
     sidecars: new Map((app.sidecars ?? []).map((sidecar) => [sidecar.name, { port: sidecar.port }])),
     database: Boolean(app.database && app.database !== 'none'),
@@ -123,7 +136,9 @@ export function variableScope(app: AppDocument, setupFor?: string): VariableScop
     exec: Boolean(app.exec?.length),
     gpu: appAsksGpu(app),
     inputs: new Set(Object.keys(app.inputs ?? {})),
+    routes: new Set((app.routes ?? []).map((route) => route.name)),
     setupFor,
+    ...(entry ? { connect: { link: entry.link === true, ...(entry.type ? { type: entry.type } : {}) } } : {}),
   };
 }
 
@@ -138,6 +153,7 @@ export function parseApp(text: string, options: ParseOptions = {}): AppDocument 
     ...(app.sidecars ?? []).map((sidecar, index): [string, string | undefined] => [`sidecars[${index}].image`, sidecar.image]),
     ...(app.sidecars ?? []).flatMap((sidecar, index) => Object.entries(sidecar.gpu?.images ?? {})
       .map(([vendor, image]): [string, string | undefined] => [`sidecars[${index}].gpu.images.${vendor}`, image as string | undefined])),
+    ...(app.jobs ?? []).map((job, index): [string, string | undefined] => [`jobs[${index}].image`, job.image]),
   ];
   if (!options.allowUnpinned) {
     for (const [path, image] of images) {
@@ -181,7 +197,8 @@ export function parseSetup(text: string, options: ParseSetupOptions = {}): Setup
   if (options.lenient) return setup;
   const issues: string[] = [];
   if (options.app) {
-    issues.push(...checkVariables({ steps: setup.steps, remove: setup.remove }, variableScope(options.app, setup.for)));
+    const scope = variableScope(options.app, setup.for, options.name);
+    issues.push(...checkVariables({ steps: setup.steps, remove: setup.remove }, scope));
     const containers = new Set(['main', ...(options.app.sidecars ?? []).map((sidecar) => sidecar.name)]);
     const steps = [...setup.steps, ...(setup.remove ?? [])];
     for (const step of steps) {
@@ -191,8 +208,10 @@ export function parseSetup(text: string, options: ParseSetupOptions = {}): Setup
             : 'file' in step ? step.file.container
               : 'wait' in step ? step.wait.container : undefined;
       if (container && !containers.has(container)) issues.push(`${what}: unknown container "${container}"`);
-      if ('http' in step && step.http.target === 'peer' && !setup.for.startsWith('connect:')) {
-        issues.push(`${what}: target: peer is only allowed in connect:<app> files`);
+      if ('http' in step && step.http.target === 'peer' && !isConnectPurpose(setup.for)) {
+        issues.push(`${what}: target: peer is only allowed in connect files`);
+      } else if ('http' in step && step.http.target === 'peer' && scope.connect?.link) {
+        issues.push(`${what}: target: peer is not allowed in a link's file (link: true): it makes no network path between the apps`);
       }
     }
   }
@@ -274,6 +293,11 @@ export function parseAppSource(source: AppSource, options: ParseOptions = {}): P
       if (!(app.connects ?? []).some((connect) => connect.setup === name && connect.app === peer)) {
         issues.push(`${name}: no connects entry for app "${peer}" names this file`);
       }
+    } else if (setup.for.startsWith('connect-type:')) {
+      const type = setup.for.slice('connect-type:'.length);
+      if (!(app.connects ?? []).some((connect) => connect.setup === name && connect.type === type)) {
+        issues.push(`${name}: no connects entry of type "${type}" names this file`);
+      }
     } else if (name !== `setup/${setup.for}.yaml`) {
       issues.push(`${name}: a for: ${setup.for} file is named setup/${setup.for}.yaml`);
     } else if (setup.for === 'gpu' && !appAsksGpu(app)) {
@@ -285,7 +309,10 @@ export function parseAppSource(source: AppSource, options: ParseOptions = {}): P
     if (connect.setup && !setups.some((item) => item.name === connect.setup)) {
       issues.push(`connects[${index}].setup: ${connect.setup} does not exist`);
     }
-    if (connect.setup && !connect.app) issues.push(`connects[${index}].setup: only connections to an app have a setup file`);
+    // One file per entry: a file's checks (a link's file has no network path) follow the entry that names it.
+    if (!options.lenient && connect.setup && (app.connects ?? []).findIndex((other) => other.setup === connect.setup) !== index) {
+      issues.push(`connects[${index}].setup: ${connect.setup} is named by another connects entry too`);
+    }
   }
   if (issues.length > 0) throw new AppFormatError(app.id, issues);
   return { app, raw, setups, source: { manifest: source.manifest, setups: { ...setupTexts } } };

@@ -4,6 +4,7 @@ import { readInstallMetadata, saveInstallMetadata } from './metadata';
 import { gateOnlyReason, type GateOnlyReason } from './public-access';
 import { OFFICIAL_MARKET_SOURCE_ID, sourceTakesPublicAccess } from './source';
 import { withAppLifecycle } from './update-admission';
+import { appHosts } from './app-routes';
 
 /**
  * The installed side of the "Only <site> users" switch: why an installed app must stay for users only
@@ -21,7 +22,7 @@ export async function installedGateOnlyReason(appId: string): Promise<GateOnlyRe
 
 /** What the Access settings say next to the switch: the lock, the app's address, and whether YouEye ID signs in. */
 export async function installedAccessFacts(appId: string): Promise<{
-  gateOnly: GateOnlyReason | null; host: string | null; youEyeSignIn: boolean; siteName: string;
+  gateOnly: GateOnlyReason | null; host: string | null; hosts: string[]; youEyeSignIn: boolean; siteName: string;
 }> {
   const metadata = await readInstallMetadata(appId);
   const { getPlatformContext } = await import('./platform-env');
@@ -29,6 +30,8 @@ export async function installedAccessFacts(appId: string): Promise<{
   return {
     gateOnly: await installedGateOnlyReason(appId),
     host: metadata?.subdomain && metadata.domain ? `${metadata.subdomain}.${metadata.domain}` : null,
+    // Every web address of the app (its own and its other ones, `routes:`): the switch applies to all of them.
+    hosts: metadata ? appHosts(metadata) : [],
     youEyeSignIn: Boolean(metadata?.enableSSO),
     siteName,
   };

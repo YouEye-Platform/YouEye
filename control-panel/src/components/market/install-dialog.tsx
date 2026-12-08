@@ -153,6 +153,7 @@ function formatBytes(value: number | null): string {
     if (purpose === 'url-change') return translateInterface("m18bac77ed792");
     if (purpose === 'gpu') return marketStore('gpu.setupPurpose');
     if (purpose.startsWith('connect:')) return translateInterface("m7c07160bf0db", { app: purpose.slice('connect:'.length) });
+    if (purpose.startsWith('connect-type:')) return translateInterface("mc136f2c37d55", { type: purpose.slice('connect-type:'.length) });
     return purpose;
   };
   // The home network and USB devices: the switch starts on unless the app is protected only by

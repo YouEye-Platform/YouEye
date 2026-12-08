@@ -24,6 +24,8 @@ The validator refuses an unknown name, and a name the file cannot get (for examp
 | `${app.network_cidr}` | the app network in CIDR form, its `/27` (e.g. `10.76.0.32/27`); from YouEye 0.6.15 | always |
 | `${sidecar.<name>.host}` | a sidecar's host name, `app-<id>-<name>.youeye` | sidecars |
 | `${sidecar.<name>.url}` | `http://<host>:<port>` of a sidecar | sidecars with a port |
+| `${route.<name>.url}` | `https://<subdomain>-<name>.<domain>`, another web address of the app; from YouEye 0.6.24 | a route the app declares (`routes:`) |
+| `${route.<name>.fqdn}` | `<subdomain>-<name>.<domain>` | a route the app declares (`routes:`) |
 | `${secret.<name>}` | a generated secret (see `secrets:`) | always |
 | `${input.<name>}` | a value the owner typed (see `inputs:`); an optional one without a value is its `default`, else empty; from YouEye 0.6.21 | an input the app declares |
 | `${database.url}` | `postgresql://user:password@host:5432/name` | `database:` set |
@@ -60,8 +62,11 @@ to the system services: `:3001` the UI, `:3002` YouEye ID, `:3003` Pointer infer
 |---|---|
 | `${vars.<name>…}` | a value saved by an earlier step (`save:`); dotted paths go into it |
 | `${item.<field>}` | the current item of a `for_each` step |
-| `${peer.id}` / `${peer.host}` / `${peer.url}` / `${peer.api_key}` | the connected app, in a `connect:<app>` file |
-| `${self.host}` / `${self.url}` / `${self.api_key}` | this app as seen by a peer, in a `connect:<app>` file |
+| `${peer.id}` / `${peer.host}` / `${peer.url}` / `${peer.api_key}` | the connected app, in a connect file (`connect:<app>` or `connect-type:<type>`); not in a link's file |
+| `${self.host}` / `${self.url}` / `${self.api_key}` | this app as seen by a peer, in a connect file; not in a link's file |
+| `${peer.name}` | the connected app's name, in a connect file; from YouEye 0.6.24 |
+| `${peer.public_url}` | `https://<subdomain>.<domain>` of the connected app's web page, in a connect file (absent for an app with no web page: a step that uses it fails, `if: { not_empty: … }` tells); a file that uses it runs again after a domain change; from YouEye 0.6.24 |
+| `${peer.page.title}` / `${peer.page.icon}` / `${peer.page.audience}` | the provider's page (`provides[].page`): its title (else the app's name), its icon (`mdi:<name>`, else `mdi:application`) and who sees it (`admins`, the default, or `everyone`), in the file of a `type: page` entry; from YouEye 0.6.24 |
 
 ## Where each name may be used
 
@@ -69,9 +74,14 @@ to the system services: `:3001` the UI, `:3002` YouEye ID, `:3003` Pointer infer
 - "Manifest only" names are refused in setup files. Setup files also run later (after an address change, or when
   sign-in is turned on), when there is no gateway token or Pointer key to give them. `${exec.docker_host}` answers the app's main
   container only, never a setup step.
-- A `connect:<app>` file sees only `${app.id}`, `${app.name}`, `${app.subdomain}`, `${app.fqdn}`, `${app.url}`,
-  `${secret.*}`, `${self.*}` and `${peer.*}` (plus `vars` and `item`). The consumer's address as the peer reaches
-  it is `${self.url}`. It never sees `${input.*}`: the owner's values stay with the app they were given to.
+- A connect file (`connect:<app>`, or `connect-type:<type>` for a `type:` entry) sees only `${app.id}`, `${app.name}`,
+  `${app.subdomain}`, `${app.fqdn}`, `${app.url}`, `${secret.*}`, `${self.*}` and `${peer.*}` (plus `vars` and
+  `item`). The consumer's address as the peer reaches it is `${self.url}`. It never sees `${input.*}`: the owner's
+  values stay with the app they were given to.
+- A link's file (`link: true`) runs inside the consumer only: no network path joins the two apps, so it never sees
+  `${peer.host}`, `${peer.url}`, `${peer.api_key}` or `${self.*}`, and has no `target: peer` steps. It uses
+  `${peer.id}`, `${peer.name}`, `${peer.public_url}` (the address the person's browser opens) and, for `type: page`,
+  `${peer.page.*}`.
 - `${input.<name>}` works in env, `command`, `files` and every `install`, `sso` or `url-change` setup file, for a
   name the manifest declares under `inputs:`. An input's own `help` may use only `${app.url}`, `${app.fqdn}`,
   `${app.subdomain}`, `${app.name}`, `${platform.domain}` and `${platform.site_name}`.
@@ -94,6 +104,8 @@ to the system services: `:3001` the UI, `:3002` YouEye ID, `:3003` Pointer infer
   (`/var/lib/youeye/app-<id>/inputs/<name>`, mode 0600) beside its secrets, so updates, backups, restores and kept
   data carry it. A changed value renders env, `command` and files again and restarts the app; setup files are not
   run again. Values are one line, without control characters, at most 4096 bytes (trimmed).
+- `${route.<name>.*}`: the address follows the app's subdomain and the box's domain, so a domain change renders it
+  again like `${app.url}` ([app-manifest.md](app-manifest.md), "Other web addresses").
 - `${exec.docker_host}`: only with an app network (every container app has one); like `${app.network_cidr}` it is
   never rendered empty. What the stand-in answers is in [app-manifest.md](app-manifest.md) (`exec:`).
 - `${identity.internal_url}`: `http://id.youeye:3002` for an app with a YouEye ID client, otherwise
@@ -111,7 +123,8 @@ to the system services: `:3001` the UI, `:3002` YouEye ID, `:3003` Pointer infer
 - **Newer variables.** A box refuses a variable it does not know, so an app that uses one newer than YouEye 0.6.3
   must say `requires: { youeye: ">=<version>" }` (`VARIABLES_SINCE` in `app-format/since.ts`; the Market generator
   refuses the app otherwise). An older box then lists the app from the market index as "Needs YouEye …" and never
-  reads its manifest. `${app.network_cidr}` needs `>=0.6.15`, `${exec.docker_host}` `>=0.6.21`.
+  reads its manifest. `${app.network_cidr}` needs `>=0.6.15`, `${exec.docker_host}` `>=0.6.21`. `${route.*}` needs
+  `routes:`, whose own row (`>=0.6.24`) covers it.
 
 Old names such as `${secrets.*}`, `${container.ip}`, `${database.dsn}` or camelCase `identity.*`/`ai.*` are not in
 the registry, so the validator refuses them like any unknown name.

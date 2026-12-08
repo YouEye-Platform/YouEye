@@ -9,6 +9,7 @@ import { applyStaticIP } from '../incus/static-ips';
 import type { OCIManifest } from './types';
 import { ownershipConfig, type InstanceOwner } from '../market/instance-ownership';
 import { retryImageFetch } from './image-fetch-retry';
+import { AUTOSTART_PRIORITY_KEY, autostartPriorityConfig, platformAutostartPriority } from '../apps/autostart-order';
 
 /**
  * Parse an OCI image reference into server URL and alias.
@@ -160,24 +161,58 @@ export async function waitForContainerRunning(containerName: string, timeoutSeco
 export async function restartContainerAndWait(
   containerName: string,
   timeoutSeconds = 60,
-  options: { role?: string } = {},
+  options: { role?: string; reason?: string } = {},
 ): Promise<void> {
-  await restartContainer(containerName, { timeoutSec: stopTimeoutSec(options.role) });
+  // `restartContainer` repairs the default route after its start (`lib/incus/snapshot.ts`).
+  await restartContainer(containerName, { timeoutSec: stopTimeoutSec(options.role), reason: options.reason });
   await waitForContainerRunning(containerName, timeoutSeconds);
 }
 
-export async function startOCIContainer(containerName: string, timeoutSeconds = 60): Promise<void> {
+export async function startOCIContainer(containerName: string, timeoutSeconds = 60, reason = 'start'): Promise<void> {
   const startResult = await incusRequest<Record<string, unknown>>(
     'PUT',
     `/1.0/instances/${containerName}/state`,
     { action: 'start' }
   );
+  if (startResult.type === 'error') throw new Error(`Container ${containerName} could not start: ${startResult.error || startResult.status}`);
 
   if (startResult.type === 'async' && startResult.operation) {
     await waitForIncusOperation(startResult.operation, timeoutSeconds);
   }
 
   await waitForContainerRunning(containerName, timeoutSeconds);
+  await repairRouteAfterStart(containerName, reason);
+}
+
+/**
+ * Wait out the Incus operations still running on `name` (`lib/incus/operations.ts`, bounded, then cancelled). One that
+ * runs on after that refuses the create; operations that cannot be listed are logged and the create goes ahead (it
+ * fails on its own if the name is busy).
+ */
+export async function waitOutEarlierOperations(name: string): Promise<void> {
+  let remaining: string[] = [];
+  try {
+    const { waitOutInstanceOperations } = await import('../incus/operations');
+    const waited = await waitOutInstanceOperations([name], { timeoutSec: 300 });
+    if (waited.ended.length || waited.cancelled.length) {
+      console.warn(`[oci-deployer] ${name}: waited for ${waited.ended.length + waited.cancelled.length} earlier Incus operation(s) before its create`
+        + (waited.cancelled.length ? ` (${waited.cancelled.length} cancelled)` : ''));
+    }
+    remaining = waited.remaining;
+  } catch (error) {
+    console.warn(`[oci-deployer] ${name}: Incus operations could not be checked before its create: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (remaining.length) throw new Error(`An earlier Incus operation on ${name} is still running; try the install again once it ended`);
+}
+
+/** The default route after a start, as `lib/incus/snapshot.ts` does after its own starts. */
+async function repairRouteAfterStart(name: string, reason: string): Promise<void> {
+  try {
+    const { repairDefaultRouteAfterStart } = await import('../incus/default-route-repair');
+    await repairDefaultRouteAfterStart(name, reason);
+  } catch (error) {
+    console.warn(`[default-route] default route check of ${name} failed (${reason}): ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 /**
@@ -191,12 +226,19 @@ export async function deployOCIContainer(
   manifest: OCIManifest,
   hostIP: string,
   nicDevices?: Record<string, Record<string, string>>,
-  options?: { start?: boolean; owner?: InstanceOwner; signal?: AbortSignal; retainedRuntime?: {
+  options?: { start?: boolean; owner?: InstanceOwner; signal?: AbortSignal;
+    /** More creation-time config (`user.*` tags), e.g. a job's (`app-jobs.ts`). */
+    config?: Record<string, string>;
+    retainedRuntime?: {
     appId: string; installationId: string; ownerId: string;
     sourceName: string; retainedName: string; pool: string;
   } },
 ): Promise<void> {
   let runtimeExtensionDevices: Record<string, Record<string, string>> = {};
+
+  // An app's create waits out what still runs in Incus on its name first: an earlier install cut by a Control Panel
+  // restart goes on creating it, and a second create would fail "Instance is busy running a "create" operation".
+  if (options?.owner) await waitOutEarlierOperations(manifest.containerName);
 
   if (options?.retainedRuntime && await containerExists(manifest.containerName)) {
     throw new Error('Retained adoption cannot replace an existing runtime');
@@ -221,9 +263,12 @@ export async function deployOCIContainer(
   // Manifests can override boot.autostart by setting `autostart: false`.
   // Currently only pihole opts out — see piholeManifest in manifests.ts
   // and YE-Wiki/spine/host-ip-migration.md for why.
+  // The start order at boot: databases before the apps that use them (apps/autostart-order.ts).
   const config: Record<string, string> = {
     'boot.autostart': manifest.autostart === false ? 'false' : 'true',
+    ...autostartPriorityConfig(manifest.autostartPriority ?? platformAutostartPriority(manifest.containerName)),
     ...(options?.owner ? ownershipConfig(options.owner) : {}),
+    ...(options?.config ?? {}),
   };
   for (const [key, value] of Object.entries(manifest.environment)) {
     config[`environment.${key}`] = value;
@@ -314,7 +359,8 @@ export async function deployOCIContainer(
     await replaceSymlinkedNetworkFiles(manifest.containerName);
     if (config['boot.autostart'] !== 'false') {
       const boot = await incusRequest('PATCH', `/1.0/instances/${manifest.containerName}`,
-        { config: { 'boot.autostart': config['boot.autostart'] } });
+        { config: { 'boot.autostart': config['boot.autostart'],
+          ...(config[AUTOSTART_PRIORITY_KEY] ? { [AUTOSTART_PRIORITY_KEY]: config[AUTOSTART_PRIORITY_KEY] } : {}) } });
       if (boot.type === 'error') throw new Error('Adopted runtime boot policy failed');
       if (boot.type === 'async' && boot.operation) await waitForIncusOperation(boot.operation);
       const applied = await incusRequest<{ config: Record<string, string> }>('GET', `/1.0/instances/${manifest.containerName}`);
@@ -322,7 +368,7 @@ export async function deployOCIContainer(
         throw new Error('Adopted runtime boot policy did not read back');
       }
     }
-    await applyStaticIP(manifest.containerName);
+    await applyStaticIP(manifest.containerName, { oci: true });
     if (options.start !== false) await startOCIContainer(manifest.containerName);
     return;
   }
@@ -371,7 +417,7 @@ export async function deployOCIContainer(
 
   // Set static IP for system containers before starting (so first DHCP gives the right IP)
   try {
-    await applyStaticIP(manifest.containerName);
+    await applyStaticIP(manifest.containerName, { oci: true });
   } catch (err) {
     console.warn(`[oci-deployer] Could not apply static IP to ${manifest.containerName}:`, err);
   }

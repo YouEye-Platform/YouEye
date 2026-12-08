@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, ImagePlus, Loader2 } from "lucide-react";
+import { ArrowLeft, ImagePlus, Loader2 } from "lucide-react";
 import { Brand } from "@youeye/branding/brand";
 import { validTimelineSecret } from "../../../../shared/timeline-secret";
 import { useTranslations as useInterfaceTranslations } from "next-intl";
@@ -16,7 +16,7 @@ type Step = "welcome" | "icon" | "timeline" | "review" | "done";
 /** Where each step sits in the person's journey; "done" marks every step done. */
 const JOURNEY_STEP: Record<Step, FirstRunStep | "complete"> = { welcome: "welcome", icon: "picture", timeline: "timeline", review: "confirm", done: "complete" };
 type Snapshot = { completed: boolean; has_pin: boolean; timeline: { configured: boolean; enabled: boolean; revision: string | null } };
-export function OnboardingClient({ username }: { username: string }) {
+export function OnboardingClient({ name }: { name: string }) {
   const translateInterface = useInterfaceTranslations("interface");
   const interfaceTranslationRef = useLatestRef(translateInterface);
 
@@ -141,9 +141,9 @@ export function OnboardingClient({ username }: { username: string }) {
         {error && <FirstRunActions><Button className="first-run-primary" onClick={() => void load()}>{translateInterface("m942087cc2d41")}</Button></FirstRunActions>}
       </> : <>
         {step === "welcome" && <div>
-          <header className="first-run-header">{brand}<h1 ref={heading} tabIndex={-1} className="first-run-title">{translateInterface("md509809659b4", { username })}</h1><p className="first-run-lead">{translateInterface("m17d30d61d1fe")}</p></header>
+          <header className="first-run-header">{brand}<h1 ref={heading} tabIndex={-1} className="first-run-title">{translateInterface("md509809659b4", { name })}</h1><p className="first-run-lead">{translateInterface("m17d30d61d1fe")}</p></header>
           {errorNote}
-          <FirstRunActions><Button className="first-run-primary gap-2" onClick={() => go("icon")} disabled={navigationPending}>{translateInterface("m31fbef162594")}<ArrowRight className="h-4 w-4" /></Button></FirstRunActions>
+          <FirstRunActions><Button className="first-run-primary gap-2" onClick={() => go("icon")} disabled={navigationPending}>{translateInterface("m31fbef162594")}</Button></FirstRunActions>
         </div>}
         {step === "icon" && <div>
           <header className="first-run-header"><h1 ref={heading} tabIndex={-1} className="first-run-title">{translateInterface("m0fa1be2c2372")}</h1><p className="first-run-lead">{translateInterface("m2b30dc5a7e6a")}</p></header>
@@ -153,7 +153,7 @@ export function OnboardingClient({ username }: { username: string }) {
             <div><Button variant="outline" className="gap-2" onClick={() => uploadRef.current?.click()} disabled={busyOrMoving}><ImagePlus className="h-4 w-4" />{translateInterface("m32258ba63e80")}</Button></div>
             {errorNote}
           </div>
-          <FirstRunActions>{back("welcome", busyOrMoving)}<Button className="first-run-primary gap-2" onClick={() => go("timeline")} disabled={busyOrMoving}>{translateInterface("m31fbef162594")}<ArrowRight className="h-4 w-4" /></Button></FirstRunActions>
+          <FirstRunActions>{back("welcome", busyOrMoving)}<Button className="first-run-primary gap-2" onClick={() => go("timeline")} disabled={busyOrMoving}>{translateInterface("m31fbef162594")}</Button></FirstRunActions>
         </div>}
         {step === "timeline" && <div>
           <header className="first-run-header"><h1 ref={heading} tabIndex={-1} className="first-run-title">{translateInterface("m71d08801313d")}</h1><p className="first-run-lead">{translateInterface("m759072fc5d13")}</p></header>
@@ -167,7 +167,7 @@ export function OnboardingClient({ username }: { username: string }) {
             {snapshot.has_pin && <p className="first-run-note">{translateInterface("mdb1931586dc6")}</p>}
             {errorNote}
           </div>
-          <FirstRunActions>{back("icon", navigationPending)}<Button variant="outline" className="first-run-secondary" onClick={() => review(false)} disabled={navigationPending}>{translateInterface("m9b83b7e4c548")}</Button><Button className="first-run-primary gap-2" onClick={() => review(true)} disabled={navigationPending}>{translateInterface("m1ff57a29d7c9")}<ArrowRight className="h-4 w-4" /></Button></FirstRunActions>
+          <FirstRunActions>{back("icon", navigationPending)}<Button variant="outline" className="first-run-secondary" onClick={() => review(false)} disabled={navigationPending}>{translateInterface("m9b83b7e4c548")}</Button><Button className="first-run-primary gap-2" onClick={() => review(true)} disabled={navigationPending}>{translateInterface("m1ff57a29d7c9")}</Button></FirstRunActions>
         </div>}
         {step === "review" && <div>
           <header className="first-run-header">{brand}<h1 ref={heading} tabIndex={-1} className="first-run-title">{translateInterface("m297d779c3f82")}</h1></header>
@@ -180,7 +180,7 @@ export function OnboardingClient({ username }: { username: string }) {
         {step === "done" && <div>
           <header className="first-run-header">{brand}<h1 ref={heading} tabIndex={-1} className="first-run-title">{translateInterface("m987bf1a0149b")}</h1><p className="first-run-lead">{translateInterface("m0807e986007d")}</p></header>
           {errorNote}
-          <FirstRunActions><Button className="first-run-primary gap-2" onClick={() => window.location.replace("/")}>{translateInterface("m1cc6459d42c3", { siteName })}<ArrowRight className="h-4 w-4" /></Button></FirstRunActions>
+          <FirstRunActions><Button className="first-run-primary gap-2" onClick={() => window.location.replace("/")}>{translateInterface("m1cc6459d42c3", { siteName })}</Button></FirstRunActions>
         </div>}
       </>}
     </section>

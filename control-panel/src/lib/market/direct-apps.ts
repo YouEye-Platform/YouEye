@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readJSON, writeJSON, statePath } from '@/lib/storage/json-store';
 import { manifestToMarketApp } from './catalog';
 import { loadApp } from './app-format/compile';
-import { fetchUrlApp } from './url-app';
+import { fetchUrlApp, type AddressScope } from './url-app';
 import type { AppManifest, FrozenAppSource, MarketApp } from './types';
 
 const STORE_PATH = statePath('direct-market-apps.json');
@@ -11,6 +11,12 @@ const STORE_PATH = statePath('direct-market-apps.json');
 export interface DirectMarketApp {
   sourceId: string;
   manifestUrl: string;
+  /**
+   * The owner typed the address and said it is on their home network (or VPN): its manifest may be read from a private
+   * address, never from one of the box's own networks (`AddressScope` in url-app.ts). Updates read it the same way.
+   * Entries without it (all from before it existed) are read from public servers only.
+   */
+  homeNetworkAddress?: true;
   manifestDigest: string;
   manifest: AppManifest;
   addedAt: string;
@@ -29,8 +35,9 @@ interface DirectMarketAppStore {
 
 function compileEntry(entry: StoredDirectMarketApp): DirectMarketApp | null {
   try {
-    const { source, ...rest } = entry;
-    return { ...rest, manifest: loadApp(source, { market: true }) };
+    const { source, homeNetworkAddress, ...rest } = entry;
+    // Only `true` counts (a hand-edited or later value reads as public-only).
+    return { ...rest, ...(homeNetworkAddress === true ? { homeNetworkAddress } : {}), manifest: loadApp(source, { market: true }) };
   } catch {
     return null;
   }
@@ -51,9 +58,19 @@ async function loadStore(): Promise<DirectMarketAppStore> {
   return { schemaVersion: 1, entries: entries && typeof entries === 'object' && !Array.isArray(entries) ? entries : {} };
 }
 
+/** Where an Added app's manifest may be read from: its home-network mark. */
+export function directAppScope(entry: Pick<DirectMarketApp, 'homeNetworkAddress'> | null | undefined): AddressScope {
+  return entry?.homeNetworkAddress === true ? { homeNetwork: true } : {};
+}
+
+/**
+ * Save an Added app (what the owner agreed to). `homeNetworkAddress`: whether the address was read as on the home
+ * network (`true` or `false` sets it; omitted keeps what the entry had).
+ */
 export async function saveDirectMarketApp(input: {
   manifestUrl: string;
   manifest: AppManifest;
+  homeNetworkAddress?: boolean;
 }): Promise<DirectMarketApp> {
   const manifestUrl = new URL(input.manifestUrl).toString();
   const frozen = input.manifest.frozen;
@@ -62,9 +79,11 @@ export async function saveDirectMarketApp(input: {
   const store = await loadStore();
   const existing = store.entries[sourceId];
   const now = new Date().toISOString();
+  const homeNetwork = input.homeNetworkAddress ?? existing?.homeNetworkAddress === true;
   const entry: StoredDirectMarketApp = {
     sourceId,
     manifestUrl,
+    ...(homeNetwork ? { homeNetworkAddress: true as const } : {}),
     manifestDigest: frozen.digest,
     source: { manifest: frozen.manifest, setups: frozen.setups },
     addedAt: existing?.addedAt ?? now,
@@ -109,7 +128,7 @@ export async function fetchDirectMarketAppUpdate(sourceId: string): Promise<{ en
   if (!entry) throw new Error('Added app source no longer exists');
   let manifest: AppManifest;
   try {
-    manifest = await fetchUrlApp(entry.manifestUrl);
+    manifest = await fetchUrlApp(entry.manifestUrl, undefined, directAppScope(entry));
   } catch (error) {
     throw new Error(`Added app manifest no longer validates: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -126,6 +145,7 @@ export function directMarketAppToMarketApp(entry: DirectMarketApp): MarketApp {
     sourceId: entry.sourceId,
     sourceName: 'Added',
     sourceRepoUrl: entry.manifestUrl,
+    ...(entry.homeNetworkAddress ? { sourceOnHomeNetwork: true } : {}),
     manifestPath: entry.manifestUrl,
     manifestDigest: entry.manifestDigest,
     // The one install confirmation names where the app comes from and what it runs: a sidecar's image for a GPU too

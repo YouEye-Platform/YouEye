@@ -23,7 +23,7 @@ import type { SetupStep } from './app-format/schema';
 import type { AppManifest, SetupFile, VariableContext } from './types';
 
 /** What a setup file is for: `sso`, `install`, `url-change` or `connect:<app>`. */
-export type SetupPurpose = 'sso' | 'install' | 'url-change' | 'gpu' | `connect:${string}`;
+export type SetupPurpose = 'sso' | 'install' | 'url-change' | 'gpu' | `connect:${string}` | `connect-type:${string}`;
 
 // ─── Limits ───────────────────────────────────────────────
 
@@ -124,7 +124,7 @@ async function defaultTransport(): Promise<SetupTransport> {
 // ─── Context ──────────────────────────────────────────────
 
 export interface SetupPeer {
-  /** The connected app; must equal the `<app>` of the file's `connect:<app>`. */
+  /** The connected app; must equal the `<app>` of a `connect:<app>` file (a `connect-type:` file runs for any provider). */
   appId: string;
   /** The connected app's primary runtime container. */
   container: string;
@@ -138,10 +138,18 @@ export interface SetupRunContext {
   containers: Record<string, string>;
   /** Resolved values for the setup file's `${…}` variables (`peer`/`self` in connect files). */
   variables: Partial<VariableContext>;
-  /** `connect:<app>` files of an approved connection: the connected app (for `target: peer`). */
+  /**
+   * Connect files of an approved connection (`connect:<app>`, `connect-type:<type>`): the connected app (for `target:
+   * peer`). A link's file has none: it runs inside the consumer only.
+   */
   peer?: SetupPeer;
   /** Run the file's `remove:` steps instead of `steps:` (e.g. turning SSO off). */
   remove?: boolean;
+  /**
+   * The file to run, when it is not the one file of its purpose: a connect file is the one its `connects` entry names
+   * (`connectFile`), as two entries may each have a file of the same purpose. Its `for:` must equal `purpose`.
+   */
+  file?: SetupFile;
   onProgress?: (message: string) => void;
   /**
    * Each step that failed but has `allow_failure` (the run goes on): its number, kind, the app it ran against
@@ -457,9 +465,13 @@ class Run {
 
   private peerEndpoint(step: { container?: string }): Endpoint {
     const peer = this.context.peer;
+    // `connect:<app>` names its peer; `connect-type:<type>` runs once per provider, the one the run is for.
     const connected = this.purpose.startsWith('connect:') ? this.purpose.slice('connect:'.length) : undefined;
-    if (!connected || this.file.for !== this.purpose) throw new Error('target: peer is only allowed in a connect:<app> setup file');
-    if (!peer || peer.appId !== connected) throw new Error(`target: peer needs the approved connection to ${connected}`);
+    const byType = this.purpose.startsWith('connect-type:');
+    if ((!connected && !byType) || this.file.for !== this.purpose) throw new Error('target: peer is only allowed in a connect file');
+    if (!peer || (connected !== undefined && peer.appId !== connected)) {
+      throw new Error(`target: peer needs the approved connection${connected ? ` to ${connected}` : ''}`);
+    }
     if (step.container) throw new Error('target: peer always uses the connected app\'s primary container');
     if (!peer.port) throw new Error(`${peer.appId} has no port to call`);
     return { container: peer.container, network: peer.appId, port: peer.port, label: `peer ${peer.appId}` };
@@ -716,7 +728,8 @@ export async function runSetup(
   purpose: SetupPurpose,
   context: SetupRunContext,
 ): Promise<boolean> {
-  const file = setupFor(manifest, purpose);
+  if (context.file && context.file.for !== purpose) throw new Error(`${context.file.name} is not a ${purpose} file`);
+  const file = context.file ?? setupFor(manifest, purpose);
   if (!file) return false;
   const steps = context.remove ? file.remove ?? [] : file.steps;
   if (steps.length === 0) return false;

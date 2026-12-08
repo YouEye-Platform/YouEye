@@ -109,12 +109,44 @@ func TestReleaseChannelSwitchesRepository(t *testing.T) {
 		}
 	})
 
+	t.Run("official source: stable and beta only, a box already on dev keeps it", func(t *testing.T) {
+		s := deployed(t)
+		stubChannelIndex(t, func(repository, channel string) (releasecache.ChannelIndex, []byte, error) {
+			return index(repository, channel), nil, nil
+		})
+		if w, body := put(s, `{"channel":"beta","repository":"`+other+`"}`); w.Code != 200 || body["channel"] != "beta" {
+			t.Fatal(w.Code, body)
+		}
+		for _, channel := range []string{"dev", "alpha"} {
+			if w, body := put(s, `{"channel":"`+channel+`"}`); w.Code != http.StatusBadRequest || body["error"] != releasecache.ErrChannelNotPublished.Error() {
+				t.Fatal(channel, w.Code, body)
+			}
+		}
+		// Set to dev before this check: it shows and keeps that setting.
+		policy, _ := systemupdate.LoadReleasePolicy(s.releasePolicyPath())
+		policy.Channel = "dev"
+		if err := systemupdate.SaveReleasePolicy(s.releasePolicyPath(), policy); err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		s.handleReleaseChannel(w, httptest.NewRequest(http.MethodGet, "/api/releases/channel", nil))
+		if body := decodeBody(t, w); body["channel"] != "dev" || body["repository"] != other {
+			t.Fatal(body)
+		}
+		if w, body := put(s, `{"channel":"dev"}`); w.Code != 200 || body["channel"] != "dev" {
+			t.Fatal(w.Code, body)
+		}
+	})
+
 	refusals := []struct {
 		name, body string
 		status     int
 		deployed   bool
 		fetch      func(repository, channel string) (releasecache.ChannelIndex, []byte, error)
+		message    string
 	}{
+		{name: "official dev", body: `{"channel":"dev","repository":"` + other + `"}`, status: http.StatusBadRequest, deployed: true, message: releasecache.ErrChannelNotPublished.Error()},
+		{name: "official alpha", body: `{"channel":"alpha","repository":"https://GitHub.com/YouEye-Platform/YouEye.git"}`, status: http.StatusBadRequest, deployed: true, message: releasecache.ErrChannelNotPublished.Error()},
 		{name: "invalid URL", body: `{"channel":"beta","repository":"http://github.com/YouEye-Platform/YouEye"}`, status: http.StatusBadRequest, deployed: true},
 		{name: "before first deploy", body: `{"channel":"beta","repository":"` + other + `"}`, status: http.StatusConflict},
 		{name: "unreachable", body: `{"channel":"beta","repository":"` + other + `"}`, status: http.StatusBadGateway, deployed: true,
@@ -151,8 +183,11 @@ func TestReleaseChannelSwitchesRepository(t *testing.T) {
 			})
 			before, _ := os.ReadFile(s.releasePolicyPath())
 			w, body := put(s, c.body)
-			if w.Code != c.status || body["error"] == "" {
+			if w.Code != c.status || body["error"] == "" || c.message != "" && body["error"] != c.message {
 				t.Fatal(w.Code, body)
+			}
+			if c.message != "" && reads != 0 {
+				t.Fatal("an unpublished channel was looked up")
 			}
 			if after, _ := os.ReadFile(s.releasePolicyPath()); string(after) != string(before) {
 				t.Fatal("a refused switch changed the policy")

@@ -1,4 +1,4 @@
-/* Additions to MyTitle's style.css: the gallery opens next to its row (panel or bottom sheet),
+/* Additions to Title Studio's style.css: the gallery opens next to its row (panel or bottom sheet),
    44 px targets on the rows, and the Icon studio (made-for strip, picture library, real-size places). */
 
 /* ── Rows: 44 px targets ─────────────────────────────── */
@@ -291,7 +291,9 @@ html.t-sheet-open body { padding-bottom: 55dvh; }
 .mytitle-scope .i-topbar-title { display: flex; align-items: center; min-width: 0; height: 26px; max-width: 150px; }
 .mytitle-scope .i-topbar-title .artwork,
 .mytitle-scope .i-topbar-title .artwork > div { height: 100%; }
-.mytitle-scope .i-topbar-title svg { height: 100%; width: auto; max-width: 150px; }
+/* As specific as the artwork's own `width: 100%; height: auto`, which otherwise made a wide title 150 px wide and
+   taller than the bar. */
+.mytitle-scope .i-topbar-title .artwork > div > svg { height: 100%; width: auto; max-width: 150px; }
 .mytitle-scope .i-spacer { flex: 1; }
 .mytitle-scope .i-pill { width: 64px; height: 26px; border-radius: 13px; }
 .mytitle-scope .i-round { width: 28px; height: 28px; border-radius: 50%; }
@@ -320,14 +322,12 @@ html.t-sheet-open body { padding-bottom: 55dvh; }
 .mytitle-scope .i-sizes small { font-size: 12px; color: var(--w-muted); }
 
 /* ── Phones: one calm column ─────────────────────────────
-   One row of tools (the preview keeps its own light/dark switch), no card inside the page's card, the preview
+   One row of tools, no card inside the page's card, the preview
    held in view while the rows change it, the rows as one list (tap a row for its gallery; shuffle and keep at the
    end) and the next step held at the bottom of the screen. */
 @media (max-width: 699px) {
   .mytitle-scope .wild-studio > .studio-actions { flex-wrap: nowrap; gap: 8px; padding-block: 4px 12px; }
-  .mytitle-scope .wild-studio > .studio-actions .studio-theme { display: none; }
-  .mytitle-scope .wild-studio .w-builder { padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
-  .mytitle-scope .wild-studio .w-kicker,
+  .mytitle-scope .wild-studio .w-builder { padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; overflow: visible; }
   .mytitle-scope .wild-studio .t-reassurance,
   .mytitle-scope .wild-studio .i-intro,
   .mytitle-scope .wild-studio .i-madefor small,

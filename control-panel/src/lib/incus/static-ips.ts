@@ -11,6 +11,7 @@
 
 import { incusRequest } from './server';
 import { isUsableIPv4 } from './ipv4';
+import { isOciInstance, nicIpv6Gate, withNicIpv6, NIC_IPV6_KEY } from './nic-ipv6';
 
 /** Static IP offsets within the incusbr0 /24 subnet. */
 export const SYSTEM_IP_OFFSETS: Record<string, number> = {
@@ -84,18 +85,29 @@ async function applyVerifiedPatch(route: string, body: unknown): Promise<void> {
   }
 }
 
-export async function applyStaticIP(containerName: string): Promise<void> {
+/**
+ * `oci`: the container is an OCI container (Caddy, PostgreSQL, Pi-hole): its eth0 carries ipv6.address=none when the
+ * gate allows it, and keeps the key it has whatever the gate says (nic-ipv6.ts); eth0 is written whole.
+ */
+export async function applyStaticIP(containerName: string, options: { oci?: boolean } = {}): Promise<void> {
   const ip = await getSystemStaticIP(containerName);
   if (!ip) return; // Not a system container — no static IP needed
 
+  const eth0: Record<string, string> = {
+    type: 'nic',
+    network: 'incusbr0',
+    name: 'eth0',
+    'ipv4.address': ip,
+  };
+  let current: Record<string, string> | undefined;
+  if (options.oci) {
+    const instance = await incusRequest<{ devices?: Record<string, Record<string, string>> }>(
+      'GET', `/1.0/instances/${containerName}`);
+    current = instance.type === 'error' ? undefined : instance.metadata?.devices?.eth0;
+  }
   await applyVerifiedPatch(`/1.0/instances/${containerName}`, {
     devices: {
-      eth0: {
-        type: 'nic',
-        network: 'incusbr0',
-        name: 'eth0',
-        'ipv4.address': ip,
-      },
+      eth0: options.oci ? withNicIpv6(eth0, current, await nicIpv6Gate(), true) : eth0,
     },
   });
 
@@ -112,4 +124,36 @@ export async function applyStaticIP(containerName: string): Promise<void> {
   });
 
   console.log(`[static-ips] Assigned ${ip} to ${containerName}`);
+}
+
+/** The platform's OCI containers on incusbr0, whose eth0 `applyStaticIP` writes whole. */
+export const PLATFORM_OCI_CONTAINERS = ['youeye-postgres', 'youeye-caddy', 'youeye-pihole'] as const;
+
+/**
+ * The platform OCI containers' eth0 gets ipv6.address=none once the gate allows it (after a System update has
+ * committed, on Incus 7.0.2 or later): live on a running container, which bounces its host-side link once. Called by
+ * the start-up reconciliation and the 30 s pass; returns the containers it wrote. A container that is missing, not
+ * (yet) an OCI container or not on a network without IPv6 is left as it is.
+ */
+export async function reconcilePlatformNicIpv6(): Promise<string[]> {
+  const gate = await nicIpv6Gate();
+  if (!gate.allowed) return [];
+  const written: string[] = [];
+  for (const name of PLATFORM_OCI_CONTAINERS) {
+    const instance = await incusRequest<{ config?: Record<string, string>; devices?: Record<string, Record<string, string>> }>(
+      'GET', `/1.0/instances/${name}`);
+    if (instance.type === 'error' || !instance.metadata) continue;
+    const eth0 = instance.metadata.devices?.eth0;
+    if (!eth0 || !isOciInstance(instance.metadata)) continue;
+    const wanted = withNicIpv6(eth0, eth0, gate, true);
+    if (wanted[NIC_IPV6_KEY] === eth0[NIC_IPV6_KEY]) continue;
+    await applyVerifiedPatch(`/1.0/instances/${name}`, { devices: { eth0: wanted } });
+    const readBack = await incusRequest<{ devices?: Record<string, Record<string, string>> }>('GET', `/1.0/instances/${name}`);
+    if (readBack.type === 'error' || readBack.metadata?.devices?.eth0?.[NIC_IPV6_KEY] !== wanted[NIC_IPV6_KEY]) {
+      throw new Error(`${name}: eth0 did not read back with ${NIC_IPV6_KEY}=${wanted[NIC_IPV6_KEY]}`);
+    }
+    console.log(`[static-ips] ${name}: no DHCPv6 on eth0 (ipv6.address=none)`);
+    written.push(name);
+  }
+  return written;
 }

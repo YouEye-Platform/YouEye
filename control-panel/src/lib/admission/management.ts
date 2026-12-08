@@ -105,15 +105,18 @@ export async function userDataDisposition(userId: string): Promise<UserDataDispo
  * Retained data cannot be handed back, so a refusal must leave nothing retained: YouEye ID's lifecycle and every
  * app's are taken first (a busy one refuses here), what the user holds is read again under them, and only then is
  * anything retained. `thenDelete` (the deletion) runs under the same locks, so nothing new can appear in between.
+ * `underLocks` (a removal's own check of the user's state) runs under the locks before anything is retained.
  * Returns the apps whose data was retained.
  */
 export async function retainUserPrivateData(
-  userId: string, actorId: string, thenDelete?: () => Promise<void>,
+  userId: string, actorId: string, thenDelete?: () => Promise<void>, underLocks?: () => Promise<void>,
 ): Promise<string[]> {
   const planned = await userDataDisposition(userId);
   refuseAppWideOwner(planned);
   const apps = new Set(planned.privateData.map(entry => entry.appId));
   return withAppLifecycles(['identity', ...apps], async () => {
+    // The caller's own check of the user's state, under the locks and before anything is retained.
+    await underLocks?.();
     const disposition = await userDataDisposition(userId);
     refuseAppWideOwner(disposition);
     if (disposition.privateData.some(entry => !apps.has(entry.appId))) {

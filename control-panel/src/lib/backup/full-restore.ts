@@ -65,6 +65,7 @@ import {
 } from '@/lib/maintenance/container-maintenance';
 import { releaseAbsentAppNetwork } from '@/lib/incus/app-network';
 import { appServiceCredentials } from '@/lib/apps/service-credential-store';
+import { ROUTE_NAME_PATTERN, routeHosts } from '@/lib/market/app-routes';
 
 const STAGING_BASE = path.join(BACKUP_STAGING_ROOT, 'restore');
 const RESTORE_CONTAINER_START_ATTEMPTS = 5;
@@ -106,6 +107,8 @@ interface RestoredAppInventory {
   ssoSlug?: string;
   enableSSO?: boolean;
   forwardAuthEnabled?: boolean;
+  /** The hosts of its other web addresses (`routes:` in its record). */
+  routeHosts?: string[];
 }
 
 interface CoreVolumeMapping {
@@ -304,9 +307,23 @@ function parseRestoredAppInventory(value: unknown): RestoredAppInventory[] {
       ssoSlug: typeof item.ssoSlug === 'string' ? item.ssoSlug : undefined,
       enableSSO: item.enableSSO === true,
       forwardAuthEnabled: item.forwardAuthEnabled === true,
+      routeHosts: routeHostsOf(item),
     });
   }
   return result;
+}
+
+/** The hosts of a restored record's other web addresses; a route name that is not one is refused. */
+function routeHostsOf(item: Record<string, unknown>): string[] {
+  if (item.routes === undefined) return [];
+  if (!Array.isArray(item.routes) || item.routes.length > 16) throw new Error('Core backup contains invalid app routes');
+  const routes = item.routes.map((route) => {
+    const name = route && typeof route === 'object' ? (route as { name?: unknown }).name : undefined;
+    if (typeof name !== 'string' || !ROUTE_NAME_PATTERN.test(name)) throw new Error('Core backup contains invalid app routes');
+    return { name, containerName: '', port: 0 };
+  });
+  return typeof item.subdomain === 'string' && typeof item.domain === 'string'
+    ? routeHosts({ subdomain: item.subdomain, domain: item.domain, routes }) : [];
 }
 
 /** The YouEye ID client names an installed app can have (one in practice: `youeye-app-<id>`). */
@@ -416,13 +433,15 @@ async function clearRestoredAppRegistration(app: RestoredAppInventory): Promise<
   // app. Remove it using the independently validated core inventory before
   // the selected app's manifest-driven reinstall runs its collision preflight.
   // Exact hostname only: another app's routes (e.g. `foo-bar` for `foo`) are never matched.
+  // The app's other web addresses (`routes:`) by their exact hosts too.
+  const hostnames = new Set([...(hostname ? [hostname] : []), ...(app.routeHosts ?? [])]);
   for (const route of await getRoutes()) {
-    if (hostname && route.hostname === hostname) {
+    if (route.hostname && hostnames.has(route.hostname)) {
       await removeRoute(route.id);
     }
   }
   const remainingRoutes = await getRoutes();
-  if (remainingRoutes.some(route => hostname && route.hostname === hostname)) {
+  if (remainingRoutes.some(route => route.hostname && hostnames.has(route.hostname))) {
     throw new Error(`Routing registration remains for ${app.appId}`);
   }
 

@@ -21,6 +21,7 @@ test("production-compiled Title Studio and Icon studio render with real React", 
         import TitleBuilder from "./packages/branding/creative/TitleBuilder";
         import IconStudio from "./packages/branding/creative/IconStudio";
         import { defaultDesign } from "./packages/branding/lib/design";
+        export const background = defaultDesign.icon.background;
         export function render() {
           const props = {d: defaultDesign, theme: "light", kind: "title",
             onChange() {}, onMark() {}, onColours() {}, onDetails() {}};
@@ -61,4 +62,9 @@ test("production-compiled Title Studio and Icon studio render with real React", 
   assert.match(html, /Make a name for yourself/);
   assert.match(html, /Now give it an icon/);
   assert.match(html, /At its real size/);
+  // The Picture row shows the picture on its own background (a bare one vanished on a tile of the same lightness).
+  const picture = html.match(/data-part="picture"[\s\S]*?<\/section>/)?.[0] ?? "";
+  assert.ok(picture.includes("<svg"), "the Picture row has its artwork");
+  assert.ok(picture.toLowerCase().includes(`<g fill="${mod.exports.background.toLowerCase()}">`),
+    "the Picture row paints the icon's background behind the picture");
 });

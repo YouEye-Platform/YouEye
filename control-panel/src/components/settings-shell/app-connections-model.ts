@@ -102,6 +102,8 @@ export interface ProviderChoice {
   name: string;
   providers: Array<{ appId: string; name: string }>;
   connected: string[];
+  /** The want takes every provider (`many: true`): one connection each, never a "Use …" switch. */
+  many?: true;
 }
 
 /**
@@ -120,7 +122,69 @@ export function switchTargets(
   const connected = new Set(connections.filter((c) => c.from === appId).map((c) => c.to));
   // Every want the connection fills must be filled by the other provider too, or a switch would leave one empty.
   const filled = choices.filter((choice) => choice.providers.some((p) => p.appId === connection.to));
-  if (filled.length === 0) return [];
+  // A want that takes every provider (`many`) connects each on its own: none is switched for another.
+  if (filled.length === 0 || filled.some((choice) => choice.many)) return [];
   return filled[0].providers.filter((p) => p.appId !== connection.to && !connected.has(p.appId)
     && filled.every((choice) => choice.providers.some((q) => q.appId === p.appId)));
+}
+
+/**
+ * A link, as `GET /api/bridges/links?appId=` lists it (lib/bridges/links.ts): a connection that needs no network path
+ * (`connects: - link: true`), made on its own when both apps are installed. Its file runs inside `from` only.
+ */
+export interface AppLink {
+  id: string;
+  from: string;
+  to: string;
+  /** The consumer's entry it was made for: `type:page` shows `to`'s page inside `from`. */
+  entry: string;
+  /** Off: the owner turned it off; it stays off across updates and restarts. */
+  on: boolean;
+  pending?: "wire" | "remove";
+  /** The provider is gone; the record goes once `from` has undone the setup. Not shown. */
+  gone?: true;
+  lastWiring?: { state: "ok" | "failed"; at: string; step?: string; reason?: string };
+}
+
+/** The links a row is shown for: a link whose provider is gone is being undone and goes by itself. */
+export function shownLinks(appId: string, links: AppLink[]): AppLink[] {
+  return links.filter((link) => !link.gone && (link.from === appId || link.to === appId));
+}
+
+/**
+ * A link row's title, from the app page it is shown on: a page link says whose page is shown ("Shows Zigbee2MQTT's
+ * page" on the app that shows it, "Home Assistant shows this page" on the app whose page it is); any other link says
+ * which app uses which.
+ */
+export type LinkTitle =
+  | { kind: "shows-page"; to: string }
+  | { kind: "page-shown-by"; from: string }
+  | { kind: "uses"; from: string; to: string };
+
+export function linkTitle(appId: string, link: AppLink): LinkTitle {
+  if (link.entry === "type:page") return link.from === appId ? { kind: "shows-page", to: link.to } : { kind: "page-shown-by", from: link.from };
+  return { kind: "uses", from: link.from, to: link.to };
+}
+
+/**
+ * What a link's row says under its title: set up (on its own, with no network path between the apps), set up once
+ * `from` runs, its setup failed (with the reason, and Try again), turned off, turned off but its setup is undone once
+ * `from` runs, or turned off but undoing it failed. Turn off / Turn on (and Try again) are the row's actions.
+ */
+export type LinkState =
+  | { kind: "ok" }
+  | { kind: "waiting" }
+  | { kind: "failed"; reason: string; at: string }
+  | { kind: "off" }
+  | { kind: "turning-off" }
+  | { kind: "off-failed"; reason: string; at: string };
+
+export function linkState(link: AppLink): LinkState {
+  const failed = link.lastWiring?.state === "failed" ? { reason: link.lastWiring.reason ?? "", at: link.lastWiring.at } : null;
+  if (!link.on) {
+    if (link.pending === "remove") return { kind: "turning-off" };
+    return failed ? { kind: "off-failed", ...failed } : { kind: "off" };
+  }
+  if (link.pending === "wire") return { kind: "waiting" };
+  return failed ? { kind: "failed", ...failed } : { kind: "ok" };
 }

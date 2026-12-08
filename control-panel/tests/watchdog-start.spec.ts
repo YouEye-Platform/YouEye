@@ -6,8 +6,9 @@ import test from 'node:test';
 import ts from 'typescript';
 
 // The start gate lives beside the app reconcile queue (tests/app-reconciler.spec.ts covers the queue).
-function fixture(options: { busy?: boolean; maintenance?: boolean; stopped?: boolean; running?: boolean; storage?: boolean; disabledAutostart?: boolean; fail?: boolean } = {}) {
+function fixture(options: { busy?: boolean; maintenance?: boolean; stopped?: boolean; running?: boolean; storage?: boolean; disabledAutostart?: boolean; fail?: boolean; startedMeanwhile?: boolean } = {}) {
   let held = false;
+  let reads = 0;
   const events: string[] = [];
   const code = ts.transpileModule(readFileSync(path.join(process.env.CONTROL_PANEL_ROOT || process.cwd(), 'src/lib/apps/app-reconciler.ts'), 'utf8'), {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText;
   const api: any = {};
@@ -23,10 +24,17 @@ function fixture(options: { busy?: boolean; maintenance?: boolean; stopped?: boo
     if (id.endsWith('storage')) return {async inspectAppStorage() {assert.ok(held); return {available: options.storage !== false};}};
     if (id.endsWith('server')) return {async incusRequest(method: string) {
       assert.ok(held); events.push(method);
-      return method === 'GET' ? {metadata: {status: options.running ? 'Running' : 'Stopped', config: {'boot.autostart': options.disabledAutostart ? 'false' : 'true'}}} : {operation: '/1.0/operations/start'};
+      // startedMeanwhile: the read after a refused start finds it Running (Incus's autostart got there first).
+      const running = options.running || (options.startedMeanwhile && reads++ > 0);
+      return method === 'GET' ? {metadata: {status: running ? 'Running' : 'Stopped', config: {'boot.autostart': options.disabledAutostart ? 'false' : 'true'}}} : {operation: '/1.0/operations/start'};
     }};
-    if (id.endsWith('oci-deployer')) return {async waitForIncusOperation() {await Promise.resolve(); assert.ok(held); events.push('terminal'); if (options.fail) throw Error('operation failed');}};
-    if (id === './container-order' || id === './container-readiness' || id === '../incus/snapshot' || id === './intended-restarts') return {};
+    // The shared start sends the start and waits for its terminal operation (then repairs the default route).
+    if (id === '../incus/snapshot') return {async startContainer() {
+      assert.ok(held); events.push('PUT'); await Promise.resolve(); assert.ok(held); events.push('terminal');
+      if (options.startedMeanwhile) throw Error('Container app-x could not start: The instance is already running');
+      if (options.fail) throw Error('operation failed');
+    }};
+    if (id === './container-order' || id === './container-readiness' || id === './intended-restarts') return {};
     throw Error(id);
   }});
   return {api, events};
@@ -46,6 +54,15 @@ test('stale stopped observations cannot override current state, owner intent, ma
 });
 test('failed Incus operation propagates and releases admission without claiming a start', async () => {
   const f=fixture({fail:true}); await assert.rejects(f.api.startWatchdogContainer('app-searxng-redis'), /operation failed/); assert.equal(f.events.at(-1),'unlock');
+});
+test('a start refused because the container already runs (Incus autostart at boot) is no start and no failure', async () => {
+  const f = fixture({startedMeanwhile: true});
+  assert.equal(await f.api.startWatchdogContainer('app-searxng-redis'), false);
+  assert.deepEqual(f.events, ['lock','GET','PUT','terminal','GET','unlock']);
+  // Still Stopped after the refusal: the failure stands.
+  const g = fixture({fail: true});
+  await assert.rejects(g.api.startWatchdogContainer('app-searxng-redis'), /operation failed/);
+  assert.deepEqual(g.events, ['lock','GET','PUT','terminal','GET','unlock']);
 });
 
 test('actual URL update re-reads app intent under admission and never restarts a now-stopped app', async () => {

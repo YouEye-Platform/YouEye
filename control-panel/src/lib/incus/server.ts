@@ -9,6 +9,7 @@ import { Socket } from 'net';
 import { connect as tlsConnect, type TLSSocket } from 'tls';
 import { createReadStream, readFileSync } from 'fs';
 import { stat } from 'fs/promises';
+import { posix } from 'path';
 import { createIncusTransport } from './http-transport';
 import { stopConnectionDhcpClients } from './app-network-caddy-nic';
 
@@ -387,10 +388,17 @@ export async function incusRequest<T = unknown>(
 /** A local file streamed as an upload body, so large files are never held in memory. */
 type UploadSource = Buffer | { file: string; size: number };
 
+/** An upload Incus refused, with its status (404: the path, or a folder on it, does not exist). */
+class IncusUploadError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
 async function incusUploadRawFile(
   path: string,
   data: UploadSource,
-  options?: { timeout?: number; mode?: string; createDirs?: boolean }
+  options?: { timeout?: number; mode?: string; type?: 'directory' }
 ): Promise<void> {
   const socketPath = process.env.INCUS_SOCKET || '/var/lib/incus/unix.socket';
 
@@ -403,7 +411,7 @@ async function incusUploadRawFile(
         'Host: localhost',
         'Content-Type: application/octet-stream',
         ...(options?.mode ? [`X-Incus-mode: ${options.mode}`] : []),
-        ...(options?.createDirs ? ['X-Incus-create-dirs: true'] : []),
+        ...(options?.type ? [`X-Incus-type: ${options.type}`] : []),
         'X-Incus-write: overwrite',
         `Content-Length: ${Buffer.isBuffer(data) ? data.length : data.size}`,
         'Connection: close',
@@ -439,7 +447,7 @@ async function incusUploadRawFile(
         }
         const response = JSON.parse(body) as IncusResponse;
         if (response.type === 'error' || response.error) {
-          reject(new Error(response.error || `Incus upload failed with status ${response.status}`));
+          reject(new IncusUploadError(response.error || `Incus upload failed with status ${response.status}`, response.error_code));
           return;
         }
         resolve();
@@ -461,17 +469,42 @@ async function incusUploadRawFile(
   });
 }
 
+function instanceFilePath(instanceName: string, remotePath: string): string {
+  return `/1.0/instances/${encodeURIComponent(instanceName)}/files?path=${encodeURIComponent(remotePath)}`;
+}
+
+/**
+ * Upload into an instance. With `createDirs`, the folders on the way are made when they are missing: Incus has no
+ * header for that (`incus file push -p` makes them itself) and answers 404, and it makes one folder per request, so
+ * each one is made from the top down (an existing folder is left as it is) and the upload is tried again.
+ */
+async function uploadIntoInstance(
+  instanceName: string,
+  remotePath: string,
+  data: UploadSource,
+  options?: { timeout?: number; mode?: string; createDirs?: boolean },
+): Promise<void> {
+  const { createDirs, ...upload } = options ?? {};
+  try {
+    return await incusUploadRawFile(instanceFilePath(instanceName, remotePath), data, upload);
+  } catch (error) {
+    if (!createDirs || !(error instanceof IncusUploadError) || error.status !== 404) throw error;
+  }
+  let folder = '';
+  for (const part of posix.dirname(posix.normalize(remotePath)).split('/').filter(Boolean)) {
+    folder += `/${part}`;
+    await incusUploadRawFile(instanceFilePath(instanceName, folder), Buffer.alloc(0), { timeout: upload.timeout, type: 'directory' });
+  }
+  return incusUploadRawFile(instanceFilePath(instanceName, remotePath), data, upload);
+}
+
 export async function incusUploadFile(
   instanceName: string,
   remotePath: string,
   data: Buffer,
   options?: { timeout?: number; mode?: string; createDirs?: boolean }
 ): Promise<void> {
-  return incusUploadRawFile(
-    `/1.0/instances/${encodeURIComponent(instanceName)}/files?path=${encodeURIComponent(remotePath)}`,
-    data,
-    options,
-  );
+  return uploadIntoInstance(instanceName, remotePath, data, options);
 }
 
 /** Upload a local file into an instance, streaming it (memory use does not grow with its size). */
@@ -483,11 +516,7 @@ export async function incusUploadLocalFile(
 ): Promise<void> {
   const info = await stat(localPath);
   if (!info.isFile()) throw new Error('Upload source is not a regular file');
-  return incusUploadRawFile(
-    `/1.0/instances/${encodeURIComponent(instanceName)}/files?path=${encodeURIComponent(remotePath)}`,
-    { file: localPath, size: info.size },
-    options,
-  );
+  return uploadIntoInstance(instanceName, remotePath, { file: localPath, size: info.size }, options);
 }
 
 /** Write raw bytes directly into a custom filesystem volume. */
@@ -603,6 +632,9 @@ export async function execCommand(
     environment?: Record<string, string>;
     timeout?: number;
     workingDir?: string;
+    /** The uid and gid the command runs as (default 0, root), e.g. an image's `User`. */
+    user?: number;
+    group?: number;
   }
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   // Create the exec request with record-output for synchronous mode
@@ -613,6 +645,8 @@ export async function execCommand(
     interactive: false,
     'record-output': true,
     'cwd': options?.workingDir || '/',
+    ...(options?.user !== undefined ? { user: options.user } : {}),
+    ...(options?.group !== undefined ? { group: options.group } : {}),
   };
   
   interface ExecOperationMeta {
@@ -797,7 +831,7 @@ export async function imageExecPath(containerName: string, now: () => number = D
 export async function execInImagePath(
   containerName: string,
   command: string[],
-  options?: { environment?: Record<string, string>; timeout?: number; workingDir?: string }
+  options?: { environment?: Record<string, string>; timeout?: number; workingDir?: string; user?: number; group?: number }
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const environment = options?.environment?.PATH
     ? options.environment

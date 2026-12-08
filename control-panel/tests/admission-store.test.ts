@@ -53,7 +53,7 @@ test('actual store SQL preserves grants, enforces administration and restores im
         VALUES ('40000000-0000-4000-8000-000000000001','client-a','https://a.example.test/logout','legacy',now());`);
     await ensureIdentitySchema();
     const logout = { sessionId: '40000000-0000-4000-8000-000000000001', clientId: 'client-a',
-      uri: 'https://a.example.test/logout', token: 'fixture' };
+      uri: 'https://a.example.test/logout', token: 'fixture', userId: '10000000-0000-4000-8000-000000000001' };
     await enqueueLogoutDelivery(logout);
     for (const eventKey of ['admission:revision2', 'admission:revision3']) {
       await enqueueLogoutDelivery({ ...logout, eventKey });

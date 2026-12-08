@@ -1,5 +1,5 @@
 import { useId, useRef, useState, type CSSProperties } from "react";
-import { ArrowRight, Moon, Shuffle, Sun, X } from "lucide-react";
+import { Moon, Shuffle, Sun, X } from "lucide-react";
 import { Artwork } from "../components";
 import icons from "../lib/icons.json";
 import type { Design, Theme } from "../lib/design";
@@ -98,7 +98,11 @@ export function useIconRows(
         : at("colour") >= 0
           ? colourLabel(t, colours[at("colour")])
           : t("common.custom");
-  const pictureOnly: Design = { ...d, icon: { ...d.icon, transparent: true, finish: "plain", pattern: "none", match: true } };
+  // The picture on its own background, in a plain square (not the chosen shape: that is the Shape row's): a bare
+  // picture in its foreground colour vanished on a tile of the same lightness (a dark letter in dark mode).
+  const pictureOnly: Design = {
+    ...d, icon: { ...d.icon, transparent: false, shape: "square", finish: "plain", pattern: "none", match: true },
+  };
   const rows: RowSpec[] = parts.map((key) => ({
     key,
     text: {
@@ -473,7 +477,7 @@ export function IconPlaces({ d, theme }: { d: Design; theme: Theme }) {
   );
 }
 
-/** The Icon studio, on MyTitle's pattern: big preview, light/dark, three rows, Shuffle, the same keep tick. */
+/** The Icon studio, on the title step's pattern: big preview, light/dark, three rows, Shuffle, the same keep tick. */
 export default function IconStudio(
   props: CreativeProps & { onContinue?: () => void; locks?: IconLocks; onLocks?: (l: IconLocks) => void },
 ) {
@@ -491,7 +495,6 @@ export default function IconStudio(
     <div className="i-layout">
       <div className="t-builder w-builder i-builder" data-builder="icon-rows">
         <header className="t-heading">
-          <span className="w-kicker">{t("icon.kicker")}</span>
           <h2>{t("icon.heading")}</h2>
           <p className="i-intro">{t("icon.intro")}</p>
         </header>
@@ -520,7 +523,6 @@ export default function IconStudio(
           {props.onContinue && (
             <button type="button" className="t-next" onClick={props.onContinue}>
               {t("icon.next")}
-              <ArrowRight size={19} />
             </button>
           )}
         </footer>

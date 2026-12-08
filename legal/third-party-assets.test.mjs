@@ -163,6 +163,81 @@ for (const family of fonts.families) {
 }
 assert.equal(fontPaths.size, 322);
 
+// Every font file in the tree (tracked, or new and not ignored) lies under a
+// registry entry and matches the SHA-256 recorded for it: in the font
+// inventory, in the provenance.json beside it, or in the Title Studio's
+// provenance for its two font copies.
+const fontFile = /\.(?:woff2?|ttf|otf)$/i;
+const { stdout: treeListing } = await execFileAsync(
+  'git',
+  ['-C', root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--deduplicate'],
+  { env: gitEnvironment(), maxBuffer: 64 * 1024 * 1024 },
+);
+const treeFonts = [];
+for (const path of treeListing.split('\0')) {
+  if (!fontFile.test(path)) continue;
+  // A file removed from the working tree but still in the index is not shipped.
+  if (await stat(resolve(root, path)).then(() => true, () => false)) treeFonts.push(path);
+}
+const assetPaths = registry.assets.flatMap((asset) => asset.paths);
+const underEntry = (path) => assetPaths.some((assetPath) => path === assetPath || path.startsWith(`${assetPath.replace(/\/$/, '')}/`));
+const provenanceFiles = new Map();
+async function provenanceBeside(directory) {
+  if (!provenanceFiles.has(directory)) {
+    const text = await readFile(resolve(root, directory, 'provenance.json'), 'utf8').catch(() => null);
+    provenanceFiles.set(directory, text === null ? null : JSON.parse(text));
+  }
+  return provenanceFiles.get(directory);
+}
+const titleStudio = JSON.parse(await readFile(resolve(root, 'legal/mytitle/provenance.json'), 'utf8'));
+const titleStudioFonts = new Map(titleStudio.assets.filter((asset) => fontFile.test(asset.path)).map((asset) => [asset.path, asset]));
+const inventoryFonts = new Map(fonts.families.flatMap((family) => family.bundled_files).map((bundled) => [bundled.path, bundled]));
+const unregistered = [];
+for (const path of treeFonts) {
+  if (!underEntry(path)) {
+    unregistered.push(path);
+    continue;
+  }
+  const directory = posix.dirname(path);
+  const name = posix.basename(path);
+  const provenance = await provenanceBeside(directory);
+  const record = inventoryFonts.get(path)
+    ?? provenance?.files?.find((file) => file.file === name)
+    ?? (/^(?:control-panel|ui)\/public\/mytitle\/fonts$/.test(directory) ? titleStudioFonts.get(`public/fonts/${name}`) : undefined);
+  assert.ok(record, `font file has no recorded SHA-256 (font inventory or a provenance.json beside it): ${path}`);
+  const bytes = await readFile(resolve(root, path));
+  assert.equal(bytes.length, record.bytes, `font byte size changed: ${path}`);
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), record.sha256, `font digest changed: ${path}`);
+}
+assert.deepEqual(unregistered, [], 'font files outside every entry of legal/third-party-assets.json');
+// Each provenance.json beside a font copy (a files list; the Title Studio's has its own form) lists exactly what is there, with its upstream source and licence.
+const provenanceDirectories = new Set();
+for (const asset of registry.assets) {
+  for (const assetPath of asset.paths) {
+    if (Array.isArray((await provenanceBeside(assetPath))?.files)) provenanceDirectories.add(assetPath);
+  }
+}
+for (const path of treeFonts) if (Array.isArray((await provenanceBeside(posix.dirname(path)))?.files)) provenanceDirectories.add(posix.dirname(path));
+for (const directory of provenanceDirectories) {
+  const provenance = await provenanceBeside(directory);
+  assert.ok(underEntry(directory), `provenance.json outside every registry entry: ${directory}`);
+  assert.match(provenance.source, /^https:\/\/github\.com\/[^/]+\/[^/]+$/, `provenance source: ${directory}`);
+  assert.match(provenance.commit, /^[0-9a-f]{40}$/, `provenance commit: ${directory}`);
+  assert.equal(provenance.licence, 'OFL-1.1', `provenance licence: ${directory}`);
+  const listed = provenance.files.map((file) => file.file).sort();
+  const present = (await readdir(resolve(root, directory))).filter((name) => name !== 'provenance.json' && name !== 'README.md').sort();
+  assert.deepEqual(present, listed, `provenance.json does not list exactly the files beside it: ${directory}`);
+  for (const file of provenance.files) {
+    assert.ok(file.upstream.startsWith(`https://raw.githubusercontent.com/${provenance.source.slice('https://github.com/'.length)}/${provenance.commit}/`), `provenance upstream is not pinned to its commit: ${directory}/${file.file}`);
+    const bytes = await readFile(resolve(root, directory, file.file));
+    assert.equal(bytes.length, file.bytes, `byte size changed: ${directory}/${file.file}`);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), file.sha256, `digest changed: ${directory}/${file.file}`);
+  }
+}
+for (const directory of ['ui/public/fonts/plex', 'installer/internal/installer/web/fonts', 'control-panel/public/settings/fonts/plex']) {
+  assert.ok(provenanceDirectories.has(directory), `IBM Plex copy without provenance.json: ${directory}`);
+}
+
 const noto = JSON.parse(await readFile(resolve(root, 'legal/noto-avatar-inventory.json'), 'utf8'));
 assert.equal(noto.schema, 'youeye.noto-avatar-inventory.v1');
 assert.equal(noto.upstream_repository, 'https://github.com/googlefonts/noto-emoji');

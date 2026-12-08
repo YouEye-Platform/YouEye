@@ -208,7 +208,9 @@ test('DNS-name dial repair is atomic, preserves unrelated routes and security or
   const routes = fixture.read().apps!.http!.servers!.srv0.routes!;
   assert.equal(routes[0]['@id'], 'security-header-strip');
   assert.equal(routes[1]['@id'], 'api-ping-route');
-  assert.deepEqual(routes.find((route) => route['@id'] === 'existing-app'), existing);
+  // Unchanged but for the stream close delay every write gives a proxy (`applyProxyStreamCloseDelay`).
+  assert.deepEqual(routes.find((route) => route['@id'] === 'existing-app'),
+    { ...existing, handle: [{ ...existing.handle[0], stream_close_delay: '10m' }] });
   assert.ok(routes.findIndex((route) => route['@id'] === 'existing-app') < routes.findIndex((route) => route['@id'] === 'owner-ordered-app'));
   const settings = routes.find((route) => route['@id'] === 'control-settings-route')!;
   assert.deepEqual(settings.match, [{ host: ['example.test'], path: ['/settings', '/settings/*', '/onboarding'] }]);
@@ -221,9 +223,13 @@ test('DNS-name dial repair is atomic, preserves unrelated routes and security or
   assert.deepEqual(assets.match, [{ host: ['example.test'], path: ['/api/pointer-ui/*'] }]);
   // Every route to the Control Panel's container rides out its restarts; app and Pointer routes do not.
   const retry = { try_duration: '10s', try_interval: '250ms' };
-  assert.deepEqual(assets.handle, [{ handler: 'reverse_proxy', upstreams: [{ dial: '10.45.18.16:3000' }], load_balancing: retry }]);
-  assert.deepEqual(routes[1].handle, [{ handler: 'reverse_proxy', upstreams: [{ dial: '10.45.18.16:3000' }], load_balancing: retry }],
+  // And every proxy keeps its streams through a reload, as every other write gives it (no write at the next start).
+  const streams = { stream_close_delay: '10m' };
+  assert.deepEqual(assets.handle, [{ handler: 'reverse_proxy', upstreams: [{ dial: '10.45.18.16:3000' }], load_balancing: retry, ...streams }]);
+  assert.deepEqual(routes[1].handle, [{ handler: 'reverse_proxy', upstreams: [{ dial: '10.45.18.16:3000' }], load_balancing: retry, ...streams }],
     'the named ping route gets the address and the retry');
+  assert.equal(JSON.stringify(routes).match(/"handler":"reverse_proxy"/g)?.length,
+    JSON.stringify(routes).match(/"stream_close_delay":"10m"/g)?.length, 'on every proxy');
   assert.equal(JSON.stringify(routes.find((route) => route['@id'] === 'named-pointer')).includes('load_balancing'), false);
   const pointer = routes.find((route) => route['@id'] === 'pointer-inference-route')!;
   assert.deepEqual(pointer.match![0].path, ['/v1', '/v1/*', '/v1beta', '/v1beta/*']);
@@ -341,23 +347,85 @@ test('startup waits for readiness, retries recovery, and coalesces duplicate cal
     ready: async () => { calls.push('ready'); if (++probes === 1) throw new Error('ECONNREFUSED'); },
     bootstrap: async () => { calls.push('bootstrap'); },
     apps: async () => { calls.push('apps'); return { unresolved: [] }; },
+    autostartOrder: async () => { calls.push('autostart-order'); },
     routes: async () => { calls.push('routes'); },
+    watchdog: async () => { calls.push('watchdog'); },
   };
   const first = runStartupReconciliation(dependencies, { attempts: 2, retryMs: 1 });
   const second = runStartupReconciliation(dependencies, { attempts: 2, retryMs: 1 });
   assert.equal(first, second);
   await first;
-  assert.deepEqual(calls, ['ready', 'ready', 'bootstrap', 'apps', 'routes']);
+  // The start priorities after the apps, and the watchdog's first pass right after the whole reconciliation.
+  assert.deepEqual(calls, ['ready', 'ready', 'bootstrap', 'apps', 'autostart-order', 'routes', 'watchdog']);
+});
+
+test('startup: start priorities and the first watchdog pass fail nothing', async () => {
+  const calls: string[] = [];
+  await runStartupReconciliation({
+    ready: async () => {}, bootstrap: async () => {},
+    apps: async () => ({ unresolved: [] }),
+    autostartOrder: async () => { calls.push('autostart-order'); throw new Error('Incus refused'); },
+    routes: async () => { calls.push('routes'); },
+    watchdog: async () => { calls.push('watchdog'); throw new Error('Incus busy'); },
+  }, { attempts: 2, retryMs: 1 });
+  assert.deepEqual(calls, ['autostart-order', 'routes', 'watchdog']);
+});
+
+test('startup: the reconciliation (and a repair from System Health) does not wait for the first watchdog pass', async () => {
+  let finish: () => void = () => {};
+  let passDone = false;
+  await runStartupReconciliation({
+    ready: async () => {}, bootstrap: async () => {},
+    apps: async () => ({ unresolved: [] }), autostartOrder: async () => {}, routes: async () => {},
+    // The pass waits for Incus's autostart first: that can take minutes on a box with many apps.
+    watchdog: () => new Promise<void>((resolve) => { finish = () => { passDone = true; resolve(); }; }),
+  }, { attempts: 1, retryMs: 1 });
+  assert.equal(passDone, false);
+  finish();
+});
+
+test('apps busy at startup get the app pass again until none is busy, and only for a bounded time', async () => {
+  const answers = [['paperless-ngx'], ['paperless-ngx'], []];
+  let passes = 0;
+  await runStartupReconciliation({
+    ready: async () => {}, bootstrap: async () => {}, routes: async () => {},
+    apps: async () => ({ unresolved: [], skipped: answers[Math.min(passes++, answers.length - 1)] }),
+  }, { attempts: 1, retryMs: 1, busyRetryMs: 5, busyForMs: 1_000 });
+  assert.equal(passes, 1, 'the start-up itself does not wait for busy apps');
+  for (let waited = 0; passes < 3 && waited < 100; waited++) await new Promise((resolve) => setTimeout(resolve, 5));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(passes, 3, 'again after each busy answer, then no more');
+
+  let stuck = 0;
+  await runStartupReconciliation({
+    ready: async () => {}, bootstrap: async () => {}, routes: async () => {},
+    apps: async () => { stuck++; return { unresolved: [], skipped: ['busy-app'] }; },
+  }, { attempts: 1, retryMs: 1, busyRetryMs: 5, busyForMs: 22 });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.ok(stuck >= 2 && stuck <= 5, `bounded by busyForMs (${stuck} passes)`);
+
+  let quiet = 0;
+  await runStartupReconciliation({
+    ready: async () => {}, bootstrap: async () => {}, routes: async () => {},
+    apps: async () => { quiet++; return { unresolved: [] }; },
+  }, { attempts: 1, retryMs: 1, busyRetryMs: 5, busyForMs: 1_000 });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(quiet, 1, 'no busy app, no second pass');
 });
 
 test('startup exhaustion is actionable and app failure does not prevent route repair', async () => {
   let routeRepairs = 0;
+  let watchdogPasses = 0;
   await assert.rejects(runStartupReconciliation({
     ready: async () => {}, bootstrap: async () => {},
     apps: async () => { throw new Error('app divergence'); },
+    autostartOrder: async () => {},
     routes: async () => { routeRepairs++; },
+    watchdog: async () => { watchdogPasses++; },
   }, { attempts: 2, retryMs: 1 }), /System Health repair/);
   assert.equal(routeRepairs, 2);
+  // The watchdog still looks at the app containers at once (it starts what should run), after the last attempt.
+  assert.equal(watchdogPasses, 1);
 });
 
 test('returned app divergences remain failures even when routes are repaired', async () => {
@@ -365,7 +433,9 @@ test('returned app divergences remain failures even when routes are repaired', a
   await assert.rejects(runStartupReconciliation({
     ready: async () => {}, bootstrap: async () => {},
     apps: async () => ({ unresolved: ['retained-owner-app-divergence'] }),
+    autostartOrder: async () => {},
     routes: async () => { attempts++; },
+    watchdog: async () => {},
   }, { attempts: 2, retryMs: 1 }), /System Health repair/);
   assert.equal(attempts, 2);
 });

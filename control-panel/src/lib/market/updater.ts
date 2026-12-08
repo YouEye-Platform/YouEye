@@ -37,13 +37,16 @@ import {
   getInstalledApp,
   recordCatalogAppUpdate,
 } from './installed-apps';
-import { getContainerName } from './engine-helpers';
+import { getContainerName, healthCheckMeta } from './engine-helpers';
+import { jobContainerName, jobsFor, jobVolumes, runAppJob, startAroundJobs, AppJobError } from './app-jobs';
+import { routeRecords, updateAppRoutes } from './app-routes';
+import { assertContainerNamesAvailable } from './instance-ownership';
 import { applyContainerDevices, updatedAppDevices } from './app-devices';
 import { appliedGpu, appUsesGpu, containerImage, readHostGpus } from './gpu';
 import { setupFor } from './setup-runner';
 import { applyAppPorts, updatedAppPorts } from './app-ports';
 import { assertYouEyeRequirement, buildCanonicalContext, generateAppToken } from './platform-env';
-import { withAppNetworkOperationLock } from '../incus/app-network';
+import { withAppNetworkOperationLock, writeAppShortNames } from '../incus/app-network';
 import { readAppSecret } from '../infrastructure/secrets';
 import {
   createMissingSecret, credentialRecords, generatedSecretStep, InstalledSecretMissingError, lostInstalledSecrets, missingSecrets,
@@ -65,11 +68,13 @@ import { isMarketSourceConsentError, MarketSourceConsentError, OFFICIAL_MARKET_S
 import { stageMarketNativeArtifacts, type StagedMarketNativeArtifact } from './native-artifact';
 import { sameBuild } from './update-routing';
 import { adoptNativeMarketManifest, nativeManifestChanged, olderMarketVersion } from './update-release-metadata';
+import { applyBackchannelLogoutChange, backchannelLogoutChange, SSO_BACKCHANNEL_STEP } from './update-sso';
 import { isLifecycleBusy } from '@/lib/http/lifecycle-busy';
 import type {
   AppManifest,
   InstallEventCallback,
   InstallEvent,
+  JobSpec,
 } from './types';
 
 // ─── Types ────────────────────────────────────────────────
@@ -502,6 +507,9 @@ async function updateMarketAppLocked(
   totalSteps += ociContainers.length * 3;
   // Health checks for OCI containers that have them
   totalSteps += ociContainers.filter((c) => c.healthCheck).length;
+  // The jobs that run at an update (manifest `jobs:`), after the other containers are healthy and before main starts
+  const updateJobs = jobsFor(manifest, 'update');
+  totalSteps += updateJobs.length;
 
   totalSteps += 3; // sync UI manifest + save metadata + cleanup
 
@@ -571,6 +579,14 @@ async function updateMarketAppLocked(
         && databaseMove?.spec !== spec.name) continue;
       frozenOCI.set(spec.name, await freezeUpdateOCIImage(containerImage(spec, devices.gpuPlacement)));
     }
+    // The jobs' images too, downloaded with the others below; their names are held like the app's containers'.
+    const frozenJobs = new Map<string, Awaited<ReturnType<typeof freezeUpdateOCIImage>>>();
+    for (const job of updateJobs) frozenJobs.set(job.name, await freezeUpdateOCIImage(job.image));
+    if (manifest.jobs?.length) {
+      const { listInstalledApps, listRetainedApps } = await import('./metadata');
+      assertContainerNamesAvailable(appId, manifest.jobs.map((job) => jobContainerName(appId, job.name)),
+        [...await listInstalledApps(), ...await listRetainedApps()]);
+    }
     // Each new image's configuration, read before anything changes: its environment replaces the old image's after
     // the rebuild (Incus keeps it), its VOLUMEs decide the tmpfs devices.
     const { imageConfigFor } = await import('@/lib/incus/oci-image-volumes');
@@ -581,7 +597,7 @@ async function updateMarketAppLocked(
     const localImages = new Map<string, LocalImage>();
     // image → the containers (by their manifest names) that take it
     const downloads = new Map<string, string[]>();
-    for (const [specName, artifact] of frozenOCI) {
+    for (const [specName, artifact] of [...frozenOCI, ...[...frozenJobs].map(([job, artifact]) => [`job ${job}`, artifact] as const)]) {
       if (downloads.has(artifact.image)) { downloads.get(artifact.image)!.push(specName); continue; }
       if (localImages.has(artifact.image)) continue;
       const found = await findLocalImage(artifact.image);
@@ -596,7 +612,11 @@ async function updateMarketAppLocked(
     totalSteps += downloads.size;
     for (const [image, specs] of downloads) {
       step++;
-      const what = `the new version of ${appName}${containerSpecs.length > 1 ? ` (${specs.join(', ')})` : ''}`;
+      // A job's image (`job <name>`) is named as the job's; one also a container's goes with the container.
+      const containersOf = specs.filter((spec) => !spec.startsWith('job '));
+      const what = containersOf.length
+        ? `the new version of ${appName}${containerSpecs.length > 1 ? ` (${containersOf.join(', ')})` : ''}`
+        : `the ${specs.length > 1 ? 'jobs' : 'job'} ${specs.map((spec) => spec.slice(4)).join(', ')} of ${appName}`;
       emitShown(onEvent, step, totalSteps, 'running', `Downloading ${what}...`);
       let shownProgress: string | null = null;
       try {
@@ -636,7 +656,7 @@ async function updateMarketAppLocked(
         artifactSHA256: preflight.sourceArtifacts },
       target: { manifestSHA256: updateDigest(JSON.stringify(manifest)),
         artifactSHA256: [...stagedNativeArtifacts.byContainerName.values()].map(a => a.artifactSHA256)
-          .concat([...frozenOCI.values()].map(a => a.sha256)) },
+          .concat([...frozenOCI.values(), ...frozenJobs.values()].map(a => a.sha256)) },
     }, preflight.provider, async transaction => {
     // All checkpoints are verified with every writer stopped before any
     // automatic first-start migration. Ordinary ingress remains fenced.
@@ -736,13 +756,75 @@ async function updateMarketAppLocked(
       }
       emitShown(onEvent, step, totalSteps, 'success', `Moved the database from PostgreSQL ${majors.from} to PostgreSQL ${majors.to}`);
     }
+    // The release's back-channel logout endpoint (`sso.backchannel_logout`), added, changed or dropped: the app's
+    // YouEye ID client follows it, so signing out of YouEye ID reaches the app. A rollback writes the old URI back.
+    const backchannelChange = backchannelLogoutChange(preflight.ssoBackchannel, manifest, installMeta);
+    if (backchannelChange) {
+      await transaction.mutate(SSO_BACKCHANNEL_STEP, () => applyBackchannelLogoutChange(backchannelChange));
+      emit(onEvent, step, totalSteps, 'success', backchannelChange.next
+        ? `Signing out of YouEye ID now also signs you out of ${manifest.metadata.name}`
+        : `Signing out of YouEye ID no longer signs you out of ${manifest.metadata.name}`);
+    }
+    // The release's short names (sidecar names and aliases) are on the app's bridge before its containers start; after
+    // the update (or its rollback) they follow the record again.
+    await transaction.mutate('write-short-names', () => writeAppShortNames(appId, containerSpecs.map((spec, index) => ({
+      name: spec.name, containerName: containerNames[index], aliases: spec.aliases }))));
     await transaction.mutate('apply-generated-configuration', () => preflight.provider.applyConfiguration(transaction.record(), manifest, ctx, imageEnvironments));
     // Start order: the app's database and caches are ready before its workers and the app itself start.
-    for (const name of preflight.provider.startOrder(transaction.record())) {
+    const startRuntime = async (name: string) => {
       const i = containerNames.indexOf(name);
       if (i < 0) throw new Error(`Installed container ${name} is not in the target manifest`);
       await transaction.mutate(`first-start-${i}`, () => preflight.provider.startRuntime(transaction.record(), name, manifest));
+    };
+    const healthChecked = new Set<string>();
+    const waitHealthy = async (name: string) => {
+      const i = containerNames.indexOf(name);
+      const spec = containerSpecs[i];
+      if (!spec?.healthCheck || healthChecked.has(name)) return;
+      healthChecked.add(name);
+      step++;
+      emit(onEvent, step, totalSteps, 'running', `Waiting for ${name} to be healthy...`);
+      const healthy = await waitForHealthCheck(name, spec.healthCheck, spec.port);
+      emit(onEvent, step, totalSteps, healthy ? 'success' : 'error',
+        healthy ? `${name} is healthy` : `${name} health check timed out`);
+      if (!healthy) throw new Error(`Health check failed for ${name}`);
+    };
+    // The jobs run on the new release's data once every other container is up and healthy, before main starts. A job
+    // that fails rolls the update back: the restore points undo what it wrote.
+    const main = containerNames[Math.max(0, containerSpecs.findIndex((spec) => spec.primary))];
+    let runJob = async (_job: JobSpec) => {};
+    if (updateJobs.length) {
+      const installationId = installMeta.installationId;
+      if (!installationId) throw new Error(`${appId} has no installation id: its jobs cannot run`);
+      const owner = { appId, installationId };
+      const mainVolumes = (installMeta.storageVolumes ?? []).filter((volume) => volume.containerName === main);
+      const { platformVariables, withPlatformVariables } = await import('./platform-env');
+      const { resolveEnvironment, resolveVariables } = await import('./variables');
+      const platform = await platformVariables();
+      // A job is an OCI container: no DHCPv6 wait at its start where the box allows it (incus/nic-ipv6.ts).
+      const nic = installMeta.usePerAppBridge === true
+        ? await Promise.all([import('@/lib/incus/app-network'), import('@/lib/incus/nic-ipv6')]).then(async ([network, ipv6]) =>
+          ipv6.devicesWithNicIpv6(await network.buildAppNIC(appId), undefined, await ipv6.nicIpv6Gate({ refresh: true }), true))
+        : {};
+      runJob = async (job) => {
+        step++;
+        emit(onEvent, step, totalSteps, 'running', `Running the job ${job.name}...`);
+        const artifact = frozenJobs.get(job.name)!;
+        const result = await transaction.mutate(`job-${job.name}`, () => runAppJob({
+          owner, job, image: artifact.image, imageFingerprint: localImage(artifact.image).fingerprint,
+          command: job.command?.map((word) => resolveVariables(word, ctx)),
+          environment: withPlatformVariables(resolveEnvironment(job.environment, ctx), platform, Object.keys(job.environment)),
+          volumes: jobVolumes(job, mainVolumes), nic,
+        })).catch((error: unknown) => {
+          emit(onEvent, step, totalSteps, 'error', `The job ${job.name} failed`,
+            error instanceof AppJobError && error.output ? `${error.message}\n${error.output}` : error instanceof Error ? error.message : String(error));
+          throw error;
+        });
+        emit(onEvent, step, totalSteps, 'success', `The job ${job.name} finished`, result.output || undefined);
+      };
     }
+    await startAroundJobs({ order: preflight.provider.startOrder(transaction.record()), main, jobs: updateJobs,
+      start: startRuntime, waitHealthy, runJob });
     // Connections to other apps survive the rebuild (Incus keeps devices): re-point their ACLs and prove each NIC is
     // still in place before the app is reopened.
     await transaction.mutate('verify-connections', () => verifyConnections(appId, containerNames));
@@ -750,7 +832,7 @@ async function updateMarketAppLocked(
       const spec = containerSpecs[i];
       const name = containerNames[i];
       // Check health only after every runtime has the target code/configuration.
-      if (spec.healthCheck) {
+      if (spec.healthCheck && !healthChecked.has(name)) {
           step++;
           emit(onEvent, step, totalSteps, 'running', `Waiting for ${name} to be healthy...`);
 
@@ -761,6 +843,14 @@ async function updateMarketAppLocked(
           if (!healthy) throw new Error(`Health check failed for ${name}`);
       }
     }
+
+    // The release's other web addresses (`routes:`, app-routes.ts): a dropped one goes, a new one is written behind
+    // the app's maintenance fence. One whose address another app holds is skipped and raised as a health issue.
+    const appRoutes = await updateAppRoutes(transaction, {
+      appId, before: installMeta.routes, after: routeRecords(manifest, appId), subdomain: installMeta.subdomain,
+      domain: installMeta.domain, usePerAppBridge: installMeta.usePerAppBridge === true, appName: manifest.metadata.name,
+      fence: () => preflight.provider.fenceIngress(transaction.record()),
+    });
 
     transaction.verifying();
     // ── Step N-2: Sync manifest cache to UI ──────────────
@@ -823,21 +913,25 @@ async function updateMarketAppLocked(
     // The host ports the app keeps (absent when none is open).
     if (ports.length) installMeta.ports = ports;
     else delete installMeta.ports;
+    // The other web addresses the app now has (a skipped one is not the app's: nothing removes it with the app).
+    if (appRoutes.length) installMeta.routes = appRoutes;
+    else delete installMeta.routes;
+    // The new release's job containers (held against other apps' names).
+    if (manifest.jobs?.length) {
+      installMeta.jobContainers = manifest.jobs.map((job) => jobContainerName(appId, job.name));
+      installMeta.jobImages = [...new Set(manifest.jobs.map((job) => job.image))];
+    } else {
+      delete installMeta.jobContainers;
+      delete installMeta.jobImages;
+    }
     installMeta.containers = installMeta.containers.map((container) => {
       const spec = containerSpecs.find((candidate) => candidate.name === container.name);
       if (!spec) return container;
-      return {
-        ...container,
-        healthCheck: spec.healthCheck ? {
-          type: spec.healthCheck.type,
-          path: 'path' in spec.healthCheck ? spec.healthCheck.path : undefined,
-      ...(spec.healthCheck.type === 'tcp' ? { port: spec.healthCheck.port } : {}),
-          timeout: spec.healthCheck.timeout,
-          retries: spec.healthCheck.retries,
-          startPeriod: spec.healthCheck.startPeriod,
-          autoRestart: spec.healthCheck.autoRestart,
-        } : undefined,
-      };
+      const next = { ...container, healthCheck: healthCheckMeta(spec.healthCheck) };
+      // The new release's short names (app-network.ts `appShortNameLines`): an alias it drops goes.
+      if (spec.aliases?.length) next.aliases = [...spec.aliases];
+      else delete next.aliases;
+      return next;
     });
     await transaction.mutate('publish-install-metadata', () => saveInstallMetadata(installMeta));
     // Provenance: the market version installed now (a native app's channel release tag and repository are cleared).
@@ -864,6 +958,7 @@ async function updateMarketAppLocked(
     // setup file runs after every update. A failure leaves the update in place, is reported, and leaves the setup
     // pending in the record: the GPU watch runs the file again within five minutes.
     if (!result.success) await restoreDroppedGpuSetup();
+    await writeAppShortNames(appId).catch((error) => logOperationFailure(`The short names of ${appId} after its update`, error));
     if (result.success && setupFor(manifest, 'gpu') && originalInstallMeta.desiredState === 'stopped') {
       // A stopped app stays stopped after its update: its setup file (which talks to the running app) is left
       // pending, and the GPU watch runs it once the app runs again.
@@ -888,9 +983,24 @@ async function updateMarketAppLocked(
       await refreshSuggestionsForUpdatedApp(manifest)
         .catch((error) => logOperationFailure(`Refreshing the connection suggestions of ${appId}`, error));
     }
+    // A release that adds or drops `provides: - type: page` gets or loses its route's frame headers (written only then).
+    if (result.success && !manifest.noWebAddress && installMeta.subdomain && installMeta.domain) {
+      const { setRoutePageFrame } = await import('@/lib/caddy/client');
+      const page = manifest.provides?.some((provided) => provided.type === 'page');
+      await setRoutePageFrame(`${installMeta.subdomain}.${installMeta.domain}`, page ? installMeta.domain : null)
+        .catch((error) => logOperationFailure(`Setting the frame headers of ${appId}'s page`, error));
+    }
+    // Links follow the release too: new ones are made, dropped ones go, and the app's links run their file again.
+    if (result.success) {
+      void import('@/lib/bridges/link-manager')
+        .then(({ requestLinkReconcile }) => requestLinkReconcile(appId))
+        .catch((error) => console.warn(`[links] Links could not be brought up to date: ${error instanceof Error ? error.message : String(error)}`));
+    }
     // The Market listing of an Added app now shows what is installed (the copy the owner agreed to).
     if (directUpdate && result.success) {
-      await saveDirectMarketApp({ manifestUrl: directUpdate.entry.manifestUrl, manifest })
+      await saveDirectMarketApp({
+        manifestUrl: directUpdate.entry.manifestUrl, manifest, homeNetworkAddress: directUpdate.entry.homeNetworkAddress === true,
+      })
         .catch((error) => logOperationFailure(`Recording the updated Added app ${appId}`, error));
     }
     return { ...result, operationId: attemptedOperation };
@@ -903,6 +1013,9 @@ async function updateMarketAppLocked(
     // Not committed and its rollback not verified: recovery failed. The app is in maintenance, whatever failed first.
     const recoveryFailed = !!record && !committed && !record.rollbackVerifiedAt;
     if (!committed && !recoveryFailed) await restoreDroppedGpuSetup();
+    if (attemptedOperation) {
+      await writeAppShortNames(appId).catch((failure) => logOperationFailure(`The short names of ${appId} after its update`, failure));
+    }
     // Installed, but a step after the commit failed before the `gpu` setup file ran: it is left pending, and the GPU
     // watch runs it once the app runs.
     if (committed && setupFor(manifest, 'gpu')) {

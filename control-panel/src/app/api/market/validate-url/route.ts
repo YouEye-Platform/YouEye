@@ -2,14 +2,16 @@
  * Manifest URL Validation Endpoint
  *
  * POST /api/market/validate-url
- * Body: { manifestUrl: string }
+ * Body: { manifestUrl: string, addToMarket?, allowSetup?, homeNetworkAddress? }
  *
  * Fetches a YAML manifest from a URL, validates it against the schema,
  * and returns the parsed manifest or validation errors.
  *
  * Security:
  *   - HTTPS only (no http://, file://, etc.)
- *   - SSRF prevention: blocks RFC1918 private IPs
+ *   - SSRF prevention: public addresses only (url-app.ts). `homeNetworkAddress: true` (the owner typed the address
+ *     and says it is on their home network; needs the CSRF token or the CLI token) also allows a private home or VPN
+ *     address, never one of the box's own networks; an app added so remembers it for its updates
  *   - Max response size: 1MB
  *   - Timeout: 5 seconds
  *   - Safe YAML parsing (no executable content)
@@ -19,8 +21,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import type { AppManifest, MarketApp } from '@/lib/market/types';
 import { fetchUrlApp, resolveAppManifestUrl, UrlAppError, validateAppUrl } from '@/lib/market/url-app';
 import { requireAdmin } from '@/lib/auth/rbac';
+import { verifyCSRFToken } from '@/lib/auth/session';
 import { saveDirectMarketApp } from '@/lib/market/direct-apps';
 import { inputPrompt } from '@/lib/market/app-format/inputs';
+import { signsOutWithAccount } from '@/lib/market/signs-out';
 
 export const dynamic = 'force-dynamic';
 
@@ -39,6 +43,7 @@ function manifestToPreview(manifest: AppManifest): MarketApp {
     version: manifest.version,
     defaultSubdomain: manifest.metadata.defaultSubdomain,
     supportsSSO: !!manifest.sso,
+    signsOutWithAccount: signsOutWithAccount(manifest),
     // The values the owner types at install (`inputs:`), for the dialog.
     ...(manifest.inputs?.length ? { inputs: manifest.inputs.map(inputPrompt) } : {}),
     website: manifest.metadata.website,
@@ -57,7 +62,7 @@ export async function POST(request: NextRequest) {
   const auth = await requireAdmin();
   if (auth.error) return auth.error;
 
-  let body: { manifestUrl?: string; addToMarket?: boolean; allowSetup?: boolean };
+  let body: { manifestUrl?: string; addToMarket?: boolean; allowSetup?: boolean; homeNetworkAddress?: unknown };
   try {
     body = await request.json();
   } catch {
@@ -75,11 +80,20 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  if (body.homeNetworkAddress !== undefined && typeof body.homeNetworkAddress !== 'boolean') {
+    return NextResponse.json({ valid: false, errors: ['homeNetworkAddress must be true or false'] }, { status: 400 });
+  }
+  const scope = { homeNetwork: body.homeNetworkAddress === true };
+  // An address on the home network is read only for the owner's own request: the dialog's (with its CSRF token) or the CLI's.
+  if (scope.homeNetwork && !await verifyCSRFToken(request.headers.get('X-CSRF-Token') || '')) {
+    return NextResponse.json({ valid: false, errors: ['Invalid CSRF token'] }, { status: 403 });
+  }
+
   // A repository address stands for its youeye-app.yaml (resolveAppManifestUrl).
-  const resolvedUrl = resolveAppManifestUrl(manifestUrl);
+  const resolvedUrl = resolveAppManifestUrl(manifestUrl, scope);
 
   // Step 1: Validate URL safety
-  const urlError = validateAppUrl(resolvedUrl);
+  const urlError = validateAppUrl(resolvedUrl, scope);
   if (urlError) {
     return NextResponse.json(
       { valid: false, errors: [urlError] },
@@ -90,7 +104,7 @@ export async function POST(request: NextRequest) {
   // Step 2: Fetch and parse the app (manifest + setup files) with the one app-format parser
   let manifest: AppManifest;
   try {
-    manifest = await fetchUrlApp(resolvedUrl);
+    manifest = await fetchUrlApp(resolvedUrl, undefined, scope);
   } catch (error) {
     const errors = error instanceof UrlAppError
       ? (error.details.length ? error.details : [error.message])
@@ -112,11 +126,11 @@ export async function POST(request: NextRequest) {
   // Step 4: Return validated manifest preview
   const preview = manifestToPreview(manifest);
   const directEntry = body.addToMarket
-    ? await saveDirectMarketApp({ manifestUrl: resolvedUrl, manifest })
+    ? await saveDirectMarketApp({ manifestUrl: resolvedUrl, manifest, homeNetworkAddress: scope.homeNetwork })
     : null;
 
   // Log the URL install attempt for audit
-  console.log(`[Market] Manifest validated from URL: ${resolvedUrl} — app: ${manifest.metadata.id} v${manifest.version || 'unknown'}`);
+  console.log(`[Market] Manifest validated from URL${scope.homeNetwork ? ' on the home network' : ''}: ${resolvedUrl} — app: ${manifest.metadata.id} v${manifest.version || 'unknown'}`);
 
   return NextResponse.json({
     valid: true,

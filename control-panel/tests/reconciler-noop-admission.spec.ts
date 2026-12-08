@@ -3,25 +3,33 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
+import * as appRoutes from '../src/lib/market/app-routes';
 
 function fixture() {
   const metadata = Array.from({ length: 17 }, (_, i) => ({ appId: `example${i}`, lifecycleState: 'active', subdomain: `example${i}`, domain: 'fixture.test', containers: [{ name: 'main', containerName: `app-example${i}`, type: 'oci' }] }));
   const registrations = new Map(metadata.map(m => [m.appId, { unchanged: true }]));
   const operations = new Map<string, unknown>();
   const admitted: string[] = []; const writes: string[] = []; const visible: string[] = []; const resolved: string[] = [];
-  const damaged: string[] = []; let locked = false; let denied = false; let audited = true; let drift = false;
+  const damaged: string[] = []; const networkSkipped: string[] = []; let locked = false; let denied = false; let audited = true; let drift = false;
   class AdmissionError extends Error {}
   class UIProjectionDriftError extends Error {}
   const warnings: string[] = []; let auditFailure: Error | null = null; const corrupt = new Set<string>();
+  /** Installs a Control Panel restart cut whose own cleanup is still to run (install-tracker.ts). */
+  const interrupted = new Set<string>();
   const mocks: Record<string, any> = {
     'fs/promises': { readFile: async () => 'fixture-token' },
-    './installed-apps': { getAllInstalledApps: async () => metadata.map(m => ({ appId: m.appId })), upsertInstalledApp: async () => { assert.ok(locked); writes.push('install'); } },
+    // The app's web addresses (its own and its other ones) are the real module's.
+    './app-routes': appRoutes,
+    './installed-apps': { getAllInstalledApps: async () => metadata.filter(m => m.lifecycleState !== 'installing').map(m => ({ appId: m.appId })), upsertInstalledApp: async () => { assert.ok(locked); writes.push('install'); } },
     './metadata': { listInstalledApps: async () => metadata, scanInstalledApps: async () => ({ apps: metadata, damaged }), readInstallMetadata: async (id: string) => metadata.find(m => m.appId === id) },
     '@/lib/reconfigure/journal': { readReconfigureJournal: async () => null },
+    // The platform NICs' DHCPv6 pass (boot-start-order.spec.ts): nothing to write here.
+    '@/lib/incus/static-ips': { reconcilePlatformNicIpv6: async () => [] },
     '@/lib/health/issues': { resolveIssue: async (id: string) => { resolved.push(id); }, observeIssue: async () => {}, recordTimelineEvent: async () => {} },
     '@/lib/caddy/client': { getRoutes: async () => metadata.map(m => ({ hostname: `${m.subdomain}.${m.domain}`, upstream: `app-${m.appId}` })) },
     './install-tracker': {
       recoverInterruptedInstalls: () => [], pruneCompletedInstallOperations: () => {}, getAllActiveInstalls: () => [],
+      isInterruptedInstallCleanupPending: (id: string) => interrupted.has(id),
       describeErrorChainForLog: function chain(error: any): string { return `${error.message}${error.cause ? ` <cause> ${chain(error.cause)}` : ''}`; },
       getTrackedInstall: (id: string) => {
         if (corrupt.has(id)) throw new Error(`Durable install operation for ${id} is corrupt or insecure`);
@@ -29,11 +37,12 @@ function fixture() {
       },
       reconcileCompletedInstallOperation: (id: string) => { assert.ok(locked); if (!operations.has(id)) return false; writes.push(`operation:${id}`); operations.delete(id); return true; },
     },
+    '@/lib/admission/lifecycle': { isUnfinishedFreshInstall: (m: { lifecycleState?: string }) => m.lifecycleState === 'installing' },
     './update-admission': { AppLifecycleAdmissionError: AdmissionError, withAppLifecycle: async (id: string, work: () => Promise<void>) => {
       admitted.push(id); if (denied) throw new AdmissionError(); locked = true; try { return await work(); } finally { locked = false; }
     } },
     '@/lib/incus/app-network': {
-      reconcileAppNetworks: async () => ({ repaired: [], unresolved: [], observedNetworks: audited ? metadata.map(m => ({ appId: m.appId, state: 'active' })) : undefined }),
+      reconcileAppNetworks: async () => ({ repaired: [], unresolved: [], skipped: [...networkSkipped], observedNetworks: audited ? metadata.map(m => ({ appId: m.appId, state: 'active' })) : undefined }),
       listAppNetworks: async () => metadata.map(m => ({ appId: m.appId, state: 'active' })),
       hasActiveAppNetwork: async (id: string) => { assert.ok(locked); visible.push(id); return true; },
     },
@@ -56,7 +65,7 @@ function fixture() {
   return {
     reconcile: exports.reconcileApps, damaged, resolved, admitted, writes, visible, operations, warnings,
     drift() { drift = true; }, deny() { denied = true; }, invalidate() { audited = false; },
-    failAudit(error: Error) { auditFailure = error; }, corrupt,
+    failAudit(error: Error) { auditFailure = error; }, corrupt, networkSkipped, interrupted, metadata,
   };
 }
 
@@ -116,4 +125,27 @@ test('a damaged install record is reported by app and keeps the divergence issue
   const result = await f.reconcile();
   assert.deepEqual([...result.unresolved], ['install-record:broken']);
   assert.ok(!f.resolved.includes('market.reconcile.divergence'));
+});
+
+test('an app the network pass found busy is reported as skipped, once, and keeps the divergence issue open', async () => {
+  const f = fixture(); f.networkSkipped.push('example3'); f.deny();
+  const result = await f.reconcile();
+  assert.equal(result.unresolved.length, 0);
+  assert.equal(result.skipped.filter((id: string) => id === 'example3').length, 1);
+  assert.ok(!f.resolved.includes('market.reconcile.divergence'));
+
+  const quiet = fixture(); quiet.networkSkipped.push('example3');
+  const quietResult = await quiet.reconcile();
+  assert.deepEqual([...quietResult.skipped], ['example3']);
+  assert.ok(!quiet.resolved.includes('market.reconcile.divergence'));
+});
+
+test('an install a Control Panel restart cut is left to its own cleanup even with an active network: never registered as installed', async () => {
+  const f = fixture();
+  f.metadata[0].lifecycleState = 'installing';
+  f.interrupted.add('example0');
+  const result = await f.reconcile();
+  assert.equal(result.unresolved.length, 0);
+  assert.ok(f.admitted.includes('example0'), 'looked at under its lock');
+  assert.deepEqual(f.writes, [], 'no installed-app entry, no projection for an installing record');
 });

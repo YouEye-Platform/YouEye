@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/youeye-platform/YouEye/releasecache"
 )
 
 // The graphical installer: `youeye-installer serve` is a small JSON API over the
@@ -95,6 +97,9 @@ type serveState struct {
 	Adapters        []serveAdapter `json:"adapters"`
 	Console         string         `json:"console"`
 	Progress        *serveProgress `json:"progress,omitempty"`
+	// OfficialChannels are the channels the official source publishes; the
+	// page offers Alpha and Dev only with a repository URL.
+	OfficialChannels []string `json:"official_channels"`
 }
 
 type serveConsoleRequest struct {
@@ -271,7 +276,7 @@ func (s *installerServer) handleState(w http.ResponseWriter, _ *http.Request) {
 	state := serveState{
 		Phase: "loading", MinimumSize: formatBytes(applianceTargetMinBytes),
 		RecommendedSize: formatBytes(applianceRecommendedBytes), Disks: []serveDisk{}, Adapters: []serveAdapter{},
-		Console: consoleAccessSummary(s.console),
+		Console: consoleAccessSummary(s.console), OfficialChannels: releasecache.OfficialChannels,
 	}
 	switch {
 	case !s.loaded:

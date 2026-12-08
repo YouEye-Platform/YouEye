@@ -46,8 +46,51 @@ app installed before a change may keep showing the old name; the field's hint sa
 - Deleting or disabling a user goes through one store transaction that also checks app data disposition and
   suspends the user in Pointer (`provider.ts` `updateUser`/`deleteUser`; details in
   [app-admission.md](app-admission.md)). A refusal answers 409 `disposition_required` with its reason. Every user
-  has a reserved data namespace in each app that declares per-user data (the six bundled apps do), so deleting one
-  needs `youeye user delete <user> --retain-data` (`?retainData=true`), which retains that data first.
+  has a reserved data namespace in each app that declares per-user data (the six bundled apps do), so removing one
+  needs `youeye user delete <user> --retain-data` (`?retainData=true`), which retains that data first; Settings →
+  People always does.
+- **Removing a person can be undone for 7 days** (`lib/identity/removal.ts`, since 0.6.24). A deleted YouEye ID can
+  never come back (its principal is tombstoned), so a removal is a state before the delete: the person is disabled,
+  signed out everywhere (as "Sign out everywhere") and their data retained, with `removed_at`, `removed_by`,
+  `removal_due_at` (+7 days) and `removal_error` on their `identity_users` row. An older release sees them as
+  disabled. If the data step succeeded and the mark then fails (YouEye AI not answering, a refusal), the data is
+  handed back under the same locks before the error, so a later removal keeps it again.
+  - After a System rollback the older release can enable a removed person, leaving the mark: an active person is
+    never removed. The minute loop (or a new removal of them) hands what the removal kept back, whatever the date,
+    and clears the mark; People lists them as present.
+  - `DELETE /api/people/<id>` removes (`?retainData=true` retains first) and answers `{ retainedDataApps,
+    restorableUntil }`; a person already removed is 409 `already_removed`. Every refusal is 409 with its reason and a
+    `code`, never 500. `GET /api/people` and `GET /api/apps/identity/users` carry `removedAt`, `restorableUntil` and
+    `removalError`.
+  - **Restore** (`POST /api/people/<id>/restore`, `youeye user restore <user>`, Settings → People → Removed) works
+    until `removal_due_at`: under YouEye ID's lifecycle and those of the apps involved, the person's records this
+    removal quarantined (the installations with a `data_retained_quarantined` audit row for them since
+    `removed_at`) go back to `active` (`retained` where the app was removed keeping its data), each policy's revision
+    +1, audit `data_restored`; then they are enabled again. It answers `{ restoredApps, lostApps }`: a lost app's
+    records are `deleted` by now (removed with its data). After the date, or for a person not removed, it is 409.
+    YouEye AI is asked first: if it is not answering, Restore (like the removal) is 409 `operation_in_progress` with
+    nothing changed. If it stops between YouEye ID's commit and its own step, the person is restored and the 409 says
+    so; saving them in Manage enables them in YouEye AI again. For a person an older release enabled, the mark is
+    cleared only once YouEye AI has taken them back (the loop tries again an hour later).
+  - Enabling a removed person through Manage or `PATCH` is refused (409 `disposition_required`): Restore is the way.
+    A Restore tried again after a failure counts an app whose data it already handed back as restored, not lost.
+  - Reinstalling an app that kept its data while a person with data in it is removed adopts the data; that person's
+    record stays quarantined (as a deleted person's does) until Restore hands it back.
+  - **Final.** A minute loop (started with the admission projection loop after setup) makes each due removal final:
+    whatever an app registered for the person meanwhile is retained too, then the account is deleted as before,
+    by the administrator who removed them while still one, else the appliance owner. A refusal is kept in
+    `removal_error` (People shows "Removal waiting"), logged once and tried again an hour later. **Remove now**
+    (`?now=true`, `youeye user delete <user> --now --yes`, or on the removed person in People) makes it final at
+    once; it destroys no data. A removed person's username stays taken until the removal is final: creating it
+    answers 409 `username_held` with the date (a taken one, 409 `username_taken`). Their email is held too: creating a
+    person with it, or changing someone's email to it, answers 409 `name_held` (`field: email`, "<email> belongs to a
+    person removed until <date>: restore them, or choose another").
+  - **Held names.** Market apps find a YouEye ID account by username or email, so a new person given a removed
+    person's name or address would sign in to the old account and see its data. When a removal becomes final its
+    username and email go to `identity_held_names` (before the account is deleted) and stay there while YouEye keeps
+    the data: creating a person with either, any case, or changing someone's email to it answers 409 `name_held`
+    with its `field` ("<name> belonged to a removed person whose data YouEye keeps: choose another"; People shows it
+    under the field). Only deleting that person's kept data frees them (`releaseHeldNames`).
 - The sign-in page is `/identity/login`. Its POST needs an `Origin` equal to the page's own (login CSRF).
   Failed sign-ins are limited so that nobody who can reach a sign-in form can
   keep a user out (`lib/identity/sign-in-limit.ts`, since 0.6.19). The counts are in memory, at most 50,000
@@ -122,7 +165,10 @@ Every OAuth client is a row in `identity_clients` (`ensureClient`). Kinds:
   `sso.role_claim`.
 - A client may register a back-channel logout URI. It must be HTTPS on a managed host whose origin is a registered
   redirect, or the app's private `http://app-<id>.youeye:3000` (`http://youeye-ui.youeye:3000` for `youeye-ui`)
-  (`createOAuthClient` in `provider.ts`).
+  (`checkBackchannelLogoutUri` in `provider.ts`). A Market app's HTTPS URI may carry a query string (an app behind
+  mod_auth_openidc takes logout at `<redirect URI>?logout=backchannel`); credentials, a fragment or a port never. An
+  app update sets, changes or clears it when the new release's `sso.backchannel_logout` differs
+  (`setOAuthClientBackchannelLogout`; see [market.md](market.md#updates)).
 
 ## Endpoints
 
@@ -226,15 +272,29 @@ Rules (`application/o/authorize/route.ts`, `token/route.ts`):
   there): its title, labels, button, footer and every error it shows come from the catalogues,
   and `<html lang>`/`dir` follow.
 - Back-channel logout (`backchannel-logout.ts`): every client the session signed in to that registered a logout URI
-  gets a signed `logout_token` (with `sid` and the back-channel event) by POST. Deliveries sit in a database queue;
-  `youeye-id.service` sends due ones every 30 seconds and retries with exponential backoff (up to 1 hour apart) until
-  the app answers `204`, at most 10 attempts within 23 hours (`lib/identity/store.ts`). A delivery is
-  dropped if the client or its URI changed meanwhile. For app clients, an HTTPS URI is delivered straight to the
-  app's primary container on its own network, at an address the host checks.
+  gets a signed `logout_token` (with `sid`, `sub`, `jti` and the back-channel event; `typ: logout+jwt`, valid 24 hours)
+  by POST, form-encoded. Deliveries sit in a database queue (`identity_logout_deliveries`, with the person and, for an
+  access change, the fixed issue time); `youeye-id.service` sends due ones every 30 seconds and retries with
+  exponential backoff (up to 1 hour apart) until the app answers `200` or `204`, at most 10 attempts within 23 hours
+  (`lib/identity/store.ts`). Any other answer, a redirect included, is retried.
+  - **Each attempt is signed again**: a new `jti` and `iat` = the time of the attempt, because apps refuse a token
+    a few minutes old or one they have seen (Immich after 2 minutes, TREK after 5). A notice sent because someone's
+    access to the app was taken away keeps its cut-off as `iat` at every attempt, so it never ends a session granted
+    after it. A row queued by an earlier release is sent with the token it stored.
+  - A delivery is dropped if the client or its URI changed meanwhile, if the client no longer takes part in a session
+    that is still there, or if the URI is not one a client may register. A session that is gone went with its person
+    (Remove now deletes them right after queueing their sign-outs): its deliveries are still sent.
+  - For app clients, an HTTPS URI is delivered straight to the app's primary container on its own network, at an
+    address the host checks, with the URI's path and query string. The request names the app as it is reached from
+    outside: `Host` and `X-Forwarded-Host` are the app's host and `X-Forwarded-Proto` is `https` (apps that check
+    their trusted domains, Nextcloud among them, refuse a bare address).
 - **Sign out everywhere** (Settings → Profile; `POST /api/identity/sign-out-everywhere`) needs the current
   password. It queues logout for all of the user's sessions and revokes them.
 - Apps with their own session can stay signed in until their session ends. Back-channel logout and native session
-  checks make this faster where the app supports them; nothing forces every app to sign out at once.
+  checks make this faster where the app supports them; nothing forces every app to sign out at once. An app's
+  Market page says which it is ("Signing out": with the box's account for native apps and apps that declare
+  `sso.backchannel_logout`, else separately in the app; `signsOutWithAccount`, `lib/market/signs-out.ts`). An app
+  behind the YouEye gate is closed at its next request after sign-out either way.
 
 ## Who may open an app (admission)
 

@@ -13,14 +13,14 @@ import {
 } from './store';
 import {
   appContainerAddress,
-  grantBridgeAccess, refreshBridgeAccess, revokeBridgeAccess,
+  grantBridgeAccess, refreshBridgeAccess, revokeBridgeAccess, waitForConnectionAddress,
   SYSTEM_APP_IDS,
   withAppNetworkOperationLock,
 } from '../incus/app-network';
-import { isAppHeld, withAppLifecycle } from '../market/update-admission';
+import { isAppHeld, outsideOperation, withAppLifecycle } from '../market/update-admission';
 import { getContainerIP as getIncusContainerIP } from '../incus/container-ip';
 import { incusDownloadFile, incusRequest, incusUploadFile } from '../incus/server';
-import { endConnectionDhcpClients } from '../incus/snapshot';
+import { restartContainer } from '../incus/snapshot';
 import { CONTAINER_DOMAIN } from '../market/constants';
 import { readInstallMetadata, listInstalledApps } from '../market/metadata';
 import { readInstalledAppManifest } from '../market/frozen-manifest';
@@ -34,6 +34,7 @@ import { managedProxyTransport } from '../../../../shared/managed-proxy';
 import { sameConnectionProjection } from './connection-projection';
 import { describeErrorChainForLog } from '../market/install-tracker';
 import { runConnectionWiring, type WiringResult } from '../market/wire-runner';
+import { networkConnectEntry, usesPublicUrl } from '../market/connect-peer';
 import { scheduleAppDnsRepair } from './dns-repair';
 
 // ─── UI Connection Push ──────────────────────────────────────
@@ -76,18 +77,12 @@ async function withBridgeAdmission<T>(
 }
 
 async function restartInstanceExact(containerName: string): Promise<void> {
-  // The consumer's connection NIC may have been hot-plugged a moment ago: its DHCP client would hold the stop up.
-  await endConnectionDhcpClients(containerName);
-  const response = await incusRequest('PUT', `/1.0/instances/${encodeURIComponent(containerName)}/state`, {
-    action: 'restart',
-    force: false,
-    timeout: 30,
-  });
-  if (response.type === 'error') throw new Error('Container restart failed');
-  if (response.type === 'async' && response.operation) {
-    const waited = await incusRequest('GET', `${response.operation}/wait?timeout=60`, undefined, { timeout: 70_000 });
-    if (waited.type === 'error') throw new Error('Container restart wait failed');
-  }
+  // A clean stop (the consumer's connection NIC may have been hot-plugged a moment ago: its DHCP client is ended
+  // first, or it would hold the stop up), then a start. The new NIC's lease carries option 121, so it takes no default
+  // route (`connectionRouteOption`), and the start repairs one a lease from before that line may have put there.
+  // Never forced: a consumer still stopping after 30 s fails the restart and keeps running, and the caller undoes the
+  // connection change (its grant route or environment) instead of the app being killed mid-write.
+  await restartContainer(containerName, { timeoutSec: 30, clean: true, reason: 'connection restart' });
   const readBack = await incusRequest<{ status?: string }>(
     'GET',
     `/1.0/instances/${encodeURIComponent(containerName)}`,
@@ -158,7 +153,7 @@ async function installedConnectionPort(meta: InstallMetadata | null | undefined,
 
 /** The capability types an app's connections ask for (`connects:` by type). */
 function wantedTypes(meta: InstallMetadata | null | undefined): string[] {
-  return (meta?.wants ?? []).flatMap((want) => (want.type ? [want.type] : []));
+  return (meta?.wants ?? []).flatMap((want) => (want.type && !want.link ? [want.type] : []));
 }
 
 /**
@@ -184,6 +179,8 @@ async function computeAvailableBackends(appId: string): Promise<Array<Record<str
     const installedById = new Map(allMeta.map(m => [m.appId, m]));
 
     for (const want of wants) {
+      // A link has no network path: no backend to call.
+      if (want.link) continue;
       if (want.appId) {
         const meta = installedById.get(want.appId);
         const installed = !!meta;
@@ -443,19 +440,21 @@ export async function createBridge(params: {
  * `activated` is true once the connection is active and its connect file was not deferred. `waitingFor` names the
  * stopped app whose start wires it: the connection is active, but its connect file runs only then.
  * `setupFailed`: the connection is active, but its connect file failed (the step and the redacted reason);
- * the household fixes the app and tries again.
+ * the household fixes the app and tries again. `restarted`: the apps restarted to finish it (an image with no DHCP
+ * client takes its connection NIC at its start).
  */
 export async function connectApps(
   from: string, to: string, approvedBy: string,
-): Promise<{ bridge: Bridge; activated: boolean; waitingFor?: string; setupFailed?: { step?: string; reason: string } }> {
+): Promise<{ bridge: Bridge; activated: boolean; waitingFor?: string; setupFailed?: { step?: string; reason: string }; restarted?: string[] }> {
   const existing = (await loadBridges()).find((b) => b.from === from && b.to === to);
   const bridge = existing ?? await createBridge({ from, to, envMappings: [], approvedBy });
   if (!(await readInstallMetadata(to))) return { bridge, activated: false };
-  const { bridge: activated, waitingFor, wiring } = await activateAndWire(bridge.id);
+  const { bridge: activated, waitingFor, wiring, restarted } = await activateAndWire(bridge.id);
   return {
     bridge: activated ?? bridge,
     activated: !!activated?.active && !waitingFor,
     ...(waitingFor ? { waitingFor } : {}),
+    ...(restarted ? { restarted } : {}),
     ...(wiring?.state === 'failed' ? { setupFailed: { ...(wiring.step ? { step: wiring.step } : {}), reason: wiring.reason } } : {}),
   };
 }
@@ -598,9 +597,9 @@ export type WiringOutcome =
  * recorded on the connection (`lastWiring`) and returned (`wiring`); one that failed because an app of it is stopped
  * is deferred to that app's start (`activateAndWire`). `wiring` is absent when nothing was activated.
  */
-export async function activateBridge(bridgeId: string): Promise<{ bridge: Bridge | null; wiring?: WiringOutcome }> {
-  const { bridge, wiring } = await activateAndWire(bridgeId);
-  return { bridge, ...(wiring ? { wiring } : {}) };
+export async function activateBridge(bridgeId: string): Promise<{ bridge: Bridge | null; wiring?: WiringOutcome; restarted?: string[] }> {
+  const { bridge, wiring, restarted } = await activateAndWire(bridgeId);
+  return { bridge, ...(wiring ? { wiring } : {}), ...(restarted ? { restarted } : {}) };
 }
 
 /**
@@ -645,8 +644,16 @@ async function recordWiring(run: Bridge, result: WiringResult, startedAt: string
  * running is logged, not retried, and recorded on the connection (`lastWiring`, with the step and the redacted reason)
  * and in the answer (`wiring`). A connection an uninstall marked already keeps its mark.
  */
-async function activateAndWire(bridgeId: string): Promise<{ bridge: Bridge | null; waitingFor?: string; wiring?: WiringOutcome }> {
-  const bridge = await withBridgeAdmission<Bridge | null>(bridgeId, 'bridge-activate', null, () => activateBridgeLocked(bridgeId));
+async function activateAndWire(bridgeId: string): Promise<{ bridge: Bridge | null; waitingFor?: string; wiring?: WiringOutcome; restarted?: string[] }> {
+  const activated = await withBridgeAdmission(bridgeId, 'bridge-activate', { bridge: null, restarted: [] as string[] },
+    () => activateBridgeLocked(bridgeId));
+  // The apps restarted to finish the connection (`activateBridgeLocked`), on every answer below.
+  const restarted = activated.restarted.length > 0 ? { restarted: activated.restarted } : {};
+  const answer = await wireActivated(activated.bridge);
+  return { ...answer, ...restarted };
+}
+
+async function wireActivated(bridge: Bridge | null): Promise<{ bridge: Bridge | null; waitingFor?: string; wiring?: WiringOutcome }> {
   if (!bridge?.active) return { bridge };
   if (!isNetworkConnection(bridge)) return { bridge, wiring: { state: 'ok' } };
   const startedAt = new Date().toISOString();
@@ -864,7 +871,50 @@ export function startRewirePass(): Promise<string[]> {
   if (!rewireState.pass) {
     rewireState.pass = rewirePendingConnections().catch(() => []).finally(() => { rewireState.pass = null; });
   }
+  startLinkPassIfWaiting();
   return rewireState.pass;
+}
+
+/**
+ * The box's address changed (`reconfigure`, after every app's record holds the new domain): each active network
+ * connection whose consumer's connect file uses `${peer.public_url}` runs it again with the new address. Marked as a
+ * deferred wiring, so it runs whole once both apps run (a stopped one's start runs it); one an uninstall marked
+ * already keeps its own mark (its re-wiring runs the file anyway). Files without the address are not run again.
+ * Returns the connections marked.
+ */
+export async function markConnectionsForAddressChange(): Promise<string[]> {
+  const marked: string[] = [];
+  for (const bridge of await loadBridges()) {
+    if (!bridge.active || !isNetworkConnection(bridge) || bridge.rewirePending) continue;
+    try {
+      const consumer = await readInstalledAppManifest(bridge.from);
+      if (!consumer.wants.some((want) => !want.link && want.setup)) continue;
+      const byType = consumer.wants.some((want) => !want.link && want.setup && !want.appId);
+      const provides = byType ? (await readInstalledAppManifest(bridge.to).catch(() => null))?.provides ?? [] : [];
+      const entry = networkConnectEntry(consumer.wants, bridge.to, provides);
+      if (!entry || !usesPublicUrl(consumer, entry.want, entry.purpose)) continue;
+      const updated = await updateBridgeIf(bridge.id, (current) => (current.active && !current.rewirePending
+        ? { rewirePending: true, wiringDeferred: true } : null));
+      if (updated) marked.push(bridge.id);
+    } catch (error) {
+      console.warn(`[bridges] Connection ${bridge.id} could not be checked after the address change: ${describeErrorChainForLog(error)}`);
+    }
+  }
+  // Nobody's operation: the address change holds its locks, and the pass must not borrow them.
+  if (marked.length > 0) outsideOperation(() => { void startRewirePass(); });
+  return marked;
+}
+
+/**
+ * Links (`link-manager.ts`) that wait for a consumer's start run with the same passes: the watch's after a start, the
+ * reconcile round's. Read from the link state on globalThis, so nothing is loaded or read while no link waits.
+ */
+function startLinkPassIfWaiting(): void {
+  const state = (globalThis as Record<symbol, { armed?: boolean; reconcile?: boolean } | undefined>)[Symbol.for('youeye.link-connections')];
+  if (!state?.armed && !state?.reconcile) return;
+  void import('./link-manager').then(({ startLinkPass }) => startLinkPass()).catch((error) => {
+    console.error(`[links] Link pass could not start: ${describeErrorChainForLog(error)}`);
+  });
 }
 
 /**
@@ -877,6 +927,19 @@ export function requestRewire(appId: string, now: () => number = Date.now): void
     if (entry.from === appId || entry.to === appId) rewireState.backoff.delete(bridgeId);
   }
   rewireState.requested.set(appId, now());
+  retryFailedLinksOf(appId);
+}
+
+/**
+ * The app's links whose last run failed run again at its start (`retryFailedLinks`). Read from the link state on
+ * globalThis, so nothing is loaded or read unless one of its links failed.
+ */
+function retryFailedLinksOf(appId: string): void {
+  const state = (globalThis as Record<symbol, { failed?: Set<string> } | undefined>)[Symbol.for('youeye.link-connections')];
+  if (!state?.failed?.has(appId)) return;
+  void import('./link-manager').then(({ retryFailedLinks }) => retryFailedLinks(appId)).catch((error) => {
+    console.error(`[links] The failed links of ${appId} could not be marked to run again: ${describeErrorChainForLog(error)}`);
+  });
 }
 
 /**
@@ -1116,13 +1179,22 @@ export async function refreshConnectionGrants(appId?: string): Promise<string[]>
   return failed;
 }
 
-async function activateBridgeLocked(bridgeId: string): Promise<Bridge | null> {
+/** How long a consumer restarted to finish its connection may take to bring the connection NIC up (`activateBridgeLocked`). */
+const RESTARTED_NIC_ADDRESS_WAIT_MS = 60_000;
+
+/**
+ * The activation of a connection, under its admission: the grant (or a scoped route), the env mappings of an old
+ * connection, and the restarts these need, one per container. `restarted` names the apps restarted for it: a running
+ * consumer whose image has no DHCP client takes its connection NIC at its next start (`grantBridgeAccess` answers
+ * `needs-restart`), so it restarts once and its connection is active only once the NIC holds its address.
+ */
+async function activateBridgeLocked(bridgeId: string): Promise<{ bridge: Bridge | null; restarted: string[] }> {
   const bridge = await getBridge(bridgeId);
-  if (!bridge) return bridge;
+  if (!bridge) return { bridge, restarted: [] };
   if (bridge.active) {
     // Re-activation: the peer may have a new address since the grant.
     await refreshBridgeGrants(bridge);
-    return bridge;
+    return { bridge, restarted: [] };
   }
 
   // Resolve actual container names (handles multi-container apps)
@@ -1134,15 +1206,24 @@ async function activateBridgeLocked(bridgeId: string): Promise<Bridge | null> {
   let previousEnv: Buffer | null = null;
   let envFile: string | null = null;
   let envModified = false;
+  // Container → app, for each restart this activation needs; and the connection NICs that come up only with it.
+  const restarts = new Map<string, string>();
+  const nicsAfterRestart: Array<{ container: string; target: string }> = [];
 
   try {
     scopedGrant = await createScopedProxyGrant(bridge);
 
     if (!scopedGrant) {
-      await grantBridgeAccess(fromContainer, bridge.to, toContainer);
+      if (await grantBridgeAccess(fromContainer, bridge.to, toContainer) === 'needs-restart') {
+        restarts.set(fromContainer, bridge.from);
+        nicsAfterRestart.push({ container: fromContainer, target: bridge.to });
+      }
       forwardGranted = true;
       if (bridge.direction === 'both-ways') {
-        await grantBridgeAccess(toContainer, bridge.from, fromContainer);
+        if (await grantBridgeAccess(toContainer, bridge.from, fromContainer) === 'needs-restart') {
+          restarts.set(toContainer, bridge.to);
+          nicsAfterRestart.push({ container: toContainer, target: bridge.from });
+        }
         reverseGranted = true;
       }
     }
@@ -1157,7 +1238,20 @@ async function activateBridgeLocked(bridgeId: string): Promise<Bridge | null> {
       const newEnv = Buffer.from(applyResolvedMappings(previousEnv.toString('utf8'), resolvedMappings), 'utf8');
       await writeContainerFileExact(fromContainer, envFile, newEnv);
       envModified = true;
-      await restartInstanceExact(fromContainer);
+      restarts.set(fromContainer, bridge.from);
+    }
+
+    // One restart per container covers both: the env file is read and the connection NIC comes up at its start.
+    for (const [container, appId] of restarts) {
+      if (nicsAfterRestart.some((nic) => nic.container === container)) {
+        console.log(`[bridges] Restarting ${appId} to finish connection ${bridgeId}: its image has no DHCP client`);
+      }
+      await restartInstanceExact(container);
+    }
+    for (const { container, target } of nicsAfterRestart) {
+      if (!(await waitForConnectionAddress(container, target, RESTARTED_NIC_ADDRESS_WAIT_MS))) {
+        throw new Error(`${container}'s connection NIC to ${target} got no address within ${RESTARTED_NIC_ADDRESS_WAIT_MS / 1000} s of its restart`);
+      }
     }
 
     const updated = await updateBridge(bridgeId, {
@@ -1176,7 +1270,7 @@ async function activateBridgeLocked(bridgeId: string): Promise<Bridge | null> {
       pushConnectionsToUI(bridge.to).catch(() => {});
     }
 
-    return updated;
+    return { bridge: updated, restarted: [...restarts.values()] };
   } catch (error) {
     console.error(`[bridges] Activation of ${bridgeId} failed: ${describeErrorChainForLog(error)}`);
     const rollbackErrors: string[] = [];

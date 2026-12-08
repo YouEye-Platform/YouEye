@@ -11,6 +11,7 @@ import {
   runSetupRestore, SetupRestoreError, SetupRestoreStore, setupRestoreTargetIdentity, type SetupRestoreRecord,
 } from '../src/lib/setup/restore-recovery';
 import type { SetupRestoreCheckpoint } from '../src/lib/backup/types';
+import * as appRoutes from '../src/lib/market/app-routes';
 
 const require = createRequire(import.meta.url);
 const databases = ['youeye', 'youeye_ui', 'pointer'];
@@ -111,6 +112,8 @@ async function fixture(t: { after: (work: () => Promise<void>) => void }, machin
         },
       };
     }
+    // The app's web addresses are the real module's.
+    if (name === '@/lib/market/app-routes') return appRoutes;
     if (name.startsWith('node:') || ['fs', 'fs/promises', 'path'].includes(name)) return require(name);
     throw new Error(`Unexpected dependency ${name}`);
   }, exports);

@@ -110,7 +110,7 @@ class BootstrapTests(unittest.TestCase):
                            "products": {"youeye": entry}}).encode()
         Handler.routes["/owner/YouEye/releases/download/channel-%s/index.json" % channel] = (200, body, {})
 
-    def run_bootstrap(self, *args):
+    def run_bootstrap(self, *args, repository=True):
         log = self.case / "launch.log"
         if log.exists():
             log.unlink()
@@ -118,7 +118,8 @@ class BootstrapTests(unittest.TestCase):
                    YOUEYE_INSTALLER_CACHE=str(self.case / "cache"), LAUNCH_LOG=str(log), YOUEYE_BOOTSTRAP_RETRY_SECONDS="0")
         for name in ["INSTALLER_REPOSITORY", "INSTALLER_CHANNEL", "INSTALLER_TAG", "INSTALLER_CORE_MANIFEST_SHA256"]:
             env.pop(name, None)
-        result = subprocess.run(["sh", str(SCRIPT), "--repository", self.source, *args], env=env, capture_output=True, text=True, timeout=60)
+        source = ["--repository", self.source] if repository else []
+        result = subprocess.run(["sh", str(SCRIPT), *source, *args], env=env, capture_output=True, text=True, timeout=60)
         launched = log.read_text().strip() if log.exists() else None
         return result, launched
 
@@ -244,6 +245,23 @@ class BootstrapTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not describe this release", result.stderr)
         self.assertIsNone(launched)
+
+    def test_official_source_offers_stable_and_beta_only(self):
+        refused = "The official source publishes Stable and Beta only. Choose one, or enter a repository URL.\n"
+        for args in (["--channel", "dev"], ["--channel=alpha"], ["--channel", "DEV"],
+                     ["--repository", "https://GitHub.com/youeye-platform/YouEye.git/", "--channel", "alpha"]):
+            result, launched = self.run_bootstrap(*args, repository=False)
+            self.assertEqual(result.returncode, 1, args)
+            self.assertEqual(result.stderr, refused, args)
+            self.assertNotIn("http", result.stderr)
+            self.assertIsNone(launched)
+            # Stopped before any download: not even the cache was made.
+            self.assertFalse((self.case / "cache").exists(), args)
+        # The same channels from another repository are read as usual.
+        self.index("dev", self.publish("0.6.1-dev.3"))
+        result, launched = self.run_bootstrap("--channel", "dev")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNotNone(launched)
 
     def test_option_errors(self):
         for args in (["--channel", "exact"], ["--channel", "nightly"], ["--channel", "branch"],

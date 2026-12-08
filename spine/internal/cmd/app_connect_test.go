@@ -108,3 +108,34 @@ func TestAppConnectSetupFailedExitsNonZeroWithTheReason(t *testing.T) {
 		t.Fatalf("without a reason: %v", err)
 	}
 }
+
+// An app whose image has no DHCP client is restarted once to finish the connection: the command says so, beside
+// Connected (or beside a failed setup's error), and prints nothing for an answer without `restarted`.
+func TestAppConnectSaysWhichAppRestarted(t *testing.T) {
+	useFakeControlPanel(t, map[string]func(string) (int, string){
+		"POST /api/suggestions": func(string) (int, string) {
+			return 200, `{"ok":true,"state":"connected","restarted":["chaptarr"]}`
+		},
+	})
+	var err error
+	printed := captureStdout(t, func() { err = appConnectCmd.RunE(appConnectCmd, []string{"chaptarr", "prowlarr"}) })
+	if err != nil || !strings.Contains(printed, "chaptarr restarted to finish the connection") || !strings.Contains(printed, "Connected chaptarr → prowlarr") {
+		t.Fatalf("restarted: %v\n%s", err, printed)
+	}
+	useFakeControlPanel(t, map[string]func(string) (int, string){
+		"POST /api/suggestions": func(string) (int, string) {
+			return 200, `{"ok":true,"state":"setup-failed","reason":"no answer","restarted":["chaptarr"]}`
+		},
+	})
+	printed = captureStdout(t, func() { err = appConnectCmd.RunE(appConnectCmd, []string{"chaptarr", "prowlarr"}) })
+	if err == nil || !strings.Contains(printed, "chaptarr restarted to finish the connection") {
+		t.Fatalf("restarted, setup failed: %v\n%s", err, printed)
+	}
+	useFakeControlPanel(t, map[string]func(string) (int, string){
+		"POST /api/suggestions": func(string) (int, string) { return 200, `{"ok":true,"state":"connected"}` },
+	})
+	printed = captureStdout(t, func() { err = appConnectCmd.RunE(appConnectCmd, []string{"sonarr", "prowlarr"}) })
+	if err != nil || strings.Contains(printed, "restarted") {
+		t.Fatalf("no restart: %v\n%s", err, printed)
+	}
+}

@@ -207,6 +207,7 @@ test('the install route refuses an app that needs a newer YouEye, with the reaso
   const route = (await import('./fixtures/market-world')).load('src/app/api/market/install/route.ts', {
     'next/server': {}, '@/lib/market/catalog': world.catalog, '@/lib/market/source': world.sources,
     '@/lib/market/engine': { installApp: async (_manifest: unknown, config: unknown) => { installs.push(config); } },
+    '@/lib/market/reconciler': { waitForInterruptedInstallCleanup: async () => {} },
     '@/lib/market/install-tracker': {
       startTracking: () => new AbortController(), trackEvent() {}, finishTracking() {}, logOperationFailure() {},
       sanitiseInstallEvent: (event: unknown) => event, sensitivitySafeInstallError: () => 'failed',

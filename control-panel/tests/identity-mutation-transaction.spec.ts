@@ -101,6 +101,7 @@ function fixture(t: TestContext, options: {
     }};
     if(id==='../market/update-admission') return gate;
     if(id==='./forward-auth-cache') return {clearForwardAuthCaches(){}};
+    if(id==='./removal-sql') return require('../src/lib/identity/removal-sql.ts');
     throw Error('Unexpected store dependency '+id);
   }});
   const api: any = {};

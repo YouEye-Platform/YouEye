@@ -64,6 +64,18 @@ it created itself. It refuses:
 Readiness (`apps/server/src/services/readiness.ts`) reports `schema_incompatible` unless the highest recorded
 version is exactly 1.
 
+A change that a Pointer reading schema 1 still runs with is a **schema amendment** instead of a migration
+(`apps/server/src/db/schema-amendments.ts`): the runner applies the pending ones on every run, after the
+migrations and in the same transaction, and the recorded version stays 1, so a System rollback and a restored
+backup keep working; `--check` lists the pending ones. The first, `instance_models_route_unique`, replaced the
+unique index on (instance, model, provider) with a unique key that adds the account, so an instance can take the
+same model from two custom endpoints; a partial unique index lets only one copy of a model from one provider go
+without an alias, so the second copy needs the name Pointer gives it ("<name> (<account>)"). An older Pointer
+runs on the amended table and writes to it without the newer release's name checks: after a rollback it is refused
+an unnamed second copy as the old index refused it, but a copy the owner names like another model is stored. Pointer
+reads such rows without failing: a direct model whose name is taken is offered as "<name> (<account or provider
+name>)", or left out with a log line, and the instance's other models keep routing.
+
 ## Settings → AI
 
 The AI pages in Settings mount Pointer's own React UI; the CP does not copy its screens.

@@ -46,9 +46,10 @@ import {
 import { openMarketSession, type MarketFetchDeps, type MarketSession } from './market-fetch';
 import {
   OFFICIAL_MARKET_AS_CUSTOM, OFFICIAL_MARKET_SOURCE_ID, getConfiguredMarketSources, isOfficialMarketAddress, isOfficialMarketLane,
-  isOfficialMarketSource, marketSourceRefusal, marketStateDir, officialMarketAddress,
+  isOfficialMarketSource, marketSourceRefusal, marketSourceScope, marketStateDir, officialMarketAddress,
   type MarketSource,
 } from './source';
+import type { AddressScope } from './url-app';
 
 const STORE_SCHEMA = 'youeye.market-store.v1';
 const STATE_FILE = 'state.json';
@@ -289,12 +290,22 @@ export function marketStoreDirectory(sourceId: string): string {
 const scope = (sourceId: string) => `${marketStoreDirectory(sourceId)}\0`;
 
 /**
- * What a running refresh belongs to: the source AND the address it reads. Two markets that had the same source id
- * one after the other (a custom market removed and another added, or one re-pointed) never share a refresh. The
- * official Market's address is its lane's and is always an official lane, so its refreshes are one.
+ * The address a source reads now: a custom market's own; the official Market's lane's, as configured now (its `url`
+ * is always empty, and a source object read before a lane switch still names the old lane).
  */
-const refreshKey = (source: Pick<MarketSource, 'id' | 'kind' | 'url'>) =>
-  `${scope(source.id)}${isOfficialMarketSource(source) ? 'official' : source.url}`;
+async function sourceAddress(source: Pick<MarketSource, 'kind' | 'url' | 'lane'>): Promise<string> {
+  if (!isOfficialMarketSource(source)) return source.url;
+  return officialMarketAddress((await configuredOfficialSource()) ?? source).address;
+}
+
+/**
+ * What a running refresh belongs to: the source AND the address it reads, and how (a custom market read on the
+ * owner's home network is another refresh than one read on the internet). Two markets that had the same source id
+ * one after the other (a custom market removed and another added, or one re-pointed) never share a refresh, and
+ * neither do the official Market's two lanes: a read of the new lane never joins one of the old lane still running.
+ */
+const refreshKey = (source: Pick<MarketSource, 'id' | 'home_network_address'>, address: string) =>
+  `${scope(source.id)}${address}${source.home_network_address ? ' home-network' : ''}`;
 
 function stopSignal(): StopSignal {
   let fail!: (error: Error) => void;
@@ -616,21 +627,24 @@ async function accept(source: MarketSource, options: MarketStoreOptions, now: nu
   const directory = marketStoreDirectory(source.id);
   /** Every wait for the network ends when the refresh is stopped (its deadline, the removal of its source). */
   const guarded = <T>(work: Promise<T>): Promise<T> => Promise.race([work, stop.stopped]);
-  /** state.json changes only for a refresh that is still running for the address its source has. */
-  const stillWanted = async () => {
-    if (stop.reason !== undefined) throw new MarketRefreshError(stop.reason);
-    if (!await stillConfigured(source)) throw new MarketRefreshError(NOT_THIS_SOURCE);
-  };
   await removeStaleAttempts(directory);
   const stored = await readRecord(directory);
   const address = isOfficialMarketSource(source)
     ? officialMarketAddress(await configuredOfficialSource()).address
     : source.url;
+  /**
+   * state.json changes only for a refresh that is still running for the address its source has: a read of the
+   * official Market's old lane that ends after a lane switch commits nothing over the new lane's copy.
+   */
+  const stillWanted = async () => {
+    if (stop.reason !== undefined) throw new MarketRefreshError(stop.reason);
+    if (!await stillConfigured(source) || !await addressBelongs(source, address)) throw new MarketRefreshError(NOT_THIS_SOURCE);
+  };
   const sameAddress = stored?.record.address === address;
   const prior = stored && sameAddress ? await loadAccepted(source.id, directory, stored) : null;
   const intact = !!prior && prior.damaged.length === 0;
 
-  const opening = openMarketSession(address, options.deps);
+  const opening = openMarketSession(address, options.deps, marketSourceScope(source));
   let session: MarketSession;
   try { session = await guarded(opening); }
   catch (error) {
@@ -752,8 +766,12 @@ export function marketRefreshWait(random: () => number = Math.random, base = MAR
  * callers that arrive meanwhile get the same one. It ends within `MARKET_REFRESH_DEADLINE_MS`. Throws
  * `MarketRefreshError` (the store keeps what it had, and nothing the attempt fetched stays).
  */
-export function refreshMarket(source: MarketSource, options: MarketStoreOptions = {}): Promise<AcceptedMarket> {
-  const key = refreshKey(source);
+export async function refreshMarket(source: MarketSource, options: MarketStoreOptions = {}): Promise<AcceptedMarket> {
+  return refreshAddress(source, await sourceAddress(source), options);
+}
+
+function refreshAddress(source: MarketSource, address: string, options: MarketStoreOptions): Promise<AcceptedMarket> {
+  const key = refreshKey(source, address);
   const running = shared.refreshing.get(key);
   if (running) return running.promise;
   const now = options.now ?? Date.now;
@@ -768,9 +786,10 @@ export function refreshMarket(source: MarketSource, options: MarketStoreOptions 
     const schedule = scheduleOf(source.id);
     schedule.loaded = true;
     schedule.lastAttemptAt = started;
-    schedule.url = source.url;
+    schedule.url = address;
     /** The outcome is the source's (its timer, its refresh.json) only while the source still reads this address. */
-    const mine = async () => stop.reason !== NOT_THIS_SOURCE && schedule.url === source.url && await stillConfigured(source);
+    const mine = async () => stop.reason !== NOT_THIS_SOURCE && schedule.url === address && await stillConfigured(source)
+      && await sourceAddress(source) === address;
     try {
       const { accepted } = await accept(source, options, started, stop);
       if (!await addressBelongs(source, accepted.address)) throw new MarketRefreshError(NOT_THIS_SOURCE);
@@ -831,9 +850,11 @@ export function requestMarketRefresh(sourceId?: string | null, now: number = Dat
 async function loadSchedule(source: MarketSource, options: MarketStoreOptions): Promise<SourceSchedule> {
   const now = (options.now ?? Date.now)();
   const schedule = scheduleOf(source.id);
-  // The source points at another address than the one last asked: nothing known about the old one counts.
-  if (schedule.loaded && schedule.url !== undefined && schedule.url !== source.url) {
-    Object.assign(schedule, { lastAttemptAt: 0, nextDueAt: 0, lastError: undefined, slow: false, url: source.url });
+  // The source points at another address than the one last asked (a re-pointed market, the official Market's other
+  // lane): nothing known about the old one counts.
+  const address = await sourceAddress(source);
+  if (schedule.loaded && schedule.url !== undefined && schedule.url !== address) {
+    Object.assign(schedule, { lastAttemptAt: 0, nextDueAt: 0, lastError: undefined, slow: false, url: address });
   }
   // An attempt in the future (made while the clock was ahead, which has been corrected since) counts as never asked.
   if (schedule.loaded && schedule.lastAttemptAt > now) {
@@ -854,7 +875,7 @@ async function loadSchedule(source: MarketSource, options: MarketStoreOptions): 
       schedule.nextDueAt = checkedAt + marketRefreshWait(options.random, empty ? EMPTY_STORE_RETRY_MS : MARKET_REFRESH_INTERVAL_MS);
       schedule.lastError = status.error;
     }
-    schedule.url = source.url;
+    schedule.url = address;
   }
   return schedule;
 }
@@ -880,11 +901,13 @@ export async function currentMarket(source: MarketSource, options: MarketStoreOp
   const schedule = await loadSchedule(source, options);
   const accepted = await readAcceptedMarket(source);
   // Only a refresh of this source at this address answers its readers.
-  const running = shared.refreshing.get(refreshKey(source));
+  const address = await sourceAddress(source);
+  const running = shared.refreshing.get(refreshKey(source, address));
+  const refresh = () => refreshAddress(source, address, options);
   const requestedAt = Math.max(shared.requestedAt, shared.requestedFor.get(scope(source.id)) ?? 0);
   const requested = requestedAt > 0 && schedule.lastAttemptAt + EXPLICIT_REFRESH_COALESCE_MS < requestedAt;
   if (requested) {
-    try { return await forReader(source, running?.promise ?? refreshMarket(source, options), wait); }
+    try { return await forReader(source, running?.promise ?? refresh(), wait); }
     catch (error) { if (accepted) return accepted; throw error; }
   }
   if (!accepted) {
@@ -893,12 +916,12 @@ export async function currentMarket(source: MarketSource, options: MarketStoreOp
     if (schedule.slow) {
       // Its last attempt outlasted the readers' wait and failed: it is read again, but nobody waits for it.
       const last = schedule.lastError;
-      void refreshMarket(source, options).catch(() => {});
+      void refresh().catch(() => {});
       throw new MarketRefreshError(last ?? STILL_READING);
     }
-    return forReader(source, refreshMarket(source, options), wait);
+    return forReader(source, refresh(), wait);
   }
-  if (!running && now >= schedule.nextDueAt) void refreshMarket(source, options).catch(() => {});
+  if (!running && now >= schedule.nextDueAt) void refresh().catch(() => {});
   void removeOldMarketFiles(source);
   return accepted;
 }
@@ -1030,12 +1053,13 @@ export async function marketSourceView(source: MarketSource) {
  * The whole preview takes `MARKET_READER_WAIT_MS` at most.
  */
 export async function previewMarket(
-  address: string, deps?: MarketFetchDeps, options: Pick<MarketStoreOptions, 'now' | 'readerWaitMs'> = {},
+  address: string, deps?: MarketFetchDeps,
+  options: Pick<MarketStoreOptions, 'now' | 'readerWaitMs'> & { scope?: AddressScope } = {},
 ): Promise<MarketSummary> {
   let session: MarketSession | undefined;
   let over = false;
   const reading = (async () => {
-    session = await openMarketSession(address, deps);
+    session = await openMarketSession(address, deps, options.scope);
     if (over) throw new MarketRefreshError(NO_ANSWER_IN_TIME);
     if (isOfficialMarketLane(session.address)) {
       const own = officialMarketAddress(await configuredOfficialSource()).address;
@@ -1121,7 +1145,7 @@ async function pictureBytesStored(directory: string): Promise<number> {
  * `MarketBusyError`, which is not a failure of the picture and is not remembered.
  */
 export async function readMarketPicture(
-  source: Pick<MarketSource, 'id' | 'kind' | 'url'>, file: string, options: MarketStoreOptions = {},
+  source: Pick<MarketSource, 'id' | 'kind' | 'url' | 'home_network_address'>, file: string, options: MarketStoreOptions = {},
 ): Promise<{ bytes: Buffer; contentType: string } | null> {
   const named = fileHashOf(file);
   if (!named) return null;
@@ -1141,7 +1165,7 @@ export async function readMarketPicture(
     fetching = (async () => {
       const giveBack = await pictureFetchPlace(scope(source.id), options.pictureWaitMs ?? PICTURE_QUEUE_WAIT_MS);
       try {
-        const session = await openMarketSession(accepted.address, options.deps);
+        const session = await openMarketSession(accepted.address, options.deps, marketSourceScope(source));
         try {
           const answer = await session.get(file, 'file');
           if (answer.status !== 'ok' || sha256Hex(answer.bytes) !== named.sha256) {

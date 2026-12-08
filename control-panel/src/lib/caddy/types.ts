@@ -31,6 +31,8 @@ export interface ReverseProxyHandler {
   upstreams: Upstream[];
   /** Retry of a refused upstream (the Control Panel's routes: `applyControlPanelRetry` in `servers.ts`). */
   load_balancing?: { try_duration?: string; try_interval?: string; [key: string]: unknown };
+  /** How long a reload keeps this handler's streams open (`applyProxyStreamCloseDelay` in `servers.ts`). */
+  stream_close_delay?: string;
   headers?: {
     request?: {
       set?: Record<string, string[]>;
@@ -151,6 +153,8 @@ export interface HTTPServer {
  */
 export interface CaddyApps {
   http?: {
+    /** How long a reload waits for the previous config's connections before it closes them (`setConfig` bounds it). */
+    grace_period?: string | number;
     servers?: Record<string, HTTPServer>;
   };
   tls?: {
@@ -204,6 +208,12 @@ export interface RouteFormData {
   port: number;
   /** Set only by the Market for an app's own route: the route gets an `app-route-<appId>-…` id (appRouteId). */
   appId?: string;
+  /**
+   * The app provides a page other apps on the box show inside themselves (`provides: - type: page`): the box's domain.
+   * Its responses lose `X-Frame-Options` and, when they carry no `Content-Security-Policy` of their own, may be framed
+   * by the box's own names (`pageFrameHandlers`). Absent on every other route, which stays as it was.
+   */
+  pageFrame?: { domain: string };
   forwardAuth?: {
     upstreamDial: string;
     uri: string;

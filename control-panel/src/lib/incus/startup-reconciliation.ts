@@ -9,8 +9,16 @@ let outcome: 'pending' | 'failed' | 'healthy' = 'pending';
 export interface StartupReconciliationDependencies {
   ready: () => Promise<void>;
   bootstrap: () => Promise<unknown>;
-  apps: () => Promise<{ unresolved: string[] }>;
+  apps: () => Promise<{ unresolved: string[]; skipped?: string[] }>;
+  /** The start priorities of containers created before they were written (apps/autostart-order.ts). */
+  autostartOrder: () => Promise<unknown>;
   routes: () => Promise<void>;
+  /**
+   * The watchdog's first pass, once Incus's autostart is done (`waitForAutostartSettled`), so an app container that
+   * did not come up at boot starts then, not a minute later. Runs in the background: the reconciliation (and a
+   * repair from System Health) does not wait for it.
+   */
+  watchdog: () => Promise<void>;
 }
 
 /**
@@ -36,16 +44,22 @@ export async function repairStartupRoutes(
 /** One bounded coordinator; imports never start workers in the identity process. */
 export function runStartupReconciliation(
   overrides: Partial<StartupReconciliationDependencies> = {},
-  options: { attempts?: number; retryMs?: number } = {},
+  options: { attempts?: number; retryMs?: number; busyRetryMs?: number; busyForMs?: number } = {},
 ): Promise<void> {
   if (inFlight) return inFlight;
   const dependencies: StartupReconciliationDependencies = {
     ready: () => waitForIncusReady(),
     bootstrap: async () => (await import('./app-network')).ensureAppNetworkBootstrapConfig(),
     apps: async () => (await import('@/lib/market/reconciler')).reconcileApps(),
+    autostartOrder: async () => (await import('@/lib/apps/autostart-order')).reconcileAutostartOrder(),
     routes: async () => {
       // Every CP start (updates included) keeps Caddy's admin API on its static address only.
       await withCaddyMutation(async () => (await import('@/lib/caddy/client')).ensureAdminListenerPinned());
+      // A reload lets the previous config's connections finish for 30 minutes at most and keeps proxied streams
+      // open for 10, from the first reload on.
+      if (await (await import('@/lib/caddy/client')).ensureReloadSettings()) {
+        console.log('[Caddy] reload settings written: grace period 30 min, proxied streams kept 10 min');
+      }
       // Then the PROXY protocol wrappers, and the proxy devices in line with them. Its failure is thrown
       // only after the managed routes are repaired.
       let clientAddressFailure: unknown;
@@ -60,18 +74,37 @@ export function runStartupReconciliation(
       await repairStartupRoutes(raw.setup_completed && raw.domain ? raw.domain : null);
       if (clientAddressFailure) throw clientAddressFailure;
     },
+    watchdog: async () => {
+      // Before autostart is done the pass would ask Incus to start containers it is about to start itself.
+      const { waitForAutostartSettled } = await import('./readiness');
+      const autostart = await waitForAutostartSettled();
+      if (!autostart.settled) {
+        console.warn(`[instrumentation] Incus has not started ${autostart.pending.join(', ')} at boot; the watchdog looks at them now`);
+      }
+      await (await import('@/lib/health/monitor')).runWatchdogPassNow();
+    },
     ...overrides,
   };
+  // Never fails the reconciliation: the watchdog's own loop runs again within about a minute.
+  const watchdogPass = () => dependencies.watchdog().catch((error: unknown) => {
+    console.warn('[instrumentation] the first watchdog pass failed:', error instanceof Error ? error.message : String(error));
+  });
   outcome = 'pending';
   inFlight = (async () => {
     for (let attempt = 0; attempt < (options.attempts ?? 5); attempt++) {
       try {
         await dependencies.ready();
         let appFailure: unknown;
+        let busy: string[] = [];
         try {
           await dependencies.bootstrap();
           const result = await dependencies.apps();
+          // Safe on every Incus and at any time; a failure here fails nothing else (the next start tries again).
+          await dependencies.autostartOrder().catch((error: unknown) => {
+            console.warn('[instrumentation] container start priorities:', error instanceof Error ? error.message : String(error));
+          });
           if (result.unresolved.length > 0) throw new Error('App reconciliation has unresolved divergences');
+          busy = result.skipped ?? [];
         } catch (error) {
           appFailure = error;
         }
@@ -80,18 +113,46 @@ export function runStartupReconciliation(
         if (appFailure) throw appFailure;
         outcome = 'healthy';
         console.log('[instrumentation] authenticated Incus startup and managed routes verified');
+        if (busy.length > 0) void followBusyApps(dependencies.apps, busy, options.busyRetryMs ?? 5_000, options.busyForMs ?? 120_000);
+        void watchdogPass();
         return;
-      } catch {
-        console.warn(`[instrumentation] startup reconciliation attempt ${attempt + 1} failed; working routes retained`);
+      } catch (error) {
+        // At boot the Control Panel starts before the platform containers with a start priority (Caddy, Pointer):
+        // a managed route's probe can then fail once (Pointer's /v1/models through Caddy, 502), and the next attempt,
+        // 2 s later, finds it answering. The reason says which step it was.
+        console.warn(`[instrumentation] startup reconciliation attempt ${attempt + 1} failed; working routes retained: ${error instanceof Error ? error.message : String(error)}`);
       }
       if (attempt + 1 < (options.attempts ?? 5)) {
         await new Promise((resolve) => setTimeout(resolve, options.retryMs ?? 2_000));
       }
     }
     outcome = 'failed';
+    void watchdogPass();
     throw new Error('Startup reconciliation exhausted; check Incus and use System Health repair');
   })().finally(() => { inFlight = null; });
   return inFlight;
+}
+
+/**
+ * The apps the start-up pass found busy get the app pass again every `retryMs` until none is busy, for `forMs` at
+ * most. A System update holds every app until it commits, which comes after the new Control Panel has started: without
+ * this, what the start-up pass writes for an app (its short names on its bridge, a missing route) waited for the first
+ * health check, 60–90 s after the start. A failed pass is left to the health loop, as is an app still busy at the end.
+ */
+async function followBusyApps(
+  apps: StartupReconciliationDependencies['apps'], busy: string[], retryMs: number, forMs: number,
+): Promise<void> {
+  const until = Date.now() + forMs;
+  console.log(`[instrumentation] busy at start-up, checked again in ${retryMs / 1000} s: ${busy.join(', ')}`);
+  while (Date.now() + retryMs <= until) {
+    await new Promise((resolve) => setTimeout(resolve, retryMs));
+    try {
+      if (!(await apps()).skipped?.length) return;
+    } catch (error) {
+      console.warn('[instrumentation] app pass after a busy start-up failed:', error instanceof Error ? error.message : String(error));
+      return;
+    }
+  }
 }
 
 /** The existing health loop persists this once its Incus-backed store is available. */

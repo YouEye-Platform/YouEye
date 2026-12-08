@@ -30,6 +30,7 @@ import type {
   InstallMetadata,
   RestoreOptions,
   StorageVolumeMeta,
+  VariableContext,
 } from './types';
 import { installAccessMode, installReach } from './app-reach';
 import { existsSync } from 'fs';
@@ -88,8 +89,9 @@ import {
   platformVariables,
   withPlatformVariables,
 } from './platform-env';
-import { getContainerName, leftoverAppPaths } from './engine-helpers';
-import { assertContainerNamesAvailable, assertInstancesAbsent, deleteOwnedInstance, InstanceOwnershipError } from './instance-ownership';
+import { getContainerName, healthCheckMeta, leftoverAppPaths } from './engine-helpers';
+import { routeRecords as routeRecordsOf } from './app-routes';
+import { assertContainerNamesAvailable, assertInstancesAbsent, deleteOwnedInstance, InstanceOwnershipError, type InstanceOwner } from './instance-ownership';
 import { resolveSharedDatabasePasswordFile } from '@/lib/backup/manifest-values';
 import { CONTAINER_DOMAIN } from './constants';
 import {
@@ -113,7 +115,7 @@ import {
 import { injectCaddyRootCA, removeCaddyTrustBundle, stageCaddyTrustBundle } from './caddy-ca';
 import { activatePendingBridges, pushConnectionsToUI } from '../bridges/manager';
 import { generateSuggestionsForApp } from '../bridges/suggestions';
-import { describeErrorChainForLog, logOperationFailure } from './install-tracker';
+import { describeErrorChainForLog, logOperationFailure, recordInstallContainers } from './install-tracker';
 import { getUserById } from '@/lib/identity/store';
 import { assertRestoredManagedAI, type RestoredManagedAI } from './restored-managed-ai';
 import {
@@ -135,7 +137,8 @@ import { appServiceCredentials } from '../apps/service-credential-store';
 import { prepareCredentialForAppInstall } from '../apps/service-credential-lifecycle';
 import { activateProvisionedCredential, revokeAppCredential, AppServiceIntegrationPending } from '../apps/service-credential-bridge';
 import { probeNativeAppCredential, quiesceAppCredentialRuntime } from '../apps/service-credential-probe';
-import { containerTargets, orderContainers } from '../apps/container-order';
+import { containerRole, containerTargets, orderContainers } from '../apps/container-order';
+import { appAutostartPriority } from '../apps/autostart-order';
 import { assertPrivateCredentialMapping, assertPrivateCredentialConfig } from '../apps/service-credential-runtime';
 
 // ─── Install Rollback ─────────────────────────────────────
@@ -149,6 +152,8 @@ interface RollbackContext {
   forwardAuthSlug?: string;
   subdomain?: string;
   domain?: string;
+  /** The hosts of the app's other web addresses (`routes:`): their Caddy routes go with the app's own. */
+  routeHosts?: string[];
   dbName?: string;
   dbUser?: string;
   databaseCreated?: boolean;
@@ -230,18 +235,18 @@ async function rollbackInstall(
     }
   }
 
-  // 2. Remove Caddy route (exact hostname only)
+  // 2. Remove Caddy routes (exact hostnames only: the app's own and its other web addresses)
   if (ctx.subdomain && ctx.domain) {
     try {
-      const hostname = `${ctx.subdomain}.${ctx.domain}`;
+      const hostnames = [`${ctx.subdomain}.${ctx.domain}`, ...(ctx.routeHosts ?? [])];
       const routes = await getRoutes();
       for (const route of routes) {
-        if (route.hostname === hostname) {
+        if (route.hostname && hostnames.includes(route.hostname)) {
           await removeRoute(route.id);
         }
       }
       const remainingRoutes = await getRoutes();
-      if (remainingRoutes.some((route) => route.hostname === hostname)) {
+      if (remainingRoutes.some((route) => route.hostname && hostnames.includes(route.hostname))) {
         throw new Error('Caddy routes still exist after rollback removal');
       }
     } catch (err) {
@@ -442,6 +447,11 @@ async function rollbackInstall(
   const clean = errors.length === 0 && !lease;
   const result = { clean, cleanupPending, errors };
   ctx.rollbackResult = result;
+  // A link made in the moment the record was already active (another app's reconcile) undoes itself: its provider is
+  // gone. An install still 'installing' never took part in links (`settledApp`), so usually nothing changes.
+  void import('@/lib/bridges/link-manager')
+    .then(({ requestLinkReconcile }) => requestLinkReconcile())
+    .catch((error) => console.warn(`[links] Links could not be brought up to date: ${error instanceof Error ? error.message : String(error)}`));
 
   if (clean) {
     const { resolveIssue } = await import('@/lib/health/issues');
@@ -667,6 +677,7 @@ function countSteps(manifest: AppManifest, ssoEnabled: boolean, managedAI = fals
   // Containers
   steps += manifest.containers.length; // Deploy each
   steps += manifest.containers.filter((c) => c.healthCheck).length; // Health checks
+  steps += manifest.jobs?.length ?? 0; // Jobs (each runs or is skipped)
 
   steps++; // Add Caddy route
 
@@ -756,15 +767,8 @@ function describeContainers(manifest: AppManifest): ContainerMeta[] {
     primary: containerSpec.primary || manifest.containers.length === 1,
     network: containerSpec.network || 'isolated',
     port: containerSpec.port,
-    healthCheck: containerSpec.healthCheck ? {
-      type: containerSpec.healthCheck.type,
-      path: 'path' in containerSpec.healthCheck ? containerSpec.healthCheck.path : undefined,
-      ...(containerSpec.healthCheck.type === 'tcp' ? { port: containerSpec.healthCheck.port } : {}),
-      timeout: containerSpec.healthCheck.timeout,
-      retries: containerSpec.healthCheck.retries,
-      startPeriod: containerSpec.healthCheck.startPeriod,
-      autoRestart: containerSpec.healthCheck.autoRestart,
-    } : undefined,
+    ...(containerSpec.aliases?.length ? { aliases: [...containerSpec.aliases] } : {}),
+    healthCheck: healthCheckMeta(containerSpec.healthCheck),
   }));
 }
 
@@ -832,6 +836,9 @@ function buildInstallRecoveryMetadata(
     desiredState: 'stopped',
     autoRestart: true,
     containers: describeContainers(manifest),
+    ...(manifest.jobs?.length ? { jobContainers: manifest.jobs.map((job) => `app-${manifest.metadata.id}-${job.name}`),
+      jobImages: [...new Set(manifest.jobs.map((job) => job.image))] } : {}),
+    ...(manifest.routes?.length ? { routes: routeRecordsOf(manifest, manifest.metadata.id) } : {}),
     ...(manifest.noWebAddress ? { noWebAddress: true as const } : {}),
     ssoSlug,
     ssoClientId: ssoSlug,
@@ -936,6 +943,11 @@ async function preflightInstallResources(
     throw new Error('App subdomain or platform domain is invalid');
   }
   const hostname = `${config.subdomain}.${config.domain}`;
+  // The app's other web addresses (`routes:`): one label each, checked like its own host.
+  const { recordedHosts, routeHost, routeLabelProblem } = await import('./app-routes');
+  const labelProblem = routeLabelProblem(config.subdomain, manifest.routes);
+  if (labelProblem) throw new AppNetworkOperationConflictError(labelProblem);
+  const hostnames = [hostname, ...(manifest.routes ?? []).map((route) => routeHost(config.subdomain, route.name, config.domain))];
   const durableHostnameCollision = durableApps.find((metadata) =>
     `${metadata.subdomain}.${metadata.domain}` === hostname,
   );
@@ -944,7 +956,10 @@ async function preflightInstallResources(
       `Hostname ${hostname} is already reserved by ${durableHostnameCollision.appId}`,
     );
   }
-  const routeCollision = (await getRoutes()).find((route) => route.hostname === hostname);
+  const reserved = recordedHosts(durableApps, appId);
+  const reservedHost = hostnames.find((host) => reserved.has(host));
+  if (reservedHost) throw new AppNetworkOperationConflictError(`Hostname ${reservedHost} is already reserved by another app`);
+  const routeCollision = (await getRoutes()).find((route) => route.hostname && hostnames.includes(route.hostname));
   if (routeCollision) {
     throw new AppNetworkOperationConflictError(
       `App ${appId} conflicts with existing route ${routeCollision.id} for ${routeCollision.hostname}`,
@@ -953,8 +968,11 @@ async function preflightInstallResources(
   // Container names are exact and unambiguous: refuse names another installed or retained app
   // records (app `foo` + sidecar `bar` vs app `foo-bar`), and any name Incus already holds.
   // A same-name instance is never replaced, reused or deleted.
-  const containerNames = manifest.containers.map((container) =>
-    getContainerName(appId, container.name, manifest.containers.length));
+  // A job's container (`app-<id>-<job>`) is made for each run: its name is held like a container's.
+  const containerNames = [
+    ...manifest.containers.map((container) => getContainerName(appId, container.name, manifest.containers.length)),
+    ...(manifest.jobs ?? []).map((job) => `app-${appId}-${job.name}`),
+  ];
   try {
     assertContainerNamesAvailable(appId, containerNames, [...durableApps, ...await listRetainedApps()]);
     await assertInstancesAbsent(containerNames);
@@ -965,10 +983,9 @@ async function preflightInstallResources(
 
   const { getCNAMERecords, getDNSRecords } = await import('../apps/pihole-api');
   const [cnames, dnsRecords] = await Promise.all([getCNAMERecords(), getDNSRecords()]);
-  if (cnames.some((record) => record.domain === hostname)
-    || dnsRecords.some((record) => record.domain === hostname)) {
-    throw new AppNetworkOperationConflictError(`Hostname ${hostname} already has a DNS record`);
-  }
+  const recorded = hostnames.find((host) => cnames.some((record) => record.domain === host)
+    || dnsRecords.some((record) => record.domain === host));
+  if (recorded) throw new AppNetworkOperationConflictError(`Hostname ${recorded} already has a DNS record`);
 
   const uiCollision = await execCommand('youeye-postgres', [
     'psql', '-U', 'youeye', '-d', 'youeye_ui', '-v', 'ON_ERROR_STOP=1', '-tAc',
@@ -1251,6 +1268,65 @@ async function setupSharedPostgres(
 
 // ─── OCI Manifest Builder ─────────────────────────────────
 
+/**
+ * An install's jobs, in order: `install` jobs, or the `update` jobs when the app's data came back (a restore, a
+ * keep-data reinstall), whose data is already past what an install job sets up. A failure throws, and the install
+ * rolls back. Returns the step count after them.
+ */
+async function runInstallJobs(manifest: AppManifest, input: {
+  owner: InstanceOwner;
+  ctx: Partial<VariableContext>;
+  platform: Record<string, string>;
+  storageVolumes: StorageVolumeMeta[];
+  nic: Record<string, Record<string, string>>;
+  dataCameBack: boolean;
+  signal?: AbortSignal;
+  step: number;
+  totalSteps: number;
+  onEvent: InstallEventCallback;
+  checkCancelled: () => void;
+  /** A job container is about to be made: the rollback deletes it if a run leaves it. */
+  created: (containerName: string) => void;
+}): Promise<number> {
+  const { installJobs, jobVolumes, runAppJob, AppJobError, jobContainerName } = await import('./app-jobs');
+  const run = new Set(installJobs(manifest, input.dataCameBack).map((job) => job.name));
+  const mainName = getContainerName(manifest.metadata.id, (manifest.containers.find((c) => c.primary) ?? manifest.containers[0]).name, manifest.containers.length);
+  const mainVolumes = volumesForContainer(input.storageVolumes, mainName);
+  let step = input.step;
+  for (const job of manifest.jobs ?? []) {
+    input.checkCancelled();
+    step++;
+    if (!run.has(job.name)) {
+      emit(input.onEvent, step, input.totalSteps, 'skipped', input.dataCameBack
+        ? `The job ${job.name} is not run: the app's data came back`
+        : `The job ${job.name} runs at updates only`);
+      continue;
+    }
+    emit(input.onEvent, step, input.totalSteps, 'running', `Running the job ${job.name}...`);
+    const started = Date.now();
+    const environment = withPlatformVariables(resolveEnvironment(job.environment, input.ctx), input.platform, Object.keys(job.environment));
+    input.created(jobContainerName(input.owner.appId, job.name));
+    try {
+      const result = await runAppJob({
+        owner: input.owner, job, image: job.image, environment, nic: input.nic, signal: input.signal,
+        command: job.command?.map((word) => resolveVariables(word, input.ctx)),
+        volumes: jobVolumes(job, mainVolumes),
+      });
+      input.onEvent({ step, totalSteps: input.totalSteps, status: 'success', message: `The job ${job.name} finished`,
+        duration: Date.now() - started, ...(result.output ? { detail: result.output } : {}) });
+    } catch (error) {
+      input.onEvent({
+        step, totalSteps: input.totalSteps, status: 'error', message: `The job ${job.name} failed`,
+        duration: Date.now() - started,
+        detail: error instanceof AppJobError && error.output ? `${error.message}\n${error.output}` : error instanceof Error ? error.message : String(error),
+        errorContext: { suggestion: 'A setup job of the app did not finish; its output is above. The install is undone.' },
+      });
+      throw error;
+    }
+  }
+  return step;
+}
+
 function buildOCIManifest(
   spec: ContainerSpec,
   containerName: string,
@@ -1328,6 +1404,7 @@ export async function installApp(
     appId,
     subdomain: config.subdomain,
     domain: config.domain,
+    routeHosts: (manifest.routes ?? []).map((route) => `${config.subdomain}-${route.name}.${config.domain}`),
     dbName: (dbMode === 'shared' && dbName) ? dbName : undefined,
     dbUser: (dbMode === 'shared' && dbUser) ? dbUser : undefined,
     preserveData: !!restoreOptions,
@@ -1398,6 +1475,8 @@ export async function installApp(
       restoredIdentity: restoreOptions?.restoredIdentity,
       adoptRetainedData: Boolean(restoreOptions?.retainedRuntimes), routes: [
       { host: `${config.subdomain}.${config.domain}` },
+      // Every other web address of the app is behind the same rules.
+      ...(rollbackCtx.routeHosts ?? []).map((host) => ({ host })),
     ] });
     config.admissionInstallationId = admission.installationId;
     rollbackCtx.installationId = admission.installationId;
@@ -1425,6 +1504,7 @@ export async function installApp(
           requiredAddresses,
           installationId: admission.installationId,
           criticalIssuesChecked: restoreOptions?.criticalIssuesChecked,
+          containers: describeContainers(manifest),
         });
         await prepareAppEgressAcl(appId, {
           needsSharedDb: dbMode === 'shared',
@@ -1753,15 +1833,35 @@ async function installAppLocked(
   if (!config.admissionInstallationId) throw new Error('Installation id is unavailable before container deployment');
   const owner = { appId, installationId: config.admissionInstallationId };
 
+  // The system services the app reaches through doorways on its gateway (shared database, YouEye ID, the UI, AI).
+  const systemServices = () => getSystemServices({
+    needsSharedDb: (manifest.database?.mode ?? 'none') === 'shared',
+    needsSSO: ssoEnabled || nativeIdentityIntegrationPlanned,
+    needsAI: usesManagedAI(manifest, config),
+  });
+
   // Build NIC device config for per-app bridge (if available)
   let appNIC: Record<string, Record<string, string>> | undefined;
+  // An OCI container's eth0 also carries ipv6.address=none when the gate allows it: no DHCPv6 wait at its starts.
+  let ociAppNIC: Record<string, Record<string, string>> | undefined;
   if (appBridgeName) {
     appNIC = await buildAppNIC(appId);
+    const { devicesWithNicIpv6, nicIpv6Gate } = await import('../incus/nic-ipv6');
+    ociAppNIC = devicesWithNicIpv6(appNIC, undefined, await nicIpv6Gate({ refresh: true }), true);
   }
 
   // Every container starts with the platform variables (site name, timezone, locale, version), not only after the
   // next settings change; a key the app's manifest declares itself keeps the app's value.
   const platform = await platformVariables();
+
+  // The names go on the install's record before the first create: a Control Panel restart from here on leaves its
+  // cleanup the instances to wait out and remove, even a create that runs on in Incus (install-tracker.ts). Its jobs'
+  // containers too (app-jobs.ts `jobContainerName`): each is created from its image with the same fetch window.
+  recordInstallContainers(appId, [
+    ...installStartOrder(manifest)
+      .map((containerSpec) => getContainerName(appId, containerSpec.name, manifest.containers.length)),
+    ...(manifest.jobs ?? []).map((job) => `app-${appId}-${job.name}`),
+  ]);
 
   try {
     for (const containerSpec of installStartOrder(manifest)) {
@@ -1776,6 +1876,19 @@ async function installAppLocked(
       }
 
       containerMetas.push(describeContainers(manifest).find((item) => item.name === containerSpec.name)!);
+      // Its start priority at boot, by its role: databases and caches first, the main container last.
+      const autostartPriority = appAutostartPriority(containerRole(describeContainers(manifest), containerName)) ?? undefined;
+
+      // The jobs run when every other container is healthy, before main is created (main is last in the order). The
+      // gateway's doorways come first: an app without sidecars has none yet, and a job dials the database by them.
+      if (isPrimary && manifest.jobs?.length) {
+        if (appBridgeName) await addSystemProxyDevices(appId, await systemServices());
+        step = await runInstallJobs(manifest, {
+          owner, ctx, platform, storageVolumes, nic: ociAppNIC ?? {}, dataCameBack: Boolean(restoreOptions), signal,
+          step, totalSteps, onEvent, checkCancelled,
+          created: (name) => rollbackCtx.containerNames.push(name),
+        });
+      }
 
       checkCancelled();
       step++;
@@ -1792,6 +1905,7 @@ async function installAppLocked(
             name: appId,
             displayName: manifest.metadata.name,
             containerName,
+            autostartPriority,
             image: containerSpec.image,
             imageServer: 'https://images.linuxcontainers.org',
             imageProtocol: 'simplestreams',
@@ -1877,11 +1991,12 @@ async function installAppLocked(
             restoreOptions?.runtimeImages?.[containerName],
             identityTrustBundle,
           );
+          if (autostartPriority !== undefined) ociManifest.autostartPriority = autostartPriority;
           const retainedRuntime = restoreOptions?.retainedRuntimes?.[containerName];
           // The owner's USB devices and the GPU are there from the container's first start.
           const usbDevices = usbDevicesFor(containerSpec.name, devicePlan.slots, devicePlan.usb);
           const gpuDevices = gpuDevicesFor(containerSpec, devicePlan.gpu ?? null, recordedGpuPlacement({ gpu: gpuRecord }).held);
-          await deployOCIContainer(ociManifest, '', { ...appNIC, ...usbDevices, ...gpuDevices }, { start: !appBridgeName, owner, signal,
+          await deployOCIContainer(ociManifest, '', { ...ociAppNIC, ...usbDevices, ...gpuDevices }, { start: !appBridgeName, owner, signal,
             ...(retainedRuntime ? { retainedRuntime: { appId,
               installationId: config.admissionInstallationId!, ownerId: retainedRuntime.ownerId,
               sourceName: containerName, retainedName: retainedRuntime.name, pool: retainedRuntime.pool } } : {}) });
@@ -1913,14 +2028,7 @@ async function installAppLocked(
         await applyResourcePolicy(containerName, 'normal');
 
         if (appBridgeName) {
-          const needsSharedDb = (manifest.database?.mode ?? 'none') === 'shared';
-          const needsSSO = ssoEnabled || nativeIdentityIntegrationPlanned;
-          const services = await getSystemServices({
-            needsSharedDb,
-            needsSSO,
-            needsAI: usesManagedAI(manifest, config),
-          });
-          await addSystemProxyDevices(appId, services);
+          await addSystemProxyDevices(appId, await systemServices());
 
           const state = await incusRequest<{ status?: string }>('GET', `/1.0/instances/${containerName}/state`);
           if (state.type === 'error') throw new Error(state.error || state.status);
@@ -1965,7 +2073,9 @@ async function installAppLocked(
             ? `postgres://${containerName}`
             : containerSpec.healthCheck.type === 'tcp'
               ? `tcp://${containerName}:${containerSpec.healthCheck.port}`
-              : `http://${containerName}:${containerSpec.port || 80}${containerSpec.healthCheck.path || '/'}`;
+              : containerSpec.healthCheck.type === 'command'
+                ? `the command ${containerSpec.healthCheck.command.join(' ')} in ${containerName}`
+                : `http://${containerName}:${containerSpec.port || 80}${containerSpec.healthCheck.path || '/'}`;
           onEvent({
             step,
             totalSteps,
@@ -1993,16 +2103,8 @@ async function installAppLocked(
 
   if (appBridgeName) {
     try {
-      const needsSharedDb = (manifest.database?.mode ?? 'none') === 'shared';
-      const needsSSO = ssoEnabled || nativeIdentityIntegrationPlanned;
-
       // Ensure Control owns the system-service proxies for this app bridge.
-      const services = await getSystemServices({
-        needsSharedDb,
-        needsSSO,
-        needsAI: usesManagedAI(manifest, config),
-      });
-      await addSystemProxyDevices(appId, services);
+      await addSystemProxyDevices(appId, await systemServices());
 
       // Hot-plug Caddy NIC onto the app bridge (Docker/Traefik model)
       await addCaddyToAppNetwork(appId);
@@ -2014,7 +2116,11 @@ async function installAppLocked(
       // arrives with a core-IP destination). Throws on failure — caught by the
       // outer network-config handler and logged, never silently skipped (the old
       // ye-app-infra-block was swallowed and never actually applied).
-      const egressNeeds = { needsSharedDb, needsSSO, needsAI: usesManagedAI(manifest, config) };
+      const egressNeeds = {
+        needsSharedDb: (manifest.database?.mode ?? 'none') === 'shared',
+        needsSSO: ssoEnabled || nativeIdentityIntegrationPlanned,
+        needsAI: usesManagedAI(manifest, config),
+      };
       finalEgress = { ...egressNeeds, ...reach.record };
       await applyAppEgressAcl(appId, containerNames, { ...egressNeeds, ...reach.installing });
 
@@ -2193,8 +2299,16 @@ async function installAppLocked(
         port: primaryPort,
         forwardAuth: forwardAuthConfig,
         appId,
+        // A page provider's page may be shown inside another app on the box (frame headers for the box's names).
+        ...(manifest.provides.some((provided) => provided.type === 'page') ? { pageFrame: { domain: config.domain } } : {}),
       });
-      emit(onEvent, step, totalSteps, 'success', `Route added: ${hostname}`);
+      // The app's other web addresses (`routes:`): the same gate, to their container's port.
+      const { routeHost, routeRecords, writeAppRoute } = await import('./app-routes');
+      for (const route of routeRecords(manifest, appId)) {
+        await writeAppRoute({ appId, host: routeHost(config.subdomain, route.name, config.domain), route,
+          usePerAppBridge: Boolean(appBridgeName), forwardAuth: forwardAuthConfig });
+      }
+      emit(onEvent, step, totalSteps, 'success', `Route added: ${[hostname, ...(rollbackCtx.routeHosts ?? [])].join(', ')}`);
       await migrateSystemUpstreamsToIPv4();
     } catch (err) {
       emit(onEvent, step, totalSteps, 'error', 'Failed to configure route', 'Caddy route creation or verification failed');
@@ -2243,6 +2357,9 @@ async function installAppLocked(
     // The record keeps the manifest's order (containers are started in role order, see installStartOrder).
     containers: describeContainers(manifest).flatMap((described) =>
       containerMetas.filter((meta) => meta.name === described.name)),
+    ...(manifest.jobs?.length ? { jobContainers: manifest.jobs.map((job) => `app-${appId}-${job.name}`),
+      jobImages: [...new Set(manifest.jobs.map((job) => job.image))] } : {}),
+    ...(manifest.routes?.length ? { routes: routeRecordsOf(manifest, appId) } : {}),
     ssoSlug,
     ssoClientId,
     forwardAuthSlug: rollbackCtx.forwardAuthSlug,
@@ -2468,6 +2585,10 @@ async function installAppLocked(
       logOperationFailure(`Activating connections waiting for ${appId}`, error);
       emit(onEvent, step, totalSteps, 'warning', 'Connections waiting for this app could not be activated');
     }
+    // Links (`connects: - link: true`) need no approval: made with every installed app they reach, in the background.
+    void import('@/lib/bridges/link-manager')
+      .then(({ requestLinkReconcile }) => requestLinkReconcile(appId))
+      .catch((error) => console.warn(`[links] Links could not be brought up to date: ${error instanceof Error ? error.message : String(error)}`));
   }
 }
 

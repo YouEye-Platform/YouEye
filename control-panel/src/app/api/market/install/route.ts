@@ -63,6 +63,10 @@ export async function POST(request: NextRequest) {
     return Response.json({ error: 'Invalid CSRF token' }, { status: 403 });
   }
 
+  // The leftovers of installs a Control Panel restart cut are removed first, when that is under way or due: before the
+  // hold, which their removal needs. Rare (right after a restart that cut an install) and bounded (60 s).
+  await (await import('@/lib/market/reconciler')).waitForInterruptedInstallCleanup().catch(() => undefined);
+
   // The platform lifecycle is held from here until the install has ended, the market read included: Spine's Control
   // Panel restart waits for it, so it never stops the Control Panel under an install that is still loading the
   // catalog (a fresh box whose DNS is slow). Everything after this runs inside the hold, and the install reuses it.

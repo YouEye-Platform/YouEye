@@ -128,6 +128,27 @@ in containers on Data. See [spine.md](spine.md).
    After an update, `youeye-core-update.service` continues a retained update (`youeye update core resume --boot`).
 5. `youeye-appliance-bless.service` (`youeye boot bless`) marks the boot healthy, so an image trial is kept.
 
+**Start order.** Incus starts the containers with `boot.autostart` in two groups: first those with neither
+`boot.autostart.priority` nor `boot.autostart.delay`, a few at a time; then the others one by one, highest priority
+first, ties by name. The Control Panel writes the priority by role (`lib/apps/autostart-order.ts`): an app's database
+and cache containers carry none, so they start first; then the shared PostgreSQL (100); the dashboard, Pointer and
+Caddy (90); an app's sidecars (30), workers (20) and main containers (10). So a database runs before the apps that use
+it, and an app no longer exits at boot because its database was not up yet. The deployers write the priority when they
+create a container, and the start-up reconciliation writes it once on containers created before. Spine starts the
+containers it held for a System update in the same order (see
+[core-release-contract.md](core-release-contract.md#checkpoint-and-recovery)).
+
+**No DHCPv6 wait.** Since Incus 7.0.2 an OCI container waits at start for a DHCPv6 answer on every NIC whose
+`ipv6.address` is not `none`, up to 5 s, even on a bridge that has no IPv6 (`incusbr0` and the app bridges have
+none). So the Control Panel writes `ipv6.address: none` on the bridged NICs of OCI containers on such a network: the
+app's `eth0`, its connection NICs, Caddy's per-app NICs and the `eth0` of PostgreSQL, Caddy and Pi-hole
+(`lib/incus/nic-ipv6.ts`). System containers, native apps and `lan0` (macvlan) are left as they are. The key is
+written only when Incus is 7.0.2 or later **and** no System update is unfinished: Incus 7.0.1 refuses the key, so a
+key written during an update that then rolls back to a release with 7.0.1 would leave those containers unable to
+start. Until then every writer keeps the key as it is (neither adds nor removes it); after the update commits, the
+start-up reconciliation and the 30 s app-network pass add it to existing containers, live (Incus restarts the NIC's
+host side, which takes moments).
+
 At every `api serve` start Spine also refreshes Pi-hole's port-53 listen address to the host's current IP, then
 starts Pi-hole (`spine/internal/cmd/hostipcheck.go`). Pi-hole has autostart off for this reason.
 
@@ -154,7 +175,10 @@ and checks are in `control-panel/src/lib/incus/app-network-ipam.ts` and `app-net
 
 - An app's containers sit only on their own bridge. They have no NIC on `incusbr0`.
 - **Caddy** gets a NIC on every app bridge, so it can reach the app (by address). That NIC has an ACL that lets apps
-  reach Caddy only on TCP 80 and 443.
+  reach Caddy only on TCP 80 and 443. Caddy runs while the NIC is added, so YouEye brings it up with busybox
+  `udhcpc` (`activateCaddyAppNIC` in `lib/incus/app-network.ts`); a run that ends with no address (no lease, exit
+  6 or 7, for example while the bridge's dnsmasq restarts) is tried once more 3 s later with a fresh `udhcpc` before
+  the install fails (from 0.6.24).
 - **Egress ACL** `ye-app-<id>-egress`: an app may reach its own subnet, the UI bridge port, and only the core
   services it is entitled to. It is refused the Control Panel dashboard (`:3000`), Caddy's and Pi-hole's addresses,
   direct Pointer access, PostgreSQL unless it uses the shared database, and every other app's /27.

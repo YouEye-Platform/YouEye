@@ -34,11 +34,12 @@ host it cannot resolve, 22 for an HTTP error) and `&&` never runs `sh`.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--channel dev\|alpha\|beta\|stable` | `stable` | the channel the box installs from and keeps following |
+| `--channel dev\|alpha\|beta\|stable` | `stable` | the channel the box installs from and keeps following; the official repository publishes `stable` and `beta` only, so `dev` and `alpha` need `--repository` |
 | `--repository <https URL>` | `https://github.com/YouEye-Platform/YouEye` | the release repository; it never changes after install |
 | `--release-tag youeye-v<name>` with `--core-manifest-sha256 <sha>` | none | install one exact release instead of the channel's current one; the two go together |
 
-What it does:
+What it does (after it checks the options: `--channel dev` or `alpha` without `--repository` stops before any
+download, see [Channels per source](#channels-per-source)):
 
 1. Reads the channel index. For the official repository's `beta` and `stable` it tries
    `https://releases.youeye.me/v1/channels/<channel>.json` first, then
@@ -156,6 +157,21 @@ appliance media"). Nothing is written in either case.
 Download the ISO of the channel's current release, or install on Proxmox with `install.sh`, which runs the installer
 of the release it installs and so is never too old
 ([troubleshooting.md](troubleshooting.md#an-older-installer-iso-stops)).
+
+## Channels per source
+
+The official repository publishes **Stable** and **Beta** only (`releasecache.OfficialChannels`); Alpha and Dev
+builds never reach it. **Alpha** and **Dev** come only from a repository given by URL. Every place a channel is
+chosen follows that one list:
+
+- the ISO's text wizard and graphical installer, and the Proxmox text interface, list Stable and Beta for
+  **Official releases** and every channel for **Repository URL**; choosing the official source again moves Alpha
+  or Dev to Stable;
+- `install.sh --channel`, the installer's `--channel`, its answer file and its release lookup refuse the official
+  repository with `alpha` or `dev`, before anything is downloaded: "The official source publishes Stable and Beta
+  only. Choose one, or enter a repository URL.";
+- on an installed box, Settings → Updates and `youeye channel set` do the same
+  ([releases.md](releases.md#the-boxs-channel)).
 
 ## What the installer writes
 
@@ -293,12 +309,16 @@ After the claim the browser goes to the Control Panel's `/setup` page (`control-
    `components/setup/SetupServerName.tsx`). A box that already holds a name offers "Continue with <name>".
 5. **Human check** (YouEye Name). Right after it the certificate job starts in the background
    ([youeye-names.md](youeye-names.md#setup-flow)).
-6. **Title.** The box's name and its title design (the certificate is issued meanwhile).
+6. **Title.** The box's name and its title design, then its icon (the certificate is issued meanwhile). A fresh
+   box opens on a random name from a curated list with a look made for it; a name typed before a retry, a design
+   saved earlier or one restored from a backup is kept ([title-studio.md](title-studio.md#the-package)).
 7. **Confirm.**
 8. **Provisioning.** Save config and Caddy, then YouEye Names, DNS, AI (configures the Pointer built at first boot),
    sign-in for the Control Panel and for the dashboard at the same time, then finalize.
 9. **Done.** Uploaded certificates get their upload step; every other choice waits for the Control Panel to restart
-   with sign-in and opens `/setup-complete`, which explains DNS for the new address.
+   with sign-in and opens `/setup-complete`, which explains DNS for the new address. The owner's first visit to the
+   dashboard then opens `/onboarding`, which greets them by first name (their full name, then their username, when
+   YouEye ID has none).
 
 The platform config is `/var/lib/youeye/config/youeye.yaml`; `setup_completed: true` marks the end of setup.
 

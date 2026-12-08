@@ -114,6 +114,11 @@ export interface AppUpdatePostgresSecurity {
   bytes: Buffer; sha256: string;
 }
 
+/** SQL: the object is not a member of an extension (its ACL is the extension script's). */
+function notExtensionMember(catalog: 'pg_namespace' | 'pg_class' | 'pg_proc' | 'pg_type', oid: string): string {
+  return `NOT EXISTS(SELECT 1 FROM pg_depend e WHERE e.deptype='e' AND e.classid='${catalog}'::regclass AND e.objid=${oid})`;
+}
+
 /** Default Incus adapter; runtime evidence must come from the parent inventory. */
 export function incusAppUpdatePostgresIO(
   runtime: AppUpdatePostgresIO['runtime'],
@@ -129,20 +134,36 @@ export function incusAppUpdatePostgresIO(
 
 /** Secret-free observations shared with actual PostgreSQL acceptance. */
 export function appUpdatePostgresCatalogQuery(scope: Pick<AppUpdatePostgresScope, 'database' | 'ownerRole'>): string {
-  // Ordinary trigger routines execute with the caller's privileges. A foreign
-  // caller still needs table DML privileges, checked above. SECURITY DEFINER
-  // triggers remain potential writers, including when attached to a temp table.
+  // Ordinary (SECURITY INVOKER) routines execute with the caller's privileges.
+  // A foreign caller still needs table DML privileges, checked above, so
+  // invoker triggers and invoker routines in a trusted language (sql, plpgsql:
+  // apps' migrations create them, executable by PUBLIC by default) are not
+  // writers. SECURITY DEFINER routines remain potential writers, including
+  // triggers attached to a temp table, and so do routines in an untrusted
+  // language (C, internal) that are not members of a trusted extension.
+  // A trusted extension (the only kind accepted below, and the only kind the
+  // app role can recreate when a rollback restores as that role) is owned by
+  // the role that created it, while its members belong to the bootstrap
+  // superuser that ran its script. Members (their array types included) are
+  // neither foreign owners nor, when they are invoker functions, a way for
+  // another role to write. Parts of an extension's tables that are not members
+  // themselves (row types, indexes) still count, so such an extension refuses.
   return `
 WITH d AS (SELECT * FROM pg_database WHERE datname=${literal(scope.database)}),
  o AS (SELECT * FROM pg_roles WHERE rolname=${literal(scope.ownerRole)}),
+ members AS (SELECT classid,objid FROM pg_depend WHERE deptype='e'),
  objects AS (
    SELECT n.nspowner AS owner FROM pg_namespace n WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+     AND NOT EXISTS(SELECT 1 FROM members m WHERE m.classid='pg_namespace'::regclass AND m.objid=n.oid)
    UNION ALL SELECT c.relowner FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
      WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+     AND NOT EXISTS(SELECT 1 FROM members m WHERE m.classid='pg_class'::regclass AND m.objid=c.oid)
    UNION ALL SELECT p.proowner FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
      WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+     AND NOT EXISTS(SELECT 1 FROM members m WHERE m.classid='pg_proc'::regclass AND m.objid=p.oid)
    UNION ALL SELECT t.typowner FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
      WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+     AND NOT EXISTS(SELECT 1 FROM members m WHERE m.classid='pg_type'::regclass AND m.objid=t.oid)
  ),
  writers AS (
    SELECT r.rolname FROM pg_roles r WHERE r.rolcanlogin AND NOT r.rolsuper AND (
@@ -157,7 +178,9 @@ WITH d AS (SELECT * FROM pg_database WHERE datname=${literal(scope.database)}),
        OR (c.relkind='S' AND has_sequence_privilege(r.oid,c.oid,'USAGE,UPDATE')))) OR
      EXISTS(SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
        WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
-       AND (p.prosecdef OR p.prorettype <> 'pg_catalog.trigger'::regtype)
+       AND (p.prosecdef OR (p.prorettype <> 'pg_catalog.trigger'::regtype
+         AND NOT EXISTS(SELECT 1 FROM members m WHERE m.classid='pg_proc'::regclass AND m.objid=p.oid)
+         AND NOT EXISTS(SELECT 1 FROM pg_language l WHERE l.oid=p.prolang AND l.lanpltrusted)))
        AND has_function_privilege(r.oid,p.oid,'EXECUTE')))
  )
 SELECT json_build_object(
@@ -182,7 +205,8 @@ SELECT json_build_object(
  'sessions',COALESCE((SELECT json_agg(json_build_object('role',usename,'address',host(client_addr),'backend',backend_type))
    FROM pg_stat_activity WHERE datname=d.datname AND pid<>pg_backend_pid()),'[]'::json),
  'unsupported',d.datistemplate OR d.datlocprovider<>'c' OR d.dattablespace<>(SELECT oid FROM pg_tablespace WHERE spcname='pg_default')
-   OR EXISTS(SELECT 1 FROM pg_extension WHERE extname<>'plpgsql')
+   OR EXISTS(SELECT 1 FROM pg_extension e WHERE e.extname<>'plpgsql' AND NOT EXISTS(
+     SELECT 1 FROM pg_available_extension_versions v WHERE v.name=e.extname AND v.version=e.extversion AND v.trusted))
    OR EXISTS(SELECT 1 FROM pg_class WHERE relkind='f')
    OR EXISTS(SELECT 1 FROM pg_subscription) OR EXISTS(SELECT 1 FROM pg_policy)
    OR EXISTS(SELECT 1 FROM pg_largeobject_metadata)
@@ -195,8 +219,10 @@ SELECT json_build_object(
 
 /**
  * Finite provider: one dedicated database, one nonprivileged owner login,
- * no memberships, foreign durable writers, foreign object owners, extension
- * objects, foreign tables, subscriptions, custom tablespaces or non-libc locales.
+ * no memberships, foreign durable writers, foreign object owners, untrusted
+ * extensions, foreign tables, subscriptions, custom tablespaces or non-libc
+ * locales. Extensions whose installed version PostgreSQL marks trusted are
+ * accepted: the restore, run as the owner role, recreates exactly those.
  * Parent owns locks, stop/start, checkpoint encryption, journal intent/result,
  * ingress, and restart reconciliation. No provider method starts a runtime.
  */
@@ -502,24 +528,30 @@ SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=${literal(s
   // Capture current object/default privileges, not checkpoint-era security.
   // Generate the reconciliation script directly into a protected remote file.
   // Unsupported ACL-bearing objects fail rather than silently lose a grant.
+  // Extension members are left out here and in clearObjectGrants alike: the
+  // restore recreates each with the ACL its extension's script gives it, also
+  // when the failed new version dropped the extension (no current line for it).
   const securityQuery = `SET search_path=pg_catalog;
 WITH objects AS (
  SELECT 'SCHEMA' AS kind,quote_ident(nspname) AS identity,nspowner AS owner,nspacl AS acl,'n'::"char" AS code
- FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname<>'information_schema'
+ FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname<>'information_schema' AND ${notExtensionMember('pg_namespace', 'pg_namespace.oid')}
  UNION ALL
  SELECT CASE WHEN c.relkind='S' THEN 'SEQUENCE' ELSE 'TABLE' END,
    format('%I.%I',n.nspname,c.relname),c.relowner,c.relacl,
    CASE WHEN c.relkind='S' THEN 'S' ELSE 'r' END::"char"
  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
  WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema' AND c.relkind IN ('r','p','v','m','S')
+   AND ${notExtensionMember('pg_class', 'c.oid')}
  UNION ALL
  SELECT CASE WHEN p.prokind='p' THEN 'PROCEDURE' ELSE 'FUNCTION' END,
    format('%I.%I(%s)',n.nspname,p.proname,pg_get_function_identity_arguments(p.oid)),p.proowner,p.proacl,'f'::"char"
  FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+   AND ${notExtensionMember('pg_proc', 'p.oid')}
  UNION ALL
  SELECT 'TYPE',format('%I.%I',n.nspname,t.typname),t.typowner,t.typacl,'T'::"char"
  FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
  WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema' AND t.typrelid=0 AND t.typelem=0
+   AND ${notExtensionMember('pg_type', 't.oid')}
 ), lines AS (
  SELECT 0 AS ord,'BEGIN; SET LOCAL search_path=pg_catalog;' AS line
  UNION ALL SELECT 1,format('REVOKE ALL ON %s %s FROM PUBLIC;',kind,identity) FROM objects
@@ -536,6 +568,7 @@ WITH objects AS (
    CASE WHEN a.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END)
  FROM pg_attribute att JOIN pg_class c ON c.oid=att.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace
  CROSS JOIN LATERAL aclexplode(att.attacl) a WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+   AND ${notExtensionMember('pg_class', 'c.oid')}
  UNION ALL
  SELECT 4,format('ALTER DEFAULT PRIVILEGES FOR ROLE %I %s REVOKE ALL ON %s FROM PUBLIC;',
    pg_get_userbyid(d.defaclrole),CASE WHEN d.defaclnamespace=0 THEN '' ELSE format('IN SCHEMA %I',n.nspname) END,
@@ -570,17 +603,19 @@ WITH objects AS (
 DO $clear$ DECLARE o record; r record; BEGIN
  FOR o IN
   SELECT 'SCHEMA' AS kind,quote_ident(nspname) AS identity FROM pg_namespace
-    WHERE nspname !~ '^pg_' AND nspname<>'information_schema'
+    WHERE nspname !~ '^pg_' AND nspname<>'information_schema' AND ${notExtensionMember('pg_namespace', 'pg_namespace.oid')}
   UNION ALL SELECT CASE WHEN c.relkind='S' THEN 'SEQUENCE' ELSE 'TABLE' END,format('%I.%I',n.nspname,c.relname)
     FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
     WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema' AND c.relkind IN ('r','p','v','m','S')
+      AND ${notExtensionMember('pg_class', 'c.oid')}
   UNION ALL SELECT CASE WHEN p.prokind='p' THEN 'PROCEDURE' ELSE 'FUNCTION' END,
     format('%I.%I(%s)',n.nspname,p.proname,pg_get_function_identity_arguments(p.oid))
     FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-    WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+    WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema' AND ${notExtensionMember('pg_proc', 'p.oid')}
   UNION ALL SELECT 'TYPE',format('%I.%I',n.nspname,t.typname)
     FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
     WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema' AND t.typrelid=0 AND t.typelem=0
+      AND ${notExtensionMember('pg_type', 't.oid')}
  LOOP
   EXECUTE format('REVOKE ALL ON %s %s FROM PUBLIC CASCADE',o.kind,o.identity);
   FOR r IN SELECT rolname FROM pg_roles WHERE rolname NOT IN (${literal(scope.ownerRole)},'pg_database_owner') LOOP

@@ -239,17 +239,18 @@ func TestResolveApplianceReleaseOfficialStablePrefersReleasesHost(t *testing.T) 
 		t.Fatalf("index of another channel on the releases host was not skipped: %v", err)
 	}
 
-	// The official dev channel has no releases.youeye.me copy.
-	dev := newReleaseHosts(t, map[string]string{
-		"github.com/YouEye-Platform/YouEye/releases/download/channel-dev/index.json": testChannelIndex("dev", official, testFixtureTag, testFixtureVersion, digest),
-		document: string(raw),
-	}, nil)
-	if _, err := resolveApplianceRelease(t.Context(), dev.Client, official, "dev", "", "", ""); err != nil {
-		t.Fatal(err)
-	}
-	for _, request := range dev.Requests() {
-		if strings.Contains(request, "releases.youeye.me") {
-			t.Fatalf("official dev consulted releases.youeye.me: %s", request)
+	// The official source publishes no Alpha or Dev: they are refused before
+	// anything is read.
+	for _, channel := range []string{"alpha", "dev"} {
+		unpublished := newReleaseHosts(t, map[string]string{
+			"github.com/YouEye-Platform/YouEye/releases/download/channel-" + channel + "/index.json": testChannelIndex(channel, official, testFixtureTag, testFixtureVersion, digest),
+			document: string(raw),
+		}, nil)
+		if _, err := resolveApplianceRelease(t.Context(), unpublished.Client, official, channel, "", "", ""); !errors.Is(err, releasecache.ErrChannelNotPublished) {
+			t.Fatalf("official %s: %v, want the channel refused", channel, err)
+		}
+		if got := unpublished.Requests(); len(got) != 0 {
+			t.Fatalf("official %s read %v before refusing", channel, got)
 		}
 	}
 }

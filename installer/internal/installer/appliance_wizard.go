@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/youeye-platform/YouEye/releasecache"
@@ -346,11 +347,12 @@ func (w applianceWizardModel) handleReleaseKey(msg tea.KeyMsg) (applianceWizardM
 	inputKeys := w.releaseInputKeys()
 	switch key {
 	case "up", "k":
-		w.releaseCur = (w.releaseCur + 3) % 4
+		offered := len(w.offeredChannels())
+		w.releaseCur = (w.channelIndex() + offered - 1) % offered
 		w.blurReleaseInputs()
 		w.inputErr = ""
 	case "down", "j":
-		w.releaseCur = (w.releaseCur + 1) % 4
+		w.releaseCur = (w.channelIndex() + 1) % len(w.offeredChannels())
 		w.blurReleaseInputs()
 		w.inputErr = ""
 	case "left", "right":
@@ -366,7 +368,16 @@ func (w applianceWizardModel) handleReleaseKey(msg tea.KeyMsg) (applianceWizardM
 		} else {
 			index = (index + len(providers) - 1) % len(providers)
 		}
+		// The channel stays when the new source publishes it; Alpha and Dev
+		// move to Stable on the official source.
+		channel := w.channel()
 		w.releaseProvider = providers[index]
+		w.releaseCur = 0
+		for candidate, offered := range w.offeredChannels() {
+			if offered == channel {
+				w.releaseCur = candidate
+			}
+		}
 		w.blurReleaseInputs()
 		w.inputErr = ""
 	case "tab":
@@ -664,7 +675,7 @@ const customRepositoryRequired = "Enter the repository URL, or choose the offici
 
 // choices reads the text wizard's widgets.
 func (w applianceWizardModel) choices() applianceChoices {
-	c := applianceChoices{Network: "dhcp", Channel: wizardChannels[w.releaseCur]}
+	c := applianceChoices{Network: "dhcp", Channel: w.channel()}
 	if w.targetCur >= 0 && w.targetCur < len(w.disks) {
 		c.Disk = w.disks[w.targetCur].Path
 	}
@@ -714,6 +725,42 @@ func (w applianceWizardModel) networkAnswer() applianceAnswerNetwork {
 
 // wizardChannels are the release channels in the order the wizard lists them.
 var wizardChannels = []string{"stable", "beta", "alpha", "dev"}
+
+// channelLabels name each channel in the wizard's list.
+var channelLabels = map[string]struct{ title, detail string }{
+	"stable": {"Stable", "Recommended"},
+	"beta":   {"Beta", "Next release, tested"},
+	"alpha":  {"Alpha", "Early builds"},
+	"dev":    {"Dev", "Every build; may break"},
+}
+
+// offeredChannels are the channels the chosen source publishes: Stable and
+// Beta on the official one, every channel from a repository URL.
+func (w applianceWizardModel) offeredChannels() []string {
+	if w.releaseProvider != defaultApplianceProvider {
+		return wizardChannels
+	}
+	offered := []string{}
+	for _, channel := range wizardChannels {
+		if slices.Contains(releasecache.OfficialChannels, channel) {
+			offered = append(offered, channel)
+		}
+	}
+	return offered
+}
+
+// channelIndex is releaseCur within the offered channels.
+func (w applianceWizardModel) channelIndex() int {
+	if offered := len(w.offeredChannels()); w.releaseCur < 0 || w.releaseCur >= offered {
+		return 0
+	}
+	return w.releaseCur
+}
+
+// channel is the chosen channel.
+func (w applianceWizardModel) channel() string {
+	return w.offeredChannels()[w.channelIndex()]
+}
 
 func (w applianceWizardModel) releasePolicyAnswer() applianceReleasePolicy {
 	return w.choices().releasePolicy()
@@ -970,17 +1017,15 @@ func (w applianceWizardModel) networkView() string {
 }
 
 func (w applianceWizardModel) releaseView() string {
-	labels := []struct{ title, detail string }{
-		{"Stable", "Recommended"},
-		{"Beta", "Next release, tested"},
-		{"Alpha", "Early builds"},
-		{"Dev", "Every build; may break"},
-	}
 	rows := []string{
 		fmt.Sprintf("  Release source  %s  %s", theme.Key.Render("‹ "+releaseProviderLabel(w.releaseProvider)+" ›"), theme.Dim.Render("(Left/Right)")), "",
 	}
-	for index, option := range labels {
-		rows = append(rows, w.radioLine(index, w.releaseCur, option.title, option.detail))
+	for index, channel := range w.offeredChannels() {
+		option := channelLabels[channel]
+		rows = append(rows, w.radioLine(index, w.channelIndex(), option.title, option.detail))
+	}
+	if w.releaseProvider == defaultApplianceProvider {
+		rows = append(rows, "", theme.Dim.Render(strings.Join(wrapText("For Alpha or Dev builds, choose Repository URL as the source.", wizardWidth), "\n")))
 	}
 	for _, key := range w.releaseInputKeys() {
 		label := map[string]string{"api": "Repository URL"}[key]

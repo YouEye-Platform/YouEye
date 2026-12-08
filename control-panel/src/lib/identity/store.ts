@@ -6,6 +6,7 @@ import { requireIdentityUsername } from './username-policy';
 import { ADMISSION_COPY_SCHEMA_SQL } from '@/lib/copy/admission-schema';
 import { ADMISSION_SCHEMA_SQL } from '@/lib/admission/schema';
 import { runCoreSchemaOnce } from '@/lib/updates/core-schema';
+import { IDENTITY_HELD_NAMES_SQL, IDENTITY_REMOVAL_COLUMNS_SQL } from './removal-sql';
 
 
 export interface IdentityUser {
@@ -18,7 +19,25 @@ export interface IdentityUser {
   groups: string[];
   is_admin: boolean;
   is_active: boolean;
+  /** A removal not yet final (`lib/identity/removal.ts`): when, by whom, when it becomes final, and why it waits. */
+  removed_at?: string | null;
+  removed_by?: string | null;
+  removal_due_at?: string | null;
+  removal_error?: string | null;
 }
+
+/**
+ * Removed and not yet final. An older release (after a System rollback) knows no removal and can enable a removed
+ * person again, leaving the mark: such an active person is not removed (the minute loop hands their kept data back and
+ * clears the mark).
+ */
+export function isPersonRemoved(user: Pick<IdentityUser, 'is_active' | 'removed_at'> | null | undefined): boolean {
+  return Boolean(user?.removed_at) && !user?.is_active;
+}
+
+/** The columns every IdentityUser read returns. */
+const USER_COLUMNS = `id::text, username, name, first_name, last_name, email, groups, is_admin, is_active,
+  removed_at, removed_by::text AS removed_by, removal_due_at, removal_error`;
 
 export interface IdentityClient {
   client_id: string;
@@ -68,6 +87,10 @@ export interface LogoutDelivery {
   logout_token: string;
   attempts: number;
   session_id: string;
+  /** Who the token is about; null on a row queued by a release that stored only the signed token. */
+  user_id: string | null;
+  /** A fixed `iat` (an admission cut-off, seconds); null signs each attempt with the current time. */
+  issued_at: number | null;
 }
 
 export interface ApplianceClaimStatus {
@@ -161,6 +184,10 @@ async function initializeIdentitySchema(): Promise<void> {
       ADD COLUMN IF NOT EXISTS last_name text;
     ALTER TABLE identity_users
       ADD COLUMN IF NOT EXISTS is_active boolean NOT NULL DEFAULT true;
+    -- A removal stays restorable until removal_due_at; removal_error says why the final step waits.
+    ${IDENTITY_REMOVAL_COLUMNS_SQL}
+    -- A final removal's username and email, held while YouEye keeps that person's data.
+    ${IDENTITY_HELD_NAMES_SQL}
     UPDATE identity_users
     SET first_name = COALESCE(NULLIF(btrim(first_name), ''), NULLIF(btrim(name), ''), username),
         last_name = COALESCE(last_name, '')
@@ -226,6 +253,8 @@ async function initializeIdentitySchema(): Promise<void> {
     );
     ALTER TABLE identity_logout_deliveries ADD COLUMN IF NOT EXISTS session_id uuid;
     ALTER TABLE identity_logout_deliveries ADD COLUMN IF NOT EXISTS event_key text;
+    ALTER TABLE identity_logout_deliveries ADD COLUMN IF NOT EXISTS user_id uuid;
+    ALTER TABLE identity_logout_deliveries ADD COLUMN IF NOT EXISTS issued_at bigint;
     UPDATE identity_logout_deliveries SET event_key =
       CASE WHEN session_id IS NOT NULL THEN 'session:' || session_id::text || ':' || client_id
         ELSE 'legacy:' || id::text END WHERE event_key IS NULL;
@@ -586,6 +615,14 @@ async function ensureUserUnderLifecycle(input: {
 }): Promise<IdentityUser> {
   await ensureIdentitySchema();
   requireIdentityPassword(input.password);
+  // The upsert below would enable a removed person again, skipping Restore, or hand out a held name.
+  const holder = await getUserByUsername(input.username);
+  if (holder && isPersonRemoved(holder)) {
+    throw identityConflict('username_held', `${input.username} is removed: restore them instead`,
+      { restorableUntil: holder.removal_due_at ? new Date(holder.removal_due_at).toISOString() : null });
+  }
+  if (!holder) await refuseHeldNames({ username: input.username, email: input.email });
+  else if (input.email.trim().toLowerCase() !== holder.email.trim().toLowerCase()) await refuseHeldNames({ email: input.email });
   const passwordHash = hashPassword(input.password);
   const firstName = input.name.trim();
   const rows = await queryRows<IdentityUser>(`
@@ -601,7 +638,7 @@ async function ensureUserUnderLifecycle(input: {
       is_admin = EXCLUDED.is_admin,
       is_active = true,
       updated_at = now()
-    RETURNING id::text, username, name, first_name, last_name, email, groups, is_admin, is_active
+    RETURNING ${USER_COLUMNS}
   `);
   return rows[0];
 }
@@ -638,7 +675,7 @@ export async function verifyUser(username: string, password: string): Promise<Id
 export async function getUserById(id: string): Promise<IdentityUser | null> {
   await ensureIdentitySchema();
   const rows = await queryRows<IdentityUser>(`
-    SELECT id::text, username, name, first_name, last_name, email, groups, is_admin, is_active
+    SELECT ${USER_COLUMNS}
     FROM identity_users
     WHERE id = ${sql(id)}
     LIMIT 1
@@ -649,7 +686,7 @@ export async function getUserById(id: string): Promise<IdentityUser | null> {
 export async function getUserByUsername(username: string): Promise<IdentityUser | null> {
   await ensureIdentitySchema();
   const rows = await queryRows<IdentityUser>(`
-    SELECT id::text, username, name, first_name, last_name, email, groups, is_admin, is_active
+    SELECT ${USER_COLUMNS}
     FROM identity_users
     WHERE username = ${sql(username)}
     LIMIT 1
@@ -663,7 +700,7 @@ export async function listIdentityUsers(search?: string): Promise<IdentityUser[]
     ? `WHERE username ILIKE '%' || ${sql(search)} || '%' OR name ILIKE '%' || ${sql(search)} || '%' OR email ILIKE '%' || ${sql(search)} || '%'`
     : '';
   return queryRows<IdentityUser>(`
-    SELECT id::text, username, name, first_name, last_name, email, groups, is_admin, is_active
+    SELECT ${USER_COLUMNS}
     FROM identity_users
     ${where}
     ORDER BY username ASC
@@ -702,10 +739,19 @@ async function createIdentityUserUnderLifecycle(input: {
   const firstName = input.firstName.trim();
   const lastName = input.lastName?.trim() || '';
   const name = [firstName, lastName].filter(Boolean).join(' ');
+  // A taken username answers 409, not the unique index's error; a removed person holds theirs until the removal is final.
+  const holder = await getUserByUsername(input.username);
+  if (holder && isPersonRemoved(holder)) {
+    throw identityConflict('username_held', `${input.username} belongs to a person removed until `
+      + `${removalDate(holder.removal_due_at)}: restore them or remove them now`,
+    { restorableUntil: holder.removal_due_at ? new Date(holder.removal_due_at).toISOString() : null });
+  }
+  if (holder) throw identityConflict('username_taken', `${input.username} is already taken`);
+  await refuseHeldNames({ username: input.username, email: input.email });
   const rows = await queryRows<IdentityUser>(`
     INSERT INTO identity_users (username, password_hash, name, first_name, last_name, email, groups, is_admin, is_active)
     VALUES (${sql(input.username)}, ${sql(passwordHash)}, ${sql(name)}, ${sql(firstName)}, ${sql(lastName)}, ${sql(input.email || '')}, ${sqlJson(groups)}, ${sql(Boolean(input.isAdmin))}, ${sql(input.isActive !== false)})
-    RETURNING id::text, username, name, first_name, last_name, email, groups, is_admin, is_active
+    RETURNING ${USER_COLUMNS}
   `);
   return rows[0];
 }
@@ -719,7 +765,11 @@ export type IdentityUserPatch = {
   isAdmin?: boolean;
   isActive?: boolean;
   password?: string;
+  /** Marks a removal (with `isActive: false`), or clears it (`null`, with `isActive: true` on Restore). */
+  removal?: IdentityRemovalMark | null;
 };
+
+export interface IdentityRemovalMark { removedAt: string; removedBy: string; dueAt: string }
 
 /** External credential effects and the authoritative identity write share one
  * store-owned admission. A callback cannot accidentally reacquire the same OS
@@ -742,16 +792,7 @@ export async function updateIdentityUser(
   });
 }
 
-async function updateIdentityUserUnderLifecycle(id: string, patch: {
-  name?: string;
-  firstName?: string;
-  lastName?: string;
-  email?: string;
-  groups?: string[];
-  isAdmin?: boolean;
-  isActive?: boolean;
-  password?: string;
-}): Promise<IdentityUser> {
+async function updateIdentityUserUnderLifecycle(id: string, patch: IdentityUserPatch): Promise<IdentityUser> {
   await ensureIdentitySchema();
   if (patch.isActive === false || patch.isAdmin === false) await assertIdentityDisposition(id, 'disable');
   const assignments: string[] = ['updated_at = now()'];
@@ -770,10 +811,24 @@ async function updateIdentityUserUnderLifecycle(id: string, patch: {
     const name = patch.name.trim();
     assignments.push(`name = ${sql(name)}`, `first_name = ${sql(name || current.first_name)}`);
   }
-  if (typeof patch.email === 'string') assignments.push(`email = ${sql(patch.email)}`);
+  if (typeof patch.email === 'string') {
+    // A new address may not be one a removed person whose data is kept had; keeping one's own address is fine.
+    const current = await getUserById(id);
+    if (current && patch.email.trim().toLowerCase() !== current.email.trim().toLowerCase()) {
+      await refuseHeldNames({ email: patch.email });
+    }
+    assignments.push(`email = ${sql(patch.email)}`);
+  }
   if (Array.isArray(patch.groups)) assignments.push(`groups = ${sqlJson(patch.groups)}`);
   if (typeof patch.isAdmin === 'boolean') assignments.push(`is_admin = ${sql(patch.isAdmin)}`);
   if (typeof patch.isActive === 'boolean') assignments.push(`is_active = ${sql(patch.isActive)}`);
+  if (patch.removal === null) {
+    assignments.push('removed_at = NULL', 'removed_by = NULL', 'removal_due_at = NULL', 'removal_error = NULL');
+  } else if (patch.removal) {
+    assignments.push(`removed_at = ${sql(patch.removal.removedAt)}::timestamptz`,
+      `removed_by = ${sql(patch.removal.removedBy)}::uuid`,
+      `removal_due_at = ${sql(patch.removal.dueAt)}::timestamptz`, 'removal_error = NULL');
+  }
   if (typeof patch.password === 'string') {
     requireIdentityPassword(patch.password);
     assignments.push(`password_hash = ${sql(hashPassword(patch.password))}`);
@@ -783,7 +838,7 @@ async function updateIdentityUserUnderLifecycle(id: string, patch: {
     UPDATE identity_users
     SET ${assignments.join(', ')}
     WHERE id = ${sql(id)}
-    RETURNING id::text, username, name, first_name, last_name, email, groups, is_admin, is_active
+    RETURNING ${USER_COLUMNS}
   `);
   if (!rows[0]) throw new Error(`Identity user not found: ${id}`);
   return rows[0];
@@ -807,6 +862,79 @@ async function deleteIdentityUserUnderLifecycle(id: string): Promise<void> {
   await psql(`DELETE FROM identity_users WHERE id = ${sql(id)}`);
 }
 
+/** Why a removal's final step waits (`null` once it no longer does); only for a person still removed. */
+export async function setIdentityRemovalError(id: string, message: string | null): Promise<void> {
+  await ensureIdentitySchema();
+  await psql(`UPDATE identity_users SET removal_error = ${sql(message)}
+    WHERE id = ${sql(id)}::uuid AND removed_at IS NOT NULL`);
+}
+
+/** A removal's date in plain English, for API and CLI messages ("2026-12-15 10:00 UTC"). */
+export function removalDate(value: string | Date | null | undefined): string {
+  const date = value ? new Date(value) : null;
+  if (!date || Number.isNaN(date.getTime())) return 'its date';
+  return `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+}
+
+/**
+ * People with a removal mark, oldest due first: removed and not yet final, and any an older release enabled again
+ * (`isPersonRemoved` tells them apart).
+ */
+export async function listRemovedIdentityUsers(): Promise<IdentityUser[]> {
+  await ensureIdentitySchema();
+  return queryRows<IdentityUser>(`SELECT ${USER_COLUMNS} FROM identity_users
+    WHERE removed_at IS NOT NULL ORDER BY removal_due_at ASC, username ASC`);
+}
+
+/**
+ * Hold a person's username and email as their removal becomes final with their data kept (before the account is
+ * deleted, so neither is ever free meanwhile). Market apps find YouEye ID accounts by either: a new person given one
+ * would sign in to the old account and see its data.
+ */
+export async function holdIdentityNames(user: Pick<IdentityUser, 'id' | 'username' | 'email'>): Promise<void> {
+  await ensureIdentitySchema();
+  await psql(`INSERT INTO identity_held_names (removed_id, username, email)
+    VALUES (${sql(user.id)}::uuid, ${sql(user.username)}, ${sql((user.email || '').trim())})
+    ON CONFLICT (removed_id) DO UPDATE SET username = EXCLUDED.username, email = EXCLUDED.email`);
+}
+
+/**
+ * Free a removed person's username and email. Only deleting that person's kept data may call this: until then a new
+ * person with either would sign in to the old account in apps that match by username or email.
+ */
+export async function releaseHeldNames(removedId: string): Promise<void> {
+  await ensureIdentitySchema();
+  await psql(`DELETE FROM identity_held_names WHERE removed_id = ${sql(removedId)}::uuid`);
+}
+
+/**
+ * 409 `name_held` (with `field`) for a username or email a removed person whose data is kept had, or the email of a
+ * person removed and not yet final (their username is still their row's); case-insensitive.
+ */
+async function refuseHeldNames(input: { username?: string; email?: string }): Promise<void> {
+  const username = input.username?.trim() || '';
+  const email = input.email?.trim() || '';
+  if (!username && !email) return;
+  if (email) {
+    const removed = await queryRows<{ username: string; removal_due_at: string | null }>(`SELECT username, removal_due_at
+      FROM identity_users WHERE removed_at IS NOT NULL AND NOT is_active AND btrim(email) <> ''
+        AND lower(btrim(email)) = lower(${sql(email)}) ORDER BY removal_due_at LIMIT 1`);
+    if (removed[0]) {
+      throw identityConflict('name_held', `${email} belongs to a person removed until `
+        + `${removalDate(removed[0].removal_due_at)}: restore them, or choose another`, { field: 'email', name: email });
+    }
+  }
+  const rows = await queryRows<{ username: string; email: string }>(`SELECT username, email FROM identity_held_names
+    WHERE ${username ? `lower(username) = lower(${sql(username)})` : 'false'}
+       OR ${email ? `(email <> '' AND lower(email) = lower(${sql(email)}))` : 'false'}`);
+  const byName = username ? rows.find(row => row.username.toLowerCase() === username.toLowerCase()) : undefined;
+  if (!byName && !rows.length) return;
+  const field = byName ? 'username' : 'email';
+  const name = byName ? username : email;
+  throw identityConflict('name_held', `${name} belonged to a removed person whose data YouEye keeps: choose another`,
+    { field, name });
+}
+
 /** Preflight before external credential mutations; database triggers also guard commit. */
 export async function assertIdentityDisposition(id: string, action: 'disable' | 'delete'): Promise<void> {
   await ensureIdentitySchema();
@@ -822,8 +950,21 @@ export async function assertIdentityDisposition(id: string, action: 'disable' | 
 }
 
 /** A refusal to disable or delete a user until their apps and data are decided on (HTTP 409, not a failure). */
+export { dispositionError as identityDispositionError };
 function dispositionError(message: string): Error {
   return Object.assign(new Error(message), { name: 'IdentityDispositionError' });
+}
+
+/**
+ * A request that cannot be done in the person's current state (HTTP 409 with `code`): already removed, not removed,
+ * the removal already final, a username still held by a removed person or taken, a removed person's name held.
+ */
+export function identityConflict(code: string, message: string, details: Record<string, unknown> = {}): Error {
+  return Object.assign(new Error(message), { name: 'IdentityConflictError', code, details });
+}
+
+export function isIdentityConflictError(error: unknown): error is Error & { code: string; details: Record<string, unknown> } {
+  return error instanceof Error && error.name === 'IdentityConflictError';
 }
 
 export function isIdentityDispositionError(error: unknown): boolean {
@@ -872,6 +1013,13 @@ export async function getClient(clientId: string): Promise<IdentityClient | null
     LIMIT 1
   `);
   return rows[0] || null;
+}
+
+/** Only the back-channel logout URI (`identity/provider.ts` checks it); waiting deliveries to the old one are dropped. */
+export async function setClientBackchannelLogoutUri(clientId: string, uri: string | null): Promise<void> {
+  await ensureIdentitySchema();
+  await psql(`UPDATE identity_clients SET backchannel_logout_uri = ${sql(uri)}, updated_at = now()
+    WHERE client_id = ${sql(clientId)}`);
 }
 
 export async function removeClient(clientId: string): Promise<void> {
@@ -967,6 +1115,17 @@ export async function revokeIdentitySession(sessionId: string): Promise<void> {
   clearForwardAuthCaches();
 }
 
+/**
+ * Whether the session's row is still there, revoked or not. Sessions are never deleted on their own: one is gone only
+ * because its person was deleted (ON DELETE CASCADE), with its participants.
+ */
+export async function identitySessionExists(sessionId: string): Promise<boolean> {
+  await ensureIdentitySchema();
+  if (!/^[0-9a-f-]{36}$/i.test(sessionId)) return false;
+  const rows = await queryRows<{ found: number }>(`SELECT 1 AS found FROM identity_sessions WHERE id = ${sql(sessionId)}::uuid`);
+  return rows.length > 0;
+}
+
 export async function listSessionLogoutClients(sessionId: string): Promise<Array<{ client_id: string; uri: string; user_id: string }>> {
   await ensureIdentitySchema();
   if (!/^[0-9a-f-]{36}$/i.test(sessionId)) return [];
@@ -989,18 +1148,29 @@ export async function listUserLogoutSessions(userId: string): Promise<Array<{ id
   `);
 }
 
-export async function enqueueLogoutDelivery(input: { sessionId: string; clientId: string; uri: string; token: string; eventKey?: string }): Promise<void> {
+/**
+ * Queues one back-channel logout. `token` is the token signed now: the sender signs a fresh one at each attempt from
+ * `userId` and `issuedAt` (apps refuse a logout token older than a few minutes), and the stored one is what a release
+ * that predates those columns sends after a rollback.
+ */
+export async function enqueueLogoutDelivery(input: {
+  sessionId: string; clientId: string; uri: string; token: string; userId: string; issuedAt?: number; eventKey?: string;
+}): Promise<void> {
   await ensureIdentitySchema();
   const eventKey = input.eventKey ?? `session:${input.sessionId}:${input.clientId}`;
-  await psql(`INSERT INTO identity_logout_deliveries(session_id, client_id, uri, logout_token, event_key)
-    VALUES (${sql(input.sessionId)}::uuid, ${sql(input.clientId)}, ${sql(input.uri)}, ${sql(input.token)}, ${sql(eventKey)})
+  const issuedAt = input.issuedAt === undefined ? null : input.issuedAt;
+  if (issuedAt !== null && !Number.isSafeInteger(issuedAt)) throw new Error('Invalid logout issue time');
+  await psql(`INSERT INTO identity_logout_deliveries(session_id, client_id, uri, logout_token, event_key, user_id, issued_at)
+    VALUES (${sql(input.sessionId)}::uuid, ${sql(input.clientId)}, ${sql(input.uri)}, ${sql(input.token)}, ${sql(eventKey)},
+      ${sql(input.userId)}::uuid, ${sql(issuedAt)})
     ON CONFLICT (event_key) DO NOTHING`);
 }
 
 export async function getDueLogoutDeliveries(): Promise<LogoutDelivery[]> {
   await ensureIdentitySchema();
   return queryRows<LogoutDelivery>(`
-    SELECT id::text, client_id, uri, logout_token, attempts, session_id::text FROM identity_logout_deliveries
+    SELECT id::text, client_id, uri, logout_token, attempts, session_id::text, user_id::text, issued_at
+    FROM identity_logout_deliveries
     WHERE delivered_at IS NULL AND next_attempt_at <= now() AND attempts < 10
       AND session_id IS NOT NULL
       AND created_at > now() - interval '23 hours'

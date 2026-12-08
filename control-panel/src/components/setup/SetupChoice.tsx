@@ -1,7 +1,7 @@
 'use client';
 
 import { useTranslations } from 'next-intl';
-import { ArchiveRestore, ArrowRight } from 'lucide-react';
+import { ArchiveRestore } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { FirstRunActions, FirstRunHeader } from '@/components/first-run/first-run';
 
@@ -22,7 +22,7 @@ export default function SetupChoice({ onNewSetup, onRestore }: Props) {
       <FirstRunHeader title={t('title')} lead={t('lead')} />
       <FirstRunActions>
         <Button type="button" className="first-run-primary" onClick={onNewSetup}>
-          {t('action')}<ArrowRight aria-hidden="true" className="h-4 w-4" />
+          {t('action')}
         </Button>
       </FirstRunActions>
       <p className="first-run-quiet-line">

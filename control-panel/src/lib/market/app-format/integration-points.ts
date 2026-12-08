@@ -1,0 +1,34 @@
+/**
+ * The YouEye features an app can adopt: what a manifest says to use each, and the first YouEye that reads it. The
+ * Market's tooling reads this list (`scripts/integration-points.ts` prints it as JSON) to tell which apps could adopt
+ * a feature they do not use yet. Add an item when a plan adds a feature apps opt into; `since` follows the field's
+ * FIELDS_SINCE row (since.ts) when it has one, else the first format.
+ */
+import { FIRST_FORMAT_VERSION } from './since';
+
+export interface IntegrationPoint {
+  /** Stable id (lower case, dashes). */
+  id: string;
+  /** What the feature gives the app's users, in a few words. */
+  title: string;
+  /**
+   * What an app declares to use it: dotted manifest paths as in FIELDS_SINCE (`provides[].page`), or a value row
+   * (`provides[].type=page`).
+   */
+  fields: string[];
+  /** The first YouEye version that reads every field (X.Y.Z). */
+  since: string;
+}
+
+export const INTEGRATION_POINTS: readonly IntegrationPoint[] = [
+  { id: 'sso', title: 'Sign in with YouEye ID', fields: ['sso'], since: FIRST_FORMAT_VERSION },
+  { id: 'smtp', title: "Send mail through the box's mail settings", fields: ['smtp'], since: FIRST_FORMAT_VERSION },
+  { id: 'ai', title: "Use the box's AI providers", fields: ['ai'], since: FIRST_FORMAT_VERSION },
+  { id: 'forward-auth', title: 'Behind the YouEye sign-in gate', fields: ['forward_auth'], since: FIRST_FORMAT_VERSION },
+  {
+    id: 'pages',
+    title: "An app's page shown inside another app",
+    fields: ['provides[].type=page', 'provides[].page', 'connects[].link'],
+    since: '0.6.24',
+  },
+];

@@ -4,9 +4,9 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { useLocale } from "next-intl";
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 import {
-  ChevronDown, ChevronUp, ChevronRight, ArrowLeft, ArrowRight, AlertTriangle,
+  ChevronDown, ChevronUp, ChevronRight, ArrowLeft, AlertTriangle,
   Lock, ShieldAlert, Upload, Check, Copy, Loader2, ShieldCheck,
-  RotateCcw, Sparkles, RefreshCw, KeyRound, Cloud,
+  RotateCcw, RefreshCw, KeyRound, Cloud,
 } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -747,10 +747,7 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
                   <ShieldCheck className="h-4 w-4" /> {translateInterface("m22ad1156ddcb")}</Button>
               )}
               {reusing && (
-                <p className="first-run-hint flex items-start gap-2">
-                  <Sparkles aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
-                  <span>{t('yenReuseNote')}</span>
-                </p>
+                <p className="first-run-hint">{t('yenReuseNote')}</p>
               )}
             </div>
             )}
@@ -786,9 +783,9 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
               <details className="first-run-disclosure" open={yenReadiness ? !yenReadiness.reachable : undefined}>
                 <summary>{t('yenOtherOptions')}<ChevronDown aria-hidden="true" className="text-muted-foreground" /></summary>
                 <ul className="first-run-group mb-2">
-                  <li><SecondaryOption icon={Cloud} label={t('tlsOwnDomain')} tone="sky" onClick={() => selectOwn('byo-provider')} /></li>
-                  <li><SecondaryOption icon={ShieldAlert} label={t('tlsSelfSigned')} tone="amber" onClick={() => selectOwn('selfsigned')} /></li>
-                  <li><SecondaryOption icon={Upload} label={t('tlsUploadOwn')} tone="violet" onClick={() => selectOwn('upload')} /></li>
+                  <li><SecondaryOption icon={Cloud} label={t('tlsOwnDomain')} onClick={() => selectOwn('byo-provider')} /></li>
+                  <li><SecondaryOption icon={ShieldAlert} label={t('tlsSelfSigned')} onClick={() => selectOwn('selfsigned')} /></li>
+                  <li><SecondaryOption icon={Upload} label={t('tlsUploadOwn')} onClick={() => selectOwn('upload')} /></li>
                 </ul>
               </details>
             )}
@@ -1158,7 +1155,6 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
                 : onYouEyeNames && lease
                   ? t('namesLease.continue', { fqdn: lease.fqdn })
                   : t('continue')}
-            {!acmeLoading && (tlsChoice !== 'letsencrypt' || acmeCertIssued) && <ArrowRight className="h-4 w-4" />}
           </Button>
         </FirstRunActions>
       )}
@@ -1166,14 +1162,14 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
   );
 }
 
-function SecondaryOption({ icon: Icon, label, onClick, tone }: { icon: typeof Lock; label: string; onClick: () => void; tone: 'sky' | 'amber' | 'violet' }) {
+function SecondaryOption({ icon: Icon, label, onClick }: { icon: typeof Lock; label: string; onClick: () => void }) {
   return (
     <button
       type="button"
       onClick={onClick}
       className="first-run-row text-[15px]"
     >
-      <span className="first-run-row-icon h-8 w-8" data-tone={tone}><Icon aria-hidden="true" className="h-4 w-4" /></span>
+      <Icon aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground" />
       <span className="min-w-0 flex-1">{label}</span>
       <ChevronRight aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground" />
     </button>
@@ -1194,9 +1190,7 @@ function OptionCard({
       aria-pressed={active}
       className="first-run-choice"
     >
-      <span className="first-run-row-icon h-9 w-9">
-        <Icon aria-hidden="true" className={`h-4 w-4 ${active ? 'text-primary' : 'text-muted-foreground'}`} />
-      </span>
+      <Icon aria-hidden="true" className={`mt-0.5 h-4 w-4 shrink-0 ${active ? 'text-primary' : 'text-muted-foreground'}`} />
       <span className="min-w-0 flex-1">
         <span className="block font-medium">{title}</span>
         <span className="mt-0.5 block text-sm text-muted-foreground">{desc}</span>

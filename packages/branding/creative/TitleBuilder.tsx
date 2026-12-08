@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { ArrowRight, Moon, Sun, Shuffle, Sparkles } from "lucide-react";
+import { Moon, Sun, Shuffle } from "lucide-react";
 import { compatibleFonts, palettes, type Design } from "../lib/design";
 import { Art, NameField, type CreativeProps } from "./shared";
 import { renameDesign } from "./icon-options";
@@ -159,7 +159,6 @@ export default function TitleBuilder(props: CreativeProps & { onNameTyped?: () =
   return (
     <div className="t-builder w-builder" data-builder="title-remix">
       <header className="t-heading">
-        {subject === "setup" && <span className="w-kicker">{t("title.kicker")}</span>}
         <h2>{subject === "setup" ? t("title.heading") : t(`title.${subject}.heading`)}</h2>
       </header>
       <div className="t-name-row">
@@ -198,14 +197,13 @@ export default function TitleBuilder(props: CreativeProps & { onNameTyped?: () =
       <footer className="t-actions">
         <div>
           <button type="button" className="t-surprise" onClick={randomise} disabled={allDone}>
-            <Sparkles size={18} />
+            <Shuffle size={18} />
             {t("title.surprise")}
           </button>
           <small>{t(allDone ? "title.allKept" : "title.keepHint")}</small>
         </div>
         <button type="button" className="t-next" onClick={onNext}>
           {t("title.next")}
-          <ArrowRight size={19} />
         </button>
       </footer>
     </div>

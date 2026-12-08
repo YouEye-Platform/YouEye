@@ -213,6 +213,7 @@ function installRoute(catalog: Record<string, any>, sources: Record<string, any>
     '@/lib/market/catalog': catalog,
     '@/lib/market/source': sources,
     '@/lib/market/engine': { installApp: async (_manifest: unknown, config: unknown) => { installs.push(config); } },
+    '@/lib/market/reconciler': { waitForInterruptedInstallCleanup: async () => {} },
     '@/lib/market/install-tracker': {
       startTracking: () => new AbortController(), trackEvent() {}, finishTracking() {}, logOperationFailure() {},
       sanitiseInstallEvent: (event: unknown) => event, sensitivitySafeInstallError: () => 'failed',

@@ -141,23 +141,51 @@ export async function stopContainerOrForce(name: string, options: { timeoutSec?:
 
 /**
  * Restart a running container: a clean stop (forced after the timeout, logged, as `stopContainerOrForce`), then a
- * start. A container that is not running is left alone and the restart fails, as an Incus restart does.
+ * start. A container that is not running is left alone and the restart fails, as an Incus restart does. `clean`: the
+ * stop is never forced; a container still running after the timeout fails the restart (ContainerStopTimeoutError) and
+ * keeps running, for callers that undo their change on a failure rather than kill an app mid-write.
  */
-export async function restartContainer(name: string, options: { timeoutSec?: number } = {}): Promise<void> {
+export async function restartContainer(
+  name: string,
+  options: { timeoutSec?: number; reason?: string; clean?: boolean } = {},
+): Promise<void> {
   const state = await containerState(name);
   if (state !== 'Running') throw new Error(`Container ${name} could not restart: it is ${state}`);
-  await stopContainerOrForce(name, options);
+  if (options.clean) await stopContainer(name, { timeoutSec: options.timeoutSec });
+  else await stopContainerOrForce(name, { timeoutSec: options.timeoutSec });
   const resp = await incusRequest<Record<string, unknown>>('PUT', `/1.0/instances/${name}/state`, { action: 'start' });
   if (resp.type === 'error') throw new Error(`Container ${name} could not start after its stop: ${resp.error || resp.status}`);
   if (resp.type === 'async' && resp.operation) await waitForOperation(resp.operation, 60);
+  await repairRouteAfterStart(name, options.reason ?? 'restart');
 }
 
-export async function startContainer(name: string): Promise<void> {
+/** Start a container and wait for Incus's start operation; the default route is repaired after it (below). */
+export async function startContainer(name: string, options: { reason?: string } = {}): Promise<void> {
   const resp = await incusRequest<Record<string, unknown>>(
     'PUT', `/1.0/instances/${name}/state`,
     { action: 'start' }
   );
+  if (resp.type === 'error') throw new Error(`Container ${name} could not start: ${resp.error || resp.status}`);
   if (resp.type === 'async' && resp.operation) await waitForOperation(resp.operation, 60);
+  await repairRouteAfterStart(name, options.reason ?? 'start');
+}
+
+/**
+ * Every start and restart the Control Panel makes goes through a shared helper (this file's `startContainer` and
+ * `restartContainer`, `startOCIContainer`, the owner's start in `lib/apps/lifecycle.ts`), and each repairs the
+ * container's default route right after the start (`./default-route-repair`): inside an app operation the route
+ * guard's own repair after the start event waits for the operation to end, so a home-network or connected app would
+ * wait on a wrong default route until then (a domain change's restarts of Home Assistant). A container with no side
+ * NIC costs one read. Loaded when used and best effort: a failure is logged and the caller's own checks decide.
+ * `tests/start-route-repair.spec.ts` keeps new start paths on the helpers.
+ */
+async function repairRouteAfterStart(name: string, reason: string): Promise<void> {
+  try {
+    const { repairDefaultRouteAfterStart } = await import('./default-route-repair');
+    await repairDefaultRouteAfterStart(name, reason);
+  } catch (error) {
+    console.warn(`[default-route] default route check of ${name} failed (${reason}): ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 export async function waitForRunning(name: string, maxWait = 30): Promise<void> {
@@ -295,12 +323,18 @@ export const IMAGE_FETCH_TIMEOUT_MS = 60 * 60_000;
 const IMAGE_FETCH_POLL_MS = 2_000;
 
 /** `host/repository@sha256:…` or `host/repository:tag`, the form `resolveOCIImageReference` gives back. */
-function ociReference(image: string): string {
+export function ociReference(image: string): string {
   const { server, alias } = parseOCIImage(image);
   return `${new URL(server).host}/${alias}`;
 }
 
 interface StoreImage { fingerprint?: string; properties?: Record<string, string> }
+
+/** The reference (`ociReference` form) of an OCI image in the store, from its properties; null for any other image. */
+export function storedOCIReference(properties: Record<string, string> | null | undefined): string | null {
+  if (properties?.type !== 'oci') return null;
+  return resolveOCIImageReference(properties.id, properties.description);
+}
 
 /**
  * The image a digest-pinned reference names, when Incus already has it (an earlier download, or the image a container
@@ -316,9 +350,8 @@ export async function findLocalImage(image: string): Promise<LocalImage | null> 
     throw new Error(`The image store could not be read: ${response.error || response.status || response.status_code}`);
   }
   for (const stored of Array.isArray(response.metadata) ? response.metadata : []) {
-    const properties = stored.properties ?? {};
-    if (properties.type !== 'oci' || !stored.fingerprint) continue;
-    if (resolveOCIImageReference(properties.id, properties.description) === wanted) {
+    if (!stored.fingerprint) continue;
+    if (storedOCIReference(stored.properties) === wanted) {
       return { fingerprint: stored.fingerprint, reference: image };
     }
   }

@@ -8,6 +8,7 @@ import test from 'node:test';
 import { FakeSpineAPIError, fakeSpineLeftover, loadSource, loadUpdateProvider, fakeIncus } from './fixtures/update-provider-harness';
 import { ownDatabaseApp } from './fixtures/update-provider-app';
 import * as imageStore from '../src/lib/incus/image-store-use';
+import * as appJobs from '../src/lib/market/app-jobs';
 
 const SRC = join(import.meta.dirname, '../src');
 const DIGEST = 'a'.repeat(64);
@@ -368,18 +369,20 @@ test('the leftover call: a Spine without the route (Go\'s plain-text 404) is a 4
 });
 
 /** The real updater.ts for one OCI app added by URL, with everything around it stubbed; `events` in order. */
-function marketUpdate(options: { local?: boolean; fetch?: () => Promise<unknown>; room?: () => Promise<void> } = {}) {
+function marketUpdate(options: { local?: boolean; fetch?: () => Promise<unknown>; room?: () => Promise<void>; jobs?: unknown[] } = {}) {
   const events: string[] = [];
   const holders: Array<string | null> = [];
   const pinned = `ghcr.io/acme/demo@sha256:${DIGEST}`;
   const manifest = { version: '2.0.0', frozen: { digest: 'd' }, metadata: { name: 'Demo' }, secrets: [], setups: [], inputs: [],
-    containers: [{ name: 'main', type: 'oci', image: 'ghcr.io/acme/demo:2' }] };
+    containers: [{ name: 'main', type: 'oci', image: 'ghcr.io/acme/demo:2' }], ...(options.jobs ? { jobs: options.jobs } : {}) };
   const stubs: Record<string, unknown> = {
     './update-admission': { withAppLifecycle: (_: string, work: () => unknown) => work(), appUpdateJournalStore: () => ({ read: () => undefined }) },
     '../incus/app-network': { withAppNetworkOperationLock: (_: string, __: string, work: () => unknown) => work() },
     './installed-apps': { getInstalledApp: async () => ({ appId: 'demo', installedVersion: '1.0.0', sourceId: 'direct:abc' }) },
     './metadata': { readInstallMetadata: async () => ({ appId: 'demo', sourceId: 'direct:abc', serviceCredentialState: 'ready',
-      subdomain: 'demo', domain: 'box.example', containers: [{ name: 'main', containerName: 'app-demo', role: 'app' }] }) },
+      subdomain: 'demo', domain: 'box.example', containers: [{ name: 'main', containerName: 'app-demo', role: 'app' }] }),
+      listInstalledApps: async () => [], listRetainedApps: async () => [] },
+    './instance-ownership': { assertContainerNamesAvailable: (_: string, names: string[]) => { events.push(`names:${names}`); } },
     './catalog': { clearCatalogCache() {}, isMarketAppUnavailable: () => false },
     './update-routing': { recordedCatalogSourceIds: () => ['direct:abc'], sameBuild: () => false },
     './direct-apps': { fetchDirectMarketAppUpdate: async () => ({ entry: { sourceId: 'direct:abc', manifestUrl: 'https://apps.example.test/demo.yaml', manifest }, manifest }) },
@@ -396,7 +399,8 @@ function marketUpdate(options: { local?: boolean; fetch?: () => Promise<unknown>
       configurationContext: async (ctx: unknown) => ctx,
       assertImageDownloadRoom: async (containers: string[], bytes: number) => { events.push(`room:${containers}:${bytes}`); await options.room?.(); },
     } }) },
-    './update-oci': { freezeUpdateOCIImage: async () => ({ image: pinned, sha256: DIGEST }) },
+    './update-oci': { freezeUpdateOCIImage: async (image: string) => image.includes('busybox')
+      ? { image: `docker.io/library/busybox@sha256:${'b'.repeat(64)}`, sha256: 'b'.repeat(64) } : { image: pinned, sha256: DIGEST } },
     '@/lib/incus/oci-image-volumes': { imageConfigFor: async () => ({ env: {}, compressedBytes: 1000 }) },
     '@/lib/incus/snapshot': {
       findLocalImage: async () => {
@@ -419,6 +423,7 @@ function marketUpdate(options: { local?: boolean; fetch?: () => Promise<unknown>
       throw new Error('past the downloads');
     } },
     '@/lib/incus/image-store-use': imageStore,
+    './app-jobs': appJobs,
     './install-tracker': { logOperationFailure: () => {} },
     '@/lib/http/lifecycle-busy': { isLifecycleBusy: () => false },
     './update-workspace': { updateDigest: () => 'digest' },
@@ -447,6 +452,14 @@ test('an app update downloads its new image, with room for it, before its transa
   const local = marketUpdate({ local: true });
   await local.run();
   assert.deepEqual(local.events, ['room:app-demo:0', 'transaction']);
+});
+
+test('an update with a job downloads the job\'s image with the others, before its transaction, and holds its name', async () => {
+  const update = marketUpdate({ jobs: [{ name: 'migrate', image: 'docker.io/library/busybox:1', environment: {}, data: [],
+    when: ['update'], timeout: 600_000 }] });
+  assert.equal((await update.run()).error, 'past the downloads');
+  assert.deepEqual(update.events, ['names:app-demo-migrate', 'room:app-demo:8000', 'fetch', 'fetch', 'transaction']);
+  assert.ok(update.messages.includes('Downloaded the job migrate of Demo'), update.messages.join('\n'));
 });
 
 test('an app update whose download fails, or has no room for it, ends before its transaction: nothing stopped, no journal record', async () => {

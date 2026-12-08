@@ -34,7 +34,9 @@ function load(states: Map<string, string>, config: Record<string, Record<string,
   const api: any = {};
   const modules: Record<string, unknown> = {
     './container-order': containerOrder(),
-    './container-readiness': loadSource('lib/apps/container-readiness.ts', () => ({})),
+    // Readiness waits go through container-readiness to the health module below.
+    './container-readiness': loadSource('lib/apps/container-readiness.ts', (name: string) =>
+      name === '@/lib/market/health' ? modules['../market/health'] : {}),
     '../market/metadata': { readInstallMetadata: async () => immich(), listInstalledApps: async () => [immich()] },
     '../market/frozen-manifest': { readFrozenUpdateManifest: async () => manifest },
     '../market/health': {
@@ -66,6 +68,13 @@ function load(states: Map<string, string>, config: Record<string, Record<string,
     '../infrastructure/resource-policy': { applyResourcePolicy: async () => {} },
     '../incus/snapshot': {
       containerState: async (name: string) => states.get(name) ?? 'Unknown',
+      // The shared start (it repairs the default route after the start: tests/start-route-repair.spec.ts).
+      startContainer: async (name: string, options: { reason?: string }) => {
+        assert.equal(options.reason, 'automatic start');
+        events.push(`start:${name}`);
+        states.set(name, 'Running');
+        hooks.started?.(name);
+      },
       restartContainer: async (name: string, options: { timeoutSec: number }) => {
         events.push(`restart:${name}:${options.timeoutSec}`);
         hooks.restart?.(name);

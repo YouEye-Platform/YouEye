@@ -134,13 +134,39 @@
       "kind": "webfonts",
       "paths": [
         "control-panel/public/onboarding-fonts",
-        "ui/public/onboarding-fonts"
+        "ui/public/onboarding-fonts",
+        "ui/public/fonts/plex",
+        "installer/internal/installer/web/fonts"
       ],
       "upstream": "https://github.com/IBM/plex",
       "version": "71f558992315a12ca1f06a2215d57962a1992162",
       "license": "OFL-1.1",
       "notice": "control-panel/public/onboarding-fonts/LICENSE.txt",
       "review": "unmodified complete WOFF2 distributions and SHA-256 inventory retained beside assets"
+    },
+    {
+      "id": "settings-ibm-plex-variable",
+      "kind": "webfonts",
+      "paths": [
+        "control-panel/public/settings/fonts/plex"
+      ],
+      "upstream": "https://github.com/IBM/plex",
+      "version": "763c36ef9117782905ae010056dfbe8fd2653a25",
+      "license": "OFL-1.1",
+      "notice": "control-panel/public/settings/fonts/plex/plex-sans-LICENSE.txt",
+      "review": "unmodified IBM Plex Sans and Mono variable WOFF2 files and SHA-256 inventory retained beside assets"
+    },
+    {
+      "id": "market-site-geist",
+      "kind": "fonts",
+      "paths": [
+        "control-panel/scripts/market-site/fonts"
+      ],
+      "upstream": "https://github.com/google/fonts",
+      "version": "77669fa9a8a89271bce79dfc05fd2529efb1a187",
+      "license": "OFL-1.1",
+      "notice": "control-panel/scripts/market-site/fonts/Geist-OFL.txt",
+      "review": "unmodified Geist and Geist Mono variable TTF files and SHA-256 inventory retained beside assets"
     }
   ]
 }

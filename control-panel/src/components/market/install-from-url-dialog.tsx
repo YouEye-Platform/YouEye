@@ -56,6 +56,7 @@ export function InstallFromUrlDialog({
   onInstallComplete,
 }: InstallFromUrlDialogProps) {
   const translateInterface = useInterfaceTranslations("interface");
+  const marketStore = useInterfaceTranslations("marketStore");
   const homeNetworkError = useHomeNetworkError();
 
   const router = useRouter();
@@ -67,6 +68,8 @@ export function InstallFromUrlDialog({
   // Setup files need an explicit approval before the app is added.
   const [pendingSetups, setPendingSetups] = useState<Array<{ name: string; for: string }>>([]);
   const [allowSetup, setAllowSetup] = useState(false);
+  // The owner says the address is on their home network (or VPN): it may then be a private one.
+  const [homeNetwork, setHomeNetwork] = useState(false);
 
   // Preview state
   const [preview, setPreview] = useState<MarketApp | null>(null);
@@ -95,7 +98,9 @@ export function InstallFromUrlDialog({
       const res = await authenticatedFetch('/api/market/validate-url', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ manifestUrl: url.trim(), addToMarket: true, ...(allowSetup ? { allowSetup: true } : {}) }),
+        body: JSON.stringify({
+          manifestUrl: url.trim(), addToMarket: true, ...(allowSetup ? { allowSetup: true } : {}), ...(homeNetwork ? { homeNetworkAddress: true } : {}),
+        }),
       });
 
       const data = await res.json();
@@ -125,7 +130,7 @@ export function InstallFromUrlDialog({
     } finally {
       setFetching(false);
     }
-  }, [url, allowSetup, onClose, router, translateInterface]);
+  }, [url, allowSetup, homeNetwork, onClose, router, translateInterface]);
 
   // Install from URL
   const handleInstall = useCallback(async () => {
@@ -144,6 +149,7 @@ export function InstallFromUrlDialog({
           subdomain,
           domain,
           ...(allowSetup ? { allowSetup: true } : {}),
+          ...(homeNetwork ? { homeNetworkAddress: true } : {}),
         }),
       });
 
@@ -194,7 +200,7 @@ export function InstallFromUrlDialog({
     } finally {
       setInstallDone(true);
     }
-  }, [url, preview, subdomain, domain, allowSetup, translateInterface]);
+  }, [url, preview, subdomain, domain, allowSetup, homeNetwork, translateInterface]);
 
   const longDescription = preview?.detail?.longDescription || preview?.description;
   const screenshots = preview?.detail?.screenshots ?? [];
@@ -203,14 +209,15 @@ export function InstallFromUrlDialog({
   const dialogMaxWidth = phase === 'preview' ? 'max-w-3xl' : 'max-w-lg';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-      <div className={`bg-white rounded-xl shadow-2xl w-full ${dialogMaxWidth} mx-4 max-h-[85vh] overflow-y-auto`}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
+      <div role="dialog" aria-modal="true" aria-labelledby="install-url-title"
+        className={`mx-4 max-h-[85vh] w-full ${dialogMaxWidth} overflow-y-auto rounded-2xl bg-background text-foreground shadow-xl`}>
         {/* Header */}
         <div className="flex items-center justify-between p-4 border-b">
-          <h2 className="text-lg font-semibold flex items-center gap-2">
-            <Globe className="h-5 w-5 text-blue-600" />
-            {translateInterface("mc7d5009dc83d")}</h2>
-          <button onClick={onClose} className="p-1 hover:bg-gray-100 rounded">
+          <h2 id="install-url-title" className="flex items-center gap-2 text-lg font-semibold">
+            <Globe className="h-5 w-5 text-muted-foreground" aria-hidden />
+            {translateInterface("m01314216592f")}</h2>
+          <button type="button" onClick={onClose} aria-label={translateInterface("m7d9eb7acb13e")} className="rounded p-1 hover:bg-muted">
             <X className="h-5 w-5" />
           </button>
         </div>
@@ -236,26 +243,30 @@ export function InstallFromUrlDialog({
                 </div>
                 <p className="text-xs text-muted-foreground">
                   {translateInterface("m267b80abd05f")}</p>
+                <label className="flex cursor-pointer items-center gap-2 text-sm">
+                  <input type="checkbox" checked={homeNetwork} disabled={fetching} onChange={(event) => setHomeNetwork(event.target.checked)} />
+                  {marketStore("homeNetwork.label")}</label>
+                <p className="pl-6 text-xs text-muted-foreground">{marketStore("homeNetwork.appHint")}</p>
               </div>
 
               {/* Security notice */}
-              <div className="flex items-start gap-2 p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
+              <div className="flex items-start gap-2 rounded-lg border p-3 text-xs border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
                 <Shield className="h-4 w-4 mt-0.5 shrink-0" />
                 <span>
                   {translateInterface("mcbc3a0167f8a")}</span>
               </div>
 
               {error && (
-                <div className="flex items-center gap-2 p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700">
+                <div className="flex items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">
                   <AlertCircle className="h-4 w-4 shrink-0" />
                   <span>{error}</span>
                 </div>
               )}
 
               {validationErrors.length > 0 && (
-                <div className="p-3 rounded-lg bg-red-50 border border-red-200 space-y-1">
-                  <p className="text-sm font-medium text-red-700">{translateInterface("m4a5f7bc35137")}</p>
-                  <ul className="text-xs text-red-600 space-y-1 list-disc list-inside">
+                <div className="space-y-1 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-destructive">
+                  <p className="text-sm font-medium">{translateInterface("m4a5f7bc35137")}</p>
+                  <ul className="list-inside list-disc space-y-1 text-xs">
                     {validationErrors.map((err, i) => (
                       <li key={i}>{err}</li>
                     ))}
@@ -287,7 +298,7 @@ export function InstallFromUrlDialog({
           {phase === 'preview' && preview && (
             <>
               {/* Header card — mirrors the detail page layout */}
-              <div className="rounded-xl border border-gray-200 bg-white p-5">
+              <section>
                 <div className="flex items-start gap-4">
                   {/* App icon */}
                   <div className="p-3 rounded-xl flex items-center justify-center shrink-0">
@@ -301,56 +312,56 @@ export function InstallFromUrlDialog({
                         unoptimized
                       />
                     ) : (
-                      <span className="text-3xl">{preview.icon || <Package className="h-10 w-10 text-blue-600" />}</span>
+                      <span className="text-3xl">{preview.icon || <Package className="h-10 w-10 text-muted-foreground" />}</span>
                     )}
                   </div>
 
                   {/* App info */}
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <h3 className="text-xl font-bold text-gray-900">{preview.name}</h3>
+                      <h3 className="text-xl font-bold">{preview.name}</h3>
                       {preview.version && (
                         <Badge variant="outline" className="text-xs">
                           v{preview.version}
                         </Badge>
                       )}
-                      <span className="inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full bg-gray-50 text-gray-500 border border-gray-200">
+                      <span className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium text-muted-foreground">
                         <Globe className="h-3 w-3" />
                         {translateInterface("m68c114ea9c8c")}</span>
                     </div>
-                    <p className="text-sm text-gray-400 capitalize mt-1">
+                    <p className="mt-1 text-sm capitalize text-muted-foreground">
                       {translateInterface("mb330d6701b55")}{preview.category}
                     </p>
                   </div>
                 </div>
 
                 {/* Third-party warning */}
-                <div className="flex items-start gap-2 p-2 rounded bg-amber-50 text-xs text-amber-800 mt-3">
+                <div className="mt-3 flex items-start gap-2 rounded-lg border p-2 text-xs border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
                   <Shield className="h-3.5 w-3.5 mt-0.5 shrink-0" />
                   <span>{translateInterface("m017cf51caeee")}</span>
                 </div>
-              </div>
+              </section>
 
               {/* Description section */}
-              <div className="rounded-xl border border-gray-200 bg-white p-5">
-                <h4 className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-2">
+              <section className="border-t pt-4">
+                <h4 className="mb-2 text-sm font-medium">
                   {translateInterface("m526e0087cc3f")}</h4>
-                <div className="text-sm text-gray-700 leading-relaxed whitespace-pre-line">
+                <div className="whitespace-pre-line text-sm leading-relaxed text-muted-foreground">
                   {longDescription}
                 </div>
-              </div>
+              </section>
 
               {/* Screenshots gallery */}
               {screenshots.length > 0 && (
-                <div className="rounded-xl border border-gray-200 bg-white p-5">
-                  <h4 className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-2">
+                <section className="border-t pt-4">
+                  <h4 className="mb-2 text-sm font-medium">
                     {translateInterface("m067348ce6894")}</h4>
                   <div className="flex gap-3 overflow-x-auto pb-2 -mx-1 px-1 scrollbar-thin">
                     {screenshots.map((shot, i) => (
                       <button
                         key={i}
                         onClick={() => setSelectedScreenshot(i)}
-                        className="shrink-0 rounded-lg overflow-hidden border border-gray-200 hover:border-blue-400 transition-colors focus:outline-none focus:ring-2 focus:ring-blue-400 focus:ring-offset-2"
+                        className="shrink-0 overflow-hidden rounded-lg border transition-colors hover:border-foreground/30 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                       >
                         <Image
                           src={shot.url}
@@ -361,33 +372,31 @@ export function InstallFromUrlDialog({
                           unoptimized
                         />
                         {shot.caption && (
-                          <p className="text-xs text-gray-500 px-2 py-1 bg-gray-50 truncate max-w-[240px]">
+                          <p className="max-w-[240px] truncate bg-muted/50 px-2 py-1 text-xs text-muted-foreground">
                             {shot.caption}
                           </p>
                         )}
                       </button>
                     ))}
                   </div>
-                </div>
+                </section>
               )}
 
               {/* Resource details */}
-              <div className="rounded-xl border border-gray-200 bg-white p-5">
-                <h4 className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">
+              <section className="border-t pt-4">
+                <h4 className="mb-3 text-sm font-medium">
                   {translateInterface("m45989de49fb7")}</h4>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                   {/* SSO */}
                   <div className="flex items-center gap-2">
-                    <div className="p-1.5 rounded-lg bg-gray-50">
-                      <Shield className="h-3.5 w-3.5 text-gray-500" />
-                    </div>
+                    <Shield className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
                     <div>
-                      <p className="text-xs text-gray-400">SSO</p>
-                      <p className="text-sm font-medium text-gray-700">
+                      <p className="text-xs text-muted-foreground">SSO</p>
+                      <p className="text-sm font-medium">
                         {capabilities?.sso ? (
-                          <span className="text-green-600">{translateInterface("mc165800065d1")}</span>
+                          <span className="text-green-600 dark:text-green-400">{translateInterface("mc165800065d1")}</span>
                         ) : (
-                          <span className="text-gray-400">{translateInterface("m1ea442a134b2")}</span>
+                          <span className="text-muted-foreground">{translateInterface("m1ea442a134b2")}</span>
                         )}
                       </p>
                     </div>
@@ -395,12 +404,10 @@ export function InstallFromUrlDialog({
 
                   {/* Containers */}
                   <div className="flex items-center gap-2">
-                    <div className="p-1.5 rounded-lg bg-gray-50">
-                      <HardDrive className="h-3.5 w-3.5 text-gray-500" />
-                    </div>
+                    <HardDrive className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
                     <div>
-                      <p className="text-xs text-gray-400">{translateInterface("ma22daa7f02a2")}</p>
-                      <p className="text-sm font-medium text-gray-700">
+                      <p className="text-xs text-muted-foreground">{translateInterface("ma22daa7f02a2")}</p>
+                      <p className="text-sm font-medium">
                         {translateInterface("containerCount", {count: capabilities?.containers ?? 0})}
                       </p>
                     </div>
@@ -409,12 +416,10 @@ export function InstallFromUrlDialog({
                   {/* Shared DB */}
                   {capabilities?.sharedPostgres && (
                     <div className="flex items-center gap-2">
-                      <div className="p-1.5 rounded-lg bg-gray-50">
-                        <HardDrive className="h-3.5 w-3.5 text-green-500" />
-                      </div>
+                      <HardDrive className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
                       <div>
-                        <p className="text-xs text-gray-400">{translateInterface("mfa7fe67124e9")}</p>
-                        <p className="text-sm font-medium text-green-600">{translateInterface("mec9b941c227c")}</p>
+                        <p className="text-xs text-muted-foreground">{translateInterface("mfa7fe67124e9")}</p>
+                        <p className="text-sm font-medium text-green-600 dark:text-green-400">{translateInterface("mec9b941c227c")}</p>
                       </div>
                     </div>
                   )}
@@ -422,16 +427,14 @@ export function InstallFromUrlDialog({
                   {/* Website */}
                   {preview.website && (
                     <div className="flex items-center gap-2">
-                      <div className="p-1.5 rounded-lg bg-gray-50">
-                        <ExternalLink className="h-3.5 w-3.5 text-gray-500" />
-                      </div>
+                      <ExternalLink className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
                       <div>
-                        <p className="text-xs text-gray-400">{translateInterface("mb5a229ac8bec")}</p>
+                        <p className="text-xs text-muted-foreground">{translateInterface("mb5a229ac8bec")}</p>
                         <a
                           href={preview.website}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="text-sm font-medium text-blue-600 hover:underline"
+                          className="text-sm font-medium text-primary hover:underline"
                         >
                           {(() => {
                             try { return new URL(preview.website).hostname; }
@@ -445,16 +448,16 @@ export function InstallFromUrlDialog({
 
                 {/* Tags */}
                 {preview.tags && preview.tags.length > 0 && (
-                  <div className="mt-3 pt-3 border-t border-gray-100">
-                    <div className="flex items-center gap-1.5 mb-1.5">
-                      <Tag className="h-3.5 w-3.5 text-gray-400" />
-                      <p className="text-xs text-gray-400 uppercase tracking-wide font-medium">{translateInterface("m1331275bc537")}</p>
+                  <div className="mt-3 border-t pt-3">
+                    <div className="mb-1.5 flex items-center gap-1.5">
+                      <Tag className="h-3.5 w-3.5 text-muted-foreground" aria-hidden />
+                      <p className="text-xs font-medium text-muted-foreground">{translateInterface("m1331275bc537")}</p>
                     </div>
                     <div className="flex flex-wrap gap-1.5">
                       {preview.tags.map((tag) => (
                         <span
                           key={tag}
-                          className="text-xs px-2 py-0.5 rounded-full bg-gray-100 text-gray-600"
+                          className="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground"
                         >
                           {tag}
                         </span>
@@ -462,11 +465,11 @@ export function InstallFromUrlDialog({
                     </div>
                   </div>
                 )}
-              </div>
+              </section>
 
               {/* Install config — subdomain input */}
-              <div className="rounded-xl border border-gray-200 bg-white p-5">
-                <h4 className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">
+              <section className="border-t pt-4">
+                <h4 className="mb-3 text-sm font-medium">
                   {translateInterface("m8da653cc3d8d")}</h4>
                 <div className="space-y-2">
                   <Label htmlFor="subdomain">{translateInterface("mba4520ab4f25")}</Label>
@@ -481,7 +484,7 @@ export function InstallFromUrlDialog({
                     <span className="text-sm text-muted-foreground">.{domain}</span>
                   </div>
                 </div>
-              </div>
+              </section>
 
               <div className="flex gap-2">
                 <Button variant="outline" onClick={() => setPhase('input')}>
@@ -506,9 +509,9 @@ export function InstallFromUrlDialog({
                     {event.status === 'running' ? (
                       <Loader2 className="h-4 w-4 animate-spin text-primary mt-0.5" />
                     ) : event.status === 'success' ? (
-                      <CheckCircle2 className="h-4 w-4 text-green-600 mt-0.5" />
+                      <CheckCircle2 className="mt-0.5 h-4 w-4 text-green-600 dark:text-green-400" />
                     ) : event.status === 'error' ? (
-                      <AlertCircle className="h-4 w-4 text-red-600 mt-0.5" />
+                      <AlertCircle className="mt-0.5 h-4 w-4 text-destructive" />
                     ) : null}
                     <div>
                       <p className={`text-sm ${event.status === 'running' ? 'font-medium' : ''}`}>

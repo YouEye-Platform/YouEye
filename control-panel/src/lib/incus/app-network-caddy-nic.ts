@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { IncusDeviceMap } from './device-merge-patch';
+import { withNicIpv6, type NicIpv6Gate } from './nic-ipv6';
 
 /**
  * The ACL on every Caddy NIC on an app bridge. Apps may reach Caddy only on
@@ -23,8 +24,13 @@ const CADDY_APP_NIC_POLICY = {
   'security.acls.default.egress.action': 'allow',
 };
 
-/** Linux interface names have at most 15 bytes; app IDs need not have unique prefixes. */
-export function planCaddyAppNIC(appId: string, bridgeName: string, devices: IncusDeviceMap) {
+/**
+ * Linux interface names have at most 15 bytes; app IDs need not have unique prefixes. With `ipv6`, the NIC carries
+ * `ipv6.address: none` when the gate allows it (Caddy is an OCI container: no DHCPv6 wait at its start), and keeps the
+ * key the NIC has whatever the gate says (the comparison is exact, so the policy must name it).
+ */
+export function planCaddyAppNIC(appId: string, bridgeName: string, devices: IncusDeviceMap,
+  ipv6?: { gate: NicIpv6Gate; oci: boolean }) {
   if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(appId)) throw new Error('Invalid Caddy app identity');
   const deviceName = `net-${appId}`;
   const name = `eth-${createHash('sha256').update(appId).digest('hex').slice(0, 11)}`;
@@ -37,7 +43,8 @@ export function planCaddyAppNIC(appId: string, bridgeName: string, devices: Incu
     key !== deviceName && device.type === 'nic' && device.name === name)) {
     throw new Error('Caddy app NIC interface name is already in use');
   }
-  return { deviceName, device: { type: 'nic', network: bridgeName, name, ...CADDY_APP_NIC_POLICY } };
+  const device: Record<string, string> = { type: 'nic', network: bridgeName, name, ...CADDY_APP_NIC_POLICY };
+  return { deviceName, device: ipv6 ? withNicIpv6(device, current, ipv6.gate, ipv6.oci) : device };
 }
 
 /** The part of `GET /1.0/instances/<name>/state` that NIC activation reads. */
@@ -104,6 +111,29 @@ export function caddyAppNICActivationScript(ifName: string, runDir = RUN_DIR): s
     `${KILL_OUR_DHCP_CLIENT}; rm -f "$PID"`,
     'udhcpc -i "$IF" -s "$HOOK" -p "$PID" -R -n -t 5 -T 2 >/dev/null 2>&1 || exit 6',
     'ip -4 addr show dev "$IF" | grep -q inet || exit 7',
+  ].join('\n');
+}
+
+/**
+ * `connectionNICActivationScript` exits with this when the consumer's image has no DHCP client to bring the NIC up
+ * with (neither busybox udhcpc nor `ip` and dhclient). An exec that answers 127 (no `sh` at all) means the same.
+ */
+export const NO_DHCP_CLIENT_EXIT = 10;
+
+/**
+ * Bring up a connection NIC hot-plugged into a running OCI consumer: busybox udhcpc with the address-only hook (as for
+ * Caddy's app NICs, `caddyAppNICActivationScript`), else `ip` and dhclient. An image with neither (a .NET or Go image
+ * with no network tools) exits `NO_DHCP_CLIENT_EXIT`: Incus's own client brings up every NIC present at an OCI
+ * container's start, so the caller restarts the consumer once instead (`grantBridgeAccess`).
+ */
+export function connectionNICActivationScript(ifName: string, runDir = RUN_DIR): string {
+  assertInterfaceName(ifName);
+  return [
+    'if command -v udhcpc >/dev/null 2>&1; then',
+    caddyAppNICActivationScript(ifName, runDir),
+    'elif command -v ip >/dev/null 2>&1 && command -v dhclient >/dev/null 2>&1; then',
+    `ip link set ${ifName} up && dhclient ${ifName}`,
+    `else exit ${NO_DHCP_CLIENT_EXIT}; fi`,
   ].join('\n');
 }
 

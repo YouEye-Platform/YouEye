@@ -42,7 +42,12 @@ export type HealthCheckSpec =
   | (HealthCheckCommon & { type: 'http'; path: string })
   | (HealthCheckCommon & { type: 'postgres'; user: string })
   /** An app with no web page (manifest `health.tcp`, or its first TCP port): a TCP connect to the container. */
-  | (HealthCheckCommon & { type: 'tcp'; port: number });
+  | (HealthCheckCommon & { type: 'tcp'; port: number })
+  /**
+   * Manifest `health.command`: the argv run in the container, healthy on exit 0. Waited for at start (install, update,
+   * rollback, restore); never run at rest (app-prober.ts).
+   */
+  | (HealthCheckCommon & { type: 'command'; command: string[] });
 
 export interface VolumeSpec {
   name: string;
@@ -96,6 +101,43 @@ export interface ContainerSpec {
   ports?: PortSpec[];
   /** The container uses the box's GPU (manifest `gpu:`, `gpu.ts`). */
   gpu?: GpuSpec;
+  /** More names the app's other containers reach this one by (manifest `aliases:`; app-network.ts `appShortNameLines`). */
+  aliases?: string[];
+}
+
+/** Manifest `routes:`: another web address of the app, `<subdomain>-<name>.<domain>` (`app-routes.ts`). */
+export interface RouteSpec {
+  name: string;
+  /** The container's manifest name (`main` or a sidecar). */
+  container: string;
+  port: number;
+  description?: string;
+}
+
+/** A route as the install record keeps it: the host follows the record's subdomain and domain (`routeHost`). */
+export interface AppRouteMeta {
+  name: string;
+  /** The Incus instance it proxies to. */
+  containerName: string;
+  port: number;
+}
+
+/** One `jobs:` entry of the manifest: a container `app-<id>-<name>` made for one run and deleted after it. */
+export interface JobSpec {
+  /** Unique with the sidecars' names, never `main`. */
+  name: string;
+  /** Pinned by digest. */
+  image: string;
+  /** The argv with `${…}` unresolved; absent: the image's own entrypoint and command. */
+  command?: string[];
+  /** The job's env (`${…}` unresolved), as a sidecar's. */
+  environment: Record<string, string>;
+  /** Main's data volumes the job mounts: at `path`, main's volume at `mainPath`. */
+  data: Array<{ path: string; mainPath: string }>;
+  /** When it runs: at install (not when data came back), at each update. */
+  when: Array<'install' | 'update'>;
+  /** Milliseconds the command may run. */
+  timeout: number;
 }
 
 /** One `gpu:` of the manifest (the app's or a sidecar's): the container gets the box's render node. */
@@ -266,6 +308,8 @@ export interface ProvidesSpec {
   description?: string;
   port?: number;
   scope: 'user' | 'service';
+  /** `type: page` only: the page's title, icon (`mdi:<name>`) and who sees it in the app that shows it. */
+  page?: { title?: string; icon?: string; audience?: 'admins' | 'everyone' };
 }
 
 export interface ProxyScopeSpec {
@@ -282,8 +326,15 @@ export interface WantSpec {
   defaultPort?: number;
   proxy?: ProxyScopeSpec;
   scope: 'user' | 'service';
-  /** Setup file (`setup/<name>.yaml`, `for: connect:<app>`) run when the connection is approved. */
+  /**
+   * Setup file (`setup/<name>.yaml`, `for: connect:<app>`, or `for: connect-type:<type>` on a type entry, run once per
+   * provider) run when the connection is approved, or for a link when it is made.
+   */
   setup?: string;
+  /** A link: no network path, no grant, no approval; made when both apps are installed (`lib/bridges/links.ts`). */
+  link?: true;
+  /** A type entry that takes every installed provider of its type, one approval each. */
+  many?: true;
 }
 
 /** An outside host the app may call through the UI gateway; each user grants it. */
@@ -355,6 +406,14 @@ export interface AppManifest {
   /** The app's environment (`env` plus `sso.env`, `ai.env`, `smtp.env`); main container only. */
   env_mapping: Record<string, string>;
   containers: ContainerSpec[];
+  /**
+   * Manifest `jobs:`: containers that run to completion after the sidecars are healthy and before main starts, at
+   * install and at each update (`app-jobs.ts`). Never containers of the app: not in `containers`, the record, backups,
+   * the prober or the dashboard.
+   */
+  jobs?: JobSpec[];
+  /** More web addresses of the app (manifest `routes:`); absent when it declares none. */
+  routes?: RouteSpec[];
   secrets: SecretSpec[];
   credentials: CredentialSpec[];
   /** Values the owner types (`inputs:`); absent when the app declares none. */
@@ -626,12 +685,16 @@ export interface ContainerMeta {
   network?: 'isolated' | 'internet';
   /** Primary listening port from manifest (used by health checker) */
   port?: number;
+  /** Manifest `aliases:`: more short names on the app's bridge (a record without them: the name only). */
+  aliases?: string[];
   /** Health check config from manifest (used by background health checker) */
   healthCheck?: {
-    type: 'http' | 'postgres' | 'tcp' | 'none';
+    type: 'http' | 'postgres' | 'tcp' | 'command' | 'none';
     path?: string;
     /** `tcp`: the container port to connect to. */
     port?: number;
+    /** `command`: the argv run in the container (exit 0 is healthy). */
+    command?: string[];
     timeout?: number;
     retries?: number;
     startPeriod?: number;
@@ -764,6 +827,18 @@ export interface InstallMetadata {
     }>;
   };
   containers: ContainerMeta[];
+  /**
+   * The containers of the app's jobs (manifest `jobs:`, `app-<id>-<job>`), made for each run and deleted after: held
+   * against other apps' names like the app's own containers. Absent: no jobs.
+   */
+  jobContainers?: string[];
+  /**
+   * The jobs' pinned images (manifest `jobs[].image`): the image prune keeps them, since no container names a job's
+   * image between runs and the next update would download it again. Absent: no jobs.
+   */
+  jobImages?: string[];
+  /** The app's other web addresses (manifest `routes:`), behind its gate like its own. Absent: none. */
+  routes?: AppRouteMeta[];
   ssoSlug?: string;
   ssoClientId?: string;
   forwardAuthSlug?: string;
@@ -898,6 +973,8 @@ export interface AppStatusInfo {
   subdomain?: string;
   domain?: string;
   url?: string;
+  /** The app's other web addresses (manifest `routes:`), by route name. */
+  otherUrls?: Array<{ name: string; url: string }>;
   installedAt?: string;
   installedVersion?: string;
   catalogVersion?: string | null;
@@ -1018,6 +1095,8 @@ export interface VariableContext {
     network_cidr?: string;
   };
   sidecar: Record<string, { host: string; url?: string }>;
+  /** The app's other web addresses (manifest `routes:`), by route name. */
+  route?: Record<string, { url: string; fqdn: string }>;
   secret: Record<string, string>;
   /** The owner's values (`inputs:`): every declared input, an optional one without a value as its default or ''. */
   input: Record<string, string>;
@@ -1073,8 +1152,11 @@ export interface VariableContext {
   vars?: Record<string, unknown>;
   /** Setup files only: the current item of a for_each step. */
   item?: Record<string, unknown>;
-  /** `connect:<app>` setup files only. */
-  peer?: { id: string; host: string; url: string; api_key: string };
+  /** Connect files only (`connect:<app>`, `connect-type:<type>`); a link's file gets no host, url or api_key. */
+  peer?: {
+    id: string; host?: string; url?: string; api_key?: string; name?: string; public_url?: string;
+    page?: { title: string; icon: string; audience: 'admins' | 'everyone' };
+  };
   self?: { host: string; url: string; api_key: string };
 }
 
@@ -1087,6 +1169,9 @@ export interface MarketApp {
   sourceId?: string;
   sourceName?: string;
   sourceRepoUrl?: string;
+  /** An Added app whose files are read from the owner's home network (`directMarketAppToMarketApp`); apps listed from
+   *  a market never carry it (Sources labels such a market instead). */
+  sourceOnHomeNetwork?: boolean;
   manifestPath?: string;
   manifestRepo?: string;
   manifestBranch?: string;
@@ -1102,6 +1187,8 @@ export interface MarketApp {
   requiresYouEye?: string;
   defaultSubdomain: string;
   supportsSSO: boolean;
+  /** Signing out of YouEye ID signs the person out of the app too (native, or `sso.backchannel_logout`; signs-out.ts). */
+  signsOutWithAccount: boolean;
   website?: string;
   developer?: string;
   license?: string;

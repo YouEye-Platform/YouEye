@@ -39,6 +39,8 @@ import { containerExists } from '@/lib/infrastructure/oci-deployer';
 import {
   applyClientAddressListenerWrappers,
   applyControlPanelRetry,
+  applyHttpGracePeriod,
+  applyProxyStreamCloseDelay,
   applySetupHttpServer,
   canonicalJSON,
   clientAddressListenerWrappers,
@@ -61,7 +63,8 @@ const DEFAULT_CADDY_URL = `http://youeye-caddy.${CONTAINER_DOMAIN}:2019`;
  * Connection timeout for Caddy API requests (ms)
  */
 const REQUEST_TIMEOUT = 10000;
-const configRevisions = new WeakMap<object, string>();
+/** The revision (ETag) of each config read from Caddy, and what it held then (canonical), for `setConfig`. */
+const configRevisions = new WeakMap<object, { etag: string; read: string }>();
 
 /**
  * The one address Caddy's admin API listens on: Caddy's static incusbr0 IP.
@@ -160,7 +163,7 @@ async function caddyRequest<T>(
 
       const result = JSON.parse(response.body);
       if (method === 'GET' && path === '/config/' && response.etag && result && typeof result === 'object') {
-        configRevisions.set(result, response.etag);
+        configRevisions.set(result, { etag: response.etag, read: canonicalJSON(result) });
       }
       return result;
     } catch (error) {
@@ -218,6 +221,23 @@ export async function ensureClientAddressListenerWrappers(): Promise<boolean> {
 }
 
 /**
+ * The reload settings (`HTTP_GRACE_PERIOD`, `PROXY_STREAM_CLOSE_DELAY`, `servers.ts`) on the live config. Every write
+ * adds them (`setConfig`), but Caddy stops the previous config's servers and streams with the previous config's
+ * settings, so a box updated from a release without them would keep the old ones until its first write: this converges
+ * them at every Control Panel start, so that write is the last one without them. Returns whether it rewrote the config.
+ */
+export async function ensureReloadSettings(): Promise<boolean> {
+  return withCaddyMutation(async () => {
+    const config = await getConfig();
+    const probe = structuredClone(config);
+    const grace = applyHttpGracePeriod(probe);
+    if (!applyProxyStreamCloseDelay(probe) && !grace) return false;
+    await setConfig(config);
+    return true;
+  });
+}
+
+/**
  * Set the full Caddy configuration.
  * Caddy's --resume flag auto-saves to /config/caddy/autosave.json,
  * so config survives container restarts without manual persistence.
@@ -233,6 +253,10 @@ export async function setConfig(config: CaddyConfig): Promise<void> {
   applyClientAddressListenerWrappers(config);
   // Every route to the Control Panel's container rides out its restarts instead of answering 502 (`servers.ts`).
   applyControlPanelRetry(config, await currentControlPanelDials());
+  // A reload lets the previous config's connections finish for at most this long, and keeps proxied streams open
+  // (`servers.ts`).
+  applyHttpGracePeriod(config);
+  applyProxyStreamCloseDelay(config);
   const prepared = structuredClone(config);
   prepared.admin = { ...prepared.admin, listen: await caddyAdminAddress(), enforce_origin: false };
   delete prepared.admin.origins;
@@ -243,9 +267,11 @@ export async function setConfig(config: CaddyConfig): Promise<void> {
 async function setConfigExact(config: CaddyConfig, expected: CaddyConfig): Promise<void> {
   const revision = configRevisions.get(expected);
   if (!revision) throw new Error('Caddy configuration revision unavailable; refusing an unprotected write');
+  // Every write is a full reload of every server, so a write that changes nothing is not sent.
+  if (canonicalJSON(config) === revision.read) return;
   // Root /config is an object replacement. If-Match covers every field and
   // protects both application writers and reconciliation/rollback.
-  await caddyRequest('POST', '/config/', config, 0, { 'If-Match': revision });
+  await caddyRequest('POST', '/config/', config, 0, { 'If-Match': revision.etag });
 }
 
 /**
@@ -514,6 +540,101 @@ export function buildForwardAuthHandler(
 }
 
 /**
+ * The response headers of a page provider's route (`provides: - type: page`), so another app on the box can show its
+ * page inside itself: `X-Frame-Options` goes, and a response without a `Content-Security-Policy` of its own gets
+ * `frame-ancestors` for the box's own names (an app's own policy is left as it is). Deferred: applied to the app's
+ * response, after the proxy.
+ */
+export function pageFrameHandlers(domain: string): RouteHandler[] {
+  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i.test(domain)) {
+    throw new Error('The box domain for a page provider\'s frame headers is not a domain name');
+  }
+  return [
+    { handler: 'headers', response: { delete: ['X-Frame-Options'], deferred: true } },
+    {
+      handler: 'headers',
+      response: {
+        set: { 'Content-Security-Policy': [`frame-ancestors 'self' https://${domain} https://*.${domain}`] },
+        // A null value matches a response without the header.
+        require: { headers: { 'Content-Security-Policy': null } },
+        deferred: true,
+      },
+    },
+  ];
+}
+
+/** One of `pageFrameHandlers`' handlers. */
+function isPageFrameHandler(handler: RouteHandler): boolean {
+  if (handler.handler !== 'headers') return false;
+  const response = (handler as { response?: { delete?: unknown; set?: Record<string, unknown> } }).response;
+  if (!response) return false;
+  if (Array.isArray(response.delete) && response.delete.includes('X-Frame-Options')) return true;
+  const csp = response.set?.['Content-Security-Policy'];
+  return Array.isArray(csp) && csp.some((value) => typeof value === 'string' && value.startsWith('frame-ancestors '));
+}
+
+/** The handlers with the page frame headers put in (before the app's proxy) or taken out (`domain` null). */
+function withPageFrame(handlers: RouteHandler[], domain: string | null): RouteHandler[] {
+  const rest = handlers.filter((handler) => !isPageFrameHandler(handler));
+  if (!domain) return rest;
+  // The app's proxy: the last reverse_proxy that is not the forward-auth check (which has handle_response).
+  let index = -1;
+  rest.forEach((handler, at) => {
+    if (handler.handler === 'reverse_proxy' && !(handler as { handle_response?: unknown }).handle_response) index = at;
+  });
+  if (index < 0) return rest;
+  return [...rest.slice(0, index), ...pageFrameHandlers(domain), ...rest.slice(index)];
+}
+
+/**
+ * The box's domain changed: page providers' frame headers (`pageFrameHandlers`) name the new one. Changes `config` in
+ * place; returns how many headers changed.
+ */
+export function movePageFrameDomain(config: CaddyConfig, oldDomain: string, newDomain: string): number {
+  let changed = 0;
+  for (const server of Object.values(config.apps?.http?.servers ?? {})) {
+    for (const route of server.routes || []) {
+      for (const handler of route.handle || []) {
+        if (!isPageFrameHandler(handler)) continue;
+        const set = (handler as { response?: { set?: Record<string, unknown> } }).response?.set;
+        const csp = set?.['Content-Security-Policy'];
+        if (!set || !Array.isArray(csp)) continue;
+        const moved = csp.map((value) => (typeof value === 'string' && value.startsWith('frame-ancestors ')
+          ? value.split(' ').map((source) => (source === `https://${oldDomain}` ? `https://${newDomain}`
+            : source === `https://*.${oldDomain}` ? `https://*.${newDomain}` : source)).join(' ')
+          : value));
+        if (JSON.stringify(moved) !== JSON.stringify(csp)) { set['Content-Security-Policy'] = moved; changed++; }
+      }
+    }
+  }
+  return changed;
+}
+
+/**
+ * Put in (or take out, `domain` null) the page frame headers of the app route for `hostname`: after an update that
+ * adds or drops `provides: - type: page`. Caddy's config is written only when a route changed. Returns whether one did.
+ */
+export async function setRoutePageFrame(hostname: string, domain: string | null): Promise<boolean> {
+  const config = await getConfig();
+  if (!config?.apps?.http?.servers) return false;
+  let modified = false;
+  for (const server of routeServers(config)) {
+    for (const route of server.routes || []) {
+      if (scopedGrantHandlers(route)) continue;
+      const hosts = (route as { match?: Array<{ host?: string[] }> }).match?.[0]?.host || [];
+      if (!hosts.includes(hostname)) continue;
+      const next = withPageFrame(route.handle, domain);
+      if (JSON.stringify(next) !== JSON.stringify(route.handle)) {
+        route.handle = next;
+        modified = true;
+      }
+    }
+  }
+  if (modified) await setConfig(config);
+  return modified;
+}
+
+/**
  * Convert form data to Caddy route
  * Includes path stripping when path is not root
  */
@@ -551,6 +672,9 @@ export async function formDataToRoute(data: RouteFormData): Promise<{ route: Cad
   }
 
   const upstreamDial = await resolveCaddyUpstreamDial(data.upstream, data.port);
+
+  // A page provider's page may be shown inside another app on the box (`pageFrameHandlers`); no other route has these.
+  if (data.pageFrame) handlers.push(...pageFrameHandlers(data.pageFrame.domain));
 
   // Add reverse proxy handler
   handlers.push({
@@ -1813,6 +1937,9 @@ export async function reconcileManagedRoutes(
     if (pointer) configurePointerInferenceRoutes(candidate, domain, dials.get('youeye-pointer:4002')!);
     rewriteDial(candidate, replacements);
     applyControlPanelRetry(candidate, controlPanelDials(dials.get('youeye-control:3000')!.split(':')[0]));
+    // The routes it rebuilds keep their streams through a reload, as every other write gives them (`servers.ts`):
+    // without it this path would take the delay off and the next write put it back, a reload at every start.
+    applyProxyStreamCloseDelay(candidate);
     // This path writes with setConfigExact, so it adds the PROXY protocol wrappers itself (`servers.ts`).
     applyClientAddressListenerWrappers(candidate);
     if (canonicalConfig(await dependencies.read()) !== canonicalConfig(before)) {

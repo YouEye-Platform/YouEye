@@ -2,16 +2,17 @@
  * Identity User Detail API
  * GET /api/apps/identity/users/[id] — Get user
  * PATCH /api/apps/identity/users/[id] — Update user
- * DELETE /api/apps/identity/users/[id] — Delete user
+ * Removing a person is DELETE /api/people/[id] (restorable for 7 days, refusals 409).
  *
  * The URL is kept for compatibility with the current Settings UI. During the
  * It is backed by the provider-neutral identity layer.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { deleteUser, getUser, updateUser } from '@/lib/identity/provider';
+import { getUser, updateUser } from '@/lib/identity/provider';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { reconcileAdmissionProjections, admissionReconciliationState } from '@/lib/admission/projection';
+import { personRefusal } from '@/lib/identity/refusals';
 
 interface RouteParams {
   params: Promise<{ id: string }>;
@@ -56,26 +57,8 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
     const admissionReconciliation = await admissionReconciliationState();
     return NextResponse.json({ ...user, admissionReconciliation }, { status: admissionReconciliation === 'pending' ? 202 : 200 });
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Unknown error';
-    return NextResponse.json({ error: message }, { status: 500 });
-  }
-}
-
-export async function DELETE(request: NextRequest, { params }: RouteParams) {
-  const session = await getSession();
-  if (!session?.isAdmin) {
-	return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
-  }
-	const csrf = request.headers.get('X-CSRF-Token');
-	if (!csrf || !(await verifyCSRFToken(csrf))) return NextResponse.json({ error: 'Invalid CSRF token' }, { status: 403 });
-
-  try {
-    const { id } = await params;
-    await deleteUser(id);
-    await reconcileAdmissionProjections().catch(() => undefined);
-    const admissionReconciliation = await admissionReconciliationState();
-    return NextResponse.json({ status: 'deleted', admissionReconciliation }, { status: admissionReconciliation === 'pending' ? 202 : 200 });
-  } catch (error) {
+    const refused = personRefusal(error);
+    if (refused) return NextResponse.json(refused.body, { status: refused.status });
     const message = error instanceof Error ? error.message : 'Unknown error';
     return NextResponse.json({ error: message }, { status: 500 });
   }

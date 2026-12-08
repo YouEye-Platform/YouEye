@@ -248,6 +248,12 @@ The installer writes `/var/lib/youeye-state/bootstrap/release-policy.json`:
   switched to it (below). The product never suggests another host.
 - `youeye channel get|set <channel>` (or Settings → Updates in the Control Panel, through Spine
   `PUT /api/releases/channel`) switches between channels of the same repository.
+- **Channels per source**: the official repository publishes `stable` and `beta` only
+  (`releasecache.OfficialChannels`); `alpha` and `dev` come only from another repository. `SetReleaseSource` refuses
+  a change to the official repository with `alpha` or `dev` before it reads anything ("The official source publishes
+  Stable and Beta only. Choose one, or enter a repository URL."; 400 from the API). A box that already follows one of
+  them there keeps it, shows it, and may save it unchanged. The installers apply the same list
+  ([install.md](install.md#channels-per-source)).
 - **Switching repository** (since 0.6.16): `youeye channel set <channel> --repository
   <url>` as root on the box, or Settings → Updates → Change… (admins; Spine `PUT /api/releases/channel` with
   `{"channel":…,"repository":…}`). Both run `systemupdate.SetReleaseSource`, which:

@@ -121,9 +121,50 @@ export function tcpAccepts(host: string, port: number, timeoutMs: number): Promi
   });
 }
 
+/** One try of a command health check: at most 10 s. */
+export const COMMAND_PROBE_TIMEOUT_MS = 10_000;
+
 /**
- * Wait for a container's health check, whatever its kind: an HTTP path on `httpPort`, a TCP connect, or
- * `pg_isready`.
+ * Wait for a command health check (manifest `health.command`): the argv runs in the container (found through the
+ * image's PATH, `execInImagePath`) until it exits 0, a try every 2 s, each at most 10 s, until `timeoutMs`. Only when a
+ * container starts (install, update, rollback, restore): the prober never runs it at rest.
+ */
+export async function waitForCommandHealth(
+  containerName: string,
+  command: string[],
+  timeoutMs = 120_000,
+  giveUp?: () => boolean,
+  deps: {
+    exec?: (containerName: string, command: string[], options: { timeout: number }) => Promise<{ exitCode: number }>;
+    firstWait?: number;
+    interval?: number;
+    now?: () => number;
+  } = {},
+): Promise<boolean> {
+  const now = deps.now ?? Date.now;
+  const deadline = now() + timeoutMs;
+  const exec = deps.exec ?? (async (name: string, argv: string[], options: { timeout: number }) =>
+    (await import('../incus/server')).execInImagePath(name, argv, options));
+  let lastFailure = 'the command did not run';
+  await new Promise((r) => setTimeout(r, deps.firstWait ?? 1000));
+  while (now() < deadline) {
+    if (giveUp?.()) return false;
+    try {
+      const result = await exec(containerName, command, { timeout: COMMAND_PROBE_TIMEOUT_MS });
+      if (result.exitCode === 0) return true;
+      lastFailure = `it exited with status ${result.exitCode}`;
+    } catch (error) {
+      lastFailure = error instanceof Error ? error.message : 'the command failed';
+    }
+    await new Promise((r) => setTimeout(r, deps.interval ?? 2000));
+  }
+  console.warn(`[market] Health command ${command[0]} of ${containerName} timed out: ${lastFailure}`);
+  return false;
+}
+
+/**
+ * Wait for a container's health check, whatever its kind: an HTTP path on `httpPort`, a TCP connect,
+ * `pg_isready`, or a command.
  */
 export function waitForHealthCheck(
   containerName: string,
@@ -133,5 +174,6 @@ export function waitForHealthCheck(
 ): Promise<boolean> {
   if (check.type === 'postgres') return waitForPostgresHealth(containerName, check.user, check.timeout, giveUp);
   if (check.type === 'tcp') return waitForTcpHealth(containerName, check.port, check.timeout, giveUp);
+  if (check.type === 'command') return waitForCommandHealth(containerName, check.command, check.timeout, giveUp);
   return waitForAppHealth(containerName, httpPort || 80, check.path, check.timeout, giveUp);
 }

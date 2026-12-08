@@ -168,7 +168,8 @@ export function fakeIncus() {
 }
 
 /** The real snapshot.ts (clean stop, forced stop, timeouts) over a fake Incus. */
-export function loadSnapshot(incus: ReturnType<typeof fakeIncus>) {
+export function loadSnapshot(incus: ReturnType<typeof fakeIncus>,
+  options: { routeRepair?: (name: string, reason: string) => Promise<void> } = {}) {
   // Waiting costs no real time: a wait moves the fake's clock and resumes at once.
   const setTimeout = (run: () => void, ms = 0) => { incus.clock.t += ms; return setImmediate(run); };
   // The DHCP clients of a container's connection NICs end before its stop: logged as `dhcp-stop:<name>`.
@@ -183,7 +184,9 @@ export function loadSnapshot(incus: ReturnType<typeof fakeIncus>) {
   return loadSource('lib/incus/snapshot.ts', (name) => name === './server'
     ? { incusRequest: incus.incusRequest, execShell, forgetExecPath: () => {} }
     : name === './app-network-caddy-nic' ? caddyNic
-    : name === '../infrastructure/image-fetch-retry' ? { retryImageFetch: (run: () => Promise<unknown>) => run() } : {},
+    : name === '../infrastructure/image-fetch-retry' ? { retryImageFetch: (run: () => Promise<unknown>) => run() }
+    // The default route repair after each start (`lib/incus/default-route-repair.ts`): nothing unless a spec asks.
+    : name === './default-route-repair' ? { repairDefaultRouteAfterStart: options.routeRepair ?? (async () => undefined) } : {},
   { Date: { now: () => incus.clock.t }, setTimeout, console: { ...console, log: () => undefined } });
 }
 
@@ -223,6 +226,9 @@ export function loadUpdateProvider(incus: ReturnType<typeof fakeIncus>, stubs: R
     './manifest-secrets': { removeGeneratedSecrets: async () => [] },
     // So does it the values given with the update for new inputs; none here unless a test stubs it.
     './app-inputs': { removeSetInputs: async () => [] },
+    // And the YouEye ID client's back-channel logout URI it set: the real module, which writes nothing unless the
+    // journal names its step and the plan holds the URI from before.
+    './update-sso': loadSource('lib/market/update-sso.ts', () => ({})),
     // A restore asks Spine to clear the failed instance's path before its rename: logged as `leftover:<pool>/<name>`,
     // nothing there unless a test stubs it.
     '@/lib/spine/client': fakeSpineLeftover(incus),

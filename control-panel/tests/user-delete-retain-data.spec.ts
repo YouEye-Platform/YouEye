@@ -1,7 +1,8 @@
 /**
  * `youeye user delete <user> --retain-data` (DELETE /api/people/<id>?retainData=true): the data apps keep private to
  * the user is retained (quarantined) in every app, the per-app "retain" choice of an app's Access settings, then the
- * user is deleted. A user who administers or installed an app is refused with nothing changed; refusals are 409.
+ * user is removed (restorable for 7 days, then deleted). A user who administers or installed an app is refused with
+ * nothing changed; refusals are 409.
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -106,73 +107,19 @@ test('a refusal leaves nothing retained: every lock first, the user\'s data read
   assert.deepEqual(order, ['delete held=true after=2']);
 });
 
-function peopleRoute(options: { retain?: () => Promise<string[]>; deleteUser?: () => Promise<void>; admin?: string | null } = {}) {
-  const calls: string[] = [];
-  const dispositionError = (message: string) => Object.assign(new Error(message), { name: 'IdentityDispositionError' });
-  const route = load('src/app/api/people/[id]/route.ts', {
-    'next/server': { NextResponse: { json: (body: unknown, init?: ResponseInit) => Response.json(body, init) } },
-    '@/lib/auth': { getSession: async () => ({ isAdmin: true, authMethod: 'cli' }), verifyCSRFToken: async () => true },
-    '@/lib/identity/provider': { deleteUser: async () => { calls.push('delete'); await options.deleteUser?.(); } },
-    '@/lib/identity/store': {
-      assertIdentityDisposition: async () => { calls.push('check'); },
-      isIdentityDispositionError: (error: unknown) => error instanceof Error && error.name === 'IdentityDispositionError',
-    },
-    '@/lib/admission/management': {
-      admissionAdministrator: async () => options.admin === undefined ? ADMIN : options.admin,
-      retainUserPrivateData: async (_id: string, _actor: string, thenDelete: () => Promise<void>) => {
-        calls.push('retain');
-        const retained = options.retain ? await options.retain() : ['notes'];
-        await thenDelete();
-        return retained;
-      },
-    },
-    '@/lib/market/update-admission': { withUserOperationLockWait: (work: () => unknown) => Promise.resolve().then(work) },
-    '@/lib/http/lifecycle-busy': {
-      lifecycleRefusalResponse: (error: unknown) => error instanceof Error && error.name === 'AppLifecycleBusyError'
-        ? Response.json({ code: 'operation_in_progress' }, { status: 409 }) : null,
-    },
-  });
-  const remove = (query = '') => {
-    const url = new URL(`https://cp.example.test/api/people/${USER}${query}`);
-    const request = Object.assign(new Request(url, { method: 'DELETE', headers: { 'X-CSRF-Token': 't' } }), { nextUrl: url });
-    return route.DELETE(request, { params: Promise.resolve({ id: USER }) });
-  };
-  return { remove, calls, dispositionError };
-}
+test('a removal\'s own check runs under the locks before anything is retained', async () => {
+  const resources = [{ app_id: 'notes', revision: 4, app_wide: false }];
+  const refused = management({ resources });
+  await assert.rejects(refused.mod.retainUserPrivateData(USER, ADMIN, async () => {}, async () => {
+    assert.equal(refused.held(), true);
+    throw Object.assign(new Error('already removed'), { name: 'IdentityConflictError' });
+  }), { name: 'IdentityConflictError' });
+  assert.deepEqual(refused.quarantined, [], 'nothing retained');
 
-test('DELETE /api/people/<id>: retainData retains first, a refusal is 409 with its reason, plain delete is unchanged', async () => {
-  const plain = peopleRoute();
-  assert.equal((await plain.remove()).status, 200);
-  assert.deepEqual(plain.calls, ['delete'], 'without retainData nothing is retained');
-
-  const retaining = peopleRoute();
-  const answer = await retaining.remove('?retainData=true');
-  assert.equal(answer.status, 200);
-  assert.deepEqual((await answer.json()).retainedDataApps, ['notes']);
-  assert.deepEqual(retaining.calls, ['check', 'retain', 'delete']);
-
-  const refused = peopleRoute({ deleteUser: async () => {
-    throw Object.assign(new Error('Transfer application administration and explicitly retain/quarantine or dispose of private data before deleting this user'), { name: 'IdentityDispositionError' });
-  } });
-  const refusal = await refused.remove();
-  assert.equal(refusal.status, 409);
-  assert.equal((await refusal.json()).code, 'disposition_required');
-
-  const installer = peopleRoute({ retain: async () => {
-    throw Object.assign(new Error('This user administers or installed photos.'), { name: 'IdentityDispositionError' });
-  } });
-  const blocked = await installer.remove('?retainData=true');
-  assert.equal(blocked.status, 409);
-  assert.match((await blocked.json()).error, /administers or installed photos/);
-  assert.deepEqual(installer.calls, ['check', 'retain'], 'not deleted');
-
-  const busy = peopleRoute({ retain: async () => { throw Object.assign(new Error('busy'), { name: 'AppLifecycleBusyError' }); } });
-  const waiting = await busy.remove('?retainData=true');
-  assert.equal(waiting.status, 409);
-  assert.equal((await waiting.json()).code, 'operation_in_progress');
-  assert.deepEqual(busy.calls, ['check', 'retain'], 'not deleted');
-
-  const noAdmin = peopleRoute({ admin: null });
-  assert.equal((await noAdmin.remove('?retainData=true')).status, 403);
-  assert.deepEqual(noAdmin.calls, []);
+  const passed = management({ resources });
+  const order: string[] = [];
+  await passed.mod.retainUserPrivateData(USER, ADMIN, async () => { order.push('then'); }, async () => { order.push(`check ${passed.quarantined.length}`); });
+  assert.deepEqual(order, ['check 0', 'then']);
 });
+
+// DELETE /api/people/<id>?retainData=true now removes the person, restorable for 7 days: tests/person-removal.spec.ts.

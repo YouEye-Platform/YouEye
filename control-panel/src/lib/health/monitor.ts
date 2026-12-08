@@ -452,6 +452,21 @@ async function checkContainerWatchdog(): Promise<void> {
   }
 }
 
+/**
+ * One watchdog pass now: the start-up reconciliation's end, so an app container that stopped during the boot (it
+ * started before its database) is handed to its reconcile queue at once, not at the first health check 60-90 s
+ * later. Skipped while a health check runs (it runs the watchdog itself).
+ */
+export async function runWatchdogPassNow(): Promise<void> {
+  if (isChecking) return;
+  isChecking = true;
+  try {
+    await checkContainerWatchdog();
+  } finally {
+    isChecking = false;
+  }
+}
+
 // ─── Disk Space Monitoring ────────────────────────────────────
 
 async function checkDiskSpace(): Promise<void> {

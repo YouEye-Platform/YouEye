@@ -194,6 +194,46 @@ test('the official Market reads its lane, main by default: a lane change starts 
   await assert.rejects(setOfficialMarketLane('test/example'), /main or dev/);
 }));
 
+// An install right after `youeye market official-lane …` read "The market has not been read yet": the schedule and
+// the running read were the official Market's whatever its lane, so the new lane waited out the old lane's interval.
+test('a lane switch: the next reader gets the new lane at once, though the old lane was read seconds ago', withStore(async () => {
+  const dev = buildFixtureMarket(one({ sequence: 1795009999, commit: 'dev' }));
+  const main = buildFixtureMarket(one({ sequence: 1795000001, commit: 'main' }));
+  const hosts = fakeMarketHosts({ [OFFICIAL_MARKET_ADDRESSES.dev]: dev.files, [OFFICIAL_MARKET_ADDRESSES.main]: main.files });
+  assert.equal((await currentMarket(official, { deps: hosts.deps })).pointer.commit, 'main');
+  await setOfficialMarketLane('dev');
+  // The configured source, and one read before the switch (its lane is the old one): both get the new lane.
+  const configured = (await getConfiguredMarketSources()).find((source) => source.kind === 'official')!;
+  assert.equal((await currentMarket(configured, { deps: hosts.deps })).pointer.commit, 'dev');
+  assert.equal((await currentMarket(official, { deps: hosts.deps })).address, OFFICIAL_MARKET_ADDRESSES.dev);
+  // And back: main was read under a minute ago, and is read again at once.
+  await setOfficialMarketLane('main');
+  assert.equal((await currentMarket(official, { deps: hosts.deps })).pointer.commit, 'main');
+  assert.equal(hosts.requests.filter((request) => request.path === MARKET_POINTER_FILE).length, 3);
+}));
+
+test('a lane switch while the old lane is being read: the new lane is read at once, and the old read commits nothing', withStore(async () => {
+  const dev = buildFixtureMarket(one({ sequence: 1795009999, commit: 'dev' }));
+  const main = buildFixtureMarket(one({ sequence: 1795000001, commit: 'main' }));
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const mainPointer = `${OFFICIAL_MARKET_ADDRESSES.main}${MARKET_POINTER_FILE}`;
+  const hosts = fakeMarketHosts({ [OFFICIAL_MARKET_ADDRESSES.dev]: dev.files, [OFFICIAL_MARKET_ADDRESSES.main]: main.files },
+    { before: (url) => (url === mainPointer ? held : undefined) });
+  const oldRead = currentMarket(official, { deps: hosts.deps });
+  oldRead.catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await setOfficialMarketLane('dev');
+  // The reader after the switch does not join the main read still running.
+  assert.equal((await currentMarket(official, { deps: hosts.deps })).pointer.commit, 'dev');
+  release();
+  // The main read ends after the switch: its reader is told so, and the store keeps the dev lane.
+  await assert.rejects(oldRead, MarketRefreshError);
+  assert.equal((await readAcceptedMarket(official))?.pointer.commit, 'dev');
+  assert.equal((await currentMarket(official, { deps: hosts.deps })).pointer.commit, 'dev');
+  assert.equal((await readMarketRefreshStatus('official')).error, undefined, 'the old lane\'s outcome is not the source\'s');
+}));
+
 test('the official lane: the setting, else main; a lane this reader does not know reads as main', withStore(async (directory) => {
   assert.deepEqual(officialMarketAddress(), { address: 'https://market.youeye.me/', lane: 'main', from: 'default' });
   assert.deepEqual(officialMarketAddress({ lane: 'dev' }), { address: 'https://market.youeye.me/dev/', lane: 'dev', from: 'setting' });

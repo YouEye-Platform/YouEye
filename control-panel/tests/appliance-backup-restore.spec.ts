@@ -121,7 +121,7 @@ test('restore applies encrypted core and app volume maps before completion', () 
   assert.match(app, /containerName !== container/);
   assert.match(postgres, /DROP DATABASE IF EXISTS \$\{quotedIdentifier\(database, .Database name.\)\} WITH \(FORCE\)/);
   assert.match(app, /postInstallOwnDatabaseRestore/);
-  assert.match(app, /waitForOperation\(response\.operation, 60\)/);
+  assert.match(app, /await startContainer\(container, \{ reason: 'app restore start' \}\)/);
   assert.match(app, /startContainerAfterRestore/);
   assert.match(app, /if \(existsSync\(ownDumpPath\)\)/);
   assert.match(app, /Shared databases and volumes were restored before install/);

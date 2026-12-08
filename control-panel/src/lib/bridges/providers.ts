@@ -20,6 +20,8 @@ export interface ProviderChoice {
   providers: Array<{ appId: string; name: string }>;
   /** The providers the app has a connection to (active or not). */
   connected: string[];
+  /** The want takes every provider (`many: true`): each is its own connection, never switched for another. */
+  many?: true;
 }
 
 /** The display name of an installed app, its id when its frozen manifest cannot be read. */
@@ -27,11 +29,14 @@ function displayName(appId: string): Promise<string> {
   return readInstalledAppManifest(appId).then((m) => m.metadata?.name || appId, () => appId);
 }
 
-/** A consumer's wants by type, one per type (a want naming an app is not switched: it has one provider). */
+/**
+ * A consumer's network wants by type, one per type (a want naming an app is not switched: it has one provider; a
+ * link is no network connection).
+ */
 function wantsByType(wants: WantSpec[]): Array<WantSpec & { type: string }> {
   const seen = new Set<string>();
   return wants.filter((w): w is WantSpec & { type: string } => {
-    if (w.appId || !w.type || seen.has(w.type)) return false;
+    if (w.appId || !w.type || w.link || seen.has(w.type)) return false;
     seen.add(w.type);
     return true;
   });
@@ -64,6 +69,7 @@ export async function providerChoices(appId: string): Promise<ProviderChoice[]> 
       name: want.name,
       providers: await Promise.all(ids.map(async (id) => ({ appId: id, name: await displayName(id) }))),
       connected: ids.filter((id) => bridges.some((b) => b.to === id)),
+      ...(want.many ? { many: true as const } : {}),
     });
   }
   return choices;
@@ -104,6 +110,10 @@ export async function switchProvider(from: string, replaces: string, to: string)
   const filled = wants.filter((w) => wantResolvesToApp(w, replaces, replacesProvides));
   if (!filled.some((w) => !w.appId && w.type) || !filled.every((w) => wantResolvesToApp(w, to, toProvides))) {
     return { outcome: 'refused', status: 400, error: `${to} does not provide everything ${from} uses ${replaces} for.` };
+  }
+  // A want that takes every provider connects each on its own: nothing to switch.
+  if (filled.some((w) => w.many)) {
+    return { outcome: 'refused', status: 400, error: `${from} uses every app that provides this: connect ${to} as well instead.` };
   }
 
   const [fromName, toName, replacesName] = await Promise.all([displayName(from), displayName(to), displayName(replaces)]);

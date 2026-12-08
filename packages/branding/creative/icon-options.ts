@@ -1,4 +1,4 @@
-// The Icon studio's three rows (Picture, Shape, Colours) and its first ideas, built from MyTitle's own data:
+// The Icon studio's three rows (Picture, Shape, Colours) and its first ideas, built from Title Studio's own data:
 // icons.json, emojiChoices, symbolGroups, iconStyles, palettes and the curated server-name groups.
 import icons from "../lib/icons.json";
 import { palettes, type Design } from "../lib/design";

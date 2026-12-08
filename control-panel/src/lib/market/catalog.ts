@@ -32,6 +32,7 @@ import { gateOnlyReason } from './public-access';
 import { usbSlots } from './usb-devices';
 import { appNeedsGpu, appUsesGpu, gpuHeldByMemory, gpuUses } from './gpu';
 import { inputPrompt } from './app-format/inputs';
+import { signsOutWithAccount } from './signs-out';
 import type { AppManifest, Catalog, CatalogEntry, MarketApp, MarketBundle, MarketCategory, MarketCuration } from './types';
 import {
   getConfiguredMarketSources, getMarketSources, isOfficialMarketSource, marketSourceRefusal, officialMarketSource,
@@ -364,6 +365,7 @@ export function manifestToMarketApp(manifest: AppManifest, source?: MarketSource
     requiresYouEye: manifest.requires?.youeye,
     defaultSubdomain: manifest.metadata.defaultSubdomain,
     supportsSSO: !!manifest.sso,
+    signsOutWithAccount: signsOutWithAccount(manifest),
     website: manifest.metadata.website,
     developer: manifest.metadata.developer,
     license: manifest.metadata.license,
@@ -451,6 +453,7 @@ function blockedMarketApp(entry: MarketIndexEntry, source: MarketSource, blocked
     requiresYouEye: entry.requires?.youeye,
     defaultSubdomain: entry.id,
     supportsSSO: false,
+    signsOutWithAccount: false,
     developer: entry.developer,
     tagline: entry.tagline,
     tags: entry.tags ?? [],

@@ -237,18 +237,27 @@ quarantined, the app can be removed only keeping its data (a delete-data
 uninstall is refused with "Quarantined data requires a separate explicit
 disposition"). Since 0.6.15 `youeye user delete
 <user> --retain-data` (`DELETE /api/people/<id>?retainData=true`) retains the
-user's per-user data in every app at once, installed or retained, then deletes
-the user. Retained data cannot be handed back, so it first takes YouEye ID's
-lifecycle and every such app's, reads what the user holds again under them, and
-retains and deletes under them: a busy app answers 409 `operation_in_progress`
-with nothing retained. It refuses, with nothing changed, a user who administers an app or owns
+user's per-user data in every app at once, installed or retained, then removes
+the user (since 0.6.24 a removal that can be undone for 7 days, then final:
+[youeye-id.md](youeye-id.md#accounts)). Retained data is handed back only by
+restoring the removed person within those 7 days (`youeye user restore <user>`),
+never after, so it first takes YouEye ID's lifecycle and every such app's, reads
+what the user holds again under them, and retains and marks the removal under
+them: a busy app answers 409 `operation_in_progress` with nothing retained. It refuses, with nothing changed, a user who administers an app or owns
 an app's app-global/shared data (who installed it from the browser): transfer
 does not move that data, and retaining it would close the app for everyone, so
 that stays a per-app decision. A refused delete answers 409
 `disposition_required` with the reason (it was a 500).
 Quarantining a per-user namespace denies that principal's admission to this app
 in both CP and its UI projection, without disabling unrelated applications.
-Reusing a deleted user's name creates a separate UUID and namespace.
+A removed person's username and email stay held while their data is kept,
+also after the removal is final: Market apps match a YouEye ID sign-in by
+username or email, so a new person with either would get the old account and
+its data (409 `name_held`). Once that data is deleted the names are free, and
+reusing one creates a separate UUID and namespace.
+Reopening a retained policy (reinstall adopting the data) leaves a removed,
+not yet final person's quarantined per-user record quarantined, as it does a
+deleted person's, instead of refusing; Restore hands it back as `active`.
 
 Keep-data uninstall retains the installation identity, grants and declarations.
 Reopening requires the active application owner's explicit authenticated adoption

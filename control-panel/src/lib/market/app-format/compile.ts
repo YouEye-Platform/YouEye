@@ -5,12 +5,12 @@
 
 import { getContainerName } from '../engine-helpers';
 import type {
-  AppManifest, ConfigFileSpec, ContainerSpec, FrozenAppSource, HealthCheckSpec, InputSpec, PortSpec, SecretSpec, SetupFile,
+  AppManifest, ConfigFileSpec, ContainerSpec, FrozenAppSource, HealthCheckSpec, InputSpec, JobSpec, PortSpec, SecretSpec, SetupFile,
   SurfaceSpec, UsbDeviceSpec, GpuSpec, VolumeSpec,
 } from '../types';
 import { manifestDigest } from './digest';
 import { AppFormatError, parseAppSource, readAppSource, type AppSource, type ParseOptions, type ParsedApp } from './parse';
-import type { AppDocument } from './schema';
+import { DEFAULT_JOB_TIMEOUT_SECONDS, type AppDocument } from './schema';
 import { variableReferences } from './variables';
 import { quoteArgv } from './command';
 
@@ -31,6 +31,7 @@ function health(value: HealthDocument | undefined): HealthCheckSpec | undefined 
   const timeout = ((value.timeout as number | undefined) ?? DEFAULT_HEALTH_TIMEOUT_SECONDS) * 1000;
   if ('postgres' in value) return { type: 'postgres', user: String(value.postgres), timeout, ...common };
   if ('tcp' in value) return { type: 'tcp', port: Number(value.tcp), timeout, ...common };
+  if ('command' in value) return { type: 'command', command: [...(value.command as string[])], timeout, ...common };
   return { type: 'http', path: String(value.path), timeout, ...common };
 }
 
@@ -233,6 +234,7 @@ export function compileApp(parsed: ParsedApp): AppManifest {
     ...(app.usb ? { usb: usb(app.usb) } : {}),
     ...(app.ports ? { ports: ports(app.ports) } : {}),
     ...(app.gpu ? { gpu: gpu(app.gpu) } : {}),
+    ...(app.aliases ? { aliases: [...app.aliases] } : {}),
   };
   // Sidecars (database, cache, workers) come first, in their declared order, and
   // `main` last: the engine creates, starts and health-checks containers in this
@@ -252,7 +254,30 @@ export function compileApp(parsed: ParsedApp): AppManifest {
     ...(sidecar.usb ? { usb: usb(sidecar.usb) } : {}),
     ...(sidecar.ports ? { ports: ports(sidecar.ports) } : {}),
     ...(sidecar.gpu ? { gpu: gpu(sidecar.gpu) } : {}),
+    ...(sidecar.aliases ? { aliases: [...sidecar.aliases] } : {}),
   })), main];
+
+  // Jobs mount main's data volumes by path (`from: main`): only main's own data, never a cache or a shared folder.
+  const jobs = (app.jobs ?? []).map((job): JobSpec => {
+    const data = (job.data ?? []).map((item) => {
+      const mainPath = item.main_path ?? item.path;
+      const source = main.volumes.find((volume) => volume.container === mainPath);
+      const where = `jobs.${job.name}.data: ${item.path}`;
+      if (!source) throw new AppFormatError('youeye-app.yaml', [`${where}: main has no data volume at ${mainPath}`]);
+      if (source.type === 'cache') throw new AppFormatError('youeye-app.yaml', [`${where}: a kind: cache path is not a volume and cannot be shared`]);
+      if (source.storageGroup) throw new AppFormatError('youeye-app.yaml', [`${where}: ${mainPath} is a shared folder; only main's own data can be mounted from main`]);
+      return { path: item.path, mainPath };
+    });
+    return {
+      name: job.name,
+      image: job.image,
+      ...(job.command ? { command: [...job.command] } : {}),
+      environment: env(job.env),
+      data,
+      when: [...(job.when ?? ['install', 'update'])],
+      timeout: (job.timeout ?? DEFAULT_JOB_TIMEOUT_SECONDS) * 1000,
+    };
+  });
 
   const database = (() => {
     const value = app.database;
@@ -317,6 +342,11 @@ export function compileApp(parsed: ParsedApp): AppManifest {
     data_ownership: app.data_ownership ? { per_user: app.data_ownership.per_user } : undefined,
     env_mapping: { ...env(app.env), ...env(app.smtp?.env), ...env(app.ai?.env), ...env(app.sso?.env) },
     containers,
+    ...(jobs.length ? { jobs } : {}),
+    ...(app.routes?.length ? { routes: app.routes.map((route) => ({
+      name: route.name, container: route.container ?? 'main', port: route.port,
+      ...(route.description ? { description: route.description } : {}),
+    })) } : {}),
     secrets: secrets(parsed, database.mode !== 'none'),
     credentials: (app.credentials ?? []).map((credential) => ({
       label: credential.label,
@@ -341,6 +371,7 @@ export function compileApp(parsed: ParsedApp): AppManifest {
       description: item.description,
       port: item.port,
       scope: item.scope ?? 'user',
+      ...(item.page ? { page: { ...item.page } } : {}),
     })),
     wants: (app.connects ?? []).map((item) => ({
       appId: item.app,
@@ -351,6 +382,8 @@ export function compileApp(parsed: ParsedApp): AppManifest {
       proxy: item.proxy ? { paths: item.proxy.paths, methods: item.proxy.methods ?? ['GET'] } : undefined,
       scope: item.scope ?? 'user',
       setup: item.setup,
+      ...(item.link ? { link: true as const } : {}),
+      ...(item.many ? { many: true as const } : {}),
     })),
     apiKey: app.api_key ? { secret: app.api_key.secret } : undefined,
     ...(app.lan ? { lan: { reason: app.lan.reason, discovery: [...(app.lan.discovery ?? [])] } } : {}),

@@ -25,7 +25,14 @@ interface IdentityUser {
   last_login: string | null;
   type?: string;
   path?: string;
+  /** Set while a removal can still be undone. */
+  removedAt?: string | null;
+  restorableUntil?: string | null;
+  removalError?: string | null;
 }
+
+/** How long a removal can be undone (`PERSON_REMOVAL_GRACE_MS` on the server). */
+const REMOVAL_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 
 function userId(user: IdentityUser) {
   return String(user.pk ?? user.id ?? "");
@@ -52,19 +59,31 @@ export function UsersClient() {
   const translateInterface = useInterfaceTranslations("interface");
   const settingsServer = useInterfaceTranslations("settingsServer");
   const locale = useLocale();
-function lastSeen(iso: string | null): string {
-  if (!iso) return translateInterface("mfde96b0ea420");
-  const date = new Date(iso), seconds = secondsFromNow(date);
-  if (!Number.isFinite(seconds)) return translateInterface("mfde96b0ea420");
+/** A person's username and email, as a row's second line starts. */
+function whoLine(user: { username: string; email?: string }): string {
+  return user.email ? `${user.username}, ${user.email}` : user.username;
+}
+/** "tester, t@example.test, last seen yesterday": a short phrase in words, no joined metadata. */
+function presentLine(user: { username: string; email?: string; is_active: boolean; last_login: string | null }): string {
+  const who = whoLine(user);
+  if (!user.is_active) return settingsServer("people.presentDeactivated", {who});
+  const iso = user.last_login;
+  const date = iso ? new Date(iso) : null, seconds = date ? secondsFromNow(date) : NaN;
+  if (!date || !Number.isFinite(seconds)) return settingsServer("people.presentNever", {who});
   const unit = Math.abs(seconds) < 60 ? "second" : Math.abs(seconds) < 3600 ? "minute" : Math.abs(seconds) < 86400 ? "hour" : "day";
   const time = Math.abs(seconds) < 604800
     ? new Intl.RelativeTimeFormat(locale, {numeric: "auto"}).format(Math.round(seconds / {second:1,minute:60,hour:3600,day:86400}[unit]), unit)
     : new Intl.DateTimeFormat(locale, {dateStyle: "medium"}).format(date);
-  return translateInterface("m61e516c22c9a", {time});
+  return settingsServer("people.presentSeen", {who, time});
+}
+function dateTime(value: string | number | Date): string {
+  return new Intl.DateTimeFormat(locale, {dateStyle: "medium", timeStyle: "short"}).format(new Date(value));
 }
 
 
   const [users, setUsers] = useState<IdentityUser[]>([]);
+  // When the list was read: a removed person whose date has passed by then can no longer be restored.
+  const [listedAt, setListedAt] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -80,6 +99,8 @@ function lastSeen(iso: string | null): string {
   const [newRepeatPassword, setNewRepeatPassword] = useState("");
   const [newRole, setNewRole] = useState<"user" | "admin">("user");
   const [newActive, setNewActive] = useState(true);
+  // A removed person's username or email, held while their data is kept: shown under its field.
+  const [createHeld, setCreateHeld] = useState<{ field: "username" | "email"; message: string } | null>(null);
 
   // Manage
   const [manage, setManage] = useState<IdentityUser | null>(null);
@@ -92,7 +113,17 @@ function lastSeen(iso: string | null): string {
   const [mRepeatPassword, setMRepeatPassword] = useState("");
   const [mBusy, setMBusy] = useState(false);
   const [mError, setMError] = useState("");
+  const [mEmailHeld, setMEmailHeld] = useState("");
   const [deleteArmed, setDeleteArmed] = useState(false);
+  const [removeUntil, setRemoveUntil] = useState("");
+
+  // Removed people: Restore, Remove now
+  const [removedBusy, setRemovedBusy] = useState("");
+  const [removedError, setRemovedError] = useState<{ id: string; message: string } | null>(null);
+  const [removeNowArmed, setRemoveNowArmed] = useState("");
+  const [notice, setNotice] = useState("");
+  const present = users.filter((user) => !user.removedAt);
+  const removed = users.filter((user) => user.removedAt);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -101,6 +132,7 @@ function lastSeen(iso: string | null): string {
     if (res.ok) {
       const data = await res.json();
       setUsers(data.results || data.users || []);
+      setListedAt(Date.now());
     } else {
       setError((await res.json().catch(() => ({}))).error || translateInterface("m6a8bcb8d2639"));
     }
@@ -128,6 +160,13 @@ function lastSeen(iso: string | null): string {
     setNewRole("user");
     setNewActive(true);
     setCreateError("");
+    setCreateHeld(null);
+  }
+
+  /** The field and message of a 409 `name_held` answer (a removed person's username or email), else null. */
+  function heldName(body: { code?: unknown; field?: unknown; name?: unknown }): { field: "username" | "email"; message: string } | null {
+    if (body.code !== "name_held" || (body.field !== "username" && body.field !== "email")) return null;
+    return {field: body.field, message: settingsServer("people.nameHeld", {name: String(body.name ?? "")})};
   }
 
   async function createUser() {
@@ -136,6 +175,7 @@ function lastSeen(iso: string | null): string {
     const lastName = newLastName.trim();
     const email = newEmail.trim();
     setCreateError("");
+    setCreateHeld(null);
     if (!firstName || !username || !email || !newPassword || !newRepeatPassword) {
       setCreateError(translateInterface("mcc5ab5d937ad"));
       return;
@@ -157,7 +197,15 @@ function lastSeen(iso: string | null): string {
 		headers,
         body: JSON.stringify({ username, firstName, lastName, email, password: newPassword, repeatPassword: newRepeatPassword, is_active: newActive, isAdmin: newRole === "admin" }),
       });
-      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || translateInterface("m384bef0cb927"));
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        const held = heldName(body);
+        if (held) {
+          setCreateHeld(held);
+          return;
+        }
+        throw new Error(body.error || translateInterface("m384bef0cb927"));
+      }
       setCreateOpen(false);
       resetCreateForm();
       await load();
@@ -178,6 +226,7 @@ function lastSeen(iso: string | null): string {
     setMPassword("");
     setMRepeatPassword("");
     setMError("");
+    setMEmailHeld("");
     setDeleteArmed(false);
   }
 
@@ -185,6 +234,7 @@ function lastSeen(iso: string | null): string {
     if (!manage) return;
     setMBusy(true);
     setMError("");
+    setMEmailHeld("");
 	if (mPassword) {
 	  if (mPassword !== mRepeatPassword) {
 		setMError(translateInterface("mb6eb82cd3300"));
@@ -205,7 +255,15 @@ function lastSeen(iso: string | null): string {
 		headers,
         body: JSON.stringify({ firstName: mFirstName.trim(), lastName: mLastName.trim(), email: mEmail.trim(), is_active: mActive, is_superuser: mAdmin }),
       });
-      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || translateInterface("m53ad6f999b1f"));
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        const held = heldName(body);
+        if (held?.field === "email") {
+          setMEmailHeld(held.message);
+          return;
+        }
+        throw new Error(body.error || translateInterface("m53ad6f999b1f"));
+      }
       if (mPassword) {
         const pr = await fetch(`/api/apps/identity/users/${userId(manage)}/password`, {
           method: "POST",
@@ -229,14 +287,61 @@ function lastSeen(iso: string | null): string {
     setMError("");
     try {
 	  const headers = await mutationHeaders();
-	  const res = await fetch(`/api/apps/identity/users/${userId(manage)}`, { method: "DELETE", headers });
+	  // Always keeping what apps hold for them: Restore hands it back, and without it nearly every removal is refused.
+	  const res = await fetch(`/api/people/${userId(manage)}?retainData=true`, { method: "DELETE", headers });
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || translateInterface("m7a91db72b733"));
       setManage(null);
+      setNotice("");
       await load();
     } catch (err) {
       setMError(err instanceof Error ? err.message : translateInterface("m7a91db72b733"));
     } finally {
       setMBusy(false);
+    }
+  }
+
+  function armRemove() {
+    setRemoveUntil(dateTime(Date.now() + REMOVAL_GRACE_MS));
+    setDeleteArmed(true);
+  }
+
+  async function restoreRemoved(user: IdentityUser) {
+    const id = userId(user), name = user.name || user.username;
+    setRemovedBusy(id);
+    setRemovedError(null);
+    setNotice("");
+    try {
+      const headers = await mutationHeaders();
+      const res = await fetch(`/api/people/${id}/restore`, { method: "POST", headers });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error || settingsServer("people.restoreFailed"));
+      const lost: string[] = Array.isArray(body.lostApps) ? body.lostApps : [];
+      setNotice(lost.length
+        ? settingsServer("people.restoredLost", {name, apps: new Intl.ListFormat(locale, {type: "conjunction"}).format(lost)})
+        : settingsServer("people.restored", {name}));
+      await load();
+    } catch (err) {
+      setRemovedError({id, message: err instanceof Error ? err.message : settingsServer("people.restoreFailed")});
+    } finally {
+      setRemovedBusy("");
+    }
+  }
+
+  async function removeNow(user: IdentityUser) {
+    const id = userId(user);
+    setRemovedBusy(id);
+    setRemovedError(null);
+    setNotice("");
+    try {
+      const headers = await mutationHeaders();
+      const res = await fetch(`/api/people/${id}?now=true`, { method: "DELETE", headers });
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || settingsServer("people.removeNowFailed"));
+      setRemoveNowArmed("");
+      await load();
+    } catch (err) {
+      setRemovedError({id, message: err instanceof Error ? err.message : settingsServer("people.removeNowFailed")});
+    } finally {
+      setRemovedBusy("");
     }
   }
 
@@ -247,7 +352,7 @@ function lastSeen(iso: string | null): string {
       {/* People list */}
       <section aria-labelledby="people-list-heading">
         <div className="mb-3 flex min-w-0 items-center justify-between gap-3">
-          <h2 id="people-list-heading" className="min-w-0 text-[15px] font-semibold tabular-nums">{loading ? translateInterface("m7db20897053b") : translateInterface("peopleCount", {count: users.length})}</h2>
+          <h2 id="people-list-heading" className="min-w-0 text-[15px] font-semibold tabular-nums">{loading ? translateInterface("m7db20897053b") : translateInterface("peopleCount", {count: present.length})}</h2>
           <Button className="shrink-0" onClick={() => setCreateOpen(true)}>
             <Plus className="size-4" />{translateInterface("m66848b5361f4")}</Button>
         </div>
@@ -261,11 +366,11 @@ function lastSeen(iso: string | null): string {
             <span className="min-w-0">{error}</span>
             <Button variant="outline" size="sm" onClick={load}>{settingsServer("people.tryAgain")}</Button>
           </div>
-        ) : users.length === 0 ? (
+        ) : present.length === 0 ? (
           <div className="rounded-[.875rem] border border-dashed px-4 py-8 text-center text-sm text-muted-foreground">{translateInterface("md7647966904f")}</div>
         ) : (
           <ul className="settings-group">
-            {users.map((user) => (
+            {present.map((user) => (
               <li key={userId(user) || user.username} className="flex min-h-[3.75rem] min-w-0 items-center gap-3.5 px-4 py-2.5">
                 <span
                   aria-hidden="true"
@@ -281,11 +386,7 @@ function lastSeen(iso: string | null): string {
                         {translateInterface("mc1c224b03cd9")}</span>
                     )}
                   </p>
-                  <p className="truncate text-[13px] text-muted-foreground">
-                    {user.username}
-                    {user.email ? ` · ${user.email}` : ""}
-                    {user.is_active ? ` · ${lastSeen(user.last_login)}` : translateInterface("m78a523a3e0ab")}
-                  </p>
+                  <p className="truncate text-[13px] text-muted-foreground">{presentLine(user)}</p>
                 </div>
                 <Button variant="ghost" size="sm" className="shrink-0" onClick={() => openManage(user)} aria-label={settingsServer("people.manageNamed", {name: user.name || user.username})}>
                   {translateInterface("m5a23444828db")}</Button>
@@ -293,7 +394,67 @@ function lastSeen(iso: string | null): string {
             ))}
           </ul>
         )}
+        {notice && <p role="status" className="mt-3 text-sm text-muted-foreground">{notice}</p>}
       </section>
+
+      {/* Removed people, restorable until their removal is final */}
+      {!loading && !error && removed.length > 0 && (
+        <section aria-labelledby="people-removed-heading">
+          <h2 id="people-removed-heading" className="mb-3 text-[15px] font-semibold">{settingsServer("people.removedHeading")}</h2>
+          <ul className="settings-group">
+            {removed.map((user) => {
+              const id = userId(user), name = user.name || user.username, busy = removedBusy === id;
+              // Past the date the final step only waits (the minute pass, or a refusal shown below): Restore is over.
+              const restorable = Boolean(user.restorableUntil) && Date.parse(user.restorableUntil!) > listedAt;
+              const armed = removeNowArmed === id;
+              return (
+                <li key={id || user.username} className="min-w-0 space-y-2 px-4 py-2.5">
+                  <div className="flex min-h-[2.75rem] min-w-0 flex-wrap items-center gap-x-3.5 gap-y-2">
+                    <span aria-hidden="true" className="flex size-9 shrink-0 items-center justify-center rounded-full bg-muted text-[13px] font-semibold text-muted-foreground">
+                      {initialsOf(user)}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-[15px] font-medium">{name}</p>
+                      <p className="truncate text-[13px] text-muted-foreground">
+                        {restorable
+                          ? settingsServer("people.removedUntil", {who: user.username, date: dateTime(user.restorableUntil!)})
+                          : settingsServer("people.removedDue", {who: user.username})}
+                      </p>
+                    </div>
+                    {/* Remove now asks in the row itself: the question replaces the row's actions. */}
+                    <div className="flex shrink-0 gap-2">
+                      {armed ? (
+                        <>
+                          <Button variant="ghost" size="sm" onClick={() => setRemoveNowArmed("")} disabled={busy}>
+                            {translateInterface("m19766ed6ccb2")}</Button>
+                          <Button variant="destructive" size="sm" onClick={() => removeNow(user)} disabled={busy}>
+                            {busy && <Loader2 className="size-4 animate-spin" />}
+                            {settingsServer("people.removeNow")}</Button>
+                        </>
+                      ) : (
+                        <>
+                          <Button variant="ghost" size="sm" className="text-destructive hover:text-destructive" onClick={() => { setRemoveNowArmed(id); setRemovedError(null); }} disabled={Boolean(removedBusy)}>
+                            {settingsServer("people.removeNow")}</Button>
+                          {restorable && (
+                            <Button variant="outline" size="sm" onClick={() => restoreRemoved(user)} disabled={Boolean(removedBusy)} aria-label={settingsServer("people.restoreNamed", {name})}>
+                              {busy && <Loader2 className="size-4 animate-spin" />}
+                              {settingsServer("people.restore")}</Button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  {armed && <p className="text-sm">{settingsServer("people.removeNowConfirm", {name})}</p>}
+                  {user.removalError && (
+                    <p className="text-[13px] text-destructive">{settingsServer("people.removalWaiting", {reason: user.removalError})}</p>
+                  )}
+                  {removedError?.id === id && <p role="alert" className="text-sm text-destructive">{removedError.message}</p>}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
 
       {/* Add person modal */}
       {createOpen && (
@@ -319,11 +480,13 @@ function lastSeen(iso: string | null): string {
               </div>
               <div className="space-y-2 sm:col-span-2">
                 <Label htmlFor="new-username">{translateInterface("me3b89e9d33f8")}</Label>
-                <Input id="new-username" value={newUsername} onChange={(e) => setNewUsername(e.target.value)} disabled={creating} autoComplete="username" />
+                <Input id="new-username" value={newUsername} onChange={(e) => { setNewUsername(e.target.value); setCreateHeld(null); }} disabled={creating} autoComplete="username" aria-invalid={createHeld?.field === "username"} aria-describedby={createHeld?.field === "username" ? "new-username-held" : undefined} />
+                {createHeld?.field === "username" && <p id="new-username-held" role="alert" className="text-[13px] text-destructive">{createHeld.message}</p>}
               </div>
               <div className="space-y-2 sm:col-span-2">
                 <Label htmlFor="new-email">{translateInterface("m969ccbd3cf63")}</Label>
-                <Input id="new-email" type="email" value={newEmail} onChange={(e) => setNewEmail(e.target.value)} disabled={creating} />
+                <Input id="new-email" type="email" value={newEmail} onChange={(e) => { setNewEmail(e.target.value); setCreateHeld(null); }} disabled={creating} aria-invalid={createHeld?.field === "email"} aria-describedby={createHeld?.field === "email" ? "new-email-held" : undefined} />
+                {createHeld?.field === "email" && <p id="new-email-held" role="alert" className="text-[13px] text-destructive">{createHeld.message}</p>}
               </div>
               <div className="space-y-2">
                 <Label htmlFor="new-password">{translateInterface("me7cf3ef4f17c")}</Label>
@@ -390,7 +553,8 @@ function lastSeen(iso: string | null): string {
               </div>
               <div className="space-y-2 sm:col-span-2">
                 <Label htmlFor="m-email">{translateInterface("m969ccbd3cf63")}</Label>
-                <Input id="m-email" type="email" value={mEmail} onChange={(e) => setMEmail(e.target.value)} disabled={mBusy} />
+                <Input id="m-email" type="email" value={mEmail} onChange={(e) => { setMEmail(e.target.value); setMEmailHeld(""); }} disabled={mBusy} aria-invalid={Boolean(mEmailHeld)} aria-describedby={mEmailHeld ? "m-email-held" : undefined} />
+                {mEmailHeld && <p id="m-email-held" role="alert" className="text-[13px] text-destructive">{mEmailHeld}</p>}
               </div>
             </div>
             <div className="space-y-2">
@@ -432,18 +596,23 @@ function lastSeen(iso: string | null): string {
               <Input id="m-repeat-password" type="password" value={mRepeatPassword} minLength={IDENTITY_PASSWORD_MIN_LENGTH} maxLength={IDENTITY_PASSWORD_MAX_LENGTH} onChange={(e) => setMRepeatPassword(e.target.value)} disabled={mBusy} placeholder={translateInterface("m25a1ae17f01b")} />
             </div>
             </div>
-            {mError && <p className="text-sm text-destructive">{mError}</p>}
-            <div className="flex items-center justify-between gap-2 border-t pt-4">
-              {deleteArmed ? (
-                <div className="flex items-center gap-2">
-                  <span className="text-sm text-muted-foreground">{translateInterface("maf102679b073")}</span>
-                  <Button variant="destructive" size="sm" onClick={removeManaged} disabled={mBusy}>
-                    {translateInterface("meebdd24a77d9")}</Button>
+            {deleteArmed && (
+              <div className="space-y-2 rounded-md border border-destructive/30 bg-destructive/5 p-3">
+                <p className="text-sm font-medium">{translateInterface("maf102679b073")}</p>
+                <p className="text-sm">{settingsServer("people.removeConfirm", {name: manage.name || manage.username, date: removeUntil})}</p>
+                <div className="flex justify-end gap-2">
                   <Button variant="ghost" size="sm" onClick={() => setDeleteArmed(false)} disabled={mBusy}>
                     {translateInterface("m19766ed6ccb2")}</Button>
+                  <Button variant="destructive" size="sm" onClick={removeManaged} disabled={mBusy}>
+                    {mBusy && <Loader2 className="size-4 animate-spin" />}
+                    {settingsServer("people.remove")}</Button>
                 </div>
-              ) : (
-                <Button variant="ghost" size="sm" className="text-destructive hover:text-destructive" onClick={() => setDeleteArmed(true)} disabled={mBusy}>
+              </div>
+            )}
+            {mError && <p role="alert" className="text-sm text-destructive">{mError}</p>}
+            <div className="flex items-center justify-between gap-2 border-t pt-4">
+              {deleteArmed ? <span /> : (
+                <Button variant="ghost" size="sm" className="text-destructive hover:text-destructive" onClick={armRemove} disabled={mBusy}>
                   {translateInterface("md2f352eb9691")}</Button>
               )}
               <div className="flex gap-2">

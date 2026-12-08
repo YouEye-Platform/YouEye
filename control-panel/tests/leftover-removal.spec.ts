@@ -11,6 +11,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { nextRemovalStage, removalModeOf, removalStage } from '../src/lib/incus/app-network';
+import * as appRoutes from '../src/lib/market/app-routes';
 
 const root = process.env.CONTROL_PANEL_ROOT || path.join(import.meta.dirname, '..');
 const OLD = '20000000-0000-4000-8000-000000000001';
@@ -22,6 +23,8 @@ function load(file: string, mocks: Record<string, unknown>) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
   }).outputText, { exports, module: { exports }, console, URL, setTimeout, require: (name: string) => {
     if (name in mocks) return mocks[name];
+    // The app's web addresses are the real module's.
+    if (name === './app-routes') return appRoutes;
     return new Proxy({}, { get: (_t, property) => property === '__esModule' ? true
       : () => { throw new Error(`Unexpected effect: ${name}.${String(property)}`); } });
   } });
@@ -465,6 +468,30 @@ async function scanCleanupWithKeep(keepAfter: 'never' | 'start' | 'instances' | 
   const result = JSON.parse(JSON.stringify(await r.cleanupAppByScan('sonarr', { keepData: false })));
   return { calls, result };
 }
+
+test('a clean removal or cleanup clears the install block (the 423); one that keeps something does not', async () => {
+  // The forced cleanup (the scan cleanup with --force) and the network pass's cleanup end here, and a removal that
+  // left anything returns before it.
+  const source = readFileSync(path.join(root, 'src/lib/market/reconciler.ts'), 'utf8');
+  const scan = source.slice(source.indexOf('async function cleanupAppByScanUnderLifecycle('), source.indexOf('export async function clearInstallBlock('));
+  assert.match(scan, /if \(unresolved\.length === 0\) await clearInstallBlock\(appId\);\n\n  return \{ repaired, unresolved \};\n\}\n[\s\S]*$/);
+  // The uninstall with an install record, once it succeeded (a restore's own removal keeps its gate).
+  const uninstaller = readFileSync(path.join(root, 'src/lib/market/uninstaller.ts'), 'utf8');
+  assert.match(uninstaller, /if \(result\.success && !options\.preserveAdmission\) await clearInstallBlock\(appId\);/);
+
+  const calls: string[] = [];
+  const r = load('lib/market/reconciler.ts', {
+    '@/lib/health/issues': { resolveIssue: async (id: string) => {
+      calls.push(`resolved:${id}`);
+      if (id.startsWith('market.install.rollback.')) throw new Error('issues store busy');
+    } },
+    './install-tracker': { describeErrorChainForLog: (error: unknown) => String(error),
+      finishInterruptedInstallCleanup: (appId: string) => { calls.push(`install-record:${appId}`); return true; } },
+  });
+  await r.clearInstallBlock('jellyfin');
+  // A failing resolve is logged and the rest still goes.
+  assert.deepEqual(calls, ['resolved:market.install.rollback.jellyfin', 'resolved:market.app-network.jellyfin', 'install-record:jellyfin']);
+});
 
 test('a keep asked before the instance step: the scan cleanup deletes no instance either', async () => {
   const { calls, result } = await scanCleanupWithKeep('start');

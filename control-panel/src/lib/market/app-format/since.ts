@@ -30,6 +30,11 @@ export interface FieldSince {
   field: string;
   /** The first YouEye version that reads the field (X.Y.Z). */
   since: string;
+  /**
+   * A value row: only this value of a field older boxes read (`page` of `provides[].type`). A trailing `*` matches
+   * by prefix (`connect-type:*`).
+   */
+  value?: string;
 }
 
 export const FIELDS_SINCE: readonly FieldSince[] = [
@@ -64,6 +69,23 @@ export const FIELDS_SINCE: readonly FieldSince[] = [
   { document: 'app', field: 'database.engine_upgrade', since: '0.6.22' },
   // Updates that need a person: automatic app updates hold them.
   { document: 'app', field: 'manual_update', since: '0.6.22' },
+  // Compose features: more short names, command health checks, jobs before main starts, more web addresses. Short names
+  // themselves (a sidecar's name) need no field: an app that relies on them says requires.youeye (no row can see a
+  // name in env). The `routes` row covers `${route.<name>.*}`, which needs a declared route.
+  { document: 'app', field: 'aliases', since: '0.6.24' },
+  { document: 'app', field: 'sidecars[].aliases', since: '0.6.24' },
+  { document: 'app', field: 'health.command', since: '0.6.24' },
+  { document: 'app', field: 'sidecars[].health.command', since: '0.6.24' },
+  { document: 'app', field: 'jobs', since: '0.6.24' },
+  // `${route.<name>.*}` needs `routes:` (variables.ts), so this row covers the variables too.
+  { document: 'app', field: 'routes', since: '0.6.24' },
+  // Connections by type with their own file (one run per provider), links (no network path) and pages of one app
+  // shown inside another. A connect file for a type entry is a value row of setup `for`.
+  { document: 'app', field: 'connects[].link', since: '0.6.24' },
+  { document: 'app', field: 'connects[].many', since: '0.6.24' },
+  { document: 'app', field: 'provides[].page', since: '0.6.24' },
+  { document: 'app', field: 'provides[].type', value: 'page', since: '0.6.24' },
+  { document: 'setup', field: 'for', value: 'connect-type:*', since: '0.6.24' },
 ];
 
 /**
@@ -77,6 +99,11 @@ export const VARIABLES_SINCE: readonly { variable: string; since: string }[] = [
   { variable: 'gpu.vendor', since: '0.6.22' },
   { variable: 'gpu.render', since: '0.6.22' },
   { variable: 'gpu.on', since: '0.6.22' },
+  { variable: 'peer.name', since: '0.6.24' },
+  { variable: 'peer.public_url', since: '0.6.24' },
+  { variable: 'peer.page.title', since: '0.6.24' },
+  { variable: 'peer.page.icon', since: '0.6.24' },
+  { variable: 'peer.page.audience', since: '0.6.24' },
 ];
 
 export interface FieldUse extends FieldSince {
@@ -84,10 +111,19 @@ export interface FieldUse extends FieldSince {
   file: string;
 }
 
-/** True when `field` (see FieldSince.field) is present anywhere in the raw document `value`. */
-export function hasField(value: unknown, field: string): boolean {
+/** Whether a field's value is `expected` (a trailing `*` matches by prefix). */
+function valueMatches(node: unknown, expected: string): boolean {
+  if (typeof node !== 'string') return false;
+  return expected.endsWith('*') ? node.startsWith(expected.slice(0, -1)) : node === expected;
+}
+
+/**
+ * True when `field` (see FieldSince.field) is present anywhere in the raw document `value`; with `expected`, only
+ * where it holds that value (a trailing `*` matches by prefix).
+ */
+export function hasField(value: unknown, field: string, expected?: string): boolean {
   const walk = (node: unknown, parts: string[]): boolean => {
-    if (parts.length === 0) return true;
+    if (parts.length === 0) return expected === undefined || valueMatches(node, expected);
     if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
     const [head, ...rest] = parts;
     const list = head.endsWith('[]');
@@ -106,9 +142,9 @@ export function newerFieldsUsed(app: Pick<ParsedApp, 'raw' | 'setups'>): FieldUs
   const uses: FieldUse[] = [];
   for (const row of FIELDS_SINCE) {
     if (row.document === 'app') {
-      if (hasField(app.raw, row.field)) uses.push({ ...row, file: 'youeye-app.yaml' });
+      if (hasField(app.raw, row.field, row.value)) uses.push({ ...row, file: 'youeye-app.yaml' });
     } else {
-      for (const setup of app.setups) if (hasField(setup.raw, row.field)) uses.push({ ...row, file: setup.name });
+      for (const setup of app.setups) if (hasField(setup.raw, row.field, row.value)) uses.push({ ...row, file: setup.name });
     }
   }
   const referenced = (raw: unknown) => new Set(variableReferences(JSON.stringify(raw) ?? ''));
@@ -155,7 +191,7 @@ export function requiresProblems(app: Pick<ParsedApp, 'app' | 'raw' | 'setups'>,
   for (const use of newerFieldsUsed(app)) {
     if (compareVersions(use.since, floor) <= 0) continue;
     if (declared && compareVersions(declared, use.since) >= 0) continue;
-    problems.push(`${use.file}: ${use.field} needs YouEye ${use.since}, but requires.youeye is `
+    problems.push(`${use.file}: ${use.field}${use.value ? `: ${use.value}` : ''} needs YouEye ${use.since}, but requires.youeye is `
       + `${declared ? `">=${declared}"` : 'missing'} (write requires: { youeye: ">=${use.since}" })`);
   }
   return problems;

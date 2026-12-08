@@ -46,6 +46,20 @@ func TestValidateAppInstallArgs(t *testing.T) {
 	}
 }
 
+// --home-network is for a URL install only, and the request says so only when it is given.
+func TestURLInstallRequestHomeNetwork(t *testing.T) {
+	if body := urlInstallRequest("https://example.com/youeye-app.yaml", false, false); body["homeNetworkAddress"] != nil {
+		t.Errorf("no --home-network must send no flag: %v", body)
+	}
+	if body := urlInstallRequest("https://192.168.1.20/youeye-app.yaml", true, true); body["homeNetworkAddress"] != true || body["allowSetup"] != true {
+		t.Errorf("--home-network --allow-setup: %v", body)
+	}
+	// The command passes --allow-setup || --home-network as the URL-only flags: with an app name they are refused.
+	if err := validateAppInstallArgs([]string{"notes"}, "", false, true, ""); err == nil || !strings.Contains(err.Error(), "--home-network") {
+		t.Errorf("--home-network without --url: %v", err)
+	}
+}
+
 // Without --source the Control Panel picks the official Market; --source names one.
 func TestInstallRequestSource(t *testing.T) {
 	cmd := &cobra.Command{}

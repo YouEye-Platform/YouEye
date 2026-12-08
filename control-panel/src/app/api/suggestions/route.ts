@@ -86,11 +86,14 @@ export async function POST(request: Request) {
         // Activation (when the target is installed) also runs the consumer's connect setup file (non-fatal). `state`
         // says whether it is wired now, or waits for an app to start or the target to be installed, or is
         // connected but its setup failed (`setup-failed` with `step` and `reason`).
-        const { bridge, waitingFor, setupFailed } = await connectApps(suggestion.fromAppId, targetAppId, 'settings');
+        const { bridge, waitingFor, setupFailed, restarted } = await connectApps(suggestion.fromAppId, targetAppId, 'settings');
         if (!connected) await removeSuggestion(suggestion.id);
         const state = waitingFor ? 'waiting-start' : !bridge.active ? 'waiting-install' : setupFailed ? 'setup-failed' : 'connected';
+        // `restarted`: the apps restarted to finish the connection (an image with no DHCP client takes its connection
+        // NIC at its start); `youeye app connect` and Settings say so.
         return NextResponse.json({
           ok: true, bridgeId: bridge.id, state,
+          ...(restarted ? { restarted } : {}),
           ...(state === 'waiting-start' || state === 'waiting-install' ? { waitingFor: waitingFor ?? targetAppId } : {}),
           ...(state === 'setup-failed' && setupFailed ? setupFailed : {}),
         });

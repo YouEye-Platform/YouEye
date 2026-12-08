@@ -14,6 +14,7 @@ export async function reconcileAdmissionLogouts() {
       // invalidate a newer authorization established after the access regrant.
       const token = await createLogoutToken(record.client_id, record.user_id, record.session_id, Number(record.issued_at));
       await enqueueLogoutDelivery({ sessionId: record.session_id, clientId: record.client_id, uri: record.uri, token,
+        userId: record.user_id, issuedAt: Number(record.issued_at),
         eventKey: `admission:${record.client_id}:${record.user_id}:${record.session_id}:${record.revision}` });
     }
     await rows(`UPDATE admission_logout_outbox SET queued = true

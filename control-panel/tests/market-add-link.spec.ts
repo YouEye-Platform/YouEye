@@ -110,6 +110,9 @@ function fixture(directory: string, homepage?: string): Fixture {
     '@/lib/market/home-network': homeNetwork,
     '@/lib/market/usb-devices': usbDevices,
     '../link-parameter': linkParameter,
+    '../market-preview-answer': load('src/app/api/market/add/market-preview-answer.ts', {
+      'next/server': next, '@/lib/market/market-store': world.store, '@/lib/market/source': world.sources,
+    }),
   });
   return {
     directory, directDirectory, state, route, hosts: world.hosts, app,
@@ -377,8 +380,9 @@ test('the preview route only reads: it exports POST alone (GET is 405), and addi
   // Called after the page has rendered (an effect), with the CSRF-carrying fetch.
   assert.match(page, /useEffect\(\(\) => \{[^]*?authenticatedFetch\(`\/api\/market\/add\/preview\?\$\{query\}`, \{ method: 'POST', cache: 'no-store' \}\)/);
   assert.doesNotMatch(page, /[^d]fetch\(`\/api\/market\/add\/preview/);
+  // An address typed on Market → Sources has its own preview (POST /api/market/source/preview, market-home-network.spec.ts).
   const sourcesPage = readFileSync(path.join(root, 'src/app/market/sources/page.tsx'), 'utf8');
-  assert.match(sourcesPage, /authenticatedFetch\(`\/api\/market\/add\/preview\?market=\$\{encodeURIComponent\(newUrl\.trim\(\)\)\}`, \{ method: 'POST', cache: 'no-store' \}\)/);
+  assert.match(sourcesPage, /authenticatedFetch\('\/api\/market\/source\/preview', \{\s*method: 'POST',\s*cache: 'no-store'/);
   // Adding: the existing guarded calls with the CSRF-carrying fetch, the owner's consent sent explicitly.
   assert.match(page, /authenticatedFetch\('\/api\/market\/source', \{\s*method: 'POST'/);
   assert.match(page, /acceptRisk: true/);

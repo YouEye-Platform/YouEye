@@ -243,6 +243,6 @@ export function renderSvg(
   }
   const dimensions = compact && view === "title" ? viewBox.split(" ").slice(2).map(Number) : [W, H];
   const label = accessibility?.label ?? `${d.name} ${iconOnly ? "icon" : "identity"}`;
-  const title = accessibility?.title ?? `${d.name} — MyTitle`;
+  const title = accessibility?.title ?? d.name;
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${dimensions[0]}" height="${dimensions[1]}" viewBox="${viewBox}" role="img" aria-label="${esc(label)}"><title>${esc(title)}</title>${defs}${background ? `<rect width="${W}" height="${H}" fill="${p.surface}"/>` : ""}${content}</svg>`;
 }

@@ -142,9 +142,12 @@ async function backupAppUnderLifecycle(
         : undefined;
 
       const containerNames = installMeta.containers.map((c) => c.containerName);
+      // The app's other web addresses (`routes:`) too: a record of what it had (restore writes them from the manifest).
+      const { routeHosts } = await import('@/lib/market/app-routes');
+      const hostnames = new Set([...(hostname ? [hostname] : []), ...routeHosts(installMeta)]);
 
       const appRoutes = allRoutes.filter(route => {
-        if (hostname && route.hostname === hostname) return true;
+        if (route.hostname && hostnames.has(route.hostname)) return true;
         // Also match by upstream container name
         return containerNames.some((c: string) => route.upstream === c);
       });

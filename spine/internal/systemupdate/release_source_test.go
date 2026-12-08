@@ -149,12 +149,62 @@ func TestSetReleaseSourceRefusals(t *testing.T) {
 	t.Run("only the channel needs no marker, read or pin", func(t *testing.T) {
 		f := newReleaseSourceFixture(t)
 		_ = os.Remove(f.change.FirstDeployMarker)
-		f.change.Repository, f.change.Read = sourceTestOld+".git", nil
-		if source, err := SetReleaseSource(context.Background(), f.change); err != nil || source.RepositoryChanged || source.Policy.Channel != "alpha" {
+		f.change.Repository, f.change.Read, f.change.Channel = sourceTestOld+".git", nil, "beta"
+		if source, err := SetReleaseSource(context.Background(), f.change); err != nil || source.RepositoryChanged || source.Policy.Channel != "beta" {
 			t.Fatal(source, err)
 		}
 		if _, err := os.Stat(DownloadBasesPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("a channel change pinned downloads")
+		}
+	})
+	t.Run("a channel the official repository does not publish", func(t *testing.T) {
+		for _, channel := range []string{"alpha", "dev"} {
+			// On the official repository, and moving back to it from another one.
+			for _, repository := range []string{"", sourceTestOld, "https://GitHub.com/youeye-platform/YouEye.git"} {
+				f := newReleaseSourceFixture(t)
+				f.change.Channel, f.change.Repository = channel, repository
+				f.change.Read = func(context.Context, string, string) (releasecache.ChannelIndex, error) {
+					t.Fatal("an unpublished channel was looked up")
+					return releasecache.ChannelIndex{}, nil
+				}
+				before, _ := os.ReadFile(f.change.PolicyPath)
+				if _, err := SetReleaseSource(context.Background(), f.change); !errors.Is(err, releasecache.ErrChannelNotPublished) {
+					t.Fatalf("%s %q: %v", channel, repository, err)
+				}
+				if after, _ := os.ReadFile(f.change.PolicyPath); string(after) != string(before) {
+					t.Fatalf("%s %q changed the policy", channel, repository)
+				}
+			}
+		}
+	})
+	t.Run("a box already set to one keeps it", func(t *testing.T) {
+		f := newReleaseSourceFixture(t)
+		policy, _ := LoadReleasePolicy(f.change.PolicyPath)
+		policy.Channel = "dev" // set before the check existed
+		if err := SaveReleasePolicy(f.change.PolicyPath, policy); err != nil {
+			t.Fatal(err)
+		}
+		f.change.Repository, f.change.Channel = "", "dev"
+		if source, err := SetReleaseSource(context.Background(), f.change); err != nil || source.Policy.Channel != "dev" || source.Policy.Repository != sourceTestOld {
+			t.Fatal(source, err)
+		}
+		// Moving to another unpublished channel is still refused; a published one is not.
+		f.change.Channel = "alpha"
+		if _, err := SetReleaseSource(context.Background(), f.change); !errors.Is(err, releasecache.ErrChannelNotPublished) {
+			t.Fatal(err)
+		}
+		f.change.Channel = "stable"
+		if source, err := SetReleaseSource(context.Background(), f.change); err != nil || source.Policy.Channel != "stable" {
+			t.Fatal(source, err)
+		}
+	})
+	t.Run("a repository URL offers every channel", func(t *testing.T) {
+		for _, channel := range []string{"alpha", "dev"} {
+			f := newReleaseSourceFixture(t)
+			f.change.Channel = channel
+			if source, err := SetReleaseSource(context.Background(), f.change); err != nil || source.Policy.Channel != channel || source.Policy.Repository != sourceTestNew {
+				t.Fatal(channel, source, err)
+			}
 		}
 	})
 }

@@ -171,6 +171,10 @@ export async function register() {
     // App starts that asked for their connections to be wired again, served without the reconcile round.
     const { startRewireWatch } = await import("@/lib/bridges/manager");
     startRewireWatch();
+    // Links (connects: link: true) brought up to date once per start: made, removed, or run when they wait.
+    void import("@/lib/bridges/link-manager")
+      .then(({ requestLinkReconcile }) => requestLinkReconcile())
+      .catch((error) => console.error("[instrumentation] links could not be checked:", error));
     const { startBackupScheduler } = await import("@/lib/backup/scheduler");
     startBackupScheduler();
     // App images no container uses any more: after app updates and removals, 15 minutes from now and daily.
@@ -196,6 +200,9 @@ export async function register() {
         }
         await reconcileInstalledAdmission();
         startAdmissionProjectionLoop();
+        // Removed people whose 7 days have passed: their removal becomes final (checked every minute).
+        const { startPersonRemovalLoop } = await import('@/lib/identity/removal');
+        startPersonRemovalLoop();
       })().catch(() => {
         console.error('[admission] Installation ownership or ingress reconciliation failed; admission remains pending');
         // A transient startup failure must not permanently disable lease refresh.

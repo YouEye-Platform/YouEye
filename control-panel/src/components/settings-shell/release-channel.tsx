@@ -6,9 +6,8 @@ import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { OFFICIAL_RELEASE_REPOSITORY, isSameRepository, repositoryAddress } from "@/lib/releases/release-source";
+import { OFFICIAL_RELEASE_REPOSITORY, RELEASE_CHANNELS, isOfficialRepository, isSameRepository, offeredChannels, repositoryAddress } from "@/lib/releases/release-source";
 
-const CHANNELS = ["dev", "alpha", "beta", "stable"] as const;
 type ReleaseChannel = { repository: string; channel: string; installed_version?: string; head_version?: string };
 
 /**
@@ -22,7 +21,7 @@ export function ReleaseChannelSetting() {
   const repositoryId = useId();
   // Switching is rare: the line shows the channel, "Change…" reveals the controls.
   const [open, setOpen] = useState(false);
-  const channelName = (channel: string) => (CHANNELS as readonly string[]).includes(channel) ? t(`channel.names.${channel}`) : channel;
+  const channelName = (channel: string) => (RELEASE_CHANNELS as readonly string[]).includes(channel) ? t(`channel.names.${channel}`) : channel;
   const [current, setCurrent] = useState<ReleaseChannel | null>(null);
   const [selected, setSelected] = useState("");
   const [repository, setRepository] = useState("");
@@ -42,6 +41,14 @@ export function ReleaseChannelSetting() {
   }, [translateInterface]);
 
   const address = repositoryAddress(repository);
+  // The official repository publishes Stable and Beta only; any other repository every channel.
+  const channels = current ? offeredChannels(repositoryAddress(repository) ?? current.repository, current) : [];
+
+  /** A new repository: a channel it does not publish moves to Stable. */
+  function chooseRepository(value: string) {
+    setRepository(value); setConfirming(false);
+    if (current && !offeredChannels(repositoryAddress(value) ?? current.repository, current).includes(selected)) setSelected("stable");
+  }
   const repositoryChanges = current !== null && !isSameRepository(repository, current.repository);
   const unchanged = current !== null && !repositoryChanges && selected === current.channel;
 
@@ -89,7 +96,7 @@ export function ReleaseChannelSetting() {
       <div className="flex flex-wrap items-center gap-2">
         <Select value={selected} onValueChange={(value) => { setSelected(value); setConfirming(false); }} disabled={busy}>
           <SelectTrigger className="h-9 w-40" aria-label={translateInterface("md89ba8a2a6fc")}><SelectValue /></SelectTrigger>
-          <SelectContent>{CHANNELS.map((channel) => <SelectItem key={channel} value={channel}>{channelName(channel)}</SelectItem>)}</SelectContent>
+          <SelectContent>{channels.map((channel) => <SelectItem key={channel} value={channel}>{channelName(channel)}</SelectItem>)}</SelectContent>
         </Select>
         {!repositoryChanges && <Button variant="outline" size="sm" disabled={busy || unchanged} onClick={() => void save()}>
           {busy && <Loader2 className="size-4 animate-spin" />} {translateInterface("m716970972267")}
@@ -98,11 +105,12 @@ export function ReleaseChannelSetting() {
       <div className="space-y-1.5">
         <label htmlFor={repositoryId} className="text-sm font-medium">{t("channel.repository")}</label>
         <Input id={repositoryId} className="font-mono text-xs" inputMode="url" autoComplete="off" spellCheck={false} disabled={busy}
-          value={repository} onChange={(event) => { setRepository(event.target.value); setConfirming(false); }} />
+          value={repository} onChange={(event) => chooseRepository(event.target.value)} />
         <p className="max-w-prose text-xs text-muted-foreground">{t("channel.repositoryHint")}</p>
+        {isOfficialRepository(repository) && <p className="max-w-prose text-xs text-muted-foreground">{t("channel.officialChannels")}</p>}
         {repositoryChanges && !address && <p className="text-xs text-destructive">{t("channel.invalidRepository")}</p>}
         {repositoryAddress(repository) !== OFFICIAL_RELEASE_REPOSITORY && <Button variant="link" size="sm" className="h-auto px-0" disabled={busy}
-          onClick={() => { setRepository(OFFICIAL_RELEASE_REPOSITORY); setConfirming(false); }}>{t("channel.useOfficial")}</Button>}
+          onClick={() => chooseRepository(OFFICIAL_RELEASE_REPOSITORY)}>{t("channel.useOfficial")}</Button>}
       </div>
       {repositoryChanges && address && !confirming && <Button variant="outline" size="sm" disabled={busy} onClick={() => setConfirming(true)}>{t("channel.switchSource")}</Button>}
       {repositoryChanges && address && confirming && <div className="space-y-2 rounded-md border p-3" role="alertdialog" aria-label={t("channel.switchSource")}>
