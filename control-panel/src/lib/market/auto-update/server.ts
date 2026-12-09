@@ -162,16 +162,24 @@ async function loadSyncParts(): Promise<void> {
 
 const TIMER = Symbol.for('youeye.app-auto-updates');
 
-/** Start the job: a tick every minute (it does nothing outside the window). */
+/**
+ * Start the job: a tick every minute (it does nothing outside the window). Each tick then lets apps that hold another
+ * time zone than the box's move to it (`timezone-move.ts`), once the night has no app update left. A tick that is
+ * still running when the next minute comes is not run twice.
+ */
 export function startAppAutoUpdates(): void {
   const holder = globalThis as typeof globalThis & { [TIMER]?: ReturnType<typeof setInterval> };
   if (holder[TIMER]) return;
   let waitingOn = '';
+  let busy = false;
   const run = async () => {
+    if (busy) return;
+    busy = true;
+    let outcome = 'failed';
     try {
       await loadSyncParts();
       const deps = serverDeps();
-      const outcome = await tick(deps);
+      outcome = await tick(deps);
       // Waiting for the System job or a backup is said once, not every minute of the window.
       const waiting = outcome === 'system-job' || outcome === 'backup';
       if (waiting ? outcome !== waitingOn : !['off', 'outside', 'nothing', 'running'].includes(outcome)) {
@@ -180,6 +188,17 @@ export function startAppAutoUpdates(): void {
       waitingOn = waiting ? outcome : '';
     } catch (error) {
       console.error('[auto-update] tick failed:', error);
+    }
+    try {
+      const zone = await import('../timezone-move');
+      await zone.loadTimezoneMoveParts();
+      // The night's System job and app updates go first.
+      const systemJobDoneSince = async (start: Date) => (await import('@/lib/updates/system-auto')).systemJobDoneSince(start);
+      await zone.timezoneMoveTick(zone.serverTimezoneMoveDeps(zone.nightWorkDoneAfter(outcome, systemJobDoneSince)));
+    } catch (error) {
+      console.error('[timezone] tick failed:', error);
+    } finally {
+      busy = false;
     }
   };
   holder[TIMER] = setInterval(() => { void run(); }, TICK_MS);
@@ -191,6 +210,8 @@ export interface AppAutoUpdateView {
   name: string;
   from: string;
   version: string | null;
+  /** A native app, numbered like YouEye: screens show its versions with displayRelease ("0.7"). */
+  releaseNumbering?: true;
   standing: AppAutoUpdateStanding;
   /** Held, skipped or failed: the code and what to tell the owner. */
   code?: string;
@@ -263,6 +284,7 @@ function view(app: InstalledApp, name: string, standing: AppAutoUpdateStanding, 
   return {
     appId: app.appId, name, from: app.installedVersion,
     version: app.updateAvailable ? (app.candidateVersion || app.catalogVersion || null) : null, standing,
+    ...(app.type === 'native' ? { releaseNumbering: true as const } : {}),
     ...(entry ? { code: entry.code, message: entry.message, at: entry.at } : {}),
   };
 }

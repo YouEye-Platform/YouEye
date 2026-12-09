@@ -104,3 +104,25 @@ test('two copies of the module share one set: an app is restarted once whichever
   for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(d.log.filter((line) => line.startsWith('restart')), ['restart nextcloud']);
 });
+
+test('a route restart restarts a running app once, says so in its history, and folds with a DNS repair under way', async () => {
+  const { scheduleAppDnsRepair, scheduleAppRouteRestart } = load();
+  const d = deps();
+  const by: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  d.deps.restart = async (appId: string, who?: string) => { d.log.push(`restart ${appId}`); by.push(String(who)); await gate; };
+  scheduleAppRouteRestart('changedetection', 'app-changedetection', 'mosquitto', d.deps);
+  scheduleAppRouteRestart('changedetection', 'app-changedetection', 'mosquitto', d.deps);
+  scheduleAppDnsRepair('changedetection', 'app-changedetection', 'mosquitto', d.deps);
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+  release();
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(d.log.filter((line) => line.startsWith('restart')), ['restart changedetection'], 'one restart serves both');
+  assert.deepEqual(by, ['youeye (route repair)']);
+  // A stopped app is left alone.
+  const stopped = deps({ pids: [null] });
+  scheduleAppRouteRestart('chaptarr', 'app-chaptarr', 'qbittorrent', stopped.deps);
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(!stopped.log.some((line) => line.startsWith('restart')));
+});

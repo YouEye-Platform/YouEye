@@ -234,7 +234,7 @@ A native app is a YouEye ID OAuth client like any Market app (client `youeye-app
 
 ## Building and releasing
 
-In an app repository (the exact Node its `.node-version` names, pnpm 10.6.2):
+In an app repository (the exact Node its `.node-version` names, pnpm 10.34.9):
 
 ```bash
 pnpm install --frozen-lockfile
@@ -247,6 +247,12 @@ pnpm build        # next build with output: "standalone"
   and serves (`/api/manifest`, `/api/health`) is the line (`YOUEYE_LINE`) and the git tree (`YOUEYE_SOURCE_TREE`,
   from the environment or `git rev-parse HEAD^{tree}`); `/api/health` also returns `source_tree`.
   `package.json` and the source manifest keep `0.0.0`.
+- The apps follow YouEye's numbering ([releases.md](releases.md#versions-one-build-a-name-per-channel)): the next
+  normal release raises Y (0.7.0, then 0.8.0), a patch raises Z (0.7.1). YouEye shows a native app's version (one
+  installed with `integration: native`) by the same display rule as its own: "0.7", "0.7.1", "0.7 Beta 2" on Settings
+  → Apps, the Market and `youeye app`/`youeye market`, while the manifest, `/api/manifest`, `/api/health` and the
+  market folder keep `0.7.0`. The apps show no version of their own. `requires.youeye` floors stay three-part
+  (`>=0.7.0`, never `>=0.7`).
 - The build entrypoint is `.youeye/build/app` (with `lib.sh` and `manifest.json`). It installs offline from a
   shared pnpm store, runs `pnpm run build`, finds the single `server.js` under `.next/standalone`, adds
   `LICENSE`, `TRADEMARK.md` and `THIRD_PARTY_NOTICES.txt`, and runs `scripts/write-release-manifest.mjs`. That

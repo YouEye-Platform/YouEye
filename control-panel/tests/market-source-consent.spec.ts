@@ -697,7 +697,7 @@ test('an update that needs a newer YouEye is not offered and says why', withDire
   assert.equal(checked.updateAvailable, false);
   assert.equal(checked.catalogVersion, '9.0.0');
   assert.equal(checked.updateBlocked.code, 'requires-newer-youeye');
-  assert.match(checked.updateBlocked.message, /needs YouEye ≥ 100\.0\.0/);
+  assert.match(checked.updateBlocked.message, /needs YouEye ≥ 100\.0; this box runs 99\.0\./);
   const result = await scenario.update();
   assert.equal(result.success, false);
   assert.equal(result.errorCode, 'requires-newer-youeye');
@@ -716,7 +716,7 @@ test('an update whose manifest a later build of the box\'s line reads is not off
   const checked = await scenario.check();
   assert.equal(checked.updateAvailable, false);
   assert.equal(checked.updateBlocked.code, 'requires-newer-youeye');
-  assert.equal(checked.updateBlocked.message, 'This app needs a newer build of YouEye 99.0.0 than this box runs (99.0.0-dev.4).');
+  assert.equal(checked.updateBlocked.message, 'This app needs a newer build of YouEye 99.0 than this box runs (99.0 Dev 4).');
   const result = await scenario.update();
   assert.equal(result.success, false);
   assert.equal(result.errorCode, 'requires-newer-youeye');

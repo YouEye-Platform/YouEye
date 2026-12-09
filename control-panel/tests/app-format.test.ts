@@ -537,7 +537,9 @@ test('requires.youeye refuses older platforms with a clear message', () => {
   assert.equal(youeyeRequirementProblem({ youeye: '>=0.6.0' }, '0.6.0'), null);
   assert.equal(youeyeRequirementProblem({ youeye: '>=0.6.0' }, '0.6.1-dev.4'), null);
   assert.equal(youeyeRequirementProblem({ youeye: '>=0.6.0' }, '1.0.0'), null);
-  assert.equal(youeyeRequirementProblem({ youeye: '>=9.0.0' }, '0.6.2-rc.1'), 'This app needs YouEye ≥ 9.0.0; this box runs 0.6.2-rc.1.');
+  // Versions as screens show them (0.Y.Z: "0.7" for 0.7.0); a label other than dev, alpha or beta stays as it is.
+  assert.equal(youeyeRequirementProblem({ youeye: '>=9.0.0' }, '0.6.2-rc.1'), 'This app needs YouEye ≥ 9.0; this box runs 0.6.2-rc.1.');
+  assert.equal(youeyeRequirementProblem({ youeye: '>=0.7.1' }, '0.7.0-beta.2'), 'This app needs YouEye ≥ 0.7.1; this box runs 0.7 Beta 2.');
   assert.match(youeyeRequirementProblem({ youeye: '>=0.6.2' }, 'unknown') ?? '', /needs YouEye ≥ 0\.6\.2/);
   rejects(() => parseApp(appYAML({ requires: { youeye: '^0.6.0' } })), /requires\.youeye must be ">=X\.Y\.Z"/);
   assert.equal(appFixture({ requires: { youeye: '>=9.0.0' } }).requires?.youeye, '>=9.0.0');

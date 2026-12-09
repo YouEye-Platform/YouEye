@@ -4,6 +4,7 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 import { useEffect, useState } from 'react';
 import { Database, HardDrive, Loader2, Sparkles } from 'lucide-react';
 import { PageHeader } from './page-header';
+import { displayRelease } from '@/lib/version';
 
 type Health = { status: string; version: string | null; database: string; backup: string };
 
@@ -19,7 +20,7 @@ export function AISystemClient() {
   useEffect(() => { fetch('/settings/api/ai-system', { cache: 'no-store' }).then(async (response) => setHealth(await response.json())).catch(() => setHealth({ status: 'unavailable', version: null, database: 'unknown', backup: 'included_in_core_backup' })); }, []);
 
   const rows = health ? [
-    { icon: Sparkles, label: t("ai.service"), value: health.status, detail: health.version ? translateInterface("ma18745121bb8", { version: health.version }) : translateInterface("mc0a7f647c17d") },
+    { icon: Sparkles, label: t("ai.service"), value: health.status, detail: health.version ? translateInterface("ma18745121bb8", { version: displayRelease(health.version) }) : translateInterface("mc0a7f647c17d") },
     { icon: Database, label: translateInterface("mfa7fe67124e9"), value: health.database, detail: t("ai.databaseDetail") },
     { icon: HardDrive, label: translateInterface("m838557924a5c"), value: 'included', detail: translateInterface("m846da0c207d2") },
   ] : [];

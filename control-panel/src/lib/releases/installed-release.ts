@@ -48,6 +48,12 @@ export function releaseDetails(release: InstalledRelease): string {
 const RELEASE_PARTS = new Set(['spine', 'control-panel', 'ui']);
 
 /**
+ * The parts numbered like YouEye (the System release's parts and Pointer): screens show their versions with
+ * `displayRelease` ("0.7"); Caddy, Pi-Hole, PostgreSQL and Incus as they report them.
+ */
+export const RELEASE_NUMBERED_PARTS: ReadonlySet<string> = new Set([...RELEASE_PARTS, 'pointer']);
+
+/**
  * The version Settings → Apps and the UI's app list show for an app: the
  * installed release's version for Spine, the Control Panel and the UI (never a
  * build name baked into them, as Spine's `/api/status` reports); undefined for

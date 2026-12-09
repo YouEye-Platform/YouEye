@@ -26,6 +26,7 @@ test('initial Pointer installation authenticates its channel release before effe
           if (mode === 'unavailable') throw new Error('This channel has no pointer release yet');
           return mode === 'not-pointer' ? notPointer : selected;
         },
+        youeye:() => '0.6.24',
         stage:async () => {
           effects.push('stage');
           if (mode === 'stage-failure') throw new Error('Corrupt payload');
@@ -78,6 +79,7 @@ test('first boot builds Pointer with its service disabled; setup moves built →
       await (mode === 'built' ? (p: Promise<void>) => p : (p: Promise<void>) => assert.rejects(p))(buildPointerRelease({
         read:async () => ({schema:'youeye.installed-pointer.v1',installed:null,floors:{}}),
         resolve:async () => {effects.push('resolve');return selected;},
+        youeye:() => '0.6.24',
         stage:async () => {effects.push('stage');return staged();},
         deploy:async () => {effects.push('deploy');if (mode === 'deploy-failure') throw new Error('image download failed');},
         defer:async () => {effects.push('defer');if (mode === 'defer-failure') throw new Error('systemctl failed');},
@@ -184,4 +186,64 @@ test('the configure path promotes a Pointer still recorded built', async () => {
   const deployer = readFileSync(new URL('../src/lib/infrastructure/deployer.ts', import.meta.url), 'utf8');
   const branch = deployer.split('} else if (exists) {')[1].split('} else {')[0];
   assert.match(branch, /configurePointerService\(oldIssuer\);[\s\S]*promoteBuiltPointerRelease\(/);
+});
+
+test('a set-up box keeps its Pointer rather than install a release that needs a newer YouEye; the first install is not held', async t => {
+  const { buildPointerRelease } = await import('../src/lib/pointer/initial-install');
+  const repository = 'https://github.com/YouEye-Platform/Pointer';
+  const archive = Buffer.from('standalone.tar');
+  const old = productFixture('pointer','0.6.4',repository,{'standalone.tar':archive},{sequence:20,clean:true});
+  const f = productFixture('pointer','0.7.0-alpha.1',repository,{'standalone.tar':archive},{sequence:30,clean:true});
+  const raw = Buffer.from(JSON.stringify({...f.release,build_manifest_base64:Buffer.from(JSON.stringify({...f.build,requires_youeye:'0.7.0'})).toString('base64')}));
+  const selected = verifyProductRelease(raw,{product:'pointer',repository,tag:f.tag});
+  const installedOld = verifyProductRelease(old.raw,{product:'pointer',repository,tag:old.tag});
+  const runtime = '12345678-1234-1234-1234-123456789abc';
+  const setUp = (): PointerReleaseState => ({schema:'youeye.installed-pointer.v1',
+    installed:{receipt:productReceipt(installedOld),runtimeUUID:runtime},floors:acceptProductSequence({},installedOld)});
+  const io = (state: PointerReleaseState, system: string | null, effects: string[]): PointerInitialInstallIO => ({
+    read:async () => state,
+    resolve:async () => {effects.push('resolve');return selected;},
+    youeye:() => system,
+    stage:async () => {effects.push('stage');return {containerName:'youeye-pointer',path:'/owned/verified.tar',tag:f.tag,version:f.release.version,
+      sourceRepo:repository,artifactName:'standalone.tar',artifactSHA256:sha(archive),artifactBytes:archive.length,
+      verification:{status:'product-release',releaseSHA256:selected.manifestSHA256},productRelease:productReceipt(selected)};},
+    deploy:async () => {effects.push('deploy');},
+    configure:async () => {effects.push('configure');},
+    healthy:async () => true,
+    publish:async () => runtime,
+    verify:async () => {},
+    save:async () => {effects.push('save');},
+    cleanup:async () => {effects.push('cleanup');},
+  });
+  for (const system of ['0.6.24', null]) {
+    await t.test(`repair or reinstall on ${system ?? 'an unknown'} System: refused before anything changes`, async () => {
+      const effects: string[] = [];
+      await assert.rejects(installPointerRelease(io(setUp(), system, effects)),
+        new RegExp(`^Error: YouEye AI 0\\.7 Alpha 1 needs YouEye 0\\.7 or newer; this box runs ${system ? '0\\.6\\.24' : 'an unknown version'}\\. Update the System first$`));
+      assert.deepEqual(effects,['resolve','cleanup']);
+    });
+  }
+  await t.test('met: installed as before', async () => {
+    const effects: string[] = [];
+    await installPointerRelease(io(setUp(), '0.7.0-dev.4', effects));
+    assert.deepEqual(effects,['resolve','stage','deploy','configure','save','cleanup']);
+  });
+  await t.test('first install (setup, no record): not held', async () => {
+    const effects: string[] = [];
+    await installPointerRelease(io({schema:'youeye.installed-pointer.v1',installed:null,floors:{}}, '0.6.24', effects));
+    assert.ok(effects.includes('deploy'));
+  });
+  await t.test('first boot build: not held', async () => {
+    const effects: string[] = [];
+    await buildPointerRelease({...io({schema:'youeye.installed-pointer.v1',installed:null,floors:{}}, '0.6.24', effects),
+      defer:async () => {effects.push('defer');}, identity:async () => runtime});
+    assert.ok(effects.includes('deploy') && effects.includes('defer'));
+  });
+});
+
+test('every Pointer install path passes the installed System version', () => {
+  const deployer = readFileSync(new URL('../src/lib/infrastructure/deployer.ts', import.meta.url), 'utf8');
+  const resolves = deployer.match(/resolve: \(\) => resolveNativeProduct\('pointer'\),\n\s*youeye: installedYouEyeVersion,/g) ?? [];
+  assert.equal(resolves.length, (deployer.match(/resolveNativeProduct\('pointer'\)/g) ?? []).length);
+  assert.equal(resolves.length, 2);
 });

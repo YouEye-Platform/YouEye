@@ -2,6 +2,15 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth/session';
 import { allowedPointerManagementPath, pointerManagementFetch } from '@/lib/pointer/client';
 import { PointerRequestTooLarge, readPointerRequestBody } from '@/lib/pointer/request-body';
+import { currentPointerUIManifest } from '@/lib/pointer/ui-manifest-server';
+
+/** The prefixes the running Pointer's UI manifest lists (`api`), else the fallback list. */
+async function allowedPrefixes(path: string) {
+  let manifest = await currentPointerUIManifest();
+  // A path a just-updated Pointer added is not in a cached list yet: read the manifest once more.
+  if (!allowedPointerManagementPath(path, manifest?.api ?? undefined)) manifest = await currentPointerUIManifest({ refresh: true });
+  return manifest?.api ?? undefined;
+}
 
 async function proxy(request: NextRequest, segments: string[]) {
   const session = await getSession();
@@ -13,7 +22,8 @@ async function proxy(request: NextRequest, segments: string[]) {
     }
   }
   const path = `/api/${segments.map(encodeURIComponent).join('/')}`;
-  if (!allowedPointerManagementPath(path)) {
+  const prefixes = await allowedPrefixes(path);
+  if (!allowedPointerManagementPath(path, prefixes)) {
     return NextResponse.json({ error: 'AI management route is unavailable' }, { status: 404 });
   }
   const url = new URL(request.url);
@@ -26,7 +36,7 @@ async function proxy(request: NextRequest, segments: string[]) {
     return NextResponse.json({ error: error instanceof PointerRequestTooLarge ? 'AI management request is too large' : 'Invalid AI management request' }, { status: error instanceof PointerRequestTooLarge ? 413 : 400 });
   }
   try {
-    const upstream = await pointerManagementFetch(session, `${path}${suffix}`, {
+    const upstream = await pointerManagementFetch(session, `${path}${suffix}`, prefixes, {
       method: request.method,
       headers: contentType ? { 'content-type': contentType } : undefined,
       body,

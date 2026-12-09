@@ -67,6 +67,35 @@ export function compareReleases(a: ReleaseOrderInput, b: ReleaseOrderInput): num
   return compareLines(left.line, right.line) || Math.sign(left.sequence - right.sequence);
 }
 
+const DISPLAY_LABELS: Record<string, string> = { dev: 'Dev', alpha: 'Alpha', beta: 'Beta' };
+
+/**
+ * What a screen shows for a release version (YouEye, Pointer, a native app):
+ * the 0.Y.Z numbering, X.Y when Z is 0 ("0.7"), else X.Y.Z ("0.7.1"); dev,
+ * alpha and beta builds add their label ("0.7 Beta 2", "0.7 Dev 5"). Any other
+ * label and anything that is not a release version are shown as they are.
+ * Display only: documents, records, APIs, logs and support details keep the
+ * full name (a two-part "0.7" is never a release version). Same as Go's
+ * `releasecache.DisplayVersion`; the "display" vectors in
+ * releasecache/testdata/release-order.json check both.
+ */
+export function displayRelease(version: string): string {
+  const parsed = typeof version === 'string' ? parseReleaseVersion(version) : null;
+  if (!parsed) return version;
+  const word = DISPLAY_LABELS[parsed.token];
+  if (parsed.token && !word) return version;
+  const [x, y, z] = parsed.core;
+  return `${x}.${y}${z === 0 ? '' : `.${z}`}${word ? ` ${word} ${parsed.counter}` : ''}`;
+}
+
+/**
+ * An app's version as screens show it: a native app is numbered like YouEye
+ * (`displayRelease`, "0.7"); a container app's upstream version is shown as it is.
+ */
+export function displayAppVersion(version: string, native: boolean): string {
+  return native ? displayRelease(version) : version;
+}
+
 /**
  * Whether a release (`installed`) meets a line floor (`minimum`): a document's
  * `minimum_release` or an app's `requires.youeye`. Compared by line only; an
@@ -233,3 +262,4 @@ export function formatVersionTag(v: string): string {
   while (trimmed.length < 3) trimmed.push(0);
   return trimmed.join('.');
 }
+

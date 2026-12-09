@@ -12,6 +12,11 @@
  * The restart runs outside the caller's operation (the refresh runs under an app's lifecycle lock when an app starts or
  * updates): it waits until nobody holds the app, then restarts it like the owner's Restart. It is skipped when the
  * container is not running, or has restarted since the rule was added (its new start already has the rule).
+ *
+ * The same one restart serves an app whose default route went through a connection: its lease came from its peer's
+ * network before that network gave connection NICs no default route, and its image has no `ip` command for the route
+ * guard to put the default back on eth0 (`scheduleAppRouteRestart`). One restart per app at a time serves both.
+ * These restarts are YouEye's own (`automatic`): they leave the app's crash-loop count and its connections' back-off.
  */
 
 import { incusRequest } from '../incus/server';
@@ -23,7 +28,8 @@ export interface DnsRepairDeps {
   isHeld(appId: string): boolean;
   /** The running container's init PID (it changes at every start); null when it is not running or can't be read. */
   pid(containerName: string): Promise<number | null>;
-  restart(appId: string): Promise<void>;
+  /** `by`: who restarts it, as the app's history says. */
+  restart(appId: string, by?: string): Promise<void>;
   sleep(ms: number): Promise<void>;
 }
 
@@ -34,9 +40,9 @@ const defaultDeps: DnsRepairDeps = {
     if (state.type === 'error' || state.metadata?.status !== 'Running') return null;
     return typeof state.metadata.pid === 'number' && state.metadata.pid > 0 ? state.metadata.pid : null;
   },
-  async restart(appId) {
+  async restart(appId, by = 'youeye (DNS repair)') {
     const { controlInstalledApp } = await import('../apps/lifecycle');
-    await controlInstalledApp(appId, 'restart', 'youeye (DNS repair)');
+    await controlInstalledApp(appId, 'restart', by, { automatic: true });
   },
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 };
@@ -57,6 +63,17 @@ function busy(error: unknown): boolean {
 export async function repairAppDns(
   appId: string, containerName: string, peerAppId: string, deps: DnsRepairDeps = defaultDeps,
 ): Promise<'restarted' | 'not-running' | 'restarted-meanwhile' | 'failed' | 'gave-up'> {
+  return restartOnce(appId, containerName, {
+    done: `${peerAppId}'s network no longer hands it a DNS server`,
+    later: "restarting it lists only its own network's DNS server",
+    what: 'its DNS',
+    by: 'youeye (DNS repair)',
+  }, deps);
+}
+
+async function restartOnce(
+  appId: string, containerName: string, why: { done: string; later: string; what: string; by: string }, deps: DnsRepairDeps,
+): Promise<'restarted' | 'not-running' | 'restarted-meanwhile' | 'failed' | 'gave-up'> {
   const pid = await deps.pid(containerName);
   if (pid === null) return 'not-running';
   for (let attempt = 0; attempt < DNS_REPAIR_TRIES; attempt++) {
@@ -66,17 +83,16 @@ export async function repairAppDns(
     if (now === null) return 'not-running';
     if (now !== pid) return 'restarted-meanwhile';
     try {
-      await deps.restart(appId);
-      console.log(`[bridges] Restarted ${appId} once: ${peerAppId}'s network no longer hands it a DNS server`);
+      await deps.restart(appId, why.by);
+      console.log(`[bridges] Restarted ${appId} once: ${why.done}`);
       return 'restarted';
     } catch (error) {
       if (busy(error)) continue;
-      console.warn(`[bridges] Could not restart ${appId} for its DNS (${describeErrorChainForLog(error)}); `
-        + `restarting it lists only its own network's DNS server`);
+      console.warn(`[bridges] Could not restart ${appId} for ${why.what} (${describeErrorChainForLog(error)}); ${why.later}`);
       return 'failed';
     }
   }
-  console.warn(`[bridges] ${appId} stayed busy; restarting it lists only its own network's DNS server`);
+  console.warn(`[bridges] ${appId} stayed busy; ${why.later}`);
   return 'gave-up';
 }
 
@@ -84,11 +100,31 @@ export async function repairAppDns(
 export function scheduleAppDnsRepair(
   appId: string, containerName: string, peerAppId: string, deps: DnsRepairDeps = defaultDeps,
 ): void {
+  schedule(appId, () => repairAppDns(appId, containerName, peerAppId, deps), 'DNS repair');
+}
+
+/**
+ * Restart a connected app once, in the background, as for its DNS: its default route sits on a connection NIC (a
+ * lease from before its peer's network gave connection NICs no default route) and its image has no `ip` to repair it
+ * in place (`default-route-guard.ts`). The new start's leases keep the default on its own network.
+ */
+export function scheduleAppRouteRestart(
+  appId: string, containerName: string, peerAppId: string, deps: DnsRepairDeps = defaultDeps,
+): void {
+  schedule(appId, () => restartOnce(appId, containerName, {
+    done: `its default route went through its connection to ${peerAppId}`,
+    later: 'its next start puts its default route back on its own network',
+    what: 'its default route',
+    by: 'youeye (route repair)',
+  }, deps), 'route repair');
+}
+
+function schedule(appId: string, work: () => Promise<unknown>, what: string): void {
   if (pending.has(appId)) return;
   pending.add(appId);
   outsideOperation(() => {
-    void repairAppDns(appId, containerName, peerAppId, deps)
-      .catch((error) => console.warn(`[bridges] DNS repair of ${appId} failed: ${describeErrorChainForLog(error)}`))
+    void work()
+      .catch((error) => console.warn(`[bridges] ${what} of ${appId} failed: ${describeErrorChainForLog(error)}`))
       .finally(() => pending.delete(appId));
   });
 }

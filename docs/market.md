@@ -743,6 +743,17 @@ sign-in runs ([youeye-id.md](youeye-id.md#endpoints)).
     network had the default there after 5 of 10 starts without the line, and after none of 10 with it. The line
     comes with the network's first tagged client and follows its gateway; networks made before 0.6.24 get it from
     the reconcile pass, and each container gets the new lease at its next start (until then the repair above holds).
+    When the pass gives a network the line, the consumers already running on it (their leases are older) are checked
+    once right away (`checkConnectionRoutes` in `lib/incus/app-network.ts`): repaired in place, or, for an image without
+    `ip` whose replies don't come back, restarted once (`scheduleAppRouteRestart` in `lib/bridges/dns-repair.ts`), so
+    the first start after the update keeps its route; the other apps are left alone.
+  - **A Disconnect keeps the app's route** (from 0.6.24). Removing a connection NIC from a running app takes with it a
+    default route through it, and nothing put one back: the app was left with no internet until its next start. Now
+    `revokeBridgeAccess` checks the route right after it removes the NIC, also when no side NIC is left
+    (`checkRoute`): the default goes back on `eth0`. An image without `ip` can't be repaired in place: the Control
+    Panel opens a TCP connection to the app's `eth0` address (port 9); an answer or a refusal means its replies come
+    back, a timeout means they don't, and then the Disconnect restarts the app once. A repair after a start that an
+    app operation held up (a Disconnect or an update) is no longer dropped: it waits for the hold to end and runs then.
     The repair stays for leases taken before that.
 - **DNS stays on the app's own network** (`connectionDnsConfig` in `lib/incus/connection-nic.ts`). The same
   DHCP client of Incus puts the DNS servers of all of a container's leases into one set and writes `/etc/resolv.conf`
@@ -802,10 +813,16 @@ sign-in runs ([youeye-id.md](youeye-id.md#endpoints)).
   ONLYOFFICE file waits minutes for the suite's health check), started by the re-wire pass and not awaited, one at
   a time per connection; then both marks are cleared (Settings shows "Being set up now that both apps run." while
   it runs). A failure keeps them and backs off as below. Disconnecting, switching or deactivating the connection, or
-  uninstalling either app, waits for a deferred wiring that runs, then runs the `remove:` steps, so they undo what it
-  wrote; meanwhile, and while another operation holds either app, no deferred wiring starts, and one that was about
-  to start (the pass had reached the connection) does not run its file. A wiring that
-  fails while both apps run is not deferred: see the next point.
+  uninstalling either app, cancels a deferred wiring that runs (the setup runner's `signal`: a `wait:`, a GET, a
+  `sleep:` or an address lookup under way is cut short; a command, a request that writes, a file write or a restart
+  under way finishes first, within its own limit, and the file ends before its next step) and waits only for it to
+  stop, then runs the `remove:` steps, so they undo all it wrote; before 0.6.24 it waited for the file to end, up to its 20 minutes when it waited
+  for an app that did not answer. Meanwhile, and while another operation holds either app, no deferred wiring starts,
+  and one that was about to start (the pass had reached the connection) does not run its file. A deferred wiring also
+  ends when its consumer stops or starts again (checked every 5 s by its init pid; the file's own `restart:` steps
+  don't count): it records nothing and backs off as a failure does, so an app the prober keeps restarting starts its
+  wiring once per back-off, not at each restart. A wiring that fails while both apps run is not deferred: see the
+  next point.
 - **Connected, but setup failed.** A connect file that fails while both apps run (a step's command exits non-zero,
   an `http` step gets an unexpected status, an address is missing) keeps the connection approved and active, and
   says so. The connection record gains `lastWiring: { state: "ok" | "failed", at, startedAt?, step?, reason? }`: how the file
@@ -845,7 +862,10 @@ sign-in runs ([youeye-id.md](youeye-id.md#endpoints)).
   The journal's `[wire] Failed to wire <from> → <to>: <step>: <reason>` line carries the same redacted reason. On a box updated from an earlier release, a
   connection approved while its target was stopped was never wired: with both apps running, Disconnect it and
   approve the suggestion that comes back (Connect, or `youeye app connect`). Deactivating or deleting a connection
-  first runs the file's `remove:` steps; a failure there is logged as well. Uninstalling an app runs the `remove:` steps of all its connections
+  first runs the file's `remove:` steps; a failure there is logged as well. A consumer that is off has no address:
+  its steps run without it (a step that calls only the other app works), and from 0.6.24 a `wait:` for it fails at
+  once when Incus says it is stopped (`stopped` in the setup runner's context): before, changedetection.io's file
+  waited its 300 s for a stopped app and the Disconnect held the app that long. Uninstalling an app runs the `remove:` steps of all its connections
   (the app as the consumer, and as the app another one connects to) before it stops the app, so they can reach
   both apps and read both apps' secrets; it then deletes the connections before the containers. Before 0.6.20
   the app was stopped first, so the steps failed (SABnzbd stayed in Sonarr's download clients).
@@ -1150,7 +1170,8 @@ uninstall or update; inside them it checks again that both apps run, reads the m
 it is still set. The connect file gets at most 20 s there (its `wait:` steps included), so an app that runs but
 doesn't answer holds the two apps for 20 s at most. A busy app keeps the mark for the next pass; a wiring
 that fails keeps it and is tried again after 30 s, then 1, 2, 4, 8, 16 min, then every 30 min. An app's start or
-restart doesn't wire inline: it clears its connections' back-off and asks the re-wire watch (every 5 s, started at
+restart doesn't wire inline: the owner's start or restart clears its connections' back-off (YouEye's own restarts,
+such as the DNS and route repairs, leave it and the app's crash-loop count as they are), and every start asks the re-wire watch (every 5 s, started at
 Control Panel start apart from the reconcile round, which can return early) to start a pass, so they are wired within
 seconds. A connection whose wiring was deferred at its approval (above) is wired the same way, but outside the
 locks and without the 20 s limit; an uninstall that does not complete turns its mark into the uninstall's own.

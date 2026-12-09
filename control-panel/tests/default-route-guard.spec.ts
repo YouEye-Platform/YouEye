@@ -249,12 +249,70 @@ test('a container whose app an operation holds is left alone until the operation
   held.deps.busy = () => true;
   assert.equal(await createDefaultRouteGuard(held.deps).settleAndRepair('app-sonarr', 'instance-started'), 'skipped');
   assert.equal(held.execs.length, 0);
-  assert.deepEqual(held.logs, ['app-sonarr stayed busy with an app operation; its default route is checked at its next start']);
+  assert.deepEqual(held.logs, ['app-sonarr stayed busy with an app operation; its default route is checked once the operation ends']);
   // Taken between the first repair and the late one: the late one is left to the operation.
   const taken = fakeIncus();
   taken.deps.busy = () => taken.execs.length > 0;
   assert.equal(await createDefaultRouteGuard(taken.deps).settleAndRepair('app-sonarr', 'instance-started'), 'skipped');
   assert.equal(taken.execs.length, 1);
+});
+
+test('a repair the hold put off runs once the operation ends, not at the next start', async () => {
+  // A Disconnect took the app between its start and the repair (or an update held it 10 minutes): the repair waits.
+  const incus = fakeIncus();
+  let held = true;
+  let polls = 0;
+  incus.deps.busy = () => { polls++; return held; };
+  incus.deps.sleep = async (ms) => { incus.sleeps.push(ms); if (polls > 400) held = false; };
+  await createDefaultRouteGuard(incus.deps).schedule('app-sonarr', 'instance-started');
+  assert.equal(held, false);
+  assert.equal(incus.execs.length, 2, 'repaired after the hold, without a new start');
+  assert.deepEqual(incus.logs, ['app-sonarr stayed busy with an app operation; its default route is checked once the operation ends']);
+});
+
+const plainSonarr = (): GuardInstance => ({
+  name: 'app-sonarr', type: 'container', status: 'Running', devices: { eth0: { type: 'nic', network: 'yeapp2', name: 'eth0' } },
+});
+
+test('checkRoute repairs at once, also with no side NIC left (a Disconnect took it); stopped is skipped', async () => {
+  const incus = fakeIncus({ instances: [plainSonarr()], stdout: 'restored the default route through eth0' });
+  const guard = createDefaultRouteGuard(incus.deps);
+  assert.equal(await guard.checkRoute('app-sonarr', 'connection removed'), 'repaired');
+  assert.equal(incus.execs.length, 1);
+  assert.deepEqual(incus.sleeps, [], 'no lease to wait for: the NIC is gone');
+  assert.match(incus.execs[0].script, /grep -q '\^default ' \|\|/, 'puts a default back when there is none');
+  assert.doesNotMatch(incus.execs[0].script, /route del/, 'no side NIC to take one from');
+  const stopped = fakeIncus({ instances: [{ ...plainSonarr(), status: 'Stopped' }] });
+  assert.equal(await createDefaultRouteGuard(stopped.deps).checkRoute('app-sonarr', 'connection removed'), 'skipped');
+  assert.equal(stopped.execs.length, 0);
+});
+
+test('checkRoute: an image without ip whose replies do not come back needs a restart; one that answers does not', async () => {
+  const lost = fakeIncus({ instances: [plainSonarr()], exit: NO_IP_TOOL });
+  lost.deps.routeAnswers = async () => false;
+  assert.equal(await createDefaultRouteGuard(lost.deps).checkRoute('app-sonarr', 'connection removed'), 'needs-restart');
+  assert.match(lost.logs.at(-1) ?? '', /app-sonarr \(connection removed\): its replies don't come back .* it restarts once/);
+  for (const answers of [true, undefined]) {
+    const fine = fakeIncus({ instances: [plainSonarr()], exit: NO_IP_TOOL });
+    fine.deps.routeAnswers = async () => answers;
+    assert.equal(await createDefaultRouteGuard(fine.deps).checkRoute('app-sonarr', 'connection removed'), 'no-ip', `answers: ${answers}`);
+  }
+  const failing = fakeIncus({ instances: [plainSonarr()], exit: NO_IP_TOOL });
+  failing.deps.routeAnswers = async () => { throw new Error('no state'); };
+  assert.equal(await createDefaultRouteGuard(failing.deps).checkRoute('app-sonarr', 'x'), 'no-ip', 'unknown is no reason to restart');
+  // With ip the repair is the answer: never a restart.
+  const withIp = fakeIncus({ instances: [plainSonarr()] });
+  withIp.deps.routeAnswers = async () => false;
+  assert.equal(await createDefaultRouteGuard(withIp.deps).checkRoute('app-sonarr', 'x'), 'unchanged');
+});
+
+test('repair with no side names puts back a missing eth0 default and changes a right table in nothing', () => {
+  const gone = runRepair(['10.76.0.32/27 dev eth0 scope link  src 10.76.0.34 '], [], '10.76.0.33');
+  assert.equal(gone.exit, 0);
+  assert.deepEqual(gone.routes, ['10.76.0.32/27 dev eth0 scope link  src 10.76.0.34', 'default via 10.76.0.33 dev eth0']);
+  assert.equal(gone.stdout, 'restored the default route through eth0');
+  const right = runRepair(['default via 10.76.0.33 dev eth0 '], [], '10.76.0.33');
+  assert.deepEqual([right.exit, right.stdout, right.routes], [0, '', ['default via 10.76.0.33 dev eth0']]);
 });
 
 test('a gateway off eth0 is left as it is: said once, not retried, tried again at the next start', async () => {

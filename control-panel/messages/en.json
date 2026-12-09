@@ -2748,8 +2748,7 @@
     "testModel": "Test model",
     "admin": "AI administration",
     "settings": "AI settings",
-    "loading": "Loading {section}",
-    "currentSection": "AI · {section}"
+    "loading": "Loading {section}"
   },
   "setupRestoreRecovery": {
     "canResume": "The original restore can continue. Its completed work will be kept.",
@@ -3594,8 +3593,8 @@
     },
     "timezone": {
       "label": "Server time zone",
-      "hint": "The update window follows it. Each person's own time zone is in Language & region.",
-      "saved": "The server's time zone is now {zone}.",
+      "hint": "The update window and the apps follow it; apps restart once when it changes. Each person's own time zone is in Language & region.",
+      "saved": "The server's time zone is now {zone}. Apps restart one at a time to take it.",
       "other": "Other"
     },
     "system": {

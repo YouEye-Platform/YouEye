@@ -8,6 +8,7 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { authenticatedFetch } from '@/lib/api-client';
 import type { MarketApp, MarketBundle } from '@/lib/market/types';
 import { bundleProblems, type BundleProblem } from '@/components/market/bundle-outcome';
+import { displayAppVersion } from '@/lib/version';
 
 /** How a bundle's install ended: `problems` lists what it left undone (empty when it is all done or it never ran). */
 export interface BundleResult {
@@ -22,7 +23,7 @@ export interface BundleAdoptionQuestion {
   bundleId: string;
   sourceId?: string;
   adopt: string[];
-  members: { id: string; name: string; version?: string; canAdopt: boolean }[];
+  members: { id: string; name: string; version?: string; native?: boolean; canAdopt: boolean }[];
 }
 
 /**
@@ -122,7 +123,8 @@ export function useBundleInstall(onFinished: () => Promise<unknown> | void) {
       }
     }));
     const members = retained.filter((member) => member.retained).map((member) => ({ ...member,
-      name: memberApps.find((app) => app.id === member.id)?.name ?? member.id }));
+      name: memberApps.find((app) => app.id === member.id)?.name ?? member.id,
+      native: memberApps.find((app) => app.id === member.id)?.integration === 'native' }));
     if (members.length === 0) return handleInstallBundle(bundle.id, bundle.sourceId);
     setInstallingBundle(null);
     setBundleAdoption({ bundleId: bundle.id, sourceId: bundle.sourceId, adopt: [], members });
@@ -147,7 +149,7 @@ export function BundleAdoption({ adoption, onChange, onInstall, onCancel }: {
         {adoption.members.map((member) => (
           <div key={member.id}>
             <p className="font-medium text-foreground">{member.name}</p>
-            <p>{translateInterface("m502211a79754", { version: member.version || translateInterface("ma191bf55dd89") })}</p>
+            <p>{translateInterface("m502211a79754", { version: member.version ? displayAppVersion(member.version, !!member.native) : translateInterface("ma191bf55dd89") })}</p>
             {member.canAdopt ? (
               <label className="mt-2 flex items-center gap-2">
                 <input type="checkbox" checked={adoption.adopt.includes(member.id)}

@@ -32,6 +32,7 @@ import { Badge } from '@/components/ui/badge';
 import { authenticatedFetch } from '@/lib/api-client';
 import type { MarketApp, InstallEvent } from '@/lib/market/types';
 import { useHomeNetworkError } from '@/components/market/app-devices';
+import { displayAppVersion } from '@/lib/version';
 
 interface InstallFromUrlDialogProps {
   domain: string;
@@ -322,7 +323,7 @@ export function InstallFromUrlDialog({
                       <h3 className="text-xl font-bold">{preview.name}</h3>
                       {preview.version && (
                         <Badge variant="outline" className="text-xs">
-                          v{preview.version}
+                          v{displayAppVersion(preview.version, preview.integration === "native")}
                         </Badge>
                       )}
                       <span className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium text-muted-foreground">

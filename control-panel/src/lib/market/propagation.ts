@@ -4,7 +4,9 @@
  * Writes platform settings into installed apps' container environments and restarts what runs, for the apps
  * whose containers do not hold the values yet:
  *   - SMTP settings (SMTP_*) for apps that declare `capabilities.smtp`;
- *   - site name, timezone, locale and platform version (YOUEYE_*) for every app, after a reconfigure.
+ *   - site name, timezone, locale and platform version (YOUEYE_*) for every app, after a reconfigure, with the values
+ *     the manifest gives from the box's time zone (`TZ: ${platform.timezone}`);
+ *   - the box's time zone alone (`propagateTimezoneToApps`): YOUEYE_TIMEZONE and those values, after a zone change.
  *
  * The reconfigure engine handles domain/subdomain changes itself.
  */
@@ -15,10 +17,11 @@ import { incusRequest } from '@/lib/incus/server';
 import { containerState, startContainer, stopContainerOrForce, stopTimeoutSec, waitForRunning } from '@/lib/incus/snapshot';
 import { containerTargets, orderContainers } from '@/lib/apps/container-order';
 import { listInstalledApps } from './metadata';
-import { platformVariables } from './platform-env';
+import { platformRenderContext, platformVariables } from './platform-env';
 import { readInstalledAppManifest } from './frozen-manifest';
 import { withAppLifecycle } from './update-admission';
-import type { InstallMetadata } from './types';
+import { resolveVariables } from './variables';
+import type { AppManifest, InstallMetadata, VariableContext } from './types';
 
 export interface PropagationResult {
   appsUpdated: string[];
@@ -176,10 +179,51 @@ export async function platformEnvironment(): Promise<Record<string, string>> {
 export async function propagateSettingsToApps(): Promise<PropagationResult> {
   const result: PropagationResult = { appsUpdated: [], appsFailed: [], errors: [] };
   const envUpdates = await platformEnvironment();
+  const platform = await platformRenderContext();
   for (const app of await listInstalledApps()) {
-    await applyToApp(app, await platformEnvironmentFor(app, envUpdates), result);
+    const manifest = await installedManifest(app);
+    const own = platformKeysFor(app, manifest, envUpdates);
+    const zone = zoneEnvironment(app, manifest, platform);
+    await applyToApp(app, (containerName) => ({ ...own(containerName), ...zone.get(containerName) }), result);
   }
   return result;
+}
+
+/**
+ * The box's time zone, to every app whose containers don't hold it yet: `YOUEYE_TIMEZONE` (unless the manifest
+ * declares it) and the values its manifest gives from `${platform.timezone}`, written in one go and the app restarted
+ * once (a stopped app reads them at its next start). An app that holds them is left alone. Apps one at a time, in
+ * the order given (all installed apps when none are).
+ */
+export async function propagateTimezoneToApps(apps?: InstallMetadata[]): Promise<PropagationResult> {
+  const result: PropagationResult = { appsUpdated: [], appsFailed: [], errors: [] };
+  const platform = await platformRenderContext();
+  for (const app of apps ?? await listInstalledApps()) {
+    await applyToApp(app, await timezoneEnvironmentFor(app, platform), result);
+  }
+  return result;
+}
+
+/** Whether every container of the app holds the box's zone (`platform`), with no restart owed. */
+export async function appHoldsTimezone(app: InstallMetadata, platform: VariableContext['platform']): Promise<boolean> {
+  return holdsEnvironment((app.containers ?? []).map(container => container.containerName), await timezoneEnvironmentFor(app, platform));
+}
+
+/** What `propagateTimezoneToApps` writes to each of the app's containers. */
+export async function timezoneEnvironmentFor(app: InstallMetadata, platform: VariableContext['platform']):
+  Promise<(containerName: string) => Record<string, string>> {
+  const manifest = await installedManifest(app);
+  const own = platformKeysFor(app, manifest, { 'environment.YOUEYE_TIMEZONE': platform.timezone });
+  const zone = zoneEnvironment(app, manifest, platform);
+  // A native app's service sees no platform variables: it isn't restarted for one (install and reconfigure still
+  // write it to the instance, as before).
+  return (containerName) => (native(app, manifest, containerName) ? {} : { ...own(containerName), ...zone.get(containerName) });
+}
+
+function native(app: InstallMetadata, manifest: AppManifest | null, containerName: string): boolean {
+  const container = (app.containers ?? []).find(c => c.containerName === containerName);
+  if (!container) return false;
+  return container.type === 'lxd' || manifest?.containers?.find(c => c.name === container.name)?.type === 'lxd';
 }
 
 /**
@@ -189,9 +233,34 @@ export async function propagateSettingsToApps(): Promise<PropagationResult> {
  */
 export async function platformEnvironmentFor(app: InstallMetadata, envUpdates: Record<string, string>):
   Promise<(containerName: string) => Record<string, string>> {
-  const declared = await declaredEnvironment(app);
+  return platformKeysFor(app, await installedManifest(app), envUpdates);
+}
+
+function platformKeysFor(app: InstallMetadata, manifest: AppManifest | null, envUpdates: Record<string, string>):
+  (containerName: string) => Record<string, string> {
+  const declared = declaredEnvironment(app, manifest);
   return (containerName) => Object.fromEntries(Object.entries(envUpdates)
     .filter(([key]) => !declared.get(containerName)?.has(key.slice('environment.'.length))));
+}
+
+/** The app's frozen manifest, or null when it can't be read (the app then declares nothing). */
+async function installedManifest(app: InstallMetadata): Promise<AppManifest | null> {
+  try {
+    return await readInstalledAppManifest(app.appId) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** The environment templates the manifest gives one installed container, by key. */
+function declarations(app: InstallMetadata, manifest: AppManifest | null, containerName: string): Record<string, string> | null {
+  const container = (app.containers ?? []).find(c => c.containerName === containerName);
+  const spec = container && manifest?.containers?.find(c => c.name === container.name);
+  if (!manifest || !spec) return null;
+  return {
+    ...(spec.primary || manifest.containers.length === 1 ? manifest.env_mapping ?? {} : {}),
+    ...(spec.environment ?? {}),
+  };
 }
 
 /**
@@ -199,23 +268,50 @@ export async function platformEnvironmentFor(app: InstallMetadata, envUpdates: R
  * and environment; a sidecar: its environment), by container name. A platform variable among them keeps the app's
  * value, as at install. An app whose manifest can't be read declares none.
  */
-async function declaredEnvironment(app: InstallMetadata): Promise<Map<string, Set<string>>> {
+function declaredEnvironment(app: InstallMetadata, manifest: AppManifest | null): Map<string, Set<string>> {
   const declared = new Map<string, Set<string>>();
-  let manifest: Awaited<ReturnType<typeof readInstalledAppManifest>> | null = null;
-  try {
-    manifest = await readInstalledAppManifest(app.appId);
-  } catch {
-    return declared;
-  }
   for (const container of app.containers ?? []) {
-    const spec = manifest?.containers?.find(c => c.name === container.name);
-    if (!spec) continue;
-    declared.set(container.containerName, new Set([
-      ...Object.keys(spec.primary || manifest.containers.length === 1 ? manifest.env_mapping ?? {} : {}),
-      ...Object.keys(spec.environment ?? {}),
-    ]));
+    const own = declarations(app, manifest, container.containerName);
+    if (own) declared.set(container.containerName, new Set(Object.keys(own)));
   }
   return declared;
+}
+
+/** Templates already logged as mixing the zone with other values (said once, not at every check). */
+const mixedZoneTemplates = new Set<string>();
+const USES_ZONE = /\$\{\s*platform\.timezone\s*\}/;
+/** A value that changes at every release: a template holding it with the zone would restart its app after each. */
+const USES_VERSION = /\$\{\s*platform\.version\s*\}/;
+
+/**
+ * The values the manifest gives from the box's zone (`TZ: ${platform.timezone}`, say), rendered with the platform
+ * values as they are now, as `environment.*` keys by container name. Fixed at install until now, they follow the
+ * zone like `YOUEYE_TIMEZONE`. Only an OCI container's: a native app's env file is out of reach here (its service
+ * sees no platform variables yet). A template that mixes the zone with anything but platform values (a credential,
+ * say), or with the version, keeps what the install wrote.
+ */
+function zoneEnvironment(app: InstallMetadata, manifest: AppManifest | null, platform: VariableContext['platform']):
+  Map<string, Record<string, string>> {
+  const zone = new Map<string, Record<string, string>>();
+  const ctx: Partial<VariableContext> = { platform: { ...platform, domain: platform.domain || app.domain || '' } };
+  for (const container of app.containers ?? []) {
+    const spec = manifest?.containers?.find(c => c.name === container.name);
+    if (!spec || spec.type === 'lxd' || container.type === 'lxd') continue;
+    const values: Record<string, string> = {};
+    for (const [key, template] of Object.entries(declarations(app, manifest, container.containerName) ?? {})) {
+      if (typeof template !== 'string' || !USES_ZONE.test(template)) continue;
+      try {
+        if (USES_VERSION.test(template)) throw new Error('mixed with the version');
+        values[`environment.${key}`] = resolveVariables(template, ctx);
+      } catch {
+        const said = `${app.appId}:${key}`;
+        if (!mixedZoneTemplates.has(said)) console.warn(`[propagation] ${app.appId}: ${key} uses the time zone with other values; it keeps its install value`);
+        mixedZoneTemplates.add(said);
+      }
+    }
+    if (Object.keys(values).length) zone.set(container.containerName, values);
+  }
+  return zone;
 }
 
 /**

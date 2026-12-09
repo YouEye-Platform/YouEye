@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/youeye-platform/YouEye/appliance/ordering"
+	"github.com/youeye-platform/YouEye/releasecache"
 )
 
 // installedApplianceIdentity describes an existing installation. ImageVersion
@@ -24,7 +25,7 @@ func (identity installedApplianceIdentity) label(prefix, separator string) strin
 	if identity.ReleaseVersion == "" {
 		return prefix
 	}
-	return prefix + separator + identity.ReleaseVersion
+	return prefix + separator + releasecache.DisplayVersion(identity.ReleaseVersion)
 }
 
 // inspectInstalledApplianceIdentity reads the image manifest a previous

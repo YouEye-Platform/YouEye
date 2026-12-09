@@ -7,6 +7,8 @@ import { loadSource } from './fixtures/update-provider-harness';
 test('an update that had nothing to do says so instead of "Update complete"', () => {
   assert.equal(completedMessage({ unchanged: true, newVersion: '26.11.1' }), 'Already up to date (version 26.11.1): nothing was changed.');
   assert.equal(completedMessage({ unchanged: true }), 'Already up to date: nothing was changed.');
+  assert.equal(completedMessage({ unchanged: true, newVersion: '0.7.0', releaseNumbering: true }), 'Already up to date (version 0.7): nothing was changed.');
+  assert.equal(completedMessage({ unchanged: true, newVersion: '0.7.0' }), 'Already up to date (version 0.7.0): nothing was changed.');
   assert.equal(completedMessage({ newVersion: '26.11.2' }), 'Update complete');
   assert.equal(completedMessage({ unchanged: true, manifestUpdated: true, newVersion: '0.6.5' }),
     "Update complete (version 0.6.5): the Market's new manifest for the same package; nothing was downloaded or restarted.");
@@ -14,7 +16,8 @@ test('an update that had nothing to do says so instead of "Update complete"', ()
   // The updater marks both of its no-op returns, and only those.
   const updater = readFileSync(new URL('../src/lib/market/updater.ts', import.meta.url), 'utf8');
   assert.equal(updater.match(/is already up to date/g)?.length, 2);
-  assert.equal(updater.match(/migrationsRun: 0, unchanged: true \}/g)?.length, 2);
+  // Both say a native app's version in YouEye's numbering in the final message too.
+  assert.equal(updater.match(/migrationsRun: 0, unchanged: true,\s*\.\.\.\(installedApp\.type === 'native' \? \{ releaseNumbering: true as const \} : \{\}\) \}/g)?.length, 2);
 });
 
 test('a stop that timed out names its container and says nothing was changed, even though the operation was rolled back', () => {

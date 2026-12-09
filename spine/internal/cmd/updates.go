@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/youeye-platform/YouEye/releasecache"
 	"github.com/youeye-platform/YouEye/spine/internal/autoupdate"
 )
 
@@ -28,7 +29,7 @@ the box's time zone and what the last nights did.
   youeye updates auto system on|off     install System updates automatically, or not
   youeye updates auto apps on|off       install app updates automatically, or not
   youeye updates window 03:00-05:00     the nightly window, in box time (it may cross midnight)
-  youeye updates timezone Europe/Berlin the box's time zone (an IANA name)`,
+  youeye updates timezone Europe/Berlin the box's time zone (an IANA name), for the window and the apps`,
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, _ []string) error {
 		config, err := updatesConfigClient.get()
@@ -108,7 +109,8 @@ var updatesTimezoneCmd = &cobra.Command{
 		if err := updatesConfigClient.patch(map[string]interface{}{"timezone": location.String()}); err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "The box's time zone is %s.\n", location.String())
+		// The Control Panel sees the change within a minute and moves the apps to it (each restarted once).
+		fmt.Fprintf(cmd.OutOrStdout(), "The box's time zone is %s. Apps take it within a few minutes, each restarted once.\n", location.String())
 		return nil
 	},
 }
@@ -156,11 +158,11 @@ func printUpdates(out io.Writer, config map[string]interface{}, record *systemAu
 		return
 	}
 	if record.Current != nil {
-		fmt.Fprintf(out, "Installing:      %s → %s (%s, started %s)\n", record.Current.FromVersion, record.Current.TargetVersion, record.Current.Phase, record.Current.StartedAt)
+		fmt.Fprintf(out, "Installing:      %s → %s (%s, started %s)\n", releasecache.DisplayVersion(record.Current.FromVersion), releasecache.DisplayVersion(record.Current.TargetVersion), record.Current.Phase, record.Current.StartedAt)
 	}
 	if n := len(record.Attempts); n > 0 {
 		last := record.Attempts[n-1]
-		line := fmt.Sprintf("%s → %s: %s (%s)", last.FromVersion, last.TargetVersion, last.Result, last.FinishedAt)
+		line := fmt.Sprintf("%s → %s: %s (%s)", releasecache.DisplayVersion(last.FromVersion), releasecache.DisplayVersion(last.TargetVersion), last.Result, last.FinishedAt)
 		if last.Reason != "" {
 			line += ": " + last.Reason
 		}
@@ -172,12 +174,12 @@ func printUpdates(out io.Writer, config map[string]interface{}, record *systemAu
 	if record.Held != nil {
 		line := record.Held.Code
 		if record.Held.Detail != "" {
-			line += ": " + record.Held.Detail
+			line += ": " + releasecache.DisplayVersionsIn(record.Held.Detail)
 		}
 		fmt.Fprintf(out, "Held (%s): %s\n", record.Held.Night, line)
 	}
 	for _, failed := range record.Failed {
-		fmt.Fprintf(out, "Not retried:     %s (%s %s)\n", failed.Version, failed.Result, failed.At)
+		fmt.Fprintf(out, "Not retried:     %s (%s %s)\n", releasecache.DisplayVersion(failed.Version), failed.Result, failed.At)
 	}
 }
 

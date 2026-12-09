@@ -30,6 +30,8 @@ type Release = { version: string; sequence: number; build?: string };
 const order = read<{
   compare: { name: string; a: Release; b: Release; want: number }[];
   minimum_release: { name: string; installed: string; minimum: string; ok: boolean }[];
+  not_release: string[];
+  display: { version: string; display: string }[];
 }>('releasecache', 'testdata', 'release-order.json');
 
 const sign = (n: number) => (n > 0 ? 1 : n < 0 ? -1 : 0);
@@ -49,6 +51,19 @@ test('minimum_release is a line, compared by line only (an old-shape value is re
   for (const v of order.minimum_release) {
     assert.equal(version.meetsMinimumRelease(v.installed, v.minimum), v.ok, v.name);
   }
+});
+
+test('a two-part version ("0.7", what a screen shows) is not a release version', () => {
+  assert.ok(order.not_release.length > 0);
+  for (const value of order.not_release) {
+    assert.equal(version.parseReleaseVersion(value), null, value);
+    assert.equal(version.releaseLine(value), null, value);
+  }
+});
+
+test('screens show X.Y when Z is 0, X.Y.Z for a patch, and Dev/Alpha/Beta N for builds (display vectors)', () => {
+  assert.ok(order.display.length > 0);
+  for (const v of order.display) assert.equal(version.displayRelease(v.version), v.display, `displayRelease(${JSON.stringify(v.version)})`);
 });
 
 test('a release key needs a release version (or line) and a positive sequence', () => {

@@ -9,9 +9,10 @@ import (
 )
 
 // What a box shows about its System is the installed release document's
-// version (0.6.13-dev.5 on dev; the same files promoted show 0.6.13-alpha.1,
-// 0.6.13-beta.1, 0.6.13), never a build name. The details (--verbose) add the
-// git tree and sha256 of each part.
+// version (0.7.0-dev.5 on dev; the same files promoted show 0.7.0-alpha.1,
+// 0.7.0-beta.1, 0.7.0), never a build name. Short output shows it in the 0.Y.Z
+// numbering ("0.7 Dev 5", "0.7"); the details (--verbose) keep the full name
+// and add the git tree and sha256 of each part.
 
 // installedRelease is the committed receipt's release or, before the first
 // commit (a fresh install), the installer's accepted selection; installing
@@ -81,20 +82,31 @@ func short(value string, n int) string {
 
 type versionLine struct{ Label, Value string }
 
+// shownReleaseText is a line about YouEye's own releases as the short CLI
+// output shows it: each release version in the 0.Y.Z numbering ("0.7",
+// "0.7 Dev 5"); verbose keeps the full names (0.7.0-dev.5).
+func shownReleaseText(text string, verbose bool) string {
+	if verbose {
+		return text
+	}
+	return releasecache.DisplayVersionsIn(text)
+}
+
 // releaseVersionLines are the lines `youeye version` prints for an installed
-// release: the release, then per part its version. verbose adds the release's
-// tree and each member's tree and sha256 (never a build name).
+// release: the release, then per part its version ("0.7", "from 0.6.24").
+// verbose names them in full (0.7.0) and adds the release's tree and each
+// member's tree and sha256 (never a build name).
 func releaseVersionLines(r releasecache.CoreRelease, installing, verbose bool) []versionLine {
-	youeye := r.Version
+	youeye := shownReleaseText(r.Version, verbose)
 	if installing {
 		youeye += " (installing)"
 	}
 	lines := []versionLine{
 		{"YouEye", youeye},
-		{"System image", rolePartVersion(r, "appliance")},
-		{"Spine", rolePartVersion(r, "spine")},
-		{"Control Panel", rolePartVersion(r, "cp")},
-		{"UI", rolePartVersion(r, "ui")},
+		{"System image", shownReleaseText(rolePartVersion(r, "appliance"), verbose)},
+		{"Spine", shownReleaseText(rolePartVersion(r, "spine"), verbose)},
+		{"Control Panel", shownReleaseText(rolePartVersion(r, "cp"), verbose)},
+		{"UI", shownReleaseText(rolePartVersion(r, "ui"), verbose)},
 	}
 	if !verbose {
 		return lines

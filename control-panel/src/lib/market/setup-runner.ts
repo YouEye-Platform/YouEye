@@ -163,6 +163,20 @@ export interface SetupRunContext {
    * locks other operations wait for: the periodic re-wire.
    */
   deadlineMs?: number;
+  /**
+   * Ends the run before its next step (`SetupAbortedError`; never skipped by `allow_failure`): a connection's wiring
+   * that waits for an app while the owner disconnects it. Only what changes nothing is cut short under way: a `wait:`
+   * poll and its pause, a GET or HEAD request, a `sleep:` and an address lookup. A command, a request that writes (any
+   * other method), a file write and a restart under way finish first, each within its own limit: the run ends only
+   * once nothing it started can still change the app, so what follows (a Disconnect's `remove:` steps) sees all it did.
+   */
+  signal?: AbortSignal;
+  /**
+   * Containers known to be stopped when the run starts (a `remove:` run for a connection of an app that is off): a
+   * `wait:` on one fails at once instead of polling an app that cannot answer for its whole timeout (minutes, during
+   * which a Disconnect holds the app).
+   */
+  stopped?: readonly string[];
 }
 
 export interface SetupAllowedFailure {
@@ -181,6 +195,14 @@ export class SetupDeadlineError extends Error {
       ? `the setup file ran longer than ${limitMs / 60_000} minutes`
       : `the setup file ran longer than ${Math.ceil(limitMs / 1000)} seconds`);
     this.name = 'SetupDeadlineError';
+  }
+}
+
+/** The run was cancelled (`SetupRunContext.signal`); never skipped by `allow_failure`, never wrapped in a step error. */
+export class SetupAbortedError extends Error {
+  constructor() {
+    super('the setup file was cancelled');
+    this.name = 'SetupAbortedError';
   }
 }
 
@@ -435,11 +457,30 @@ class Run {
     return this.io.now ? this.io.now() : Date.now();
   }
 
-  /** Time left before the file deadline; throws once it has passed. */
+  /** Time left before the file deadline; throws once it has passed, or once the run was cancelled. */
   private remaining(): number {
+    if (this.context.signal?.aborted) throw new SetupAbortedError();
     const left = this.deadline - this.now();
     if (left <= 0) throw new SetupDeadlineError(this.limitMs);
     return left;
+  }
+
+  /**
+   * `work`, or `SetupAbortedError` as soon as the run is cancelled. What `work` does goes on (bounded by its own
+   * limit) and is not waited for: only for work that changes nothing (see `SetupRunContext.signal`).
+   */
+  private cut<T>(work: Promise<T>): Promise<T> {
+    const signal = this.context.signal;
+    if (!signal) return work;
+    if (signal.aborted) {
+      work.catch(() => undefined);
+      return Promise.reject(new SetupAbortedError());
+    }
+    return new Promise<T>((resolve, reject) => {
+      const abort = () => reject(new SetupAbortedError());
+      signal.addEventListener('abort', abort, { once: true });
+      work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+    });
   }
 
   private scope(item?: unknown): Data {
@@ -487,7 +528,7 @@ class Run {
   private async url(endpoint: Endpoint, path: string, template: string): Promise<string> {
     if (!isRelativeHttpPath(path)) throw new Error(`"${pathForMessage(template)}" is not a path on the app`);
     const key = `${endpoint.network}/${endpoint.container}`;
-    const address = this.addresses.get(key) ?? await this.io.address(endpoint.container, endpoint.network);
+    const address = this.addresses.get(key) ?? await this.cut(this.io.address(endpoint.container, endpoint.network));
     const family = isIP(address);
     if (!family) throw new Error(`no IP address for ${endpoint.label}`);
     const origin = `http://${family === 6 ? `[${address}]` : address}:${endpoint.port}`;
@@ -500,7 +541,9 @@ class Run {
   /** `template`: the path as the file wrote it, for messages (the substituted one may hold secrets). */
   private async send(endpoint: Endpoint, method: string, path: string, template: string, headers: Record<string, string>, body?: string, timeoutMs: number = SETUP_LIMITS.requestMs) {
     const url = await this.url(endpoint, path, template);
-    return this.io.fetch(url, { method, headers, body, timeoutMs: Math.min(timeoutMs, this.remaining()), maxBytes: SETUP_LIMITS.responseBytes });
+    const request = this.io.fetch(url, { method, headers, body, timeoutMs: Math.min(timeoutMs, this.remaining()), maxBytes: SETUP_LIMITS.responseBytes });
+    // A request that may write finishes even when the run is cancelled meanwhile: the next step boundary ends the run.
+    return method === 'GET' || method === 'HEAD' ? this.cut(request) : request;
   }
 
   private headers(step: HttpStep, scope: Data): Record<string, string> {
@@ -620,6 +663,7 @@ class Run {
 
   private async wait(step: Extract<SetupStep, { wait: unknown }>['wait']): Promise<void> {
     const endpoint = this.ownEndpoint(step.container);
+    if (this.context.stopped?.includes(endpoint.container)) throw new Error(`${endpoint.label} is stopped`);
     const path = interpolate(step.http, this.scope());
     const deadline = Math.min(this.deadline, this.now() + (step.timeout ? step.timeout * 1000 : SETUP_LIMITS.waitMs));
     let last = 'no response';
@@ -631,6 +675,7 @@ class Run {
         if (response.status >= 200 && response.status < 300) return;
         last = `HTTP ${response.status}`;
       } catch (error) {
+        if (error instanceof SetupAbortedError) throw error;
         if (error instanceof Error && /not a path|not a container|has no port/.test(error.message)) throw error;
         last = error instanceof Error ? error.message : String(error);
       }
@@ -638,7 +683,7 @@ class Run {
         this.remaining();
         throw new Error(`${pathForMessage(step.http)} was not ready in time (${last})`);
       }
-      await this.io.sleep(Math.min(SETUP_LIMITS.waitIntervalMs, Math.max(0, deadline - this.now())));
+      await this.cut(this.io.sleep(Math.min(SETUP_LIMITS.waitIntervalMs, Math.max(0, deadline - this.now()))));
     }
   }
 
@@ -661,6 +706,7 @@ class Run {
     const scope = this.scope();
     const argv = step.run.map((arg) => interpolate(arg, scope));
     if (argv.length === 0 || !argv[0]) throw new Error('exec needs a program');
+    // Never cut: a command may write, and a cancelled run ends only once it has (within its timeout).
     const result = await this.io.exec(container, argv, Math.min(step.timeout ? step.timeout * 1000 : SETUP_LIMITS.execMs, this.remaining()));
     // The last lines of its output say why, redacted: they may repeat the secrets the command was given.
     if (result.exitCode !== 0) {
@@ -681,7 +727,7 @@ class Run {
     }
     if ('sleep' in step) {
       if (step.sleep * 1000 >= this.remaining()) throw new SetupDeadlineError(this.limitMs);
-      return this.io.sleep(step.sleep * 1000);
+      return this.cut(this.io.sleep(step.sleep * 1000));
     }
     throw new Error('unknown step');
   }
@@ -695,6 +741,8 @@ class Run {
         await this.step(step);
         this.remaining();
       } catch (error) {
+        // Cancelled: said as such by the caller, not as this step's failure.
+        if (error instanceof SetupAbortedError) throw error;
         const message = error instanceof Error ? error.message : String(error);
         const output = error instanceof SetupOutputError && error.output ? error.output : undefined;
         const allowFailure = !(error instanceof SetupDeadlineError)

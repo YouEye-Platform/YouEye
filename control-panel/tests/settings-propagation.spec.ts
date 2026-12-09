@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { containerOrder, fakeIncus, loadSnapshot, loadSource } from './fixtures/update-provider-harness';
+import * as variables from '../src/lib/market/variables';
 
 const PENDING = 'user.youeye.env-restart-pending';
 
@@ -41,7 +42,10 @@ function load(platform = { siteName: 'Home', timezone: 'UTC', locale: 'en', vers
     '@/lib/apps/container-order': containerOrder(),
     './metadata': { listInstalledApps: async () => apps },
     './platform-env': { platformVariables: async () => ({ YOUEYE_SITE_NAME: platform.siteName,
-      YOUEYE_TIMEZONE: platform.timezone, YOUEYE_LOCALE: platform.locale, YOUEYE_PLATFORM_VERSION: platform.version }) },
+      YOUEYE_TIMEZONE: platform.timezone, YOUEYE_LOCALE: platform.locale, YOUEYE_PLATFORM_VERSION: platform.version }),
+    platformRenderContext: async () => ({ domain: 'box.example', version: platform.version, locale: platform.locale,
+      timezone: platform.timezone, site_name: platform.siteName }) },
+    './variables': variables,
     './frozen-manifest': { readInstalledAppManifest: async (appId: string) => manifests[appId] ?? ({ capabilities: { smtp: appId === 'memos' } }) },
     './update-admission': { withAppLifecycle: async (appId: string, work: () => unknown) => { locks.push(appId); return work(); } },
     '@/lib/settings': { settingsService: { getAll: async () => ({ smtpHost: 'mail.example', smtpPort: 587, smtpFrom: 'box@example' }) } },
@@ -314,4 +318,100 @@ test('a URL change marks a container before it rewrites its env file; a mark tha
   assert.equal(await reconfigure.updateContainerEnvFile('app-notes', 'old.test', 'new.test', undefined, mark), true);
   assert.deepEqual(log, ['mark:app-notes', 'write:app-notes']);
   assert.equal(files['app-notes'], 'APP_URL=https://notes.new.test\n');
+});
+
+// ─── The box's time zone ──────────────────────────────────
+
+/** memos maps the zone into its app (`TZ`, `APP_TIMEZONE`) and its database sidecar; notes declares YOUEYE_TIMEZONE itself. */
+const zoneManifests = () => ({
+  memos: {
+    env_mapping: { TZ: '${platform.timezone}', APP_TIMEZONE: '${ platform.timezone }', MEMOS_PORT: '5230' },
+    containers: [
+      { name: 'main', type: 'oci', primary: true, environment: {} },
+      { name: 'db', type: 'oci', environment: { TZ: '${platform.timezone}', PGTZ: 'UTC' } },
+    ],
+  },
+  notes: { env_mapping: { YOUEYE_TIMEZONE: 'Etc/UTC' }, containers: [{ name: 'main', type: 'oci', primary: true, environment: {} }] },
+});
+
+test('a zone change reaches the values an app maps from it, with one restart; an app that uses neither is left alone', async () => {
+  const f = load(undefined, zoneManifests());
+  f.incus.instances.get('app-notes')!.config['environment.YOUEYE_TIMEZONE'] = 'Etc/UTC';
+  // As installed: every value holds UTC.
+  let result = await f.propagation.propagateTimezoneToApps();
+  assert.deepEqual(result, { appsUpdated: ['memos'], appsFailed: [], errors: [] });
+  const main = () => f.incus.instances.get('app-memos')!.config;
+  const db = () => f.incus.instances.get('app-memos-db')!.config;
+  assert.equal(main()['environment.TZ'], 'UTC');
+  assert.equal(main()['environment.APP_TIMEZONE'], 'UTC');
+  assert.equal(db()['environment.TZ'], 'UTC');
+
+  f.platform.timezone = 'Europe/Prague';
+  f.incus.log.length = 0; f.locks.length = 0;
+  result = await f.propagation.propagateTimezoneToApps();
+  assert.deepEqual(result, { appsUpdated: ['memos'], appsFailed: [], errors: [] });
+  assert.equal(main()['environment.TZ'], 'Europe/Prague');
+  assert.equal(main()['environment.APP_TIMEZONE'], 'Europe/Prague');
+  assert.equal(main()['environment.YOUEYE_TIMEZONE'], 'Europe/Prague');
+  assert.equal(db()['environment.TZ'], 'Europe/Prague');
+  assert.equal(db()['environment.YOUEYE_TIMEZONE'], 'Europe/Prague');
+  // Only the zone: the other platform values and the app's own values are not written.
+  assert.equal(main()['environment.YOUEYE_SITE_NAME'], undefined);
+  assert.equal(main()['environment.MEMOS_PORT'], undefined);
+  assert.equal(db()['environment.PGTZ'], undefined);
+  // One restart of the app: each running container stopped once and started once, in app order.
+  assert.deepEqual(f.incus.log.filter(entry => !entry.startsWith('patch:')), [
+    'stop:app-memos:60', 'stop:app-memos-db:120', 'start:app-memos-db', 'start:app-memos',
+  ]);
+  // notes keeps its own YOUEYE_TIMEZONE and maps nothing from the zone: not taken, written or restarted.
+  assert.deepEqual(f.locks, ['memos']);
+  assert.equal(f.incus.instances.get('app-notes')!.config['environment.YOUEYE_TIMEZONE'], 'Etc/UTC');
+
+  // Everything holds the zone now.
+  f.incus.log.length = 0;
+  assert.deepEqual(await f.propagation.propagateTimezoneToApps(), { appsUpdated: [], appsFailed: [], errors: [] });
+  assert.deepEqual(f.incus.log, []);
+  const platform = { domain: 'box.example', version: '0.6.13', locale: 'en', timezone: 'Europe/Prague', site_name: 'Home' };
+  assert.equal(await f.propagation.appHoldsTimezone(apps[0], platform), true);
+  assert.equal(await f.propagation.appHoldsTimezone(apps[0], { ...platform, timezone: 'Asia/Tokyo' }), false);
+});
+
+test('only the given apps move; a mixed template keeps its install value; a native app is not restarted for the zone', async () => {
+  const manifests: Record<string, unknown> = zoneManifests();
+  const memos = zoneManifests().memos as { env_mapping: Record<string, string> };
+  memos.env_mapping = { ...memos.env_mapping, LOG_LINE: '${platform.timezone}:${secret.key}',
+    // With the version, it would change at every release and restart the app the night after.
+    AGENT: '${platform.timezone} v${platform.version}' };
+  manifests.memos = memos;
+  manifests.notes = { env_mapping: { TZ: '${platform.timezone}' }, containers: [{ name: 'main', type: 'lxd', primary: true, environment: {} }] };
+  const f = load({ siteName: 'Home', timezone: 'America/Chicago', locale: 'en', version: '0.6.13' }, manifests);
+  f.incus.instances.get('app-memos')!.config['environment.LOG_LINE'] = 'UTC:k3y';
+  f.incus.instances.get('app-memos')!.config['environment.AGENT'] = 'UTC v0.6.12';
+  const result = await f.propagation.propagateTimezoneToApps([apps[0]]);
+  assert.deepEqual(result.appsUpdated, ['memos']);
+  assert.equal(f.incus.instances.get('app-memos')!.config['environment.LOG_LINE'], 'UTC:k3y');
+  assert.equal(f.incus.instances.get('app-memos')!.config['environment.AGENT'], 'UTC v0.6.12');
+  assert.equal(f.incus.instances.get('app-memos')!.config['environment.TZ'], 'America/Chicago');
+  assert.equal(f.incus.instances.get('app-notes')!.config['environment.YOUEYE_TIMEZONE'], undefined, 'not given: not moved');
+  // The native app's service sees no platform variables: nothing is written and it is not restarted for the zone
+  // (install and reconfigure write YOUEYE_TIMEZONE to its instance, as before), and it holds the zone for the night.
+  f.incus.log.length = 0;
+  assert.deepEqual((await f.propagation.propagateTimezoneToApps()).appsUpdated, []);
+  assert.deepEqual(f.incus.log, []);
+  assert.equal(f.incus.instances.get('app-notes')!.config['environment.YOUEYE_TIMEZONE'], undefined);
+  assert.equal(f.incus.instances.get('app-notes')!.config['environment.TZ'], undefined);
+  const platform = { domain: 'box.example', version: '0.6.13', locale: 'en', timezone: 'America/Chicago', site_name: 'Home' };
+  assert.equal(await f.propagation.appHoldsTimezone(apps[1], platform), true);
+});
+
+test('the settings propagation carries the zone values too, so a later change never leaves them behind', async () => {
+  const f = load(undefined, zoneManifests());
+  f.platform.timezone = 'Australia/Melbourne';
+  const result = await f.propagation.propagateSettingsToApps();
+  assert.deepEqual(result.appsFailed, []);
+  assert.equal(f.incus.instances.get('app-memos')!.config['environment.TZ'], 'Australia/Melbourne');
+  assert.equal(f.incus.instances.get('app-memos-db')!.config['environment.TZ'], 'Australia/Melbourne');
+  assert.equal(f.incus.instances.get('app-memos')!.config['environment.YOUEYE_SITE_NAME'], 'Home');
+  // ... and the zone propagation finds nothing left to do.
+  assert.deepEqual((await f.propagation.propagateTimezoneToApps()).appsUpdated, []);
 });

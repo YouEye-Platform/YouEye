@@ -6,6 +6,7 @@ import (
 	"os/exec"
 
 	"github.com/spf13/cobra"
+	"github.com/youeye-platform/YouEye/releasecache"
 	"github.com/youeye-platform/YouEye/spine/internal/config"
 	"github.com/youeye-platform/YouEye/spine/internal/controlapi"
 	"github.com/youeye-platform/YouEye/spine/internal/logging"
@@ -88,7 +89,7 @@ func init() {
 
 	// Version command flags
 	versionCmd.Flags().BoolVar(&versionCheckFlag, "check", false, "Check for available updates")
-	versionCmd.Flags().BoolVarP(&versionVerboseFlag, "verbose", "v", false, "add each part's git tree and sha256")
+	versionCmd.Flags().BoolVarP(&versionVerboseFlag, "verbose", "v", false, "full release names (0.7.0-dev.5), each part's git tree and sha256")
 	statusCmd.Flags().BoolVar(&statusJSON, "json", false, "emit machine-readable runtime and component status")
 
 	// Infrastructure commands (existing)
@@ -150,16 +151,16 @@ var versionCmd = &cobra.Command{
 					value := line.Value
 					switch line.Label {
 					case "Spine":
-						value = runningSpineVersion(&r)
+						value = shownReleaseText(runningSpineVersion(&r), versionVerboseFlag)
 					case "Control Panel":
-						value = getControlPanelStatus(GetConfig())
+						value = shownReleaseText(getControlPanelStatus(GetConfig()), versionVerboseFlag)
 					}
 					output.StatusLine(line.Label, value, "")
 				}
 			} else {
 				output.StatusLine("YouEye", "no installed release recorded", output.Yellow)
-				output.StatusLine("Spine", runningSpineVersion(nil), "")
-				output.StatusLine("Control Panel", getControlPanelStatus(GetConfig()), "")
+				output.StatusLine("Spine", shownReleaseText(runningSpineVersion(nil), versionVerboseFlag), "")
+				output.StatusLine("Control Panel", shownReleaseText(getControlPanelStatus(GetConfig()), versionVerboseFlag), "")
 			}
 		} else {
 			output.StatusLine("Spine", Version+" (built "+BuildDate+")", output.Cyan)
@@ -178,6 +179,10 @@ var versionCmd = &cobra.Command{
 						if app, ok := a.(map[string]interface{}); ok {
 							name := firstOf(app, "displayName", "id")
 							ver := firstOf(app, "version")
+							// Pointer and native apps are numbered like YouEye ("0.7"); --verbose keeps the full name.
+							if appNumbered(app) && !versionVerboseFlag {
+								ver = releasecache.DisplayVersion(ver)
+							}
 							if name != "" && ver != "" {
 								output.StatusLine(name, ver, "")
 							}

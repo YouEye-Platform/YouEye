@@ -189,14 +189,15 @@ export async function waitForPiHole(
     const ip = await getContainerIP(containerName);
     if (ip) {
       try {
+        // FTL's own page that needs no sign-in: 200 on every Pi-hole 6 release (`/` answers 403, later 404).
         const [resp, dns] = await Promise.all([
-          fetch(`http://${ip}:80/`, { signal: AbortSignal.timeout(3000) }),
+          fetch(`http://${ip}:80/api/info/login`, { signal: AbortSignal.timeout(3000) }),
           execCommand(containerName, [
             '/usr/bin/dig', '+short', '+time=2', '+tries=1',
             '@127.0.0.1', 'pi.hole', 'A',
           ], { timeout: 5000 }),
         ]);
-        const webHealthy = resp.ok || resp.status === 301 || resp.status === 302 || resp.status === 403;
+        const webHealthy = resp.ok;
         const dnsHealthy = dns.exitCode === 0
           && dns.stdout.split(/\s+/).some((value) => /^(?:\d{1,3}\.){3}\d{1,3}$/.test(value));
         if (webHealthy && dnsHealthy) return true;

@@ -62,7 +62,7 @@ youeye_require_pnpm() {
     youeye_require_command pnpm
     local actual
     actual="$(pnpm --version)"
-    [[ $actual == 10.6.2 ]] || youeye_build_fail "pnpm 10.6.2 is required; found $actual"
+    [[ $actual == 10.34.9 ]] || youeye_build_fail "pnpm 10.34.9 is required; found $actual"
 	[[ -n ${YOUEYE_PNPM_STORE_DIR:-} && -d $YOUEYE_PNPM_STORE_DIR ]] || \
 		youeye_build_fail 'YOUEYE_PNPM_STORE_DIR must select the reviewed shared content-addressed store'
 }

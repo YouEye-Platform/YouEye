@@ -31,6 +31,7 @@ import { NO_DEVICE, UsbSlotPicker, useHomeNetworkHint, useHostDevices, useLanAcc
 import { gpuInstallChoice, gpuLowMemory, useGpuHint, useHostGpu } from '@/components/market/app-gpu';
 import { InputFields, inputProblem, missingInputs, typedInputs, useInputProblemText, type InputValues } from '@/components/market/app-inputs';
 import { InstallPorts, installPortChoices, installPortsReady, keptOwnerPorts, keptPortChoices, useBoxPorts, useProtocolText, type KeptPort, type PortChoices } from '@/components/market/app-ports';
+import { displayAppVersion } from '@/lib/version';
 
 interface InstallDialogProps {
   app: MarketApp;
@@ -408,7 +409,7 @@ function formatBytes(value: number | null): string {
             <Alert>
               <AlertTitle>{translateInterface("m9d7821eaa7d7")}</AlertTitle>
               <AlertDescription>
-                <p>{translateInterface("m502211a79754", {version: retainedData.version || translateInterface("ma191bf55dd89")})}</p>
+                <p>{translateInterface("m502211a79754", {version: retainedData.version ? displayAppVersion(retainedData.version, app.integration === "native") : translateInterface("ma191bf55dd89")})}</p>
                 {retainedData.canAdopt ? (
                   <label className="mt-3 flex items-center gap-2">
                     <input type="checkbox" checked={adoptRetainedData} onChange={event => {

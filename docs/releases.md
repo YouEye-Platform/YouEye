@@ -26,12 +26,27 @@ downloads use HTTPS with normal certificate checks. When signing returns, it att
 
 ## Versions: one build, a name per channel
 
-| What | Name | Example |
-|---|---|---|
-| A build (every publish; the dev channel) | `X.Y.Z-dev.N` | `0.6.13-dev.5` (the fifth build of 0.6.13) |
-| The same build on alpha | `X.Y.Z-alpha.N` | `0.6.13-alpha.1` |
-| The same build on beta | `X.Y.Z-beta.N` | `0.6.13-beta.1` |
-| The same build on stable | `X.Y.Z` | `0.6.13` |
+**Numbering (since 0.7.0).** YouEye, Pointer and the native apps number their releases `X.Y.Z`:
+
+- **Y** is the normal release line and grows with each release: 0.7, 0.8, 0.9 … 0.10 (each part is a number, so
+  0.10 comes after 0.9).
+- **Z** is a [patch release](#patch-releases) of a line that is already out: 0.7.1, 0.7.2. A normal release always
+  starts at Z = 0.
+- **X** moves only on the owner's word (1.0 at the public Release).
+
+Up to 0.6.24 each normal release raised Z (0.6.13, 0.6.14 …); 0.7.0 is the next line after 0.6.24 and an update for
+every box that can install 0.6.24. Nothing a box reads changed: the line keeps three parts everywhere it is written
+(`VERSION`, release documents, channel indexes, tags, `minimum_release`, `requires.youeye`), and a two-part `0.7` is
+not a release version (the readers refuse it). Only what a person reads is shorter: see
+[what a box shows](#what-a-box-shows).
+
+| What | Name | Example | Shown as |
+|---|---|---|---|
+| A build (every publish; the dev channel) | `X.Y.Z-dev.N` | `0.7.0-dev.5` (the fifth build of 0.7.0) | 0.7 Dev 5 |
+| The same build on alpha | `X.Y.Z-alpha.N` | `0.7.0-alpha.1` | 0.7 Alpha 1 |
+| The same build on beta | `X.Y.Z-beta.N` | `0.7.0-beta.1` | 0.7 Beta 1 |
+| The same build on stable | `X.Y.Z` | `0.7.0` | 0.7 |
+| A patch of stable 0.7 | `X.Y.Z` | `0.7.1` | 0.7.1 |
 
 - `VERSION` in each repository holds the line (`0.6.13`); the publish tool picks the next free `dev.N` and passes the
   full build name to the build as `YOUEYE_VERSION`, and the git tree as `YOUEYE_SOURCE_TREE`; `.youeye/build/lib.sh`
@@ -62,7 +77,8 @@ Releases are ordered by one rule everywhere (Go `releasecache.CompareReleases` i
 TypeScript `compareReleases` in `control-panel/src/lib/version.ts`; both read the shared vectors in
 `releasecache/testdata/release-order.json`), for the System and for every product:
 
-1. the **line** `X.Y.Z`, numerically (0.6.9 before 0.6.10);
+1. the **line** `X.Y.Z`, each part numerically (0.6.9 before 0.6.10, 0.6.24 before 0.7.0, 0.7.9 before 0.7.10,
+   0.9.3 before 0.10.0);
 2. then the build's **`sequence`**: its publish time in Unix seconds, written once when the build is published and
    kept by every promotion. The publish tools refuse a sequence that is not higher than every earlier release of
    the product.
@@ -79,20 +95,34 @@ written as a build name (`0.6.5-dev.2`) is read as its line.
 
 ## What a box shows
 
-A box shows the `version` of the release document it installed, on its channel, and nothing else: `0.6.13-dev.5`
-on dev; the same files promoted show `0.6.13-alpha.1`, `0.6.13-beta.1` or `0.6.13`. A dev box shows its dev name
-everywhere, because that is its version. The same version is used by the Control Panel (About, Settings → System,
-Settings → Apps, backups), the CLI (`youeye version`, `youeye status`, `youeye spine status`), the
-console, the dashboard (from `/etc/youeye/release.json`, [control-panel.md](control-panel.md#the-installed-release)),
-the heartbeat to the YouEye Names broker and the platform context apps get (`requires.youeye` checks it too).
+A box shows the `version` of the release document it installed, on its channel, and nothing else: `0.7.0-dev.5`
+on dev; the same files promoted are `0.7.0-alpha.1`, `0.7.0-beta.1` or `0.7.0`. A dev box shows its dev name
+everywhere, because that is its version.
+
+**On screen: 0.7; in documents: 0.7.0.** Every screen and every short CLI line shows the version in one display
+form: `X.Y` when Z is 0 and `X.Y.Z` for a patch, and a prerelease adds its channel and number: `0.7.0` is shown as
+"0.7", `0.7.1` as "0.7.1", `0.7.0-dev.5` as "0.7 Dev 5", `0.7.0-alpha.3` as "0.7 Alpha 3", `0.7.1-beta.1` as
+"0.7.1 Beta 1". A value that is not a release version (a test build's other name, `development`) is shown as it
+is. One rule does it everywhere: Go `releasecache.DisplayVersion` (and `DisplayVersionsIn` for a sentence),
+TypeScript `displayRelease` in `control-panel/src/lib/version.ts`, both checked against the `display` vectors in
+`releasecache/testdata/release-order.json`. It is used by the Control Panel (About, Settings → System, Updates and
+Apps, the System update screen, release notes, backups, the Market), the CLI's normal output (`youeye version`,
+`youeye status`, `youeye updates`, `youeye app`, `youeye market`), the console and the installer.
+
+Everything a machine or a support request reads keeps the full name: release documents, indexes, tags, State
+records, logs, every API field and `--json` output, `youeye version --verbose`, the heartbeat to the YouEye Names
+broker and the platform context apps get (`requires.youeye` checks it too; the dashboard reads it from
+`/etc/youeye/release.json`, [control-panel.md](control-panel.md#the-installed-release)). The same rule shows
+Pointer's and the native apps' versions, which use the same numbering; a Market app's own upstream version (and
+Incus, Caddy or PostgreSQL) is shown as it is.
 
 Pointer keeps the name of the release it installed: the same build under another channel's name is not offered as
 an update and not applied, until a newer build arrives (since 0.6.17). Native apps follow their market since 0.6.20:
 the same package under another version name is no new build there either; its manifest decides, and a new manifest
 for it that configures the app the same way is taken without a download or restart ([native-apps.md](native-apps.md)).
 
-For support, a details line gives the git tree: About shows `0.6.13 · b39fe307` (version · short tree) with a Copy
-button, and `youeye version --verbose` lists the release tree and each part's tree and SHA-256
+For support, a details line gives the full version and the git tree: About shows `0.7.0 · b39fe307` (version ·
+short tree) with a Copy button, and `youeye version --verbose` lists the release tree and each part's tree and SHA-256
 ([spine.md](spine.md#commands)). Neither shows a build name.
 
 ## Build identity
@@ -349,15 +379,24 @@ through the normal update, and no box ever goes back.
 | 3 | the reviewer | bring the fix into `dev`: cherry-pick the fix commits, or merge or squash the branch (its first commit sets `VERSION` and conflicts by design: `dev` keeps its own line) |
 | 4 | the publisher | `Tools/release/promote <product> <channel> --release <tag of the build>`: the same files on the channel, never a rebuild |
 
-**The patch line.** The patch takes the first line after the fixed release's line that no release of the product
-uses, on any host, under any name; `dev` then moves to the first unused line after the patch unless it is already
-on a later one. Stable `0.6.15` is patched as `0.6.16`, and `dev` goes on as `0.6.17`.
+**The patch line.** A patch of stable raises Z: it takes the first line after the fixed release's line that no
+release of the product uses, on any host, under any name; `dev` then moves to the first unused line after the patch
+unless it is already on a later one. Since 0.7.0 `dev` is always on a later line (the next Y), so it stays: stable
+`0.7.0` is patched as `0.7.1` (shown "0.7.1"), the next as `0.7.2`, while `dev` goes on building `0.8.0`. Up to
+0.6.24, when normal releases raised Z, stable `0.6.15` was patched as `0.6.16` and `dev` moved on to `0.6.17`.
+
+**A beta ahead of stable.** When beta holds a line stable does not have yet (beta `0.8.0-beta.1`, stable `0.7.0`), a
+fix for beta is not a new line: it is another build of beta's own line, built from beta's commit with the fix, with
+`VERSION` unchanged and a later `sequence`, and promoted to beta only as `0.8.0-beta.2` ("0.8 Beta 2"). Beta keeps
+its newer features, `dev` does not move, and the fix reaches `dev` first as for any patch, so only one build of the
+line is ever named `0.8.0` on stable. One urgent fix may go to both: stable as `0.7.1`, beta as `0.8.0-beta.2`.
 
 - Above the fixed release's line, because boxes take only a higher key and stable names a line once.
 - A line of its own, because inside one line only the publish time orders builds: a patch sharing a line with dev
   builds would sort among them by the clock, and that line's stable name could later mean two builds.
-- `dev` moves above it (one commit that changes `VERSION` only), so every later dev build sorts above the patch by
-  line and the next normal release is an update for patched boxes too.
+- `dev` stays above it, so every later dev build sorts above the patch by line and the next normal release is an
+  update for patched boxes too. Since 0.7.0 it already is (the next Y); a `dev` still on the patch's line or below
+  would move up by one commit that changes `VERSION` only.
 - When lines in between are in use (alpha already holds `0.6.16`, so the patch of stable `0.6.15` is `0.6.17`), the
   tool warns: the patch sorts above those builds without having their code. They can no longer be promoted over
   it, and a `minimum_release` (compared by line only) must not name one of those lines while boxes may come from
@@ -369,7 +408,7 @@ on a later one. Stable `0.6.15` is patched as `0.6.16`, and `dev` goes on as `0.
 **The build.** `publish` treats a ref that is not in `dev` like any other with two differences: it requires
 `--no-index` (a patch never goes on the dev channel), and it reuses unchanged parts only from builds in the branch's
 own history, never from a dev build that happens to have the same inputs for one part. The build is
-`0.6.16-dev.1`, with its own `sequence`.
+`0.7.1-dev.1`, with its own `sequence`.
 
 **Putting it on the channel.** `promote --release <tag>` does the ordinary promotion step (a new release document
 with the channel's name, the same files and `sequence`, the snapshot commit, the index write with its stone checks)
@@ -379,8 +418,8 @@ for exactly that build, and prints its plan first:
   the build is not built on that head (the head's source tree is not in the build's history): it would take the
   head's changes away from every box there.
 - Every channel from alpha up to the target whose head is older and part of the build takes it too, alpha first: a
-  patch of stable also goes to beta and alpha while they hold the fixed release, as `0.6.16-alpha.1`,
-  `0.6.16-beta.1` and `0.6.16`. A channel whose head is newer is left alone. So is a channel whose head is older by
+  patch of stable also goes to beta and alpha while they hold the fixed release, as `0.7.1-alpha.1`,
+  `0.7.1-beta.1` and `0.7.1`. A channel whose head is newer is left alone. So is a channel whose head is older by
   key but holds work the patch does not have; that head can then no longer reach the target, and the next build
   from `dev` replaces it. The dev channel is never written: it gets the fix through the merge and the next publish.
 - **Merge-back.** It is refused until the build's commit is in `dev`: an ancestor of `dev`, or every commit of the
@@ -446,7 +485,7 @@ A System update checks the installed CP and UI trees against what was shipped
 ([core-release-contract.md](core-release-contract.md#installed-file-checks)), so the servers must not write into
 their own trees. Both apps set `experimental.isrFlushToDisk: false` in `next.config.ts` (rendered routes stay in
 memory; build seeds are still read), the Control Panel's favicon is a static file in `control-panel/public/`, and
-both are on Next.js 16.4.6.
+both are on Next.js 16.5.1.
 
 `.youeye/build/control-panel` and `.youeye/build/ui` end with `youeye_guard_standalone_payload` (`payload-guard.sh`; not in `lib.sh`, which is an input of the system image), which
 runs `.youeye/build/payload-guard.mjs` on the packaged `standalone.tar`:
@@ -488,7 +527,8 @@ fix the app or its configuration. Never loosen the guard.
   commit messages name the version and tree only. `--stone-previous` as for publish. **Promote `youeye` alone**
   until the native apps and Pointer are rebuilt in the new shape: `all` would carry their old-shape dev heads to
   every channel, and refuses to move any product besides YouEye without `--yes`.
-  Release titles are "YouEye 0.6.22", "… Beta 1", "… Alpha 3", "… Dev 5"; the release text is the release notes
+  Release titles use the [display form](#what-a-box-shows): "YouEye 0.7", "YouEye 0.7.1", "YouEye 0.8 Beta 2",
+  "… Alpha 3", "… Dev 5" (tags and documents keep `0.7.0`); the release text is the release notes
   with the machine lines folded under "Build details". Plan and item numbers in a published tree stop a beta or
   stable promotion.
   - **alpha:** a promotion commit with the build's exact tree on the development forge's `main`; the alpha release

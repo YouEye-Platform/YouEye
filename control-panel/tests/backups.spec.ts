@@ -116,9 +116,9 @@ test('backups record releases by line, sequence and tree, alongside the old buil
   // Newer software made the backup: refused, naming versions only.
   const refused = assessBackupCompatibility(clean, promoted);
   assert.equal(refused.compatible, false);
-  assert.match(refused.summary, /newer Control Panel \(0\.6\.13; this box runs 0\.6\.12-beta\.1\)/);
+  assert.match(refused.summary, /newer Control Panel \(0\.6\.13; this box runs 0\.6\.12 Beta 1\)/);
   assert.equal(assessBackupCompatibility(promoted, clean).compatible, true);
-  assert.match(assessBackupCompatibility(promoted, clean).summary, /YouEye 0\.6\.12-beta\.1 recovery data can be migrated by this YouEye 0\.6\.13 server/);
+  assert.match(assessBackupCompatibility(promoted, clean).summary, /YouEye 0\.6\.12 Beta 1 recovery data can be migrated by this YouEye 0\.6\.13 server/);
   // Labels never decide: the same build under another name, or the same tree, is the same software.
   const sameBuild = backupSourceIdentityFromStatus(status, undefined, { core: core('0.6.12-dev.2', 100, tree('c'), '0.6.12-dev.2'), pointer: pointer('0.6.3-dev.4', 50, '0.6.3-dev.4') });
   assert.equal(assessBackupCompatibility(sameBuild, promoted).compatible, true);
@@ -126,7 +126,7 @@ test('backups record releases by line, sequence and tree, alongside the old buil
   assert.equal(assessBackupCompatibility(laterSameTree, promoted).compatible, true, 'reused parts (same trees) are not newer');
   const newerUI = assessBackupCompatibility({ ...laterSameTree, ui: { ...laterSameTree.ui!, source_tree: tree('9') } }, promoted);
   assert.equal(newerUI.compatible, false, 'a UI of a newer release is');
-  assert.match(newerUI.summary, /newer UI \(0\.6\.12-dev\.5; this box runs 0\.6\.12-beta\.1\)/);
+  assert.match(newerUI.summary, /newer UI \(0\.6\.12 Dev 5; this box runs 0\.6\.12 Beta 1\)/);
 
   // A backup from before 0.6.12 (build names only): by line, then the old build rule against the box's own build.
   const { release: _r, control_panel: _c, ui: _u, pointer: _p, ...older } = promoted;

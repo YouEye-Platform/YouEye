@@ -86,12 +86,17 @@ function storedBlock(raw: Record<string, unknown>): StoredBlock {
   return block && typeof block === 'object' && !Array.isArray(block) ? block as StoredBlock : {};
 }
 
+/** youeye.yaml's `timezone` as written (a Spine without the key keeps it under `extra`), or '' when none is set. */
+function configuredTimezone(raw: Record<string, unknown>): string {
+  const extra = raw.extra && typeof raw.extra === 'object' ? raw.extra as Record<string, unknown> : {};
+  return typeof raw.timezone === 'string' && raw.timezone.trim() ? raw.timezone.trim()
+    : typeof extra.timezone === 'string' && extra.timezone.trim() ? extra.timezone.trim() : '';
+}
+
 /** The settings with the defaults filled in, from youeye.yaml's content (as GET /api/config returns it). */
 export function settingsFromConfig(raw: Record<string, unknown>): AutoUpdateSettings {
   const block = storedBlock(raw);
-  const extra = raw.extra && typeof raw.extra === 'object' ? raw.extra as Record<string, unknown> : {};
-  const zone = typeof raw.timezone === 'string' && raw.timezone.trim() ? raw.timezone.trim()
-    : typeof extra.timezone === 'string' && extra.timezone.trim() ? extra.timezone.trim() : '';
+  const zone = configuredTimezone(raw);
   return {
     timezone: validTimeZone(zone) ? zone : 'UTC',
     timezoneSet: zone !== '',
@@ -118,6 +123,67 @@ export async function readAutoUpdateSettings(): Promise<AutoUpdateSettings> {
   return settingsFromConfig(await readRawConfig());
 }
 
+// ─── The zone apps get ─────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * The zone apps get (`${platform.timezone}`, `YOUEYE_TIMEZONE`): youeye.yaml's `timezone` when it is a zone Spine
+ * knows, else the host's /etc/timezone as it stands (the Control Panel container's, UTC on every box: what apps got
+ * before the box had a zone, so a box without one restarts no app for this), else UTC.
+ */
+export function platformTimezone(raw: Record<string, unknown>, hostZone: string | null): string {
+  const zone = configuredTimezone(raw);
+  const host = hostZone?.trim() || 'UTC';
+  if (!validTimeZone(zone)) return host;
+  // The host's zone spelled another way (`UTC` set, `Etc/UTC` on the host): the host's spelling, which the apps
+  // installed before already hold, so none restarts for a zone that is the same.
+  return sameZone(zone, host) ? host : zone;
+}
+
+function sameZone(a: string, b: string): boolean {
+  try {
+    const canonical = (zone: string) => new Intl.DateTimeFormat('en', { timeZone: zone }).resolvedOptions().timeZone;
+    return canonical(a) === canonical(b);
+  } catch {
+    return false;
+  }
+}
+
+function readHostTimezone(): string | null {
+  try {
+    return readFileSync('/etc/timezone', 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+/** `platformTimezone` of the box as it is now: Spine's config (the file while Spine restarts), else the host's zone. */
+export async function readPlatformTimezone(): Promise<string> {
+  let raw: Record<string, unknown> = {};
+  try {
+    raw = await readRawConfig();
+  } catch (error) {
+    console.warn('[platform-env] youeye.yaml could not be read; apps get the host\'s time zone:', error instanceof Error ? error.message : error);
+  }
+  return platformTimezone(raw, readHostTimezone());
+}
+
+// One count per process, also when Next bundles this module more than once (the settings route and the jobs).
+const writesKey = Symbol.for('youeye.timezone-writes');
+const writes = globalThis as typeof globalThis & { [writesKey]?: number };
+
+/**
+ * Counts the zone writes of this Control Panel (Settings → Updates, setup, the first start's zone): the platform
+ * context (`getPlatformContext`) drops its cached zone when the count moves, so an install right after a change
+ * renders the new zone.
+ */
+export function timezoneWriteCount(): number {
+  return writes[writesKey] ?? 0;
+}
+
+export function noteTimezoneWritten(): void {
+  writes[writesKey] = (writes[writesKey] ?? 0) + 1;
+}
+
 /**
  * Applies a change. The stored block keeps the keys nobody changed (an absent key keeps following its default);
  * Spine refuses an unknown zone or a window it could not use.
@@ -138,7 +204,14 @@ export async function writeAutoUpdateSettings(change: AutoUpdateChange): Promise
   const patch: Record<string, unknown> = {};
   if (change.system !== undefined || change.apps !== undefined || window || change.noticeShown !== undefined) patch.updates = block;
   if (change.timezone !== undefined) patch.timezone = change.timezone;
-  if (Object.keys(patch).length > 0) await spineClient.patchConfig(patch);
+  if (Object.keys(patch).length > 0) {
+    try {
+      await spineClient.patchConfig(patch);
+    } finally {
+      // A write that failed late may still have landed: the next read asks Spine again.
+      if (change.timezone !== undefined) noteTimezoneWritten();
+    }
+  }
   return readAutoUpdateSettings();
 }
 

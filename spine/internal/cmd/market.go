@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/youeye-platform/YouEye/releasecache"
 	"github.com/youeye-platform/YouEye/spine/internal/controlapi"
 	"github.com/youeye-platform/YouEye/spine/internal/output"
 )
@@ -341,7 +342,7 @@ func marketSearchRows(catalog []interface{}, query string) [][]string {
 		if !strings.Contains(searchable, query) {
 			continue
 		}
-		rows = append(rows, []string{id, name, textOf(app, "sourceName", "sourceId"), textOf(app, "version"), marketAppNote(app), truncate(desc, 50)})
+		rows = append(rows, []string{id, name, textOf(app, "sourceName", "sourceId"), shownAppVersion(app, textOf(app, "version")), marketAppNote(app), truncate(desc, 50)})
 	}
 	return rows
 }
@@ -439,12 +440,12 @@ func marketInfoLines(data map[string]interface{}) [][2]string {
 	}
 	add("Market", market)
 	add("Market address", textOf(app, "sourceRepoUrl"))
-	add("Version", textOf(app, "version"))
+	add("Version", shownAppVersion(app, textOf(app, "version")))
 	if blocked, ok := app["installBlocked"].(map[string]interface{}); ok && blocked != nil {
 		add("Cannot install", textOf(blocked, "message"))
 	}
 	if version := textOf(app, "needsYouEye"); version != "" {
-		add("Needs", "YouEye "+version)
+		add("Needs", "YouEye "+releasecache.DisplayVersion(version))
 	}
 	if notAccepted, _ := app["sourceNotAccepted"].(bool); notAccepted {
 		add("Market accepted", "no (youeye market accept "+textOf(app, "sourceId")+")")
@@ -464,7 +465,7 @@ func marketInfoLines(data map[string]interface{}) [][2]string {
 	if installed, ok := data["installed"].(map[string]interface{}); ok {
 		text := "yes"
 		if version := textOf(installed, "version"); version != "" {
-			text = "version " + version
+			text = "version " + shownAppVersion(app, version)
 		}
 		if from := textOf(installed, "sourceName", "sourceId"); from != "" {
 			if id := textOf(installed, "sourceId"); id != "" && id != from {
@@ -624,6 +625,15 @@ var hexCommit = regexp.MustCompile(`^[0-9a-fA-F]{4,64}$`)
 // characters and escape sequences (terminalText), on one line.
 func textOf(m map[string]interface{}, keys ...string) string {
 	return terminalText(firstOf(m, keys...), false)
+}
+
+// shownAppVersion is version (of app) as the CLI shows it: YouEye's own parts, Pointer and native apps are numbered
+// like YouEye ("0.7", "0.7.1", "0.7 Dev 5"); container apps' upstream versions are shown as they are.
+func shownAppVersion(app map[string]interface{}, version string) string {
+	if appNumbered(app) {
+		return releasecache.DisplayVersion(version)
+	}
+	return version
 }
 
 // terminalText is text from a market or the Control Panel made safe to print: invalid UTF-8 is replaced, escape

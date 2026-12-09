@@ -601,6 +601,25 @@ pool's own datasets were unmounted is left as it is). Look at what is there (`fi
 and move away anything you need; a restart of the box clears mounts left behind. Then run
 `youeye app recover <app>`: the rollback runs again from its restore points.
 
+## An app shows times in UTC, or in an old time zone
+
+Apps take the box's time zone (Settings → Updates, or `youeye updates`). An app sees it through the values its
+manifest maps from `${platform.timezone}` (often `TZ`) and through `YOUEYE_TIMEZONE`; what it does with them is the
+app's own (some apps also have a time zone of their own in their settings, or per person).
+
+- See what the app's container holds: `incus config get <container> environment.TZ` (or the key its manifest maps)
+  and `incus config get <container> environment.YOUEYE_TIMEZONE`. `incus config get <container>
+  user.youeye.env-restart-pending` says `1` when the values are written but the app has not restarted since.
+- After a change in Settings → Updates the apps move at once, one at a time; after `youeye updates timezone` within a
+  minute or two. A box that updated from a release before the box had a time zone moves its apps in the next update
+  window (03:00–05:00 box time by default). The Control Panel log says each move: `incus exec youeye-control --
+  journalctl -u youeye-control --no-pager | grep '\[timezone\]'`.
+- A move that failed (the app could not be stopped, its record could not be read) is tried again in the next window;
+  restarting the app yourself also gives it the written values. An app the owner stopped reads them at its next start.
+- Native apps (Notes, Wiki and the other YouEye apps) don't see the zone through these values yet, and are not
+  restarted when it changes.
+- A box with no zone of its own gives apps the Control Panel's `/etc/timezone` (UTC).
+
 ## An app stays stopped after a reboot
 
 Up to 0.6.13 an app container that did not come back (after a reboot or a crash) could stay stopped for good: the
@@ -754,7 +773,7 @@ for d in $(incus config device list youeye-postgres); do
 done
 incus start youeye-postgres
 incus exec youeye-postgres -- cat /var/lib/postgresql/data/PG_VERSION   # 17
-youeye status                                                           # PostgreSQL running (v17.10)
+youeye status                                                           # PostgreSQL running (v17.12)
 # Close the move's record as the update's recovery does: its dumps then go at the next cleanup pass.
 now=$(date -u +%FT%TZ)
 jq --arg now "$now" '.state = "rolled-back" | .stage = "done" | .reason = "PostgreSQL 17 was put back by hand"

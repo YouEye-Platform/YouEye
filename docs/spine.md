@@ -414,7 +414,7 @@ the owner's buttons. What it does, skips and records is in
 | `youeye updates` | the settings (System and apps on or off, the window, the box's time zone) and what the nightly job last did: its current request, the last update, the last check, why it waits, versions it will not try again |
 | `youeye updates auto system\|apps on\|off` | turn automatic System or app updates on or off |
 | `youeye updates window 03:00-05:00` | the nightly window, box time (it may cross midnight; two different times) |
-| `youeye updates timezone Europe/Berlin` | the box's time zone (an IANA name) |
+| `youeye updates timezone Europe/Berlin` | the box's time zone (an IANA name): the window is read in it, and apps take it within a few minutes, each restarted once ([control-panel.md](control-panel.md#the-boxs-time-zone-in-apps)) |
 
 The changes go through Spine's `PATCH /api/config` (the same as Settings → Updates) and keep the keys nobody changed;
 an unknown zone or an unusable window is refused. Test boxes turn both switches off before a check that must not see

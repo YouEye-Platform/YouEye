@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import Link from "next/link";
 import { AutomaticUpdatesLine } from "./updates-summary";
 import { useReleaseNotes, WhatsNew, WhatsNewSinceUpdate } from "./release-notes";
+import { displayRelease } from "@/lib/version";
 import type { CoreUpdateAction, CoreUpdateCandidate, CoreUpdateRequest } from "@/lib/spine/client";
 import type { CoreUpdateStatusWithPostgres } from "@/lib/infrastructure/postgres-cleanup";
 
@@ -170,7 +171,7 @@ async function headers() {
       <div className="min-w-0">
         <h2 className="text-[13px] font-medium text-muted-foreground">{t("update.installed")}</h2>
         <p className="mt-0.5 break-words text-xl font-semibold tracking-tight tabular-nums">
-          {status.installed?.release.version ? `YouEye ${status.installed.release.version}` : translateInterface("mc0a7f647c17d")}
+          {status.installed?.release.version ? `YouEye ${displayRelease(status.installed.release.version)}` : translateInterface("mc0a7f647c17d")}
         </p>
         {stateLine && <p className="mt-1 text-sm text-muted-foreground" role="status">{stateLine}{unfinished && currentStep && !waitingForRestart && !waitingForApps && !canRetryAdmission ? ` · ${stepLabels[currentStep.name] ?? translateInterface("m89f42c216c85")}` : ""}</p>}
         {!unfinished && <div className="mt-1"><WhatsNewSinceUpdate view={notes} /></div>}
@@ -191,14 +192,14 @@ async function headers() {
       <Button variant="outline" disabled={!!busy} onClick={() => void submit(pending.action, pending)}>{translateInterface("m16003a1a9190")}</Button>
     </div>}
     {available && !unfinished && <div className="space-y-3">
-      <p className="text-sm">{translateInterface("mdacfb2679d3b", {version: candidate.release.version})} {candidate.restart_required ? translateInterface("mddd9af48f331") : translateInterface("m435af341384a")}</p>
+      <p className="text-sm">{translateInterface("mdacfb2679d3b", {version: displayRelease(candidate.release.version)})} {candidate.restart_required ? translateInterface("mddd9af48f331") : translateInterface("m435af341384a")}</p>
       {postgresMoveFrom !== null && <p className="text-sm text-muted-foreground">{translateInterface("mda90c9827552", {from: postgresMoveFrom})}</p>}
       <WhatsNew lines={notes?.update} />
-      <Button disabled={!!busy || !!pending} onClick={() => void submit("stage")}>{candidate.restart_required ? translateInterface("mb1025ed60c51", { value0: String(candidate.release.version) }) : translateInterface("mfa4031f94844", { value0: String(candidate.release.version) })}</Button>
+      <Button disabled={!!busy || !!pending} onClick={() => void submit("stage")}>{candidate.restart_required ? translateInterface("mb1025ed60c51", { value0: displayRelease(String(candidate.release.version)) }) : translateInterface("mfa4031f94844", { value0: displayRelease(String(candidate.release.version)) })}</Button>
     </div>}
     {candidate && !available && !unfinished && <p className="text-sm text-muted-foreground" role="status">{candidate.behind && candidate.message ? candidate.message : t("update.upToDate")}</p>}
     {unfinished && <div className="space-y-3">
-      <p className="text-sm text-muted-foreground">{translateInterface("m9da15bdd0599", {version: transaction.target_version})}</p>
+      <p className="text-sm text-muted-foreground">{translateInterface("m9da15bdd0599", {version: displayRelease(transaction.target_version)})}</p>
       {waitingForApps && <p className="text-sm text-muted-foreground">{translateInterface("m7460797e6c6d")}</p>}
       {canRetryAdmission && <p className="text-sm text-muted-foreground">{admissionBlocked ? translateInterface("m2708962963e3") : translateInterface("mfa12e6c66819")}</p>}
       {transaction.error && <p className="text-sm text-destructive">{transaction.error}</p>}
@@ -208,7 +209,7 @@ async function headers() {
       {failedStep && canCancel && <p className="text-sm text-muted-foreground">{translateInterface("ma68984fb082f")}</p>}
       {recoveryMessage && <p className="text-sm text-muted-foreground">{recoveryMessage}</p>}
       <div className="flex flex-wrap gap-2">
-        {transaction.phase === "awaiting-restart" && <Button disabled={!!busy || !!pending} onClick={() => void submit("activate")}>{translateInterface("m0bf8bea46557", {version: transaction.target_version})}</Button>}
+        {transaction.phase === "awaiting-restart" && <Button disabled={!!busy || !!pending} onClick={() => void submit("activate")}>{translateInterface("m0bf8bea46557", {version: displayRelease(transaction.target_version)})}</Button>}
         {canCancel && <Button variant="outline" disabled={!!busy || !!pending} onClick={() => void submit("cancel")}>{translateInterface("me5013ddb039e")}</Button>}
         {transaction.phase !== "cancelling" && !waitingForRestart && !failedStep && <Button variant="outline" disabled={!!busy || !!pending || waitingForApps} onClick={() => void submit("resume")}>{canRetryAdmission ? recovering ? translateInterface("mf37b055f32a8") : translateInterface("md29ed82b9eeb") : translateInterface("m5aff816e24b2")}</Button>}
         {transaction.phase === "needs-recovery" && !canCancel && <Button variant="outline" disabled={!!busy || !!pending} onClick={() => void submit("recover")}>{translateInterface("mcbc4381b5be7")}</Button>}

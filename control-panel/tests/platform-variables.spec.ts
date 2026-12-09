@@ -150,3 +150,42 @@ test('update: a native runtime gets them in its instance environment, its env fi
   await f.provider.applyConfiguration(f.record('notes'), f.notes.manifest, {});
   assert.deepEqual(puts, []);
 });
+
+test('the platform zone is the box\'s, read through one helper; a zone written since is read again at once', async () => {
+  let zone = 'Europe/Prague';
+  let writes = 0;
+  let reads = 0;
+  const env = loadSource('lib/market/platform-env.ts', (name) => {
+    if (name === '@/lib/updates/auto-settings') {
+      return { readPlatformTimezone: async () => { reads += 1; return zone; }, timezoneWriteCount: () => writes };
+    }
+    if (name === '@/lib/settings') return { settingsService: { getAll: async () => ({ siteName: 'Cabin', domain: 'box.example', language: 'de' }) } };
+    if (name === '@/lib/releases/installed-release') return { installedRelease: async () => ({ version: '0.6.25' }) };
+    if (name === './engine-helpers') return { getContainerName: (appId: string) => `app-${appId}` };
+    if (name === '@/lib/identity/provider') return { getIdentityProviderConfig: async () => ({ name: 'Cabin ID', externalUrl: 'https://id.box.example', internalUrl: '' }) };
+    return {};
+  });
+  assert.equal((await env.getPlatformContext()).timezone, 'Europe/Prague');
+  assert.deepEqual(await env.platformVariables(), {
+    YOUEYE_SITE_NAME: 'Cabin', YOUEYE_TIMEZONE: 'Europe/Prague', YOUEYE_LOCALE: 'de', YOUEYE_PLATFORM_VERSION: '0.6.25',
+  });
+  assert.deepEqual(await env.platformRenderContext(), { domain: 'box.example', version: '0.6.25', locale: 'de', timezone: 'Europe/Prague', site_name: 'Cabin' });
+  // Cached for a few seconds while nothing writes the zone ...
+  zone = 'Asia/Tokyo';
+  const before = reads;
+  assert.equal((await env.getPlatformContext()).timezone, 'Europe/Prague');
+  assert.equal(reads, before);
+  // ... and read again as soon as this Control Panel writes it.
+  writes += 1;
+  assert.equal((await env.getPlatformContext()).timezone, 'Asia/Tokyo');
+  // An install renders ${platform.timezone} with it.
+  const ctx = await env.buildCanonicalContext({ metadata: { name: 'Vikunja' }, containers: [{ name: 'main', primary: true, port: 3456 }] },
+    { appId: 'vikunja', subdomain: 'tasks', domain: 'box.example' });
+  assert.equal(ctx.platform.timezone, 'Asia/Tokyo');
+});
+
+test('a reconfigure renders the zone through the same platform context', () => {
+  const source = readFileSync(join(import.meta.dirname, '../src/lib/reconfigure/index.ts'), 'utf8');
+  assert.match(source, /timezone = \(await getPlatformContext\(\)\)\.timezone \|\| 'UTC';/);
+  assert.doesNotMatch(readFileSync(join(import.meta.dirname, '../src/lib/market/platform-env.ts'), 'utf8'), /\/etc\/timezone'/);
+});

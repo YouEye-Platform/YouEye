@@ -5,6 +5,7 @@ import {
   findLocalImage,
   type LocalImage,
   rebuildContainer,
+  restartContainer,
   startContainer,
   stopContainer,
   stopContainerOrForce,
@@ -15,6 +16,7 @@ import { applyResourcePolicy } from './resource-policy';
 import { readOCIImageConfig } from '@/lib/market/update-oci';
 import { generatePassword, getOrCreateSecret, readSecret } from './secrets';
 import { waitForCaddy, waitForPiHole, waitForPostgres } from './health-checks';
+import { copyPiholeQueryDatabase, dropPiholeQueryDatabaseCopy, restorePiholeQueryDatabase } from './pihole-query-db';
 import {
   NEWEST_POSTGRES,
   RECORDED_IMAGE_KEY,
@@ -373,13 +375,26 @@ async function afterRebuild(plan: SystemUpdatePlan): Promise<void> {
   }
 }
 
-/** A rebuild that failed, or whose start or health check failed: back on the previous image, started and checked. */
-async function rebuildBack(plan: SystemUpdatePlan, previous: LocalImage): Promise<void> {
+/**
+ * A rebuild that failed, or whose start or health check failed: back on the previous image, started and checked.
+ * Pi-hole gets back the query database copied before the update (pihole-query-db.ts), then restarts to open it.
+ */
+async function rebuildBack(plan: SystemUpdatePlan, previous: LocalImage, queryDatabaseCopied = false): Promise<void> {
   await stopContainerOrForce(plan.containerName, { timeoutSec: 60 });
   await rebuildContainer(plan.containerName, previous);
   await afterRebuild(plan);
   await startContainer(plan.containerName);
   await waitForRunning(plan.containerName, 60);
+  if (plan.id === 'pihole' && queryDatabaseCopied) {
+    const restored = await restorePiholeQueryDatabase(plan.containerName).catch((error) => {
+      console.warn('[SystemUpdater] Pi-hole\'s query database was not put back:', error);
+      return false;
+    });
+    if (restored) {
+      await restartContainer(plan.containerName, { timeoutSec: 60, reason: 'system update rollback' });
+      await waitForRunning(plan.containerName, 60);
+    }
+  }
   if (!await verifySystemHealth(plan.id)) throw new Error(`${plan.containerName} did not pass its health check on its previous image`);
   await postUpdateRepair(plan.id);
 }
@@ -480,6 +495,7 @@ async function updateSystemContainerHoldingImages(
   // Once the container is stopped, a failure rebuilds it back on the image it ran (made ready before the stop).
   let previous: LocalImage | null = null;
   let stopped = false;
+  let queryDatabaseCopied = false;
   try {
     // The new image is downloaded while the container still runs (Pi-hole is the LAN's DNS): the rebuild takes it from
     // the image store. A download that fails changes nothing.
@@ -498,6 +514,15 @@ async function updateSystemContainerHoldingImages(
       throw new Error(`The new image of ${plan.containerName} could not be downloaded: `
         + `${error instanceof Error ? error.message : String(error)}. Nothing was changed; ${plan.containerName} kept running.`,
       { cause: error });
+    }
+
+    if (plan.id === 'pihole' && plan.running) {
+      // A newer FTL migrates the query database at its first start, and the older one refuses it: a way back needs
+      // the copy (pihole-query-db.ts). A copy that fails costs only the query log on a way back.
+      queryDatabaseCopied = await copyPiholeQueryDatabase(plan.containerName).catch((error) => {
+        console.warn('[SystemUpdater] Pi-hole\'s query database was not copied before the update:', error);
+        return false;
+      });
     }
 
     emit(onEvent, 3, totalSteps, 'running', `Stopping ${plan.containerName}`);
@@ -523,6 +548,12 @@ async function updateSystemContainerHoldingImages(
     // PostgreSQL records the pin of its files' major (desiredFor), the others their one pin.
     await recordSystemContainerImage(plan.id, { image: plan.desiredImage, version: plan.desiredVersion });
 
+    // Last: any failure above still goes back, and the way back needs the copy.
+    if (queryDatabaseCopied) {
+      await dropPiholeQueryDatabaseCopy(plan.containerName)
+        .catch(error => console.warn('[SystemUpdater] the copy of Pi-hole\'s query database stays:', error));
+    }
+
     emit(onEvent, 7, totalSteps, 'success', `${plan.containerName} now tracks ${plan.desiredImage}`);
     return {
       success: true,
@@ -537,7 +568,7 @@ async function updateSystemContainerHoldingImages(
     if (stopped && previous) {
       emit(onEvent, 0, totalSteps, 'running', `Rebuilding ${plan.containerName} on its previous image`, previous.reference);
       try {
-        await rebuildBack(plan, previous);
+        await rebuildBack(plan, previous, queryDatabaseCopied);
         message += `. ${plan.containerName} was rebuilt on its previous image${plan.currentVersion ? ` (${plan.currentVersion})` : ''} `
           + 'and runs again.';
       } catch (backError) {

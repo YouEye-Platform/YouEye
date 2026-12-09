@@ -141,7 +141,7 @@ func TestChannelSetSwitchesRepository(t *testing.T) {
 	if fmt.Sprint(f.reads) != "["+channelTestForgejo+" alpha]" {
 		t.Fatalf("index reads = %v, want one of the target channel", f.reads)
 	}
-	for _, part := range []string{"Following alpha of " + channelTestForgejo, "offers YouEye 0.6.16-alpha.2", "never downgrades"} {
+	for _, part := range []string{"Following alpha of " + channelTestForgejo, "offers YouEye 0.6.16 Alpha 2", "never downgrades"} {
 		if !strings.Contains(out, part) {
 			t.Fatalf("output %q lacks %q", out, part)
 		}

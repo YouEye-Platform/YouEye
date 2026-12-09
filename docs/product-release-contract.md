@@ -57,8 +57,35 @@ the document. Up to 0.6.19 the official Market's index named native apps by id (
 resolved each through its channel index; those entries are frozen for older boxes. Records of native apps installed
 that way keep their receipts and floors until they move to their market.
 
-The reader is `control-panel/src/lib/releases/product-release.ts`. Unknown fields and duplicate JSON keys are
-rejected.
+The reader is `control-panel/src/lib/releases/product-release.ts`. Duplicate JSON keys are rejected; unknown fields
+are ignored (every reader since 0.6.15 does), so an optional field can be added inside v1.
+
+## Needs YouEye
+
+A Pointer release may name the YouEye it needs: `requires_youeye`, a YouEye line `X.Y.Z`, in the build manifest (so
+promotion keeps it). A Control Panel that reads it does not offer or apply that release while the box's System
+release is on a lower line (any label of the line meets it; an unknown System version does not): Settings → Apps
+lists YouEye AI under the apps that get no updates with "Needs YouEye 0.8 or newer" (the line as screens show it:
+`X.Y` when Z is 0, else `X.Y.Z`), and the update route refuses with the same reason before it changes anything
+(`unmetYouEyeRequirement`, `pointerUpdateState`, `lxd-updater.ts`). Once the System update lands, the release is
+offered as usual. Control Panels read the field from YouEye 0.7.0 on; one before it ignores it, so a Pointer change
+that older boxes can't run must still wait for its YouEye on the channel.
+
+Pointer names it in its own repository (`.youeye/requires-youeye`, written into `pointer-build-contract.json` as
+`requiresYouEye`); `Tools/release/app-release` passes it to `Tools/release/product --requires-youeye`, which writes
+it. A Pointer release is never promoted to a channel whose YouEye is below what it needs (`Tools/release/promote`).
+A box whose Pointer was set up (it has an installed record) checks it on every install, not only updates: the
+reconcile's reinstall of a missing `youeye-pointer` and its repair of an unhealthy one install the channel's head, and
+when that head needs a newer YouEye they refuse with the same reason before anything is staged, keeping the runtime
+that is there (`deployVerifiedPointer` in `src/lib/pointer/initial-install.ts`). Update the System first, then run
+the reconcile again (`youeye deploy --resume`).
+
+The first install of Pointer (the first-boot build and setup, with no installed record) does not check it. That box
+installed its channel's current YouEye a few minutes before, and a Pointer reaches a channel only with or after the
+YouEye it needs, so the two match. They can differ only when the installer was given an exact older release
+(`--release-tag`) or the channel moved on during the installation; Pointer is then the channel's newer one on an older
+YouEye, and the box offers the System update as usual. Holding it back would leave setup without YouEye AI, which
+setup can't finish without.
 
 ## Never older, never different
 

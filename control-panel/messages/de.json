@@ -2748,8 +2748,7 @@
     "testModel": "Modell testen",
     "admin": "KI-Verwaltung",
     "settings": "KI-Einstellungen",
-    "loading": "Wird geladen: {section}",
-    "currentSection": "KI · {section}"
+    "loading": "Wird geladen: {section}"
   },
   "setupRestoreRecovery": {
     "canResume": "Die ursprüngliche Wiederherstellung kann fortgesetzt werden. Abgeschlossene Schritte bleiben erhalten.",
@@ -3594,8 +3593,8 @@
     },
     "timezone": {
       "label": "Zeitzone des Servers",
-      "hint": "Das Update-Zeitfenster richtet sich nach ihr. Die eigene Zeitzone jeder Person steht unter Sprache & Region.",
-      "saved": "Die Zeitzone des Servers ist jetzt {zone}.",
+      "hint": "Das Update-Zeitfenster und die Apps richten sich nach ihr; bei einer Änderung startet jede App einmal neu. Die eigene Zeitzone jeder Person steht unter Sprache & Region.",
+      "saved": "Die Zeitzone des Servers ist jetzt {zone}. Die Apps starten nacheinander neu, um sie zu übernehmen.",
       "other": "Weitere"
     },
     "system": {

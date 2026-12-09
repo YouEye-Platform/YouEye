@@ -19,12 +19,14 @@ export async function pointerAssertionForSession(session: SessionPayload) {
   return createPointerManagementAssertion(user);
 }
 
+/** `prefixes`: the UI manifest's `api` list the caller checked `path` against (else the fallback list). */
 export async function pointerManagementFetch(
   session: SessionPayload,
   path: string,
+  prefixes: readonly string[] | undefined,
   init: RequestInit = {},
 ) {
-  if (!allowedPointerManagementPath(path)) throw new Error('Pointer management path is not allowed');
+  if (!allowedPointerManagementPath(path, prefixes)) throw new Error('Pointer management path is not allowed');
   const assertion = await pointerAssertionForSession(session);
   return fetch(`${POINTER_MANAGEMENT_BASE}${path}`, {
     ...init,

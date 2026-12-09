@@ -55,7 +55,7 @@ import { waitForHealthCheck } from './health';
 import {
   appInputStore, checkUpdateInputs, InputRequiredError, missingRequiredInputs, readStoredInputs, setInputStep, type InputPrompt,
 } from './app-inputs';
-import { isNewer } from '@/lib/version';
+import { displayRelease, isNewer } from '@/lib/version';
 import { syncAppManifestObjectToUI } from './ui-manifest-sync';
 import {
   classifyAppUpdateRouting,
@@ -116,6 +116,8 @@ export interface UpdateResult {
   manifestUpdated?: boolean;
   /** Shared folders the app mounts (e.g. `media`): updated in place and never rolled back. */
   sharedFolders?: string[];
+  /** A native app, numbered like YouEye: the final message shows its version as "0.7". */
+  releaseNumbering?: true;
   error?: string;
   /** `committed-reopen-pending`: the new version is installed, but the app is still in maintenance until recovery
    * finishes reopening it (`youeye app recover <app>`). */
@@ -277,6 +279,11 @@ interface UpdateCandidate {
   sourceId: string;
 }
 
+/** A version in a message the owner reads: a native app's in YouEye's numbering ("0.7"), any other app's as it is. */
+function shownVersion(app: { type?: string }, version: string): string {
+  return app.type === 'native' ? displayRelease(version) : version;
+}
+
 /**
  * The update's candidate: the app's market (or its URL) read again. `early`: the update ends here (already up to date,
  * not in its market, waiting for a newer YouEye, or a native app that took its market's manifest without a restart).
@@ -356,8 +363,8 @@ async function resolveUpdateCandidate(
       const adopted = await adoptNativeMarketManifest(appUpdateJournalStore(), originalInstallMeta, installedApp, manifest, resolvedCatalog.reference);
       if (adopted.moved) {
         emit(onEvent, 1, 1, 'success', adopted.fromChannel
-          ? `${appId} now takes its updates from ${resolvedCatalog.source.name} (${adopted.version}); nothing was downloaded or restarted`
-          : `${appId} now runs ${resolvedCatalog.source.name}'s new manifest (${adopted.version}) for the same package; nothing was downloaded or restarted`);
+          ? `${appId} now takes its updates from ${resolvedCatalog.source.name} (${shownVersion(installedApp, adopted.version)}); nothing was downloaded or restarted`
+          : `${appId} now runs ${resolvedCatalog.source.name}'s new manifest (${shownVersion(installedApp, adopted.version)}) for the same package; nothing was downloaded or restarted`);
         return { early: { success: true, previousVersion: adopted.previousVersion, newVersion: adopted.version, migrationsRun: 0,
           unchanged: true, ...(adopted.fromChannel ? { moved: true } : { manifestUpdated: true }) } };
       }
@@ -371,12 +378,14 @@ async function resolveUpdateCandidate(
   // configuration, or a stopped app) is an ordinary update of the same package. A lower version name than a Market
   // record's is never applied, as for any app.
   if (samePackage && (!nativeManifestChanged(installMeta, resolvedCatalog?.reference.digest) || olderMarketVersion(installMeta, targetVersion))) {
-    emit(onEvent, 1, 1, 'success', `${appId} is already up to date (${installedVersion})`);
-    return { early: { success: true, previousVersion: installedVersion, newVersion: installedVersion, migrationsRun: 0, unchanged: true } };
+    emit(onEvent, 1, 1, 'success', `${appId} is already up to date (${shownVersion(installedApp, installedVersion)})`);
+    return { early: { success: true, previousVersion: installedVersion, newVersion: installedVersion, migrationsRun: 0, unchanged: true,
+      ...(installedApp.type === 'native' ? { releaseNumbering: true as const } : {}) } };
   }
   if (!samePackage && !isNewer(targetVersion, installedVersion)) {
-    emit(onEvent, 1, 1, 'success', `${appId} is already up to date (v${installedVersion})`);
-    return { early: { success: true, previousVersion: installedVersion, newVersion: installedVersion, migrationsRun: 0, unchanged: true } };
+    emit(onEvent, 1, 1, 'success', `${appId} is already up to date (v${shownVersion(installedApp, installedVersion)})`);
+    return { early: { success: true, previousVersion: installedVersion, newVersion: installedVersion, migrationsRun: 0, unchanged: true,
+      ...(installedApp.type === 'native' ? { releaseNumbering: true as const } : {}) } };
   }
   return { target: { directUpdate, directEntry, resolvedCatalog, routing, manifest, sourceId } };
 }
@@ -433,7 +442,7 @@ async function updateMarketAppLocked(
   const targetVersion = config.gpu !== undefined ? installedVersion : manifest.version || '0.0.0';
   if (config.expectVersion && targetVersion !== config.expectVersion) {
     return { success: false, previousVersion: installedVersion, newVersion: targetVersion, migrationsRun: 0,
-      error: `The market now offers ${targetVersion}, not ${config.expectVersion}; nothing was changed`, errorCode: 'version-changed' };
+      error: `The market now offers ${shownVersion(installedApp, targetVersion)}, not ${shownVersion(installedApp, config.expectVersion)}; nothing was changed`, errorCode: 'version-changed' };
   }
   const containerSpecs = manifest.containers || [];
 
@@ -520,8 +529,8 @@ async function updateMarketAppLocked(
   const containerTypes = containerSpecs.map((c) => c.type).join(', ');
   step++;
   emit(onEvent, step, totalSteps, 'running', config.gpu !== undefined
-    ? `Turning the GPU of ${appId} ${config.gpu ? 'on' : 'off'}: its images change, so v${installedVersion} is set up again (containers: ${containerTypes})`
-    : `Updating ${appId} from v${installedVersion} to v${targetVersion} (containers: ${containerTypes})`);
+    ? `Turning the GPU of ${appId} ${config.gpu ? 'on' : 'off'}: its images change, so v${shownVersion(installedApp, installedVersion)} is set up again (containers: ${containerTypes})`
+    : `Updating ${appId} from v${shownVersion(installedApp, installedVersion)} to v${shownVersion(installedApp, targetVersion)} (containers: ${containerTypes})`);
 
   // Build variable context — preserves existing secrets
   let ctx = await buildCanonicalContext(
@@ -1025,9 +1034,9 @@ async function updateMarketAppLocked(
     }
     const message = committed
       ? reopened
-        ? `Version ${targetVersion} is installed and the app is open, but a step after the update failed `
+        ? `Version ${shownVersion(installedApp, targetVersion)} is installed and the app is open, but a step after the update failed `
           + '(checkpoint cleanup or access reconciliation); the cause is in the Control Panel journal.'
-        : `Version ${targetVersion} is installed, but reopening the app did not finish; it stays in maintenance until `
+        : `Version ${shownVersion(installedApp, targetVersion)} is installed, but reopening the app did not finish; it stays in maintenance until `
           + `recovery succeeds (youeye app recover ${appId}).`
       : recoveryFailed
         ? 'Update recovery requires attention. Maintenance reservations and checkpoints are retained.'

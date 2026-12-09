@@ -21,13 +21,13 @@ const repoRoot = join(controlRoot, '..', '..');
 const nodeRequire = createRequire(import.meta.url);
 
 const PINS = {
-  caddy: { version: '2.11.4', image: 'docker.io/library/caddy@sha256:0c994536bddb66445885237f1a5dcc1916bccea922661c76b4e9fc24061f9b52', containerName: 'youeye-caddy' },
-  pihole: { version: '2026.05.0', image: 'docker.io/pihole/pihole@sha256:70a9c11171ded2eee735d88c127996da209284a329d50f5ae59c06b861d401b3', containerName: 'youeye-pihole' },
-  postgresql: { version: '18.7', image: 'docker.io/library/postgres@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71', containerName: 'youeye-postgres' },
+  caddy: { version: '2.11.9', image: 'docker.io/library/caddy@sha256:05d7be1eb161002c57802c6e55758fb833decec4de0ad085a91306d42c7dba41', containerName: 'youeye-caddy' },
+  pihole: { version: '2026.11.0', image: 'docker.io/pihole/pihole@sha256:66c798d79a95c2691f280329c3611dba1746117c61c9f331907ca35a06a52778', containerName: 'youeye-pihole' },
+  postgresql: { version: '18.7', image: 'docker.io/library/postgres@sha256:7cfc08c81cabfd5aa1c0d7673bbabb76e87ec891e799f33cfe3ebc40e1f9e00e', containerName: 'youeye-postgres' },
 };
 /** PostgreSQL keeps a pin per major: a box's files stay on theirs until a System update moves them. */
 const POSTGRES_PINS = [
-  { major: 17, version: '17.10', image: 'docker.io/library/postgres@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193' },
+  { major: 17, version: '17.12', image: 'docker.io/library/postgres@sha256:077a1443ef005d4b796aff69027438245e61d5eebc7901c1dd8cbad43b88438f' },
   { major: 18, version: '18.7', image: PINS.postgresql.image },
 ];
 
@@ -79,6 +79,7 @@ function infrastructure(configs: Partial<Record<string, Record<string, string> |
     './resource-policy': {},
     './secrets': {},
     './health-checks': {},
+    './pihole-query-db': {},
     './system-images': images,
   });
   return { calls, images, updater };

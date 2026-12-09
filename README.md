@@ -308,7 +308,7 @@ cd control-panel && pnpm install && pnpm dev
 cd ui && pnpm install && pnpm dev
 ```
 
-Use Node 24.22.3 and pnpm 10.6.2 for these projects. Install from the repository root with `pnpm install --frozen-lockfile`; the root `pnpm-lock.yaml` is authoritative for both workspaces. See [Web runtime and dependency policy](docs/web-runtime.md).
+Use Node 24.24.0 and pnpm 10.34.9 for these projects. Install from the repository root with `pnpm install --frozen-lockfile`; the root `pnpm-lock.yaml` is authoritative for both workspaces. See [Web runtime and dependency policy](docs/web-runtime.md).
 
 ## Contributing
 

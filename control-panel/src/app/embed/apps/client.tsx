@@ -14,6 +14,7 @@ import type { ComponentType } from "react";
 import { authenticatedFetch } from "@/lib/api-client";
 import { useUpdateBlockedText } from "@/components/market/update-blocked";
 import type { UpdateBlocked } from "@/lib/market/types";
+import { displayAppVersion } from "@/lib/version";
 
 const ICON_MAP: Record<string, ComponentType<{ style?: React.CSSProperties }>> = {
   Server, Box, Cog, Monitor, Database, ShieldCheck, Globe, Shield,
@@ -53,6 +54,8 @@ interface AppInfo {
   integration?: "native" | "basic";
   containers: Array<{ name: string; status: string; ip?: string }>;
   version?: string;
+  /** Numbered like YouEye (its own parts, Pointer, native apps): versions are shown with displayRelease ("0.7"). */
+  releaseNumbering?: true;
   status: string;
   updateAvailable: boolean;
   updateInfo?: string;
@@ -462,7 +465,7 @@ const STATUS_LABELS: Record<string, string> = {
         <div style={{ flex: 1, minWidth: 0, cursor: isUserApp ? "pointer" : "default" }} onClick={handleNavigate}>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <span style={{ fontWeight: 500, fontSize: 13 }}>{app.displayName}</span>
-            {app.version && <span className="embed-muted" style={{ fontSize: 12 }}>v{app.version}</span>}
+            {app.version && <span className="embed-muted" style={{ fontSize: 12 }}>v{displayAppVersion(app.version, !!app.releaseNumbering)}</span>}
             <span className="embed-badge" style={{ fontSize: 10 }}>
               {app.integration === "native" ? translateInterface("mbef32d2c315a") : translateInterface("mf354ee99e2bc")}
             </span>
@@ -595,12 +598,12 @@ const STATUS_LABELS: Record<string, string> = {
       )}
 
       {/* Inline progress */}
-      {ps && ps.status !== "idle" && <InlineProgress status={ps} />}
+      {ps && ps.status !== "idle" && <InlineProgress status={ps} releaseNumbering={!!app.releaseNumbering} />}
     </div>
   );
 }
 
-function InlineProgress({ status }: { status: UpdateStatus }) {
+function InlineProgress({ status, releaseNumbering }: { status: UpdateStatus; releaseNumbering: boolean }) {
   const translateInterface = useInterfaceTranslations("interface");
   const isActive = !["completed", "failed"].includes(status.status);
   const isCompleted = status.status === "completed";
@@ -622,7 +625,7 @@ function InlineProgress({ status }: { status: UpdateStatus }) {
       )}
       {isCompleted && status.version_after && (
         <div style={{ fontSize: 12, color: "var(--embed-success)", marginTop: 2, fontWeight: 500 }}>
-          {translateInterface("m399e78837381", {version: status.version_after})}
+          {translateInterface("m399e78837381", {version: displayAppVersion(status.version_after, releaseNumbering)})}
         </div>
       )}
       {isFailed && status.error && (

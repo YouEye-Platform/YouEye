@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { compareLines, compareReleases, compareVersions, isBuildName, parseReleaseVersion, releaseKey, releaseLine, validReleaseKey, type ReleaseKey } from '../version';
-import { canonicalReleaseRepository, RELEASE_READER, ReleaseNeedsNewerReader, releaseAssetURL, uniqueJSON, validAssetName, validSourceTree, type CoreBlob } from './core-release';
+import { compareLines, compareReleases, compareVersions, displayRelease, isBuildName, meetsMinimumRelease, parseReleaseVersion, releaseKey, releaseLine, validReleaseKey, type ReleaseKey } from '../version';
+import { canonicalReleaseRepository, loadSelectedCore, RELEASE_READER, ReleaseNeedsNewerReader, releaseAssetURL, uniqueJSON, validAssetName, validSourceTree, type CoreBlob } from './core-release';
 
 /**
  * Unsigned product release documents (`youeye.product-release.v1`, authority
@@ -20,6 +20,12 @@ export type ProductBuild = {
   /** Old shape only: the build name. Validated when present; ordering never uses it. */
   build_version?: string; source_tree: string;
   input_sha256: string; contract_sha256: string; primary: string; assets: CoreBlob[];
+  /**
+   * The oldest YouEye (a line, `X.Y.Z`) this build works with, from the product's own repository (Pointer's
+   * `.youeye/requires-youeye`). Optional: a Control Panel before it ignores the field (unknown fields are ignored), which
+   * is why such a release reaches a channel only with or after that YouEye.
+   */
+  requires_youeye?: string;
 };
 export type ProductRelease = {
   schema: 'youeye.product-release.v1'; product: string; version: string; tag: string; source_tree: string;
@@ -58,7 +64,8 @@ export function parseProductBuild(raw: Buffer): ProductBuild {
   const b = document(raw) as ProductBuild;
   object(b);
   if (b.schema !== 'youeye.product-build.v1' || !products.has(b.product) || b.build_version !== undefined && (typeof b.build_version !== 'string' || !parseReleaseVersion(b.build_version)) || !validSourceTree(b.source_tree)
-    || !hash(b.input_sha256) || !hash(b.contract_sha256) || !['native','source'].includes(b.kind)) throw new Error('Invalid immutable product build');
+    || !hash(b.input_sha256) || !hash(b.contract_sha256) || !['native','source'].includes(b.kind)
+    || b.requires_youeye !== undefined && (typeof b.requires_youeye !== 'string' || releaseLine(b.requires_youeye) !== b.requires_youeye)) throw new Error('Invalid immutable product build');
   if (!Array.isArray(b.assets) || !b.assets.length || b.assets.length > 32) throw new Error('Invalid product asset set');
   const names = new Set<string>();
   for (const a of b.assets) {
@@ -89,6 +96,25 @@ export function parseProductRelease(raw: Buffer) {
   const build = parseProductBuild(base64(r.build_manifest_base64,1024*1024));
   if (build.product !== r.product || build.source_tree !== r.source_tree) throw new Error('Product release references another build');
   return {release:r,build};
+}
+/**
+ * The YouEye line a release needs that `platformVersion` (the installed System release) does not meet, or null when
+ * it names none or the box meets it. An unknown platform version meets nothing.
+ */
+export function unmetYouEyeRequirement(build: Pick<ProductBuild, 'requires_youeye'>, platformVersion: string | null | undefined): string | null {
+  if (!build.requires_youeye) return null;
+  return platformVersion && meetsMinimumRelease(platformVersion, build.requires_youeye) ? null : build.requires_youeye;
+}
+/** The installed System release's version, which a release's `requires_youeye` is checked against; null when unknown. */
+export function installedYouEyeVersion(): string | null {
+  try { return loadSelectedCore().version; } catch { return null; }
+}
+/**
+ * Why a release that needs a newer YouEye is not installed, in the owner's words ("YouEye AI 0.8 Alpha 1 needs
+ * YouEye 0.8 or newer; this box runs 0.7.2. Update the System first"); versions in YouEye's numbering (`displayRelease`).
+ */
+export function youeyeRequirementRefusal(name: string, version: string, needs: string, platformVersion: string | null | undefined): string {
+  return `${name} ${displayRelease(version)} needs YouEye ${displayRelease(needs)} or newer; this box runs ${platformVersion ? displayRelease(platformVersion) : 'an unknown version'}. Update the System first`;
 }
 /** Bind the document to the repository and tag the channel index named. */
 export function verifyProductRelease(raw: Buffer, expected: ProductReleaseExpectation): VerifiedProductRelease {

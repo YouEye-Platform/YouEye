@@ -1,6 +1,6 @@
 "use client";
 
-import { useTranslations as useInterfaceTranslations } from "next-intl";
+import { useLocale, useTranslations as useInterfaceTranslations } from "next-intl";
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
 import {
@@ -18,9 +18,23 @@ import {
   CalendarClock,
   Sparkles,
   Shield,
+  Box,
+  ChartColumn,
+  Clock,
+  Eye,
+  FlaskConical,
+  KeyRound,
+  Layers,
+  Plug,
+  Route,
+  Search,
+  Settings,
+  Star,
+  type LucideIcon,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { AI_SECTIONS, isAISectionActive } from "./ai-navigation";
+import type { PointerSection, PointerSectionIcon } from "@/lib/pointer/ui-manifest";
+import { aiMenu, isAISectionActive } from "./ai-navigation";
 import { ReleaseNotesDot, useReleaseNotesUnread } from "./release-notes";
 
 // You: what only affects the person signed in. This server: what affects everyone (admins).
@@ -45,21 +59,30 @@ const ADMIN_SECTIONS = [
 
 type Section = (typeof USER_SECTIONS)[number] | (typeof ADMIN_SECTIONS)[number];
 
+// The icons a Pointer section may name (lib/pointer/ui-manifest.ts); an unknown name is already the default there.
+const AI_ICONS: Record<PointerSectionIcon, LucideIcon> = {
+  box: Box, chart: ChartColumn, clock: Clock, eye: Eye, flask: FlaskConical, key: KeyRound, layers: Layers, plug: Plug,
+  route: Route, search: Search, settings: Settings, shield: Shield, sparkles: Sparkles, star: Star,
+};
+
 interface SettingsShellProps {
   children: React.ReactNode;
   isAdmin: boolean;
   username: string;
   hasUserContext?: boolean;
+  /** Settings → AI's menu from Pointer's UI manifest; null: the Control Panel's own list. */
+  aiSections?: PointerSection[] | null;
 }
 
 /**
  * Settings: a sidebar beside the page from tablet width up; on a phone a list of sections at /settings, and each
  * section as its own page with a way back to that list (a navigation stack, like a phone's own settings).
  */
-export function SettingsShell({ children, isAdmin, username, hasUserContext = true }: SettingsShellProps) {
+export function SettingsShell({ children, isAdmin, username, hasUserContext = true, aiSections = null }: SettingsShellProps) {
   const translateInterface = useInterfaceTranslations("interface");
   const navigation = useInterfaceTranslations("settingsNavigation");
   const aiNavigation = useInterfaceTranslations("aiNavigation");
+  const locale = useLocale();
 
   const pathname = usePathname();
   // A dot on System while this admin has release notes of the installed version to read.
@@ -76,10 +99,7 @@ export function SettingsShell({ children, isAdmin, username, hasUserContext = tr
   const appPage = segments[1] === "apps" && segments.length > 3 ? `/settings/apps/${segments[2]}` : null;
   const parent = parentId ? [...USER_SECTIONS, ...ADMIN_SECTIONS].find((section) => section.href === `/settings/${parentId}`) : undefined;
   const inAI = pathname === "/settings/ai" || pathname.startsWith("/settings/ai/");
-  const aiSections = [
-    ...AI_SECTIONS,
-    ...(isAdmin ? [{ href: "/admin", labelKey: "admin" }] : []),
-  ];
+  const aiItems = aiMenu(aiSections, isAdmin, locale, key => aiNavigation(key));
 
   const isActive = (href: string) => {
     if (href === "/settings/profile") return pathname === "/settings" || pathname === "/settings/profile";
@@ -113,13 +133,15 @@ export function SettingsShell({ children, isAdmin, username, hasUserContext = tr
         </Link>
         {section.id === "ai" && inAI && (
           <nav aria-label={aiNavigation("settings")} className="my-1 ml-5 space-y-0.5 border-l pl-3">
-            {aiSections.map(item => {
-              const selected = isAISectionActive(pathname, item.href);
+            {aiItems.map(item => {
+              const selected = isAISectionActive(pathname, item);
+              const Icon = AI_ICONS[item.icon];
               return <Link key={item.href} href={"/settings/ai" + item.href}
                 aria-current={selected ? "page" : undefined}
-                className={cn("settings-nav-item flex min-h-9 items-center rounded-md px-2.5 py-1.5 text-sm transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                className={cn("settings-nav-item flex min-h-9 items-center gap-2.5 rounded-md px-2.5 py-1.5 text-sm transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
                   selected ? "bg-muted font-medium text-foreground" : "text-muted-foreground hover:bg-muted hover:text-foreground")}>
-                {aiNavigation(item.labelKey)}
+                <Icon className="size-3.5 shrink-0" aria-hidden="true" />
+                <span className="min-w-0 [overflow-wrap:anywhere]">{item.label}</span>
               </Link>;
             })}
           </nav>
@@ -168,6 +190,25 @@ export function SettingsShell({ children, isAdmin, username, hasUserContext = tr
             <ChevronLeft className="size-5" aria-hidden="true" />
             {navigation("title")}
           </Link>
+          {inAI && (
+            // On a phone the sidebar is hidden: AI's pages are a row that scrolls sideways.
+            <nav aria-label={aiNavigation("settings")} className="-mx-4 mt-2 overflow-x-auto px-4 pb-1">
+              <ul className="flex w-max gap-1.5">
+                {aiItems.map(item => {
+                  const selected = isAISectionActive(pathname, item);
+                  const Icon = AI_ICONS[item.icon];
+                  return <li key={item.href}>
+                    <Link href={"/settings/ai" + item.href} aria-current={selected ? "page" : undefined}
+                      className={cn("flex min-h-10 items-center gap-2 whitespace-nowrap rounded-full border px-3.5 text-sm transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                        selected ? "border-transparent bg-foreground font-medium text-background" : "bg-card text-muted-foreground hover:text-foreground")}>
+                      <Icon className="size-4 shrink-0" aria-hidden="true" />
+                      {item.label}
+                    </Link>
+                  </li>;
+                })}
+              </ul>
+            </nav>
+          )}
         </div>
       )}
 

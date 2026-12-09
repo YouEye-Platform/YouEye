@@ -18,6 +18,7 @@ import type { AppManifest, InstallConfig, VariableContext } from './types';
 import { withAppLifecycle } from './update-admission';
 import { resolvePath } from './variables';
 import { youeyeRequirementProblem } from './app-format/requires';
+import { readPlatformTimezone, timezoneWriteCount } from '@/lib/updates/auto-settings';
 
 // ─── Platform Config Cache ────────────────────────────────
 
@@ -31,19 +32,21 @@ export interface PlatformContext {
 
 let _platformCtx: PlatformContext | null = null;
 let _platformCtxTimestamp = 0;
+let _platformCtxZoneWrites = -1;
 const PLATFORM_CTX_TTL = 10_000;
 
 export async function getPlatformContext(): Promise<PlatformContext> {
   const now = Date.now();
-  if (_platformCtx && now - _platformCtxTimestamp < PLATFORM_CTX_TTL) {
+  // A zone written since (Settings → Updates, setup) is read again at once.
+  if (_platformCtx && now - _platformCtxTimestamp < PLATFORM_CTX_TTL && _platformCtxZoneWrites === timezoneWriteCount()) {
     return _platformCtx;
   }
+  const zoneWrites = timezoneWriteCount();
 
   let version = '0.0.0';
   let siteName = 'YouEye';
   let domain = '';
   let language = 'en';
-  let timezone = 'UTC';
 
   // The installed release's version (never a version baked into Spine, which may be a reused older build).
   const release = await installedRelease();
@@ -59,21 +62,32 @@ export async function getPlatformContext(): Promise<PlatformContext> {
     console.warn('[platform-env] Failed to fetch platform settings, using defaults:', err);
   }
 
-  try {
-    const { readFileSync } = await import('fs');
-    timezone = readFileSync('/etc/timezone', 'utf-8').trim() || timezone;
-  } catch {
-    // Non-critical — defaults to UTC
-  }
+  // The box's zone (youeye.yaml `timezone`), else the host's, else UTC: one reader for installs, updates, a
+  // reconfigure and the propagation alike.
+  const timezone = await readPlatformTimezone();
 
   _platformCtx = { version, domain, siteName, timezone, locale: language };
   _platformCtxTimestamp = now;
+  _platformCtxZoneWrites = zoneWrites;
   return _platformCtx;
 }
 
 export function clearPlatformContextCache(): void {
   _platformCtx = null;
   _platformCtxTimestamp = 0;
+}
+
+/** The `${platform.*}` values as they are now (read fresh); `domain` falls back to the app's own when none is set. */
+export async function platformRenderContext(appDomain = ''): Promise<VariableContext['platform']> {
+  clearPlatformContextCache();
+  const platform = await getPlatformContext();
+  return {
+    domain: platform.domain || appDomain,
+    version: platform.version,
+    locale: platform.locale,
+    timezone: platform.timezone,
+    site_name: platform.siteName,
+  };
 }
 
 // ─── Platform variables every app container holds ─────────

@@ -82,17 +82,44 @@ The AI pages in Settings mount Pointer's own React UI; the CP does not copy its 
 
 - `GET /api/pointer-ui/<file>` serves the UI files from Pointer's management listener (`/_pointer/ui/…`). Only
   `manifest.json` and hashed `entry-*.js`, `styles-*.css`, `fonts-*.css`, font and brand-icon files are allowed
-  (`ui-assets.ts`); these files hold no account data.
+  (`ui-assets.ts`), and further files the manifest lists in `assets` when their names are hashed the same way
+  (`name-<16 hex>.js|css|json|svg|woff|woff2`, at most one folder); these files hold no account data.
 - `src/components/settings-shell/pointer-console.tsx` reads `manifest.json` (it must say `contract: 1` and
-  `react: "19"`), imports the entry module and mounts it with the user, theme, locale, current path and
-  `navigation: "host"`: Settings owns the navigation (Models, Providers, Instances, Groups, Routing, Dashboard,
-  Test model; `ai-navigation.ts`), Pointer renders the page.
+  `react: "19"`, `parsePointerUIManifest` in `src/lib/pointer/ui-manifest.ts`), imports the entry module and mounts
+  it with the user, theme, locale, current path and `navigation: "host"`: Settings owns the navigation, Pointer
+  renders the page.
+- **The menu comes from Pointer.** The manifest may list `sections` (Pointer writes them from
+  `apps/web/src/lib/embed-screens.ts`): `{id, path, label: {en, ru, …}, icon, admin?, order, also?}`. The CP reads the
+  manifest server-side (`ui-manifest-server.ts`: kept 30 s, a page waits at most 400 ms for it, else the fallback)
+  and builds the menu: sections sorted by `order`, `admin` ones for administrators only, the label in the person's
+  language (English when missing; at most 40 characters), `icon` one of box, chart, clock, eye, flask, key, layers,
+  plug, route, search, settings, shield, sparkles, star (any other gets sparkles); `also` lists further paths that
+  belong to the section (`/keys` under Instances and keys). An invalid entry is left out alone. With no `sections`
+  (a Pointer before it, or Pointer unreachable) the CP shows its own list (`ai-navigation.ts`: Models, Providers,
+  Instances, Groups, Routing, Dashboard, Test model, and Administration for administrators). On a desktop the menu is
+  the sub-navigation under AI; on a phone a row of links under the back link.
+- The CP reads `sections`, `api` and `requires_youeye` from YouEye 0.7.0 on. A box before it (0.6.24 and older)
+  keeps the lists above and ignores `requires_youeye`: on it, a screen that calls a prefix outside its list gets 404
+  "AI management route is unavailable", and a new section has no menu entry.
+- So, on YouEye 0.7.0 and newer, a Pointer release can add a screen with its own route, `sections` entry and API
+  prefix, and no YouEye release. **Until every channel's YouEye is 0.7.0 or newer**, a Pointer release whose screens
+  rely on more than an older CP's lists (an `api` prefix or a section path outside them, or a screen of them taken
+  away) sets `.youeye/requires-youeye` to `0.7.0` or later: promotion then keeps it off a channel whose YouEye is
+  older, and a box below it is not offered it. Pointer's own test refuses such a build without the file
+  (`embed-screens.test.ts`, "older hosts").
+- A change the CP must make or understand still goes through YouEye first: a new CP route or a settings page outside
+  the embed, a call to the platform API (`/api/platform`), a new manifest field, another mount contract or React, a
+  change of the management assertion. That Pointer release names the YouEye it needs (`requires_youeye`,
+  [product-release-contract.md](product-release-contract.md#needs-youeye)).
 - Pointer's management calls go to the CP route `/api/ai/<path>` (served as `/settings/api/ai/…`). It needs a
   signed-in session, a CSRF token for anything but `GET`/`HEAD`, and a body of at most 8 MiB (enforced while
-  reading). Only paths under `/api/providers`, `/provider-accounts`, `/catalog`, `/groups`, `/instances`, `/keys`,
-  `/stats`, `/test-model`, `/connections`, `/sources`, `/codex-auth` and `/admin` pass (`management-path.ts`);
-  encoded separators, dot segments, fragments and backslashes are refused. Query values may contain `/` (model
-  ids).
+  reading). Only paths under the manifest's `api` prefixes pass (`management-path.ts`; the route reads the manifest
+  again once when a path is not in the list it has). A prefix is `/api/<segment>` (up to four segments, lower case)
+  and never `/api/platform`, `/api/auth`, `/api/oauth`, `/api/identity`, `/api/backup` or `/api/backups`, nor
+  anything above them, whatever a manifest says. With no `api` the list is the CP's own: `/api/providers`,
+  `/provider-accounts`, `/catalog`, `/groups`, `/instances`, `/keys`, `/stats`, `/test-model`, `/connections`,
+  `/sources`, `/codex-auth` and `/admin`. Encoded separators, dot segments, fragments and backslashes are refused.
+  Query values may contain `/` (model ids). The session, CSRF and per-user assertion are the same for every prefix.
 - The CP calls `http://youeye-pointer.youeye:4001` with a management assertion signed with YouEye ID's key for the
   acting user (`client.ts`, `createPointerManagementAssertion`). Sessions from PAM or the CLI have no YouEye ID user and are refused.
 - The "Test model" page calls `/api/ai-proxy-test` with a Pointer key (`ptr_…`) and an operation `models` or
@@ -148,9 +175,14 @@ exist, there is no `pointer` database and the state directory is empty; any othe
 
 ## Building Pointer
 
-In the Pointer repository (Node 22.23.2, pnpm 10.6.2, Bun 1.4.2): the entrypoint `.youeye/build/pointer` with
+In the Pointer repository (Node 22.24.0, pnpm 10.34.9, Bun 1.4.5): the entrypoint `.youeye/build/pointer` with
 `.youeye/build/manifests/pointer.json` (`youeye.build.v1`, build kit `youeye-pointer-build-kit`, kind
-`bun-standalone`, network denied). The engine package pins OpenCodex 2.100.12 (`packages/engine/package.json`); its state in `/var/lib/pointer/engine`
+`bun-standalone`, network denied). The engine package pins OpenCodex 2.100.17 (`packages/engine/package.json`); its state in `/var/lib/pointer/engine`
 stays readable by the 2.79.0 engine of earlier releases. The
 output `standalone.tar` carries the Bun runtime, `server.js`, the migrations, provider manifests and the UI.
 Builds and promotion follow [releases.md](releases.md): versions `X.Y.Z-dev.N`, promoted without a rebuild.
+Pointer uses YouEye's numbering (since 0.7.0: a normal release raises Y, a patch raises Z). YouEye shows Pointer's
+version as it shows its own, "0.7" or "0.7 Beta 2" (Settings → System, Settings → AI, update messages,
+`youeye app`), and `pointer version` prints "0.7" (`pointer version --verbose`: `0.7.0`): the repository's
+`VERSION` is baked into the CLI when it is built, so the shipped `cli/pointer.js` knows its line on its own. Pointer's API (the build info in `/healthz` and the platform capabilities) and its `release-manifest.json`
+keep the full `0.7.0`.

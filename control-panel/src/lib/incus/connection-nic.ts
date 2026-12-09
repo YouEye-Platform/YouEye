@@ -56,6 +56,10 @@ export function connectionRouteOption(gateway: string): string {
   if (!octets || octets.slice(1).some((octet) => Number(octet) > 255)) throw new Error('Invalid app network gateway');
   return `${CONNECTION_ROUTE_PREFIX}${gateway}/32,0.0.0.0`;
 }
+/** Whether an app network's raw.dnsmasq has a `connectionRouteOption` line (for whatever gateway). */
+export function hasConnectionRouteOption(rawDnsmasq: string | undefined): boolean {
+  return (rawDnsmasq ?? '').split('\n').some((line) => line.startsWith(CONNECTION_ROUTE_PREFIX));
+}
 /** Caddy has a NIC on every app network (`planCaddyAppNIC`). */
 export const CADDY_CONTAINER = 'youeye-caddy';
 

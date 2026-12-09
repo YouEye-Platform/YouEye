@@ -30,7 +30,7 @@ process.on('SIGTERM',()=>{fs.writeFileSync(process.env.TEST_TERMINATION_FILE,'te
       once(child.stdout, 'data').then(([data]) => JSON.parse(data.toString())),
       once(child, 'exit').then(([code]) => { throw new Error(`Launcher exited before readiness: ${code}`); }),
     ]);
-    assert.equal(ready.version, 'v24.22.3'); assert.notEqual(ready.pid, child.pid);
+    assert.equal(ready.version, 'v24.24.0'); assert.notEqual(ready.pid, child.pid);
     const stopped = once(child, 'exit'); child.kill('SIGTERM');
     assert.equal((await stopped)[0], 0);
     assert.equal(readFileSync(termination, 'utf8'), 'terminated');

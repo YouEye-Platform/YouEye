@@ -21,7 +21,7 @@ import { beginSetupRun, withSetupMutation } from '@/lib/setup/lifecycle';
 import { assertProvisioningStepsComplete } from '@/lib/setup/readiness';
 import { requireSetupSession } from '@/lib/setup/session';
 import { settingsService } from '@/lib/settings';
-import { settingsFromConfig, validTimeZone } from '@/lib/updates/auto-settings';
+import { settingsFromConfig, validTimeZone, writeAutoUpdateSettings } from '@/lib/updates/auto-settings';
 import { spineClient } from '@/lib/spine/client';
 import { designSchema } from '@youeye/branding';
 import { syncSetupBranding } from '@/lib/ui/setup-branding';
@@ -282,7 +282,7 @@ export async function POST(request: NextRequest) {
           // else UTC).
           if (validTimeZone(body.timezone)) {
             try {
-              if (!settingsFromConfig(await spineClient.getConfig()).timezoneSet) await spineClient.patchConfig({ timezone: body.timezone });
+              if (!settingsFromConfig(await spineClient.getConfig()).timezoneSet) await writeAutoUpdateSettings({ timezone: body.timezone });
             } catch (error) {
               console.warn('[setup] the time zone was not saved:', error instanceof Error ? error.message : error);
             }

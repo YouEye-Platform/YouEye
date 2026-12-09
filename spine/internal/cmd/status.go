@@ -34,19 +34,19 @@ func runStatus() error {
 	if runtimeStatus.Kind == appliance.RuntimeApplianceImage {
 		// The installed release's version, per part; never a build name.
 		if r, installing, err := installedRelease(); err == nil {
-			youeye := r.Version
+			youeye := releasecache.DisplayVersion(r.Version)
 			if installing {
 				youeye += " (installing)"
 			}
 			fmt.Printf("YouEye:          %s\n", youeye)
-			fmt.Printf("System Image:    %s (image-managed)\n", rolePartVersion(r, "appliance"))
-			fmt.Printf("Spine:           %s\n", runningSpineVersion(&r))
+			fmt.Printf("System Image:    %s (image-managed)\n", shownReleaseText(rolePartVersion(r, "appliance"), false))
+			fmt.Printf("Spine:           %s\n", shownReleaseText(runningSpineVersion(&r), false))
 		} else {
 			fmt.Printf("System Image:    image-managed (no installed release recorded)\n")
-			fmt.Printf("Spine:           %s\n", runningSpineVersion(nil))
+			fmt.Printf("Spine:           %s\n", shownReleaseText(runningSpineVersion(nil), false))
 		}
 	} else {
-		fmt.Printf("Spine:           v%s\n", Version)
+		fmt.Printf("Spine:           %s\n", statusVersion(Version, true))
 	}
 
 	// Host system
@@ -62,7 +62,7 @@ func runStatus() error {
 	fmt.Printf("Incus:           %s\n", incusVer)
 
 	// Control Panel
-	controlStatus := getControlPanelStatus(cfg)
+	controlStatus := shownReleaseText(getControlPanelStatus(cfg), false)
 	fmt.Printf("Control Panel:   %s\n", controlStatus)
 
 	// Caddy
@@ -95,9 +95,9 @@ func runStatus() error {
 				if svc, ok := s.(map[string]interface{}); ok {
 					name := firstOf(svc, "name", "slug")
 					health := firstOf(svc, "status", "health")
-					ver := firstOf(svc, "version")
+					ver := statusVersion(firstOf(svc, "version"), releaseNumberedServices[firstOf(svc, "slug")])
 					if ver != "" {
-						fmt.Printf("  %-16s %s (v%s)\n", name, health, ver)
+						fmt.Printf("  %-16s %s (%s)\n", name, health, ver)
 					} else {
 						fmt.Printf("  %-16s %s\n", name, health)
 					}
@@ -129,10 +129,10 @@ func runStatus() error {
 					fmt.Println("System Apps:")
 					for _, app := range system {
 						name := firstOf(app, "displayName", "id")
-						ver := firstOf(app, "version")
+						ver := statusVersion(firstOf(app, "version"), appNumbered(app))
 						status := firstOf(app, "status")
 						if ver != "" {
-							fmt.Printf("  %-16s %s (v%s)\n", name, status, ver)
+							fmt.Printf("  %-16s %s (%s)\n", name, status, ver)
 						} else {
 							fmt.Printf("  %-16s %s\n", name, status)
 						}
@@ -143,10 +143,10 @@ func runStatus() error {
 					fmt.Println("Infrastructure:")
 					for _, app := range infra {
 						name := firstOf(app, "displayName", "id")
-						ver := firstOf(app, "version")
+						ver := statusVersion(firstOf(app, "version"), appNumbered(app))
 						status := firstOf(app, "status")
 						if ver != "" {
-							fmt.Printf("  %-16s %s (v%s)\n", name, status, ver)
+							fmt.Printf("  %-16s %s (%s)\n", name, status, ver)
 						} else {
 							fmt.Printf("  %-16s %s\n", name, status)
 						}
@@ -157,10 +157,10 @@ func runStatus() error {
 					fmt.Println("Installed Apps:")
 					for _, app := range user {
 						name := firstOf(app, "displayName", "id")
-						ver := firstOf(app, "version")
+						ver := statusVersion(firstOf(app, "version"), appNumbered(app))
 						status := firstOf(app, "status")
 						if ver != "" {
-							fmt.Printf("  %-16s %s (v%s)\n", name, status, ver)
+							fmt.Printf("  %-16s %s (%s)\n", name, status, ver)
 						} else {
 							fmt.Printf("  %-16s %s\n", name, status)
 						}
@@ -328,4 +328,27 @@ func getAppStatus(containerName string) string {
 		return "not installed"
 	}
 	return strings.ToLower(status)
+}
+
+// releaseNumberedServices are the Control Panel's services numbered like YouEye: Spine, the Control Panel, the UI
+// and YouEye AI (Pointer).
+var releaseNumberedServices = map[string]bool{"spine": true, "control-panel": true, "ui": true, "pointer": true}
+
+// appNumbered says whether an app from the Control Panel is numbered like YouEye (its own parts, Pointer, native apps).
+func appNumbered(app map[string]interface{}) bool {
+	numbered, _ := app["releaseNumbering"].(bool)
+	return numbered || firstOf(app, "integration") == "native" || firstOf(app, "type") == "native"
+}
+
+// statusVersion is a version in a status list: one numbered like YouEye in its display form ("0.7 Dev 5"), any
+// other with a "v" ("v18.7"); "" stays "".
+func statusVersion(version string, numbered bool) string {
+	switch {
+	case version == "":
+		return ""
+	case numbered:
+		return releasecache.DisplayVersion(version)
+	default:
+		return "v" + version
+	}
 }

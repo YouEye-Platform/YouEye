@@ -242,7 +242,7 @@ export function applyControlPanelRetry(config: unknown, controlDials: ReadonlySe
 
 /**
  * How long a config reload lets the previous config's servers finish their connections. Unset, Caddy's grace period
- * is eternal. On Caddy 2.11.4 the value changes nothing for running HTTP/1.1 and HTTP/2 transfers: a reload neither
+ * is eternal. On Caddy 2.11.9 the value changes nothing for running HTTP/1.1 and HTTP/2 transfers: a reload neither
  * waits for them nor cuts them (its stop only waits for the shutdowns to start, and cancels the grace context when it
  * returns, caddy#8078). From the release with caddy#8082 (2.12) the bound is what ends them: 30 minutes lets a long
  * download, upload, backup or film finish. Proxied streams (WebSockets) are the reverse proxy's

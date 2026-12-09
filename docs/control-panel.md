@@ -12,7 +12,7 @@ Spine creates the CP during first deploy (`youeye deploy`; `spine/internal/conta
 | Item | Value |
 |---|---|
 | Incus container | `youeye-control`, a system container from the local image `youeye-debian-12`, the Debian 12 base image pinned in the System image ([architecture.md](architecture.md)) |
-| App bundle | `/opt/app` (Next.js standalone). `server.js` starts the bundled Node 24.22.3 in `.youeye-runtime/`; `/usr/bin/node` is a checked copy of it made at first deployment (see [web-runtime.md](web-runtime.md)) |
+| App bundle | `/opt/app` (Next.js standalone). `server.js` starts the bundled Node 24.24.0 in `.youeye-runtime/`; `/usr/bin/node` is a checked copy of it made at first deployment (see [web-runtime.md](web-runtime.md)) |
 | Services | `youeye-control.service` (CP, port 3000) and `youeye-id.service` (YouEye ID, port 3001, `IDENTITY_SERVICE=true`); same bundle |
 | Host data | the host's `/var/lib/youeye` is mounted at the same path |
 | Spine API | the host socket `/var/run/youeye/youeye.sock` is proxied into the container (`lib/spine/client.ts`) |
@@ -198,6 +198,12 @@ dropped stream and retry with the same ID without starting a second job.
    on-demand TLS asking the CP at `/api/setup/config`, internal issuer, everything proxied to the CP), then adds
    the default, ping and header-stripping routes.
 3. **Pi-hole** (`youeye-pihole`, OCI): DNS bound to the host IP; the web password is set through a one-shot exec.
+   The box's own names (the wildcard for the domain, the identity host) are dnsmasq lines in Pi-hole's
+   `misc.dnsmasq_lines`, written with `pihole-FTL --config` in the container (`lib/apps/pihole-api.ts`): Pi-hole's
+   API refuses that setting since 2026.09. The write returns once Pi-hole's API shows the new lines. Pi-hole is
+   healthy when `/api/info/login` (FTL's page that needs no sign-in) answers 200 and `dig pi.hole` in the container
+   answers with an address (`waitForPiHole`; deploy and System update). Its `/` answered 403 up to 2026.05 and 404
+   since, so it says nothing about health.
 4. **Dashboard** (`youeye-ui`, Incus system container) from the release's UI component; health and egress ACL
    checked.
 5. **Pointer** (`youeye-pointer`): deferred until setup has set the domain; then deployed, health-checked and
@@ -325,7 +331,7 @@ re-checks the security posture; it never replaces running ones.
 - **Caddy reloads** (`setConfig` in `lib/caddy/client.ts`, the one writer of the live config): every write is a full
   reload of every server (every app install, start, stop, update and route change writes), so a write that changes
   nothing is not sent. Every write sets two reload settings (`lib/caddy/servers.ts`):
-  - `apps.http.grace_period` 30 minutes (`HTTP_GRACE_PERIOD`; unset, it is eternal). On Caddy 2.11.4 it changes
+  - `apps.http.grace_period` 30 minutes (`HTTP_GRACE_PERIOD`; unset, it is eternal). On Caddy 2.11.9 it changes
     nothing for running HTTP/1.1 and HTTP/2 transfers: a reload neither waits for them nor cuts them (caddy#8078).
     From the Caddy release with caddy#8082 (2.12) it is what ends them, so a long download, upload, backup or film
     has 30 minutes to finish.
@@ -407,7 +413,7 @@ Keys the CP uses:
 | `subdomains` | `identity` (YouEye ID host, setup proposes `id`), `control`, `dns`, optional `ui` |
 | `setup_completed` | the setup wizard finished |
 | `language` | instance default language |
-| `timezone` | the box's time zone (IANA name): its nightly update window is read in it ([automatic updates](#automatic-updates)) |
+| `timezone` | the box's time zone (IANA name): its nightly update window is read in it ([automatic updates](#automatic-updates)), and apps get it ([the box's time zone in apps](#the-boxs-time-zone-in-apps)) |
 | `updates` | automatic updates: `system`, `apps`, `window: {start, end}`, `notice_shown`; every key optional, absent means on, 03:00–05:00 |
 | `smtp_host`, `smtp_port`, `smtp_username`, `smtp_from`, `smtp_require_tls` | outgoing mail (password in `/var/lib/youeye/control/.secret_smtp_password`) |
 | `identity` | `provider: youeye-id`, optional display `name` |
@@ -415,8 +421,10 @@ Keys the CP uses:
 
 Every app container starts with the platform variables `YOUEYE_SITE_NAME`, `YOUEYE_TIMEZONE`, `YOUEYE_LOCALE` and
 `YOUEYE_PLATFORM_VERSION` (`platformVariables` in `lib/market/platform-env.ts`; `YOUEYE_TIMEZONE` and the manifest's
-`platform.timezone` are the host's `/etc/timezone`, UTC, at install and at a reconfigure alike, not the box's
-`timezone` key): the install engine sets them on each
+`platform.timezone` are the box's `timezone` key when it names a zone Spine knows, else the host's `/etc/timezone` as
+it stands, else UTC (a zone that is the host's spelled another way, `UTC` for `Etc/UTC`, keeps the host's spelling,
+so apps that hold it are not restarted for the same zone): `readPlatformTimezone` in `lib/updates/auto-settings.ts`, the one reader for an install, an update
+and a reconfigure; the context is cached 10 s and read again at once after this panel writes the zone): the install engine sets them on each
 container it creates (a fresh install, a reinstall from kept data or a backup), and an app update sets them again with
 the values of the moment. An OCI container has them in its environment, so its processes see them. A native
 container has them only in its instance environment (`environment.*`), not in its env file (`/etc/<container>.env`),
@@ -426,7 +434,7 @@ the app's manifest declares itself for a container keeps the app's value there (
 
 Changed settings reach installed apps through their containers' environment (`lib/market/propagation.ts`): saving
 SMTP settings writes `SMTP_*` to every app whose manifest declares `capabilities.smtp`, and a reconfigure writes
-the four platform variables to every app. An app whose
+the four platform variables to every app, with the values its manifest gives from the zone (below). An app whose
 containers already hold every value is left alone: no lock, no write, no restart, so a reconfigure that changed none
 of them restarts no app. Any other app is changed under its lifecycle lock; its running containers are then restarted
 as one (clean stops in stop order, forced only after each role's timeout, then starts in start order). A stopped
@@ -444,6 +452,31 @@ the app's other containers at every propagation. The owner's start clears the ma
 that already ran keeps it), and the owner's restart clears it on every container. A mark that can't be cleared is
 logged and costs one more restart at the next propagation; it never leaves stopped containers unstarted.
 
+#### The box's time zone in apps
+
+A zone change reaches the apps through the same writes (`propagateTimezoneToApps` in `lib/market/propagation.ts`):
+`YOUEYE_TIMEZONE` (unless the manifest declares it) and every value the manifest gives an OCI container from
+`${platform.timezone}` (`TZ`, `PAPERLESS_TIME_ZONE`, `VIKUNJA_SERVICE_TIMEZONE`…; its `env_mapping` for the app's own
+container, `environment` for each container), rendered again with the platform values of the moment. Those values were
+fixed at install before; now an install, an update, a reconfigure and a zone change all render them from the box's
+zone. Only the zone's keys are written, and each app whose containers don't hold them yet is restarted once (a stopped
+app reads them at its next start); an app that holds them is left alone, apps one at a time. A template that mixes
+the zone with anything but platform values (a credential, say), or with `${platform.version}` (it would change at every
+release), keeps what the install wrote (logged once). A native app is not written or restarted for a zone change: its
+service sees no platform variables yet (install, update and reconfigure write `YOUEYE_TIMEZONE` to its instance
+environment, as before). A change seen while a move runs (a save, the CLI) runs again right after it, so the last zone
+wins. When the apps move (`lib/market/timezone-move.ts`):
+
+- **Settings → Updates** saves a zone: its apps move at once, in the background (the page says so).
+- **The CLI** (`youeye updates timezone <zone>`, through Spine): the app job's minute tick sees the zone change and
+  moves the apps at once, as Settings does.
+- **Otherwise in the update window:** an app that holds another zone (apps installed before the box had a zone of its
+  own hold UTC; a move that failed) is moved one app per minute tick, after the night's System job and app updates and
+  while no backup or restore runs, each app at most once a night (a failure is tried the next night). A zone set for
+  the first time (setup, the first start's zone from the first admin's profile) is not a change: a box that updates to
+  this release moves its apps in its first night, not in a burst of restarts at the update. Each move is a log line
+  (`[timezone] … now on <zone>`, or why not).
+
 The backup schedule is also in `youeye.yaml`, but Spine reads and writes it (`spine/internal/backup/scheduler.go`).
 The release channel and repository are Spine's host policy (`youeye channel get|set`, `/api/releases/channel`).
 
@@ -457,7 +490,7 @@ System; admins). On a phone it is a list of sections, each page with a back link
   server's name and title for everyone) and the licences (`general/licenses`).
 - **Updates** (`/settings/updates`, `components/settings-shell/updates-client.tsx`): automatic updates
   ([below](#automatic-updates)): the "Install YouEye updates automatically" switch, the nightly window, the server's
-  time zone, the next window (also in the reader's own time when theirs differs), the installed version, what the
+  time zone (its hint says apps follow it and restart once when it changes), the next window (also in the reader's own time when theirs differs), the installed version, what the
   nightly update last found or why it waits, versions it will not try again, the release channel as one line
   (Change… switches the channel, or the repository after a confirmation: `release-channel.tsx`; it lists Stable and
   Beta for the official repository and every channel for another, `lib/releases/release-source.ts`
@@ -536,7 +569,7 @@ YouEye ID and the admission tables are in PostgreSQL (`youeye` database); the da
 | Spine, CP, dashboard, image (Incus and the host packages with it) | the System release, applied by Spine. Settings → System; `GET /api/appliance/core-update/check`, then `POST …/core-update/{stage,activate,resume,recover,cancel}` with exact request, command and manifest IDs. The CP only forwards; see [releases.md](releases.md) and [spine.md](spine.md). |
 | Release notes | `GET /settings/api/appliance/release-notes[?candidate=<version>]` (admins): Spine's `notes.json` lines for that update, the installed line, the history and whether this person has unread notes, in their language; `POST …/release-notes/seen` (CSRF) marks the installed version's notes seen for them. [release-notes.md](release-notes.md#what-the-box-shows). |
 | Release channel and repository | `GET`/`PUT /api/releases/channel` (admins; `{"channel"}` with `dev`, `alpha`, `beta`, `stable`, and optionally `"repository"`, which Spine checks first: [releases.md](releases.md#the-boxs-channel)). The form offers only the official repository; any other is typed. The official repository publishes `stable` and `beta` only: Spine refuses `alpha` and `dev` there (400), unless the box already follows that channel and nothing changes. The box never downgrades. |
-| PostgreSQL, Caddy, Pi-hole | Settings → System: `GET`/`POST /api/deploy/infrastructure/system-updates` compares each container with the image pinned in `system-images.ts` and rebuilds it on that image (`lib/infrastructure/system-updater.ts`). Settings → Apps and the `/embed/apps` page use `POST /settings/api/apps/{postgres,caddy,pihole}/update` with the same acknowledgements (`confirmMaintenanceWindow`, `confirmContainerName`, and `allowDatabaseUpdate` for PostgreSQL). `POST /api/apps/{postgres,caddy,pihole}/update` (the progress stream behind `youeye app update <id>`) runs the same action (`lib/apps/system-container-update.ts`) when the body carries those acknowledgements; without them, as from the CLI, which has no flags for them, its stream ends `failed` with "… is a system container … Update it in Settings → Apps" before anything is touched. The two JSON routes answer HTTP 423 naming the issue while a critical health issue is open. The `/settings/api/apps/<id>/update` route ignores that container's own issue (`service.<id>.down`, `container.<name>.crash-loop`), which the update may repair; `system-updates` makes no such exception. There is no moving-tag update path (`updateOCIApp`, which no built-in app could use, was deleted in 0.6.15). |
+| PostgreSQL, Caddy, Pi-hole | Settings → System: `GET`/`POST /api/deploy/infrastructure/system-updates` compares each container with the image pinned in `system-images.ts` and rebuilds it on that image (`lib/infrastructure/system-updater.ts`). Settings → Apps and the `/embed/apps` page use `POST /settings/api/apps/{postgres,caddy,pihole}/update` with the same acknowledgements (`confirmMaintenanceWindow`, `confirmContainerName`, and `allowDatabaseUpdate` for PostgreSQL). `POST /api/apps/{postgres,caddy,pihole}/update` (the progress stream behind `youeye app update <id>`) runs the same action (`lib/apps/system-container-update.ts`) when the body carries those acknowledgements; without them, as from the CLI, which has no flags for them, its stream ends `failed` with "… is a system container … Update it in Settings → Apps" before anything is touched. The two JSON routes answer HTTP 423 naming the issue while a critical health issue is open. The `/settings/api/apps/<id>/update` route ignores that container's own issue (`service.<id>.down`, `container.<name>.crash-loop`), which the update may repair; `system-updates` makes no such exception. There is no moving-tag update path (`updateOCIApp`, which no built-in app could use, was deleted in 0.6.15). An update whose rebuild, start or health check fails is rebuilt on the previous image. Pi-hole's query database (`/etc/pihole/pihole-FTL.db`, on its volume) is migrated by a newer FTL at its first start and refused by the older one ("Expected query database version 21 but found 22": no query log or statistics, DNS unaffected), so before the stop the updater copies it with SQLite's online backup to `pihole-FTL.db.before-update`; the way back puts the copy in place and restarts Pi-hole, and an update that holds removes it (`lib/infrastructure/pihole-query-db.ts`). A copy that fails is logged and never stops the update. |
 | Incus, host packages | only with the image of a System release. There is no apt route: `/settings/api/apps/<id>/update` and `/api/apps/<id>/update` answer that Spine, the Control Panel, the UI and Incus have no app update (HTTP 404, nothing recorded). |
 | Market apps | `POST /api/market/update`; a journaled, recoverable transaction. Status and recovery: `GET /api/market/update/status?appId=…`, `POST /api/market/update/recovery`. See [app-update-transactions.md](app-update-transactions.md). |
 
@@ -555,7 +588,8 @@ Spine installs System updates by itself in a nightly window, read in the box's t
   is set; a zone that can't be written never stops setup. Only an IANA name both the panel and Spine read is taken
   (`validTimeZone`: no offsets such as `+05:00`). On a box set up before this release, the first start after setup takes the first admin's profile zone (from
   the dashboard's admin list, by creation time), else UTC; it waits while the dashboard can't say. An explicit zone is
-  never replaced. Each person's own zone (Language & region) is separate.
+  never replaced. Each person's own zone (Language & region) is separate. Apps get the box's zone too, and a change
+  restarts each app that uses it once ([the box's time zone in apps](#the-boxs-time-zone-in-apps)).
 - **The watch** (`lib/updates/auto-update-watch.ts`, started by `instrumentation.ts` 30 s after start, then every 10
   minutes, once setup is completed): the zone above; the one-time notice "Automatic updates are on" to admins (in
   the box's language, naming the window and the zone), then `updates.notice_shown: true` (with every switch off it is

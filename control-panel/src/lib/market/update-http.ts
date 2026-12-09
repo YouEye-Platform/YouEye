@@ -12,6 +12,7 @@ import { withUserOperationLockWait } from '@/lib/market/update-admission';
 import { logOperationFailure } from '@/lib/market/install-tracker';
 import { isLifecycleBusy } from '@/lib/http/lifecycle-busy';
 import { readInputValues } from '@/lib/market/app-format/inputs';
+import { displayRelease } from '@/lib/version';
 
 const COMMITTED_PENDING = 'The new version is installed, but the app is still in maintenance: reopening it did not '
   + 'finish. Retry recovery (youeye app recover <app>); the cause is in the Control Panel journal.';
@@ -32,16 +33,21 @@ const SETUP_CHANGED = 'Setup steps changed: the new version of this app, added b
   + 'its containers. Nothing was changed. Update again and allow them (allowSetup; youeye app update <app> --allow-setup) '
   + 'only if you trust its publisher.';
 
-/** What a finished update says. An app that already runs what its source offers is told so, not "Update complete". */
-export function completedMessage(result: { sharedFolders?: string[]; unchanged?: boolean; moved?: boolean; manifestUpdated?: boolean; newVersion?: string }): string {
+/**
+ * What a finished update says. An app that already runs what its source offers is told so, not "Update complete".
+ * A move to the Market and a same-package manifest happen only to native apps: their version is shown as YouEye's ("0.7");
+ * an app already up to date shows it so when the updater marks it as numbered like YouEye (`releaseNumbering`).
+ */
+export function completedMessage(result: { sharedFolders?: string[]; unchanged?: boolean; moved?: boolean; manifestUpdated?: boolean; newVersion?: string; releaseNumbering?: true }): string {
   if (result.moved) {
-    return `Already up to date${result.newVersion ? ` (version ${result.newVersion})` : ''}: it now takes its updates from its Market; nothing was downloaded or restarted.`;
+    return `Already up to date${result.newVersion ? ` (version ${displayRelease(result.newVersion)})` : ''}: it now takes its updates from its Market; nothing was downloaded or restarted.`;
   }
   if (result.manifestUpdated) {
-    return `Update complete${result.newVersion ? ` (version ${result.newVersion})` : ''}: the Market's new manifest for the same package; nothing was downloaded or restarted.`;
+    return `Update complete${result.newVersion ? ` (version ${displayRelease(result.newVersion)})` : ''}: the Market's new manifest for the same package; nothing was downloaded or restarted.`;
   }
   if (result.unchanged) {
-    return `Already up to date${result.newVersion ? ` (version ${result.newVersion})` : ''}: nothing was changed.`;
+    const version = result.newVersion && result.releaseNumbering ? displayRelease(result.newVersion) : result.newVersion;
+    return `Already up to date${version ? ` (version ${version})` : ''}: nothing was changed.`;
   }
   const sharedFolders = result.sharedFolders;
   return sharedFolders?.length

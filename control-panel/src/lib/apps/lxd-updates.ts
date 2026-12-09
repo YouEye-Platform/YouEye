@@ -15,6 +15,7 @@ import { releaseKey, type ReleaseKey } from '@/lib/version';
 import { compareToInstalledNative } from '@/lib/market/update-routing';
 import { describeReleaseError, readChannelIndex, resolveChannelEntry } from '@/lib/releases/channel-index';
 import { loadSelectedCore } from '@/lib/releases/core-release';
+import { installedYouEyeVersion, unmetYouEyeRequirement } from '@/lib/releases/product-release';
 import { getCoreProvenance } from '@/lib/updates/provenance';
 import { APP_DEFINITIONS, type AppDefinition } from './definitions';
 
@@ -28,6 +29,8 @@ export interface LxdUpdateResult {
   hasUpdate: boolean;
   /** The channel head is older than the installed version; the box waits for it. */
   behind?: boolean;
+  /** The newer release needs this YouEye (a line, X.Y.Z) or newer; it is offered once the System is updated. */
+  needsYouEye?: string;
   error?: string;
 }
 
@@ -89,6 +92,7 @@ async function check(appDef: AppDefinition): Promise<LxdUpdateResult> {
     return pointerUpdateState(installed, {
       version: entry.version, tag: entry.tag, key: releaseKey(selected.release),
       artifactSHA256: selected.build.assets.find((asset) => asset.name === 'standalone.tar')?.sha256,
+      needsYouEye: unmetYouEyeRequirement(selected.build, installedYouEyeVersion()) ?? undefined,
     });
   } catch (error) {
     // The channel could not be read: Pointer still shows what is installed.
@@ -97,7 +101,8 @@ async function check(appDef: AppDefinition): Promise<LxdUpdateResult> {
 }
 
 type PointerInstalled = { version: string; key?: ReleaseKey; manifestSHA256?: string; artifactSHA256?: string; installedAt?: string };
-type PointerCandidate = { version: string; tag: string; key: ReleaseKey; artifactSHA256?: string };
+/** `needsYouEye`: the release's `requires_youeye` when this box's System is below it. */
+type PointerCandidate = { version: string; tag: string; key: ReleaseKey; artifactSHA256?: string; needsYouEye?: string };
 
 /**
  * Pointer's update state from its installed release and the channel's.
@@ -109,6 +114,7 @@ type PointerCandidate = { version: string; tag: string; key: ReleaseKey; artifac
  * provenance record) is ordered by what the box sees of its build, like a
  * native app's (compareToInstalledNative: the same package, the line, a release
  * published after the record was written); one it can't order is not offered.
+ * A newer release that needs a newer YouEye than the box runs is not offered: it says so (`needsYouEye`).
  */
 export function pointerUpdateState(installed: PointerInstalled | undefined, candidate: PointerCandidate | undefined): LxdUpdateResult {
   if (!candidate) return { appId: 'pointer', installedVersion: installed?.version, latestVersion: undefined, hasUpdate: false };
@@ -116,13 +122,15 @@ export function pointerUpdateState(installed: PointerInstalled | undefined, cand
     key: installed.key, artifactSHA256: installed.artifactSHA256 ? [installed.artifactSHA256] : null,
     version: installed.version, installedAt: installed.installedAt,
   }, candidate) : 1;
+  const newer = order !== null && order > 0;
   return {
     appId: 'pointer',
     installedVersion: installed?.version,
     latestVersion: candidate.version,
     latestTag: candidate.tag,
-    hasUpdate: order !== null && order > 0,
+    hasUpdate: newer && !candidate.needsYouEye,
     behind: order !== null && order < 0 || undefined,
+    ...(newer && candidate.needsYouEye ? { needsYouEye: candidate.needsYouEye } : {}),
   };
 }
 

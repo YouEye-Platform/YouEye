@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { OFFICIAL_RELEASE_REPOSITORY, RELEASE_CHANNELS, isOfficialRepository, isSameRepository, offeredChannels, repositoryAddress } from "@/lib/releases/release-source";
+import { displayRelease } from "@/lib/version";
 
 type ReleaseChannel = { repository: string; channel: string; installed_version?: string; head_version?: string };
 
@@ -74,7 +75,7 @@ export function ReleaseChannelSetting() {
       }
       setCurrent(body); reset(body);
       setNotice(typeof body.head_version === "string"
-        ? t("channel.switchedSource", { channel: channelName(body.channel), repository: body.repository, version: body.head_version })
+        ? t("channel.switchedSource", { channel: channelName(body.channel), repository: body.repository, version: displayRelease(body.head_version) })
         : t("channel.switched", { channel: channelName(body.channel) }));
       setOpen(false);
     } catch {

@@ -16,8 +16,9 @@ import { NextResponse } from 'next/server';
 import { getSession } from '@/lib/auth';
 import { incusRequest } from '@/lib/incus/server';
 import { spineClient } from '@/lib/spine/client';
-import { installedRelease, releasePartVersion } from '@/lib/releases/installed-release';
+import { installedRelease, RELEASE_NUMBERED_PARTS, releasePartVersion } from '@/lib/releases/installed-release';
 import { APP_DEFINITIONS } from '@/lib/apps/definitions';
+import { displayRelease } from '@/lib/version';
 import { getLastCheckedAt, isCheckInProgress } from '@/lib/apps/update-cache';
 import {
   checkLxdAppUpdate,
@@ -49,6 +50,12 @@ export interface UnifiedApp {
   updatedBy: 'control-panel' | 'spine';
   /** Version string when available */
   version?: string;
+  /**
+   * The app is numbered like YouEye (its own parts, Pointer, native apps): screens show its versions in the 0.Y.Z
+   * numbering ("0.7", "0.7.1", "0.7 Dev 5", `displayRelease`). Other apps' versions are shown as they report them.
+   * `version` keeps the full name either way.
+   */
+  releaseNumbering?: true;
   /** Overall status derived from container states */
   status: 'running' | 'stopped' | 'partial' | 'not-installed' | 'unknown';
   /** False when an installed user app was intentionally turned off */
@@ -62,7 +69,7 @@ export interface UnifiedApp {
   noWebAddress?: true;
   /** An update is available */
   updateAvailable: boolean;
-  /** Human-readable update info */
+  /** Human-readable update info (versions as screens show them) */
   updateInfo?: string;
   /** A Market app that gets no updates, and why (its source is gone, not accepted, or the new version needs a newer YouEye). */
   updateBlocked?: UpdateBlocked | null;
@@ -235,8 +242,10 @@ export async function GET() {
       // Update info
       let updateAvailable = false;
       let updateInfo: string | undefined;
+      let updateBlocked: UpdateBlocked | null = null;
 
       // LXD app version + update detection (generic for any app with lxdConfig)
+      const shown = (value: string) => RELEASE_NUMBERED_PARTS.has(def.id) ? displayRelease(value) : value;
       const lxdResult = lxdUpdates.get(def.id);
       if (lxdResult) {
         if (lxdResult.installedVersion) {
@@ -244,7 +253,12 @@ export async function GET() {
         }
         if (lxdResult.hasUpdate && lxdResult.installedVersion && lxdResult.latestVersion) {
           updateAvailable = true;
-          updateInfo = `${lxdResult.installedVersion} → ${lxdResult.latestVersion}`;
+          updateInfo = `${shown(lxdResult.installedVersion)} → ${shown(lxdResult.latestVersion)}`;
+        }
+        // A newer Pointer that needs a newer YouEye: offered once the System is updated.
+        if (lxdResult.needsYouEye) {
+          updateBlocked = { code: 'requires-newer-youeye', needsYouEye: lxdResult.needsYouEye,
+            message: `${lxdResult.latestVersion ? `${def.displayName} ${shown(lxdResult.latestVersion)}` : def.displayName} needs YouEye ${displayRelease(lxdResult.needsYouEye)} or newer` };
         }
       }
 
@@ -271,11 +285,13 @@ export async function GET() {
         containers,
         updatedBy: def.updatedBy,
         version,
+        ...(RELEASE_NUMBERED_PARTS.has(def.id) ? { releaseNumbering: true as const } : {}),
         status: def.containers.length > 0 ? aggregateStatus(containerStatuses) : 'running',
         enabled: true,
         desiredState: 'running',
         updateAvailable,
         updateInfo,
+        updateBlocked,
         systemManaged: !!def.systemImageId,
         managementLinks: def.managementLinks,
         healthStatus: installedApp?.healthStatus,
@@ -347,6 +363,8 @@ export async function GET() {
       // a Market-source change, a numerically newer manifest is not actionable
       // until the installed app is explicitly switched to that source.
       const marketUpdate = dbEntry?.updateAvailable === true;
+      // Native apps are numbered like YouEye (0.Y.Z); container apps show their upstream version as it is.
+      const shown = (value: string) => dbEntry?.type === 'native' ? displayRelease(value) : value;
       const manifest = manifestResults[i].status === 'fulfilled'
         ? manifestResults[i].value
         : null;
@@ -376,6 +394,7 @@ export async function GET() {
         containers,
         updatedBy: 'control-panel' as const,
         version: dbEntry?.installedVersion ?? undefined,
+        ...(dbEntry?.type === 'native' ? { releaseNumbering: true as const } : {}),
         status,
         enabled,
         desiredState: enabled ? 'running' as const : 'stopped' as const,
@@ -384,7 +403,7 @@ export async function GET() {
         databaseMode: meta.databaseMode ?? 'none',
         ...(meta.noWebAddress ? { noWebAddress: true as const } : {}),
         updateAvailable: marketUpdate,
-        updateInfo: marketUpdate && catV ? `${insV} → ${catV}` : undefined,
+        updateInfo: marketUpdate && catV ? `${shown(insV ?? '')} → ${shown(catV)}` : undefined,
         updateBlocked: dbEntry?.updateBlocked ?? null,
         healthStatus: dbEntry?.healthStatus,
         appHealthState: dbEntry?.appHealthState,

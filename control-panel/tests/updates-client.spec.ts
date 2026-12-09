@@ -49,10 +49,10 @@ test("the page shows the switch, the window, the zone, why the job holds and wha
   assert.match(html, /value="05:00"/);
   assert.match(html, /in the server(&#x27;|')s time \(Melbourne\)/);
   assert.match(html, /YouEye 0\.7\.1 did not install here before and is not tried again/);
-  assert.match(html, /YouEye 0\.7\.0 → 0\.7\.1/);
+  assert.match(html, /YouEye 0\.7 → 0\.7\.1/);
   assert.match(html, /Why: the dashboard did not answer/);
   assert.match(html, /Started by an admin/);
-  assert.match(html, /Installed: YouEye 0\.7\.0/);
+  assert.match(html, /Installed: YouEye 0\.7</);
   // The apps part sits between the System part and "Recently updated".
   assert.ok(html.indexOf('id="updates-system"') < html.indexOf("apps-slot"));
   assert.ok(html.indexOf("apps-slot") < html.indexOf('id="updates-recent"'));

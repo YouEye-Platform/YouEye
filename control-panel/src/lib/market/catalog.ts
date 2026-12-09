@@ -21,7 +21,7 @@
 import { loadApp } from './app-format/compile';
 import { AppFormatError, parseBundle } from './app-format/parse';
 import { minimumYouEye, youeyeRequirementProblem } from './app-format/requires';
-import { compareLines, parseReleaseVersion } from '../version';
+import { compareLines, displayRelease, parseReleaseVersion } from '../version';
 import { describeReleaseError } from '../releases/channel-index';
 import { isKnownAppKind, requiredYouEye, type MarketAppBundle, type MarketIndexEntry } from './market-format';
 import { popularityOf } from './popularity-view';
@@ -165,7 +165,7 @@ function newerBuildBlock(entry: MarketIndexEntry, version: string | null): Marke
   } catch {
     return null;
   }
-  return new MarketAppUnavailableError(`This app needs a newer build of YouEye ${line} than this box runs (${version}).`,
+  return new MarketAppUnavailableError(`This app needs a newer build of YouEye ${displayRelease(line)} than this box runs (${displayRelease(version ?? '')}).`,
     line, entry.version);
 }
 

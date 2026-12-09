@@ -23,6 +23,8 @@ function fixture(options: {
   ipv6Gate?: nicIpv6.NicIpv6Gate;
   /** Called after each exec with its exit (what the script did inside, e.g. `nicUp`). */
   onExec?: (container: string, script: string, exitCode: number) => void;
+  /** What the guard's `checkRoute` answers (default `unchanged`). */
+  routeCheck?: string;
 }) {
   const acls: Record<string, any> = {};
   // Instances Incus reports stopped (all others run); an exec in one fails as Incus's does.
@@ -125,8 +127,19 @@ function fixture(options: {
   };
   // The default-route guard: called right after the NIC is brought up.
   const repairs: string[][] = [];
+  // `checkRoute` (with no side NIC left too) is logged among the writes, so its order after the NIC's removal shows.
+  const routeRestarts: string[][] = [];
   mocks['./default-route-watch'] = {
-    defaultRouteGuard: async () => ({ repairNow: async (name: string, reason: string) => { repairs.push([name, reason]); return 'unchanged'; } }),
+    defaultRouteGuard: async () => ({
+      repairNow: async (name: string, reason: string) => { repairs.push([name, reason]); return 'unchanged'; },
+      checkRoute: async (name: string, reason: string) => {
+        writes.push(`route check ${name} (${reason})`);
+        return options.routeCheck ?? 'unchanged';
+      },
+    }),
+  };
+  mocks['../bridges/dns-repair'] = {
+    scheduleAppRouteRestart: (appId: string, container: string, peer: string) => { routeRestarts.push([appId, container, peer]); },
   };
   // Two loads of the module in one process (Next.js bundles it more than once) share one global object, as here.
   // A virtual clock: every timer fires at once and moves the module's time on by its delay (the grant's 1.5 s pause,
@@ -146,7 +159,7 @@ function fixture(options: {
     return loaded;
   };
   const exports = load();
-  return { exports, load, acls, instances, writes, execs, target, addressLookups, repairs, network, stopped, stopDuringExec, nicUp, addressed, clock,
+  return { exports, load, acls, instances, writes, execs, target, addressLookups, repairs, routeRestarts, network, stopped, stopDuringExec, nicUp, addressed, clock,
     incusRequest: mocks['./server'].incusRequest as (method: string, url: string, body?: any) => Promise<any> };
 }
 
@@ -162,10 +175,66 @@ test('revoking a connection on a running source removes its NIC, then the ACL', 
   const f = fixture({ sourceExists: true });
   f.instances['app-sonarr'].devices['net-prowlarr'] = { type: 'nic', network: 'yeapp1', name: 'eth-prowlarr' };
   f.acls['ye-grant-app-sonarr-to-prowlarr'] = { name: 'ye-grant-app-sonarr-to-prowlarr', egress: [] };
-  await f.exports.revokeBridgeAccess('app-sonarr', 'prowlarr');
+  assert.equal(await f.exports.revokeBridgeAccess('app-sonarr', 'prowlarr'), 'revoked');
   assert.equal(f.instances['app-sonarr'].devices['net-prowlarr'], undefined);
   assert.equal(f.instances['app-sonarr'].devices.eth0.network, 'yeapp3');
   assert.equal(f.acls['ye-grant-app-sonarr-to-prowlarr'], undefined);
+});
+
+test('a disconnect on a running consumer repairs its default route after the NIC is gone', async () => {
+  const f = fixture({ sourceExists: true });
+  f.instances['app-sonarr'].devices['net-prowlarr'] = { type: 'nic', network: 'yeapp1', name: 'eth-prowlarr' };
+  f.acls['ye-grant-app-sonarr-to-prowlarr'] = { name: 'ye-grant-app-sonarr-to-prowlarr', egress: [] };
+  assert.equal(await f.exports.revokeBridgeAccess('app-sonarr', 'prowlarr'), 'revoked');
+  // The NIC (and the default route a lease from before 0.6.24 may have put on it) goes first; then the repair, which
+  // acts with no side NIC left.
+  const removed = f.writes.indexOf('PUT /1.0/instances/app-sonarr');
+  const checked = f.writes.indexOf('route check app-sonarr (connection removed)');
+  assert.ok(removed >= 0 && checked > removed, f.writes.join('\n'));
+  // A stopped consumer has no routes to repair: its next start brings up only what is left.
+  const stopped = fixture({ sourceExists: true, stopped: ['app-sonarr'] });
+  stopped.instances['app-sonarr'].devices['net-prowlarr'] = { type: 'nic', network: 'yeapp1', name: 'eth-prowlarr' };
+  assert.equal(await stopped.exports.revokeBridgeAccess('app-sonarr', 'prowlarr'), 'revoked');
+  assert.ok(!stopped.writes.some((write) => write.startsWith('route check')));
+  // No NIC to remove (a connection the other way keeps it, or it was never granted): nothing to repair.
+  const none = fixture({ sourceExists: true });
+  await none.exports.revokeBridgeAccess('app-sonarr', 'prowlarr');
+  assert.ok(!none.writes.some((write) => write.startsWith('route check')));
+});
+
+test('a disconnect on a consumer without ip whose replies stop coming back asks for one restart', async () => {
+  const f = fixture({ sourceExists: true, routeCheck: 'needs-restart' });
+  f.instances['app-sonarr'].devices['net-prowlarr'] = { type: 'nic', network: 'yeapp1', name: 'eth-prowlarr' };
+  assert.equal(await f.exports.revokeBridgeAccess('app-sonarr', 'prowlarr'), 'needs-restart');
+  // Without ip but answering (its default was on eth0): nothing to do.
+  const fine = fixture({ sourceExists: true, routeCheck: 'no-ip' });
+  fine.instances['app-sonarr'].devices['net-prowlarr'] = { type: 'nic', network: 'yeapp1', name: 'eth-prowlarr' };
+  assert.equal(await fine.exports.revokeBridgeAccess('app-sonarr', 'prowlarr'), 'revoked');
+});
+
+test('a network that gains the route line checks its running consumers once, and leaves the others alone', async () => {
+  const f = fixture({ sourceExists: true, consumers: ['app-radarr', 'app-lidarr'], stopped: ['app-lidarr'], routeCheck: 'needs-restart' });
+  f.instances['app-sonarr'].config['user.youeye.app_id'] = 'sonarr';
+  f.instances['app-radarr'].config['user.youeye.app_id'] = 'radarr';
+  f.instances['app-lidarr'].config['user.youeye.app_id'] = 'lidarr';
+  f.instances['youeye-caddy'].config['user.youeye.app_id'] = undefined;
+  f.network.used_by = ['/1.0/instances/app-prowlarr', '/1.0/instances/app-sonarr', '/1.0/instances/app-lidarr', '/1.0/instances/youeye-caddy'];
+  const checked = await f.exports.checkConnectionRoutes({ appId: 'prowlarr', bridgeName: 'yeapp1' }, ['app-prowlarr']);
+  // Its own container is no consumer; the stopped one takes a lease with the line at its start; radarr is not on it.
+  assert.deepEqual([...checked], ['app-sonarr', 'youeye-caddy']);
+  assert.deepEqual(f.writes.filter((write) => write.startsWith('route check')), [
+    "route check app-sonarr (prowlarr's network gives connections no default route now)",
+    "route check youeye-caddy (prowlarr's network gives connections no default route now)",
+  ]);
+  // The app whose image can't be repaired in place restarts once; Caddy never.
+  assert.deepEqual(JSON.parse(JSON.stringify(f.routeRestarts)), [['sonarr', 'app-sonarr', 'prowlarr']]);
+  // Only the pass that writes the line starts it, in the background.
+  const source = readFileSync('src/lib/incus/app-network.ts', 'utf8');
+  const reconcile = source.slice(source.indexOf('async function reconcileAppBridgeDns('), source.indexOf('export async function checkConnectionRoutes('));
+  assert.match(reconcile, /const hadRouteOption = hasConnectionRouteOption\(network\.config\?\.\['raw\.dnsmasq'\]\);/);
+  assert.match(reconcile, /if \(wrote && !hadRouteOption\) \{[\s\S]*void checkConnectionRoutes\(lease, own\)/);
+  assert.equal(connectionNic.hasConnectionRouteOption('server=192.0.2.14\ndhcp-option=tag:ye-connection,6'), false);
+  assert.equal(connectionNic.hasConnectionRouteOption(`server=192.0.2.14\n${connectionNic.connectionRouteOption('10.76.0.1')}`), true);
 });
 
 test('granting a connection allows only the target\'s main container, both ways, and brings the NIC up without systemd tools', async () => {
@@ -546,11 +615,12 @@ function managerOver(f: ReturnType<typeof fixture>, options: { restartBringsNicU
     'fs/promises': { readFile: async () => 'fixture-token' },
     './connection-projection': { sameConnectionProjection: () => false },
     './dns-repair': { scheduleAppDnsRepair: () => undefined },
+    '../apps/intended-restarts': { isIntendedRestart: () => false },
   };
   const exports: Record<string, any> = {};
   const source = ts.transpileModule(readFileSync('src/lib/bridges/manager.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText;
   vm.runInNewContext(source, {
-    exports, process: { env: {} }, setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, Buffer, structuredClone,
+    exports, process: { env: {} }, setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, Buffer, structuredClone, AbortController,
     require: (name: string) => mocks[name] ?? (['crypto', 'path', 'node:crypto'].includes(name) ? require(name) : {}),
     fetch: async () => ({ ok: true }), console: { log() {}, warn() {}, error() {} },
   });
@@ -584,6 +654,28 @@ test('connecting while the consumer is stopped approves the connection, waits fo
   assert.equal(after.rewirePending, undefined);
   assert.equal(after.wiringDeferred, undefined);
   assert.ok(f.instances['app-sonarr'].devices['net-prowlarr'], 'the NIC stays');
+});
+
+test('a Disconnect restarts a consumer without ip once when its default route went with the NIC; never twice', async () => {
+  const f = fixture({ sourceExists: true, routeCheck: 'needs-restart' });
+  const m = managerOver(f);
+  await m.api.connectApps('sonarr', 'prowlarr', 'settings');
+  const [made] = m.bridges();
+  assert.equal(made.active, true);
+  assert.ok(f.instances['app-sonarr'].devices['net-prowlarr']);
+  const before = m.restarts.length;
+  // Disconnect (deleting the connection) deactivates it the same way first.
+  await m.api.deactivateBridge(made.id);
+  assert.equal(f.instances['app-sonarr'].devices['net-prowlarr'], undefined);
+  assert.deepEqual(m.restarts.slice(before), ['app-sonarr'], 'one clean restart, after the NIC is gone');
+  assert.equal(m.bridges()[0].active, false);
+  // One whose route is right after the removal is not restarted.
+  const g = fixture({ sourceExists: true, routeCheck: 'unchanged' });
+  const n = managerOver(g);
+  await n.api.connectApps('sonarr', 'prowlarr', 'settings');
+  const restarted = n.restarts.length;
+  await n.api.deactivateBridge(n.bridges()[0].id);
+  assert.equal(n.restarts.length, restarted);
 });
 
 // ─── No DHCPv6 on an OCI container's NICs (nic-ipv6.ts) ───────────────────

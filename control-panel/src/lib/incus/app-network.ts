@@ -42,6 +42,7 @@ import {
   connectionDnsConfig,
   connectionDnsLine,
   connectionRouteOption,
+  hasConnectionRouteOption,
   connectionInterface,
   integrationAclName,
   nativeConnectionNetworkScript,
@@ -815,18 +816,56 @@ async function updateAppBridgeDns(
 
 /**
  * The ID host, Caddy's DNS and route rules (see `connectionDnsConfig`) and the app's short names (`appShortNameLines`,
- * from its record) on an app bridge that predates any of them.
+ * from its record) on an app bridge that predates any of them. A bridge that gets its route line now (the first pass
+ * after the update to 0.6.24) has its running consumers' routes checked once, in the background
+ * (`checkConnectionRoutes`): Incus started them before the line was there.
  */
 async function reconcileAppBridgeDns(
   network: IncusNetwork,
   lease: AppNetworkLease,
   containers: readonly ShortNameContainer[],
 ): Promise<void> {
-  await updateAppBridgeDns(lease, (current) => {
+  const hadRouteOption = hasConnectionRouteOption(network.config?.['raw.dnsmasq']);
+  const wrote = await updateAppBridgeDns(lease, (current) => {
     const identity = appIdentityDnsConfig(current, lease.gateway);
     const connection = connectionDnsConfig(identity ?? current, { add: [CADDY_CONTAINER] }, lease.gateway) ?? identity;
     return appNameDnsConfig(connection ?? current, containers) ?? connection;
   }, 'App network DNS', network);
+  if (wrote && !hadRouteOption) {
+    const own = containers.map((container) => container.containerName);
+    void checkConnectionRoutes(lease, own).catch((error) => {
+      console.warn(`[app-network] The routes of the apps connected to ${lease.appId} could not be checked: ${describeErrorChainForLog(error)}`);
+    });
+  }
+}
+
+/**
+ * The consumers of `lease`'s network that run now (every instance on it but the app's own containers): each took its
+ * connection NIC's lease before the network gave connection NICs no default route (`connectionRouteOption`), so that
+ * NIC may hold its default route. Each gets the default-route repair once (`checkRoute`); an app whose image has no
+ * `ip` and whose replies don't come back is restarted once, when nobody holds it (`scheduleAppRouteRestart`). Caddy is
+ * repaired, never restarted. Returns the containers checked.
+ */
+export async function checkConnectionRoutes(lease: Pick<AppNetworkLease, 'appId' | 'bridgeName'>, own: readonly string[]): Promise<string[]> {
+  const network = await incusRequest<IncusNetwork>('GET', `/1.0/networks/${lease.bridgeName}`, undefined, { timeout: NETWORK_OBJECT_TIMEOUT_MS });
+  if (network.type === 'error') throw new Error(`Read app network ${lease.bridgeName} failed: ${network.error || network.status}`);
+  const names = [...new Set((network.metadata?.used_by ?? []).map(instanceNameFromUsedBy).filter((name): name is string => Boolean(name)))]
+    .filter((name) => !own.includes(name));
+  const checked: string[] = [];
+  const { defaultRouteGuard } = await import('./default-route-watch');
+  const guard = await defaultRouteGuard();
+  for (const name of names) {
+    const read = await incusRequest<{ status?: string; config?: Record<string, string> }>('GET', `/1.0/instances/${encodeURIComponent(name)}`);
+    if (read.type === 'error' || read.metadata?.status !== 'Running') continue;
+    checked.push(name);
+    const outcome = await guard.checkRoute(name, `${lease.appId}'s network gives connections no default route now`);
+    const appId = read.metadata?.config?.['user.youeye.app_id'];
+    if (outcome === 'needs-restart' && appId && name !== CADDY_CONTAINER) {
+      const { scheduleAppRouteRestart } = await import('../bridges/dns-repair');
+      scheduleAppRouteRestart(appId, name, lease.appId);
+    }
+  }
+  return checked;
 }
 
 /**
@@ -2511,14 +2550,23 @@ async function instanceStopped(name: string): Promise<boolean> {
 
 /**
  * Revoke a container's access to another app's bridge by removing the NIC.
+ *
+ * A default route through that NIC (a lease from before its network gave connection NICs none) goes with it, and
+ * nothing else would put one back while the container runs: so the NIC's removal from a running container is followed
+ * by the default-route repair, which may act with no side NIC left. An image without `ip` whose replies then don't
+ * come back answers `needs-restart`: the caller restarts it once (its new leases keep the default on its own network).
  */
+export type ConnectionRevoke = 'revoked' | 'needs-restart';
+
 export async function revokeBridgeAccess(
   containerName: string,
   targetAppId: string,
-): Promise<void> {
+): Promise<ConnectionRevoke> {
   const deviceName = `net-${targetAppId}`;
+  let removedFromRunning = false;
 
   const res = await incusRequest<{
+    status?: string;
     devices: Record<string, Record<string, string>>;
   }>('GET', `/1.0/instances/${containerName}`);
   // The source app's container is deleted first when it is uninstalled: its NIC went with it, and only the
@@ -2537,6 +2585,7 @@ export async function revokeBridgeAccess(
         devices,
       });
       await waitForIncusOperation(updated, `Revoke ${containerName} access to ${targetAppId}`);
+      removedFromRunning = metadata.status === 'Running';
     }
     const readBack = await incusRequest<{ devices: Record<string, Record<string, string>> }>('GET', `/1.0/instances/${containerName}`);
     if (assertIncusSuccess(readBack, `Read back integration NIC removal on ${containerName}`).devices?.[deviceName]) {
@@ -2560,6 +2609,13 @@ export async function revokeBridgeAccess(
     console.warn(`[app-network] Could not remove the DNS rule for ${containerName} on ${targetAppId}'s network: ${describeErrorChainForLog(error)}`);
   });
   console.log(`[app-network] Revoked ${containerName} access to ${targetAppId}`);
+  if (!removedFromRunning) return 'revoked';
+  // Best effort: the connection is gone either way; a repair that fails is logged by the guard.
+  const route = await (async () => {
+    const { defaultRouteGuard } = await import('./default-route-watch');
+    return (await defaultRouteGuard()).checkRoute(containerName, 'connection removed');
+  })().catch(() => undefined);
+  return route === 'needs-restart' ? 'needs-restart' : 'revoked';
 }
 
 // ─── Container NIC Configuration ────────────────────────────

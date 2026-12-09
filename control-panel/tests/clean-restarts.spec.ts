@@ -69,6 +69,7 @@ test('settings reach every app container by name; running apps restart cleanly a
     './metadata': { listInstalledApps: async () => apps },
     './platform-env': {
       platformVariables: async () => ({ YOUEYE_SITE_NAME: 'Home', YOUEYE_TIMEZONE: 'UTC', YOUEYE_LOCALE: 'en', YOUEYE_PLATFORM_VERSION: '0.6.14' }),
+      platformRenderContext: async () => ({ domain: 'box.example', version: '0.6.14', locale: 'en', timezone: 'UTC', site_name: 'Home' }),
     },
     './update-admission': { withAppLifecycle: async (appId: string, work: () => unknown) => { locked.push(appId); return work(); } },
   } as Record<string, unknown>)[name] ?? {});

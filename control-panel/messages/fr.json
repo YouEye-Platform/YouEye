@@ -2748,8 +2748,7 @@
     "testModel": "Tester un modèle",
     "admin": "Administration de l’IA",
     "settings": "Paramètres d’IA",
-    "loading": "Chargement : {section}",
-    "currentSection": "IA · {section}"
+    "loading": "Chargement : {section}"
   },
   "setupRestoreRecovery": {
     "canResume": "La restauration initiale peut continuer. Les étapes terminées seront conservées.",
@@ -3594,8 +3593,8 @@
     },
     "timezone": {
       "label": "Fuseau horaire du serveur",
-      "hint": "La plage de mise à jour le suit. Le fuseau horaire de chaque personne se trouve dans Langue et région.",
-      "saved": "Le fuseau horaire du serveur est maintenant {zone}.",
+      "hint": "La plage de mise à jour et les apps le suivent ; chaque app redémarre une fois quand il change. Le fuseau horaire de chaque personne se trouve dans Langue et région.",
+      "saved": "Le fuseau horaire du serveur est maintenant {zone}. Les apps redémarrent une à une pour l'adopter.",
       "other": "Autres"
     },
     "system": {

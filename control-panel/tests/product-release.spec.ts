@@ -140,3 +140,24 @@ test('the Market is not a product: a market release document and a catalog build
   assert.throws(() => parseProductRelease(catalogKind.raw),/Invalid immutable product build/);
   assert.equal(productTag('0.6.4'),'v0.6.4');
 });
+
+test('requires_youeye: a build may name the YouEye it needs; a line only; a box below it is told which', async () => {
+  const { unmetYouEyeRequirement } = await import('../src/lib/releases/product-release');
+  const f = productFixture('pointer','0.7.0','https://git.example.test/team/Pointer',{'standalone.tar':Buffer.from('x')},{clean:true});
+  const withRequirement = (value: unknown) => Buffer.from(JSON.stringify({...f.release,
+    build_manifest_base64:Buffer.from(JSON.stringify({...f.build,requires_youeye:value})).toString('base64')}));
+  const parsed = parseProductRelease(withRequirement('0.7.0'));
+  assert.equal(parsed.build.requires_youeye,'0.7.0');
+  for (const bad of ['0.7','>=0.7.0','0.7.0-dev.1','v0.7.0',7,null]) assert.throws(() => parseProductRelease(withRequirement(bad)),/immutable product build/,String(bad));
+  // Absent: any box; met by the line, whatever the label; not met below it or for an unknown System version.
+  assert.equal(unmetYouEyeRequirement(parseProductRelease(f.raw).build,'0.6.18'),null);
+  for (const system of ['0.7.0','0.7.0-dev.3','0.7.1','0.8.0-beta.1','1.0.0']) assert.equal(unmetYouEyeRequirement(parsed.build,system),null,system);
+  for (const system of ['0.6.24','0.6.99-alpha.2',null,'unknown']) assert.equal(unmetYouEyeRequirement(parsed.build,system),'0.7.0',String(system));
+  // In the owner's words, the line as screens show it ("0.7" when Z is 0).
+  const { youeyeRequirementRefusal } = await import('../src/lib/releases/product-release');
+  assert.equal(youeyeRequirementRefusal('YouEye AI','0.8.0-alpha.1','0.8.0','0.7.2'),'YouEye AI 0.8 Alpha 1 needs YouEye 0.8 or newer; this box runs 0.7.2. Update the System first');
+  assert.equal(youeyeRequirementRefusal('YouEye AI','0.8.1','0.8.1',null),'YouEye AI 0.8.1 needs YouEye 0.8.1 or newer; this box runs an unknown version. Update the System first');
+  assert.equal(youeyeRequirementRefusal('YouEye AI','0.8.0','0.8.0','0.7.0-dev.3'),'YouEye AI 0.8 needs YouEye 0.8 or newer; this box runs 0.7 Dev 3. Update the System first');
+  const { displayRelease } = await import('../src/lib/version');
+  for (const [line, shown] of [['0.7.0','0.7'],['0.7.1','0.7.1'],['1.0.0','1.0'],['0.7.0-dev.3','0.7 Dev 3'],['0.7','0.7'],['07.0.0','07.0.0']]) assert.equal(displayRelease(line),shown,line);
+});

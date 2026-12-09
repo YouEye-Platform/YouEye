@@ -362,6 +362,62 @@ test('setup output redaction: known secrets, secret shapes, PEM blocks across li
   assert.equal(setupOutputTail({ stdout: '\n  \n', stderr: '' }, terms), '');
 });
 
+test('a cancelled run cuts what only reads (a wait, a GET, a sleep) and lets a write under way finish; no later step runs', async () => {
+  // A wait for an app that never answers: cut short at the cancel, not after its timeout, and never "not ready".
+  const fake = fakeTransport(() => ({ status: 503 }));
+  const controller = new AbortController();
+  fake.sleep = (ms) => { fake.sleeps.push(ms); controller.abort(); return new Promise(() => {}); };
+  await assert.rejects(
+    runSetup(manifestWith([{ wait: { http: '/health', timeout: 600 } }, { exec: { run: ['after'] } }]), 'sso', context(fake, { signal: controller.signal })),
+    (error: unknown) => (error as Error).name === 'SetupAbortedError',
+  );
+  assert.equal(fake.execs.length, 0);
+  // A GET under way in an allow_failure step: cut, the cancel is no allowed failure, and the file ends there.
+  const hanging = fakeTransport();
+  const cancel = new AbortController();
+  const allowed: unknown[] = [];
+  hanging.fetch = async () => { cancel.abort(); return new Promise(() => {}); };
+  await assert.rejects(
+    runSetup(manifestWith([{ http: { method: 'GET', path: '/x', allow_failure: true } }, { sleep: 1 }]), 'sso',
+      context(hanging, { signal: cancel.signal, onAllowedFailure: (failure) => allowed.push(failure) })),
+    (error: unknown) => (error as Error).name === 'SetupAbortedError',
+  );
+  assert.deepEqual([allowed, hanging.sleeps], [[], []]);
+  // A sleep step under way: cut.
+  const sleeping = fakeTransport();
+  const stop = new AbortController();
+  sleeping.sleep = () => { stop.abort(); return new Promise(() => {}); };
+  await assert.rejects(runSetup(manifestWith([{ sleep: 30 }]), 'sso', context(sleeping, { signal: stop.signal })),
+    (error: unknown) => (error as Error).name === 'SetupAbortedError');
+  // A POST and an exec under way may write (Radarr saves a download client): the run waits for them to end, so what
+  // follows the cancel (a Disconnect's remove: steps) sees what they wrote; then it ends before its next step.
+  for (const step of [{ http: { method: 'POST', path: '/api/v3/downloadclient' } }, { exec: { run: ['configure'] } }]) {
+    const writing = fakeTransport();
+    const cut = new AbortController();
+    let finish: () => void = () => {};
+    const landed = new Promise<void>((resolve) => { finish = resolve; });
+    const fetch = writing.fetch.bind(writing);
+    const exec = writing.exec.bind(writing);
+    writing.fetch = async (url, request) => { cut.abort(); await landed; return fetch(url, request); };
+    writing.exec = async (container, argv, timeoutMs) => { cut.abort(); await landed; return exec(container, argv, timeoutMs); };
+    let ended = false;
+    const run = runSetup(manifestWith([step, { exec: { run: ['after'] } }]), 'sso', context(writing, { signal: cut.signal }))
+      .finally(() => { ended = true; });
+    run.catch(() => undefined);
+    for (let i = 0; i < 10; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(ended, false, `${Object.keys(step)[0]}: the run waits for the write under way`);
+    finish();
+    await assert.rejects(run, (error: unknown) => (error as Error).name === 'SetupAbortedError');
+    assert.deepEqual([writing.http.length + writing.execs.length, writing.execs.some((call) => call.argv[0] === 'after')], [1, false],
+      'the write landed; the next step never ran');
+  }
+  // Cancelled before it began: no step runs.
+  const before = fakeTransport();
+  await assert.rejects(runSetup(manifestWith([{ exec: { run: ['x'] } }]), 'sso', context(before, { signal: AbortSignal.abort() })),
+    (error: unknown) => (error as Error).name === 'SetupAbortedError');
+  assert.equal(before.execs.length, 0);
+});
+
 test('restart and sleep', async () => {
   const { fake } = await run([{ restart: 'worker' }, { sleep: 15 }]);
   assert.deepEqual(fake.restarts, ['app-demo-worker']);
@@ -770,6 +826,19 @@ test('wiring runs the consumer\'s connect file with peer/self values from both i
   assert.equal(transport.execs.length, 0);
 });
 
+test('a cancelled wiring answers aborted, not a failure of the file', async () => {
+  const { deps, transport } = wiringFixture(true);
+  const controller = new AbortController();
+  // Cancelled while its first request (a POST to the peer) is under way: that request lands, the next never starts.
+  const fetch = transport.fetch.bind(transport);
+  transport.fetch = async (url, request) => { controller.abort(); return fetch(url, request); };
+  const result = await runConnectionWiring('demo', 'peer', deps, { signal: controller.signal });
+  assert.equal(transport.http.length, 1);
+  assert.equal(result.aborted, true);
+  assert.equal(result.ran, false);
+  assert.equal(result.reason, 'cancelled');
+});
+
 test('installed setups use the container names of the install record, never derived ones', () => {
   const manifest = { containers: [container('main', 8080), container('worker')] };
   const containers = [
@@ -801,6 +870,40 @@ test('a stopped consumer\'s remove: steps still run when they only call the conn
   // Wiring a new connection still needs both addresses.
   assert.deepEqual(await runConnectionWiring('demo', 'peer', deps),
     { ran: false, error: 'Could not wire demo → peer', reason: 'app-demo is not running or has no eth0' });
+});
+
+test('a remove: wait for a consumer that is off fails at once; one whose address lookup failed while it runs still waits', async () => {
+  // changedetection.io's connect-mosquitto remove: waits up to 300 s for its own page, then execs in it: against a
+  // stopped app the Disconnect held it for those 5 minutes.
+  const stoppedRun = async (running: boolean | null) => {
+    const { deps, transport } = wiringFixture(true);
+    const manifest = await deps.readManifest('demo');
+    const file = manifest.setups.find((setup) => setup.for === 'connect:peer')!;
+    file.remove = [{ wait: { http: '/health', timeout: 300 } }, { exec: { run: ['forget-peer'] } }] as SetupStep[];
+    const address = transport.address.bind(transport);
+    let lookups = 0;
+    transport.address = async (container, network, iface) => {
+      // Off: never an address. Running: the first lookup fails (a lease renewing), the next ones answer.
+      if (container === 'app-demo' && (running === false || lookups++ === 0)) throw new Error('app-demo is not running or has no eth0');
+      return address(container, network, iface);
+    };
+    const asked: string[] = [];
+    deps.running = async (container) => { asked.push(container); return running; };
+    const result = await runConnectionWiring('demo', 'peer', deps, { remove: true });
+    return { result, transport, asked };
+  };
+  const off = await stoppedRun(false);
+  assert.deepEqual(off.result, {
+    ran: false, error: 'Could not unwire demo → peer', step: 'setup/connect-peer.yaml step 1 (wait)', reason: 'main is stopped',
+  });
+  assert.deepEqual([off.transport.sleeps, off.transport.http.length, off.transport.execs.length], [[], 0, 0], 'no polling, no later step');
+  assert.deepEqual(off.asked, ['app-demo'], 'asked only for the end without an address');
+  // Running (or Incus can't say): the wait polls as before, and the file goes on.
+  for (const running of [true, null]) {
+    const on = await stoppedRun(running);
+    assert.deepEqual(on.result, { ran: true }, `running: ${running}`);
+    assert.deepEqual(on.transport.execs.map((call) => call.argv), [['forget-peer']]);
+  }
 });
 
 test('a remove: step that needs a stopped app\'s address fails cleanly, never with a blank address', async () => {

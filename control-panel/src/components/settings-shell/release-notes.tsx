@@ -4,6 +4,7 @@ import { useLocale, useTranslations } from "next-intl";
 import { useCallback, useEffect, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import type { ShownReleaseNotes } from "@/lib/releases/release-notes";
+import { displayRelease } from "@/lib/version";
 
 /**
  * Release notes in Settings, System (docs/release-notes.md): a folded "What's new" under an available update, one
@@ -98,7 +99,7 @@ export function ReleaseNotesLines({ lines, heading = "h3" }: { lines: ShownRelea
   const Heading = heading;
   return <div className="space-y-5">
     {lines.map(line => <section key={line.line} className="space-y-2" lang={line.language}>
-      <Heading className={heading === "h2" ? "text-base font-semibold" : "text-sm font-semibold"} lang={locale}>{t("lineTitle", { line: line.line })}</Heading>
+      <Heading className={heading === "h2" ? "text-base font-semibold" : "text-sm font-semibold"} lang={locale}>{t("lineTitle", { line: displayRelease(line.line) })}</Heading>
       {line.fallback && <p className="text-[13px] text-muted-foreground" lang={locale}>{t("shownIn", { language: languageName(line.language, locale) })}</p>}
       {line.summary && <p className="text-sm leading-relaxed">{line.summary}</p>}
       {(["new", "improved", "fixed"] as const).map(kind => line[kind].length > 0 && <div key={kind}>
@@ -137,7 +138,7 @@ export function WhatsNewSinceUpdate({ view }: { view: ReleaseNotesView | null })
   const [opened, setOpened] = useState(false);
   const open = useCallback(() => { if (!opened) { setOpened(true); void markReleaseNotesSeen(); } }, [opened]);
   if (!view?.unread || !view.current || !view.installed) return null;
-  return <Folded label={t("whatsNewIn", { version: view.installed })} onOpen={open} unread={!opened}>
+  return <Folded label={t("whatsNewIn", { version: displayRelease(view.installed) })} onOpen={open} unread={!opened}>
     <ReleaseNotesLines lines={[view.current]} />
   </Folded>;
 }

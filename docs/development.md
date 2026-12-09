@@ -9,9 +9,9 @@ owner first, with alternatives ([naming rule](#naming-rule)).
 
 | Tool | Version | Why it is exact |
 |---|---|---|
-| Go | toolchain `go1.26.11` (`spine/go.mod`, `installer/go.mod`; language `1.26.0`, the lowest the `golang.org/x` modules take) | Go downloads it automatically when the local Go is older |
-| Node | **exactly `v24.22.3`** (`.node-version`) | `scripts/bundle-node-runtime.mjs` (in `control-panel/`, `ui/` and the YouEye-Canvas app template, which pins its own in its `.node-version`) copies the running `node` binary into the package and checks its SHA-256; the build server builds each commit with the Node its `.node-version` names |
-| pnpm | **exactly `10.6.2`** | Node builds run `pnpm install --frozen-lockfile --offline` against `YOUEYE_PNPM_STORE_DIR`; fill that store once online with `pnpm fetch --store-dir <dir>` |
+| Go | toolchain `go1.26.12` (`spine/go.mod`, `installer/go.mod`; language `1.26.0`, the lowest the `golang.org/x` modules take) | Go downloads it automatically when the local Go is older |
+| Node | **exactly `v24.24.0`** (`.node-version`) | `scripts/bundle-node-runtime.mjs` (in `control-panel/`, `ui/` and the YouEye-Canvas app template, which pins its own in its `.node-version`) copies the running `node` binary into the package and checks its SHA-256; the build server builds each commit with the Node its `.node-version` names |
+| pnpm | **exactly `10.34.9`** | Node builds run `pnpm install --frozen-lockfile --offline` against `YOUEYE_PNPM_STORE_DIR`; fill that store once online with `pnpm fetch --store-dir <dir>` |
 
 ## Building
 
@@ -32,6 +32,18 @@ from a commit whose git tree identifies the build (`YOUEYE_SOURCE_TREE`); `.youe
 build name: Spine's `-ldflags` and the Control Panel's and UI's `version.json` name the line and the tree. Only the
 image keeps the build name, as its internal identity (`image_version` in its manifests, never shown); see
 [releases.md](releases.md).
+
+**Version numbers (0.Y.Z).** `VERSION` holds the line `X.Y.Z` in YouEye, Pointer and every native app. A normal
+release raises Y (the line after 0.6.24 is 0.7.0, then 0.8.0); a patch of a released line raises Z (0.7.1); X moves
+only on the owner's word. Screens show **0.7**, documents keep **0.7.0**: anything a person reads (a screen, a short
+CLI line, the console, a release title) goes through the one display rule, `X.Y` when Z is 0, `X.Y.Z` for a patch,
+"0.7 Dev 5" / "0.7 Alpha 3" / "0.7 Beta 2" for a prerelease (Go `releasecache.DisplayVersion`, TypeScript
+`displayRelease` and `displayAppVersion` in `control-panel/src/lib/version.ts`). Everything a program reads keeps the
+full name: `VERSION`, release documents, indexes, tags, `minimum_release`, `requires.youeye`, API fields, `--json`,
+`--verbose` and logs; the readers refuse a two-part `0.7`. Never print a raw `version` field on a screen, and never
+test a version by its text (a "0.6" prefix): compare with `CompareLines` / `CompareReleases` (Go) or
+`compareLines` / `compareReleases` (TypeScript). See
+[releases.md](releases.md#versions-one-build-a-name-per-channel).
 
 The image build takes `YOUEYE_BUILD_INPUTS`, a `youeye.build-inputs.v1` file:
 
@@ -111,7 +123,7 @@ curl -fsSLo install.sh https://<forge>/<owner>/YouEye/releases/download/<tag>/in
 | Suite | Command |
 |---|---|
 | Go | `umask 022` first, then `go vet ./... && go test ./...` in `releasecache`, `spine`, `installer` and `appliance/ordering`. With a group-writable umask (0002) some Spine tests fail with "unsafe … directory". |
-| Control Panel | each spec file with `node --import tsx --test <file>` from `control-panel/`, using Node 24.22.3, plus `tsc --noEmit` |
+| Control Panel | each spec file with `node --import tsx --test <file>` from `control-panel/`, using Node 24.24.0, plus `tsc --noEmit` |
 | UI | `pnpm --dir ui run typecheck` |
 
 Where two components exchange a document, a fixture in `contracts/` is written by the producer's test and parsed by
