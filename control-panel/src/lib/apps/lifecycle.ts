@@ -281,15 +281,19 @@ async function finishLifecycleOperation(meta: InstallMetadata, error?: unknown):
   await saveInstallMetadata(meta);
 }
 
+/**
+ * `options.automatic`: YouEye restarts the app on its own (a DNS repair), not the owner: the crash-loop count and the
+ * connections' wiring back-off stay as they are.
+ */
 export async function controlInstalledApp(
   appId: string,
   action: AppPowerAction,
   actor: string,
-  options: { force?: boolean } = {},
+  options: { force?: boolean; automatic?: boolean } = {},
 ): Promise<AppLifecycleResult> {
   if (action === 'status') return controlInstalledAppLocked(appId, action, actor, options);
   // The owner's start gives automatic starts a fresh count after a crash loop.
-  if (action === 'start' || action === 'restart') appReconciler().resetCrashLoop(appId.toLowerCase());
+  if ((action === 'start' || action === 'restart') && !options.automatic) appReconciler().resetCrashLoop(appId.toLowerCase());
   return withAppLifecycle(appId.toLowerCase(), () => controlInstalledAppLocked(appId, action, actor, options));
 }
 
@@ -297,7 +301,7 @@ async function controlInstalledAppLocked(
   appId: string,
   action: AppPowerAction,
   actor: string,
-  options: { force?: boolean },
+  options: { force?: boolean; automatic?: boolean },
 ): Promise<AppLifecycleResult> {
   const meta = await resolveInstalledApp(appId);
   if (!meta) {
@@ -434,8 +438,9 @@ async function controlInstalledAppLocked(
       await finishLifecycleOperation(meta, error);
     }
 
+    // YouEye's own restart leaves the wiring's back-off: a wiring that keeps failing is not started again each time.
     await import('@/lib/bridges/manager')
-      .then(({ requestRewire }) => requestRewire(meta.appId))
+      .then(({ requestRewire }) => requestRewire(meta.appId, Date.now, { owner: !options.automatic }))
       .catch(() => undefined);
     const result = await buildResult(meta, action, containers);
     uiStatusSynced = await pushAppRuntimeStatusToUI(meta.appId, result.status === 'running' ? 'healthy' : 'unhealthy');

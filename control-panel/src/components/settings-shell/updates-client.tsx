@@ -9,10 +9,10 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { APP_AUTO_UPDATES_AVAILABLE } from "@/lib/updates/flags";
 import type { UpdatesSettingsResponse } from "@/lib/updates/updates-view";
-import type { UpdateHistoryEntry } from "@/lib/updates/history";
 import { PageHeader } from "./page-header";
 import { ReleaseChannelSetting } from "./release-channel";
 import { deviceZone, timeZoneGroups, zoneCity } from "./time-zones";
+import { displayRelease } from "@/lib/version";
 
 const API = "/settings/api/settings/updates";
 const HELD_CODES = ["owner-request", "owner-request-awaiting-restart", "busy", "backup", "setup", "failed-before", "window-short", "check-failed", "start-failed", "admission", "waiting-restart"] as const;
@@ -176,17 +176,17 @@ export function UpdatesClient({ initial = null, appsSection }: { initial?: Updat
         <section className="settings-section" aria-labelledby="updates-system">
           <h2 id="updates-system" className="settings-section-title">{t("system.title")}</h2>
           <div className="settings-group space-y-3 px-4 py-3">
-            <p className="text-sm">{data.installedVersion ? t("system.installed", { version: data.installedVersion }) : t("system.installedUnknown")}</p>
-            {system?.current && <p className="text-sm text-muted-foreground" role="status">{t("system.current", { version: system.current.target_version })}</p>}
+            <p className="text-sm">{data.installedVersion ? t("system.installed", { version: displayRelease(data.installedVersion) }) : t("system.installedUnknown")}</p>
+            {system?.current && <p className="text-sm text-muted-foreground" role="status">{t("system.current", { version: displayRelease(system.current.target_version) })}</p>}
             {settings.system && system?.lastCheck && !system.current && (
               <p className="text-sm text-muted-foreground">
                 {system.lastCheck.result === "up-to-date" ? t("system.checkedUpToDate", { date: when(system.lastCheck.at) })
-                  : system.lastCheck.result === "available" ? t("system.checkedAvailable", { date: when(system.lastCheck.at), version: system.lastCheck.version ?? "" })
+                  : system.lastCheck.result === "available" ? t("system.checkedAvailable", { date: when(system.lastCheck.at), version: displayRelease(system.lastCheck.version ?? "") })
                   : t("system.checkFailed", { date: when(system.lastCheck.at) })}
               </p>
             )}
             {settings.system && held && !system?.current && (
-              <p className="text-sm text-muted-foreground">{t(`held.${held.code}`, { version: held.detail ?? "", detail: held.detail ?? "" })}</p>
+              <p className="text-sm text-muted-foreground">{t(`held.${held.code}`, { version: displayRelease(held.detail ?? ""), detail: held.detail ?? "" })}</p>
             )}
             {!settings.system && (
               <p className="text-sm text-muted-foreground">
@@ -198,7 +198,7 @@ export function UpdatesClient({ initial = null, appsSection }: { initial?: Updat
                 {system!.failed.map((item) => (
                   <li key={`${item.version}-${item.at}`} className="flex items-start gap-1.5 text-sm text-muted-foreground">
                     <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-destructive" aria-hidden="true" />
-                    <span>{t("system.notRetried", { version: item.version, date: when(item.at) })}</span>
+                    <span>{t("system.notRetried", { version: displayRelease(item.version), date: when(item.at) })}</span>
                   </li>
                 ))}
               </ul>
@@ -220,10 +220,12 @@ export function UpdatesClient({ initial = null, appsSection }: { initial?: Updat
   );
 }
 
-function HistoryRow({ entry, when }: { entry: UpdateHistoryEntry; when: (at: string) => string }) {
+function HistoryRow({ entry, when }: { entry: UpdatesSettingsResponse["history"][number]; when: (at: string) => string }) {
   const t = useTranslations("settingsUpdates");
   const tApps = useTranslations("appAutoUpdates");
   const name = entry.kind === "system" ? "YouEye" : entry.name || entry.appId || "";
+  // YouEye and native apps in the 0.Y.Z numbering ("0.7"); other apps as they report their versions.
+  const shown = (version: string) => entry.kind === "system" || entry.releaseNumbering ? displayRelease(version) : version;
   const failed = entry.result !== "installed";
   // Nothing changed: the nightly job tries the same release again.
   const retry = entry.result === "failed" && entry.retry === true;
@@ -231,7 +233,7 @@ function HistoryRow({ entry, when }: { entry: UpdateHistoryEntry; when: (at: str
     <li className="settings-item settings-item-top">
       <span className="settings-item-text">
         <span className="settings-item-label">
-          {entry.from ? t("recent.fromTo", { name, from: entry.from, to: entry.to }) : t("recent.to", { name, to: entry.to })}
+          {entry.from ? t("recent.fromTo", { name, from: shown(entry.from), to: shown(entry.to) }) : t("recent.to", { name, to: shown(entry.to) })}
         </span>
         <span className="settings-item-hint">
           {when(entry.at)} · {entry.automatic ? t("recent.automatic") : t("recent.byHand")}

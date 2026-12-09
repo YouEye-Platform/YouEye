@@ -9,6 +9,7 @@ import { languages as LANGUAGES } from "@/i18n/config";
 import { Button } from "@/components/ui/button";
 import { PageHeader } from "@/components/settings-shell/page-header";
 import { TitlePreview } from "@/components/settings-shell/title-preview";
+import { displayRelease } from "@/lib/version";
 
 // CP admin write pattern — CSRF token from the CP-guaranteed proxy.
 async function csrfHeaders(): Promise<HeadersInit> {
@@ -128,7 +129,7 @@ export function GeneralClient({ release }: { release?: { version: string; detail
                 hint={release?.details}
                 action={<Link href="/settings/system" className="settings-link">{t("updates")}</Link>}
               >
-                {release?.version || "—"}
+                {release?.version ? displayRelease(release.version) : "—"}
               </Fact>
               <Fact label={translateInterface("md63ab4711473")}>{sys?.uptime || t("unavailable")}</Fact>
             </dl>

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/youeye-platform/YouEye/releasecache"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 )
 
@@ -42,7 +43,7 @@ func init() {
 		out := cmd.OutOrStdout()
 		fmt.Fprintf(out, "Following %s of %s.", source.Policy.Channel, source.Policy.Repository)
 		if source.RepositoryChanged {
-			fmt.Fprintf(out, " That channel offers YouEye %s now; updates now come from this host.", source.Head)
+			fmt.Fprintf(out, " That channel offers YouEye %s now; updates now come from this host.", releasecache.DisplayVersion(source.Head))
 		}
 		fmt.Fprintln(out, " The box never downgrades: if that channel is behind the installed version it waits for it to catch up.")
 		return nil

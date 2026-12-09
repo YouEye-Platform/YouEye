@@ -251,6 +251,7 @@ test('the app network variable is the lease of the app; without a lease a templa
       '@/lib/identity/provider': { getIdentityProviderConfig: async () => ({ name: 'YouEye ID', internalUrl: 'http://id' }) },
       '@/lib/identity/issuer': { getAppInternalIdentityBase: () => '' },
       '@/lib/releases/installed-release': { installedRelease: async () => ({ version: '0.6.15' }) },
+      '@/lib/updates/auto-settings': { readPlatformTimezone: async () => 'UTC', timezoneWriteCount: () => 0 },
       '@/lib/incus/app-network': { getAppBridgeGatewayIP: async () => '10.76.0.1', getAppNetworkLease: async () => lease },
       './constants': { CONTAINER_DOMAIN: 'incus' },
       './engine-helpers': { getContainerName: (app: string) => `app-${app}` },

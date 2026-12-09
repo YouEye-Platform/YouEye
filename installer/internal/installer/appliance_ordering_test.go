@@ -38,7 +38,8 @@ func TestInstalledIdentityShowsTheRecordedReleaseNeverTheImage(t *testing.T) {
 	manifest := base64.StdEncoding.EncodeToString([]byte(`{"schema":"` + applianceBundleSchema + `","image_version":"0.6.13-dev.4"}`))
 	for name, test := range map[string]struct{ out, release, installed, existing string }{
 		"committed release": {manifest + "\n0.6.13\n", "0.6.13", "Installed YouEye: 0.6.13", "YouEye 0.6.13"},
-		"dev release":       {manifest + "\n0.6.13-dev.4\n", "0.6.13-dev.4", "Installed YouEye: 0.6.13-dev.4", "YouEye 0.6.13-dev.4"},
+		"dev release":       {manifest + "\n0.6.13-dev.4\n", "0.6.13-dev.4", "Installed YouEye: 0.6.13 Dev 4", "YouEye 0.6.13 Dev 4"},
+		"0.Y.Z release":     {manifest + "\n0.7.0\n", "0.7.0", "Installed YouEye: 0.7", "YouEye 0.7"},
 		"no release":        {manifest + "\n\n", "", "Installed YouEye", "YouEye"},
 		"old output":        {manifest + "\n", "", "Installed YouEye", "YouEye"},
 		"not a release":     {manifest + "\n\x1b[31m0.6.13; rm\n", "", "Installed YouEye", "YouEye"},

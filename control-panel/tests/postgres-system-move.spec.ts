@@ -28,8 +28,8 @@ import { cleanPostgresMoves, readPostgresSystemStatus } from '../src/lib/infrast
 // The System update's move of the system database (17 → 18), over a fake Incus and a temporary Data folder: every
 // failure after the first change is undone, and the record says what happened.
 
-const PG17 = { major: 17, version: '17.10', image: 'docker.io/library/postgres@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193' };
-const PG18 = { major: 18, version: '18.7', image: 'docker.io/library/postgres@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71' };
+const PG17 = { major: 17, version: '17.12', image: 'docker.io/library/postgres@sha256:077a1443ef005d4b796aff69027438245e61d5eebc7901c1dd8cbad43b88438f' };
+const PG18 = { major: 18, version: '18.7', image: 'docker.io/library/postgres@sha256:7cfc08c81cabfd5aa1c0d7673bbabb76e87ec891e799f33cfe3ebc40e1f9e00e' };
 const FP = { 17: '1'.repeat(64), 18: '2'.repeat(64) } as Record<number, string>;
 const REQUEST = 'update-20261203-1';
 
@@ -50,9 +50,9 @@ function box(options: { major?: number | null; free?: number; bytes?: number; ol
   const volume = { type: 'disk', source: '/var/lib/youeye/postgres/data', path: '/var/lib/postgresql/data', shift: 'true' };
   const instance: PostgresInstance & { status: string } = {
     status: options.running === false ? 'Stopped' : 'Running',
-    config: { 'volatile.base_image': FP[17], 'volatile.uuid': 'u-1', 'environment.PG_MAJOR': '17', 'environment.PG_VERSION': '17.10',
+    config: { 'volatile.base_image': FP[17], 'volatile.uuid': 'u-1', 'environment.PG_MAJOR': '17', 'environment.PG_VERSION': '17.12',
       'environment.PATH': '/usr/local/bin:/usr/lib/postgresql/17/bin', 'environment.PGDATA': '/var/lib/postgresql/data',
-      'environment.POSTGRES_USER': 'youeye', 'user.youeye.market.version': '17.10' },
+      'environment.POSTGRES_USER': 'youeye', 'user.youeye.market.version': '17.12' },
     devices: { eth0: { type: 'nic', network: 'incusbr0', 'ipv4.address': '10.23.221.10' }, volume0: volume },
   };
   const original = JSON.parse(JSON.stringify(savedInstance(instance)));
@@ -78,11 +78,11 @@ function box(options: { major?: number | null; free?: number; bytes?: number; ol
       if (script.startsWith('pg_isready')) return ok();
       if (script.includes('pg_terminate_backend')) { events.push('close-connections'); return ok(); }
       if (script.includes('SHOW data_directory')) {
-        return ok(['directory|/var/lib/postgresql/data', `version|${engine() === 18 ? '18.7' : '17.10'}`,
+        return ok(['directory|/var/lib/postgresql/data', `version|${engine() === 18 ? '18.7' : '17.12'}`,
           ...Object.keys(databases).map(name => `database|${name}`), 'available|pgcrypto', 'available|plpgsql'].join('\n'));
       }
       if (script.includes('pg_database_size')) {
-        return ok([`version|${engine() === 18 ? '18.7 (Debian)' : '17.10'}`, `bytes|${options.bytes ?? 40000000}`,
+        return ok([`version|${engine() === 18 ? '18.7 (Debian)' : '17.12'}`, `bytes|${options.bytes ?? 40000000}`,
           ...Object.keys(databases).map(name => `database|${name}`), ...(options.clients ?? []).map(c => `client|${c}`)].join('\n'));
       }
       if (script.includes("'extension|'")) {
@@ -158,7 +158,7 @@ test('the system database moves to PostgreSQL 18; the old files stay beside it, 
   const record = await moveOnce(b);
   assert.equal(record.state, 'moved', record.reason);
   assert.equal(record.stage, 'done');
-  assert.match(record.evidence!, /^moved 17\.10 → 18\.7: 3 databases, 3 tables, rows match \(40 MB in \d+ s\)$/);
+  assert.match(record.evidence!, /^moved 17\.12 → 18\.7: 3 databases, 3 tables, rows match \(40 MB in \d+ s\)$/);
   assert.equal(b.filesMajor(), 18);
   assert.equal(readFileSync(join(b.root, 'data-17', 'PG_VERSION'), 'utf8').trim(), '17');
   assert.equal(b.instance.config['volatile.base_image'], FP[18]);
@@ -170,7 +170,7 @@ test('the system database moves to PostgreSQL 18; the old files stay beside it, 
   assert.deepEqual(b.effects(), [`pause:${REQUEST}`, 'close-connections', 'put', 'dump', 'stop', 'rebuild:2', 'prepare', 'put',
     'start', 'restore', 'put', 'record:18.7', 'resume']);
   // What the undo would need was written before anything changed.
-  assert.deepEqual(record.from, { major: 17, version: '17.10', image: PG17.image, fingerprint: FP[17] });
+  assert.deepEqual(record.from, { major: 17, version: '17.12', image: PG17.image, fingerprint: FP[17] });
   assert.equal(record.to!.fingerprint, FP[18]);
   assert.deepEqual(record.instance, b.original);
   assert.deepEqual(await readPostgresMoveRecord(postgresMoveRecordPath(REQUEST, join(b.root, 'upgrade'))), record);
@@ -215,7 +215,7 @@ test('a failure after the first change is undone: the old files, image, config a
     assert.equal(b.instance.status, 'Running', fail);
     assert.deepEqual(savedInstance(b.instance), b.original, fail);
     assert.equal(b.instance.config['volatile.uuid'], 'u-1', 'volatile keys stay');
-    assert.ok(b.effects().includes('record:17.10'), `${fail}: ${b.effects().join()}`);
+    assert.ok(b.effects().includes('record:17.12'), `${fail}: ${b.effects().join()}`);
     assert.equal(b.effects().at(-1), 'resume');
     assert.deepEqual(b.databases().youeye_platform.rows, { 'public.users': 3, 'public.settings': 12 }, fail);
   }
@@ -270,7 +270,7 @@ test('Spine starts the move once, only while its step runs; a second call answer
   const done = await readPostgresMoveReceipt(REQUEST, b.deps);
   assert.equal(done.state, 'moved');
   assert.equal(done.running, false);
-  assert.match(done.evidence!, /^moved 17\.10 → 18\.7/);
+  assert.match(done.evidence!, /^moved 17\.12 → 18\.7/);
   const again = await startPostgresSystemMove(REQUEST, { deps: b.deps, allowed: async () => { asked++; return true; } });
   assert.equal(again.state, 'moved');
   assert.equal(asked, 1, 'an existing record is answered without asking Spine');
@@ -313,7 +313,7 @@ function movedBox() {
   const kept = write('update-a', { state: 'kept', reason: 'it needs 2 GB free', started_at: '2026-11-01T00:00:00Z', updated_at: '2026-11-01T00:00:00Z', finished_at: '2026-11-01T00:10:00Z' });
   const failed = write('update-b', { state: 'failed', reason: 'undo failed', started_at: '2026-11-10T00:00:00Z', updated_at: '2026-11-10T00:00:00Z' });
   const moved = write('update-c', { state: 'moved', started_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:20:00Z', finished_at: '2026-12-01T00:20:00Z',
-    from: { major: 17, version: '17.10', image: PG17.image, fingerprint: FP[17] }, to: { major: 18, version: '18.7', image: PG18.image, fingerprint: FP[18] },
+    from: { major: 17, version: '17.12', image: PG17.image, fingerprint: FP[17] }, to: { major: 18, version: '18.7', image: PG18.image, fingerprint: FP[18] },
     database_bytes: 300e6, dump_bytes: 120e6 });
   return { root, kept, failed, moved, write };
 }
@@ -378,7 +378,7 @@ test('after a way back by hand the next move waits for the newer files to go, an
   // first record's 14 days end first and take only its dumps; data-17 is the later move's and stays its 14 days.
   const c = movedBox();
   const later = c.write('update-e', { state: 'moved', started_at: '2026-12-08T00:00:00Z', updated_at: '2026-12-08T00:20:00Z',
-    finished_at: '2026-12-08T00:20:00Z', from: { major: 17, version: '17.10', image: PG17.image, fingerprint: FP[17] },
+    finished_at: '2026-12-08T00:20:00Z', from: { major: 17, version: '17.12', image: PG17.image, fingerprint: FP[17] },
     to: { major: 18, version: '18.7', image: PG18.image, fingerprint: FP[18] } });
   const cdeps = { ...deps, root: c.root };
   now = new Date('2026-12-16T00:00:00Z');

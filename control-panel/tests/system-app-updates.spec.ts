@@ -125,8 +125,8 @@ test('the UI is never updated by the Control Panel; it updates with the System r
 
 // ── PostgreSQL majors and the way back (behaviour, over fakes) ──────────────────────────────────────────────────────
 
-const PG17 = { major: 17, version: '17.10', image: 'docker.io/library/postgres@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193' };
-const PG18 = { major: 18, version: '18.7', image: 'docker.io/library/postgres@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71' };
+const PG17 = { major: 17, version: '17.12', image: 'docker.io/library/postgres@sha256:077a1443ef005d4b796aff69027438245e61d5eebc7901c1dd8cbad43b88438f' };
+const PG18 = { major: 18, version: '18.7', image: 'docker.io/library/postgres@sha256:7cfc08c81cabfd5aa1c0d7673bbabb76e87ec891e799f33cfe3ebc40e1f9e00e' };
 const OLD_FP = '1'.repeat(64);
 const NEW_FP = '2'.repeat(64);
 
@@ -134,12 +134,14 @@ const NEW_FP = '2'.repeat(64);
  * system-updater.ts over a fake Incus and fake PostgreSQL files: `events` in order. `dataMajor` is PG_VERSION (null:
  * empty); `open` an open move; `healthy` answers each health check in turn; `rebuildFails` the first rebuild.
  */
-function guardedUpdater(options: { id: 'postgresql' | 'caddy'; recordedVersion: string; recordedImage?: string; dataMajor?: number | null;
-  open?: boolean; healthy?: boolean[]; rebuildFails?: boolean; baseInStore?: boolean }) {
+function guardedUpdater(options: { id: 'postgresql' | 'caddy' | 'pihole'; recordedVersion: string; recordedImage?: string; dataMajor?: number | null;
+  open?: boolean; healthy?: boolean[]; rebuildFails?: boolean; baseInStore?: boolean; copied?: boolean | 'throws'; restored?: boolean; recordFails?: boolean }) {
   const events: string[] = [];
-  const caddy = { version: '2.11.4', image: 'docker.io/library/caddy@sha256:0c994536bddb66445885237f1a5dcc1916bccea922661c76b4e9fc24061f9b52', containerName: 'youeye-caddy' };
-  const container = options.id === 'postgresql' ? 'youeye-postgres' : 'youeye-caddy';
-  const recordedImage = options.recordedImage ?? (options.id === 'postgresql' ? PG17.image : 'docker.io/library/caddy@sha256:' + 'c'.repeat(64));
+  let recordFailed = false;
+  const caddy = { version: '2.11.9', image: 'docker.io/library/caddy@sha256:05d7be1eb161002c57802c6e55758fb833decec4de0ad085a91306d42c7dba41', containerName: 'youeye-caddy' };
+  const container = { postgresql: 'youeye-postgres', caddy: 'youeye-caddy', pihole: 'youeye-pihole' }[options.id];
+  const recordedImage = options.recordedImage ?? (options.id === 'postgresql' ? PG17.image
+    : `docker.io/${options.id === 'caddy' ? 'library/caddy' : 'pihole/pihole'}@sha256:` + 'c'.repeat(64));
   const incusRequest = async (method: string, path: string, body?: any) => {
     if (path === `/1.0/instances/${container}` && method === 'GET') {
       return { metadata: { config: { 'user.youeye.market.image': recordedImage, 'user.youeye.market.version': options.recordedVersion,
@@ -148,7 +150,11 @@ function guardedUpdater(options: { id: 'postgresql' | 'caddy'; recordedVersion: 
     if (path === `/1.0/images/${OLD_FP}`) return options.baseInStore === false ? { type: 'error', error: 'not found', status_code: 404 } : { type: 'sync', status_code: 200, metadata: {} };
     if (path.endsWith('/state')) return { metadata: { status: 'Running' } };
     if (path === '/1.0/storage-pools/default/resources') return { metadata: { space: { total: 100e9, used: 1e9 } } };
-    if (method === 'PATCH') { events.push(`record:${body.config['user.youeye.market.version']}`); return {}; }
+    if (method === 'PATCH') {
+      events.push(`record:${body.config['user.youeye.market.version']}`);
+      if (options.recordFails && !recordFailed) { recordFailed = true; throw new Error('Incus PATCH timed out'); }
+      return {};
+    }
     if (method === 'GET') return { error: 'not found' };
     return {};
   };
@@ -178,14 +184,25 @@ function guardedUpdater(options: { id: 'postgresql' | 'caddy'; recordedVersion: 
         if (options.rebuildFails && rebuilds++ === 0) throw new Error('Rebuild failed: no space left');
       },
       startContainer: async (name: string) => { events.push(`start:${name}`); },
+      restartContainer: async (name: string) => { events.push(`restart:${name}`); },
       waitForRunning: async () => {},
       stopTimeoutSec: () => 60,
     },
     '@/lib/incus/image-store-use': imageStore,
     '@/lib/market/update-oci': { readOCIImageConfig: async () => ({ compressedBytes: 20e6 }) },
     './resource-policy': { applyResourcePolicy: async () => {} },
-    './secrets': { readSecret: async () => 'pw' },
-    './health-checks': { waitForCaddy: async () => health.shift() ?? true, waitForPostgres: async () => health.shift() ?? true },
+    './secrets': { readSecret: async () => 'pw', getOrCreateSecret: async () => 'pw', generatePassword: () => 'pw' },
+    './health-checks': { waitForCaddy: async () => health.shift() ?? true, waitForPostgres: async () => health.shift() ?? true,
+      waitForPiHole: async () => health.shift() ?? true },
+    './pihole-query-db': {
+      copyPiholeQueryDatabase: async (name: string) => {
+        events.push(`copy-db:${name}`);
+        if (options.copied === 'throws') throw new Error('exec failed');
+        return options.copied ?? true;
+      },
+      restorePiholeQueryDatabase: async (name: string) => { events.push(`restore-db:${name}`); return options.restored ?? true; },
+      dropPiholeQueryDatabaseCopy: async (name: string) => { events.push(`drop-db:${name}`); },
+    },
     './system-images': { ...images, SYSTEM_IMAGES: { ...images.SYSTEM_IMAGES, caddy } },
     './postgres-major': majors,
   } as Record<string, unknown>)[name] ?? {});
@@ -199,12 +216,12 @@ test('PostgreSQL is offered the pin of its files\' major only; the move to the n
   const older = guardedUpdater({ id: 'postgresql', recordedVersion: '17.9', recordedImage: 'docker.io/library/postgres@sha256:' + '9'.repeat(64), dataMajor: 17 });
   const plan = (await older.updater.planSystemUpdates()).find((p: any) => p.id === 'postgresql');
   assert.equal(plan.desiredImage, PG17.image);
-  assert.equal(plan.desiredVersion, '17.10');
+  assert.equal(plan.desiredVersion, '17.12');
   assert.equal(plan.updateAvailable, true);
   assert.equal(plan.dataMajor, 17);
   assert.equal(plan.newestMajor, 18);
   assert.equal(plan.moveDue, true);
-  const current = guardedUpdater({ id: 'postgresql', recordedVersion: '17.10', dataMajor: 17 });
+  const current = guardedUpdater({ id: 'postgresql', recordedVersion: '17.12', dataMajor: 17 });
   const same = (await current.updater.planSystemUpdates()).find((p: any) => p.id === 'postgresql');
   assert.equal(same.updateAvailable, false);
   const moved = guardedUpdater({ id: 'postgresql', recordedVersion: '18.7', recordedImage: PG18.image, dataMajor: 18 });
@@ -234,10 +251,10 @@ test('a container is never rebuilt onto a lower version than it runs', async () 
   const s = guardedUpdater({ id: 'caddy', recordedVersion: '2.12.0' });
   const plan = (await s.updater.planSystemUpdates()).find((p: any) => p.id === 'caddy');
   assert.equal(plan.updateAvailable, false);
-  assert.match(plan.reason, /runs 2\.12\.0, newer than the 2\.11\.4 pinned/);
+  assert.match(plan.reason, /runs 2\.12\.0, newer than the 2\.11\.9 pinned/);
   const result = await s.run();
   assert.equal(result.success, false);
-  assert.match(result.error, /never rebuilt onto the older 2\.11\.4/);
+  assert.match(result.error, /never rebuilt onto the older 2\.11\.9/);
   assert.deepEqual(s.events, []);
 });
 
@@ -262,11 +279,49 @@ test('an update that fails its health check, or its rebuild, is rebuilt on the p
   assert.match((await twice.run()).error, /Rebuilding youeye-caddy on its previous image failed too: youeye-caddy did not pass its health check on its previous image/);
 });
 
+test('Pi-hole\'s query database is copied before the rebuild, put back on the way back, and dropped once the update holds', async () => {
+  const held = guardedUpdater({ id: 'pihole', recordedVersion: '2026.05.0' });
+  const result = await held.run();
+  assert.equal(result.success, true, result.error);
+  assert.deepEqual(held.events.filter(e => !e.startsWith('record:')), ['copy-db:youeye-pihole', 'stop:youeye-pihole',
+    'rebuild:youeye-pihole>2', 'start:youeye-pihole', 'drop-db:youeye-pihole']);
+
+  // The newer FTL migrated the file; the older one gets the copy back and restarts to open it.
+  const back = guardedUpdater({ id: 'pihole', recordedVersion: '2026.05.0', healthy: [false, true] });
+  assert.match((await back.run()).error, /youeye-pihole was rebuilt on its previous image \(2026\.05\.0\) and runs again\./);
+  assert.deepEqual(back.events, ['copy-db:youeye-pihole', 'stop:youeye-pihole', 'rebuild:youeye-pihole>2', 'start:youeye-pihole',
+    'stop:youeye-pihole', 'rebuild:youeye-pihole>1', 'start:youeye-pihole', 'restore-db:youeye-pihole', 'restart:youeye-pihole']);
+
+  // A record that fails after a healthy start still goes back, and the copy is there to put back: it is dropped last.
+  const unrecorded = guardedUpdater({ id: 'pihole', recordedVersion: '2026.05.0', recordFails: true });
+  assert.match((await unrecorded.run()).error, /Incus PATCH timed out\. youeye-pihole was rebuilt on its previous image/);
+  assert.deepEqual(unrecorded.events.slice(0, 5), ['copy-db:youeye-pihole', 'stop:youeye-pihole', 'rebuild:youeye-pihole>2',
+    'start:youeye-pihole', 'record:2026.11.0']);
+  assert.ok(unrecorded.events.includes('restore-db:youeye-pihole'), unrecorded.events.join());
+  assert.ok(!unrecorded.events.includes('drop-db:youeye-pihole'), unrecorded.events.join());
+
+  // A copy that failed (or threw) never stops the update, and the way back puts nothing back.
+  for (const copied of [false, 'throws'] as const) {
+    const uncopied = guardedUpdater({ id: 'pihole', recordedVersion: '2026.05.0', healthy: [false, true], copied });
+    assert.match((await uncopied.run()).error, /runs again/);
+    assert.deepEqual(uncopied.events, ['copy-db:youeye-pihole', 'stop:youeye-pihole', 'rebuild:youeye-pihole>2', 'start:youeye-pihole',
+      'stop:youeye-pihole', 'rebuild:youeye-pihole>1', 'start:youeye-pihole']);
+  }
+
+  // Nothing put back: no restart. Other system containers never touch it.
+  const unrestored = guardedUpdater({ id: 'pihole', recordedVersion: '2026.05.0', healthy: [false, true], restored: false });
+  await unrestored.run();
+  assert.ok(!unrestored.events.includes('restart:youeye-pihole'), unrestored.events.join());
+  const caddy = guardedUpdater({ id: 'caddy', recordedVersion: '2.10', healthy: [false, true] });
+  await caddy.run();
+  assert.ok(!caddy.events.some(e => e.includes('-db:')), caddy.events.join());
+});
+
 test('PostgreSQL records the pin of its own major after an update', async () => {
   const s = guardedUpdater({ id: 'postgresql', recordedVersion: '17.9', recordedImage: 'docker.io/library/postgres@sha256:' + '9'.repeat(64), dataMajor: 17 });
   const result = await s.run();
   assert.equal(result.success, true, result.error);
-  assert.ok(s.events.includes('record:17.10'), s.events.join());
+  assert.ok(s.events.includes('record:17.12'), s.events.join());
 });
 
 test('with no previous image to be had the update goes on as before', async () => {

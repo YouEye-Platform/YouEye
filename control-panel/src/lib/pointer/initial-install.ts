@@ -1,5 +1,5 @@
 import {
-  acceptProductSequence, installedProductRelease, productReceipt, type InstalledProductReceipt, type ProductSequenceFloors, type VerifiedProductRelease,
+  acceptProductSequence, installedProductRelease, productReceipt, unmetYouEyeRequirement, youeyeRequirementRefusal, type InstalledProductReceipt, type ProductSequenceFloors, type VerifiedProductRelease,
 } from '../releases/product-release';
 import type { StagedMarketNativeArtifact } from '../market/native-artifact';
 import { builtPointerRelease, type PointerReleaseState } from './release-metadata';
@@ -8,6 +8,8 @@ interface PointerDeployIO {
   read(): Promise<PointerReleaseState>;
   /** The `pointer` product of the box's channel index. */
   resolve(): Promise<VerifiedProductRelease>;
+  /** The installed System release's version (`requires_youeye` is checked against it); null when unknown. */
+  youeye(): string | null;
   stage(selected: VerifiedProductRelease): Promise<StagedMarketNativeArtifact>;
   deploy(artifact: StagedMarketNativeArtifact): Promise<void>;
   save(state: PointerReleaseState): Promise<void>;
@@ -47,6 +49,16 @@ async function deployVerifiedPointer(io: PointerDeployIO): Promise<{ selected: V
   }
   const floors = acceptProductSequence(before.floors, selected,
     installedProductRelease(before.installed?.receipt ?? before.built?.receipt, 'pointer'));
+  // A box whose Pointer was set up (an installed record) never takes a release that needs a newer YouEye: a repair
+  // or the reinstall of a missing runtime refuses with the reason and keeps the runtime that is there, until the System
+  // update. The first install (first boot, setup) has no record and is not held: the box installed its channel's
+  // YouEye minutes before, a Pointer reaches a channel only with or after the YouEye it needs, and setup can't
+  // finish without YouEye AI (docs/product-release-contract.md "Needs YouEye").
+  if (before.installed) {
+    const platform = io.youeye();
+    const needs = unmetYouEyeRequirement(selected.build, platform);
+    if (needs) throw new Error(youeyeRequirementRefusal('YouEye AI', r.version, needs, platform));
+  }
   const artifact = await io.stage(selected);
   if (artifact.verification.status !== 'product-release'
     || artifact.containerName !== 'youeye-pointer' || artifact.artifactSHA256 !== primary.sha256

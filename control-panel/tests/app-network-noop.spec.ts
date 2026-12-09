@@ -78,6 +78,8 @@ function fixture(count = 1, options: { stopped?: boolean; exec?: boolean; reach?
     '@/lib/health/issues': { resolveIssue: async () => {}, observeIssue: async (issue: any) => { issues.push(issue); } },
     '../market/app-exec': appExec,
     '../market/install-tracker': { getAllActiveInstalls: () => [], isInterruptedInstallCleanupPending: () => false },
+    // The background route check after a network gains its route line logs its failure with it.
+    '@/lib/market/install-tracker': { describeErrorChainForLog: String },
     '../market/app-prober': { shouldSuppressAppRecovery: () => !!options.stopped },
     '../market/metadata': { readInstallMetadata: async (appId: string) => (options.exec
       ? { appId, installationId: 'inst-example', lifecycleState: 'installed', containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci', primary: true }, { name: 'ws', containerName: `app-${appId}-ws`, type: 'oci' }], execSidecars: ['ws'], databaseMode: 'none', hasSSO: false }

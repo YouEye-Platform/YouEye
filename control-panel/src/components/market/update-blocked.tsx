@@ -4,14 +4,15 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 import Link from 'next/link';
 import { AlertCircle } from 'lucide-react';
 import type { MarketApp, UpdateBlocked } from '@/lib/market/types';
+import { displayRelease } from '@/lib/version';
 
 type Translate = ReturnType<typeof useInterfaceTranslations>;
 
-/** "Needs YouEye X.Y.Z or newer" for an app this box cannot install; null when it can. */
+/** "Needs YouEye 0.7 or newer" (the floor as screens show it) for an app this box cannot install; null when it can. */
 export function installBlockedLabel(translateInterface: Translate, app: Pick<MarketApp, 'installBlocked' | 'needsYouEye'>): string | null {
   if (!app.installBlocked) return null;
   return app.needsYouEye
-    ? translateInterface("m8d16ca227ec5", { version: app.needsYouEye })
+    ? translateInterface("m8d16ca227ec5", { version: displayRelease(app.needsYouEye) })
     : translateInterface("md2d5f84fb3c6");
 }
 
@@ -50,7 +51,7 @@ export function useUpdateBlockedText() {
         };
       case 'requires-newer-youeye':
         return {
-          text: translateInterface("m435f55837d9d"),
+          text: blocked.needsYouEye ? translateInterface("m8d16ca227ec5", { version: displayRelease(blocked.needsYouEye) }) : translateInterface("m435f55837d9d"),
           link: { href: '/settings/system', label: translateInterface("m3f940108cb1e") },
         };
       case 'source-changed':

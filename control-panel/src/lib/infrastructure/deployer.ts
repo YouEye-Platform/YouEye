@@ -27,6 +27,7 @@ import { activateBuiltPointerRelease, buildPointerRelease, installPointerRelease
 import { builtPointerRelease, pointerRelease, readPointerReleaseState, savePointerReleaseState } from '../pointer/release-metadata';
 import { resolveNativeProduct, stageVerifiedProductArtifact } from '../market/native-artifact';
 import { productRuntimeIdentity, publishProductProjection, verifyProductProjection } from '../releases/product-projection';
+import { installedYouEyeVersion } from '../releases/product-release';
 import {
   repairThenVerify,
   waitForPostgres,
@@ -217,6 +218,7 @@ async function deployPointerContainerFromConfiguredSource(replaceExisting = fals
   await installPointerRelease({
     read: readPointerReleaseState,
     resolve: () => resolveNativeProduct('pointer'),
+    youeye: installedYouEyeVersion,
     stage: async selected => {
       stagingDirectory = await mkdtemp(join(tmpdir(), 'youeye-pointer-install-'));
       return stageVerifiedProductArtifact(stagingDirectory, 'youeye-pointer', selected);
@@ -266,6 +268,7 @@ export async function buildPointerForSetup(): Promise<'built' | 'kept'> {
   await buildPointerRelease({
     read: readPointerReleaseState,
     resolve: () => resolveNativeProduct('pointer'),
+    youeye: installedYouEyeVersion,
     stage: async selected => {
       stagingDirectory = await mkdtemp(join(tmpdir(), 'youeye-pointer-install-'));
       return stageVerifiedProductArtifact(stagingDirectory, 'youeye-pointer', selected);

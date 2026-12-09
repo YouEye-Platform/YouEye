@@ -1,7 +1,7 @@
 /**
  * Pi-hole's own update check, turned off: a System release updates Pi-hole.
  *
- * The pinned image (`SYSTEM_IMAGES.pihole`, 2026.05.0: Core 6.4.2, FTL 6.6.2) has no setting for it: its
+ * The pinned image (`SYSTEM_IMAGES.pihole`, 2026.11.0: Core 6.6, FTL 6.9) has no setting for it: its
  * `start.sh` runs `pihole updatechecker` at every container start and its crontab runs it daily. That script,
  * `/opt/pihole/updatecheck.sh`, records the local versions (which `pihole -v` and the web interface show) and asks
  * GitHub for the latest ones (`api.github.com` and `git ls-remote https://github.com/pi-hole/...`). Pi-hole is

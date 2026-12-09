@@ -13,7 +13,7 @@ import { useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
-import { needsAttention, useAutoUpdateOverview, useAutoUpdateStandingText } from '@/components/market/auto-update-standing';
+import { needsAttention, shownAutoUpdateVersion, useAutoUpdateOverview, useAutoUpdateStandingText } from '@/components/market/auto-update-standing';
 
 const SETTINGS_API = '/settings/api/settings/updates';
 
@@ -72,7 +72,7 @@ export function AppAutoUpdatesSection({ initialApps }: { initialApps: boolean | 
             <span className="settings-item-text">
               <span className="settings-item-label [overflow-wrap:anywhere]">
                 {item.name}
-                {item.version && <span className="font-normal text-muted-foreground tabular-nums"> {item.from} → {item.version}</span>}
+                {item.version && <span className="font-normal text-muted-foreground tabular-nums"> {shownAutoUpdateVersion(item, item.from)} → {shownAutoUpdateVersion(item, item.version)}</span>}
               </span>
               <span className="settings-item-hint [overflow-wrap:anywhere]">{standingText(item)}</span>
             </span>

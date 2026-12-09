@@ -202,7 +202,7 @@ func TestApplianceConsoleShowsTheReleaseVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	view := (applianceConsoleModel{snapshot: readApplianceConsoleSnapshot()}).View()
-	if !strings.Contains(view, "System      YouEye 0.6.12-beta.1 (installing) · slot B") || strings.Contains(view, "dev.3") {
+	if !strings.Contains(view, "System      YouEye 0.6.12 Beta 1 (installing) · slot B") || strings.Contains(view, "dev.3") {
 		t.Fatalf("installing: %s", view)
 	}
 	if err := os.WriteFile(filepath.Join(root, "core-update", "committed.json"), []byte(`{"release":{"version":"0.6.12","build":"0.6.12-dev.3"}}`), 0o600); err != nil {
@@ -211,5 +211,13 @@ func TestApplianceConsoleShowsTheReleaseVersion(t *testing.T) {
 	view = (applianceConsoleModel{snapshot: readApplianceConsoleSnapshot()}).View()
 	if !strings.Contains(view, "System      YouEye 0.6.12 · slot B") || strings.Contains(view, "dev.3") || strings.Contains(view, "installing") {
 		t.Fatalf("installed: %s", view)
+	}
+	// 0.Y.Z: a release whose patch number is 0 is shown as "0.7".
+	if err := os.WriteFile(filepath.Join(root, "core-update", "committed.json"), []byte(`{"release":{"version":"0.7.0"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	view = (applianceConsoleModel{snapshot: readApplianceConsoleSnapshot()}).View()
+	if !strings.Contains(view, "System      YouEye 0.7 · slot B") {
+		t.Fatalf("installed 0.7.0: %s", view)
 	}
 }

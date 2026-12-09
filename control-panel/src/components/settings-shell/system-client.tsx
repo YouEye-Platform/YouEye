@@ -39,6 +39,7 @@ import { ApplianceSystemUpdate } from "@/components/settings-shell/appliance-sys
 import { restartServiceRequest } from "@/lib/health/client";
 import type { SpineDiskHealth, SpineDiskLevel, SpinePersistentStatus, SpineRuntimeStatus } from "@/lib/spine/client";
 import type { PostgresSystemStatus } from "@/lib/infrastructure/postgres-cleanup";
+import { displayRelease, releaseLine } from "@/lib/version";
 
 interface SystemInfo {
   hostname: string;
@@ -96,6 +97,8 @@ interface PlatformComponent {
 }
 
 // One list, in the order a person thinks about the server: the system itself, what people see, what apps rely on.
+/** The parts whose versions are YouEye release versions (the installed release, or Pointer's own). */
+const OWN_RELEASES = new Set(["host-system", "spine", "control-panel", "ui", "pointer"]);
 const SERVICE_ORDER = ["host-system", "spine", "control-panel", "ui", "postgres", "caddy", "pihole", "pointer", "incus"];
 // The pinned images are named by image id; the services by slug.
 const IMAGE_SERVICE: Record<SystemUpdatePlan["id"], string> = { postgresql: "postgres", caddy: "caddy", pihole: "pihole" };
@@ -483,6 +486,9 @@ export function SystemClient({ release, view = "overview" }: { release?: string;
       status = status || "running"; // this page is served by it
     }
     if (id === "incus") version = version || showVersion(data.incus?.version);
+    // YouEye's own parts and Pointer show the 0.Y.Z numbering ("0.7", "0.7 Dev 5"); other services as they report.
+    const bare = version.replace(/^v(?=\d)/, "");
+    if (OWN_RELEASES.has(id) && releaseLine(bare)) version = displayRelease(bare);
     // The system database: the major its files are on, and one line on its move to a newer major.
     let note = "";
     const pg = id === "postgres" ? data.postgres : null;

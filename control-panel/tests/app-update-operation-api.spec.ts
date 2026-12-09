@@ -87,6 +87,8 @@ function fixture() {
     '@/lib/market/install-tracker': { logOperationFailure: () => {}, describeErrorChainForLog: (error: unknown) => String(error) },
     '@/lib/market/app-format/inputs': inputRules,
     '@/lib/http/lifecycle-busy': { isLifecycleBusy: (error: unknown) => error instanceof Error && /executor lock is busy|AppLifecycleBusyError/.test(`${error.name} ${error.message}`) },
+    // The real display rule: messages and the Apps screen show a native app's version as "0.7".
+    '@/lib/version': load('src/lib/version.ts', {}),
   };
   dependencies['@/lib/market/update-http'] = load('src/lib/market/update-http.ts', dependencies);
   Object.assign(dependencies, {
@@ -514,6 +516,7 @@ function uiFixture(op: ReturnType<typeof operation> | null, updateAvailable = fa
     './api-base': {},
     './page-header': { PageHeader: stub },
     './update-channels': {},
+    '@/lib/version': load('src/lib/version.ts', {}),
   };
   const client = load('src/components/settings-shell/apps-client.tsx', dependencies, '\nexport { AdminAppSections };');
   return {

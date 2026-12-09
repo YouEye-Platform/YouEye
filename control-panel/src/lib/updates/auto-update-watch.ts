@@ -15,6 +15,7 @@ import english from '../../../messages/en.json';
 import { mergeMessages } from '../../../../shared/message-catalog';
 import { resolvePreferredLocale } from '@/i18n/config';
 import { spineClient, type CoreUpdateStatus } from '@/lib/spine/client';
+import { displayRelease } from '@/lib/version';
 import { fetchAdminUsers, sendNotificationToUI, type AdminUser, type NotificationPayload } from '@/lib/health/notification-bridge';
 import { observeIssue, resolveIssue } from '@/lib/health/issues';
 import { readCoreUpdateStatus } from '@/lib/updates/core-guard';
@@ -111,7 +112,7 @@ const failed = (attempt: SystemAutoAttempt) => attempt.result === 'rolled-back' 
 
 /** The notice and issue text for a failed attempt: tried again the next night, or not again. */
 function failureText(attempt: SystemAutoAttempt, t: Translate): { title: string; body: string } {
-  const values = { version: attempt.target_version, from: attempt.from_version, reason: attempt.reason?.trim() || t('noReason') };
+  const values = { version: displayRelease(attempt.target_version), from: displayRelease(attempt.from_version), reason: attempt.reason?.trim() || t('noReason') };
   if (attempt.result === 'failed' && attempt.retry) {
     return { title: t('retryTitle'), body: t(attempt.step === 'checkpoint' ? 'retrySpaceBody' : 'retryBody', values) };
   }
@@ -158,7 +159,7 @@ export async function reportWaitingUpdates(deps: AutoUpdateWatchDeps, record: Sy
   const preparationOnly = !!own && own.steps.some(step => PREPARATION_STEPS.has(step.name) && step.state !== 'pending')
     && own.steps.every(step => step.state === 'pending' || PREPARATION_STEPS.has(step.name));
   if (own && !own.complete && own.phase === 'needs-recovery' && !preparationOnly) {
-    const values = { version: own.target_version };
+    const values = { version: displayRelease(own.target_version) };
     await notifyOnce(`system-auto-recovery:${own.request_id}`, () => deps.notify({
       title: t('recoveryTitle'), message: t('recoveryBody', values), type: 'error', source: 'system', userId: null, actionUrl: '/settings/system',
     }));
@@ -169,7 +170,7 @@ export async function reportWaitingUpdates(deps: AutoUpdateWatchDeps, record: Sy
   const held = record.held;
   if (settings.system && held?.code === 'owner-request-awaiting-restart' && transaction && !transaction.complete && transaction.phase === 'awaiting-restart') {
     await notifyOnce(`system-awaiting-restart:${transaction.request_id}`, () => deps.notify({
-      title: t('awaitingRestartTitle'), message: t('awaitingRestartBody', { version: transaction.target_version }),
+      title: t('awaitingRestartTitle'), message: t('awaitingRestartBody', { version: displayRelease(transaction.target_version) }),
       type: 'info', source: 'system', userId: null, actionUrl: '/settings/system',
     }));
   }

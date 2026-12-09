@@ -70,6 +70,12 @@ export interface GuardDeps {
    * a throw, while Spine can't tell: never cache that.
    */
   lanParent?(): Promise<{ address?: string; gateway?: string } | undefined>;
+  /**
+   * Whether the container answers a connection to its `eth0` address from the system network (an answer or a refusal
+   * both mean its replies find their way back), for an image the repair can't look into (`no-ip`): false when nothing
+   * comes back (no default route, or one through a side NIC whose ACL drops the replies); undefined when it can't tell.
+   */
+  routeAnswers?(instance: GuardInstance): Promise<boolean | undefined>;
 }
 
 /** The system containers' network (the Control Panel, Caddy's own address, Pointer). */
@@ -227,6 +233,11 @@ export function defaultRouteRepairScript(
 
 /** `left`: the routes were left as they are on purpose (`GATEWAY_OFF_ETH0`); tried again at the next start. */
 export type RepairOutcome = 'unchanged' | 'repaired' | 'no-ip' | 'left' | 'failed' | 'skipped';
+/**
+ * `checkRoute`: also `needs-restart`, an image without `ip` whose replies don't come back: only a new start (its leases
+ * keep the default on its own network since 0.6.24) puts its route right.
+ */
+export type RouteCheck = RepairOutcome | 'needs-restart';
 
 /** The box's LAN address from `lanParent`, or undefined when Spine can't tell (or the call failed). */
 async function readBoxLan(deps: GuardDeps): Promise<{ boxAddress?: string; gateway?: string }> {
@@ -343,11 +354,17 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
    * tries again too.
    */
   async function settleAndRepair(name: string, reason: string): Promise<RepairOutcome> {
+    const outcome = await settle(name, reason);
+    return outcome === 'held' ? 'skipped' : outcome;
+  }
+
+  /** `settleAndRepair`; `held` when an app operation held the container's app and nothing was repaired for it. */
+  async function settle(name: string, reason: string): Promise<RepairOutcome | 'held'> {
     let instance = await readInstance(name);
     for (let waits = 0; instance && deps.busy?.(instance); waits++) {
       if (waits >= BUSY_WAITS) {
-        deps.log(`${name} stayed busy with an app operation; its default route is checked at its next start`);
-        return 'skipped';
+        deps.log(`${name} stayed busy with an app operation; its default route is checked once the operation ends`);
+        return 'held';
       }
       await deps.sleep(BUSY_POLL_MS);
       instance = await readInstance(name);
@@ -360,8 +377,9 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
     let outcome: RepairOutcome = 'failed';
     for (let attempt = 0; attempt <= RETRIES; attempt++) {
       if (attempt > 0) await deps.sleep(RETRY_MS);
-      // An operation that took the app meanwhile may be replacing the container: leave it to that operation's start.
-      if (deps.busy?.(instance)) return 'skipped';
+      // An operation that took the app meanwhile may be replacing the container (or removing a side NIC, a Disconnect):
+      // checked again once it ends.
+      if (deps.busy?.(instance)) return 'held';
       outcome = await repairOnce(instance, sides, reason);
       if (outcome !== 'failed') break;
     }
@@ -370,7 +388,7 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
     if (outcome !== 'no-ip' && outcome !== 'left') {
       for (const pause of leased ? [15_000] : [15_000, LATE_LEASE_CHECK_MS]) {
         await deps.sleep(pause);
-        if (deps.busy?.(instance)) return 'skipped';
+        if (deps.busy?.(instance)) return 'held';
         const late = await repairOnce(instance, sides, reason);
         repaired ||= late === 'repaired';
         if (late === 'failed') return late;
@@ -437,7 +455,11 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
     return outcome;
   }
 
-  /** Repair `name` after a start; calls for the same container while one runs are folded into one more round. */
+  /**
+   * Repair `name` after a start; calls for the same container while one runs are folded into one more round. A repair
+   * an app operation held up (an update, a Disconnect that took the app between the start and its repair) is not
+   * dropped: it waits for the hold to end and runs then.
+   */
   function schedule(name: string, reason: string): Promise<void> {
     const running = pending.get(name);
     if (running) {
@@ -449,9 +471,14 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
       try {
         do {
           entry.again = false;
-          await settleAndRepair(name, reason).catch((error) => {
+          const outcome = await settle(name, reason).catch((error) => {
             deps.log(`default route check of ${name} failed: ${error instanceof Error ? error.message : String(error)}`);
+            return undefined;
           });
+          if (outcome === 'held') {
+            await afterHold(name);
+            entry.again = true;
+          }
         } while (entry.again);
       } finally {
         pending.delete(name);
@@ -492,6 +519,12 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
     await Promise.all(due);
   }
 
+  /** Until no app operation holds the container's app (polled every 2 s; the container is read once). */
+  async function afterHold(name: string): Promise<void> {
+    const instance = await readInstance(name);
+    while (instance && deps.busy?.(instance)) await deps.sleep(BUSY_POLL_MS);
+  }
+
   /** Right now, without waiting for leases: after a NIC was hot-plugged and brought up (`grantBridgeAccess`). */
   async function repairNow(name: string, reason: string): Promise<RepairOutcome> {
     const instance = await readInstance(name);
@@ -500,5 +533,23 @@ export function createDefaultRouteGuard(deps: GuardDeps) {
     return sides.length || hasLanInterface(instance) ? repairOnce(instance, sides, reason) : 'skipped';
   }
 
-  return { schedule, sweep, repairNow, repairAfterOperationStart, settleAndRepair };
+  /**
+   * Right now, also with no side NIC left: after a connection NIC was removed from a running container (a Disconnect:
+   * a default through it went with it, and nothing else puts one back), and for the consumers of a network that has
+   * just begun to give connection NICs no default route (their leases are older). Run by the operation that changed
+   * the container, whatever holds its app. An image without `ip` can't be repaired in place: when its replies don't
+   * come back (`routeAnswers`), `needs-restart`, and the caller restarts it once.
+   */
+  async function checkRoute(name: string, reason: string): Promise<RouteCheck> {
+    const instance = await readInstance(name);
+    if (!instance || instance.type !== 'container' || instance.status !== 'Running') return 'skipped';
+    const outcome = await repairOnce(instance, sideInterfaces(instance), reason);
+    if (outcome !== 'no-ip' || !deps.routeAnswers) return outcome;
+    const answers = await deps.routeAnswers(instance).catch(() => undefined);
+    if (answers !== false) return outcome;
+    deps.log(`${name} (${reason}): its replies don't come back and it has no ip command to repair its default route; it restarts once`);
+    return 'needs-restart';
+  }
+
+  return { schedule, sweep, repairNow, checkRoute, repairAfterOperationStart, settleAndRepair };
 }

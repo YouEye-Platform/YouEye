@@ -2,7 +2,8 @@
 
 import { installedRelease } from '@/lib/releases/installed-release';
 import { readAutoUpdateSettings, windowAt, type AutoUpdateSettings } from '@/lib/updates/auto-settings';
-import { readUpdateHistory } from '@/lib/updates/history';
+import { readUpdateHistory, type UpdateHistoryEntry } from '@/lib/updates/history';
+import { listReadableInstalledApps } from '@/lib/market/metadata';
 import { readSystemAutoRecord } from '@/lib/updates/system-auto';
 
 /** How many entries "Recently updated" shows. */
@@ -12,7 +13,8 @@ export interface UpdatesSettingsResponse {
   settings: AutoUpdateSettings;
   /** The window that is open now, or else the next one. */
   nextWindow: { start: string; end: string; inside: boolean };
-  history: Awaited<ReturnType<typeof readUpdateHistory>>;
+  /** Newest first; `releaseNumbering` marks a native app's entry (numbered like YouEye: shown as "0.7"). */
+  history: (UpdateHistoryEntry & { releaseNumbering?: true })[];
   /** What Spine's nightly System job last did; null before its first night (or on an older Spine). */
   system: {
     lastCheck?: { at: string; result: string; version?: string; message?: string };
@@ -30,11 +32,15 @@ export async function describeUpdates(settings?: AutoUpdateSettings): Promise<Up
     readSystemAutoRecord(),
     installedRelease().catch(() => null),
   ]);
+  const recent = history.slice(0, RECENT);
+  const native = recent.some(entry => entry.kind === 'app')
+    ? new Set((await listReadableInstalledApps().catch(() => [])).filter(app => app.integration === 'native').map(app => app.appId))
+    : new Set<string>();
   const next = windowAt(new Date(), current.window, current.timezone);
   return {
     settings: current,
     nextWindow: { start: next.start.toISOString(), end: next.end.toISOString(), inside: next.inside },
-    history: history.slice(0, RECENT),
+    history: recent.map(entry => entry.kind === 'app' && entry.appId && native.has(entry.appId) ? { ...entry, releaseNumbering: true as const } : entry),
     system: record ? {
       ...(record.last_check ? { lastCheck: record.last_check } : {}),
       ...(record.held ? { held: record.held } : {}),

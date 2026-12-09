@@ -32,6 +32,11 @@ func TestReleaseOrderVectors(t *testing.T) {
 			Minimum   string `json:"minimum"`
 			OK        bool   `json:"ok"`
 		} `json:"minimum_release"`
+		NotRelease []string `json:"not_release"`
+		Display    []struct {
+			Version string `json:"version"`
+			Display string `json:"display"`
+		} `json:"display"`
 	}
 	if err := json.Unmarshal(raw, &vectors); err != nil {
 		t.Fatal(err)
@@ -56,6 +61,23 @@ func TestReleaseOrderVectors(t *testing.T) {
 	for _, c := range vectors.MinimumRelease {
 		if got := MinimumReleaseMet(c.Installed, c.Minimum); got != c.OK {
 			t.Errorf("%s: got %v, want %v", c.Name, got, c.OK)
+		}
+	}
+	if len(vectors.NotRelease) == 0 || len(vectors.Display) == 0 {
+		t.Fatal("the vector file has no not_release or display vectors")
+	}
+	// Documents keep three parts: "0.7" (what a screen shows) is no release version.
+	for _, value := range vectors.NotRelease {
+		if ValidCoreVersion(value) {
+			t.Errorf("%q is accepted as a release version", value)
+		}
+		if _, ok := LineOfVersion(value); ok {
+			t.Errorf("%q has a line", value)
+		}
+	}
+	for _, c := range vectors.Display {
+		if got := DisplayVersion(c.Version); got != c.Display {
+			t.Errorf("DisplayVersion(%q) = %q, want %q", c.Version, got, c.Display)
 		}
 	}
 }
@@ -96,5 +118,25 @@ func TestReleaseKeysAndLines(t *testing.T) {
 	// for "already newer", and it is not a fresh install either.
 	if CompareReleases(ReleaseKey{}, ReleaseKey{Line: "0.0.1", Sequence: 1}) >= 0 {
 		t.Error("an empty key is not older than a release")
+	}
+}
+
+func TestDisplayVersionsIn(t *testing.T) {
+	for in, want := range map[string]string{
+		"0.7.0":           "0.7",
+		"Running (0.7.0)": "Running (0.7)",
+		"0.7.0-dev.5 (seed in the image, slot A)": "0.7 Dev 5 (seed in the image, slot A)",
+		"from 0.6.12": "from 0.6.12",
+		"0.7.0 → 0.7.1: installed (2026-12-09)":      "0.7 → 0.7.1: installed (2026-12-09)",
+		"this box has 0.8.0-beta.2.":                 "this box has 0.8 Beta 2.",
+		"address 10.0.0.1 and 1.2.3.4.5":             "address 10.0.0.1 and 1.2.3.4.5",
+		"v0.7.0 and x0.7.0 and 0.7.0b":               "v0.7.0 and x0.7.0 and 0.7.0b",
+		"0.7.0-test-ye1.2 stays":                     "0.7.0-test-ye1.2 stays",
+		"not the installed release's: tree 0a1b2c3d": "not the installed release's: tree 0a1b2c3d",
+		"": "",
+	} {
+		if got := DisplayVersionsIn(in); got != want {
+			t.Errorf("DisplayVersionsIn(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

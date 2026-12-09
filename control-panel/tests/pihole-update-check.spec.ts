@@ -9,7 +9,7 @@ import { bashSyntaxOK, withoutRemoteUpdateCheck } from '../src/lib/infrastructur
 import { SYSTEM_IMAGES } from '../src/lib/infrastructure/system-images';
 
 const root = process.cwd();
-// `/opt/pihole/updatecheck.sh` of the pinned image, read from a box (sha256 da6ba097…). Refresh it with the pin.
+// `/opt/pihole/updatecheck.sh` of the pinned image (Pi-hole Core v6.6, sha256 cfd81abd…). Refresh it with the pin.
 const fixture = path.join(root, 'tests/fixtures', `pihole-${SYSTEM_IMAGES.pihole.version}-updatecheck.sh`);
 
 test("Pi-hole's update check keeps its local versions and asks GitHub nothing", () => {

@@ -82,11 +82,11 @@ type coreMediaMismatchError struct {
 func (e *coreMediaMismatchError) Error() string {
 	iso := "This ISO holds another build;"
 	if e.imageVersion != "" {
-		iso = "This ISO holds YouEye " + e.imageVersion + ";"
+		iso = "This ISO holds YouEye " + releasecache.DisplayVersion(e.imageVersion) + ";"
 	}
 	release := "another build"
 	if e.release != "" {
-		release = "YouEye " + e.release + ", another build"
+		release = "YouEye " + releasecache.DisplayVersion(e.release) + ", another build"
 	}
 	if e.channel == "" {
 		return fmt.Sprintf("%s the selected release is %s. Nothing on the drive was changed. Use the ISO of that release, or a selection that contains this ISO.", iso, release)

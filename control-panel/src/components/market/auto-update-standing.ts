@@ -7,6 +7,7 @@
 
 import { useTranslations } from 'next-intl';
 import { useCallback, useEffect, useState } from 'react';
+import { displayRelease } from '@/lib/version';
 
 export type AutoUpdateStanding = 'off' | 'box-off' | 'pending' | 'held' | 'failed' | 'skipped' | 'due' | 'waiting';
 
@@ -15,6 +16,8 @@ export interface AutoUpdateView {
   name: string;
   from: string;
   version: string | null;
+  /** A native app, numbered like YouEye: its versions are shown with displayRelease ("0.7"). */
+  releaseNumbering?: true;
   standing: AutoUpdateStanding;
   code?: string;
   message?: string;
@@ -46,6 +49,11 @@ export function useAutoUpdateOverview(): { overview: AutoUpdateOverview | null; 
   return { overview, reload };
 }
 
+/** A version of this app as screens show it: YouEye's 0.Y.Z numbering for a native app ("0.7"), else as it is. */
+export function shownAutoUpdateVersion(view: Pick<AutoUpdateView, 'releaseNumbering'>, version: string): string {
+  return view.releaseNumbering ? displayRelease(version) : version;
+}
+
 /** The apps that wait for the owner: held (needs a person) or failed (not tried again). */
 export function needsAttention(view: AutoUpdateView): boolean {
   return view.standing === 'held' || view.standing === 'failed';
@@ -55,7 +63,7 @@ export function needsAttention(view: AutoUpdateView): boolean {
 export function useAutoUpdateStandingText(): (view: AutoUpdateView) => string | null {
   const t = useTranslations('appAutoUpdates');
   return (view) => {
-    const version = view.version ?? '';
+    const version = shownAutoUpdateVersion(view, view.version ?? '');
     switch (view.standing) {
       case 'due': return t('tonight', { version });
       case 'waiting': return t('later', { version });

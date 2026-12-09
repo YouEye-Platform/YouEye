@@ -11,8 +11,9 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireEmbedAdmin } from '@/lib/ui-bridge/auth';
 import { incusRequest } from '@/lib/incus/server';
 import { spineClient } from '@/lib/spine/client';
-import { installedRelease, releasePartVersion } from '@/lib/releases/installed-release';
+import { installedRelease, RELEASE_NUMBERED_PARTS, releasePartVersion } from '@/lib/releases/installed-release';
 import { APP_DEFINITIONS } from '@/lib/apps/definitions';
+import { displayRelease } from '@/lib/version';
 import { getLastCheckedAt, isCheckInProgress } from '@/lib/apps/update-cache';
 import { listReadableInstalledApps } from '@/lib/market/metadata';
 import { getAllInstalledApps } from '@/lib/market/installed-apps';
@@ -141,6 +142,8 @@ export async function GET(request: NextRequest) {
 
         let updateAvailable = false;
         let updateInfo: string | undefined;
+        // YouEye's own parts and Pointer are shown in YouEye's numbering ("0.7"); Caddy, Pi-Hole, PostgreSQL as they are.
+        const shown = (value: string) => RELEASE_NUMBERED_PARTS.has(def.id) ? displayRelease(value) : value;
 
         // Caddy/Pi-Hole/Postgres: tracked against the images pinned by this
         // release, not the moving-tag OCI checker.
@@ -158,7 +161,7 @@ export async function GET(request: NextRequest) {
           const lxdResult = lxdUpdates.get(def.id);
           if (lxdResult?.hasUpdate && lxdResult.latestVersion) {
             updateAvailable = true;
-            updateInfo = `${lxdResult.installedVersion || version || '?'} → ${lxdResult.latestVersion}`;
+            updateInfo = `${shown(lxdResult.installedVersion || version || '?')} → ${shown(lxdResult.latestVersion)}`;
           }
           if (!version && lxdResult?.installedVersion) {
             version = lxdResult.installedVersion;
@@ -170,7 +173,7 @@ export async function GET(request: NextRequest) {
         const dbEntry = dbAppsMap.get(def.id);
         if (dbEntry?.catalogVersion && dbEntry?.installedVersion && dbEntry.updateAvailable === true && dbEntry.catalogVersion !== dbEntry.installedVersion) {
           updateAvailable = true;
-          updateInfo = `${dbEntry.installedVersion} → ${dbEntry.catalogVersion}`;
+          updateInfo = `${shown(dbEntry.installedVersion)} → ${shown(dbEntry.catalogVersion)}`;
         }
         if (dbEntry?.installedVersion) {
           version = version ?? dbEntry.installedVersion;
@@ -189,6 +192,7 @@ export async function GET(request: NextRequest) {
           type: def.type,
           containers,
           version,
+          ...(RELEASE_NUMBERED_PARTS.has(def.id) ? { releaseNumbering: true as const } : {}),
           status: appStatus,
           enabled: true,
           desiredState: 'running' as const,
@@ -258,6 +262,9 @@ export async function GET(request: NextRequest) {
       const catV = dbEntry?.catalogVersion;
       const insV = dbEntry?.installedVersion;
       const upd = !!(catV && insV && dbEntry?.updateAvailable === true && catV !== insV);
+      // Native apps are numbered like YouEye (0.Y.Z); container apps show their upstream version as it is.
+      const native = dbEntry?.type === 'native';
+      const shown = (value: string) => native ? displayRelease(value) : value;
       const manifest = manifestResults[i].status === 'fulfilled'
         ? manifestResults[i].value
         : null;
@@ -277,12 +284,13 @@ export async function GET(request: NextRequest) {
         type: 'docker-lxd',
         containers,
         version: dbEntry?.installedVersion ?? undefined,
+        ...(native ? { releaseNumbering: true as const } : {}),
         status: enabled ? aggregateStatus(containers.map((c) => c.status)) : 'stopped' as const,
         enabled,
         desiredState: enabled ? 'running' as const : 'stopped' as const,
         databaseMode: meta.databaseMode ?? 'none',
         updateAvailable: upd,
-        updateInfo: upd && catV ? `${insV} → ${catV}` : undefined,
+        updateInfo: upd && catV && insV ? `${shown(insV)} → ${shown(catV)}` : undefined,
         updateBlocked: dbEntry?.updateBlocked ?? null,
       };
     });

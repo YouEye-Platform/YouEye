@@ -42,7 +42,7 @@ var appListCmd = &cobra.Command{
 			}
 			id := textOf(app, "id", "name", "appId")
 			displayName := textOf(app, "displayName", "name")
-			ver := textOf(app, "version", "installedVersion")
+			ver := shownAppVersion(app, textOf(app, "version", "installedVersion"))
 			health := textOf(app, "status", "healthStatus", "health")
 			category := textOf(app, "category")
 			rows = append(rows, []string{id, displayName, ver, health, category})
@@ -90,7 +90,7 @@ var appInfoCmd = &cobra.Command{
 		output.StatusLine("ID", textOf(app, "id"), "")
 		output.StatusLine("Category", textOf(app, "category"), "")
 		output.StatusLine("Type", textOf(app, "type"), "")
-		output.StatusLine("Version", textOf(app, "version"), "")
+		output.StatusLine("Version", shownAppVersion(app, textOf(app, "version")), "")
 		output.StatusLine("Status", textOf(app, "status"), statusColor(firstOf(app, "status")))
 		output.StatusLine("Updated By", textOf(app, "updatedBy"), "")
 
@@ -655,8 +655,8 @@ var appCheckUpdatesCmd = &cobra.Command{
 				if app, ok := a.(map[string]interface{}); ok {
 					if updateAvail, _ := app["updateAvailable"].(bool); updateAvail {
 						name := textOf(app, "appId", "name")
-						current := textOf(app, "installedVersion")
-						available := textOf(app, "catalogVersion", "latestVersion")
+						current := shownAppVersion(app, textOf(app, "installedVersion"))
+						available := shownAppVersion(app, textOf(app, "catalogVersion", "latestVersion"))
 						rows = append(rows, []string{name, current, available})
 					}
 				}

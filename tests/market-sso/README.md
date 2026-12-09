@@ -30,7 +30,7 @@ the environment only (no password is kept in this repository).
 
 ## Prerequisites
 
-- Node 24 (`~/.cache/youeye-build/node-24.22.3/bin` first on `PATH`), then `npm ci` and
+- Node 24 (`~/.cache/youeye-build/node-24.24.0/bin` first on `PATH`), then `npm ci` and
   `npx playwright install chromium` once.
 - A test box. Set `BOX_DOMAIN` to its domain (e.g. `export BOX_DOMAIN=<name>.ui.bingo`). For a domain that is not
   in DNS, such as `example.test` on a clone of the template VM, also set `BOX_IP` to the box's address: every script

@@ -1,4 +1,7 @@
-const PERSONAL_PREFIXES = [
+import { allowedManifestApiPrefix, REFUSED_API_PREFIXES } from './ui-manifest';
+
+/** The management prefixes Pointer's screens call, for a Pointer whose UI manifest lists none (`api`). */
+export const FALLBACK_API_PREFIXES = [
   '/api/providers',
   '/api/provider-accounts',
   '/api/catalog',
@@ -13,7 +16,13 @@ const PERSONAL_PREFIXES = [
   '/api/admin',
 ];
 
-export function allowedPointerManagementPath(path: string) {
+const under = (pathname: string, prefix: string) => pathname === prefix || pathname.startsWith(`${prefix}/`);
+
+/**
+ * Whether the AI proxy may forward `path` to Pointer: under one of `prefixes` (the UI manifest's `api`, else the
+ * fallback list), never a refused route (the platform API, sign-in, identity, backups), whatever the list says.
+ */
+export function allowedPointerManagementPath(path: string, prefixes: readonly string[] = FALLBACK_API_PREFIXES) {
   // Model identifiers may contain slashes in query values. Apply traversal
   // checks to the route, while keeping fragments and raw backslashes forbidden.
   const route = path.split('?')[0];
@@ -25,5 +34,6 @@ export function allowedPointerManagementPath(path: string) {
   } catch {
     return false;
   }
-  return PERSONAL_PREFIXES.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`));
+  if (REFUSED_API_PREFIXES.some(refused => under(pathname, refused))) return false;
+  return prefixes.some((prefix) => allowedManifestApiPrefix(prefix) && under(pathname, prefix));
 }

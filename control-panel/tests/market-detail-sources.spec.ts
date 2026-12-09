@@ -164,7 +164,10 @@ test('the update-blocked reason reaches the Market, Settings and the dashboard',
   shows(note, 'Update YouEye in Settings to install this app.');
 
   const settings = read('src/components/settings-shell/apps-client.tsx');
-  assert.match(settings, /blockedApps = apps\.filter\(\(app\) => app\.category === "user" && !!app\.updateBlocked/);
+  // Market apps with any reason; YouEye AI (a system app) only when its new version needs a newer YouEye.
+  assert.match(settings, /blockedApps = apps\.filter\(\(app\) => !!app\.updateBlocked && !updates\.includes\(app\)\s*&& \(app\.category === "user" \|\| app\.updateBlocked\.code === "requires-newer-youeye"\)\)/);
+  // YouEye AI's System apps entry carries the line it needs.
+  assert.match(read('src/app/api/apps/unified/route.ts'), /code: 'requires-newer-youeye', needsYouEye: lxdResult\.needsYouEye/);
   assert.match(settings, /<UpdateBlockedNote blocked=\{app\.updateBlocked!\} appId=\{app\.id\}/);
   const embed = read('src/app/embed/apps/client.tsx');
   assert.match(embed, /app\.updateBlocked && !app\.updateAvailable/);

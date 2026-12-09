@@ -543,6 +543,36 @@ export const apps = {
       return { username, admin: admin.status === 200 && String(admin.body).includes('id="registrations"'), adminStatus: admin.status, status: profile.status };
     },
   },
+  aiostreams: {
+    sub: 'aiostreams',
+    // AIOStreams 2.38.1: env OIDC (openid-client, insecure http issuer allowed). AIOSTREAMS_OIDC_GROUP_PERMISSIONS
+    // maps the YouEye admin group to `admin` at every sign-in; everyone else gets createConfig (configure page only,
+    // no dashboard). The login page's "Sign in with <identity name>" button opens /api/v1/auth/oidc/start; the test
+    // starts there, so a still-valid AIOStreams session (/login then shows the dashboard) doesn't skip the sign-in.
+    start: { path: '/api/v1/auth/oidc/start' },
+    settle: 3000,
+    // /api/v1/auth/me: { success, data: { username, isAdmin, permissions, source: 'oidc' } } for the session cookie.
+    whoami: async ({ page }) => {
+      const r = await pageFetch(page, '/api/v1/auth/me');
+      const u = r.body?.data ?? {};
+      return { username: u.username, admin: u.isAdmin === true, permissions: (u.permissions ?? []).join(','), source: u.source, status: r.status };
+    },
+  },
+  yuvomi: {
+    sub: 'yuvomi',
+    // Known gap: Yuvomi 2.99 reads no groups or role claim; every account YouEye ID creates is a member
+    // (server/auth/oidc-accounts.ts). The owner links their YouEye ID to the setup admin (Settings → Account), and
+    // admins promote others (Settings → Family). /api/v1/auth/oidc/start redirects to YouEye ID; the callback sets
+    // the session cookie. /api/v1/auth/me: { user: { username, role } }.
+    expect: { admin: { admin: false } },
+    start: { path: '/api/v1/auth/oidc/start' },
+    settle: 4000,
+    whoami: async ({ page }) => {
+      const r = await pageFetch(page, '/api/v1/auth/me');
+      const u = r.body?.user ?? {};
+      return { username: u.username, admin: u.role === 'admin', role: u.role, status: r.status };
+    },
+  },
   // Native apps (YouEye-Canvas): opening the app without a session redirects to /api/auth/sso and YouEye ID.
   // The app's own session is a signed JWT cookie `ye-<id>-session` carrying username and isAdmin
   // (isAdmin = any YouEye group containing "admin"), which the app trusts on every request.

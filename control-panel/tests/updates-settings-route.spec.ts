@@ -5,14 +5,15 @@ import { load } from './fixtures/market-world';
 
 const view = { settings: { system: true }, nextWindow: {}, history: [], system: null, installedVersion: '0.7.0' };
 
-function route(changes: unknown[], session: unknown = { isAdmin: true }, csrf = true) {
+function route(changes: unknown[], session: unknown = { isAdmin: true }, csrf = true, moves: string[] = []) {
   return load('src/app/api/settings/updates/route.ts', {
+    '@/lib/market/timezone-move': { startTimezoneMoveAfterSave: (zone: string) => { moves.push(zone); } },
     'next/server': { NextResponse: { json: (body: unknown, init?: ResponseInit) => Response.json(body, init) } },
     '@/lib/auth': { getSession: async () => session, verifyCSRFToken: async () => csrf },
     '@/lib/spine/client': { SpineAPIError: class extends Error {} },
     '@/lib/updates/auto-settings': {
       ...autoSettings,
-      writeAutoUpdateSettings: async (change: unknown) => { changes.push(change); return { system: true }; },
+      writeAutoUpdateSettings: async (change: { timezone?: string }) => { changes.push(change); return { system: true, timezone: change.timezone ?? 'UTC' }; },
     },
     '@/lib/updates/updates-view': { describeUpdates: async () => view },
   });
@@ -44,4 +45,16 @@ test('Settings → Updates: values are checked before anything is written', asyn
   const saved = await ok.PATCH(patch({ system: false, apps: true, window: { start: '1:00', end: '02:30' }, timezone: 'Europe/Berlin' }));
   assert.equal(saved.status, 200);
   assert.deepEqual(changes, [{ system: false, apps: true, window: { start: '01:00', end: '02:30' }, timezone: 'Europe/Berlin' }]);
+});
+
+test('Settings → Updates: a saved zone starts the apps\' move to it; other changes do not', async () => {
+  const changes: unknown[] = [];
+  const moves: string[] = [];
+  const ok = route(changes, { isAdmin: true }, true, moves);
+  assert.equal((await ok.PATCH(patch({ system: false }))).status, 200);
+  assert.deepEqual(moves, []);
+  assert.equal((await ok.PATCH(patch({ timezone: 'Europe/Prague' }))).status, 200);
+  assert.deepEqual(moves, ['Europe/Prague']);
+  assert.equal((await ok.PATCH(patch({ timezone: 'Mars/Olympus' }))).status, 400);
+  assert.deepEqual(moves, ['Europe/Prague']);
 });

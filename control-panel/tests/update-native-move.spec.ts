@@ -356,7 +356,7 @@ test('a manifest whose requires.youeye the box does not meet is not adopted unti
     const future = marketManifest(app, tag, (doc) => { doc.requires = { youeye: '>=9.0.0' }; });
     const refused = await moveNativeAppToMarket(store, channel.before, channel.state.installed, future.manifest, future.reference, channel.io);
     assert.deepEqual([refused.moved, (refused as { reason: string }).reason], [false, 'needs-youeye']);
-    assert.match((refused as { detail: string }).detail, /needs YouEye ≥ 9\.0\.0; this box runs 0\.6\.21/);
+    assert.match((refused as { detail: string }).detail, /needs YouEye ≥ 9\.0; this box runs 0\.6\.21/);
     unchanged(channel, 0, store);
     // A Market record: the new manifest (same package, same runtime) waits too; the update is not offered.
     const b = await movedBox(store, app, writer, tag);

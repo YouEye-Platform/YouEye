@@ -431,14 +431,14 @@ func TestCoreInstallerFreezesChannelSelectionAndExactAnswerBytes(t *testing.T) {
 	if err == nil {
 		t.Fatal("foreign media accepted")
 	}
-	if want := "This ISO holds YouEye 0.6.0-dev.7; the selected release is YouEye " + testFixtureVersion + ", another build. Nothing on the drive was changed."; !strings.HasPrefix(err.Error(), want) {
+	if want := "This ISO holds YouEye 0.6 Dev 7; the selected release is YouEye " + releasecache.DisplayVersion(testFixtureVersion) + ", another build. Nothing on the drive was changed."; !strings.HasPrefix(err.Error(), want) {
 		t.Fatalf("exact-selection mismatch = %q, want prefix %q", err, want)
 	}
 	_, err = prepareCoreInstallInput(t.Context(), input, wrong, hosts.Client, true)
 	if err == nil {
 		t.Fatal("foreign media accepted from the channel")
 	}
-	if want := "This ISO holds YouEye 0.6.0-dev.7; the Dev channel of " + testForgeRepository + " offers YouEye " + testFixtureVersion + ", another build. Nothing on the drive was changed. Turn off, start the installer again and choose the channel this ISO came from (for a build named like this one, usually Dev), or download the Dev ISO."; err.Error() != want {
+	if want := "This ISO holds YouEye 0.6 Dev 7; the Dev channel of " + testForgeRepository + " offers YouEye " + releasecache.DisplayVersion(testFixtureVersion) + ", another build. Nothing on the drive was changed. Turn off, start the installer again and choose the channel this ISO came from (for a build named like this one, usually Dev), or download the Dev ISO."; err.Error() != want {
 		t.Fatalf("channel mismatch = %q, want %q", err, want)
 	}
 	// The image's seed Spine may differ from the release's Spine: first boot

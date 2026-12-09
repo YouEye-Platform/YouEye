@@ -14042,8 +14042,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 node-web-runtime
 Kind: runtime
 Paths: control-panel/scripts/node-LICENSE.txt, ui/scripts/node-LICENSE.txt
-Upstream: https://nodejs.org/dist/v24.22.3/
-Version: 24.22.3
+Upstream: https://nodejs.org/dist/v24.24.0/
+Version: 24.24.0
 License: MIT AND LicenseRef-Node-Bundled-Dependencies
 Review status: upstream-release-checksums-and-complete-bundled-notices-retained
 
@@ -15233,8 +15233,8 @@ The externally maintained libraries used by Node.js are:
           same "printed page" as the copyright notice for easier
           identification within third-party archives.
 
-       Copyright 2017 - 2025 R. Thomas
-       Copyright 2017 - 2025 Quarkslab
+       Copyright 2017 - 2026 R. Thomas
+       Copyright 2017 - 2026 Quarkslab
 
        Licensed under the Apache License, Version 2.0 (the "License");
        you may not use this file except in compliance with the License.

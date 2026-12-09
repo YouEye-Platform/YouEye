@@ -19,6 +19,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/youeye-platform/YouEye/installer/internal/installer/theme"
+	"github.com/youeye-platform/YouEye/releasecache"
 )
 
 type consoleTick time.Time
@@ -489,14 +490,14 @@ func netInterfaces() (string, error) {
 	return "", errors.New("no usable IPv4 address")
 }
 
-// consoleSystemLine is "YouEye 0.6.13 · slot A" ("YouEye 0.6.13 (installing)"
-// before the first commit).
+// consoleSystemLine is "YouEye 0.7 · slot A" ("YouEye 0.7 Dev 5 (installing)"
+// before the first commit): the release in the 0.Y.Z numbering.
 func consoleSystemLine(snapshot applianceConsoleSnapshot) string {
 	slot := "slot " + valueOr(snapshot.Slot, "?")
 	if snapshot.Release == "" {
 		return slot
 	}
-	release := "YouEye " + snapshot.Release
+	release := "YouEye " + releasecache.DisplayVersion(snapshot.Release)
 	if snapshot.Installing {
 		release += " (installing)"
 	}

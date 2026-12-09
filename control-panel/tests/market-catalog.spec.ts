@@ -149,7 +149,7 @@ test('an app that needs a newer YouEye, or is of an unknown kind, is listed and 
   assert.equal(future.description, 'future app');
   assert.equal(future.tagline, 'From the future');
   assert.equal(future.requiresYouEye, '>=0.6.12');
-  assert.match(future.installBlocked.message, /needs YouEye ≥ 0\.6\.12; this box runs 0\.6\.11-dev\.3/);
+  assert.match(future.installBlocked.message, /needs YouEye ≥ 0\.6\.12; this box runs 0\.6\.11 Dev 3/);
   assert.equal(future.iconUrl, `/api/market/image?source=official&file=${encodeURIComponent(built.picturePaths.future['icon.svg'])}`);
   assert.equal(future.manifestDigest, undefined);
   assert.match(apps.find((app: any) => app.id === 'odd').installBlocked.message, /needs a newer YouEye than this box runs/);
@@ -260,7 +260,7 @@ test('a pre-release box lists an app whose manifest a later build of its own lin
     ['fine', null, null], ['jellyfin', 'requires-newer-youeye', '0.6.22'],
   ]);
   const jellyfin = apps.find((app: any) => app.id === 'jellyfin');
-  assert.equal(jellyfin.installBlocked.message, 'This app needs a newer build of YouEye 0.6.22 than this box runs (0.6.22-dev.4).');
+  assert.equal(jellyfin.installBlocked.message, 'This app needs a newer build of YouEye 0.6.22 than this box runs (0.6.22 Dev 4).');
   assert.equal(jellyfin.requiresYouEye, '>=0.6.22');
   assert.deepEqual(warnings.map((warning) => warning.itemId).sort(), ['older', 'plain']);
   assert.match(warnings.find((warning) => warning.itemId === 'older').message, /older could not be loaded: youeye-app\.yaml: .*hologram/);

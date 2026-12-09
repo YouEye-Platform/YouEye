@@ -60,7 +60,7 @@ export interface PostgresMoveRecord {
   instance?: { config: Record<string, string>; devices: Record<string, Record<string, string>> };
   /** Why it was kept or failed, in plain words. */
   reason?: string;
-  /** What Spine's step shows: "moved 17.10 → 18.7: …" or "kept PostgreSQL 17: …". */
+  /** What Spine's step shows: "moved 17.12 → 18.7: …" or "kept PostgreSQL 17: …". */
   evidence?: string;
   /** Sum of pg_database_size before the move, and of the dumps. */
   database_bytes?: number;

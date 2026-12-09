@@ -1000,6 +1000,8 @@ export interface AppStatusInfo {
 export interface UpdateBlocked {
   code: 'source-changed' | 'source-unavailable' | 'source-not-accepted' | 'requires-newer-youeye' | 'not-in-market';
   message: string;
+  /** With `requires-newer-youeye`, when known: the YouEye line (X.Y.Z) the new version needs. */
+  needsYouEye?: string;
 }
 
 /**

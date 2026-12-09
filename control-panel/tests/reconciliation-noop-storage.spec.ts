@@ -86,7 +86,7 @@ function bridge(from: string, to: string, fields: Partial<FixtureBridge> = {}): 
 function connections(initial: FixtureBridge[], options: {
   download?: () => Promise<Buffer>; failRevoke?: boolean;
   /** The wire runner's answer for one connection (default: nothing to run). */
-  wire?: (from: string, to: string, wireOptions?: { remove?: boolean; deadlineMs?: number }) => Promise<{ ran: boolean; error?: string }>;
+  wire?: (from: string, to: string, wireOptions?: { remove?: boolean; deadlineMs?: number; signal?: AbortSignal }) => Promise<{ ran: boolean; error?: string; aborted?: boolean }>;
   /** Apps whose lifecycle lock is held by another operation (it fails at once, as the real one does). */
   busy?: string[];
   /** Apps this process holds right now (`isAppHeld`), e.g. a start inside its own hold; the test may change it. */
@@ -97,9 +97,17 @@ function connections(initial: FixtureBridge[], options: {
   onLock?: (lock: string) => void;
   /** Awaited by every install-metadata read (container names), e.g. to hold a pass while it resolves them. */
   metadataGate?: () => Promise<void> | void;
+  /** Apps with a `restart:` step of their own running (`isIntendedRestart`); the test may change it. */
+  intended?: string[];
 } = {}) {
   let bridges = structuredClone(initial);
   let runningNow = options.running ? [...options.running] : undefined;
+  // Each running instance's init pid (a start gives it a new one: `restart`), and the deferred wiring's watch timers,
+  // which the test fires (`tick`).
+  const pids: Record<string, number> = {};
+  let nextPid = 100;
+  const pidOf = (name: string) => (pids[name] ??= nextPid++);
+  let timers: Array<() => void> = [];
   const deadlines: Array<number | undefined> = [];
   const posts: any[] = []; const acl: string[] = []; const warnings: string[] = []; const wired: string[] = [];
   const locks: string[] = []; const errors: string[] = [];
@@ -168,7 +176,10 @@ function connections(initial: FixtureBridge[], options: {
       incusRequest: async (_method: string, route: string) => {
         if (!runningNow || !route.startsWith('/1.0/instances')) throw new Error('no instance listing in this fixture');
         const state = /^\/1\.0\/instances\/([^/]+)\/state$/.exec(route);
-        if (state) return { type: 'sync', metadata: { status: runningNow.includes(decodeURIComponent(state[1])) ? 'Running' : 'Stopped' } };
+        if (state) {
+          const name = decodeURIComponent(state[1]);
+          return { type: 'sync', metadata: runningNow.includes(name) ? { status: 'Running', pid: pidOf(name) } : { status: 'Stopped' } };
+        }
         return { type: 'sync', metadata: runningNow.map((name) => ({ name, status: 'Running' })) };
       },
     },
@@ -202,7 +213,7 @@ function connections(initial: FixtureBridge[], options: {
     },
     '../market/install-tracker': { describeErrorChainForLog: chain },
     '../market/wire-runner': {
-      runConnectionWiring: async (from: string, to: string, _deps: unknown, wireOptions?: { remove?: boolean; leaving?: string; deadlineMs?: number }) => {
+      runConnectionWiring: async (from: string, to: string, _deps: unknown, wireOptions?: { remove?: boolean; leaving?: string; deadlineMs?: number; signal?: AbortSignal }) => {
         if (!wireOptions?.remove) deadlines.push(wireOptions?.deadlineMs);
         wired.push(`${wireOptions?.remove ? 'unwire' : 'wire'} ${from} -> ${to}${wireOptions?.leaving ? ` (leaving ${wireOptions.leaving})` : ''}`);
         locks.push(`wire ${from} -> ${to}`);
@@ -211,7 +222,11 @@ function connections(initial: FixtureBridge[], options: {
     },
     'fs/promises': { readFile: async () => 'fixture-token' },
     './connection-projection': { sameConnectionProjection },
+    '../apps/intended-restarts': { isIntendedRestart: (appId: string) => (options.intended ?? []).includes(appId) },
   }, {
+    AbortController,
+    setTimeout: (fn: () => void) => { timers.push(fn); return timers.length; },
+    clearTimeout: () => undefined,
     fetch: async (_url: string, request: any) => { posts.push(JSON.parse(request.body)); return { ok: true }; },
     console: { ...console, warn: (line: string) => warnings.push(line), error: (line: string) => errors.push(line) },
   });
@@ -222,7 +237,20 @@ function connections(initial: FixtureBridge[], options: {
   });
   return { api, posts, acl, warnings, errors, wired, locks, observed, deadlines, bridges: () => bridges,
     setBridges: (next: FixtureBridge[]) => { bridges = structuredClone(next); },
-    setRunning: (next: string[]) => { runningNow = [...next]; } };
+    setRunning: (next: string[]) => {
+      for (const name of Object.keys(pids)) if (!next.includes(name)) delete pids[name];
+      runningNow = [...next];
+    },
+    /** `name` started again: a new init pid. */
+    restart: (name: string) => { pids[name] = nextPid++; },
+    /** Fire the timers set so far (the deferred wiring's watch), once each. */
+    tick: async () => {
+      const due = timers;
+      timers = [];
+      for (const fire of due) fire();
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+    } };
 }
 
 const searchToSearxng = bridge('search', 'searxng', { accessMode: 'proxy', url: 'https://searxng.home.test', allowedPaths: ['/search'], allowedMethods: ['GET'] });
@@ -427,7 +455,7 @@ test('a start and a restart bring marked connections forward without waiting; th
   const start = lifecycle.slice(lifecycle.indexOf("if (action === 'start')"), lifecycle.indexOf("if (action === 'restart')"));
   assert.match(start, /refreshConnectionGrants\(meta\.appId\);\s*requestRewire\(meta\.appId\);/);
   const restart = lifecycle.slice(lifecycle.indexOf("if (action === 'restart')"));
-  assert.match(restart, /requestRewire\(meta\.appId\)/);
+  assert.match(restart, /requestRewire\(meta\.appId, Date\.now, \{ owner: !options\.automatic \}\)/);
   // No wiring, and no wait for a peer's lock, inside a user's start or restart.
   assert.doesNotMatch(lifecycle, /rewirePendingConnections|startRewirePass/);
   const store = readFileSync('src/lib/bridges/store.ts', 'utf8');
@@ -637,15 +665,40 @@ async function settle(): Promise<void> {
 }
 
 /** search → searxng recorded and waiting for activation; `running` decides both Incus and whether the file can run. */
-function stoppedTarget(fields: Partial<FixtureBridge> = {}, wire?: (running: string[]) => Promise<{ ran: boolean; error?: string }>) {
+function stoppedTarget(
+  fields: Partial<FixtureBridge> = {},
+  wire?: (running: string[], options?: { remove?: boolean; signal?: AbortSignal }) => Promise<{ ran: boolean; error?: string; aborted?: boolean }>,
+  extra: { intended?: string[] } = {},
+) {
   const running = ['app-search'];
   const f = connections([bridge('search', 'searxng', { accessMode: 'network', active: false, ...fields })], {
-    running,
+    running, ...extra,
     // As the real wire runner: a stopped app has no address, so the file fails before any step runs.
-    wire: async () => wire ? wire(running) : running.includes('app-searxng') ? { ran: true } : { ran: false, error: 'Could not wire search → searxng' },
+    wire: async (_from, _to, options) => wire ? wire(running, options)
+      : running.includes('app-searxng') ? { ran: true } : { ran: false, error: 'Could not wire search → searxng' },
   });
-  const start = (container: string) => { running.push(container); f.setRunning(running); };
-  return { f, start, running };
+  const start = (container: string) => { if (!running.includes(container)) running.push(container); f.setRunning(running); };
+  const stop = (container: string) => { running.splice(running.indexOf(container), 1); f.setRunning(running); };
+  return { f, start, stop, running };
+}
+
+/**
+ * A connect file that waits (an app that does not answer) until `finish`, or until its run is cancelled (`signal`), as
+ * the real runner's `wait:` step does: then it answers as the wire runner does for a cancelled run.
+ */
+function waitingWire() {
+  let finish: (answer: { ran: boolean; error?: string }) => void = () => {};
+  let hold = false;
+  const wire = (running: string[], options?: { remove?: boolean; signal?: AbortSignal }) => {
+    if (options?.remove) return Promise.resolve({ ran: true });
+    if (!running.includes('app-searxng')) return Promise.resolve({ ran: false, error: 'Could not wire search → searxng' });
+    if (!hold) return Promise.resolve({ ran: true });
+    return new Promise<{ ran: boolean; error?: string; aborted?: boolean }>((resolve) => {
+      finish = resolve;
+      options?.signal?.addEventListener('abort', () => resolve({ ran: false, error: 'Could not wire search → searxng', aborted: true }), { once: true });
+    });
+  };
+  return { wire, hold: (on: boolean) => { hold = on; }, finish: (answer: { ran: boolean; error?: string }) => finish(answer) };
 }
 
 test('a connection approved while its target is stopped is not "Connected": it is marked and waits for the start', async () => {
@@ -765,38 +818,153 @@ test('approving again with both apps running wires a deferred connection and cle
   assert.equal(f.wired.length, 2, 'the pass does not run the file a third time');
 });
 
-test('a Disconnect while a deferred wiring runs waits for it, then its remove: steps undo it; no new wiring starts meanwhile', async () => {
-  let finish: () => void = () => {};
-  let hold = false;
-  const { f, start } = stoppedTarget({}, (running) => {
-    if (!running.includes('app-searxng')) return Promise.resolve({ ran: false, error: 'Could not wire search → searxng' });
-    return hold ? new Promise((resolve) => { finish = () => resolve({ ran: true }); }) : Promise.resolve({ ran: true });
-  });
+test('a Disconnect while a deferred wiring waits for an app cancels it at once, then its remove: steps undo it', async () => {
+  const file = waitingWire();
+  const { f, start } = stoppedTarget({}, file.wire);
   await f.api.connectApps('search', 'searxng', 'settings');
   start('app-searxng');
-  hold = true;
+  file.hold(true);
   await f.api.rewirePendingConnections();
   await settle();
-  assert.equal(f.wired.length, 2, 'the deferred wiring runs (the suite health check takes minutes)');
+  assert.equal(f.wired.length, 2, 'the deferred wiring runs (the file waits for an app that does not answer)');
   assert.equal((await f.api.withWaitingFor(f.bridges()))[0].settingUp, true, 'Settings says it is being set up');
-  hold = false;
-  // The owner presses Disconnect now.
+  // The owner presses Disconnect now: it does not wait the file's 20 minutes out.
   const deleting = f.api.deleteBridge('search-to-searxng');
-  await settle();
-  assert.deepEqual(f.wired.slice(2), [], 'the remove: steps wait for the wiring');
-  assert.equal(f.bridges().length, 1);
-  // A pass meanwhile starts no second wiring for a connection being removed.
-  await f.api.rewirePendingConnections();
-  await settle();
-  assert.equal(f.wired.length, 2);
-  finish();
-  await deleting;
+  assert.equal(await Promise.race([deleting.then(() => true), settle().then(() => false)]), true, 'the Disconnect returns at once');
   assert.deepEqual(f.wired, ['wire search -> searxng', 'wire search -> searxng', 'unwire search -> searxng'],
-    'the wiring ended first, then the remove: steps undid it');
+    'the wiring was cancelled first, then the remove: steps undid it');
   assert.deepEqual(f.bridges(), []);
+  assert.deepEqual(f.errors, [], 'a cancelled wiring is no failure');
+  assert.deepEqual(f.warnings.filter((line: string) => /still not wired/.test(line)), [], 'and not backed off');
+  // Nothing is left marked: no new wiring starts.
   await f.api.rewirePendingConnections();
   await settle();
   assert.equal(f.wired.length, 3);
+});
+
+test('a Disconnect while the deferred wiring writes waits for that write, then its remove: steps undo it', async () => {
+  // Radarr's file POSTs the download client (Radarr tests it first: seconds) as the owner presses Disconnect: the
+  // runner lets a write under way land (setup-runner.ts), so the remove: steps must start only after it.
+  let land: () => void = () => {};
+  let writing = false;
+  const { f, start } = stoppedTarget({}, (running, options) => {
+    if (options?.remove) return Promise.resolve({ ran: true });
+    if (!running.includes('app-searxng')) return Promise.resolve({ ran: false, error: 'Could not wire search → searxng' });
+    if (!writing) return Promise.resolve({ ran: true });
+    // The cancel is seen, but the run ends only once the POST under way answers.
+    let cancelled = false;
+    options?.signal?.addEventListener('abort', () => { cancelled = true; }, { once: true });
+    return new Promise((resolve) => { land = () => resolve(cancelled ? { ran: false, error: 'Could not wire search → searxng', aborted: true } : { ran: true }); });
+  });
+  await f.api.connectApps('search', 'searxng', 'settings');
+  start('app-searxng');
+  writing = true;
+  await f.api.rewirePendingConnections();
+  await settle();
+  assert.equal(f.wired.length, 2);
+  const deleting = f.api.deleteBridge('search-to-searxng');
+  assert.equal(await Promise.race([deleting.then(() => true), settle().then(() => false)]), false, 'waits for the write under way');
+  assert.deepEqual(f.wired.slice(2), [], 'no remove: step before the write landed');
+  land();
+  await deleting;
+  assert.deepEqual(f.wired, ['wire search -> searxng', 'wire search -> searxng', 'unwire search -> searxng'],
+    'the write landed first, then the remove: steps undid it');
+  assert.deepEqual(f.bridges(), []);
+});
+
+test('a deferred wiring ends when its consumer stops or starts again; the file\'s own restart does not end it', async () => {
+  // The consumer (search) restarts while the file waits: the prober's or a crash loop's restart.
+  let file = waitingWire();
+  let target = stoppedTarget({}, file.wire);
+  await target.f.api.connectApps('search', 'searxng', 'settings');
+  target.start('app-searxng');
+  file.hold(true);
+  await target.f.api.rewirePendingConnections();
+  await settle();
+  assert.equal(target.f.wired.length, 2);
+  await target.f.tick();
+  await settle();
+  assert.equal((await target.f.api.withWaitingFor(target.f.bridges()))[0].settingUp, true, 'still running: the same start');
+  target.f.restart('app-search');
+  await target.f.tick();
+  await settle();
+  assert.equal((await target.f.api.withWaitingFor(target.f.bridges()))[0].settingUp, undefined, 'it ended');
+  assert.equal((target.f.bridges()[0] as any).wiringDeferred, true, 'still marked: tried again later');
+  assert.match(target.f.warnings.join('\n'), /search-to-searxng's wiring stopped: search stopped or started again \(try 1\); next try in 30 s/);
+  assert.equal((target.f.bridges()[0] as any).lastWiring, undefined, 'nothing recorded: it did not fail');
+  // The consumer stops while the file waits: ended too.
+  file = waitingWire();
+  target = stoppedTarget({}, file.wire);
+  await target.f.api.connectApps('search', 'searxng', 'settings');
+  target.start('app-searxng');
+  file.hold(true);
+  await target.f.api.rewirePendingConnections();
+  await settle();
+  target.stop('app-search');
+  await target.f.tick();
+  await settle();
+  assert.equal((await target.f.api.withWaitingFor(target.f.bridges()))[0].settingUp, undefined);
+  // The file restarts its own app (a `restart:` step): the new start is watched from then on, the wiring goes on.
+  file = waitingWire();
+  const intended: string[] = [];
+  target = stoppedTarget({}, file.wire, { intended });
+  await target.f.api.connectApps('search', 'searxng', 'settings');
+  target.start('app-searxng');
+  file.hold(true);
+  await target.f.api.rewirePendingConnections();
+  await settle();
+  intended.push('search');
+  target.f.restart('app-search');
+  await target.f.tick();
+  await settle();
+  intended.length = 0;
+  await target.f.tick();
+  await settle();
+  assert.equal((await target.f.api.withWaitingFor(target.f.bridges()))[0].settingUp, true, 'its own restart is no new start');
+  file.finish({ ran: true });
+  await settle();
+  assert.equal((target.f.bridges()[0] as any).rewirePending, undefined, 'wired, marks cleared');
+});
+
+test('three automatic restarts start a deferred wiring once; only the owner\'s start or a success clears its back-off', async () => {
+  // The watch's pass runs on the real clock: this one starts there.
+  let clock = Date.now();
+  const now = () => clock;
+  const file = waitingWire();
+  const { f, start } = stoppedTarget({}, file.wire);
+  await f.api.connectApps('search', 'searxng', 'settings');
+  start('app-searxng');
+  file.hold(true);
+  await f.api.rewirePendingConnections(undefined, now);
+  await settle();
+  assert.equal(f.wired.length, 2, 'the approval\'s try, and the deferred wiring now');
+  for (let restart = 0; restart < 3; restart++) {
+    // The prober restarts search (a crash loop pauses it after three); YouEye's own restart asks for its connections
+    // as an automatic one (the DNS repair's restart does), and the reconcile pass runs.
+    clock += 5_000;
+    f.restart('app-search');
+    await f.tick();
+    await settle();
+    f.api.requestRewire('search', now, { owner: false });
+    f.api.rewireWatchTick();
+    await settle();
+    await f.api.rewirePendingConnections(undefined, now);
+    await settle();
+  }
+  assert.equal(f.wired.length, 2, 'not started again at each restart');
+  // The owner starts it: tried at once.
+  f.api.requestRewire('search', now);
+  await f.api.rewirePendingConnections(undefined, now);
+  await settle();
+  assert.equal(f.wired.length, 3);
+  file.finish({ ran: true });
+  await settle();
+  assert.equal((f.bridges()[0] as any).rewirePending, undefined);
+  // The DNS repair's restart is YouEye's own: it leaves the crash-loop count and the back-off.
+  const dnsRepair = readFileSync('src/lib/bridges/dns-repair.ts', 'utf8');
+  assert.match(dnsRepair, /controlInstalledApp\(appId, 'restart', by, \{ automatic: true \}\)/);
+  const lifecycle = readFileSync('src/lib/apps/lifecycle.ts', 'utf8');
+  assert.match(lifecycle, /\(action === 'start' \|\| action === 'restart'\) && !options\.automatic\) appReconciler\(\)\.resetCrashLoop/);
 });
 
 test('a Disconnect that comes while the pass resolves the container names is not followed by the deferred wiring', async () => {

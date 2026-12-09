@@ -156,7 +156,33 @@ async function serverDeps(): Promise<WatchDeps> {
       return lanParentCache.value;
     },
     homeNetwork: homeNetworkCheck(),
+    routeAnswers: async (instance) => {
+      const state = await incusRequest<{ network?: Record<string, { addresses?: Array<{ family?: string; address?: string }> }> | null }>(
+        'GET', `/1.0/instances/${encodeURIComponent(instance.name)}/state`);
+      const address = state.type === 'error' ? undefined
+        : state.metadata?.network?.eth0?.addresses?.find((entry) => entry.family === 'inet' && entry.address)?.address;
+      return address ? tcpAnswers(address, ROUTE_PROBE_PORT, ROUTE_PROBE_MS) : undefined;
+    },
   };
+}
+
+/** The port the route probe knocks on: any answer will do, a refusal (closed port) included. */
+const ROUTE_PROBE_PORT = 9;
+const ROUTE_PROBE_MS = 3_000;
+
+/**
+ * Whether `host` answers a TCP connection to `port` within `timeoutMs`: accepted or refused, its reply came back
+ * (true); nothing at all (false); any other error says nothing about its route (undefined).
+ */
+async function tcpAnswers(host: string, port: number, timeoutMs: number): Promise<boolean | undefined> {
+  const { connect } = await import('node:net');
+  return new Promise((resolve) => {
+    const socket = connect({ host, port });
+    const done = (answer: boolean | undefined) => { socket.destroy(); resolve(answer); };
+    socket.setTimeout(timeoutMs, () => done(false));
+    socket.once('connect', () => done(true));
+    socket.once('error', (error: NodeJS.ErrnoException) => done(error.code === 'ECONNREFUSED' ? true : undefined));
+  });
 }
 
 function sharedGuard() {

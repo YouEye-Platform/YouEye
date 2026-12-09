@@ -193,15 +193,16 @@ test("a System update action waits longer for Spine than Spine waits for a gap i
   assert.match(client, /core-update\/\$\{action\}`, 'POST', \{ \.\.\.request \}, CORE_UPDATE_ACTION_TIMEOUT_MS\)/);
 });
 
-// The restart button read "Restart and install0.6.18-alpha.1"; the version is now a placeholder in one message.
+// The restart button read "Restart and install0.6.18-alpha.1"; the version is now a placeholder in one message,
+// shown as screens show versions ("0.6.18 Alpha 1").
 const restartGraph = (): Step[] => ["verify-members", "stage-host", "checkpoint", "activate-host", "host-health"]
   .map(name => ({ name, state: ["verify-members", "stage-host"].includes(name) ? "succeeded" : "pending" }));
 for (const [locale, label] of [
-  ["en", "Restart and install 0.6.18-alpha.1"],
-  ["de", "Neu starten und 0.6.18-alpha.1 installieren"],
-  ["es", "Reiniciar e instalar 0.6.18-alpha.1"],
-  ["fr", "Redémarrer et installer 0.6.18-alpha.1"],
-  ["ru", "Перезагрузить и установить 0.6.18-alpha.1"],
+  ["en", "Restart and install 0.6.18 Alpha 1"],
+  ["de", "Neu starten und 0.6.18 Alpha 1 installieren"],
+  ["es", "Reiniciar e instalar 0.6.18 Alpha 1"],
+  ["fr", "Redémarrer et installer 0.6.18 Alpha 1"],
+  ["ru", "Перезагрузить и установить 0.6.18 Alpha 1"],
 ]) {
   test(`awaiting restart (${locale}): the button names the version with a space, and nothing runs`, () => {
     const html = panel(restartGraph(), { phase: "awaiting-restart", restart_required: true, target_version: "0.6.18-alpha.1" }, locale);

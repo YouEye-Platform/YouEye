@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/youeye-platform/YouEye/releasecache"
 	"github.com/youeye-platform/YouEye/spine/internal/api"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 )
@@ -32,12 +33,13 @@ func (o coreAPIOperations) Check(ctx context.Context) (api.CoreUpdateCandidate, 
 	release, digest := choice.Release, choice.Digest
 	if choice.Stone {
 		out.SteppingStone, out.ChannelHead, out.Message = true, choice.Head.Version,
-			fmt.Sprintf("%s is a stepping stone: the channel's %s can't be installed from %s yet (%s)", release.Version, choice.Head.Version, installed.Release.Version, choice.HeadRefused)
+			fmt.Sprintf("%s is a stepping stone: the channel's %s can't be installed from %s yet (%s)", releasecache.DisplayVersion(release.Version), releasecache.DisplayVersion(choice.Head.Version), releasecache.DisplayVersion(installed.Release.Version), choice.HeadRefused)
 	}
 	out.Release, out.ManifestSHA256 = release, digest
 	out.PostgresMove = systemupdate.CoreRequestMovesPostgres(installed, release, digest)
 	if err := systemupdate.RefuseDowngrade(policy.Channel, installed.Release, release); err != nil {
-		out.Behind, out.Message = true, err.Error()
+		// The message is shown in Settings → System: versions as screens show them ("0.7").
+		out.Behind, out.Message = true, releasecache.DisplayVersionsIn(err.Error())
 		return out, nil
 	}
 	for _, role := range []string{"appliance", "system-root", "system-a-uki", "system-b-uki", "system-updater", "internal-recovery", "recovery-uki"} {

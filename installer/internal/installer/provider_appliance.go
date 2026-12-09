@@ -98,7 +98,7 @@ func installApplianceWithRunner(cfg installConfig, ch chan<- engineMsg, runner a
 	// version is internal and never shown).
 	if input.CoreRelease != nil {
 		if release, _, decodeErr := decodeCoreAnswer(input.CoreRelease); decodeErr == nil {
-			send(ch, "Choosing the release to install", "YouEye "+release.Version, 0.30)
+			send(ch, "Choosing the release to install", "YouEye "+releasecache.DisplayVersion(release.Version), 0.30)
 		}
 	}
 	allowNonBlank := input.EraseConfirmed || resuming || preserving

@@ -7,21 +7,20 @@ import * as React from 'react';
 import { createRoot } from 'react-dom/client';
 import { usePathname, useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
-import { AI_SECTIONS } from './ai-navigation';
+import { AI_DEFAULT_PATH, aiMenu, isAISectionActive, type AIMenuItem } from './ai-navigation';
+import { parsePointerUIManifest, type PointerSection } from '@/lib/pointer/ui-manifest';
 import { useLatestRef } from "@/lib/use-latest-ref";
 
 type User = { id: string; name: string; email: string; role: string };
 type Screen = { setLocale?(locale: string): void; navigate(path: string): void; setTheme(theme: 'light' | 'dark'): void; unmount(): void };
 const assets = '/api/pointer-ui/';
 const theme = () => document.documentElement.classList.contains('dark') ? 'dark' : 'light';
-const pointerPath = (path: string) => path.replace(/^\/settings\/ai(?=\/|$)/, '') || '/models';
+const pointerPath = (path: string) => path.replace(/^\/settings\/ai(?=\/|$)/, '') || AI_DEFAULT_PATH;
 
-function PointerLoading({ path }: { path: string }) {
+function PointerLoading({ path, items }: { path: string; items: AIMenuItem[] }) {
   const aiNavigation = useInterfaceTranslations("aiNavigation");
   const [, section, detail] = path.split('/');
-  const labelKey = AI_SECTIONS.find(item => item.href === `/${section}`)?.labelKey
-    ?? (section === 'admin' ? 'admin' : 'settings');
-  const title = aiNavigation(labelKey);
+  const title = items.find(item => isAISectionActive('/settings/ai' + path, item))?.label ?? aiNavigation('settings');
   const rows = !detail && ['models', 'instances'].includes(section);
   const form = detail || ['routing', 'test-model'].includes(section);
   const bar = 'block rounded bg-muted motion-safe:animate-pulse';
@@ -64,8 +63,10 @@ async function request(path: string, init: RequestInit, translateInterface: (key
   return fetch(destination, { ...init, headers, cache: 'no-store' });
 }
 
-export function PointerConsole({ user }: { user: User }) {
+/** `sections`: Pointer's screens from its UI manifest (the Settings menu's), null for the Control Panel's own list. */
+export function PointerConsole({ user, sections = null }: { user: User; sections?: PointerSection[] | null }) {
   const translateInterface = useInterfaceTranslations("interface");
+  const aiNavigation = useInterfaceTranslations("aiNavigation");
   const interfaceTranslationRef = useLatestRef(translateInterface);
   const locale = useLocale();
   const translationRef = useLatestRef(translateInterface);
@@ -88,9 +89,8 @@ export function PointerConsole({ user }: { user: User }) {
     void (async () => {
       const response = await fetch(assets + 'manifest.json', { cache: 'no-store', signal: abort.signal });
       if (!response.ok) throw new Error(translationRef.current("mbc811138f0df"));
-      const manifest = await response.json();
-      if (manifest.contract !== 1 || manifest.react !== '19' || !/^entry-[a-f0-9]{16}\.js$/.test(manifest.entry)
-        || !/^styles-[a-f0-9]{16}\.css$/.test(manifest.stylesheet) || !/^fonts-[a-f0-9]{16}\.css$/.test(manifest.fonts)) throw new Error(translationRef.current("m5adbd507e6c0"));
+      const manifest = parsePointerUIManifest(await response.json());
+      if (!manifest) throw new Error(translationRef.current("m5adbd507e6c0"));
       const loadedModule = await import(/* webpackIgnore: true */ new URL(assets + manifest.entry, location.origin).href);
       if (abort.signal.aborted) return;
       screen.current = loadedModule.createPointerUI({ React, createRoot }).mount(element.current!, {
@@ -106,7 +106,7 @@ export function PointerConsole({ user }: { user: User }) {
     return () => { abort.abort(); observer.disconnect(); screen.current?.unmount(); screen.current = null; };
   }, [id, name, email, role, attempt, router, pointerRequest, translationRef, localeRef, interfaceTranslationRef]);
   return <section aria-label={translateInterface("m377c481d3c31")} className="settings-pointer-theme min-w-0">
-    {loading && !error && <PointerLoading path={pointerPath(pathname)} />}
+    {loading && !error && <PointerLoading path={pointerPath(pathname)} items={aiMenu(sections, role === 'admin', locale, key => aiNavigation(key))} />}
     {error && <div role="alert" className="space-y-3 rounded-lg border bg-card p-5 text-sm">
       <p>{error}</p><Button variant="outline" onClick={() => { setError(''); setLoading(true); setAttempt(value => value + 1); }}>{translateInterface("md8b8392e2c54")}</Button>
     </div>}

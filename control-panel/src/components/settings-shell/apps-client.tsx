@@ -32,6 +32,7 @@ import { AppConnections } from "./app-connections";
 import { SharedFoldersSection } from "./shared-folders-section";
 import { approvableCount, type ConnectionSuggestion } from "./app-connections-model";
 import { connectionSuggestions } from "./connection-suggestions-store";
+import { displayRelease } from "@/lib/version";
 
 interface DrawerApp {
   id: string;
@@ -57,6 +58,8 @@ interface UnifiedApp {
   type: string;
   containers: Array<{ name: string; status: string; ip?: string; canControl: boolean }>;
   version?: string;
+  /** Numbered like YouEye (its own parts, Pointer, native apps): versions are shown with displayRelease ("0.7"). */
+  releaseNumbering?: true;
   status: string;
   enabled?: boolean;
   desiredState?: "running" | "stopped";
@@ -77,6 +80,11 @@ interface UnifiedApp {
   healthDetail?: string | null;
   healthCheckedAt?: string | null;
   autoRestart?: boolean;
+}
+
+/** An app's version as screens show it: YouEye's 0.Y.Z numbering when the app uses it ("0.7"), else as it reports it. */
+function shownVersion(app: { releaseNumbering?: true } | null | undefined, version: string): string {
+  return app?.releaseNumbering ? displayRelease(version) : version;
 }
 
 interface UpdateStatus {
@@ -319,8 +327,10 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
   const [maintAck, setMaintAck] = useState(false);
   const [dbAck, setDbAck] = useState(false);
   const updates = apps.filter((app) => app.updateAvailable || operations.get(app.id)?.pending);
-  // Market apps that get no updates, with the reason (their source is gone, not accepted, or needs a newer YouEye).
-  const blockedApps = apps.filter((app) => app.category === "user" && !!app.updateBlocked && !updates.includes(app));
+  // Apps that get no updates, with the reason: a Market app's source is gone or not accepted, or the new version (of a
+  // Market app or YouEye AI) needs a newer YouEye.
+  const blockedApps = apps.filter((app) => !!app.updateBlocked && !updates.includes(app)
+    && (app.category === "user" || app.updateBlocked.code === "requires-newer-youeye"));
   const systemApps = apps.filter((app) => app.category !== "user");
 
   const load = useCallback(async (initial = false) => {
@@ -756,7 +766,7 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
                         </div>
                       )}
                       {status.status === "failed" && status.error && <p className="text-xs text-destructive">{status.error}</p>}
-                      {status.status === "completed" && !operation?.pending && <p className="text-xs text-green-600">{status.version_after ? translateInterface("m3211e08d269c", {version: status.version_after}) : translateInterface("m2ca13025d60c")}</p>}
+                      {status.status === "completed" && !operation?.pending && <p className="text-xs text-green-600">{status.version_after ? translateInterface("m3211e08d269c", {version: shownVersion(app, status.version_after)}) : translateInterface("m2ca13025d60c")}</p>}
                     </div>
                   )}
                 </div>
@@ -787,7 +797,7 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
                   <p className="truncate text-[13px] font-medium">{app.displayName}</p>
-                  {app.version && <span className="font-mono text-xs text-muted-foreground">v{app.version}</span>}
+                  {app.version && <span className="font-mono text-xs text-muted-foreground">v{shownVersion(app, app.version)}</span>}
                 </div>
                 <div className="mt-0.5 flex items-center gap-1"><StatusDot status={app.status} /><span className="text-xs text-muted-foreground">{app.status}</span></div>
                 {appHealthLabel(app) && (
@@ -1321,7 +1331,7 @@ function permissionDescription(permission: Permission) {
           <div className="min-w-0 flex-1">
             <h1 className="text-2xl font-semibold tracking-tight text-foreground [overflow-wrap:anywhere]">{title}</h1>
             {unifiedApp?.description && <p className="mt-1 text-sm leading-relaxed text-muted-foreground">{unifiedApp.description}</p>}
-            {unifiedApp?.version && <p className="mt-1 text-[13px] text-muted-foreground tabular-nums">{t("version", { version: unifiedApp.version })}</p>}
+            {unifiedApp?.version && <p className="mt-1 text-[13px] text-muted-foreground tabular-nums">{t("version", { version: shownVersion(unifiedApp, unifiedApp.version) })}</p>}
           </div>
         </div>
 

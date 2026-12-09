@@ -132,6 +132,42 @@ func TestReleaseVersionLines(t *testing.T) {
 	}
 }
 
+// Short output shows the 0.Y.Z numbering ("0.7", "0.7 Dev 5"); --verbose keeps the full names.
+func TestReleaseVersionLinesShowTheNumbering(t *testing.T) {
+	dev := viewRelease("0.7.0-dev.5", "0.7.0-dev.5", false, func(origin string) string {
+		switch origin {
+		case "0.7.0-dev.5":
+			return ""
+		case "0.6.11-dev.5":
+			return "youeye-v0.7.0-dev.4"
+		}
+		return "youeye-v" + origin
+	})
+	got := releaseVersionLines(dev, false, false)
+	want := []versionLine{{"YouEye", "0.7 Dev 5"}, {"System image", "from 0.6.7 Dev 1"}, {"Spine", "from 0.7 Dev 4"}, {"Control Panel", "from 0.7 Dev 4"}, {"UI", "0.7 Dev 5"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("short: %v", got)
+	}
+	got = releaseVersionLines(dev, true, true)
+	want = []versionLine{{"YouEye", "0.7.0-dev.5 (installing)"}, {"System image", "from 0.6.7-dev.1"}, {"Spine", "from 0.7.0-dev.4"}, {"Control Panel", "from 0.7.0-dev.4"}, {"UI", "0.7.0-dev.5"}}
+	if !reflect.DeepEqual(got[:5], want) {
+		t.Fatalf("verbose: %v", got[:5])
+	}
+
+	stable := viewRelease("0.7.0", "0.7.0-dev.6", true, nil)
+	for _, line := range releaseVersionLines(stable, false, false) {
+		if line.Value != "0.7" && !strings.HasPrefix(line.Value, "from ") {
+			t.Errorf("stable 0.7.0 shows %v", line)
+		}
+	}
+	if got := shownReleaseText("Running (0.7.0)", false); got != "Running (0.7)" {
+		t.Errorf("short CP status: %q", got)
+	}
+	if got := shownReleaseText("Running (0.7.0)", true); got != "Running (0.7.0)" {
+		t.Errorf("verbose CP status: %q", got)
+	}
+}
+
 // What runs in a service container is named by the release when its tree (or,
 // for a CP built before trees, its build name) is the release's part.
 func TestContainerRelease(t *testing.T) {
@@ -164,5 +200,40 @@ func TestSpineIsNamedByItsRelease(t *testing.T) {
 	}
 	if got := (spineIdentity{SHA256: viewSHA256("a"), Version: "0.6.12-dev.1"}).shown(); got != "0.6.12-dev.1" {
 		t.Fatalf("installed by hand: %q", got)
+	}
+}
+
+func TestStatusListVersions(t *testing.T) {
+	for _, c := range []struct {
+		version  string
+		numbered bool
+		want     string
+	}{
+		{"0.7.0-dev.9058", true, "0.7 Dev 9058"},
+		{"0.7.1", true, "0.7.1"},
+		{"0.7.0", true, "0.7"},
+		{"18.7", false, "v18.7"},
+		{"0.7.0", false, "v0.7.0"},
+		{"", true, ""},
+	} {
+		if got := statusVersion(c.version, c.numbered); got != c.want {
+			t.Errorf("statusVersion(%q, %v) = %q, want %q", c.version, c.numbered, got, c.want)
+		}
+	}
+	for _, c := range []struct {
+		app  map[string]interface{}
+		want bool
+	}{
+		{map[string]interface{}{"id": "spine", "releaseNumbering": true}, true},
+		{map[string]interface{}{"id": "notes", "integration": "native"}, true},
+		{map[string]interface{}{"id": "notes", "type": "native"}, true},
+		{map[string]interface{}{"id": "immich", "type": "oci"}, false},
+	} {
+		if got := appNumbered(c.app); got != c.want {
+			t.Errorf("appNumbered(%v) = %v, want %v", c.app, got, c.want)
+		}
+	}
+	if !releaseNumberedServices["spine"] || !releaseNumberedServices["pointer"] || releaseNumberedServices["postgres"] {
+		t.Error("services numbered like YouEye: spine and pointer yes, postgres no")
 	}
 }

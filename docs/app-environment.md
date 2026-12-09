@@ -13,7 +13,7 @@ The validator refuses an unknown name, and a name the file cannot get (for examp
 | `${platform.domain}` | the box's domain (e.g. `sandy-spring.ui.bingo`) | always |
 | `${platform.version}` | the YouEye version Spine reports | always |
 | `${platform.locale}` | the box language setting (default `en`) | always |
-| `${platform.timezone}` | the time zone in the CP's `/etc/timezone` (default `UTC`) | always |
+| `${platform.timezone}` | the box's time zone (youeye.yaml `timezone`, an IANA name, set at setup and in Settings → Updates); on a box without one the CP's `/etc/timezone`, else `UTC`. A value an OCI container gets from it (`TZ: ${platform.timezone}`) follows a later change of the zone, with one restart of the app | always |
 | `${platform.site_name}` | the box's display name (default `YouEye`) | always |
 | `${app.id}` | the app id | always |
 | `${app.name}` | the app name | always |

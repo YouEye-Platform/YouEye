@@ -395,7 +395,7 @@ async function buildRenderContext(
     locale = (raw.language as string) || 'en';
     siteName = (raw.site_name as string) || 'YouEye';
   } catch { /* defaults */ }
-  // The zone apps get at install (youeye.yaml's `timezone` is the box's update window zone, not the apps').
+  // The zone apps get: the box's (youeye.yaml `timezone`), as at install (`readPlatformTimezone`).
   try {
     const { getPlatformContext } = await import('@/lib/market/platform-env');
     timezone = (await getPlatformContext()).timezone || 'UTC';

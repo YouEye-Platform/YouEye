@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spineClient } from '../src/lib/spine/client';
 import {
-  DEFAULT_WINDOW, isInsideWindow, normalizeWindow, readAutoUpdateSettings, settingsFromConfig, validTimeZone, windowAt,
-  writeAutoUpdateSettings, zonedTime,
+  DEFAULT_WINDOW, isInsideWindow, normalizeWindow, platformTimezone, readAutoUpdateSettings, settingsFromConfig, timezoneWriteCount,
+  validTimeZone, windowAt, writeAutoUpdateSettings, zonedTime,
 } from '../src/lib/updates/auto-settings';
 
 test('an absent block means on, 03:00–05:00, UTC', () => {
@@ -91,6 +91,28 @@ test('a change keeps the keys nobody changed and goes through PATCH /api/config'
   await assert.rejects(writeAutoUpdateSettings({ window: { start: '03:00', end: '03:00' } }), /two different times/);
   assert.equal(patches.length, 1);
   // Only the zone: the block is not written.
+  const writes = timezoneWriteCount();
   await writeAutoUpdateSettings({ timezone: 'UTC' });
   assert.deepEqual(patches[1], { timezone: 'UTC' });
+  // A zone write is counted (the platform context reads the zone again); a write without one is not.
+  assert.equal(timezoneWriteCount(), writes + 1);
+  await writeAutoUpdateSettings({ system: true });
+  assert.equal(timezoneWriteCount(), writes + 1);
+});
+
+test('the zone apps get: youeye.yaml\'s when Spine knows it, else the host\'s, else UTC', () => {
+  assert.equal(platformTimezone({ timezone: 'Europe/Prague' }, 'UTC\n'), 'Europe/Prague');
+  assert.equal(platformTimezone({ extra: { timezone: 'Asia/Tokyo' } }, null), 'Asia/Tokyo');
+  // No zone, or one Spine would refuse: the host's /etc/timezone as it stands, as before this release (apps hold
+  // it from their install, so it must not change spelling).
+  assert.equal(platformTimezone({}, 'America/Chicago\n'), 'America/Chicago');
+  assert.equal(platformTimezone({ timezone: 'Mars/Olympus' }, 'Etc/UTC\n'), 'Etc/UTC');
+  assert.equal(platformTimezone({ timezone: '+05:00' }, null), 'UTC');
+  assert.equal(platformTimezone({ timezone: '' }, ' \n'), 'UTC');
+  // UTC set (the first start's zone for an admin without one) is the host's Etc/UTC: its spelling, so the apps that
+  // hold it are not restarted for the same zone.
+  assert.equal(platformTimezone({ timezone: 'UTC' }, 'Etc/UTC\n'), 'Etc/UTC');
+  assert.equal(platformTimezone({ timezone: 'Etc/UTC' }, 'Etc/UTC\n'), 'Etc/UTC');
+  assert.equal(platformTimezone({ timezone: 'UTC' }, null), 'UTC');
+  assert.equal(platformTimezone({ timezone: 'Europe/London' }, 'Etc/UTC\n'), 'Europe/London');
 });

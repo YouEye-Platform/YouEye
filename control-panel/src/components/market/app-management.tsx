@@ -24,6 +24,7 @@ import { UpdateBlockedNote, installBlockedLabel } from '@/components/market/upda
 import { authenticatedFetch } from '@/lib/api-client';
 import type { MarketApp, MarketAppInstalledSource, MarketAppVariant } from '@/lib/market/types';
 import { connectionsLeftFrom, type ConnectionLeft } from '@/lib/market/uninstall-notice';
+import { displayAppVersion } from '@/lib/version';
 
 interface MarketAppState {
   app: MarketApp | null;
@@ -193,7 +194,7 @@ export function AppUpdateSource({ appId, updateInfo }: { appId: string; updateIn
                   <div className="min-w-0 flex-1 basis-40">
                     <p className="truncate text-sm font-medium text-foreground">{variant.sourceName}</p>
                     <p className="text-xs text-muted-foreground tabular-nums">
-                      {variant.version ? `v${variant.version}` : ''}
+                      {variant.version ? `v${displayAppVersion(variant.version, app.integration === 'native')}` : ''}
                       {blocked ? `${variant.version ? ' · ' : ''}${blocked}` : ''}
                     </p>
                   </div>

@@ -42,6 +42,7 @@ import { byPopularity, popularityLine } from '@/lib/market/popularity-view';
 import type {
   MarketApp, AppStatusInfo, MarketBundle, InstallConfig, InstallEvent, MarketAppPack, MarketAppPeer, MarketAppVariant, MarketCategory,
 } from '@/lib/market/types';
+import { displayAppVersion } from '@/lib/version';
 
 /**
  * An app in the Market, as it is published (the same on every server): what it is, what it adds to this server,
@@ -462,7 +463,7 @@ export default function AppDetailPage() {
     signOut ? { label: market("facts.signOut"), value: signOut } : null,
     { label: market("facts.access"), value: access },
     app.license ? { label: market("facts.licence"), value: app.license } : null,
-    app.version ? { label: market("facts.version"), value: app.version } : null,
+    app.version ? { label: market("facts.version"), value: displayAppVersion(app.version, app.integration === 'native') } : null,
   ].filter((fact): fact is { label: string; value: string } => !!fact);
 
   // What installing it adds to this server, in plain words.
@@ -799,7 +800,7 @@ export default function AppDetailPage() {
         {app.detail?.releaseNotes && (
           <section aria-labelledby="market-new" className="space-y-2">
             <h2 id="market-new" className="text-lg font-semibold tracking-tight">{market("whatsNew")}</h2>
-            {app.version && <p className="text-[13px] text-muted-foreground tabular-nums">{market("version", { version: app.version })}</p>}
+            {app.version && <p className="text-[13px] text-muted-foreground tabular-nums">{market("version", { version: displayAppVersion(app.version, app.integration === 'native') })}</p>}
             <Prose text={app.detail.releaseNotes} />
           </section>
         )}
@@ -830,7 +831,7 @@ export default function AppDetailPage() {
             {variants.map((variant) => (
               <p key={variant.sourceId} className="text-[13px] text-muted-foreground">
                 {translateInterface("mf1c107e6139e", { source: variant.sourceName })}
-                {variant.version && app.version && variant.version !== app.version ? ` (${variant.version})` : ''}{" · "}
+                {variant.version && app.version && variant.version !== app.version ? ` (${displayAppVersion(variant.version, app.integration === 'native')})` : ''}{" · "}
                 <Link href={`/market/${encodeURIComponent(app.id)}?source=${encodeURIComponent(variant.sourceId)}`} className="font-medium text-primary hover:underline">{translateInterface("mdcc839a4015c")}</Link>
               </p>
             ))}

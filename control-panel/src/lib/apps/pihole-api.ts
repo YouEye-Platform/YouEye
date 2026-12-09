@@ -531,20 +531,32 @@ async function getDnsmasqLines(): Promise<string[]> {
   return data.config?.misc?.dnsmasq_lines || [];
 }
 
+/** How long FTL may take to load a `pihole-FTL --config` change before the write counts as failed. */
+const DNSMASQ_LINES_APPLY_MS = 15_000;
+
 /**
- * Set custom dnsmasq lines in Pi-Hole config
+ * Set custom dnsmasq lines in Pi-Hole config.
+ *
+ * Pi-hole refuses `misc.dnsmasq_lines` through its API from FTL 6.7.1 on (image 2026.09.0): it is written with
+ * `pihole-FTL --config` inside the container, which every FTL v6 accepts. The running FTL sees the changed
+ * `pihole.toml`, loads it and restarts its resolver; the write counts once the API shows the new lines.
  */
 async function setDnsmasqLines(lines: string[]): Promise<void> {
-  await piholeRequest('/api/config/misc', {
-    method: 'PATCH',
-    body: JSON.stringify({
-      config: {
-        misc: {
-          dnsmasq_lines: lines,
-        },
-      },
-    }),
-  });
+  const { execCommand } = await import('@/lib/incus/server');
+  const result = await execCommand(CONTAINER_NAME,
+    ['pihole-FTL', '--config', 'misc.dnsmasq_lines', JSON.stringify(lines)], { timeout: 30_000 });
+  if (result.exitCode !== 0) {
+    const reason = `${result.stderr || ''}\n${result.stdout || ''}`.trim().split('\n').slice(-3).join(' ');
+    throw new Error(`Pi-hole did not take the DNS lines (pihole-FTL --config exited ${result.exitCode}${reason ? `: ${reason}` : ''})`);
+  }
+  const want = JSON.stringify(lines);
+  const deadline = Date.now() + DNSMASQ_LINES_APPLY_MS;
+  for (;;) {
+    const now = await getDnsmasqLines().catch(() => null);
+    if (now && JSON.stringify(now) === want) return;
+    if (Date.now() >= deadline) throw new Error('Pi-hole wrote the DNS lines but has not loaded them');
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
 }
 
 /**

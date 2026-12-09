@@ -1,6 +1,6 @@
 import { spineClient, type SpineStatusResponse } from '@/lib/spine/client';
 import type { BackupRelease, BackupSourceIdentity } from './types';
-import { compareLines, compareReleases, compareVersions, isBuildName, releaseLine, validReleaseKey } from '@/lib/version';
+import { compareLines, compareReleases, compareVersions, displayRelease, isBuildName, releaseLine, validReleaseKey } from '@/lib/version';
 import type { CoreRelease } from '@/lib/releases/core-release';
 import type { VerifiedProductRelease } from '@/lib/releases/product-release';
 
@@ -200,7 +200,7 @@ export function assessBackupCompatibility(
     if (backupComponentOrder(source, current, key, build) > 0) {
       const made = (key === 'pointer' ? source.pointer?.version : source.release?.version) ?? source[build];
       const running = (key === 'pointer' ? current.pointer?.version : current.release?.version) ?? current[build];
-      const versions = made && running ? ` (${made}; this box runs ${running})` : '';
+      const versions = made && running ? ` (${displayRelease(made)}; this box runs ${displayRelease(running)})` : '';
       return { compatible: false, summary: `This recovery point was created by a newer ${label}${versions}. Update this box before restoring it.` };
     }
   }
@@ -217,7 +217,7 @@ export function assessBackupCompatibility(
   return {
     compatible: true,
     summary: made && running && made !== running
-      ? `YouEye ${made} recovery data can be migrated by this YouEye ${running} server.`
+      ? `YouEye ${displayRelease(made)} recovery data can be migrated by this YouEye ${displayRelease(running)} server.`
       : 'This recovery point matches the current YouEye compatibility boundary.',
   };
 }

@@ -69,3 +69,26 @@ test('a Pointer check whose channel cannot be read keeps showing the installed v
   assert.equal(result.error, 'the release host is unreachable');
   delete (globalThis as Record<symbol, unknown>)[Symbol.for('youeye.lxd-update-cache')];
 });
+
+test('a newer Pointer that needs a newer YouEye is not offered; it says which YouEye', () => {
+  const installed = installedAt('0.6.1-dev.2', 200);
+  const held = pointerUpdateState(installed, { ...candidate('0.7.0-alpha.1', 300), needsYouEye: '0.7.0' });
+  assert.equal(held.hasUpdate, false);
+  assert.equal(held.needsYouEye, '0.7.0');
+  assert.equal(held.latestVersion, '0.7.0-alpha.1');
+  // Met (no needsYouEye from the check): offered as before.
+  assert.equal(pointerUpdateState(installed, candidate('0.7.0-alpha.1', 300)).hasUpdate, true);
+  // An older or the same build is no update either way, and needs nothing.
+  assert.equal(pointerUpdateState(installed, { ...candidate('0.6.1', 100), needsYouEye: '0.7.0' }).needsYouEye, undefined);
+  assert.equal(pointerUpdateState(installed, { ...candidate('0.6.1-dev.2', 200), needsYouEye: '0.7.0' }).needsYouEye, undefined);
+});
+
+test('the updater refuses such a release before it changes anything', async () => {
+  const updater = (await import('node:fs')).readFileSync(new URL('../src/lib/apps/lxd-updater.ts', import.meta.url), 'utf8');
+  const check = updater.indexOf('unmetYouEyeRequirement(selected.build, system)');
+  assert.ok(check > 0);
+  assert.match(updater.slice(check, check + 400), /if \(needsYouEye\) throw new Error\(youeyeRequirementRefusal\(appDef\.displayName, selected\.release\.version, needsYouEye, system\)\)/);
+  // Before the stopped container is started or the release is staged.
+  assert.ok(check < updater.indexOf('Starting the stopped'));
+  assert.ok(check < updater.indexOf('stageVerifiedProductArtifact(stagedDirectory'));
+});

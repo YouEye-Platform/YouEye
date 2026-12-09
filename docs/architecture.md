@@ -38,7 +38,7 @@ containers. This page says what lives where and how the parts talk. Install and 
   `https://market.youeye.me/`, or `/dev/` on the dev and alpha channels) and keeps a checked copy in
   `/var/lib/youeye/markets/` ([market.md](market.md), [market-format.md](market-format.md)). Native apps and Pointer
   come from the channel index through Spine. No box path calls a release-listing or GitHub API.
-- Both web apps are Next.js 16 and ship with their own Node runtime (Node 24.22.3, copied in by
+- Both web apps are Next.js 16 and ship with their own Node runtime (Node 24.24.0, copied in by
   `scripts/bundle-node-runtime.mjs` in each app). The containers' `/usr/bin/node` is that same runtime, copied from
   the bundle's `.youeye-runtime/node` at first deployment once its SHA-256 matches the bundle's manifest; it runs only
   the bundle's launcher and Spine's System update hold script. Nothing installs Node from a package repository.

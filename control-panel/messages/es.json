@@ -2748,8 +2748,7 @@
     "testModel": "Probar modelo",
     "admin": "Administración de IA",
     "settings": "Ajustes de IA",
-    "loading": "Cargando {section}",
-    "currentSection": "IA · {section}"
+    "loading": "Cargando {section}"
   },
   "setupRestoreRecovery": {
     "canResume": "La restauración original puede continuar. Se conservará el trabajo completado.",
@@ -3594,8 +3593,8 @@
     },
     "timezone": {
       "label": "Zona horaria del servidor",
-      "hint": "La franja de actualización la sigue. La zona horaria de cada persona está en Idioma y región.",
-      "saved": "La zona horaria del servidor ahora es {zone}.",
+      "hint": "La franja de actualización y las apps la siguen; cada app se reinicia una vez cuando cambia. La zona horaria de cada persona está en Idioma y región.",
+      "saved": "La zona horaria del servidor ahora es {zone}. Las apps se reinician una a una para adoptarla.",
       "other": "Otras"
     },
     "system": {

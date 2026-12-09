@@ -12,16 +12,13 @@ contract is reviewed. Ordinary local UI/native builds keep Next's normal keys.
 Independent comparison still checks paths, modes and bytes with only the
 declared Next build-ID exception; no new comparison exemptions are introduced.
 
-The Control Panel and the dashboard use Next.js 16.4.6; Wiki, Search, Translate,
-Weather, Cinema and Canvas are still on 16.4.2 (Pointer has its own stack: Next.js 15.5), and Notes is on 16.4.6.
-Next's own build refuses 16.4.2 (two moderate advisories about `'use cache'` with
-root params, which none of these apps uses), so each moves to 16.4.6 before its
-next build. All use React/React DOM 19.3.1, next-intl 4.14.9, TypeScript 5.9.3
-and pnpm 10.6.2, and each pins Node to a public Linux x64 LTS distribution in its
-`.node-version`. The Control Panel and the dashboard are on Serwist 9.6.0 and Node
-24.22.3; the six native Web apps and Canvas are still on Serwist 9.5.13 and Node
-24.22.0, and move with their next update. Canvas is a source template, so its
-generated host must provide the declared Node version.
+The Control Panel, the dashboard, the six native Web apps (Notes, Wiki, Search,
+Translate, Weather, Cinema) and Canvas use Next.js 16.5.1 (Pointer has its own
+stack: Next.js 15.5). All use React/React DOM 19.3.1, next-intl 4.14.9,
+TypeScript 5.9.3, Serwist 9.6.0 and pnpm 10.34.9, and each pins Node to a public
+Linux x64 LTS distribution in its `.node-version`, today Node 24.24.0. They move
+together: a dependency round updates every one of them on the same day. Canvas is
+a source template, so its generated host must provide the declared Node version.
 
 Install CP/UI from the repository root using the root lockfile. Native apps
 and Canvas retain their own repository lockfiles. Production builds explicitly

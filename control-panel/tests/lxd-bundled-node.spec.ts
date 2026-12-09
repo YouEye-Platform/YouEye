@@ -22,7 +22,7 @@ function load(file: string, mocks: Record<string, any>, extra = ''): any {
   return exports;
 }
 
-function deployer(manifest: string | null = JSON.stringify({ schema: 'youeye.node-runtime.v1', version: '24.22.3', binarySHA256: RUNTIME_SHA }, null, 2)) {
+function deployer(manifest: string | null = JSON.stringify({ schema: 'youeye.node-runtime.v1', version: '24.24.0', binarySHA256: RUNTIME_SHA }, null, 2)) {
   const commands: string[] = [];
   const execShell = async (_container: string, command: string) => {
     commands.push(command);
@@ -30,7 +30,7 @@ function deployer(manifest: string | null = JSON.stringify({ schema: 'youeye.nod
       return manifest === null ? { exitCode: 1, stdout: '', stderr: 'No such file' } : { exitCode: 0, stdout: manifest, stderr: '' };
     }
     if (command.startsWith('cat ')) return { exitCode: 0, stdout: ARTIFACT_SHA, stderr: '' };
-    return { exitCode: 0, stdout: 'v24.22.3', stderr: '' };
+    return { exitCode: 0, stdout: 'v24.24.0', stderr: '' };
   };
   const api = load('src/lib/infrastructure/lxd-deployer.ts', {
     '../incus/server': { incusRequest: async () => ({ type: 'sync' }), execShell, incusUploadFile: async () => {}, incusUploadLocalFile: async () => {} },
@@ -117,13 +117,13 @@ test('the bundled-runtime shell copies only bytes with the manifest sha256', () 
   const dir = mkdtempSync(path.join(tmpdir(), 'bundled-node-'));
   mkdirSync(path.join(dir, 'app/.youeye-runtime'), { recursive: true });
   mkdirSync(path.join(dir, 'bin'));
-  const body = '#!/bin/sh\necho v24.22.3\n';
+  const body = '#!/bin/sh\necho v24.24.0\n';
   writeFileSync(path.join(dir, 'app/.youeye-runtime/node'), body);
   chmodSync(path.join(dir, 'app/.youeye-runtime/node'), 0o755);
   const sha = crypto.createHash('sha256').update(body).digest('hex');
   const run = (want: string) => execFileSync('sh', ['-c',
     api.bundledNodeShell(path.join(dir, 'app'), want).replaceAll('/usr/bin/', `${path.join(dir, 'bin')}/`)], { encoding: 'utf8' });
-  assert.equal(run(sha).trim(), 'v24.22.3');
+  assert.equal(run(sha).trim(), 'v24.24.0');
   assert.equal(readFileSync(path.join(dir, 'bin/node'), 'utf8'), body);
   writeFileSync(path.join(dir, 'bin/node'), 'old');
   assert.throws(() => run('0'.repeat(64)), /its manifest says/);

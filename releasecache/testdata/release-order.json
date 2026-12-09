@@ -15,7 +15,13 @@
     {"name": "lines compare numerically (minor)", "a": {"version": "0.10.0-dev.1", "sequence": 1}, "b": {"version": "0.9.9", "sequence": 2}, "want": 1},
     {"name": "lines compare numerically (major)", "a": {"version": "1.0.0", "sequence": 1}, "b": {"version": "0.99.0", "sequence": 2}, "want": 1},
     {"name": "old shape equals new shape of one build (build ignored)", "a": {"version": "0.6.12-beta.1", "build": "0.6.12-dev.4", "sequence": 1795100000}, "b": {"version": "0.6.12-dev.4", "sequence": 1795100000}, "want": 0},
-    {"name": "old shape: build does not decide", "a": {"version": "0.6.11", "build": "0.6.11-dev.6", "sequence": 1795042574}, "b": {"version": "0.6.11-dev.7", "sequence": 1795050000}, "want": -1}
+    {"name": "old shape: build does not decide", "a": {"version": "0.6.11", "build": "0.6.11-dev.6", "sequence": 1795042574}, "b": {"version": "0.6.11-dev.7", "sequence": 1795050000}, "want": -1},
+    {"name": "0.Y.Z: the last 0.6 patch is older than the first 0.7 build", "a": {"version": "0.6.24", "sequence": 1795900000}, "b": {"version": "0.7.0-dev.1", "sequence": 1795800000}, "want": -1},
+    {"name": "0.Y.Z: 0.7.0 promoted from a later build is newer than 0.7.0-dev.1", "a": {"version": "0.7.0-dev.1", "sequence": 1796000000}, "b": {"version": "0.7.0", "sequence": 1796100000}, "want": -1},
+    {"name": "0.Y.Z: a patch (0.7.1) is newer than its release (0.7.0)", "a": {"version": "0.7.0", "sequence": 1796100000}, "b": {"version": "0.7.1", "sequence": 1796000500}, "want": -1},
+    {"name": "0.Y.Z: the next release (0.8.0-dev.1) is newer than a patch of the last (0.7.1)", "a": {"version": "0.7.1", "sequence": 1796300000}, "b": {"version": "0.8.0-dev.1", "sequence": 1796200000}, "want": -1},
+    {"name": "0.Y.Z: patches compare numerically (0.7.10 > 0.7.9)", "a": {"version": "0.7.10", "sequence": 1}, "b": {"version": "0.7.9", "sequence": 2}, "want": 1},
+    {"name": "0.Y.Z: releases compare numerically (0.10.0 > 0.9.3)", "a": {"version": "0.10.0", "sequence": 1}, "b": {"version": "0.9.3", "sequence": 2}, "want": 1}
   ],
   "minimum_release": [
     {"name": "line floor met by a dev build of the line", "installed": "0.6.12-dev.3", "minimum": "0.6.12", "ok": true},
@@ -23,6 +29,32 @@
     {"name": "line floor not met by an older line", "installed": "0.6.11", "minimum": "0.6.12", "ok": false},
     {"name": "old-shape floor is read as its line", "installed": "0.6.12", "minimum": "0.6.5-dev.2", "ok": true},
     {"name": "old-shape floor: any release of the line passes", "installed": "0.6.5-alpha.1", "minimum": "0.6.5-dev.2", "ok": true},
-    {"name": "old-shape floor not met by an older line", "installed": "0.6.4", "minimum": "0.6.5-dev.2", "ok": false}
+    {"name": "old-shape floor not met by an older line", "installed": "0.6.4", "minimum": "0.6.5-dev.2", "ok": false},
+    {"name": "0.Y.Z: a 0.6 floor is met by a 0.7 build", "installed": "0.7.0-dev.1", "minimum": "0.6.24", "ok": true},
+    {"name": "0.Y.Z: a release floor is met by its patch", "installed": "0.7.1", "minimum": "0.7.0", "ok": true},
+    {"name": "0.Y.Z: a patch floor is not met by its release", "installed": "0.7.0", "minimum": "0.7.1", "ok": false},
+    {"name": "0.Y.Z: a two-part floor (0.7) is not a release version", "installed": "0.7.0", "minimum": "0.7", "ok": false},
+    {"name": "0.Y.Z: a two-part version (0.7) is not a release version", "installed": "0.7", "minimum": "0.6.15", "ok": false}
+  ],
+  "not_release": ["0.7", "0.7.", "7", "0.7.0.0", "v0.7.0", "0.07.0", "0.7.0-beta", "0.7 Beta 2"],
+  "display_about": "What screens and short CLI lines show for a release version: X.Y when Z is 0, X.Y.Z otherwise; dev, alpha and beta builds add 'Dev N', 'Alpha N', 'Beta N'. Any other label and anything that is not a release version are shown as they are. Documents, logs and support details keep the full name.",
+  "display": [
+    {"version": "0.7.0", "display": "0.7"},
+    {"version": "0.7.1", "display": "0.7.1"},
+    {"version": "0.7.10", "display": "0.7.10"},
+    {"version": "0.10.0", "display": "0.10"},
+    {"version": "1.0.0", "display": "1.0"},
+    {"version": "0.6.24", "display": "0.6.24"},
+    {"version": "0.6.0", "display": "0.6"},
+    {"version": "0.7.0-dev.5", "display": "0.7 Dev 5"},
+    {"version": "0.7.0-alpha.3", "display": "0.7 Alpha 3"},
+    {"version": "0.7.0-beta.2", "display": "0.7 Beta 2"},
+    {"version": "0.7.1-beta.1", "display": "0.7.1 Beta 1"},
+    {"version": "0.6.24-dev.12", "display": "0.6.24 Dev 12"},
+    {"version": "0.7.0-test-ye1.2", "display": "0.7.0-test-ye1.2"},
+    {"version": "0.7", "display": "0.7"},
+    {"version": "v0.7.0", "display": "v0.7.0"},
+    {"version": "development", "display": "development"},
+    {"version": "", "display": ""}
   ]
 }

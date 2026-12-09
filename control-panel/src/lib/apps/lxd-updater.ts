@@ -17,8 +17,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { appUpdateJournalStore, withAppLifecycle } from '@/lib/market/update-admission';
 import { resolveNativeProduct, stageVerifiedProductArtifact } from '@/lib/market/native-artifact';
-import { acceptProductSequence, productReceipt } from '@/lib/releases/product-release';
-import { compareReleases, releaseKey } from '@/lib/version';
+import { acceptProductSequence, installedYouEyeVersion, productReceipt, unmetYouEyeRequirement, youeyeRequirementRefusal } from '@/lib/releases/product-release';
+import { compareReleases, displayRelease, releaseKey } from '@/lib/version';
 import { compareToInstalledNative } from '@/lib/market/update-routing';
 import { getCoreProvenance } from '@/lib/updates/provenance';
 import { publishProductProjection, verifyProductProjection } from '@/lib/releases/product-projection';
@@ -87,14 +87,14 @@ async function updateLXDAppUnderLifecycle(appDef: AppDefinition, emit: EventEmit
   const before = await readPointerReleaseState();
   const installed = pointerRelease(before);
   if (installed?.manifestSHA256 === selected.manifestSHA256) {
-    emit({ stage: 'completed', message: `${appDef.displayName} is already up to date (${selected.release.version})`, progress: 100 });
+    emit({ stage: 'completed', message: `${appDef.displayName} is already up to date (${displayRelease(selected.release.version)})`, progress: 100 });
     return;
   }
   acceptProductSequence(before.floors, selected, installed);
   // Only a newer build is an update (as pointerUpdateState offers it): the installed build under another
   // release name keeps its name. acceptProductSequence above refused an older build and other contents under its key.
   if (installed && compareReleases(selected.release, installed.release) === 0) {
-    emit({ stage: 'completed', message: `${appDef.displayName} is already up to date (${installed.release.version})`, progress: 100 });
+    emit({ stage: 'completed', message: `${appDef.displayName} is already up to date (${displayRelease(installed.release.version)})`, progress: 100 });
     return;
   }
   // Without a recorded release (an older provenance record), the build is ordered as pointerUpdateState orders it
@@ -111,16 +111,20 @@ async function updateLXDAppUnderLifecycle(appDef: AppDefinition, emit: EventEmit
         artifactSHA256: selected.build.assets.find((asset) => asset.name === 'standalone.tar')?.sha256,
       });
       if (order === 0) {
-        emit({ stage: 'completed', message: `${appDef.displayName} is already up to date (${legacy.version})`, progress: 100 });
+        emit({ stage: 'completed', message: `${appDef.displayName} is already up to date (${displayRelease(legacy.version)})`, progress: 100 });
         return;
       }
       if (order === null || order < 0) {
         throw new Error(order === null
-          ? `The channel offers ${appDef.displayName} ${selected.release.version}; this box has ${legacy.version}, installed without a recorded release, and can't tell that it is newer; waiting for a newer build`
-          : `The channel offers ${appDef.displayName} ${selected.release.version}; this box has ${legacy.version}; waiting for the channel to catch up`);
+          ? `The channel offers ${appDef.displayName} ${displayRelease(selected.release.version)}; this box has ${displayRelease(legacy.version)}, installed without a recorded release, and can't tell that it is newer; waiting for a newer build`
+          : `The channel offers ${appDef.displayName} ${displayRelease(selected.release.version)}; this box has ${displayRelease(legacy.version)}; waiting for the channel to catch up`);
       }
     }
   }
+  // A release that needs a newer YouEye waits for the System update (pointerUpdateState doesn't offer it either).
+  const system = installedYouEyeVersion();
+  const needsYouEye = unmetYouEyeRequirement(selected.build, system);
+  if (needsYouEye) throw new Error(youeyeRequirementRefusal(appDef.displayName, selected.release.version, needsYouEye, system));
   // The update runs inside the container: a stopped Pointer is started first, and ends running and verified.
   if (await containerState(containerName) !== 'Running') {
     emit({ stage: 'starting', message: `Starting the stopped ${containerName} container`, container: containerName, progress: 2 });
@@ -130,12 +134,12 @@ async function updateLXDAppUnderLifecycle(appDef: AppDefinition, emit: EventEmit
   }
   if (await updateIdenticalPointerRelease(appUpdateJournalStore(), selected)) {
     markAppUpdated(appDef.id);
-    emit({ stage: 'completed', message: `${appDef.displayName} release label updated to ${selected.release.version}`, progress: 100 });
+    emit({ stage: 'completed', message: `${appDef.displayName} release label updated to ${displayRelease(selected.release.version)}`, progress: 100 });
     return;
   }
 
   const appDir = await getServiceWorkingDir(containerName, serviceName, configuredAppDir);
-  emit({ stage: 'starting', message: `Current version: ${installed?.release.version ?? 'unknown'}`, progress: 5 });
+  emit({ stage: 'starting', message: `Current version: ${installed ? displayRelease(installed.release.version) : 'unknown'}`, progress: 5 });
   emit({ stage: 'starting', message: `Installing ${selected.release.tag}`, progress: 10 });
 
   emit({ stage: 'snapshot', message: `Creating snapshot of ${containerName}`, container: containerName, progress: 15 });
@@ -151,7 +155,7 @@ async function updateLXDAppUnderLifecycle(appDef: AppDefinition, emit: EventEmit
     }
 
     // Download and verify the complete archive before stopping services or replacing files.
-    emit({ stage: 'rebuilding', message: `Downloading ${selected.release.version}`, container: containerName, progress: 20 });
+    emit({ stage: 'rebuilding', message: `Downloading ${displayRelease(selected.release.version)}`, container: containerName, progress: 20 });
     stagedDirectory = await mkdtemp(join(tmpdir(), 'youeye-pointer-release-'));
     const staged = await stageVerifiedProductArtifact(stagedDirectory, containerName, selected);
     await incusUploadLocalFile(containerName, '/tmp/update.tar', staged.path, { mode: '0600' });
@@ -196,7 +200,7 @@ async function updateLXDAppUnderLifecycle(appDef: AppDefinition, emit: EventEmit
 
     await deleteSnapshot(containerName, SNAPSHOT_NAME);
     markAppUpdated(appDef.id);
-    emit({ stage: 'completed', message: `${appDef.displayName} updated to ${selected.release.version}`, progress: 100 });
+    emit({ stage: 'completed', message: `${appDef.displayName} updated to ${displayRelease(selected.release.version)}`, progress: 100 });
   } catch (error) {
     const errMsg = error instanceof Error ? error.message : String(error);
     emit({ stage: 'rolling-back', message: `Update failed, rolling back: ${errMsg}`, container: containerName });

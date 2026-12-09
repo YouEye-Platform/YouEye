@@ -29,7 +29,7 @@ import { describeErrorChainForLog } from './install-tracker';
 import { readInstallMetadata } from './metadata';
 import { setupContainers } from './setup-context';
 import { redactSetupText, secretTerms, SETUP_OUTPUT_LIMITS } from './setup-output';
-import { runSetup, SetupStepError, type SetupTransport } from './setup-runner';
+import { runSetup, SetupAbortedError, SetupStepError, type SetupTransport } from './setup-runner';
 import type { AppManifest, InstallMetadata, VariableContext } from './types';
 
 export interface WiringDeps {
@@ -40,6 +40,8 @@ export interface WiringDeps {
   /** One secret from an installed app's secret store (null when it has none by that name). */
   readSecret(appId: string, name: string): Promise<string | null>;
   transport?: SetupTransport;
+  /** Whether a container runs now (null when Incus can't say): asked only for an end with no address in a `remove:` run. */
+  running?(container: string): Promise<boolean | null>;
 }
 
 async function readSecrets(deps: Pick<WiringDeps, 'readSecret'>, manifest: AppManifest, appId: string): Promise<Record<string, string>> {
@@ -59,10 +61,22 @@ const defaultDeps: WiringDeps = {
       && bridge.approved && bridge.active);
   },
   readSecret: readAppSecret,
+  async running(container) {
+    const { incusRequest } = await import('@/lib/incus/server');
+    try {
+      const state = await incusRequest<{ status?: string }>('GET', `/1.0/instances/${encodeURIComponent(container)}/state`);
+      if (state.type === 'error') return state.error_code === 404 ? false : null;
+      return state.metadata?.status === 'Running';
+    } catch {
+      return null;
+    }
+  },
 };
 
 interface Endpoint {
   container: string;
+  /** A `remove:` run's end that is off (no address, and Incus says it is not running): its `wait:` steps fail at once. */
+  stopped?: boolean;
   /** Absent: the app serves no port a connection could use (only a step that calls it fails). */
   port?: number;
   values: { host?: string; url?: string; api_key?: string };
@@ -78,7 +92,8 @@ interface Endpoint {
  *
  * `addressOptional` (remove steps): a stopped app has no address; its `host` and `url` are then left
  * out, and only a step that needs them fails (an unresolved variable, or `target: peer`'s own
- * address check). So a `remove:` that only calls the other app still runs.
+ * address check). So a `remove:` that only calls the other app still runs. An app that is off is said as such
+ * (`stopped`): its `wait:` steps then fail at once instead of polling it for their whole timeout.
  */
 async function endpoint(
   appId: string, manifest: AppManifest, meta: InstallMetadata, deps: WiringDeps, network: string, iface?: string,
@@ -90,11 +105,14 @@ async function endpoint(
   const container = setupContainers(manifest, meta)[primary.name];
   const io = deps.transport ?? (await import('./setup-transport')).incusSetupTransport;
   let host: string | undefined;
+  let stopped = false;
   try {
     host = await io.address(container, network, iface);
   } catch (error) {
     if (!addressOptional) throw error;
-    console.warn(`[wire] ${appId} has no address (${describeErrorChainForLog(error)}); its remove steps run without it`);
+    stopped = (await deps.running?.(container).catch(() => null)) === false;
+    console.warn(`[wire] ${appId} has no address (${describeErrorChainForLog(error)}); its remove steps run without it`
+      + (stopped ? ', and a wait for it fails at once: it is stopped' : ''));
   }
   let apiKey: string | undefined;
   if (manifest.apiKey) {
@@ -105,6 +123,7 @@ async function endpoint(
   const url = host && primary.port ? { url: `http://${host}:${primary.port}` } : {};
   return {
     container,
+    ...(stopped ? { stopped } : {}),
     ...(port ? { port } : {}),
     values: { ...(host ? { host } : {}), ...url, ...(apiKey ? { api_key: apiKey } : {}) },
   };
@@ -125,6 +144,8 @@ export interface WiringResult {
    * output, a missing address). Every secret of the file's scope and every secret shape is redacted.
    */
   reason?: string;
+  /** With `error`: the run was cancelled (`options.signal`) before it ended; nothing about the file is known. */
+  aborted?: boolean;
 }
 
 /**
@@ -161,7 +182,7 @@ export async function runConnectionWiring(
   fromAppId: string,
   toAppId: string,
   deps: WiringDeps = defaultDeps,
-  options: { remove?: boolean; leaving?: string; deadlineMs?: number } = {},
+  options: { remove?: boolean; leaving?: string; deadlineMs?: number; signal?: AbortSignal } = {},
 ): Promise<WiringResult> {
   const action = options.remove ? 'unwire' : 'wire';
   let fromManifest: AppManifest;
@@ -226,6 +247,9 @@ export async function runConnectionWiring(
         : undefined,
       transport: deps.transport,
       deadlineMs: options.deadlineMs,
+      signal: options.signal,
+      // `wait:` steps reach only the app's own containers.
+      ...(self.stopped ? { stopped: [self.container] } : {}),
     });
     if (missed.length > 0) {
       console.warn(`[wire] Unwired ${fromAppId} → ${toAppId}, but remove steps against ${missed.join(', ')} failed`);
@@ -234,6 +258,10 @@ export async function runConnectionWiring(
     if (ran) console.log(`[wire] ${options.remove ? 'Unwired' : 'Wired'} ${fromAppId} → ${toAppId}`);
     return { ran };
   } catch (err) {
+    if (err instanceof SetupAbortedError) {
+      console.log(`[wire] Stopped ${action === 'wire' ? 'wiring' : 'unwiring'} ${fromAppId} → ${toAppId}: cancelled`);
+      return { ran: false, error: `Could not ${action} ${fromAppId} → ${toAppId}`, reason: 'cancelled', aborted: true };
+    }
     const failure = failureOf(err, terms);
     console.error(`[wire] Failed to ${action} ${fromAppId} → ${toAppId}: ${failure.step ? `${failure.step}: ` : ''}${failure.reason}`);
     return { ran: false, error: `Could not ${action} ${fromAppId} → ${toAppId}`, ...failure };

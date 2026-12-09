@@ -3,10 +3,14 @@ import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { SpineAPIError } from '@/lib/spine/client';
 import { normalizeWindow, validTimeZone, writeAutoUpdateSettings, type AutoUpdateChange } from '@/lib/updates/auto-settings';
 import { describeUpdates } from '@/lib/updates/updates-view';
+import { startTimezoneMoveAfterSave } from '@/lib/market/timezone-move';
 
 export const dynamic = 'force-dynamic';
 
-/** Settings → Updates: the switches, the nightly window, the box's time zone and what was updated. Admins only. */
+/**
+ * Settings → Updates: the switches, the nightly window, the box's time zone and what was updated. Admins only. A new
+ * zone reaches the apps at once (`timezone-move.ts`).
+ */
 export async function GET() {
   if (!(await getSession())?.isAdmin) return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
   try {
@@ -42,7 +46,10 @@ export async function PATCH(request: NextRequest) {
     change.timezone = body.timezone;
   }
   try {
-    return NextResponse.json(await describeUpdates(await writeAutoUpdateSettings(change)));
+    const settings = await writeAutoUpdateSettings(change);
+    // Apps take the new zone now, one at a time, each restarted once (in the background: this answers at once).
+    if (change.timezone !== undefined) startTimezoneMoveAfterSave(settings.timezone);
+    return NextResponse.json(await describeUpdates(settings));
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : 'Update settings could not be saved' }, { status: error instanceof SpineAPIError ? error.statusCode : 503 });
   }
