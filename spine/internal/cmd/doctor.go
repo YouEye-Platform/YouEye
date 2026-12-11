@@ -5,14 +5,19 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/youeye-platform/YouEye/spine/internal/container"
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 	"github.com/youeye-platform/YouEye/spine/internal/incus"
 	"gopkg.in/yaml.v3"
 )
@@ -48,6 +53,28 @@ var doctorReadFile = os.ReadFile
 var doctorRunCommand = commandOutput
 var doctorRunCommandWithInput = commandOutputWithInput
 var doctorDNSDialContext = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+
+// doctorPointerReadiness is YouEye AI's /readyz body from its system address (a test replaces it).
+var doctorPointerReadiness = func() (string, error) {
+	ip, err := doctorSystemIP("youeye-pointer")
+	if err != nil || ip == "" {
+		return "", fmt.Errorf("YouEye AI's address is unknown: %v", err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	response, err := client.Get("http://" + net.JoinHostPort(ip, "4001") + "/readyz")
+	if err != nil {
+		return "", err
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(response.Body, 64<<10))
+	if err != nil {
+		return "", err
+	}
+	if response.StatusCode != http.StatusOK {
+		return string(body), fmt.Errorf("HTTP %d", response.StatusCode)
+	}
+	return string(body), nil
+}
 
 var doctorCmd = &cobra.Command{
 	Use:   "doctor [section]",
@@ -186,13 +213,11 @@ func doctorPlatformChecks() []doctorCheck {
 		checkContainer("platform", "postgres container", "youeye-postgres"),
 		checkContainer("platform", "caddy container", "youeye-caddy"),
 		checkContainer("platform", "pihole container", "youeye-pihole"),
-		checkContainerSystemd("platform", "youeye-control service", "youeye-control", "youeye-control.service"),
-		checkContainerSystemd("platform", "youeye-id service", "youeye-control", "youeye-id.service"),
-		checkContainerSystemd("platform", "YouEye UI service", "youeye-ui", "youeye-ui.service"),
+		checkContainer("platform", "YouEye ID container", "youeye-id"),
 		checkHostIPFiles(),
 		checkCaddyAdminInContainer("youeye-caddy"),
 		checkPostgresCredentialed(),
-		checkBridgeToken("/var/lib/youeye/control/.bridge_token", "youeye-control", "youeye-ui"),
+		checkBridgeToken(container.BridgeTokenPath, filepath.Join(corepart.ControlEtc(), "ui-bridge-token"), filepath.Join(corepart.UIEtc(), "ui-bridge-token")),
 	}
 	if controlClient != nil && controlClient.Available() {
 		checks = append(checks, doctorCheck{Section: "platform", Name: "control panel API", Status: doctorOK, Summary: "Control Panel API is reachable"})
@@ -226,22 +251,36 @@ func doctorAppChecks() []doctorCheck {
 	return []doctorCheck{{Section: "apps", Name: "app facts", Status: doctorWarn, Summary: "Control Panel app facts unavailable; degraded to Incus app scan", Detail: out}}
 }
 
+// doctorIdentityIssue is the Control Panel's issue while YouEye ID does not answer (control-panel lib/health/monitor.ts).
+const doctorIdentityIssue = "service.id.down"
+
 // doctorCriticalIssueChecks lists open critical health issues with the command that resolves each: a stuck app
-// update (youeye app recover) or a failed install the background cleanup can't remove (youeye app remove --force).
+// update (youeye app recover) or a failed install the background cleanup can't remove (youeye app remove --force);
+// and YouEye ID not answering, with where its log is.
 func doctorCriticalIssueChecks() []doctorCheck {
 	data, err := controlClient.Get("/api/health/issues")
 	if err != nil {
 		return []doctorCheck{{Section: "apps", Name: "health issues", Status: doctorUnknown, Summary: "health issues unavailable", Detail: err.Error()}}
 	}
+	return doctorIssueChecks(data)
+}
+
+func doctorIssueChecks(data map[string]interface{}) []doctorCheck {
 	items, _ := data["issues"].([]interface{})
 	var checks []doctorCheck
 	for _, raw := range items {
 		issue, _ := raw.(map[string]interface{})
-		if str(issue, "state") != "open" || str(issue, "severity") != "critical" {
+		id, title := str(issue, "id"), str(issue, "title")
+		// YouEye ID not answering is an error, not critical (it must not refuse the update that fixes it), and listed.
+		if str(issue, "state") != "open" || (str(issue, "severity") != "critical" && id != doctorIdentityIssue) {
 			continue
 		}
-		id, title := str(issue, "id"), str(issue, "title")
 		detail := str(issue, "body")
+		if id == doctorIdentityIssue {
+			detail = "its log: youeye logs id"
+			checks = append(checks, doctorCheck{Section: "apps", Name: "YouEye ID", Status: doctorWarn, Summary: title, Detail: detail})
+			continue
+		}
 		if app := doctorIssueApp(id, "app.", ".update-recovery"); app != "" {
 			detail = "run: youeye app recover " + app
 		} else if app := doctorIssueApp(id, "market.install.rollback.", ""); app != "" {
@@ -267,7 +306,8 @@ func doctorReportedAppCheck(app map[string]interface{}) doctorCheck {
 	runtime := firstOf(app, "status")
 	check := doctorCheck{Section: "apps", Name: id, Status: doctorUnknown, Summary: "application readiness is not reported"}
 	if id == "pointer" && runtime == "running" {
-		out, err := doctorRunCommand("incus", "exec", "youeye-pointer", "--", "curl", "--silent", "--show-error", "--fail", "--max-time", "5", "http://127.0.0.1:4001/readyz")
+		// Asked over the system bridge: Pointer's image has no curl to ask it from inside.
+		out, err := doctorPointerReadiness()
 		var readiness struct {
 			Status string `json:"status"`
 		}
@@ -335,7 +375,7 @@ func doctorNetworkChecks() []doctorCheck {
 		checks = append(checks, doctorHostDNSCheck(domain, liveIP))
 	}
 
-	piholeOut, piholeErr := doctorRunCommand("incus", "list", "youeye-pihole", "--format", "csv", "-c", "4")
+	piholeOut, piholeErr := doctorRunCommand("incus", "list", "^youeye-pihole$", "--format", "csv", "-c", "4")
 	piholeIP := firstIPv4InText(piholeOut)
 	if piholeErr != nil || piholeIP == "" {
 		return append(checks, doctorCheck{Section: "network", Name: "Pi-hole address", Status: doctorFail, Summary: "could not discover the Pi-hole IPv4 address", Detail: strings.TrimSpace(piholeOut)})
@@ -506,16 +546,8 @@ func checkSystemd(section, name, unit string) doctorCheck {
 	return doctorCheck{Section: section, Name: name, Status: doctorOK, Summary: unit + " is active"}
 }
 
-func checkContainerSystemd(section, name, container, unit string) doctorCheck {
-	out, err := doctorRunCommand("incus", "exec", container, "--", "systemctl", "is-active", unit)
-	if err != nil {
-		return doctorCheck{Section: section, Name: name, Status: doctorWarn, Summary: unit + " is not active in " + container, Detail: strings.TrimSpace(out)}
-	}
-	return doctorCheck{Section: section, Name: name, Status: doctorOK, Summary: unit + " is active in " + container}
-}
-
 func checkContainer(section, name, container string) doctorCheck {
-	out, err := doctorRunCommand("incus", "list", container, "--format", "csv", "-c", "s")
+	out, err := doctorRunCommand("incus", "list", "^"+container+"$", "--format", "csv", "-c", "s")
 	if err != nil {
 		return doctorCheck{Section: section, Name: name, Status: doctorUnknown, Summary: "could not inspect " + container, Detail: err.Error()}
 	}
@@ -577,23 +609,25 @@ func checkPostgresCredentialed() doctorCheck {
 	return doctorCheck{Section: "platform", Name: "Postgres credentialed probe", Status: doctorOK, Summary: "credentialed Postgres query succeeded"}
 }
 
-func checkBridgeToken(hostPath string, containers ...string) doctorCheck {
+// checkBridgeToken compares the dashboard bridge token kept on Data with the copies in the Control Panel's and the
+// dashboard's folders (mounted read-only as /etc/youeye/ui-bridge-token).
+func checkBridgeToken(hostPath string, copies ...string) doctorCheck {
 	hostData, err := doctorReadFile(hostPath)
 	if err != nil || strings.TrimSpace(string(hostData)) == "" {
 		return doctorCheck{Section: "platform", Name: "bridge token", Status: doctorFail, Summary: "UI bridge token persistence missing on host", Detail: hostPath}
 	}
-	for _, container := range containers {
-		out, err := doctorRunCommand("incus", "exec", container, "--", "cat", "/etc/youeye/ui-bridge-token")
-		if err != nil || strings.TrimSpace(out) == "" {
-			return doctorCheck{Section: "platform", Name: "bridge token", Status: doctorFail, Summary: "UI bridge token missing in " + container, Detail: "/etc/youeye/ui-bridge-token"}
+	hostToken := strings.TrimSpace(string(hostData))
+	for _, path := range copies {
+		raw, err := doctorReadFile(path)
+		copyToken := strings.TrimSpace(string(raw))
+		if err != nil || copyToken == "" {
+			return doctorCheck{Section: "platform", Name: "bridge token", Status: doctorFail, Summary: "UI bridge token missing in " + path}
 		}
-		containerToken := strings.TrimSpace(out)
-		hostToken := strings.TrimSpace(string(hostData))
-		if len(containerToken) != len(hostToken) || subtle.ConstantTimeCompare([]byte(containerToken), []byte(hostToken)) != 1 {
-			return doctorCheck{Section: "platform", Name: "bridge token", Status: doctorFail, Summary: "UI bridge token in " + container + " does not match the persisted host token"}
+		if len(copyToken) != len(hostToken) || subtle.ConstantTimeCompare([]byte(copyToken), []byte(hostToken)) != 1 {
+			return doctorCheck{Section: "platform", Name: "bridge token", Status: doctorFail, Summary: "UI bridge token in " + path + " does not match the persisted host token"}
 		}
 	}
-	return doctorCheck{Section: "platform", Name: "bridge token", Status: doctorOK, Summary: "UI bridge token matches across the host and platform containers"}
+	return doctorCheck{Section: "platform", Name: "bridge token", Status: doctorOK, Summary: "UI bridge token matches across the host and the core containers' folders"}
 }
 
 func checkCommand(section, name, bin string, args []string, okSummary, failSummary string) doctorCheck {

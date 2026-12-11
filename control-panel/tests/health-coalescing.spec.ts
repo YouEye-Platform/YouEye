@@ -8,13 +8,21 @@ test('health route bundles share cold/warm observations and recover after expiry
   let now = 1_000_000;
   let reads = 0;
   let unavailable = false;
+  let identityAsks = 0;
+  const pointerAsks: string[] = [];
   const shared = {};
   const source = ts.transpileModule(readFileSync('src/lib/health/service.ts', 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   const load = () => {
     const exports: any = {};
-    runInNewContext(source, { exports, globalThis: shared, Buffer, setTimeout,
+    runInNewContext(source, { exports, globalThis: shared, Buffer, setTimeout, AbortSignal,
+      // YouEye AI is asked over its management port; its image has no shell to run curl in.
+      async fetch(url: string) {
+        pointerAsks.push(url);
+        if (unavailable) throw new Error('connection refused');
+        return new Response('{"status":"ready","build":{"version":"1.2.3"}}', { status: 200 });
+      },
       Date: class extends Date { static now() { return now; } },
       require(id: string) {
         if (id === '@/lib/incus/server') return {
@@ -26,7 +34,8 @@ test('health route bundles share cold/warm observations and recover after expiry
           async incusDownloadFile(_container: string, path: string) {
             return Buffer.from(path === '/proc/uptime' ? '600 0' : 'CORE_VERSION=v6.0');
           },
-          async execShell(_container: string, command: string) {
+          async execShell(container: string, command: string) {
+            if (container === 'youeye-pointer' || command.includes('readyz')) throw new Error(`no shell in ${container}`);
             return { exitCode: 0, stdout: command.includes('pihole') ? 'FTL is listening'
               : command.includes('readyz') ? '{"status":"ready"}' : '200' };
           },
@@ -37,7 +46,9 @@ test('health route bundles share cold/warm observations and recover after expiry
         if (id === '@/lib/postgres/platform') return { async platformCommand() { return '17'; } };
         if (id === '@/lib/caddy/client') return { async caddyAdminAddress() { return '10.0.0.13:2019'; } };
         if (id === '@/lib/releases/installed-release') return { selectedRelease: () => null };
+        if (id === '@/lib/pointer/client') return { POINTER_MANAGEMENT_BASE: 'http://youeye-pointer.youeye:4001' };
         if (id === '@/lib/pointer/release-metadata') return { async installedPointerVersion() { return null; } };
+        if (id === '@/lib/identity/ping') return { async identityAnswersWithin() { identityAsks++; return !unavailable; } };
         throw new Error(id);
       },
     });
@@ -54,8 +65,15 @@ test('health route bundles share cold/warm observations and recover after expiry
   const failed = await route.getAllServicesHealth();
   assert.equal(reads, 8);
   assert.equal(failed.find((service: any) => service.slug === 'postgres').status, 'unknown');
+  assert.equal(failed.find((service: { slug: string; status: string }) => service.slug === 'id')?.status, 'error', 'YouEye ID not answering');
+  assert.equal(identityAsks, 2, 'YouEye ID is asked once per collection');
   now += 15_001; unavailable = false;
   const recovered = await monitor.getAllServicesHealth();
   assert.equal(reads, 12);
   assert.equal(recovered.find((service: any) => service.slug === 'postgres').status, 'running');
+  assert.equal(recovered.find((service: { slug: string; status: string }) => service.slug === 'id')?.status, 'running');
+  const pointer = recovered.find((service: { slug: string }) => service.slug === 'pointer');
+  assert.equal(pointer?.status, 'running', 'YouEye AI ready over HTTP');
+  assert.equal(pointer?.version, '1.2.3');
+  assert.ok(pointerAsks.length > 0 && pointerAsks.every(url => url === 'http://youeye-pointer.youeye:4001/readyz'));
 });

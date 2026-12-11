@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/youeye-platform/YouEye/releasecache"
+	"github.com/youeye-platform/YouEye/spine/internal/ociimage"
 )
 
 // Opt-in transport acceptance against the public head of a channel.
@@ -34,10 +35,14 @@ func TestCorePublicTransportIntegration(t *testing.T) {
 		if member.Role != "cp" && member.Role != "ui" {
 			continue
 		}
-		index, err := cache.IndexMember(member)
+		path, err := cache.Path(member.Artifact)
 		if err != nil {
 			t.Fatal(member.Role, err)
 		}
-		t.Logf("verified public %s %s; payload %s; indexed files: %d", release.Tag, member.Role, member.Artifact.SHA256, len(index.Entries))
+		digest, err := ociimage.ManifestDigest(path)
+		if err != nil {
+			t.Fatal(member.Role, "not an OCI image:", err)
+		}
+		t.Logf("verified public %s %s; payload %s; image %s", release.Tag, member.Role, member.Artifact.SHA256, digest)
 	}
 }

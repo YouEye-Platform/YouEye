@@ -10,6 +10,11 @@
  *    is tried again.
  * A zone set for the first time (setup, the first start's zone from the first admin's profile) is not a change: its
  * apps move in the window.
+ *
+ * Pi-hole (`TZ` of its container, pihole-timezone.ts) is one more item after the apps, in the update window only, also
+ * after a zone change: its restart drops the home network's DNS for some seconds, and nothing in it needs the zone
+ * sooner. Same rules as an app: after the night's other work, never started during a backup or restore, once a night
+ * at most (a night is the window's start, which a zone change of another offset moves: a new night).
  */
 
 import type { PropagationResult } from './propagation';
@@ -35,8 +40,15 @@ export interface TimezoneMoveDeps {
   holds(app: InstallMetadata, platform: VariableContext['platform']): Promise<boolean>;
   /** `propagateTimezoneToApps`: the given apps, or every app. */
   move(apps?: InstallMetadata[]): Promise<PropagationResult>;
+  /** Pi-hole holds the zone, with no restart owed (no Pi-hole: true). */
+  piholeHolds(zone: string): Promise<boolean>;
+  /** `movePiholeToTimezone`: the zone written and Pi-hole restarted ('stopped': it reads it at its next start). */
+  movePihole(zone: string): Promise<'restarted' | 'stopped' | 'held'>;
   log(message: string): void;
 }
+
+/** Pi-hole's entry in a night's `tried`: no app is called so (app ids are lowercase). */
+const PIHOLE = 'Pi-hole';
 
 interface MoveState {
   /** The zone last seen set (null before the first look, or while none is set). */
@@ -46,7 +58,7 @@ interface MoveState {
   again: string | null;
   night: string;
   tried: Set<string>;
-  /** The night whose apps all held the zone at a look: not looked at again that night. */
+  /** The night whose apps and Pi-hole all held the zone at a look: not looked at again that night (until a change). */
   settled: string;
 }
 
@@ -76,6 +88,8 @@ function report(deps: Pick<TimezoneMoveDeps, 'log'>, zone: string, result: Propa
 export async function moveAppsToTimezoneNow(deps: Pick<TimezoneMoveDeps, 'move' | 'platform' | 'log'>, why: string, zone?: string): Promise<void> {
   const s = state();
   if (zone) s.lastZone = zone;
+  // A settled night looks again: Pi-hole moves in this window if it still holds another zone and was not tried yet.
+  s.settled = '';
   if (s.busy) {
     s.again = why;
     return;
@@ -97,7 +111,7 @@ export async function moveAppsToTimezoneNow(deps: Pick<TimezoneMoveDeps, 'move' 
   }
 }
 
-/** One pass: a zone changed elsewhere moves every app at once; in the window, at most one app is moved. */
+/** One pass: a zone changed elsewhere moves every app at once; in the window, at most one app (or Pi-hole) is moved. */
 export async function timezoneMoveTick(deps: TimezoneMoveDeps): Promise<string> {
   const s = state();
   const settings = await deps.settings();
@@ -150,10 +164,37 @@ export async function timezoneMoveTick(deps: TimezoneMoveDeps): Promise<string> 
     if (s.again !== null) await moveAppsToTimezoneNow(deps, s.again);
     return `moved:${app.appId}`;
   }
-  // Every app holds the zone (or was tried tonight): the rest of the night has nothing to look at. A zone changed
-  // since moves every app at once (above), so the night stays settled.
+  if (await movePiholeInWindow(deps, s, platform.timezone)) return 'moved:pihole';
+  // Every app and Pi-hole hold the zone (or were tried tonight): the rest of the night has nothing to look at. A zone
+  // changed since moves every app at once (above) and looks again (Pi-hole, if not tried tonight).
   s.settled = night;
   return 'nothing';
+}
+
+/** Pi-hole, after the apps: true when it was moved (or tried) at this tick. */
+async function movePiholeInWindow(deps: TimezoneMoveDeps, s: MoveState, zone: string): Promise<boolean> {
+  if (s.tried.has(PIHOLE)) return false;
+  try {
+    if (await deps.piholeHolds(zone)) return false;
+  } catch (error) {
+    s.tried.add(PIHOLE);
+    deps.log(`[timezone] Pi-hole: its container could not be read: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+  s.tried.add(PIHOLE);
+  s.busy = true;
+  try {
+    const moved = await deps.movePihole(zone);
+    deps.log(moved === 'restarted' ? `[timezone] Pi-hole now on ${zone}`
+      : moved === 'stopped' ? `[timezone] Pi-hole now on ${zone} from its next start (it is stopped)`
+        : `[timezone] Pi-hole already on ${zone}`);
+  } catch (error) {
+    deps.log(`[timezone] Pi-hole: not moved to ${zone} tonight (tried again in the next update window): ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    s.busy = false;
+  }
+  if (s.again !== null) await moveAppsToTimezoneNow(deps, s.again);
+  return true;
 }
 
 /**
@@ -178,6 +219,8 @@ export function serverTimezoneMoveDeps(nightWorkDone: TimezoneMoveDeps['nightWor
     listApps: async () => (await import('./metadata')).listInstalledApps(),
     holds: async (app, platform) => (await import('./propagation')).appHoldsTimezone(app, platform),
     move: async (apps) => (await import('./propagation')).propagateTimezoneToApps(apps),
+    piholeHolds: async (zone) => (await import('@/lib/infrastructure/pihole-timezone')).piholeHoldsTimezone(zone),
+    movePihole: async (zone) => (await import('@/lib/infrastructure/pihole-timezone')).movePiholeToTimezone(zone),
     log: (message) => console.log(message),
   };
 }

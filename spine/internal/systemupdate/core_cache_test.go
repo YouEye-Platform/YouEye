@@ -85,18 +85,6 @@ func TestCoreCacheRequiresCapacityAndCompleteDigestBoundBytes(t *testing.T) {
 	if _, digest, err := c.StageUpdate(context.Background(), selection, promotedFrom); err != nil || digest != checksum(raw) || requests != 0 {
 		t.Fatal("a same-build promotion downloaded members", digest, err, requests)
 	}
-	// Its service trees are read from the index of the installed files, not
-	// looked for in the (empty) cache.
-	manager := CoreManager{Root: filepath.Join(root, "core")}
-	cp, _ := r.Member("cp")
-	installed := CorePayloadIndex{Schema: "youeye.core-payload.v1", ArtifactSHA256: cp.Artifact.SHA256, Entries: []CorePayloadEntry{{Path: "server.js", Kind: "file", Mode: 0644, SHA256: checksum([]byte("x")), Size: 1}}}
-	if err := manager.SavePayloadIndex(installed); err != nil {
-		t.Fatal(err)
-	}
-	promotion := CoreJournal{Target: r, Previous: CoreReceipt{Release: promotedFrom}}
-	if index, err := c.IndexSelected(manager, promotion, "cp"); err != nil || index.ArtifactSHA256 != cp.Artifact.SHA256 || len(index.Entries) != 1 || requests != 0 {
-		t.Fatal("a promoted member was not read from its installed index", index, err, requests)
-	}
 	// A member whose bytes differ is still fetched (and here refused: no capacity).
 	changedMember := promotedFrom
 	changedMember.Members = append([]releasecache.CoreMember{}, promotedFrom.Members...)
@@ -107,10 +95,6 @@ func TestCoreCacheRequiresCapacityAndCompleteDigestBoundBytes(t *testing.T) {
 	}
 	if _, _, err := c.StageUpdate(context.Background(), selection, changedMember); err == nil || requests != 0 {
 		t.Fatal("a changed member was not staged", err, requests)
-	}
-	changedJournal := CoreJournal{Target: r, Previous: CoreReceipt{Release: changedMember}}
-	if _, err := c.IndexSelected(manager, changedJournal, "ui"); err == nil {
-		t.Fatal("a changed member was read without its cached artifact")
 	}
 	c.AvailableBytes = func(string) (uint64, error) { return 1 << 30, nil }
 	fresh := c

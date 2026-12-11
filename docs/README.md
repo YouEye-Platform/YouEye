@@ -7,6 +7,9 @@ third-party container apps, YouEye Names (real HTTPS names for boxes on a LAN) a
 These pages describe what the code does now. Every claim was checked against the code (2026-11-14). If a page
 and the code disagree, the code wins: fix the page in the same change. Older wiki pages are history.
 
+**What YouEye does, and doesn't do yet:** [Facts](facts.md), one line per fact with its limits and status. Public
+wording about YouEye must match it; a change that adds or limits a fact updates it in the same branch.
+
 ## Component map
 
 | Component | Where it runs | Source | Page |
@@ -14,7 +17,7 @@ and the code disagree, the code wins: fix the page in the same change. Older wik
 | System image, boot, State and Data | the box (A/B slots, State partition, ZFS `default`) | `appliance/` | [Architecture](architecture.md) |
 | Installer | ISO and Proxmox mode | `installer/` | [Install](install.md) |
 | Spine (`youeye` CLI and API) | host | `spine/` | [Spine](spine.md) |
-| Control Panel and YouEye ID | Incus container `youeye-control` | `control-panel/` | [Control Panel](control-panel.md), [YouEye ID](youeye-id.md) |
+| Control Panel and YouEye ID | Incus containers `youeye-control` and `youeye-id` | `control-panel/` | [Control Panel](control-panel.md), [YouEye ID](youeye-id.md) |
 | Dashboard UI | Incus container `youeye-ui` | `ui/` | [Control Panel](control-panel.md) (dashboard section) |
 | Market apps | one network and container set per app | `YE-AppMarket` repo (published at `market.youeye.me`), `control-panel/src/lib/market/` | [Market](market.md), [Market format](market-format.md) |
 | Native apps | Incus system containers | `YE-App-*` repos, `YouEye-Canvas` | [Native apps](native-apps.md) |

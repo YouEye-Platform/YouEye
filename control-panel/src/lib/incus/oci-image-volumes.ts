@@ -110,6 +110,33 @@ export function volumesFromImageMetadata(metadata: Buffer): string[] {
     .filter(path => !/^\/(dev|proc|sys)(\/|$)/.test(path));
 }
 
+/** Stop signals an image may name that end a program cleanly. Anything else (a number we don't know) is TERM. */
+const STOP_SIGNALS: Record<string, string> = {
+  TERM: 'TERM', INT: 'INT', QUIT: 'QUIT', HUP: 'HUP', USR1: 'USR1', USR2: 'USR2', WINCH: 'WINCH', PWR: 'PWR',
+  '15': 'TERM', '2': 'INT', '3': 'QUIT', '1': 'HUP', '10': 'USR1', '12': 'USR2', '28': 'WINCH', '30': 'PWR',
+};
+
+/** An image's `STOPSIGNAL` as `kill -s` takes it (`SIGINT` → `INT`); TERM when it names none or one we don't know. */
+export function normalStopSignal(value: unknown): string {
+  if (typeof value !== 'string') return 'TERM';
+  return STOP_SIGNALS[value.trim().toUpperCase().replace(/^SIG/, '')] ?? 'TERM';
+}
+
+/**
+ * How an OCI image already on the box stops, from the `config.json` umoci wrote into its Incus metadata: its
+ * `STOPSIGNAL` (the `org.opencontainers.image.stopSignal` annotation; TERM without one, as Docker) and its entry point.
+ */
+export function stopFactsFromImageMetadata(metadata: Buffer): { stopSignal: string; entrypoint: string | null } {
+  const file = tarFile(metadata, 'config.json');
+  if (!file) return { stopSignal: 'TERM', entrypoint: null };
+  const config = JSON.parse(file.toString('utf8')) as { annotations?: Record<string, unknown>; process?: { args?: unknown[] } };
+  const first = config.process?.args?.[0];
+  return {
+    stopSignal: normalStopSignal(config.annotations?.['org.opencontainers.image.stopSignal']),
+    entrypoint: typeof first === 'string' ? first : null,
+  };
+}
+
 /** The `VOLUME`s of the local image `fingerprint` (an app backup's runtime image, imported again on restore). */
 export async function localImageVolumes(fingerprint: string,
   readMetadata?: (fingerprint: string) => Promise<Buffer>): Promise<string[]> {
@@ -188,11 +215,12 @@ async function serverDeps(): Promise<ImageVolumeDeps> {
 
 /**
  * After a rebuild on `image` (the container stopped): its image-volume devices made again for the new image, written
- * only when they change. Returns the devices it set.
+ * only when they change. Returns the devices it set. `deps.read` reads the image's `VOLUME`s another way than from
+ * its registry (`localImageVolumes`, with the fingerprint as `image`, for an image loaded from a file).
  */
 export async function applyImageVolumeDevices(name: string, image: string,
-  deps?: ImageVolumeDeps): Promise<Record<string, Device>> {
-  const call = deps ?? await serverDeps();
+  deps?: Partial<ImageVolumeDeps>): Promise<Record<string, Device>> {
+  const call: ImageVolumeDeps = deps?.get && deps.put ? deps as ImageVolumeDeps : { ...await serverDeps(), ...deps };
   const instance = await call.get(name);
   const wanted = await imageVolumeDevicesFor(image, diskMountPaths(instance.expanded_devices ?? instance.devices), call.read);
   const devices = withImageVolumeDevices(instance.devices, wanted);

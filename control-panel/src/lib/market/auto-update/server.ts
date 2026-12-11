@@ -33,6 +33,12 @@ async function candidate(app: InstalledApp): Promise<CandidateInfo | null> {
     const { fetchDirectMarketAppUpdate } = await import('../direct-apps');
     return candidateOf((await fetchDirectMarketAppUpdate(sourceId)).manifest);
   }
+  if (sourceId?.startsWith('file:')) {
+    const { getFileMarketApp } = await import('../file-apps');
+    const entry = await getFileMarketApp(sourceId, app.appId);
+    if (!entry) throw new Error(`No file of ${app.appId} has been added`);
+    return candidateOf(entry.manifest);
+  }
   const { resolveCatalogApp } = await import('../catalog');
   return candidateOf((await resolveCatalogApp(app.appId, sourceId)).manifest);
 }
@@ -255,7 +261,7 @@ const manualUpdates = new Map<string, { version: string; manual: CandidateInfo['
  */
 async function manualUpdateOf(app: InstalledApp): Promise<{ before: string; reason: string } | null> {
   const version = offeredVersion(app);
-  if (!version || app.sourceId?.startsWith('direct:')) return null;
+  if (!version || app.sourceId?.startsWith('direct:') || app.sourceId?.startsWith('file:')) return null;
   let known = manualUpdates.get(app.appId);
   if (!known || known.version !== version) {
     try {

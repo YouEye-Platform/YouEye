@@ -46,6 +46,9 @@ export async function resolveAppIcon(
     if (LUCIDE_NAME.test(custom)) return custom;
     if (custom.length <= MAX_ICON_BYTES * 2 && DATA_URI.test(custom)) return custom;
   }
+  // An app from a file carries its picture: the file's, inlined when the file was added.
+  const carried = input.iconUrl?.trim();
+  if (input.sourceId?.startsWith('file:') && carried && carried.length <= MAX_ICON_BYTES * 2 && DATA_URI.test(carried)) return carried;
   const picture = marketIconPicture(input);
   if (picture) {
     try {

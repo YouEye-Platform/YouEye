@@ -276,6 +276,43 @@ func (c *Client) post(client *http.Client, path string, payload interface{}) (ma
 	return result, nil
 }
 
+// PostFile sends size bytes of body as the raw request body (application/octet-stream, Content-Length set) and reads
+// a JSON answer, bounded by LongRequestTimeout: an app file of up to a GiB and the Control Panel's check of it.
+func (c *Client) PostFile(path string, body io.Reader, size int64) (map[string]interface{}, error) {
+	req, err := http.NewRequest("POST", c.baseURL+path, body)
+	if err != nil {
+		return nil, err
+	}
+	req.ContentLength = size
+	req.Header.Set("X-CLI-Token", c.token)
+	req.Header.Set("X-CSRF-Token", "cli")
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := c.longClient.Do(req)
+	if err != nil {
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return nil, &TimeoutError{Limit: c.longClient.Timeout, Err: err}
+		}
+		return nil, unreachable(err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == 401 {
+		return nil, fmt.Errorf("unauthorized -- CLI token missing or invalid")
+	}
+	if resp.StatusCode != 200 && resp.StatusCode != 201 {
+		return nil, &HTTPError{StatusCode: resp.StatusCode, Body: data}
+	}
+	var result map[string]interface{}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return nil, fmt.Errorf("the Control Panel answered with something other than JSON: %s", strings.TrimSpace(string(data)))
+	}
+	return result, nil
+}
+
 // Put sends a PUT to the Control Panel API.
 func (c *Client) Put(path string, payload interface{}) (map[string]interface{}, error) {
 	return c.send("PUT", path, payload)

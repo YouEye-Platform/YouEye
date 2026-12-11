@@ -35,6 +35,7 @@ import { appRouteId } from './app-route-id';
 import { withCaddyMutation } from './serial';
 import { applyTlsPermission, tlsPermissionOutdated } from './tls-permission';
 import { isUsableIPv4 } from '@/lib/incus/ipv4';
+import { CONTROL_CONTAINER, IDENTITY_CONTAINER, IDENTITY_PORT, identityContainer, type IdentityContainer } from '@/lib/identity/location';
 import { containerExists } from '@/lib/infrastructure/oci-deployer';
 import {
   applyClientAddressListenerWrappers,
@@ -350,22 +351,52 @@ export async function resolveCaddyUpstreamDial(upstream: string, port: number): 
 }
 
 /**
- * The dials that reach the Control Panel's container: the Control Panel (:3000) and YouEye ID (:3001), by its IPv4
- * address (`controlIP`, when known) and by every name older configs used for it.
+ * The dials that reach the Control Panel's container (:3000, and :3001 where older configs had YouEye ID beside it),
+ * by its IPv4 address (`controlIP`, when known) and by every name older configs used for it; and YouEye ID in its own
+ * container (:3001, by `identityIP` when known and by its names).
  */
-export function controlPanelDials(controlIP: string | null): Set<string> {
+export function controlPanelDials(controlIP: string | null, identityIP: string | null = null): Set<string> {
   const hosts = ['youeye-control', `youeye-control.${CONTAINER_DOMAIN}`, 'youeye-control.incus'];
   if (controlIP) hosts.push(controlIP);
-  return new Set(hosts.flatMap((host) => [`${host}:3000`, `${host}:3001`]));
+  const identityHosts = [IDENTITY_CONTAINER, `${IDENTITY_CONTAINER}.${CONTAINER_DOMAIN}`, `${IDENTITY_CONTAINER}.incus`];
+  if (identityIP) identityHosts.push(identityIP);
+  return new Set([
+    ...hosts.flatMap((host) => [`${host}:3000`, `${host}:${IDENTITY_PORT}`]),
+    ...identityHosts.map((host) => `${host}:${IDENTITY_PORT}`),
+  ]);
 }
 
 /**
- * `controlPanelDials` with the Control Panel's static address (its incusbr0 subnet is read once and cached, the same
- * read the admin address needs). When Incus cannot be read, the names only: a route that dials the address then keeps
- * what it has until the next write or start.
+ * `controlPanelDials` with the Control Panel's and YouEye ID's static addresses (their incusbr0 subnet is read once
+ * and cached, the same read the admin address needs). When Incus cannot be read, the names only: a route that dials
+ * the address then keeps what it has until the next write or start.
  */
 export async function currentControlPanelDials(): Promise<Set<string>> {
-  return controlPanelDials(await getSystemStaticIP('youeye-control').catch(() => null));
+  const [control, identity] = await Promise.all([
+    getSystemStaticIP(CONTROL_CONTAINER).catch(() => null),
+    getSystemStaticIP(IDENTITY_CONTAINER).catch(() => null),
+  ]);
+  return controlPanelDials(control, identity);
+}
+
+/**
+ * Every dial of YouEye ID that is not where it runs (`where`), mapped to where it runs: the names of both containers
+ * it can run in and the other container's address. A route written before a move (or before a rollback) then follows.
+ */
+export async function identityDialReplacements(
+  resolve: (name: string, port: number) => Promise<string>,
+  where: IdentityContainer,
+): Promise<{ dial: string; replacements: Map<string, string> }> {
+  const dial = await resolve(where, IDENTITY_PORT);
+  const replacements = new Map<string, string>();
+  for (const name of [CONTROL_CONTAINER, IDENTITY_CONTAINER]) {
+    for (const suffix of ['', `.${CONTAINER_DOMAIN}`, '.incus']) {
+      replacements.set(`${name}${suffix}:${IDENTITY_PORT}`, dial);
+    }
+  }
+  const other = await resolve(where === IDENTITY_CONTAINER ? CONTROL_CONTAINER : IDENTITY_CONTAINER, IDENTITY_PORT).catch(() => null);
+  if (other && other !== dial) replacements.set(other, dial);
+  return { dial, replacements };
 }
 
 function rewriteDial(value: unknown, replacements: Map<string, string>): number {
@@ -399,7 +430,6 @@ export async function migrateSystemUpstreamsToIPv4(): Promise<number> {
   const config = await getConfig();
   const systemUpstreams: Array<[string, number]> = [
     ['youeye-control', 3000],
-    ['youeye-control', 3001],
     ['youeye-ui', 3000],
     ['youeye-pihole', 80],
     ['youeye-pointer', 4002],
@@ -410,6 +440,9 @@ export async function migrateSystemUpstreamsToIPv4(): Promise<number> {
     const dial = await resolveCaddyUpstreamDial(containerName, port);
     replacements.set(`${containerName}.${CONTAINER_DOMAIN}:${port}`, dial);
     replacements.set(`${containerName}.incus:${port}`, dial);
+  }
+  for (const [from, to] of (await identityDialReplacements(resolveCaddyUpstreamDial, await identityContainer())).replacements) {
+    replacements.set(from, to);
   }
 
   const changed = rewriteDial(config, replacements);
@@ -1879,6 +1912,8 @@ export interface ManagedRouteDependencies {
   verify: (domain: string, config: CaddyConfig, options: { pointer: boolean }) => Promise<void>;
   /** Whether the Pointer runtime is deployed; consulted only when `pointer` is not given. */
   pointerDeployed: () => Promise<boolean>;
+  /** The container YouEye ID runs in (its placement record). */
+  identity: () => Promise<IdentityContainer>;
 }
 
 export interface ManagedRouteOptions {
@@ -1909,6 +1944,7 @@ export async function reconcileManagedRoutes(
     resolve: resolveCaddyUpstreamDial, read: getConfig, write: setConfigExact,
     verify: (target, config, verifyOptions) => verifyManagedProxy(target, config, 443, verifyOptions),
     pointerDeployed: () => containerExists('youeye-pointer'),
+    identity: () => identityContainer(),
     ...overrides,
   };
   const operation = managedRouteTail.then(async () => {
@@ -1917,7 +1953,7 @@ export async function reconcileManagedRoutes(
     const replacements = new Map<string, string>();
     const dials = new Map<string, string>();
     const upstreams: Array<readonly [string, number]> = [
-      ['youeye-control', 3000], ['youeye-control', 3001],
+      ['youeye-control', 3000],
       ['youeye-ui', 3000], ['youeye-pihole', 80],
     ];
     if (pointer) upstreams.push(['youeye-pointer', 4002]);
@@ -1931,12 +1967,19 @@ export async function reconcileManagedRoutes(
         replacements.set(`${name}${suffix}:${port}`, dial);
       }
     }
+    // YouEye ID's dials follow where it runs, by name or by the other container's address.
+    const identity = await identityDialReplacements(dependencies.resolve, await dependencies.identity());
+    if (!isUsableIPv4(identity.dial.split(':')[0]) || identity.dial.split(':')[1] !== String(IDENTITY_PORT)) {
+      throw new Error('Managed route discovery returned an invalid IPv4 dial');
+    }
+    for (const [from, to] of identity.replacements) replacements.set(from, to);
     const before = await dependencies.read();
     const candidate = structuredClone(before);
     configureControlSettingsRoutes(candidate, domain, dials.get('youeye-control:3000')!);
     if (pointer) configurePointerInferenceRoutes(candidate, domain, dials.get('youeye-pointer:4002')!);
     rewriteDial(candidate, replacements);
-    applyControlPanelRetry(candidate, controlPanelDials(dials.get('youeye-control:3000')!.split(':')[0]));
+    applyControlPanelRetry(candidate, controlPanelDials(dials.get('youeye-control:3000')!.split(':')[0],
+      (await dependencies.resolve(IDENTITY_CONTAINER, IDENTITY_PORT).catch(() => null))?.split(':')[0] ?? null));
     // The routes it rebuilds keep their streams through a reload, as every other write gives them (`servers.ts`):
     // without it this path would take the delay off and the next write put it back, a reload at every start.
     applyProxyStreamCloseDelay(candidate);
@@ -1987,6 +2030,9 @@ export async function reconcileManagedRoutes(
  * Ensure the YouEye ID hostname routes to the identity runtime without removing
  * other routes that happen to point at the same container.
  */
+/** The route that answers 404 for YouEye ID's internal API on its hostname. */
+export const IDENTITY_INTERNAL_ROUTE_ID = 'youeye-id-internal-route';
+
 export async function ensureIdentityRoute(
   hostname: string,
   containerName: string = 'youeye-control',
@@ -2007,7 +2053,7 @@ export async function ensureIdentityRoute(
   ensureTLSSubject(config, hostname);
 
   const routes = (config.apps.http.servers[serverName].routes || [])
-    .filter(r => r['@id'] !== 'youeye-id-route');
+    .filter(r => r['@id'] !== 'youeye-id-route' && r['@id'] !== IDENTITY_INTERNAL_ROUTE_ID);
   const upstreamDial = await resolveCaddyUpstreamDial(containerName, port);
 
   const identityRoute: CaddyRoute = {
@@ -2018,8 +2064,15 @@ export async function ensureIdentityRoute(
       upstreams: [{ dial: upstreamDial }],
     }],
   };
+  // YouEye ID's internal API is the Control Panel's alone (lib/identity/internal-api.ts): never through Caddy.
+  const internalRoute: CaddyRoute = {
+    '@id': IDENTITY_INTERNAL_ROUTE_ID,
+    match: [{ host: [hostname], path: ['/internal/*'] }],
+    handle: [{ handler: 'static_response', status_code: 404 }],
+    terminal: true,
+  };
 
-  config.apps.http.servers[serverName].routes = sortRoutes([identityRoute, ...routes]);
+  config.apps.http.servers[serverName].routes = sortRoutes([internalRoute, identityRoute, ...routes]);
   await setConfig(config);
 }
 

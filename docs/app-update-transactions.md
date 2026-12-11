@@ -152,7 +152,8 @@ Failure goes to `recovering`, then `rolled_back` or `recovery_required`.
 - **Unused images** (since 0.6.22): once cleanup is complete (committed or rolled back), the image one side of the
   update used may have no container left; about a minute later the Control Panel deletes every app image that
   nothing uses (`control-panel/src/lib/incus/image-prune.ts`). An image stays while it has an alias (the system base
-  `youeye-debian-12`), while any instance or instance snapshot in any project names it in `volatile.base_image`
+  `youeye-debian`; once it exists, the image prune deletes the alias `youeye-debian-12` it had before 0.7.0), while
+  any instance or instance snapshot in any project names it in `volatile.base_image`
   (stopped apps, kept-data copies `ye-retained-*` and rollback copies `ye-rollback-*` included, so two apps that share
   an image keep it until both are gone), while an installed app's record names it as a job's image (`jobImages`,
   YouEye 0.6.24+: a job's container exists only while it runs, and the next update would download it again), while
@@ -198,6 +199,25 @@ connection) leaves the container its whole time, its state is read every second 
 if it stops meanwhile. Such a stop may never have reached the container, so the clean stop is asked again every 5 s
 while it still runs, with the time that is left: a container is never killed at the deadline without having been
 asked to shut down. A stop that Incus took is not asked twice. A stop that ends in any other state (the container is gone) throws the real error.
+
+**An OCI app's own stop.** Incus runs an OCI image's entry point under LXC's own init (unless the entry point is an
+init itself: `/init`, `/sbin/init`, `/s6-init`, `/usr/bin/init`). Incus ignores the image's `STOPSIGNAL`, and that
+init answers Incus's stop by sending SIGTERM to every process and SIGKILL one second after; the stop's timeout does
+not lengthen that second. PostgreSQL was killed in its shutdown checkpoint and started with "database system was not
+properly shut down; automatic recovery in progress". So before Incus's stop, `stopContainer` lets the app finish as
+Docker does (`letAppFinish`): an exec sends the image's stop signal (`STOPSIGNAL` from the image's metadata, SIGTERM
+without one) to the process LXC's init started, and waits up to the stop's timeout for it to exit. A PostgreSQL
+postmaster gets a `CHECKPOINT` first (when `psql` is in the image) and SIGINT, its fast shutdown, whatever the image
+says: SIGTERM is a smart shutdown that waits for every client. When the app exits, LXC's init ends and the container
+stops by itself; nothing more is asked of Incus, but the stop waits (up to 10 s) until Incus has finished that stop:
+its state reads Stopped at once, then cannot be read ("Invalid PID -1") while Incus handles the stop, and a start
+or stop asked then fails. The end is Incus's `instance-shutdown` (or `instance-stopped`) lifecycle event, watched
+from before the app's stop; without the event stream, the container must read Stopped for 3 s. Incus's stop follows as before when the container still runs (other
+processes left, an image without a shell, an app that did not exit in time, logged as "[incus] `<container>`'s app did
+not exit within N s of SIG`<signal>`; stopping the container"). A system container and an image with its own init get
+Incus's stop only. The stop signal is read once per image (`stopFactsFromImageMetadata` in
+`lib/incus/oci-image-volumes.ts`). The copy kept of a running app at a removal that keeps its data (`retainRuntime`)
+stops the same way, within its 30 s.
 
 Outside updates, a stop or restart that must succeed (`stopContainerOrForce`, `restartContainer`) is the same clean
 stop with the container's role timeout, forced only after it, with the logged warning "[incus] `<container>` did not
@@ -267,8 +287,10 @@ image before a way back has run.
    prove no one else writes to it.
 3. Checkpoint: stopped runtime copies (their NIC and proxy devices masked as `none`), volume snapshots, a validated
    logical archive of a shared-PostgreSQL database, and the scoped metadata.
-4. Run hooks and migrations under a temporary idle init with services stopped. All code is replaced before any new
-   code starts; the app's own database engine is not rebuilt and keeps its image, environment and configuration,
+4. Run hooks and migrations under a temporary idle init with services stopped. A native runtime made from another
+   Debian base first moves onto the box's own (`native-rebase-<i>`, before `native-replace-<i>`; Spine rebuilds its
+   root, its volumes stay; [native-apps.md](native-apps.md#on-the-box)). All code is replaced before any new code
+   starts; the app's own database engine is not rebuilt and keeps its image, environment and configuration,
    unless the new version moves it to a new engine image (`database.engine_upgrade: dump-restore`, see
    [Moving to a newer PostgreSQL](#moving-an-apps-own-postgresql-to-a-newer-major)): then the move runs here, after
    the other containers are replaced and before the generated configuration is written.
@@ -442,9 +464,9 @@ Refusals for databases and stops, with their messages from `lib/market/update-ht
 | Code | When | Message |
 |---|---|---|
 | `writer-stop-timeout` | a container did not stop within its timeout while the update quiesced the app, and the app was brought back | "Update not started: `<container>` did not stop in time. Nothing was changed." (the provider's message, naming the container) |
-| `recovery_required` | an update failed (for any reason, a stop timeout included) and its rollback could not be verified | "The update failed and the app could not be brought back: it stays in maintenance and its recovery points are kept. Retry recovery (youeye app recover <app>); the cause is in the Control Panel journal." |
+| `recovery_required` | an update failed (for any reason, a stop timeout included) and its rollback could not be verified | "The update failed and the app could not be brought back: it stays in maintenance and its recovery points are kept. Retry recovery (youeye app recover <app>); the cause is in the Control Panel log." |
 | `postgres-runtime-change-excluded` | the new version changes the image of the app's own database container without `database.engine_upgrade`, or renames or retypes it | "Update not possible in place: the new version changes the app's own database engine without declaring how to move its data. Nothing was changed." |
-| `database-move-unsupported` | the new version moves the app's own database (`engine_upgrade: dump-restore`), and PGDATA is not on a writable data volume of the database container's own, or the new version changes `POSTGRES_USER` or `PGDATA` | "Update not possible in place: the new version moves the app's own database to a new engine, and this installation's database can't be moved automatically (see the Control Panel journal). Nothing was changed." |
+| `database-move-unsupported` | the new version moves the app's own database (`engine_upgrade: dump-restore`), and PGDATA is not on a writable data volume of the database container's own, or the new version changes `POSTGRES_USER` or `PGDATA` | "Update not possible in place: the new version moves the app's own database to a new engine, and this installation's database can't be moved automatically (see the Control Panel log). Nothing was changed." |
 | `database-engine-downgrade`, `database-extension-missing` | the new image's PostgreSQL is an older major, or lacks an extension a database uses; found in the move's `check` (or `initialize`) stage, before anything is emptied, and rolled back | the refusal itself (it names the majors or the extensions), then "The update was rolled back: the app runs its previous version, its database unchanged." |
 | `sql-migration-own-database-unsupported` | an SQL migration for an app with its own database (no manifest field declares SQL migrations today) | "Update not possible in place: it runs an SQL migration, which an app with its own database can't use. Nothing was changed." |
 | `own-database-storage-undeclared` | the app's own database engine has no writable declared volume of its own | "Update not possible in place: this app's own database does not keep its files in a declared volume of its own, so no restore point can be taken. Nothing was changed." |

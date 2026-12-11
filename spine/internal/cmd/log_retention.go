@@ -14,14 +14,19 @@ import (
 )
 
 // Bounded evidence. The logs a diagnostics report reads must exist, and must not fill State or Data:
-//   - youeye-control and youeye-ui keep their journals 14 days within 128 MB (a journald drop-in, written at every
-//     start of the API service and daily, so a box gets it with the Spine update);
+//   - the core containers run one process from their images and have no journal: what they print is their Incus
+//     console log (below); the host's journal keeps within its image's limits (the System image's own file);
+//   - an archived journal file goes once its newest entry is 14 days old (pruneJournalArchives, daily). Not
+//     journald's MaxRetentionSec: that deletes an archived file whole once its *first* entry is 14 days old, and a
+//     box updated from an older release has one file that ran for weeks: the first rotation under the new limits
+//     would have deleted everything from before the update with it;
 //   - Incus's own logs under /var/log/incus (State: /var/log is bound there) keep a size cap per file and per
 //     container: Incus never rotates a running container's console.log or lxc.log.
 
 const (
-	containerJournalDropIn = "/etc/systemd/journald.conf.d/50-youeye-limits.conf"
-	containerJournalLimits = "[Journal]\nSystemMaxUse=128M\nMaxRetentionSec=14day\n"
+	// An archived journal file whose newest entry is older than this is removed.
+	journalArchiveMaxAge = 14 * 24 * time.Hour
+	hostJournalRoot      = "/var/log/journal"
 
 	incusLogRoot = "/var/log/incus"
 	// A log file over incusLogFileCap keeps its last incusLogKeep bytes (from a line start).
@@ -31,37 +36,50 @@ const (
 	incusLogDirCap = 16 << 20
 )
 
-var journalLimitedContainers = []string{"youeye-control", "youeye-ui"}
-
-// ensureContainerJournalLimits writes the journald drop-in into each running container that lacks it (or has
-// another) and restarts its journald. A stopped container is skipped: the next run gets it.
-func ensureContainerJournalLimits(run func(input string, args ...string) ([]byte, error)) {
-	script := `set -e
-target="$1"
-mkdir -p "$(dirname "$target")"
-tmp="$target.tmp"
-cat > "$tmp"
-if cmp -s "$tmp" "$target" 2>/dev/null; then rm -f "$tmp"; echo unchanged; exit 0; fi
-chmod 0644 "$tmp"; mv "$tmp" "$target"
-systemctl restart systemd-journald
-echo applied`
-	for _, name := range journalLimitedContainers {
-		state, err := run("", "list", name, "--format", "csv", "--columns", "s")
-		if err != nil || strings.TrimSpace(string(state)) != "RUNNING" {
+// pruneJournalArchives removes the archived journal files under root (<root>/<machine-id>/<name>@<…>.journal, and
+// the .journal~ files journald set aside) whose newest entry is older than maxAge: journald writes an archived file
+// no more, so its modification time is its newest entry. The active files (system.journal, user-N.journal) stay.
+func pruneJournalArchives(root string, maxAge time.Duration, now time.Time) (int, error) {
+	dirs, err := os.ReadDir(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	removed := 0
+	var firstErr error
+	for _, d := range dirs {
+		if !d.IsDir() {
 			continue
 		}
-		out, err := run(containerJournalLimits, "exec", name, "--", "sh", "-c", script, "sh", containerJournalDropIn)
-		switch {
-		case err != nil:
-			util.LogError(fmt.Sprintf("journal limits not applied in %s: %v: %s", name, err, strings.TrimSpace(string(out))))
-		case strings.Contains(string(out), "applied"):
-			util.LogSuccess(fmt.Sprintf("Journal of %s limited to 128 MB and 14 days", name))
+		files, err := os.ReadDir(filepath.Join(root, d.Name()))
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		for _, f := range files {
+			name := f.Name()
+			if !f.Type().IsRegular() || !strings.Contains(name, "@") ||
+				!(strings.HasSuffix(name, ".journal") || strings.HasSuffix(name, ".journal~")) {
+				continue
+			}
+			info, err := f.Info()
+			if err != nil || !info.ModTime().Before(now.Add(-maxAge)) {
+				continue
+			}
+			if err := os.Remove(filepath.Join(root, d.Name(), name)); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			removed++
 		}
 	}
-}
-
-func incusRun(input string, args ...string) ([]byte, error) {
-	return runWithTimeoutInput(60*time.Second, input, "incus", args...)
+	return removed, firstErr
 }
 
 // capIncusLogs applies the caps under root (/var/log/incus): root's own files and each container's directory.
@@ -186,7 +204,11 @@ func keepLogTail(path string, keep int64) (int64, error) {
 }
 
 func runLogRetention() {
-	ensureContainerJournalLimits(incusRun)
+	if removed, err := pruneJournalArchives(hostJournalRoot, journalArchiveMaxAge, time.Now()); err != nil {
+		util.LogError("old host journal files not all removed: " + err.Error())
+	} else if removed > 0 {
+		util.LogSuccess(fmt.Sprintf("Removed %d host journal files older than 14 days", removed))
+	}
 	freed, err := capIncusLogs(incusLogRoot, incusLogFileCap, incusLogKeep, incusLogDirCap)
 	if err != nil {
 		util.LogError("Incus log cap incomplete: " + err.Error())

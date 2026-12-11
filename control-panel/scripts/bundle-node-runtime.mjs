@@ -61,7 +61,14 @@ if (realpathSync(process.execPath) === realpathSync(runtime)) {
         return listener.call(this, request, response);
       };
     }
-    return createServer.apply(this, args);
+    const server = createServer.apply(this, args);
+    // Node cuts a request whose body is still arriving after requestTimeout (300 s by default) with a 408. An app
+    // file of up to 1 GiB (control-panel/src/app/api/market/app-file/upload/route.ts) needs more than that on a slow
+    // link, so the bound is 3 hours (1 GiB at about 1 Mbit/s); the upload route ends one that stalls for 2 minutes,
+    // and headersTimeout still bounds the headers. A server made with its own requestTimeout keeps it.
+    const options = args.find((arg) => arg && typeof arg === 'object');
+    if (!options || options.requestTimeout === undefined) server.requestTimeout = 3 * 60 * 60 * 1000;
+    return server;
   };
   require('./next-server.cjs');
 } else {

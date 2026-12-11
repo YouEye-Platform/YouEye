@@ -3,15 +3,20 @@ import {assertIndependentCopyLifecycle} from '../market/update-admission';
 import {ensureIdentitySchema,identityCommand,identityRows,identitySql as sql,withIdentityAppLifecycle} from '../identity/store';
 import {independentIdentityRequest,type IndependentIdentityRequest} from './request';
 import type {CopyAppInventory} from './inventory';
+import {identityOperation} from '../identity/internal-api';
 
 export interface CopyAdmissionBinding {app_id:string;source_installation_id:string;destination_installation_id:string}
 /** Rebind only machine-local installation references. The same transaction
  * preserves principal/group UUIDs, grants, owners and per-user data mappings. */
 export async function prepareIndependentAdmission(input:IndependentIdentityRequest,apps:CopyAppInventory[]):Promise<CopyAdmissionBinding[]>{
- const {request,fingerprint}=independentIdentityRequest(input);
+ const {request}=independentIdentityRequest(input);
  assertIndependentCopyLifecycle({request_id:request.requestId,source_hardware:request.sourceHardware,destination_hardware:request.destinationHardware,source_receipt_sha256:request.sourceReceiptSHA256,manifest_sha256:request.manifestSHA256});
  if(new Set(apps.map(a=>a.appId)).size!==apps.length||apps.some(a=>!request.clientIds.includes(a.clientId)||!/^[a-z0-9][a-z0-9-]{0,62}$/.test(a.appId)||!/^[a-f0-9-]{36}$/.test(a.installationId)))throw Error('Exact native app copy inventory required');
- return withIdentityAppLifecycle(async()=>{
+ return withIdentityAppLifecycle(()=>rebindIndependentAdmission(input,apps));
+}
+async function rebindIndependentAdmissionHere(input:IndependentIdentityRequest,apps:CopyAppInventory[]):Promise<CopyAdmissionBinding[]>{
+  const {request,fingerprint}=independentIdentityRequest(input);
+ if(new Set(apps.map(a=>a.appId)).size!==apps.length||apps.some(a=>!request.clientIds.includes(a.clientId)||!/^[a-z0-9][a-z0-9-]{0,62}$/.test(a.appId)||!/^[a-f0-9-]{36}$/.test(a.installationId)))throw Error('Exact native app copy inventory required');
   await ensureIdentitySchema();
   const changes=apps.map(a=>({...a,destination:randomUUID()}));
   try{await identityCommand(`BEGIN;
@@ -53,5 +58,6 @@ export async function prepareIndependentAdmission(input:IndependentIdentityReque
    END $copy_admission$;
    COMMIT;`);}catch{throw Error('Independent app ownership requires native reconciliation');}
   return identityRows<CopyAdmissionBinding>(`SELECT app_id,source_installation_id::text,destination_installation_id::text FROM admission_copy_bindings WHERE request_id=${sql(request.requestId)} ORDER BY app_id`);
- });
 }
+// YouEye ID's step of the copy (lib/identity/internal-api.ts); the lifecycle gates stay the Control Panel's.
+const rebindIndependentAdmission=identityOperation('admission.rebindIndependentAdmission',rebindIndependentAdmissionHere);

@@ -65,13 +65,9 @@ function world(options: { installed?: unknown[]; retained?: unknown[]; consumers
       }),
     },
     './update-executor-lock': { isAppUpdateExecutorLockBusy: (error: unknown) => error instanceof Error && error.name === 'AppUpdateExecutorLockBusyError' },
-    '@/lib/identity/store': {
-      identitySql: (value: string) => `'${value}'`,
-      identityRows: async (query: string) => {
-        sql.push(query);
-        const group = /share_key = '([^']+)'/.exec(query)?.[1] ?? '';
-        return (options.consumers?.[group] ?? []).map(app_id => ({ app_id }));
-      },
+    '@/lib/admission/lookups': {
+      // YouEye ID's read of the apps that count a share (an internal API operation).
+      shareConsumers: async (group: string) => { sql.push(`shareConsumers ${group}`); return options.consumers?.[group] ?? []; },
     },
   });
   return { folders, sql, deleted, locks };
@@ -124,10 +120,14 @@ test('an unused folder is deleted, and its share identity stays for a later inst
   assert.deepEqual(deleted, ['default/media']);
   // Only reads: the admission_shares row is never marked deleted (a deleted share can't be made again, so an install
   // of qBittorrent afterwards binds a new empty ye-shared-media to the same share).
-  assert.ok(sql.length > 0 && sql.every(query => /^\s*SELECT/.test(query)), sql.join('\n'));
+  assert.ok(sql.length > 0 && sql.every(call => call.startsWith('shareConsumers ')), sql.join('\n'));
+  const lookups = readFileSync(path.join(root, 'src/lib/admission/lookups.ts'), 'utf8');
+  const consumers = lookups.slice(lookups.indexOf('async function shareConsumersHere'), lookups.indexOf('/** An app\'s resources'));
+  assert.match(consumers, /SELECT DISTINCT/);
+  assert.doesNotMatch(consumers, /UPDATE|DELETE|INSERT/);
   const lifecycle = readFileSync(path.join(root, 'src/lib/admission/lifecycle.ts'), 'utf8');
   assert.match(lifecycle, /INSERT INTO admission_shares \(share_key, owner_id\)[\s\S]*?ON CONFLICT \(share_key\) DO NOTHING/);
-  assert.match(lifecycle, /WHERE share_key = \$\{sql\(volume\.sharedGroup\)\} AND deleted_at IS NULL/);
+  assert.match(lifecycle, /WHERE share_key = \$\{sql\(shareKey\)\} AND deleted_at IS NULL/);
 });
 
 test('a delete waits for no backup or restore: while one runs (it may be copying the folder) it is refused and nothing is deleted', async () => {
@@ -243,12 +243,15 @@ test('after a delete, installing qBittorrent makes a new empty ye-shared-media b
       getAdmissionPolicy: async () => null,
     },
     '@/lib/identity/store': identity,
+    '@/lib/identity/internal-api': { identityOperation: (_name: string, body: unknown) => body },
+    './lookups': { resetProjectionAcknowledgements: async () => undefined },
     '@/lib/market/metadata': { saveInstallMetadata: async () => undefined },
     '@/lib/caddy/client': none, '@/lib/caddy/servers': none, '@/lib/identity/config': none, '@/lib/incus/container-ip': none,
     './projection': none, './runtime-ownership': none, '@/lib/market/frozen-manifest': none,
     '@/lib/apps/service-credential-store': none, '../../../../shared/app-service-credential': none,
     '@/lib/caddy/scoped-grant-admission': none, 'node:util': nodeRequire('node:util'),
     '@/lib/market/update-admission': { withAppLifecycle: passThrough },
+    '@/lib/market/update-executor-lock': none, './start-pending': load('src/lib/admission/start-pending.ts', {}),
     '@/lib/market/storage': storage,
   });
   const metadata = { appId: 'qbittorrent', subdomain: 'qbittorrent', domain: 'box.test', containers: [],

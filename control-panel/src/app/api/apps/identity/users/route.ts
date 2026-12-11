@@ -14,9 +14,13 @@ import { verifyCSRFToken } from '@/lib/auth';
 import { validateIdentityPassword } from '@/lib/identity/password-policy';
 import { validateIdentityUsername } from '@/lib/identity/username-policy';
 import { personRefusal } from '@/lib/identity/refusals';
+import { identityUnavailableResponse } from '@/lib/identity/unavailable';
+import { sessionUnvouchedResponse } from '@/lib/auth/rbac';
 
 export async function GET(request: NextRequest) {
   const session = await getSession();
+  const unvouched = session ? null : await sessionUnvouchedResponse();
+  if (unvouched) return unvouched;
   if (!session) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
@@ -32,6 +36,8 @@ export async function GET(request: NextRequest) {
     const result = await listUsers({ search, page });
     return NextResponse.json(result);
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     const message = error instanceof Error ? error.message : 'Unknown error';
     return NextResponse.json({ error: message }, { status: 500 });
   }
@@ -39,6 +45,8 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   const session = await getSession();
+  const unvouched = session ? null : await sessionUnvouchedResponse();
+  if (unvouched) return unvouched;
   if (!session) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
@@ -72,6 +80,8 @@ export async function POST(request: NextRequest) {
     const user = await createUser({ username: String(username).trim(), firstName: String(firstName).trim(), lastName: typeof lastName === 'string' ? lastName.trim() : '', email: String(email).trim(), password, is_active, groups, isAdmin });
     return NextResponse.json(user, { status: 201 });
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     const refused = personRefusal(error);
     if (refused) return NextResponse.json(refused.body, { status: refused.status });
     const message = error instanceof Error ? error.message : 'Unknown error';

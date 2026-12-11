@@ -33,6 +33,7 @@ interface FakeInstance { name: string; project?: string; base?: string; snapshot
 /** A fake Incus: images and instances (with the images their snapshots were taken from); it records deletions. */
 function incus(images: FakeImage[], instances: FakeInstance[], options: { failSnapshots?: string; refuse?: string } = {}) {
   const deleted: string[] = [];
+  const deletedAliases: string[] = [];
   const request = async <T>(method: string, url: string) => {
     const answer = (metadata: unknown, extra: Record<string, unknown> = {}) => ({ type: 'sync', metadata: metadata as T, ...extra });
     if (method === 'GET' && url === '/1.0/images?recursion=1&all-projects=true') {
@@ -54,6 +55,13 @@ function incus(images: FakeImage[], instances: FakeInstance[], options: { failSn
       assert.equal(snapshots[2], instance?.project ?? 'default');
       return answer((instance?.snapshots ?? []).map((base, i) => ({ name: `snap${i}`, config: { 'volatile.base_image': base } })));
     }
+    const alias = /^\/1\.0\/images\/aliases\/([^/?]+)\?project=default$/.exec(url);
+    if (method === 'DELETE' && alias) {
+      if (alias[1] === options.refuse) return { type: 'error', metadata: null as T, error: 'not allowed' };
+      deletedAliases.push(alias[1]);
+      for (const image of images) image.aliases = image.aliases?.filter((entry) => entry.name !== alias[1]);
+      return answer({});
+    }
     const remove = /^\/1\.0\/images\/([0-9a-f]{64})\?project=(.+)$/.exec(url);
     if (method === 'DELETE' && remove) {
       if (remove[1] === options.refuse) return { type: 'error', metadata: null as T, error: 'image is in use' };
@@ -64,7 +72,7 @@ function incus(images: FakeImage[], instances: FakeInstance[], options: { failSn
   };
   const waited: string[] = [];
   return {
-    deleted, waited,
+    deleted, deletedAliases, waited,
     deps: (busy: () => string | null = () => null, wait: () => Promise<void> = async () => {},
       jobImages: () => Promise<Set<string> | null> = async () => new Set()) => ({
       request, busy, now: () => NOW, jobImages,
@@ -82,7 +90,7 @@ test('only an image no container, copy or snapshot uses, with no alias, older th
     { fingerprint: fp(3) },                                  // kept with a removed app's data
     { fingerprint: fp(4) },                                  // an app update's rollback copy
     { fingerprint: fp(5) },                                  // only a snapshot was taken from it
-    { fingerprint: fp(6), aliases: [{ name: 'youeye-debian-12' }] },
+    { fingerprint: fp(6), aliases: [{ name: 'youeye-debian' }] },  // the pinned system base
     { fingerprint: fp(7), uploaded_at: minutesAgo(10), last_used_at: minutesAgo(10) }, // imported by a restore
     { fingerprint: fp(8), last_used_at: minutesAgo(30) },   // an install just made a container from it
     { fingerprint: fp(9), properties: { description: 'docker.io/example/app:1' } },     // unused
@@ -273,4 +281,36 @@ test('a deletion Incus has not finished is left, never counted as done', async (
   const result = await prune.pruneUnusedImages(box.deps(() => null, async () => { throw new Error('still being deleted after ten minutes'); }));
   assert.deepEqual(result.deleted, []);
   assert.deepEqual(result.left, ['090909090909 (still being deleted after ten minutes)']);
+});
+
+// A box set up before the base image was named by its role: Spine moved youeye-debian-12 onto the pinned image for
+// the Control Panel before this one; once youeye-debian exists, the old name goes and the image stays.
+test('the old name of the system base image goes once the new one exists; the image stays', async () => {
+  const { prune } = await loaded;
+  const box = incus([
+    { fingerprint: fp(1), aliases: [{ name: 'youeye-debian' }, { name: 'youeye-debian-12' }] },
+    { fingerprint: fp(2) },
+  ], []);
+  const result = await prune.pruneUnusedImages(box.deps());
+  assert.deepEqual(box.deletedAliases, ['youeye-debian-12']);
+  assert.deepEqual(box.deleted, [fp(2)]);
+  assert.equal(result.retiredAlias, 'youeye-debian-12');
+  assert.match(prune.describeImagePrune(result) ?? '', /old base image name youeye-debian-12 deleted$/);
+  assert.equal(prune.describeImagePrune(await prune.pruneUnusedImages(box.deps())), null);
+  assert.deepEqual(box.deletedAliases, ['youeye-debian-12']);
+
+  // Before Spine imported the new name (the Control Panel before it still runs), the old one is kept.
+  const older = incus([{ fingerprint: fp(3), aliases: [{ name: 'youeye-debian-12' }] }], []);
+  const kept = await prune.pruneUnusedImages(older.deps());
+  assert.deepEqual([older.deletedAliases, older.deleted, kept.retiredAlias], [[], [], undefined]);
+
+  // A refusal is said and tried again next time; nothing else stops.
+  const refusing = incus([
+    { fingerprint: fp(4), aliases: [{ name: 'youeye-debian' }] },
+    { fingerprint: fp(5), aliases: [{ name: 'youeye-debian-12' }] },
+    { fingerprint: fp(6) },
+  ], [], { refuse: 'youeye-debian-12' });
+  const refused = await prune.pruneUnusedImages(refusing.deps());
+  assert.deepEqual(refusing.deleted, [fp(6)]);
+  assert.match(refused.left.join(), /the old name youeye-debian-12 \(not allowed\)/);
 });

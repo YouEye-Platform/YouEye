@@ -17,6 +17,26 @@ export interface PlatformDatabaseOptions {
   paused?: () => Promise<string | null>;
 }
 
+/**
+ * The database could not run the command at all: not reachable, its credentials refused, paused for a move, or no
+ * turn on the connection in time. A command the database ran and refused (a constraint, bad input) stays a plain
+ * Error. YouEye ID answers its callers 503 for this one, so they treat it as YouEye ID not answering.
+ */
+export class PlatformDatabaseUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PlatformDatabaseUnavailableError';
+  }
+}
+
+/** Whether the error is, or wraps, the platform database being unavailable. */
+export function isPlatformDatabaseUnavailable(error: unknown): boolean {
+  for (let at = error, depth = 0; at instanceof Error && depth < 8; at = at.cause, depth++) {
+    if (at.name === 'PlatformDatabaseUnavailableError') return true;
+  }
+  return false;
+}
+
 /** Plenty for a browser burst (one forward-auth check per asset) on top of normal traffic. */
 export const PLATFORM_DATABASE_MAX_QUEUE = 4096;
 export const PLATFORM_DATABASE_WAIT_TIMEOUT_MS = 15_000;
@@ -39,14 +59,14 @@ export function createPlatformDatabase(
   async function admit(): Promise<() => void> {
     if (state.active >= 1) {
       if (state.waiting.length >= maxQueue) {
-        throw new Error(`Platform database is busy (${state.waiting.length} commands already queued)`);
+        throw new PlatformDatabaseUnavailableError(`Platform database is busy (${state.waiting.length} commands already queued)`);
       }
       await new Promise<void>((resolve, reject) => {
         const ready = () => { clearTimeout(timer); resolve(); };
         const timer = setTimeout(() => {
           const index = state.waiting.indexOf(ready);
           if (index >= 0) state.waiting.splice(index, 1);
-          reject(new Error(`Platform database wait timed out after ${waitTimeoutMs / 1000} s `
+          reject(new PlatformDatabaseUnavailableError(`Platform database wait timed out after ${waitTimeoutMs / 1000} s `
             + `(${state.waiting.length} commands still queued)`));
         }, waitTimeoutMs);
         state.waiting.push(ready);
@@ -86,7 +106,7 @@ export function createPlatformDatabase(
     const pause = await options.paused?.().catch(() => null);
     if (pause) {
       await close().catch(() => undefined);
-      throw new Error(pause);
+      throw new PlatformDatabaseUnavailableError(pause);
     }
     const release = await admit();
     let database: Pool | undefined;
@@ -113,7 +133,8 @@ export function createPlatformDatabase(
         }
       }
       // Driver errors can contain SQL values and connection details.
-      throw new Error(`Platform database command failed${/^[0-9A-Z]{5}$/.test(code) ? ` (${code})` : ''}`);
+      const message = `Platform database command failed${/^[0-9A-Z]{5}$/.test(code) ? ` (${code})` : ''}`;
+      throw disconnected ? new PlatformDatabaseUnavailableError(message) : new Error(message);
     } finally {
       release();
     }

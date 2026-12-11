@@ -64,7 +64,7 @@ export async function POST(request: NextRequest) {
     if (isLifecycleBusy(error)) return new Response('Another operation is in progress. Try again in a moment.', { status: 409 });
     // A System update, its recovery or an independent copy owns the platform: its own reason, which names no secret.
     if (error instanceof Error && error.name === 'AppLifecycleAdmissionError') return new Response(error.message, { status: 409 });
-    return new Response('The restore could not start; the cause is in the Control Panel journal.', { status: 500 });
+    return new Response('The restore could not start; the cause is in the Control Panel log.', { status: 500 });
   }
   let streaming = false;
   try {

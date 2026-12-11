@@ -9,6 +9,7 @@ import {
 } from '@/lib/identity/store';
 
 import { withAppLifecycle } from '../market/update-admission';
+import { identityOperation } from '../identity/internal-api';
 import { clearForwardAuthCaches } from '../identity/forward-auth-cache';
 import { assertRestoredAdmission } from '../backup/app-restore-intent';
 import { reopenRetainedPolicySql } from './reopen-sql';
@@ -34,17 +35,17 @@ function principalSelect(appId?: string) {
     LEFT JOIN admission_ui_mappings m ON m.identity_id = a.id`;
 }
 
-export async function getAdmissionPolicy(appId: string): Promise<AdmissionPolicy | null> {
+async function getAdmissionPolicyHere(appId: string): Promise<AdmissionPolicy | null> {
   await ensureIdentitySchema();
   const result = await rows<{ policy: AdmissionPolicy }>(`${POLICY_SELECT} WHERE p.app_id = ${sql(appId)}`);
   return result[0]?.policy ?? null;
 }
-export async function getAdmissionPrincipals(): Promise<AdmissionPrincipal[]> {
+async function getAdmissionPrincipalsHere(): Promise<AdmissionPrincipal[]> {
   await ensureIdentitySchema();
   return rows<AdmissionPrincipal>(principalSelect());
 }
 /** Policy and membership come from one PostgreSQL statement snapshot. */
-export async function getAdmissionSnapshot(appId: string) {
+async function getAdmissionSnapshotHere(appId: string) {
   await ensureIdentitySchema();
   const [snapshot] = await rows<{ policy: AdmissionPolicy; reconciled: boolean; principals: AdmissionPrincipal[] }>(`
     WITH policy AS (${POLICY_SELECT} WHERE p.app_id = ${sql(appId)}),
@@ -53,7 +54,7 @@ export async function getAdmissionSnapshot(appId: string) {
     FROM policy`);
   return snapshot ?? null;
 }
-export async function evaluateAppAdmission(appId: string, identityUserId: string): Promise<AdmissionDecision> {
+async function evaluateAppAdmissionHere(appId: string, identityUserId: string): Promise<AdmissionDecision> {
   if (!isAppId(appId) || !isUuid(identityUserId)) return evaluateAdmission(null, null);
   await ensureIdentitySchema();
   const [record] = await rows<{ policy: AdmissionPolicy; reconciled: boolean; principal: AdmissionPrincipal | null }>(`
@@ -63,7 +64,7 @@ export async function evaluateAppAdmission(appId: string, identityUserId: string
   return evaluateAdmission(record && !record.reconciled
     ? { ...record.policy, state: 'pending' } : record?.policy, record?.principal);
 }
-export async function evaluateClientAdmission(clientId: string, identityUserId: string): Promise<AdmissionDecision> {
+async function evaluateClientAdmissionHere(clientId: string, identityUserId: string): Promise<AdmissionDecision> {
   await ensureIdentitySchema();
   const mapped = await rows<{ app_id: string | null; platform_access: boolean }>(`
     SELECT p.app_id, c.platform_access FROM admission_clients c
@@ -77,7 +78,7 @@ export async function evaluateClientAdmission(clientId: string, identityUserId: 
   return mapped[0]?.app_id ? evaluateAppAdmission(mapped[0].app_id, identityUserId)
     : { allowed: false, reason: 'unknown_app', installationId: null, revision: null };
 }
-export async function clientTokenRevoked(clientId: string, userId: string, issuedAt: number): Promise<boolean> {
+async function clientTokenRevokedHere(clientId: string, userId: string, issuedAt: number): Promise<boolean> {
   await ensureIdentitySchema();
   const cutoff = await rows<{ revoked: boolean }>(`SELECT revoked_before >= to_timestamp(${sql(issuedAt)})
     AS revoked FROM admission_client_cutoffs WHERE client_id = ${sql(clientId)} AND user_id = ${sql(userId)}::uuid`);
@@ -85,7 +86,7 @@ export async function clientTokenRevoked(clientId: string, userId: string, issue
 }
 
 /** Reconcile reserved namespaces, including identities added while uninstalled. */
-export async function reserveAppUserData(installationId: string, declare = true): Promise<void> {
+async function reserveAppUserDataHere(installationId: string, declare = true): Promise<void> {
   if (!isUuid(installationId)) throw new Error('Invalid installation identity');
   await ensureIdentitySchema();
   await command(`BEGIN;
@@ -109,7 +110,7 @@ export const isInstallAccessMode = (value: unknown): value is InstallAccessMode 
  * `mode` applies only when the policy is created: a new install defaults to the whole household; a policy created
  * for an app that is already installed (`installed`, a recovery path) stays owner-only, as before 0.6.20.
  */
-export async function ensureAppAdmission(input: {
+async function ensureAppAdmissionHere(input: {
   appId: string; actorId?: string; clientId?: string; installed?: boolean;
   adoptRetainedData?: boolean;
   mode?: InstallAccessMode;
@@ -178,7 +179,7 @@ export async function ensureAppAdmission(input: {
 }
 
 /** Let go of these hosts of the app (a web address an update dropped, or added and then rolled back). */
-export async function forgetAppAdmissionRoutes(appId: string, hosts: readonly string[]): Promise<void> {
+async function forgetAppAdmissionRoutesHere(appId: string, hosts: readonly string[]): Promise<void> {
   if (!hosts.length) return;
   if (!isAppId(appId) || hosts.some((host) => !/^[a-z0-9.-]+$/.test(host))) throw new Error('Invalid installed route');
   const policy = await getAdmissionPolicy(appId);
@@ -188,7 +189,7 @@ export async function forgetAppAdmissionRoutes(appId: string, hosts: readonly st
   clearForwardAuthCaches();
 }
 
-export async function resolveAdmissionRoute(host: string, path: string): Promise<AdmissionPolicy | null> {
+async function resolveAdmissionRouteHere(host: string, path: string): Promise<AdmissionPolicy | null> {
   await ensureIdentitySchema();
   if (!/^[a-z0-9.-]+$/.test(host) || !path.startsWith('/')) return null;
   const match = await rows<{ app_id: string }>(`
@@ -199,7 +200,7 @@ export async function resolveAdmissionRoute(host: string, path: string): Promise
   return match[0] ? getAdmissionPolicy(match[0].app_id) : null;
 }
 /** Every admission route on a host with its app's policy, for in-memory matching. */
-export async function listAdmissionHostRoutes(host: string): Promise<Array<{ pathPrefix: string; policy: AdmissionPolicy }>> {
+async function listAdmissionHostRoutesHere(host: string): Promise<Array<{ pathPrefix: string; policy: AdmissionPolicy }>> {
   await ensureIdentitySchema();
   if (!/^[a-z0-9.-]+$/.test(host)) return [];
   const routes = await rows<{ path_prefix: string; app_id: string }>(`
@@ -217,7 +218,7 @@ export async function updateAdmissionPolicy(input: {
 }): Promise<AdmissionPolicy> {
   return withAppLifecycle(input.policy.appId, () => updateAdmissionPolicyUnderLifecycle(input));
 }
-async function updateAdmissionPolicyUnderLifecycle(input: {
+async function updateAdmissionPolicyUnderLifecycleHere(input: {
   actorId: string; expectedRevision: number; policy: AdmissionPolicy;
 }): Promise<AdmissionPolicy> {
   if (!isUuid(input.actorId) || !isAdmissionPolicy(input.policy)
@@ -268,7 +269,7 @@ async function updateAdmissionPolicyUnderLifecycle(input: {
  * even when the policy already matched it (a closed app installed closed), so a later reinstall that takes the
  * manifest default keeps it. Returns whether public access is now on.
  */
-export async function applyInstallPublicAccess(input: {
+async function applyInstallPublicAccessHere(input: {
   appId: string; actorId: string; explicit: boolean; publicAccess?: boolean;
 }): Promise<boolean> {
   if (!isAppId(input.appId) || !isUuid(input.actorId)) throw new Error('Invalid installation principal');
@@ -301,7 +302,7 @@ export async function applyInstallPublicAccess(input: {
   return (await getAdmissionPolicy(input.appId))?.publicAccess === true;
 }
 
-export async function saveResourceOwnership(resource: ResourceOwnership): Promise<void> {
+async function saveResourceOwnershipHere(resource: ResourceOwnership): Promise<void> {
   if (!isResourceOwnership(resource)) throw new Error('Invalid persistent resource declaration');
   await ensureIdentitySchema();
   const saved = await rows<{ resource_id: string }>(`
@@ -331,7 +332,7 @@ export async function saveResourceOwnership(resource: ResourceOwnership): Promis
   if (!saved.length) throw new Error('Resource ownership mismatch; explicit disposition required');
 }
 
-export async function getAdmissionResourceOwners(appId: string): Promise<Record<string, string>> {
+async function getAdmissionResourceOwnersHere(appId: string): Promise<Record<string, string>> {
   await ensureIdentitySchema();
   const resources = await rows<{ resource_id: string; owner_id: string }>(`
     SELECT r.resource_id, r.owner_id::text FROM admission_resources r
@@ -339,10 +340,29 @@ export async function getAdmissionResourceOwners(appId: string): Promise<Record<
   return Object.fromEntries(resources.filter(r => r.resource_id.startsWith('volume:'))
     .map(r => [r.resource_id.slice('volume:'.length), r.owner_id]));
 }
-export async function setAdmissionAppEnabled(appId: string, installationId: string, enabled: boolean) {
+async function setAdmissionAppEnabledHere(appId: string, installationId: string, enabled: boolean) {
   await ensureIdentitySchema();
   await command(`UPDATE admission_policies SET state = ${sql(enabled ? 'ready' : 'pending')},
     revision = revision + 1, updated_at = now()
     WHERE app_id = ${sql(appId)} AND installation_id = ${sql(installationId)}::uuid
       AND state = ${sql(enabled ? 'pending' : 'ready')}`);
 }
+
+// ─── YouEye ID's internal API (lib/identity/internal-api.ts): each runs in YouEye ID. The app locks stay the Control
+// Panel's (updateAdmissionPolicy above takes the app's before it asks).
+export const getAdmissionPolicy = identityOperation('admission.getAdmissionPolicy', getAdmissionPolicyHere);
+export const getAdmissionPrincipals = identityOperation('admission.getAdmissionPrincipals', getAdmissionPrincipalsHere);
+export const getAdmissionSnapshot = identityOperation('admission.getAdmissionSnapshot', getAdmissionSnapshotHere);
+export const evaluateAppAdmission = identityOperation('admission.evaluateAppAdmission', evaluateAppAdmissionHere);
+export const evaluateClientAdmission = identityOperation('admission.evaluateClientAdmission', evaluateClientAdmissionHere);
+export const clientTokenRevoked = identityOperation('admission.clientTokenRevoked', clientTokenRevokedHere);
+export const reserveAppUserData = identityOperation('admission.reserveAppUserData', reserveAppUserDataHere);
+export const ensureAppAdmission = identityOperation('admission.ensureAppAdmission', ensureAppAdmissionHere);
+export const forgetAppAdmissionRoutes = identityOperation('admission.forgetAppAdmissionRoutes', forgetAppAdmissionRoutesHere);
+export const resolveAdmissionRoute = identityOperation('admission.resolveAdmissionRoute', resolveAdmissionRouteHere);
+export const listAdmissionHostRoutes = identityOperation('admission.listAdmissionHostRoutes', listAdmissionHostRoutesHere);
+export const applyInstallPublicAccess = identityOperation('admission.applyInstallPublicAccess', applyInstallPublicAccessHere);
+export const saveResourceOwnership = identityOperation('admission.saveResourceOwnership', saveResourceOwnershipHere);
+export const getAdmissionResourceOwners = identityOperation('admission.getAdmissionResourceOwners', getAdmissionResourceOwnersHere);
+export const setAdmissionAppEnabled = identityOperation('admission.setAdmissionAppEnabled', setAdmissionAppEnabledHere);
+const updateAdmissionPolicyUnderLifecycle = identityOperation('admission.updateAdmissionPolicy', updateAdmissionPolicyUnderLifecycleHere);

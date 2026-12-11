@@ -11,6 +11,8 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 )
 
 // ReleaseCompleted restores the frozen autostart settings and the owned
@@ -280,7 +282,7 @@ type coreCompletionContainer struct {
 func (p NativeCoreCheckpoint) completionContainer(ctx context.Context, c CoreCheckpointContainer) (coreCompletionContainer, error) {
 	var actual coreCompletionContainer
 	raw, err := p.capture(ctx, "incus", "query", "/1.0/instances/"+c.Name)
-	if err != nil || json.Unmarshal(raw, &actual) != nil || actual.Config["volatile.uuid"] != c.UUID || (actual.Status != "Running" && actual.Status != "Stopped") {
+	if err != nil || json.Unmarshal(raw, &actual) != nil || corepart.IdentityOf(actual.Config) != c.UUID || (actual.Status != "Running" && actual.Status != "Stopped") {
 		return actual, fmt.Errorf("completed container identity or power state changed")
 	}
 	return actual, nil

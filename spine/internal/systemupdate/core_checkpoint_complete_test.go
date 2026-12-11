@@ -40,7 +40,7 @@ func testCoreCompletion(t *testing.T, busyAt int) {
 	inventory := CoreCheckpointInventory{RequestID: j.RequestID, ManifestSHA256: j.ManifestSHA256, Machine: j.Previous.Machine, Bridge: "incusbr0", IngressPorts: []uint16{80, 443}}
 	_, inventory.AppInventorySHA256, _ = p.installedOwners()
 	yes, no := "true", "false"
-	for _, name := range []string{"youeye-control", "youeye-ui", "youeye-caddy", "youeye-pihole", "youeye-postgres", "youeye-pointer"} {
+	for _, name := range []string{"youeye-control", "youeye-id", "youeye-ui", "youeye-caddy", "youeye-pihole", "youeye-postgres", "youeye-pointer"} {
 		c := CoreCheckpointContainer{Name: name, UUID: "fixture-" + name, Running: true, Autostart: &yes}
 		if name == "youeye-pointer" {
 			c.Running = false
@@ -233,7 +233,7 @@ func TestCoreCompletionFinishesAfterAPowerCut(t *testing.T) {
 			_, inventory.AppInventorySHA256, _ = p.installedOwners()
 			yes := "true"
 			// Apps sort before the core containers, as in a real inventory.
-			for _, name := range []string{"app-memos", "youeye-caddy", "youeye-control", "youeye-pointer", "youeye-postgres", "youeye-ui"} {
+			for _, name := range []string{"app-memos", "youeye-caddy", "youeye-control", "youeye-id", "youeye-pointer", "youeye-postgres", "youeye-ui"} {
 				c := CoreCheckpointContainer{Name: name, UUID: "fixture-" + name, Running: name != "youeye-pointer", Autostart: &yes}
 				inventory.Containers = append(inventory.Containers, c)
 				config := map[string]string{"volatile.uuid": c.UUID, "boot.autostart": "false", "user.youeye.core-request": j.RequestID}
@@ -324,10 +324,10 @@ func TestCoreCompletionFinishesAfterAPowerCut(t *testing.T) {
 					core = append(core, name)
 				}
 			}
-			if len(core) < 2 || core[0] != "youeye-control" || core[1] != "youeye-ui" {
-				t.Fatalf("the Control Panel and the dashboard are not started first: %v", starts)
+			if len(core) < 3 || core[0] != "youeye-control" || core[1] != "youeye-id" || core[2] != "youeye-ui" {
+				t.Fatalf("the Control Panel, YouEye ID and the dashboard are not started first: %v", starts)
 			}
-			if !strings.Contains(evidence, "started after a restart: youeye-control, youeye-ui") {
+			if !strings.Contains(evidence, "started after a restart: youeye-control, youeye-id, youeye-ui") {
 				t.Fatal(evidence)
 			}
 			if (tc.noStart != "") != strings.Contains(evidence, "could not be started: "+tc.noStart) {

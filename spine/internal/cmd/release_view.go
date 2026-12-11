@@ -159,3 +159,25 @@ func runningSpineVersion(r *releasecache.CoreRelease) string {
 	}
 	return "not the installed release's (" + where + ", sha256 " + short(running, 12) + ")"
 }
+
+// appVersionLines lists the apps of /api/apps/unified for `youeye version`, leaving out the parts the lines above
+// already named (shown, by app id): Spine, the Control Panel, Incus and, with an installed release, the UI.
+func appVersionLines(apps []interface{}, shown map[string]bool, verbose bool) []versionLine {
+	var lines []versionLine
+	for _, a := range apps {
+		app, ok := a.(map[string]interface{})
+		if !ok || shown[firstOf(app, "id")] {
+			continue
+		}
+		name := firstOf(app, "displayName", "id")
+		ver := firstOf(app, "version")
+		// Pointer and native apps are numbered like YouEye ("0.7"); --verbose keeps the full name.
+		if appNumbered(app) && !verbose {
+			ver = releasecache.DisplayVersion(ver)
+		}
+		if name != "" && ver != "" {
+			lines = append(lines, versionLine{name, ver})
+		}
+	}
+	return lines
+}

@@ -263,7 +263,7 @@ surfaces and reach the platform through the UI gateway:
 
 ```yaml
 source:
-  node: "24"                     # node: 22 | 24; a Debian 12 system container, the app in /opt/app
+  node: "24"                     # node: 22 | 24; a Debian 13 system container (the box's pinned base), the app in /opt/app
   package:                       # in a market (0.6.20 on): the app's standalone.tar, pinned like an image digest
     url: https://github.com/YouEye-Platform/Notes/releases/download/v0.6.4/standalone.tar
     sha256: a32e8740335410066a17564685996d68b2989c82544591af6ec73d1cc6e96cfd
@@ -286,9 +286,34 @@ added by URL), where it needs `requires: { youeye: ">=0.6.20" }`; an app reposit
 none, and `Tools/market/native-pin` adds it from a release. The box downloads the file by the release-download rules
 and refuses it unless both size and SHA-256 match.
 
-Surfaces also take `description`, `permissions`, `settings` (fields `{ key, type, label, … }`) and `triggers`;
+**A native app as an image (0.8.0).** `platform: native` beside `image:` makes an image app native: it gets the app
+token and the UI gateway, its surfaces, `profile:read` and sign-out like a `source:` app, and runs in an OCI container
+(sidecars allowed). Only `source:` makes a system container. Its image may come as a release file instead of from a
+registry:
+
+```yaml
+requires: { youeye: ">=0.8.0" }
+platform: native
+image: ghcr.io/youeye-platform/notes@sha256:4f0c…   # pinned by digest: the file must be this image
+image_file:                      # the image as an OCI archive among the app's release files
+  url: https://github.com/YouEye-Platform/Notes/releases/download/v0.8.0/image.tar
+  sha256: 9b1e…                  # of the archive file
+  size: 61440000                 # bytes, at most 1 GiB
+```
+
+The box downloads `image_file` by the release-download rules, refuses it unless size and SHA-256 match, and loads it
+with Spine's image loader, which checks every blob and refuses an archive whose image digest is not the one `image:`
+names. No registry is read for it (an install, an update, a job that runs the same image). An image the box already
+has (the same digest) is used as it is; the box's image pruning removes it once nothing needs it. An image the
+loader takes is configured as a pulled one: its `Env` (PATH included) and its `VOLUME`s, which the loader writes as
+tmpfs mounts. `image_file` needs `image:` pinned by digest; a GPU variant (`gpu.images`) comes from its registry.
+
+Surfaces also take `description`, `permissions`, `settings` (fields `{ key, type, label, … }`) and `triggers`.
+`permissions` are what the surface's app needs each person to allow (asked at the person's first sign-in to the app):
+`notifications:send` on a `notification` surface lets the app send that person notifications, `timeline:write`
+timeline entries; the list is in [native-apps.md](native-apps.md#notifications-and-permissions).
 `capabilities` takes `widgets`, `settings_panel`, `notifications` (`true` | `push`), `info_cards` and `events`
-(platform event names delivered to the app). How native apps are built, released and talk to the platform is in
+(platform event names delivered to the app); they label the app in the Market and ask for no permission. How native apps are built, released and talk to the platform is in
 [native-apps.md](native-apps.md).
 
 ## Setup files (`setup/*.yaml`)
@@ -370,7 +395,7 @@ remove:                          # optional: undo steps, run when the feature is
 - **A failing step says what it printed**: the last 20 lines of an `exec` step's stdout and stderr (labelled
   when both have some), or of an `http` step's response body (not for a redirect), each line cut at 300 characters
   and 2000 in all. The install error and `SetupStepError` get them on one line (at most 600 characters), the
-  Control Panel's journal line by line, `allow_failure` steps included. Every secret the file could hand the step
+  Control Panel log line by line, `allow_failure` steps included. Every secret the file could hand the step
   (`${secret.*}`, `${sso.client_secret}`, the database's password and URL, any value under a key that names a
   secret, values saved under such keys) and the usual shapes of one (PEM blocks, JWTs, bearer and basic
   credentials, known token prefixes, `password=…` and `"secret": "…"` pairs, `--password …`, credentials in URLs)
@@ -1006,6 +1031,8 @@ that reads it:
 | `youeye-app.yaml` | `provides[].page` | 0.6.24 |
 | `youeye-app.yaml` | `provides[].type` of `page` | 0.6.24 |
 | setup file | `for` of `connect-type:<type>` | 0.6.24 |
+| `youeye-app.yaml` | `platform` | 0.8.0 |
+| `youeye-app.yaml` | `image_file` | 0.8.0 |
 
 (`public_access` is 0.6.4: stable 0.6.3 is build 0.6.3-dev.20, made before the field.)
 
@@ -1033,6 +1060,25 @@ Variables work the same way (`VARIABLES_SINCE`): an older box refuses an unknown
   `node --import tsx control-panel/scripts/integration-points.ts` prints them as JSON (`YOUEYE_ROOT` names the
   checkout whose `VERSION` it adds), for market tooling that looks for apps that could adopt one. A plan that adds
   such a feature adds its item (`tests/integration-points.spec.ts` checks each against the schema and this table).
+
+## An app as a file (`.youeye-app`)
+
+An app can also be handed over as one file, `<id>-<version>.youeye-app`: a tar archive (plain, ustar, GNU or pax)
+of
+
+- `youeye-app.yaml`: an `image:` app (with or without `platform: native`) whose image is pinned by digest; a
+  `source:` app cannot come as a file;
+- `setup/<name>.yaml`: its setup files, if any;
+- pictures the manifest names (`listing.icon_file`: svg, png, webp or jpg, at most 512 KiB), next to the manifest;
+- `image.tar`: the app's image as an OCI archive (`oci-layout`, `index.json` naming exactly one image,
+  `blobs/sha256/…`), whose image digest is the one `image:` names.
+
+Nothing else may be in it (another file, a link, a device, an absolute path or one with `..` is refused), each part
+once; the manifest and setup files at most 1 MiB each, the image at most 1 GiB. The box reads the file where it lies,
+checks the manifest as a market's, compares the digest in `image.tar`'s `index.json` with `image:`, and copies only
+`image.tar` out for Spine's image loader, which checks it again. Sidecar images other than the file's come from
+their registries as usual. How such a file is installed and updated is in
+[market.md](market.md#apps-from-a-file); YouEye-Canvas builds one (`scripts/build-app-file`).
 
 ## Other kinds
 - **Bundle** (`bundles/<id>/bundle.yaml`, `youeye.bundle.v1`): `id`, `name`, `description`, `icon`, `category`,

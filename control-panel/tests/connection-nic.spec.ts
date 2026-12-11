@@ -107,6 +107,7 @@ function fixture(options: {
       getSubnetBase: async () => '10.0.3',
       getSystemStaticIP: async (name: string) => ({ 'youeye-postgres': '10.0.3.10', 'youeye-caddy': '10.0.3.13', 'youeye-pihole': '10.0.3.14', 'youeye-ui': '10.0.3.15', 'youeye-control': '10.0.3.16', 'youeye-pointer': '10.0.3.17' } as Record<string, string>)[name] ?? null,
     },
+    '@/lib/identity/location': { CONTROL_CONTAINER: 'youeye-control', IDENTITY_CONTAINER: 'youeye-id', IDENTITY_PORT: 3001, identityContainer: async () => 'youeye-control' },
     '@/lib/market/install-tracker': { describeErrorChainForLog: (error: unknown) => String(error) },
     './container-ip': {
       getContainerIP: async () => null,

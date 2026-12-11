@@ -17,19 +17,11 @@ test('Pointer candidate resolution and updates use the box channel index', () =>
   const checks = read('src/lib/apps/lxd-updates.ts');
   const route = read('src/app/api/apps/[name]/update/route.ts');
   const infrastructureDeployer = read('src/lib/infrastructure/deployer.ts');
-  const lxdDeployer = read('src/lib/infrastructure/lxd-deployer.ts');
   const updater = read('src/lib/apps/lxd-updater.ts');
   assert.match(checks, /readChannelIndex\(\)\)\.index\.products\.pointer/);
   assert.doesNotMatch(checks, /effectiveChannel|resolveCandidate|package\.json/);
   assert.match(route, /await withUserOperationLockWait\(\(\) => updateLXDApp\(appDef, emit\)\)/);
   assert.match(infrastructureDeployer, /resolve: \(\) => resolveNativeProduct\('pointer'\)/);
-  assert.match(infrastructureDeployer, /tag: resolved\.tag/);
-  assert.match(infrastructureDeployer, /artifactSHA256: resolved\.artifactSHA256/);
-  assert.match(lxdDeployer, /export async function resolveUIRelease/);
-  assert.match(lxdDeployer, /releaseAssetURL\(repository, selected\.release\.tag, artifact\)/);
-  assert.doesNotMatch(lxdDeployer, /effectiveChannel|releaseChannelKey|giteaBaseURL/);
-  assert.match(lxdDeployer, /\.youeye-artifact-sha256/);
-  assert.match(lxdDeployer, /return \{ \.\.\.release, artifactSHA256 \}/);
   assert.match(updater, /resolveNativeProduct\('pointer'\)/);
   assert.match(updater, /updates with the System release/);
 });
@@ -48,9 +40,9 @@ test('Pointer waits for a real setup issuer and is refreshed on every domain cha
   assert.match(deployer, /export async function configurePointerForPlatform/);
   assert.match(deployer, /exists \? await getCoreProvenance\('app:pointer'\) : null/);
   assert.match(deployer, /exists && !provenance[\s\S]*deployPointerContainerFromConfiguredSource\(true\)/);
-  assert.match(lifecycle, /systemctl', 'disable', '--now', 'youeye-pointer\.service'/);
-  assert.match(lifecycle, /systemctl', 'enable', 'youeye-pointer\.service'/);
-  assert.match(lifecycle, /systemctl', 'restart', 'youeye-pointer\.service'/);
+  assert.match(lifecycle, /setPointerAutostart\(false, \{ incus \}\);\s*await incus\.stop\(POINTER_CONTAINER\)/);
+  assert.match(lifecycle, /setPointerAutostart\(true, \{ incus \}\)[\s\S]*await incus\.start\(POINTER_CONTAINER\)/);
+  assert.doesNotMatch(lifecycle, /systemctl|\/bin\/sh/, 'the image has no service manager and no shell');
   assert.match(setup, /ai\?: StepState/);
   assert.match(setup, /\['ai', async \(\) => \{[\s\S]*configurePointerForPlatform\(undefined, \{ deferRoutes: true \}\)/);
   assert.ok(setup.indexOf("await settingsService.setRaw({") < setup.indexOf('await configurePointerForPlatform('),
@@ -75,5 +67,5 @@ test('static updates require admin and CSRF before streaming and share lifecycle
   assert.ok(route.indexOf('if (!session.isAdmin)') < stream);
   assert.ok(route.indexOf('await verifyCSRFToken') < stream);
   assert.match(updater, /withAppLifecycle\(appDef\.id, \(\) => updateLXDAppUnderLifecycle\(appDef, emit\)\)/);
-  assert.ok(updater.indexOf('await configurePointerService();') > updater.indexOf("tar -xf /tmp/update.tar"));
+  assert.ok(updater.indexOf('await configurePointerService();') > updater.indexOf('await deployPointerContainer(staged, false)'));
 });

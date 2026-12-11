@@ -74,7 +74,8 @@ async function headers() {
   const [pending, setPending] = useState<Pending | null>(null);
   const [notice, setNotice] = useState("");
   // The box never downgrades: a channel behind the installed version offers nothing.
-  const available = !!candidate && !candidate.behind && candidate.manifest_sha256 !== status.installed?.manifest_sha256;
+  const available = !!candidate && !candidate.behind && !candidate.reinstall_required && !!candidate.manifest_sha256
+    && candidate.manifest_sha256 !== status.installed?.manifest_sha256;
   const postgresMoveFrom = postgresMoveOffer(status, candidate);
   // Release notes: the lines an available update brings, the installed line after an update, and the history.
   const notes = useReleaseNotes(true, available ? candidate.release.version : undefined, `${status.installed?.release.version ?? ""} ${status.transaction?.phase ?? ""}`);
@@ -197,7 +198,8 @@ async function headers() {
       <WhatsNew lines={notes?.update} />
       <Button disabled={!!busy || !!pending} onClick={() => void submit("stage")}>{candidate.restart_required ? translateInterface("mb1025ed60c51", { value0: displayRelease(String(candidate.release.version)) }) : translateInterface("mfa4031f94844", { value0: displayRelease(String(candidate.release.version)) })}</Button>
     </div>}
-    {candidate && !available && !unfinished && <p className="text-sm text-muted-foreground" role="status">{candidate.behind && candidate.message ? candidate.message : t("update.upToDate")}</p>}
+    {candidate && !available && !unfinished && <p className="text-sm text-muted-foreground" role="status">{candidate.reinstall_required ? t("update.reinstall", { version: displayRelease(candidate.release.version) })
+      : candidate.behind && candidate.message ? candidate.message : t("update.upToDate")}</p>}
     {unfinished && <div className="space-y-3">
       <p className="text-sm text-muted-foreground">{translateInterface("m9da15bdd0599", {version: displayRelease(transaction.target_version)})}</p>
       {waitingForApps && <p className="text-sm text-muted-foreground">{translateInterface("m7460797e6c6d")}</p>}

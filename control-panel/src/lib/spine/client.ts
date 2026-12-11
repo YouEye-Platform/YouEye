@@ -10,7 +10,8 @@
 import http from 'http';
 import type { BackupEncryption, BackupSourceIdentity, SpineBackupStatus } from '@/lib/backup/types';
 
-const SPINE_SOCKET = '/var/run/youeye/youeye.sock';
+/** Spine's socket inside `youeye-control`: Spine's proxy device listens here (corepart.SpineSocket). */
+export const SPINE_SOCKET = '/run/youeye/youeye.sock';
 const UNREACHABLE_SOCKET_CODES = new Set(['ENOENT', 'ECONNREFUSED', 'ENOTSOCK']);
 
 /**
@@ -162,6 +163,19 @@ export interface SpineLeftoverInstancePath {
   state: 'absent' | 'removed';
   path?: string;
   unmounted?: number;
+}
+
+/**
+ * What `POST /api/appliance/incus/rebase` did: `current` when the container already ran on the base image the System
+ * image pins, `rebased` when its root was moved onto it (`from` and `to` are image fingerprints, `release` the
+ * Debian release it runs now).
+ */
+export interface SpineContainerRebase {
+  state: 'current' | 'rebased';
+  name: string;
+  from?: string;
+  to: string;
+  release?: string;
 }
 
 export interface SpineUsbDevices {
@@ -409,6 +423,8 @@ export interface CoreUpdateCandidate {
   message?: string;
   /** A request for this release moves the system database when that is due (it installs something). */
   postgres_move?: boolean;
+  /** The channel's release can't be installed as an update from this box: back up, install it from its installer, restore. */
+  reinstall_required?: boolean;
 }
 export interface CoreUpdateRequest { request_id: string; command_id: string; manifest_sha256: string }
 export type CoreUpdateAction = 'stage' | 'activate' | 'resume' | 'recover' | 'cancel';
@@ -519,6 +535,8 @@ export const ARCHIVE_STEP_TIMEOUT_MS = 150_000;
  * hangs. Spine stops the step's commands when the Control Panel hangs up.
  */
 export const BACKUP_STEP_TIMEOUT_MS = 6 * 60 * 60_000 + 15 * 60_000;
+/** An image load (Spine checks every layer, writes the root filesystem and imports it): a 1 GiB image takes minutes. */
+export const IMAGE_LOAD_TIMEOUT_MS = 30 * 60_000;
 
 export class SpineClient {
   private readonly socketPath: string;
@@ -764,6 +782,17 @@ export class SpineClient {
   }
 
   /**
+   * Move a stopped app container onto the base image the System image pins: its root is rebuilt from that image with
+   * the app's files carried over, and its volumes are not touched. Refused (409 `rebase_refused`) for a running
+   * container, YouEye's own containers, one not made from a Debian image and one on another storage driver: the
+   * container is unchanged then. A Spine before this call answers 404. Spine bounds one move at 25 minutes and
+   * finishes it even when this call is cut short; the wait here is longer.
+   */
+  async rebaseContainer(name: string): Promise<SpineContainerRebase> {
+    return this.request('/api/appliance/incus/rebase', 'POST', { name }, 1_800_000);
+  }
+
+  /**
    * The pool's and the disks' health as Spine read it last (at its start, then hourly). An older Spine has no such
    * route (404): the disk's health is not available then, and nothing is warned.
    */
@@ -837,6 +866,37 @@ export class SpineClient {
   }
 
   /**
+   * YouEye ID's narrow door (identity in its own container; Spine's identity_door.go): Caddy's addresses and the
+   * host's bridge addresses, for per-address sign-in limits.
+   */
+  async identityPeers(): Promise<{ caddy: string[]; shared: string[] }> {
+    return this.request('/api/identity/peers', 'GET', undefined, 10_000);
+  }
+
+  /** The door: the apps behind forward-auth, which a sign-in may return to. */
+  async identityApps(): Promise<{ apps: Array<{ appId: string; subdomain: string; domain: string; forwardAuthEnabled: boolean }>; damaged: string[] }> {
+    return this.request('/api/identity/apps', 'GET', undefined, 10_000);
+  }
+
+  /** The door: whether the System update is moving the platform database. */
+  async identityDatabasePause(): Promise<{ paused: boolean }> {
+    return this.request('/api/identity/database-pause', 'GET', undefined, 10_000);
+  }
+
+  /** An app's launch permissions for the consent page, and the person's choice (YouEye ID's door to the dashboard). */
+  async identityAppLaunchPermissions(question: {
+    appId: string; identityUserId: string; username: string; email?: string | null;
+    grantPermissions: string[]; denyUnselected: boolean;
+  }): Promise<{ permissions?: unknown; display?: unknown }> {
+    return this.request('/api/identity/app-launch-permissions', 'POST', question, 12_000);
+  }
+
+  /** The dashboard's name and name style for the sign-in page (YouEye ID's door). */
+  async identityBranding(): Promise<{ site_name?: unknown; site_name_style?: unknown }> {
+    return this.request('/api/identity/branding', 'GET', undefined, 8_000);
+  }
+
+  /**
    * Get PostgreSQL connection credentials
    */
   async getPostgresCredentials(): Promise<SpinePostgresCredentials> {
@@ -904,6 +964,19 @@ export class SpineClient {
     base_url: string;
   }): Promise<{ status: string; message: string }> {
     return this.request('/api/ui/sso', 'POST', params);
+  }
+
+  /**
+   * Make youeye-ui from the installed release's dashboard image, or start or restart the one there (its folder
+   * changed). start false leaves a new one stopped: a fresh install's dashboard waits for its database.
+   */
+  async ensureCoreUI(options: { start: boolean; restart: boolean }): Promise<{ status: string }> {
+    return this.request('/api/core/ui', 'POST', options, 11 * 60_000);
+  }
+
+  /** Restart YouEye ID's container; answers once it serves its signing keys again. */
+  async restartIdentity(): Promise<{ status: string }> {
+    return this.request('/api/core/identity/restart', 'POST', undefined, 5 * 60_000);
   }
 
   /**
@@ -1058,6 +1131,15 @@ export class SpineClient {
       runtimes: Array.isArray(response.runtimes) ? response.runtimes : [],
       volumes: Array.isArray(response.volumes) ? response.volumes : [],
     };
+  }
+
+  /**
+   * Load an OCI image archive (a file below /var/lib/youeye) into Incus when it is the image `expect` names
+   * (`sha256:<manifest digest>`); an image Incus already has is reused. Refusals are SpineAPIError with `code`
+   * `invalid_request` (400), `digest_mismatch` (409), `invalid_archive` (422) or `no_space` (507).
+   */
+  async loadImage(path: string, expect: string): Promise<{ digest: string; fingerprint: string; reused?: boolean }> {
+    return this.request('/api/appliance/images/load', 'POST', { path, expect }, IMAGE_LOAD_TIMEOUT_MS);
   }
 
   async importIncusInstance(params: {

@@ -40,14 +40,13 @@ export interface AppDefinition {
   /** Web UI port inside the container (if applicable) */
   webPort?: number;
   /** LXD app configuration for updates (required when type=lxd and updatedBy=control-panel) */
+  /**
+   * A part with its own release, shown with its version and updates among the apps: the dashboard (a member of the
+   * System release), YouEye AI (its own product, updated by the Control Panel; both in OCI containers), or a Market app
+   * in a system container.
+   */
   lxdConfig?: {
-    appDir: string;
-    serviceName: string;
     healthEndpoint?: string;
-    /** Safe, credential-free command run after replacement and before restart. */
-    migrationCommand?: string;
-    /** Next.js standalone bundles need styled-jsx repaired; other runtimes do not. */
-    installStyledJsx?: boolean;
   };
   /** Links to existing management pages (temporary) */
   managementLinks?: Array<{ label: string; href: string }>;
@@ -142,8 +141,6 @@ export const APP_DEFINITIONS: AppDefinition[] = [
     updatedBy: 'control-panel',
     webPort: 3000,
     lxdConfig: {
-      appDir: '/opt/youeye-ui',
-      serviceName: 'youeye-ui',
       healthEndpoint: '/api/health',
     },
   },
@@ -158,11 +155,7 @@ export const APP_DEFINITIONS: AppDefinition[] = [
     updatedBy: 'control-panel',
     webPort: 4001,
     lxdConfig: {
-      appDir: '/opt/pointer',
-      serviceName: 'youeye-pointer',
       healthEndpoint: '/readyz',
-      migrationCommand: 'set -a; . /etc/youeye-pointer.env; set +a; /opt/pointer/bun /opt/pointer/migrate.js --expect-database pointer',
-      installStyledJsx: false,
     },
     managementLinks: [{ label: 'AI Settings', href: '/settings/ai' }],
   },
@@ -195,7 +188,9 @@ export function appDefinitionFromManifest(
   const containers = manifest.containers;
   const primary = containers.find((c) => c.primary) || containers[0];
 
-  if (manifest.integration === 'native' || primary?.type === 'lxd') {
+  // A system container (`source:`); a native app in an OCI container (`platform: native`) is an OCI app here. A
+  // manifest without container types (an older record) is native by its integration alone.
+  if (primary?.type === 'lxd' || (manifest.integration === 'native' && !primary?.type)) {
     const containerName = containers.length === 1 ? `app-${appId}` : `app-${appId}-${primary.name}`;
     return {
       id: appId,
@@ -208,8 +203,6 @@ export function appDefinitionFromManifest(
       updatedBy: 'control-panel',
       webPort: primary?.port || 3000,
       lxdConfig: {
-        appDir: primary?.source?.appDir || '/opt/app',
-        serviceName: containerName,
         healthEndpoint: primary?.healthCheck?.type === 'http' ? (primary.healthCheck.path || '/api/health') : '/api/health',
       },
     };

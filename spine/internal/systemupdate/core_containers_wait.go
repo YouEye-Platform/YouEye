@@ -10,9 +10,9 @@ import (
 // core containers up some time after the API answers, and Spine starts Pi-hole
 // later still. Two waits cover that. Both only read.
 
-// coreVerifiedContainers are the containers whose installed trees
-// verify-members walks. The walk refuses a container that is not running.
-var coreVerifiedContainers = []string{"youeye-control", "youeye-ui"}
+// coreVerifiedContainers are the core containers verify-members records the
+// running images of. It refuses a container that is not running.
+var coreVerifiedContainers = []string{"youeye-control", "youeye-id", "youeye-ui"}
 
 // coreContainersStartWait bounds how long the coordinator waits for
 // coreVerifiedContainers before it launches verify-members. The wait is the
@@ -26,7 +26,7 @@ var (
 
 // coreContainersNotRunningError is the journal's error after that wait ended
 // first.
-const coreContainersNotRunningError = "The Control Panel and dashboard containers (youeye-control, youeye-ui) were not running, so the update has changed nothing; resume this request once they run"
+const coreContainersNotRunningError = "The Control Panel, YouEye ID and dashboard containers (youeye-control, youeye-id, youeye-ui) were not running, so the update has changed nothing; resume this request once they run"
 
 // waitCoreContainersRunning returns once Incus reports every one of
 // coreVerifiedContainers running. Any failed observation (Incus not answering

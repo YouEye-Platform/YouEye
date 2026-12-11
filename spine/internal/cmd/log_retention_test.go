@@ -61,25 +61,44 @@ func TestCapIncusLogsKeepsTheTailAndDropsRotatedFilesFirst(t *testing.T) {
 	}
 }
 
-func TestContainerJournalLimitsAreWrittenOnlyIntoRunningContainers(t *testing.T) {
-	var calls []string
-	var input string
-	run := func(in string, args ...string) ([]byte, error) {
-		calls = append(calls, strings.Join(args, " "))
-		if args[0] == "list" {
-			if args[1] == "youeye-ui" {
-				return []byte("STOPPED\n"), nil
-			}
-			return []byte("RUNNING\n"), nil
+func TestPruneJournalArchivesGoesByTheNewestEntry(t *testing.T) {
+	root := t.TempDir()
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	files := map[string]time.Duration{
+		// The file an older release wrote for weeks, archived at the update 10 days ago: its first entry is
+		// 40 days old, its newest 10. It stays.
+		"m1/system@0001-0002-0003.journal":    10 * 24 * time.Hour,
+		"m1/system@0004-0005-0006.journal":    15 * 24 * time.Hour, // newest entry 15 days old: goes
+		"m1/user-1000@0007-0008-0009.journal": 20 * 24 * time.Hour,
+		"m1/system@0a0b-0c0d.journal~":        30 * 24 * time.Hour, // set aside by journald: goes
+		"m1/system.journal":                   40 * 24 * time.Hour, // the active file stays
+		"m1/notes.txt":                        40 * 24 * time.Hour,
+		"m2/system@1111-2222-3333.journal":    13 * 24 * time.Hour,
+	}
+	for rel, age := range files {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
 		}
-		input = in
-		return []byte("applied\n"), nil
+		if err := os.WriteFile(p, []byte("x"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, now.Add(-age), now.Add(-age)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	ensureContainerJournalLimits(run)
-	if len(calls) != 3 || !strings.HasPrefix(calls[1], "exec youeye-control -- sh -c ") || !strings.HasSuffix(calls[1], " sh "+containerJournalDropIn) {
-		t.Fatalf("calls %q", calls)
+	removed, err := pruneJournalArchives(root, 14*24*time.Hour, now)
+	if err != nil || removed != 3 {
+		t.Fatalf("removed %d, %v", removed, err)
 	}
-	if input != "[Journal]\nSystemMaxUse=128M\nMaxRetentionSec=14day\n" {
-		t.Fatalf("drop-in %q", input)
+	for rel := range files {
+		_, err := os.Stat(filepath.Join(root, rel))
+		gone := rel == "m1/system@0004-0005-0006.journal" || rel == "m1/user-1000@0007-0008-0009.journal" || rel == "m1/system@0a0b-0c0d.journal~"
+		if gone != os.IsNotExist(err) {
+			t.Errorf("%s: gone=%v, stat %v", rel, gone, err)
+		}
+	}
+	if n, err := pruneJournalArchives(filepath.Join(root, "missing"), time.Hour, now); n != 0 || err != nil {
+		t.Fatalf("missing root: %d, %v", n, err)
 	}
 }

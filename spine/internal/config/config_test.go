@@ -16,8 +16,8 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Deployment.ControlPanel.Port != 3000 {
 		t.Errorf("default CP port = %d, want 3000", cfg.Deployment.ControlPanel.Port)
 	}
-	if cfg.Deployment.UI.AppDir != "/opt/youeye-ui" {
-		t.Errorf("default UI app dir = %q, want /opt/youeye-ui", cfg.Deployment.UI.AppDir)
+	if cfg.Deployment.UI.AppDir != "/opt/app" {
+		t.Errorf("default UI app dir = %q, want /opt/app", cfg.Deployment.UI.AppDir)
 	}
 	if cfg.API.Auth.MaxAttempts != 5 {
 		t.Errorf("default MaxAttempts = %d, want 5", cfg.API.Auth.MaxAttempts)

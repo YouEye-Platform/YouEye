@@ -1,16 +1,19 @@
-import { execCommand } from '@/lib/incus/server';
+import { execCommand, incusDownloadFile } from '@/lib/incus/server';
 import { CONTAINER_DOMAIN } from '@/lib/market/constants';
 import { generatePassword, getOrCreateSecret, readSecret } from '@/lib/infrastructure/secrets';
 import { getIdentityConfig } from '@/lib/identity/config';
 import { POINTER_PLATFORM_AUDIENCE, POINTER_PLATFORM_SUBJECT } from '@/lib/identity/tokens';
-import { injectCaddyRootCA } from '@/lib/market/caddy-ca';
+import { caddyTrustBundle } from '@/lib/market/caddy-ca';
 import { withAppLifecycle } from '@/lib/market/update-admission';
 import { ensurePointerStorage } from './storage';
-import { getSystemStaticIP } from '@/lib/incus/static-ips';
-import { pointerIdentityHosts } from './identity-host';
+import { writeSystemDnsmasq } from '@/lib/incus/static-ips';
+import { POINTER_MANAGEMENT_BASE } from './client';
+import {
+  POINTER_APP_DIR, POINTER_CONTAINER, POINTER_ENV_FILE, POINTER_TRUST_FILE, pointerEnvironment, pointerEnvironmentFile,
+  pointerIncus, setPointerAutostart, writePointerFile,
+} from './runtime';
 
 const POINTER_DATABASE = 'pointer';
-const POINTER_CONTAINER = 'youeye-pointer';
 
 async function ensurePointerDatabase(postgresPassword: string) {
   const check = await execCommand('youeye-postgres', [
@@ -30,6 +33,22 @@ export async function configurePointerService(oldIssuer?: string) {
   return withAppLifecycle('pointer', () => configurePointerServiceUnderLifecycle(oldIssuer));
 }
 
+/** The release's own release-manifest.json (in the image), read from the container's files; {} when unreadable. */
+async function pointerBuild(): Promise<Record<string, unknown>> {
+  try {
+    const parsed = JSON.parse((await incusDownloadFile(POINTER_CONTAINER, `${POINTER_APP_DIR}/release-manifest.json`)).toString('utf8'));
+    return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Configure YouEye AI's container and (re)start it: its database, its folder on the host (the managed configuration
+ * and the trust bundle), the identity record on the system bridge, an identity transition when the issuer changed, and
+ * autostart on. The migration runs in the container's start (POINTER_MIGRATE_ON_START): a failed one stops the
+ * container, and `waitForPointer` says so.
+ */
 async function configurePointerServiceUnderLifecycle(oldIssuer?: string) {
   const postgresPassword = await readSecret('postgres', '.pg_password');
   if (!postgresPassword) throw new Error('PostgreSQL credential is unavailable');
@@ -40,31 +59,22 @@ async function configurePointerServiceUnderLifecycle(oldIssuer?: string) {
   ]);
   await ensurePointerDatabase(postgresPassword);
   await ensurePointerStorage();
-  await injectCaddyRootCA(POINTER_CONTAINER);
+  await writePointerFile(POINTER_TRUST_FILE, await caddyTrustBundle(), 0o644);
 
-  // System bridge DNS resolves container names, not the configured public
-  // domain. Route this single authority to local Caddy before JWKS is fetched.
-  // Replace only our owned record during domain changes and restored subnets.
-  const caddyIP = await getSystemStaticIP('youeye-caddy');
-  if (!caddyIP) throw new Error('Local identity proxy address is unavailable');
-  const hosts = await execCommand(POINTER_CONTAINER, ['/bin/cat', '/etc/hosts'], { timeout: 5_000 });
-  if (hosts.exitCode !== 0) throw new Error('Pointer identity address discovery failed');
-  const nextHosts = pointerIdentityHosts(hosts.stdout, new URL(identity.externalUrl).hostname, caddyIP);
-  if (nextHosts !== hosts.stdout) {
-    const encoded = Buffer.from(nextHosts).toString('base64');
-    const written = await execCommand(POINTER_CONTAINER, ['/bin/sh', '-c',
-      `umask 022; printf '%s' '${encoded}' | base64 -d > /etc/hosts`,
-    ], { timeout: 5_000 });
-    if (written.exitCode !== 0) throw new Error('Pointer identity address reconciliation failed');
-  }
+  // The system bridge's DNS answers the public identity name with local Caddy's address, so YouEye AI fetches YouEye
+  // ID's keys under its public name and certificate without leaving the box (static-ips.ts, systemDnsmasq).
+  await writeSystemDnsmasq(new URL(identity.externalUrl).hostname);
 
+  const incus = await pointerIncus();
   const databaseUrl = `postgresql://youeye:${encodeURIComponent(postgresPassword)}@youeye-postgres.${CONTAINER_DOMAIN}:5432/${POINTER_DATABASE}`;
   if (oldIssuer && oldIssuer !== identity.issuer) {
     // Exact local database-owner migration provided by the signed Pointer payload.
     // Its guards retain audience/subject, reject stale old issuers, and write an
     // audit receipt for idempotent retries; no runtime verifier bypass is used.
+    // It runs in the container, which runs it on the configuration it has.
+    if (await incus.state(POINTER_CONTAINER) !== 'Running') await incus.start(POINTER_CONTAINER);
     const transition = await execCommand(POINTER_CONTAINER, [
-      '/opt/pointer/bun', '/opt/pointer/transition-managed-identity.js',
+      `${POINTER_APP_DIR}/bun`, `${POINTER_APP_DIR}/transition-managed-identity.js`,
       '--expect-database', POINTER_DATABASE,
     ], { environment: {
       DATABASE_URL: databaseUrl,
@@ -75,108 +85,46 @@ async function configurePointerServiceUnderLifecycle(oldIssuer?: string) {
     }, timeout: 30_000 });
     if (transition.exitCode !== 0) throw new Error('Pointer identity transition rejected; retry with the exact original identity');
   }
-  // This file is inside the digest-verified release artifact. Forward its public
-  // identity so readiness reports the deployed build instead of a dev default.
-  const release = await execCommand(POINTER_CONTAINER, [
-    '/bin/cat', '/opt/pointer/release-manifest.json',
-  ], { timeout: 10_000 });
-  const build = release.exitCode === 0 ? JSON.parse(release.stdout) as Record<string, unknown> : {};
-  const buildFields: Record<string, unknown> = {
-    POINTER_COMPONENT_VERSION: build.version,
-    POINTER_BUILD_REPOSITORY: build.repository,
-    POINTER_BUILD_BRANCH: build.branch,
-    POINTER_BUILD_COMMIT: build.commit,
-  };
-  const buildEnvironment = Object.fromEntries(Object.entries(buildFields).filter(
-    (entry): entry is [string, string] => typeof entry[1] === 'string' && /^[A-Za-z0-9:/._-]+$/.test(entry[1]),
-  ));
-  const environment = {
-    ...buildEnvironment,
-    POINTER_DATABASE_URL: databaseUrl,
-    POINTER_JWT_SECRET: jwtSecret,
-    POINTER_ENCRYPTION_SECRET: encryptionSecret,
-    POINTER_PLATFORM_ISSUER: identity.issuer,
-    POINTER_PLATFORM_JWKS: `${identity.externalUrl}/oauth/jwks`,
-    POINTER_PLATFORM_AUDIENCE: POINTER_PLATFORM_AUDIENCE,
-    POINTER_PLATFORM_SUBJECT: POINTER_PLATFORM_SUBJECT,
-    POINTER_PROVIDERS_DIR: '/opt/pointer/providers.d',
-    POINTER_MIGRATIONS_DIR: '/opt/pointer/drizzle',
-  };
-  const writeEnvironment = await execCommand(POINTER_CONTAINER, ['/bin/sh', '-c', [
-    'umask 077',
-    'install -d -m 0700 /var/lib/pointer /var/lib/pointer/engine',
-    'install -d -m 0755 /var/lib/pointer/ui',
-    'cp -a /opt/pointer/ui/. /var/lib/pointer/ui/',
-    // The no-op keeps the grouped command valid after the array is joined
-    // with semicolons (`{ :; ...; }`). A bare `{;` is invalid POSIX shell.
-    '{ :',
-    'printf "%s\\n" "DATABASE_URL=$POINTER_DATABASE_URL"',
-    'printf "%s\\n" "JWT_SECRET=$POINTER_JWT_SECRET"',
-    'printf "%s\\n" "ENCRYPTION_SECRET=$POINTER_ENCRYPTION_SECRET"',
-    'printf "%s\\n" "POINTER_DEPLOYMENT_MODE=managed"',
-    'printf "%s\\n" "POINTER_BACKGROUND_JOBS_ENABLED=true"',
-    'printf "%s\\n" "MANAGEMENT_BIND=0.0.0.0"',
-    'printf "%s\\n" "MANAGEMENT_PORT=4001"',
-    'printf "%s\\n" "INFERENCE_BIND=0.0.0.0"',
-    'printf "%s\\n" "INFERENCE_PORT=4002"',
-    'printf "%s\\n" "PLATFORM_ISSUER=$POINTER_PLATFORM_ISSUER"',
-    'printf "%s\\n" "PLATFORM_AUDIENCE=$POINTER_PLATFORM_AUDIENCE"',
-    'printf "%s\\n" "PLATFORM_SUBJECT=$POINTER_PLATFORM_SUBJECT"',
-    'printf "%s\\n" "PLATFORM_INTEGRATION_ID=youeye-native"',
-    'printf "%s\\n" "PLATFORM_JWKS_URL=$POINTER_PLATFORM_JWKS"',
-    'printf "%s\\n" "PLATFORM_SIGNING_ALGORITHMS=RS256"',
-    'printf "%s\\n" \'MANAGED_SERVICE_PRINCIPAL_NAME="YouEye managed applications"\'',
-    'printf "%s\\n" "POINTER_PROVIDERS_DIR=$POINTER_PROVIDERS_DIR"',
-    'printf "%s\\n" "POINTER_MIGRATIONS_DIR=$POINTER_MIGRATIONS_DIR"',
-    'printf "%s\\n" "POINTER_ENGINE_STATE_DIR=/var/lib/pointer/engine"',
-    'printf "%s\\n" "POINTER_UI_DIR=/opt/pointer/ui"',
-    'printf "%s\\n" "POINTER_UI_ARCHIVE_DIRS=/var/lib/pointer/ui"',
-    ...Object.keys(buildEnvironment).map((key) => `printf "%s\\n" "${key}=$${key}"`),
-    '} > /etc/youeye-pointer.env',
-  ].join('; ')], { environment, timeout: 15_000 });
-  if (writeEnvironment.exitCode !== 0) throw new Error('Pointer service configuration failed');
 
-  const migrated = await execCommand(POINTER_CONTAINER, [
-    '/opt/pointer/bun', '/opt/pointer/migrate.js', '--expect-database', POINTER_DATABASE,
-  ], { environment: { DATABASE_URL: databaseUrl, POINTER_MIGRATIONS_DIR: environment.POINTER_MIGRATIONS_DIR }, timeout: 120_000 });
-  if (migrated.exitCode !== 0) throw new Error('Pointer database migration failed');
+  await writePointerFile(POINTER_ENV_FILE, pointerEnvironmentFile(pointerEnvironment({
+    databaseUrl, jwtSecret, encryptionSecret,
+    issuer: identity.issuer,
+    jwksUrl: `${identity.externalUrl}/oauth/jwks`,
+    audience: POINTER_PLATFORM_AUDIENCE,
+    subject: POINTER_PLATFORM_SUBJECT,
+    // Inside the digest-verified image: readiness reports the deployed build instead of a dev default.
+    build: await pointerBuild(),
+  })), 0o600);
 
-  const enabled = await execCommand(POINTER_CONTAINER, [
-    '/usr/bin/systemctl', 'enable', 'youeye-pointer.service',
-  ], { timeout: 30_000 });
-  if (enabled.exitCode !== 0) throw new Error('Pointer service enable failed');
-
-  // A configured service may already be healthy under the old platform
-  // issuer. Always restart after writing the managed environment so setup and
-  // later domain changes take effect immediately.
-  const restarted = await execCommand(POINTER_CONTAINER, [
-    '/usr/bin/systemctl', 'restart', 'youeye-pointer.service',
-  ], { timeout: 30_000 });
-  if (restarted.exitCode !== 0) throw new Error('Pointer service restart failed');
+  await setPointerAutostart(true, { incus });
+  // A configured service may already be healthy under the old platform issuer: it always starts again on the file
+  // just written, so setup and later domain changes take effect at once.
+  if (await incus.state(POINTER_CONTAINER) === 'Running') await incus.stop(POINTER_CONTAINER);
+  await incus.start(POINTER_CONTAINER);
 }
 
 /**
- * Keep an already-created Pointer container quiet until onboarding supplies
- * the platform domain used by its managed identity issuer. The release's
- * standalone defaults deliberately fail closed without CORS_ORIGIN, so
- * allowing systemd to repeatedly start it before managed configuration exists
- * creates a permanent crash loop rather than useful bootstrap progress.
+ * Keep an already-created Pointer container stopped until onboarding supplies the platform domain used by its managed
+ * identity issuer: autostart off and stopped. Pointer's standalone defaults fail closed without it, so starting it
+ * earlier would only stop again.
  */
 export async function deferPointerServiceUntilSetup() {
-  const stopped = await execCommand(POINTER_CONTAINER, [
-    '/usr/bin/systemctl', 'disable', '--now', 'youeye-pointer.service',
-  ], { timeout: 30_000 });
-  if (stopped.exitCode !== 0) throw new Error('Pointer service could not be deferred until setup');
+  const incus = await pointerIncus();
+  await setPointerAutostart(false, { incus });
+  await incus.stop(POINTER_CONTAINER);
+  if (await incus.state(POINTER_CONTAINER) === 'Running') throw new Error('Pointer service could not be deferred until setup');
 }
 
+/** Whether YouEye AI answers ready on its management port, from here, within `timeoutMs`. */
 export async function waitForPointer(timeoutMs = 120_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const result = await execCommand(POINTER_CONTAINER, [
-      '/usr/bin/curl', '--silent', '--show-error', '--fail', '--max-time', '5',
-      'http://127.0.0.1:4001/readyz',
-    ], { timeout: 7_000 }).catch(() => null);
-    if (result?.exitCode === 0) return true;
+    try {
+      const response = await fetch(`${POINTER_MANAGEMENT_BASE}/readyz`, { signal: AbortSignal.timeout(5_000), cache: 'no-store' });
+      // Only the status counts; an unread body keeps its keep-alive connection paused.
+      await response.body?.cancel().catch(() => undefined);
+      if (response.ok) return true;
+    } catch { /* not answering yet */ }
     await new Promise((resolve) => setTimeout(resolve, 2_000));
   }
   return false;

@@ -1,9 +1,10 @@
 import { withAppLifecycle, withAppLifecycles } from '../market/update-admission';
 import { ensureIdentitySchema, identityRows as rows, identitySql as sql, identityStatementRows as statementRows } from '@/lib/identity/store';
 import type { SessionPayload } from '@/lib/auth/session';
+import { identityOperation } from '@/lib/identity/internal-api';
 import { isUuid, type ResourceOwnership } from '../../../../shared/admission';
 
-export async function admissionAdministrator(session: SessionPayload): Promise<string | null> {
+async function admissionAdministratorHere(session: SessionPayload): Promise<string | null> {
   await ensureIdentitySchema();
   const identity = session.identityId || (session.authMethod === 'cli' || session.authMethod === 'pam'
     ? (await rows<{ id: string }>(`SELECT owner_user_id::text AS id FROM identity_appliance_claim WHERE singleton`))[0]?.id : null);
@@ -12,7 +13,7 @@ export async function admissionAdministrator(session: SessionPayload): Promise<s
     WHERE id = ${sql(identity)}::uuid AND is_active AND is_admin`);
   return active.length ? identity : null;
 }
-export async function admissionManagementData(appId: string) {
+async function admissionManagementDataHere(appId: string) {
   await ensureIdentitySchema();
   const [users, groups, resources] = await Promise.all([
     rows<{ id: string; label: string; username: string; active: boolean }>(`
@@ -33,7 +34,7 @@ export async function quarantineAdmissionData(input: {
   return withAppLifecycle(input.appId, () => quarantineAdmissionDataUnderLifecycle(input));
 }
 
-async function quarantineAdmissionDataUnderLifecycle(input: {
+async function quarantineAdmissionDataUnderLifecycleHere(input: {
   appId: string; actorId: string; principalId: string; expectedRevision: number;
 }) {
   if (!isUuid(input.actorId) || !isUuid(input.principalId) || !Number.isSafeInteger(input.expectedRevision)) {
@@ -75,7 +76,7 @@ export interface UserDataDisposition {
   privateData: Array<{ appId: string; revision: number }>;
 }
 
-export async function userDataDisposition(userId: string): Promise<UserDataDisposition> {
+async function userDataDispositionHere(userId: string): Promise<UserDataDisposition> {
   if (!isUuid(userId)) throw new Error('Invalid user');
   await ensureIdentitySchema();
   const [policies, resources] = await Promise.all([
@@ -142,3 +143,10 @@ function refuseAppWideOwner(disposition: UserDataDisposition): void {
       + 'there, which closes the app), before deleting this user');
   }
 }
+
+// ─── YouEye ID's internal API (lib/identity/internal-api.ts): each runs in YouEye ID; the app locks above stay the
+// Control Panel's.
+export const admissionAdministrator = identityOperation('admission.admissionAdministrator', admissionAdministratorHere);
+export const admissionManagementData = identityOperation('admission.admissionManagementData', admissionManagementDataHere);
+export const userDataDisposition = identityOperation('admission.userDataDisposition', userDataDispositionHere);
+const quarantineAdmissionDataUnderLifecycle = identityOperation('admission.quarantineAdmissionData', quarantineAdmissionDataUnderLifecycleHere);

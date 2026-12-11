@@ -501,7 +501,7 @@ func unfreezeContainer(name string) error {
 	// Incus uses "start" on a frozen container to unfreeze, but the correct
 	// approach is the state API with action=unfreeze. Since we're using CLI,
 	// we can use "incus start" which will unfreeze a frozen container.
-	out, err := exec.Command("incus", "list", name, "--format", "csv", "-c", "s").Output()
+	out, err := exec.Command("incus", "list", "^"+name+"$", "--format", "csv", "-c", "s").Output()
 	if err != nil {
 		return fmt.Errorf("check state %s: %v", name, err)
 	}

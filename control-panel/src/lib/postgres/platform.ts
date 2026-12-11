@@ -2,6 +2,7 @@ import { lstat, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { spineClient } from '@/lib/spine/client';
 import { createPlatformDatabase } from './platform-transport';
+import { identityStandalone } from '@/lib/identity/standalone';
 
 /**
  * While the System update moves the system database to a newer PostgreSQL (postgres-system-move.ts), this file names
@@ -25,12 +26,29 @@ export async function platformDatabasePause(path = PLATFORM_DATABASE_PAUSE): Pro
   return record?.state === 'started' ? PLATFORM_DATABASE_MOVING : null;
 }
 
+/**
+ * The pause as YouEye ID in its own container sees it: it has no data folder, so Spine's door reads the same file and
+ * record. A door that cannot answer is no pause, as a missing file is.
+ */
+export async function platformDatabasePauseThroughSpine(now = Date.now()): Promise<string | null> {
+  // Asked before every command: one answer serves the commands of the next second (a sign-in runs several).
+  if (!doorPause || now - doorPause.at >= 1_000) {
+    const answer = await spineClient.identityDatabasePause().catch(() => null);
+    doorPause = { at: now, words: answer?.paused === true ? PLATFORM_DATABASE_MOVING : null };
+  }
+  return doorPause.words;
+}
+let doorPause: { at: number; words: string | null } | null = null;
+
 // CP and ID each own at most one connection (two total), including when Next
 // loads this module in several route bundles. Credentials remain server-side.
 const key = Symbol.for('youeye.platform-postgres');
 const state = globalThis as typeof globalThis & { [key]?: ReturnType<typeof createPlatformDatabase> };
-const database = state[key] ??= createPlatformDatabase(() => spineClient.getPostgresCredentials(),
-  { paused: () => platformDatabasePause() });
+// YouEye ID in its own container holds no platform login: its own database is lib/identity/database.ts.
+const database = state[key] ??= createPlatformDatabase(async () => {
+  if (identityStandalone()) throw new Error('YouEye ID reaches only its own database');
+  return spineClient.getPostgresCredentials();
+}, { paused: () => platformDatabasePause() });
 export const platformCommand = database.command;
 
 /** The move begins: this process lets go of its connection; the other one stops at its next command. */
@@ -39,6 +57,8 @@ export async function pausePlatformDatabase(requestId: string): Promise<void> {
   await mkdir(join(PLATFORM_DATABASE_PAUSE, '..'), { recursive: true, mode: 0o700 });
   await writeFile(PLATFORM_DATABASE_PAUSE, `${requestId}\n`, { mode: 0o600 });
   await database.close();
+  // YouEye ID's database moves with the cluster: the owner connection goes too (youeye-id reads the pause itself).
+  await (await import('@/lib/identity/database')).closeIdentityDatabase();
 }
 
 export async function resumePlatformDatabase(): Promise<void> {

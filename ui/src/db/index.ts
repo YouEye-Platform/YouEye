@@ -390,7 +390,7 @@ async function initSchema() {
     // Seed preset themes if the themes table is empty
     await seedPresetThemes();
 
-    console.log("Database schema verified");
+    console.log("[schema] The dashboard's database tables are up to date");
   } catch (e) {
     console.error("Schema initialization failed:", e);
     throw e;

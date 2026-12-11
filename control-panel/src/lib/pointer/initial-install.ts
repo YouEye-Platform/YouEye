@@ -1,8 +1,8 @@
 import {
   acceptProductSequence, installedProductRelease, productReceipt, unmetYouEyeRequirement, youeyeRequirementRefusal, type InstalledProductReceipt, type ProductSequenceFloors, type VerifiedProductRelease,
 } from '../releases/product-release';
-import type { StagedMarketNativeArtifact } from '../market/native-artifact';
 import { builtPointerRelease, type PointerReleaseState } from './release-metadata';
+import { pointerImageAssets, type StagedPointerImage } from './runtime';
 
 interface PointerDeployIO {
   read(): Promise<PointerReleaseState>;
@@ -10,8 +10,10 @@ interface PointerDeployIO {
   resolve(): Promise<VerifiedProductRelease>;
   /** The installed System release's version (`requires_youeye` is checked against it); null when unknown. */
   youeye(): string | null;
-  stage(selected: VerifiedProductRelease): Promise<StagedMarketNativeArtifact>;
-  deploy(artifact: StagedMarketNativeArtifact): Promise<void>;
+  /** Load the release's image into Incus (runtime.ts, stagePointerImage). */
+  stage(selected: VerifiedProductRelease): Promise<StagedPointerImage>;
+  /** Create the container from the staged image, stopped. */
+  deploy(image: StagedPointerImage): Promise<void>;
   save(state: PointerReleaseState): Promise<void>;
   cleanup(): Promise<void>;
 }
@@ -38,15 +40,15 @@ export interface PointerActivateIO extends PointerConfigureIO {
   save(state: PointerReleaseState): Promise<void>;
 }
 
-/** Finish authentication and archive staging before touching an existing runtime. */
+/** Finish authentication and image staging before touching an existing runtime. */
 async function deployVerifiedPointer(io: PointerDeployIO): Promise<{ selected: VerifiedProductRelease; floors: ProductSequenceFloors }> {
   const before = await io.read();
   const selected = await io.resolve();
   const r = selected.release;
-  const primary = selected.build.assets.find(a => a.name === 'standalone.tar');
-  if (r.product !== 'pointer' || selected.build.kind !== 'native' || !primary) {
+  if (r.product !== 'pointer' || selected.build.kind !== 'native') {
     throw new Error('Pointer product release is not a native Pointer build');
   }
+  const { image } = pointerImageAssets(selected);
   const floors = acceptProductSequence(before.floors, selected,
     installedProductRelease(before.installed?.receipt ?? before.built?.receipt, 'pointer'));
   // A box whose Pointer was set up (an installed record) never takes a release that needs a newer YouEye: a repair
@@ -59,13 +61,13 @@ async function deployVerifiedPointer(io: PointerDeployIO): Promise<{ selected: V
     const needs = unmetYouEyeRequirement(selected.build, platform);
     if (needs) throw new Error(youeyeRequirementRefusal('YouEye AI', r.version, needs, platform));
   }
-  const artifact = await io.stage(selected);
-  if (artifact.verification.status !== 'product-release'
-    || artifact.containerName !== 'youeye-pointer' || artifact.artifactSHA256 !== primary.sha256
-    || artifact.sourceRepo !== selected.repository || artifact.tag !== r.tag || artifact.version !== r.version) {
+  const staged = await io.stage(selected);
+  if (staged.releaseSHA256 !== selected.manifestSHA256
+    || staged.containerName !== 'youeye-pointer' || staged.imageSHA256 !== image.sha256
+    || staged.sourceRepo !== selected.repository || staged.tag !== r.tag || staged.version !== r.version) {
     throw new Error('Pointer staged runtime differs from verified product release');
   }
-  await io.deploy(artifact);
+  await io.deploy(staged);
   return { selected, floors };
 }
 

@@ -10,7 +10,19 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 )
+
+// CoreRootCheckpoint is a container root snapshot an earlier line took; core parts are replaced, never snapshotted,
+// so a record of this line has none.
+type CoreRootCheckpoint struct {
+	RestoreState      string `json:"restore_state,omitempty"`
+	Container         string `json:"container"`
+	Snapshot          string `json:"snapshot"`
+	State             string `json:"state"`
+	ObservationSHA256 string `json:"observation_sha256,omitempty"`
+}
 
 type NativeCoreCheckpointRecord struct {
 	DNSBindings           []CoreDNSBinding         `json:"dns_bindings,omitempty"`
@@ -150,7 +162,7 @@ func (p NativeCoreCheckpoint) containerRunning(ctx context.Context, c CoreCheckp
 		Config map[string]string `json:"config"`
 		Status string            `json:"status"`
 	}
-	if json.Unmarshal(raw, &actual) != nil || actual.Config["volatile.uuid"] != c.UUID || (actual.Status != "Running" && actual.Status != "Stopped") {
+	if json.Unmarshal(raw, &actual) != nil || corepart.IdentityOf(actual.Config) != c.UUID || (actual.Status != "Running" && actual.Status != "Stopped") {
 		return false, fmt.Errorf("core container identity or state changed")
 	}
 	return actual.Status == "Running", nil
@@ -173,7 +185,28 @@ func (p NativeCoreCheckpoint) verifyContainerIdentitiesWith(ctx context.Context,
 		Config          map[string]string            `json:"config"`
 		ExpandedDevices map[string]map[string]string `json:"expanded_devices"`
 	}
-	if json.Unmarshal(raw, &actual) != nil || len(actual) != len(inventory.Containers) {
+	if json.Unmarshal(raw, &actual) != nil {
+		return fmt.Errorf("native writer inventory changed")
+	}
+	// A core part's old container, kept by its replacement (corepart.Replace) until the update commits or the
+	// recovery fence gives it its name back, is not a writer of its own: the new container carries its identity.
+	// YouEye AI's, left stopped by an update of it the Control Panel has not settled, is not one either (Inspect).
+	kept := actual[:0]
+	for _, c := range actual {
+		if corepart.IsPrevious(c.Name) {
+			base := strings.TrimSuffix(c.Name, corepart.PreviousSuffix)
+			if base != corepart.Control && base != corepart.Identity && base != corepart.UI && c.Name != pointerPrevious {
+				return fmt.Errorf("native writer inventory changed")
+			}
+			if c.Status != "Stopped" {
+				return fmt.Errorf("native writer closure is incomplete")
+			}
+			continue
+		}
+		kept = append(kept, c)
+	}
+	actual = kept
+	if len(actual) != len(inventory.Containers) {
 		return fmt.Errorf("native writer inventory changed")
 	}
 	expected := map[string]CoreCheckpointContainer{}
@@ -183,7 +216,7 @@ func (p NativeCoreCheckpoint) verifyContainerIdentitiesWith(ctx context.Context,
 	seen := map[string]bool{}
 	for _, c := range actual {
 		old, ok := expected[c.Name]
-		if !ok || seen[c.Name] || c.Config["volatile.uuid"] != old.UUID {
+		if !ok || seen[c.Name] || corepart.IdentityOf(c.Config) != old.UUID {
 			return fmt.Errorf("native container identity changed")
 		}
 		seen[c.Name] = true
@@ -265,28 +298,6 @@ func (p NativeCoreCheckpoint) CloseIngress(ctx context.Context, inventory CoreCh
 	return err
 }
 
-// The operation-owned condition survives a container/host reboot. Target code
-// may be replaced while services remain held. Only the coordinator removes it.
-const coreServiceHoldScript = `const fs=require('node:fs');
-const [request,digest,role]=process.argv.slice(1);
-const record={request_id:request,manifest_sha256:digest};
-const file='/etc/youeye/core-update-hold.json';
-fs.mkdirSync('/etc/youeye',{recursive:true,mode:0755});
-if(!fs.lstatSync('/etc/youeye').isDirectory())process.exit(1);
-if(fs.existsSync(file)){
- const st=fs.lstatSync(file);if(!st.isFile()||(st.mode&0777)!==0600)process.exit(1);
- const old=JSON.parse(fs.readFileSync(file,'utf8'));if(old.request_id!==request||old.manifest_sha256!==digest)process.exit(1);
-}else{const fd=fs.openSync(file,'wx',0600);try{fs.writeFileSync(fd,JSON.stringify(record));fs.fsyncSync(fd);}finally{fs.closeSync(fd);}}
-for(const unit of role==='cp'?['youeye-control','youeye-id']:['youeye-ui']){
- const dir='/etc/systemd/system/'+unit+'.service.d';fs.mkdirSync(dir,{recursive:true,mode:0755});
- if(!fs.lstatSync(dir).isDirectory())process.exit(1);
- const drop=dir+'/90-youeye-core-update.conf';const body='[Unit]\nConditionPathExists=!'+file+'\n';
- if(fs.existsSync(drop)&&(!fs.lstatSync(drop).isFile()||fs.readFileSync(drop,'utf8')!==body))process.exit(1);
- const fd=fs.openSync(drop,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_TRUNC|fs.constants.O_NOFOLLOW,0644);try{fs.writeFileSync(fd,body);fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
- const parent=fs.openSync(dir,'r');fs.fsyncSync(parent);fs.closeSync(parent);
-}
-const fd=fs.openSync('/etc/youeye','r');fs.fsyncSync(fd);fs.closeSync(fd);`
-
 // closeCheckpointWriters is shared by activation and recovery. Callers verify
 // coordinator authority, current identities and lifecycle exclusion first.
 // A kept container (see CoreCheckpointContainer.Kept) gets no label, no
@@ -311,18 +322,6 @@ func (p NativeCoreCheckpoint) closeCheckpointWriters(ctx context.Context, j Core
 		running, err := p.containerRunning(ctx, c)
 		if err != nil {
 			return err
-		}
-		if c.Snapshot != "" && running {
-			role := "cp"
-			if c.Name == "youeye-ui" {
-				role = "ui"
-			}
-			if _, err := p.capture(ctx, "incus", "exec", c.Name, "--mode=non-interactive", "--", "node", "-e", coreServiceHoldScript, j.RequestID, j.ManifestSHA256, role); err != nil {
-				return err
-			}
-			if _, err := p.capture(ctx, "incus", "exec", c.Name, "--", "systemctl", "daemon-reload"); err != nil {
-				return err
-			}
 		}
 		// Query before each stop: stopped intent is preserved, not implemented by
 		// starting a container just so it can be stopped again.

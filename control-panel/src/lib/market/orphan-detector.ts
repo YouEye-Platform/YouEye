@@ -14,7 +14,7 @@ import { INSTALLATION_TAG, readInstanceConfig } from './instance-ownership';
 
 const DB_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
 // Databases the platform owns: never offered, never dropped.
-const PLATFORM_DATABASES = new Set(['postgres', 'youeye', 'youeye_ui', 'pihole', 'pointer']);
+const PLATFORM_DATABASES = new Set(['postgres', 'youeye', 'youeye_ui', 'youeye_id', 'pihole', 'pointer']);
 
 /** Exact names, installation ids and databases recorded by installed and retained apps. */
 async function recordedOwnership() {

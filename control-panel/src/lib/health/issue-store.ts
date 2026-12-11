@@ -15,7 +15,10 @@ async function ensureSchema(): Promise<void> {
         key text PRIMARY KEY,
         value jsonb NOT NULL,
         updated_at timestamptz NOT NULL DEFAULT now()
-      )
+      );
+      -- When each key was first written (0.8.0 on). Rows from before get the time this column was added;
+      -- the upsert below never changes it, and a release without the column ignores it.
+      ALTER TABLE health_registry_state ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now()
     `).then(() => undefined).catch((error) => {
       schemaReady = null;
       throw error;

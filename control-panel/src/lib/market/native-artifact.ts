@@ -1,22 +1,19 @@
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
-import { promisify } from 'node:util';
 
 import { downloadProductAsset, downloadProductAssetTo, downloadReleaseFileTo, resolveChannelProduct } from '@/lib/releases/channel-index';
 import { productReceipt, verifyInstalledProductReceipt, type InstalledProductReceipt, type VerifiedProductRelease } from '@/lib/releases/product-release';
 import { MAX_NATIVE_PACKAGE_BYTES } from './app-format/schema';
+import { tarEntries, TarListingError, type TarEntry } from './tar-listing';
 import type { AppManifest, InstallConfig, InstallMetadata, NativePackageSpec } from './types';
 
-const execFileAsync = promisify(execFile);
 /** Largest native app package (standalone.tar), the manifest's `source.package.size` limit. It is streamed to disk
  * and to the container, never held in memory, so this bounds disk use and time only. */
 export const MAX_ARTIFACT_BYTES = MAX_NATIVE_PACKAGE_BYTES;
 const MAX_ARCHIVE_ENTRIES = 100_000;
-const MAX_ARCHIVE_OUTPUT_BYTES = 16 * 1024 * 1024;
 const MAX_EXPANDED_BYTES = 2 * 1024 * 1024 * 1024;
 
 /**
@@ -87,47 +84,37 @@ function safeArchiveLinkTarget(entry: string, target: string): boolean {
 }
 
 export async function inspectMarketNativeArchive(path: string, requiredEntrypoint: string): Promise<void> {
-  const list = await execFileAsync('tar', ['-tf', path], {
-    timeout: 30_000,
-    maxBuffer: MAX_ARCHIVE_OUTPUT_BYTES,
-    env: { ...process.env, LC_ALL: 'C' },
-  });
-  const entries = list.stdout.split('\n').filter(Boolean);
+  const entries: TarEntry[] = [];
+  try {
+    for await (const entry of tarEntries(path)) {
+      entries.push(entry);
+      if (entries.length > MAX_ARCHIVE_ENTRIES) break;
+    }
+  } catch (error) {
+    if (error instanceof TarListingError) throw new MarketNativeArtifactPolicyError(`App package is not a readable tar archive (${error.message})`);
+    throw error;
+  }
   if (entries.length === 0 || entries.length > MAX_ARCHIVE_ENTRIES) {
     throw new MarketNativeArtifactPolicyError('App package has an invalid number of files');
   }
-  if (entries.some((entry) => !safeArchivePath(entry))) {
+  if (entries.some((entry) => !safeArchivePath(entry.name))) {
     throw new MarketNativeArtifactPolicyError('App package contains a file path that leaves the package');
   }
   const normalizedEntrypoint = requiredEntrypoint.replace(/^\.\//, '');
-  if (!entries.some((entry) => entry.replace(/^\.\//, '').replace(/\/$/, '') === normalizedEntrypoint)) {
+  if (!entries.some((entry) => entry.name.replace(/^\.\//, '').replace(/\/$/, '') === normalizedEntrypoint)) {
     throw new MarketNativeArtifactPolicyError(`App package is missing ${normalizedEntrypoint}`);
   }
 
-  const verbose = await execFileAsync('tar', ['--numeric-owner', '-tvf', path], {
-    timeout: 30_000,
-    maxBuffer: MAX_ARCHIVE_OUTPUT_BYTES,
-    env: { ...process.env, LC_ALL: 'C' },
-  });
-  const verboseEntries = verbose.stdout.split('\n').filter(Boolean);
-  if (verboseEntries.length !== entries.length) {
-    throw new MarketNativeArtifactPolicyError('App package file listings disagree');
-  }
   let expandedBytes = 0;
-  for (const [index, line] of verboseEntries.entries()) {
-    const type = line[0];
-    if (type === 'l') {
-      const linkMarker = line.indexOf(' -> ');
-      const target = linkMarker >= 0 ? line.slice(linkMarker + 4) : '';
-      if (!safeArchiveLinkTarget(entries[index], target)) {
+  for (const entry of entries) {
+    if (entry.type === 'symlink') {
+      if (!safeArchiveLinkTarget(entry.name, entry.linkname)) {
         throw new MarketNativeArtifactPolicyError('App package contains a symbolic link that leaves the package');
       }
-    } else if (type !== '-' && type !== 'd') {
+    } else if (entry.type !== 'file' && entry.type !== 'directory') {
       throw new MarketNativeArtifactPolicyError('App package contains a hard link or unsupported special file');
     }
-    const match = /^\S+\s+\S+\s+(\d+)\s+/.exec(line);
-    if (!match) throw new MarketNativeArtifactPolicyError('App package file listing is malformed');
-    expandedBytes += Number(match[1]);
+    if (entry.type === 'file') expandedBytes += entry.size;
     if (!Number.isSafeInteger(expandedBytes) || expandedBytes > MAX_EXPANDED_BYTES) {
       throw new MarketNativeArtifactPolicyError('App package expands beyond the 2 GiB limit');
     }

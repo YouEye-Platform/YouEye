@@ -30,7 +30,8 @@ function insecure(): never {
  *
  * Never unlink/replace these files, including after cleanup: contenders must
  * always open the same inode. This requires a local filesystem supporting flock
- * and /usr/bin/flock (already part of the appliance), and fails closed otherwise.
+ * and /usr/bin/flock (the host's, which Spine mounts read-only into the Control
+ * Panel's container: its image has no util-linux), and fails closed otherwise.
  */
 export class AppUpdateExecutorLock {
   private constructor(private readonly file: string, private fd: number | undefined) {}

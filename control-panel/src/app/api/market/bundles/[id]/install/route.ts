@@ -24,6 +24,7 @@ import { isMarketSourceConsentError, usableMarketSource } from '@/lib/market/sou
 import type { InstallEvent } from '@/lib/market/types';
 import { logOperationFailure, sensitivitySafeInstallError } from '@/lib/market/install-tracker';
 import { admissionAdministrator } from '@/lib/admission/management';
+import { identityUnavailableResponse } from '@/lib/identity/unavailable';
 
 export const dynamic = 'force-dynamic';
 
@@ -59,7 +60,14 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     adoptRetainedData = (adopt as string[] | undefined) ?? [];
   }
   // As the single install route: the members install as the signed-in administrator.
-  const admissionActorId = await admissionAdministrator(auth.session);
+  let admissionActorId: string | null;
+  try {
+    admissionActorId = await admissionAdministrator(auth.session);
+  } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
+    throw error;
+  }
   if (!admissionActorId) return Response.json({ error: 'Active administrator required' }, { status: 403 });
 
   // Held from here until every member has been installed: the bundle and its members are read from the market
@@ -70,12 +78,17 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   } catch (err) {
     const rid = logOperationFailure(`Admitting bundle ${id}`, err);
     return lifecycleRefusalResponse(err)
-      ?? Response.json({ error: 'The bundle install could not start; the cause is in the Control Panel journal.', request_id: rid }, { status: 500 });
+      ?? Response.json({ error: 'The bundle install could not start; the cause is in the Control Panel log.', request_id: rid }, { status: 500 });
   }
   let streaming = false;
   try {
     return await hold.run(() => admittedBundleInstall(id, sourceId, { admissionActorId, adoptRetainedData }, hold,
       () => { streaming = true; }));
+  } catch (error) {
+    // YouEye ID not answering (the owner and app records are its): 503, not a 500.
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
+    throw error;
   } finally {
     if (!streaming) hold.release();
   }

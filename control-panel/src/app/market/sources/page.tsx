@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { InstallFromUrlDialog } from '@/components/market/install-from-url-dialog';
+import { InstallFromFileDialog } from '@/components/market/install-from-file-dialog';
 import { MarketPreview, type MarketPreviewData } from '@/components/market/market-preview';
 import { authenticatedFetch } from '@/lib/api-client';
 
@@ -71,6 +72,7 @@ export default function MarketSourcesPage() {
   const [accepting, setAccepting] = useState<string | null>(null);
   const [acceptTick, setAcceptTick] = useState(false);
   const [showInstall, setShowInstall] = useState(false);
+  const [showFileInstall, setShowFileInstall] = useState(false);
 
   const applyListing = useCallback((data: { sources?: unknown; removed_sources?: unknown }) => {
     if (Array.isArray(data.sources)) setSources(data.sources as MarketSourceConfig[]);
@@ -513,6 +515,19 @@ export default function MarketSourcesPage() {
             {translateInterface("m01314216592f")}</Button>
         </div>
       </section>
+
+      {/* Install from a file */}
+      <section className="rounded-xl border bg-card p-[22px]">
+        <h2 className="text-[15px] font-semibold">{translateInterface("m128b8de2b71a")}</h2>
+        <p className="mt-1 text-sm text-muted-foreground">
+          {translateInterface("mb9908f01f91e")}</p>
+        <div className="mt-4">
+          <Button variant="outline" size="sm" className="h-9" onClick={() => setShowFileInstall(true)}>
+            {translateInterface("m4377dd977e7a")}</Button>
+        </div>
+      </section>
+
+      {showFileInstall && <InstallFromFileDialog onClose={() => setShowFileInstall(false)} />}
 
       {showInstall && (
         <InstallFromUrlDialog

@@ -80,7 +80,7 @@ func TestCoreCheckpointAllowsMissingContainersOfCleanupPendingApps(t *testing.T)
 		t.Fatal(err)
 	}
 	var rows []map[string]any
-	for _, name := range []string{"youeye-control", "youeye-ui", "youeye-postgres", "youeye-caddy", "youeye-pihole"} {
+	for _, name := range []string{"youeye-control", "youeye-id", "youeye-ui", "youeye-postgres", "youeye-caddy", "youeye-pihole"} {
 		rows = append(rows, map[string]any{"expanded_devices": map[string]map[string]string{"root": {"type": "disk", "path": "/", "pool": "default"}}, "name": name, "status": "Running", "config": map[string]string{"volatile.uuid": "fixture-" + name}})
 	}
 	raw, _ := json.Marshal(rows)
@@ -129,7 +129,7 @@ func TestCoreCheckpointOwnsRetainedAppRoots(t *testing.T) {
 		t.Fatal("uninstalled source container still required")
 	}
 	var rows []map[string]any
-	for _, name := range []string{"youeye-control", "youeye-ui", "youeye-postgres", "youeye-caddy", "youeye-pihole"} {
+	for _, name := range []string{"youeye-control", "youeye-id", "youeye-ui", "youeye-postgres", "youeye-caddy", "youeye-pihole"} {
 		rows = append(rows, map[string]any{"expanded_devices": map[string]map[string]string{"root": {"type": "disk", "path": "/", "pool": "default"}}, "name": name, "status": "Running", "config": map[string]string{"volatile.uuid": "fixture-" + name}})
 	}
 	raw, _ := json.Marshal(rows)

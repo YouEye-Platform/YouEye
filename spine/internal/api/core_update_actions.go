@@ -25,8 +25,13 @@ type CoreUpdateCandidate struct {
 	Message string `json:"message,omitempty"`
 	// SteppingStone is set when Release is an intermediate release on the way
 	// to ChannelHead, which this box can't install directly.
-	SteppingStone bool   `json:"stepping_stone,omitempty"`
-	ChannelHead   string `json:"channel_head,omitempty"`
+	SteppingStone bool `json:"stepping_stone,omitempty"`
+	// ReinstallRequired is set when Release, the channel's head, can't be
+	// installed as an update from this box (its minimum_release is above the
+	// box's line and no stepping stone leads there): Message says to back up,
+	// install it from its installer and restore. Nothing is offered.
+	ReinstallRequired bool   `json:"reinstall_required,omitempty"`
+	ChannelHead       string `json:"channel_head,omitempty"`
 	// PostgresMove is set when a request for Release has the move-postgres
 	// step (it installs something): the Control Panel's offer then says the
 	// system database moves when that move is due.

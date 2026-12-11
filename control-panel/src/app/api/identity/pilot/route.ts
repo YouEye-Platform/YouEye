@@ -3,9 +3,13 @@ import { getSession, verifyCSRFToken } from '@/lib/auth/session';
 import { ensureClient, ensureUser } from '@/lib/identity/store';
 import { validateIdentityPassword } from '@/lib/identity/password-policy';
 import { personRefusal } from '@/lib/identity/refusals';
+import { identityUnavailableResponse } from '@/lib/identity/unavailable';
+import { sessionUnvouchedResponse } from '@/lib/auth/rbac';
 
 export async function POST(request: NextRequest) {
   const session = await getSession();
+  const unvouched = session ? null : await sessionUnvouchedResponse();
+  if (unvouched) return unvouched;
   if (!session?.isAdmin) {
     return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
   }
@@ -34,6 +38,8 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     // A removed person, or a removed person's held name: 409 with the reason, not a 500.
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     const refusal = personRefusal(error);
     if (refusal) return NextResponse.json(refusal.body, { status: refusal.status });
     throw error;

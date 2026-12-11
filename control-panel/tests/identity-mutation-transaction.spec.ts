@@ -102,6 +102,14 @@ function fixture(t: TestContext, options: {
     if(id==='../market/update-admission') return gate;
     if(id==='./forward-auth-cache') return {clearForwardAuthCaches(){}};
     if(id==='./removal-sql') return require('../src/lib/identity/removal-sql.ts');
+    if(id==='./standalone') return {identityStandalone:()=>false};
+    // YouEye ID's own connection; the operations run here, as in YouEye ID.
+    if(id==='./database') return {async identityDatabaseCommand(command:string) {
+      const result = await transport.execShell('postgres',command);
+      if(result.exitCode) throw new Error(result.stderr);
+      return result.stdout;
+    }};
+    if(id==='./internal-api') return {identityOperation:(_name:string, body:unknown) => body, operationsRunHere:() => true};
     throw Error('Unexpected store dependency '+id);
   }});
   const api: any = {};
@@ -113,6 +121,7 @@ function fixture(t: TestContext, options: {
     if(['./config','@/lib/caddy/client','@/lib/settings'].includes(id)) return {};
     // Console access syncs after the identity commit, never inside identity admission.
     if(id==='@/lib/console-access') return {async afterIdentityChange() {assert.equal(held, false);}};
+    if(id==='./standalone') return {identityStandalone:()=>false};
     throw Error('Unexpected provider dependency '+id);
   }});
   return {api,store,events,directory};

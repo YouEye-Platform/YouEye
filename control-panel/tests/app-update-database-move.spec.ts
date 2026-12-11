@@ -8,6 +8,7 @@ import {
   parseContent, parseImage, parseInspection, restoreScript, type DatabaseMoveStage,
 } from '../src/lib/market/update-database-move';
 import * as imageVolumes from '../src/lib/incus/oci-image-volumes';
+import { ociImageMetadata } from './fixtures/update-provider-harness';
 
 const preflight = (code: string) => (error: any) => error?.name === 'AppUpdatePreflightError' && error.code === code;
 const DB = 'app-fixture-postgres';
@@ -135,6 +136,20 @@ test('the move dumps the old engine, initialises the new image on the emptied vo
   await f.provider.cleanup(f.record);
   assert.equal(f.incus.volumes.has(f.staging), false);
   assert.ok(f.events.includes(`delete-volume:${f.staging}`));
+});
+
+test('the moved database stops as its image says (a CHECKPOINT, then SIGINT, with its whole time), not with Incus\'s one-second stop', async () => {
+  const f = await movingApp();
+  for (const stage of DATABASE_MOVE_STAGES.slice(0, -1)) await f.stage(stage);
+  // The new engine as Incus runs it: an OCI image whose entrypoint runs under LXC's init, `STOPSIGNAL SIGINT`.
+  const image = 'd4'.repeat(32);
+  const db = f.incus.instances.get(DB)!;
+  Object.assign(db.config, { 'volatile.container.oci': 'true', 'image.type': 'oci', 'volatile.base_image': image });
+  f.incus.imageMetadata.set(image, ociImageMetadata('SIGINT'));
+  f.events.length = 0;
+  await f.stage('verify');
+  assert.equal(db.status, 'Stopped');
+  assert.deepEqual(f.events.filter(e => e.includes(DB)), [`app-stop:${DB}:INT:120`]);
 });
 
 test('a config write that Incus answers "busy" right after a stop is asked again, and the move goes on', async () => {

@@ -23,8 +23,8 @@ const (
 	arcCeilingBytes     = 16 << 30
 )
 
-// stageTreeSweepDelay: see startHostMaintenance.
-const stageTreeSweepDelay = 15 * time.Minute
+// settledDelay: see startHostMaintenance.
+const settledDelay = 15 * time.Minute
 
 func startHostMaintenance() {
 	startDiskCare() // hourly: scrub and TRIM at night, the disks' health (disk_care.go)
@@ -37,12 +37,10 @@ func startHostMaintenance() {
 			time.Sleep(24 * time.Hour)
 		}
 	}()
-	// The run at start is usually too early for the old service trees: at boot the two containers are not running
-	// yet, and a Spine update restarts this service in the middle of its own request. Look once more when either
-	// has settled, so the sweep does not wait for a box that is restarted more often than once a day.
+	// The run at start is usually too early for the containers' journals: at boot they are not running yet, and a
+	// Spine update restarts this service in the middle of its own request. Look once more when either has settled.
 	go func() {
-		time.Sleep(stageTreeSweepDelay)
-		sweepFinishedCoreStageTrees()
+		time.Sleep(settledDelay)
 		runLogRetention() // the containers' journals: at boot they were not running yet
 		// Not at the start itself: after a boot the boot unit may be releasing the request at that moment, and
 		// the pruning holds the coordinator lock while it deletes snapshots.
@@ -65,14 +63,7 @@ func runHostMaintenance() {
 	if err := settleIncusImageKeys(incusConfig, incusImageKeysAttempts, incusImageKeysWait); err != nil {
 		util.LogError("Incus cached-image refresh and expiry not disabled: " + err.Error())
 	}
-	sweepFinishedCoreStageTrees()
 	runLogRetention()
-}
-
-func sweepFinishedCoreStageTrees() {
-	if removed := removeFinishedCoreStageTrees(); len(removed) > 0 {
-		util.LogSuccess(fmt.Sprintf("Removed %d old service trees left by finished System updates", len(removed)))
-	}
 }
 
 // pruneFinishedCoreUpdates removes the checkpoints, cached release files and receipts that finished System updates
@@ -96,19 +87,6 @@ func pruneFinishedCoreUpdates() {
 	if pruned := runtime.PruneFinished(ctx); pruned.Changed() {
 		util.LogSuccess("System updates: " + pruned.String())
 	}
-}
-
-// removeFinishedCoreStageTrees deletes the old Control Panel and UI trees that finished System updates left under
-// their stage names (/opt/.youeye-core-<hash>) in youeye-control and youeye-ui. A finished request removes its own
-// when it ends; this catches what earlier versions left (they never removed any) and a container that was stopped
-// at that moment. It does nothing while a System request is unfinished, on a machine that is not an installed
-// appliance, or when a container is not running.
-func removeFinishedCoreStageTrees() []string {
-	runtime, err := installedCoreRuntime()
-	if err != nil {
-		return nil
-	}
-	return runtime.Services.RemoveFinishedStageTrees(context.Background())
 }
 
 // incusImageKeys are the Incus server keys Spine keeps at 0, with what the change does, for the journal.

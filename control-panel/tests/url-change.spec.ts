@@ -60,7 +60,8 @@ test('reconfigure engine applies an explicit TLS target for the new name', () =>
 });
 
 test('reconfigure engine restarts YouEye ID and defers the CP restart to last', () => {
-  assert.match(engine, /'youeye-id'/);
+  // youeye-id has no shell: Spine restarts it.
+  assert.match(engine, /await spineClient\.restartIdentity\(\)/);
   const identityIdx = engine.indexOf("step: 'identity', status: 'running'");
   const cpEnvIdx = engine.indexOf("step: 'cp_env', status: 'running'");
   assert.ok(identityIdx > 0 && cpEnvIdx > identityIdx, 'youeye-id restart must precede the final cp_env step');

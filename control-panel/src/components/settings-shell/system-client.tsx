@@ -99,7 +99,7 @@ interface PlatformComponent {
 // One list, in the order a person thinks about the server: the system itself, what people see, what apps rely on.
 /** The parts whose versions are YouEye release versions (the installed release, or Pointer's own). */
 const OWN_RELEASES = new Set(["host-system", "spine", "control-panel", "ui", "pointer"]);
-const SERVICE_ORDER = ["host-system", "spine", "control-panel", "ui", "postgres", "caddy", "pihole", "pointer", "incus"];
+const SERVICE_ORDER = ["host-system", "spine", "control-panel", "id", "ui", "postgres", "caddy", "pihole", "pointer", "incus"];
 // The pinned images are named by image id; the services by slug.
 const IMAGE_SERVICE: Record<SystemUpdatePlan["id"], string> = { postgresql: "postgres", caddy: "caddy", pihole: "pihole" };
 
@@ -221,6 +221,7 @@ export function SystemClient({ release, view = "overview" }: { release?: string;
     caddy: { name: translateInterface("m0ffcd855ea52"), desc: translateInterface("mcf227fcff97c"), icon: Route },
     pihole: { name: translateInterface("m434eceb156ee"), desc: translateInterface("m5694cd21cd72"), icon: ShieldCheck },
     pointer: { name: translateInterface("mb535945fa809"), desc: t("services.ai.desc"), icon: Sparkles },
+    id: { name: t("services.id.name"), desc: t("services.id.desc"), icon: KeyRound },
     incus: { name: t("services.incus.name"), desc: t("services.incus.desc"), icon: Box },
   };
 

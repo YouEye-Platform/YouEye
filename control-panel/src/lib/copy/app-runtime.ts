@@ -7,7 +7,8 @@ import {withCopyJournal} from './journal';
 import {inspectCopyApp,type CopyAppInventory} from './inventory';
 import {readInstallMetadata,saveInstallMetadata} from '../market/metadata';
 import {readFrozenUpdateManifest} from '../market/frozen-manifest';
-import {identityRows,identitySql as sql,getClient} from '../identity/store';
+import {getClient} from '../identity/store';
+import {completedCopyBinding,installationOwners} from '../admission/lookups';
 import {incusRequest,incusDownloadFile,incusUploadFile} from '../incus/server';
 import {waitForOperation} from '../incus/snapshot';
 import {quiesceAppCredentialRuntime} from '../apps/service-credential-probe';
@@ -26,7 +27,7 @@ export async function prepareIndependentApp(input:IndependentIdentityRequest,sou
  const {request,fingerprint}=independentIdentityRequest(input);
  assertIndependentCopyLifecycle(nativeRequest(request));
  return withAppLifecycle(source.appId,()=>withCopyJournal(request.requestId,source.appId,async journal=>{
-  const binding=(await identityRows<CopyAdmissionBinding>(`SELECT app_id,source_installation_id::text,destination_installation_id::text FROM admission_copy_bindings WHERE request_id=${sql(request.requestId)} AND app_id=${sql(source.appId)} AND completed_at IS NOT NULL`))[0];
+  const binding:CopyAdmissionBinding|null=await completedCopyBinding(request.requestId,source.appId);
   if(!binding||binding.source_installation_id!==source.installationId||!source.serviceCredential)throw Error('Exact copied app binding and source credential required');
   const metadata=await readInstallMetadata(source.appId);
   if(!metadata||![binding.source_installation_id,binding.destination_installation_id].includes(metadata.installationId??''))throw Error('Copied app metadata ownership changed');
@@ -46,7 +47,7 @@ export async function prepareIndependentApp(input:IndependentIdentityRequest,sou
   // A retained ready journal is evidence only after the live credential and
   // runtime probe below have been reconciled again; it never short-circuits it.
   await quiesceAppCredentialRuntime(source.containers);
-  const resources=await identityRows<{resource_id:string;owner_id:string}>(`SELECT resource_id,owner_id::text FROM admission_resources WHERE installation_id=${sql(binding.destination_installation_id)}::uuid`);
+  const resources=await installationOwners(binding.destination_installation_id);
   const ownerFor=(name:string)=>{const owner=resources.find(r=>r.resource_id===name)?.owner_id;if(!owner)throw Error('Copied runtime data owner is unresolved');return owner;};
   for(const name of source.containers)await rebindResource(`/1.0/instances/${encodeURIComponent(name)}`,source.appId,binding,ownerFor(`runtime:${name}`));
   for(const volume of metadata.storageVolumes??[]){

@@ -20,9 +20,10 @@ type CoreLiveRecoveryExecutor interface {
 	AuthorizeLiveFence(context.Context, CoreJournal, CoreStep) error
 }
 
-// Explicit recovery may continue never-attempted health substeps after proving
-// the original child has settled. This is not a retry of the native action and
-// is deliberately unavailable to read-only observation.
+// Explicit recovery may continue never-attempted health substeps, or the paired
+// restore's never-attempted restores, after proving the original child has
+// settled. This is not a retry of the native action and is deliberately
+// unavailable to read-only observation.
 type CoreRecoveryHealthContinuation interface {
 	ContinueRecoveryHealth(context.Context, CoreJournal, CoreStep) (CoreActionObservation, error)
 }
@@ -221,7 +222,7 @@ func (m CoreManager) Recover(ctx context.Context, requestID string) (CoreJournal
 		}
 		observation := CoreActionObservation{State: "absent"}
 		if s.State != "pending" {
-			if continuation, ok := m.Executor.(CoreRecoveryHealthContinuation); ok && s.Name == "recovery-health" && s.State == "started" {
+			if continuation, ok := m.Executor.(CoreRecoveryHealthContinuation); ok && coreRecoveryContinued(s.Name) && s.State == "started" {
 				observation, err = continuation.ContinueRecoveryHealth(ctx, j, *s)
 			} else {
 				observation, err = m.Executor.Observe(ctx, j, *s)

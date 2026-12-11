@@ -25,11 +25,27 @@ export async function quiesceAppCredentialRuntime(names: string[], containers?: 
   if (failed) throw new Error('App runtime quiescence requires repair');
 }
 
-/** Prove the supported native contract using protected runtime configuration. */
+/** The Node.js runtime a native app's package carries, in its system container. */
+const NATIVE_PACKAGE_NODE = '/opt/app/.youeye-runtime/node';
+
+const PROBE_SCRIPT = '(async()=>{const deadline=Date.now()+20000;while(Date.now()<deadline){try{const r=await fetch(process.env.YOUEYE_GATEWAY+"/credential-probe",{headers:{Authorization:"Bearer "+process.env.YOUEYE_APP_TOKEN,"X-YouEye-App":process.env.YOUEYE_APP_ID},signal:AbortSignal.timeout(Math.min(5000,deadline-Date.now()))});await r.body?.cancel();process.exit(r.ok?0:1)}catch{if(Date.now()>=deadline)break;await new Promise(resolve=>setTimeout(resolve,500))}}process.exit(1)})()';
+
+/** The exit status of a command the container does not have. */
+const COMMAND_NOT_FOUND = 127;
+
+/**
+ * Prove the supported native contract using protected runtime configuration. A system container (`source:`) keeps
+ * its credential in `/etc/<container>.env`; an OCI container (`image:` with `platform: native`) has it in its
+ * environment, which `incus exec` passes on, and finds its Node.js on the image's `PATH`. A system container runs the
+ * check on the Node.js its package carries (its unit starts it; a container set up by an older YouEye may also have
+ * NodeSource's `node`, which a package without its own runtime falls back to). An image without a `node`
+ * cannot run the check: it is left out, the credential itself is set all the same.
+ */
 export async function probeNativeAppCredential(appId: string, manifest: AppManifest): Promise<void> {
   for (const spec of manifest.containers) {
     const mapping = { ...manifest.env_mapping, ...spec.environment };
-    if (spec.type !== 'lxd'
+    const system = spec.type === 'lxd';
+    if ((!system && manifest.integration !== 'native')
       || !Object.values(mapping).some(value => value.includes('${youeye.app_token}'))) continue;
     if (mapping.YOUEYE_APP_TOKEN !== '${youeye.app_token}'
       || mapping.YOUEYE_APP_ID !== '${app.id}'
@@ -37,10 +53,15 @@ export async function probeNativeAppCredential(appId: string, manifest: AppManif
       throw new Error('Native service credential contract requires repair');
     }
     const name = getContainerName(appId, spec.name, manifest.containers.length);
-    const result = await execCommand(name, [
-      'node', `--env-file=/etc/${name}.env`, '-e',
-      '(async()=>{const deadline=Date.now()+20000;while(Date.now()<deadline){try{const r=await fetch(process.env.YOUEYE_GATEWAY+"/credential-probe",{headers:{Authorization:"Bearer "+process.env.YOUEYE_APP_TOKEN,"X-YouEye-App":process.env.YOUEYE_APP_ID},signal:AbortSignal.timeout(Math.min(5000,deadline-Date.now()))});await r.body?.cancel();process.exit(r.ok?0:1)}catch{if(Date.now()>=deadline)break;await new Promise(resolve=>setTimeout(resolve,500))}}process.exit(1)})()',
-    ], { timeout: 25_000 });
+    const command = system
+      ? ['sh', '-c', `node=${NATIVE_PACKAGE_NODE}; [ -x "$node" ] || node=node; exec "$node" "$@"`, 'credential-probe',
+        `--env-file=/etc/${name}.env`, '-e', PROBE_SCRIPT]
+      : ['node', '-e', PROBE_SCRIPT];
+    const result = await execCommand(name, command, { timeout: 25_000 });
+    if (!system && result.exitCode === COMMAND_NOT_FOUND) {
+      console.warn(`[credential] ${name} has no node on its PATH: its app credential is not checked from inside`);
+      continue;
+    }
     if (result.exitCode !== 0) throw new Error('Native app credential probe failed');
   }
 }

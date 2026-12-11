@@ -144,9 +144,9 @@ export default function MarketPage() {
   const query = search.trim().toLowerCase();
   const matches = (app: MarketApp) => !query || [app.name, app.tagline, app.description, app.category && categories.label(app.category), app.developer, app.sourceName, ...(app.tags || [])]
     .filter(Boolean).join(' ').toLowerCase().includes(query);
-  // Apps added by address, every one: an app added by URL whose id an official app also has is still listed here (the
-  // one-per-id list above keeps the official copy).
-  const added = apps.filter((app) => app.sourceId?.startsWith('direct:'));
+  // Apps added by address or from a file, every one: an added app whose id an official app also has is still listed
+  // here (the one-per-id list above keeps the official copy).
+  const added = apps.filter((app) => app.sourceId?.startsWith('direct:') || app.sourceId?.startsWith('file:'));
   const usedCategories = Array.from(new Set(unique.map((app) => app.category || 'other')))
     .sort((a, b) => categories.order(a) - categories.order(b) || a.localeCompare(b));
 

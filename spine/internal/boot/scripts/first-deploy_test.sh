@@ -24,6 +24,8 @@ case "$1 $2" in
     else
       [ "${FAKE_CONTROL_COMPLETE:-0}" = 1 ]
     fi ;;
+  "config get")
+    if [ "$4" = user.youeye.core.image ] && [ "${FAKE_CONTROL_COMPLETE:-0}" = 1 ]; then printf 'sha256:%s\n' "$3"; fi ;;
   "start youeye-control")
     if [ "${FAKE_START_RACE:-0}" = 1 ]; then touch "$FAKE_INCUS_STATE_FILE"; exit 1; fi
     exit 0 ;;

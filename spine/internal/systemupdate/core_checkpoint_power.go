@@ -83,7 +83,7 @@ func (p NativeCoreCheckpoint) PrepareHealth(ctx context.Context, request string,
 	for _, start := range *starts {
 		found := false
 		for _, c := range record.Inventory.Containers {
-			if c.Name == start.Name && c.UUID == start.UUID && c.Running && !c.Kept && c.Name != "youeye-control" && c.Name != "youeye-ui" && c.Name != "youeye-postgres" {
+			if c.Name == start.Name && c.UUID == start.UUID && c.Running && !c.Kept && !isCorePart(c.Name) && c.Name != "youeye-postgres" {
 				found = true
 			}
 		}
@@ -105,7 +105,7 @@ func (p NativeCoreCheckpoint) PrepareHealth(ctx context.Context, request string,
 		if err != nil {
 			return err
 		}
-		if c.Name == "youeye-postgres" || c.Name == "youeye-control" || c.Name == "youeye-ui" {
+		if c.Name == "youeye-postgres" || isCorePart(c.Name) {
 			if actual.Status != "Running" {
 				return fmt.Errorf("core services must recover before platform health")
 			}

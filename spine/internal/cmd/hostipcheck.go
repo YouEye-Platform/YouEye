@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/youeye-platform/YouEye/spine/internal/config"
 	"github.com/youeye-platform/YouEye/spine/internal/container"
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 	incusutil "github.com/youeye-platform/YouEye/spine/internal/incus"
 	"github.com/youeye-platform/YouEye/spine/internal/logging"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
@@ -139,6 +142,7 @@ func runHostIPCheck(_ *config.Config) {
 	// interleaved with our startup banner.
 	time.Sleep(500 * time.Millisecond)
 	hostIPOp.Store(logging.NewOpID("boot"))
+	waitForFirstDeploy(firstDeployRunsHere(), systemupdate.FirstDeployCompletePath, 5*time.Second)
 
 	for attempt := 1; ; attempt++ {
 		reason := "startup"
@@ -162,6 +166,36 @@ func runHostIPCheck(_ *config.Config) {
 	}
 
 	runSteadyStateGuard()
+}
+
+// firstDeployRunsHere is true on an appliance whose first platform deployment has not finished yet.
+func firstDeployRunsHere() bool {
+	status, _, err := applianceRuntime()
+	if err != nil || status.Kind != "appliance-image" {
+		return false
+	}
+	_, err = os.Stat(systemupdate.FirstDeployCompletePath)
+	return errors.Is(err, os.ErrNotExist)
+}
+
+// waitForFirstDeploy holds the boot convergence until the first platform deployment has finished (its marker
+// exists). Until then that deployment owns the core containers: the Control Panel creates Pi-hole stopped, gives it
+// its address and edits its update check before it starts it. The first deploy starts this API server itself, so
+// this loop used to run alongside it, retry "start youeye-pihole" every few seconds and start the new container in
+// that window; the deploy's own start then failed ("The instance is already running") and the whole first deploy
+// with it. Boxes that are not appliances, and appliances already set up, never wait.
+func waitForFirstDeploy(running bool, marker string, poll time.Duration) {
+	if !running {
+		return
+	}
+	hostIPLog("waiting: the first platform deployment owns the core containers until it finishes")
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			hostIPLog("the first platform deployment finished; checking the core containers")
+			return
+		}
+		time.Sleep(poll)
+	}
 }
 
 // hostIPRetryLine is the log line for a startup pass that did not finish. A
@@ -280,17 +314,11 @@ func checkSteadyState() []string {
 			issues = append(issues, fmt.Sprintf("Control Panel localhost proxy drift (%v)", err))
 		}
 
-		// Unit HOST_IP env drift (read-only probe; repair happens in the
-		// reconcile pass via verifyCPUnitHostIPEnv). Only checked while the
-		// container is running — a stopped container is already an issue.
-		for _, service := range cpHostIPServices {
-			val, err := readUnitHostIP(service)
-			if err != nil {
-				continue
-			}
-			if val != current {
-				issues = append(issues, fmt.Sprintf("%s.service HOST_IP is %s (want %s)", service, val, current))
-			}
+		// HOST_IP drift in the Control Panel's env file (read-only probe; repair happens in the reconcile pass via
+		// verifyControlHostIPEnv). Only checked while the container is running — a stopped container is already
+		// an issue.
+		if val, err := container.ControlHostIP(); err == nil && val != current {
+			issues = append(issues, fmt.Sprintf("the Control Panel's HOST_IP is %s (want %s)", val, current))
 		}
 	}
 
@@ -461,15 +489,13 @@ func runHostIPMigrationWithLifecycle(opts hostIPMigrationOptions, lifecycle syst
 		hostIPLog("✓ UI→CP ACL enforced")
 	}
 
-	// ─── Step 2d — Verify CP unit HOST_IP env (unchanged path too) ─────
-	// A stale Environment=HOST_IP= (youeye-id was never migrated before
-	// 0.5.7) can never be repaired by the IP-change path once .host_ip
-	// matches the live IP, so verify the unit files on every boot and
-	// steady-state pass. The changed path re-syncs them in Step 4 anyway.
+	// ─── Step 2d — Verify the Control Panel's HOST_IP (unchanged path too) ─
+	// A stale HOST_IP can never be repaired by the IP-change path once .host_ip matches the live IP, so verify the
+	// env file on every boot and steady-state pass. The changed path re-syncs it in Step 4 anyway.
 	if !result.Changed {
-		if err := verifyCPUnitHostIPEnv(current); err != nil {
-			hostIPLog("WARNING: CP unit HOST_IP verification failed: %v", err)
-			bootIssues = append(bootIssues, fmt.Sprintf("CP unit HOST_IP verification failed: %v", err))
+		if err := verifyControlHostIPEnv(current); err != nil {
+			hostIPLog("WARNING: the Control Panel's HOST_IP verification failed: %v", err)
+			bootIssues = append(bootIssues, fmt.Sprintf("the Control Panel's HOST_IP verification failed: %v", err))
 		}
 	}
 
@@ -507,16 +533,16 @@ func runHostIPMigrationWithLifecycle(opts hostIPMigrationOptions, lifecycle syst
 		hostIPLog("host IP unchanged (%s); refreshing CP-side network state", current)
 	}
 
-	// ─── Step 4 — CP systemd HOST_IP env (strict) ──────────────────────
+	// ─── Step 4 — the Control Panel's HOST_IP (strict) ─────────────────
 	if err := ensureContainerRunning("youeye-control", 60*time.Second); err != nil {
 		hostIPLog("ERROR (strict): youeye-control container is not running: %v; aborting migration", err)
 		return result, fmt.Errorf("youeye-control container is not running: %v", err)
 	}
 	if err := migrateControlHostIPEnv(stored, current); err != nil {
-		hostIPLog("ERROR (strict): CP systemd HOST_IP update failed: %v; aborting migration", err)
-		return result, fmt.Errorf("CP systemd HOST_IP update failed: %v", err)
+		hostIPLog("ERROR (strict): the Control Panel's HOST_IP update failed: %v; aborting migration", err)
+		return result, fmt.Errorf("the Control Panel's HOST_IP update failed: %v", err)
 	}
-	hostIPLog("✓ CP systemd HOST_IP → %s", current)
+	hostIPLog("✓ the Control Panel's HOST_IP → %s", current)
 
 	// ─── Step 5 — Wait for CP to come back up ──────────────────────────
 	if err := waitForCPHealthy(90 * time.Second); err != nil {
@@ -624,14 +650,14 @@ func waitForPiholeHealthyFromControl(piholeIP, password string, timeout time.Dur
 	url := fmt.Sprintf("http://%s:80/api/auth", piholeIP)
 	var lastErr error
 	for time.Now().Before(deadline) {
-		if err := probePiholeAuth("youeye-control", url, password); err == nil {
+		if err := probePiholeAuthFromHost(url, password); err == nil {
 			return nil
 		} else {
 			lastErr = err
 		}
 		time.Sleep(2 * time.Second)
 	}
-	return fmt.Errorf("pihole FTL auth did not become ready on %s from youeye-control within %s (last error: %v)", url, timeout, lastErr)
+	return fmt.Errorf("pihole FTL auth did not become ready on %s from the host within %s (last error: %v)", url, timeout, lastErr)
 }
 
 func waitForPiholeHealthyLoopback(password string, timeout time.Duration) error {
@@ -659,6 +685,26 @@ func readStoredPiholePassword() (string, error) {
 		return password, nil
 	}
 	return "", fmt.Errorf("%s unavailable: %v", piholePasswordFile, err)
+}
+
+// probePiholeAuthFromHost signs in to Pi-hole's API over the bridge, the network path the Control Panel's own calls
+// take (youeye-control has no shell or curl to probe from).
+func probePiholeAuthFromHost(url, password string) error {
+	payload, err := json.Marshal(map[string]string{"password": password})
+	if err != nil {
+		return fmt.Errorf("build auth payload: %v", err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	response, err := client.Post(url, "application/json", bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("auth over the bridge: %v", err)
+	}
+	defer response.Body.Close()
+	out, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("read auth response: %v", err)
+	}
+	return validatePiholeAuthResponse(out)
 }
 
 func probePiholeAuth(containerName, url, password string) error {
@@ -813,7 +859,7 @@ func waitForIncusReady(budget time.Duration) error {
 var incusProbe = runWithTimeout
 
 func incusReadyOnce() error {
-	out, err := incusProbe(8*time.Second, "incus", "list", "youeye-pihole", "-c", "s", "--format", "csv")
+	out, err := incusProbe(8*time.Second, "incus", "list", "^youeye-pihole$", "-c", "s", "--format", "csv")
 	if err != nil {
 		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -1030,7 +1076,7 @@ func stopContainer(name string, timeout time.Duration) error {
 }
 
 func containerState(name string) (string, error) {
-	out, err := runWithTimeout(10*time.Second, "incus", "list", name, "-c", "s", "--format", "csv")
+	out, err := runWithTimeout(10*time.Second, "incus", "list", "^"+name+"$", "-c", "s", "--format", "csv")
 	if err != nil {
 		return "", err
 	}
@@ -1038,7 +1084,7 @@ func containerState(name string) (string, error) {
 }
 
 func containerIPv4(name string) (string, error) {
-	out, err := runWithTimeout(10*time.Second, "incus", "list", name, "-c", "4", "--format", "csv")
+	out, err := runWithTimeout(10*time.Second, "incus", "list", "^"+name+"$", "-c", "4", "--format", "csv")
 	if err == nil {
 		if ip := firstIPv4Token(string(out)); ip != "" {
 			return ip, nil
@@ -1070,214 +1116,62 @@ func firstIPv4Token(output string) string {
 	return ""
 }
 
-// cpHostIPServices are the systemd services inside the youeye-control
-// container that carry an Environment=HOST_IP= line in their unit file.
-// youeye-control is strict (the migration aborts if it cannot be updated);
-// youeye-id is best-effort (identity keeps serving on a stale IP until the
-// next converge pass repairs it). Before 0.5.7 only youeye-control was
-// migrated — observed live on clone .80 with youeye-id two IP generations
-// stale, unrepairable because .host_ip already matched the live IP.
-var cpHostIPServices = []string{"youeye-control", "youeye-id"}
-
-// errHostIPUnitMissing marks a unit file (or its HOST_IP line) that does not
-// exist in the container — callers decide whether that is fatal per service.
-var errHostIPUnitMissing = fmt.Errorf("unit file or HOST_IP line not found")
-
-// pullUnitFile reads /etc/systemd/system/<service>.service from the
-// youeye-control container. Returns errHostIPUnitMissing when the file does
-// not exist.
-func pullUnitFile(service string) (string, error) {
-	containerPath := "youeye-control/etc/systemd/system/" + service + ".service"
-
-	// `incus file pull` to stdout requires capturing stdout, not combined
-	// output. Use exec.CommandContext directly.
-	pullCtx, pullCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer pullCancel()
-	pullCmd := exec.CommandContext(pullCtx, "incus", "file", "pull", containerPath, "-")
-	var pulled, pullErr bytes.Buffer
-	pullCmd.Stdout = &pulled
-	pullCmd.Stderr = &pullErr
-	if err := pullCmd.Run(); err != nil {
-		if pullCtx.Err() == context.DeadlineExceeded {
-			return "", fmt.Errorf("incus file pull %s: timed out after 15s", service)
-		}
-		stderr := strings.ToLower(pullErr.String())
-		if strings.Contains(stderr, "not found") || strings.Contains(stderr, "no such file") {
-			return "", errHostIPUnitMissing
-		}
-		return "", fmt.Errorf("incus file pull %s: %v: %s", service, err, strings.TrimSpace(pullErr.String()))
-	}
-	return pulled.String(), nil
-}
-
-// readUnitHostIP returns the current value of the Environment=HOST_IP= line
-// in a service's unit file (read-only; used by the steady-state check).
-func readUnitHostIP(service string) (string, error) {
-	unit, err := pullUnitFile(service)
-	if err != nil {
-		return "", err
-	}
-	for _, line := range strings.Split(unit, "\n") {
-		trimmed := strings.TrimLeft(line, " \t")
-		if strings.HasPrefix(trimmed, "Environment=HOST_IP=") {
-			return strings.TrimSpace(strings.TrimPrefix(trimmed, "Environment=HOST_IP=")), nil
-		}
-	}
-	return "", errHostIPUnitMissing
-}
-
-// syncUnitHostIP ensures the service's unit file has Environment=HOST_IP=newIP.
-// Returns whether the file was changed. Does NOT daemon-reload or restart —
-// callers batch that via reloadAndRestartUnits.
-func syncUnitHostIP(service, newIP string) (bool, error) {
-	original, err := pullUnitFile(service)
-	if err != nil {
-		return false, err
-	}
-	if !strings.Contains(original, "Environment=HOST_IP=") {
-		return false, errHostIPUnitMissing
-	}
-
-	updated := replaceHostIPLine(original, newIP)
-	if updated == original {
-		return false, nil
-	}
-
-	tmp, err := os.CreateTemp("", service+".service.*")
-	if err != nil {
-		return false, fmt.Errorf("tempfile: %v", err)
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.WriteString(updated); err != nil {
-		tmp.Close()
-		return false, fmt.Errorf("write tempfile: %v", err)
-	}
-	tmp.Close()
-
-	containerPath := "youeye-control/etc/systemd/system/" + service + ".service"
-	if out, err := runWithTimeout(15*time.Second, "incus", "file", "push", tmp.Name(), containerPath); err != nil {
-		return false, fmt.Errorf("incus file push %s: %v: %s", service, err, strings.TrimSpace(string(out)))
-	}
-	return true, nil
-}
-
-// reloadAndRestartUnits daemon-reloads once and restarts each changed service
-// inside the youeye-control container.
-func reloadAndRestartUnits(services []string) error {
-	if len(services) == 0 {
-		return nil
-	}
-	if out, err := runWithTimeout(15*time.Second, "incus", "exec", "youeye-control", "--",
-		"systemctl", "daemon-reload"); err != nil {
-		return fmt.Errorf("daemon-reload: %v: %s", err, strings.TrimSpace(string(out)))
-	}
-	for _, service := range services {
-		if out, err := runWithTimeout(20*time.Second, "incus", "exec", "youeye-control", "--",
-			"systemctl", "restart", service); err != nil {
-			return fmt.Errorf("restart %s: %v: %s", service, err, strings.TrimSpace(string(out)))
-		}
-	}
-	return nil
-}
-
-// migrateControlHostIPEnv updates the Environment=HOST_IP= line in every
-// CP-container service unit (youeye-control strict, youeye-id best-effort),
-// then daemon-reloads and restarts the changed services.
+// migrateControlHostIPEnv writes HOST_IP into the Control Panel's env file (in its folder on the host) and, when
+// it changed, restarts youeye-control to read it. YouEye ID and the dashboard carry no HOST_IP.
 func migrateControlHostIPEnv(oldIP, newIP string) error {
-	var changed []string
-
-	ctrlChanged, err := syncUnitHostIP("youeye-control", newIP)
+	changed, err := container.SetControlHostIP(newIP)
 	if err != nil {
 		return fmt.Errorf("youeye-control: %v", err)
 	}
-	if ctrlChanged {
-		changed = append(changed, "youeye-control")
-	} else {
-		hostIPLog("CP unit already has HOST_IP=%s (no change)", newIP)
+	if !changed {
+		hostIPLog("the Control Panel already has HOST_IP=%s (no change)", newIP)
+		return nil
 	}
-
-	idChanged, idErr := syncUnitHostIP("youeye-id", newIP)
-	switch {
-	case idErr == errHostIPUnitMissing:
-		hostIPLog("youeye-id unit has no HOST_IP line (or no unit); skipping")
-	case idErr != nil:
-		hostIPLog("WARNING: youeye-id HOST_IP update failed: %v (identity service repaired on a later converge pass)", idErr)
-	case idChanged:
-		changed = append(changed, "youeye-id")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if err := corepart.Native().Restart(ctx, corepart.Control); err != nil {
+		return fmt.Errorf("restart youeye-control: %v", err)
 	}
-
-	if err := reloadAndRestartUnits(changed); err != nil {
-		return err
-	}
-
 	_ = oldIP
 	return nil
 }
 
-// verifyCPUnitHostIPEnv repairs any CP-container unit whose HOST_IP env does
-// not match the current host IP. Runs on the unchanged-IP boot path and via
-// steady-state repair — this is what heals a youeye-id left stale by
-// pre-0.5.7 migrations, where the IP-change path can never fire again
-// because .host_ip already matches the live IP.
-func verifyCPUnitHostIPEnv(current string) error {
-	var changed []string
-	var errs []string
-	for _, service := range cpHostIPServices {
-		unitChanged, err := syncUnitHostIP(service, current)
-		if err == errHostIPUnitMissing {
-			continue
-		}
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", service, err))
-			continue
-		}
-		if unitChanged {
-			hostIPLog("repaired stale HOST_IP in %s.service → %s", service, current)
-			changed = append(changed, service)
-		}
+// verifyControlHostIPEnv repairs a Control Panel env file whose HOST_IP does not match the current host IP. Runs on
+// the unchanged-IP boot path and via steady-state repair.
+func verifyControlHostIPEnv(current string) error {
+	ip, err := container.ControlHostIP()
+	if err != nil {
+		return err
 	}
-	if err := reloadAndRestartUnits(changed); err != nil {
-		errs = append(errs, err.Error())
+	if ip == current {
+		return nil
 	}
-	if len(errs) > 0 {
-		return fmt.Errorf("%s", strings.Join(errs, "; "))
-	}
-	return nil
+	hostIPLog("repairing stale HOST_IP of the Control Panel → %s", current)
+	return migrateControlHostIPEnv(ip, current)
 }
 
-// replaceHostIPLine substitutes the value of an Environment=HOST_IP=... line
-// in a systemd unit file. Returns the file unchanged if no such line is found.
-func replaceHostIPLine(unit, newIP string) string {
-	lines := strings.Split(unit, "\n")
-	for i, line := range lines {
-		trimmed := strings.TrimLeft(line, " \t")
-		if strings.HasPrefix(trimmed, "Environment=HOST_IP=") {
-			indent := line[:len(line)-len(trimmed)]
-			lines[i] = indent + "Environment=HOST_IP=" + newIP
-		}
-	}
-	return strings.Join(lines, "\n")
-}
-
-// waitForCPHealthy polls the CP /api/setup/config endpoint inside the
-// youeye-control container until it returns success or the timeout elapses.
+// waitForCPHealthy polls the CP /api/setup/config endpoint on its localhost port until it returns success or the
+// timeout elapses.
 func waitForCPHealthy(timeout time.Duration) error {
+	client := &http.Client{Timeout: 5 * time.Second}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		_, err := runWithTimeout(5*time.Second, "incus", "exec", "youeye-control", "--",
-			"curl", "-sf", "-o", "/dev/null",
-			"http://127.0.0.1:3000/api/setup/config")
+		response, err := client.Get(controlPanelLocalURL + "/api/setup/config")
 		if err == nil {
-			return nil
+			response.Body.Close()
+			if response.StatusCode >= 200 && response.StatusCode < 300 {
+				return nil
+			}
 		}
 		time.Sleep(2 * time.Second)
 	}
 	return fmt.Errorf("CP /api/setup/config did not respond within %s", timeout)
 }
 
-// callCPHostIPMigrate POSTs to the CP /api/host-ip/migrate endpoint via
-// `incus exec ... curl` (since CP listens on 127.0.0.1:3000 inside the
-// container only).
+// controlPanelLocalURL is the Control Panel on the host's loopback (youeye-control's localhost proxy).
+const controlPanelLocalURL = "http://127.0.0.1:3000"
+
+// callCPHostIPMigrate POSTs to the CP /api/host-ip/migrate endpoint on its localhost port.
 //
 // **Strict response parsing (BUG-006 fix from 0.2.18.7)**: the CP endpoint
 // catches errors from its sub-steps and ALWAYS returns ok:true with per-step
@@ -1296,16 +1190,21 @@ func callCPHostIPMigrate(oldIP, newIP string, force bool) error {
 
 	body := fmt.Sprintf(`{"old":"%s","new":"%s","force":%t}`, oldIP, newIP, force)
 
-	// Note: NOT using `curl -f` here. We want the response body even on
-	// non-2xx, so we can include it in the error message.
-	out, err := runWithTimeout(30*time.Second, "incus", "exec", "youeye-control", "--",
-		"curl", "-s", "-X", "POST",
-		"-H", "Content-Type: application/json",
-		"-H", "X-Deploy-Secret: "+deploySecret,
-		"-d", body,
-		"http://127.0.0.1:3000/api/host-ip/migrate")
+	// The body is read whatever the status, so the error can carry it.
+	request, err := http.NewRequest(http.MethodPost, controlPanelLocalURL+"/api/host-ip/migrate", strings.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("curl: %v: %s", err, strings.TrimSpace(string(out)))
+		return err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-Deploy-Secret", deploySecret)
+	response, err := (&http.Client{Timeout: 30 * time.Second}).Do(request)
+	if err != nil {
+		return fmt.Errorf("POST /api/host-ip/migrate: %v", err)
+	}
+	out, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	response.Body.Close()
+	if err != nil {
+		return fmt.Errorf("read /api/host-ip/migrate: %v", err)
 	}
 
 	// Parse {ok, dns, caddy, ...}

@@ -17,7 +17,7 @@ func TestDomainCommandHasBundleSubcommands(t *testing.T) {
 	if domainExportCmd.Flags().Lookup("include-token") == nil {
 		t.Fatal("domain export command missing --include-token flag")
 	}
-	if domainImportPath != "/opt/youeye-control-data/byo-domain/import-bundle.json" {
+	if domainImportPath != "/var/lib/youeye/control/byo-domain/import-bundle.json" {
 		t.Fatalf("domain import path = %q", domainImportPath)
 	}
 }

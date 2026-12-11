@@ -16,7 +16,7 @@ type coreInstalledHealthFixture struct {
 	*coreDeploymentFixture
 	manager   systemupdate.CoreManager
 	receipt   systemupdate.CoreReceipt
-	trees     map[string]string // container -> directory
+	changed   map[string]bool // container -> runs another image
 	modes     map[string]systemupdate.CorePayloadMode
 	walked    int
 	targetRaw []byte
@@ -24,11 +24,11 @@ type coreInstalledHealthFixture struct {
 	targetSHA string
 }
 
-// newCoreInstalledHealthFixture installs the fixture release with real CP and
-// UI trees on disk, and a target release that replaces CP and reuses UI.
+// newCoreInstalledHealthFixture installs the fixture release with its CP, YouEye ID
+// and UI containers, and a target release that replaces CP and reuses UI.
 func newCoreInstalledHealthFixture(t *testing.T) *coreInstalledHealthFixture {
 	t.Helper()
-	f := &coreInstalledHealthFixture{coreDeploymentFixture: newCoreDeploymentFixture(t), trees: map[string]string{}, modes: map[string]systemupdate.CorePayloadMode{}}
+	f := &coreInstalledHealthFixture{coreDeploymentFixture: newCoreDeploymentFixture(t), modes: map[string]systemupdate.CorePayloadMode{}}
 	f.manager = systemupdate.CoreManager{Root: filepath.Join(f.root, "core-state")}
 	oldRoot, oldCheck := coreInstalledHealthStateRoot, coreInstalledPayloadCheck
 	t.Cleanup(func() { coreInstalledHealthStateRoot, coreInstalledPayloadCheck = oldRoot, oldCheck })
@@ -74,53 +74,26 @@ func newCoreInstalledHealthFixture(t *testing.T) *coreInstalledHealthFixture {
 		t.Fatal(err)
 	}
 	write("targets/"+f.targetSHA+".json", f.targetRaw)
-	body := []byte("console.log('shipped');\n")
-	digestOf := coreTestHash(body)
-	for _, r := range []releasecache.CoreRelease{release, f.target} {
-		for _, member := range r.Members {
-			if member.Role != "cp" && member.Role != "ui" {
-				continue
-			}
-			index := systemupdate.CorePayloadIndex{Schema: "youeye.core-payload.v1", ArtifactSHA256: member.Artifact.SHA256, Entries: []systemupdate.CorePayloadEntry{
-				{Path: "lib", Kind: "directory", Mode: 0755}, {Path: "lib/module.js", Kind: "file", Mode: 0644, Size: int64(len(body)), SHA256: digestOf},
-				{Path: "server.js", Kind: "file", Mode: 0644, Size: int64(len(body)), SHA256: digestOf}}}
-			if err := f.manager.SavePayloadIndex(index); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	for _, container := range []string{"youeye-control", "youeye-ui"} {
-		dir := filepath.Join(f.root, "trees", container)
-		if err := os.MkdirAll(filepath.Join(dir, "lib"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		for _, name := range []string{"server.js", "lib/module.js"} {
-			if err := os.WriteFile(filepath.Join(dir, name), body, 0644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		f.trees[container] = dir
-	}
-	coreInstalledPayloadCheck = func(_ context.Context, container, _ string, index systemupdate.CorePayloadIndex, mode systemupdate.CorePayloadMode) (systemupdate.CorePayloadFindings, error) {
+	f.changed = map[string]bool{}
+	coreInstalledPayloadCheck = func(_ context.Context, container, _ string, mode systemupdate.CorePayloadMode) (systemupdate.CorePayloadFindings, error) {
 		f.walked++
 		f.modes[container] = mode
-		return systemupdate.VerifyCorePayload(f.trees[container], index, mode)
+		var found systemupdate.CorePayloadFindings
+		if f.changed[container] {
+			found = systemupdate.CorePayloadFindings{Changed: 1, Reasons: map[string]int{"changed-image": 1}, Paths: []systemupdate.CorePayloadFinding{{Path: container, Reason: "changed-image"}}}
+		}
+		if mode == systemupdate.CorePayloadStrict && found.Differs() {
+			return found, &systemupdate.CorePayloadDifferenceError{Findings: found}
+		}
+		return found, nil
 	}
 	return f
 }
 
-// modify leaves a tree with a file we did not ship, a changed file and a missing one.
+// modify leaves a container running another image than the one its release names.
 func (f *coreInstalledHealthFixture) modify(t *testing.T, container string) {
 	t.Helper()
-	dir := f.trees[container]
-	for name, content := range map[string]string{"owner-secret-overlay.js": "overlay", "server.js": "tampered"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.Remove(filepath.Join(dir, "lib/module.js")); err != nil {
-		t.Fatal(err)
-	}
+	f.changed[container] = true
 }
 
 // journal writes an active request for the target: every step before `at` has
@@ -177,10 +150,10 @@ func (f *coreInstalledHealthFixture) check(t *testing.T) (string, string) {
 	return status, summary
 }
 
-// The health gate passes for a modified tree that what is running did not
-// write, and fails for a damaged tree that it did write.
+// The health gate passes for a container running another image that what is running did not make, and fails for
+// one that it did make.
 func TestApplianceHealthPayloadGate(t *testing.T) {
-	const cp, ui = "youeye-control", "youeye-ui"
+	const cp, id, ui = "youeye-control", "youeye-id", "youeye-ui"
 	strict, record := systemupdate.CorePayloadStrict, systemupdate.CorePayloadRecord
 	for _, test := range []struct {
 		name        string
@@ -191,38 +164,34 @@ func TestApplianceHealthPayloadGate(t *testing.T) {
 		wantSummary string
 	}{
 		{name: "fresh install", prepare: func(*testing.T, *coreInstalledHealthFixture) {}, status: "pass", cpMode: strict, uiMode: strict, wantSummary: "cp verified; ui verified"},
-		{name: "fresh install with extra files", prepare: func(t *testing.T, f *coreInstalledHealthFixture) {
-			if err := os.WriteFile(filepath.Join(f.trees[ui], "added.js"), nil, 0644); err != nil {
-				t.Fatal(err)
-			}
-		}, status: "pass", cpMode: strict, uiMode: strict, wantSummary: "cp verified; ui verified, 1 extra file"},
-		{name: "fresh install damaged", prepare: func(t *testing.T, f *coreInstalledHealthFixture) { f.modify(t, cp) }, status: "fail", cpMode: strict, wantSummary: "modified (1 changed, 1 missing), 1 extra file"},
+		{name: "fresh install damaged", prepare: func(t *testing.T, f *coreInstalledHealthFixture) { f.modify(t, cp) }, status: "fail", cpMode: strict, wantSummary: "modified (1 changed, 0 missing)"},
 		{name: "fresh install damaged during its no-op acceptance", prepare: func(t *testing.T, f *coreInstalledHealthFixture) {
 			f.target, f.targetSHA = f.receipt.Release, f.receipt.ManifestSHA256
 			f.journal(t, "applying", "authenticated-health", func(j *systemupdate.CoreJournal) { j.NoOp = true })
 			f.modify(t, ui)
-		}, status: "fail", cpMode: strict, uiMode: strict, wantSummary: "modified (1 changed, 1 missing), 1 extra file"},
+		}, status: "fail", cpMode: strict, uiMode: strict, wantSummary: "modified (1 changed, 0 missing)"},
+		{name: "fresh install: YouEye ID on another image", prepare: func(t *testing.T, f *coreInstalledHealthFixture) { f.modify(t, id) }, status: "fail", cpMode: strict, wantSummary: "youeye-id does not run the image"},
 		{name: "update: replaced tree damaged", prepare: func(t *testing.T, f *coreInstalledHealthFixture) {
 			f.journal(t, "applying", "authenticated-health", nil)
 			f.modify(t, cp)
-		}, status: "fail", cpMode: strict, wantSummary: "modified (1 changed, 1 missing), 1 extra file"},
+		}, status: "fail", cpMode: strict, wantSummary: "modified (1 changed, 0 missing)"},
 		{name: "update: reused tree modified", prepare: func(t *testing.T, f *coreInstalledHealthFixture) {
 			f.journal(t, "applying", "authenticated-health", nil)
 			f.modify(t, ui)
-		}, status: "pass", cpMode: strict, uiMode: record, wantSummary: "cp verified; ui modified (1 changed, 1 missing), 1 extra file"},
+		}, status: "pass", cpMode: strict, uiMode: record, wantSummary: "cp verified; ui modified (1 changed, 0 missing)"},
 		{name: "update: before its health step nothing is written yet", prepare: func(t *testing.T, f *coreInstalledHealthFixture) {
 			f.journal(t, "applying", "checkpoint", nil)
 			f.modify(t, cp)
-		}, status: "pass", cpMode: record, uiMode: record, wantSummary: "cp modified (1 changed, 1 missing), 1 extra file; ui verified"},
+		}, status: "pass", cpMode: record, uiMode: record, wantSummary: "cp modified (1 changed, 0 missing); ui verified"},
 		{name: "recovery-health: restored trees modified", prepare: func(t *testing.T, f *coreInstalledHealthFixture) {
 			f.journal(t, "recovering", "apply-cp", nil)
 			f.modify(t, cp)
 			f.modify(t, ui)
-		}, status: "pass", cpMode: record, uiMode: record, wantSummary: "cp modified (1 changed, 1 missing), 1 extra file; ui modified (1 changed, 1 missing), 1 extra file"},
+		}, status: "pass", cpMode: record, uiMode: record, wantSummary: "cp modified (1 changed, 0 missing); ui modified (1 changed, 0 missing)"},
 		{name: "needs-recovery: modified", prepare: func(t *testing.T, f *coreInstalledHealthFixture) {
 			f.journal(t, "needs-recovery", "apply-cp", nil)
 			f.modify(t, cp)
-		}, status: "pass", cpMode: record, uiMode: record, wantSummary: "cp modified (1 changed, 1 missing), 1 extra file; ui verified"},
+		}, status: "pass", cpMode: record, uiMode: record, wantSummary: "cp modified (1 changed, 0 missing); ui verified"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newCoreInstalledHealthFixture(t)
@@ -231,12 +200,8 @@ func TestApplianceHealthPayloadGate(t *testing.T) {
 			if status != test.status || !strings.Contains(summary, test.wantSummary) {
 				t.Fatalf("%s: %s", status, summary)
 			}
-			if f.modes[cp] != test.cpMode || (test.status == "pass" && f.modes[ui] != test.uiMode) {
-				t.Fatalf("modes cp=%d ui=%d", f.modes[cp], f.modes[ui])
-			}
-			// health.json is kept on State: counts, never a file name.
-			if strings.Contains(summary, "owner-secret-overlay") || strings.Contains(summary, "module.js") {
-				t.Fatal("a path reached the durable health summary:", summary)
+			if f.modes[cp] != test.cpMode || (test.status == "pass" && (f.modes[ui] != test.uiMode || f.modes[id] != test.cpMode)) {
+				t.Fatalf("modes cp=%d id=%d ui=%d", f.modes[cp], f.modes[id], f.modes[ui])
 			}
 		})
 	}
@@ -281,7 +246,7 @@ func TestCoreInstalledHealthModeTable(t *testing.T) {
 
 // Boot blessing gates on `youeye appliance health --profile=operational`. On a
 // box that finished first deployment, that command does not walk the installed
-// trees, so a trial boot with a modified (even damaged) tree is blessed.
+// containers' images, so a trial boot with a changed one is blessed.
 func TestBlessHealthNeverWalksInstalledTreesAfterFirstDeploy(t *testing.T) {
 	f := newCoreInstalledHealthFixture(t)
 	f.modify(t, "youeye-control")
@@ -301,7 +266,7 @@ func TestBlessHealthNeverWalksInstalledTreesAfterFirstDeploy(t *testing.T) {
 	if status, _ := aggregateApplianceHealth(nil); status != "healthy" {
 		t.Fatal(status)
 	}
-	// Before first deployment completes the same trees are the fresh install's.
+	// Before first deployment completes the same containers are the fresh install's.
 	if err := os.Remove(firstDeployCompletePath); err != nil {
 		t.Fatal(err)
 	}

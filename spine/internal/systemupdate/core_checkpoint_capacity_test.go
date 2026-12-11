@@ -2,7 +2,6 @@ package systemupdate
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,15 +9,10 @@ import (
 )
 
 func TestCoreCapacityDoesNotAddSharedFreeBytesOrWaitForDowntime(t *testing.T) {
-	for _, mode := range []string{"enough", "pool-short", "data-short", "linked-data", "unsupported-db"} {
+	for _, mode := range []string{"enough", "data-short", "linked-data", "unsupported-db"} {
 		t.Run(mode, func(t *testing.T) {
-			p, j, _, _ := rootCheckpointFixture(t)
+			p, j := coreCheckpointFixture(t)
 			record, err := p.Read(j)
-			if err != nil {
-				t.Fatal(err)
-			}
-			archive, digest := corePayloadFixture(t)
-			index, err := IndexCorePayload(archive, digest)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -35,14 +29,11 @@ func TestCoreCapacityDoesNotAddSharedFreeBytesOrWaitForDowntime(t *testing.T) {
 					}
 					return []byte(`[{"name":"youeye","owner":"youeye","size_bytes":1048576},{"name":"youeye_ui","owner":"youeye","size_bytes":1048576}]`), nil
 				}
-				if mode == "pool-short" && program == "incus" && strings.HasSuffix(args[len(args)-1], "/resources") {
-					return []byte(fmt.Sprintf(`{"space":{"total":%d,"used":0}}`, 700<<20)), nil
-				}
 				return native(ctx, program, args...)
 			}
 			p.AvailableDataBytes = func(string) (uint64, error) {
 				if mode == "data-short" {
-					return 700 << 20, nil
+					return 500 << 20, nil
 				}
 				return 1 << 40, nil
 			}
@@ -54,19 +45,15 @@ func TestCoreCapacityDoesNotAddSharedFreeBytesOrWaitForDowntime(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if mode == "pool-short" {
-				if err = p.CheckRootCapacity(context.Background(), record.Inventory, 1<<20); err != nil {
-					t.Fatal("fixture should fit roots alone", err)
-				}
-			}
-			required, err := p.CheckCompleteCapacity(context.Background(), record.Inventory, []CorePayloadIndex{index, index})
+			required, err := p.CheckCompleteCapacity(context.Background(), record.Inventory)
 			if (err == nil) != (mode == "enough") {
 				t.Fatal(required, err)
 			}
 			if sizeReads != 1 {
 				t.Fatal("missing current pre-maintenance size observation")
 			}
-			if mode == "enough" && required < 768<<20 {
+			// The new containers' margin and each database four times over with its own margin.
+			if mode == "enough" && required != 256<<20+2*(4<<20+128<<20) {
 				t.Fatal("omitted shared database/restore budget", required)
 			}
 		})

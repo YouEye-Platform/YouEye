@@ -3,12 +3,12 @@
  *
  * Owns startup of ALL server-side background jobs. Modules must never
  * self-start via import side effects (that pattern put a second health
- * monitor inside youeye-id.service).
+ * monitor inside YouEye ID).
  *
  * Two runtime modes share this codebase:
- *  - Control Panel   (youeye-control.service, port 3000) — runs everything.
- *  - Identity service (youeye-id.service, port 3001, IDENTITY_SERVICE=true)
- *    — serves identity/OIDC only; platform jobs (health monitor / watchdog,
+ *  - Control Panel   (container youeye-control, port 3000) — runs everything.
+ *  - Identity service (port 3001, IDENTITY_SERVICE=true, in its own container youeye-id) — serves identity/OIDC
+ *    only; platform jobs (health monitor / watchdog,
  *    DNS provider maintenance, market version/health checkers)
  *    must NOT run there. Running them twice means two watchdogs restarting
  *    containers and two version-checkers racing the installed-apps.json atomic rename.
@@ -38,17 +38,20 @@ export async function register() {
     const { deferCoreStartup } = await import('@/lib/updates/core-startup');
     if (deferCoreStartup(register)) return;
   
-    // Local usage statistics were retired for the diagnostics report: their file goes on the first start.
-    await import("fs/promises").then((fs) => fs.rm("/opt/youeye-control-data/telemetry.json", { force: true })).catch(() => undefined);
-  
     const isIdentityService = process.env.IDENTITY_SERVICE === "true";
     if (isIdentityService) {
+      console.log("[instrumentation] identity service mode — platform background jobs skipped");
+      return;
+    }
+
+    // OpenID back-channel sign-out notices: YouEye ID queues them in the database, the Control Panel delivers them.
+    // Delivering needs the apps' addresses (Incus, the app network's leases) and a route to the app networks, which
+    // YouEye ID in its own container has none of.
+    {
       const { deliverDueLogouts } = await import('@/lib/identity/backchannel-logout');
       const run = () => void deliverDueLogouts().catch(() => undefined);
       setTimeout(run, 5_000);
       setInterval(run, 30_000);
-      console.log("[instrumentation] identity service mode — platform background jobs skipped");
-      return;
     }
 
     // A container's default route belongs on its own network, never on a connection NIC or one of Caddy's app NICs:
@@ -105,6 +108,12 @@ export async function register() {
       const { turnOffPiholeUpdateCheck } = await import("@/lib/infrastructure/pihole-update-check");
       if (await turnOffPiholeUpdateCheck() === 'changed') console.log("[instrumentation] Pi-hole's own update check turned off");
     })().catch((error) => console.error("[instrumentation] Pi-hole's update check could not be turned off:", error));
+
+    // A YouEye AI update cut by this restart: its old container waits as youeye-pointer-previous (or the container still
+    // carries what the update took off it). Settled now and looked at again later, retried until it succeeds; it does
+    // not wait for the app-update journals below (the lifecycle lock it takes refuses while one holds YouEye AI).
+    const { startPointerSettle } = await import("@/lib/pointer/runtime");
+    startPointerSettle();
 
     // Durable update recovery must precede watchdog, queue and install reconciliation.
     try {
@@ -184,10 +193,14 @@ export async function register() {
     // the nightly System job's results in the update history, the bell and Health.
     const { startAutomaticUpdatesWatch } = await import("@/lib/updates/auto-update-watch");
     startAutomaticUpdatesWatch();
-    const { reconcileInstalledAdmission } = await import('@/lib/admission/lifecycle');
-    const { startAdmissionProjectionLoop } = await import('@/lib/admission/projection');
+    const { reconcileInstalledAdmission, describeAdmissionError } = await import('@/lib/admission/lifecycle');
+    const { startAdmissionProjectionLoop, reconcileAdmissionProjections } = await import('@/lib/admission/projection');
     const { getIdentityIssuerOrigin } = await import('@/lib/identity/config');
     let admissionAwaitsSetup = false;
+    let admissionProjecting = false;
+    let admissionPassFailure = '';
+    // App by app (lifecycle.ts): an app that is busy or fails stays pending alone, and each pass after the first
+    // tries again only those. A step every app needs (the gateway) failing leaves them all pending: tried again whole.
     const reconcileAdmission = () => {
       void (async () => {
         // Before setup the box has no domain: no app is installed and there is no sign-in address to gate a
@@ -198,15 +211,31 @@ export async function register() {
           setTimeout(reconcileAdmission, 20_000);
           return;
         }
-        await reconcileInstalledAdmission();
-        startAdmissionProjectionLoop();
-        // Removed people whose 7 days have passed: their removal becomes final (checked every minute).
-        const { startPersonRemovalLoop } = await import('@/lib/identity/removal');
-        startPersonRemovalLoop();
-      })().catch(() => {
-        console.error('[admission] Installation ownership or ingress reconciliation failed; admission remains pending');
+        const pass = await reconcileInstalledAdmission();
+        admissionPassFailure = '';
+        if (!admissionProjecting) {
+          // The gateway is proven: the UI gets each bound app's policy (apps still pending are left out).
+          admissionProjecting = true;
+          startAdmissionProjectionLoop();
+          // Removed people whose 7 days have passed: their removal becomes final (checked every minute).
+          const { startPersonRemovalLoop } = await import('@/lib/identity/removal');
+          startPersonRemovalLoop();
+        } else if (pass.admitted.length) {
+          // Apps bound by a later pass open now, not at the projection loop's next round.
+          void reconcileAdmissionProjections().catch(() => undefined);
+        }
+        // An app held by an operation of its own (a restart, a backup) is free again in seconds: looked at every 5 s.
+        // An update binds its app itself at its end. A failure is tried again every 20 s.
+        if (pass.failed.length) setTimeout(reconcileAdmission, 20_000);
+        else if (pass.waiting.length) setTimeout(reconcileAdmission, 5_000);
+      })().catch((error) => {
+        // Said once per distinct failure: the pass is tried again every 20 s.
+        const message = describeAdmissionError(error);
+        if (message !== admissionPassFailure) {
+          console.error(`[admission] Installation ownership or ingress reconciliation failed at ${message}; the apps not admitted yet stay pending, and it is tried again in 20 s`);
+        }
+        admissionPassFailure = message;
         // A transient startup failure must not permanently disable lease refresh.
-        // Only the complete ownership and gateway proof starts the projection loop.
         setTimeout(reconcileAdmission, 20_000);
       });
     };

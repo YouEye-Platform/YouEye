@@ -38,8 +38,5 @@ export async function register() {
         process.exit(1);
       }
     }
-
-    // Local usage statistics were retired for the diagnostics report: their file goes on the first start.
-    await import("fs/promises").then((fs) => fs.rm("/opt/youeye-ui-data/telemetry.json", { force: true })).catch(() => undefined);
   }
 }

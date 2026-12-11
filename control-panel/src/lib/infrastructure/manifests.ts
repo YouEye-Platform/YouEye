@@ -1,10 +1,11 @@
 /**
- * Infrastructure app manifests — ported from Spine's Go manifest.go
- * Defines all OCI and LXD apps deployed during `spine deploy`.
+ * Infrastructure manifests: the platform's OCI containers the Control Panel deploys (Caddy, Pi-hole, PostgreSQL).
+ * YouEye AI's is pointer/runtime.ts; the Control Panel, YouEye ID and the dashboard are Spine's (corepart).
  */
 
-import { OCIManifest, LXDContainerSpec } from './types';
+import { OCIManifest } from './types';
 import { SYSTEM_IMAGES } from './system-images';
+
 
 /** `adminAddress` is Caddy's static incusbr0 address (`caddyAdminAddress`), never 0.0.0.0. */
 export function caddyManifest(adminAddress: string): OCIManifest {
@@ -39,7 +40,12 @@ export function caddyManifest(adminAddress: string): OCIManifest {
   };
 }
 
-export function piholeManifest(hostIP: string): OCIManifest {
+/**
+ * `timezone` is the box's zone (`readPlatformTimezone`): Pi-hole's weekly list update and nightly log rotation, and its
+ * log times, run on it. An installed Pi-hole keeps the zone it was made with; a System update writes the box's before
+ * Pi-hole's first start on the new image, and the update window moves it after a zone change (timezone-move.ts).
+ */
+export function piholeManifest(hostIP: string, timezone: string): OCIManifest {
   return {
     name: 'pihole',
     displayName: 'Pi-Hole',
@@ -51,7 +57,7 @@ export function piholeManifest(hostIP: string): OCIManifest {
       // Web UI (port 80) NOT exposed — access via Caddy subdomain route
     ],
     environment: {
-      TZ: 'America/New_York',
+      TZ: timezone,
       // Do NOT set FTLCONF_webserver_api_password here. When that env var
       // is present, FTL v6 treats it as the permanent password override and
       // locks out `pihole setpassword` entirely (exits with code 5:
@@ -101,36 +107,3 @@ export function postgresManifest(password: string, image: string = SYSTEM_IMAGES
   };
 }
 
-/**
- * The local Incus alias of the Debian 12 image pinned in the System image
- * (Spine imports it at setup and after each System update).
- */
-export const SYSTEM_BASE_IMAGE_ALIAS = 'youeye-debian-12';
-
-export function uiContainerSpec(): LXDContainerSpec {
-  return {
-    name: 'ui',
-    displayName: 'YouEye UI',
-    containerName: 'youeye-ui',
-    image: SYSTEM_BASE_IMAGE_ALIAS,
-    bundledNode: true,
-    appDir: '/opt/youeye-ui',
-    port: 3000,
-    volumes: [{ kind: 'bind', host: '/var/lib/youeye/ui-data', container: '/var/lib/youeye/ui-data' }],
-  };
-}
-
-export function pointerContainerSpec(): LXDContainerSpec {
-  return {
-    name: 'pointer',
-    displayName: 'YouEye AI service',
-    containerName: 'youeye-pointer',
-    image: SYSTEM_BASE_IMAGE_ALIAS,
-    appDir: '/opt/pointer',
-    port: 4001,
-    entryFile: 'server.js',
-    runtime: 'bun',
-    deferStart: true,
-    volumes: [{ kind: 'bind', host: '/var/lib/youeye/pointer/runtime', container: '/var/lib/pointer' }],
-  };
-}

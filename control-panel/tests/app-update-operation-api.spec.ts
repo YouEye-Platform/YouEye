@@ -57,6 +57,7 @@ function fixture() {
   const next = { NextResponse: { json: (body: unknown, init?: ResponseInit) => Response.json(body, init) } };
   const rbac = load('src/lib/auth/rbac.ts', {
     'next/server': next, './session': { getSession: async () => state.session },
+    '@/lib/identity/unavailable': { identityLooksUnavailable: () => false },
   });
   const dependencies: Record<string, any> = {
     'next/server': next,
@@ -348,7 +349,7 @@ test('status records each update\'s returned result, on the stream and in JSON',
   let finish!: () => void;
   const gate = new Promise<void>((resolve) => { finish = resolve; });
   const failedAfterCommit = 'The new version is installed and the app is open, but a step after the update failed; the '
-    + 'cause is in the Control Panel journal.';
+    + 'cause is in the Control Panel log.';
   f.state.update = async () => {
     f.state.operation = operation({ phase: 'applying', recoveryRequired: false });
     await gate;
@@ -378,7 +379,7 @@ test('status records each update\'s returned result, on the stream and in JSON',
   assert.deepEqual((({ at: _at, ...rest }) => rest)((await read()).result), { operationId: otherId, success: false,
     errorCode: 'operation_pending', message: 'The new version is installed and the app is open; removing the update\'s '
       + 'recovery points did not finish. Retry recovery (youeye app recover wiki); the cause is in the Control Panel '
-      + 'journal.' });
+      + 'log.' });
 
   // The dashboard's JSON answer is recorded the same way, a success with its operation included.
   f.state.operation = null;

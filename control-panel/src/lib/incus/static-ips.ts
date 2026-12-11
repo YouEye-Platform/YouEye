@@ -21,6 +21,7 @@ export const SYSTEM_IP_OFFSETS: Record<string, number> = {
   'youeye-ui': 15,
   'youeye-control': 16,
   'youeye-pointer': 17,
+  'youeye-id': 18,
 };
 
 /** Cached subnet base to avoid repeated API calls. */
@@ -114,16 +115,62 @@ export async function applyStaticIP(containerName: string, options: { oci?: bool
   // Static leases do not create dnsmasq lease records. Reconcile explicit
   // system host records here as well as in Spine so a newly introduced core
   // service is resolvable immediately on an existing appliance update.
-  const base = await getSubnetBase();
-  const rawDnsmasq = Object.entries(SYSTEM_IP_OFFSETS)
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([name, offset]) => `host-record=${name}.youeye,${base}.${offset}`)
-    .join('\n');
-  await applyVerifiedPatch('/1.0/networks/incusbr0', {
-    config: { 'raw.dnsmasq': rawDnsmasq },
-  });
+  await writeSystemDnsmasq();
 
   console.log(`[static-ips] Assigned ${ip} to ${containerName}`);
+}
+
+const SYSTEM_DNS_DOMAIN = 'youeye';
+const HOST_NAME = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/**
+ * incusbr0's raw.dnsmasq: a host-record for each system container (`<name>.youeye`, from SYSTEM_IP_OFFSETS), and the
+ * identity record: the public name of YouEye ID (`identityHost`) at Caddy's address, so YouEye AI reaches YouEye ID's
+ * keys through the box's own Caddy under its public name and certificate (its image has no /etc/hosts to write: Incus
+ * makes that file at every start). `identityHost` undefined keeps the identity record `current` has (pointed at Caddy's
+ * address of this subnet); null removes it. Other lines of `current` stay as they are. Spine writes the same system
+ * records at install and keeps the rest (spine/internal/incus/static_ips.go).
+ */
+export function systemDnsmasq(current: string | undefined, base: string, identityHost?: string | null): string {
+  const lines = (current ?? '').split('\n').map((line) => line.trim()).filter(Boolean);
+  const records = lines.filter((line) => line.startsWith('host-record='));
+  const kept = lines.filter((line) => !line.startsWith('host-record='));
+  let identity: string[];
+  if (identityHost === undefined) {
+    identity = records
+      .map((line) => line.slice('host-record='.length).split(',')[0])
+      .filter((name) => !name.endsWith(`.${SYSTEM_DNS_DOMAIN}`) && HOST_NAME.test(name));
+  } else if (identityHost === null) {
+    identity = [];
+  } else {
+    const host = identityHost.toLowerCase();
+    if (!HOST_NAME.test(host) || host.length > 253 || host.endsWith(`.${SYSTEM_DNS_DOMAIN}`)) {
+      throw new Error('Invalid identity host for the system bridge');
+    }
+    identity = [host];
+  }
+  const system = Object.entries(SYSTEM_IP_OFFSETS)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([name, offset]) => `host-record=${name}.${SYSTEM_DNS_DOMAIN},${base}.${offset}`);
+  const caddy = `${base}.${SYSTEM_IP_OFFSETS['youeye-caddy']}`;
+  return [...system, ...[...new Set(identity)].map((name) => `host-record=${name},${caddy}`), ...kept].join('\n');
+}
+
+let dnsmasqWrites: Promise<unknown> = Promise.resolve();
+
+/** Write incusbr0's raw.dnsmasq (`systemDnsmasq`) when it differs, one write at a time in this process. */
+export function writeSystemDnsmasq(identityHost?: string | null): Promise<void> {
+  const write = dnsmasqWrites.then(async () => {
+    const base = await getSubnetBase();
+    const network = await incusRequest<{ config?: Record<string, string> }>('GET', '/1.0/networks/incusbr0');
+    if (network.type === 'error' || !network.metadata) throw new Error('The system bridge could not be read');
+    const current = network.metadata.config?.['raw.dnsmasq'];
+    const next = systemDnsmasq(current, base, identityHost);
+    if (next === current) return;
+    await applyVerifiedPatch('/1.0/networks/incusbr0', { config: { 'raw.dnsmasq': next } });
+  });
+  dnsmasqWrites = write.catch(() => undefined);
+  return write;
 }
 
 /** The platform's OCI containers on incusbr0, whose eth0 `applyStaticIP` writes whole. */

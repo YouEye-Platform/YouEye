@@ -13,6 +13,8 @@ import { selectLoginReturnTo } from '@/lib/identity/login-return';
 import type { IdentityConfig } from '@/lib/identity/config';
 import { identitySearchParams } from '@/lib/identity/authorize-query';
 import { listReadableInstalledApps } from '@/lib/market/metadata';
+import { identityStandalone } from '@/lib/identity/standalone';
+import { spineClient } from '@/lib/spine/client';
 import { identityFaviconLinks } from '@/lib/identity/favicon';
 import { submitOnceScript } from '@/lib/identity/submit-once';
 import { isSameOriginFormPost } from '@/lib/identity/same-origin';
@@ -124,7 +126,20 @@ async function controlPanelBrandingFallback(): Promise<IdentityBranding> {
   };
 }
 
+/** YouEye ID in its own container holds no bridge token: Spine's door asks the dashboard and returns only these two. */
+async function identityBrandingThroughSpine(): Promise<IdentityBranding> {
+  const branding = await spineClient.identityBranding().catch(() => null);
+  if (!branding) return controlPanelBrandingFallback();
+  return {
+    siteName: typeof branding.site_name === 'string' && branding.site_name.trim()
+      ? branding.site_name.trim()
+      : (await controlPanelBrandingFallback()).siteName,
+    siteNameStyle: normalizeWordArt(branding.site_name_style),
+  };
+}
+
 async function identityBranding(): Promise<IdentityBranding> {
+  if (identityStandalone()) return identityBrandingThroughSpine();
   const token = bridgeToken();
   if (!token) return controlPanelBrandingFallback();
 
@@ -451,7 +466,10 @@ async function safeReturnTo(formValue: string | null, queryValue: string | null,
   }
   // Caddy forward-auth can return to an installed app, but a caller cannot
   // introduce an arbitrary host by changing the login form or forwarded headers.
-  const apps = await listReadableInstalledApps().catch(() => []);
+  // In its own container YouEye ID has no data folder: Spine's door lists the same apps (and only these fields).
+  const apps = identityStandalone()
+    ? await spineClient.identityApps().then((answer) => Array.isArray(answer.apps) ? answer.apps : []).catch(() => [])
+    : await listReadableInstalledApps().catch(() => []);
   for (const app of apps) {
     if (app.forwardAuthEnabled && app.domain === domain
       && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(app.subdomain)) {

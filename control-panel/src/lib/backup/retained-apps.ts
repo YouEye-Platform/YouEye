@@ -8,7 +8,7 @@ import { listStorageLocations } from '@/lib/market/storage';
 import { spineClient } from '@/lib/spine/client';
 import { dumpPostgresDatabase, replacePlatformAppDatabase, PLATFORM_POSTGRES_CONTAINER, PLATFORM_POSTGRES_ADMIN } from './postgres';
 import type { InstallMetadata } from '@/lib/market/types';
-import { identityRows } from '@/lib/identity/store';
+import { retainedPolicyApps } from '@/lib/admission/lookups';
 
 export function parseRetainedAppInventory(value: unknown): InstallMetadata[] {
   if (!Array.isArray(value) || value.length > 1000) throw new Error('Unsupported retained app inventory');
@@ -61,8 +61,8 @@ function passwordFile(metadata: InstallMetadata) {
 export async function stageRetainedApps(stagingDir: string) {
   const inventory = parseRetainedAppInventory((await listRetainedApps())
     .filter(metadata => metadata.retainedRoots?.state !== 'adopted'));
-  const retainedPolicies = await identityRows<{ app_id: string }>(`SELECT app_id FROM admission_policies WHERE state='retained'`);
-  if (retainedPolicies.some(policy => !inventory.some(metadata => metadata.appId === policy.app_id))) {
+  const retainedPolicies = await retainedPolicyApps();
+  if (retainedPolicies.some(appId => !inventory.some(metadata => metadata.appId === appId))) {
     throw new Error('A retained policy is missing its durable root recovery map');
   }
   const runtimes: Array<{ name: string; type: 'lxd' }> = [];
@@ -90,8 +90,8 @@ export async function stageRetainedApps(stagingDir: string) {
 
 /** Called only after the coherent historical identity DB has been restored. */
 export async function restoreRetainedApps(stagingDir: string, inventory: InstallMetadata[]) {
-  const retainedPolicies = await identityRows<{ app_id: string }>(`SELECT app_id FROM admission_policies WHERE state='retained'`);
-  if (retainedPolicies.some(policy => !inventory.some(metadata => metadata.appId === policy.app_id))) {
+  const retainedPolicies = await retainedPolicyApps();
+  if (retainedPolicies.some(appId => !inventory.some(metadata => metadata.appId === appId))) {
     throw new Error('Retained ownership is missing from the encrypted recovery inventory');
   }
   if (!inventory.length) return;

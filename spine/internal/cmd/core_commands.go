@@ -42,6 +42,10 @@ func installCoreCommands(parent *cobra.Command) {
 			return err
 		}
 		choice, err := systemupdate.ResolveCoreChoice(cmd.Context(), systemupdate.ReleaseHTTPClient(), selection)
+		if reinstall, ok := reinstallRequired(err); ok {
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"release": reinstall.Head, "channel": selection.Channel,
+				"reinstall_required": true, "message": reinstallMessage(reinstall)})
+		}
 		if err != nil {
 			return err
 		}
@@ -240,11 +244,9 @@ func continueCoreRequest(ctx context.Context, r systemupdate.NativeCoreRuntime, 
 			}
 			r.Runner.ResetFailedUnits(ctx, j)
 			if err == nil {
-				// The platform is open again: remove the old service trees that this and
-				// earlier finished requests left under their stage names. Best effort.
-				r.Services.RemoveFinishedStageTrees(ctx)
-				// And what earlier finished requests left on the disks, except the
-				// last good checkpoint (NativeCoreRuntime.PruneFinished). Best effort.
+				// The platform is open again: remove what this and earlier finished
+				// requests left (the replaced core containers and their images), except
+				// the last good checkpoint (NativeCoreRuntime.PruneFinished). Best effort.
 				if pruned := r.PruneFinished(ctx); pruned.Changed() {
 					coreNotice(pruned.String())
 				}

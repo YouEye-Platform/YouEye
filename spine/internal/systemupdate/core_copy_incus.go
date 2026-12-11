@@ -17,6 +17,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 )
 
 type CopyIncusAuthority struct {
@@ -113,10 +115,10 @@ func (p NativeCoreCheckpoint) InspectCopyIncusAuthority(ctx context.Context) (Co
 		return result, fmt.Errorf("local Incus client authority is inconsistent")
 	}
 	for _, file := range []struct {
-		path     string
+		name     string
 		expected []byte
-	}{{"/etc/youeye/incus-client.crt", raw}, {"/etc/youeye/incus-client.key", key}} {
-		observed, e := p.capture(ctx, "incus", "file", "pull", "youeye-control"+file.path, "-")
+	}{{"incus-client.crt", raw}, {"incus-client.key", key}} {
+		observed, e := ReadCoreState(filepath.Join(corepart.ControlEtc(), file.name), 16384)
 		if e != nil || string(observed) != string(file.expected) {
 			return result, fmt.Errorf("Control Panel Incus client authority differs from host")
 		}
@@ -264,13 +266,15 @@ func (m CoreManager) PrepareIndependentCopyIncus(ctx context.Context, request Co
 	if observed, e = inspectCopyIncusServer(ctx, p); e != nil || observed != server {
 		return fmt.Errorf("copy server identity did not converge")
 	}
-	for _, file := range []struct{ host, container, value string }{{"cp.crt", "/etc/youeye/incus-client.crt", j.ClientCertificate}, {"cp.key", "/etc/youeye/incus-client.key", j.ClientKey}} {
+	for _, file := range []struct{ host, control, value string }{{"cp.crt", "incus-client.crt", j.ClientCertificate}, {"cp.key", "incus-client.key", j.ClientKey}} {
 		host := filepath.Join(p.DataRoot, "incus-client", file.host)
 		local, e := ReadCoreState(host, 16384)
 		if e != nil {
 			return fmt.Errorf("copy client authority unavailable")
 		}
-		remote, e := p.capture(ctx, "incus", "file", "pull", "youeye-control"+file.container, "-")
+		// The Control Panel's copy, in its folder on State.
+		control := filepath.Join(corepart.ControlEtc(), file.control)
+		remote, e := ReadCoreState(control, 16384)
 		if e != nil {
 			return fmt.Errorf("copy Control Panel authority unavailable")
 		}
@@ -290,10 +294,10 @@ func (m CoreManager) PrepareIndependentCopyIncus(ctx context.Context, request Co
 		if e = atomicWrite(host, []byte(file.value), 0600); e != nil {
 			return e
 		}
-		if _, e = p.capture(ctx, "incus", "file", "push", "--uid=0", "--gid=0", "--mode=0600", host, "youeye-control"+file.container); e != nil {
+		if e = atomicWrite(control, []byte(file.value), 0600); e != nil {
 			return fmt.Errorf("copy control Incus authority requires reconciliation")
 		}
-		read, e := p.capture(ctx, "incus", "file", "pull", "youeye-control"+file.container, "-")
+		read, e := ReadCoreState(control, 16384)
 		if e != nil || string(read) != file.value {
 			return fmt.Errorf("copy control Incus authority did not read back")
 		}

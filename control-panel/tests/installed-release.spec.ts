@@ -8,7 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   publishUIRelease, releaseDetails, releasePartVersion, shortTree, stopUIReleasePublisher, syncUIRelease, uiReleaseRetryDelay,
-  UI_RELEASE_PATH, UI_RELEASE_POLL_MS, type UIReleaseIO,
+  UI_RELEASE_HOST_PATH, UI_RELEASE_POLL_MS, type UIReleaseIO,
 } from '../src/lib/releases/installed-release';
 
 const root = process.env.CONTROL_PANEL_ROOT || path.join(import.meta.dirname, '..');
@@ -43,7 +43,11 @@ test('what the box reports outside uses the installed release, never version.jso
   assert.match(read('src/lib/infrastructure/deployer.ts'), /publishUIRelease\(\)/);
   const ui = read('../ui/src/lib/build-version.ts');
   assert.match(ui, /\/etc\/youeye\/release\.json/);
-  assert.match(read('src/lib/releases/installed-release.ts'), /UI_RELEASE_PATH = '\/etc\/youeye\/release\.json'/);
+  const publisher = read('src/lib/releases/installed-release.ts');
+  assert.match(publisher, /UI_RELEASE_PATH = '\/etc\/youeye\/release\.json'/);
+  // Written on the host in the dashboard's folder (read-only in youeye-ui), never into the container.
+  assert.equal(UI_RELEASE_HOST_PATH, '/var/lib/youeye/core/ui/etc/release.json');
+  assert.doesNotMatch(publisher, /incusUploadFile|incusDownloadFile/);
   for (const route of ['../ui/src/app/api/apps/v1/platform/route.ts']) {
     assert.match(read(route), /youeyeVersion\(\)/, route);
   }
@@ -63,28 +67,28 @@ test('Spine, the Control Panel and the UI show the installed release, never what
   assert.doesNotMatch(read('src/lib/ui/manager.ts'), /version: ui\.version/);
 });
 
-/** A UI container and an accepted release document, in memory. */
+/** The UI's folder on the host and an accepted release document, in memory. */
 function fakeUI(version: string, manifestSHA256 = 'a'.repeat(64)) {
   const files = new Map<string, Buffer>();
   const calls: string[] = [];
-  const state = { release: { version, sourceTree: 'c'.repeat(40), manifestSHA256 } as ({ version: string; sourceTree: string; manifestSHA256: string } | null), failUploads: 0, failDownloads: false };
+  const state = { release: { version, sourceTree: 'c'.repeat(40), manifestSHA256 } as ({ version: string; sourceTree: string; manifestSHA256: string } | null), failWrites: 0, failReads: false };
   const io: UIReleaseIO = {
     selected: () => state.release,
-    async download(container, path) {
-      calls.push(`download ${container} ${path}`);
-      if (state.failDownloads) throw new Error('Incus is not answering');
-      const body = files.get(`${container}:${path}`);
-      if (!body) throw new Error('404 not found');
+    async read(path) {
+      calls.push(`read ${path}`);
+      if (state.failReads) throw new Error('EIO: i/o error');
+      const body = files.get(path);
+      if (!body) throw new Error('ENOENT: no such file or directory');
       return body;
     },
-    async upload(container, path, body, options) {
-      calls.push(`upload ${container} ${path} ${options.mode}`);
-      if (state.failUploads > 0) { state.failUploads--; throw new Error('Incus is not answering'); }
-      files.set(`${container}:${path}`, Buffer.from(body));
+    async write(path, body, options) {
+      calls.push(`write ${path} ${options.mode.toString(8)}`);
+      if (state.failWrites > 0) { state.failWrites--; throw new Error('ENOSPC: no space left on device'); }
+      files.set(path, Buffer.from(body));
     },
   };
   const published = () => {
-    const body = files.get(`youeye-ui:${UI_RELEASE_PATH}`);
+    const body = files.get(UI_RELEASE_HOST_PATH);
     return body ? JSON.parse(body.toString('utf8')) : null;
   };
   return { io, calls, state, published, files };
@@ -96,10 +100,10 @@ test('publishUIRelease writes the installed release into the UI only when it dif
   const ui = fakeUI('0.6.12-dev.4');
   await publishUIRelease(ui.io);
   assert.deepEqual(ui.published(), { version: '0.6.12-dev.4', source_tree: 'c'.repeat(40) });
-  assert.deepEqual(ui.calls, [`download youeye-ui ${UI_RELEASE_PATH}`, `upload youeye-ui ${UI_RELEASE_PATH} 0644`], 'absent: written');
+  assert.deepEqual(ui.calls, [`read ${UI_RELEASE_HOST_PATH}`, `write ${UI_RELEASE_HOST_PATH} 644`], 'absent: written');
   ui.calls.length = 0;
   await publishUIRelease(ui.io);
-  assert.deepEqual(ui.calls, [`download youeye-ui ${UI_RELEASE_PATH}`], 'the same: not written again');
+  assert.deepEqual(ui.calls, [`read ${UI_RELEASE_HOST_PATH}`], 'the same: not written again');
   // Promotion renamed the release (same files): written.
   ui.state.release = { version: '0.6.12-beta.1', sourceTree: 'c'.repeat(40), manifestSHA256: 'b'.repeat(64) };
   ui.calls.length = 0;
@@ -107,9 +111,9 @@ test('publishUIRelease writes the installed release into the UI only when it dif
   assert.equal(ui.published().version, '0.6.12-beta.1');
   assert.equal(ui.calls.length, 2);
   // An unreadable copy is replaced; a failed write is reported to the caller.
-  ui.state.failDownloads = true;
-  ui.state.failUploads = 1;
-  await assert.rejects(publishUIRelease(ui.io), /Incus is not answering/);
+  ui.state.failReads = true;
+  ui.state.failWrites = 1;
+  await assert.rejects(publishUIRelease(ui.io), /ENOSPC/);
   // No accepted release (development): nothing is touched.
   ui.state.release = null;
   ui.calls.length = 0;
@@ -122,8 +126,8 @@ test('the publisher writes when the accepted release changes, retries with backo
   t.after(stopUIReleasePublisher);
   t.mock.method(console, 'warn', () => {});
   const ui = fakeUI('0.6.12-alpha.1');
-  ui.state.failUploads = 3;
-  // The UI cannot be written: 30 s, 60 s, 120 s, then the poll interval once it succeeds.
+  ui.state.failWrites = 3;
+  // The file cannot be written: 30 s, 60 s, 120 s, then the poll interval once it succeeds.
   assert.equal(await syncUIRelease(ui.io), 30_000);
   assert.equal(await syncUIRelease(ui.io), 60_000);
   assert.equal(await syncUIRelease(ui.io), 120_000);
@@ -133,10 +137,9 @@ test('the publisher writes when the accepted release changes, retries with backo
   // Unchanged: the UI's copy is read, not written.
   ui.calls.length = 0;
   assert.equal(await syncUIRelease(ui.io), UI_RELEASE_POLL_MS);
-  assert.deepEqual(ui.calls, [`download youeye-ui ${UI_RELEASE_PATH}`]);
-  // The UI container was replaced after the last write (apply-ui runs after the new Control Panel starts): the
-  // same release is written again on the next pass.
-  ui.files.delete(`youeye-ui:${UI_RELEASE_PATH}`);
+  assert.deepEqual(ui.calls, [`read ${UI_RELEASE_HOST_PATH}`]);
+  // The file was lost (a restore put Data back without it): the same release is written again on the next pass.
+  ui.files.delete(UI_RELEASE_HOST_PATH);
   assert.equal(await syncUIRelease(ui.io), UI_RELEASE_POLL_MS);
   assert.equal(ui.published().version, '0.6.12-alpha.1');
   // A metadata-only promotion (alpha → beta of one build) changes the accepted document: published on the next pass.

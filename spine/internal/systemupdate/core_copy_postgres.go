@@ -58,9 +58,32 @@ func (m CoreManager) PrepareIndependentCopyPostgres(ctx context.Context, request
 	if _, err = p.capture(ctx, "incus", "exec", "youeye-postgres", "--env", "PGOPTIONS=-c youeye.copy_password="+encoded, "--", "psql", "--no-psqlrc", "-U", "youeye", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-tAc", query); err != nil {
 		return fmt.Errorf("database role credential requires reconciliation")
 	}
+	if err := setCopyIdentityPasswords(ctx, p, journal.Files); err != nil {
+		return err
+	}
 	proof, err := p.capture(ctx, "incus", "exec", "youeye-postgres", "--env", "PGPASSWORD="+secret.Content, "--", "psql", "--no-psqlrc", "-h", "127.0.0.1", "-U", "youeye", "-d", "youeye", "-v", "ON_ERROR_STOP=1", "-tAc", "SELECT 1")
 	if err != nil || strings.TrimSpace(string(proof)) != "1" {
 		return fmt.Errorf("new platform database password failed authenticated verification")
+	}
+	return nil
+}
+
+// setCopyIdentityPasswords gives YouEye ID's two database logins the passwords the copy wrote into their files (a box
+// where YouEye ID moved into youeye-id): the copy shares no database password with the box it was copied from.
+func setCopyIdentityPasswords(ctx context.Context, p NativeCoreCheckpoint, files []copyAuthorityFile) error {
+	if len(files) <= copyIdentityAppSecret {
+		return nil
+	}
+	for role, file := range map[string]copyAuthorityFile{"youeye_id_owner": files[copyIdentityOwnerSecret], "youeye_id_app": files[copyIdentityAppSecret]} {
+		actual, err := readCopyAuthorityFile(ctx, p, file)
+		if err != nil || string(actual) != file.Content || file.Content == "" {
+			return fmt.Errorf("prepared YouEye ID database credential changed")
+		}
+		encoded := base64.StdEncoding.EncodeToString([]byte(file.Content))
+		query := `DO $copy$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='` + role + `') THEN EXECUTE format('ALTER ROLE ` + role + ` PASSWORD %L',convert_from(decode(current_setting('youeye.copy_password'),'base64'),'UTF8')); END IF; END $copy$;`
+		if _, err = p.capture(ctx, "incus", "exec", "youeye-postgres", "--env", "PGOPTIONS=-c youeye.copy_password="+encoded, "--", "psql", "--no-psqlrc", "-U", "youeye", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-tAc", query); err != nil {
+			return fmt.Errorf("YouEye ID's database credential requires reconciliation")
+		}
 	}
 	return nil
 }

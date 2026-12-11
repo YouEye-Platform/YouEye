@@ -14,6 +14,8 @@ import { getContainerIP } from "@/lib/incus/container-ip";
 import { readFile } from "fs/promises";
 import { join } from "path";
 import { getProfileIconPreset } from "@/lib/profile-icon-presets";
+import { identityUnavailableResponse } from '@/lib/identity/unavailable';
+import { sessionUnvouchedResponse } from '@/lib/auth/rbac';
 
 const MAX_INPUT_SIZE = 5 * 1024 * 1024; // 5MB
 const ALLOWED_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif"];
@@ -97,6 +99,8 @@ async function renderPresetDataUrl(presetId: string): Promise<string | null> {
 
 export async function POST(request: NextRequest) {
   const session = await getSession();
+  const unvouched = session ? null : await sessionUnvouchedResponse();
+  if (unvouched) return unvouched;
   if (!session) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
@@ -140,6 +144,8 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ success: true, url });
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     console.error("[Avatar] Upload failed:", error);
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Upload failed" },
@@ -150,6 +156,8 @@ export async function POST(request: NextRequest) {
 
 export async function DELETE() {
   const session = await getSession();
+  const unvouched = session ? null : await sessionUnvouchedResponse();
+  if (unvouched) return unvouched;
   if (!session) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
@@ -159,6 +167,8 @@ export async function DELETE() {
 
     return NextResponse.json({ success: true });
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     console.error("[Avatar] Removal failed:", error);
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Delete failed" },

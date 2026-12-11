@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
-  probeLXDServiceHTTP,
+  probeUIHealth,
   reconcilePostgresCredential,
   repairThenVerify,
   waitForPostgres,
@@ -79,54 +78,20 @@ test('PostgreSQL role repair keeps the credential out of command arguments', asy
   assert.equal(call.environment?.PGOPTIONS, '-c youeye.bootstrap_password=dGVzdC1wYXNzd29yZA==');
 });
 
-test('LXD application health requires an active service and successful HTTP probe', async () => {
-  const calls: string[][] = [];
-  const healthyExec = async (_container: string, command: string[]) => {
-    calls.push(command);
-    return command[0] === '/usr/bin/systemctl'
-      ? { exitCode: 0, stdout: 'active\n', stderr: '' }
-      : { exitCode: 0, stdout: '{"status":"ok"}\n', stderr: '' };
-  };
-
-  assert.equal(
-    await probeLXDServiceHTTP('youeye-ui', 'youeye-ui', 3000, '/api/health', healthyExec),
-    true,
-  );
-  assert.deepEqual(calls[0], ['/usr/bin/systemctl', 'is-active', 'youeye-ui.service']);
-  assert.equal(calls[1].at(-1), 'http://127.0.0.1:3000/api/health');
-
-  const inactiveExec = async () => ({ exitCode: 3, stdout: 'inactive\n', stderr: '' });
-  assert.equal(
-    await probeLXDServiceHTTP('youeye-ui', 'youeye-ui', 3000, '/api/health', inactiveExec),
-    false,
-  );
-
-  const badHTTPExec = async (_container: string, command: string[]) => command[0] === '/usr/bin/systemctl'
-    ? { exitCode: 0, stdout: 'active\n', stderr: '' }
-    : { exitCode: 22, stdout: '', stderr: 'HTTP 503' };
-  assert.equal(
-    await probeLXDServiceHTTP('youeye-ui', 'youeye-ui', 3000, '/api/health', badHTTPExec),
-    false,
-  );
-});
-
-test('LXD repair awaits stop and delete before the idempotent deploy check', () => {
-  const source = readFileSync(
-    new URL('../src/lib/infrastructure/lxd-deployer.ts', import.meta.url),
-    'utf8',
-  );
-  const repair = source.slice(
-    source.indexOf('async function removeLXDContainer'),
-    source.indexOf('/** Wait for an async Incus operation.'),
-  );
-
-  const stopWait = repair.indexOf('await waitForLXDOperation(stopped.operation, 60)');
-  const deleteRequest = repair.indexOf("'DELETE'");
-  const deleteWait = repair.indexOf('await waitForLXDOperation(deleted.operation, 60)');
-  const redeploy = source.slice(source.indexOf('export async function redeployLXDContainer'), source.indexOf('export async function deployPointerLXDContainer'));
-  assert.match(redeploy, /await removeLXDContainer\(spec\);\s*return deployLXDContainer/);
-
-  assert.ok(stopWait >= 0 && stopWait < deleteRequest);
-  assert.ok(deleteRequest < deleteWait);
-  assert.match(repair, /instance still exists after delete operation/);
+test('the dashboard is healthy only when its health endpoint answers over the container network', async () => {
+  const urls: string[] = [];
+  let cancelled = 0;
+  const fetcher = (status: number) => (async (url: string | URL | Request) => {
+    urls.push(String(url));
+    return { ok: status >= 200 && status < 300, status, body: { cancel: async () => { cancelled += 1; } } } as unknown as Response;
+  }) as typeof fetch;
+  const address = async () => '192.0.2.14';
+  assert.equal(await probeUIHealth('youeye-ui', { address, fetcher: fetcher(200) }), true);
+  assert.deepEqual(urls, ['http://192.0.2.14:3000/api/health']);
+  assert.equal(cancelled, 1, 'the body is let go');
+  assert.equal(await probeUIHealth('youeye-ui', { address, fetcher: fetcher(503) }), false);
+  assert.equal(await probeUIHealth('youeye-ui', { address: async () => null, fetcher: fetcher(200) }), false);
+  assert.equal(urls.length, 2, 'no address, no request');
+  const refused = (async () => { throw new Error('ECONNREFUSED'); }) as typeof fetch;
+  assert.equal(await probeUIHealth('youeye-ui', { address, fetcher: refused }), false);
 });

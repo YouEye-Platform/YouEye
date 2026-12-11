@@ -5,7 +5,7 @@
  * All operations go through the Incus REST API via unix socket.
  */
 
-import { incusRequest, execShell, forgetExecPath } from './server';
+import { incusRequest, execShell, forgetExecPath, incusImageMetadataFile, openIncusConnection } from './server';
 import { stopConnectionDhcpClients } from './app-network-caddy-nic';
 import { retryImageFetch } from '../infrastructure/image-fetch-retry';
 
@@ -47,8 +47,8 @@ export function stopTimeoutSec(role?: string): number {
 }
 
 /**
- * Clean stop: asks the container to shut down and waits for it. Never kills: a container that is still running
- * after the timeout throws ContainerStopTimeoutError.
+ * Clean stop: lets an OCI app finish (`letAppFinish`), then asks the container to shut down and waits for it. Never
+ * kills: a container that is still running after the timeout throws ContainerStopTimeoutError.
  *
  * Only the timeout is a timeout. A stop that Incus refuses or fails early (another operation on the instance, a
  * dropped connection) leaves the container Running long before the time is up, and it may never have been told to
@@ -60,6 +60,7 @@ export async function stopContainer(name: string, options: { timeoutSec?: number
   if ((await containerState(name)) !== 'Running') return;
   await endConnectionDhcpClients(name);
   const timeoutSec = options.timeoutSec ?? stopTimeoutSec();
+  if (await letAppFinish(name, timeoutSec) === 'stopped') return;
   const deadline = Date.now() + timeoutSec * 1000;
   /** undefined: Incus took the stop (and it stopped, or its time passed). Otherwise why it did not. */
   const ask = async (seconds: number): Promise<unknown> => {
@@ -97,6 +98,178 @@ export async function stopContainer(name: string, options: { timeoutSec?: number
     throw new ContainerStopTimeoutError(name, timeoutSec);
   }
   throw failure instanceof Error ? failure : new Error(`Container ${name} is ${state} after stop`);
+}
+
+// ─── An OCI app's own stop ──────────────────────────────────────────────────────────────────────────────────────
+
+/** Entry points Incus runs as PID 1 themselves (Incus driver_lxc.go); any other runs under LXC's init. */
+const OWN_INITS = ['/init', '/sbin/init', '/s6-init', '/usr/bin/init'];
+const stopFactsByImage = new Map<string, Promise<{ stopSignal: string; entrypoint: string | null }>>();
+
+/**
+ * The signal that stops `name`'s app cleanly, when Incus's own stop does not: an OCI container whose entry point runs
+ * under LXC's init. That init answers Incus's stop by sending SIGTERM to every process and SIGKILL one second after
+ * the last one exits (LXC initutils.c), whatever time the stop allows, so a database is cut off in its shutdown
+ * checkpoint. Null for any other container (a system container, an image with its own init): its stop is Incus's.
+ */
+export async function appStopSignal(name: string): Promise<string | null> {
+  const response = await incusRequest<{ config?: Record<string, string>; expanded_config?: Record<string, string> }>(
+    'GET', `/1.0/instances/${encodeURIComponent(name)}`);
+  const config = response.metadata?.expanded_config ?? response.metadata?.config ?? {};
+  if (config['volatile.container.oci'] !== 'true' && config['image.type'] !== 'oci') return null;
+  const fingerprint = config['volatile.base_image'] ?? '';
+  let facts: { stopSignal: string; entrypoint: string | null } = { stopSignal: 'TERM', entrypoint: null };
+  if (/^[a-f0-9]{12,64}$/.test(fingerprint)) {
+    let kept = stopFactsByImage.get(fingerprint);
+    if (!kept) {
+      kept = Promise.all([incusImageMetadataFile(fingerprint), import('./oci-image-volumes')])
+        .then(([metadata, { stopFactsFromImageMetadata }]) => stopFactsFromImageMetadata(metadata));
+      stopFactsByImage.set(fingerprint, kept);
+      kept.catch(() => stopFactsByImage.delete(fingerprint));
+    }
+    // An image whose metadata can't be read (pruned since): TERM, as Docker without a STOPSIGNAL.
+    facts = await kept.catch(() => facts);
+  }
+  const entrypoint = (config['oci.entrypoint'] ?? '').trim().split(/\s+/)[0] || facts.entrypoint;
+  if (!entrypoint || OWN_INITS.includes(entrypoint)) return null;
+  return facts.stopSignal;
+}
+
+/**
+ * The script that stops the app inside its container: the PostgreSQL postmaster when there is one (after a CHECKPOINT,
+ * with SIGINT, its fast shutdown: SIGTERM is a smart one that waits for every client), else the lowest process whose
+ * parent is PID 1 (the entry point LXC's init started) with `signal`. It waits up to `timeoutSec` for it to exit.
+ * Exit 0: it exited (the container stops by itself when nothing else is left); 2: still running at the timeout;
+ * 3: it could not be signalled; 4: no `sleep` to wait with (nothing was sent); 5: no app process found.
+ * Only builtins of a POSIX shell, `sleep` and (for the CHECKPOINT) the image's `psql`.
+ */
+export function appStopScript(signal: string, timeoutSec: number): string {
+  if (!/^[A-Z0-9]+$/.test(signal)) throw new Error('Invalid stop signal');
+  const seconds = Math.max(1, Math.floor(timeoutSec));
+  return [
+    `sig=${signal}; n=${seconds}; t=; pg=' '`,
+    'for s in /proc/[0-9]*/stat; do',
+    '  line=; read -r line < "$s" 2>/dev/null || continue',
+    '  p=${line%% *}; c=${line#*(}; c=${c%)*}; rest=${line##*) }; set -- $rest',
+    '  [ "$c" = postgres ] && pg="$pg$p "',
+    '  [ "$2" = 1 ] || continue',
+    '  if [ -z "$t" ] || [ "$p" -lt "$t" ]; then t=$p; fi',
+    'done',
+    // The postmaster: a postgres process whose parent is not one.
+    'for p in $pg; do',
+    '  line=; read -r line < "/proc/$p/stat" 2>/dev/null || continue',
+    '  rest=${line##*) }; set -- $rest',
+    '  case "$pg" in *" $2 "*) ;; *) t=$p; sig=INT; break ;; esac',
+    'done',
+    '[ -n "$t" ] || exit 5',
+    'command -v sleep >/dev/null 2>&1 || exit 4',
+    'if [ "$sig" = INT ] && case "$pg" in *" $t "*) true ;; *) false ;; esac && command -v psql >/dev/null 2>&1; then',
+    '  psql -X -U "${POSTGRES_USER:-postgres}" -d postgres -Atqc CHECKPOINT >/dev/null 2>&1',
+    'fi',
+    'kill -s "$sig" "$t" 2>/dev/null || exit 3',
+    'i=0',
+    'while kill -0 "$t" 2>/dev/null; do',
+    '  [ "$i" -ge "$n" ] && exit 2',
+    '  sleep 1; i=$((i+1))',
+    'done',
+    'exit 0',
+  ].join('\n');
+}
+
+/**
+ * Before Incus's stop: an OCI app under LXC's init gets its image's stop signal and up to `timeoutSec` to exit
+ * (`appStopSignal`, `appStopScript`), as Docker gives it. 'stopped' when the container stopped with it; 'running'
+ * when Incus's stop is still needed (other containers, an image without a shell, an app that did not exit in time).
+ * Never throws.
+ */
+export async function letAppFinish(name: string, timeoutSec: number): Promise<'stopped' | 'running'> {
+  let signal: string | null;
+  try { signal = await appStopSignal(name); } catch { return 'running'; }
+  if (!signal) return 'running';
+  // Opened before the app's stop, so the event that Incus finished that stop cannot pass unseen.
+  const stopEnd = await watchStopEnd(name);
+  try {
+    await stopEnd.opened;
+    let exitCode: number | null = null;
+    try {
+      exitCode = (await execShell(name, appStopScript(signal, timeoutSec), { timeout: (timeoutSec + 60) * 1000 })).exitCode;
+    } catch {
+      // The container stopping with its app ends the exec too: its state below says which it was.
+    }
+    // The app exited (0), or the exec was cut as the container went down with it (no exit code, 137).
+    if (exitCode === null || exitCode === 0 || exitCode === 137) {
+      return await settledStop(name, exitCode !== 0, stopEnd) ? 'stopped' : 'running';
+    }
+    if ((await containerState(name)) === 'Stopped') return 'stopped';
+    if (exitCode === 2) console.warn(`[incus] ${name}'s app did not exit within ${timeoutSec} s of SIG${signal}; stopping the container`);
+    else if (exitCode === 3) console.warn(`[incus] ${name}'s app could not be sent SIG${signal}; stopping the container`);
+    return 'running';
+  } finally {
+    stopEnd.close();
+  }
+}
+
+/** How long Incus may take to finish a stop that the app's exit began (LXC's init ending with it). */
+const APP_STOP_SETTLE_MS = 10_000;
+/** A container still running this long after its app exited is kept up by other processes: Incus stops it. */
+const APP_STOP_RUNNING_MS = 2_000;
+/** Without Incus's events: how long the container must read Stopped before the stop counts as finished. */
+const APP_STOP_STEADY_MS = 3_000;
+/** How long the event stream may take to open before the app's stop goes ahead without it. */
+const APP_STOP_EVENTS_OPEN_MS = 3_000;
+
+interface StopEnd { opened: Promise<void>; seen(): boolean; live(): boolean; close(): void }
+
+/**
+ * Incus's lifecycle event that it finished stopping `name`: `instance-shutdown` after the container's own exit (seen
+ * live), `instance-stopped` after a forced one. Not before: its state reads Stopped at once, then cannot be read
+ * ("Invalid PID -1") while Incus's stop handling runs, and a start or stop asked then fails.
+ */
+async function watchStopEnd(name: string): Promise<StopEnd> {
+  let seen = false;
+  let live = false;
+  let stream: { close(): void } | undefined;
+  // Loaded here, as the image metadata reader: only an OCI app's stop needs it.
+  const events = await import('./incus-events').catch(() => null);
+  if (!events) return { opened: Promise.resolve(), seen: () => false, live: () => false, close: () => undefined };
+  const { instanceOfSource, watchLifecycleEvents } = events;
+  const opened = new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, APP_STOP_EVENTS_OPEN_MS);
+    (timer as { unref?: () => void }).unref?.();
+    try {
+      const watch = watchLifecycleEvents((onReady) => openIncusConnection(onReady), (event) => {
+        if ((event.action === 'instance-shutdown' || event.action === 'instance-stopped')
+          && instanceOfSource(event.source) === name) seen = true;
+      }, () => { live = true; clearTimeout(timer); resolve(); });
+      stream = watch;
+      watch.closed.then(() => { live = false; resolve(); }, () => { live = false; resolve(); });
+    } catch {
+      resolve();
+    }
+  });
+  return { opened, seen: () => seen, live: () => live, close: () => stream?.close() };
+}
+
+/**
+ * True once Incus has finished the stop that the app's exit began: its event came and the container reads Stopped
+ * (without the event stream: Stopped for 3 s). Up to 10 s; `cut` (the exec ended with the container): that long
+ * whatever the state reads; otherwise a container that stays running 2 s is kept up by other processes and left to
+ * Incus's stop.
+ */
+async function settledStop(name: string, cut: boolean, stopEnd: StopEnd): Promise<boolean> {
+  const until = Date.now() + APP_STOP_SETTLE_MS;
+  let runningSince: number | null = null;
+  let stoppedSince: number | null = null;
+  for (;;) {
+    const state = await containerState(name);
+    const now = Date.now();
+    stoppedSince = state === 'Stopped' ? stoppedSince ?? now : null;
+    runningSince = state === 'Running' ? runningSince ?? now : null;
+    if (stoppedSince !== null && (stopEnd.seen() || (!stopEnd.live() && now - stoppedSince >= APP_STOP_STEADY_MS))) return true;
+    if (!cut && runningSince !== null && now - runningSince >= APP_STOP_RUNNING_MS) return false;
+    if (now >= until) return state === 'Stopped';
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
 }
 
 /**
@@ -336,22 +509,38 @@ export function storedOCIReference(properties: Record<string, string> | null | u
   return resolveOCIImageReference(properties.id, properties.description);
 }
 
+/** The image property Spine's image loader records an image's manifest digest in (`youeye image load`). */
+export const LOADED_IMAGE_DIGEST_PROPERTY = 'youeye.oci.digest';
+
+/**
+ * The manifest digest (`sha256:…`) of an OCI image loaded from a file (an OCI archive, by Spine's image loader),
+ * from its properties; null for any other image. The digest names the image's content wherever it is stored.
+ */
+export function loadedImageDigest(properties: Record<string, string> | null | undefined): string | null {
+  if (properties?.type !== 'oci') return null;
+  const digest = properties[LOADED_IMAGE_DIGEST_PROPERTY];
+  return typeof digest === 'string' && /^sha256:[a-f0-9]{64}$/.test(digest) ? digest : null;
+}
+
 /**
  * The image a digest-pinned reference names, when Incus already has it (an earlier download, or the image a container
  * runs): matched by the identity Incus gives every OCI image (`properties.id` = the alias, `description` =
- * `<registry>/<repository> (OCI)`), the one `resolveOCIImageReference` reads. A tag can move, so a tag is never
- * matched here (Incus itself reuses a tag's image when the registry still names it).
+ * `<registry>/<repository> (OCI)`), the one `resolveOCIImageReference` reads, or an image loaded from a file with
+ * the same manifest digest (`loadedImageDigest`; the digest is the content, whatever registry the reference names).
+ * A tag can move, so a tag is never matched here (Incus itself reuses a tag's image when the registry still names
+ * it).
  */
 export async function findLocalImage(image: string): Promise<LocalImage | null> {
   if (!/@sha256:[a-f0-9]{64}$/.test(image)) return null;
   const wanted = ociReference(image);
+  const digest = image.slice(image.lastIndexOf('@') + 1);
   const response = await incusRequest<StoreImage[]>('GET', '/1.0/images?recursion=1');
   if (response.type === 'error' || response.status_code >= 400 || response.error) {
     throw new Error(`The image store could not be read: ${response.error || response.status || response.status_code}`);
   }
   for (const stored of Array.isArray(response.metadata) ? response.metadata : []) {
     if (!stored.fingerprint) continue;
-    if (storedOCIReference(stored.properties) === wanted) {
+    if (storedOCIReference(stored.properties) === wanted || loadedImageDigest(stored.properties) === digest) {
       return { fingerprint: stored.fingerprint, reference: image };
     }
   }

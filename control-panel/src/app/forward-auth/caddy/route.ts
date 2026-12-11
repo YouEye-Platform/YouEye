@@ -3,7 +3,7 @@ import { getIdentityConfig } from '@/lib/identity/config';
 import { userinfo } from '@/lib/identity/http';
 import { SESSION_COOKIE, verifyIdentityToken } from '@/lib/identity/tokens';
 import { evaluateAppAdmission, listAdmissionHostRoutes } from '@/lib/admission/store';
-import { identityRows, identitySql } from '@/lib/identity/store';
+import { machineCallbacks } from '@/lib/admission/lookups';
 import { admissionReconciliationState } from '@/lib/admission/projection';
 import { checkForwardAuth, type ForwardAuthDeps } from '@/lib/identity/forward-auth';
 
@@ -16,9 +16,7 @@ function originalUrl(request: NextRequest): string {
 
 const deps: ForwardAuthDeps = {
   hostRoutes: listAdmissionHostRoutes,
-  machineCallbacks: (installationId, host) => identityRows<{ method: string; path: string }>(
-    `SELECT method, path FROM admission_machine_callbacks
-      WHERE installation_id = ${identitySql(installationId)}::uuid AND host = ${identitySql(host)}`),
+  machineCallbacks,
   publicAccessApplied: async appId => await admissionReconciliationState(appId) === 'applied',
   identify: async token => {
     const user = await verifyIdentityToken(token);

@@ -6,7 +6,8 @@
  */
 
 import { NextResponse } from 'next/server';
-import { getSession, verifyCSRFToken, type SessionPayload } from './session';
+import { getSession, hasSessionCookie, verifyCSRFToken, type SessionPayload } from './session';
+import { identityLooksUnavailable, identityUnavailableAnswer } from '@/lib/identity/unavailable';
 
 export type Role = 'admin' | 'user' | 'public';
 
@@ -15,6 +16,14 @@ export type Role = 'admin' | 'user' | 'public';
  */
 export function isAdminSession(session: SessionPayload | null): boolean {
   return session?.isAdmin === true;
+}
+
+/**
+ * For a request with no session: 503 "YouEye ID is not answering" when it carries a session cookie YouEye ID could
+ * not vouch for because it did not answer (signing in again needs it too); null otherwise (the usual 401 or 403).
+ */
+export async function sessionUnvouchedResponse(): Promise<NextResponse | null> {
+  return identityLooksUnavailable() && await hasSessionCookie() ? identityUnavailableAnswer() : null;
 }
 
 /**
@@ -27,6 +36,10 @@ export async function requireAuth(): Promise<
   const session = await getSession();
 
   if (!session) {
+    // A session YouEye ID could not vouch for because it did not answer: say so, rather than "sign in again" (which
+    // needs it too). The box-password sign-in's session does not need it (session.ts verifySession).
+    const unavailable = await sessionUnvouchedResponse();
+    if (unavailable) return { error: unavailable };
     return {
       error: NextResponse.json(
         { error: 'Authentication required' },

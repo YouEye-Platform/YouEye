@@ -41,19 +41,18 @@ func pairedRestoreFixture(t *testing.T) (NativeCoreCheckpoint, CoreJournal, *int
 		if program == "rsync" {
 			return captureCoreNative(ctx, program, args...)
 		}
-		if program == "incus" && len(args) == 4 && args[0] == "snapshot" && args[1] == "restore" {
-			if (args[2] != "youeye-control" && args[2] != "youeye-ui") || args[3] != coreCheckpointSnapshot(j.RequestID) {
-				t.Fatal("unowned root restore")
-			}
+		if program == "incus" && len(args) > 1 && args[0] == "snapshot" {
 			roots++
-			return nil, nil
+			return nil, fmt.Errorf("a core part was restored from a snapshot")
 		}
 		return native(ctx, program, args...)
 	}
 	return p, j, &roots
 }
 
-func TestCorePairedRestoreKeepsCurrentAuthorityAndRestoresOnlyCoreRoots(t *testing.T) {
+// The core parts are replaced, never snapshotted: their old containers come back in the recovery fence
+// (restoreCoreParts), so the paired restore restores no root.
+func TestCorePairedRestoreKeepsCurrentAuthorityAndRestoresNoRoot(t *testing.T) {
 	p, j, roots := pairedRestoreFixture(t)
 	record, err := p.RestoreFiles(context.Background(), j)
 	if err != nil || record.Phase != "files-restored" {
@@ -70,16 +69,16 @@ func TestCorePairedRestoreKeepsCurrentAuthorityAndRestoresOnlyCoreRoots(t *testi
 		}
 	}
 	record, err = p.RestoreRoots(context.Background(), j)
-	if err != nil || record.Phase != "paired-restored" || *roots != 2 {
+	if err != nil || record.Phase != "paired-restored" || *roots != 0 {
 		t.Fatal(record.Phase, *roots, err)
 	}
-	if _, err := p.RestoreRoots(context.Background(), j); err != nil || *roots != 2 {
-		t.Fatal("root restoration repeated", *roots, err)
+	if _, err := p.RestoreRoots(context.Background(), j); err != nil || *roots != 0 {
+		t.Fatal("paired restore did not reconcile", *roots, err)
 	}
 }
 
-func TestCorePortableCopyReconcilesLostAcknowledgementButRootRestoreDoesNotReplay(t *testing.T) {
-	p, j, roots := pairedRestoreFixture(t)
+func TestCorePortableCopyReconcilesLostAcknowledgement(t *testing.T) {
+	p, j, _ := pairedRestoreFixture(t)
 	native := p.Capture
 	lost := true
 	p.Capture = func(ctx context.Context, program string, args ...string) ([]byte, error) {
@@ -95,20 +94,6 @@ func TestCorePortableCopyReconcilesLostAcknowledgementButRootRestoreDoesNotRepla
 	}
 	if _, err := p.RestoreFiles(context.Background(), j); err != nil {
 		t.Fatal("exact idempotent data copy did not reconcile", err)
-	}
-	p.Capture = func(ctx context.Context, program string, args ...string) ([]byte, error) {
-		raw, err := native(ctx, program, args...)
-		if program == "incus" && args[0] == "snapshot" && args[1] == "restore" {
-			return nil, fmt.Errorf("restore acknowledgement lost")
-		}
-		return raw, err
-	}
-	if _, err := p.RestoreRoots(context.Background(), j); err == nil || *roots != 1 {
-		t.Fatal("unknown root outcome accepted", err)
-	}
-	p.Capture = native
-	if _, err := p.RestoreRoots(context.Background(), j); err == nil || *roots != 1 {
-		t.Fatal("unknown provider restore repeated", err)
 	}
 }
 
@@ -131,5 +116,39 @@ func TestCorePortableRecoveryRefusesLinksAndChangedRestoredData(t *testing.T) {
 	}
 	if _, err := p.RestoreFiles(context.Background(), j); err == nil || !strings.Contains(err.Error(), "unsupported core data") {
 		t.Fatal("unsafe snapshot tree admitted", err)
+	}
+}
+
+// A paired restore continued after an error in its files stage (an explicit recover) resumes there: the databases
+// stage, which accepts only its own phases, is not entered again, and the files and roots finish.
+func TestCorePairedRestoreContinuesAtTheFilesStage(t *testing.T) {
+	p, j, roots := pairedRestoreFixture(t)
+	native := p.Capture
+	failed := false
+	p.Capture = func(ctx context.Context, program string, args ...string) ([]byte, error) {
+		if program == "rsync" && !failed {
+			failed = true
+			return nil, fmt.Errorf("no room for the copy")
+		}
+		return native(ctx, program, args...)
+	}
+	r := NativeCoreRuntime{Checkpoint: p}
+	step := CoreStep{Name: "recovery-paired-restore"}
+	if _, err := r.execute(context.Background(), j, step); err == nil {
+		t.Fatal("the failed copy passed")
+	}
+	if record, err := p.Read(j); err != nil || record.Phase != "restoring-files" {
+		t.Fatal("the files stage did not record its start", record.Phase, err)
+	}
+	if _, err := r.execute(context.Background(), j, step); err != nil {
+		t.Fatal("the continued paired restore did not resume at its files stage", err)
+	}
+	record, err := p.Read(j)
+	if err != nil || record.Phase != "paired-restored" || *roots != 0 {
+		t.Fatal(record.Phase, *roots, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(p.DataRoot, "ui-data", "image.png"))
+	if err != nil || string(raw) != "original-image" {
+		t.Fatal("the files were not restored", err)
 	}
 }

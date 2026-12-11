@@ -11,7 +11,7 @@ variables are in [app-environment.md](app-environment.md); who may open an app i
 | Official catalog | repository `YE-AppMarket`: `store.yaml`, `catalog.yaml`, `apps/<id>/`, `bundles/<id>/`; published at `https://market.youeye.me` |
 | Parser and validator | `control-panel/src/lib/market/app-format/` (`parseApp`, `parseSetup`, compile to the internal model) |
 | Format, fetcher, store | `market-format.ts`, `market-fetch.ts`, `market-store.ts` |
-| Market reader, sources and consent | `catalog.ts`, `source.ts`, `update-routing.ts`, `direct-apps.ts` (apps added by URL) |
+| Market reader, sources and consent | `catalog.ts`, `source.ts`, `update-routing.ts`, `direct-apps.ts` (apps added by URL), `file-apps.ts` and `app-file.ts` (apps from a file) |
 | Install, update, uninstall | `engine.ts`, `updater.ts`, `uninstaller.ts`, `install-tracker.ts`, `instance-ownership.ts` |
 | Setup files and connections | `setup-runner.ts`, `setup-context.ts`, `wire-runner.ts`, `bundle-installer.ts`, `src/lib/bridges/` |
 | HTTP API | `control-panel/src/app/api/market/**`, `/api/apps/<id>/{update,control}`, `/api/suggestions` |
@@ -34,7 +34,8 @@ a product of the channel index.
   `standalone.tar` (`source.package`), in any market, official or custom ([native-apps.md](native-apps.md)). A
   `native` id list an older index still carries is ignored. Pointer is not a Market app: it stays on the box's release
   channel.
-- **Apps added by URL** are their own source (`direct:<hash>`; see Installing).
+- **Apps added by URL** are their own source (`direct:<hash>`; see Installing), and so are **apps from a file**
+  (`file:<app id>`; see "Apps from a file").
 
 **What is in the official catalog.** `store.yaml` (the market's name, publisher and homepage), `catalog.yaml`
 (`youeye.catalog.v1`: categories and curation (`spotlight`, `collections`)), apps (container and native) in
@@ -245,6 +246,46 @@ changed. A repository address (`https://<host>/<owner>/<repo>`) is read as `youe
 (from `raw.githubusercontent.com` for GitHub); any other URL, including any address of a `.yaml`/`.yml` file, is
 used as given.
 
+<a id="apps-from-a-file"></a>
+**Apps from a file.** An app handed over as a `.youeye-app` file ([app-manifest.md](app-manifest.md#an-app-as-a-file-youeye-app))
+is installed from Market → Sources → "Install from a file" (admins), or with
+`youeye app install-file <path> --i-trust-this-file [--allow-setup] [--set name=value …] [--port …] [--public-access]`.
+
+- **Upload** (`POST /api/market/app-file/upload?name=<file name>`, the file as the raw body with `Content-Length`):
+  the body is written to `/var/lib/youeye/cache/app-files/<token>/` as it arrives, never held in memory. The route
+  is left out of the Control Panel's proxy (which would hold a body in memory and cut it at 10 MB) and checks
+  itself: an admin with the CSRF token on this origin, or the CLI token. 411 without a length, 413 over the limit
+  (1 GiB of image plus 16 MiB, checked before and while it arrives), 507 when the data disk lacks three times its
+  size plus 256 MiB, 422 with the reason for a file that is not a valid app file, whose manifest is not valid
+  (`errors`), or whose image is not the one its manifest names (`code: image-mismatch`, a tampered image). A slow
+  link is fine: the Control Panel's server lets a request body arrive for up to 3 hours (Node's own bound is 5
+  minutes), and the route ends an upload when nothing arrives for 2 minutes (422, "add the file again"). An upload
+  still arriving is never swept: the hour counts from the last byte written.
+- **What the owner sees** (the answer: `token`, `fileName`, `mode` install|update, `installedVersion`, `app`
+  with its images, `setups`): the app, its version, its images and setup files, and that YouEye checked the file
+  but cannot tell who made it.
+- **Add** (`POST /api/market/app-file/<token>` `{ allowSetup }`; 403 `setup-not-allowed` when it has setup files and
+  no `allowSetup`): the image is copied out of the file and loaded by Spine's image loader (`invalid_archive`,
+  `digest_mismatch`, `no_space` refusals become a plain sentence), the app is saved in
+  `state/file-market-apps.json` under the source `file:<app id>` ("From a file"), with its manifest, setup files,
+  icon and the image's digest, SHA-256 and size; the upload is removed whatever happened. `DELETE` on the same path
+  discards an upload; one left alone is removed after an hour. The answer's `href` is the app's page.
+- **Install** is the ordinary `POST /api/market/install` with `sourceId: "file:<id>"` and the consent of an app added
+  by URL (`acceptUnverifiedPublisher`, `allowSetup`). The image is the loaded one: every container and job that runs
+  it takes it from the image store (`imageFile` with a `file:` address), never from a registry; a box that lost it
+  says to add the file again. The app's icon is the picture the file carried.
+- **Update.** A newer file of the same app replaces its entry, and its version is offered as an ordinary update
+  (`POST /api/apps/<id>/update`, with its rollback; the update check and automatic updates read the entry like a
+  market). `install-file` runs that update at once. A file whose version is not newer than the installed one is
+  refused (409 `not-newer`), and so is a file of an app installed from a market or an address (409 `other-source`)
+  until its source is moved: `youeye app source <id> file` (`PATCH /api/market/app/<id>/source`
+  `{ sourceId: "file" }`), after which nothing is offered until a file is added. The entry keeps the digests of a
+  few earlier files, so a GPU switch or a rollback of an app from a file never asks a registry for them.
+- **Kept.** The image pruning keeps the image of every listed app from a file (installed or not yet); removing the
+  entry (`DELETE /api/market/direct/file:<id>`, refused while it is installed from there) lets it go. A backup holds
+  the app's runtime image like any app's, and a restore takes it from the backup. The core backup holds the list of
+  apps from a file (`fileApps`, see [Backups](#backups)), so after a full restore each keeps its page and its source.
+
 **On the owner's home network.** A market or an app added by URL is read from public servers only, unless the owner
 types its address and ticks "This is on my home network" (Sources; the install-from-URL dialog; `--home-network` on
 `youeye market add` and `youeye app install --url`; `homeNetworkAddress: true` in `POST /api/market/source`,
@@ -298,6 +339,7 @@ is not recorded per app and is never "changed": after a lane change apps compare
 | Install: `POST /api/market/install`, `youeye app install <id> [--source <id>]` | the named `sourceId`, else the official Market | the rule above; source, catalog key and manifest fields are set by the CP, never taken from the client |
 | Install by URL: `POST /api/market/install-url`, `youeye app install --url` | the URL | `acceptUnverifiedPublisher`, plus `allowSetup` when it has setup files |
 | Add to the Market by URL: `POST /api/market/validate-url` `{ manifestUrl, addToMarket: true, allowSetup? }` (also from an "Add to YouEye" link) | the URL | `allowSetup` when it has setup files; the install from the "Added" entry asks again |
+| Add from a file: `POST /api/market/app-file/upload`, then `POST /api/market/app-file/<token>`; `youeye app install-file` | the file | admin with CSRF token and this origin (the upload checks them itself), or the CLI token; `allowSetup` when it has setup files; the install from the "From a file" entry asks for `acceptUnverifiedPublisher` like an Added app; `--i-trust-this-file` in the CLI |
 | Add a market: `POST /api/market/source` (sources page, `youeye market add`, an "Add to YouEye" link) | the address | admin with CSRF token; `acceptRisk: true`; the market is read first |
 | Bundle install: `POST /api/market/bundles/<id>/install[?source=<id>]` | the bundle's market, else the official Market | the rule above; every member installs from that market and is recorded with it |
 | App update: `POST /api/apps/<id>/update`, `POST /api/market/update`, `POST /settings/api/apps/<id>/update` (all `updateMarketApp`) | the app's recorded source, else the official Market | the rule above; `source-changed` when the source id now names another address; an app added by URL: `setup-changed` without `allowSetup` |
@@ -1270,8 +1312,7 @@ records `revoked`.
 
 ## When something fails
 
-- The full error chain is logged once to the CP journal
-  (`incus exec youeye-control -- journalctl -u youeye-control`; `youeye logs control` shows the last 100 lines) as
+- The full error chain is logged once to the CP's log (`youeye logs control -n N`, its console output) as
   `[Market] Install of <id> failed: …`, with credentials, bearer tokens, app tokens and URL queries redacted.
 - The user sees only a fixed message: the image download failed (network), the image is not available, another
   operation is running, cancelled, an app-network preflight message, or a generic "Installation failed" pointing to
@@ -1295,7 +1336,15 @@ be `schemaVersion: 1` with an `entries` object of objects; otherwise the restore
 applies the same check when it takes the files, so it never holds one a restore would refuse: a store the box
 reads as holding no apps is backed up as the empty store, and any other file that fails the check fails the
 backup ("Refusing to back up <file>: …"). A backup
-made before 0.6.11 has no `marketFiles` and leaves the box's files as they are. The market copies themselves
+made before 0.6.11 has no `marketFiles` and leaves the box's files as they are.
+
+The apps added from a file (`state/file-market-apps.json`: each app's manifest, setup files, icon and image digests)
+are under `market/` too, recorded as `fileApps` (true: the backup holds the store; false: the box had none, and a
+restore removes the target's), not in `marketFiles`, so a Control Panel from before 0.8.0, which refuses a
+`marketFiles` name it does not know, still restores the rest. The same checks apply (`schemaVersion: 1`, an `entries`
+object of objects). A backup made before 0.8.0 has no `fileApps` and leaves the box's store as it is. An installed
+app from a file keeps its image in its app archive; one listed but not installed has no image after a restore onto
+another box, and says to add the file again when it is installed. The market copies themselves
 (`/var/lib/youeye/markets/`) are not backed up: a box reads them again. An installed app's frozen manifest is in its
 app archive, as before.
 

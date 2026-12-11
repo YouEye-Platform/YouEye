@@ -209,11 +209,19 @@ async function checkPostgresHealth(): Promise<{ status: ServiceStatus; version: 
   }
 }
 
-async function checkPointerHealth(container: string): Promise<{ status: ServiceStatus; version: string }> {
+/**
+ * YouEye AI's readiness over its management port, from here: its image has no shell and no curl, so nothing is run
+ * inside it (the same probe as lifecycle.ts waitForPointer).
+ */
+async function checkPointerHealth(): Promise<{ status: ServiceStatus; version: string }> {
   try {
-    const result = await execShell(container, 'curl -fsS --max-time 5 http://127.0.0.1:4001/readyz', { timeout: 7000 });
-    if (result.exitCode !== 0) return { status: 'degraded', version: '' };
-    const body = JSON.parse(result.stdout) as { status?: string; build?: { version?: string } };
+    const { POINTER_MANAGEMENT_BASE } = await import('@/lib/pointer/client');
+    const response = await fetch(`${POINTER_MANAGEMENT_BASE}/readyz`, { signal: AbortSignal.timeout(5_000), cache: 'no-store' });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return { status: 'degraded', version: '' };
+    }
+    const body = await response.json() as { status?: string; build?: { version?: string } };
     // The installed release's version; Pointer's own (baked) version only when no release is recorded.
     const { installedPointerVersion } = await import('@/lib/pointer/release-metadata');
     return {
@@ -269,6 +277,30 @@ async function checkSpineHealth(): Promise<ServiceHealth> {
   };
 }
 
+/** How long Health waits for YouEye ID's answer (a ping through its internal API to its database). */
+const IDENTITY_HEALTH_TIMEOUT_MS = 10_000;
+
+/**
+ * YouEye ID, in youeye-id. Not restartable from here: Spine makes and starts its container. Its issue is
+ * `service.id.down`.
+ */
+async function checkIdentityHealth(): Promise<ServiceHealth> {
+  const answers = await import('@/lib/identity/ping')
+    .then(({ identityAnswersWithin }) => identityAnswersWithin(IDENTITY_HEALTH_TIMEOUT_MS), () => false);
+  return {
+    name: 'YouEye ID',
+    slug: 'id',
+    status: answers ? 'running' : 'error',
+    uptime: '—',
+    version: '',
+    lastCheck: new Date().toISOString(),
+    cpu: 0,
+    cpuPercent: -2,
+    memory: 0,
+    restartable: false,
+  };
+}
+
 /**
  * Get health status for all platform services
  */
@@ -307,7 +339,7 @@ async function collectServicesHealth(): Promise<ServiceHealth[]> {
             break;
           }
           case 'pointer': {
-            const pointer = await checkPointerHealth(svc.container);
+            const pointer = await checkPointerHealth();
             appStatus = pointer.status;
             version = pointer.version;
             break;
@@ -331,10 +363,10 @@ async function collectServicesHealth(): Promise<ServiceHealth[]> {
     })
   );
 
-  // Check Spine (not a container)
-  const spineHealth = await checkSpineHealth();
+  // Check Spine (not a container) and YouEye ID (through its API)
+  const [spineHealth, identityHealth] = await Promise.all([checkSpineHealth(), checkIdentityHealth()]);
 
-  return [...containerResults, spineHealth];
+  return [...containerResults, spineHealth, identityHealth];
 }
 
 // Share one observation between dashboard clients and the background monitor.

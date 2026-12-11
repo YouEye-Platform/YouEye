@@ -12,6 +12,10 @@ import (
 	"strings"
 
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
+	"github.com/youeye-platform/YouEye/spine/internal/config"
+	"github.com/youeye-platform/YouEye/spine/internal/container"
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
+	"github.com/youeye-platform/YouEye/spine/internal/identityhost"
 	"github.com/youeye-platform/YouEye/spine/internal/spineselect"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 	"github.com/youeye-platform/YouEye/spine/internal/util"
@@ -61,6 +65,7 @@ func installedCoreRuntime() (systemupdate.NativeCoreRuntime, error) {
 		return r, fmt.Errorf("invalid installed CP port")
 	}
 	checkpoint := systemupdate.NativeCoreCheckpoint{Root: systemupdate.CoreStatePath, DataRoot: "/var/lib/youeye", StatePath: appliance.StatePath, Bridge: cfg.Deployment.Incus.Network,
+		Parts:        coreHostParts(),
 		IngressPorts: []uint16{80, 443, uint16(cfg.Deployment.ControlPanel.Port), 3001},
 		DNSHostAddress: func(ctx context.Context) (string, error) {
 			ip := util.GetPrimaryIP()
@@ -80,7 +85,7 @@ func installedCoreRuntime() (systemupdate.NativeCoreRuntime, error) {
 			return "", fmt.Errorf("host address is not assigned")
 		}}
 	cache := systemupdate.NewRuntimeCoreArtifactCache(filepath.Join(checkpoint.DataRoot, "cache", "core-update"))
-	services := systemupdate.NativeCoreServices{Checkpoint: checkpoint, Cache: cache, CPAppDir: cfg.Deployment.ControlPanel.AppDir, UIAppDir: cfg.Deployment.UI.AppDir, CPPort: cfg.Deployment.ControlPanel.Port}
+	services := systemupdate.NativeCoreServices{Checkpoint: checkpoint, Cache: cache, CPPort: cfg.Deployment.ControlPanel.Port}
 	authority := systemupdate.NativeCoreAuthority{Checkpoint: checkpoint, Client: cache.Client}
 	host := systemupdate.NewDefault()
 	r = systemupdate.NativeCoreRuntime{Root: checkpoint.Root, Host: host, Cache: cache, Services: services, Checkpoint: checkpoint,
@@ -120,6 +125,7 @@ func installedCoreRuntime() (systemupdate.NativeCoreRuntime, error) {
 			}
 			return evidence + "; native operational and service/credential bindings", nil
 		},
+		Parts: corePartsRuntime(cfg),
 		RecoverHost: func(ctx context.Context, j systemupdate.CoreJournal, observe bool) (systemupdate.CoreActionObservation, error) {
 			return host.RecoverCoreHost(ctx, j.RequestID, observe)
 		},
@@ -128,6 +134,38 @@ func installedCoreRuntime() (systemupdate.NativeCoreRuntime, error) {
 	r.SettleSpine = settleSlotSpine
 	r.SpineRoot, r.SpineRunning = spineRoot, runningSpineDigests
 	return r, r.Validate()
+}
+
+// corePartsRuntime is how a System update makes the core containers: images loaded from release files, each
+// part's host folder written before its container is made, and YouEye ID's readiness.
+func corePartsRuntime(cfg *config.Config) systemupdate.CoreParts {
+	identity := identityhost.Native()
+	return systemupdate.CoreParts{
+		Parts: coreHostParts(),
+		Load: func(ctx context.Context, file string) (corepart.Image, error) {
+			image, _, err := container.LoadCoreImageFile(ctx, file)
+			return image, err
+		},
+		Spec: func(ctx context.Context, name string, image corepart.Image) (corepart.Spec, error) {
+			switch name {
+			case corepart.Control:
+				return container.ControlPartSpec(cfg, image)
+			case corepart.UI:
+				return container.UIPartSpec(image)
+			case corepart.Identity:
+				if _, err := identity.WriteFolder(); err != nil {
+					return corepart.Spec{}, err
+				}
+				spec, err := identity.Spec(ctx, image)
+				if err != nil {
+					return spec, err
+				}
+				return spec, corepart.EnsureFolders(spec)
+			}
+			return corepart.Spec{}, fmt.Errorf("%s is not a core part", name)
+		},
+		IdentityReady: func(ctx context.Context) error { return identity.Ready(ctx) },
+	}
 }
 
 // runningSpineDigests are the digests of the Spines running now: this process

@@ -7,9 +7,10 @@
 
 import { cookies, headers } from 'next/headers';
 import { SignJWT, jwtVerify, type JWTPayload } from 'jose';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { getUserByUsername, isIdentitySessionActiveForUser, isUserTokenInvalidated } from '@/lib/identity/store';
 import { identitySessionFromCookie, SESSION_COOKIE as ID_SESSION_COOKIE } from '@/lib/identity/tokens';
+import { isIdentityUnavailable } from '@/lib/identity/internal-api';
 import { hasAppServiceAuthHeaders } from '../../../../shared/app-service-credential';
 import { secureCookieFor } from './mode';
 import { isValidCLIToken } from './cli-token';
@@ -112,6 +113,29 @@ export async function createSetupSession(input: {
     .sign(getJWTSecret());
 }
 
+/** How long YouEye ID's answer about a session is reused: each page makes several checks, each would be a call. */
+export const SESSION_CHECK_CACHE_MS = 5_000;
+const recentChecks = new Map<string, { until: number; answer: Promise<unknown> }>();
+
+/** The answer `check` gave for `key` in the last 5 s; a failed check is not kept, so the next one asks again. */
+async function recentCheck<T>(key: string, check: () => Promise<T>, now = Date.now()): Promise<T> {
+  const kept = recentChecks.get(key);
+  if (kept && kept.until > now) return kept.answer as Promise<T>;
+  if (recentChecks.size > 2000) {
+    for (const [old, entry] of recentChecks) if (entry.until <= now) recentChecks.delete(old);
+    if (recentChecks.size > 2000) recentChecks.clear();
+  }
+  const answer = check();
+  recentChecks.set(key, { until: now + SESSION_CHECK_CACHE_MS, answer });
+  answer.catch(() => { if (recentChecks.get(key)?.answer === answer) recentChecks.delete(key); });
+  return answer;
+}
+
+/** Sign-out and sign-out everywhere take effect at once in this process, not up to 5 s later. */
+export function forgetSessionChecks(): void {
+  recentChecks.clear();
+}
+
 /**
  * Verify and decode a session token
  */
@@ -121,11 +145,23 @@ export async function verifySession(token: string): Promise<SessionPayload | nul
     const session = payload as SessionPayload;
     if (session.authMethod === 'setup') return session;
     if (session.identitySessionId && session.identityId) {
-      return await isIdentitySessionActiveForUser(session.identitySessionId, session.identityId) ? session : null;
+      const { identitySessionId, identityId } = session;
+      return await recentCheck(`session:${identitySessionId}:${identityId}`,
+        () => isIdentitySessionActiveForUser(identitySessionId, identityId)) ? session : null;
     }
     if (session.iat) {
-      const user = await getUserByUsername(session.username);
-      if (user && await isUserTokenInvalidated(user.id, session.iat)) return null;
+      const iat = session.iat;
+      try {
+        const invalidated = await recentCheck(`user:${session.username}:${iat}`, async () => {
+          const user = await getUserByUsername(session.username);
+          return Boolean(user && await isUserTokenInvalidated(user.id, iat));
+        });
+        if (invalidated) return null;
+      } catch (error) {
+        // The box-password sign-in is the way in while YouEye ID does not answer: its session stands without the
+        // sign-out-everywhere check. Any other failure refuses it, as before.
+        if (!(session.authMethod === 'pam' && isIdentityUnavailable(error))) throw error;
+      }
     }
     return session;
   } catch {
@@ -166,11 +202,18 @@ export async function getSession(): Promise<SessionPayload | null> {
   if (!session || session.authMethod !== 'sso') return session;
   const idCookie = cookieStore.get(ID_SESSION_COOKIE)?.value;
   if (!idCookie) return null;
-  const identity = await identitySessionFromCookie(idCookie);
+  // An SSO session needs YouEye ID to vouch for it: while it does not answer, the session is refused.
+  const identity = await recentCheck(`cookie:${createHash('sha256').update(idCookie).digest('hex')}`,
+    () => identitySessionFromCookie(idCookie)).catch(() => null);
   if (!identity) return null;
   if (session.identityId && session.identityId !== identity.sub) return null;
   if (session.identitySessionId && session.identitySessionId !== identity.sid) return null;
   return session;
+}
+
+/** Whether the request carries a Control Panel session cookie (valid or not). */
+export async function hasSessionCookie(): Promise<boolean> {
+  return Boolean((await cookies()).get(SESSION_COOKIE)?.value);
 }
 
 /**
@@ -212,6 +255,8 @@ export async function clearSessionCookies(): Promise<void> {
   
   cookieStore.delete(SESSION_COOKIE);
   cookieStore.delete(CSRF_COOKIE);
+  // Sign-out (and sign-out everywhere, which ends here too) is not undone by a check kept from before it.
+  forgetSessionChecks();
 }
 
 /**

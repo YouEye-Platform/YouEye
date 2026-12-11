@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 )
 
 // CheckIndependentCopyRuntime admits intermediate service preparation, never
@@ -58,7 +60,7 @@ func (m CoreManager) CheckIndependentCopyRuntime(ctx context.Context, request Co
 	for _, c := range rows {
 		matched := false
 		for _, want := range source.Resources.Containers {
-			if c.Name == want.Name && c.Config["volatile.uuid"] == want.UUID {
+			if c.Name == want.Name && corepart.IdentityOf(c.Config) == want.UUID {
 				matched = true
 				break
 			}

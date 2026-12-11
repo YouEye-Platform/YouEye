@@ -183,7 +183,7 @@ export function releaseNotesUnread(status: LastUpdate, lines: ReleaseNotesLine[]
 
 /** Per person: the version whose notes they have seen, `{<YouEye ID user id>: <version>}`. */
 export function releaseNotesDataDir(): string {
-  return process.env.RELEASE_NOTES_DATA_DIR || '/opt/youeye-control-data/release-notes';
+  return process.env.RELEASE_NOTES_DATA_DIR || '/var/lib/youeye/control/release-notes';
 }
 
 async function readSeenFile(): Promise<Record<string, string>> {

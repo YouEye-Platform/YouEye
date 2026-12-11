@@ -38,8 +38,8 @@ function pkceMatches(challenge: string | null, verifier: string): boolean {
 export async function POST(request: NextRequest) {
   try { return await exchange(request); }
   catch (error) {
-    const { IdentityGrantInvalidated } = await import('@/lib/identity/store');
-    if (error instanceof IdentityGrantInvalidated) return NextResponse.json({ error: 'invalid_grant' }, { status: 400 });
+    const { isIdentityGrantInvalidated } = await import('@/lib/identity/store');
+    if (isIdentityGrantInvalidated(error)) return NextResponse.json({ error: 'invalid_grant' }, { status: 400 });
     throw error;
   }
 }

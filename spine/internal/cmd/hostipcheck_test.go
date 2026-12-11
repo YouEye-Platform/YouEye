@@ -269,43 +269,24 @@ func readHostIPCheckSource(t *testing.T) string {
 	return string(sourceBytes)
 }
 
-// The host-IP migration must cover EVERY CP-container unit that carries an
-// Environment=HOST_IP= line — youeye-id was left stale by pre-0.5.7
-// migrations (observed two IP generations behind on clone .80, 2026-07-03).
-func TestHostIPMigrationCoversIdentityService(t *testing.T) {
+// A stale HOST_IP can never be repaired by the IP-change path once .host_ip matches the live IP, so the
+// unchanged-IP boot path (and the steady-state guard through it) must verify and repair the Control Panel's env file.
+func TestUnchangedPathVerifiesControlHostIP(t *testing.T) {
 	source := readHostIPCheckSource(t)
 
-	if !strings.Contains(source, `cpHostIPServices = []string{"youeye-control", "youeye-id"}`) {
-		t.Fatalf("cpHostIPServices must list youeye-control and youeye-id")
-	}
-	if !strings.Contains(source, `syncUnitHostIP("youeye-id", newIP)`) {
-		t.Fatalf("migrateControlHostIPEnv must sync youeye-id's unit HOST_IP")
-	}
-	if !strings.Contains(source, `syncUnitHostIP("youeye-control", newIP)`) {
-		t.Fatalf("migrateControlHostIPEnv must sync youeye-control's unit HOST_IP")
-	}
-}
-
-// A stale unit HOST_IP can never be repaired by the IP-change path once
-// .host_ip matches the live IP, so the unchanged-IP boot path (and the
-// steady-state guard through it) must verify and repair the unit files.
-func TestUnchangedPathVerifiesUnitHostIP(t *testing.T) {
-	source := readHostIPCheckSource(t)
-
-	verify := strings.Index(source, "if err := verifyCPUnitHostIPEnv(current); err != nil")
+	verify := strings.Index(source, "if err := verifyControlHostIPEnv(current); err != nil")
 	if verify < 0 {
-		t.Fatalf("unchanged-IP path must call verifyCPUnitHostIPEnv")
+		t.Fatalf("unchanged-IP path must call verifyControlHostIPEnv")
 	}
 	unchangedReturn := strings.Index(source, `host IP unchanged (%s); pihole lifecycle handled`)
 	if unchangedReturn < 0 {
 		t.Fatalf("expected the unchanged-IP fast return to exist")
 	}
 	if verify > unchangedReturn {
-		t.Fatalf("unit HOST_IP verification must run before the unchanged-IP fast return")
+		t.Fatalf("HOST_IP verification must run before the unchanged-IP fast return")
 	}
-
-	if !strings.Contains(source, "readUnitHostIP(service)") {
-		t.Fatalf("checkSteadyState must probe unit HOST_IP drift via readUnitHostIP")
+	if !strings.Contains(source, "container.ControlHostIP()") {
+		t.Fatalf("checkSteadyState must probe HOST_IP drift in the Control Panel's env file")
 	}
 }
 
@@ -372,5 +353,44 @@ func TestWaitForIncusReadyWaitsForTheDaemonsReadiness(t *testing.T) {
 		if strings.HasPrefix(call, "incus query") {
 			t.Fatalf("readiness probed although the daemon did not answer: %q", calls)
 		}
+	}
+}
+
+// On a fresh appliance the first deploy starts this API server; its boot convergence must wait for the deploy to
+// finish instead of starting the Pi-hole the deploy has just created stopped.
+func TestBootConvergenceWaitsForTheFirstDeploy(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "complete")
+	done := make(chan struct{})
+	go func() {
+		waitForFirstDeploy(true, marker, 5*time.Millisecond)
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("returned before the first deploy finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := os.WriteFile(marker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("still waiting after the first deploy finished")
+	}
+
+	// Not an appliance in its first deploy: no wait, even with no marker.
+	waitForFirstDeploy(false, filepath.Join(t.TempDir(), "missing"), time.Hour)
+
+	source, err := os.ReadFile("hostipcheck.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(source)
+	start := strings.Index(body, "func runHostIPCheck(")
+	wait := strings.Index(body[start:], "waitForFirstDeploy(firstDeployRunsHere()")
+	pass := strings.Index(body[start:], "runHostIPMigration(")
+	if wait < 0 || pass < 0 || wait > pass {
+		t.Fatal("runHostIPCheck must wait for the first deploy before its first pass")
 	}
 }

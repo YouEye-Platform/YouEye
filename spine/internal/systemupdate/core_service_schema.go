@@ -75,17 +75,21 @@ func (s NativeCoreServices) Schema(ctx context.Context, request, role string, be
 	if err = s.Checkpoint.verifyContainerIdentities(ctx, record.Inventory, false); err != nil {
 		return CoreActionObservation{}, err
 	}
-	stageRaw, err := ReadCoreState(s.stagePath(request, role), 64<<10)
+	member, err := coreServiceMember(j.Target, role)
 	if err != nil {
 		return CoreActionObservation{}, err
 	}
-	var stage CoreServiceStage
-	if json.Unmarshal(stageRaw, &stage) != nil || stage.RequestID != request || stage.ManifestSHA256 != j.ManifestSHA256 || stage.Role != role || (stage.Phase != "swapped" && stage.Phase != "reused") || (stage.Phase == "swapped" && stage.MarkerState != "installed") || (role == "cp" && stage.SelectionState != "installed") || (stage.StartState != "requested" && stage.StartState != "started") {
-		return CoreActionObservation{}, fmt.Errorf("complete verified service stage required")
+	changed, err := coreChanged(j, role)
+	if err != nil {
+		return CoreActionObservation{}, err
 	}
-	member, err := coreServiceMember(j.Target, role)
-	if err != nil || member.Artifact.SHA256 != stage.ArtifactSHA256 {
-		return CoreActionObservation{}, fmt.Errorf("core schema target differs")
+	images, err := readCoreImageRecord(s.Checkpoint.Root, j)
+	if err != nil {
+		return CoreActionObservation{}, err
+	}
+	image, loaded := images.Images[role]
+	if changed != loaded {
+		return CoreActionObservation{}, fmt.Errorf("core schema target differs from the loaded images")
 	}
 
 	name, port, path := "youeye-control", 3000, "/api/appliance/core-component"
@@ -109,20 +113,17 @@ func (s NativeCoreServices) Schema(ctx context.Context, request, role string, be
 	if err != nil {
 		return CoreActionObservation{}, err
 	}
-	marker, err := readNativeCoreMarker(pid)
-	if err != nil || marker.Role != role || marker.ArtifactSHA256 != member.Artifact.SHA256 || marker != stage.Component || (stage.Phase == "swapped" && (marker.RequestID != j.RequestID || marker.ManifestSHA256 != j.ManifestSHA256)) {
+	// A part this request made carries its marker and runs the loaded image; a reused part keeps the marker of the
+	// request that installed it (its schema is done).
+	marker, err := readCoreMarker(role)
+	if err != nil || marker.ArtifactSHA256 != member.Artifact.SHA256 || (changed && (marker.RequestID != j.RequestID || marker.ManifestSHA256 != j.ManifestSHA256)) {
 		return CoreActionObservation{}, fmt.Errorf("installed core marker differs")
 	}
-	index, err := m.LoadPayloadIndex(member.Artifact.SHA256)
-	if err != nil {
-		return CoreActionObservation{}, err
-	}
-	// The service is running by now: its runtime directories are skipped and
-	// files it adds are only counted. Strict for the tree this request swapped
-	// in; a reused member keeps whatever differences it had.
-	mode := coreStagePayloadMode(stage)
-	if _, err = VerifyCoreContainerPayload(ctx, name, stage.AppDir, index, mode); err != nil {
-		return CoreActionObservation{}, fmt.Errorf("%s payload before schema: %w", role, err)
+	if changed {
+		digest, _, err := s.Checkpoint.coreContainerImage(ctx, name)
+		if err != nil || digest != image.Digest {
+			return CoreActionObservation{}, fmt.Errorf("%s does not run the loaded image", name)
+		}
 	}
 	ip, err := s.componentAddress(ctx, "youeye-control", record.Inventory.Bridge)
 	if err != nil {
@@ -161,16 +162,13 @@ func (s NativeCoreServices) Schema(ctx context.Context, request, role string, be
 	if err != nil || afterIdentity != processIdentity {
 		return CoreActionObservation{State: "unknown"}, fmt.Errorf("component process changed during schema observation")
 	}
-	finalMarker, err := readNativeCoreMarker(pid)
+	finalMarker, err := readCoreMarker(role)
 	if err != nil || finalMarker != marker {
 		return CoreActionObservation{State: "unknown"}, fmt.Errorf("component marker changed during schema observation")
 	}
 	if observed.State == "completed" {
 		if err = verifyNativeCoreSchemaReceipt(pid, marker); err != nil {
 			return CoreActionObservation{State: "unknown"}, err
-		}
-		if _, err = VerifyCoreContainerPayload(ctx, name, stage.AppDir, index, mode); err != nil {
-			return CoreActionObservation{State: "unknown"}, fmt.Errorf("%s payload after schema: %w", role, err)
 		}
 	}
 	return coreSchemaActionObservation(observed), nil
@@ -256,9 +254,41 @@ func (s NativeCoreServices) componentAddress(ctx context.Context, name, bridge s
 	}
 	base[3] = offset
 	address := netip.AddrFrom4(base)
-	raw, err = s.Checkpoint.capture(ctx, "incus", "query", "/1.0/instances/"+name+"/state")
+	// A container that just started may still be asking for its address: look again, bounded, while it runs.
+	deadline := time.Now().Add(coreComponentAddressWait)
+	for {
+		found, err := s.hasComponentAddress(ctx, name, address)
+		if err != nil || found {
+			if err != nil {
+				return "", err
+			}
+			return address.String(), nil
+		}
+		if !time.Now().Before(deadline) {
+			return "", fmt.Errorf("native component lacks its exact private address")
+		}
+		timer := time.NewTimer(coreComponentAddressPoll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// coreComponentAddressWait bounds how long a started core container may take to get its static address (DHCP from the
+// bridge); coreComponentAddressPoll is how often it is asked. Tests replace them.
+var (
+	coreComponentAddressWait = 30 * time.Second
+	coreComponentAddressPoll = time.Second
+)
+
+// hasComponentAddress: is address on one of the running container's own interfaces? A stopped container is an error.
+func (s NativeCoreServices) hasComponentAddress(ctx context.Context, name string, address netip.Addr) (bool, error) {
+	raw, err := s.Checkpoint.capture(ctx, "incus", "query", "/1.0/instances/"+name+"/state")
 	if err != nil {
-		return "", err
+		return false, err
 	}
 	var state struct {
 		Status  string `json:"status"`
@@ -271,7 +301,7 @@ func (s NativeCoreServices) componentAddress(ctx context.Context, name, bridge s
 		} `json:"network"`
 	}
 	if json.Unmarshal(raw, &state) != nil || state.Status != "Running" {
-		return "", fmt.Errorf("native component network is not running")
+		return false, fmt.Errorf("native component network is not running")
 	}
 	for device, n := range state.Network {
 		if device == "lo" {
@@ -279,33 +309,11 @@ func (s NativeCoreServices) componentAddress(ctx context.Context, name, bridge s
 		}
 		for _, a := range n.Addresses {
 			if a.Family == "inet" && a.Scope == "global" && a.Address == address.String() {
-				return address.String(), nil
+				return true, nil
 			}
 		}
 	}
-	return "", fmt.Errorf("native component lacks its exact private address")
-}
-
-func readNativeCoreMarker(pid int) (coreComponentMarker, error) {
-	var marker coreComponentMarker
-	root, err := os.Open(fmt.Sprintf("/proc/%d/root", pid))
-	if err != nil {
-		return marker, fmt.Errorf("core process filesystem unavailable")
-	}
-	defer root.Close()
-	dir, err := openCorePayloadDirectory(int(root.Fd()), "etc/youeye")
-	if err != nil {
-		return marker, err
-	}
-	defer dir.Close()
-	raw, err := readCoreContainerStateAt(dir, "core-component.json")
-	if err != nil {
-		return marker, err
-	}
-	if json.Unmarshal(raw, &marker) != nil || marker.Schema != "youeye.core-component.v1" || !coreRequestPattern.MatchString(marker.RequestID) || !validSHA256(marker.ManifestSHA256) || !validSHA256(marker.ArtifactSHA256) {
-		return marker, fmt.Errorf("invalid native core component marker")
-	}
-	return marker, nil
+	return false, nil
 }
 
 func verifyNativeCoreSchemaReceipt(pid int, marker coreComponentMarker) error {

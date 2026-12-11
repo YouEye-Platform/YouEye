@@ -28,7 +28,7 @@ import { reportAppNotRestored, restoreApp } from './app-restore';
 import { listInstalledApps, listRetainedApps, readInstallMetadata, saveInstallMetadata } from '@/lib/market/metadata';
 import { uninstallApp, deregisterAppFromUI } from '@/lib/market/uninstaller';
 import { getAdmissionPolicy } from '@/lib/admission/store';
-import { identityRows, identitySql } from '@/lib/identity/store';
+import { clientInstallation, resetProjectionAcknowledgements, routeInstallation } from '@/lib/admission/lookups';
 import { getInstalledApp, removeInstalledApp } from '@/lib/market/installed-apps';
 import { isUuid } from '../../../../shared/admission';
 import type { InstallMetadata } from '@/lib/market/types';
@@ -43,11 +43,15 @@ import type {
   BackupEventCallback,
 } from './types';
 import { BACKUP_STAGING_ROOT, runningContainers } from './workspace';
+import { keepBoxPointerFolder } from './pointer-folder';
+import { POINTER_CONTAINER } from '@/lib/pointer/runtime';
 import {
-  isPlatformDatabase, listRestoredAppCredentialIds, PLATFORM_DATABASES, replacePlatformDatabase, suspendRestoredAppCredentials,
+  isPlatformDatabase, listRestoredAppCredentialIds, REQUIRED_PLATFORM_DATABASES, replacePlatformDatabase, suspendRestoredAppCredentials,
+  IDENTITY_DATABASE_NAME, replaceIdentityDatabase, dropIdentityDatabase,
 } from './postgres';
 import { assessBackupCompatibility, readCurrentBackupSourceIdentity } from './compatibility';
 import * as caddy from '@/lib/caddy/client';
+import { withCaddyMutation } from '@/lib/caddy/serial';
 import { loadCertificateIntoCaddy } from '@/lib/youeye-names/fallback';
 import { getDNSRecords, setDomainDNS, setIdentityHostDNS } from '@/lib/apps/pihole-api';
 import { getIdentityConfig } from '@/lib/identity/config';
@@ -83,6 +87,15 @@ const SETUP_PRESERVED_MACHINE_CONFIG = [
   '/var/lib/youeye/config/cli-token',
   '/var/lib/youeye/config/config.yaml',
 ] as const;
+/**
+ * The token YouEye ID's internal API takes (lib/identity/internal-api.ts): the box's own in every restore, never the
+ * backup's (youeye-id holds its own copy; the backup's is another box's).
+ */
+const PRESERVED_IDENTITY_FILES = [
+  { path: '/var/lib/youeye/config/identity-service-token', mode: 0o600 },
+] as const;
+/** A file of releases before 0.8.0 that nothing reads now: a backup's copy is removed after the volumes come back. */
+const EARLIER_RELEASE_FILES = ['/var/lib/youeye/config/identity-placement.json'] as const;
 const APP_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
 /** The core services a restore on a box in use stops while it replaces their data (setup leaves Caddy serving). */
 const IN_PLACE_CORE_SERVICES = ['youeye-caddy', 'youeye-pihole', 'youeye-ui', 'youeye-pointer'];
@@ -117,8 +130,22 @@ interface CoreVolumeMapping {
 }
 
 interface PreservedMachineConfig {
-  path: typeof SETUP_PRESERVED_MACHINE_CONFIG[number];
+  path: string;
   contents: Buffer | null;
+  /** The file's mode when it is written back (0600 when not given). */
+  mode?: number;
+}
+
+async function captureIdentityFiles(): Promise<PreservedMachineConfig[]> {
+  return Promise.all(PRESERVED_IDENTITY_FILES.map(async ({ path: filePath, mode }) => {
+    try {
+      return { path: filePath, mode, contents: await readFile(filePath) };
+    } catch (error) {
+      // None on this box: the backup's goes too.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { path: filePath, mode, contents: null };
+      throw new Error("YouEye ID's token on this box could not be read before the restore", { cause: error });
+    }
+  }));
 }
 
 async function captureSetupMachineConfig(): Promise<PreservedMachineConfig[]> {
@@ -148,8 +175,8 @@ async function restoreSetupMachineConfig(files: PreservedMachineConfig[]): Promi
       await rm(file.path, { force: true });
       continue;
     }
-    await writeFile(file.path, file.contents, { mode: 0o600 });
-    await chmod(file.path, 0o600);
+    await writeFile(file.path, file.contents, { mode: file.mode ?? 0o600 });
+    await chmod(file.path, file.mode ?? 0o600);
   }
 }
 
@@ -239,9 +266,6 @@ async function reconcileSetupRuntime(spineConfig: Record<string, unknown>): Prom
   const controlSubdomain = typeof subdomains.control === 'string' && subdomains.control
     ? subdomains.control
     : 'control';
-  const identitySubdomain = typeof subdomains.identity === 'string' && subdomains.identity
-    ? subdomains.identity
-    : 'id';
   const uiSubdomain = typeof subdomains.ui === 'string' ? subdomains.ui : '';
   const uiHost = uiSubdomain ? `${uiSubdomain}.${domain}` : domain;
 
@@ -253,18 +277,22 @@ async function reconcileSetupRuntime(spineConfig: Record<string, unknown>): Prom
     settingsExternalUrl: `https://${domain}/settings`,
   });
 
-  await caddy.setDomain(domain);
-  await replaceSetupContainerRoute(domain, 'youeye-control', 3000, controlSubdomain);
-  await replaceSetupContainerRoute(domain, 'youeye-ui', 3000, uiSubdomain);
-  await caddy.setDefaultRoute('youeye-control', 3000);
-  await caddy.ensurePingRoute('youeye-control', 3000);
-  await caddy.ensureHeaderStrippingRoute();
-  await caddy.migrateSystemUpstreamsToIPv4();
+  // Under the Caddy lock, like setup: the Control Panel's startup reconciliation, a Names certificate load or an app
+  // route may write Caddy's config at the same time, and an unlocked read-and-write here would fail with Caddy's 412.
+  await withCaddyMutation(async () => {
+    await caddy.setDomain(domain);
+    await replaceSetupContainerRoute(domain, 'youeye-control', 3000, controlSubdomain);
+    await replaceSetupContainerRoute(domain, 'youeye-ui', 3000, uiSubdomain);
+    await caddy.setDefaultRoute('youeye-control', 3000);
+    await caddy.ensurePingRoute('youeye-control', 3000);
+    await caddy.ensureHeaderStrippingRoute();
+    await caddy.migrateSystemUpstreamsToIPv4();
+  });
 
   try {
     const storedCert = await tlsStorage.getCert();
     if (storedCert && (storedCert.mode === 'acme' || storedCert.mode === 'manual')) {
-      await loadCertificateIntoCaddy(storedCert.certPem, storedCert.keyPem, storedCert.domains);
+      await withCaddyMutation(() => loadCertificateIntoCaddy(storedCert.certPem, storedCert.keyPem, storedCert.domains));
     }
   } catch (error) {
     // TLS private keys at rest are authenticated with the source appliance's
@@ -278,7 +306,7 @@ async function reconcileSetupRuntime(spineConfig: Record<string, unknown>): Prom
   }
 
   await configurePointerForPlatform();
-  await caddy.reconcileManagedRoutes(domain);
+  await withCaddyMutation(() => caddy.reconcileManagedRoutes(domain));
 }
 
 function parseRestoredAppInventory(value: unknown): RestoredAppInventory[] {
@@ -410,15 +438,11 @@ async function clearRestoredAppRegistration(app: RestoredAppInventory): Promise<
   }
   const clientID = app.ssoClientId || app.ssoSlug || (app.enableSSO ? `youeye-app-${app.appId}` : '');
   if (clientID) {
-    const [binding] = await identityRows<{ installation_id: string }>(`SELECT installation_id::text
-      FROM admission_clients WHERE client_id = ${identitySql(clientID)}`);
-    if (binding?.installation_id !== app.installationId) throw new Error('Restored client has foreign ownership');
+    if (await clientInstallation(clientID) !== app.installationId) throw new Error('Restored client has foreign ownership');
   }
   const hostname = app.subdomain && app.domain ? `${app.subdomain}.${app.domain}` : '';
   if (hostname) {
-    const [binding] = await identityRows<{ installation_id: string }>(`SELECT installation_id::text
-      FROM admission_routes WHERE host = ${identitySql(hostname.toLowerCase())} AND path_prefix = '/'`);
-    if (binding?.installation_id !== app.installationId) throw new Error('Restored route has foreign ownership');
+    if (await routeInstallation(hostname) !== app.installationId) throw new Error('Restored route has foreign ownership');
   }
   await removeInstalledApp(app.appId);
   if (await getInstalledApp(app.appId)) throw new Error('Restored installed-app registration remains');
@@ -435,11 +459,13 @@ async function clearRestoredAppRegistration(app: RestoredAppInventory): Promise<
   // Exact hostname only: another app's routes (e.g. `foo-bar` for `foo`) are never matched.
   // The app's other web addresses (`routes:`) by their exact hosts too.
   const hostnames = new Set([...(hostname ? [hostname] : []), ...(app.routeHosts ?? [])]);
-  for (const route of await getRoutes()) {
-    if (route.hostname && hostnames.has(route.hostname)) {
-      await removeRoute(route.id);
+  await withCaddyMutation(async () => {
+    for (const route of await getRoutes()) {
+      if (route.hostname && hostnames.has(route.hostname)) {
+        await removeRoute(route.id);
+      }
     }
-  }
+  });
   const remainingRoutes = await getRoutes();
   if (remainingRoutes.some(route => route.hostname && hostnames.has(route.hostname))) {
     throw new Error(`Routing registration remains for ${app.appId}`);
@@ -772,7 +798,7 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
   appArchives = appArchives.filter(item => selected.has(item.appId));
 
   // Calculate total steps
-  const totalSteps = (coreArchive ? 9 : 1) + appArchives.length;
+  const totalSteps = (coreArchive ? (config.setupMode ? 9 : 10) : 1) + appArchives.length;
   let step = 0;
 
   const emit = (stage: string, message: string, status: BackupEvent['status'] = 'progress') => {
@@ -851,12 +877,12 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
       || [...databasesInArchive].some(database => !(coreMeta.databases as unknown[]).includes(database))) {
       throw new Error('Core backup database inventory does not match its authenticated contents.');
     }
-    const missingDatabases = PLATFORM_DATABASES.filter(database => !databasesInArchive.has(database));
+    const missingDatabases = REQUIRED_PLATFORM_DATABASES.filter(database => !databasesInArchive.has(database));
     if (missingDatabases.length > 0) throw new Error(`Core backup is missing required database dumps: ${missingDatabases.join(', ')}`);
-    // The Market's sources and Added apps (backups made before they were carried have no `marketFiles`: the target's
-    // Market files are then left as they are).
+    // The Market's sources, Added apps and apps from a file (backups made before they were carried have no
+    // `marketFiles` or no `fileApps`: the target's files are then left as they are).
     const marketState = coreMeta.marketFiles === undefined ? null
-      : await (await import('./market-state')).readMarketStateFromBackup(coreStagingDir, coreMeta.marketFiles);
+      : await (await import('./market-state')).readMarketStateFromBackup(coreStagingDir, coreMeta.marketFiles, coreMeta.fileApps);
 
     // Once removal is durably complete, the historical database may already
     // have replaced the target inventory. Do not reinterpret that inventory as
@@ -933,9 +959,15 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
 
     await runStep('restore-volumes', 'never', async () => {
       emit('restore-volumes', 'Restoring persistent server configuration...');
-      const machineConfig = config.setupMode ? await captureSetupMachineConfig() : [];
+      const machineConfig = [
+        ...(config.setupMode ? await captureSetupMachineConfig() : []),
+        ...await captureIdentityFiles(),
+      ];
       if (config.setupMode) await prepareSetupRestoreVolumeMap(coreStagingDir, archivedRetainedApps);
       else await keepTargetAppNetworks(coreStagingDir);
+      // YouEye AI's configuration folder stays this box's (a backup before 0.8.0 has none, another box's holds its
+      // secrets); it is written again from the restored settings once the routes are back (configure-pointer).
+      await keepBoxPointerFolder(coreStagingDir);
       // The services to start again afterwards: those running now, and those a failed restore left stopped
       // when this restore is its rollback.
       const leftStopped = (config.stoppedServices ?? []).filter(name => coreServices.includes(name));
@@ -946,13 +978,12 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
       let machineConfigRestoreError: unknown;
       try {
         await spineClient.applyBackupVolumes(coreStagingDir);
+        for (const file of EARLIER_RELEASE_FILES) await rm(file, { force: true });
       } finally {
-        if (config.setupMode) {
-          try {
-            await restoreSetupMachineConfig(machineConfig);
-          } catch (error) {
-            machineConfigRestoreError = error;
-          }
+        try {
+          await restoreSetupMachineConfig(machineConfig);
+        } catch (error) {
+          machineConfigRestoreError = error;
         }
         if (machineConfigRestoreError) {
           throw new Error(`Target runtime credentials could not be preserved: ${machineConfigRestoreError}`);
@@ -988,7 +1019,8 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
 
         try {
           const dump = await readFile(path.join(dbDir, dbFile));
-          await replacePlatformDatabase(dbName, dump);
+          if (dbName === IDENTITY_DATABASE_NAME) await replaceIdentityDatabase(dump);
+          else await replacePlatformDatabase(dbName, dump);
           restoredDatabases.add(dbName);
         } catch (err) {
           onEvent({
@@ -1001,16 +1033,19 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
           throw new Error(`Failed to restore ${dbName}: ${err}`);
         }
       }
-      const databasesNotRestored = PLATFORM_DATABASES.filter(database => !restoredDatabases.has(database));
+      const databasesNotRestored = REQUIRED_PLATFORM_DATABASES.filter(database => !restoredDatabases.has(database));
       if (databasesNotRestored.length > 0) throw new Error(`Core backup is missing required database dumps: ${databasesNotRestored.join(', ')}`);
-      const { identityCommand, refreshIdentitySchemaAfterRestore } = await import('@/lib/identity/store');
+      // A backup from before YouEye ID had its own database: its tables came back in `youeye`, and the schema step
+      // below copies them into a new one (the box's own would otherwise stay, with the people of before the restore).
+      if (!restoredDatabases.has(IDENTITY_DATABASE_NAME)) await dropIdentityDatabase();
+      const { refreshIdentitySchemaAfterRestore } = await import('@/lib/identity/store');
       // The restored snapshot can predate additive ownership/queue migrations.
       // Do not trust this surviving process's pre-restore schema-ready cache.
       await refreshIdentitySchemaAfterRestore(path.basename(stagingDir));
       // The kept apps' YouEye ID clients are the box's, not the backup's (readKeptAppClients).
       await writeKeptAppClients(progress.keptAppClients ?? [], retainedApps);
       // No restored projection is active until a fresh authenticated push.
-      await identityCommand(`UPDATE admission_outbox SET acknowledged_revision = 0`);
+      await resetProjectionAcknowledgements();
       await suspendRestoredAppCredentials();
     });
     // Importing retained roots is not an idempotent database replacement.
@@ -1023,6 +1058,9 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
       const alreadyRunning = new Set(await runningContainers(quiesced));
       for (const container of quiesced) {
         if (alreadyRunning.has(container)) continue;
+        // YouEye AI starts once its folder is written from the restored settings (configure-pointer, or the setup
+        // runtime's reconcile): this box's env file does not match the restored database's secrets.
+        if (container === POINTER_CONTAINER) continue;
         try { await startContainerAfterRestore(container); }
         catch { restartFailures.push(container); }
       }
@@ -1043,9 +1081,12 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
       try {
         if (config.setupMode) {
           await reconcileSetupRuntime(spineConfig);
-          if (restoredIdentity) await caddy.ensureIdentityRoute(new URL(restoredIdentity.issuer).hostname, restoredIdentity.containerName, restoredIdentity.port);
+          if (restoredIdentity) {
+            const host = new URL(restoredIdentity.issuer).hostname;
+            await withCaddyMutation(() => caddy.ensureIdentityRoute(host, restoredIdentity.containerName, restoredIdentity.port));
+          }
         }
-        else await setCaddyConfig(caddyConfig);
+        else await withCaddyMutation(() => setCaddyConfig(caddyConfig));
       } catch (err) {
         throw new Error(`Could not restore the server routing configuration: ${err}`);
       }
@@ -1075,6 +1116,21 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
         await waitForRestoredPiholeAPI();
       } catch (err) {
         throw new Error(`Could not restore the network shield configuration: ${err}`);
+      }
+    });
+
+    // A setup restore configured YouEye AI with the rest of the runtime (reconcileSetupRuntime). In place: write its
+    // folder from the restored settings (its database, secrets and YouEye ID came back) and start it. A failure
+    // leaves the restore standing and says so; YouEye AI is started as it is, and Settings → AI can configure it again.
+    await runStep('configure-pointer', 'replace', async () => {
+      if (config.setupMode) return;
+      emit('configure-pointer', 'Configuring YouEye AI for the restored settings...');
+      try {
+        await configurePointerForPlatform();
+      } catch (error) {
+        logOperationFailure('Configuring YouEye AI after the restore', error);
+        emit('configure-pointer', `YouEye AI could not be configured: ${error instanceof Error ? error.message : String(error)}`);
+        if (quiesced.includes(POINTER_CONTAINER)) await startContainerAfterRestore(POINTER_CONTAINER).catch(() => {});
       }
     });
 

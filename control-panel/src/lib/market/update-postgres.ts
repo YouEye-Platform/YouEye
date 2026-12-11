@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { UpdateInventoryObservations } from './update-inventory';
 
-const FORBIDDEN = new Set(['postgres', 'template0', 'template1', 'youeye', 'youeye_ui', 'pointer']);
+const FORBIDDEN = new Set(['postgres', 'template0', 'template1', 'youeye', 'youeye_ui', 'youeye_id', 'pointer', 'youeye_id_owner', 'youeye_id_app']);
 const identifier = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
 const quote = (s: string) => `"${s.replaceAll('"', '""')}"`;
 const literal = (s: string) => `'${s.replaceAll("'", "''")}'`;

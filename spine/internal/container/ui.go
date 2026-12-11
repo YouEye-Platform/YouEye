@@ -71,6 +71,14 @@ func repairUIEgressBlockACL(aclName, cpIP string) error {
 	if out, err := exec.Command("incus", uiEgressBlockRuleArgs(aclName, cpIP)...).CombinedOutput(); err != nil {
 		return fmt.Errorf("add egress reject rule to %s: %w: %s", aclName, err, strings.TrimSpace(string(out)))
 	}
+	// YouEye ID in its own container: the dashboard reaches it only through its identity proxy (as the Control
+	// Panel's security posture writes it, control-panel src/lib/infrastructure/security-posture.ts).
+	if identityIP, err := incus.GetSystemContainerIP("youeye-id"); err == nil {
+		if out, err := exec.Command("incus", "network", "acl", "rule", "add", aclName, "egress", "action=reject", "protocol=tcp",
+			"destination="+identityIP+"/32", "destination_port=3001", "--description", "Block UI from reaching YouEye ID directly").CombinedOutput(); err != nil {
+			return fmt.Errorf("add egress reject rule to %s: %w: %s", aclName, err, strings.TrimSpace(string(out)))
+		}
+	}
 
 	// Apply ACL to UI container's eth0 (idempotent — set overwrites).
 	// CRITICAL: set default actions to "allow" so only the explicit reject rule

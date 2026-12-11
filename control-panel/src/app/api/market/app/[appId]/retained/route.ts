@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { requireAdmin } from '@/lib/auth/rbac';
 import { retainedDataAnswer } from '@/lib/admission/retained-answer';
+import { identityUnavailableResponse } from '@/lib/identity/unavailable';
 
 export async function GET(_request: Request, context: { params: Promise<{ appId: string }> }) {
   const auth = await requireAdmin();
@@ -10,7 +11,8 @@ export async function GET(_request: Request, context: { params: Promise<{ appId:
   try {
     // Who may adopt is decided as the install decides it: a CLI session acts as the appliance owner.
     return NextResponse.json(await retainedDataAnswer(appId, auth.session));
-  } catch {
-    return NextResponse.json({ error: 'Retained data needs ownership recovery' }, { status: 409 });
+  } catch (error) {
+    return identityUnavailableResponse(error)
+      ?? NextResponse.json({ error: 'Retained data needs ownership recovery' }, { status: 409 });
   }
 }

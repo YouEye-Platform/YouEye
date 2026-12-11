@@ -57,7 +57,7 @@ function fixture() {
     if (name === './update-workspace') return { updateDigest: (s: string | Buffer) => createHash('sha256').update(s).digest('hex') };
     if (name === '../apps/service-credential-store') return { appServiceCredentials: { projection: async () => structuredClone(state.credential) } };
     if (name === '../admission/store') return { getAdmissionSnapshot: async () => structuredClone(state.admission) };
-    if (name === '../identity/store') return { identityRows: async () => [], identitySql: (s: string) => s };
+    if (name === '../admission/lookups') return { appWideResources: async () => [] };
     if (name === './update-inventory') return { AppUpdatePreflightError: class extends Error { constructor(readonly code: string, message: string) { super(message); } } };
     return {};
   }, exports);

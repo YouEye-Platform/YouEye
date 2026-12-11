@@ -79,7 +79,7 @@ test('a Pointer state from 0.6.11 (floor with a build name only) is read, and th
   } finally { await rm(root,{recursive:true,force:true}); }
 });
 
-test('a stopped Pointer takes the ordinary update on a same-build promotion; the updater starts it first', async () => {
+test('a stopped Pointer takes the ordinary update on a same-build promotion; the ordinary update ends with it running', async () => {
   const root = await mkdtemp(join(tmpdir(),'youeye-pointer-stopped-'));
   try {
     const repository = 'https://github.com/YouEye-Platform/Pointer';
@@ -103,6 +103,7 @@ test('a stopped Pointer takes the ordinary update on a same-build promotion; the
     assert.equal(store.list().length,0);
     assert.equal(pointerRelease(await io.read())?.release.version,'1.2.3-dev.1');
     const updater = (await import('node:fs')).readFileSync(join(process.cwd(),'src/lib/apps/lxd-updater.ts'),'utf8');
-    assert.match(updater,/containerState\(containerName\) !== 'Running'[\s\S]{0,300}startContainer\(containerName\)[\s\S]{0,200}updateIdenticalPointerRelease/);
+    // The ordinary update replaces the container from its image and ends with it running.
+    assert.match(updater,/updateIdenticalPointerRelease[\s\S]*replacePointerRuntime\(/);
   } finally { await rm(root,{recursive:true,force:true}); }
 });

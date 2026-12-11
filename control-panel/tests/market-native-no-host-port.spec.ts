@@ -14,7 +14,7 @@ const read = (file: string) => readFileSync(path.join(root, file), 'utf8');
 type Devices = Record<string, Record<string, string>>;
 type Instance = { status?: string; config?: Record<string, string>; devices: Devices };
 type Body = { config?: Record<string, string>; devices?: Devices } | undefined;
-type Deployer = { deployLXDContainer: (spec: object, nic?: Devices) => Promise<unknown> };
+type Deployer = { deployLXDContainerInternal: (spec: object, nic: Devices, artifact: object, tags: object) => Promise<unknown> };
 
 function load(file: string, mocks: Record<string, unknown>, extra = ''): Record<string, unknown> {
   const exports = {};
@@ -40,18 +40,12 @@ test('deploying a container with a port adds no proxy device, at creation or aft
     };
     const api = load('src/lib/infrastructure/lxd-deployer.ts', {
       '../incus/server': { incusRequest: request, execShell: async () => ({ stdout: 'ready', exitCode: 0 }) },
-      '../incus/static-ips': { getSystemStaticIP: async () => null, applyStaticIP: async () => {} },
       './oci-deployer': { containerExists: async () => false }, '../apps/autostart-order': autostartOrder,
-      '../releases/core-release': {
-        selectedCoreRole: () => ({ release: { tag: 'youeye-v0.1.0-dev.1' }, member: { build_version: '0.1.0-dev.1', artifact: { name: 'ui-standalone.tar', sha256: 'a'.repeat(64), size_bytes: 1 } } }),
-        canonicalReleaseRepository: (repository: string) => repository,
-        releaseAssetURL: (repository: string, tag: string, blob: { name: string }) => `${repository}/releases/download/${tag}/${blob.name}`,
-      },
-      '../spine/client': { spineClient: { getReleaseChannel: async () => ({ repository: 'https://example.test/owner/YouEye', channel: 'dev' }) } },
       'fixture-install': { install: async () => 'a'.repeat(64) },
-    }, '\ninstallNodeAndApp = require("fixture-install").install;');
-    await (api as Deployer).deployLXDContainer({ name: 'notes', containerName: 'app-notes', port },
-      { eth0: { type: 'nic', network: 'app-notes-net', name: 'eth0' } });
+    }, '\ninstallNodeAndApp = require("fixture-install").install;\nexports.deployLXDContainerInternal = deployLXDContainerInternal;');
+    await (api as Deployer).deployLXDContainerInternal({ name: 'notes', containerName: 'app-notes', port },
+      { eth0: { type: 'nic', network: 'app-notes-net', name: 'eth0' } },
+      { containerName: 'app-notes', tag: 'v1', version: '1.0.0', artifactSHA256: 'a'.repeat(64) }, {});
     const proxies = Object.entries(instance.devices).filter(([, device]) => device.type === 'proxy');
     assert.deepEqual(proxies, [], `port ${port}`);
     assert.ok(writes.every((write) => !write.body?.devices || write.method === 'POST'), `port ${port}: devices changed after creation`);

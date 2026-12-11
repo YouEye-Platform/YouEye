@@ -42,7 +42,7 @@ chmod +x "$tmp/bin/curl"
 run() {
     rm -f "$tmp"/*.count
     PATH="$tmp/bin:$PATH" FAKE_DIR="$tmp" YOUEYE_INCUS_SOCKET="$tmp/unix.socket" YOUEYE_INCUS_WAIT_INTERVAL=0.01 \
-        "$script" "$@" 2> "$tmp/stderr"
+        "$script" "$@" > "$tmp/stdout" 2> "$tmp/stderr"
 }
 
 # answering: returns once the API answers, without waiting for readiness.
@@ -51,6 +51,8 @@ rm -f "$tmp/ready.after"
 run answering 60 || fail "answering: an answering daemon was not accepted"
 [ "$(cat "$tmp/answering.count")" = 3 ] || fail "answering: probed $(cat "$tmp/answering.count") times, want 3"
 [ ! -e "$tmp/ready.count" ] || fail "answering: waited for readiness"
+grep -q '^youeye-incus-wait: the Incus daemon answered after [0-9][0-9]* s$' "$tmp/stdout" \
+    || fail "answering: no line saying how long the wait took: $(cat "$tmp/stdout")"
 
 # answering: a daemon that never answers fails after the bound, and only after it (a second at least, about 100
 # probes 0.01 s apart).

@@ -15,6 +15,8 @@ import { getUserById, isPersonRemoved, removalDate } from '@/lib/identity/store'
 import { admissionAdministrator } from '@/lib/admission/management';
 import { finishRemoval, removePerson } from '@/lib/identity/removal';
 import { personRefusal } from '@/lib/identity/refusals';
+import { identityUnavailableResponse } from '@/lib/identity/unavailable';
+import { sessionUnvouchedResponse } from '@/lib/auth/rbac';
 
 export async function PATCH(
   request: NextRequest,
@@ -22,6 +24,8 @@ export async function PATCH(
 ) {
   try {
     const session = await getSession();
+    const unvouched = session ? null : await sessionUnvouchedResponse();
+    if (unvouched) return unvouched;
     if (!session?.isAdmin) {
       return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
     }
@@ -32,6 +36,7 @@ export async function PATCH(
     }
 
     const { id } = await params;
+    if (!UUID.test(id)) return NextResponse.json({ error: 'Person not found', code: 'not_found' }, { status: 404 });
     const body = await request.json();
     const { isActive, isAdmin, firstName, lastName, email } = body as {
       isActive?: boolean;
@@ -58,6 +63,8 @@ export async function PATCH(
     const updated = await updateUser(id, patch as Parameters<typeof updateUser>[1]);
     return NextResponse.json({ user: updated, success: true });
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     const refused = personRefusal(error);
     if (refused) return NextResponse.json(refused.body, { status: refused.status });
     console.error('Error updating user:', error);
@@ -76,6 +83,8 @@ export async function DELETE(
 ) {
   try {
     const session = await getSession();
+    const unvouched = session ? null : await sessionUnvouchedResponse();
+    if (unvouched) return unvouched;
     if (!session?.isAdmin) {
       return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
     }
@@ -119,6 +128,8 @@ export async function DELETE(
       retainedDataApps: [...new Set([...removal.retainedDataApps, ...final.retainedDataApps])].sort(),
     });
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     const refused = personRefusal(error);
     if (refused) return NextResponse.json(refused.body, { status: refused.status });
     console.error('Error removing a person:', error);

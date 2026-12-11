@@ -12,6 +12,8 @@
  * Negative values require CAP_SYS_ADMIN which unprivileged containers lack.
  * Strategy: infrastructure at 0 (default, least likely killed),
  *           app containers at 500 (killed first under pressure).
+ * Critical containers are left at the kernel's default 0 without running anything inside them: the core parts'
+ * images (youeye-control, youeye-id, youeye-ui, youeye-pointer) have no shell.
  */
 
 import { incusRequest } from '../incus/server';
@@ -36,6 +38,9 @@ export async function applyResourcePolicy(
       'limits.cpu.priority': p.cpuPriority,
     },
   });
+
+  // 0 is every process's default: nothing to write (and the core parts' images have no shell to write it with).
+  if (p.oomScore === '0') return;
 
   // Set OOM score by writing directly to /proc/1/oom_score_adj inside the container.
   // This bypasses the broken raw.lxc approach (lxc.init.oom_score_adj is not a valid

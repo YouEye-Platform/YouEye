@@ -37,6 +37,7 @@ function fixture() {
     'next/server': next,
     '@/lib/market/update-admission': { ...admission, AppLifecycleBusyError },
     '@/lib/incus/app-network-ipam': { AppNetworkLockBusyError: class extends Error {} },
+    '@/lib/identity/unavailable': { identityUnavailableResponse: () => null },
   });
   const route = load('src/app/api/identity/route/route.ts', {
     'next/server': next,

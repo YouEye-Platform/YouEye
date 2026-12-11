@@ -237,3 +237,31 @@ func TestStatusListVersions(t *testing.T) {
 		t.Error("services numbered like YouEye: spine and pointer yes, postgres no")
 	}
 }
+
+// `youeye version` names Spine, the Control Panel, Incus and the UI once: the apps list leaves out what the lines
+// above it already named, and keeps every other app.
+func TestAppVersionLinesSkipThePartsAlreadyShown(t *testing.T) {
+	apps := []interface{}{
+		map[string]interface{}{"id": "incus", "displayName": "Incus", "version": "7.0.2"},
+		map[string]interface{}{"id": "spine", "displayName": "Spine", "version": "0.8.0-dev.9088", "releaseNumbering": true},
+		map[string]interface{}{"id": "control-panel", "displayName": "Control Panel", "version": "0.8.0-dev.9088", "releaseNumbering": true},
+		map[string]interface{}{"id": "postgres", "displayName": "PostgreSQL", "version": "17.6"},
+		map[string]interface{}{"id": "ui", "displayName": "YouEye UI", "version": "0.8.0-dev.9088", "releaseNumbering": true},
+		map[string]interface{}{"id": "chores", "displayName": "Chores", "version": "0.2.0", "integration": "native"},
+		map[string]interface{}{"id": "notes", "displayName": "Notes"},
+		"not an app",
+	}
+	shown := map[string]bool{"spine": true, "control-panel": true, "incus": true, "ui": true}
+	got := appVersionLines(apps, shown, false)
+	want := []versionLine{{"PostgreSQL", "17.6"}, {"Chores", "0.2"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("appVersionLines = %#v, want %#v", got, want)
+	}
+	// Without an installed release the lines above name no UI, so the list keeps it; --verbose keeps full names.
+	delete(shown, "ui")
+	got = appVersionLines(apps, shown, true)
+	want = []versionLine{{"PostgreSQL", "17.6"}, {"YouEye UI", "0.8.0-dev.9088"}, {"Chores", "0.2.0"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("appVersionLines verbose = %#v, want %#v", got, want)
+	}
+}

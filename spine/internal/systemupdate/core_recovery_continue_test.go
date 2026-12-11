@@ -176,3 +176,72 @@ func TestExplicitRecoverContinuesHealthWithoutRelaunchOrObservationEffects(t *te
 		t.Fatal("original child evidence changed", err)
 	}
 }
+
+// A paired restore whose child ended with an error (a refusal before any restore, or a passing fault) is continued by
+// the next explicit Recover once that child has settled, instead of holding the box in needs-recovery for good. Its
+// own restores keep their durable intents, so only what never began runs. A later recovery step that has begun makes
+// the continuation refuse.
+func TestExplicitRecoverContinuesARefusedPairedRestore(t *testing.T) {
+	f := newCoreRunnerFixture(t, "recovery-paired-restore")
+	f.runner.CgroupRoot = t.TempDir()
+	ctx := context.Background()
+	if _, err := f.runner.Start(ctx, f.journal, f.step); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.runner.RunAction(ctx, f.journal.RequestID, f.step.Name, f.journal.ManifestSHA256,
+		func(context.Context, CoreJournal, CoreStep) error { return nil },
+		func(context.Context, CoreJournal, CoreStep) (CoreActionObservation, error) {
+			return CoreActionObservation{}, fmt.Errorf("current database authority differs; preserve it for recovery")
+		})
+	if err == nil || got.State != "unknown" || got.Code != "native_action_failed" {
+		t.Fatal(got, err)
+	}
+	f.properties["ActiveState"], f.properties["MainPID"] = "failed", "0"
+
+	later := f.journal
+	later.RecoverySteps = append([]CoreStep(nil), f.journal.RecoverySteps...)
+	later.RecoverySteps[len(later.RecoverySteps)-1].State = "started"
+	if unlock, err := f.runner.lockSettledRecoveryHealth(ctx, later, f.step); err == nil {
+		unlock()
+		t.Fatal("continued a paired restore after a later recovery step began")
+	}
+
+	continued := 0
+	e := NativeCoreExecutor{Root: f.runner.Root,
+		AuthorizeRecoveryAction: func(context.Context, CoreJournal) error { return nil },
+		ExecuteAction:           f.runner.Start, ReconcileAction: f.runner.Observe,
+		ContinueRecoveryHealthAction: func(ctx context.Context, j CoreJournal, s CoreStep) (CoreActionObservation, error) {
+			if s.Name != "recovery-paired-restore" {
+				return CoreActionObservation{State: "running", Evidence: "fixture later step"}, nil
+			}
+			unlock, err := f.runner.lockSettledRecoveryHealth(ctx, j, s)
+			if err != nil {
+				return CoreActionObservation{}, err
+			}
+			defer unlock()
+			continued++
+			return CoreActionObservation{State: "succeeded", Evidence: "fixture paired databases and files restored"}, nil
+		},
+	}
+	identity, err := nativeProcessIdentity(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := nativeCoreAction{Schema: "youeye.core-action.v1", RequestID: f.step.RequestID, ManifestSHA256: f.journal.ManifestSHA256, Name: f.step.Name, PID: os.Getpid(), ProcessIdentity: identity, Result: CoreActionObservation{State: "unknown"}}
+	if err := e.save(f.step, a); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := e.Observe(ctx, f.journal, f.step); err != nil || got.State != "unknown" || continued != 0 {
+		t.Fatal("observation continued the restore", got, err, continued)
+	}
+	m := CoreManager{Root: e.Root, Executor: e}
+	j, _ := m.Recover(ctx, f.journal.RequestID)
+	if continued != 1 {
+		t.Fatal("the paired restore was not continued", continued)
+	}
+	for _, s := range j.RecoverySteps {
+		if s.Name == "recovery-paired-restore" && s.State != "succeeded" {
+			t.Fatal("the continued paired restore did not settle", s)
+		}
+	}
+}

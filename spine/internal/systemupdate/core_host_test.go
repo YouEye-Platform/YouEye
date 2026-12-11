@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -180,7 +181,53 @@ func TestCoreHostStagesAliasedPayloadsAndRetainsSelection(t *testing.T) {
 	if err := runtime.settlePreviousSlotSpine(context.Background(), reader2); err != nil || len(settled) != 0 {
 		t.Fatal("a slot was settled while the box still ran the slot it staged from", settled, err)
 	}
+	// Back on the slot it was staged from (its trial boot lost after host health), the update's parts do not run.
+	if err := runtime.requireTrialHost(jCore); err == nil {
+		t.Fatal("a part of the image update ran on the previous slot")
+	}
+	// The refusal is a terminal failure the journal takes to recovery, not an uncertain outcome to wait on.
+	if refused, ok := runtime.offTrialHost(jCore, "not-started"); !ok || refused.State != "failed" || validateNativeResult(refused) != nil {
+		t.Fatal("the refusal on the previous slot is not a valid failed outcome", refused, ok)
+	}
+	if noRestart := jCore; true {
+		noRestart.RestartRequired = false
+		if err := runtime.requireTrialHost(noRestart); err != nil {
+			t.Fatal("an update without a new host was held to one", err)
+		}
+	}
 	if err := os.WriteFile(f.manager.config.KernelCmdlinePath, []byte("root=PARTLABEL=YE-SYSTEM-B ro"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.requireTrialHost(jCore); err != nil {
+		t.Fatal("the update's parts were refused on its own trial boot", err)
+	}
+	if _, ok := runtime.offTrialHost(jCore, "started"); ok {
+		t.Fatal("an observed part was refused on its own trial boot")
+	}
+	// The trial boot arms the candidate again while the update applies (systemd-boot counted this boot) ...
+	entries := filepath.Join(f.manager.config.ESPMountpoint, "loader", "entries")
+	if err := os.MkdirAll(entries, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(entries, "youeye-system-b+2-1.conf"), []byte("title YouEye System B\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	armed := []string{"bootctl", "set-oneshot", "youeye-system-b.conf"}
+	f.runs = nil
+	if _, err := f.manager.Reconcile(context.Background(), ReconcileOptions{}); err != nil || !reflect.DeepEqual(f.runs, [][]string{{"bootctl", "set-default", ""}, armed}) {
+		t.Fatal("the trial boot did not arm the candidate again", f.runs, err)
+	}
+	// ... but never once it recovers: recovery-host selects the previous slot under the same lock.
+	recovering := jCore
+	recovering.Phase = "recovering"
+	if err := cm.saveCore(&recovering); err != nil {
+		t.Fatal(err)
+	}
+	f.runs = nil
+	if _, err := f.manager.Reconcile(context.Background(), ReconcileOptions{}); err != nil || !reflect.DeepEqual(f.runs, [][]string{{"bootctl", "set-default", ""}}) {
+		t.Fatal("a recovering update armed the candidate", f.runs, err)
+	}
+	if err := cm.saveCore(&jCore); err != nil {
 		t.Fatal(err)
 	}
 	reader1 := jCore

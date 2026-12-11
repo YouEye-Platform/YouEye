@@ -491,6 +491,46 @@ func TestStageWritesOnlyInactiveThenActivationArmsCountedTrial(t *testing.T) {
 	}
 }
 
+// systemd-boot boots the first entry when no default is set (by sort-key and version, newest first), and the
+// installer's slot A entry ("1-a") sorts above every 0.x candidate: once the activation's one-shot was used, an
+// interrupted trial boot fell back at once. A trial boot arms the one-shot again while systemd-boot's counter for the
+// candidate (renamed at each boot of it) has tries left, and never writes a file on the ESP.
+func TestRearmCountedCandidateFollowsTheBootCounter(t *testing.T) {
+	f := newManagerFixture(t)
+	entries := filepath.Join(f.manager.config.ESPMountpoint, "loader", "entries")
+	if err := os.MkdirAll(entries, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	armed := [][]string{{"bootctl", "set-oneshot", "youeye-system-b.conf"}}
+	for _, c := range []struct {
+		file string
+		want [][]string
+		fail bool
+	}{
+		{"", nil, false}, // no candidate entry
+		{"youeye-system-b+2-1.conf", armed, false}, // the first trial boot was counted
+		{"youeye-system-b+1-2.conf", armed, false},
+		{"youeye-system-b+0-3.conf", nil, false}, // the last try: a lost boot falls back
+		{"youeye-system-b.conf", armed, false},   // blessed: a good boot
+		{"youeye-system-b+x-1.conf", nil, true},
+	} {
+		names, _ := filepath.Glob(filepath.Join(entries, "youeye-system-b*"))
+		for _, name := range names {
+			_ = os.Remove(name)
+		}
+		if c.file != "" {
+			if err := os.WriteFile(filepath.Join(entries, c.file), []byte("title YouEye System B\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.runs = nil
+		err := f.manager.rearmCountedCandidate(context.Background(), "B")
+		if (err != nil) != c.fail || !reflect.DeepEqual(f.runs, c.want) {
+			t.Fatalf("%q: boot calls=%v err=%v", c.file, f.runs, err)
+		}
+	}
+}
+
 func TestInterruptedWriteRetriesAndConverges(t *testing.T) {
 	f := newManagerFixture(t)
 	attempts := 0

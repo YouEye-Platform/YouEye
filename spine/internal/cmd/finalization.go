@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 	"github.com/youeye-platform/YouEye/spine/internal/util"
 )
 
@@ -68,7 +69,7 @@ func runDeploymentFinalization(ops deploymentFinalizationOps, hostIP string) err
 }
 
 func requireContainerRunning(container string) error {
-	out, err := exec.Command("incus", "list", container, "--format", "csv", "-c", "s").CombinedOutput()
+	out, err := exec.Command("incus", "list", "^"+container+"$", "--format", "csv", "-c", "s").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("read %s state: %w: %s", container, err, strings.TrimSpace(string(out)))
 	}
@@ -76,18 +77,6 @@ func requireContainerRunning(container string) error {
 		return fmt.Errorf("required container %s is not running (state %q)", container, strings.TrimSpace(string(out)))
 	}
 	return nil
-}
-
-func waitForContainerService(container, service string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		out, err := exec.Command("incus", "exec", container, "--", "systemctl", "is-active", service).CombinedOutput()
-		if err == nil && strings.TrimSpace(string(out)) == "active" {
-			return nil
-		}
-		time.Sleep(time.Second)
-	}
-	return fmt.Errorf("%s service %s did not become active within %s", container, service, timeout)
 }
 
 func verifyHostToken(path, expected string) error {
@@ -104,24 +93,6 @@ func verifyHostToken(path, expected string) error {
 	}
 	if info.Mode().Perm() != 0600 {
 		return fmt.Errorf("permissions are %04o, want 0600", info.Mode().Perm())
-	}
-	return nil
-}
-
-func verifyContainerToken(container, path, expected string) error {
-	out, err := exec.Command("incus", "exec", container, "--", "cat", path).Output()
-	if err != nil {
-		return fmt.Errorf("read token: %w", err)
-	}
-	if strings.TrimSpace(string(out)) != expected {
-		return fmt.Errorf("token value does not match the host")
-	}
-	mode, err := exec.Command("incus", "exec", container, "--", "stat", "-c", "%a", path).Output()
-	if err != nil {
-		return fmt.Errorf("read token permissions: %w", err)
-	}
-	if strings.TrimSpace(string(mode)) != "600" {
-		return fmt.Errorf("permissions are %q, want 600", strings.TrimSpace(string(mode)))
 	}
 	return nil
 }
@@ -301,9 +272,9 @@ func verifyDeploymentCompletion(hostIP string) error {
 	if err := verifyHostToken(bridgePath, bridgeToken); err != nil {
 		return fmt.Errorf("host bridge token: %w", err)
 	}
-	for _, container := range []string{"youeye-control", "youeye-ui"} {
-		if err := verifyContainerToken(container, "/etc/youeye/ui-bridge-token", bridgeToken); err != nil {
-			return fmt.Errorf("%s bridge token: %w", container, err)
+	for _, name := range []string{corepart.Control, corepart.UI} {
+		if err := verifyHostToken(coreFolderFile(name, "ui-bridge-token"), bridgeToken); err != nil {
+			return fmt.Errorf("%s bridge token: %w", name, err)
 		}
 	}
 
@@ -319,7 +290,7 @@ func verifyDeploymentCompletion(hostIP string) error {
 	if err := verifyHostToken(cliPath, cliToken); err != nil {
 		return fmt.Errorf("host CLI token: %w", err)
 	}
-	if err := verifyContainerToken("youeye-control", "/etc/youeye/cli-token", cliToken); err != nil {
+	if err := verifyHostToken(coreFolderFile(corepart.Control, "cli-token"), cliToken); err != nil {
 		return fmt.Errorf("Control Panel CLI token: %w", err)
 	}
 
@@ -338,23 +309,16 @@ func verifyDeploymentCompletion(hostIP string) error {
 		return err
 	}
 
-	for _, container := range []string{
+	// The core containers are OCI containers: running is their one process running.
+	for _, name := range []string{
 		"youeye-control",
+		"youeye-id",
 		"youeye-postgres",
 		"youeye-caddy",
 		"youeye-pihole",
 		"youeye-ui",
 	} {
-		if err := requireContainerRunning(container); err != nil {
-			return err
-		}
-	}
-	for _, service := range []struct{ container, unit string }{
-		{"youeye-control", "youeye-control"},
-		{"youeye-control", "youeye-id"},
-		{"youeye-ui", "youeye-ui"},
-	} {
-		if err := waitForContainerService(service.container, service.unit, 5*time.Second); err != nil {
+		if err := requireContainerRunning(name); err != nil {
 			return err
 		}
 	}

@@ -779,7 +779,7 @@ func TestCoreWatchdogReleaseOfACommittedRequestEndToEnd(t *testing.T) {
 	}
 	rows := map[string]*row{}
 	yes := "true"
-	for _, name := range []string{"youeye-control", "youeye-ui", "youeye-postgres"} {
+	for _, name := range []string{"youeye-control", "youeye-id", "youeye-ui", "youeye-postgres"} {
 		inventory.Containers = append(inventory.Containers, CoreCheckpointContainer{Name: name, UUID: "fixture-" + name, Running: true, Autostart: &yes})
 		config := map[string]string{"volatile.uuid": "fixture-" + name, "boot.autostart": "false", "user.youeye.core-request": j.RequestID}
 		if name == "youeye-postgres" {

@@ -119,7 +119,7 @@ type systemAutoTarget struct {
 
 type systemAutoCheck struct {
 	At      string `json:"at"`
-	Result  string `json:"result"` // up-to-date, available, error
+	Result  string `json:"result"` // up-to-date, available, reinstall, error
 	Version string `json:"version,omitempty"`
 	Message string `json:"message,omitempty"`
 }
@@ -292,6 +292,12 @@ func (j systemAutoJob) tick(ctx context.Context) {
 	if err != nil {
 		record.LastCheck = &systemAutoCheck{At: stamp, Result: "error", Message: err.Error()}
 		hold(autoHeldCheckFailed, err.Error())
+		return
+	}
+	if candidate.ReinstallRequired {
+		// The channel's release is installed from its installer: nothing to stage, and nothing held (the owner acts).
+		record.LastCheck = &systemAutoCheck{At: stamp, Result: "reinstall", Version: candidate.Release.Version, Message: candidate.Message}
+		record.Held = nil
 		return
 	}
 	if candidate.Behind || candidate.ManifestSHA256 == "" || candidate.ManifestSHA256 == core.InstalledDigest {

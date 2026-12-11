@@ -15,6 +15,8 @@ import { listUsers, updateUser } from "@/lib/identity/provider";
 import { getContainerIP } from "@/lib/incus/container-ip";
 import { readFile } from "fs/promises";
 import { bodyExcerpt } from "@/lib/log";
+import { identityUnavailableResponse } from '@/lib/identity/unavailable';
+import { sessionUnvouchedResponse } from '@/lib/auth/rbac';
 
 const BRIDGE_TOKEN_PATH = "/etc/youeye/ui-bridge-token";
 
@@ -28,6 +30,8 @@ async function findIdentityUser(username: string) {
 
 export async function GET() {
   const session = await getSession();
+  const unvouched = session ? null : await sessionUnvouchedResponse();
+  if (unvouched) return unvouched;
   if (!session) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
@@ -46,6 +50,8 @@ export async function GET() {
       isAdmin: session.isAdmin,
     });
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     console.error("Failed to fetch user profile:", error);
     return NextResponse.json({ error: "Failed to fetch profile" }, { status: 500 });
   }
@@ -53,6 +59,8 @@ export async function GET() {
 
 export async function PATCH(request: NextRequest) {
   const session = await getSession();
+  const unvouched = session ? null : await sessionUnvouchedResponse();
+  if (unvouched) return unvouched;
   if (!session) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
@@ -97,6 +105,8 @@ export async function PATCH(request: NextRequest) {
       isAdmin: session.isAdmin,
     });
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     console.error("Failed to update user profile:", error);
     return NextResponse.json({ error: "Failed to update profile" }, { status: 500 });
   }

@@ -22,7 +22,7 @@ import {getStoredInstallIdentity,validateStoredIdentity} from '../youeye-names/i
 import {NAMES_LIFECYCLE_FILE_PATH,writeNamesLifecycleState} from '../youeye-names/state';
 import {NAMES_FALLBACK_FILE_PATH} from '../youeye-names/fallback';
 import {validateCertificateMaterial} from '../youeye-names/certificate';
-import {identityRows,identitySql as sql} from '../identity/store';
+import {copyPreparations} from '../admission/lookups';
 
 type NativeRequest={request_id:string;source_hardware:string;destination_hardware:string;source_receipt_sha256:string;manifest_sha256:string};
 type Journal={schema:'youeye.copy-platform.v1';fingerprint:string;inventorySHA256:string;domain:string;namesFingerprint:string;bundleSHA256:string;sourceHistoryRetained:boolean;identityPrepared:boolean;sourceAuthorityRemoved:boolean;domainApplied:boolean;appsPrepared:boolean};
@@ -52,8 +52,8 @@ export async function prepareIndependentPlatform(native:NativeRequest,inventoryI
    return {requestId:request.requestId,phase:'identity-prepared',quarantineRequired:true};
   }
   if(!record.identityPrepared)throw Error('Native identity preparation required');
-  const prepared=await identityRows<{fingerprint:string}>(`SELECT fingerprint FROM identity_copy_preparations WHERE request_id=${sql(request.requestId)}`);
-  if(prepared.length!==1||prepared[0].fingerprint!==fingerprint)throw Error('Native identity preparation receipt differs');
+  const prepared=await copyPreparations(request.requestId);
+  if(prepared.length!==1||prepared[0]!==fingerprint)throw Error('Native identity preparation receipt differs');
   if(step==='domain'){
    if(record.domainApplied&&!await readReconfigureJournal()){
     const current=await settingsService.getRaw(),identity=await getStoredInstallIdentity();

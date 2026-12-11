@@ -2,6 +2,7 @@ import { getAdmissionPolicy, getAdmissionPrincipals } from './store';
 import { ensureIdentitySchema, identityRows as rows, identitySql as sql } from '@/lib/identity/store';
 import { readAdmissionBackup, validateResourceRestore, type AdmissionBackup } from '../../../../shared/admission-backup';
 import type { ResourceOwnership } from '../../../../shared/admission';
+import { identityOperation } from '@/lib/identity/internal-api';
 async function getAdmissionShares(): Promise<AdmissionBackup['shares']> {
   return rows<AdmissionBackup['shares'][number]>(`
     SELECT s.id::text, s.share_key AS key, s.owner_id::text AS "ownerId",
@@ -13,7 +14,7 @@ async function getAdmissionShares(): Promise<AdmissionBackup['shares']> {
         )), '[]'::jsonb) AS "consumerIds"
     FROM admission_shares s`);
 }
-export async function exportAppAdmission(appId: string): Promise<AdmissionBackup> {
+async function exportAppAdmissionHere(appId: string): Promise<AdmissionBackup> {
   await ensureIdentitySchema();
   const policy = await getAdmissionPolicy(appId);
   const principals = await getAdmissionPrincipals();
@@ -31,7 +32,7 @@ export async function exportAppAdmission(appId: string): Promise<AdmissionBackup
  * Ordinary app restore/rollback never rewinds newer grants or creates a
  * principal. Full restore restores the coherent identity DB before this check.
  */
-export async function validateAppAdmissionRestore(value: unknown, appId: string): Promise<AdmissionBackup> {
+async function validateAppAdmissionRestoreHere(value: unknown, appId: string): Promise<AdmissionBackup> {
   const backup = readAdmissionBackup(value, appId);
   const current = await getAdmissionPolicy(appId);
   if (!current || current.installationId !== backup.policy.installationId) {
@@ -47,3 +48,7 @@ export async function validateAppAdmissionRestore(value: unknown, appId: string)
   validateResourceRestore(backup, principals, resources.map(r => r.declaration), await getAdmissionShares());
   return backup;
 }
+
+// YouEye ID's internal API (lib/identity/internal-api.ts): each runs in YouEye ID.
+export const exportAppAdmission = identityOperation('admission.exportAppAdmission', exportAppAdmissionHere);
+export const validateAppAdmissionRestore = identityOperation('admission.validateAppAdmissionRestore', validateAppAdmissionRestoreHere);

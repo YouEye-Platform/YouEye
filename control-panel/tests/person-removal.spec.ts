@@ -488,8 +488,9 @@ test('a removed person\'s username is held: creating it again is 409 with the da
   let holder: User | null = held;
   const inserts: string[] = [];
   const store = load('src/lib/identity/store.ts', {
-    '@/lib/postgres/platform': {
-      platformCommand: async (query: string) => {
+    './standalone': { identityStandalone: () => false },
+    './database': {
+      identityDatabaseCommand: async (query: string) => {
         if (/INSERT INTO identity_users/.test(query)) { inserts.push(query); return JSON.stringify([person(ADMIN, 'new')]); }
         if (/WHERE username = /.test(query)) return JSON.stringify(holder ? [holder] : []);
         return '';
@@ -527,8 +528,9 @@ test('after a final removal the username and email stay held: creating either, o
   const updates: string[] = [];
   const literal = (query: string, column: string) => new RegExp(`lower\\(${column}\\) = lower\\('([^']*)'\\)`).exec(query)?.[1];
   const store = load('src/lib/identity/store.ts', {
-    '@/lib/postgres/platform': {
-      platformCommand: async (query: string) => {
+    './standalone': { identityStandalone: () => false },
+    './database': {
+      identityDatabaseCommand: async (query: string) => {
         if (/INSERT INTO identity_held_names/.test(query)) {
           const [, id, username, email] = /VALUES \('([^']+)'::uuid, '([^']*)', '([^']*)'\)/.exec(query)!;
           held.push({ removed_id: id, username, email });
@@ -598,8 +600,9 @@ test('a removed person\'s email is held during the 7 days too: creating a person
   const people = new Map<string, User>([[OTHER, person(OTHER, 'other')], [TESTER, removed]]);
   const writes: string[] = [];
   const store = load('src/lib/identity/store.ts', {
-    '@/lib/postgres/platform': {
-      platformCommand: async (query: string) => {
+    './standalone': { identityStandalone: () => false },
+    './database': {
+      identityDatabaseCommand: async (query: string) => {
         if (/FROM identity_users WHERE removed_at IS NOT NULL AND NOT is_active/.test(query)) {
           const email = /lower\(btrim\(email\)\) = lower\('([^']*)'\)/.exec(query)![1].toLowerCase();
           return JSON.stringify([...people.values()].filter(u => isPersonRemoved(u) && u.email.trim().toLowerCase() === email)
@@ -676,11 +679,15 @@ function peopleRoutes(options: {
   const mocks = {
     'next/server': { NextResponse: { json: (body: unknown, init?: ResponseInit) => Response.json(body, init) } },
     '@/lib/auth': { getSession: async () => ({ isAdmin: true, authMethod: 'cli' }), verifyCSRFToken: async () => true },
-    '@/lib/identity/provider': {},
+    '@/lib/identity/provider': {
+      getUser: async () => ({ groups: [] }),
+      updateUser: async (id: string) => { calls.push(`update ${id}`); return { pk: id }; },
+    },
     '@/lib/identity/store': store,
     '@/lib/admission/management': { admissionAdministrator: async () => options.admin === undefined ? ADMIN : options.admin },
     '@/lib/identity/removal': options.library ?? removal,
     '@/lib/identity/refusals': refusals,
+    '@/lib/identity/unavailable': { identityUnavailableResponse: () => null },
   };
   const route = load('src/app/api/people/[id]/route.ts', mocks);
   const restoreRoute = load('src/app/api/people/[id]/restore/route.ts', mocks);
@@ -693,6 +700,12 @@ function peopleRoutes(options: {
     calls,
     remove: (query = '') => route.DELETE(request('DELETE', query), context) as Promise<Response>,
     restore: () => restoreRoute.POST(request('POST', '/restore'), context) as Promise<Response>,
+    patch: (id: string, body: unknown) => {
+      const url = new URL(`https://cp.example.test/api/people/${encodeURIComponent(id)}`);
+      const req = Object.assign(new Request(url, { method: 'PATCH', headers: { 'X-CSRF-Token': 't', 'Content-Type': 'application/json' },
+        body: JSON.stringify(body) }), { nextUrl: url });
+      return route.PATCH(req, { params: Promise.resolve({ id }) }) as Promise<Response>;
+    },
   };
 }
 
@@ -781,4 +794,15 @@ test('POST /api/people/<id>/restore answers the apps restored and lost, or 409 w
   const noAdmin = peopleRoutes({ admin: null });
   assert.equal((await noAdmin.restore()).status, 403);
   assert.deepEqual(noAdmin.calls, []);
+});
+
+test('PATCH /api/people/<id>: an id that is not a person\'s is 404 before YouEye ID is asked, never 500', async () => {
+  const routes = peopleRoutes();
+  const missing = await routes.patch('not-a-person', { firstName: 'X' });
+  assert.equal(missing.status, 404);
+  assert.equal((await missing.json()).code, 'not_found');
+  assert.deepEqual(routes.calls, []);
+  const edited = await routes.patch(TESTER, { firstName: 'X' });
+  assert.equal(edited.status, 200);
+  assert.deepEqual(routes.calls, [`update ${TESTER}`]);
 });

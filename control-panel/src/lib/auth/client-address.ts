@@ -19,6 +19,8 @@
  *   client address, so one app cannot use up a count that every other app shares;
  * - any other peer (an app whose bridge does not NAT): that peer, whatever headers it sent;
  * - loopback, no peer, no launcher (`YOUEYE_PEER_HEADER` unset: `next dev`; the header would be a client's) or roles that cannot be read from Incus: no client address.
+ * YouEye ID in its own container (youeye-id) is reached the same ways, from the same addresses, and reads the roles
+ * through Spine's door instead of Incus.
  *   Keying an unknown peer on itself would put every browser behind Caddy into one count.
  *
  * No client address (null) means no per-address limit; the per-username limits still hold. Nothing here can lock
@@ -26,6 +28,8 @@
  */
 
 import { incusRequest } from '@/lib/incus/server';
+import { spineClient } from '@/lib/spine/client';
+import { identityStandalone } from '@/lib/identity/standalone';
 
 export { PEER_HEADER, PEER_HEADER_FLAG, normalizeAddress, isLoopbackAddress } from './peer';
 import { PEER_HEADER, PEER_HEADER_FLAG, normalizeAddress, isLoopbackAddress } from './peer';
@@ -90,8 +94,21 @@ let lastUnknownWarning = 0;
 type IncusGet = <T>(path: string) => Promise<{ type?: string; metadata?: T }>;
 const incusGet: IncusGet = (path) => incusRequest('GET', path, undefined, { timeout: 5_000 }) as never;
 
+/** The peer roles as Spine's door to YouEye ID reads them (identity in its own container has no Incus client). */
+export async function loadPeerRolesThroughSpine(
+  read: () => Promise<{ caddy?: unknown; shared?: unknown }> = () => spineClient.identityPeers(),
+): Promise<PeerRoles | null> {
+  const answer = await read().catch(() => null);
+  const addresses = (value: unknown) => new Set((Array.isArray(value) ? value : [])
+    .map((entry) => normalizeAddress(typeof entry === 'string' ? entry : null))
+    .filter((entry): entry is string => Boolean(entry) && !isLoopbackAddress(entry!)));
+  const caddy = addresses(answer?.caddy);
+  return caddy.size > 0 ? { caddy, shared: addresses(answer?.shared) } : null;
+}
+
 /** Read the peer roles from Incus; null when Caddy's addresses cannot be read. */
 export async function loadPeerRoles(get: IncusGet = incusGet): Promise<PeerRoles | null> {
+  if (identityStandalone() && get === incusGet) return loadPeerRolesThroughSpine();
   const [caddy, networks] = await Promise.all([
     get<InstanceState>('/1.0/instances/youeye-caddy/state').catch(() => null),
     get<NetworkInfo[]>('/1.0/networks?recursion=1').catch(() => null),

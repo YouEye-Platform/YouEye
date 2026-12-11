@@ -536,3 +536,22 @@ test('every app of the real catalog builds and reads back', (t) => {
   }
   assert.ok(market.summary.bytes.index < MARKET_LIMITS.index);
 });
+
+test('an image app with platform: native is a native entry of the index (YouEye 0.8.0)', (t) => {
+  const root = fixture(t);
+  put(root, 'apps/notes/youeye-app.yaml', yaml(nativeDocument({
+    source: undefined, image: `ghcr.io/youeye-platform/notes${PIN}`, platform: 'native', requires: { youeye: '>=0.8.0' },
+    image_file: { url: 'https://github.com/YouEye-Platform/Notes/releases/download/v0.8.0/image.tar', sha256: 'e'.repeat(64), size: 52428800 },
+  })));
+  writeProvenance(root);
+  const market = buildMarket(root, OPTIONS);
+  const pointer = readMarketPointer(market.files.get('market.json')!);
+  const index = readMarketIndex(market.files.get(pointer.index.path)!);
+  assert.deepEqual(index.apps.map((app) => [app.id, app.kind]), [['alpha', 'container'], ['beta', 'container'], ['notes', 'native']]);
+  // Without its requirement the generator refuses it: an older box would read fields it does not know.
+  put(root, 'apps/notes/youeye-app.yaml', yaml(nativeDocument({
+    source: undefined, image: `ghcr.io/youeye-platform/notes${PIN}`, platform: 'native', requires: { youeye: '>=0.6.20' },
+  })));
+  writeProvenance(root);
+  refused(root, /platform.*needs YouEye 0\.8\.0/);
+});

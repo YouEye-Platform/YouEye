@@ -9,7 +9,8 @@ import { productFixture, sha } from './fixtures/release-fixtures';
 test('initial Pointer installation authenticates its channel release before effects and accepts only healthy installed identity', async t => {
   const repository = 'https://github.com/YouEye-Platform/Pointer';
   const archive = Buffer.from('standalone.tar');
-  const f = productFixture('pointer','0.6.1-dev.2',repository,{'standalone.tar':archive,'pointer-build-contract.json':Buffer.from('contract')},{sequence:12});
+  const image = Buffer.from('image.tar');
+  const f = productFixture('pointer','0.6.1-dev.2',repository,{'standalone.tar':archive,'pointer-build-contract.json':Buffer.from('contract'),'image.tar':image,'image.json':Buffer.from('{}')},{sequence:12});
   const selected = verifyProductRelease(f.raw,{product:'pointer',repository,tag:f.tag});
   const source = productFixture('notes','0.6.1-dev.2',repository,{'standalone.tar':archive});
   const notPointer = verifyProductRelease(source.raw,{product:'notes',repository,tag:source.tag});
@@ -30,12 +31,13 @@ test('initial Pointer installation authenticates its channel release before effe
         stage:async () => {
           effects.push('stage');
           if (mode === 'stage-failure') throw new Error('Corrupt payload');
-          return {containerName:'youeye-pointer',path:'/owned/verified.tar',tag:f.tag,version:f.release.version,
+          return {containerName:'youeye-pointer',reference:`youeye-pointer@sha256:${'d'.repeat(64)}`,digest:`sha256:${'d'.repeat(64)}`,
+            fingerprint:'e'.repeat(64),tag:f.tag,version:f.release.version,
             sourceRepo:mode === 'wrong-repository' ? 'https://forge.example.test/x/Pointer' : repository,
-            artifactName:'standalone.tar',artifactSHA256:mode === 'wrong-archive' ? 'f'.repeat(64) : sha(archive),artifactBytes:archive.length,
-            verification:{status:'product-release',releaseSHA256:selected.manifestSHA256},productRelease:productReceipt(selected)};
+            imageSHA256:mode === 'wrong-archive' ? 'f'.repeat(64) : sha(image),imageBytes:image.length,
+            releaseSHA256:selected.manifestSHA256,productRelease:productReceipt(selected)};
         },
-        deploy:async artifact => {effects.push('deploy'); assert.equal(artifact.artifactName,'standalone.tar');},
+        deploy:async staged => {effects.push('deploy'); assert.equal(staged.fingerprint,'e'.repeat(64));},
         configure:async () => {effects.push('configure');},
         healthy:async () => {effects.push('health');return mode !== 'failed-health';},
         publish:async () => {effects.push('publish');return '12345678-1234-1234-1234-123456789abc';},
@@ -65,12 +67,13 @@ test('first boot builds Pointer with its service disabled; setup moves built →
   const { builtPointerRelease, pointerRelease } = await import('../src/lib/pointer/release-metadata');
   const repository = 'https://github.com/YouEye-Platform/Pointer';
   const archive = Buffer.from('standalone.tar');
-  const f = productFixture('pointer','0.6.2-dev.1',repository,{'standalone.tar':archive,'pointer-build-contract.json':Buffer.from('contract')},{sequence:13});
+  const image = Buffer.from('image.tar');
+  const f = productFixture('pointer','0.6.2-dev.1',repository,{'standalone.tar':archive,'pointer-build-contract.json':Buffer.from('contract'),'image.tar':image,'image.json':Buffer.from('{}')},{sequence:13});
   const selected = verifyProductRelease(f.raw,{product:'pointer',repository,tag:f.tag});
   const runtime = '12345678-1234-1234-1234-123456789abc';
-  const staged = () => ({containerName:'youeye-pointer',path:'/owned/verified.tar',tag:f.tag,version:f.release.version,sourceRepo:repository,
-    artifactName:'standalone.tar',artifactSHA256:sha(archive),artifactBytes:archive.length,
-    verification:{status:'product-release' as const,releaseSHA256:selected.manifestSHA256},productRelease:productReceipt(selected)});
+  const staged = () => ({containerName:'youeye-pointer' as const,reference:`youeye-pointer@sha256:${'d'.repeat(64)}`,digest:`sha256:${'d'.repeat(64)}`,
+    fingerprint:'e'.repeat(64),tag:f.tag,version:f.release.version,sourceRepo:repository,imageSHA256:sha(image),imageBytes:image.length,
+    releaseSHA256:selected.manifestSHA256,productRelease:productReceipt(selected)});
 
   for (const mode of ['built','deploy-failure','defer-failure']) {
     await t.test(`build: ${mode}`, async () => {
@@ -192,8 +195,9 @@ test('a set-up box keeps its Pointer rather than install a release that needs a 
   const { buildPointerRelease } = await import('../src/lib/pointer/initial-install');
   const repository = 'https://github.com/YouEye-Platform/Pointer';
   const archive = Buffer.from('standalone.tar');
-  const old = productFixture('pointer','0.6.4',repository,{'standalone.tar':archive},{sequence:20,clean:true});
-  const f = productFixture('pointer','0.7.0-alpha.1',repository,{'standalone.tar':archive},{sequence:30,clean:true});
+  const image = Buffer.from('image.tar');
+  const old = productFixture('pointer','0.6.4',repository,{'standalone.tar':archive,'image.tar':image,'image.json':Buffer.from('{}')},{sequence:20,clean:true});
+  const f = productFixture('pointer','0.7.0-alpha.1',repository,{'standalone.tar':archive,'image.tar':image,'image.json':Buffer.from('{}')},{sequence:30,clean:true});
   const raw = Buffer.from(JSON.stringify({...f.release,build_manifest_base64:Buffer.from(JSON.stringify({...f.build,requires_youeye:'0.7.0'})).toString('base64')}));
   const selected = verifyProductRelease(raw,{product:'pointer',repository,tag:f.tag});
   const installedOld = verifyProductRelease(old.raw,{product:'pointer',repository,tag:old.tag});
@@ -204,9 +208,10 @@ test('a set-up box keeps its Pointer rather than install a release that needs a 
     read:async () => state,
     resolve:async () => {effects.push('resolve');return selected;},
     youeye:() => system,
-    stage:async () => {effects.push('stage');return {containerName:'youeye-pointer',path:'/owned/verified.tar',tag:f.tag,version:f.release.version,
-      sourceRepo:repository,artifactName:'standalone.tar',artifactSHA256:sha(archive),artifactBytes:archive.length,
-      verification:{status:'product-release',releaseSHA256:selected.manifestSHA256},productRelease:productReceipt(selected)};},
+    stage:async () => {effects.push('stage');return {containerName:'youeye-pointer',reference:`youeye-pointer@sha256:${'d'.repeat(64)}`,
+      digest:`sha256:${'d'.repeat(64)}`,fingerprint:'e'.repeat(64),tag:f.tag,version:f.release.version,
+      sourceRepo:repository,imageSHA256:sha(image),imageBytes:image.length,
+      releaseSHA256:selected.manifestSHA256,productRelease:productReceipt(selected)};},
     deploy:async () => {effects.push('deploy');},
     configure:async () => {effects.push('configure');},
     healthy:async () => true,

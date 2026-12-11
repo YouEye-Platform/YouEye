@@ -29,7 +29,7 @@ func TestNativeCoreQuiesceRetainsIntentAndReconcilesWithoutRestartingWriters(t *
 		ExpandedDevices map[string]map[string]string `json:"expanded_devices"`
 	}
 	rows := map[string]*instance{}
-	for _, name := range []string{"youeye-control", "youeye-ui", "youeye-caddy", "youeye-pihole", "youeye-postgres", "app-notes"} {
+	for _, name := range []string{"youeye-control", "youeye-id", "youeye-ui", "youeye-caddy", "youeye-pihole", "youeye-postgres", "app-notes"} {
 		status, autostart := "Running", "true"
 		if name == "app-notes" {
 			status, autostart = "Stopped", "false"
@@ -113,10 +113,11 @@ func TestNativeCoreQuiesceRetainsIntentAndReconcilesWithoutRestartingWriters(t *
 	if err := m.saveCore(&j); err != nil {
 		t.Fatal(err)
 	}
-	// An update with no host part leaves Caddy and Pi-hole running: only the Control Panel and the UI stop here
+	// An update with no host part leaves Caddy and Pi-hole running: only the Control Panel, YouEye ID and the UI stop here
 	// (app-notes, with no databaseMode, is fenced but was stopped already).
 	record, err := p.Quiesce(context.Background(), j)
-	if err != nil || record.Phase != "quiesced" || stops != 2 || holds != 2 {
+	// Nothing is written into a core container: the label and boot.autostart are the hold.
+	if err != nil || record.Phase != "quiesced" || stops != 3 || holds != 0 {
 		t.Fatal(record.Phase, stops, holds, err)
 	}
 	for _, c := range record.Inventory.Containers {
@@ -125,7 +126,7 @@ func TestNativeCoreQuiesceRetainsIntentAndReconcilesWithoutRestartingWriters(t *
 		}
 	}
 	again, err := p.Quiesce(context.Background(), j)
-	if err != nil || again.Phase != "quiesced" || stops != 2 || holds != 2 {
+	if err != nil || again.Phase != "quiesced" || stops != 3 || holds != 0 {
 		t.Fatal("quiesce replay restarted/re-stopped writers", stops, holds, err)
 	}
 	before := effects
@@ -192,7 +193,7 @@ var keptApps = []struct {
 
 // keptExpectation: which containers an update with no host part keeps (true) and fences (false).
 func keptExpectation() map[string]bool {
-	want := map[string]bool{"youeye-control": false, "youeye-ui": false, "youeye-postgres": false, "youeye-pointer": false, "youeye-caddy": true, "youeye-pihole": true}
+	want := map[string]bool{"youeye-control": false, "youeye-id": false, "youeye-ui": false, "youeye-postgres": false, "youeye-pointer": false, "youeye-caddy": true, "youeye-pihole": true}
 	for _, app := range keptApps {
 		for _, c := range app.containers {
 			want[c] = app.kept
@@ -221,7 +222,7 @@ func newKeptBox(t *testing.T) *keptBox {
 		}
 		b.rows[name] = row
 	}
-	for _, name := range []string{"youeye-control", "youeye-ui", "youeye-postgres", "youeye-caddy", "youeye-pointer"} {
+	for _, name := range []string{"youeye-control", "youeye-id", "youeye-ui", "youeye-postgres", "youeye-caddy", "youeye-pointer"} {
 		add(name, true, "true")
 	}
 	add("youeye-pihole", true, "false") // Spine starts Pi-hole itself at boot
@@ -433,8 +434,8 @@ func TestCoreQuiesceKeepsAppsCaddyAndPiholeRunningWithoutAHostPart(t *testing.T)
 				t.Fatal(record.Phase, err)
 			}
 			b.assertKept(t, record, kind != "host")
-			if b.holds["youeye-control"] != 1 || b.holds["youeye-ui"] != 1 {
-				t.Fatal("core service holds", b.holds)
+			if len(b.holds) != 0 || b.stops["youeye-control"] != 1 || b.stops["youeye-id"] != 1 || b.stops["youeye-ui"] != 1 {
+				t.Fatal("core parts not stopped, or a hold written into one", b.stops, b.holds)
 			}
 			// The record freezes the decision: the retained file names exactly the kept containers.
 			raw, err := os.ReadFile(p.recordPath(j.RequestID))
@@ -485,7 +486,7 @@ func TestCoreResumedCheckpointAcceptsKeptContainersRunningAfterABoot(t *testing.
 			t.Fatal("resumed quiesce touched a kept container", name)
 		}
 	}
-	record.Phase = "roots-captured"
+	record.Phase = "quiesced"
 	if err = p.saveRecord(record); err != nil {
 		t.Fatal(err)
 	}
@@ -563,5 +564,55 @@ func keptSteps(steps []CoreStep, name string) {
 			steps[i].State, steps[i].Evidence = "started", ""
 			return
 		}
+	}
+}
+
+// YouEye AI's old container, left stopped by an update of it the Control Panel has not settled yet, does not refuse a
+// System update: the checkpoint leaves it where it is, out of its inventory. Running, it is refused by name.
+func TestCoreCheckpointLeavesAStoppedPointerPreviousAlone(t *testing.T) {
+	m, j := keptJournal(t, "service")
+	b := newKeptBox(t)
+	if err := (CoreLifecycleBarrier{Root: filepath.Join(b.data, "state", "app-updates")}).Begin(j); err != nil {
+		t.Fatal(err)
+	}
+	p := b.checkpoint(m, j)
+	previous := func(status string) {
+		b.rows[pointerPrevious] = &keptRow{Name: pointerPrevious, Status: status,
+			Config:          map[string]string{"volatile.uuid": "fixture-old-pointer", "boot.autostart": "false", "user.youeye.held-autostart": "true"},
+			ExpandedDevices: map[string]map[string]string{"root": {"type": "disk", "path": "/", "pool": "default"}}}
+	}
+	// Running, it is a writer nobody accounts for: refused, by name.
+	previous("Running")
+	if _, err := p.Inspect(context.Background(), j); err == nil || !strings.Contains(err.Error(), pointerPrevious) {
+		t.Fatal("a running old YouEye AI container was admitted, or not named", err)
+	}
+	// Another part's leftover is still foreign.
+	delete(b.rows, pointerPrevious)
+	b.rows["youeye-pihole-previous"] = &keptRow{Name: "youeye-pihole-previous", Status: "Stopped", Config: map[string]string{"volatile.uuid": "fixture-x"}}
+	if _, err := p.Inspect(context.Background(), j); err == nil {
+		t.Fatal("a foreign -previous container was admitted")
+	}
+	delete(b.rows, "youeye-pihole-previous")
+
+	previous("Stopped")
+	record, err := p.Quiesce(context.Background(), j)
+	if err != nil || record.Phase != "quiesced" {
+		t.Fatal(record.Phase, err)
+	}
+	for _, c := range record.Inventory.Containers {
+		if c.Name == pointerPrevious {
+			t.Fatal("the old YouEye AI container is in the checkpoint inventory")
+		}
+	}
+	if b.stops[pointerPrevious] != 0 || b.starts[pointerPrevious] != 0 || b.configs[pointerPrevious] != 0 || b.holds[pointerPrevious] != 0 {
+		t.Fatal("the checkpoint touched the old YouEye AI container")
+	}
+	if err := p.verifyContainerIdentities(context.Background(), record.Inventory, true); err != nil {
+		t.Fatal("writer closure refused the stopped old YouEye AI container", err)
+	}
+	// Gone meanwhile (the Control Panel settled it): still the same writers.
+	delete(b.rows, pointerPrevious)
+	if err := p.verifyContainerIdentities(context.Background(), record.Inventory, true); err != nil {
+		t.Fatal(err)
 	}
 }

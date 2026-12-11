@@ -23,14 +23,23 @@ type CoreCheckpointDatabase struct {
 	Owner          string `json:"owner"`
 	SizeBytes      int64  `json:"size_bytes"`
 	SecuritySHA256 string `json:"security_sha256"`
-	RestoreState   string `json:"restore_state,omitempty"`
-	DumpState      string `json:"dump_state,omitempty"`
-	DumpSHA256     string `json:"dump_sha256,omitempty"`
-	DumpBytes      int64  `json:"dump_bytes,omitempty"`
+	// ClusterSHA256 is the part of the authority a database restore never brings back: the cluster's roles, their
+	// passwords and memberships, the databases' grants and the role settings, and in the database what the
+	// restore's clear leaves (extensions, default privileges but YouEye ID owner's, the public schema's grants,
+	// large objects). Written since 0.8.0; a record without it was checkpointed by an earlier Spine.
+	ClusterSHA256 string `json:"cluster_sha256,omitempty"`
+	RestoreState  string `json:"restore_state,omitempty"`
+	DumpState     string `json:"dump_state,omitempty"`
+	DumpSHA256    string `json:"dump_sha256,omitempty"`
+	DumpBytes     int64  `json:"dump_bytes,omitempty"`
 }
 
+// coreIdentityDatabase is YouEye ID's own database (owned by youeye; its objects by youeye_id_owner): a box
+// keeps it from the System update that moves YouEye ID there. Optional, like pointer.
+const coreIdentityDatabase = "youeye_id"
+
 func corePlatformDatabase(name string) bool {
-	return name == "youeye" || name == "youeye_ui" || name == "pointer"
+	return name == "youeye" || name == "youeye_ui" || name == "pointer" || name == coreIdentityDatabase
 }
 
 func (p NativeCoreCheckpoint) postgres(ctx context.Context, database, query string) ([]byte, error) {
@@ -58,8 +67,46 @@ func (p NativeCoreCheckpoint) InspectDatabases(ctx context.Context) ([]CoreCheck
 			return nil, err
 		}
 		databases[i].SecuritySHA256 = digest
+		cluster, err := p.clusterSecurity(ctx, databases[i].Name)
+		if err != nil {
+			return nil, err
+		}
+		databases[i].ClusterSHA256 = cluster
 	}
 	return databases, nil
+}
+
+// coreClusterSecurityQueries are what a rollback must find as the checkpoint left them before it restores anything,
+// since its restore never changes them: the cluster-wide catalogs in databaseSecurity's digest (the same queries),
+// then what coreDatabaseClearSQL does not clear and pg_restore --clean does not drop (the database's extensions,
+// default privileges of roles but YouEye ID's owner, whose the identity prologue resets, the public schema's owner
+// and grants, large objects).
+var coreClusterSecurityQueries = []string{
+	`SELECT row_to_json(r)::text FROM pg_authid r ORDER BY rolname`,
+	`SELECT row_to_json(r)::text FROM pg_auth_members r ORDER BY roleid,member,grantor`,
+	`SELECT json_build_array(datname,datdba,datacl)::text FROM pg_database ORDER BY datname`,
+	`SELECT row_to_json(r)::text FROM pg_db_role_setting r ORDER BY setdatabase,setrole`,
+	`SELECT json_build_array(extname,extowner::regrole::text,extnamespace::regnamespace::text,extversion)::text FROM pg_extension ORDER BY extname`,
+	`SELECT json_build_array(defaclrole::regrole::text,defaclnamespace,defaclobjtype,defaclacl)::text FROM pg_default_acl WHERE defaclrole::regrole::text <> 'youeye_id_owner' ORDER BY defaclrole,defaclnamespace,defaclobjtype`,
+	`SELECT json_build_array(nspowner::regrole::text,nspacl)::text FROM pg_namespace WHERE nspname = 'public'`,
+	`SELECT json_build_array(oid,lomowner::regrole::text,lomacl)::text FROM pg_largeobject_metadata ORDER BY oid`,
+}
+
+// clusterSecurity digests the cluster-wide authority (coreClusterSecurityQueries) as seen from the database.
+func (p NativeCoreCheckpoint) clusterSecurity(ctx context.Context, database string) (string, error) {
+	if !corePlatformDatabase(database) {
+		return "", fmt.Errorf("core database required")
+	}
+	hash := sha256.New()
+	for _, query := range coreClusterSecurityQueries {
+		raw, err := p.hashPostgresQuery(ctx, database, query)
+		if err != nil {
+			return "", err
+		}
+		_, _ = hash.Write(raw)
+		_, _ = hash.Write([]byte{0})
+	}
+	return fmt.Sprintf("%x", hash.Sum(nil)), nil
 }
 
 // coreWriterSettleWait bounds how long a writer check waits for the platform databases' sessions to end. Right after
@@ -81,7 +128,7 @@ var coreCheckpointNotice = func(level slog.Level, line string) {
 // coreWriterSessions are the sessions that may change a platform database: every session on one of them except an
 // autovacuum worker, which changes no row a logical dump keeps and which PostgreSQL starts on its own (after a boot it
 // visits every table). A client backend, a replication sender or an extension's background worker all count.
-const coreWriterSessions = `FROM pg_stat_activity WHERE datname IN ('youeye','youeye_ui','pointer') AND pid <> pg_backend_pid() AND backend_type IS DISTINCT FROM 'autovacuum worker'`
+const coreWriterSessions = `FROM pg_stat_activity WHERE datname IN ('youeye','youeye_ui','pointer','youeye_id') AND pid <> pg_backend_pid() AND backend_type IS DISTINCT FROM 'autovacuum worker'`
 
 var errCoreWritersOpen = errors.New("platform database writers are not closed")
 
@@ -208,7 +255,7 @@ func coreNoticeField(value string) string {
 // Size/owner observation is safe while writers are live. It authorizes neither
 // snapshot nor restore; actual capture still requires complete writer closure.
 func (p NativeCoreCheckpoint) inspectDatabaseSizes(ctx context.Context) ([]CoreCheckpointDatabase, error) {
-	raw, err := p.postgres(ctx, "postgres", `SELECT COALESCE(json_agg(row_to_json(x)), '[]'::json) FROM (SELECT datname AS name, pg_get_userbyid(datdba) AS owner, pg_database_size(oid) AS size_bytes FROM pg_database WHERE datname IN ('youeye','youeye_ui','pointer') ORDER BY datname) x`)
+	raw, err := p.postgres(ctx, "postgres", `SELECT COALESCE(json_agg(row_to_json(x)), '[]'::json) FROM (SELECT datname AS name, pg_get_userbyid(datdba) AS owner, pg_database_size(oid) AS size_bytes FROM pg_database WHERE datname IN ('youeye','youeye_ui','pointer','youeye_id') ORDER BY datname) x`)
 	if err != nil {
 		return nil, err
 	}

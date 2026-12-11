@@ -10,6 +10,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { readFileSync } from 'fs';
 import { CONTAINER_DOMAIN } from '@/lib/market/constants';
 import { YOUEYE_SYMBOL_SVG } from '@/lib/youeye-symbol';
+import { identityStandalone } from '@/lib/identity/standalone';
 
 const TOKEN_FILE_PATH = '/etc/youeye/ui-bridge-token';
 const UI_BASE = `http://youeye-ui.${CONTAINER_DOMAIN}:3000`;
@@ -39,9 +40,8 @@ function getBridgeToken(): string | null {
 export async function GET(request: NextRequest) {
   const size = request.nextUrl.searchParams.get('size') || '32';
   const maskable = request.nextUrl.searchParams.get('maskable');
-  const token = getBridgeToken();
-
-  if (!token) {
+  // The icon is the dashboard's public one. YouEye ID in its own container has no bridge token and asks for it all the same.
+  if (!identityStandalone() && !getBridgeToken()) {
     return fallbackIcon();
   }
 

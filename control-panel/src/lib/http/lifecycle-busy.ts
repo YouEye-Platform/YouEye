@@ -6,14 +6,16 @@
 import { NextResponse } from 'next/server';
 import { AppLifecycleBusyError } from '@/lib/market/update-admission';
 import { AppNetworkLockBusyError } from '@/lib/incus/app-network-ipam';
+import { identityUnavailableResponse } from '@/lib/identity/unavailable';
 
 export function isLifecycleBusy(error: unknown): boolean {
   return error instanceof AppLifecycleBusyError || error instanceof AppNetworkLockBusyError
     || (error instanceof Error && /executor lock is busy|AppLifecycleBusyError|AppNetworkLockBusyError/.test(`${error.name} ${error.message}`));
 }
 
+/** 409 while another operation holds the app; 503 while YouEye ID does not answer (both: try again in a moment). */
 export function lifecycleBusyResponse(error: unknown): NextResponse | null {
-  if (!isLifecycleBusy(error)) return null;
+  if (!isLifecycleBusy(error)) return identityUnavailableResponse(error);
   return NextResponse.json({
     error: 'Another operation is in progress on this app. Try again in a moment.', code: 'operation_in_progress',
   }, { status: 409 });
@@ -39,7 +41,8 @@ export function removalBusyMessage(keepRecorded: boolean | undefined): string {
 
 /**
  * Run a user-facing route's work as a user operation: lifecycle and network locks wait up to 30 s; a lock still busy
- * becomes 409; any other failure is logged with its cause and answered with a plain 500 (never the raw error).
+ * becomes 409, YouEye ID not answering 503 (lib/identity/unavailable.ts); any other failure is logged with its cause
+ * and answered with a plain 500 (never the raw error).
  */
 export async function userOperationResponse(label: string, work: () => Promise<NextResponse>): Promise<NextResponse> {
   const { withUserOperationLockWait } = await import('@/lib/market/update-admission');
@@ -49,14 +52,15 @@ export async function userOperationResponse(label: string, work: () => Promise<N
   } catch (error) {
     const rid = logOperationFailure(label, error);
     return lifecycleBusyResponse(error)
-      ?? NextResponse.json({ error: `${label} failed; the cause is in the Control Panel journal.`, request_id: rid }, { status: 500 });
+      ?? NextResponse.json({ error: `${label} failed; the cause is in the Control Panel log.`, request_id: rid }, { status: 500 });
   }
 }
 
 /**
  * A request refused where it takes the platform lifecycle (`holdPlatformLifecycle`, `withPlatformLifecycle`): busy
  * after the user wait is 409 `operation_in_progress`; a System update, its recovery or an independent copy that owns
- * the platform is 409 with its own reason (the admission error's message names no secret). Anything else: null.
+ * the platform is 409 with its own reason (the admission error's message names no secret); YouEye ID not answering is
+ * 503 (lifecycleBusyResponse). Anything else: null.
  */
 export function lifecycleRefusalResponse(error: unknown): NextResponse | null {
   const busy = lifecycleBusyResponse(error);

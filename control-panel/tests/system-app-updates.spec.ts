@@ -7,6 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './fixtures/update-provider-harness';
 import * as imageStore from '../src/lib/incus/image-store-use';
+import * as systemContainerLock from '../src/lib/infrastructure/system-container-lock';
 
 // Source-regression checks: Caddy/Pi-Hole/Postgres update to the images pinned by the Control Panel.
 // Run: CONTROL_PANEL_ROOT="$PWD" pnpm exec node --import tsx --test tests/system-app-updates.spec.ts
@@ -135,7 +136,8 @@ const NEW_FP = '2'.repeat(64);
  * empty); `open` an open move; `healthy` answers each health check in turn; `rebuildFails` the first rebuild.
  */
 function guardedUpdater(options: { id: 'postgresql' | 'caddy' | 'pihole'; recordedVersion: string; recordedImage?: string; dataMajor?: number | null;
-  open?: boolean; healthy?: boolean[]; rebuildFails?: boolean; baseInStore?: boolean; copied?: boolean | 'throws'; restored?: boolean; recordFails?: boolean }) {
+  open?: boolean; healthy?: boolean[]; rebuildFails?: boolean; baseInStore?: boolean; copied?: boolean | 'throws'; restored?: boolean; recordFails?: boolean;
+  zoneFails?: boolean }) {
   const events: string[] = [];
   let recordFailed = false;
   const caddy = { version: '2.11.9', image: 'docker.io/library/caddy@sha256:05d7be1eb161002c57802c6e55758fb833decec4de0ad085a91306d42c7dba41', containerName: 'youeye-caddy' };
@@ -189,6 +191,7 @@ function guardedUpdater(options: { id: 'postgresql' | 'caddy' | 'pihole'; record
       stopTimeoutSec: () => 60,
     },
     '@/lib/incus/image-store-use': imageStore,
+    './system-container-lock': systemContainerLock,
     '@/lib/market/update-oci': { readOCIImageConfig: async () => ({ compressedBytes: 20e6 }) },
     './resource-policy': { applyResourcePolicy: async () => {} },
     './secrets': { readSecret: async () => 'pw', getOrCreateSecret: async () => 'pw', generatePassword: () => 'pw' },
@@ -202,6 +205,13 @@ function guardedUpdater(options: { id: 'postgresql' | 'caddy' | 'pihole'; record
       },
       restorePiholeQueryDatabase: async (name: string) => { events.push(`restore-db:${name}`); return options.restored ?? true; },
       dropPiholeQueryDatabaseCopy: async (name: string) => { events.push(`drop-db:${name}`); },
+    },
+    './pihole-timezone': {
+      setPiholeTimezoneBeforeStart: async (name: string) => {
+        events.push(`zone:${name}`);
+        if (options.zoneFails) throw new Error('Incus PATCH refused');
+        return 'Europe/Berlin';
+      },
     },
     './system-images': { ...images, SYSTEM_IMAGES: { ...images.SYSTEM_IMAGES, caddy } },
     './postgres-major': majors,
@@ -284,19 +294,20 @@ test('Pi-hole\'s query database is copied before the rebuild, put back on the wa
   const result = await held.run();
   assert.equal(result.success, true, result.error);
   assert.deepEqual(held.events.filter(e => !e.startsWith('record:')), ['copy-db:youeye-pihole', 'stop:youeye-pihole',
-    'rebuild:youeye-pihole>2', 'start:youeye-pihole', 'drop-db:youeye-pihole']);
+    'rebuild:youeye-pihole>2', 'zone:youeye-pihole', 'start:youeye-pihole', 'drop-db:youeye-pihole']);
 
   // The newer FTL migrated the file; the older one gets the copy back and restarts to open it.
   const back = guardedUpdater({ id: 'pihole', recordedVersion: '2026.05.0', healthy: [false, true] });
   assert.match((await back.run()).error, /youeye-pihole was rebuilt on its previous image \(2026\.05\.0\) and runs again\./);
-  assert.deepEqual(back.events, ['copy-db:youeye-pihole', 'stop:youeye-pihole', 'rebuild:youeye-pihole>2', 'start:youeye-pihole',
-    'stop:youeye-pihole', 'rebuild:youeye-pihole>1', 'start:youeye-pihole', 'restore-db:youeye-pihole', 'restart:youeye-pihole']);
+  assert.deepEqual(back.events, ['copy-db:youeye-pihole', 'stop:youeye-pihole', 'rebuild:youeye-pihole>2', 'zone:youeye-pihole',
+    'start:youeye-pihole', 'stop:youeye-pihole', 'rebuild:youeye-pihole>1', 'zone:youeye-pihole', 'start:youeye-pihole',
+    'restore-db:youeye-pihole', 'restart:youeye-pihole']);
 
   // A record that fails after a healthy start still goes back, and the copy is there to put back: it is dropped last.
   const unrecorded = guardedUpdater({ id: 'pihole', recordedVersion: '2026.05.0', recordFails: true });
   assert.match((await unrecorded.run()).error, /Incus PATCH timed out\. youeye-pihole was rebuilt on its previous image/);
-  assert.deepEqual(unrecorded.events.slice(0, 5), ['copy-db:youeye-pihole', 'stop:youeye-pihole', 'rebuild:youeye-pihole>2',
-    'start:youeye-pihole', 'record:2026.11.0']);
+  assert.deepEqual(unrecorded.events.slice(0, 6), ['copy-db:youeye-pihole', 'stop:youeye-pihole', 'rebuild:youeye-pihole>2',
+    'zone:youeye-pihole', 'start:youeye-pihole', 'record:2026.11.0']);
   assert.ok(unrecorded.events.includes('restore-db:youeye-pihole'), unrecorded.events.join());
   assert.ok(!unrecorded.events.includes('drop-db:youeye-pihole'), unrecorded.events.join());
 
@@ -304,8 +315,8 @@ test('Pi-hole\'s query database is copied before the rebuild, put back on the wa
   for (const copied of [false, 'throws'] as const) {
     const uncopied = guardedUpdater({ id: 'pihole', recordedVersion: '2026.05.0', healthy: [false, true], copied });
     assert.match((await uncopied.run()).error, /runs again/);
-    assert.deepEqual(uncopied.events, ['copy-db:youeye-pihole', 'stop:youeye-pihole', 'rebuild:youeye-pihole>2', 'start:youeye-pihole',
-      'stop:youeye-pihole', 'rebuild:youeye-pihole>1', 'start:youeye-pihole']);
+    assert.deepEqual(uncopied.events, ['copy-db:youeye-pihole', 'stop:youeye-pihole', 'rebuild:youeye-pihole>2', 'zone:youeye-pihole',
+      'start:youeye-pihole', 'stop:youeye-pihole', 'rebuild:youeye-pihole>1', 'zone:youeye-pihole', 'start:youeye-pihole']);
   }
 
   // Nothing put back: no restart. Other system containers never touch it.
@@ -315,6 +326,39 @@ test('Pi-hole\'s query database is copied before the rebuild, put back on the wa
   const caddy = guardedUpdater({ id: 'caddy', recordedVersion: '2.10', healthy: [false, true] });
   await caddy.run();
   assert.ok(!caddy.events.some(e => e.includes('-db:')), caddy.events.join());
+});
+
+test("Pi-hole gets the box's time zone after the rebuild, before its first start; a failed write never stops the update", async () => {
+  const s = guardedUpdater({ id: 'pihole', recordedVersion: '2026.05.0' });
+  const result = await s.run();
+  assert.equal(result.success, true, result.error);
+  const order = s.events.filter(e => /^(rebuild|zone|start|restart):/.test(e));
+  assert.deepEqual(order, ['rebuild:youeye-pihole>2', 'zone:youeye-pihole', 'start:youeye-pihole'], 'written before the start, no restart');
+
+  const refused = guardedUpdater({ id: 'pihole', recordedVersion: '2026.05.0', zoneFails: true });
+  const still = await refused.run();
+  assert.equal(still.success, true, still.error);
+  assert.ok(refused.events.includes('start:youeye-pihole'), refused.events.join());
+  assert.ok(refused.events.includes('record:2026.11.0'), refused.events.join());
+
+  // A time zone move that holds Pi-hole (it restarts it) is waited for: nothing stops or rebuilds meanwhile.
+  const waits = guardedUpdater({ id: 'pihole', recordedVersion: '2026.05.0' });
+  let endMove!: () => void;
+  const move = systemContainerLock.withSystemContainerLock('youeye-pihole', () => new Promise<void>(done => { endMove = done; }));
+  const running = waits.run();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(waits.events, []);
+  endMove();
+  await move;
+  assert.equal((await running).success, true);
+  assert.ok(waits.events.includes('rebuild:youeye-pihole>2'), waits.events.join());
+
+  // Caddy and PostgreSQL get no zone.
+  for (const other of [guardedUpdater({ id: 'caddy', recordedVersion: '2.10', healthy: [false, true] }),
+    guardedUpdater({ id: 'postgresql', recordedVersion: '17.9', recordedImage: 'docker.io/library/postgres@sha256:' + '9'.repeat(64), dataMajor: 17 })]) {
+    await other.run();
+    assert.ok(!other.events.some(e => e.startsWith('zone:')), other.events.join());
+  }
 });
 
 test('PostgreSQL records the pin of its own major after an update', async () => {

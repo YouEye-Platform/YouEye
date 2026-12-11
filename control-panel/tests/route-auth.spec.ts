@@ -73,6 +73,7 @@ const PUBLIC_HANDLERS: Record<string, string> = {
 // what other people do on it, is an admin's.
 const STANDARD_USER_HANDLERS: Record<string, string> = {
   'GET /': 'redirects to the dashboard',
+  'POST /internal/v1/[operation]': 'YouEye ID\'s internal API: only YouEye ID serves it (the Control Panel and Caddy answer 404); the service token and youeye-control\'s address (internalCallAllowed)',
   'GET /api/ai/[...path]': 'Pointer management: the call carries the user\'s identity assertion and Pointer checks the role',
   'POST /api/ai/[...path]': 'Pointer management: the call carries the user\'s identity assertion and Pointer checks the role',
   'PUT /api/ai/[...path]': 'Pointer management: the call carries the user\'s identity assertion and Pointer checks the role',

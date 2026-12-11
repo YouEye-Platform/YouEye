@@ -450,8 +450,11 @@ update. Debian's fixes for the kernel, OpenSSH, OpenSSL, the C library and ZFS r
 
 - **Every month.** On the first working day of the month the snapshot moves to the newest one
   (`appliance/build/bump-debian-snapshot`, which takes the newest snapshot at least six hours old and prints what
-  changes), and the build goes the usual way: dev,
-  alpha, beta, stable.
+  changes), and so does the containers' base image (`appliance/build/fetch-container-base.sh --bump`, the newest
+  Debian 13 build the image server lists; commit `appliance/container-base.json` with the recipe). The build goes the
+  usual way: dev, alpha, beta, stable. Each System update moves YouEye's own containers onto the new base, and each
+  native app moves at its next app update ([architecture.md](architecture.md)), so they get Debian's fixes as the
+  host does. A high-urgency hotfix (below) bumps both.
 - **The package list.** Each image build prints the image's Debian packages in its log (package, version, source
   package and source version); the build tools keep it as `debian-packages.tsv` beside the outputs, and publishing
   attaches it to the dev release as an extra file. It is not one of the release's files: release documents do not

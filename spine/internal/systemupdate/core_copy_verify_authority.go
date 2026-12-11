@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
-	"strconv"
 	"strings"
 )
 
@@ -23,18 +22,12 @@ func (m CoreManager) VerifyIndependentCopyAuthority(ctx context.Context, request
 		if e != nil {
 			return e
 		}
-		prefix := ""
-		unit := ""
-		if strings.HasSuffix(f.Path, ".service") {
-			prefix = "Environment="
-			unit = strings.TrimSuffix(filepath.Base(f.Path), ".service")
-		}
-		if strings.HasSuffix(f.Path, ".service") || strings.HasSuffix(f.Path, ".env") {
-			want, e := copyEnvironmentAuthority(f.Content, prefix)
+		if strings.HasSuffix(f.Path, ".env") {
+			want, e := copyEnvironmentAuthority(f.Content, "")
 			if e != nil {
 				return e
 			}
-			got, e := copyEnvironmentAuthority(string(current), prefix)
+			got, e := copyEnvironmentAuthority(string(current), "")
 			if e != nil {
 				return e
 			}
@@ -43,29 +36,8 @@ func (m CoreManager) VerifyIndependentCopyAuthority(ctx context.Context, request
 					return fmt.Errorf("prepared runtime authority binding changed")
 				}
 			}
-			if f.Container != "" {
-				if unit == "" {
-					unit = f.Container
-				}
-				pidBytes, e := p.capture(ctx, "incus", "exec", f.Container, "--", "systemctl", "show", unit, "--property=MainPID", "--value")
-				pid, e2 := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
-				if e != nil || e2 != nil || pid < 1 {
-					return fmt.Errorf("prepared service process unavailable")
-				}
-				environment, e := p.capture(ctx, "incus", "exec", f.Container, "--", "cat", fmt.Sprintf("/proc/%d/environ", pid))
-				if e != nil {
-					return fmt.Errorf("prepared process authority unavailable")
-				}
-				live, e := copyEnvironmentAuthority(strings.ReplaceAll(string(environment), "\x00", "\n"), "")
-				if e != nil {
-					return e
-				}
-				for key, value := range want {
-					if live[key] != value {
-						return fmt.Errorf("service has not loaded prepared copy authority")
-					}
-				}
-			}
+			// Every core part reads its env file from its host folder when it starts, and was stopped while the files
+			// were prepared: the file itself is the authority.
 		} else if strings.TrimSpace(string(current)) != strings.TrimSpace(f.Content) {
 			return fmt.Errorf("prepared machine credential changed")
 		}
@@ -101,7 +73,7 @@ func copyEnvironmentAuthority(raw, prefix string) (map[string]string, error) {
 		if value == "" || result[key] != "" {
 			return nil, fmt.Errorf("ambiguous runtime credential declaration")
 		}
-		result[key] = value
+		result[key] = envValue(value)
 	}
 	if len(result) == 0 {
 		return nil, fmt.Errorf("runtime credential declaration absent")

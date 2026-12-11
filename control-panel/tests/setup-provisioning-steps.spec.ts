@@ -117,4 +117,8 @@ test('setup runs Names activation, DNS, AI and both SSO steps together after con
   // Caddy writers that may overlap go one at a time.
   assert.match(route, /hasError = await withCaddyMutation\(async \(\) => \{/);
   assert.match(route, /withCaddyMutation\(\(\) => caddy\.reconcileManagedRoutes\(body\.domain, \{\}, \{ pointer: true \}\)\)/);
+  // The system bridge's DNS server restarts when its records change: the identity record is written before the steps
+  // that run side by side (the Names step lost its service when the AI step wrote it beside it).
+  const identityRecord = route.indexOf('await writeSystemDnsmasq(new URL((await getIdentityConfig()).externalUrl).hostname);');
+  assert.ok(identityRecord > route.indexOf("if (shouldRunStep('caddy'))") && identityRecord < together);
 });

@@ -12,6 +12,7 @@ package incus
 import (
 	"fmt"
 	"os/exec"
+	"sort"
 	"strings"
 
 	"github.com/youeye-platform/YouEye/spine/internal/util"
@@ -26,6 +27,7 @@ var SystemContainerIPOffsets = map[string]int{
 	"youeye-ui":       15,
 	"youeye-control":  16,
 	"youeye-pointer":  17,
+	"youeye-id":       18,
 }
 
 // GetSubnetBase reads the incusbr0 bridge configuration and returns the subnet
@@ -87,22 +89,18 @@ func ConfigureSystemDHCP() error {
 // unresolvable without explicit host-record entries.
 //
 // Called alongside ConfigureSystemDHCP — both are needed for static IPs to
-// be fully functional (reachable by IP AND by name).
+// be fully functional (reachable by IP AND by name). The other lines of
+// raw.dnsmasq stay (SystemDNS).
 func ConfigureSystemDNS() error {
 	base, err := GetSubnetBase()
 	if err != nil {
 		return err
 	}
-
-	domain := "youeye" // must match incusbr0 dns.domain
-
-	var lines []string
-	for name, offset := range SystemContainerIPOffsets {
-		lines = append(lines, fmt.Sprintf("host-record=%s.%s,%s.%d", name, domain, base, offset))
+	out, err := exec.Command("incus", "network", "get", "incusbr0", "raw.dnsmasq").Output()
+	if err != nil {
+		return fmt.Errorf("failed to read raw.dnsmasq: %w", err)
 	}
-
-	raw := strings.Join(lines, "\n")
-
+	raw := SystemDNS(strings.TrimRight(string(out), "\n"), base)
 	if err := exec.Command("incus", "network", "set", "incusbr0",
 		"raw.dnsmasq="+raw).Run(); err != nil {
 		return fmt.Errorf("failed to set raw.dnsmasq host records: %w", err)
@@ -110,6 +108,43 @@ func ConfigureSystemDNS() error {
 
 	fmt.Printf("✓ DNS host-records set for %d system containers\n", len(SystemContainerIPOffsets))
 	return nil
+}
+
+// SystemDNS is incusbr0's raw.dnsmasq for a subnet base: a host-record for each
+// system container (<name>.youeye), then the host-records of other names
+// current has (the identity record the Control Panel writes: YouEye ID's public
+// name at Caddy, for YouEye AI; control-panel src/lib/incus/static-ips.ts),
+// pointed at Caddy's address of this subnet, then current's other lines as
+// they are.
+func SystemDNS(current, base string) string {
+	const domain = "youeye" // must match incusbr0 dns.domain
+	names := make([]string, 0, len(SystemContainerIPOffsets))
+	for name := range SystemContainerIPOffsets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var system, identity, kept []string
+	for _, name := range names {
+		system = append(system, fmt.Sprintf("host-record=%s.%s,%s.%d", name, domain, base, SystemContainerIPOffsets[name]))
+	}
+	caddy := fmt.Sprintf("%s.%d", base, SystemContainerIPOffsets["youeye-caddy"])
+	seen := map[string]bool{}
+	for _, line := range strings.Split(current, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "":
+		case strings.HasPrefix(line, "host-record="):
+			name := strings.SplitN(strings.TrimPrefix(line, "host-record="), ",", 2)[0]
+			if name == "" || strings.HasSuffix(name, "."+domain) || seen[name] {
+				continue
+			}
+			seen[name] = true
+			identity = append(identity, fmt.Sprintf("host-record=%s,%s", name, caddy))
+		default:
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(append(append(system, identity...), kept...), "\n")
 }
 
 // SetContainerStaticIP sets a static IP device override on a system container's

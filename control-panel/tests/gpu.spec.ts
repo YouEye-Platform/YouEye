@@ -289,7 +289,7 @@ test('the updater carries the GPU: the step runs for it, the record and its roll
   assert.match(updater, /if \(installMeta\.lan \|\| installMeta\.usbDevices\?\.length \|\| originalInstallMeta\.gpu \|\| devices\.gpu\) \{\n\s+await transaction\.mutate\('apply-app-devices'/);
   assert.match(updater, /if \(devices\.gpu\) installMeta\.gpu = devices\.gpu;\n\s+else delete installMeta\.gpu;/);
   assert.match(updater, /runGpuSetup\(appId, manifest, devices\.gpuPlacement\.vendor\)/);
-  assert.match(updater, /freezeUpdateOCIImage\(containerImage\(spec, devices\.gpuPlacement\)\)/);
+  assert.match(updater, /const image = containerImage\(spec, devices\.gpuPlacement\);[\s\S]{0,200}freezeUpdateOCIImage\(image\)/);
   // A stopped app (it stays stopped after the update): the file is left pending for the watch, never run against it.
   assert.match(updater, /if \(result\.success && setupFor\(manifest, 'gpu'\) && originalInstallMeta\.desiredState === 'stopped'\) \{\n(.*\n){3}\s+await markGpuSetupPending\(appId\)/);
   // Installed, but a later step failed before the gpu file ran: it is left pending too.

@@ -1,11 +1,13 @@
 #!/bin/bash
-# fetch-container-base.sh: the pinned base image of the Control Panel and
-# dashboard containers (Debian 12, the official Incus container image).
+# fetch-container-base.sh: the pinned base image of YouEye's system containers
+# (the Control Panel, the dashboard, Pointer and the native apps): the official
+# Incus container image of a Debian release.
 #
 #   fetch-container-base.sh [--into DIR]
-#   fetch-container-base.sh --bump
+#   fetch-container-base.sh --bump [--product debian:<release>:amd64:default]
 #
-# appliance/container-base.json pins one build of the image: its product, build
+# appliance/container-base.json pins one build of the image: its product (the
+# Debian release, e.g. debian:trixie:amd64:default), build
 # version, combined fingerprint (the Incus image fingerprint: sha256 of
 # incus.tar.xz followed by root.squashfs) and the sha256 and size of both files.
 #
@@ -19,7 +21,12 @@
 # --into DIR    copy the two files and the pin (as container-base.json) into DIR;
 #               the appliance build puts them in the System image.
 # --bump        write the newest build the image server lists into the pin and
-#               fill the cache; commit the pin, then build.
+#               fill the cache; commit the pin, then build. Installed boxes
+#               rebase their system containers onto it at their next System
+#               update (docs/architecture.md).
+# --product P   with --bump: move the pin to another Debian release (P is
+#               debian:<release>:amd64:default); without it the pin keeps its
+#               release.
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,22 +36,28 @@ server="${CONTAINER_BASE_SERVER:-https://images.linuxcontainers.org}"
 cache="${CONTAINER_BASE_CACHE:-${WORK_DIR:-$source_dir/.build/appliance}/container-base-cache}"
 files=(incus.tar.xz root.squashfs)
 schema=youeye.container-base.v1
-product=debian:bookworm:amd64:default
+# The products a pin may name: the Debian releases Spine accepts as the base
+# (containerBaseReleases in spine/internal/incus/images.go).
+product_pattern='^debian:(bookworm|trixie):amd64:default$'
 
 fail() { printf 'fetch-container-base: %s\n' "$*" >&2; exit 1; }
 say() { printf 'fetch-container-base: %s\n' "$*"; }
 
 into=
 bump=false
+new_product=
 while (($#)); do
     case $1 in
         --into) [[ -n ${2:-} ]] || fail '--into needs a directory'; into=$2; shift 2 ;;
         --bump) bump=true; shift ;;
-        -h|--help) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --product) [[ -n ${2:-} ]] || fail '--product needs a product'; new_product=$2; shift 2 ;;
+        -h|--help) sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) fail "unknown argument: $1 (see --help)" ;;
     esac
 done
 $bump && [[ -n $into ]] && fail '--bump and --into are separate runs'
+[[ -z $new_product ]] || $bump || fail '--product goes with --bump'
+[[ -z $new_product || $new_product =~ $product_pattern ]] || fail "--product must match $product_pattern"
 for tool in curl jq sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || fail "required command is missing: $tool"
 done
@@ -57,7 +70,8 @@ pin_value() { jq -er "$1" "$pin" 2>/dev/null || fail "$pin has no valid $1"; }
 read_pin() {
     [[ -f $pin ]] || fail "the pin is missing: $pin"
     [[ $(pin_value .schema) == "$schema" ]] || fail "$pin is not a $schema pin"
-    [[ $(pin_value .product) == "$product" ]] || fail "$pin pins $(pin_value .product), not $product"
+    product="$(pin_value .product)"
+    [[ $product =~ $product_pattern ]] || fail "$pin pins $product, which is not a base Spine accepts ($product_pattern)"
     version="$(pin_value .version)"
     fingerprint="$(pin_value .fingerprint)"
     [[ $fingerprint =~ ^[0-9a-f]{64}$ ]] || fail "$pin: fingerprint must be 64 hex characters"
@@ -134,11 +148,16 @@ fill_cache() {
 if $bump; then
     read_pin
     fetch_index
+    if [[ -n $new_product && $new_product != "$product" ]]; then
+        say "moving the pin from $product to $new_product"
+        product=$new_product
+        version=
+    fi
     newest="$(jq -r --arg p "$product" '.products[$p].versions // {} | to_entries
         | map(select(.value.items["incus.tar.xz"].combined_squashfs_sha256 and .value.items["root.squashfs"].sha256))
         | map(.key) | sort | last // empty' "$tmp/index.json")"
     [[ -n $newest ]] || fail "the image server lists no complete build of $product"
-    [[ ! $newest < $version ]] || fail "the newest listed build $newest is older than the pinned $version; the pin never moves back"
+    [[ -z $version || ! $newest < $version ]] || fail "the newest listed build $newest is older than the pinned $version; the pin never moves back"
     if [[ $newest == "$version" ]]; then
         say "the pin already names the newest build $version"
     else

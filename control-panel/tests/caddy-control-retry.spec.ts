@@ -67,14 +67,16 @@ test('the retry rides out a restart of about 0.3 s many times over and is short 
   assert.equal(CONTROL_PANEL_TRY_INTERVAL, RETRY.try_interval);
 });
 
-test('the dials of the Control Panel container: :3000 and :3001, by address and by every name', () => {
-  assert.deepEqual([...controlPanelDials(CONTROL_IP)].sort(), [
-    '10.45.18.16:3000', '10.45.18.16:3001',
+test('the dials of the Control Panel container: :3000 and :3001, by address and by every name; YouEye ID\'s own too', () => {
+  assert.deepEqual([...controlPanelDials(CONTROL_IP, '10.45.18.18')].sort(), [
+    '10.45.18.16:3000', '10.45.18.16:3001', '10.45.18.18:3001',
     'youeye-control.incus:3000', 'youeye-control.incus:3001',
     'youeye-control.youeye:3000', 'youeye-control.youeye:3001',
     'youeye-control:3000', 'youeye-control:3001',
+    'youeye-id.incus:3001', 'youeye-id.youeye:3001', 'youeye-id:3001',
   ]);
   assert.equal([...controlPanelDials(null)].some((dial) => dial.startsWith('10.')), false, 'no address: names only');
+  assert.equal([...controlPanelDials(CONTROL_IP)].includes('10.45.18.18:3001'), false);
 });
 
 test('every handler to the Control Panel container gets the retry; apps, UI, Pointer and mixed upstreams do not', () => {

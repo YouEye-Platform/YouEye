@@ -2,7 +2,10 @@ package systemupdate
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
+
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 )
 
 func TestIndependentCopyRefusesExternalBacking(t *testing.T) {
@@ -29,9 +32,33 @@ func TestIndependentCopyRefusesExternalBacking(t *testing.T) {
 }
 
 func TestIndependentCopyProxyAndNetworkInventory(t *testing.T) {
-	raw := []byte(`[{"name":"youeye-control","expanded_devices":{"root":{"type":"disk","pool":"default","path":"/"},"eth0":{"type":"nic","network":"youeye0","ipv4.address":"10.3.0.10"},"api":{"type":"proxy","bind":"host","listen":"tcp:127.0.0.1:3000","connect":"tcp:10.3.0.10:3000"},"spine":{"type":"proxy","bind":"container","connect":"unix:/var/run/youeye/youeye.sock","listen":"unix:/var/run/youeye/youeye.sock"}}}]`)
+	// The core parts as their specs make them: Spine's sockets, the tmpfs, the read-only folders on State.
+	var rows []any
+	for i, spec := range []corepart.Spec{
+		corepart.ControlSpec(corepart.Image{}, "10.3.0.10", "/var/run/youeye/youeye.sock", 3000),
+		corepart.IdentitySpec(corepart.Image{}, "10.3.0.11", "/var/run/youeye-id/spine.sock", "youeye-id"),
+		corepart.UISpec(corepart.Image{}, "10.3.0.12"),
+	} {
+		devices := map[string]map[string]string{"root": {"type": "disk", "pool": "default", "path": "/"},
+			"eth0": {"type": "nic", "network": "youeye0", "ipv4.address": fmt.Sprintf("10.3.0.1%d", i)}}
+		for name, d := range spec.Devices {
+			devices[name] = d
+		}
+		rows = append(rows, map[string]any{"name": spec.Name, "expanded_devices": devices})
+	}
+	raw, _ := json.Marshal(rows)
 	if err := validateCopyContainerDevices(raw, "/var/lib/youeye"); err != nil {
 		t.Fatal(err)
+	}
+	// The same devices on an app are refused: a socket proxy to the host, a folder outside Data.
+	for _, d := range []map[string]string{
+		{"type": "proxy", "bind": "container", "connect": "unix:/var/run/youeye/youeye.sock", "listen": "unix:/run/youeye/youeye.sock"},
+		{"type": "disk", "source": "/var/lib/youeye-state/core/control/etc", "path": "/etc/youeye", "readonly": "true"},
+	} {
+		app, _ := json.Marshal([]any{map[string]any{"name": "app-notes", "expanded_devices": map[string]map[string]string{"root": {"type": "disk", "pool": "default", "path": "/"}, "d": d}}})
+		if validateCopyContainerDevices(app, "/var/lib/youeye") == nil {
+			t.Fatalf("accepted a core part's device on an app: %v", d)
+		}
 	}
 	if err := validateCopyNetworks(raw, []byte(`[{"name":"youeye0","type":"bridge","managed":true}]`)); err != nil {
 		t.Fatal(err)

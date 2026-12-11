@@ -32,11 +32,12 @@ export async function repairControlPanelProxy(): Promise<void> {
 }
 
 export async function repairUIEgressAcl(): Promise<void> {
-  const [controlIP, pointerIP] = await Promise.all([
+  const [controlIP, pointerIP, identityIP] = await Promise.all([
     getSystemStaticIP('youeye-control'),
     getSystemStaticIP('youeye-pointer'),
+    getSystemStaticIP('youeye-id'),
   ]);
-  if (!controlIP || !pointerIP) throw new Error('Cannot resolve core service static IPs');
+  if (!controlIP || !pointerIP || !identityIP) throw new Error('Cannot resolve core service static IPs');
 
   const body = {
     name: UI_EGRESS_ACL,
@@ -50,6 +51,15 @@ export async function repairUIEgressAcl(): Promise<void> {
         destination: `${controlIP}/32`,
         destination_port: '3000,3001',
         description: 'Block UI from reaching Control Panel services',
+      },
+      {
+        // YouEye ID in its own container: the dashboard reaches it only through its identity proxy, as before.
+        action: 'reject',
+        state: 'enabled',
+        protocol: 'tcp',
+        destination: `${identityIP}/32`,
+        destination_port: '3001',
+        description: 'Block UI from reaching YouEye ID directly',
       },
       {
         action: 'reject',

@@ -6,8 +6,6 @@
 import { execCommand } from '../incus/server';
 import { getContainerIP } from './oci-deployer';
 
-type HealthExec = typeof execCommand;
-
 export async function repairThenVerify(
   service: string,
   probe: (stage: 'initial' | 'after-repair') => Promise<boolean>,
@@ -22,28 +20,21 @@ export async function repairThenVerify(
 }
 
 /**
- * Verify that a full-OS application container has both an active systemd
- * service and a responsive local HTTP health endpoint. A RUNNING Incus
- * instance alone is not evidence that the application was installed.
+ * Whether the dashboard answers its health endpoint over the container network. Its container runs one process from
+ * its image (no shell, no service manager), so a Running instance is checked by what it serves.
  */
-export async function probeLXDServiceHTTP(
-  containerName: string,
-  serviceName: string,
-  port: number,
-  endpoint: string,
-  exec: HealthExec = execCommand,
+export async function probeUIHealth(
+  containerName = 'youeye-ui',
+  deps: { address?: (name: string) => Promise<string | null | undefined>; fetcher?: typeof fetch } = {},
 ): Promise<boolean> {
+  const { address = getContainerIP, fetcher = fetch } = deps;
   try {
-    const service = await exec(containerName, [
-      '/usr/bin/systemctl', 'is-active', `${serviceName}.service`,
-    ], { timeout: 5000 });
-    if (service.exitCode !== 0 || service.stdout.trim() !== 'active') return false;
-
-    const response = await exec(containerName, [
-      '/usr/bin/curl', '--silent', '--show-error', '--fail',
-      '--max-time', '5', `http://127.0.0.1:${port}${endpoint}`,
-    ], { timeout: 7000 });
-    return response.exitCode === 0;
+    const ip = await address(containerName);
+    if (!ip) return false;
+    const resp = await fetcher(`http://${ip}:3000/api/health`, { signal: AbortSignal.timeout(5000), cache: 'no-store' });
+    // Only the status counts; an unread body keeps its keep-alive connection paused.
+    await resp.body?.cancel().catch(() => undefined);
+    return resp.ok;
   } catch {
     return false;
   }
@@ -55,9 +46,7 @@ export async function waitForYouEyeUI(
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (await probeLXDServiceHTTP(containerName, 'youeye-ui', 3000, '/api/health')) {
-      return true;
-    }
+    if (await probeUIHealth(containerName)) return true;
     await new Promise((resolve) => setTimeout(resolve, 2000));
   }
   return false;

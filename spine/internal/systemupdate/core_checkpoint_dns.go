@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net"
 	"strings"
+
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 )
 
 // CoreDNSBinding retains the old binding and any separate repair-start intent.
@@ -42,7 +44,7 @@ func (p NativeCoreCheckpoint) prepareDNSBinding(ctx context.Context, j CoreJourn
 		return actual, fmt.Errorf("assigned DNS host address unavailable")
 	}
 	check := func(a coreCompletionContainer) error {
-		if a.Config["volatile.uuid"] != c.UUID || a.Config["user.youeye.core-request"] != j.RequestID || a.Config["boot.autostart"] != "false" {
+		if corepart.IdentityOf(a.Config) != c.UUID || a.Config["user.youeye.core-request"] != j.RequestID || a.Config["boot.autostart"] != "false" {
 			return fmt.Errorf("DNS repair ownership changed")
 		}
 		for i, protocol := range []string{"tcp", "udp"} {

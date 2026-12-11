@@ -19,7 +19,7 @@ type Listed = Pick<MarketApp, 'id' | 'sourceId' | 'connects' | 'provides' | 'ins
 function onePerApp<T extends Pick<MarketApp, 'id' | 'sourceId'>>(apps: T[]): Map<string, T> {
   const byId = new Map<string, T>();
   for (const app of [...apps].sort((a, b) => Number(a.sourceId !== 'official') - Number(b.sourceId !== 'official'))) {
-    if (!app.sourceId?.startsWith('direct:') && !byId.has(app.id)) byId.set(app.id, app);
+    if (!app.sourceId?.startsWith('direct:') && !app.sourceId?.startsWith('file:') && !byId.has(app.id)) byId.set(app.id, app);
   }
   return byId;
 }

@@ -44,9 +44,13 @@ type NativeCoreRuntime struct {
 	// of the Spines running now, which stay whatever the record says.
 	SpineRoot    string
 	SpineRunning func() []string
+	// Parts makes the core containers from the release's images (core_parts.go).
+	Parts CoreParts
 	// containerPID observes a running core container for the wait before
 	// verify-members. Nil means Incus (nativeCoreContainerPID); tests set it.
 	containerPID func(context.Context, string) (int, error)
+	// IdentityReadyTimeout bounds the wait for YouEye ID in its container (0: 3 min).
+	IdentityReadyTimeout time.Duration
 }
 
 // settlePreviousSlotSpine calls SettleSpine for the slot this image update was
@@ -232,35 +236,13 @@ func (r NativeCoreRuntime) execute(ctx context.Context, j CoreJournal, s CoreSte
 		if err = r.ensureImageBinding(ctx, j.ManifestSHA256); err != nil {
 			return CoreActionObservation{}, err
 		}
-		// The installed service trees are replaced, reused or left alone by
-		// this request; none was written by it. They are walked in record mode:
-		// what they hold goes into the evidence and never refuses the update.
-		found := map[string]CorePayloadFindings{}
-		for _, role := range []string{"cp", "ui"} {
-			index, err := r.Cache.IndexSelected(m, j, role)
-			if err != nil {
-				return CoreActionObservation{}, err
-			}
-			if err = m.SavePayloadIndex(index); err != nil {
-				return CoreActionObservation{}, err
-			}
-			old, err := coreServiceMember(j.Previous.Release, role)
-			if err != nil {
-				return CoreActionObservation{}, err
-			}
-			index, err = m.LoadPayloadIndex(old.Artifact.SHA256)
-			if err != nil {
-				return CoreActionObservation{}, err
-			}
-			name, appDir := "youeye-control", r.Services.CPAppDir
-			if role == "ui" {
-				name, appDir = "youeye-ui", r.Services.UIAppDir
-			}
-			if found[role], err = VerifyCoreContainerPayload(ctx, name, appDir, index, CorePayloadRecord); err != nil {
-				return CoreActionObservation{}, err
-			}
+		// Every image the request needs is loaded now, before anything is stopped: a release file that is no
+		// image refuses the update while the box is untouched.
+		record, err := r.loadCoreImages(ctx, j)
+		if err != nil {
+			return CoreActionObservation{}, err
 		}
-		return coreActionPassed(coreVerifyMembersEvidence(found), nil)
+		return coreActionPassed(coreImagesEvidence(record), nil)
 	case "stage-host":
 		selection, _, err := m.Selection(j.ManifestSHA256)
 		if err != nil {
@@ -307,18 +289,7 @@ func (r NativeCoreRuntime) execute(ctx context.Context, j CoreJournal, s CoreSte
 		if err != nil {
 			return CoreActionObservation{}, err
 		}
-		indexes := []CorePayloadIndex{}
-		for _, role := range []string{"cp", "ui"} {
-			index, err := r.Cache.IndexSelected(m, j, role)
-			if err != nil {
-				return CoreActionObservation{}, err
-			}
-			indexes = append(indexes, index)
-		}
-		if _, err = r.Checkpoint.CheckCompleteCapacity(ctx, record.Inventory, indexes); err != nil {
-			return CoreActionObservation{}, err
-		}
-		if _, err = r.Checkpoint.capturePayloadRoots(ctx, j, indexes); err != nil {
+		if _, err = r.Checkpoint.CheckCompleteCapacity(ctx, record.Inventory); err != nil {
 			return CoreActionObservation{}, err
 		}
 		if _, err = r.Checkpoint.CaptureFiles(ctx, j); err != nil {
@@ -327,7 +298,7 @@ func (r NativeCoreRuntime) execute(ctx context.Context, j CoreJournal, s CoreSte
 		if _, err = r.Checkpoint.CaptureDatabases(ctx, j); err != nil {
 			return CoreActionObservation{}, err
 		}
-		return coreActionPassed("paired root/file snapshots and protected SQL archives captured after writer closure", nil)
+		return coreActionPassed("paired file snapshots and protected SQL archives captured after writer closure", nil)
 	case "activate-host":
 		status, err := r.Host.Activate(ctx, false)
 		if err != nil || status.State != PhasePending {
@@ -353,21 +324,33 @@ func (r NativeCoreRuntime) execute(ctx context.Context, j CoreJournal, s CoreSte
 		}
 		return coreActionPassed(r.SpineTrial(ctx, j))
 	case "apply-cp", "apply-ui":
+		if refused, ok := r.offTrialHost(j, "not-started"); ok {
+			return refused, nil
+		}
 		role := strings.TrimPrefix(s.Name, "apply-")
-		if err := r.Services.StartHeldContainer(ctx, j.RequestID, role); err != nil {
+		// Held since the checkpoint: the part's new container is made from the loaded image beside the old one.
+		if err := r.applyCorePart(ctx, j, role); err != nil {
 			return CoreActionObservation{}, err
 		}
-		if _, err := r.Services.Stage(ctx, j.RequestID, role); err != nil {
+		observation, err := r.waitSchema(ctx, j, role)
+		if err != nil || role != "cp" || observation.State != "succeeded" {
+			return observation, err
+		}
+		// The new Control Panel's schema is done: YouEye ID runs the same image.
+		if err := r.applyIdentity(ctx, j); err != nil {
 			return CoreActionObservation{}, err
 		}
-		if _, err := r.Services.Start(ctx, j.RequestID, role); err != nil {
-			return CoreActionObservation{}, err
-		}
-		return r.waitSchema(ctx, j, role)
+		return observation, nil
 	case "move-postgres":
+		if refused, ok := r.offTrialHost(j, "not-started"); ok {
+			return refused, nil
+		}
 		// The new Control Panel moves the system database; this follows it.
 		return r.Services.MovePostgres(ctx, j, true)
 	case "authenticated-health":
+		if refused, ok := r.offTrialHost(j, "not-started"); ok {
+			return refused, nil
+		}
 		if j.MetadataOnly {
 			// A promotion installs nothing; its one effect is that the Control Panel
 			// records the promoted document. The health checks below then run
@@ -403,16 +386,29 @@ func (r NativeCoreRuntime) execute(ctx context.Context, j CoreJournal, s CoreSte
 			_, err := r.Checkpoint.AbortCheckpoint(ctx, j.RequestID)
 			return coreActionPassed("activation never started; current data preserved and incomplete checkpoint aborted", err)
 		}
-		if _, err := r.Checkpoint.RestoreDatabases(ctx, j); err != nil {
+		// A continued paired restore (an explicit recover after an error) picks up at the record's stage: a stage
+		// that finished is not entered again, since each one accepts only its own and the earlier stage's phases.
+		record, err := r.Checkpoint.Read(j)
+		if err != nil {
 			return CoreActionObservation{}, err
 		}
-		if _, err := r.Checkpoint.RestoreFiles(ctx, j); err != nil {
-			return CoreActionObservation{}, err
+		databases := record.Phase == "captured" || record.Phase == "restoring-databases" || record.Phase == "databases-restored"
+		files := databases || record.Phase == "restoring-files" || record.Phase == "files-restored"
+		if databases {
+			if _, err := r.Checkpoint.RestoreDatabases(ctx, j); err != nil {
+				return CoreActionObservation{}, err
+			}
 		}
+		if files {
+			if _, err := r.Checkpoint.RestoreFiles(ctx, j); err != nil {
+				return CoreActionObservation{}, err
+			}
+		}
+		// The old core containers came back in the recovery fence; their release files come back in recovery-health.
 		if _, err := r.Checkpoint.RestoreRoots(ctx, j); err != nil {
 			return CoreActionObservation{}, err
 		}
-		return coreActionPassed("paired databases, portable files and core roots restored with current authority preserved", nil)
+		return coreActionPassed("paired databases and portable files restored with current authority preserved", nil)
 	case "recovery-host":
 		return r.RecoverHost(ctx, j, false)
 	case "recovery-health":
@@ -421,7 +417,7 @@ func (r NativeCoreRuntime) execute(ctx context.Context, j CoreJournal, s CoreSte
 				return CoreActionObservation{}, errors.Join(errCoreRecoveryServices, err)
 			}
 		}
-		if _, err := r.Services.RecoverServices(ctx, j.RequestID, false); err != nil {
+		if _, err := r.recoverCoreParts(ctx, j); err != nil {
 			return CoreActionObservation{}, errors.Join(errCoreRecoveryServices, err)
 		}
 		if err := r.Checkpoint.PrepareHealth(ctx, j.RequestID, true, false); err != nil {
@@ -434,28 +430,6 @@ func (r NativeCoreRuntime) execute(ctx context.Context, j CoreJournal, s CoreSte
 		return coreActionPassed(evidence, nil)
 	}
 	return CoreActionObservation{}, fmt.Errorf("unsupported exact native action")
-}
-
-// coreVerifyMembersEvidence says what the installed service trees held, in
-// counts and reasons only: no path reaches the journal.
-func coreVerifyMembersEvidence(found map[string]CorePayloadFindings) string {
-	differs := false
-	for _, f := range found {
-		differs = differs || f.Differs() || f.Unrecorded > 0
-	}
-	if !differs {
-		return "complete scoped membership/cache and previous running host/static payloads verified"
-	}
-	evidence := "complete scoped membership/cache and previous running host verified"
-	for _, role := range []string{"cp", "ui"} {
-		f := found[role]
-		if f.Differs() || f.Unrecorded > 0 {
-			evidence += "; installed " + role + " differs: " + f.Counts()
-		} else {
-			evidence += "; installed " + role + " verified"
-		}
-	}
-	return evidence + "; continuing"
 }
 
 func (r NativeCoreRuntime) waitSchema(ctx context.Context, j CoreJournal, role string) (CoreActionObservation, error) {
@@ -538,8 +512,24 @@ func (r NativeCoreRuntime) Observe(ctx context.Context, j CoreJournal, s CoreSte
 		return observation, err
 	}
 	switch s.Name {
+	case "apply-cp", "apply-ui", "move-postgres", "authenticated-health":
+		// Begun on the trial boot, observed on the previous slot: nothing more of it runs there.
+		if refused, ok := r.offTrialHost(j, "started"); ok {
+			return refused, nil
+		}
+	}
+	switch s.Name {
 	case "apply-cp", "apply-ui":
-		return r.Services.Schema(ctx, j.RequestID, strings.TrimPrefix(s.Name, "apply-"), false)
+		role := strings.TrimPrefix(s.Name, "apply-")
+		observation, err := r.Services.Schema(ctx, j.RequestID, role, false)
+		if err != nil || role != "cp" || observation.State != "succeeded" {
+			return observation, err
+		}
+		// Interrupted after the new Control Panel's schema: YouEye ID's container before the step counts.
+		if err := r.applyIdentity(ctx, j); err != nil {
+			return CoreActionObservation{}, err
+		}
+		return observation, nil
 	case "move-postgres":
 		// Never starts the move: only its durable record and the Control
 		// Panel's word that it still runs it.
@@ -579,7 +569,7 @@ func (r NativeCoreRuntime) Observe(ctx context.Context, j CoreJournal, s CoreSte
 		}
 		return coreActionPassed(r.AuthenticatedHealth(ctx, j, false))
 	case "recovery-health":
-		if _, err = r.Services.RecoverServices(ctx, j.RequestID, true); err != nil {
+		if _, err = r.recoverCoreParts(ctx, j); err != nil {
 			return observation, err
 		}
 		if err = r.Checkpoint.PrepareHealth(ctx, j.RequestID, true, true); err != nil {
@@ -592,6 +582,38 @@ func (r NativeCoreRuntime) Observe(ctx context.Context, j CoreJournal, s CoreSte
 		return r.RecoverHost(ctx, j, true)
 	}
 	return observation, nil
+}
+
+// offTrialHost fails an image update's part step anywhere but on the boot it belongs to: its new host. A box that
+// came back on the previous slot after its host health passed (power lost, tries used up) would otherwise run the
+// new Control Panel and its migrations on the old host and learn otherwise only at commit-host; the failed step
+// sends it to recovery. effect says whether the step may have begun (on the trial boot, before the power went).
+func (r NativeCoreRuntime) offTrialHost(j CoreJournal, effect string) (CoreActionObservation, bool) {
+	err := r.requireTrialHost(j)
+	if err == nil {
+		return CoreActionObservation{}, false
+	}
+	return CoreActionObservation{State: "failed", Stage: "execute", Code: "native_action_failed", EffectState: effect,
+		Evidence: "the update's parts run only on its new host's trial boot: " + err.Error()}, true
+}
+
+// requireTrialHost is offTrialHost's check: nil when the request needs no new host or the box runs it.
+func (r NativeCoreRuntime) requireTrialHost(j CoreJournal) error {
+	if !j.RestartRequired {
+		return nil
+	}
+	host, err := loadJournal(r.Host.config.JournalPath)
+	if err != nil || host.CoreManifestSHA256 != j.ManifestSHA256 {
+		return fmt.Errorf("host activation belongs to another core selection")
+	}
+	current, _, slot, err := r.Host.current()
+	if err != nil {
+		return err
+	}
+	if slot != host.CandidateSlot || current.ImageVersion != host.TargetImage {
+		return fmt.Errorf("selected host is not actually running")
+	}
+	return nil
 }
 
 // A host commit can outlive a lost child/shared-receipt acknowledgement. Never

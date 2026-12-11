@@ -63,16 +63,22 @@ export function releasePartVersion(appId: string, release: InstalledRelease | nu
   return RELEASE_PARTS.has(appId) ? release?.version : undefined;
 }
 
-const UI_CONTAINER = 'youeye-ui';
 /** Where the UI reads the installed release (it has no access to State and makes no calls to the Control Panel). */
 export const UI_RELEASE_PATH = '/etc/youeye/release.json';
+/**
+ * The same file on the host: the dashboard's own folder on Data (`youeye-ui` mounts it read-only at /etc/youeye),
+ * which the Control Panel sees at the same path. Nothing is written into the container itself.
+ */
+export const UI_RELEASE_HOST_PATH = '/var/lib/youeye/core/ui/etc/release.json';
 
 /** What publishing the UI's release file needs; tests replace it. */
 export type UIReleaseIO = {
   /** The accepted release document's version, tree and digest; null when there is none. */
   selected(): (InstalledRelease & { manifestSHA256: string }) | null;
-  download(container: string, path: string): Promise<Buffer>;
-  upload(container: string, path: string, body: Buffer, options: { mode: string }): Promise<void>;
+  /** The file's bytes; throws when it is absent or unreadable. */
+  read(path: string): Promise<Buffer>;
+  /** Replace the file in one step (a reader never sees half of it). */
+  write(path: string, body: Buffer, options: { mode: number }): Promise<void>;
 };
 
 const defaultUIReleaseIO: UIReleaseIO = {
@@ -84,11 +90,23 @@ const defaultUIReleaseIO: UIReleaseIO = {
       return null;
     }
   },
-  async download(container, path) {
-    return (await import('../incus/server')).incusDownloadFile(container, path);
+  async read(path) {
+    return (await import('node:fs/promises')).readFile(path);
   },
-  async upload(container, path, body, options) {
-    return (await import('../incus/server')).incusUploadFile(container, path, body, options);
+  async write(path, body, options) {
+    const { mkdir, writeFile, chmod, rename, rm } = await import('node:fs/promises');
+    const { dirname } = await import('node:path');
+    // Spine makes the folder (root's, 0700) with the UI; made here only when the publisher comes first.
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    const temporary = `${path}.${process.pid}.tmp`;
+    try {
+      await writeFile(temporary, body, { mode: options.mode });
+      await chmod(temporary, options.mode);
+      await rename(temporary, path);
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(() => {});
+      throw error;
+    }
   },
 };
 
@@ -103,17 +121,17 @@ const publisher = publisherHolder[PUBLISHER] ??= { failures: 0, timer: null };
 
 /**
  * Tell the UI which release the box runs, so it reports the release version
- * (platform API). Reads the UI's copy first and writes only
- * when it differs; the UI falls back to its own version.json without it.
- * Throws when the UI cannot be read and written (the caller retries).
+ * (platform API): the file in its folder on the host, read first and written
+ * only when it differs; the UI falls back to its own version.json without it.
+ * Throws when the file cannot be written (the caller retries).
  */
 export async function publishUIRelease(io: UIReleaseIO = defaultUIReleaseIO): Promise<void> {
   const release = io.selected();
   if (!release) return;
   const body = Buffer.from(JSON.stringify({ version: release.version, source_tree: release.sourceTree }) + '\n');
   let current: Buffer | null = null;
-  try { current = await io.download(UI_CONTAINER, UI_RELEASE_PATH); } catch { /* absent or unreadable: written below */ }
-  if (!current?.equals(body)) await io.upload(UI_CONTAINER, UI_RELEASE_PATH, body, { mode: '0644' });
+  try { current = await io.read(UI_RELEASE_HOST_PATH); } catch { /* absent or unreadable: written below */ }
+  if (!current?.equals(body)) await io.write(UI_RELEASE_HOST_PATH, body, { mode: 0o644 });
 }
 
 /** How often the publisher looks at the accepted release document (a small local file). */
@@ -127,10 +145,9 @@ export function uiReleaseRetryDelay(failures: number): number {
 }
 
 /**
- * One pass of the publisher: read the UI's copy and write it when it differs
+ * One pass of the publisher: read the UI's file and write it when it differs
  * from the accepted release document (a core update, a promotion that only
- * renamed the release, or a UI container replaced after the last write, as
- * `apply-ui` does right after the new Control Panel starts). Returns the delay
+ * renamed the release, or the file lost, as when a restore puts Data back). Returns the delay
  * before the next pass: the poll interval, or a growing one after failures.
  */
 export async function syncUIRelease(io: UIReleaseIO = defaultUIReleaseIO): Promise<number> {

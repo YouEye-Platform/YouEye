@@ -83,23 +83,133 @@ func (p NativeCoreCheckpoint) requirePairedRecovery(ctx context.Context, j CoreJ
 		}
 		prior[db.Name] = db
 	}
+	// The cluster's authority (roles, passwords, memberships, database grants) is never restored, so it must be the
+	// checkpoint's before anything is. A database's own catalog and identity rows are what its restore brings back:
+	// before that restore they may differ (the update's migrations changed them; that is what is being rolled back),
+	// and once it ran they must be the checkpoint's exactly. Pointer is never restored and never compared.
 	for _, db := range currentDBs {
 		old, exists := prior[db.Name]
-		if !exists || old.Owner != db.Owner || (db.Name != "pointer" && old.SecuritySHA256 != db.SecuritySHA256) {
+		if !exists || old.Owner != db.Owner {
 			return fmt.Errorf("current database authority differs; preserve it for recovery")
+		}
+		if db.Name == "pointer" {
+			continue
+		}
+		switch {
+		case old.RestoreState == "requested" || old.RestoreState == "restored":
+			if old.SecuritySHA256 != db.SecuritySHA256 {
+				return fmt.Errorf("restored database authority differs from the checkpoint; preserve it for recovery")
+			}
+		case old.ClusterSHA256 != "":
+			if old.ClusterSHA256 != db.ClusterSHA256 {
+				return fmt.Errorf("current database authority differs; preserve it for recovery")
+			}
 		}
 	}
 	return nil
 }
+
+// coreDatabaseClearSQL opens every platform database's restore, inside its transaction: what a newer release made
+// and the archive does not hold would outlive pg_restore --clean (which drops only the archive's own objects) and
+// would stop a drop the archive needs (a new table's foreign key), so the restore starts from an empty database:
+// the schemas besides public, then public's tables, views and sequences, routines and types go; extensions and
+// their objects stay. The archive then makes all it captured again, with its grants. A routine's name is read only
+// once it is known to still exist (an earlier CASCADE may have taken it, and the loop's rows are read lazily); a range
+// type's own constructors go with their type. Not cleared: extensions, default privileges of roles other than YouEye ID's
+// owner, the public schema's grants and large objects; a release that changed one is refused before any restore (they
+// are in the checkpoint's cluster digest, coreClusterSecurityQueries), as a changed role is.
+const coreDatabaseClearSQL = `DO $youeye_restore_clear$
+DECLARE entry record;
+BEGIN
+  FOR entry IN SELECT n.nspname FROM pg_namespace n
+      WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname NOT IN ('public', 'information_schema')
+        AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_namespace'::regclass AND d.objid = n.oid AND d.deptype = 'e')
+  LOOP
+    EXECUTE format('DROP SCHEMA IF EXISTS %I CASCADE', entry.nspname);
+  END LOOP;
+  FOR entry IN SELECT c.relname, c.relkind FROM pg_class c
+      WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+        AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
+          AND (d.deptype = 'e' OR (c.relkind = 'S' AND d.deptype IN ('a', 'i'))))
+      ORDER BY c.relkind = 'S', c.relname
+  LOOP
+    EXECUTE format('DROP %s IF EXISTS public.%I CASCADE', CASE entry.relkind WHEN 'v' THEN 'VIEW'
+      WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, entry.relname);
+  END LOOP;
+  FOR entry IN SELECT p.oid, p.prokind FROM pg_proc p
+      WHERE p.pronamespace = 'public'::regnamespace
+        AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype IN ('e', 'i'))
+  LOOP
+    IF EXISTS (SELECT 1 FROM pg_proc WHERE oid = entry.oid) THEN
+      EXECUTE format('DROP %s IF EXISTS %s CASCADE', CASE entry.prokind WHEN 'a' THEN 'AGGREGATE' ELSE 'ROUTINE' END, entry.oid::regprocedure);
+    END IF;
+  END LOOP;
+  FOR entry IN SELECT t.typname, t.typtype FROM pg_type t
+      WHERE t.typnamespace = 'public'::regnamespace AND t.typtype IN ('c', 'd', 'e', 'r')
+        AND (t.typtype <> 'c' OR (SELECT c.relkind FROM pg_class c WHERE c.oid = t.typrelid) = 'c')
+        AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype IN ('e', 'i'))
+  LOOP
+    EXECUTE format('DROP %s IF EXISTS public.%I CASCADE', CASE entry.typtype WHEN 'd' THEN 'DOMAIN' ELSE 'TYPE' END, entry.typname);
+  END LOOP;
+END
+$youeye_restore_clear$;`
+
+// coreIdentityRestorePrologue opens YouEye ID's restore: its owner login's default privileges in a schema are lifted,
+// so the tables the archive makes again start from PostgreSQL's own default (the owner's privileges only) and the
+// archive's GRANTs and its DEFAULT ACL entries give back exactly what was captured. With the defaults in force, a table
+// the runtime login may only read (identity_database_origin) would get INSERT, UPDATE and DELETE again: pg_dump writes
+// each table's grants against PostgreSQL's default, never against ALTER DEFAULT PRIVILEGES, so the archive holds no
+// REVOKE for them. The permission digest then differs and the paired recovery stops with the box down.
+const coreIdentityRestorePrologue = `BEGIN;
+DO $youeye_id_restore$
+DECLARE entry record;
+BEGIN
+  FOR entry IN SELECT n.nspname AS schema, d.defaclobjtype AS kind, a.grantee
+      FROM pg_default_acl d JOIN pg_namespace n ON n.oid = d.defaclnamespace, aclexplode(d.defaclacl) a
+      WHERE d.defaclrole = 'youeye_id_owner'::regrole
+  LOOP
+    EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE youeye_id_owner IN SCHEMA %I REVOKE ALL ON %s FROM %s', entry.schema,
+      CASE entry.kind WHEN 'r' THEN 'TABLES' WHEN 'S' THEN 'SEQUENCES' WHEN 'f' THEN 'FUNCTIONS' WHEN 'T' THEN 'TYPES' END,
+      CASE WHEN entry.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(entry.grantee)) END);
+  END LOOP;
+END
+$youeye_id_restore$;`
+
+// coreIdentityRestoreScript restores youeye_id in one transaction: the prologue ($1), then the archive (standard
+// input) as SQL applied as the owner login, so YouEye ID's objects stay its owner's and never youeye's. COMMIT is
+// written only after pg_restore read the whole archive; a cut archive or any failed statement ends with nothing
+// changed (psql stops at the first error, and a session that ends inside a transaction rolls it back).
+const coreIdentityRestoreScript = `set -eu
+set -o pipefail
+{
+  printf '%s\n' "$1"
+  pg_restore --file=- --clean --if-exists --no-owner --role=youeye_id_owner || exit 1
+  printf 'COMMIT;\n'
+} | psql --no-psqlrc --no-password --username=youeye --dbname=youeye_id --set=ON_ERROR_STOP=1 --quiet --output=/dev/null`
+
+// coreDatabaseRestoreScript restores youeye or youeye_ui ($2) the same way, in one transaction: the prologue ($1),
+// then the archive as SQL applied as youeye. A cut archive or a failed statement changes nothing.
+const coreDatabaseRestoreScript = `set -eu
+set -o pipefail
+{
+  printf '%s\n' "$1"
+  pg_restore --file=- --clean --if-exists --no-owner || exit 1
+  printf 'COMMIT;\n'
+} | psql --no-psqlrc --no-password --username=youeye --dbname="$2" --set=ON_ERROR_STOP=1 --quiet --output=/dev/null`
 
 func (p NativeCoreCheckpoint) restoreDatabase(ctx context.Context, database string, input io.Reader) error {
 	if !corePlatformDatabase(database) {
 		return fmt.Errorf("database is outside core recovery scope")
 	}
 	// No --create or cluster-role restore: existing database owners, role identity
-	// and cluster authority stay in place. Stored ACLs are used only after exact
-	// current authority equality; changed grants/revocations block this method.
-	args := []string{"exec", "youeye-postgres", "--mode=non-interactive", "--", "pg_restore", "--no-password", "--username=youeye", "--dbname=" + database, "--clean", "--if-exists", "--single-transaction", "--exit-on-error", "--no-owner"}
+	// and cluster authority stay in place. A changed cluster authority (roles,
+	// passwords, memberships, database grants) blocks this method beforehand; the
+	// database's own grants come back from the archive and are checked afterwards.
+	// One transaction per database: the clearing prologue (coreDatabaseClearSQL), then the archive.
+	args := []string{"exec", "youeye-postgres", "--mode=non-interactive", "--", "sh", "-c", coreDatabaseRestoreScript, "youeye-restore", "BEGIN;\n" + coreDatabaseClearSQL, database}
+	if database == coreIdentityDatabase {
+		args = []string{"exec", "youeye-postgres", "--mode=non-interactive", "--", "sh", "-c", coreIdentityRestoreScript, "youeye-id-restore", coreIdentityRestorePrologue + "\n" + coreDatabaseClearSQL}
+	}
 	if p.RestoreStream != nil {
 		return p.RestoreStream(ctx, input, "incus", args...)
 	}

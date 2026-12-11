@@ -188,7 +188,7 @@ function routeFixture() {
   let config = fixtureConfig();
   const writes: CaddyConfig[] = [];
   let verified = 0;
-  const offsets: Record<string, number> = { 'youeye-control': 16, 'youeye-pointer': 17, 'youeye-ui': 15, 'youeye-pihole': 14 };
+  const offsets: Record<string, number> = { 'youeye-control': 16, 'youeye-id': 18, 'youeye-pointer': 17, 'youeye-ui': 15, 'youeye-pihole': 14 };
   const dependencies: ManagedRouteDependencies = {
     ready: async () => {},
     resolve: async (name, port) => `10.45.18.${offsets[name]}:${port}`,

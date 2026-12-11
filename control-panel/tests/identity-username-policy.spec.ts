@@ -12,7 +12,7 @@ test('usernames start with a lowercase letter and hold 3-32 of [a-z0-9._-]', () 
 
 test('every account-creating store function enforces the rule before writing', () => {
   const store = readFileSync('src/lib/identity/store.ts', 'utf8');
-  for (const fn of ['createIdentityUserUnderLifecycle', 'claimApplianceOwner']) {
+  for (const fn of ['createIdentityUserUnderLifecycleHere', 'claimApplianceOwnerHere']) {
     const body = store.slice(store.indexOf(`function ${fn}(`));
     const check = body.indexOf('requireIdentityUsername(input.username)');
     assert.ok(check > 0 && check < body.indexOf('INSERT INTO identity_users'), fn);

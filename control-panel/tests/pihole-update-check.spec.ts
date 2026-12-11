@@ -5,12 +5,27 @@ import path from 'node:path';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
-import { bashSyntaxOK, withoutRemoteUpdateCheck } from '../src/lib/infrastructure/pihole-update-check';
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { withoutRemoteUpdateCheck } from '../src/lib/infrastructure/pihole-update-check';
 import { SYSTEM_IMAGES } from '../src/lib/infrastructure/system-images';
 
 const root = process.cwd();
 // `/opt/pihole/updatecheck.sh` of the pinned image (Pi-hole Core v6.6, sha256 cfd81abd…). Refresh it with the pin.
 const fixture = path.join(root, 'tests/fixtures', `pihole-${SYSTEM_IMAGES.pihole.version}-updatecheck.sh`);
+
+/** `bash -n` on a script, here (the Control Panel's image has no shell; the edit keeps a script's structure). */
+async function bashSyntaxOK(script: string): Promise<boolean> {
+  const dir = await mkdtemp(path.join(tmpdir(), 'youeye-pihole-check-'));
+  try {
+    const file = path.join(dir, 'updatecheck.sh');
+    await writeFile(file, script, { mode: 0o600 });
+    return await new Promise<boolean>(resolve => execFile('bash', ['-n', file], { timeout: 10_000 }, error => resolve(!error)));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
 
 test("Pi-hole's update check keeps its local versions and asks GitHub nothing", () => {
   const original = readFileSync(fixture, 'utf8');
@@ -40,7 +55,7 @@ test("an update check of another form is kept as it is, never cut into broken ba
     'X="$(git ls-remote "https://github.com/pi-hole/x)"\n',
     'curl -s "https://api.github.com/x" && { echo a; }\n',
   ]) assert.equal(withoutRemoteUpdateCheck(form), null, form);
-  assert.equal(await bashSyntaxOK('get() {\n  echo "null"\n'), false);
+  assert.equal(await bashSyntaxOK('get() {\n  echo "null"\n'), false, 'the check itself tells a broken script');
 });
 
 /** The module with Incus replaced: `files` is the container's file system. */
@@ -89,7 +104,7 @@ test('turning the check off never throws, and keeps or puts back the original wh
 
 test('every Pi-hole deploy turns the check off before the first start, and the CP start converges older ones', () => {
   const deployer = readFileSync(path.join(root, 'src/lib/infrastructure/deployer.ts'), 'utf8');
-  assert.doesNotMatch(deployer, /piholeManifest\(hostIP\);\s*\n\s*(?:remit\([^\n]*\n\s*)?await deployOCIContainer\(/);
+  assert.doesNotMatch(deployer, /piholeManifest\(hostIP, await readPlatformTimezone\(\)\);\s*\n\s*(?:remit\([^\n]*\n\s*)?await deployOCIContainer\(/);
   assert.equal(deployer.match(/await deployPihole\(manifest, hostIP\)/g)?.length, 3);
   assert.match(deployer, /\{ start: false \}\);\n\s*await turnOffPiholeUpdateCheck\(manifest\.containerName\);\n\s*await startOCIContainer/);
   assert.match(readFileSync(path.join(root, 'src/instrumentation.ts'), 'utf8'), /turnOffPiholeUpdateCheck\(\)/);

@@ -6,8 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { FakeSpineAPIError, fakeSpineLeftover, loadSource, loadUpdateProvider, fakeIncus } from './fixtures/update-provider-harness';
+import * as appImageFile from '../src/lib/market/app-image-file';
 import { ownDatabaseApp } from './fixtures/update-provider-app';
 import * as imageStore from '../src/lib/incus/image-store-use';
+import * as systemContainerLock from '../src/lib/infrastructure/system-container-lock';
 import * as appJobs from '../src/lib/market/app-jobs';
 
 const SRC = join(import.meta.dirname, '../src');
@@ -191,6 +193,7 @@ function systemUpdater(options: { local?: boolean; fetchFails?: boolean; free?: 
       waitForRunning: async () => {},
       stopTimeoutSec: () => 60,
     },
+    './system-container-lock': systemContainerLock,
     '@/lib/incus/image-store-use': imageStore,
     '@/lib/market/update-oci': { readOCIImageConfig: async () => { events.push('size'); return { compressedBytes: 20e6 }; } },
     './resource-policy': { applyResourcePolicy: async () => {} },
@@ -369,12 +372,14 @@ test('the leftover call: a Spine without the route (Go\'s plain-text 404) is a 4
 });
 
 /** The real updater.ts for one OCI app added by URL, with everything around it stubbed; `events` in order. */
-function marketUpdate(options: { local?: boolean; fetch?: () => Promise<unknown>; room?: () => Promise<void>; jobs?: unknown[] } = {}) {
+function marketUpdate(options: { local?: boolean; fetch?: () => Promise<unknown>; room?: () => Promise<void>; jobs?: unknown[]; file?: boolean } = {}) {
   const events: string[] = [];
   const holders: Array<string | null> = [];
   const pinned = `ghcr.io/acme/demo@sha256:${DIGEST}`;
   const manifest = { version: '2.0.0', frozen: { digest: 'd' }, metadata: { name: 'Demo' }, secrets: [], setups: [], inputs: [],
-    containers: [{ name: 'main', type: 'oci', image: 'ghcr.io/acme/demo:2' }], ...(options.jobs ? { jobs: options.jobs } : {}) };
+    containers: [options.file
+      ? { name: 'main', type: 'oci', image: pinned, imageFile: { url: 'https://releases.example.test/demo/image.tar', sha256: 'c'.repeat(64), size: 5000 } }
+      : { name: 'main', type: 'oci', image: 'ghcr.io/acme/demo:2' }], ...(options.jobs ? { jobs: options.jobs } : {}) };
   const stubs: Record<string, unknown> = {
     './update-admission': { withAppLifecycle: (_: string, work: () => unknown) => work(), appUpdateJournalStore: () => ({ read: () => undefined }) },
     '../incus/app-network': { withAppNetworkOperationLock: (_: string, __: string, work: () => unknown) => work() },
@@ -402,6 +407,14 @@ function marketUpdate(options: { local?: boolean; fetch?: () => Promise<unknown>
     './update-oci': { freezeUpdateOCIImage: async (image: string) => image.includes('busybox')
       ? { image: `docker.io/library/busybox@sha256:${'b'.repeat(64)}`, sha256: 'b'.repeat(64) } : { image: pinned, sha256: DIGEST } },
     '@/lib/incus/oci-image-volumes': { imageConfigFor: async () => ({ env: {}, compressedBytes: 1000 }) },
+    './app-image-file': { ...appImageFile,
+      stageFileImage: async (file: { image: string }, o: { what: string }) => {
+        events.push(`load:${file.image === pinned}:${o.what}`);
+        holders.push(imageStore.imageStoreUser());
+        return { fingerprint: FINGERPRINT, reference: pinned, loaded: true };
+      },
+      localImageConfig: async (fingerprint: string) => { events.push(`config:${fingerprint === FINGERPRINT}`); return { env: {}, volumes: [], compressedBytes: 0 }; },
+    },
     '@/lib/incus/snapshot': {
       findLocalImage: async () => {
         holders.push(imageStore.imageStoreUser());
@@ -452,6 +465,19 @@ test('an app update downloads its new image, with room for it, before its transa
   const local = marketUpdate({ local: true });
   await local.run();
   assert.deepEqual(local.events, ['room:app-demo:0', 'transaction']);
+});
+
+test('an app update whose image is a release file loads that file before its transaction, with no registry call', async () => {
+  const update = marketUpdate({ file: true });
+  assert.equal((await update.run()).error, 'past the downloads');
+  // No registry: the file image is not frozen through it, nor its size read there; the file's size counts for room.
+  assert.deepEqual(update.events, ['room:app-demo:20000', 'load:true:the new version of Demo', 'config:true', 'transaction']);
+  assert.ok(update.messages.includes('Downloaded the new version of Demo'), update.messages.join('\n'));
+  assert.ok(update.holders.every(Boolean), 'the image store is held while the file is loaded');
+  // Already loaded: nothing to load, its configuration read from the store.
+  const local = marketUpdate({ file: true, local: true });
+  await local.run();
+  assert.deepEqual(local.events, ['room:app-demo:0', 'config:true', 'transaction']);
 });
 
 test('an update with a job downloads the job\'s image with the others, before its transaction, and holds its name', async () => {

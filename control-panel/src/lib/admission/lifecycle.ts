@@ -1,5 +1,5 @@
 import { ensureAppAdmission, getAdmissionPolicy, reserveAppUserData, saveResourceOwnership } from './store';
-import { ensureIdentitySchema, identityCommand as command, identityRows as rows, identitySql as sql } from '@/lib/identity/store';
+import { ensureIdentitySchema, getClient, identityCommand as command, identityRows as rows, identitySql as sql } from '@/lib/identity/store';
 import { listInstalledApps, readInstallMetadata, readRetainedInstallMetadata, saveInstallMetadata } from '@/lib/market/metadata';
 import { getConfig, setConfig, buildForwardAuthHandler, currentControlPanelDials, resolveCaddyUpstreamDial } from '@/lib/caddy/client';
 import { applyControlPanelRetry, canonicalJSON } from '@/lib/caddy/servers';
@@ -10,11 +10,15 @@ import type { InstallMetadata } from '@/lib/market/types';
 import { isDeepStrictEqual } from 'node:util';
 import { bindRuntimeOwnership, verifyRuntimeOwnership } from './runtime-ownership';
 import type { ResourceOwnership } from '../../../../shared/admission';
-import { withAppLifecycle } from '@/lib/market/update-admission';
+import { isAppHeld, withAppLifecycle } from '@/lib/market/update-admission';
+import { isAppUpdateExecutorLockBusy } from '@/lib/market/update-executor-lock';
+import { startAdmissionBound, startAdmissionState } from './start-pending';
 import { readFrozenUpdateManifest } from '@/lib/market/frozen-manifest';
 import { appServiceCredentials } from '@/lib/apps/service-credential-store';
 import { isActiveAppCredential } from '../../../../shared/app-service-credential';
 import { scopedGrantHandlers } from '@/lib/caddy/scoped-grant-admission';
+import { identityOperation } from '@/lib/identity/internal-api';
+import { resetProjectionAcknowledgements } from './lookups';
 
 export const ADMISSION_HEADERS = ['X-YouEye-Username', 'X-YouEye-Groups', 'X-YouEye-Email', 'X-YouEye-Name', 'X-YouEye-Uid'];
 export async function admissionForwardAuth() {
@@ -22,18 +26,27 @@ export async function admissionForwardAuth() {
   return { upstreamDial: await resolveCaddyUpstreamDial(identity.containerName, identity.port),
     uri: '/forward-auth/caddy', copyHeaders: ADMISSION_HEADERS };
 }
-export async function bindInstalledAdmission(metadata: InstallMetadata, actorId?: string) {
-  return withAppLifecycle(metadata.appId, () => bindInstalledAdmissionUnderLifecycle(metadata, actorId));
+/** `onStep` hears each step as it starts, so a failure can say where it stopped. */
+export async function bindInstalledAdmission(metadata: InstallMetadata, actorId?: string,
+  onStep: (step: string) => void = () => {}) {
+  onStep('lifecycle');
+  const policy = await withAppLifecycle(metadata.appId, () => bindInstalledAdmissionUnderLifecycle(metadata, actorId, onStep));
+  // Bound in this process: the start-up pass no longer holds it back (an update binds its app when it ends).
+  startAdmissionBound(metadata.appId);
+  return policy;
 }
-async function bindInstalledAdmissionUnderLifecycle(metadata: InstallMetadata, actorId?: string) {
+async function bindInstalledAdmissionUnderLifecycle(metadata: InstallMetadata, actorId: string | undefined,
+  onStep: (step: string) => void) {
   // Recover a newly declared namespace from the verified installed contract,
   // never from a mutable catalog or another runtime version.
+  onStep('manifest');
   if (metadata.integration === 'native' && metadata.lifecycleState === 'active'
     && metadata.serviceCredentialState === 'ready' && !metadata.perUserData) {
     const manifest = await readFrozenUpdateManifest(metadata.appId, metadata.installedVersion);
     metadata.perUserData = manifest.data_ownership?.per_user;
   }
   const host = `${metadata.subdomain}.${metadata.domain}`.toLowerCase();
+  onStep('policy');
   const policy = await ensureAppAdmission({
     appId: metadata.appId, actorId, clientId: metadata.ssoClientId, installed: true,
     routes: [{ host }],
@@ -45,15 +58,16 @@ async function bindInstalledAdmissionUnderLifecycle(metadata: InstallMetadata, a
   metadata.installationId = policy.installationId;
   // Owner here is app administration. Resource data owners are independent.
   metadata.admissionOwnerId = policy.ownerId;
+  onStep('install record');
   if (metadataChanged) await saveInstallMetadata(metadata);
   // Reserve declared namespaces, including principals added while uninstalled.
   // Existing contracts survive a later manifest omitting the declaration.
   // This is conservative inventory, not a claim that rows exist.
+  onStep('user data');
   await reserveAppUserData(policy.installationId, metadata.perUserData === 'identity_uuid');
+  onStep('sign-out callback');
   if (metadata.ssoClientId) {
-    const clients = await rows<{ redirect_uris: string[]; backchannel_logout_uri: string | null }>(`
-      SELECT redirect_uris, backchannel_logout_uri FROM identity_clients WHERE client_id = ${sql(metadata.ssoClientId)}`);
-    const client = clients[0];
+    const client = await getClient(metadata.ssoClientId);
     // Only the tested native signed-logout endpoint is a machine exception.
     // An arbitrary manifest/client redirect URI is never a public route.
     for (const [method, uris] of [['POST', metadata.integration === 'native' && client?.backchannel_logout_uri
@@ -61,28 +75,20 @@ async function bindInstalledAdmissionUnderLifecycle(metadata: InstallMetadata, a
       for (const uri of uris) {
         const parsed = new URL(uri);
         if (parsed.hostname !== host || parsed.protocol !== 'https:' || parsed.pathname !== '/api/auth/backchannel-logout') continue;
-        await command(`INSERT INTO admission_machine_callbacks (installation_id, host, path, method)
-          VALUES (${sql(policy.installationId)}::uuid, ${sql(host)}, ${sql(parsed.pathname)}, ${sql(method)})
-          ON CONFLICT DO NOTHING`);
+        await addMachineCallback(policy.installationId, host, parsed.pathname, method);
       }
     }
   }
+  onStep('volumes');
   for (const volume of metadata.storageVolumes || []) {
     // Existing shared-group mounts need a separately resolved share declaration;
     // never relabel an implicit group string as private or public ownership.
     if (volume.sharedGroup) {
-      await command(`INSERT INTO admission_shares (share_key, owner_id)
-        VALUES (${sql(volume.sharedGroup)}, ${sql(policy.ownerId)}::uuid)
-        ON CONFLICT (share_key) DO NOTHING`);
-      const [share] = await rows<{ id: string; owner_id: string }>(`
-        SELECT id::text, owner_id::text FROM admission_shares
-        WHERE share_key = ${sql(volume.sharedGroup)} AND deleted_at IS NULL`);
-      if (!share) throw new Error('Deleted share identity cannot be recreated');
+      const share = await ensureShare(volume.sharedGroup, policy.ownerId);
       const { bindSharedVolumeOwnership } = await import('@/lib/market/storage');
       await bindSharedVolumeOwnership(volume, share.id, share.owner_id);
-      const existing = await rows(`SELECT resource_id FROM admission_resources
-        WHERE installation_id = ${sql(policy.installationId)}::uuid AND resource_id = ${sql(`volume:${volume.name}`)}`);
-      if (!existing.length) await saveResourceOwnership({
+      const existing = await resourceOwner(policy.installationId, `volume:${volume.name}`);
+      if (!existing) await saveResourceOwnership({
         schemaVersion: 1, appId: metadata.appId, installationId: policy.installationId,
         resourceId: `volume:${volume.name}`, scope: 'shared', enforcement: 'needs_review',
         ownerId: share.owner_id, identityUserId: null, uiUserId: null, shareId: share.id,
@@ -91,12 +97,11 @@ async function bindInstalledAdmissionUnderLifecycle(metadata: InstallMetadata, a
       continue;
     }
     const resourceId = `volume:${volume.name}`;
-    const existing = await rows<{ owner_id: string }>(`SELECT owner_id::text FROM admission_resources
-      WHERE installation_id = ${sql(policy.installationId)}::uuid AND resource_id = ${sql(resourceId)}`);
-    const dataOwner = existing[0]?.owner_id || policy.ownerId;
+    const existing = await resourceOwner(policy.installationId, resourceId);
+    const dataOwner = existing?.ownerId || policy.ownerId;
     const { bindAppVolumeOwnership } = await import('@/lib/market/storage');
     await bindAppVolumeOwnership(volume, policy.installationId, dataOwner);
-    if (existing.length) continue;
+    if (existing) continue;
     await saveResourceOwnership({
       schemaVersion: 1, appId: metadata.appId, installationId: policy.installationId,
       resourceId, scope: 'app_global', enforcement: 'needs_review',
@@ -104,33 +109,33 @@ async function bindInstalledAdmissionUnderLifecycle(metadata: InstallMetadata, a
       consumerIds: [], state: 'active',
     });
   }
+  onStep('containers');
   for (const container of metadata.containers || []) {
     const resourceId = `runtime:${container.containerName}`;
-    const existing = await rows<{ owner_id: string }>(`SELECT owner_id::text FROM admission_resources
-      WHERE installation_id = ${sql(policy.installationId)}::uuid AND resource_id = ${sql(resourceId)}`);
+    const existing = await resourceOwner(policy.installationId, resourceId);
     await bindRuntimeOwnership({ appId: metadata.appId, installationId: policy.installationId,
-      ownerId: existing[0]?.owner_id || policy.ownerId, name: container.containerName });
-    if (!existing.length) await saveResourceOwnership({
+      ownerId: existing?.ownerId || policy.ownerId, name: container.containerName });
+    if (!existing) await saveResourceOwnership({
       schemaVersion: 1, appId: metadata.appId, installationId: policy.installationId, resourceId,
       scope: 'app_global', enforcement: 'needs_review', ownerId: policy.ownerId,
       identityUserId: null, uiUserId: null, shareId: null, consumerIds: [], state: 'active',
     });
   }
+  onStep('database');
   if (metadata.databaseMode === 'shared') {
     const resourceId = `database:${metadata.databaseName || metadata.appId}`;
-    const existing = await rows(`SELECT resource_id FROM admission_resources
-      WHERE installation_id = ${sql(policy.installationId)}::uuid AND resource_id = ${sql(resourceId)}`);
-    const [baseline] = await rows<{ actor_id: string }>(`SELECT actor_id::text FROM admission_audit
-      WHERE installation_id = ${sql(policy.installationId)}::uuid AND action IN ('owner_only_baseline', 'install_baseline')
-      ORDER BY id LIMIT 1`);
-    if (!existing.length && !baseline) throw new Error('Shared database needs original owner resolution');
-    if (!existing.length) await saveResourceOwnership({
+    const existing = await resourceOwner(policy.installationId, resourceId);
+    const baseline = existing ? null : await installBaselineActor(policy.installationId);
+    if (!existing && !baseline) throw new Error('Shared database needs original owner resolution');
+    if (!existing) await saveResourceOwnership({
       schemaVersion: 1, appId: metadata.appId, installationId: policy.installationId, resourceId,
-      scope: 'app_global', enforcement: 'needs_review', ownerId: baseline.actor_id,
+      scope: 'app_global', enforcement: 'needs_review', ownerId: baseline!,
       identityUserId: null, uiUserId: null, shareId: null, consumerIds: [], state: 'active',
     });
   }
+  onStep('install record');
   await saveInstallMetadata(metadata);
+  onStep('enable');
   if (metadata.enabled === false) {
     const { setAdmissionAppEnabled } = await import('./store');
     await setAdmissionAppEnabled(metadata.appId, policy.installationId, false);
@@ -145,18 +150,119 @@ async function bindInstalledAdmissionUnderLifecycle(metadata: InstallMetadata, a
   return policy;
 }
 
-/** Apply gates to the exact installed hosts and their existing route aliases. */
-export async function reconcileInstalledAdmission() {
-  await ensureIdentitySchema();
-  await command(`UPDATE admission_outbox SET acknowledged_revision = 0`);
-  const installed = await listInstalledApps();
+/** An app the start-up pass could not bind: where it stopped and why. */
+export interface InstalledAdmissionFailure { appId: string; step: string; error: string }
+/** One start-up pass: the apps it bound, the ones another operation holds, and the ones that failed. */
+export interface InstalledAdmissionPass { admitted: string[]; waiting: string[]; failed: InstalledAdmissionFailure[] }
+
+/** A step of the pass that concerns every app (the gateway, the inventory): the whole pass is tried again. */
+export class AdmissionPassError extends Error {
+  constructor(readonly step: string, cause: unknown) {
+    super(`${step}: ${describeAdmissionError(cause)}`, { cause });
+    this.name = 'AdmissionPassError';
+  }
+}
+
+/** An error's message for the log: one line, bounded. Errors from another realm (tests, bundles) included. */
+export function describeAdmissionError(error: unknown): string {
+  const message = typeof (error as { message?: unknown } | null)?.message === 'string'
+    ? (error as { message: string }).message : String(error);
+  const line = message.split('\n').map(part => part.trim()).filter(Boolean).join(' ') || 'unknown error';
+  return line.length > 300 ? `${line.slice(0, 297)}...` : line;
+}
+
+/**
+ * Apply gates to the exact installed hosts and their existing route aliases, then bind each app on its own.
+ *
+ * The first pass of a process sets every app's acknowledgement back to 0, once: each app stays pending until it is
+ * bound in this process (`start-pending.ts`). An app another operation holds is left for later (that operation binds
+ * it when it ends; an update does); an app that fails stays pending with its failure logged once, and the next pass
+ * tries again only the apps still pending. A failure of a step every app needs (the gateway) throws
+ * `AdmissionPassError`: nothing was bound, and the caller tries the whole pass again.
+ */
+export async function reconcileInstalledAdmission(): Promise<InstalledAdmissionPass> {
+  const start = startAdmissionState();
+  let step = 'schema';
+  try {
+    await ensureIdentitySchema();
+    step = 'inventory';
+    const active = (await listInstalledApps())
+      .filter(metadata => !metadata.lifecycleState || metadata.lifecycleState === 'active');
+    let selected: InstallMetadata[];
+    if (!start.reset) {
+      for (const metadata of active) start.pending.add(metadata.appId);
+      step = 'reset';
+      await resetProjectionAcknowledgements();
+      start.reset = true;
+      selected = active;
+    } else {
+      // A later pass: only the apps still pending. One removed or now in another operation's hands is not waited for.
+      const ids = new Set(active.map(metadata => metadata.appId));
+      for (const appId of [...start.pending]) if (!ids.has(appId)) start.pending.delete(appId);
+      selected = active.filter(metadata => start.pending.has(metadata.appId));
+    }
+    if (!selected.length) return report(start, { admitted: [], waiting: [], failed: [] });
+    step = 'gateway';
+    const bindings = await gateInstalledRoutes(selected);
+    const pass: InstalledAdmissionPass = { admitted: [], waiting: [], failed: [] };
+    for (const binding of bindings) {
+      const { appId } = binding.metadata;
+      // Another operation of this process holds the app: it binds the app when it ends (an update does), or the next
+      // pass does. Trying now would only fail on its lock.
+      if (isAppHeld(appId)) { pass.waiting.push(appId); continue; }
+      let bindStep = 'lifecycle';
+      try {
+        await bindInstalledAdmission(binding.metadata, undefined, current => { bindStep = current; });
+        bindStep = 'routes';
+        await ensureAppAdmission({ appId, routes: binding.routes, installed: true });
+        start.pending.delete(appId);
+        pass.admitted.push(appId);
+        if (start.reported.delete(appId)) console.log(`[admission] ${appId} is admitted now`);
+      } catch (error) {
+        if (isAppUpdateExecutorLockBusy(error)) { pass.waiting.push(appId); continue; }
+        start.pending.add(appId);
+        const message = describeAdmissionError(error);
+        pass.failed.push({ appId, step: bindStep, error: message });
+        const key = `${bindStep}\n${message}`;
+        if (start.reported.get(appId) !== key) {
+          start.reported.set(appId, key);
+          console.error(`[admission] ${appId}: ${bindStep} failed: ${message}; the app stays pending and is tried again`);
+        }
+      }
+    }
+    return report(start, pass);
+  } catch (error) {
+    throw new AdmissionPassError(step, error);
+  }
+}
+
+/** One line per pass that leaves nothing pending, else one when what is pending changes. */
+function report(start: ReturnType<typeof startAdmissionState>, pass: InstalledAdmissionPass): InstalledAdmissionPass {
+  if (!pass.waiting.length && !pass.failed.length) {
+    if (pass.admitted.length || start.summary) {
+      console.log(`[admission] ${pass.admitted.length} installed app${pass.admitted.length === 1 ? '' : 's'} admitted${start.summary ? '; none is pending now' : ''}`);
+    }
+    start.summary = '';
+    return pass;
+  }
+  const summary = `[admission] ${pass.admitted.length} installed app${pass.admitted.length === 1 ? '' : 's'} admitted;`
+    + (pass.waiting.length ? ` waiting for another operation: ${pass.waiting.join(', ')};` : '')
+    + (pass.failed.length ? ` failed: ${pass.failed.map(failure => failure.appId).join(', ')};` : '')
+    + ' these stay pending and are tried again';
+  const key = `${pass.waiting.join(',')}|${pass.failed.map(failure => failure.appId).join(',')}`;
+  if (start.summary !== key) console.log(summary);
+  start.summary = key;
+  return pass;
+}
+
+/** The fail-closed gate in Caddy for these apps' routes; returns each app with its routes. */
+async function gateInstalledRoutes(installed: InstallMetadata[]) {
   const config = await getConfig();
   const gate = await admissionForwardAuth();
   const controlDials = await currentControlPanelDials();
   let changed = false;
   const bindings: Array<{ metadata: InstallMetadata; routes: Array<{ host: string; pathPrefix: string }> }> = [];
   for (const metadata of installed) {
-    if (metadata.lifecycleState && metadata.lifecycleState !== 'active') continue;
     const binding = { metadata, routes: [] as Array<{ host: string; pathPrefix: string }> };
     bindings.push(binding);
     const addresses = new Set<string>();
@@ -213,13 +319,10 @@ export async function reconcileInstalledAdmission() {
       throw new Error('Installed admission routes did not read back from the gateway');
     }
   }
-  for (const binding of bindings) {
-    await bindInstalledAdmission(binding.metadata);
-    await ensureAppAdmission({ appId: binding.metadata.appId, routes: binding.routes, installed: true });
-  }
+  return bindings;
 }
 
-export async function retainAdmissionOnUninstall(appId: string, keepData: boolean) {
+async function retainAdmissionOnUninstallHere(appId: string, keepData: boolean) {
   await ensureIdentitySchema();
   const policy = await getAdmissionPolicy(appId);
   if (!policy) throw new Error('Application ownership must be resolved before cleanup');
@@ -263,9 +366,7 @@ export async function verifyAdmissionCleanup(metadata: InstallMetadata, keepData
   if (!policy || metadata.installationId !== policy.installationId) {
     throw new Error('Cleanup requires the matching immutable installation identity');
   }
-  const resources = await rows<{ resource_id: string; owner_id: string; state: string; declaration: ResourceOwnership }>(`
-    SELECT resource_id, owner_id::text, state, declaration FROM admission_resources
-    WHERE installation_id = ${sql(policy.installationId)}::uuid`);
+  const resources = await installationResources(policy.installationId);
   if (!keepData && resources.some(r => r.state === 'quarantined')) {
     throw new Error('Quarantined data requires a separate explicit disposition');
   }
@@ -304,3 +405,57 @@ export async function verifyAdmissionCleanup(metadata: InstallMetadata, keepData
   const { verifyAppStorageOwnership } = await import('@/lib/market/storage');
   await verifyAppStorageOwnership(metadata.storageVolumes || []);
 }
+
+// ─── YouEye ID's rows (lib/identity/internal-api.ts): each runs in YouEye ID. Caddy, Incus, the install records and
+// the app locks above stay the Control Panel's.
+
+async function addMachineCallbackHere(installationId: string, host: string, path: string, method: string): Promise<void> {
+  await ensureIdentitySchema();
+  await command(`INSERT INTO admission_machine_callbacks (installation_id, host, path, method)
+    VALUES (${sql(installationId)}::uuid, ${sql(host)}, ${sql(path)}, ${sql(method)})
+    ON CONFLICT DO NOTHING`);
+}
+
+/** The share of a shared-group mount, made for `ownerId` when new; a deleted one is not made again. */
+async function ensureShareHere(shareKey: string, ownerId: string): Promise<{ id: string; owner_id: string }> {
+  await ensureIdentitySchema();
+  await command(`INSERT INTO admission_shares (share_key, owner_id)
+    VALUES (${sql(shareKey)}, ${sql(ownerId)}::uuid)
+    ON CONFLICT (share_key) DO NOTHING`);
+  const [share] = await rows<{ id: string; owner_id: string }>(`
+    SELECT id::text, owner_id::text FROM admission_shares
+    WHERE share_key = ${sql(shareKey)} AND deleted_at IS NULL`);
+  if (!share) throw new Error('Deleted share identity cannot be recreated');
+  return share;
+}
+
+/** A recorded resource's data owner; null when the resource is not recorded. */
+async function resourceOwnerHere(installationId: string, resourceId: string): Promise<{ ownerId: string } | null> {
+  await ensureIdentitySchema();
+  const [row] = await rows<{ owner_id: string }>(`SELECT owner_id::text FROM admission_resources
+    WHERE installation_id = ${sql(installationId)}::uuid AND resource_id = ${sql(resourceId)}`);
+  return row ? { ownerId: row.owner_id } : null;
+}
+
+/** Who installed the app, by its first baseline audit record. */
+async function installBaselineActorHere(installationId: string): Promise<string | null> {
+  await ensureIdentitySchema();
+  const [baseline] = await rows<{ actor_id: string }>(`SELECT actor_id::text FROM admission_audit
+    WHERE installation_id = ${sql(installationId)}::uuid AND action IN ('owner_only_baseline', 'install_baseline')
+    ORDER BY id LIMIT 1`);
+  return baseline?.actor_id ?? null;
+}
+
+async function installationResourcesHere(installationId: string): Promise<Array<{ resource_id: string; owner_id: string; state: string; declaration: ResourceOwnership }>> {
+  await ensureIdentitySchema();
+  return rows<{ resource_id: string; owner_id: string; state: string; declaration: ResourceOwnership }>(`
+    SELECT resource_id, owner_id::text, state, declaration FROM admission_resources
+    WHERE installation_id = ${sql(installationId)}::uuid`);
+}
+
+export const retainAdmissionOnUninstall = identityOperation('admission.retainAdmissionOnUninstall', retainAdmissionOnUninstallHere);
+export const installationResources = identityOperation('admission.installationResources', installationResourcesHere);
+const addMachineCallback = identityOperation('admission.addMachineCallback', addMachineCallbackHere);
+const ensureShare = identityOperation('admission.ensureShare', ensureShareHere);
+const resourceOwner = identityOperation('admission.resourceOwner', resourceOwnerHere);
+const installBaselineActor = identityOperation('admission.installBaselineActor', installBaselineActorHere);

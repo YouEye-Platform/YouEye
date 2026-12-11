@@ -12,7 +12,7 @@ test('the Control Panel raises the connect attempt timeout before anything else 
 
   assert.ok(nodeRuntime >= 0, 'register() keeps its Node runtime branch');
   assert.ok(raise > nodeRuntime, 'the timeout is raised inside the Node runtime branch');
-  for (const later of ['deferCoreStartup(register)', 'process.env.IDENTITY_SERVICE', '/opt/youeye-control-data/telemetry.json', 'startVersionChecker()']) {
+  for (const later of ['deferCoreStartup(register)', 'process.env.IDENTITY_SERVICE', 'startVersionChecker()']) {
     const at = instrumentation.indexOf(later);
     assert.ok(at > raise, `the timeout is raised before ${later}`);
   }

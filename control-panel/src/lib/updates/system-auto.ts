@@ -36,7 +36,7 @@ export interface SystemAutoRecord {
   current?: SystemAutoAttempt;
   attempts: SystemAutoAttempt[];
   failed?: { manifest_sha256: string; version: string; result: string; at: string }[];
-  last_check?: { at: string; result: 'up-to-date' | 'available' | 'error'; version?: string; message?: string };
+  last_check?: { at: string; result: 'up-to-date' | 'available' | 'reinstall' | 'error'; version?: string; message?: string };
   /** night: the box-time date the window started on. */
   held?: { night: string; code: SystemAutoHeldCode; detail?: string; at: string };
   deferred_night?: string;

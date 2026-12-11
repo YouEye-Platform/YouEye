@@ -25,6 +25,8 @@ function load(file: string, mocks: Record<string, unknown>) {
     if (name in mocks) return mocks[name];
     // The app's web addresses are the real module's.
     if (name === './app-routes') return appRoutes;
+    // YouEye ID's internal API: each operation runs where it is called, as in YouEye ID.
+    if (name === '@/lib/identity/internal-api') return { identityOperation: (_name: string, body: unknown) => body };
     return new Proxy({}, { get: (_t, property) => property === '__esModule' ? true
       : () => { throw new Error(`Unexpected effect: ${name}.${String(property)}`); } });
   } });

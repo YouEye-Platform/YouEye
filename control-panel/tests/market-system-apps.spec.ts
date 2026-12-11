@@ -9,6 +9,7 @@ import ts from 'typescript';
 import { openMarketSession } from '../src/lib/market/market-fetch';
 import { sha256Hex } from '../src/lib/market/market-format';
 import * as realSource from '../src/lib/market/source';
+import * as systemContainerLock from '../src/lib/infrastructure/system-container-lock';
 import { buildFixtureMarket } from './fixtures/market';
 import { marketWorld, withMarketState } from './fixtures/market-world';
 
@@ -75,6 +76,7 @@ function infrastructure(configs: Partial<Record<string, Record<string, string> |
     '@/lib/incus/server': incus,
     '@/lib/incus/snapshot': {},
     '@/lib/incus/image-store-use': { withImageStoreUse: (_what: string, work: () => unknown) => work() },
+    './system-container-lock': systemContainerLock,
     '@/lib/market/update-oci': {},
     './resource-policy': {},
     './secrets': {},
@@ -100,12 +102,13 @@ test('the three core images are pinned by digest in the Control Panel', () => {
 
 test('the core container manifests use the pins and no moving tag', () => {
   const { images } = infrastructure({});
-  const manifests = load('src/lib/infrastructure/manifests.ts', { './system-images': images });
+  const manifests = load('src/lib/infrastructure/manifests.ts', { './system-images': images,
+    './base-image': load('src/lib/infrastructure/base-image.ts', {}) });
   assert.equal(manifests.caddyManifest('10.0.0.2').image, PINS.caddy.image);
-  assert.equal(manifests.piholeManifest('192.0.2.10').image, PINS.pihole.image);
+  assert.equal(manifests.piholeManifest('192.0.2.10', 'UTC').image, PINS.pihole.image);
   assert.equal(manifests.postgresManifest('secret').image, PINS.postgresql.image);
   assert.equal(manifests.caddyManifest('10.0.0.2').containerName, 'youeye-caddy');
-  assert.equal(manifests.piholeManifest('192.0.2.10').containerName, 'youeye-pihole');
+  assert.equal(manifests.piholeManifest('192.0.2.10', 'UTC').containerName, 'youeye-pihole');
   assert.equal(manifests.postgresManifest('secret').containerName, 'youeye-postgres');
   assert.doesNotMatch(readControl('src/lib/infrastructure/manifests.ts'), /docker\.io|:latest|17-alpine/);
 });

@@ -11,8 +11,8 @@ import (
 
 func filesCheckpointFixture(t *testing.T) (NativeCoreCheckpoint, CoreJournal, *int, *string, *bool) {
 	t.Helper()
-	p, j, _, _ := rootCheckpointFixture(t)
-	record, err := p.CaptureRoots(context.Background(), j, 1<<20)
+	p, j := coreCheckpointFixture(t)
+	record, err := p.Read(j)
 	if err != nil {
 		t.Fatal(err)
 	}

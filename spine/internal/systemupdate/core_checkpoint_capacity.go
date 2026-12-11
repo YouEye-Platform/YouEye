@@ -15,11 +15,9 @@ import (
 // before maintenance. All pools and Data must each cover it: their advertised
 // free bytes may share backing storage and cannot be added together. Capture
 // methods still recheck after writer closure; this is not a space reservation.
-func (p NativeCoreCheckpoint) CheckCompleteCapacity(ctx context.Context, inventory CoreCheckpointInventory, indexes []CorePayloadIndex) (int64, error) {
-	extra, err := corePayloadStagingBudget(indexes)
-	if err != nil {
-		return 0, err
-	}
+func (p NativeCoreCheckpoint) CheckCompleteCapacity(ctx context.Context, inventory CoreCheckpointInventory) (int64, error) {
+	// The core parts' new containers are clones of images loaded before (verify-members): a margin covers them.
+	var extra int64 = 256 << 20
 	databases, err := p.inspectDatabaseSizes(ctx)
 	if err != nil {
 		return 0, err
@@ -38,13 +36,7 @@ func (p NativeCoreCheckpoint) CheckCompleteCapacity(ctx context.Context, invento
 		return 0, fmt.Errorf("core data budget overflow")
 	}
 	extra += portable * 2
-	required, pools, err := p.rootCapacityBudget(ctx, inventory, extra)
-	if err != nil {
-		return 0, err
-	}
-	if err = p.checkCapacityPools(ctx, pools, required); err != nil {
-		return 0, err
-	}
+	required := extra
 	available := p.AvailableDataBytes
 	if available == nil {
 		available = filesystemAvailableBytes
@@ -57,31 +49,6 @@ func (p NativeCoreCheckpoint) CheckCompleteCapacity(ctx context.Context, invento
 		return 0, fmt.Errorf("insufficient combined Data checkpoint/staging/recovery capacity")
 	}
 	return required, nil
-}
-
-// Both admission and root capture use the same expanded signed-payload budget.
-// A successful combined admission does not permit an unspecified capture budget.
-func corePayloadStagingBudget(indexes []CorePayloadIndex) (int64, error) {
-	if len(indexes) != 2 {
-		return 0, fmt.Errorf("both complete core service indexes required")
-	}
-	var extra int64 = 1
-	for _, index := range indexes {
-		if err := index.Validate(); err != nil {
-			return 0, err
-		}
-		for _, entry := range index.Entries {
-			size := int64(4096)
-			if entry.Size > size {
-				size = entry.Size
-			}
-			if size > (math.MaxInt64-extra)/2 {
-				return 0, fmt.Errorf("expanded core budget overflow")
-			}
-			extra += size * 2
-		}
-	}
-	return extra, nil
 }
 
 func coreDataTreeBytes(root string) (int64, error) {
@@ -146,11 +113,10 @@ func coreCheckpointPreflightFailure(err error) CoreActionObservation {
 }
 
 // PreflightCheckpoint runs after lifecycle admission but before closing ingress
-// or stopping writers. It checks the target cache/member authority and the
-// capacity for the paired checkpoint. The installed files are about to be
-// replaced: they are walked in record mode, so an owner overlay, a changed or a
-// missing file never refuses the checkpoint (verify-members put the counts in
-// its evidence). Only a container whose tree cannot be reached refuses here.
+// or stopping writers. It checks the target cache/member authority, that
+// verify-members loaded the parts' images (its image record), and the capacity
+// for the paired checkpoint. What the installed parts run is never judged here:
+// they are about to be replaced or kept as they are.
 func (s NativeCoreServices) PreflightCheckpoint(ctx context.Context, request string) (CoreCheckpointInventory, int64, error) {
 	var empty CoreCheckpointInventory
 	m := CoreManager{Root: s.Checkpoint.Root}
@@ -178,29 +144,10 @@ func (s NativeCoreServices) PreflightCheckpoint(ctx context.Context, request str
 	if err != nil {
 		return empty, 0, err
 	}
-	indexes := []CorePayloadIndex{}
-	for _, role := range []string{"cp", "ui"} {
-		index, err := s.Cache.IndexSelected(m, j, role)
-		if err != nil {
-			return empty, 0, err
-		}
-		indexes = append(indexes, index)
-		previous, err := coreServiceMember(j.Previous.Release, role)
-		if err != nil {
-			return empty, 0, err
-		}
-		baseline, err := m.LoadPayloadIndex(previous.Artifact.SHA256)
-		if err != nil {
-			return empty, 0, err
-		}
-		name, appDir := "youeye-control", s.CPAppDir
-		if role == "ui" {
-			name, appDir = "youeye-ui", s.UIAppDir
-		}
-		if _, err = VerifyCoreContainerPayload(ctx, name, appDir, baseline, CorePayloadRecord); err != nil {
-			return empty, 0, err
-		}
+	// The parts' images were loaded in verify-members: a missing record means it did not finish.
+	if _, err = readCoreImageRecord(s.Checkpoint.Root, j); err != nil {
+		return empty, 0, err
 	}
-	required, err := s.Checkpoint.CheckCompleteCapacity(ctx, inventory, indexes)
+	required, err := s.Checkpoint.CheckCompleteCapacity(ctx, inventory)
 	return inventory, required, err
 }

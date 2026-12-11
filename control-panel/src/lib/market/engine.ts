@@ -20,6 +20,7 @@
 import { withAppInventory, withAppLifecycle } from './update-admission';
 import { sourceTakesPublicAccess } from './source';
 import type { OCIManifest } from '../infrastructure/types';
+import { SYSTEM_BASE_IMAGE_ALIAS as NATIVE_BASE_IMAGE } from '../infrastructure/base-image';
 import type {
   AppManifest,
   ContainerSpec,
@@ -133,6 +134,7 @@ import {
 } from '@/lib/pointer/managed-apps';
 import { deleteAppStorage, ensureAppStorage, findAppOwnedVolumes, volumesForContainer } from './storage';
 import { spineClient } from '../spine/client';
+import { fileImageOf, stageFileImage } from './app-image-file';
 import { appServiceCredentials } from '../apps/service-credential-store';
 import { prepareCredentialForAppInstall } from '../apps/service-credential-lifecycle';
 import { activateProvisionedCredential, revokeAppCredential, AppServiceIntegrationPending } from '../apps/service-credential-bridge';
@@ -1307,8 +1309,13 @@ async function runInstallJobs(manifest: AppManifest, input: {
     const environment = withPlatformVariables(resolveEnvironment(job.environment, input.ctx), input.platform, Object.keys(job.environment));
     input.created(jobContainerName(input.owner.appId, job.name));
     try {
+      // A job that runs the app's own image file takes it from the image store, loaded there once.
+      const file = manifest.containers.map((container) => fileImageOf(container)).find((image) => image?.image === job.image);
+      const imageFingerprint = file
+        ? (await stageFileImage(file, { what: `the image of ${manifest.metadata.name}` })).fingerprint : undefined;
       const result = await runAppJob({
-        owner: input.owner, job, image: job.image, environment, nic: input.nic, signal: input.signal,
+        owner: input.owner, job, image: job.image, ...(imageFingerprint ? { imageFingerprint } : {}),
+        environment, nic: input.nic, signal: input.signal,
         command: job.command?.map((word) => resolveVariables(word, input.ctx)),
         volumes: jobVolumes(job, mainVolumes),
       });
@@ -1906,10 +1913,11 @@ async function installAppLocked(
             displayName: manifest.metadata.name,
             containerName,
             autostartPriority,
-            image: containerSpec.image,
-            imageServer: 'https://images.linuxcontainers.org',
-            imageProtocol: 'simplestreams',
-            nodeVersion: `${source.node}.x`,
+            // The box's own Debian base, whatever an older record or registration names (`debian/12` from the
+            // image server): a native runtime is made from the image the System image pins, with no download.
+            image: NATIVE_BASE_IMAGE,
+            // The package's own Node.js runs the app; the manifest's `source.node` (22 or 24) is read by older boxes
+            // only, which install that NodeSource line.
             appDir: '/opt/app',
             port: containerSpec.port || 3000,
             volumes: volumesForContainer(storageVolumes, containerName).map((volume) => ({
@@ -1979,6 +1987,15 @@ async function installAppLocked(
           // The image for the box's GPU where the manifest names one (`gpu.images`) and the container uses the GPU
           // (kept images are the kept ones, whatever this says).
           const imageSpec = { ...containerSpec, image: containerImage(containerSpec, recordedGpuPlacement({ gpu: devicePlan.gpuRecord })) };
+          // An image that comes as a release file (`image_file:`) is loaded into the box's image store first (a kept
+          // runtime's image is usually still there); a restore takes the backed-up image.
+          const retainedRuntime = restoreOptions?.retainedRuntimes?.[containerName];
+          const fileImage = fileImageOf(containerSpec, imageSpec.image);
+          let imageFingerprint = restoreOptions?.runtimeImages?.[containerName];
+          if (!imageFingerprint && fileImage) {
+            emit(onEvent, step, totalSteps, 'running', `Loading the image of ${manifest.metadata.name}...`);
+            imageFingerprint = (await stageFileImage(fileImage, { what: `the image of ${manifest.metadata.name}` })).fingerprint;
+          }
           const ociManifest = buildOCIManifest(
             // `${…}` in a command resolve at install as they do on update (update-provider.ts), one argument at a time.
             containerSpec.command
@@ -1988,11 +2005,10 @@ async function installAppLocked(
             appId,
             fullEnv,
             volumesForContainer(storageVolumes, containerName),
-            restoreOptions?.runtimeImages?.[containerName],
+            imageFingerprint,
             identityTrustBundle,
           );
           if (autostartPriority !== undefined) ociManifest.autostartPriority = autostartPriority;
-          const retainedRuntime = restoreOptions?.retainedRuntimes?.[containerName];
           // The owner's USB devices and the GPU are there from the container's first start.
           const usbDevices = usbDevicesFor(containerSpec.name, devicePlan.slots, devicePlan.usb);
           const gpuDevices = gpuDevicesFor(containerSpec, devicePlan.gpu ?? null, recordedGpuPlacement({ gpu: gpuRecord }).held);

@@ -90,7 +90,7 @@ func TestFutureCoreRelease(t *testing.T) {
 		}
 	}
 	newer := map[string]func(map[string]any){
-		"reader 3": func(d map[string]any) { d["minimum_reader"] = 3; d["members"] = "a different shape" },
+		"reader 4": func(d map[string]any) { d["minimum_reader"] = CoreReleaseReader + 1; d["members"] = "a different shape" },
 		"new role": func(d map[string]any) {
 			extra := map[string]any{}
 			for k, v := range member(d, 0) {
@@ -104,6 +104,15 @@ func TestFutureCoreRelease(t *testing.T) {
 		if _, _, err := ParseCoreRelease(mutate(t, change)); !errors.Is(err, ErrNeedsNewerReader) {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+	// Reader 3 is this one: the OCI line's documents (0.8.0) parse; 2 and 1 still do.
+	for _, reader := range []int{1, 2, 3} {
+		if _, _, err := ParseCoreRelease(mutate(t, func(d map[string]any) { d["minimum_reader"] = reader })); err != nil {
+			t.Errorf("reader %d: %v", reader, err)
+		}
+	}
+	if CoreReleaseReader != 3 {
+		t.Fatalf("CoreReleaseReader = %d; the OCI line's documents need 3", CoreReleaseReader)
 	}
 }
 

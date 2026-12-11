@@ -31,9 +31,8 @@ function fixture() {
   }]]);
   const refreshTokens: string[] = [];
   const revoked: string[] = [];
-  class IdentityGrantInvalidated extends Error {}
   const store = {
-    IdentityGrantInvalidated,
+    isIdentityGrantInvalidated: (error: unknown) => error instanceof Error && error.name === 'IdentityGrantInvalidated',
     getClient: async (id: string) => id === 'youeye-app-nextcloud' ? { client_id: id, client_secret: 'secret' } : null,
     consumeAuthCode: async (code: string, clientId: string, redirectUri: string) => {
       await new Promise((resolve) => setImmediate(resolve));
@@ -88,7 +87,7 @@ test('two exchanges of the same code at once: exactly one gets tokens', async ()
 
 test('consumeAuthCode marks the code used in the one statement that reads it', () => {
   const store = readFileSync(join(root, 'src/lib/identity/store.ts'), 'utf8');
-  const consume = store.slice(store.indexOf('export async function consumeAuthCode'), store.indexOf('const SESSION_IDLE_DAYS'));
+  const consume = store.slice(store.indexOf('async function consumeAuthCodeHere'), store.indexOf('const SESSION_IDLE_DAYS'));
   assert.match(consume, /UPDATE identity_auth_codes\s+SET used_at = now\(\)/);
   assert.match(consume, /AND used_at IS NULL\s+AND expires_at > now\(\)\s+RETURNING/);
 });

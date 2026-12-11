@@ -1,44 +1,34 @@
-import { createHash } from 'crypto';
-import { cachedReleaseBytes } from '../releases/cache';
-import { canonicalReleaseRepository, releaseAssetURL, selectedCoreRole } from '../releases/core-release';
-import { spineClient } from '../spine/client';
 /**
- * LXD container deployment via Incus REST API.
- * Used for full-OS containers (Debian) that run Node.js apps. Apps get no
- * Incus or Spine socket proxies and no security.nesting.
+ * System-container deployment of Market native apps via the Incus REST API: a Debian container from the box's base
+ * image that runs the app's Node.js package. Apps get no Incus or Spine socket proxies and no security.nesting.
+ * YouEye's own parts (the dashboard, YouEye AI) run in OCI containers from their images and are not made here.
  */
 
-import { incusRequest, execShell, incusUploadFile, incusUploadLocalFile } from '../incus/server';
-import { applyStaticIP, getSystemStaticIP } from '../incus/static-ips';
+import { incusRequest, execShell, incusUploadLocalFile } from '../incus/server';
 import { nativeConnectionNetworkScript } from '../incus/connection-nic';
 import type { LXDContainerSpec } from './types';
-import { appExecStart } from './node-unit';
+import { appExecStart, verifyBundledNode } from './node-unit';
 import { containerExists, waitOutEarlierOperations } from './oci-deployer';
 import { autostartPriorityConfig, platformAutostartPriority } from '../apps/autostart-order';
-import { releaseArtifactVerificationShell, releaseDownloadShell, verifyReleaseArtifactBuffer } from '@/lib/releases/artifact';
-import { verifyInstalledProductReceipt } from '@/lib/releases/product-release';
 import {
   verifyStagedMarketNativeArtifact,
   type StagedMarketNativeArtifact,
 } from '@/lib/market/native-artifact';
 import { assertInstanceName, APP_TAG, INSTALLATION_TAG, ownershipConfig, type InstanceOwner } from '@/lib/market/instance-ownership';
 
-/** Native app runtimes: the app always lives in /opt/app and Node comes from this list only. */
+/** Native app runtimes: the app always lives in /opt/app and runs the Node.js its own package carries. */
 export const NATIVE_APP_DIR = '/opt/app';
-export const NATIVE_NODE_VERSIONS = ['22.x', '24.x'] as const;
 
 /**
  * The deployer boundary of a Market native app. Everything here reaches a shell command or a
- * systemd unit, so it is checked again even though the manifest schema already allows only
- * `node: 22 | 24` and no app directory at all.
+ * systemd unit, so it is checked again even though the manifest schema already allows no app
+ * directory at all.
  */
 export function assertMarketNativeSpec(spec: LXDContainerSpec): void {
   assertInstanceName(spec.containerName);
   if (spec.appDir !== NATIVE_APP_DIR) throw new Error('Native app directory must be /opt/app');
-  if (!(NATIVE_NODE_VERSIONS as readonly string[]).includes(spec.nodeVersion ?? '')) {
-    throw new Error(`Native app Node.js version must be one of ${NATIVE_NODE_VERSIONS.join(', ')}`);
-  }
-  if (spec.bundledNode) throw new Error('Native apps install Node.js from their manifest line');
+  // A copy of the runtime in /usr/bin (what the dashboard's system container once had) is never a native app's.
+  if ((spec as { bundledNode?: unknown }).bundledNode) throw new Error('Native apps run their package\'s own Node.js where it is, not a copy');
   if (spec.runtime !== undefined && spec.runtime !== 'node') throw new Error('Native apps run on Node.js');
   if (spec.entryFile !== undefined) throw new Error('Native apps start server.js');
   if (spec.postInstallCommands?.length) throw new Error('Native apps cannot run post-install commands');
@@ -54,7 +44,6 @@ export type LXDRelease = {
   version: string;
   url: string;
   artifactSHA256: string;
-  sizeBytes?: number;
 };
 
 function storageDevices(spec: LXDContainerSpec): Record<string, Record<string, string>> {
@@ -79,23 +68,9 @@ function storageDevices(spec: LXDContainerSpec): Record<string, Record<string, s
 }
 
 /**
- * Deploy an LXD container from a spec.
- * Resolves the release, creates a Debian container, installs Node.js, and downloads the app.
- * Idempotent — skips if container already exists.
- */
-export async function deployLXDContainer(
-  spec: LXDContainerSpec,
-  nicDevices?: Record<string, Record<string, string>>,
-): Promise<LXDRelease | null> {
-  return deployLXDContainerInternal(spec, nicDevices);
-}
-
-/**
  * Market-only native app deployment. The Market engine must have downloaded,
  * inspected, classified, and digest-bound these exact bytes before it creates
- * any app-owned resources. Platform callers deliberately cannot select this
- * policy through deployLXDContainer; Pointer and stock YouEye LXD releases
- * keep their own digest-bound selection there.
+ * any app-owned resources.
  */
 export async function deployMarketLXDContainer(
   spec: LXDContainerSpec,
@@ -111,37 +86,26 @@ export async function deployMarketLXDContainer(
   if (await containerExists(spec.containerName)) {
     throw new Error(`An Incus instance named ${spec.containerName} already exists; refusing to reuse it`);
   }
-  return deployLXDContainerInternal(spec, nicDevices, artifact, undefined, tags);
+  return deployLXDContainerInternal(spec, nicDevices, artifact, tags);
 }
 
 async function deployLXDContainerInternal(
   spec: LXDContainerSpec,
-  nicDevices?: Record<string, Record<string, string>>,
-  marketArtifact?: StagedMarketNativeArtifact,
-  preparedRelease?: LXDRelease,
-  ownerTags: Record<string, string> = {},
+  nicDevices: Record<string, Record<string, string>> | undefined,
+  marketArtifact: StagedMarketNativeArtifact,
+  ownerTags: Record<string, string>,
 ): Promise<LXDRelease | null> {
   if (await containerExists(spec.containerName)) return null;
 
-  // Resolve the exact asset before mutating Incus. This avoids leaving a
-  // half-created container merely because the desired release was beyond the
-  // first API page or did not carry standalone.tar.
-  const release = preparedRelease ?? (marketArtifact
-    ? {
-        tag: marketArtifact.tag,
-        version: marketArtifact.version,
-        url: '',
-        artifactSHA256: marketArtifact.artifactSHA256,
-      }
-    : await resolveUIRelease());
+  const release = {
+    tag: marketArtifact.tag,
+    version: marketArtifact.version,
+    url: '',
+    artifactSHA256: marketArtifact.artifactSHA256,
+  };
 
-  // The watchdog can observe the instance as soon as creation completes.
-  // Pin system networking atomically and retain installation ownership through
+  // The watchdog can observe the instance as soon as creation completes: installation ownership is kept through
   // boot.autostart=false until the runtime has been installed successfully.
-  const staticIP = await getSystemStaticIP(spec.containerName);
-  const systemNIC = staticIP ? { eth0: {
-    type: 'nic', network: 'incusbr0', name: 'eth0', 'ipv4.address': staticIP,
-  } } : {};
   const createPayload: Record<string, unknown> = {
     name: spec.containerName,
     source: imageSource(spec),
@@ -155,7 +119,7 @@ async function deployLXDContainerInternal(
   };
 
   // If per-app bridge NIC provided, attach to container at creation time
-  createPayload.devices = { ...storageDevices(spec), ...(nicDevices ?? {}), ...systemNIC };
+  createPayload.devices = { ...storageDevices(spec), ...(nicDevices ?? {}) };
 
   const result = await incusRequest<Record<string, unknown>>(
     'POST',
@@ -171,10 +135,6 @@ async function deployLXDContainerInternal(
   if (result.type === 'async' && result.operation) {
     await waitForLXDOperation(result.operation, 300);
   }
-
-  // Reconcile the system DNS records and prove configuration settled before
-  // starting. An unverified address must never be advertised as installed.
-  await applyStaticIP(spec.containerName);
 
   // Start the container
   const startResult = await incusRequest<Record<string, unknown>>(
@@ -296,7 +256,6 @@ export async function adoptRestoredLXDContainer(
   );
   if (update.type === 'error') throw new Error('Imported application runtime could not be reconciled');
   if (update.type === 'async' && update.operation) await waitForLXDOperation(update.operation, 60);
-  await applyStaticIP(spec.containerName);
   const started = await incusRequest<Record<string, unknown>>(
     'PUT',
     `/1.0/instances/${encodeURIComponent(spec.containerName)}/state`,
@@ -305,68 +264,6 @@ export async function adoptRestoredLXDContainer(
   if (started.type === 'error') throw new Error('Imported application runtime could not start');
   if (started.type === 'async' && started.operation) await waitForLXDOperation(started.operation, 60);
   await waitForContainerReady(spec.containerName);
-}
-
-/**
- * Replace a partial or unhealthy full-OS container, then deploy it from the
- * currently resolved release. LXD application containers do not carry their
- * persistent data inside the deployment directory.
- */
-export async function redeployLXDContainer(
-  spec: LXDContainerSpec,
-  nicDevices?: Record<string, Record<string, string>>,
-): Promise<LXDRelease | null> {
-  await removeLXDContainer(spec);
-  return deployLXDContainer(spec, nicDevices);
-}
-
-/** Managed Pointer consumes only its digest-bound product archive. Validate
- * before deleting any partial prior runtime. */
-export async function deployPointerLXDContainer(
-  spec: LXDContainerSpec,
-  artifact: StagedMarketNativeArtifact,
-  replaceExisting: boolean,
-): Promise<LXDRelease | null> {
-  if (spec.name !== 'pointer' || spec.containerName !== 'youeye-pointer' || spec.runtime !== 'bun') throw new Error('Invalid managed Pointer installation');
-  if (artifact.verification.status !== 'product-release' || artifact.containerName !== spec.containerName) throw new Error('Pointer requires a verified Product archive');
-  if (!artifact.productRelease) throw new Error('Pointer artifact has no product release receipt');
-  const selected = verifyInstalledProductReceipt(artifact.productRelease, {product:'pointer'});
-  if (selected.release.tag !== artifact.tag || selected.release.version !== artifact.version || selected.build.kind !== 'native'
-    || selected.build.assets.find(a => a.name === 'standalone.tar')?.sha256 !== artifact.artifactSHA256) {
-    throw new Error('Pointer archive differs from its product release selection');
-  }
-  await verifyStagedMarketNativeArtifact(artifact);
-  if (replaceExisting) await removeLXDContainer(spec);
-  return deployLXDContainerInternal(spec, undefined, artifact);
-}
-
-async function removeLXDContainer(spec: LXDContainerSpec): Promise<void> {
-  if (await containerExists(spec.containerName)) {
-    // Forced: the instance is deleted right after.
-    const stopped = await incusRequest<Record<string, unknown>>(
-      'PUT',
-      `/1.0/instances/${encodeURIComponent(spec.containerName)}/state`, {
-        action: 'stop', force: true, timeout: 30,
-      },
-    );
-    if (stopped.error) throw new Error(`Failed to stop ${spec.containerName}: ${stopped.error}`);
-    if (stopped.type === 'async' && stopped.operation) {
-      await waitForLXDOperation(stopped.operation, 60);
-    }
-
-    const deleted = await incusRequest<Record<string, unknown>>(
-      'DELETE',
-      `/1.0/instances/${encodeURIComponent(spec.containerName)}`,
-    );
-    if (deleted.error) throw new Error(`Failed to delete ${spec.containerName}: ${deleted.error}`);
-    if (deleted.type === 'async' && deleted.operation) {
-      await waitForLXDOperation(deleted.operation, 60);
-    }
-    if (await containerExists(spec.containerName)) {
-      throw new Error(`Failed to delete ${spec.containerName}: instance still exists after delete operation`);
-    }
-  }
-
 }
 
 /** Wait for an async Incus operation. */
@@ -394,24 +291,6 @@ async function waitForContainerReady(containerName: string): Promise<void> {
   throw new Error(`Container ${containerName} did not become ready in 30s`);
 }
 
-/**
- * The UI artifact of the accepted System release, downloaded from the box's
- * repository: `<repository>/releases/download/<tag>/<name>`.
- */
-export async function resolveUIRelease(): Promise<LXDRelease> {
-  const selected = selectedCoreRole('ui');
-  const repository = canonicalReleaseRepository((await spineClient.getReleaseChannel()).repository);
-  const artifact = selected.member.artifact;
-  return {
-    tag: selected.release.tag,
-    // What the box shows: the accepted release's version. The artifact is bound by SHA-256 and size.
-    version: selected.release.version,
-    url: releaseAssetURL(repository, selected.release.tag, artifact),
-    artifactSHA256: artifact.sha256,
-    sizeBytes: artifact.size_bytes,
-  };
-}
-
 /** The create request's image: a remote alias on the spec's server, or a local alias (the System base image). */
 export function imageSource(spec: LXDContainerSpec): Record<string, string> {
   return spec.imageServer
@@ -419,135 +298,49 @@ export function imageSource(spec: LXDContainerSpec): Record<string, string> {
     : { type: 'image', alias: spec.image };
 }
 
-/** binarySHA256 of a bundle's .youeye-runtime/manifest.json (youeye.node-runtime.v1); throws when it has none. */
-export function bundledNodeSHA256(manifestText: string): string {
-  let manifest: unknown;
-  try {
-    manifest = JSON.parse(manifestText);
-  } catch {
-    throw new Error('The bundled Node runtime manifest is not JSON');
-  }
-  const { schema, binarySHA256 } = (manifest ?? {}) as { schema?: unknown; binarySHA256?: unknown };
-  if (schema !== 'youeye.node-runtime.v1') throw new Error('The bundled Node runtime manifest is not youeye.node-runtime.v1');
-  if (typeof binarySHA256 !== 'string' || !/^[0-9a-f]{64}$/.test(binarySHA256)) {
-    throw new Error('The bundled Node runtime manifest has no valid binarySHA256');
-  }
-  return binarySHA256;
-}
-
-/** Copies <appDir>/.youeye-runtime/node to /usr/bin/node when the copy's sha256 is the given one; refuses otherwise. */
-export function bundledNodeShell(appDir: string, sha256: string): string {
-  if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error('Bundled Node sha256 must be 64 hex characters');
-  return `
-    set -e
-    rm -f /usr/bin/.node.youeye-new
-    install -m 0755 ${shellQuote(`${appDir}/.youeye-runtime/node`)} /usr/bin/.node.youeye-new
-    got=$(sha256sum /usr/bin/.node.youeye-new | cut -d' ' -f1)
-    if [ "$got" != ${shellQuote(sha256)} ]; then
-      rm -f /usr/bin/.node.youeye-new
-      echo "ERROR: the bundled Node runtime has sha256 $got, its manifest says ${sha256}"
-      exit 1
-    fi
-    mv -f /usr/bin/.node.youeye-new /usr/bin/node
-    /usr/bin/node --version
-  `;
-}
+/** curl and the CA bundle, installed with apt only when the image lacks them. */
+export const PREREQUISITES_SHELL = 'command -v curl >/dev/null && test -s /etc/ssl/certs/ca-certificates.crt'
+  + ' || { apt-get update && apt-get install -y curl ca-certificates; }';
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'"'"'`)}'`;
 }
 
-/** Install Node.js (NodeSource, or the bundle's own runtime) and deploy the app from the configured release source. */
+/** Deploy the app from its staged, digest-bound package, on the Node.js runtime the package carries. */
 async function installNodeAndApp(
   spec: LXDContainerSpec,
   release: LXDRelease,
-  marketArtifact?: StagedMarketNativeArtifact,
+  marketArtifact: StagedMarketNativeArtifact,
 ): Promise<string> {
   const cn = spec.containerName;
-  const releaseURL = release.url;
   const artifactSHA256 = release.artifactSHA256;
-  const selectedCore = spec.name === 'ui' ? selectedCoreRole('ui') : null;
-  if (selectedCore && (selectedCore.member.artifact.sha256 !== artifactSHA256 || release.sizeBytes !== selectedCore.member.artifact.size_bytes)) {
-    throw new Error('UI artifact differs from the accepted System release');
-  }
-  const expected = { sha256: artifactSHA256, size_bytes: release.sizeBytes };
-  const digestPath = selectedCore ? '/etc/youeye/core-artifact-sha256' : `${spec.appDir}/.youeye-artifact-sha256`;
-  const cachedRelease = marketArtifact ? null : await cachedReleaseBytes(releaseURL);
-  if (cachedRelease) verifyReleaseArtifactBuffer(cachedRelease, expected);
-  const releaseVerification = !marketArtifact && !cachedRelease
-    ? releaseArtifactVerificationShell('/tmp/app.tar', expected)
-    : '';
+  const digestPath = `${spec.appDir}/.youeye-artifact-sha256`;
 
-  if (selectedCore) {
-    const directory = await execShell(cn, 'mkdir -p /etc/youeye && chmod 0700 /etc/youeye', { timeout: 10_000 });
-    if (directory.exitCode !== 0) throw new Error('Cannot prepare protected core component identity');
+  // The box's Debian base carries curl and the CA bundle, so YouEye's own containers are made with no network. Only
+  // a container made from an image without them (an older base) installs them.
+  const prerequisites = await execShell(cn, PREREQUISITES_SHELL, { timeout: 120_000 });
+  if (prerequisites.exitCode !== 0) {
+    throw new Error(`${cn} has no curl or CA certificates and they could not be installed: ${(prerequisites.stderr || prerequisites.stdout).trim().split('\n').slice(-3).join(' ')}`);
   }
-
-  // Install prerequisites
-  await execShell(cn, 'apt-get update && apt-get install -y curl ca-certificates pamtester', {
-    timeout: 120_000,
-  });
 
   // The container root account is not a login surface. Lock it instead of
   // generating a throwaway password that would have to cross a shell argv.
   await execShell(cn, 'passwd --lock root', { timeout: 10_000 });
 
-  // Native Node apps use the NodeSource line their manifest names. The UI
-  // (bundledNode) and Bun applications carry their exact runtime inside the
-  // digest-verified release artifact, so deployment never executes an unpinned
-  // runtime installer from the network.
-  if (spec.runtime !== 'bun' && !spec.bundledNode) {
-    if (!spec.nodeVersion) throw new Error(`${cn} names no Node.js line`);
-    await execShell(cn, `curl -fsSL https://deb.nodesource.com/setup_${spec.nodeVersion} | bash -`, {
-      timeout: 60_000,
-    });
-    await execShell(cn, 'apt-get install -y nodejs', { timeout: 60_000 });
-  }
+  // A native app carries its exact Node.js runtime inside the digest-verified package, so deployment never runs a
+  // runtime installer from the network. It is checked after the unpack.
 
-  // The Control Panel selected the exact release asset before creating the
-  // container. The container only downloads that asset and checks its digest.
+  // The Market staged the exact package before creating the container; it is uploaded and its digest checked.
   await execShell(cn, `mkdir -p ${spec.appDir}`, { timeout: 10_000 });
-
-  if (marketArtifact) {
-    await verifyStagedMarketNativeArtifact(marketArtifact);
-    await incusUploadLocalFile(cn, '/tmp/app.tar', marketArtifact.path, { timeout: 300_000, mode: '0600' });
-  }
-
-  if (cachedRelease) {
-    await incusUploadFile(cn, '/tmp/app.tar', cachedRelease, { timeout: 300_000, mode: '0600' });
-  }
-  const artifactPreparation = cachedRelease
-    ? `test "$(sha256sum /tmp/app.tar | awk '{print $1}')" = ${shellQuote(createHash('sha256').update(cachedRelease).digest('hex'))}`
-    : marketArtifact
-    ? `
+  await verifyStagedMarketNativeArtifact(marketArtifact);
+  await incusUploadLocalFile(cn, '/tmp/app.tar', marketArtifact.path, { timeout: 300_000, mode: '0600' });
+  const artifactPreparation = `
     echo "Using preflighted Market artifact..."
     test "$(sha256sum /tmp/app.tar | awk '{print $1}')" = ${shellQuote(marketArtifact.artifactSHA256)}
-    `
-    : `
-    echo "Downloading selected standalone release..."
-    download_selected_release() {
-      ${releaseDownloadShell(releaseURL, '/tmp/app.tar')}
-    }
-    retry 3 5 download_selected_release
-    ${releaseVerification}
     `;
 
   const downloadScript = `
     set -e
-
-    # Retry helper: retry <max_attempts> <delay_seconds> <command...>
-    retry() {
-      local max=\$1 delay=\$2; shift 2
-      local attempt=1
-      while true; do
-        if "$@"; then return 0; fi
-        if [ \$attempt -ge \$max ]; then return 1; fi
-        echo "Attempt \$attempt failed, retrying in \${delay}s..."
-        sleep \$delay
-        attempt=\$((attempt + 1))
-        delay=\$((delay * 2))
-      done
-    }
 
     ${artifactPreparation}
     sha256sum /tmp/app.tar | awk '{print \$1}' > ${shellQuote(digestPath)}
@@ -560,7 +353,6 @@ async function installNodeAndApp(
       ls -la ${spec.appDir}
       exit 1
     fi
-    ${spec.runtime === 'bun' ? `test -x "${spec.appDir}/bun" || { echo "ERROR: bundled Bun runtime is missing or not executable"; exit 1; }` : ''}
     echo "App downloaded and verified successfully"
   `;
   const dlResult = await execShell(cn, downloadScript, { timeout: 300_000 });
@@ -570,34 +362,13 @@ async function installNodeAndApp(
     );
   }
 
-  if (spec.bundledNode) {
-    const manifest = await execShell(cn, `cat ${shellQuote(`${spec.appDir}/.youeye-runtime/manifest.json`)}`, { timeout: 10_000 });
-    if (manifest.exitCode !== 0) throw new Error(`${cn} has no bundled Node runtime manifest: ${manifest.stderr}`.trim());
-    const node = await execShell(cn, bundledNodeShell(spec.appDir, bundledNodeSHA256(manifest.stdout)), { timeout: 60_000 });
-    if (node.exitCode !== 0) {
-      throw new Error(`Bundled Node runtime refused for ${cn}: ${node.stdout} ${node.stderr}`.trim());
-    }
-  }
+  // A native app's unit starts the runtime its package carries, where it is (appExecStart).
+  await verifyBundledNode(cn, spec.appDir);
 
   if (spec.postInstallCommands?.length) {
     for (const cmd of spec.postInstallCommands) {
       await execShell(cn, `cd ${spec.appDir} && ${cmd}`, { timeout: 120_000 });
     }
-  }
-
-  // Pointer's release receipt goes into its runtime; a native Market app has none (its manifest pins its package).
-  if (marketArtifact?.productRelease) {
-    const { publishProductProjection } = await import('../releases/product-projection');
-    marketArtifact.runtimeUUID = await publishProductProjection(cn,marketArtifact.productRelease);
-  }
-
-  if (selectedCore) {
-    const marker = Buffer.from(JSON.stringify({ schema: 'youeye.core-component.v1', role: 'ui',
-      requestId: `install-${selectedCore.manifestSHA256}`, manifestSHA256: selectedCore.manifestSHA256,
-      artifactSHA256: selectedCore.member.artifact.sha256 }));
-    await incusUploadFile(cn, '/etc/youeye/.core-component.install.json', marker, { mode: '0600' });
-    const staged = await execShell(cn, 'set -e; target=/etc/youeye/core-component.json; staged=/etc/youeye/.core-component.install.json; if test -e "$target" || test -L "$target"; then test -f "$target" && test ! -L "$target" && cmp -s "$target" "$staged"; fi; mv "$staged" "$target"; sync -f /etc/youeye', { timeout: 10_000 });
-    if (staged.exitCode !== 0) throw new Error('Fresh core component identity differs from retained state');
   }
 
   // Create systemd service file using base64 (more reliable than heredoc over exec API). Next exits 143 on SIGTERM:
@@ -629,9 +400,7 @@ WantedBy=multi-user.target
 
   // Enable and start the service
   await execShell(cn, 'systemctl daemon-reload', { timeout: 10_000 });
-  if (!spec.deferStart) {
-    await execShell(cn, `systemctl enable --now ${serviceName}`, { timeout: 15_000 });
-  }
+  await execShell(cn, `systemctl enable --now ${serviceName}`, { timeout: 15_000 });
 
   const digestResult = await execShell(cn, `cat ${shellQuote(digestPath)}`, { timeout: 10_000 });
   const verifiedDigest = digestResult.stdout.trim().toLowerCase();

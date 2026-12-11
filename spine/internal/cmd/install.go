@@ -168,3 +168,8 @@ func installControl() error {
 	cfg := GetConfig()
 	return container.DeployControlPanel(cfg)
 }
+
+// installIdentity: YouEye ID in its own container, once its database is there (container.InstallIdentity).
+func installIdentity(fresh bool) error {
+	return container.InstallIdentity(fresh)
+}

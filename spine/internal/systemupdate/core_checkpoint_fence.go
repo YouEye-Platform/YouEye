@@ -66,6 +66,11 @@ func (p NativeCoreCheckpoint) Fence(ctx context.Context, request string, runner 
 	} else if err != nil {
 		return "", err
 	}
+	// The core parts this request replaced get their old containers back before anything is checked: the new ones
+	// go (stopped first), the old ones are the checkpoint's, still stopped and held.
+	if err = p.restoreCoreParts(ctx); err != nil {
+		return "", err
+	}
 	// A PostgreSQL move of this request may have left youeye-postgres stopped (from its stop to its start, or an
 	// undo that failed): recovery-postgres, the next step, starts it. Its SQL writers are then closed by definition.
 	postgresMove := p.postgresMoveMayHaveStopped(j)

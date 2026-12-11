@@ -22,17 +22,112 @@ app installed before a change may keep showing the old name; the field's hint sa
 
 ## Where it runs
 
-- The Control Panel bundle (`/opt/app` in the `youeye-control` container) runs twice:
-  - `youeye-control.service` on port 3000 (the Control Panel);
-  - `youeye-id.service` on port 3001 with `IDENTITY_SERVICE=true` (YouEye ID).
+- YouEye ID runs the Control Panel's code with `IDENTITY_SERVICE=true`, in its own Incus OCI container `youeye-id`
+  (static address offset 18 on `incusbr0`, port 3001), made by Spine from the release's Control Panel image
+  (`corepart.IdentitySpec`, `spine/internal/identityhost/`). The image has no shell; the container keeps nothing.
+  - It holds no Incus certificate, no Spine control socket and no Control Panel data folder. Its only folder is
+    `/etc/youeye-id`, a read-only mount of `/var/lib/youeye-state/core/id/etc` on State, which the Control Panel
+    can't see: `id.env`, `database.url` (its runtime login), `service-token`, `control-address`. Spine writes them
+    and restarts the container to change them. What sign-in needs from the host comes through Spine's **narrow
+    door**: a second Spine socket, passed in as `/run/youeye/spine.sock` (an Incus proxy device, `spine-door`), that
+    answers only a few reads (health, an allow-list of `youeye.yaml`, Caddy's and the bridge's addresses, the
+    forward-auth apps' addresses, whether the system database is being moved, the dashboard's name for the sign-in
+    page) and one write, the app-launch consent the person gives on YouEye ID's page, passed to the dashboard
+    (`spine/internal/api/identity_door.go`). Every other path is 404.
+  - Its network ACL `ye-identity` lets in only port 3001 and lets out only PostgreSQL (`youeye-postgres:5432`) and
+    the dashboard (`youeye-ui:3000`); the dashboard reaches it only through its identity proxy, never directly.
+  - Everything that addresses YouEye ID (Caddy's routes for the identity host and forward auth, the apps' doorways
+    to port 3001, the dashboard's identity proxy, the apps' egress ACLs) points at `youeye-id`. Routes a restored
+    backup from an older box brings (to port 3001 of `youeye-control`) are rewritten to it.
+  - A System update makes a new `youeye-id` from the new image in its `apply-cp` step, after the Control Panel's
+    schema step, and keeps the old one as `youeye-id-previous` until the update commits; a recovery gives the old one
+    back ([core-release-contract.md](core-release-contract.md#core-parts-from-images)). When the Control Panel needs
+    it restarted (the box's address changed), it asks Spine (`POST /api/core/identity/restart`), which answers once
+    YouEye ID serves its signing keys again.
+  - A fresh install makes `youeye-id` once the Control Panel has made its database ([Its database](#its-database)).
+  - Boxes before 0.8.0 ran it in a system container, or beside the Control Panel in `youeye-control`; they can't
+    update to 0.8.0.
 - In identity mode, `proxy.ts` allows only the identity routes (`/identity/*`, `/application/o/*`, `/oauth/*`,
-  `/forward-auth/caddy`, the favicon). `instrumentation.ts` starts only the back-channel logout sender there; the
-  platform jobs (health monitor, update checks, backup scheduler, …) run in the Control Panel process only.
+  `/forward-auth/caddy`, the favicon), and `instrumentation.ts` starts no background job. The platform jobs (health
+  monitor, update checks, backup scheduler, the back-channel logout sender, …) run in the Control Panel process.
 - The public host is `<subdomains.identity>.<domain>` from `youeye.yaml` (setup proposes `id`). It must differ from
   the dashboard host. The issuer base is `https://<identity host>` (`lib/identity/config.ts`).
-- Data lives in the platform PostgreSQL (`youeye-postgres`, database `youeye`): tables `identity_*` (users,
-  clients, sessions, codes, refresh tokens, consents, signing keys) and `admission_*` (who may open which app).
-  Schema creation is in `lib/identity/store.ts` and `lib/admission/schema.ts`.
+
+## Its database
+
+- YouEye ID's data is its own database **`youeye_id`** in the system PostgreSQL (`youeye-postgres`): 31 tables,
+  `identity_*` (people, clients, sessions, codes, refresh tokens, consents, signing keys, …) and `admission_*` (who
+  may open which app). No key from another table points into them and every write to them stays among them. Schema:
+  `lib/identity/store.ts` and `lib/admission/schema.ts`; the database and logins: `lib/postgres/identity-database.ts`.
+- Two logins, neither a superuser and neither able to make roles or databases:
+  - `youeye_id_app`: rows only (`SELECT`, `INSERT`, `UPDATE`, `DELETE` on the tables and their sequences), no
+    `CREATE`, owns nothing. YouEye ID in `youeye-id` holds this one and no other: Spine writes its URL to
+    `/etc/youeye-id/database.url` (mode 0600) when it makes `youeye-id`.
+  - `youeye_id_owner`: owns the schema `public` of `youeye_id` and every object in it. Only the Control Panel holds
+    its password (`Data/postgres/.youeye_id_owner_password`, beside the platform one), and uses it only for the
+    schema step of a System update or a fresh install, the check after it that the tables are there (no rows read),
+    and a full restore's same setup (`withIdentityDatabase` in `lib/identity/database.ts`; any other use is refused
+    in code). Backups dump `youeye_id` whole inside the PostgreSQL container, and the independent copy reads YouEye
+    ID's keys through its internal API.
+  - The database itself is owned by `youeye` like every platform database (a System update's checkpoint requires
+    it); `CONNECT` is revoked from everyone else. `pg_hba.conf` starts with a block of ours
+    (`# youeye-id begin` … `# youeye-id end`) that lets `youeye_id_app` in only from youeye-id's address and
+    `youeye_id_owner` only from youeye-control's, rejects both from anywhere else, and rejects every other login
+    (the platform's `youeye` included) from youeye-id's address. The block is put back at
+    every System update's schema step and after the system database moves to a newer PostgreSQL.
+- **Tables from an older backup.** Boxes before 0.8.0 kept these tables in the platform database `youeye`. When a
+  backup from such a box is restored, `youeye_id` is dropped and made again, and the schema step copies the tables
+  from the restored `youeye`: an allow-listed `pg_dump`/`pg_restore` of the 31 tables (anything else in the list
+  refuses the copy), every table's row count compared, then this release's schema and the grants; a row in
+  `identity_database_origin` records that it finished (a `youeye_id` without it is an unfinished attempt, dropped
+  and made again). The tables in `youeye` stay as they were.
+- A fresh install makes `youeye_id`, its logins and its tables in the deployment's infrastructure step, then
+  installs `youeye-id`.
+- Backups list `youeye_id` beside `youeye` (`backup-meta.json`; `youeye_id` and `pointer` are optional names). A
+  backup from before YouEye ID had its own database restores on this release, on a fresh install or in place:
+  `youeye` is restored, then its tables are copied into `youeye_id` (above), and YouEye AI keeps this box's own
+  configuration folder, which such a backup does not have, and is configured again from the restored settings
+  ([control-panel.md](control-panel.md#backups)). An independent copy gives both logins new passwords on the copy.
+
+## The Control Panel's way in: the internal API
+
+- The Control Panel holds no login YouEye ID's code runs on and reads none of its tables. What it needs (People,
+  Access, app installs and removals, the session check, sign-out, the admission projection, removals, copies) it
+  asks YouEye ID through its **internal API**: each operation is one named function of YouEye ID's own code
+  (`identityOperation` in `lib/identity/internal-api.ts`; `lib/identity/operations.ts` lists the modules). In the
+  Control Panel the call is a `POST /internal/v1/<name>` with the arguments as JSON; YouEye ID answers with the
+  result, or with the error (its name, message, code and details: 422), so callers tell a refusal from a failure as
+  before; 503 when its database could not run the call (below). There is no operation that runs SQL it is given, and none that hands out a signing key.
+- A call carries the service token Spine makes (`/var/lib/youeye/config/identity-service-token` in the Control
+  Panel, its copy `/etc/youeye-id/service-token` in youeye-id) and must come from youeye-control's address. Any
+  other process with the code (the Control Panel itself) refuses the calls. Caddy's routes never forward `/internal/`, and the Control Panel's own
+  server answers it with 404.
+- The session check is a call too, kept for 5 seconds per session (`lib/auth/session.ts`).
+
+## When it does not answer
+
+YouEye ID that runs but cannot reach its database counts as not answering: its internal API answers 503 for any
+call its database could not run (not reachable, its login refused, paused for a move, no turn on its one connection
+in time; `PlatformDatabaseUnavailableError` in `lib/postgres/platform-transport.ts`), and 422 only for what an
+operation refused.
+
+- API calls the Control Panel makes to YouEye ID answer **503** `{"error": "YouEye ID is not answering. Try again in a
+  moment.", "code": "identity_unavailable"}` with `Retry-After: 30`, instead of a 500 (`lib/identity/unavailable.ts`):
+  the session check (`requireAuth`: a session cookie YouEye ID could not vouch for), People, the account routes,
+  Access and app installs. The box-password sign-in's session does not need YouEye ID and keeps working.
+- Signing in with YouEye ID needs it: the sign-in pages (`/login`, `/settings/login`) ask it first (3 s) and, when
+  it does not answer, say so and how to reach the Control Panel now: the box-password sign-in on the box itself,
+  through an SSH tunnel to the Control Panel's raw port (`ssh -L 3000:127.0.0.1:3000 <user>@<box IP>`, then
+  `http://localhost:3000`; [control-panel.md](control-panel.md#setup-hosts-and-cookies)).
+- Signing out still ends the Control Panel session; YouEye ID's own session ends with a sign-out from it, or when
+  it expires.
+- The background work that needs it (the back-channel sign-out sender, the admission projection, removals whose 7
+  days have passed, the admission reconcile at start) tries again on its next round.
+- Health checks it every pass (a call to its database through the API, 10 s): **System → Services** shows YouEye ID,
+  and two passes without an answer (about a minute) open the issue `service.id.down` ("YouEye ID is not answering",
+  severity error: it does not refuse installs or the System update that may fix it), resolved when it answers.
+  `youeye doctor` lists it with where its log is.
+- Its log: `youeye logs id` (its console output since the container last started).
 
 ## Accounts
 
@@ -132,8 +227,8 @@ app installed before a change may keep showing the old name; the field's hint sa
     - With no room for a username, a new pair waits the full 60 seconds.
     - With no room even in the reserve, a source that would otherwise have no limit is refused for now: answered
       "try again in 60 seconds", unchecked (fail closed).
-  - The counts end with their window, or at once when the processes restart (`incus exec youeye-control --
-    systemctl restart youeye-control youeye-id` on the box). `DELETE /api/auth/rate-limit` (an administrator) clears
+  - The counts end with their window, or at once when the processes restart (`incus restart youeye-control` and
+    `incus restart youeye-id` on the box). `DELETE /api/auth/rate-limit` (an administrator) clears
     the Control Panel process's counts.
 - The same limits, each scope with its own counts, guard:
   - the Control Panel's PAM login on a bare IP (`/api/auth/login`, scope `cp-login`). Spine also limits PAM checks.
@@ -274,7 +369,8 @@ Rules (`application/o/authorize/route.ts`, `token/route.ts`):
 - Back-channel logout (`backchannel-logout.ts`): every client the session signed in to that registered a logout URI
   gets a signed `logout_token` (with `sid`, `sub`, `jti` and the back-channel event; `typ: logout+jwt`, valid 24 hours)
   by POST, form-encoded. Deliveries sit in a database queue (`identity_logout_deliveries`, with the person and, for an
-  access change, the fixed issue time); `youeye-id.service` sends due ones every 30 seconds and retries with
+  access change, the fixed issue time); the Control Panel process sends due ones every 30
+  seconds (it has the apps' addresses and a route to their networks, which YouEye ID has not) and retries with
   exponential backoff (up to 1 hour apart) until the app answers `200` or `204`, at most 10 attempts within 23 hours
   (`lib/identity/store.ts`). Any other answer, a redirect included, is retried.
   - **Each attempt is signed again**: a new `jti` and `iat` = the time of the attempt, because apps refuse a token

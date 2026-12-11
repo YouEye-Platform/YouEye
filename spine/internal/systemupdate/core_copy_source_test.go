@@ -21,7 +21,7 @@ func TestIndependentCopySourceQuiescenceReconcilesLostAcknowledgement(t *testing
 	states := map[string]string{}
 	uuids := map[string]string{}
 	boot := map[string]string{}
-	for _, name := range []string{"youeye-control", "youeye-ui", "youeye-postgres", "youeye-caddy", "youeye-pihole", "app-notes"} {
+	for _, name := range []string{"youeye-control", "youeye-id", "youeye-ui", "youeye-postgres", "youeye-caddy", "youeye-pihole", "app-notes"} {
 		running := name != "app-notes"
 		resources.Containers = append(resources.Containers, CoreCheckpointContainer{Name: name, UUID: "fixture-" + name, Running: running})
 		uuids[name] = "fixture-" + name
@@ -79,7 +79,7 @@ func TestIndependentCopySourceQuiescenceReconcilesLostAcknowledgement(t *testing
 	if err := m.SetCopySourceRuntime(context.Background(), request, b, p, false, observe); err != nil {
 		t.Fatal(err)
 	}
-	if len(commands) != 5 || commands[0] != "stop:youeye-control" {
+	if len(commands) != 6 || commands[0] != "stop:youeye-control" {
 		t.Fatal("replayed stop or missed writer", commands)
 	}
 	source, err := m.ReadCopySource(request)
@@ -94,7 +94,7 @@ func TestIndependentCopySourceQuiescenceReconcilesLostAcknowledgement(t *testing
 	if err = m.SetCopySourceRuntime(context.Background(), request, b, p, true, observe); err != nil {
 		t.Fatal(err)
 	}
-	if len(commands) != 10 || states["app-notes"] != "Stopped" || states["youeye-control"] != "Running" {
+	if len(commands) != 12 || states["app-notes"] != "Stopped" || states["youeye-control"] != "Running" {
 		t.Fatal("source runtime intent not restored", commands)
 	}
 	for name := range states {

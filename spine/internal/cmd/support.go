@@ -1,14 +1,17 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -24,15 +27,16 @@ import (
 // before anything is written.
 
 const (
-	supportStateRoot   = "/var/lib/youeye-state"
-	supportDataState   = "/var/lib/youeye/state"
-	supportYouEyeYAML  = "/var/lib/youeye/config/youeye.yaml"
-	supportOperations  = "/var/lib/youeye/networks/operations"
-	supportControlName = "youeye-control"
-	supportUIName      = "youeye-ui"
-	supportNamesState  = "/opt/youeye-control-data/youeye-names/lifecycle.json"
-	supportJournalDays = "-7d"
-	supportRecentLines = "500"
+	supportStateRoot    = "/var/lib/youeye-state"
+	supportDataState    = "/var/lib/youeye/state"
+	supportYouEyeYAML   = "/var/lib/youeye/config/youeye.yaml"
+	supportOperations   = "/var/lib/youeye/networks/operations"
+	supportControlName  = "youeye-control"
+	supportUIName       = "youeye-ui"
+	supportIdentityName = "youeye-id"
+	supportNamesState   = "/var/lib/youeye/control/youeye-names/lifecycle.json"
+	supportJournalDays  = "-7d"
+	supportRecentLines  = "500"
 	// The warning sections read at most this many lines, the newest: journalctl -n reads back from the journal's end,
 	// so a crash-looping unit's 200 MB week never makes a section time out before it reaches today. At about
 	// 200 bytes a line it fits the sections' 8 and 12 MB tails.
@@ -41,8 +45,12 @@ const (
 
 var (
 	supportReadFile = os.ReadFile
-	supportPSQL     = supportPSQLQuery
-	supportRun      = supportreport.Command
+	supportPSQL     = func(ctx context.Context, query string) (string, error) { return supportPSQLQuery(ctx, "youeye", query) }
+	// YouEye ID's own database, where its people are.
+	supportIdentityPSQL = func(ctx context.Context, query string) (string, error) {
+		return supportPSQLQuery(ctx, "youeye_id", query)
+	}
+	supportRun = supportreport.Command
 )
 
 func supportJSON(v any) ([]byte, error) { return json.Marshal(v) }
@@ -67,10 +75,10 @@ func supportSections() []supportreport.Section {
 		{Path: "network/network.txt", Title: "Addresses, routes, DNS resolver and listening ports", Kind: supportreport.KindText, Cap: 256 << 10, Collect: supportNetworkText},
 		{Path: "logs/youeye-warnings.txt", Title: "YouEye host services: warnings and errors, last 7 days", Kind: supportreport.KindText, Cap: 3 << 20, KeepTail: true, Collect: supportHostJournal(true)},
 		{Path: "logs/youeye-recent.txt", Title: "YouEye host services: last 500 lines", Kind: supportreport.KindText, Cap: 1 << 20, KeepTail: true, Collect: supportHostJournal(false)},
-		{Path: "logs/control-warnings.txt", Title: "Control Panel and YouEye ID: warnings and errors, last 7 days", Kind: supportreport.KindText, Cap: 2 << 20, KeepTail: true, Collect: supportContainerJournal(supportControlName, true, "youeye-control", "youeye-id")},
-		{Path: "logs/control-recent.txt", Title: "Control Panel and YouEye ID: last 500 lines", Kind: supportreport.KindText, Cap: 1 << 20, KeepTail: true, Collect: supportContainerJournal(supportControlName, false, "youeye-control", "youeye-id")},
-		{Path: "logs/ui-warnings.txt", Title: "YouEye UI (the dashboard): warnings and errors, last 7 days", Kind: supportreport.KindText, Cap: 1 << 20, KeepTail: true, Collect: supportContainerJournal(supportUIName, true, "youeye-ui")},
-		{Path: "logs/ui-recent.txt", Title: "YouEye UI (the dashboard): last 500 lines", Kind: supportreport.KindText, Cap: 1 << 20, KeepTail: true, Collect: supportContainerJournal(supportUIName, false, "youeye-ui")},
+		{Path: "logs/control-warnings.txt", Title: "Control Panel and YouEye ID: warnings and errors in their console output", Kind: supportreport.KindText, Cap: 2 << 20, KeepTail: true, Collect: supportCoreConsole(true, supportControlName, supportIdentityName)},
+		{Path: "logs/control-recent.txt", Title: "Control Panel and YouEye ID: last 500 lines each", Kind: supportreport.KindText, Cap: 1 << 20, KeepTail: true, Collect: supportCoreConsole(false, supportControlName, supportIdentityName)},
+		{Path: "logs/ui-warnings.txt", Title: "YouEye UI (the dashboard): warnings and errors in its console output", Kind: supportreport.KindText, Cap: 1 << 20, KeepTail: true, Collect: supportCoreConsole(true, supportUIName)},
+		{Path: "logs/ui-recent.txt", Title: "YouEye UI (the dashboard): last 500 lines", Kind: supportreport.KindText, Cap: 1 << 20, KeepTail: true, Collect: supportCoreConsole(false, supportUIName)},
 		{Path: "logs/system-warnings.txt", Title: "Kernel, Incus and other host services: warnings and errors, last 7 days", Kind: supportreport.KindText, Cap: 2 << 20, KeepTail: true, Collect: supportSystemJournal},
 		{Path: "logs/platform-consoles.txt", Title: "Caddy and PostgreSQL console output: last 200 lines each", Kind: supportreport.KindText, Cap: 1 << 20, Collect: supportPlatformConsoles},
 	}
@@ -298,14 +306,23 @@ func supportSettings() map[string]any {
 	return out
 }
 
-// supportNames reads the Names lifecycle record from the Control Panel's container; its keys and CSR never leave.
+// supportReadNamesState reads the Names lifecycle record from the Control Panel's folder on Data.
+func supportReadNamesState() ([]byte, error) {
+	raw, err := supportReadFile(supportNamesState)
+	if err == nil && len(raw) > 128<<10 {
+		return nil, fmt.Errorf("lifecycle.json is not a small file")
+	}
+	return raw, err
+}
+
+// supportNames reads the Names lifecycle record from the Control Panel's folder; its keys and CSR never leave.
 func supportNames(ctx context.Context) map[string]any {
-	raw, err := supportRun(ctx, 128<<10, false, nil, "incus", "exec", supportControlName, "--", "cat", supportNamesState)
+	raw, err := supportReadNamesState()
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]any{"configured": false}
+	}
 	if err != nil {
-		if strings.Contains(string(raw), "No such file") {
-			return map[string]any{"configured": false}
-		}
-		return map[string]any{"error": firstLine(string(raw))}
+		return map[string]any{"error": firstLine(err.Error())}
 	}
 	var st map[string]any
 	if err := json.Unmarshal(raw, &st); err != nil {
@@ -413,16 +430,41 @@ func supportSystemJournal(ctx context.Context) ([]byte, error) {
 	return []byte(strings.Join(kept, "")), err
 }
 
-func supportContainerJournal(container string, warnings bool, units ...string) func(context.Context) ([]byte, error) {
+// supportCoreConsole is the console output of core containers (the Control Panel, YouEye ID, the dashboard): the
+// last 500 lines of each, or with warnings the lines of the last 4 MiB that warn or fail.
+func supportCoreConsole(warnings bool, names ...string) func(context.Context) ([]byte, error) {
 	return func(ctx context.Context) ([]byte, error) {
-		args := []string{"exec", container, "--", "journalctl"}
-		for _, u := range units {
-			args = append(args, "-u", u)
+		var out bytes.Buffer
+		var errs []error
+		for _, name := range names {
+			if len(names) > 1 {
+				fmt.Fprintf(&out, "== %s\n", name)
+			}
+			var part bytes.Buffer
+			lines := 500
+			if warnings {
+				lines = 100000
+			}
+			if err := tailConsoleLog(&part, filepath.Join(logsIncusLogRoot, name, "console.log"), lines); err != nil {
+				fmt.Fprintf(&out, "[%v]\n", err)
+				errs = append(errs, fmt.Errorf("%s: %w", name, err))
+				continue
+			}
+			for _, line := range strings.SplitAfter(part.String(), "\n") {
+				if !warnings || supportWarningLine.MatchString(line) {
+					out.WriteString(line)
+				}
+			}
+			if ctx.Err() != nil {
+				return out.Bytes(), ctx.Err()
+			}
 		}
-		args = append(args, supportJournalArgs(warnings)...)
-		return supportRun(ctx, 8<<20, true, nil, "incus", args...)
+		return out.Bytes(), errors.Join(errs...)
 	}
 }
+
+// supportWarningLine is a console line that warns or fails.
+var supportWarningLine = regexp.MustCompile(`(?i)\b(warn(ing)?|error|fatal|unhandled|uncaught|exception|failed)\b`)
 
 func supportPlatformConsoles(ctx context.Context) ([]byte, error) {
 	var out strings.Builder
@@ -499,7 +541,8 @@ func supportTeach(ctx context.Context, r *supportreport.Redactor) {
 	if host := strings.TrimSpace(supportFile("/etc/hostname")); host != "" {
 		r.AddTerm(supportreport.TermDomain, host)
 	}
-	if raw, err := supportPSQL(ctx, `SELECT coalesce(json_agg(json_build_object('u', username, 'e', email, 'n', name, 'f', first_name, 'l', last_name)), '[]') FROM identity_users`); err == nil {
+	// The people in YouEye ID's database.
+	if raw, err := supportIdentityPSQL(ctx, `SELECT coalesce(json_agg(json_build_object('u', username, 'e', email, 'n', name, 'f', first_name, 'l', last_name)), '[]') FROM identity_users`); err == nil {
 		var users []map[string]*string
 		if json.Unmarshal([]byte(strings.TrimSpace(raw)), &users) == nil {
 			for _, u := range users {
@@ -511,7 +554,7 @@ func supportTeach(ctx context.Context, r *supportreport.Redactor) {
 			}
 		}
 	}
-	if raw, err := supportRun(ctx, 128<<10, false, nil, "incus", "exec", supportControlName, "--", "cat", supportNamesState); err == nil {
+	if raw, err := supportReadNamesState(); err == nil {
 		var st struct {
 			Name string `json:"name"`
 			FQDN string `json:"fqdn"`
@@ -523,8 +566,8 @@ func supportTeach(ctx context.Context, r *supportreport.Redactor) {
 	}
 }
 
-// supportPSQLQuery runs one read-only query in the platform database, the password on stdin (never in argv).
-func supportPSQLQuery(ctx context.Context, query string) (string, error) {
+// supportPSQLQuery runs one read-only query in a platform database, the password on stdin (never in argv).
+func supportPSQLQuery(ctx context.Context, database, query string) (string, error) {
 	pass, err := supportReadFile("/var/lib/youeye/postgres/.pg_password")
 	if err != nil {
 		return "", fmt.Errorf("platform database password not readable: %w", err)
@@ -533,7 +576,7 @@ func supportPSQLQuery(ctx context.Context, query string) (string, error) {
 	defer cancel()
 	out, err := supportRun(qctx, 4<<20, false, []byte(strings.TrimSpace(string(pass))+"\n"),
 		"incus", "exec", "youeye-postgres", "--", "sh", "-c",
-		`IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql -h 127.0.0.1 -U youeye -d youeye -v ON_ERROR_STOP=1 -tA -c "$1"`, "sh", query)
+		`IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql -h 127.0.0.1 -U youeye -d "$1" -v ON_ERROR_STOP=1 -tA -c "$2"`, "sh", database, query)
 	if err != nil {
 		return "", fmt.Errorf("%v: %s", err, firstLine(string(out)))
 	}

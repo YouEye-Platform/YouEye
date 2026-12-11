@@ -13,6 +13,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
+	"github.com/youeye-platform/YouEye/spine/internal/identityplace"
 )
 
 type copyAuthorityFile struct {
@@ -113,19 +116,7 @@ func (m CoreManager) PrepareIndependentCopyRuntimeAuthority(ctx context.Context,
 		if copyAuthorityDigest(current) != file.SourceSHA256 {
 			return fmt.Errorf("runtime authority changed outside copy preparation")
 		}
-		if file.Container == "" {
-			e = atomicWrite(file.Path, []byte(file.Content), file.Mode)
-		} else {
-			stage := filepath.Join(m.Root, "copy-authority-stage")
-			if e = atomicWrite(stage, []byte(file.Content), 0600); e != nil {
-				return e
-			}
-			_, e = p.capture(ctx, "incus", "file", "push", "--uid=0", "--gid=0", fmt.Sprintf("--mode=%04o", file.Mode), stage, file.Container+file.Path)
-			removeErr := os.Remove(stage)
-			if e == nil {
-				e = removeErr
-			}
-		}
+		e = copyAuthorityWrite(file.Path, []byte(file.Content), file.Mode)
 		if e != nil {
 			return fmt.Errorf("runtime authority write requires reconciliation")
 		}
@@ -206,7 +197,7 @@ func verifyCopyStoppedRuntime(ctx context.Context, p NativeCoreCheckpoint, sourc
 	for _, c := range actual {
 		found := false
 		for _, expected := range source.Resources.Containers {
-			if c.Name == expected.Name && c.Config["volatile.uuid"] == expected.UUID {
+			if c.Name == expected.Name && corepart.IdentityOf(c.Config) == expected.UUID {
 				found = true
 				break
 			}
@@ -221,11 +212,8 @@ func verifyCopyStoppedRuntime(ctx context.Context, p NativeCoreCheckpoint, sourc
 
 func readCopyAuthorityFile(ctx context.Context, p NativeCoreCheckpoint, file copyAuthorityFile) ([]byte, error) {
 	if file.Container != "" {
-		raw, err := p.capture(ctx, "incus", "file", "pull", file.Container+file.Path, "-")
-		if err != nil || len(raw) > 1<<20 {
-			return nil, fmt.Errorf("copied runtime configuration unavailable")
-		}
-		return raw, nil
+		// Every core part's files are in its host folder now; a journal naming a file inside a container is not ours.
+		return nil, fmt.Errorf("copied runtime configuration unavailable")
 	}
 	raw, err := ReadCoreState(file.Path, 1<<20)
 	if err != nil {
@@ -234,7 +222,15 @@ func readCopyAuthorityFile(ctx context.Context, p NativeCoreCheckpoint, file cop
 	return raw, nil
 }
 
+// copyAuthorityWrite writes a prepared file (tests replace it to cut a preparation short).
+var copyAuthorityWrite = atomicWrite
+
 func copyAuthorityTargets(root string) []copyAuthorityFile {
+	// The core containers' own files are in their host folders (corepart): the Control Panel's and YouEye ID's on
+	// State, the dashboard's on Data.
+	control := func(name string) string { return filepath.Join(corepart.ControlEtc(), name) }
+	identity := func(name string) string { return filepath.Join(corepart.IdentityEtc(), name) }
+	ui := func(name string) string { return filepath.Join(corepart.UIEtc(), name) }
 	return []copyAuthorityFile{
 		{Path: filepath.Join(root, "control/.deploy_secret"), Mode: 0600},
 		{Path: filepath.Join(root, "control/.bridge_token"), Mode: 0600},
@@ -242,17 +238,35 @@ func copyAuthorityTargets(root string) []copyAuthorityFile {
 		{Path: filepath.Join(root, "pointer/.jwt_secret"), Mode: 0600},
 		{Path: filepath.Join(root, "pointer/.encryption_secret"), Mode: 0600},
 		{Path: filepath.Join(root, "ui/.env"), Mode: 0600},
-		{Container: "youeye-control", Path: "/etc/systemd/system/youeye-control.service", Mode: 0644},
-		{Container: "youeye-control", Path: "/etc/systemd/system/youeye-id.service", Mode: 0644},
-		{Container: "youeye-control", Path: "/etc/youeye/ui-bridge-token", Mode: 0600},
-		{Container: "youeye-control", Path: "/etc/youeye/cli-token", Mode: 0600},
-		{Container: "youeye-ui", Path: "/etc/youeye/ui-bridge-token", Mode: 0600},
-		{Container: "youeye-ui", Path: "/etc/youeye-ui.env", Mode: 0600},
+		{Path: control("control.env"), Mode: 0600},
+		{Path: identity("id.env"), Mode: 0600},
+		{Path: control("ui-bridge-token"), Mode: 0600},
+		{Path: control("cli-token"), Mode: 0600},
+		{Path: ui("ui-bridge-token"), Mode: 0600},
+		{Path: ui("ui.env"), Mode: 0600},
 		{Path: filepath.Join(root, "pihole/.web_password"), Mode: 0600},
 		{Path: filepath.Join(root, "postgres/.pg_password"), Mode: 0600},
-		{Container: "youeye-pointer", Path: "/etc/youeye-pointer.env", Mode: 0600},
+		// YouEye AI's managed configuration, in its host folder on Data (its container reads it at start).
+		{Path: filepath.Join(root, "pointer/etc/pointer.env"), Mode: 0600},
+		// YouEye ID's own database logins: their passwords, and youeye-id's runtime login, which names the runtime
+		// password; then the token of its internal API, the Control Panel's and youeye-id's copy.
+		{Path: identityplace.OwnerPasswordPath(root), Mode: 0600},
+		{Path: identityplace.AppPasswordPath(root), Mode: 0600},
+		{Path: identity("database.url"), Mode: 0600},
+		{Path: identityplace.ServiceTokenPath(root), Mode: 0600},
+		{Path: identity("service-token"), Mode: 0600},
 	}
 }
+
+// The positions of YouEye ID's database logins in copyAuthorityTargets.
+const (
+	copyIdentityOwnerSecret      = 15
+	copyIdentityAppSecret        = 16
+	copyIdentityDatabaseURL      = 17
+	copyIdentityServiceToken     = 18
+	copyIdentityServiceTokenCopy = 19
+)
+
 func validateCopyAuthorityFiles(files []copyAuthorityFile, root string) error {
 	expected := copyAuthorityTargets(root)
 	if len(files) != len(expected) {
@@ -268,7 +282,7 @@ func validateCopyAuthorityFiles(files []copyAuthorityFile, root string) error {
 }
 func prepareCopyAuthorityFiles(ctx context.Context, p NativeCoreCheckpoint) ([]copyAuthorityFile, error) {
 	secrets := map[string]string{}
-	for _, name := range []string{"deploy", "bridge", "cli", "pointer-jwt", "pointer-encryption", "ui-jwt", "cp-jwt", "identity-jwt", "pihole", "postgres"} {
+	for _, name := range []string{"deploy", "bridge", "cli", "pointer-jwt", "pointer-encryption", "ui-jwt", "cp-jwt", "identity-jwt", "pihole", "postgres", "identity-owner", "identity-app", "identity-service"} {
 		var data [32]byte
 		if _, err := rand.Read(data[:]); err != nil {
 			return nil, err
@@ -301,10 +315,7 @@ func prepareCopyAuthorityFiles(ctx context.Context, p NativeCoreCheckpoint) ([]c
 				value, err = replaceCopyDatabaseURL(value, secrets["postgres"], "youeye_ui")
 			}
 		case 6:
-			value, err = replaceCopyEnvironment(string(raw), "Environment=", map[string]string{"JWT_SECRET": secrets["cp-jwt"], "TEST_ADMIN_SECRET": secrets["deploy"]})
-			if err == nil && strings.Contains(value, "Environment=PIHOLE_PASSWORD=") {
-				value, err = replaceCopyEnvironment(value, "Environment=", map[string]string{"PIHOLE_PASSWORD": secrets["pihole"]})
-			}
+			value, err = replaceCopyEnvironment(string(raw), "", map[string]string{"JWT_SECRET": secrets["cp-jwt"], "TEST_ADMIN_SECRET": secrets["deploy"]})
 		case 13:
 			value = secrets["postgres"]
 		case 14:
@@ -315,7 +326,15 @@ func prepareCopyAuthorityFiles(ctx context.Context, p NativeCoreCheckpoint) ([]c
 		case 12:
 			value = secrets["pihole"]
 		case 7:
-			value, err = replaceCopyEnvironment(string(raw), "Environment=", map[string]string{"JWT_SECRET": secrets["identity-jwt"]})
+			value, err = replaceCopyEnvironment(string(raw), "", map[string]string{"JWT_SECRET": secrets["identity-jwt"]})
+		case copyIdentityOwnerSecret:
+			value = secrets["identity-owner"]
+		case copyIdentityAppSecret:
+			value = secrets["identity-app"]
+		case copyIdentityDatabaseURL:
+			value, err = replaceCopyIdentityDatabaseURL(string(raw), secrets["identity-app"])
+		case copyIdentityServiceToken, copyIdentityServiceTokenCopy:
+			value = secrets["identity-service"] + "\n"
 		}
 		if err != nil {
 			return nil, err
@@ -323,6 +342,20 @@ func prepareCopyAuthorityFiles(ctx context.Context, p NativeCoreCheckpoint) ([]c
 		file.Content = value
 	}
 	return files, nil
+}
+
+// replaceCopyIdentityDatabaseURL gives youeye-id's runtime login (one line, identityhost.DatabaseURL) the new password,
+// keeping its login, address and database.
+func replaceCopyIdentityDatabaseURL(raw, password string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "postgresql" || u.User == nil || u.User.Username() != "youeye_id_app" || u.Hostname() == "" || u.Path != "/youeye_id" || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("unsupported copied YouEye ID database binding")
+	}
+	if old, ok := u.User.Password(); !ok || old == "" {
+		return "", fmt.Errorf("copied YouEye ID database credential missing")
+	}
+	u.User = url.UserPassword("youeye_id_app", password)
+	return u.String() + "\n", nil
 }
 
 // Replace only exact declared credentials. Unsupported/missing/duplicate
@@ -343,7 +376,19 @@ func replaceCopyEnvironment(raw, prefix string, values map[string]string) (strin
 				if strings.TrimPrefix(line, needle) == "" {
 					return "", fmt.Errorf("copied credential is empty")
 				}
-				lines[i] = needle + values[key]
+				switch quoteOf(strings.TrimPrefix(line, needle)) {
+				case '"':
+					// YouEye AI's env file double-quotes every value (Bun reads it); the new value keeps that form.
+					lines[i] = needle + `"` + strings.ReplaceAll(values[key], "$", `\$`) + `"`
+				case '\'':
+					// The core parts' env files (corepart.Env.Render) single-quote every value, taken as it is.
+					if strings.ContainsAny(values[key], "'\r\n") {
+						return "", fmt.Errorf("copied credential cannot be single-quoted")
+					}
+					lines[i] = needle + "'" + values[key] + "'"
+				default:
+					lines[i] = needle + values[key]
+				}
 			}
 		}
 		if count != 1 {
@@ -351,6 +396,29 @@ func replaceCopyEnvironment(raw, prefix string, values map[string]string) (strin
 		}
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+// quoteOf is the quote character an env file value is written in: a double quote (YouEye AI's file), a single
+// quote (the core parts' files, corepart.Env.Render), or 0 for a bare value.
+func quoteOf(value string) byte {
+	if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
+		return value[0]
+	}
+	return 0
+}
+
+// envValue is an env file value as its reader sees it: a double-quoted one without its quotes and with `\$` read as
+// `$` (YouEye AI's file, which Bun reads); a single-quoted one without its quotes, taken as it is (Node's
+// --env-file, what corepart.Env.Render writes); a bare one as written. So a value reads the same whichever of
+// these forms a later writer (corepart.WriteEnv) puts it in.
+func envValue(value string) string {
+	switch quoteOf(value) {
+	case '"':
+		return strings.ReplaceAll(value[1:len(value)-1], `\$`, "$")
+	case '\'':
+		return value[1 : len(value)-1]
+	}
+	return value
 }
 
 // Keep the exact local database/user/address. Only the machine password changes.
@@ -361,7 +429,7 @@ func replaceCopyDatabaseURL(raw, password, database string) (string, error) {
 			if before != "" {
 				return "", fmt.Errorf("ambiguous copied database binding")
 			}
-			before = strings.TrimPrefix(line, "DATABASE_URL=")
+			before = envValue(strings.TrimPrefix(line, "DATABASE_URL="))
 		}
 	}
 	u, err := url.Parse(before)

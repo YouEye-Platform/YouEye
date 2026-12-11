@@ -19,11 +19,24 @@ import (
 )
 
 const (
-	SystemBaseImageAlias = "youeye-debian-12"
+	// SystemBaseImageAlias names the pinned base of the system containers in the local image store. It names the
+	// base by its role, not by its Debian release, so a later release moves it without a rename.
+	SystemBaseImageAlias = "youeye-debian"
+	// LegacyBaseImageAlias is the name a Control Panel before 0.7.0 creates the UI and Pointer from. Spine keeps it
+	// on the pinned image while it exists (a System update starts the old Control Panel before the new one); the
+	// new Control Panel deletes it (its image prune, lib/incus/image-prune.ts).
+	LegacyBaseImageAlias = "youeye-debian-12"
 	containerBaseSchema  = "youeye.container-base.v1"
-	containerBaseProduct = "debian:bookworm:amd64:default"
 	containerBasePinFile = "container-base.json"
 )
+
+// containerBaseReleases are the products a pin may name, each with the names Incus may give its release
+// (image property `release`): the Debian releases the system containers run on. A new release is added here and in
+// fetch-container-base.sh together.
+var containerBaseReleases = map[string][]string{
+	"debian:bookworm:amd64:default": {"bookworm", "12"},
+	"debian:trixie:amd64:default":   {"trixie", "13"},
+}
 
 // containerBaseFiles are the two files of the pinned image, in the order Incus
 // hashes them into the image fingerprint.
@@ -31,9 +44,14 @@ var containerBaseFiles = []string{"incus.tar.xz", "root.squashfs"}
 
 // ContainerBaseDir is where the System image carries the pinned base image of
 // the system containers: its two files and the pin (appliance/container-base.json).
-var ContainerBaseDir = "/usr/share/youeye/container-base/debian-12"
+var ContainerBaseDir = "/usr/share/youeye/container-base"
 
-// imageMetadataDir holds debian-12.json, a record of the image the alias names.
+// legacyContainerBaseDir is where images before 0.7.0 carry it (Debian 12). Read only when ContainerBaseDir holds
+// no pin.
+var legacyContainerBaseDir = "/usr/share/youeye/container-base/debian-12"
+
+// imageMetadataDir holds container-base.json, a record of the image the alias names (debian-12.json before 0.7.0,
+// removed when the new record is written).
 var imageMetadataDir = "/var/lib/youeye/images"
 
 // baseImageLockPath serialises the import between a deploy and the start-up
@@ -93,9 +111,9 @@ type baseImageStore interface {
 	Delete(fingerprint string) error
 }
 
-// EnsureSystemBaseImage makes the pinned Debian 12 image that the System image
-// carries (ContainerBaseDir) the local Incus alias youeye-debian-12, from which
-// the system containers are created. There is no network source: a System image
+// EnsureSystemBaseImage makes the pinned Debian image that the System image
+// carries (ContainerBaseDir) the local Incus alias youeye-debian, from which
+// the system containers are created and onto which RebaseContainer moves them. There is no network source: a System image
 // without the pinned files is an error. An alias already on the pinned image is
 // left as it is; an alias on another image (an older release's) is moved to the
 // pinned image, and the old image stays, unaliased, for the Control Panel's
@@ -112,7 +130,23 @@ func EnsureSystemBaseImage() error {
 		return err
 	}
 	defer unlock()
-	return ensureSystemBaseImage(cliBaseImageStore{}, ContainerBaseDir)
+	return ensureSystemBaseImage(cliBaseImageStore{}, containerBaseDir())
+}
+
+// containerBaseDir is ContainerBaseDir, or the folder of an image before 0.7.0 when only that one holds a pin.
+func containerBaseDir() string {
+	if _, err := os.Stat(filepath.Join(ContainerBaseDir, containerBasePinFile)); err != nil {
+		if _, legacy := os.Stat(filepath.Join(legacyContainerBaseDir, containerBasePinFile)); legacy == nil {
+			return legacyContainerBaseDir
+		}
+	}
+	return ContainerBaseDir
+}
+
+// PinnedBaseFingerprint is the fingerprint of the base image the System image pins.
+func PinnedBaseFingerprint() (string, error) {
+	pin, err := readContainerBasePin(containerBaseDir())
+	return pin.Fingerprint, err
 }
 
 func ensureSystemBaseImage(store baseImageStore, dir string) error {
@@ -127,8 +161,11 @@ func ensureSystemBaseImage(store baseImageStore, dir string) error {
 		return fmt.Errorf("read local image alias %s: %w", SystemBaseImageAlias, err)
 	}
 	if current != nil && current.Fingerprint == pin.Fingerprint && !current.Cached {
-		if err := validateDebian12Image(current); err != nil {
+		if err := validateBaseImage(current, pin); err != nil {
 			return fmt.Errorf("local image %s failed validation: %w", SystemBaseImageAlias, err)
+		}
+		if err := followLegacyAlias(store, pin); err != nil {
+			return err
 		}
 		if err := writeImageMetadata(current, pin); err != nil {
 			return err
@@ -184,13 +221,34 @@ func ensureSystemBaseImage(store baseImageStore, dir string) error {
 	if info.Cached {
 		return fmt.Errorf("local alias %s names a cached image, which Incus would expire", SystemBaseImageAlias)
 	}
-	if err := validateDebian12Image(info); err != nil {
+	if err := validateBaseImage(info, pin); err != nil {
 		return fmt.Errorf("imported base image %s failed validation: %w", SystemBaseImageAlias, err)
+	}
+	if err := followLegacyAlias(store, pin); err != nil {
+		return err
 	}
 	if err := writeImageMetadata(info, pin); err != nil {
 		return err
 	}
 	fmt.Printf("✓ Base image %s ready (%s, %s)\n", SystemBaseImageAlias, pin.Version, shortFingerprint(pin.Fingerprint))
+	return nil
+}
+
+// followLegacyAlias moves the alias older Control Panels create containers from onto the pinned image, when the
+// box still has it. It is never created: a box set up from this release has none, and the new Control Panel deletes
+// it once it runs. An older Spine that runs again (the previous slot after a failed update) makes it again on its
+// own pin.
+func followLegacyAlias(store baseImageStore, pin containerBasePin) error {
+	legacy, err := store.Alias(LegacyBaseImageAlias)
+	if err != nil {
+		return fmt.Errorf("read local image alias %s: %w", LegacyBaseImageAlias, err)
+	}
+	if legacy == nil || legacy.Fingerprint == pin.Fingerprint {
+		return nil
+	}
+	if err := store.SetAlias(LegacyBaseImageAlias, pin.Fingerprint, true); err != nil {
+		return fmt.Errorf("point %s at the pinned base image: %w", LegacyBaseImageAlias, err)
+	}
 	return nil
 }
 
@@ -203,8 +261,8 @@ func readContainerBasePin(dir string) (containerBasePin, error) {
 	if err := json.Unmarshal(data, &pin); err != nil {
 		return pin, fmt.Errorf("read the container base pin in %s: %w", dir, err)
 	}
-	if pin.Schema != containerBaseSchema || pin.Product != containerBaseProduct {
-		return pin, fmt.Errorf("the container base pin in %s is %q for %q, want %s for %s", dir, pin.Schema, pin.Product, containerBaseSchema, containerBaseProduct)
+	if _, known := containerBaseReleases[pin.Product]; pin.Schema != containerBaseSchema || !known {
+		return pin, fmt.Errorf("the container base pin in %s is %q for %q, want %s for a Debian release Spine knows", dir, pin.Schema, pin.Product, containerBaseSchema)
 	}
 	if !sha256Hex.MatchString(pin.Fingerprint) {
 		return pin, fmt.Errorf("the container base pin in %s has no valid fingerprint", dir)
@@ -360,7 +418,8 @@ func parseLocalImageList(alias string, out []byte) (*imageInfo, error) {
 	return &found[0], nil
 }
 
-func validateDebian12Image(info *imageInfo) error {
+// validateBaseImage checks that an image is the amd64 container image of the Debian release the pin names.
+func validateBaseImage(info *imageInfo, pin containerBasePin) error {
 	if info == nil {
 		return fmt.Errorf("image info is empty")
 	}
@@ -377,10 +436,13 @@ func validateDebian12Image(info *imageInfo) error {
 		return fmt.Errorf("os is %q, want Debian", info.Properties["os"])
 	}
 	release := strings.ToLower(info.Properties["release"])
-	if release != "bookworm" && release != "12" {
-		return fmt.Errorf("release is %q, want bookworm/12", info.Properties["release"])
+	names := containerBaseReleases[pin.Product]
+	for _, name := range names {
+		if release == name {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("release is %q, want %s", info.Properties["release"], strings.Join(names, "/"))
 }
 
 func writeImageMetadata(info *imageInfo, pin containerBasePin) error {
@@ -400,10 +462,11 @@ func writeImageMetadata(info *imageInfo, pin containerBasePin) error {
 	if err != nil {
 		return fmt.Errorf("failed to encode image metadata: %w", err)
 	}
-	path := filepath.Join(imageMetadataDir, "debian-12.json")
+	path := filepath.Join(imageMetadataDir, "container-base.json")
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		return fmt.Errorf("failed to write image metadata: %w", err)
 	}
+	_ = os.Remove(filepath.Join(imageMetadataDir, "debian-12.json"))
 	return nil
 }
 

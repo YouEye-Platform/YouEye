@@ -1,6 +1,6 @@
 import { startContainer, waitForRunning, waitForOperation } from '@/lib/incus/snapshot';
 import { lstat, readdir } from 'node:fs/promises';
-import { incusRequest, execCommand } from '@/lib/incus/server';
+import { incusRequest } from '@/lib/incus/server';
 import { beginContainerMaintenance } from '@/lib/maintenance/container-maintenance';
 import { withAppLifecycle } from '@/lib/market/update-admission';
 import { runPairedPointerBackup } from './paired-backup-operation';
@@ -27,10 +27,8 @@ export async function withPairedPointerBackup<T>(work: () => Promise<T>): Promis
     return runPairedPointerBackup(work, {
     state: async () => {
       const state = await pointerBackupState();
-      if (firstObservation && state === 'Running') {
-        const service = await execCommand('youeye-pointer', ['/usr/bin/systemctl', 'is-active', 'youeye-pointer.service'], { timeout: 10_000 });
-        serviceWasActive = service.exitCode === 0;
-      }
+      // The container runs Pointer itself (its image's command): a running container is a running service.
+      if (firstObservation && state === 'Running') serviceWasActive = true;
       firstObservation = false;
       return state;
     },

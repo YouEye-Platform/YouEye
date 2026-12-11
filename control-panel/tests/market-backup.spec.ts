@@ -12,7 +12,8 @@ import test from 'node:test';
 import * as jsonStore from '../src/lib/storage/json-store';
 import { load } from './fixtures/market-world';
 import {
-  MARKET_BACKUP_FILES, marketFilePath, readMarketStateFromBackup, restoreMarketState, stageMarketState,
+  FILE_APP_BACKUP_FILE, MARKET_BACKUP_FILES, fileAppStorePath, marketFilePath, readMarketStateFromBackup, restoreMarketState,
+  stageFileAppStore, stageMarketState,
 } from '../src/lib/backup/market-state';
 
 const root = process.env.CONTROL_PANEL_ROOT || path.join(import.meta.dirname, '..');
@@ -20,6 +21,7 @@ const read = (file: string) => readFileSync(path.join(root, file), 'utf8');
 
 const SOURCES = JSON.stringify({ active_sources: [{ id: 'official', enabled: true },
   { id: 'friend', name: 'Friend', url: 'https://markets.example.org/friend/', enabled: true, priority: 1, accepted_at: '2026-11-18T10:00:00.000Z' }] });
+const FILE_APPS = JSON.stringify({ schemaVersion: 1, entries: { myapp: { sourceId: 'file:myapp', appId: 'myapp', fileName: 'myapp-1.0.0.youeye-app' } } });
 const DIRECT = JSON.stringify({ schemaVersion: 1, entries: { 'direct:abc': { sourceId: 'direct:abc', manifestUrl: 'https://apps.example.org/demo/youeye-app.yaml' } } });
 
 function folders() {
@@ -205,12 +207,14 @@ test('the core backup records its Market files and a full restore uses them; mar
   const core = read('src/lib/backup/core-backup.ts');
   assert.match(core, /marketFiles = await stageMarketState\(stagingDir, YOUEYE_DATA_DIR\)/);
   assert.match(core, /infraContainers: INFRA_CONTAINERS,\s*\/\/[^\n]*\n\s*marketFiles,/);
+  assert.match(core, /fileApps = await stageFileAppStore\(stagingDir, YOUEYE_DATA_DIR\)/);
+  assert.match(core, /marketFiles,\n(\s*\/\/[^\n]*\n)*\s*fileApps,/);
   const volumes = core.slice(core.indexOf('const INFRA_VOLUME_PATHS'), core.indexOf('];', core.indexOf('const INFRA_VOLUME_PATHS')));
   assert.doesNotMatch(volumes, /markets|market-sources/);
 
   const restore = read('src/lib/backup/full-restore.ts');
   // Read and checked with the other mandatory inputs, before the live server changes; skipped for older backups.
-  const check = restore.indexOf('readMarketStateFromBackup(coreStagingDir, coreMeta.marketFiles)');
+  const check = restore.indexOf('readMarketStateFromBackup(coreStagingDir, coreMeta.marketFiles, coreMeta.fileApps)');
   assert.ok(check > 0 && check < restore.indexOf("runStep('remove-current-apps'"));
   assert.match(restore, /coreMeta\.marketFiles === undefined \? null/);
   // Put back before the apps are restored, then the stores of sources the list no longer names go.
@@ -225,4 +229,59 @@ test('Spine archives the staging folder as it is: the Market files need nothing 
   for (const file of ['runner.go', 'restore.go', 'volumes.go']) {
     assert.doesNotMatch(read(`../spine/internal/backup/${file}`), /installed-apps\.json|market-sources|direct-market-apps/);
   }
+});
+
+test('the apps added from a file are backed up apart from marketFiles, and a full restore puts them back', async () => {
+  assert.equal(fileAppStorePath(), '/var/lib/youeye/state/file-market-apps.json');
+  assert.match(read('src/lib/market/file-apps.ts'), /statePath\('file-market-apps\.json'\)/);
+  // Not a marketFiles name: a Control Panel from before it refuses names it does not know, and ignores fileApps.
+  assert.ok(!Object.hasOwn(MARKET_BACKUP_FILES, FILE_APP_BACKUP_FILE));
+  const f = folders();
+  try {
+    assert.equal(await stageFileAppStore(f.staging, f.data), false, 'a box with no app from a file');
+    writeFileSync(path.join(f.data, 'state', 'file-market-apps.json'), FILE_APPS);
+    assert.equal(await stageFileAppStore(f.staging, f.data), true);
+    const staged = path.join(f.staging, 'market', 'file-market-apps.json');
+    assert.equal(readFileSync(staged, 'utf8'), FILE_APPS);
+    assert.equal(statSync(staged).mode & 0o777, 0o600);
+
+    // The restore takes it onto a reinstalled box (no state folder yet).
+    const state = await readMarketStateFromBackup(f.staging, [], true);
+    assert.equal(state?.fileApps?.toString('utf8'), FILE_APPS);
+    const g = folders();
+    try {
+      rmSync(path.join(g.data, 'state'), { recursive: true });
+      await restoreMarketState(state!, g.data);
+      assert.equal(readFileSync(path.join(g.data, 'state', 'file-market-apps.json'), 'utf8'), FILE_APPS);
+      assert.equal(statSync(path.join(g.data, 'state', 'file-market-apps.json')).mode & 0o777, 0o600);
+
+      // A backup that does not say (made before) leaves the target's store alone.
+      const older = await readMarketStateFromBackup(f.staging, []);
+      assert.equal(older?.fileApps, undefined);
+      await restoreMarketState(older!, g.data);
+      assert.equal(readFileSync(path.join(g.data, 'state', 'file-market-apps.json'), 'utf8'), FILE_APPS);
+
+      // A backup whose box had none removes the target's: the box's apps from a file are the backup's.
+      const none = await readMarketStateFromBackup(f.staging, [], false);
+      assert.equal(none?.fileApps, null);
+      await restoreMarketState(none!, g.data);
+      assert.equal(existsSync(path.join(g.data, 'state', 'file-market-apps.json')), false);
+    } finally { g.done(); }
+
+    // Checked before anything changes: a store of another shape, a missing file, a record that is not a yes or no.
+    for (const bad of ['{}', '{"schemaVersion":1,"entries":[]}', '{"schemaVersion":2,"entries":{}}', 'not json']) {
+      writeFileSync(staged, bad);
+      await assert.rejects(readMarketStateFromBackup(f.staging, [], true), /file-market-apps\.json is not valid/, bad);
+    }
+    rmSync(staged);
+    await assert.rejects(readMarketStateFromBackup(f.staging, [], true), /missing its Market file file-market-apps\.json/);
+    await assert.rejects(readMarketStateFromBackup(f.staging, [], 'yes'), /invalid record of its apps from a file/);
+
+    // A store the Market reads as empty is backed up as the empty store; another shape fails the backup.
+    writeFileSync(path.join(f.data, 'state', 'file-market-apps.json'), '{}');
+    assert.equal(await stageFileAppStore(f.staging, f.data), true);
+    assert.deepEqual(JSON.parse(readFileSync(staged, 'utf8')), { schemaVersion: 1, entries: {} });
+    writeFileSync(path.join(f.data, 'state', 'file-market-apps.json'), '{"schemaVersion":1,"entries":{"x":"y"}}');
+    await assert.rejects(stageFileAppStore(f.staging, f.data), /Refusing to back up state\/file-market-apps\.json/);
+  } finally { f.done(); }
 });

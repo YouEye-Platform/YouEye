@@ -1,19 +1,18 @@
 package cmd
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/youeye-platform/YouEye/spine/internal/output"
 )
 
-const domainImportPath = "/opt/youeye-control-data/byo-domain/import-bundle.json"
-const domainImportDir = "/opt/youeye-control-data/byo-domain"
+// The Control Panel's own-domain folder: on Data, at the same path in youeye-control.
+const domainImportPath = "/var/lib/youeye/control/byo-domain/import-bundle.json"
+const domainImportDir = "/var/lib/youeye/control/byo-domain"
 
 var domainCmd = &cobra.Command{
 	Use:   "domain",
@@ -194,15 +193,9 @@ var domainImportCmd = &cobra.Command{
 		}
 
 		// Pre-setup: stage for the wizard (original behavior).
-		if out, err := exec.Command("incus", "exec", "youeye-control", "--", "mkdir", "-p", domainImportDir).CombinedOutput(); err != nil {
-			return fmt.Errorf("preparing container dir: %v (%s)", err, string(out))
+		if err := stageControlFile(domainImportDir, domainImportPath, raw); err != nil {
+			return fmt.Errorf("staging bundle: %w", err)
 		}
-		write := exec.Command("incus", "exec", "youeye-control", "--", "tee", domainImportPath)
-		write.Stdin = bytes.NewReader(raw)
-		if out, err := write.CombinedOutput(); err != nil {
-			return fmt.Errorf("staging bundle: %v (%s)", err, string(out))
-		}
-		_ = exec.Command("incus", "exec", "youeye-control", "--", "chmod", "600", domainImportPath).Run()
 
 		output.Success(fmt.Sprintf("Staged BYO domain bundle for %q — the next setup will reuse it", b.Domain))
 		return nil
@@ -219,4 +212,15 @@ func init() {
 	domainCmd.AddCommand(domainSetCmd)
 	domainCmd.AddCommand(domainExportCmd)
 	domainCmd.AddCommand(domainImportCmd)
+}
+
+// stageControlFile writes a file the Control Panel reads from its folder on Data (root's alone), whole or not at all.
+func stageControlFile(dir, path string, raw []byte) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
+	return writeFileAtomic(path, raw, 0o600)
 }

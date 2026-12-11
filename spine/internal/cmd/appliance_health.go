@@ -16,6 +16,7 @@ import (
 	"github.com/youeye-platform/YouEye/releasecache"
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
 	"github.com/youeye-platform/YouEye/spine/internal/container"
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 	"github.com/youeye-platform/YouEye/spine/internal/incus"
 	hoststorage "github.com/youeye-platform/YouEye/spine/internal/storage"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
@@ -304,7 +305,7 @@ func collectApplianceHealth(profile string) applianceHealthResult {
 			add("ZFS health", "pass", "persistent pool is ONLINE")
 		}
 		for _, container := range []string{"youeye-control", "youeye-postgres", "youeye-caddy", "youeye-pihole", "youeye-ui"} {
-			out, err := exec.Command("incus", "list", container, "--format", "csv", "-c", "s").CombinedOutput()
+			out, err := exec.Command("incus", "list", "^"+container+"$", "--format", "csv", "-c", "s").CombinedOutput()
 			if err != nil || strings.TrimSpace(strings.ToUpper(string(out))) != "RUNNING" {
 				add(container, "fail", "required container is not running")
 			} else {
@@ -366,8 +367,8 @@ type firstDeployReleaseComponent struct {
 
 func firstDeployReleaseComponents(releaseSet appliance.ReleaseSet) []firstDeployReleaseComponent {
 	return []firstDeployReleaseComponent{
-		{name: "Server interface", container: "youeye-control", appDir: "/opt/app", expected: releaseSet.ControlPanel, key: "control"},
-		{name: "YouEye interface", container: "youeye-ui", appDir: "/opt/youeye-ui", expected: releaseSet.UI, key: "ui"},
+		{name: "Server interface", container: corepart.Control, appDir: corepart.AppDir, expected: releaseSet.ControlPanel, key: "control"},
+		{name: "YouEye interface", container: corepart.UI, appDir: corepart.AppDir, expected: releaseSet.UI, key: "ui"},
 	}
 }
 
@@ -447,11 +448,7 @@ func addFirstDeployReleaseSetChecks(manifest appliance.Manifest, add func(string
 
 func containerPackageIdentity(containerName, appDir string) container.InstalledIdentity {
 	// version.json is written by the build.
-	raw, err := exec.Command("incus", "exec", containerName, "--", "cat", filepath.Join(appDir, "version.json")).Output()
-	if err != nil || len(raw) > 1<<20 {
-		return container.InstalledIdentity{}
-	}
-	return container.ParseInstalledIdentity(raw)
+	return container.GetInstalledIdentity(containerName, appDir)
 }
 
 func fileSHA256(path string) (string, error) {

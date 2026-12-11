@@ -79,7 +79,7 @@ function loadDetector(state: { removed: string[]; deleted: string[]; databases?:
 }
 
 test('platform routes and databases are never offered; an app route without an install is', async () => {
-  const state = { removed: [] as string[], deleted: [] as string[], databases: ['youeye_ui', 'pihole', 'pointer', 'bazarr', 'stale_app'] };
+  const state = { removed: [] as string[], deleted: [] as string[], databases: ['youeye_ui', 'youeye_id', 'pihole', 'pointer', 'bazarr', 'stale_app'] };
   const orphans = Array.from(await loadDetector(state).detectOrphans() as any[]);
   const routes = orphans.filter((orphan: any) => orphan.type === 'caddy-route').map((orphan: any) => String(orphan.identifier));
   assert.deepEqual(routes, [`stirling-pdf.${DOMAIN}`]);
@@ -124,7 +124,7 @@ test('cleanup re-checks at the write boundary', async () => {
   await loadDetector(all).cleanupAllOrphans();
   assert.ok(all.deleted.some((url) => url.endsWith('/ye-app-gone-data')));
   assert.equal(all.deleted.some((url) => url.includes('ye-shared-')), false);
-  for (const name of ['youeye', 'youeye_ui', 'pihole', 'pointer', 'postgres']) {
+  for (const name of ['youeye', 'youeye_ui', 'youeye_id', 'pihole', 'pointer', 'postgres']) {
     assert.equal((await detector.cleanupOrphan({ type: 'postgres-db', identifier: name, action: 'can-remove' })).success, false, name);
   }
   assert.equal((await detector.cleanupOrphan({ type: 'dns-entry', identifier: `x.${DOMAIN}`, action: 'can-remove' } as any)).success, false);

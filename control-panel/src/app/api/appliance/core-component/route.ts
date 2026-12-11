@@ -1,8 +1,11 @@
 import { readCoreComponentJSON } from '../../../../../../shared/core-component-http';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/auth';
-import { ensureIdentitySchema, identityCommand } from '@/lib/identity/store';
-import { coreSchemaComponent, coreSchemaStatus } from '@/lib/updates/core-schema';
+import { identityCommand } from '@/lib/identity/store';
+import { withIdentityDatabase } from '@/lib/identity/database';
+import { platformCommand } from '@/lib/postgres/platform';
+import { setUpIdentityDatabase } from '@/lib/postgres/identity-database';
+import { coreSchemaComponent, coreSchemaStatus, runCoreSchemaOnce } from '@/lib/updates/core-schema';
 
 export const dynamic = 'force-dynamic';
 async function nativeAccess() {
@@ -18,11 +21,12 @@ export async function GET(request: NextRequest) {
       // after boot. Probe the actual CP -> Incus -> PostgreSQL path before
       // allowing native code to submit its one-shot schema mutation. This
       // read-only check creates no schema receipt and can safely be retried.
-      await identityCommand('BEGIN READ ONLY; SELECT 1; COMMIT');
+      await platformCommand('BEGIN READ ONLY; SELECT 1; COMMIT');
     }
     if (request.nextUrl.searchParams.get('health') === '1') {
       if (!status.managed || status.state !== 'completed') throw new Error('Completed core required');
-      await identityCommand('BEGIN READ ONLY; SELECT id FROM identity_users LIMIT 0; SELECT client_id FROM identity_clients LIMIT 0; COMMIT');
+      // YouEye ID's own database, as its owner (the Control Panel's only login there).
+      await withIdentityDatabase('health', () => identityCommand('BEGIN READ ONLY; SELECT id FROM identity_users LIMIT 0; SELECT client_id FROM identity_clients LIMIT 0; COMMIT'));
       return NextResponse.json({ ...status, databaseReady: true }, { headers: { 'Cache-Control': 'no-store' } });
     }
     return NextResponse.json(status);
@@ -39,7 +43,10 @@ export async function POST(request: NextRequest) {
     if (!selected || body?.requestId !== selected.requestId || body?.manifestSHA256 !== selected.manifestSHA256 || body?.artifactSHA256 !== selected.artifactSHA256) {
       return NextResponse.json({ error: 'Core component request differs from native selection' }, { status: 409 });
     }
-    await ensureIdentitySchema();
+    // The schema step of a System update: YouEye ID's database and logins, its tables and this release's schema,
+    // once per installed payload (the tables are copied from the platform database only when a backup from before
+    // 0.8.0 was restored and they are not there yet).
+    await runCoreSchemaOnce('cp', async () => { await setUpIdentityDatabase('schema'); });
     return NextResponse.json(await coreSchemaStatus('cp'));
   } catch { return NextResponse.json({ error: 'Core schema requires native reconciliation' }, { status: 409 }); }
 }

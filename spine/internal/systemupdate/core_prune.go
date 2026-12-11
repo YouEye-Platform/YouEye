@@ -24,16 +24,12 @@ type CorePruneResult struct {
 	Kept []string `json:"kept"`
 	// Pruned: the finished requests it removed something of.
 	Pruned []string `json:"pruned"`
-	// RootSnapshots are Incus snapshots of youeye-control and youeye-ui,
-	// FileSnapshots held ZFS snapshots, Archives directories of SQL dumps,
-	// Receipts files and directories on State, Blobs cached release files and
-	// PayloadIndexes file lists of service payloads.
-	RootSnapshots  int `json:"container_snapshots"`
-	FileSnapshots  int `json:"file_snapshots"`
-	Archives       int `json:"database_archive_sets"`
-	Receipts       int `json:"receipts"`
-	Blobs          int `json:"cached_release_files"`
-	PayloadIndexes int `json:"payload_indexes"`
+	// FileSnapshots are held ZFS snapshots, Archives directories of SQL dumps,
+	// Receipts files and directories on State, Blobs cached release files.
+	FileSnapshots int `json:"file_snapshots"`
+	Archives      int `json:"database_archive_sets"`
+	Receipts      int `json:"receipts"`
+	Blobs         int `json:"cached_release_files"`
 	// SystemUpdateFolders are host update folders on Data removed or emptied
 	// of their downloads, BootBackups boot backup versions on State that
 	// Recovery does not read, SpineBinaries Spine payloads on State that the
@@ -49,7 +45,7 @@ type CorePruneResult struct {
 }
 
 func (r CorePruneResult) removed() int {
-	return r.RootSnapshots + r.FileSnapshots + r.Archives + r.Receipts + r.Blobs + r.PayloadIndexes + r.SystemUpdateFolders + r.BootBackups + r.SpineBinaries
+	return r.FileSnapshots + r.Archives + r.Receipts + r.Blobs + r.SystemUpdateFolders + r.BootBackups + r.SpineBinaries
 }
 
 // Changed: something was removed, or something is left for the next time.
@@ -60,8 +56,8 @@ func (r CorePruneResult) String() string {
 	if r.Skipped != "" {
 		return "nothing pruned: " + r.Skipped
 	}
-	line := fmt.Sprintf("pruned %d finished request(s): %d container snapshot(s), %d file snapshot(s), %d database archive set(s), %d receipt(s), %d cached release file(s), %d payload index(es), %d System update folder(s), %d boot backup(s), %d Spine payload(s)",
-		len(r.Pruned), r.RootSnapshots, r.FileSnapshots, r.Archives, r.Receipts, r.Blobs, r.PayloadIndexes, r.SystemUpdateFolders, r.BootBackups, r.SpineBinaries)
+	line := fmt.Sprintf("pruned %d finished request(s): %d file snapshot(s), %d database archive set(s), %d receipt(s), %d cached release file(s), %d System update folder(s), %d boot backup(s), %d Spine payload(s)",
+		len(r.Pruned), r.FileSnapshots, r.Archives, r.Receipts, r.Blobs, r.SystemUpdateFolders, r.BootBackups, r.SpineBinaries)
 	if len(r.Kept) > 0 {
 		line += "; kept the checkpoint of " + strings.Join(r.Kept, ", ")
 	}
@@ -72,8 +68,7 @@ func (r CorePruneResult) String() string {
 }
 
 // PruneFinished removes what finished System updates left behind. Without it
-// every update kept two Incus root snapshots (youeye-control, youeye-ui), a
-// held ZFS snapshot of each platform dataset, the SQL dumps under
+// every update kept a held ZFS snapshot of each platform dataset, the SQL dumps under
 // state/core-checkpoints/ on Data, its downloaded release files in the cache
 // and its receipts on State, for ever.
 //
@@ -88,8 +83,11 @@ func (r CorePruneResult) String() string {
 //   - every request's journal (requests/) and release document (targets/):
 //     they keep a repeated request ID from ever becoming a new update, and are
 //     a few kilobytes each;
-//   - the cached files and payload indexes of the installed release and of the
-//     current request's target and previous release.
+//   - the cached files of the installed release and of the current request's
+//     target and previous release.
+//
+// Then the old core containers a finished update kept (<name>-previous) go
+// with their images (commitCoreParts).
 //
 // It runs only while nothing owns the platform: the current request has ended
 // (committed, cancelled or rolled back), no System or copy reservation exists
@@ -130,6 +128,7 @@ func (r NativeCoreRuntime) PruneFinished(ctx context.Context) CorePruneResult {
 			break
 		}
 	}
+	r.commitCoreParts(ctx, &out)
 	sort.Strings(out.Pruned)
 	return out
 }
@@ -240,9 +239,9 @@ func (r NativeCoreRuntime) pruneNext(ctx context.Context, out *CorePruneResult, 
 		}
 		return true
 	}
-	// Cached release files and payload indexes of releases that are neither
-	// installed nor part of the current request.
-	blobs, indexes := map[string]bool{}, map[string]bool{}
+	// Cached release files of releases that are neither installed nor part of
+	// the current request.
+	blobs := map[string]bool{}
 	releases := []releasecache.CoreRelease{receipt.Release}
 	if hasCurrent {
 		releases = append(releases, current.Target, current.Previous.Release)
@@ -252,11 +251,9 @@ func (r NativeCoreRuntime) pruneNext(ctx context.Context, out *CorePruneResult, 
 			for _, blob := range member.Blobs() {
 				blobs[blob.SHA256] = true
 			}
-			indexes[member.Artifact.SHA256] = true
 		}
 	}
 	out.Blobs += r.pruneCache(blobs, out)
-	out.PayloadIndexes += pruneNamedFiles(filepath.Join(m.Root, "payloads"), ".json", indexes)
 	r.pruneHostLeftovers(out)
 	return false
 }
@@ -336,18 +333,6 @@ func (r NativeCoreRuntime) pruneRequest(ctx context.Context, j CoreJournal, out 
 			snapshotsGone = false
 			out.Left = append(out.Left, "a checkpoint record that cannot be read")
 		} else {
-			for _, c := range record.Inventory.Containers {
-				if c.Snapshot == "" {
-					continue
-				}
-				removed, err := p.pruneRootSnapshot(ctx, j, c)
-				if err != nil {
-					snapshotsGone = false
-					out.Left = append(out.Left, "a container snapshot of "+c.Name)
-				} else if removed {
-					out.RootSnapshots++
-				}
-			}
 			for _, file := range record.FileSnapshots {
 				removed, err := p.pruneFilesSnapshot(ctx, record.Inventory, file)
 				if err != nil {
@@ -401,68 +386,6 @@ func (r NativeCoreRuntime) pruneRequest(ctx context.Context, j CoreJournal, out 
 			}
 		}
 	}
-}
-
-// pruneRootSnapshot deletes the request's snapshot of one container. It
-// reports false without an error when there is nothing to delete: the
-// container is gone or was replaced (its snapshots went with it), or the
-// snapshot is already deleted. A snapshot under the request's name that does
-// not carry the request's mark is foreign: an error, and nothing is deleted.
-func (p NativeCoreCheckpoint) pruneRootSnapshot(ctx context.Context, j CoreJournal, c CoreCheckpointContainer) (bool, error) {
-	if !coreContainerName.MatchString(c.Name) || c.Snapshot != coreCheckpointSnapshot(j.RequestID) {
-		return false, fmt.Errorf("checkpoint record names a foreign snapshot")
-	}
-	find := func() (bool, error) {
-		raw, err := p.capture(ctx, "incus", "list", "--format=json")
-		if err != nil {
-			return false, err
-		}
-		var instances []struct {
-			Name   string            `json:"name"`
-			Config map[string]string `json:"config"`
-		}
-		if json.Unmarshal(raw, &instances) != nil {
-			return false, fmt.Errorf("container inventory is unreadable")
-		}
-		present := false
-		for _, instance := range instances {
-			present = present || (instance.Name == c.Name && instance.Config["volatile.uuid"] == c.UUID)
-		}
-		if !present {
-			return false, nil
-		}
-		raw, err = p.capture(ctx, "incus", "query", "/1.0/instances/"+c.Name+"/snapshots?recursion=1")
-		if err != nil {
-			return false, err
-		}
-		var snapshots []coreSnapshotObservation
-		if json.Unmarshal(raw, &snapshots) != nil {
-			return false, fmt.Errorf("root snapshot inventory is unreadable")
-		}
-		for _, snapshot := range snapshots {
-			if snapshot.Name != c.Snapshot {
-				continue
-			}
-			if snapshot.Config["user.youeye.core-request"] != j.RequestID || snapshot.Config["volatile.uuid"] != c.UUID {
-				return false, fmt.Errorf("root snapshot is foreign")
-			}
-			return true, nil
-		}
-		return false, nil
-	}
-	exists, err := find()
-	if err != nil || !exists {
-		return false, err
-	}
-	_, _ = p.capture(ctx, "incus", "snapshot", "delete", c.Name, c.Snapshot)
-	exists, err = find()
-	if err != nil {
-		return false, err
-	}
-	if exists {
-		return false, fmt.Errorf("root snapshot was not deleted")
-	}
-	return true, nil
 }
 
 // pruneFilesSnapshot releases the request's hold on one ZFS snapshot and

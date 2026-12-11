@@ -3,7 +3,7 @@ import { resolvePreferredLocale, localeDirection } from "@/i18n/config";
 import english from "../../../../../messages/en.json";
 import { mergeMessages } from "../../../../../../shared/message-catalog";
 import { NextRequest, NextResponse } from 'next/server';
-import { createAuthCode, getAppConsent, getClient, upsertAppConsent, IdentityGrantInvalidated, type IdentityClient, type IdentityUser } from '@/lib/identity/store';
+import { createAuthCode, getAppConsent, getClient, upsertAppConsent, isIdentityGrantInvalidated, type IdentityClient, type IdentityUser } from '@/lib/identity/store';
 import { getIdentityConfig } from '@/lib/identity/config';
 import { getIdentityProviderConfig } from '@/lib/identity/provider';
 import { getIdentitySession, getIdentitySessionId } from '@/lib/identity/http';
@@ -16,6 +16,8 @@ import { identityFaviconLinks } from '@/lib/identity/favicon';
 import { identitySearchParams } from '@/lib/identity/authorize-query';
 import { evaluateClientAdmission } from '@/lib/admission/store';
 import { submitOnceScript } from '@/lib/identity/submit-once';
+import { identityStandalone } from '@/lib/identity/standalone';
+import { spineClient } from '@/lib/spine/client';
 
 const FIRST_PARTY_CLIENTS = new Set(['youeye-control', 'youeye-ui']);
 const DEFAULT_SCOPE = 'openid profile email';
@@ -108,30 +110,36 @@ async function fetchRuntimePermissions(input: {
   grantPermissions?: string[];
 }): Promise<{ appId: string; permissions: RuntimePermission[]; display?: ConsentDisplay } | null> {
   const appId = appIdFromClientId(input.clientId);
-  const token = readBridgeToken();
-  if (!appId || !token) return null;
+  // YouEye ID in its own container holds no bridge token: Spine's door passes the same question to the dashboard.
+  const standalone = identityStandalone();
+  const token = standalone ? null : readBridgeToken();
+  if (!appId || (!token && !standalone)) return null;
 
   try {
-    const res = await fetch(`${uiBaseUrl()}/api/ui-bridge/app-launch-permissions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-UI-Bridge-Token': token,
-      },
-      body: JSON.stringify({
-        appId,
-        identityUserId: input.user.id,
-        username: input.user.username,
-        email: input.user.email,
-        grantPermissions: input.grantPermissions ?? [],
-        denyUnselected: Array.isArray(input.grantPermissions),
-      }),
-    });
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '');
-      throw new Error(`UI bridge returned ${res.status}${detail ? `: ${detail.slice(0, 240)}` : ''}`);
-    }
-    const data = await res.json();
+    const question = {
+      appId,
+      identityUserId: input.user.id,
+      username: input.user.username,
+      email: input.user.email,
+      grantPermissions: input.grantPermissions ?? [],
+      denyUnselected: Array.isArray(input.grantPermissions),
+    };
+    const data = standalone
+      ? await spineClient.identityAppLaunchPermissions(question)
+      : await fetch(`${uiBaseUrl()}/api/ui-bridge/app-launch-permissions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-UI-Bridge-Token': token!,
+        },
+        body: JSON.stringify(question),
+      }).then(async (res) => {
+        if (!res.ok) {
+          const detail = await res.text().catch(() => '');
+          throw new Error(`UI bridge returned ${res.status}${detail ? `: ${detail.slice(0, 240)}` : ''}`);
+        }
+        return res.json();
+      });
     return {
       appId,
       permissions: Array.isArray(data.permissions) ? data.permissions : [],
@@ -165,7 +173,7 @@ async function issueAuthRedirect(input: {
       sessionId: input.sessionId,
     });
   } catch (error) {
-    if (error instanceof IdentityGrantInvalidated) return denyRedirect(input.redirectUri, input.state);
+    if (isIdentityGrantInvalidated(error)) return denyRedirect(input.redirectUri, input.state);
     throw error;
   }
   const redirect = new URL(input.redirectUri);

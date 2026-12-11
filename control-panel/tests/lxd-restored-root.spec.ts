@@ -40,7 +40,7 @@ function fixture(roots: Record<string, Record<string, string>>, config: Record<s
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
   } }).outputText, { exports, require: (name: string) => mocks[name] ?? {} });
   const spec = { name: 'fixture', displayName: 'Fixture', containerName: 'app-fixture', appDir: '/opt/app',
-    nodeVersion: '22.x', port: 3000, volumes: [
+    port: 3000, volumes: [
       { kind: 'custom', pool: 'data-pool', source: 'retained-data', container: '/data' },
     ] };
   return { effects, run: () => exports.adoptRestoredLXDContainer(spec,

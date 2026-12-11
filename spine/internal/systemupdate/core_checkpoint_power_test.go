@@ -56,11 +56,11 @@ func TestCoreHealthPowerPreservesStoppedGuestsAndNeverRepeatsUncertainStarts(t *
 				interrupted := false
 				inventory := CoreCheckpointInventory{RequestID: j.RequestID, ManifestSHA256: j.ManifestSHA256, Machine: j.Previous.Machine, Bridge: "incusbr0", IngressPorts: []uint16{80, 443}}
 				_, inventory.AppInventorySHA256, _ = p.installedOwners()
-				for _, name := range []string{"youeye-control", "youeye-ui", "youeye-postgres", "youeye-caddy", "youeye-pihole", "youeye-pointer"} {
+				for _, name := range []string{"youeye-control", "youeye-id", "youeye-ui", "youeye-postgres", "youeye-caddy", "youeye-pihole", "youeye-pointer"} {
 					c := CoreCheckpointContainer{Name: name, UUID: "fixture-" + name, Running: name != "youeye-pointer"}
 					inventory.Containers = append(inventory.Containers, c)
 					status := "Stopped"
-					if name == "youeye-control" || name == "youeye-ui" || name == "youeye-postgres" {
+					if name == "youeye-control" || name == "youeye-id" || name == "youeye-ui" || name == "youeye-postgres" {
 						status = "Running"
 					}
 					rows[name] = &row{Name: name, Status: status, Config: map[string]string{"volatile.uuid": c.UUID, "user.youeye.core-request": j.RequestID, "boot.autostart": "false"}}
@@ -265,7 +265,7 @@ func TestCoreHealthPowerLeavesKeptContainersAlone(t *testing.T) {
 					b.rows["app-notes"].Status = "Stopped" // a kept app stopped by itself during the update
 					b.rows["app-paused"].Status = "Error"  // and one failed to start by itself
 				}
-				b.rows["youeye-control"].Status, b.rows["youeye-ui"].Status = "Running", "Running" // the apply steps
+				b.rows["youeye-control"].Status, b.rows["youeye-id"].Status, b.rows["youeye-ui"].Status = "Running", "Running", "Running" // the apply steps
 				record.Phase = "captured"
 				keptSteps(j.Steps, "authenticated-health")
 				if recovery {
@@ -311,7 +311,7 @@ func TestCoreHealthPowerLeavesKeptContainersAlone(t *testing.T) {
 						t.Fatal("health changed a setting", name)
 					}
 					switch {
-					case name == "youeye-control" || name == "youeye-ui" || name == "youeye-postgres":
+					case name == "youeye-control" || name == "youeye-id" || name == "youeye-ui" || name == "youeye-postgres":
 						if b.starts[name] != 0 {
 							t.Fatal("health started a core service", name)
 						}

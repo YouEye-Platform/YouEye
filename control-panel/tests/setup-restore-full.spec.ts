@@ -12,6 +12,7 @@ import {
 } from '../src/lib/setup/restore-recovery';
 import type { SetupRestoreCheckpoint } from '../src/lib/backup/types';
 import * as appRoutes from '../src/lib/market/app-routes';
+import * as caddySerial from '../src/lib/caddy/serial';
 
 const require = createRequire(import.meta.url);
 const databases = ['youeye', 'youeye_ui', 'pointer'];
@@ -49,6 +50,8 @@ async function fixture(t: { after: (work: () => Promise<void>) => void }, machin
     '@/lib/incus/server': { execCommand: forbidden, incusRequest: forbidden, incusUploadFile: forbidden },
     '@/lib/incus/app-network': { releaseAbsentAppNetwork: forbidden },
     '@/lib/caddy/client': { setConfig: forbidden, ensureIdentityRoute: forbidden },
+    // The real Caddy lock: the restore's Caddy writes run under it (caddy-writes-locked.spec.ts).
+    '@/lib/caddy/serial': caddySerial,
     '@/lib/youeye-names/fallback': { loadCertificateIntoCaddy: forbidden },
     '@/lib/market/update-admission': {
       withAppInventory: (work: () => Promise<void>) => work(),
@@ -64,12 +67,13 @@ async function fixture(t: { after: (work: () => Promise<void>) => void }, machin
       listRetainedApps: forbidden, saveInstallMetadata: forbidden,
     },
     '@/lib/market/uninstaller': { uninstallApp: forbidden, deregisterAppFromUI: forbidden },
-    '@/lib/admission/store': {}, '@/lib/identity/store': {}, '@/lib/market/installed-apps': {},
+    '@/lib/admission/store': {}, '@/lib/identity/store': {}, '@/lib/market/installed-apps': {}, '@/lib/admission/lookups': {},
     '../../../../shared/admission': { isUuid: () => true },
     '@/lib/apps/service-credential-probe': { quiesceAppCredentialRuntime: async () => {} },
     '@/lib/identity/provider': {}, './workspace': { BACKUP_STAGING_ROOT: path.join(directory, 'staging') },
     './postgres': {
-      PLATFORM_DATABASES: databases, isPlatformDatabase: (name: string) => databases.includes(name),
+      REQUIRED_PLATFORM_DATABASES: ['youeye', 'youeye_ui'], isPlatformDatabase: (name: string) => databases.includes(name),
+      IDENTITY_DATABASE_NAME: 'youeye_id', replaceIdentityDatabase: async () => {}, dropIdentityDatabase: async () => {},
       replacePlatformDatabase: async () => { state.databaseCalls++; throw new Error('SQL reply lost'); },
     },
     './compatibility': {
@@ -80,6 +84,7 @@ async function fixture(t: { after: (work: () => Promise<void>) => void }, machin
       getIdentityConfig: async () => ({ issuer: 'https://id.example.test', containerName: 'youeye-identity', port: 8080 }),
     },
     '@/lib/identity/core-clients': {}, '@/lib/acme/storage': {}, '@/lib/infrastructure/deployer': {},
+    './pointer-folder': { keepBoxPointerFolder: async () => {} }, '@/lib/pointer/runtime': { POINTER_CONTAINER: 'youeye-pointer' },
     './retained-apps': { readRetainedAppInventory: async () => [], restoreRetainedApps: forbidden },
     '@/lib/apps/service-credential-bridge': {}, '@/lib/apps/service-credential-operations': {},
     '@/lib/maintenance/container-maintenance': { holdContainersForOperation: () => () => {} },

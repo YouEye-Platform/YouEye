@@ -198,25 +198,6 @@ func (c CoreArtifactCache) stage(ctx context.Context, selection CoreHostSelectio
 	return r, digest, nil
 }
 
-// IndexMember rechecks the cached artifact digest before returning file truth
-// for a cached standalone service member.
-func (c CoreArtifactCache) IndexMember(member releasecache.CoreMember) (CorePayloadIndex, error) {
-	if member.Role != "cp" && member.Role != "ui" {
-		return CorePayloadIndex{}, fmt.Errorf("standalone core member required")
-	}
-	if present, err := c.cached(member.Artifact); err != nil || !present {
-		return CorePayloadIndex{}, fmt.Errorf("cached %s artifact failed digest/size verification", member.Role)
-	}
-	file, err := c.open(member.Artifact)
-	if err != nil {
-		return CorePayloadIndex{}, err
-	}
-	defer file.Close()
-	// The private cache is immutable. Keep this verified descriptor open while
-	// indexing; /proc/self/fd binds the index to the same inode, not a new path.
-	return IndexCorePayload(fmt.Sprintf("/proc/self/fd/%d", file.Fd()), member.Artifact.SHA256)
-}
-
 func (c CoreArtifactCache) open(blob releasecache.CoreBlob) (*os.File, error) {
 	path, err := c.Path(blob)
 	if err != nil {
@@ -237,23 +218,4 @@ func (c CoreArtifactCache) open(blob releasecache.CoreBlob) (*os.File, error) {
 		return nil, fmt.Errorf("unsafe core cache blob")
 	}
 	return file, nil
-}
-
-// Identical retained membership uses the original authenticated file index.
-// Callers still verify actual current static files before skipping a payload.
-func (c CoreArtifactCache) IndexSelected(m CoreManager, j CoreJournal, role string) (CorePayloadIndex, error) {
-	member, err := coreServiceMember(j.Target, role)
-	if err != nil {
-		return CorePayloadIndex{}, err
-	}
-	previous, err := coreServiceMember(j.Previous.Release, role)
-	if err != nil {
-		return CorePayloadIndex{}, err
-	}
-	// As StageUpdate decides: where a document stores the files is not part
-	// of the member, so a promoted member is not looked for in the cache.
-	if member.SamePayload(previous) {
-		return m.LoadPayloadIndex(member.Artifact.SHA256)
-	}
-	return c.IndexMember(member)
 }

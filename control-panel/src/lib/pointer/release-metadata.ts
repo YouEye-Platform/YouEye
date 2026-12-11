@@ -94,13 +94,13 @@ const runtimeIO: PointerReleaseIO = {
     if (await publishProductProjection(CONTAINER,p.receipt) !== p.runtimeUUID) throw new Error('Pointer runtime was replaced');
   },
   health:async()=>{
-    const {healthCheckViaExec} = await import('../incus/snapshot');
-    await healthCheckViaExec(CONTAINER,4001,'/readyz',3);
+    const {waitForPointer} = await import('./lifecycle');
+    if (!await waitForPointer(15_000)) throw new Error('YouEye AI is not ready');
   },
   running:async()=>{
-    const {containerState,healthCheckViaExec} = await import('../incus/snapshot');
+    const [{containerState},{waitForPointer}] = await Promise.all([import('../incus/snapshot'),import('./lifecycle')]);
     if (await containerState(CONTAINER) !== 'Running') return false;
-    try { await healthCheckViaExec(CONTAINER,4001,'/readyz',1); return true; } catch { return false; }
+    return waitForPointer(5_000);
   },
 };
 
@@ -151,8 +151,8 @@ export class PointerReleaseMetadataProvider implements AppUpdateProvider {
 export async function updateIdenticalPointerRelease(store: AppUpdateJournalStore, selected: VerifiedProductRelease, io = runtimeIO): Promise<boolean> {
   const before = await io.read(), original = pointerRelease(before);
   if (!original || !identicalProductPayloads(original,selected)) return false;
-  // Adopting the label writes into the running runtime and checks its health: a stopped Pointer (a backup that
-  // ended early, a crash) takes the ordinary update, which starts it, instead of failing.
+  // Adopting the label checks the runtime's health: a stopped Pointer (a backup that ended early, a crash) takes the
+  // ordinary update, which ends with it running, instead of failing.
   if (io.running && !await io.running()) return false;
   const next: PointerReleaseState = {...before,installed:{...before.installed!,receipt:productReceipt(selected),acceptedAt:new Date().toISOString()},floors:acceptProductSequence(before.floors,selected,original)};
   pointerRelease(next);

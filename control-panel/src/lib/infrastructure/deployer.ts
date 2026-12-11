@@ -4,17 +4,14 @@
  * emitting progress events for each step.
  */
 
-import { mkdir, lstat, mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { mkdir, lstat, readFile, rename, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import type { DeploymentEvent } from './types';
 import { CONTAINER_DOMAIN } from '@/lib/market/constants';
 import {
   caddyManifest,
   piholeManifest,
-  pointerContainerSpec,
   postgresManifest,
-  uiContainerSpec,
 } from './manifests';
 import { getOrCreateSecret, generatePassword, readSecret } from './secrets';
 import { reapplySavedUIConfiguration, reapplySavedUIBridgeToken, reconcileUIBridgeFile } from './ui-configuration';
@@ -22,10 +19,10 @@ import { spineClient } from '../spine/client';
 import { deployOCIContainer, containerExists, startOCIContainer } from './oci-deployer';
 import { turnOffPiholeUpdateCheck } from './pihole-update-check';
 import { getSystemStaticIP } from '../incus/static-ips';
-import { deployLXDContainer, redeployLXDContainer, deployPointerLXDContainer } from './lxd-deployer';
 import { activateBuiltPointerRelease, buildPointerRelease, installPointerRelease, promoteBuiltPointerRelease } from '../pointer/initial-install';
 import { builtPointerRelease, pointerRelease, readPointerReleaseState, savePointerReleaseState } from '../pointer/release-metadata';
-import { resolveNativeProduct, stageVerifiedProductArtifact } from '../market/native-artifact';
+import { resolveNativeProduct } from '../market/native-artifact';
+import { deployPointerContainer, settlePointerReplacement, stagePointerImage } from '../pointer/runtime';
 import { productRuntimeIdentity, publishProductProjection, verifyProductProjection } from '../releases/product-projection';
 import { installedYouEyeVersion } from '../releases/product-release';
 import {
@@ -47,16 +44,18 @@ import {
 } from '../caddy/client';
 import { controlPanelCaddyfile } from '../caddy/caddyfile';
 import { ensureClientAddresses } from '../caddy/client-address';
+import { withCaddyMutation } from '../caddy/serial';
 
 function warnClientAddresses(error: unknown): void {
   console.warn('[Caddy] client address check failed:', error instanceof Error ? error.message : String(error));
 }
-import { execShell, incusUploadFile, incusDownloadFile } from '../incus/server';
+import { execShell } from '../incus/server';
 import { applyResourcePolicy } from './resource-policy';
 import { recordSystemContainerImage } from './system-images';
 import { postgresPinForData } from './postgres-major';
 import { repairControlPanelProxy, repairUIEgressAcl } from './security-posture';
 import { sanitizeDeploymentDetail } from './deployment-safety';
+import { readPlatformTimezone } from '@/lib/updates/auto-settings';
 import { getCoreProvenance, recordCoreProvenance } from '@/lib/updates/provenance';
 import {
   configurePointerService,
@@ -64,7 +63,6 @@ import {
   waitForPointer,
 } from '../pointer/lifecycle';
 import { settingsService } from '../settings';
-import { preparePointerStorage } from '../pointer/storage';
 import { coreSchemaComponent } from '@/lib/updates/core-schema';
 import { selectedCoreRole } from '@/lib/releases/core-release';
 import { configureFreshUIDatabase, freshUIIdentity, requiresFreshUIDatabase, type FreshUIIdentity } from './fresh-ui-database';
@@ -120,43 +118,57 @@ function failDeployment(
   throw new ReportedDeploymentError(safeDetail || message);
 }
 
+/** The dashboard's own folder on the host (read-only in youeye-ui at /etc/youeye); Spine writes it. */
+const UI_FOLDER = '/var/lib/youeye/core/ui/etc';
+/** The dashboard's env file as the Control Panel and the sign-in settings write it; Spine copies it into the folder. */
+const UI_ENV = '/var/lib/youeye/ui/.env';
+
+/**
+ * youeye-ui runs the installed release's dashboard image and has no shell: Spine makes it (or replaces it with the
+ * release's image, or restarts it to read its folder), writes its bridge token and copies its env file into its
+ * folder. A dashboard before setup waits stopped for its database.
+ */
 async function deployUIContainerFromConfiguredSource(replaceExisting = false): Promise<void> {
-  // CP's existing Data mount is the host source of the shifted UI data bind.
-  await mkdir('/var/lib/youeye/ui-data', { recursive: true, mode: 0o700 });
-  if (!(await lstat('/var/lib/youeye/ui-data')).isDirectory()) throw new Error('UI persistent data is not a plain directory');
-  const spec = uiContainerSpec();
   const settings = await settingsService.getRaw();
   const component = await coreSchemaComponent('cp');
   const freshDatabase = requiresFreshUIDatabase(component, settings.setup_completed === true);
   let freshIdentity: FreshUIIdentity | undefined;
   if (freshDatabase) {
-    // From the selection, as the deploy writes the UI marker (a promotion or a reused CP before setup keeps the CP
+    // From the selection, as Spine writes the UI marker (a promotion or a reused CP before setup keeps the CP
     // marker of the first document); the CP running must be the selection's.
     const selected = selectedCoreRole('ui');
     freshIdentity = freshUIIdentity(component!, { manifestSHA256: selected.manifestSHA256,
       cpArtifactSHA256: selectedCoreRole('cp').member.artifact.sha256, uiArtifactSHA256: selected.member.artifact.sha256 });
-    spec.deferStart = true;
   }
-  const deploy = replaceExisting ? redeployLXDContainer : deployLXDContainer;
-  const resolved = await deploy(spec);
-  if (resolved) {
-    await recordCoreProvenance('ui', {
-      version: resolved.version,
-      tag: resolved.tag,
-      artifactSHA256: resolved.artifactSHA256,
-    });
-  }
+  await spineClient.ensureCoreUI({ start: !freshDatabase, restart: replaceExisting });
+  const selected = selectedCoreRole('ui');
+  await recordCoreProvenance('ui', {
+    version: selected.release.version,
+    tag: selected.release.tag,
+    artifactSHA256: selected.member.artifact.sha256,
+  });
   // The UI reports the installed release's version (it cannot read State).
   const { publishUIRelease } = await import('@/lib/releases/installed-release');
   await publishUIRelease().catch((error) => console.warn('[deployer] The UI release version was not published:', error));
-  // Replacing the root filesystem also removes its SSO environment/drop-in.
-  // Spine retains the authoritative configuration outside that filesystem.
   await restoreUIBridgeAuthority(settings.setup_completed === true);
   const restored = await reapplySavedUIConfiguration(
     settings.setup_completed === true,
     configuration => spineClient.setUISSO(configuration),
   );
   if (freshIdentity && !restored) await bootstrapFreshUIEnvironment(freshIdentity);
+}
+
+/** A small root-only file in a host folder, or undefined when there is none; a link or a wider file is refused. */
+async function readProtectedFile(path: string, what: string): Promise<{ text: string; mode: string } | undefined> {
+  let stat;
+  try {
+    stat = await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+  if (!stat.isFile() || (stat.mode & 0o077) !== 0 || stat.size > 16384) throw new Error(`${what} is not protected`);
+  return { text: await readFile(path, 'utf8'), mode: (stat.mode & 0o777).toString(8) };
 }
 
 async function bootstrapFreshUIEnvironment(identity: FreshUIIdentity): Promise<void> {
@@ -167,8 +179,9 @@ async function bootstrapFreshUIEnvironment(identity: FreshUIIdentity): Promise<v
   };
   await configureFreshUIDatabase(identity, {
     assertIdentity: async () => {
-      await checked('youeye-ui', 'test -f /etc/youeye/core-component.json && test ! -L /etc/youeye/core-component.json && test "$(stat -c %a:%u /etc/youeye/core-component.json)" = 600:0');
-      const marker = JSON.parse((await incusDownloadFile('youeye-ui', '/etc/youeye/core-component.json')).toString('utf8'));
+      const file = await readProtectedFile(join(UI_FOLDER, 'core-component.json'), 'The fresh UI component marker');
+      if (!file) throw new Error('Fresh UI component marker is missing');
+      const marker = JSON.parse(file.text);
       if (Object.entries(identity).some(([key, value]) => marker[key] !== value)) throw new Error('Fresh UI component changed before database binding');
     },
     credentials: () => spineClient.getPostgresCredentials(),
@@ -177,72 +190,49 @@ async function bootstrapFreshUIEnvironment(identity: FreshUIIdentity): Promise<v
       return owner || undefined;
     },
     createDatabase: async () => { await checked('youeye-postgres', 'psql -X -v ON_ERROR_STOP=1 -U youeye -d postgres -c "CREATE DATABASE youeye_ui OWNER youeye"'); },
-    readEnvironment: async () => {
-      const result = await execShell('youeye-ui', 'p=/etc/youeye-ui.env; if test ! -e "$p" && test ! -L "$p"; then exit 44; fi; test -f "$p" && test ! -L "$p" && test "$(stat -c %a:%u "$p")" = 600:0 && test "$(stat -c %s "$p")" -le 16384', { timeout: 10_000 });
-      if (result.exitCode === 44) return undefined;
-      if (result.exitCode !== 0) throw new Error('Fresh UI environment is not protected');
-      return (await incusDownloadFile('youeye-ui', '/etc/youeye-ui.env')).toString('utf8');
-    },
+    readEnvironment: async () => (await readProtectedFile(UI_ENV, 'Fresh UI environment'))?.text,
     writeEnvironment: async value => {
-      await incusUploadFile('youeye-ui', '/etc/.youeye-ui.bootstrap.env', Buffer.from(value), { mode: '0600' });
-      await checked('youeye-ui', 'set -e; p=/etc/youeye-ui.env; staged=/etc/.youeye-ui.bootstrap.env; if test -e "$p" || test -L "$p"; then test -f "$p" && test ! -L "$p" && test "$(stat -c %a:%u "$p")" = 600:0 && cmp -s "$p" "$staged"; fi; mv "$staged" "$p"; sync -f /etc');
+      await mkdir(dirname(UI_ENV), { recursive: true, mode: 0o700 });
+      const staged = `${UI_ENV}.bootstrap`;
+      await writeFile(staged, value, { mode: 0o600 });
+      await rename(staged, UI_ENV);
     },
     start: async () => {
-      await checked('youeye-ui', 'systemctl enable youeye-ui && systemctl restart youeye-ui');
+      await spineClient.ensureCoreUI({ start: true, restart: true });
     },
   });
 }
 
+/** Spine writes the saved bridge token into the dashboard's folder and restarts it when it changed. */
 async function restoreUIBridgeAuthority(required: boolean): Promise<void> {
   await reapplySavedUIBridgeToken(required, async token => {
-    const path = '/etc/youeye/ui-bridge-token';
-    return reconcileUIBridgeFile(token, async () => {
-      const mode = await execShell('youeye-ui', `test -f ${path} && stat -c %a ${path}`, { timeout: 10_000 });
-      if (mode.exitCode === 1) return undefined;
-      if (mode.exitCode !== 0) throw new Error('UI bridge authority inspection failed');
-      return { mode: mode.stdout.trim(), token: (await incusDownloadFile('youeye-ui', path)).toString('utf8') };
-    }, () => incusUploadFile('youeye-ui', path, Buffer.from(token), { mode: '0600' }), async () => {
-      const result = await execShell('youeye-ui', 'systemctl try-restart youeye-ui', { timeout: 30_000 });
-      if (result.exitCode !== 0) throw new Error('UI bridge authority activation failed');
-    }, async () => {
-      // The file REST API does not create missing parent directories.
-      const result = await execShell('youeye-ui', 'install -d -m 0755 /etc/youeye', { timeout: 10_000 });
-      if (result.exitCode !== 0) throw new Error('UI bridge authority directory preparation failed');
-    });
+    const read = async () => {
+      const file = await readProtectedFile(join(UI_FOLDER, 'ui-bridge-token'), 'The UI bridge authority');
+      return file && { token: file.text, mode: file.mode };
+    };
+    return reconcileUIBridgeFile(token, read, async () => {
+      await spineClient.ensureCoreUI({ start: true, restart: false });
+    }, async () => {});
   });
 }
 
 /** Pointer is the `pointer` product of the box's channel index. */
 async function deployPointerContainerFromConfiguredSource(replaceExisting = false): Promise<void> {
-  let stagingDirectory: string | undefined;
   await installPointerRelease({
     read: readPointerReleaseState,
     resolve: () => resolveNativeProduct('pointer'),
     youeye: installedYouEyeVersion,
-    stage: async selected => {
-      stagingDirectory = await mkdtemp(join(tmpdir(), 'youeye-pointer-install-'));
-      return stageVerifiedProductArtifact(stagingDirectory, 'youeye-pointer', selected);
-    },
-    deploy: async artifact => {
-      await preparePointerStorage();
-      const installed = await deployPointerLXDContainer(pointerContainerSpec(), artifact, replaceExisting);
-      if (!installed) throw new Error('Pointer runtime appeared during installation');
-    },
+    stage: selected => stagePointerImage(selected),
+    deploy: staged => deployPointerContainer(staged, replaceExisting),
     configure: () => configurePointerService(),
     healthy: () => waitForPointer(),
     publish: receipt => publishProductProjection('youeye-pointer', receipt),
     verify: (receipt, runtimeUUID) => verifyProductProjection('youeye-pointer', receipt, runtimeUUID),
     save: savePointerReleaseState,
-    cleanup: async () => { if (stagingDirectory) await rm(stagingDirectory, {recursive:true,force:true}); },
+    cleanup: async () => {},
   });
 }
 
-/**
- * First boot: deploy the channel's verified Pointer with its service disabled
- * and record the stage `built`, so setup only configures and starts it. A
- * runtime with a matching built or installed record is kept; any other
- * existing runtime (an interrupted build) is replaced.
- */
 /**
  * Pi-hole is created stopped, its own update check is turned off before its first start, then it starts. The edit
  * never fails the deploy (it keeps the original script when it cannot edit it safely).
@@ -253,7 +243,14 @@ async function deployPihole(manifest: ReturnType<typeof piholeManifest>, hostIP:
   await startOCIContainer(manifest.containerName);
 }
 
+/**
+ * First boot: deploy the channel's verified Pointer stopped, without autostart,
+ * and record the stage `built`, so setup only configures and starts it. A
+ * runtime with a matching built or installed record is kept; any other
+ * existing runtime (an interrupted build) is replaced.
+ */
 export async function buildPointerForSetup(): Promise<'built' | 'kept'> {
+  await settlePointerReplacement();
   let replaceExisting = false;
   if (await containerExists('youeye-pointer')) {
     const state = await readPointerReleaseState();
@@ -264,24 +261,16 @@ export async function buildPointerForSetup(): Promise<'built' | 'kept'> {
     }
     replaceExisting = true;
   }
-  let stagingDirectory: string | undefined;
   await buildPointerRelease({
     read: readPointerReleaseState,
     resolve: () => resolveNativeProduct('pointer'),
     youeye: installedYouEyeVersion,
-    stage: async selected => {
-      stagingDirectory = await mkdtemp(join(tmpdir(), 'youeye-pointer-install-'));
-      return stageVerifiedProductArtifact(stagingDirectory, 'youeye-pointer', selected);
-    },
-    deploy: async artifact => {
-      await preparePointerStorage();
-      const installed = await deployPointerLXDContainer(pointerContainerSpec(), artifact, replaceExisting);
-      if (!installed) throw new Error('Pointer runtime appeared during installation');
-    },
+    stage: selected => stagePointerImage(selected),
+    deploy: staged => deployPointerContainer(staged, replaceExisting),
     defer: () => deferPointerServiceUntilSetup(),
     identity: () => productRuntimeIdentity('youeye-pointer'),
     save: savePointerReleaseState,
-    cleanup: async () => { if (stagingDirectory) await rm(stagingDirectory, {recursive:true,force:true}); },
+    cleanup: async () => {},
   });
   return 'built';
 }
@@ -302,7 +291,8 @@ async function activateBuiltPointer(): Promise<boolean> {
 async function ensurePointerApexRoute(): Promise<void> {
   const settings = await settingsService.getRaw();
   if (!settings.domain) throw new Error('YouEye domain is unavailable for the AI API route');
-  await ensurePointerInferenceRoutes(settings.domain);
+  // Under the Caddy lock, as every Caddy write here (`loadControlPanelCaddyConfig`). No caller holds it.
+  await withCaddyMutation(() => ensurePointerInferenceRoutes(settings.domain));
 }
 
 type PointerIdentitySettings = {
@@ -331,6 +321,7 @@ export async function configurePointerForPlatform(
     throw new Error('YouEye AI service requires the platform domain and identity subdomain');
   }
 
+  await settlePointerReplacement();
   const exists = await containerExists('youeye-pointer');
   const provenance = exists ? await getCoreProvenance('app:pointer') : null;
   if (exists && !provenance && await activateBuiltPointer()) {
@@ -379,6 +370,51 @@ export async function deployInfrastructure(
   }
 }
 
+/**
+ * YouEye ID's database, logins and pg_hba lines, and its schema: once per installed payload (the same receipt the
+ * schema step of a System update writes), so a box whose tables were set up skips it. Reconcile repeats the logins and
+ * the pg_hba lines (a recreated PostgreSQL container keeps its data but may lose a hand-edited pg_hba.conf).
+ */
+async function prepareIdentityDatabase(): Promise<void> {
+  const [{ runCoreSchemaOnce, coreSchemaStatus }, identity] = await Promise.all([
+    import('@/lib/updates/core-schema'), import('@/lib/postgres/identity-database'),
+  ]);
+  const status = await coreSchemaStatus('cp');
+  if (status.managed && status.state === 'completed') {
+    await identity.ensureIdentityDatabase();
+    return;
+  }
+  await runCoreSchemaOnce('cp', async () => { await identity.setUpIdentityDatabase('schema'); });
+}
+
+/**
+ * Caddy runs the Control Panel's Caddyfile, then the Control Panel's routes on top: one sequence under the Caddy lock
+ * (`withCaddyMutation`). The Control Panel's startup reconciliation writes the same config under that lock as soon as
+ * the Control Panel starts, which on a fresh install is while its first deploy runs; each step here reads the config
+ * and writes it back, and one that read before the reconciliation wrote failed with Caddy's 412 (and the deploy with it).
+ * `ensureClientAddresses` takes the lock itself, so it runs after (the lock is not reentrant).
+ */
+async function loadControlPanelCaddyConfig(): Promise<void> {
+  await withCaddyMutation(async () => {
+    // Use the CP static IP because the Caddy OCI container may resolve the
+    // per-app bridge dnsmasq first and miss system-container names.
+    const controlIP = await getSystemStaticIP('youeye-control') || `youeye-control.${CONTAINER_DOMAIN}`;
+    const adminAddress = await caddyAdminAddress();
+    const caddyfile = controlPanelCaddyfile(adminAddress, controlIP);
+    const b64 = Buffer.from(caddyfile).toString('base64');
+    const reload = await execShell('youeye-caddy',
+      `echo '${b64}' | base64 -d > /etc/caddy/Caddyfile && caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile`,
+      { timeout: 15000 },
+    );
+    if (reload.exitCode !== 0) {
+      throw new Error(`Caddy configuration reload failed (exit ${reload.exitCode}): ${reload.stderr}`);
+    }
+    await setDefaultRoute('youeye-control', 3000);
+    await ensurePingRoute('youeye-control', 3000);
+    await ensureHeaderStrippingRoute();
+  });
+}
+
 async function _deployInfrastructureInner(
   hostIP: string,
   onEvent: EventCallback
@@ -399,6 +435,8 @@ async function _deployInfrastructureInner(
     if (!healthy) {
       failDeployment(onEvent, 1, 'PostgreSQL health check failed', 'Container deployed but not accepting connections');
     }
+    // YouEye ID's own database before Spine starts youeye-id, which waits for it (once per installed payload).
+    await prepareIdentityDatabase();
     emit(onEvent, 1, 'success', 'PostgreSQL deployed and accepting connections');
   } catch (err) {
     if (err instanceof ReportedDeploymentError) throw err;
@@ -418,23 +456,7 @@ async function _deployInfrastructureInner(
       failDeployment(onEvent, 2, 'Caddy health check failed', 'Container deployed but the admin endpoint did not become ready');
     }
 
-    // Use the CP static IP because the Caddy OCI container may resolve the
-    // per-app bridge dnsmasq first and miss system-container names.
-    const controlIP = await getSystemStaticIP('youeye-control') || `youeye-control.${CONTAINER_DOMAIN}`;
-    const adminAddress = await caddyAdminAddress();
-    const caddyfile = controlPanelCaddyfile(adminAddress, controlIP);
-    const b64 = Buffer.from(caddyfile).toString('base64');
-    const reload = await execShell('youeye-caddy',
-      `echo '${b64}' | base64 -d > /etc/caddy/Caddyfile && caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile`,
-      { timeout: 15000 },
-    );
-    if (reload.exitCode !== 0) {
-      throw new Error(`Caddy configuration reload failed (exit ${reload.exitCode}): ${reload.stderr}`);
-    }
-
-    await setDefaultRoute('youeye-control', 3000);
-    await ensurePingRoute('youeye-control', 3000);
-    await ensureHeaderStrippingRoute();
+    await loadControlPanelCaddyConfig();
     // The proxy devices send the client's address only now that Caddy runs our config with the wrappers (the
     // image's stock Caddyfile has none), so they are not created with the flag.
     await ensureClientAddresses().catch(warnClientAddresses);
@@ -448,7 +470,7 @@ async function _deployInfrastructureInner(
   emit(onEvent, 3, 'running', 'Deploying Pi-Hole DNS...');
   try {
     const webPassword = await getOrCreateSecret('pihole', '.web_password', () => generatePassword(24));
-    const manifest = piholeManifest(hostIP);
+    const manifest = piholeManifest(hostIP, await readPlatformTimezone());
     await deployPihole(manifest, hostIP);
     await recordSystemContainerImage('pihole');
     await applyResourcePolicy('youeye-pihole', 'critical');
@@ -596,6 +618,7 @@ export async function reconcileInfrastructure(
       if (!healthy) {
         failReconcile(2, 'PostgreSQL health check failed', 'Container deployed but not accepting connections');
       }
+      await prepareIdentityDatabase();
       remit(2, 'success', 'PostgreSQL deployed and accepting connections');
     } catch (err) {
       if (err instanceof ReportedDeploymentError) throw err;
@@ -620,6 +643,7 @@ export async function reconcileInfrastructure(
           await reconcilePostgresCredential(pgPassword);
         },
       );
+      await prepareIdentityDatabase();
       remit(2, 'success', result === 'repaired'
         ? 'PostgreSQL container repaired and authenticated query verified'
         : 'PostgreSQL authenticated query verified');
@@ -641,20 +665,7 @@ export async function reconcileInfrastructure(
         failReconcile(3, 'Caddy health check failed', 'Container deployed but the admin endpoint did not become ready');
       }
 
-      const controlIP = await getSystemStaticIP('youeye-control') || `youeye-control.${CONTAINER_DOMAIN}`;
-      const adminAddress = await caddyAdminAddress();
-      const caddyfile = controlPanelCaddyfile(adminAddress, controlIP);
-      const b64 = Buffer.from(caddyfile).toString('base64');
-      const reload = await execShell('youeye-caddy',
-        `echo '${b64}' | base64 -d > /etc/caddy/Caddyfile && caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile`,
-        { timeout: 15000 },
-      );
-      if (reload.exitCode !== 0) {
-        throw new Error(`Caddy configuration reload failed (exit ${reload.exitCode}): ${reload.stderr}`);
-      }
-      await setDefaultRoute('youeye-control', 3000);
-      await ensurePingRoute('youeye-control', 3000);
-      await ensureHeaderStrippingRoute();
+      await loadControlPanelCaddyConfig();
       await ensureClientAddresses().catch(warnClientAddresses);
       remit(3, 'success', 'Caddy deployed and configured');
     } catch (err) {
@@ -663,10 +674,12 @@ export async function reconcileInfrastructure(
     }
   } else {
     try {
-      if (await ensureAdminListenerPinned()) console.log('[Caddy] Admin API moved to its static incusbr0 address');
-      await ensurePingRoute('youeye-control', 3000);
-      await ensureHeaderStrippingRoute();
-      await ensureSetupHttpServer('youeye-control', 3000);
+      await withCaddyMutation(async () => {
+        if (await ensureAdminListenerPinned()) console.log('[Caddy] Admin API moved to its static incusbr0 address');
+        await ensurePingRoute('youeye-control', 3000);
+        await ensureHeaderStrippingRoute();
+        await ensureSetupHttpServer('youeye-control', 3000);
+      });
       // Last: the wrappers, then the proxy devices against the finished config (:80 needs the setup server).
       // Not fatal: Control Panel start and the health monitor run it again.
       await ensureClientAddresses().catch(warnClientAddresses);
@@ -681,7 +694,7 @@ export async function reconcileInfrastructure(
     remit(4, 'running', 'Deploying missing Pi-Hole DNS...');
     try {
       const webPassword = await getOrCreateSecret('pihole', '.web_password', () => generatePassword(24));
-      const manifest = piholeManifest(hostIP);
+      const manifest = piholeManifest(hostIP, await readPlatformTimezone());
       await deployPihole(manifest, hostIP);
       await recordSystemContainerImage('pihole');
       await applyResourcePolicy('youeye-pihole', 'critical');
@@ -703,7 +716,7 @@ export async function reconcileInfrastructure(
         'Pi-Hole',
         (stage) => waitForPiHole('youeye-pihole', stage === 'initial' ? 10_000 : 180_000),
         async () => {
-          const manifest = piholeManifest(hostIP);
+          const manifest = piholeManifest(hostIP, await readPlatformTimezone());
           remit(4, 'running', 'Pi-Hole exists but DNS is unhealthy; recreating its container around persistent data...');
           await deployPihole(manifest, hostIP);
           await recordSystemContainerImage('pihole');
@@ -760,10 +773,17 @@ export async function reconcileInfrastructure(
   }
 
   // ─── Step 6: Pointer AI service ──────────────────────────
+  let pointerMissing = missing.includes('youeye-pointer');
+  try {
+    await settlePointerReplacement();
+    pointerMissing = !(await containerExists('youeye-pointer'));
+  } catch (err) {
+    failReconcile(6, 'An unfinished YouEye AI update could not be settled', err);
+  }
   const pointerSettings = await settingsService.getRaw();
   if (!hasPointerIdentitySettings(pointerSettings)) {
     try {
-      if (!missing.includes('youeye-pointer')) {
+      if (!pointerMissing) {
         await deferPointerServiceUntilSetup();
       }
       remit(6, 'success', 'YouEye AI service deferred until setup configures the platform domain');
@@ -773,7 +793,7 @@ export async function reconcileInfrastructure(
     }
   }
 
-  if (missing.includes('youeye-pointer')) {
+  if (pointerMissing) {
     remit(6, 'running', 'Deploying missing YouEye AI service...');
     try {
       await deployPointerContainerFromConfiguredSource();

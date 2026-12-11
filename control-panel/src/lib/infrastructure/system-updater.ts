@@ -17,6 +17,7 @@ import { readOCIImageConfig } from '@/lib/market/update-oci';
 import { generatePassword, getOrCreateSecret, readSecret } from './secrets';
 import { waitForCaddy, waitForPiHole, waitForPostgres } from './health-checks';
 import { copyPiholeQueryDatabase, dropPiholeQueryDatabaseCopy, restorePiholeQueryDatabase } from './pihole-query-db';
+import { withSystemContainerLock } from './system-container-lock';
 import {
   NEWEST_POSTGRES,
   RECORDED_IMAGE_KEY,
@@ -372,6 +373,12 @@ async function afterRebuild(plan: SystemUpdatePlan): Promise<void> {
   if (plan.id === 'pihole') {
     await import('./pihole-update-check').then(m => m.turnOffPiholeUpdateCheck(plan.containerName))
       .catch(error => console.warn('[SystemUpdater] Pi-hole update check left as it is:', error));
+    // The rebuild keeps the old config (New York on boxes made before Pi-hole followed the box's zone): the box's zone
+    // goes in before the first start, so no restart is owed for it. A failed write never stops the update either; the
+    // update window moves it (pihole-timezone.ts).
+    await import('./pihole-timezone').then(m => m.setPiholeTimezoneBeforeStart(plan.containerName))
+      .then(zone => console.log(`[SystemUpdater] Pi-hole starts on ${zone}`))
+      .catch(error => console.warn('[SystemUpdater] Pi-hole keeps its time zone until the update window:', error));
   }
 }
 
@@ -402,13 +409,18 @@ async function rebuildBack(plan: SystemUpdatePlan, previous: LocalImage, queryDa
 /**
  * Rebuild a system container onto its pinned image. It holds the image store from its image lookup through the
  * rebuild and the way back, so the unused image pruning never deletes the image it runs now (its way back) or the
- * one it downloaded (image-store-use.ts).
+ * one it downloaded (image-store-use.ts); and the container itself (system-container-lock.ts), so Pi-hole's time zone
+ * move never restarts it meanwhile.
  */
 export function updateSystemContainer(
   options: SystemUpdateOptions,
   onEvent: EventCallback,
 ): Promise<SystemUpdateResult> {
-  return withImageStoreUse(`the update of ${options.systemId}`, () => updateSystemContainerHoldingImages(options, onEvent));
+  const update = () => withImageStoreUse(`the update of ${options.systemId}`, () => updateSystemContainerHoldingImages(options, onEvent));
+  // A dry run only plans: it changes nothing, so it neither waits for nor blocks a move.
+  if (options.dryRun) return update();
+  const containerName = SYSTEM_IMAGES[options.systemId]?.containerName ?? String(options.systemId);
+  return withSystemContainerLock(containerName, update);
 }
 
 async function updateSystemContainerHoldingImages(

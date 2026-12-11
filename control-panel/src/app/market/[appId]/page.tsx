@@ -393,7 +393,7 @@ export default function AppDetailPage() {
   };
 
   const handleRemoveDirectEntry = async () => {
-    if (!app?.sourceId?.startsWith('direct:')) return;
+    if (!app?.sourceId?.startsWith('direct:') && !app?.sourceId?.startsWith('file:')) return;
     setRemovingDirectEntry(true);
     try {
       const res = await authenticatedFetch(`/api/market/direct/${encodeURIComponent(app.sourceId)}`, { method: 'DELETE' });
@@ -439,7 +439,7 @@ export default function AppDetailPage() {
   // ── Derived ───────────────────────────────────────
 
   const isInstalled = (status?.status ?? 'not-installed') !== 'not-installed';
-  const isDirectEntry = !!app.sourceId?.startsWith('direct:');
+  const isDirectEntry = !!app.sourceId?.startsWith('direct:') || !!app.sourceId?.startsWith('file:');
   const sourceNotAccepted = app.sourceNotAccepted === true;
   const screenshots = app.detail?.screenshots ?? [];
   const about = app.detail?.longDescription || app.description;
@@ -505,7 +505,7 @@ export default function AppDetailPage() {
   // What it works with, each as its market lists it (an app no market of this server lists is left out), and the
   // bundles that add to it.
   const listedApp = (id: string, source?: string) => catalog.apps.find((other) => other.id === id && other.sourceId === source)
-    ?? catalog.apps.find((other) => other.id === id && !other.sourceId?.startsWith('direct:'));
+    ?? catalog.apps.find((other) => other.id === id && !other.sourceId?.startsWith('direct:') && !other.sourceId?.startsWith('file:'));
   const peers = worksWith.flatMap((peer) => {
     const other = listedApp(peer.appId, peer.sourceId);
     return other ? [{ peer, other }] : [];

@@ -120,7 +120,7 @@ func (p NativeCoreCheckpoint) CaptureFiles(ctx context.Context, j CoreJournal) (
 			active = true
 		}
 	}
-	if !active || (record.Phase != "roots-captured" && record.Phase != "capturing-files" && record.Phase != "files-captured") {
+	if !active || (record.Phase != "quiesced" && record.Phase != "capturing-files" && record.Phase != "files-captured") {
 		return record, fmt.Errorf("checkpoint is not ready for file capture")
 	}
 	if err := p.verifyReservation(j); err != nil {
@@ -219,33 +219,13 @@ func (p NativeCoreCheckpoint) CaptureFiles(ctx context.Context, j CoreJournal) (
 }
 
 func (p NativeCoreCheckpoint) verifyCapturedSnapshots(ctx context.Context, record NativeCoreCheckpointRecord) error {
-	if len(record.Roots) != 2 || len(record.FileSnapshots) == 0 {
+	if len(record.FileSnapshots) == 0 {
 		return fmt.Errorf("paired snapshot set is incomplete")
 	}
-	roots := map[string]CoreRootCheckpoint{}
-	for _, root := range record.Roots {
-		if _, ok := roots[root.Container]; ok {
-			return fmt.Errorf("duplicate root checkpoint")
-		}
-		roots[root.Container] = root
-	}
-	checked := 0
-	for _, c := range record.Inventory.Containers {
-		if c.Snapshot == "" {
-			continue
-		}
-		root, ok := roots[c.Name]
-		if !ok || root.Snapshot != c.Snapshot || root.State != "captured" {
-			return fmt.Errorf("root checkpoint receipt is incomplete")
-		}
-		digest, exists, err := p.readRootSnapshot(ctx, record.Inventory, c)
-		if err != nil || !exists || digest != root.ObservationSHA256 {
-			return fmt.Errorf("root checkpoint is unavailable or changed")
-		}
-		checked++
-	}
-	if checked != 2 {
-		return fmt.Errorf("paired core roots are incomplete")
+	// Core parts are replaced, never snapshotted (core_parts.go): the paired checkpoint is the databases and the
+	// files.
+	if len(record.Roots) != 0 {
+		return fmt.Errorf("a core root checkpoint belongs to an earlier line")
 	}
 	expected := map[string]string{}
 	for _, f := range record.Inventory.Files {

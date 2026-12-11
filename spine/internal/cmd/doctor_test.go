@@ -8,26 +8,6 @@ import (
 	"testing"
 )
 
-func TestCheckContainerSystemdUsesControlContainer(t *testing.T) {
-	oldRun := doctorRunCommand
-	t.Cleanup(func() { doctorRunCommand = oldRun })
-
-	var got []string
-	doctorRunCommand = func(name string, args ...string) (string, error) {
-		got = append([]string{name}, args...)
-		return "active\n", nil
-	}
-
-	check := checkContainerSystemd("platform", "youeye-control service", "youeye-control", "youeye-control.service")
-	if check.Status != doctorOK {
-		t.Fatalf("status = %s, want ok", check.Status)
-	}
-	want := []string{"incus", "exec", "youeye-control", "--", "systemctl", "is-active", "youeye-control.service"}
-	if strings.Join(got, " ") != strings.Join(want, " ") {
-		t.Fatalf("command = %q, want %q", strings.Join(got, " "), strings.Join(want, " "))
-	}
-}
-
 func TestCheckCaddyAdminInContainerUsesExecCurl(t *testing.T) {
 	oldRun, oldIP := doctorRunCommand, doctorSystemIP
 	t.Cleanup(func() { doctorRunCommand, doctorSystemIP = oldRun, oldIP })
@@ -51,72 +31,30 @@ func TestCheckCaddyAdminInContainerUsesExecCurl(t *testing.T) {
 	}
 }
 
-func TestCheckBridgeTokenRequiresHostAndContainerCopies(t *testing.T) {
+func TestCheckBridgeTokenComparesTheFolderCopies(t *testing.T) {
 	oldRead := doctorReadFile
-	oldRun := doctorRunCommand
-	t.Cleanup(func() {
-		doctorReadFile = oldRead
-		doctorRunCommand = oldRun
-	})
-
+	t.Cleanup(func() { doctorReadFile = oldRead })
+	files := map[string]string{"/host": strings.Repeat("a", 64), "/control": strings.Repeat("a", 64) + "\n", "/ui": strings.Repeat("a", 64)}
 	doctorReadFile = func(path string) ([]byte, error) {
-		if path == "/var/lib/youeye/control/.bridge_token" {
-			return []byte(strings.Repeat("a", 64)), nil
+		if v, ok := files[path]; ok {
+			return []byte(v), nil
 		}
-		return nil, errors.New("unexpected path")
+		return nil, errors.New("missing")
 	}
-	doctorRunCommand = func(name string, args ...string) (string, error) {
-		if name != "incus" {
-			t.Fatalf("unexpected command %q", name)
-		}
-		return strings.Repeat("a", 64), nil
-	}
-
-	check := checkBridgeToken("/var/lib/youeye/control/.bridge_token", "youeye-control", "youeye-ui")
-	if check.Status != doctorOK {
+	if check := checkBridgeToken("/host", "/control", "/ui"); check.Status != doctorOK {
 		t.Fatalf("status = %s, want ok", check.Status)
 	}
-}
-
-func TestCheckBridgeTokenRejectsMismatchedCopy(t *testing.T) {
-	oldRead := doctorReadFile
-	oldRun := doctorRunCommand
-	t.Cleanup(func() {
-		doctorReadFile = oldRead
-		doctorRunCommand = oldRun
-	})
-
-	doctorReadFile = func(path string) ([]byte, error) {
-		return []byte(strings.Repeat("a", 64)), nil
+	files["/ui"] = strings.Repeat("b", 64)
+	if check := checkBridgeToken("/host", "/control", "/ui"); check.Status != doctorFail || !strings.Contains(check.Summary, "/ui does not match") {
+		t.Fatalf("mismatch: %+v", check)
 	}
-	doctorRunCommand = func(name string, args ...string) (string, error) {
-		return strings.Repeat("b", 64), nil
+	delete(files, "/ui")
+	if check := checkBridgeToken("/host", "/control", "/ui"); check.Status != doctorFail || !strings.Contains(check.Summary, "missing in /ui") {
+		t.Fatalf("missing: %+v", check)
 	}
-
-	check := checkBridgeToken("/var/lib/youeye/control/.bridge_token", "youeye-control")
-	if check.Status != doctorFail {
-		t.Fatalf("status = %s, want failure", check.Status)
-	}
-}
-
-func TestCheckBridgeTokenFailsWhenContainerCopyMissing(t *testing.T) {
-	oldRead := doctorReadFile
-	oldRun := doctorRunCommand
-	t.Cleanup(func() {
-		doctorReadFile = oldRead
-		doctorRunCommand = oldRun
-	})
-
-	doctorReadFile = func(path string) ([]byte, error) {
-		return []byte(strings.Repeat("a", 64)), nil
-	}
-	doctorRunCommand = func(name string, args ...string) (string, error) {
-		return "", errors.New("missing")
-	}
-
-	check := checkBridgeToken("/var/lib/youeye/control/.bridge_token", "youeye-control")
-	if check.Status != doctorFail {
-		t.Fatalf("status = %s, want failure", check.Status)
+	delete(files, "/host")
+	if check := checkBridgeToken("/host", "/control"); check.Status != doctorFail {
+		t.Fatalf("no host copy: %+v", check)
 	}
 }
 
@@ -231,8 +169,8 @@ func TestDoctorDoesNotInferApplicationReadinessFromRunningContainer(t *testing.T
 }
 
 func TestDoctorPointerRequiresApplicationReadiness(t *testing.T) {
-	oldRun := doctorRunCommand
-	t.Cleanup(func() { doctorRunCommand = oldRun })
+	oldReadiness := doctorPointerReadiness
+	t.Cleanup(func() { doctorPointerReadiness = oldReadiness })
 	for _, tc := range []struct {
 		name, body   string
 		commandError bool
@@ -245,10 +183,7 @@ func TestDoctorPointerRequiresApplicationReadiness(t *testing.T) {
 		{"empty-object", `{}`, false, doctorFail},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			doctorRunCommand = func(name string, args ...string) (string, error) {
-				if name != "incus" || !strings.Contains(strings.Join(args, " "), "127.0.0.1:4001/readyz") {
-					t.Fatalf("unexpected readiness command: %s %v", name, args)
-				}
+			doctorPointerReadiness = func() (string, error) {
 				if tc.commandError {
 					return "", errors.New("connection refused")
 				}
@@ -259,5 +194,29 @@ func TestDoctorPointerRequiresApplicationReadiness(t *testing.T) {
 				t.Fatalf("check=%+v, want %s", check, tc.want)
 			}
 		})
+	}
+}
+
+func TestDoctorListsYouEyeIDNotAnsweringBesideCriticalIssues(t *testing.T) {
+	issue := func(id, severity, state string) interface{} {
+		return map[string]interface{}{"id": id, "severity": severity, "state": state, "title": id, "body": "body"}
+	}
+	checks := doctorIssueChecks(map[string]interface{}{"issues": []interface{}{
+		issue("service.id.down", "error", "open"),
+		issue("service.caddy.down", "error", "open"),
+		issue("app.nextcloud.update-recovery", "critical", "open"),
+		issue("service.postgres.down", "critical", "resolved"),
+	}})
+	if len(checks) != 2 {
+		t.Fatalf("checks = %+v, want YouEye ID and the critical app issue", checks)
+	}
+	if checks[0].Name != "YouEye ID" || checks[0].Status != doctorWarn || !strings.Contains(checks[0].Detail, "youeye logs id") {
+		t.Fatalf("YouEye ID check = %+v", checks[0])
+	}
+	if checks[1].Detail != "run: youeye app recover nextcloud" {
+		t.Fatalf("critical issue check = %+v", checks[1])
+	}
+	if got := doctorIssueChecks(map[string]interface{}{"issues": []interface{}{issue("service.id.down", "error", "resolved")}}); len(got) != 0 {
+		t.Fatalf("a resolved YouEye ID issue is listed: %+v", got)
 	}
 }

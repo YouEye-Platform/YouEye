@@ -1,18 +1,18 @@
 {
   "schema": "youeye.container-base.v1",
-  "product": "debian:bookworm:amd64:default",
+  "product": "debian:trixie:amd64:default",
   "version": "20261209_05:24",
-  "fingerprint": "c2c08f4bc9e54bfaf5dc1605e400c612369ba1147b0db5de2e92cb5babf85db2",
+  "fingerprint": "4b0ccec7f2fb8dec58be40096418661789eebf8a696fd16f572ae785340f1f80",
   "files": {
     "incus.tar.xz": {
-      "path": "images/debian/bookworm/amd64/default/20261209_05:24/incus.tar.xz",
-      "sha256": "94188fd5e78464cedbe141ba033da398cee3518462d157f421b6ad987f94c5e2",
-      "size": 680
+      "path": "images/debian/trixie/amd64/default/20261209_05:24/incus.tar.xz",
+      "sha256": "fa56039b6c6c91c3f88455223a3eb01742b3cbd1af92e8243da9c9a39e2d3523",
+      "size": 684
     },
     "root.squashfs": {
-      "path": "images/debian/bookworm/amd64/default/20261209_05:24/rootfs.squashfs",
-      "sha256": "9c631c25266535075e7b08fa0acd0b3df395338b31e2c4b4a4ef2898af0ae163",
-      "size": 111570944
+      "path": "images/debian/trixie/amd64/default/20261209_05:24/rootfs.squashfs",
+      "sha256": "25f205daea0df353bd462b7b69ac24364388445c1069f578a0301be9a9160533",
+      "size": 105615360
     }
   }
 }

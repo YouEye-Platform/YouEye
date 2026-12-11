@@ -96,7 +96,7 @@ test('reconfigure writes the identity block, and YouEye ID reads the saved name'
     crypto: { randomBytes: () => Buffer.alloc(0) },
     './config': { getIdentityConfig: async () => ({ externalUrl: 'https://id.example.test', internalUrl: 'http://x', issuer: 'i' }) },
     './name': identityName,
-    './store': {}, './clients': {}, '@/lib/caddy/client': {}, '@/lib/console-access': {},
+    './store': {}, './standalone': { identityStandalone: () => false }, './clients': {}, '@/lib/caddy/client': {}, '@/lib/console-access': {},
     '@/lib/settings': { settingsService: { getRaw: async () => yaml } },
   });
   assert.equal((await provider.getIdentityProviderConfig()).name, 'Test ID');

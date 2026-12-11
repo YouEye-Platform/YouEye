@@ -88,7 +88,7 @@ test('the updater refuses such a release before it changes anything', async () =
   const check = updater.indexOf('unmetYouEyeRequirement(selected.build, system)');
   assert.ok(check > 0);
   assert.match(updater.slice(check, check + 400), /if \(needsYouEye\) throw new Error\(youeyeRequirementRefusal\(appDef\.displayName, selected\.release\.version, needsYouEye, system\)\)/);
-  // Before the stopped container is started or the release is staged.
-  assert.ok(check < updater.indexOf('Starting the stopped'));
-  assert.ok(check < updater.indexOf('stageVerifiedProductArtifact(stagedDirectory'));
+  // Before the image is staged or the container replaced.
+  assert.ok(check < updater.indexOf('stagePointerImage(selected)'));
+  assert.ok(check < updater.indexOf('replacePointerRuntime('));
 });

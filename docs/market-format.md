@@ -221,11 +221,15 @@ skipped; other folders (`drafts/`, `tests/`) are not published. A symbolic link 
 - Every app with the Control Panel's strict parser, and compiled; every file under `setup/` must be one the app
   names. The `id` equals the folder name. An app is a container app (`image:`, kind `container`) or a native app
   (`source:` with `source.package`: an exact `https` URL without credentials, query or fragment, a 64-hex SHA-256 and
-  a size of at most 1 GiB; kind `native`). A native app needs `requires.youeye` of at least 0.6.20 (a since-row of
+  a size of at most 1 GiB; kind `native`), or from 0.8.0 an `image:` app with `platform: native` (kind `native`,
+  usually with `image_file`, the same kind of pin for its `image.tar`; a since-row asks for `requires.youeye` of at
+  least 0.8.0). A `source:` app's `source.node` (`'22'` or `'24'`) stays required: older YouEye releases install that
+  NodeSource line, while newer ones run the Node.js the package carries and read it for nothing
+  ([native-apps.md](native-apps.md#on-the-box)). A native app needs `requires.youeye` of at least 0.6.20 (a since-row of
   `source.package`). An app with `exec:` names only its own sidecars (never `main`) and needs `requires.youeye` of
   at least 0.6.21, as does an app with `ports:` (on main or a sidecar), `health.tcp`, `listing.web_page` or
-  `listing.how_to_connect`; an app with no `port` (no web page) must declare `ports:`. The generator does not fetch the package; the publish tool checks every package URL with a HEAD
-  request (200 and exactly that size).
+  `listing.how_to_connect`; an app with no `port` (no web page) must declare `ports:`. The generator does not fetch the package; the publish tool checks every package URL (and every
+  native app's `image_file` URL) with a HEAD request (200 and exactly that size).
 - `listing.category` is one of `catalog.yaml`'s categories; every picture the listing names exists, is one of the
   six types, is not empty and is at most 5 MiB.
 - Bundles: `id` equals the folder, every member is in the market, every connection joins two members. Curation

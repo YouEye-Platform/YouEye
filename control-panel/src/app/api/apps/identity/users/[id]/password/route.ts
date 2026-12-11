@@ -10,6 +10,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { setPassword } from '@/lib/identity/provider';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { validateIdentityPassword } from '@/lib/identity/password-policy';
+import { identityUnavailableResponse } from '@/lib/identity/unavailable';
+import { sessionUnvouchedResponse } from '@/lib/auth/rbac';
 
 interface RouteParams {
   params: Promise<{ id: string }>;
@@ -17,6 +19,8 @@ interface RouteParams {
 
 export async function POST(request: NextRequest, { params }: RouteParams) {
   const session = await getSession();
+  const unvouched = session ? null : await sessionUnvouchedResponse();
+  if (unvouched) return unvouched;
   if (!session) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
@@ -41,6 +45,8 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     await setPassword(id, password);
     return NextResponse.json({ status: 'password_set' });
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     const message = error instanceof Error ? error.message : 'Unknown error';
     return NextResponse.json({ error: message }, { status: 500 });
   }

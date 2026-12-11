@@ -287,6 +287,12 @@ func TestSteppingStoneWalk(t *testing.T) {
 	if !errors.Is(err, ErrNoInstallableRelease) || !strings.Contains(err.Error(), "no stepping stone fits 0.5.9") || strings.Contains(err.Error(), "dev.") {
 		t.Fatalf("expected no installable release: %v", err)
 	}
+	// The head is refused by its minimum_release: the box is told it needs a reinstall, with the head to show.
+	var reinstall *ReinstallError
+	if !errors.As(err, &reinstall) || reinstall.Head.Version != "0.6.4" || reinstall.Minimum != "0.6.3" || reinstall.Installed != "0.5.9" ||
+		!strings.Contains(err.Error(), "installed from its installer") {
+		t.Fatalf("expected a reinstall: %#v %v", reinstall, err)
+	}
 	// A fresh install takes the head, whatever its minimum_release.
 	if _, release, _, err := FetchCoreRelease(ctx, client, c.repo, "stable"); err != nil || release.Version != "0.6.4" {
 		t.Fatalf("head: %v", err)
@@ -336,7 +342,7 @@ func TestSteppingStoneChoiceRules(t *testing.T) {
 	// install (an installer that is too old) gets the reader error.
 	c := newStoneChannel(t)
 	s1 := c.stone("0.6.2", "", 200, 200, "0.6.0", 2)
-	client := c.publish("stable", c.entry("0.6.4", "", c.document("0.6.4", "", 400, "0.6.0", 3)), s1)
+	client := c.publish("stable", c.entry("0.6.4", "", c.document("0.6.4", "", 400, "0.6.0", 4)), s1)
 	choice, err := ChooseCoreRelease(ctx, client, c.repo, "stable", installedAt(t, "0.6.1", 100))
 	if err != nil || !choice.Stone || choice.Release.Version != "0.6.2" || !strings.Contains(choice.HeadRefused, "reader") {
 		t.Fatalf("reader stone: %v %+v", err, choice.HeadRefused)
@@ -346,7 +352,7 @@ func TestSteppingStoneChoiceRules(t *testing.T) {
 	}
 	// A stone that itself needs a newer reader is not offered.
 	c = newStoneChannel(t)
-	client = c.publish("stable", c.entry("0.6.4", "", c.document("0.6.4", "", 400, "0.6.0", 3)), c.stone("0.6.3", "", 300, 300, "0.6.0", 3))
+	client = c.publish("stable", c.entry("0.6.4", "", c.document("0.6.4", "", 400, "0.6.0", 4)), c.stone("0.6.3", "", 300, 300, "0.6.0", 4))
 	if _, err := ChooseCoreRelease(ctx, client, c.repo, "stable", installedAt(t, "0.6.1", 100)); !errors.Is(err, ErrNoInstallableRelease) {
 		t.Fatalf("stone for a newer reader offered: %v", err)
 	}

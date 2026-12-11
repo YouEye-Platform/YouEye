@@ -25,7 +25,10 @@ import (
 	"github.com/youeye-platform/YouEye/spine/internal/config"
 	"github.com/youeye-platform/YouEye/spine/internal/consoleaccess"
 	"github.com/youeye-platform/YouEye/spine/internal/container"
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 	"github.com/youeye-platform/YouEye/spine/internal/hostdevices"
+	"github.com/youeye-platform/YouEye/spine/internal/identityplace"
+	"github.com/youeye-platform/YouEye/spine/internal/incus"
 	"github.com/youeye-platform/YouEye/spine/internal/logging"
 	"github.com/youeye-platform/YouEye/spine/internal/networkstatus"
 	"github.com/youeye-platform/YouEye/spine/internal/remoteaccess"
@@ -55,6 +58,8 @@ type Server struct {
 	networkStatus           networkStatusService
 	hostDevices             hostDevicesService
 	leftoverClearer         leftoverClearer
+	containerRebaser        containerRebaser
+	imageLoader             imageLoader
 	dnsCheck                dnsCheckService
 	controlRestart          *controlRestarter
 	supportReportBuild      SupportReportBuilder
@@ -83,19 +88,21 @@ type Server struct {
 
 func NewServer(version string, cfg *config.Config) *Server {
 	s := &Server{
-		version:         version,
-		socketPath:      cfg.API.SocketPath,
-		mux:             http.NewServeMux(),
-		cfg:             cfg,
-		pamGate:         newPAMGate(cfg),
-		runtimeDetect:   appliance.Detect,
-		systemUpdate:    systemupdate.NewDefault(),
-		remoteAccess:    remoteaccess.NewDefault(),
-		consoleAccess:   consoleaccess.Default(),
-		networkStatus:   networkstatus.NewDefault(),
-		hostDevices:     hostdevices.NewDefault(),
-		leftoverClearer: defaultLeftoverClearer,
-		dnsCheck:        NewBoxDNSCheck(),
+		version:          version,
+		socketPath:       cfg.API.SocketPath,
+		mux:              http.NewServeMux(),
+		cfg:              cfg,
+		pamGate:          newPAMGate(cfg),
+		runtimeDetect:    appliance.Detect,
+		systemUpdate:     systemupdate.NewDefault(),
+		remoteAccess:     remoteaccess.NewDefault(),
+		consoleAccess:    consoleaccess.Default(),
+		networkStatus:    networkstatus.NewDefault(),
+		hostDevices:      hostdevices.NewDefault(),
+		leftoverClearer:  defaultLeftoverClearer,
+		containerRebaser: incus.RebaseOntoPinnedBase,
+		imageLoader:      defaultImageLoader,
+		dnsCheck:         NewBoxDNSCheck(),
 	}
 	s.controlRestart = newControlRestarter(cfg.Deployment.Container.Name)
 	s.appExecManager = appexec.NewManager(appexec.CLIRuntime{}, appexec.DefaultStatePath)
@@ -180,6 +187,8 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api/control/sso", s.handleControlSSO)
 	s.mux.HandleFunc("/api/control/restart", s.handleControlRestart)
 	s.mux.HandleFunc("/api/ui/sso", s.handleUISSO)
+	s.mux.HandleFunc("/api/core/ui", s.handleCoreUI)
+	s.mux.HandleFunc("/api/core/identity/restart", s.handleCoreIdentityRestart)
 	// UI updates are handled by the Control Panel directly (lxd-updater), not Spine
 	s.mux.HandleFunc("/api/config", s.handleYouEyeConfig)
 	s.mux.HandleFunc("/api/releases/channel", s.handleReleaseChannel)
@@ -202,6 +211,8 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api/appliance/lan", s.handleHostLAN)
 	s.mux.HandleFunc("/api/appliance/dns-check", s.handleDNSCheck)
 	s.mux.HandleFunc("/api/appliance/incus/leftover-instance-path", s.handleIncusLeftoverPath)
+	s.mux.HandleFunc("/api/appliance/incus/rebase", s.handleIncusRebase)
+	s.mux.HandleFunc("/api/appliance/images/load", s.handleImageLoad)
 	s.mux.HandleFunc("/api/appliance/disk", s.handleDiskHealth)
 	s.mux.HandleFunc("/api/backup/run", s.handleBackupRun)
 	s.mux.HandleFunc("/api/backup/status", s.handleBackupStatus)
@@ -259,6 +270,8 @@ func (s *Server) ListenAndServe() error {
 	}()
 
 	fmt.Printf("API server listening on %s\n", s.socketPath)
+	// YouEye ID's narrow door: the reads sign-in needs, for its own container (identity_door.go).
+	go s.serveIdentityDoor()
 	s.controlRestart.resume()
 	// The apps' Docker API stand-ins serve again what the Control Panel registered before this start.
 	go func() {
@@ -413,7 +426,7 @@ func statusDocument(spineVersion, incusVersion, osRelease string, controlPanel, 
 
 // getAppContainerStatus returns the status of an Incus container.
 func getAppContainerStatus(containerName string) string {
-	out, err := exec.Command("incus", "list", containerName, "--format", "csv", "-c", "s").Output()
+	out, err := exec.Command("incus", "list", "^"+containerName+"$", "--format", "csv", "-c", "s").Output()
 	if err != nil {
 		return "not-installed"
 	}
@@ -521,7 +534,7 @@ func (s *Server) handlePostgresCredentials(w http.ResponseWriter, r *http.Reques
 
 	// Get container IP dynamically
 	containerIP := ""
-	out, err := exec.Command("incus", "list", "youeye-postgres", "--format", "csv", "-c", "4").Output()
+	out, err := exec.Command("incus", "list", "^youeye-postgres$", "--format", "csv", "-c", "4").Output()
 	if err == nil {
 		// Parse IP from output (format: "10.x.x.x (eth0)")
 		ipLine := strings.TrimSpace(string(out))
@@ -584,7 +597,7 @@ func getIncusVersion() string {
 }
 
 func getControlStatus() map[string]interface{} {
-	out, err := exec.Command("incus", "list", "youeye-control", "--format", "csv", "-c", "s").Output()
+	out, err := exec.Command("incus", "list", "^youeye-control$", "--format", "csv", "-c", "s").Output()
 	if err != nil {
 		return map[string]interface{}{
 			"status": "not deployed",
@@ -638,18 +651,6 @@ func getOSRelease() string {
 // getControlVersion gets the current Control Panel version from container
 func (s *Server) getControlVersion() string {
 	return container.GetInstalledVersion(s.cfg.Deployment.Container.Name, s.cfg.Deployment.ControlPanel.AppDir)
-}
-
-func getServiceWorkingDir(containerName, serviceName, fallback string) string {
-	out, err := exec.Command("incus", "exec", containerName, "--",
-		"systemctl", "show", serviceName, "--property=WorkingDirectory", "--value").Output()
-	if err == nil {
-		dir := strings.TrimSpace(string(out))
-		if dir != "" && dir != "/" {
-			return dir
-		}
-	}
-	return fallback
 }
 
 func readPackageVersionFromContainer(containerName string, appDirs ...string) string {
@@ -761,9 +762,9 @@ func getInstanceIPv4(instanceName string) (string, error) {
 }
 
 func ensureUIIdentityProxy(uiContainerName string) error {
-	controlIP, err := getInstanceIPv4("youeye-control")
+	controlIP, err := getInstanceIPv4(identityplace.Container)
 	if err != nil {
-		return fmt.Errorf("resolve youeye-control IP: %w", err)
+		return fmt.Errorf("resolve %s IP: %w", identityplace.Container, err)
 	}
 
 	exec.Command("incus", "config", "device", "remove", uiContainerName, "identity-proxy").Run()
@@ -781,19 +782,12 @@ func ensureUIIdentityProxy(uiContainerName string) error {
 
 // handleControlSSO manages SSO environment variables for the Control Panel container.
 // GET: Check if SSO is configured
-// POST: Write SSO env vars, create systemd drop-in, daemon-reload, restart (delayed)
-//
-//	unless restart=false is requested by a transaction that will schedule
-//	its own restart after durable completion.
-//
-// DELETE: Remove SSO config, daemon-reload, restart (delayed)
+// POST: Write SSO env vars into the Control Panel's folder (sso.env); the Control Panel reads them at its next start,
+// which the caller asks for (/api/control/restart).
 func (s *Server) handleControlSSO(w http.ResponseWriter, r *http.Request) {
-	containerName := s.cfg.Deployment.Container.Name
-
 	switch r.Method {
 	case "GET":
-		out, err := exec.Command("incus", "exec", containerName, "--",
-			"cat", "/etc/youeye-sso.env").CombinedOutput()
+		out, err := os.ReadFile(filepath.Join(corepart.ControlEtc(), "sso.env"))
 		if err != nil {
 			jsonResponse(w, map[string]interface{}{
 				"configured": false,
@@ -801,15 +795,8 @@ func (s *Server) handleControlSSO(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		envVars := map[string]string{}
-		for _, line := range strings.Split(string(out), "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			parts := strings.SplitN(line, "=", 2)
-			if len(parts) == 2 {
-				envVars[parts[0]] = parts[1]
-			}
+		for _, line := range corepart.ParseEnv(out) {
+			envVars[line[0]] = line[1]
 		}
 		jsonResponse(w, map[string]interface{}{
 			"configured":            true,
@@ -852,41 +839,19 @@ func (s *Server) handleControlSSO(w http.ResponseWriter, r *http.Request) {
 			req.ControlURL,
 		)
 
-		// Save on host for persistence across container rebuilds
-		hostDir := "/var/lib/youeye/control"
-		os.MkdirAll(hostDir, 0700)
-		hostFile := hostDir + "/.sso_env"
-		if err := os.WriteFile(hostFile, []byte(envContent), 0600); err != nil {
+		// Kept on Data, and copied into the Control Panel's folder (mounted read-only as /etc/youeye/sso.env).
+		if err := os.MkdirAll(filepath.Dir(container.ControlSSOPath), 0700); err != nil {
 			errorResponse(w, "failed to write env file on host", http.StatusInternalServerError)
 			return
 		}
-
-		// Push env file into container
-		if err := exec.Command("incus", "file", "push", hostFile,
-			containerName+"/etc/youeye-sso.env").Run(); err != nil {
-			errorResponse(w, "failed to push env file to container", http.StatusInternalServerError)
+		if err := os.WriteFile(container.ControlSSOPath, []byte(envContent), 0600); err != nil {
+			errorResponse(w, "failed to write env file on host", http.StatusInternalServerError)
 			return
 		}
-
-		// Create systemd drop-in directory
-		exec.Command("incus", "exec", containerName, "--",
-			"mkdir", "-p", "/etc/systemd/system/youeye-control.service.d").Run()
-
-		// Write drop-in file that loads the env file
-		dropinContent := "[Service]\nEnvironmentFile=/etc/youeye-sso.env\n"
-		tmpDropin, _ := os.CreateTemp("", "sso-dropin-*.conf")
-		tmpDropin.WriteString(dropinContent)
-		tmpDropin.Close()
-		defer os.Remove(tmpDropin.Name())
-
-		if err := exec.Command("incus", "file", "push", tmpDropin.Name(),
-			containerName+"/etc/systemd/system/youeye-control.service.d/sso.conf").Run(); err != nil {
-			errorResponse(w, "failed to create systemd drop-in", http.StatusInternalServerError)
+		if _, err := corepart.WriteEnv(filepath.Join(corepart.ControlEtc(), "sso.env"), corepart.ParseEnv([]byte(envContent))); err != nil {
+			errorResponse(w, "failed to write the Control Panel's env file", http.StatusInternalServerError)
 			return
 		}
-
-		// Daemon-reload
-		exec.Command("incus", "exec", containerName, "--", "systemctl", "daemon-reload").Run()
 
 		// The Control Panel reads the file at its next start: the caller asks for that restart
 		// (/api/control/restart), which waits for running app and platform work.
@@ -958,17 +923,12 @@ func getUIStatus(cfg *config.Config) map[string]interface{} {
 		var identity container.InstalledIdentity
 		var ssoConfigured bool
 
-		wg.Add(4)
+		// youeye-ui is an OCI container: running is its one process running.
+		serviceActive = true
+		wg.Add(3)
 		go func() {
 			defer wg.Done()
-			svcOut, err := exec.Command("incus", "exec", containerName, "--",
-				"systemctl", "is-active", "youeye-ui").Output()
-			serviceActive = err == nil && strings.TrimSpace(string(svcOut)) == "active"
-		}()
-		go func() {
-			defer wg.Done()
-			serviceDir := getServiceWorkingDir(containerName, "youeye-ui", cfg.Deployment.UI.AppDir)
-			identity = readPackageIdentityFromContainer(containerName, serviceDir, "/opt/youeye-ui", cfg.Deployment.UI.AppDir, "/opt/app")
+			identity = readPackageIdentityFromContainer(containerName, corepart.AppDir)
 		}()
 		go func() {
 			defer wg.Done()
@@ -984,7 +944,7 @@ func getUIStatus(cfg *config.Config) map[string]interface{} {
 		}()
 		go func() {
 			defer wg.Done()
-			envOut, err := readStatusContainerFile(containerName, "/etc/youeye-ui.env")
+			envOut, err := os.ReadFile(filepath.Join(corepart.UIEtc(), "ui.env"))
 			ssoConfigured = err == nil && strings.Contains(string(envOut), "IDENTITY_CLIENT_ID")
 		}()
 		wg.Wait()
@@ -1016,15 +976,13 @@ func getUIStatus(cfg *config.Config) map[string]interface{} {
 
 // getUIVersion gets the current UI version from container.
 func (s *Server) getUIVersion() string {
-	containerName := s.cfg.Deployment.UI.ContainerName
-	serviceDir := getServiceWorkingDir(containerName, "youeye-ui", s.cfg.Deployment.UI.AppDir)
-	return readPackageVersionFromContainer(containerName, serviceDir, "/opt/youeye-ui", s.cfg.Deployment.UI.AppDir, "/opt/app")
+	return readPackageVersionFromContainer(s.cfg.Deployment.UI.ContainerName, corepart.AppDir)
 }
 
 // handleUISSO manages SSO environment variables for the UI container.
 // GET: Check if UI SSO is configured
-// POST: Write SSO env vars, create systemd drop-in, daemon-reload, enable + start service
-// DELETE: Stop service, remove SSO config
+// POST: Write SSO env vars into the dashboard's folder (ui.env) and restart youeye-ui
+// DELETE: Stop youeye-ui, remove SSO config
 func (s *Server) handleUISSO(w http.ResponseWriter, r *http.Request) {
 	containerName := s.cfg.Deployment.UI.ContainerName
 
@@ -1037,8 +995,7 @@ func (s *Server) handleUISSO(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case "GET":
-		envOut, err := exec.Command("incus", "exec", containerName, "--",
-			"cat", "/etc/youeye-ui.env").CombinedOutput()
+		envOut, err := os.ReadFile(filepath.Join(corepart.UIEtc(), "ui.env"))
 		if err != nil {
 			jsonResponse(w, map[string]interface{}{
 				"configured": false,
@@ -1047,23 +1004,15 @@ func (s *Server) handleUISSO(w http.ResponseWriter, r *http.Request) {
 		}
 
 		envVars := map[string]string{}
-		for _, line := range strings.Split(string(envOut), "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			parts := strings.SplitN(line, "=", 2)
-			if len(parts) == 2 {
-				envVars[parts[0]] = parts[1]
-			}
+		for _, line := range corepart.ParseEnv(envOut) {
+			envVars[line[0]] = line[1]
 		}
 
 		// Check if it has real SSO config (not just placeholder)
 		configured := envVars["IDENTITY_CLIENT_ID"] != ""
 
-		serviceOut, _ := exec.Command("incus", "exec", containerName, "--",
-			"systemctl", "is-active", "youeye-ui").Output()
-		serviceActive := strings.TrimSpace(string(serviceOut)) == "active"
+		// youeye-ui is an OCI container: running is its one process running.
+		serviceActive := strings.TrimSpace(strings.ToUpper(string(out))) == "RUNNING"
 
 		jsonResponse(w, map[string]interface{}{
 			"configured":     configured,
@@ -1129,13 +1078,6 @@ HOSTNAME=0.0.0.0
 		hostFile := hostDir + "/.env"
 		if err := os.WriteFile(hostFile, []byte(envContent), 0600); err != nil {
 			errorResponse(w, "failed to write env file on host", http.StatusInternalServerError)
-			return
-		}
-
-		// Push env file into container
-		if err := exec.Command("incus", "file", "push", hostFile,
-			containerName+"/etc/youeye-ui.env").Run(); err != nil {
-			errorResponse(w, "failed to push env file to container", http.StatusInternalServerError)
 			return
 		}
 
@@ -1213,28 +1155,32 @@ CREATE TABLE IF NOT EXISTS system_settings (
 			os.Remove(schemaTmp)
 		}
 
-		// Enable and start the service
-		exec.Command("incus", "exec", containerName, "--", "systemctl", "daemon-reload").Run()
-		exec.Command("incus", "exec", containerName, "--", "systemctl", "enable", "youeye-ui").Run()
-
-		// Restart service so new EnvironmentFile is picked up
-		if err := exec.Command("incus", "exec", containerName, "--",
-			"systemctl", "restart", "youeye-ui").Run(); err != nil {
-			errorResponse(w, "failed to start UI service", http.StatusInternalServerError)
+		// The dashboard's folder gets the env file (ui.env) and youeye-ui restarts to read it.
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+		defer cancel()
+		if err := container.EnsureUI(ctx, container.UIOptions{Start: true, Restart: true}); err != nil {
+			errorResponse(w, "failed to start UI service: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err := corepart.Native().SetAutostart(ctx, containerName, true); err != nil {
+			errorResponse(w, "failed to turn on the UI's start at boot: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 
 		// Health check — max 10 iterations x 2s = 20s
 		healthy := false
 		port := s.cfg.Deployment.UI.Port
-		for i := 0; i < 10; i++ {
+		uiIP, _ := getInstanceIPv4(containerName)
+		client := &http.Client{Timeout: 3 * time.Second}
+		for i := 0; i < 10 && uiIP != ""; i++ {
 			time.Sleep(2 * time.Second)
-			healthOut, err := exec.Command("incus", "exec", containerName, "--",
-				"curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
-				fmt.Sprintf("http://localhost:%d/api/health", port)).Output()
-			if err == nil && string(healthOut) == "200" {
-				healthy = true
-				break
+			response, err := client.Get(fmt.Sprintf("http://%s/api/health", net.JoinHostPort(uiIP, fmt.Sprint(port))))
+			if err == nil {
+				response.Body.Close()
+				if response.StatusCode == http.StatusOK {
+					healthy = true
+					break
+				}
 			}
 		}
 
@@ -1254,26 +1200,19 @@ CREATE TABLE IF NOT EXISTS system_settings (
 		})
 
 	case "DELETE":
-		// Stop and disable service
-		exec.Command("incus", "exec", containerName, "--", "systemctl", "stop", "youeye-ui").Run()
-		exec.Command("incus", "exec", containerName, "--", "systemctl", "disable", "youeye-ui").Run()
-
-		// Write back placeholder env file
-		placeholderContent := "# YouEye UI Environment - configured by Control Panel\n# This file is populated when UI is enabled via Control Panel\n"
-		tmpFile, _ := os.CreateTemp("", "youeye-ui-env-*")
-		tmpFile.WriteString(placeholderContent)
-		tmpFile.Close()
-		defer os.Remove(tmpFile.Name())
-
-		exec.Command("incus", "file", "push", tmpFile.Name(),
-			containerName+"/etc/youeye-ui.env").Run()
-
-		// Remove host copy
-		os.Remove("/var/lib/youeye/ui/.env")
+		// The dashboard turned off: the Control Panel has removed its Caddy route and its YouEye ID client; youeye-ui
+		// loses its sign-in settings and restarts on the rest. It keeps running and starting at boot: a System update
+		// checks, replaces and health-checks it like the Control Panel, so a stopped youeye-ui would hold every update.
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+		defer cancel()
+		if err := container.TurnOffUISignIn(ctx); err != nil {
+			errorResponse(w, "failed to remove the UI's sign-in settings: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
 
 		jsonResponse(w, map[string]string{
 			"status":  "disabled",
-			"message": "UI service stopped and SSO configuration removed",
+			"message": "UI sign-in settings removed; the UI keeps running for System updates",
 		})
 
 	default:

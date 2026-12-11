@@ -210,6 +210,46 @@ func (m *Manager) createBootEntry(layout Layout, manifest Manifest) error {
 	return syncDirectory(filepath.Dir(entryPath))
 }
 
+// rearmCountedCandidate keeps a trial on the candidate while systemd-boot's own counter for it has tries left.
+// With no default set, systemd-boot boots the first entry by sort-key and version, newest first, and the installer
+// versions slot A "1-a", above every 0.x candidate: once the activation's one-shot was used, an interrupted trial
+// boot (power lost) fell straight back to the previous slot, whose Spine then went on with the update's later steps
+// there. Each trial boot arms the one-shot again while the counted entry (renamed by systemd-boot at every boot of
+// it, "+<left>-<done>") has tries left; a blessed, uncounted entry is a good boot. Only EFI variables are written:
+// the ESP is FAT, and a file rewritten there can be lost with the power (fsck.fat truncates it to nothing).
+func (m *Manager) rearmCountedCandidate(ctx context.Context, candidateSlot string) error {
+	slotLower := strings.ToLower(candidateSlot)
+	entriesDir := filepath.Join(m.config.ESPMountpoint, "loader", "entries")
+	left := -1
+	if _, err := os.Stat(filepath.Join(entriesDir, stableEntryID(candidateSlot))); err == nil {
+		left = 1
+	}
+	counted, err := filepath.Glob(filepath.Join(entriesDir, "youeye-system-"+slotLower+"+*.conf"))
+	if err != nil {
+		return err
+	}
+	for _, path := range counted {
+		counter := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "youeye-system-"+slotLower+"+"), ".conf")
+		if i := strings.IndexByte(counter, '-'); i >= 0 {
+			counter = counter[:i]
+		}
+		n, convErr := strconv.Atoi(counter)
+		if convErr != nil || n < 0 {
+			return fmt.Errorf("unreadable boot counter on %s", filepath.Base(path))
+		}
+		if n > left {
+			left = n
+		}
+	}
+	if left <= 0 {
+		return nil // no entry, or its tries are used up: the box falls back as designed
+	}
+	if output, err := m.config.Run(ctx, "bootctl", "set-oneshot", stableEntryID(candidateSlot)); err != nil {
+		return fmt.Errorf("arm the next trial boot: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
 func (m *Manager) removeInactiveEntries(layout Layout) error {
 	entriesDir := filepath.Join(m.config.ESPMountpoint, "loader", "entries")
 	slotLower := strings.ToLower(layout.InactiveSlot)
