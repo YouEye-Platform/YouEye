@@ -61,20 +61,10 @@ export interface LXDContainerSpec {
   /** Remote image server (e.g. "https://images.linuxcontainers.org"); absent for a local image. */
   imageServer?: string;
   imageProtocol?: string; // e.g. "simplestreams", with imageServer
-  /** Node.js line installed from NodeSource (native apps, e.g. "22.x"). */
-  nodeVersion?: string;
-  /**
-   * Node is the application bundle's own pinned runtime: after the unpack,
-   * <appDir>/.youeye-runtime/node is copied to /usr/bin/node once its sha256
-   * matches the bundle's manifest. Nothing is installed from the network.
-   */
-  bundledNode?: boolean;
   appDir: string;
   port: number;
   entryFile?: string;
   runtime?: 'node' | 'bun';
-  /** Wait for the owning provisioner to write configuration before starting. */
-  deferStart?: boolean;
   postInstallCommands?: string[];
   volumes?: VolumeMapping[];
 }

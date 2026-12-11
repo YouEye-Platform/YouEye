@@ -55,8 +55,8 @@ func TestFirstDeployReleaseComponentsUseDeployedPackagePaths(t *testing.T) {
 	if components[0].container != "youeye-control" || components[0].appDir != "/opt/app" {
 		t.Fatalf("Control Panel package path = %s:%s, want youeye-control:/opt/app", components[0].container, components[0].appDir)
 	}
-	if components[1].container != "youeye-ui" || components[1].appDir != "/opt/youeye-ui" {
-		t.Fatalf("UI package path = %s:%s, want youeye-ui:/opt/youeye-ui", components[1].container, components[1].appDir)
+	if components[1].container != "youeye-ui" || components[1].appDir != "/opt/app" {
+		t.Fatalf("UI package path = %s:%s, want youeye-ui:/opt/app (the dashboard's OCI image)", components[1].container, components[1].appDir)
 	}
 }
 

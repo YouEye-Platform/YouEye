@@ -8,6 +8,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { setPassword } from '@/lib/identity/provider';
 import { validateIdentityPassword } from '@/lib/identity/password-policy';
+import { identityUnavailableResponse } from '@/lib/identity/unavailable';
+import { sessionUnvouchedResponse } from '@/lib/auth/rbac';
 
 export async function POST(
   request: NextRequest,
@@ -15,6 +17,8 @@ export async function POST(
 ) {
   try {
     const session = await getSession();
+    const unvouched = session ? null : await sessionUnvouchedResponse();
+    if (unvouched) return unvouched;
     if (!session?.isAdmin) {
       return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
     }
@@ -36,6 +40,8 @@ export async function POST(
     await setPassword(id, password);
     return NextResponse.json({ success: true });
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     console.error('Error setting password:', error);
     return NextResponse.json(
       { error: 'Failed to set password', details: error instanceof Error ? error.message : 'Unknown' },

@@ -86,6 +86,10 @@ export const FIELDS_SINCE: readonly FieldSince[] = [
   { document: 'app', field: 'provides[].page', since: '0.6.24' },
   { document: 'app', field: 'provides[].type', value: 'page', since: '0.6.24' },
   { document: 'setup', field: 'for', value: 'connect-type:*', since: '0.6.24' },
+  // Native apps as OCI images: `platform: native` marks an image: app as built for YouEye, and its image may come as
+  // a file the box downloads and loads (`image_file`).
+  { document: 'app', field: 'platform', since: '0.8.0' },
+  { document: 'app', field: 'image_file', since: '0.8.0' },
 ];
 
 /**

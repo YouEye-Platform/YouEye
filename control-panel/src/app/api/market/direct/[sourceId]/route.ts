@@ -11,12 +11,15 @@ export async function DELETE(
   const auth = await requireAdmin();
   if (auth.error) return auth.error;
   const { sourceId } = await params;
-  const entry = await getDirectMarketApp(sourceId);
+  // An app added by URL, or from a file (its loaded image goes with the next image pruning once nothing runs it).
+  const files = sourceId.startsWith('file:') ? await import('@/lib/market/file-apps') : null;
+  const entry = files ? await files.getFileMarketApp(sourceId) : await getDirectMarketApp(sourceId);
   if (!entry) return NextResponse.json({ error: 'Added app not found' }, { status: 404 });
   const installed = await getInstalledApp(entry.manifest.metadata.id);
   if (installed?.sourceId === sourceId) {
     return NextResponse.json({ error: 'Uninstall this app before removing it from Market' }, { status: 409 });
   }
-  await removeDirectMarketApp(sourceId);
+  if (files) await files.removeFileMarketApp(sourceId);
+  else await removeDirectMarketApp(sourceId);
   return NextResponse.json({ status: 'removed' });
 }

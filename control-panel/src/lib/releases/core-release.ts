@@ -68,9 +68,10 @@ export function releaseAssetURL(repository: string, tag: string, blob: { name: s
  * Highest document reader this Control Panel implements (core and product
  * releases). Reader 2 reads both shapes: old documents (with `build` and
  * member `build_version`, `minimum_reader: 1`) and new ones (without them,
- * `minimum_reader: 2`).
+ * `minimum_reader: 2`). Reader 3 (0.8.0) is the first whose core parts are
+ * OCI images; core documents of that line need it.
  */
-export const RELEASE_READER = 2;
+export const RELEASE_READER = 3;
 const validReader = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 1 && (n as number) <= RELEASE_READER;
 const optionalReleaseVersion = (v: unknown) => v === undefined || typeof v === 'string' && !!parseReleaseVersion(v);
 /** A release document written for a newer reader (higher `minimum_reader`, or an unknown role). */

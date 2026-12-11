@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/youeye-platform/YouEye/spine/internal/controlapi"
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 	"github.com/youeye-platform/YouEye/spine/internal/output"
 )
 
@@ -49,7 +50,9 @@ func getIncusContainers() []incusContainer {
 
 // trackedContainerNames extracts all container names from unified app data.
 func trackedContainerNames(appsRaw []interface{}) map[string]bool {
-	tracked := make(map[string]bool)
+	// The core containers Spine runs itself are never untracked: YouEye ID is not among the Control Panel's apps and
+	// `youeye status` shows it under Services.
+	tracked := map[string]bool{corepart.Control: true, corepart.Identity: true, corepart.UI: true}
 	for _, a := range appsRaw {
 		app, ok := a.(map[string]interface{})
 		if !ok {

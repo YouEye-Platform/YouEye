@@ -13,6 +13,7 @@ import {
 } from 'jose';
 import { getIdentitySecret, getSigningSecret, getUserById, getIdentitySessionById, isAccessTokenRevoked, isUserTokenInvalidated, setIdentitySecretIfAbsent, getOAuthSigningKeySnapshot, rotateOAuthSigningKey, getClient, type IdentityUser, type IdentityRoleClaim } from './store';
 import { getIdentityConfig } from './config';
+import { identityOperation } from './internal-api';
 import { getClientIssuer } from './issuer';
 
 const SESSION_COOKIE = 'ye-id-session';
@@ -24,7 +25,7 @@ function key(secret: string): Uint8Array {
 
 export const IDENTITY_SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30;
 
-export async function createIdentityToken(user: IdentityUser, sessionId?: string, maxAgeSeconds = IDENTITY_SESSION_MAX_AGE_SECONDS): Promise<string> {
+async function createIdentityTokenHere(user: IdentityUser, sessionId?: string, maxAgeSeconds = IDENTITY_SESSION_MAX_AGE_SECONDS): Promise<string> {
   const secret = await getSigningSecret();
   const config = await getIdentityConfig();
   return new SignJWT({
@@ -46,7 +47,7 @@ export async function createIdentityToken(user: IdentityUser, sessionId?: string
     .sign(key(secret));
 }
 
-export async function verifyIdentityToken(token: string): Promise<IdentityUser | null> {
+async function verifyIdentityTokenHere(token: string): Promise<IdentityUser | null> {
   try {
     const secret = await getSigningSecret();
     const config = await getIdentityConfig();
@@ -70,7 +71,7 @@ export async function verifyIdentityToken(token: string): Promise<IdentityUser |
   }
 }
 
-export async function identityTokenClaims(token: string): Promise<{ sub: string; sid: string | null } | null> {
+async function identityTokenClaimsHere(token: string): Promise<{ sub: string; sid: string | null } | null> {
   try {
     const [secret, config] = await Promise.all([getSigningSecret(), getIdentityConfig()]);
     const result = await jwtVerify(token, key(secret), { issuer: config.issuer, audience: 'youeye-id' });
@@ -80,7 +81,7 @@ export async function identityTokenClaims(token: string): Promise<{ sub: string;
   }
 }
 
-export async function identitySessionFromCookie(token: string): Promise<{ sub: string; sid: string } | null> {
+async function identitySessionFromCookieHere(token: string): Promise<{ sub: string; sid: string } | null> {
   const claims = await identityTokenClaims(token);
   if (!claims?.sid) return null;
   const session = await getIdentitySessionById(claims.sid);
@@ -127,7 +128,7 @@ async function verificationKey(token: string) {
   throw new Error('Unknown signing key');
 }
 
-export async function rotateOAuthKey(): Promise<string> {
+async function rotateOAuthKeyHere(): Promise<string> {
   const previous = await getOAuthPrivateKeyPem();
   const previousKid = String((await publicJwkFromPem(previous)).kid);
   const { privateKey } = await generateKeyPair('RS256', { extractable: true });
@@ -174,7 +175,7 @@ function oauthClaims(user: IdentityUser, scope: string, roleClaim: IdentityRoleC
   return claims;
 }
 
-export async function createAccessToken(user: IdentityUser, clientId: string, scope = '', sessionId?: string | null,
+async function createAccessTokenHere(user: IdentityUser, clientId: string, scope = '', sessionId?: string | null,
   authorizedAt = Math.floor(Date.now() / 1000)): Promise<string> {
   const pem = await getOAuthPrivateKeyPem();
   const [privateKey, jwk] = await Promise.all([importPKCS8(pem, 'RS256'), publicJwkFromPem(pem)]);
@@ -196,7 +197,7 @@ export async function createAccessToken(user: IdentityUser, clientId: string, sc
     .sign(privateKey);
 }
 
-export async function createIdToken(user: IdentityUser, clientId: string, scope = '', nonce?: string | null, sessionId?: string | null,
+async function createIdTokenHere(user: IdentityUser, clientId: string, scope = '', nonce?: string | null, sessionId?: string | null,
   authorizedAt = Math.floor(Date.now() / 1000)): Promise<string> {
   const pem = await getOAuthPrivateKeyPem();
   const [privateKey, jwk] = await Promise.all([importPKCS8(pem, 'RS256'), publicJwkFromPem(pem)]);
@@ -212,7 +213,7 @@ export async function createIdToken(user: IdentityUser, clientId: string, scope 
     .sign(privateKey);
 }
 
-export async function createLogoutToken(clientId: string, userId: string, sessionId: string, issuedAt = Math.floor(Date.now() / 1000)): Promise<string> {
+async function createLogoutTokenHere(clientId: string, userId: string, sessionId: string, issuedAt = Math.floor(Date.now() / 1000)): Promise<string> {
   if (!Number.isSafeInteger(issuedAt) || issuedAt <= 0 || issuedAt > Math.floor(Date.now() / 1000)) {
     throw new Error('Invalid logout issue time');
   }
@@ -241,7 +242,7 @@ export const ID_TOKEN_HINT_MAX_AGE = 30 * 24 * 60 * 60;
  * 30 days (`ID_TOKEN_HINT_MAX_AGE`); signature, issuer and audience are still checked, and the caller matches its
  * `sid` with the current session.
  */
-export async function verifyClientIdToken(token: string, clientId: string, options: { acceptExpired?: boolean } = {}): Promise<{ sub: string; sid: string | null } | null> {
+async function verifyClientIdTokenHere(token: string, clientId: string, options: { acceptExpired?: boolean } = {}): Promise<{ sub: string; sid: string | null } | null> {
   try {
     const key = await verificationKey(token);
     const { payload, protectedHeader } = await jwtVerify(token, key, {
@@ -256,7 +257,7 @@ export async function verifyClientIdToken(token: string, clientId: string, optio
   }
 }
 
-export async function inspectAccessToken(token: string, clientId: string): Promise<{ jti: string; exp: number } | null> {
+async function inspectAccessTokenHere(token: string, clientId: string): Promise<{ jti: string; exp: number } | null> {
   try {
     const key = await verificationKey(token);
     const { payload, protectedHeader } = await jwtVerify(token, key, {
@@ -269,7 +270,7 @@ export async function inspectAccessToken(token: string, clientId: string): Promi
   }
 }
 
-export async function verifyBearerToken(token: string): Promise<IdentityUser | null> {
+async function verifyBearerTokenHere(token: string): Promise<IdentityUser | null> {
   try {
     const publicKey = await verificationKey(token);
     const result = await jwtVerify(token, publicKey, { audience: 'youeye-userinfo' });
@@ -295,14 +296,14 @@ export async function verifyBearerToken(token: string): Promise<IdentityUser | n
   }
 }
 
-export async function getOAuthJWKS(): Promise<{ keys: JWK[] }> {
+async function getOAuthJWKSHere(): Promise<{ keys: JWK[] }> {
   await getOAuthPrivateKeyPem();
   const snapshot = await getOAuthSigningKeySnapshot();
   const keys = await Promise.all([snapshot.active, ...snapshot.retired].map(publicJwkFromPem));
   return { keys };
 }
 
-export async function getOAuthKeyId(): Promise<string> {
+async function getOAuthKeyIdHere(): Promise<string> {
   const jwk = await getOAuthPublicJwk();
   return String(jwk.kid || createHash('sha256').update(JSON.stringify(jwk)).digest('hex'));
 }
@@ -327,7 +328,7 @@ export const POINTER_SYSTEM_LIFECYCLE_ACTOR: PointerLifecycleActor = {
  * private management listener. The stable YouEye identity UUID is the actor
  * subject; username is presentation only and can change safely.
  */
-export async function createPointerManagementAssertion(user: IdentityUser): Promise<string> {
+async function createPointerManagementAssertionHere(user: IdentityUser): Promise<string> {
   const [pem, identity] = await Promise.all([getOAuthPrivateKeyPem(), getIdentityConfig()]);
   const [privateKey, jwk] = await Promise.all([importPKCS8(pem, 'RS256'), publicJwkFromPem(pem)]);
   const permissions = [
@@ -365,7 +366,7 @@ export async function createPointerManagementAssertion(user: IdentityUser): Prom
  * takeover, becomes the application's routing owner only when the request asks
  * Pointer to do so.
  */
-export async function createPointerLifecycleAssertion(
+async function createPointerLifecycleAssertionHere(
   actor: PointerLifecycleActor
 ): Promise<string> {
   if (!actor.isAdmin || !actor.id.trim() || !actor.name.trim()) {
@@ -393,3 +394,20 @@ export async function createPointerLifecycleAssertion(
 }
 
 export { SESSION_COOKIE };
+
+// ─── YouEye ID's internal API: signed and verified where the keys are (lib/identity/internal-api.ts) ───
+export const createIdentityToken = identityOperation('tokens.createIdentityToken', createIdentityTokenHere);
+export const verifyIdentityToken = identityOperation('tokens.verifyIdentityToken', verifyIdentityTokenHere);
+export const identityTokenClaims = identityOperation('tokens.identityTokenClaims', identityTokenClaimsHere);
+export const identitySessionFromCookie = identityOperation('tokens.identitySessionFromCookie', identitySessionFromCookieHere);
+export const rotateOAuthKey = identityOperation('tokens.rotateOAuthKey', rotateOAuthKeyHere);
+export const createAccessToken = identityOperation('tokens.createAccessToken', createAccessTokenHere);
+export const createIdToken = identityOperation('tokens.createIdToken', createIdTokenHere);
+export const createLogoutToken = identityOperation('tokens.createLogoutToken', createLogoutTokenHere);
+export const verifyClientIdToken = identityOperation('tokens.verifyClientIdToken', verifyClientIdTokenHere);
+export const inspectAccessToken = identityOperation('tokens.inspectAccessToken', inspectAccessTokenHere);
+export const verifyBearerToken = identityOperation('tokens.verifyBearerToken', verifyBearerTokenHere);
+export const getOAuthJWKS = identityOperation('tokens.getOAuthJWKS', getOAuthJWKSHere);
+export const getOAuthKeyId = identityOperation('tokens.getOAuthKeyId', getOAuthKeyIdHere);
+export const createPointerManagementAssertion = identityOperation('tokens.createPointerManagementAssertion', createPointerManagementAssertionHere);
+export const createPointerLifecycleAssertion = identityOperation('tokens.createPointerLifecycleAssertion', createPointerLifecycleAssertionHere);

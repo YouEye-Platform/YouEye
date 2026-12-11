@@ -244,7 +244,7 @@ hardware_packages="amd64-microcode,intel-microcode,firmware-amd-graphics,firmwar
 # (mmdebstrap removes the package lists afterwards, so it is checked here); an
 # older one would mean a suite was not used.
 root_upgrade_check='set -e; pending="$(chroot "$1" apt-get -s dist-upgrade)"; if printf "%s\n" "$pending" | grep "^Inst "; then echo "Refusing appliance root with packages older than its pinned suites offer." >&2; exit 1; fi'
-base_packages="systemd-sysv,systemd-boot,systemd-resolved,systemd-timesyncd,systemd-zram-generator,dbus,linux-image-amd64,linux-headers-amd64,initramfs-tools,zfsutils-linux,zfs-initramfs,openssh-server,login,sudo,ca-certificates,curl,jq,openssl,pamtester,apparmor,apparmor-utils,uidmap,nftables,iptables,dnsmasq-base,bridge-utils,iproute2,iputils-ping,ethtool,util-linux,gdisk,dosfstools,e2fsprogs,restic,zstd,bash,coreutils,findutils,grep,sed,gawk,tar,xz-utils,rsync,qemu-guest-agent,avahi-daemon"
+base_packages="systemd-sysv,systemd-boot,systemd-resolved,systemd-timesyncd,systemd-zram-generator,dbus,linux-image-amd64,linux-headers-amd64,initramfs-tools,zfsutils-linux,zfs-initramfs,openssh-server,login,sudo,ca-certificates,curl,jq,openssl,pamtester,apparmor,apparmor-utils,uidmap,nftables,iptables,dnsmasq-base,bridge-utils,iproute2,iputils-ping,ethtool,util-linux,gdisk,dosfstools,e2fsprogs,restic,zstd,bash,coreutils,findutils,grep,sed,gawk,tar,xz-utils,rsync,squashfs-tools,qemu-guest-agent,avahi-daemon"
 mmdebstrap \
     --variant=apt \
     --architectures=amd64 \
@@ -419,10 +419,12 @@ chmod 0444 "$rootfs/usr/lib/youeye/appliance-release"
 install -d -m 0755 "$rootfs/usr/share/youeye"
 printf '%s\n' 'youeye.core-release.v1' > "$rootfs/usr/share/youeye/core-selection-required"
 chmod 0444 "$rootfs/usr/share/youeye/core-selection-required"
-# The Control Panel and dashboard containers start from this pinned Debian 12
-# image (appliance/container-base.json); Spine imports it as youeye-debian-12.
-# Only the System image carries it: the Recovery image is made without it below.
-container_base_dir="$rootfs/usr/share/youeye/container-base/debian-12"
+# Native apps (and Market apps that run as system containers) start from this
+# pinned Debian image (appliance/container-base.json); Spine imports it as
+# youeye-debian, and an app update rebases a native app onto it with unsquashfs
+# (squashfs-tools above). The core parts are OCI images and are never rebased. Only the System image carries it: the
+# Recovery image is made without it below.
+container_base_dir="$rootfs/usr/share/youeye/container-base"
 CONTAINER_BASE_CACHE="${CONTAINER_BASE_CACHE:-$work_dir/container-base-cache}" \
     "$script_dir/fetch-container-base.sh" --into "$container_base_dir"
 

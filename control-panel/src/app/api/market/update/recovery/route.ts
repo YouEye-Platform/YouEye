@@ -39,7 +39,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(busy ? {
       error: 'The update is still running. Try again in a moment.', code: 'operation_in_progress',
     } : {
-      error: 'Recovery did not finish; the cause is in the Control Panel journal (journalctl in youeye-control).',
+      error: 'Recovery did not finish; the cause is in the Control Panel log (youeye logs control).',
       code: 'recovery_failed',
     }, { status: 409, headers: { 'Cache-Control': 'no-store' } });
   }

@@ -26,7 +26,7 @@ const root = new URL("..", import.meta.url).pathname;
 const ROUTES = [
   ["/api/apps/v1/credential-probe", "public+app"],
   ["/api/apps/v1/internet", "public+app"],
-  ["/api/apps/v1/platform", "app"],
+  ["/api/apps/v1/platform", "public+app"],
   ["/api/apps/v1/proxy/[targetAppId]/[...path]", "public+app"],
   ["/api/auth/callback", "public"],
   ["/api/auth/logout", "public"],

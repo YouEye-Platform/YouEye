@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/youeye-platform/YouEye/releasecache"
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 )
 
 func TestIndependentCopyIncusLostServerAcknowledgementAndForeignTrust(t *testing.T) {
@@ -46,11 +47,20 @@ func TestIndependentCopyIncusLostServerAcknowledgementAndForeignTrust(t *testing
 			t.Fatal(err)
 		}
 	}
-	containerFiles := map[string]string{"youeye-control/etc/youeye/incus-client.crt": client, "youeye-control/etc/youeye/incus-client.key": key}
+	// The Control Panel's copy, in its folder on State.
+	useCoreFolders(t)
+	if err = os.MkdirAll(corepart.ControlEtc(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for file, value := range map[string]string{"incus-client.crt": client, "incus-client.key": key} {
+		if err = os.WriteFile(filepath.Join(corepart.ControlEtc(), file), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	trustSet := map[string]bool{oldClient: true}
 	resources := CopyResourceInventory{Schema: "youeye.copy-resources.v1", AppInventorySHA256: checksum([]byte("apps"))}
 	var rows []any
-	for _, name := range []string{"youeye-control", "youeye-ui", "youeye-postgres", "youeye-caddy", "youeye-pihole", "youeye-pointer"} {
+	for _, name := range []string{"youeye-control", "youeye-id", "youeye-ui", "youeye-postgres", "youeye-caddy", "youeye-pihole", "youeye-pointer"} {
 		resources.Containers = append(resources.Containers, CoreCheckpointContainer{Name: name, UUID: "fixture-" + name, Running: true})
 		rows = append(rows, map[string]any{"name": name, "status": "Stopped", "config": map[string]string{"volatile.uuid": "fixture-" + name, "boot.autostart": "false"}})
 	}
@@ -64,19 +74,6 @@ func TestIndependentCopyIncusLostServerAcknowledgementAndForeignTrust(t *testing
 			return json.Marshal(map[string]any{"config": map[string]string{}, "environment": map[string]any{"server_clustered": false, "server_certificate": server}})
 		case "list":
 			return json.Marshal(rows)
-		case "file":
-			if args[1] == "pull" {
-				value, ok := containerFiles[args[2]]
-				if !ok {
-					return nil, fmt.Errorf("missing fixture")
-				}
-				return []byte(value), nil
-			}
-			if args[1] == "push" {
-				raw, e := os.ReadFile(args[len(args)-2])
-				containerFiles[args[len(args)-1]] = string(raw)
-				return nil, e
-			}
 		case "config":
 			if args[2] == "list" {
 				var values []any
@@ -165,5 +162,10 @@ func TestIndependentCopyIncusLostServerAcknowledgementAndForeignTrust(t *testing
 	}
 	if err = m.PrepareIndependentCopyIncus(context.Background(), request, b, p, observe); err != nil || updates != 1 {
 		t.Fatal("completed preparation did not reconcile", err)
+	}
+	host, _ := os.ReadFile(filepath.Join(dataRoot, "incus-client", "cp.crt"))
+	control, _ := os.ReadFile(filepath.Join(corepart.ControlEtc(), "incus-client.crt"))
+	if fingerprint, _ := copyCertificateFingerprint(control); string(host) != string(control) || fingerprint == oldClient {
+		t.Fatal("the Control Panel's folder does not hold the new client certificate")
 	}
 }

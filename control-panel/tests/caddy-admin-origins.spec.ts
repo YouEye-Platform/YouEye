@@ -11,6 +11,7 @@ test('the Caddyfile names the admin listen address as its only origin, and every
   assert.match(caddyfile, /admin 10\.45\.18\.13:2019 \{\n\s+origins 10\.45\.18\.13:2019\n\s+\}/);
   const deployer = readFileSync('src/lib/infrastructure/deployer.ts', 'utf8');
   assert.doesNotMatch(deployer, /origins/);
-  assert.equal(deployer.match(/controlPanelCaddyfile\(adminAddress, controlIP\)/g)?.length, 2,
+  assert.equal(deployer.match(/controlPanelCaddyfile\(adminAddress, controlIP\)/g)?.length, 1);
+  assert.equal(deployer.match(/await loadControlPanelCaddyConfig\(\);/g)?.length, 2,
     'first deploy and the missing-Caddy repair both load the same Caddyfile');
 });

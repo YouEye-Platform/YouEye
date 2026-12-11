@@ -48,6 +48,8 @@ answering)
         fi
         sleep "$interval"
     done
+    # How long the wait took, in incus.service's log: the first thing to read when a boot was slow.
+    printf '%s\n' "youeye-incus-wait: the Incus daemon answered after $(($(now) - start)) s"
     ;;
 *)
     usage

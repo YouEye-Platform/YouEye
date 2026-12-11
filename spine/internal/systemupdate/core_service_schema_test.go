@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCoreSchemaHTTPBindsIdentityAndAuthority(t *testing.T) {
@@ -76,6 +77,9 @@ func TestCoreSchemaGETDoesNotStartEffects(t *testing.T) {
 }
 
 func TestCoreSchemaAddressMustBelongToExactPrivateContainer(t *testing.T) {
+	wait, poll := coreComponentAddressWait, coreComponentAddressPoll
+	coreComponentAddressWait, coreComponentAddressPoll = 30*time.Millisecond, time.Millisecond
+	t.Cleanup(func() { coreComponentAddressWait, coreComponentAddressPoll = wait, poll })
 	for _, mode := range []string{"valid", "public", "wrong-prefix", "wrong-address", "loopback", "stopped"} {
 		t.Run(mode, func(t *testing.T) {
 			s := NativeCoreServices{Checkpoint: NativeCoreCheckpoint{Capture: func(_ context.Context, program string, args ...string) ([]byte, error) {
@@ -155,5 +159,39 @@ func TestCoreSchemaCompletionRequiresNativeDurableReceipt(t *testing.T) {
 	}
 	if err = verifyCoreSchemaReceiptAt(dir, marker); err == nil {
 		t.Fatal("accepted writable receipt")
+	}
+}
+
+// A container that just started gets its address a moment later: the check waits for it (bounded), and a stopped one
+// is refused at once.
+func TestCoreSchemaAddressWaitsForTheStartedContainer(t *testing.T) {
+	wait, poll := coreComponentAddressWait, coreComponentAddressPoll
+	coreComponentAddressWait, coreComponentAddressPoll = 2*time.Second, time.Millisecond
+	t.Cleanup(func() { coreComponentAddressWait, coreComponentAddressPoll = wait, poll })
+	looks := 0
+	s := NativeCoreServices{Checkpoint: NativeCoreCheckpoint{Capture: func(_ context.Context, program string, args ...string) ([]byte, error) {
+		if args[0] == "network" {
+			return []byte("10.75.26.1/24"), nil
+		}
+		looks++
+		if looks < 4 {
+			return []byte(`{"status":"Running","network":{"eth0":{"addresses":[{"family":"inet6","scope":"link","address":"fe80::1"}]}}}`), nil
+		}
+		return []byte(`{"status":"Running","network":{"eth0":{"addresses":[{"family":"inet","scope":"global","address":"10.75.26.16"}]}}}`), nil
+	}}}
+	address, err := s.componentAddress(context.Background(), "youeye-control", "incusbr0")
+	if err != nil || address != "10.75.26.16" || looks != 4 {
+		t.Fatal(address, looks, err)
+	}
+	looks = 0
+	s.Checkpoint.Capture = func(_ context.Context, program string, args ...string) ([]byte, error) {
+		if args[0] == "network" {
+			return []byte("10.75.26.1/24"), nil
+		}
+		looks++
+		return []byte(`{"status":"Stopped","network":{}}`), nil
+	}
+	if _, err := s.componentAddress(context.Background(), "youeye-control", "incusbr0"); err == nil || looks != 1 {
+		t.Fatal("a stopped container was waited for", looks, err)
 	}
 }

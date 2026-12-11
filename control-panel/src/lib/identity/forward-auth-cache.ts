@@ -11,6 +11,9 @@
  * changes call clearForwardAuthCaches() in the process that performs them. A
  * change made by another process (or anything else, such as deactivating a user)
  * takes effect when the entry expires, so within FORWARD_AUTH_CACHE_TTL_MS.
+ * An app's acknowledgement (the UI holds its policy) keeps its revision, so the
+ * projection drops the "pending" answers when it acknowledges one
+ * (dropPendingForwardAuthDecisions): the app opens at once, not 10 s later.
  *
  * This module has no dependencies so identity and admission stores can import it.
  */
@@ -74,6 +77,13 @@ export class TtlLruCache<V> {
     this.generation++;
     this.entries.clear();
   }
+
+  /** Drop the kept values `matches` picks, and every load still running (it may end with such a value). */
+  dropWhere(matches: (value: V) => boolean): void {
+    for (const [key, entry] of [...this.entries]) {
+      if (entry.pending || matches(entry.value as V)) this.entries.delete(key);
+    }
+  }
 }
 
 export interface ForwardAuthCaches {
@@ -98,6 +108,13 @@ const holder = globalThis as typeof globalThis & { [key]?: ForwardAuthCaches };
 
 export function forwardAuthCaches(): ForwardAuthCaches {
   return holder[key] ??= createForwardAuthCaches();
+}
+
+/** Drop the cached "pending" denials (an app acknowledged since); every other decision stays. */
+export function dropPendingForwardAuthDecisions(): void {
+  holder[key]?.decisions.dropWhere(value =>
+    (value as { kind?: string; pending?: boolean } | undefined)?.kind === 'deny'
+    && (value as { pending?: boolean }).pending === true);
 }
 
 /** Drop every cached route, policy and decision in this process. */

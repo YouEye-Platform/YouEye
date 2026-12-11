@@ -19,6 +19,16 @@ test('notification embed is on the ONE <UnifiedEmbed kind="notification"> (hand-
   assert.match(e, /fallback=\{fallback\}/);        // never silent
 });
 
+test("the app's notification page gets the notification's own title and message (apps cannot read the inbox)", () => {
+  const e = read('src/components/notifications/notification-surface-embed.tsx');
+  assert.match(e, /notification_id: notificationId,\s*surface_id: surface\.surface_id,\s*title: title\.slice\(0, MAX_MESSAGE\),\s*\.\.\.\(message \? \{ message: message\.slice\(0, MAX_MESSAGE\) \} : \{\}\)/);
+  const i = read('src/components/notifications/notification-item.tsx');
+  assert.match(i, /<NotificationSurfaceEmbed\s+notificationId=\{notif\.id\}\s+title=\{notif\.title\}\s+message=\{notif\.message\}/);
+  // The inbox stays a browser-session route: an app's token cannot list it.
+  const api = read('src/app/api/v1/notifications/route.ts');
+  assert.match(api, /async function resolveInboxUserId\(\)[\s\S]*?getSession\(\)/);
+});
+
 test('standard fallback row exists (.std: icon tile + title + action), reused as embed fallback', () => {
   const s = read('src/components/notifications/notification-standard-row.tsx');
   assert.match(s, /h-\[30px\] w-\[30px\]/);        // 30px icon tile

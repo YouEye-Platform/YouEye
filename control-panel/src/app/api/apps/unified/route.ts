@@ -343,9 +343,11 @@ export async function GET() {
       }
     }
 
-    // Best-effort manifest lookup for display names / icons
+    // Best-effort manifest lookup for display names / icons: the official Market's, else the installed copy (an app
+    // installed from a file, an address or another market is in no official listing).
+    const { readInstalledAppManifest } = await import('@/lib/market/frozen-manifest');
     const manifestResults = await Promise.allSettled(
-      filteredMarket.map((meta) => fetchManifest(meta.appId))
+      filteredMarket.map((meta) => fetchManifest(meta.appId).catch(() => readInstalledAppManifest(meta.appId)))
     );
 
     // An app whose removal stopped after its credential was revoked: Settings offers to finish the removal.

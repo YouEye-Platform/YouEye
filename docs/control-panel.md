@@ -1,34 +1,42 @@
 # Control Panel
 
 The Control Panel (CP) is the Next.js app in `control-panel/`. It runs the box above the host: it deploys the
-system containers, installs Market apps, configures Caddy and Pi-hole, runs YouEye ID, holds settings, runs app
+platform's containers (PostgreSQL, Caddy, Pi-hole, YouEye AI), installs Market apps, configures Caddy and Pi-hole, runs YouEye ID, holds settings, runs app
 and platform backups, and drives updates through Spine. Spine ([spine.md](spine.md)) is the host agent; the CP asks it
 to do everything that needs the host.
 
 ## Container
 
-Spine creates the CP during first deploy (`youeye deploy`; `spine/internal/container/control.go`).
+Spine makes the CP's container at first deploy (`youeye deploy`) and at each System update that changes it, from the
+release's Control Panel image ([spine.md](spine.md#core-containers)).
 
 | Item | Value |
 |---|---|
-| Incus container | `youeye-control`, a system container from the local image `youeye-debian-12`, the Debian 12 base image pinned in the System image ([architecture.md](architecture.md)) |
-| App bundle | `/opt/app` (Next.js standalone). `server.js` starts the bundled Node 24.24.0 in `.youeye-runtime/`; `/usr/bin/node` is a checked copy of it made at first deployment (see [web-runtime.md](web-runtime.md)) |
-| Services | `youeye-control.service` (CP, port 3000) and `youeye-id.service` (YouEye ID, port 3001, `IDENTITY_SERVICE=true`); same bundle |
+| Incus container | `youeye-control`, an OCI container from the release's `cp` file (an OCI image archive: distroless Debian 13, no shell) |
+| App | `/opt/app` (Next.js standalone) in the image; the command is the bundled Node 24.24.0, `/opt/app/.youeye-runtime/node --env-file-if-exists=/etc/youeye/control.env --env-file-if-exists=/etc/youeye/sso.env /opt/app/server.js` ([web-runtime.md](web-runtime.md)) |
+| YouEye ID | runs the same image in its own container `youeye-id` (port 3001, `IDENTITY_SERVICE=true`; [youeye-id.md](youeye-id.md#where-it-runs)) |
+| YouEye ID's data | its own database `youeye_id`; the CP opens none of its tables and asks YouEye ID through its internal API (`lib/identity/internal-api.ts`, [youeye-id.md](youeye-id.md#the-control-panels-way-in-the-internal-api)). Only the schema step, backups, restores and the independent copy use the owner login `youeye_id_owner` (`withIdentityDatabase`). While YouEye ID does not answer, API calls that need it answer 503 `identity_unavailable` ([youeye-id.md](youeye-id.md#when-it-does-not-answer)) |
+| Its own files | `/etc/youeye` and `/var/lib/youeye-state/core-selection`, read-only mounts of Spine's host folders on State (env files, tokens, the Incus client certificate, the selected release). It writes nothing into its container: its state is on the data disk |
 | Host data | the host's `/var/lib/youeye` is mounted at the same path |
-| Spine API | the host socket `/var/run/youeye/youeye.sock` is proxied into the container (`lib/spine/client.ts`) |
+| Spine API | the host socket `/var/run/youeye/youeye.sock` is proxied into the container at `/run/youeye/youeye.sock` (`lib/spine/client.ts`) |
 | Incus API | HTTPS on the `incusbr0` gateway, port 8443, with a client certificate in `/etc/youeye/incus-client.*` |
 | Host memory | the host's `/proc/meminfo` at `/host/proc/meminfo` |
+| Host locks | the host's `/usr/bin/flock`, read-only at the same path: the CP takes the lifecycle and admission locks on Data with it, as Spine does on the host |
 | Local access | host `127.0.0.1:3000` is proxied to the CP (recovery and Spine calls) |
+| Logs | its console output: `youeye logs control` |
 
-Environment in the unit: `JWT_SECRET`, `HOST_IP`, `TEST_ADMIN_SECRET` (the deploy secret; also on the host in
-`/var/lib/youeye/control/.deploy_secret`), `SECURE_COOKIES=true`, `INCUS_HTTPS_URL`, `INCUS_CLIENT_CERT`,
-`INCUS_CLIENT_KEY`. Both units have `SuccessExitStatus=143` (Next.js exits with 143 on SIGTERM, so a normal stop is
-not logged as a failure); units written before 0.6.10 are not rewritten, so only fresh deployments have it. The same
-holds for the unit template the CP writes into the dashboard, native app and Pointer containers
-(`lib/infrastructure/lxd-deployer.ts`): `SuccessExitStatus=143` since 0.6.10, in units written from then on.
+Its environment (`control.env`, written by Spine): `JWT_SECRET`, `HOST_IP`, `TEST_ADMIN_SECRET` (the deploy secret;
+also on the host in `/var/lib/youeye/control/.deploy_secret`), `SECURE_COOKIES=true`, `INCUS_HTTPS_URL`,
+`INCUS_CLIENT_CERT`, `INCUS_CLIENT_KEY`.
 
-A CP update replaces the bundle with the one in the System release; no image rebuild or reboot
-([releases.md](releases.md)).
+**No shell tools.** The image has no `tar`, `bash`, `systemctl` or `curl`, so the CP spawns none: it lists tar
+archives itself (`lib/market/tar-listing.ts`: ustar, pax and GNU long names, plain or gzip, checksums checked),
+checks the core parts over HTTP, and asks Spine for what it once did inside other core containers (the dashboard:
+`POST /api/core/ui`; YouEye ID: `POST /api/core/identity/restart`). Commands it runs in other containers
+(`incus exec`) run their own tools.
+
+A CP update is a new container from the new image, made by the System update; no reboot
+([core-release-contract.md](core-release-contract.md#core-parts-from-images)).
 
 ## What runs where
 
@@ -47,7 +55,7 @@ The CP serves its pages on the box's main domain and on `control.<domain>`:
 - On a bare IP (setup, recovery) the CP signs people in with host PAM through Spine; on a domain it uses YouEye ID
   (`lib/auth/mode.ts`). See [youeye-id.md](youeye-id.md).
 
-Background jobs start in `src/instrumentation.ts`, only in the CP process (not in `youeye-id.service`):
+Background jobs start in `src/instrumentation.ts`, only in the CP process (none in YouEye ID's):
 
 - app-network bootstrap, then recovery of unfinished app updates (before anything else touches apps);
 - DNS-provider and YouEye Names maintenance ([youeye-names.md](youeye-names.md));
@@ -61,7 +69,10 @@ Background jobs start in `src/instrumentation.ts`, only in the CP process (not i
   [Automatic app updates](market.md#automatic-app-updates). `GET /api/market/auto-updates` lists what it will do
   tonight and what it held, skipped or failed; `GET|PATCH /api/apps/<id>/auto-update` is the per-app switch
   (`youeye app auto-update <id> on|off`);
-- admission reconciliation and the 20 s admission push to the dashboard ([app-admission.md](app-admission.md));
+- admission reconciliation at start, app by app (an app that fails or is busy stays pending alone; a failure is
+  logged once with its step and tried again every 20 s, a busy app every 5 s), and the 20 s admission push to the
+  dashboard
+  ([app-admission.md](app-admission.md#revocation-and-synchronization));
 - startup reconciliation of Incus containers.
 
 ## App health and automatic restarts
@@ -203,11 +214,16 @@ dropped stream and retry with the same ID without starting a second job.
    API refuses that setting since 2026.09. The write returns once Pi-hole's API shows the new lines. Pi-hole is
    healthy when `/api/info/login` (FTL's page that needs no sign-in) answers 200 and `dig pi.hole` in the container
    answers with an address (`waitForPiHole`; deploy and System update). Its `/` answered 403 up to 2026.05 and 404
-   since, so it says nothing about health.
-4. **Dashboard** (`youeye-ui`, Incus system container) from the release's UI component; health and egress ACL
-   checked.
-5. **Pointer** (`youeye-pointer`): deferred until setup has set the domain; then deployed, health-checked and
-   routed.
+   since, so it says nothing about health. Its `TZ` is the box's time zone (`readPlatformTimezone`, as for apps), so
+   its weekly list update, its nightly log rotation and its log times run on it; boxes made by earlier releases had
+   America/New_York, and a System update or the update window moves them
+   ([the box's time zone in apps](#the-boxs-time-zone-in-apps)).
+4. **Dashboard** (`youeye-ui`, an OCI container Spine makes from the release's `ui` image when the CP asks,
+   `POST /api/core/ui`): the CP writes its env file (`/var/lib/youeye/ui/.env` on the host, copied by Spine into
+   the dashboard's folder), Spine makes it stopped, the CP makes its database and has it started; health (HTTP
+   `/api/health` on port 3000) and egress ACL checked.
+5. **Pointer** (`youeye-pointer`, an OCI container from the image of Pointer's release): made stopped, configured
+   when setup has set the domain; then started, checked (`/readyz`) and routed ([pointer-runtime.md](pointer-runtime.md)).
 
 The images of PostgreSQL, Caddy and Pi-hole are pinned by digest in `lib/infrastructure/system-images.ts`. They
 ship with the Control Panel and change only with a System release; no Market source can supply or replace them, so
@@ -477,6 +493,24 @@ wins. When the apps move (`lib/market/timezone-move.ts`):
   this release moves its apps in its first night, not in a burst of restarts at the update. Each move is a log line
   (`[timezone] … now on <zone>`, or why not).
 
+**Pi-hole** (`TZ` of `youeye-pihole`, `lib/infrastructure/pihole-timezone.ts`) follows the zone too, but **only in the
+update window, also after a zone change**: its restart drops the home network's DNS for some seconds, and nothing in it
+needs the zone sooner (its weekly list update and nightly log rotation, its log times). It is one more item after the
+apps, under the same rules (after the night's System job and app updates, never started during a backup or restore,
+at most once a night, a failure tried the next night): when it holds another zone, or owes a restart (the mark above),
+the zone is written with the mark and a running Pi-hole is restarted, then its health check; a restart that stopped it
+and could not start it starts it again. A stopped Pi-hole reads the zone at its next start (Spine starts it). The log
+line is `[timezone] Pi-hole now on <zone>`, or why not. The move holds the platform lifecycle (a core update and the
+Control Panel's restart wait for it) and Pi-hole itself (`lib/infrastructure/system-container-lock.ts`): a System
+update of Pi-hole (not a dry run), and a backup's read of Pi-hole's config, wait for it; while one of them holds
+Pi-hole, the move does nothing that night, and a move that waited for an update which wrote the zone restarts nothing
+(`[timezone] Pi-hole already on <zone>`). A zone change makes a settled night look again, so Pi-hole takes the new zone in the
+same window while it is open: a night is the window's start, which moves with the zone's offset, so a change to a zone
+with another offset begins a new night. Only after a change between zones of the same offset does a Pi-hole that moved
+that night already wait for the next night. A System update of Pi-hole
+writes the box's zone after the rebuild, before the first start (the rebuild keeps the old config), with no restart
+owed; a write that fails is logged, never stops the update, and the window moves it.
+
 The backup schedule is also in `youeye.yaml`, but Spine reads and writes it (`spine/internal/backup/scheduler.go`).
 The release channel and repository are Spine's host policy (`youeye channel get|set`, `/api/releases/channel`).
 
@@ -539,25 +573,27 @@ selection (`/var/lib/youeye-state/core-selection/core-release.json` in `youeye-c
 - **YouEye Names:** the heartbeat sends it as `youeyeVersion`.
 - **Apps:** the platform context (`lib/market/platform-env.ts`) carries it, and `requires.youeye` is checked
   against it by line.
-- **The dashboard** cannot read State, so the Control Panel writes `/etc/youeye/release.json` (`{version,
-  source_tree}`, mode 0644) into `youeye-ui`. A publisher started by `instrumentation.ts` looks at the accepted
-  document every 60 s, reads the UI's copy and writes it when it differs (a core update, a promotion that only
-  renamed the release, or a UI container replaced by `apply-ui` after the new Control Panel started); after a failure
-  it retries at 30 s, doubling up to 30 minutes. The UI reports that version in its platform API;
+- **The dashboard** cannot read State, so the Control Panel writes `release.json` (`{version, source_tree}`, mode
+  0644) into the dashboard's folder on the host, `/var/lib/youeye/core/ui/etc` on Data, which `youeye-ui` mounts
+  read-only at `/etc/youeye`; nothing is written into the container. A publisher started by `instrumentation.ts`
+  looks at the accepted document every 60 s, reads the file and replaces it in one step when it differs (a core
+  update, a promotion that only renamed the release, or the file lost); after a failure it retries at 30 s, doubling
+  up to 30 minutes. The dashboard reads the file on each request, so no restart is needed. The UI reports that version in its platform API;
   without the file it falls back to its own `version.json`, and a development server reports `development`.
 
 ## Data on the host
 
+`youeye-control` sees `/var/lib/youeye` at the same path, so these are also the Control Panel's own paths.
+
 | Path | Contents |
 |---|---|
 | `/var/lib/youeye/config/` | `youeye.yaml`, `tls/` (certificates), `cli-token`, `server-url-change.json` |
-| `/var/lib/youeye/control/` | deploy secret, UI bridge token, SMTP password, `deployments/` |
+| `/var/lib/youeye/control/` | deploy secret, UI bridge token, SMTP password, `deployments/`; YouEye Names (`youeye-names/`) and own-domain (`byo-domain/`) state; `release-notes/seen.json`, per person the version whose release notes they have seen (`{<YouEye ID user id>: <version>}`, [release-notes.md](release-notes.md#what-the-box-shows)) |
 | `/var/lib/youeye/state/` | `installed-apps.json`, `update-status.json`, `app-updates/` (update journals), `app-service-credentials/`, `container-maintenance/`, `core-component-schemas/` |
 | `/var/lib/youeye/app-<id>/` | per app: `install.json`, `secrets/` (mode 0600), app volumes |
 | `/var/lib/youeye/<service>/` | secrets and data of `postgres`, `caddy`, `pihole`, `ui`, `ui-data`, `pointer` |
 | `/var/lib/youeye/networks/` | app network allocations (`ipam.json`, operations) |
 | `/var/lib/youeye/backups/` | backup staging, imports from a drive, restore status |
-| `/opt/youeye-control-data/` (inside the container) | YouEye Names and own-domain state; `release-notes/seen.json`, per person the version whose release notes they have seen (`{<YouEye ID user id>: <version>}`, [release-notes.md](release-notes.md#what-the-box-shows)) |
 
 YouEye ID and the admission tables are in PostgreSQL (`youeye` database); the dashboard uses `youeye_ui`, Pointer
 `pointer`.
@@ -633,7 +669,8 @@ key and the backups cannot be read.
 - a **core** archive (`core-backup.ts`): dumps of the `youeye`, `youeye_ui` and `pointer` databases, `youeye.yaml`,
   the installed-apps list, infrastructure secrets, Caddy and Pi-hole configuration, and the data of
   `/var/lib/youeye/{caddy,pihole,config,networks,ui,ui-data,pointer}`, and the Market's sources and apps added by
-  URL (`market/`, listed as `marketFiles` in `backup-meta.json`; see [market.md](market.md#backups)). The system
+  URL (`market/`, listed as `marketFiles` in `backup-meta.json`) and from a file (`fileApps`; see
+  [market.md](market.md#backups)). The system
   containers are frozen briefly while their volumes are copied. (`networks` is in the archive as a record of the
   box; no restore applies it.)
 - one archive per selected app (`app-backup.ts`): its frozen manifest, `install.json`, secrets, database dump,
@@ -780,6 +817,12 @@ Rules:
     them and the health monitor does not report them as down (`holdContainersForOperation` in
     `lib/maintenance/container-maintenance.ts`; in memory only, so it ends with the Control Panel process). Each
     step of the restore and of the rollback is written to the Control Panel's log (`[restore] …`).
+  - **YouEye AI's folder.** `/var/lib/youeye/pointer` comes back whole except its `etc` (the env file and the trust
+    bundle `youeye-pointer` mounts), which stays this box's own (`keepBoxPointerFolder` in
+    `lib/backup/pointer-folder.ts`): a backup from before 0.8.0 has none, and another box's holds that box's
+    secrets. Pointer stays stopped until its folder is written again from the restored settings and it starts
+    (`configurePointerForPlatform`: with the setup's runtime, or the `configure-pointer` step in place). If that
+    fails in place, the restore still finishes, says so, and starts Pointer as it is.
 - **App restore** (`app-restore.ts`) replaces one app: refusals first, then a rollback point of the installed app,
   uninstall, restore secrets and database, reinstall in restore mode, restore volumes, restart and health-check.
   Ownership and admission are checked against the current box; see [app-admission.md](app-admission.md). App service
@@ -931,6 +974,7 @@ changed, though it was saved as typed.
 ## Troubleshooting
 
 - `youeye deploy --resume` re-runs the reconcile job without replacing containers.
-- CP logs: `incus exec youeye-control -- journalctl -u youeye-control -u youeye-id`.
+- CP logs: `youeye logs control`; YouEye ID's: `youeye logs id` (the containers' console output; their images have no
+  journald and no shell).
 - The CP answers on the host at `http://127.0.0.1:3000` even when Caddy is down.
 - System Health (Settings → System → Health) lists open issues with their repair actions.

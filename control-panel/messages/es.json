@@ -475,7 +475,12 @@
     "adminHint": "Root tiene acceso administrativo completo.",
     "unavailableTitle": "No se puede iniciar sesión aquí",
     "unavailableHere": "El inicio de sesión con contraseña no está disponible en esta dirección: localhost solo funciona en el propio equipo. Desde otro dispositivo, abre YouEye en la dirección IP del equipo o en youeye.local.",
-    "unavailableBeforeYouEyeId": "Hasta que YouEye ID esté configurado, el inicio de sesión con contraseña solo funciona en la dirección IP del equipo o en youeye.local. Abre YouEye allí."
+    "unavailableBeforeYouEyeId": "Hasta que YouEye ID esté configurado, el inicio de sesión con contraseña solo funciona en la dirección IP del equipo o en youeye.local. Abre YouEye allí.",
+    "identityNotAnsweringTitle": "YouEye ID no responde",
+    "identityNotAnswering": "El inicio de sesión con YouEye ID volverá a funcionar en cuanto responda. Tus apps y tus datos no se ven afectados.",
+    "identityNotAnsweringRecovery": "Para usar el Control Panel ahora, inicia sesión con la contraseña del equipo en el propio equipo: abre un túnel SSH hacia el equipo y luego ve a http://localhost:3000 en este dispositivo.",
+    "identityNotAnsweringCommand": "ssh -L 3000:127.0.0.1:3000 tu-usuario@IP-del-equipo",
+    "identityNotAnsweringRetry": "Reintentar"
   },
   "apps": {
     "title": "Aplicaciones",
@@ -2698,7 +2703,18 @@
     "m06f0e210b27d": "Desactivar",
     "m5a1f096a0d8d": "Activar",
     "mc136f2c37d55": "Conexiones con apps que ofrecen {type}",
-    "mf5d85a20829f": "{app} se reinició para completar la conexión."
+    "mf5d85a20829f": "{app} se reinició para completar la conexión.",
+    "m3baccce760aa": "Este archivo actualiza la versión instalada {version}.",
+    "m305955c9cbe7": "No se pudo subir el archivo",
+    "mb48309893200": "No se pudo añadir la app",
+    "m9fd57213b23b": "Comprobando el archivo…",
+    "m4377dd977e7a": "Instalar desde un archivo",
+    "m8b78db76a07d": "Elige un archivo de app (.youeye-app). Este servidor lo comprueba antes de usar nada de él.",
+    "m3e10c3cd6e0d": "Elegir un archivo",
+    "m7ff20352913c": "YouEye no puede saber quién hizo un archivo. Instala solo archivos que te haya dado alguien de confianza.",
+    "mda76c0fdb425": "YouEye comprobó que el archivo es una app válida y que su imagen es la que nombra su manifiesto. No puede saber quién lo hizo.",
+    "m128b8de2b71a": "Instalar apps desde un archivo",
+    "mb9908f01f91e": "¿Tienes una app como archivo .youeye-app? Instálala aquí. Hazlo solo con archivos de alguien de confianza."
   },
   "settingsNavigation": {
     "profile": "Perfil",
@@ -3285,7 +3301,8 @@
   "settingsSystem": {
     "update": {
       "installed": "Versión instalada",
-      "upToDate": "Tienes la última versión de este canal."
+      "upToDate": "Tienes la última versión de este canal.",
+      "reinstall": "YouEye {version} necesita una reinstalación: no se puede instalar como actualización desde esta versión. Haz una copia de seguridad de todo el servidor, instala {version} con su instalador y luego restaura la copia."
     },
     "channel": {
       "line": "Canal: {channel}",
@@ -3336,6 +3353,10 @@
       },
       "ai": {
         "desc": "Modelos y asistentes que comparten tus aplicaciones"
+      },
+      "id": {
+        "name": "YouEye ID",
+        "desc": "Inicia la sesión de las personas en YouEye y en las apps"
       },
       "incus": {
         "name": "Motor de contenedores",
@@ -3604,6 +3625,7 @@
       "current": "La actualización nocturna está instalando YouEye {version}.",
       "checkedUpToDate": "Comprobado {date}: es la última versión.",
       "checkedAvailable": "Comprobado {date}: YouEye {version} está disponible y se instala en la próxima franja.",
+      "checkedReinstall": "Comprobado {date}: YouEye {version} necesita una reinstalación y no se instala solo. Ajustes → Sistema explica cómo.",
       "checkFailed": "La última comprobación, {date}, no llegó al servidor de versiones. Volverá a intentarlo más tarde.",
       "off": "Las actualizaciones automáticas de YouEye están desactivadas. Busca e instala actualizaciones en <link>Ajustes → Sistema</link>.",
       "notRetried": "YouEye {version} no se instaló el {date} y no se volverá a intentar. Una versión más nueva sí se instalará."

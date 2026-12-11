@@ -546,3 +546,29 @@ func (p NativeCoreCheckpoint) stdin(ctx context.Context, input io.Reader, progra
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = input, io.Discard, io.Discard
 	return cmd.Run()
 }
+
+// PlatformDatabasePaused says whether the Control Panel's "the database is
+// moving" file names a move that is still started: the platform database's
+// users wait then (control-panel lib/postgres/platform.ts reads the same). No
+// file, or a file naming no request, is no pause.
+func PlatformDatabasePaused(dataRoot string) (bool, error) {
+	raw, err := ReadCoreState(corePostgresPausePath(dataRoot), 4096)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	request := strings.TrimSpace(string(raw))
+	if request == "" {
+		return false, nil
+	}
+	record, _, err := readCorePostgresMove(dataRoot, request)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return record.State == "started", nil
+}

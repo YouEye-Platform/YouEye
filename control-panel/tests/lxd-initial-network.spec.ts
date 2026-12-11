@@ -5,6 +5,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
 import * as autostartOrder from '../src/lib/apps/autostart-order';
+import * as baseImage from '../src/lib/infrastructure/base-image';
 
 const root = process.env.CONTROL_PANEL_ROOT || process.cwd();
 function load(file: string, mocks: Record<string, any>, extra = ''): any {
@@ -16,8 +17,8 @@ function load(file: string, mocks: Record<string, any>, extra = ''): any {
   return exports;
 }
 
-function fixture(mode = 'normal', system = true, spec?: any) {
-  const name = spec?.containerName ?? (system ? 'youeye-pointer' : 'app-example');
+function fixture(mode = 'normal', spec?: any) {
+  const name = spec?.containerName ?? 'app-example';
   const effects: string[] = [];
   let instance: any, watchdogStarts = 0, installed = false;
   const request = async (method: string, route: string, body?: any): Promise<any> => {
@@ -48,63 +49,48 @@ function fixture(mode = 'normal', system = true, spec?: any) {
   });
   const mocks = {
     '../incus/server': { incusRequest: request, execShell: async () => ({ stdout: 'ready', exitCode: 0 }) },
-    '../incus/static-ips': {
-      getSystemStaticIP: async () => { if (mode === 'subnet-error') throw Error('subnet unavailable'); return system ? '192.0.2.17' : null; },
-      applyStaticIP: async () => { if (mode === 'static-error') throw Error('static configuration rejected'); },
-    },
     './oci-deployer': { containerExists: async () => false },
     '../apps/autostart-order': autostartOrder,
-    '../releases/core-release': {
-      selectedCoreRole: () => ({ release: { tag: 'youeye-v0.1.0-dev.1' }, member: { build_version: '0.1.0-dev.1', artifact: { name: 'ui-standalone.tar', sha256: 'a'.repeat(64), size_bytes: 1 } } }),
-      canonicalReleaseRepository: (repository: string) => repository,
-      releaseAssetURL: (repository: string, tag: string, blob: { name: string }) => `${repository}/releases/download/${tag}/${blob.name}`,
-    },
-    '../spine/client': { spineClient: { getReleaseChannel: async () => ({ repository: 'https://example.test/owner/YouEye', channel: 'dev' }) } },
     'fixture-install': { install: async () => { if (mode === 'install-error') throw Error('install rejected'); installed = true; return 'a'.repeat(64); } },
   };
-  const api = load('src/lib/infrastructure/lxd-deployer.ts', mocks, '\ninstallNodeAndApp = require("fixture-install").install;');
+  const api = load('src/lib/infrastructure/lxd-deployer.ts', mocks,
+    '\ninstallNodeAndApp = require("fixture-install").install;\nexports.deployLXDContainerInternal = deployLXDContainerInternal;');
+  const artifact = { containerName: name, tag: 'v1', version: '1.0.0', artifactSHA256: 'a'.repeat(64) };
   return { effects, get instance() { return instance; }, get watchdogStarts() { return watchdogStarts; },
-    run: () => api.deployLXDContainer(spec ?? { name: system ? 'pointer' : 'example', containerName: name, volumes: [
+    run: () => api.deployLXDContainerInternal(spec ?? { name: 'example', containerName: name, volumes: [
       { kind: 'custom', pool: 'data', source: 'retained', container: '/data' },
     ] },
-    system ? undefined : { eth0: { type: 'nic', network: 'app-bridge', name: 'eth0' } }),
+    { eth0: { type: 'nic', network: 'app-bridge', name: 'eth0' } }, artifact, {}),
   };
 }
 
-test('initial system creation pins its NIC atomically and excludes watchdog until installed', async () => {
+test('application creation keeps its isolated NIC and persistent storage, and the watchdog out until installed', async () => {
   const f = fixture(); await f.run();
-  assert.equal(f.watchdogStarts, 0);
-  assert.equal(f.instance.devices.eth0['ipv4.address'], '192.0.2.17');
-  assert.equal(f.instance.config['boot.autostart'], 'true');
-  assert.equal(f.instance.devices.volume0.source, 'retained');
-});
-test('ordinary application creation preserves its isolated NIC and persistent storage', async () => {
-  const f = fixture('normal', false); await f.run();
   assert.equal(f.watchdogStarts, 0);
   assert.equal(f.instance.devices.eth0.network, 'app-bridge');
   assert.equal(f.instance.devices.eth0['ipv4.address'], undefined);
   assert.equal(f.instance.devices.volume0.source, 'retained');
 });
 test('unknown network, rejected static/start/enable and failed installs cannot claim successful deployment', async () => {
-  for (const mode of ['subnet-error', 'create-error', 'static-error', 'start-error', 'install-error', 'enable-error']) {
-    const f = fixture(mode); await assert.rejects(f.run(), /unavailable|rejected/);
+  for (const mode of ['create-error', 'start-error', 'install-error', 'enable-error']) {
+    const f = fixture(mode); await assert.rejects(f.run(), /rejected/);
     assert.equal(f.watchdogStarts, 0);
-    if (mode === 'subnet-error') assert.equal(f.effects.length, 0);
-    else assert.equal(f.instance.config['boot.autostart'], 'false');
+    assert.equal(f.instance.config['boot.autostart'], 'false');
   }
 });
 
-test('the UI and Pointer are created from the local pinned base image; native apps keep their image server', async () => {
-  const manifests = load('src/lib/infrastructure/manifests.ts', { './system-images': { SYSTEM_IMAGES: {} } });
-  for (const spec of [manifests.uiContainerSpec(), manifests.pointerContainerSpec()]) {
-    const f = fixture('normal', true, spec); await f.run();
-    // A local alias: no server or protocol, so Incus never reaches an image server.
-    assert.deepEqual({ ...f.instance.source }, { type: 'image', alias: 'youeye-debian-12' }, spec.containerName);
-  }
-  const native = { name: 'example', containerName: 'app-example', image: 'debian/12', imageServer: 'https://images.linuxcontainers.org',
-    imageProtocol: 'simplestreams', nodeVersion: '22.x', appDir: '/opt/app', port: 3000 };
-  const f = fixture('normal', false, native); await f.run();
-  assert.deepEqual({ ...f.instance.source }, { type: 'image', server: 'https://images.linuxcontainers.org', protocol: 'simplestreams', alias: 'debian/12' });
+test('native apps are created from the local pinned base image', async () => {
+  // A native app's runtime: the engine names the box's base alias, whatever its record says (`debian/12` before).
+  const engine = readFileSync(path.join(root, 'src/lib/market/engine.ts'), 'utf8');
+  const lxdSpec = engine.slice(engine.indexOf('const lxdSpec = {'), engine.indexOf('appDir:', engine.indexOf('const lxdSpec = {')));
+  assert.match(lxdSpec, /image: NATIVE_BASE_IMAGE,/);
+  assert.doesNotMatch(lxdSpec, /imageServer|images\.linuxcontainers\.org/);
+  assert.match(engine, /import \{ SYSTEM_BASE_IMAGE_ALIAS as NATIVE_BASE_IMAGE \} from '\.\.\/infrastructure\/base-image';/);
+  const native = { name: 'example', containerName: 'app-example', image: baseImage.SYSTEM_BASE_IMAGE_ALIAS,
+    appDir: '/opt/app', port: 3000 };
+  const f = fixture('normal', native); await f.run();
+  // A local alias: no server or protocol, so Incus never reaches an image server.
+  assert.deepEqual({ ...f.instance.source }, { type: 'image', alias: 'youeye-debian' });
 });
 
 test('static IP assignment rejects Incus error envelopes and waits for async completion before DNS publication', async () => {

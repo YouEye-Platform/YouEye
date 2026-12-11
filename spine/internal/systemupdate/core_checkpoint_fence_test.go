@@ -79,7 +79,7 @@ func TestCoreRecoveryFenceRequiresNativeProviderAndDatabaseSettlement(t *testing
 					}
 					return []byte(coreProviderResponse(`{}`)), nil
 				}
-				for _, name := range []string{"youeye-control", "youeye-ui"} {
+				for _, name := range []string{"youeye-control", "youeye-id", "youeye-ui"} {
 					if args[1] == "/1.0/instances/"+name {
 						return json.Marshal(map[string]any{"status": "Stopped", "config": map[string]string{"volatile.uuid": "fixture-" + name}})
 					}

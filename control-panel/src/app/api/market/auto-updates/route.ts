@@ -17,7 +17,7 @@ export async function GET() {
     return Response.json(await appAutoUpdateViews(), { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     const requestId = logOperationFailure('Reading the automatic app updates', error);
-    return Response.json({ error: 'Reading the automatic app updates failed; the cause is in the Control Panel journal.', request_id: requestId },
+    return Response.json({ error: 'Reading the automatic app updates failed; the cause is in the Control Panel log.', request_id: requestId },
       { status: 500 });
   }
 }

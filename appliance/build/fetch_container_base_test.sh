@@ -10,7 +10,9 @@ product=debian:bookworm:amd64:default
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
 make_build() {
-    local version=$1 dir="images/debian/bookworm/amd64/default/$1" meta rootfs combined
+    local version=$1 release=${product#debian:} meta rootfs combined
+    release=${release%%:*}
+    local dir="images/debian/$release/amd64/default/$1"
     install -d "$t/server/$dir"
     printf 'meta %s' "$version" > "$t/server/$dir/incus.tar.xz"
     printf 'rootfs %s' "$version" > "$t/server/$dir/rootfs.squashfs"
@@ -97,5 +99,32 @@ publish 'del(.products[].versions["20990102_05:00"])'
 if bash "$script" --bump >/dev/null 2>&1; then
     fail '--bump moved the pin back'
 fi
+
+# --product moves the pin to another Debian release (its newest build), whatever the old release's builds are.
+product=debian:trixie:amd64:default
+jq --arg p "$product" '.products[$p] = {arch: "amd64", versions: {}}' "$t/index.json" > "$t/index.next" && mv "$t/index.next" "$t/index.json"
+make_build 20981231_05:00
+make_build 20990105_05:00
+publish
+bash "$script" --bump --product "$product" > "$t/bump.out"
+[[ $(jq -r .product "$t/pin.json") == "$product" && $(jq -r .version "$t/pin.json") == 20990105_05:00 ]] ||
+    fail "--bump --product did not pin the newest trixie build: $(cat "$t/pin.json")"
+grep -Fq 'moving the pin from debian:bookworm:amd64:default to debian:trixie:amd64:default' "$t/bump.out" ||
+    fail "--bump --product output: $(cat "$t/bump.out")"
+out="$(bash "$script" --into "$t/into-trixie")"
+cmp -s "$t/pin.json" "$t/into-trixie/container-base.json" || fail '--into copied another pin after the move'
+# A product Spine does not accept is refused, as an argument and in the pin.
+if out="$(bash "$script" --bump --product debian:sid:amd64:default 2>&1)"; then
+    fail "an unaccepted product was accepted: $out"
+fi
+grep -Fq -- '--product must match' <<<"$out" || fail "unexpected refusal: $out"
+if bash "$script" --product "$product" >/dev/null 2>&1; then
+    fail '--product without --bump was accepted'
+fi
+jq '.product = "ubuntu:noble:amd64:default"' "$t/pin.json" > "$t/pin-foreign.json"
+if out="$(CONTAINER_BASE_PIN="$t/pin-foreign.json" bash "$script" 2>&1)"; then
+    fail "a pin of another product was accepted: $out"
+fi
+grep -Fq 'which is not a base Spine accepts' <<<"$out" || fail "unexpected refusal: $out"
 
 printf 'fetch-container-base tests passed\n'

@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { requireAdmin } from '@/lib/auth/rbac';
 import { verifyCSRFToken } from '@/lib/auth/session';
 import { getUserByUsername } from '@/lib/identity/store';
+import { identityUnavailableResponse } from '@/lib/identity/unavailable';
 import {
   changeManagedAIGroup,
   disableManagedAI,
@@ -76,6 +77,8 @@ export async function GET(
       );
     }
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     const message = error instanceof Error ? error.message : 'AI Settings status is unavailable';
     return NextResponse.json({ error: message }, { status: message.startsWith('Unknown installed app') ? 404 : 400 });
   }

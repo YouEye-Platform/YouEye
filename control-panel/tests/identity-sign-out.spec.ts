@@ -45,6 +45,7 @@ async function tokens() {
   };
   return load('src/lib/identity/tokens.ts', {
     crypto, jose, './reserved-claims': reservedClaims, './store': store,
+    './internal-api': { identityOperation: (_name: string, body: unknown) => body },
     './config': { getIdentityConfig: async () => ({ issuer: 'https://id.example.test' }) },
     './issuer': { getClientIssuer: async (clientId: string) => clientId === 'youeye-ui' ? ISSUER : `https://id.example.test/application/o/${clientId}/` },
   });

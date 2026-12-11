@@ -30,6 +30,7 @@ test('admission logout uses the durable revocation time and deduplicates each re
         },
         enqueueLogoutDelivery: async (delivery: { eventKey: string; token: string; userId: string; issuedAt: number }) => deliveries.push(delivery),
       };
+      if (name === '@/lib/identity/internal-api') return { identityOperation: (_name: string, body: unknown) => body };
       if (name === '@/lib/identity/tokens') return {
         createLogoutToken: async (...args: unknown[]) => { calls.push(args); return `signed:${args[3]}`; },
       };

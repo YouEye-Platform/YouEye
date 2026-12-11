@@ -474,12 +474,12 @@ export async function acceptMarketSource(id: string): Promise<MarketSource> {
 /**
  * Whether a manifest's `public_access: true` counts for an app from this source. Every market counts alike, the
  * official Market and a market the owner added (an added market's apps install only once the owner trusted it,
- * `marketSourceRefusal`): markets differ only in system updates. An app added by URL (`direct:` source ids) never
+ * `marketSourceRefusal`): markets differ only in system updates. An app added by URL (`direct:` source ids) or from a file (`file:`) never
  * takes the default; the owner chooses. An empty id takes none either: callers that read an install record from
  * before sources were recorded pass the official Market's id, where those apps came from.
  */
 export function sourceTakesPublicAccess(sourceId: string | null | undefined): boolean {
-  return typeof sourceId === 'string' && sourceId.trim() !== '' && !sourceId.startsWith('direct:');
+  return typeof sourceId === 'string' && sourceId.trim() !== '' && !sourceId.startsWith('direct:') && !sourceId.startsWith('file:');
 }
 
 /**
@@ -520,6 +520,7 @@ export function directAppRefusal(
 export async function usableMarketSource(sourceId?: string | null): Promise<MarketSource> {
   const id = sourceId?.trim() || OFFICIAL_MARKET_SOURCE_ID;
   if (id.startsWith('direct:')) throw new MarketSourceConsentError('source-unavailable', 'An Added app is not a Market source');
+  if (id.startsWith('file:')) throw new MarketSourceConsentError('source-unavailable', 'An app from a file is not a Market source');
   const source = (await getConfiguredMarketSources()).find((candidate) => candidate.id === id);
   const refusal = marketSourceRefusal(source, id);
   if (refusal) throw refusal;

@@ -11,7 +11,12 @@ import (
 	"testing"
 )
 
-func TestValidateDebian12Image(t *testing.T) {
+var (
+	bookwormPin = containerBasePin{Product: "debian:bookworm:amd64:default"}
+	trixiePin   = containerBasePin{Product: "debian:trixie:amd64:default"}
+)
+
+func TestValidateBaseImage(t *testing.T) {
 	valid := &imageInfo{
 		Fingerprint:  "3b3bd7f47fcaf505ddedf82c2a61ca27207ea945d3f595fa61076330f471e95d",
 		Architecture: "x86_64",
@@ -22,12 +27,21 @@ func TestValidateDebian12Image(t *testing.T) {
 			"release":      "bookworm",
 		},
 	}
-	if err := validateDebian12Image(valid); err != nil {
-		t.Fatalf("validateDebian12Image(valid) returned error: %v", err)
+	if err := validateBaseImage(valid, bookwormPin); err != nil {
+		t.Fatalf("validateBaseImage(bookworm, bookworm pin) returned error: %v", err)
+	}
+	valid.Properties["release"] = "trixie"
+	if err := validateBaseImage(valid, trixiePin); err != nil {
+		t.Fatalf("validateBaseImage(trixie, trixie pin) returned error: %v", err)
+	}
+	valid.Properties["release"] = "13"
+	if err := validateBaseImage(valid, trixiePin); err != nil {
+		t.Fatalf("validateBaseImage(13, trixie pin) returned error: %v", err)
 	}
 }
 
-func TestValidateDebian12ImageRejectsWrongRelease(t *testing.T) {
+// The release must be the one the pin names, not any release Spine knows.
+func TestValidateBaseImageRejectsAnotherRelease(t *testing.T) {
 	info := &imageInfo{
 		Fingerprint:  "abc123",
 		Architecture: "x86_64",
@@ -38,12 +52,16 @@ func TestValidateDebian12ImageRejectsWrongRelease(t *testing.T) {
 			"release":      "trixie",
 		},
 	}
-	if err := validateDebian12Image(info); err == nil {
-		t.Fatal("validateDebian12Image() accepted wrong release")
+	if err := validateBaseImage(info, bookwormPin); err == nil {
+		t.Fatal("validateBaseImage() accepted trixie for a bookworm pin")
+	}
+	info.Properties["release"] = "bookworm"
+	if err := validateBaseImage(info, trixiePin); err == nil || !strings.Contains(err.Error(), "want trixie/13") {
+		t.Fatalf("validateBaseImage(bookworm, trixie pin) = %v, want a refusal naming trixie/13", err)
 	}
 }
 
-func TestValidateDebian12ImageRejectsWrongArch(t *testing.T) {
+func TestValidateBaseImageRejectsWrongArch(t *testing.T) {
 	info := &imageInfo{
 		Fingerprint:  "abc123",
 		Architecture: "aarch64",
@@ -54,15 +72,15 @@ func TestValidateDebian12ImageRejectsWrongArch(t *testing.T) {
 			"release":      "bookworm",
 		},
 	}
-	if err := validateDebian12Image(info); err == nil {
-		t.Fatal("validateDebian12Image() accepted wrong architecture")
+	if err := validateBaseImage(info, bookwormPin); err == nil {
+		t.Fatal("validateBaseImage() accepted wrong architecture")
 	}
 }
 
 func TestParseLocalImageList(t *testing.T) {
 	out := []byte(`[
 		{
-			"aliases": [{"name": "youeye-debian-12", "description": ""}],
+			"aliases": [{"name": "youeye-debian", "description": ""}],
 			"architecture": "x86_64",
 			"fingerprint": "c7dfccc48c6187fd2daf2846845d8cf98d88832b9d6aa76250a338a9ca4b7bf0",
 			"properties": {
@@ -84,7 +102,7 @@ func TestParseLocalImageList(t *testing.T) {
 	if info.Fingerprint != "c7dfccc48c6187fd2daf2846845d8cf98d88832b9d6aa76250a338a9ca4b7bf0" {
 		t.Fatalf("Fingerprint = %q", info.Fingerprint)
 	}
-	if err := validateDebian12Image(info); err != nil {
+	if err := validateBaseImage(info, bookwormPin); err != nil {
 		t.Fatalf("parsed image failed validation: %v", err)
 	}
 }
@@ -95,7 +113,7 @@ func TestParseLocalImageListNoMatchIsNil(t *testing.T) {
 		t.Fatalf("parseLocalImageList([]) = %v, %v; want nil, nil", info, err)
 	}
 	// A filter match on another alias is not this alias.
-	info, err = parseLocalImageList(SystemBaseImageAlias, []byte(`[{"fingerprint": "one", "aliases": [{"name": "youeye-debian-12-old"}]}]`))
+	info, err = parseLocalImageList(SystemBaseImageAlias, []byte(`[{"fingerprint": "one", "aliases": [{"name": "youeye-debian-12"}]}]`))
 	if err != nil || info != nil {
 		t.Fatalf("parseLocalImageList(other alias) = %v, %v; want nil, nil", info, err)
 	}
@@ -103,8 +121,8 @@ func TestParseLocalImageListNoMatchIsNil(t *testing.T) {
 
 func TestParseLocalImageListRejectsAmbiguousMatches(t *testing.T) {
 	out := []byte(`[
-		{"fingerprint": "one", "aliases": [{"name": "youeye-debian-12"}]},
-		{"fingerprint": "two", "aliases": [{"name": "youeye-debian-12"}]}
+		{"fingerprint": "one", "aliases": [{"name": "youeye-debian"}]},
+		{"fingerprint": "two", "aliases": [{"name": "youeye-debian"}]}
 	]`)
 	if _, err := parseLocalImageList(SystemBaseImageAlias, out); err == nil {
 		t.Fatal("parseLocalImageList() accepted multiple matches")
@@ -121,23 +139,27 @@ func TestShortFingerprint(t *testing.T) {
 type fakeBaseImageStore struct {
 	images  map[string]*imageInfo // by fingerprint
 	alias   string                // fingerprint the alias names, "" for none
+	legacy  string                // fingerprint the legacy alias names, "" for none
 	calls   []string
 	failErr error
 }
 
 func debianImage(fingerprint string) *imageInfo {
 	return &imageInfo{Fingerprint: fingerprint, Architecture: "x86_64", Type: "container",
-		Properties: map[string]string{"architecture": "amd64", "os": "Debian", "release": "bookworm"}}
+		Properties: map[string]string{"architecture": "amd64", "os": "Debian", "release": "trixie"}}
 }
 
 func (f *fakeBaseImageStore) Alias(name string) (*imageInfo, error) {
 	if f.failErr != nil {
 		return nil, f.failErr
 	}
-	if name != SystemBaseImageAlias || f.alias == "" {
-		return nil, nil
+	switch {
+	case name == SystemBaseImageAlias && f.alias != "":
+		return f.images[f.alias], nil
+	case name == LegacyBaseImageAlias && f.legacy != "":
+		return f.images[f.legacy], nil
 	}
-	return f.images[f.alias], nil
+	return nil, nil
 }
 
 func (f *fakeBaseImageStore) Image(fingerprint string) (*imageInfo, error) {
@@ -171,6 +193,9 @@ func (f *fakeBaseImageStore) Delete(fingerprint string) error {
 	if f.alias == fingerprint {
 		f.alias = ""
 	}
+	if f.legacy == fingerprint {
+		f.legacy = ""
+	}
 	return nil
 }
 
@@ -182,10 +207,14 @@ func cachedImage(fingerprint string) *imageInfo {
 
 func (f *fakeBaseImageStore) SetAlias(name, fingerprint string, exists bool) error {
 	f.calls = append(f.calls, fmt.Sprintf("alias %s %s exists=%v", name, shortFingerprint(fingerprint), exists))
-	if exists != (f.alias != "") {
-		return fmt.Errorf("alias exists=%v but the store says %q", exists, f.alias)
+	target := &f.alias
+	if name == LegacyBaseImageAlias {
+		target = &f.legacy
 	}
-	f.alias = fingerprint
+	if exists != (*target != "") {
+		return fmt.Errorf("alias exists=%v but the store says %q", exists, *target)
+	}
+	*target = fingerprint
 	return nil
 }
 
@@ -195,7 +224,7 @@ func writeContainerBase(t *testing.T) (string, containerBasePin) {
 	imageMetadataDir = t.TempDir()
 	dir := t.TempDir()
 	contents := map[string]string{"incus.tar.xz": "metadata", "root.squashfs": "rootfs"}
-	pin := containerBasePin{Schema: containerBaseSchema, Product: containerBaseProduct, Version: "20990101_05:24",
+	pin := containerBasePin{Schema: containerBaseSchema, Product: "debian:trixie:amd64:default", Version: "20990101_05:24",
 		Files: map[string]containerBaseFile{}}
 	combined := sha256.New()
 	for _, name := range containerBaseFiles {
@@ -223,16 +252,86 @@ func TestEnsureSystemBaseImageImportsWhenAliasMissing(t *testing.T) {
 	if err := ensureSystemBaseImage(store, dir); err != nil {
 		t.Fatalf("ensureSystemBaseImage: %v", err)
 	}
-	want := []string{"import incus.tar.xz root.squashfs", "alias youeye-debian-12 " + shortFingerprint(pin.Fingerprint) + " exists=false"}
+	want := []string{"import incus.tar.xz root.squashfs", "alias youeye-debian " + shortFingerprint(pin.Fingerprint) + " exists=false"}
 	if fmt.Sprint(store.calls) != fmt.Sprint(want) {
 		t.Fatalf("calls = %v, want %v", store.calls, want)
 	}
 	if store.alias != pin.Fingerprint {
 		t.Fatalf("alias names %s, want the pinned %s", store.alias, pin.Fingerprint)
 	}
-	record, err := os.ReadFile(filepath.Join(imageMetadataDir, "debian-12.json"))
+	record, err := os.ReadFile(filepath.Join(imageMetadataDir, "container-base.json"))
 	if err != nil || !strings.Contains(string(record), pin.Fingerprint) || !strings.Contains(string(record), pin.Version) {
-		t.Fatalf("debian-12.json = %s, %v", record, err)
+		t.Fatalf("container-base.json = %s, %v", record, err)
+	}
+}
+
+// A box set up before the rename keeps youeye-debian-12 until the new Control Panel deletes it: it follows the pin
+// (an update starts the old Control Panel first), and the old record file goes.
+func TestEnsureSystemBaseImageMovesTheLegacyAlias(t *testing.T) {
+	dir, pin := writeContainerBase(t)
+	if err := os.WriteFile(filepath.Join(imageMetadataDir, "debian-12.json"), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := &fakeBaseImageStore{images: map[string]*imageInfo{olderImage: debianImage(olderImage)}, legacy: olderImage}
+	if err := ensureSystemBaseImage(store, dir); err != nil {
+		t.Fatalf("ensureSystemBaseImage: %v", err)
+	}
+	short := shortFingerprint(pin.Fingerprint)
+	want := []string{"import incus.tar.xz root.squashfs", "alias youeye-debian " + short + " exists=false", "alias youeye-debian-12 " + short + " exists=true"}
+	if fmt.Sprint(store.calls) != fmt.Sprint(want) {
+		t.Fatalf("calls = %v, want %v", store.calls, want)
+	}
+	if store.alias != pin.Fingerprint || store.legacy != pin.Fingerprint {
+		t.Fatalf("aliases name %s and %s, want both on the pinned %s", store.alias, store.legacy, pin.Fingerprint)
+	}
+	if _, err := os.Stat(filepath.Join(imageMetadataDir, "debian-12.json")); !os.IsNotExist(err) {
+		t.Fatalf("the old record is still there: %v", err)
+	}
+	// Once both are on the pin nothing changes; a box with no legacy alias never gets one.
+	store.calls = nil
+	if err := ensureSystemBaseImage(store, dir); err != nil || len(store.calls) != 0 {
+		t.Fatalf("second converge: %v, calls %v", err, store.calls)
+	}
+	fresh := &fakeBaseImageStore{images: map[string]*imageInfo{}}
+	if err := ensureSystemBaseImage(fresh, dir); err != nil || fresh.legacy != "" {
+		t.Fatalf("a fresh box got the legacy alias: %v, %q", err, fresh.legacy)
+	}
+}
+
+// An image of the release before the pin's never passes as the pinned base.
+func TestEnsureSystemBaseImageRefusesAnImageOfAnotherRelease(t *testing.T) {
+	dir, pin := writeContainerBase(t)
+	image := debianImage(pin.Fingerprint)
+	image.Properties["release"] = "bookworm"
+	store := &fakeBaseImageStore{images: map[string]*imageInfo{pin.Fingerprint: image}, alias: pin.Fingerprint}
+	if err := ensureSystemBaseImage(store, dir); err == nil || !strings.Contains(err.Error(), "want trixie/13") {
+		t.Fatalf("ensureSystemBaseImage(bookworm image) = %v, want a refusal", err)
+	}
+}
+
+// An image before 0.7.0 carries the pin in container-base/debian-12; with nothing in container-base it is read there.
+func TestContainerBaseDirFallsBackToTheLegacyFolder(t *testing.T) {
+	root := t.TempDir()
+	savedDir, savedLegacy := ContainerBaseDir, legacyContainerBaseDir
+	t.Cleanup(func() { ContainerBaseDir, legacyContainerBaseDir = savedDir, savedLegacy })
+	ContainerBaseDir, legacyContainerBaseDir = root, filepath.Join(root, "debian-12")
+	if got := containerBaseDir(); got != root {
+		t.Fatalf("containerBaseDir() with no pin anywhere = %s, want %s", got, root)
+	}
+	if err := os.MkdirAll(legacyContainerBaseDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyContainerBaseDir, containerBasePinFile), []byte("{}"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	if got := containerBaseDir(); got != legacyContainerBaseDir {
+		t.Fatalf("containerBaseDir() with only the legacy pin = %s, want %s", got, legacyContainerBaseDir)
+	}
+	if err := os.WriteFile(filepath.Join(root, containerBasePinFile), []byte("{}"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	if got := containerBaseDir(); got != root {
+		t.Fatalf("containerBaseDir() with both pins = %s, want %s", got, root)
 	}
 }
 
@@ -257,7 +356,7 @@ func TestEnsureSystemBaseImageMovesAliasFromAnotherImage(t *testing.T) {
 	if err := ensureSystemBaseImage(store, dir); err != nil {
 		t.Fatalf("ensureSystemBaseImage: %v", err)
 	}
-	want := []string{"import incus.tar.xz root.squashfs", "alias youeye-debian-12 " + shortFingerprint(pin.Fingerprint) + " exists=true"}
+	want := []string{"import incus.tar.xz root.squashfs", "alias youeye-debian " + shortFingerprint(pin.Fingerprint) + " exists=true"}
 	if fmt.Sprint(store.calls) != fmt.Sprint(want) {
 		t.Fatalf("calls = %v, want %v", store.calls, want)
 	}
@@ -276,7 +375,7 @@ func TestEnsureSystemBaseImageReusesImportedImage(t *testing.T) {
 	if err := ensureSystemBaseImage(store, dir); err != nil {
 		t.Fatalf("ensureSystemBaseImage: %v", err)
 	}
-	want := []string{"alias youeye-debian-12 " + shortFingerprint(pin.Fingerprint) + " exists=true"}
+	want := []string{"alias youeye-debian " + shortFingerprint(pin.Fingerprint) + " exists=true"}
 	if fmt.Sprint(store.calls) != fmt.Sprint(want) {
 		t.Fatalf("calls = %v, want %v", store.calls, want)
 	}
@@ -290,7 +389,7 @@ func TestEnsureSystemBaseImageReplacesCachedPinnedImage(t *testing.T) {
 		t.Fatalf("ensureSystemBaseImage: %v", err)
 	}
 	short := shortFingerprint(pin.Fingerprint)
-	want := []string{"delete " + short, "import incus.tar.xz root.squashfs", "alias youeye-debian-12 " + short + " exists=true"}
+	want := []string{"delete " + short, "import incus.tar.xz root.squashfs", "alias youeye-debian " + short + " exists=true"}
 	if fmt.Sprint(store.calls) != fmt.Sprint(want) {
 		t.Fatalf("calls = %v, want %v", store.calls, want)
 	}
@@ -307,7 +406,7 @@ func TestEnsureSystemBaseImageReplacesCachedImageUnderTheAlias(t *testing.T) {
 		t.Fatalf("ensureSystemBaseImage: %v", err)
 	}
 	short := shortFingerprint(pin.Fingerprint)
-	want := []string{"delete " + short, "import incus.tar.xz root.squashfs", "alias youeye-debian-12 " + short + " exists=false"}
+	want := []string{"delete " + short, "import incus.tar.xz root.squashfs", "alias youeye-debian " + short + " exists=false"}
 	if fmt.Sprint(store.calls) != fmt.Sprint(want) {
 		t.Fatalf("calls = %v, want %v", store.calls, want)
 	}

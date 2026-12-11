@@ -1,7 +1,8 @@
 # Native apps
 
-Native apps are Next.js servers that run in an Incus system container and use the platform directly (dashboard
-widgets, notifications, the UI gateway). Since 0.6.20 they are ordinary Market apps: listed, versioned and
+Native apps are Next.js servers that use the platform directly (dashboard widgets, notifications, the UI gateway).
+They run in an Incus system container from their package (`source:`), or from YouEye 0.8.0 in an OCI container from
+their image (`platform: native`, below "As an image"). Since 0.6.20 they are ordinary Market apps: listed, versioned and
 updated through a market like container apps, and anyone can make one from YouEye-Canvas and offer it in any market.
 The six below are YouEye's reference apps. Container apps from the Market are described in
 [market.md](market.md); the manifest format both use is in [app-manifest.md](app-manifest.md).
@@ -22,8 +23,8 @@ of a release of the app's own repository, by URL, SHA-256 and size (`source.pack
 | | Container app | Native app |
 |---|---|---|
 | Source | `YE-AppMarket/apps/<id>/` | its own repository; its market folder pins a release |
-| Runs as | upstream OCI images, pinned by digest | `standalone.tar` in a Debian 12 system container, Node 22 or 24 |
-| Released as | published with its market (static files, [market-format.md](market-format.md)) | its own release (`standalone.tar` + `youeye-app.yaml`), pinned in a market by `source.package` |
+| Runs as | upstream OCI images, pinned by digest | `standalone.tar` in a Debian 13 system container (the box's pinned base), on the Node.js the package carries; from 0.8.0 its `image.tar` in an OCI container |
+| Released as | published with its market (static files, [market-format.md](market-format.md)) | its own release (`standalone.tar`, `image.tar` + `youeye-app.yaml`), pinned in a market by `source.package` or `image_file` |
 | Platform access | doorways (YouEye ID, PostgreSQL, Pointer) | also the UI gateway with an app token |
 | Dashboard | a tile | widgets, timeline and info cards, notifications, a settings panel |
 
@@ -37,7 +38,7 @@ schema: youeye.app.v1
 id: notes
 version: 0.0.0                  # the build writes the release version into the released copy
 name: Notes
-source: {node: '24'}            # 22 | 24
+source: {node: '24'}            # 22 | 24; kept for older YouEye releases (below)
 port: 3000
 health: /api/health
 database:
@@ -82,13 +83,39 @@ fails.
 
 ## On the box
 
-- **Container.** One Incus system container `app-<id>` from `images:debian/12`, Node `<22|24>.x` from NodeSource,
-  the app in `/opt/app` (`src/lib/infrastructure/lxd-deployer.ts`). A systemd unit named after the container runs
-  `/usr/bin/node --network-family-autoselection-attempt-timeout=2000 /opt/app/server.js` with
-  `EnvironmentFile=-/etc/app-<id>.env`; the CP writes that file from the manifest's env and restarts the unit. The
-  flag gives each address of a far host 2 s to connect instead of Node's 250 ms (as the UI and the CP do); it is on
-  the command line because the app's own `NODE_OPTIONS` in the environment file would replace one set in the unit.
-  A unit written before 0.6.22 gets the flag at the app's next update (`src/lib/infrastructure/node-unit.ts`).
+- **Container.** One Incus system container `app-<id>` from the box's own Debian base (the local image
+  `youeye-debian`, the Debian 13 build pinned in the System image; before 0.7.0 `images:debian/12` from the image
+  server), the app in `/opt/app` (`src/lib/infrastructure/lxd-deployer.ts`). Nothing is installed from the network
+  for it: the app runs the Node.js its package carries (`/opt/app/.youeye-runtime/node`, see [Building and releasing](#building-and-releasing)).
+  After the unpack and before the unit is written, the CP reads `/opt/app/.youeye-runtime/manifest.json`
+  (`youeye.node-runtime.v1`) and checks the runtime's SHA-256 against its `binarySHA256`; a package without a runtime
+  ("this app package carries no Node.js runtime"), with another manifest schema or another SHA-256 is refused and no
+  unit is written (`verifyBundledNode` in `src/lib/infrastructure/node-unit.ts`). A systemd unit named after the
+  container runs `/opt/app/.youeye-runtime/node --network-family-autoselection-attempt-timeout=2000 /opt/app/server.js`
+  with `EnvironmentFile=-/etc/app-<id>.env`; the CP writes that file from the manifest's env and restarts the unit.
+  The runtime is started where it is, not copied to `/usr/bin` as the UI's is: the app's `server.js` runs the app in
+  that same process when it already runs on the package's runtime, so there is one Node process and the unit's flags
+  reach the app ([web-runtime.md](web-runtime.md#native-apps)). The flag gives each address of a far host 2 s to
+  connect instead of Node's 250 ms (as the UI and the CP do); it is on the command line because the app's own
+  `NODE_OPTIONS` in the environment file would replace one set in the unit. The manifest's `source.node` is still
+  accepted and read for nothing: older YouEye releases install that NodeSource line from it, so markets keep it.
+- **An installed app moves onto its package's runtime at its next update.** A box set up by an older YouEye runs
+  `/usr/bin/node [--network-family-autoselection-attempt-timeout=2000] /opt/app/server.js`, NodeSource's Node.js,
+  which only started `server.js`, and that started the package's runtime as a second process without the flag. The
+  update, with the new package unpacked and the app stopped, checks the new package's runtime as an install does (a
+  refused runtime fails the update, which puts the container back as it was), sets the unit's `ExecStart` to the line
+  above, then removes NodeSource's Node.js offline: `dpkg --purge nodejs` when it is NodeSource's (Debian's is left
+  alone), NodeSource's apt source, key, pins and package lists, and a `/usr/bin/node` no package owns. A removal that
+  fails is logged and leaves the update as it is (`moveNativeUnitToBundledNode`). A rollback brings back the old unit
+  and NodeSource's Node.js with the container's copy. An app not updated keeps its old unit and runs as before.
+- **Base image at an update.** An app update moves a runtime made from another base (an older pin, or
+  `images:debian/12`) onto the current one before the new package goes in: Spine rebuilds its root from the pinned
+  image and carries the app over (`/opt/app`, its unit and environment file; not NodeSource's Node.js package, which
+  the same update replaces with the package's runtime as above); the data volumes are not touched (`rebaseNativeRuntime` in `src/lib/market/update-provider.ts`,
+  `POST /api/appliance/incus/rebase` in [spine.md](spine.md)). The update's stream shows "app-<id> moved onto the
+  current Debian base (trixie)". A runtime already on it is left as it is; one Spine refuses (another storage
+  driver, short of space) keeps its base and the update goes on ("keeps its base image"). A failure after the move
+  started fails the update, whose rollback restores the runtime's copy, old root included.
 - **Network.** Like every app it has its own `yeapp<N>` network. At the network's gateway, Incus proxy devices
   ("doorways") lead to the UI (`:3001`, always), and to YouEye ID (`:3002`) and PostgreSQL (`:5432`) when the app
   uses them. The app has no host port: it is reached only through Caddy and the YouEye gate (`port:` is where Caddy
@@ -109,6 +136,31 @@ fails.
   `user.created`, `user.login`, `settings.changed`, `backup.completed`, `backup.failed`,
   `system.health.changed`.
 
+## As an image (0.8.0)
+
+From YouEye 0.8.0 a native app may run from an OCI image instead of a package: its manifest has `platform: native`
+and `image:` pinned by digest in place of `source:` ([app-manifest.md](app-manifest.md)), usually with `image_file`
+(the image as an OCI archive among the app's release files, by URL, SHA-256 and size). It keeps everything a native
+app gets: the app token and the UI gateway, its surfaces, `profile:read`, sign-out, the version display and the
+Market's "Built for YouEye" row. What changes is only how it runs:
+
+- **Container.** An Incus OCI container `app-<id>` from the image, like a container app, with sidecars allowed. The
+  image is the release's `standalone.tar` folder at `/opt/app` on a small base (the C library and CA certificates,
+  pinned by digest), started as `/opt/app/.youeye-runtime/node --network-family-autoselection-attempt-timeout=2000
+  /opt/app/server.js`: the package's own Node, one process, no NodeSource and no systemd. The manifest's env reaches
+  it as the container's environment, as for a container app.
+- **The image.** The CP downloads `image_file` by the release-download rules (at most 1 GiB, exactly its size and
+  SHA-256) into `/var/lib/youeye/cache/app-images`, and Spine's image loader imports it only when its manifest digest
+  is the one `image:` names; the file is removed afterwards. No registry is read. An image the box already has (the
+  same digest) is used as it is, and the box's image pruning removes it once nothing needs it
+  (`src/lib/market/app-image-file.ts`).
+- **Everything else** is as for a `source:` app: the network and its doorways, the credential probe (run in the
+  container with the Node on the image's `PATH`), platform events, backups and updates with their checkpoint and
+  rollback.
+
+A box on an earlier release cannot install such a manifest: the Market lists it as "Needs YouEye 0.8.0 or newer"
+(`requires: {youeye: ">=0.8.0"}`), and the app it has keeps running from its package.
+
 ## Talking to the platform
 
 `YOUEYE_GATEWAY` is `http://<gateway>:3001/api/apps/v1`; the doorway at `:3001` leads to the UI container's port
@@ -118,7 +170,7 @@ fails.
 |---|---|
 | `Authorization` | `Bearer $YOUEYE_APP_TOKEN` |
 | `X-YouEye-App` | `$YOUEYE_APP_ID` (must match the token) |
-| `X-YouEye-User` | the acting user's YouEye ID UUID, when the call acts for a user |
+| `X-YouEye-User` | the acting user's YouEye ID UUID (the `sub` of the person's sign-in, Canvas's `getSession()`); every call but `platform` and `credential-probe` acts for a person and is refused (401) without it |
 
 Canvas builds these in `src/lib/api/service-headers.ts` and refuses to run in the browser. The UI checks the
 token by its SHA-256 against the app's registered credential (`ui/src/lib/auth/app-bearer.ts`), and for user
@@ -128,7 +180,7 @@ Gateway routes (`ui/src/app/api/apps/v1/`):
 
 | Route | What it does |
 |---|---|
-| `GET platform` | `version`, `domain`, `locale`, `timezone`, `site_name`, `container_domain` |
+| `GET platform` | `version`, `domain`, `locale`, `timezone`, `site_name`, `container_domain`; the token alone (0.8.0; before, also `X-YouEye-User`) |
 | `GET credential-probe` | `{ ok, appId }` when the token is valid (used by the CP's probe) |
 | `* internet?url=<https-url>` | calls an outside host declared in the app's `proxy:`. Needs `X-YouEye-User` and the user's grant for that host; see [The internet proxy](#the-internet-proxy) |
 | `* proxy/<targetAppId>/<path>` | calls a connected app. Needs `X-YouEye-User`, an approved active connection, the user admitted to the target app and the user's `connection:<target>` grant; method and path must match the connection's `proxy:` rule |
@@ -150,6 +202,45 @@ and a request with `X-UI-Bridge-Token` only to the Control Panel's bridge routes
 each of which checks the token in constant time (`verifyBridgeToken`). With these headers any other route needs the
 dashboard session, as without them; before 0.6.21 the bare headers opened every `/api/` route.
 `ui/tests/app-reachable-routes.spec.mjs` lists every UI route with its class (public, app, bridge, session).
+
+### Notifications and permissions
+
+An app sends a notification **to the person it acts for**, never to someone else (no call takes another person, and
+the user directory refuses app tokens):
+
+```
+POST /api/v1/notifications        (the headers above, X-YouEye-User = the recipient)
+{ "title": "Milk added", "message": "Anna added milk to the list", "type": "info",
+  "action": { "url": "https://<the app's address>/" } }
+```
+
+`title` is required; `message`, `type` (`info` by default) and `action.url` (a link the notification opens) are
+optional; `user_id` and `app_id`, when given, must be that person and the app. The answer is 201 with the stored
+notification, 403 `notifications:send permission required` until the person allowed it, 429 past the rate limit.
+Canvas's `sendNotification()` (`src/lib/api/index.ts`) makes the call. An app cannot read the inbox (it is the
+dashboard's, browser sessions only).
+
+**Permissions** are asked per person, never granted by the install. A surface names the ones it needs in its
+`permissions:` (app-manifest.md); `profile:read` is asked for every native app. The person is asked on YouEye ID's
+consent page at the first sign-in to the app, or later by the dashboard's approval page
+(`GET /api/v1/apps/<id>/launch-requirements` lists what is still asked, with an `approval_url`); Settings → Apps
+→ the app shows and takes back what they allowed. The names:
+
+| Permission | Lets the app |
+|---|---|
+| `profile:read` | read the person's profile and the header settings (`header/config`); asked for every native app |
+| `notifications:send` | send that person notifications (above); name it on the app's `notification` surface |
+| `timeline:write` | add entries to that person's timeline (`POST /api/v1/timeline`) |
+| `internet:<host>`, `connection:<app>` | asked for each `proxy:` host and each approved connection (below) |
+
+`capabilities: { notifications: true }` only labels the app in the Market ("Sends notifications"); it asks for
+nothing.
+
+**The notification surface.** An app's first `kind: notification` surface with `placement: notification-center`
+draws every notification of that app in the dashboard: the dashboard opens its `embed` page on the app's address with
+`?notification_id=<id>&surface_id=<surface id>&title=<the notification's title>&message=<its message>` (0.8.0 adds
+title and message, at most 1000 characters each), and shows its standard row when the page does not answer within
+3 seconds. Without such a surface the standard row (title, message, `action.url`) is shown.
 
 ### The internet proxy
 
@@ -255,11 +346,19 @@ pnpm build        # next build with output: "standalone"
   (`>=0.7.0`, never `>=0.7`).
 - The build entrypoint is `.youeye/build/app` (with `lib.sh` and `manifest.json`). It installs offline from a
   shared pnpm store, runs `pnpm run build`, finds the single `server.js` under `.next/standalone`, adds
-  `LICENSE`, `TRADEMARK.md` and `THIRD_PARTY_NOTICES.txt`, and runs `scripts/write-release-manifest.mjs`. That
+  `LICENSE`, `TRADEMARK.md` and `THIRD_PARTY_NOTICES.txt`, and runs `scripts/write-release-manifest.mjs`.
+- **A native package must carry its Node.js runtime.** The app's `pnpm run build` ends with
+  `scripts/bundle-node-runtime.mjs`, which copies the exact Node.js the build runs on (the version in `.node-version`,
+  checked against the SHA-256 written in the script) to `.youeye-runtime/node` beside `server.js`, with its licence
+  and `.youeye-runtime/manifest.json` (`schema: youeye.node-runtime.v1`, `version`, `binarySHA256`), and makes
+  `server.js` a small launcher: on that runtime it runs the app in the same process; on any other Node.js (older
+  YouEye releases start NodeSource's `/usr/bin/node`) it starts the runtime as a child. A box refuses a package
+  without it at install and at update. A Node.js update of an app is a new build of the app. That
   script writes `release-manifest.json` (`version`: the line, `source_tree`) into the tree and the release copy of
   `youeye-app.yaml` with `version: <line>`. No released file names a build. The tree is packed as a reproducible `standalone.tar` (sorted, fixed owner and mtime).
 - A build is published as release `v<X.Y.Z>-dev.N` of the app's repository, with `product-release.json`,
-  `standalone.tar` and `youeye-app.yaml`; promotion names the same build `-alpha.N`, `-beta.N`, then `X.Y.Z` and copies
+  `standalone.tar` and `youeye-app.yaml`, and from the OCI line `image.tar` (the same folder as an OCI image archive,
+  built by YouEye's `scripts/build-oci-image.py`) and `image.json` (its digest, SHA-256 and size); promotion names the same build `-alpha.N`, `-beta.N`, then `X.Y.Z` and copies
   it to GitHub `YouEye-Platform/<Name>` for stable. See [releases.md](releases.md) and [development.md](development.md).
 - **A release reaches boxes through a market.** Its market folder (`YE-AppMarket` `apps/<id>/youeye-app.yaml`) is the
   released `youeye-app.yaml` with the release's version, `requires: {youeye: ">=0.6.20"}` and `source.package`:
@@ -276,7 +375,20 @@ pnpm build        # next build with output: "standalone"
   ```
 
   `Tools/market/native-pin <id> <tag> [--host github|forgejo] [--write <YE-AppMarket>]` writes these lines from the
-  release's `product-release.json`. The `/` lane names stable releases (GitHub); the `/dev/` lane may name a dev build
+  release's `product-release.json`. With `--image` it pins the release's image instead, for YouEye 0.8.0 on:
+
+  ```yaml
+  version: 0.8.0
+  requires: {youeye: '>=0.8.0'}
+  platform: native
+  image: ghcr.io/youeye-platform/notes@sha256:d58212a4…   # image.tar's manifest digest, from image.json
+  image_file:
+    url: https://github.com/YouEye-Platform/Notes/releases/download/v0.8.0/image.tar
+    sha256: 0b19f157…
+    size: 186439680
+  ```
+
+  The name is only a name: the box takes the image from `image_file`. The `/` lane names stable releases (GitHub); the `/dev/` lane may name a dev build
   (Forgejo) being tried. Before 0.6.20 native apps came from the box's channel index instead; those index entries are
   frozen for older boxes and go once 0.6.20 is on stable.
 
@@ -357,7 +469,14 @@ same release build as the reference apps (`output: "standalone"` in `next.config
 `scripts/` of its `build` script including `write-release-manifest.mjs`, and `THIRD_PARTY_NOTICES.txt`), so a fork
 builds an installable `standalone.tar` without copying anything from another app.
 
-To ship a fork, publish it yourself; nothing in YouEye's release tooling is needed:
+**From a file (0.8.0).** `scripts/build-app-file` in a fork (or its GitHub Actions workflow,
+`.github/workflows/app-file.yml`) builds `<id>-<version>.youeye-app`: the app's image, built the same way, and its
+manifest with `platform: native` and the image's digest in place of `source:`. An administrator installs it with
+Market → Sources → "Install from a file" or `youeye app install-file <file> --i-trust-this-file`, and updates it by
+adding a newer file ([market.md](market.md#apps-from-a-file)); Canvas's README, "Make your own app", goes from the fork
+to the installed app. Canvas's own releases carry the example app's `standalone.tar` and `image.tar` too.
+
+To ship a fork through a market instead, publish it yourself; nothing in YouEye's release tooling is needed:
 1. Build it (`pnpm build`, or `.youeye/build/app`) and publish `standalone.tar` at a stable HTTPS address, for example
    as an asset of a release of your repository.
 2. Make a market ([market-format.md](market-format.md), "Make your own market" on market.youeye.me): an

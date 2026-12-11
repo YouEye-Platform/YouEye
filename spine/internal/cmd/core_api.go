@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/youeye-platform/YouEye/releasecache"
@@ -27,6 +28,11 @@ func (o coreAPIOperations) Check(ctx context.Context) (api.CoreUpdateCandidate, 
 	}
 	policy = policy.WithInstalled(installed.Release)
 	choice, err := systemupdate.ResolveCoreChoice(ctx, runtime.Cache.Client, policy)
+	if reinstall, ok := reinstallRequired(err); ok {
+		// Nothing to install: the channel's release is installed from its installer (Settings → System says so).
+		out.Release, out.ReinstallRequired, out.Message = reinstall.Head, true, reinstallMessage(reinstall)
+		return out, nil
+	}
 	if err != nil {
 		return out, err
 	}
@@ -109,4 +115,17 @@ func (o coreAPIOperations) Submit(ctx context.Context, action string, request ap
 	runner := systemupdate.CoreControlRunner{Root: runtime.Root, Executable: runtime.Runner.Executable}
 	out.Control, err = runner.Start(ctx, request.RequestID, request.CommandID)
 	return out, err
+}
+
+// reinstallRequired is the channel's refusal of a release this box can only reach by a reinstall.
+func reinstallRequired(err error) (*releasecache.ReinstallError, bool) {
+	var reinstall *releasecache.ReinstallError
+	return reinstall, errors.As(err, &reinstall)
+}
+
+// reinstallMessage says it in screen words: versions as screens show them ("0.8").
+func reinstallMessage(e *releasecache.ReinstallError) string {
+	return fmt.Sprintf("YouEye %s needs a reinstall: it can't be installed as an update from %s. Make a backup of the whole box, "+
+		"install %s from its installer, then restore the backup.", releasecache.DisplayVersion(e.Head.Version),
+		releasecache.DisplayVersion(e.Installed), releasecache.DisplayVersion(e.Head.Version))
 }

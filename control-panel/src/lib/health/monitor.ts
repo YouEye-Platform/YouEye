@@ -23,6 +23,7 @@ import { getAllServicesHealth, type ServiceHealth, type ServiceStatus } from './
 import { sendNotificationToUI } from './notification-bridge';
 import { spineClient } from '@/lib/spine/client';
 import { readFileSync } from 'fs';
+import { fullestDiskUsage } from './disk-usage';
 import { observeIssue, resolveIssue, recordTimelineEvent } from './issues';
 import { createMemoryThrottle, memInfoKB } from './memory-throttle';
 import { isAppHeld } from '@/lib/market/update-admission';
@@ -126,6 +127,13 @@ export function serviceFailureCopy(
       notification: 'The Control Panel could not reach the local Spine API socket. Check System Health for transport details.',
     };
   }
+  if (service.slug === 'id') {
+    return {
+      title: 'YouEye ID is not answering',
+      body: 'Sign-in with YouEye ID, to the Control Panel and to apps, does not work until it answers. The box-password sign-in on the box itself still works.',
+      notification: 'YouEye ID is not answering, so signing in with it does not work. Check System Health for details.',
+    };
+  }
   return {
     title: `${service.name} is down`,
     body: `${service.name} transitioned from ${previous} to ${current}.`,
@@ -133,7 +141,8 @@ export function serviceFailureCopy(
   };
 }
 
-async function checkServiceHealth(): Promise<void> {
+/** One pass over the platform services (exported for the spec of YouEye ID's issue). */
+export async function checkServiceHealth(): Promise<void> {
   let services: ServiceHealth[];
   try {
     services = await getAllServicesHealth();
@@ -471,24 +480,9 @@ export async function runWatchdogPassNow(): Promise<void> {
 
 async function checkDiskSpace(): Promise<void> {
   try {
-    const status = await spineClient.status();
-    // Spine status includes host info but not disk directly.
-    // Use execShell to check disk usage on host via Spine.
-    const { execShell } = await import('@/lib/incus/server');
-
-    // Check host disk from within the control panel container
-    // The Control Panel shares /var/lib/youeye as a volume from host
-    const result = await execShell(
-      'youeye-control',
-      "df -h / | tail -1 | awk '{print $5}'",
-      { timeout: 5_000 }
-    );
-
-    if (result.exitCode !== 0) return;
-
-    const usageStr = result.stdout.trim().replace('%', '');
-    const usage = parseInt(usageStr, 10);
-    if (isNaN(usage)) return;
+    // The fullest of youeye-control's root and the data disk, read with statfs (the image has no shell or df).
+    const usage = fullestDiskUsage();
+    if (usage === null) return;
 
     let newLevel: typeof lastDiskAlertLevel = 'none';
     if (usage >= 95) newLevel = 'critical';

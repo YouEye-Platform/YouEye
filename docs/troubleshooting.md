@@ -20,7 +20,7 @@ down. Sections:
 |---|---|
 | `host` | root disk use, memory, swap, ZFS module, kernel headers, IPv4 preference in `gai.conf`, time sync |
 | `incus` | Incus answers, `incus-startup.service`, pool `default` healthy, the `incusbr0` bridge, no instance in ERROR |
-| `platform` | the five core containers run; `youeye-control`, `youeye-id` and `youeye-ui` services; the saved host IP matches the live one; Caddy admin API; PostgreSQL credentials; bridge token in CP and UI; CP API reachable |
+| `platform` | the five core containers run; `youeye-control`, `youeye-id` (in its own container) and `youeye-ui` services; the saved host IP matches the live one; Caddy admin API; PostgreSQL credentials; bridge token in CP and UI; CP API reachable |
 | `apps` | each installed app's readiness (from the CP, or an Incus scan when the CP is down) |
 | `network` | the site domain resolves to the host IP on the host and in Pi-hole; Pi-hole resolves upstream names |
 | `disk` | the pool `default` is ONLINE without errors; each disk's own health readings ([spine.md](spine.md#disk-care-api-service)) |
@@ -35,9 +35,9 @@ General → **Diagnostics report**, or `youeye support report` ([diagnostics.md]
 | What | Command |
 |---|---|
 | Spine | `youeye logs` (= `journalctl -u youeye -n 100 --no-pager`) |
-| Control Panel | `youeye logs control`, or `incus exec youeye-control -- journalctl -u youeye-control --no-pager` |
-| YouEye ID | `incus exec youeye-control -- journalctl -u youeye-id --no-pager` |
-| Dashboard UI | `youeye logs ui` (= `incus exec youeye-ui -- journalctl -u youeye-ui …`) |
+| Control Panel | `youeye logs control [-n N]`: its console output since the container last started (`/var/log/incus/youeye-control/console.log`; the core containers have no journal) |
+| YouEye ID | `youeye logs id [-n N]` |
+| Dashboard UI | `youeye logs ui [-n N]` |
 | An app | `youeye logs <app-id> [-n N]`: the container `<app-id>`, else the app's main container (`app-<app-id>`, or `app-<app-id>-main` for an app with sidecars, which names its sidecars on stderr); `--sidecar <name>` one sidecar (an unknown name lists the app's containers), `--all` each. A native app's journal, an OCI app's console output (`/var/log/incus/<container>/console.log`). `youeye container logs <name>` shows a container, or each of an app's. Not `incus console --show-log`: on a running container it empties the console buffer it reads |
 | First deployment | `journalctl -u youeye-first-deploy --no-pager`; progress in `first-deploy/progress.json` on State |
 | System update after reboot | `journalctl -u youeye-core-update --no-pager` |
@@ -99,30 +99,57 @@ The console shows "Needs attention" and `progress.json` has `"stage": "needs_att
 
 ## The base image of the system containers
 
-The Control Panel, dashboard and AI service containers are created from the local Incus image `youeye-debian-12`,
-which Spine imports from the System image (`/usr/share/youeye/container-base/debian-12/`) after checking it against
-its pin there. `incus image list youeye-debian-12` shows it; its fingerprint must equal `fingerprint` in
-`container-base.json` in that folder, and `incus image show youeye-debian-12` says `cached: false`: Incus deletes
-cached images (with their aliases) once they go unused for `images.remote_cache_expiry`, so Spine keeps only an
-imported copy under the alias. Spine also keeps `images.remote_cache_expiry` at `0` (expiry off;
+Apps that run as system containers (the native apps) are created from the local Incus image
+`youeye-debian` (Debian 13), which Spine imports from the System image (`/usr/share/youeye/container-base/`) after
+checking it against its pin there. `incus image list youeye-debian` shows it; its fingerprint must equal
+`fingerprint` in `container-base.json` in that folder, and `incus image show youeye-debian` says `cached: false`:
+Incus deletes cached images (with their aliases) once they go unused for `images.remote_cache_expiry`, so Spine keeps
+only an imported copy under the alias. Spine also keeps `images.remote_cache_expiry` at `0` (expiry off;
 `incus config get images.remote_cache_expiry` prints `0`), so the cached images of installed apps stay too; the
-Control Panel's unused-image pruning removes the ones nothing uses. Spine imports it at first deployment and, on a set-up box, in the background after `youeye.service`
-starts (a few tries while Incus starts, then again at the next start). Its log lines in `journalctl -u youeye`:
+Control Panel's unused-image pruning removes the ones nothing uses. Spine imports it at first deployment and, on a
+set-up box, in the background after `youeye.service` starts (a few tries while Incus starts, then again at the next
+start). Its log lines in `journalctl -u youeye`:
 
-- `✓ Base image youeye-debian-12 already pinned (…)`: nothing to do.
-- `Base image youeye-debian-12 is <old>; moving it to the pinned …` then `✓ Base image youeye-debian-12 ready`: a
-  System update brought a new build. The old image stays, unaliased, until no container names it.
+- `✓ Base image youeye-debian already pinned (…)`: nothing to do.
+- `Base image youeye-debian is <old>; moving it to the pinned …` then `✓ Base image youeye-debian ready`: a System
+  update brought a new build. The old image stays, unaliased, until no container names it.
 - `Image <fingerprint> is a cached download, which Incus expires; importing it again from the System image`: a
-  container created from `images:debian/12` on a day the pinned build was the newest left that build as a cached
+  container created from the image server on a day the pinned build was the newest left that build as a cached
   image under the same fingerprint. Spine deletes the cached copy (containers made from it keep their own) and
   imports the System image's copy.
-- `Base image: the System image carries no pinned container base in …`: the folder is missing (a System image
-  older than the pin, or a host that is not the appliance). There is no network fallback; the alias keeps what it
-  had, and the containers that exist keep running.
+- `Base image: the System image carries no pinned container base in …`: the folder is missing (a host that is not
+  the appliance). There is no network fallback; the alias keeps what it had, and the containers that exist keep
+  running. A System image before 0.7.0 carries it in `container-base/debian-12/`, which Spine reads when the new
+  folder holds no pin.
 - `Base image: … has sha256 …, the pin says …`: a file in the System image differs from its pin. Nothing is
   imported. Reinstall the System image (update or Recovery).
 - `Base image: read local image alias …` or `import the pinned base image …`: Incus refused; the next start tries
   again.
+
+A box set up before 0.7.0 also has the alias `youeye-debian-12`, which older Control Panels create containers from:
+Spine points it at the same image, and the Control Panel's image prune deletes it once `youeye-debian` exists.
+
+**Which base a container runs on.** `incus config get <container> volatile.base_image` is the fingerprint of the
+image its root came from, and `incus exec <container> -- grep VERSION_ID /etc/os-release` its Debian release
+(`"13"` on the current base). An app update moves a native app's `app-<id>` onto the pinned base. YouEye's own
+containers (the Control Panel, YouEye ID, the dashboard, YouEye AI) come from their own images and have no base to
+move. The lines in `journalctl -u youeye`:
+
+- `Container <name> rebased from <old> onto <new> (trixie)`, and in the update's log `<name> now runs on the pinned
+  base image (trixie)`: moved.
+- `<name> keeps its base image: <why>`: refused before any change, and the update went on. The reasons: the
+  container is running, not a Debian container, or not on ZFS (`the root of … is not on ZFS`); the pool is short of
+  space; the container's files are shifted to another uid range (`volatile.last_state.idmap` is not `[]`); or it holds a regular user (`the user … would be lost`). The space needed is
+  four times the image's root, plus what is carried over, plus 1 GiB left free; running out of it while the new
+  root is made is a refusal too (`ran out of space`). The container keeps working on its old base; the next update
+  tries again.
+- NodeSource's Node.js package is not carried: a native app's update that moves its container switches the app to
+  the Node.js of its own package ([native-apps.md](native-apps.md#on-the-box)). An app update that logs `NodeSource's
+  Node.js stays in the container` ran the app on its own runtime anyway; the next update tries the removal again.
+- `Container <name> not rebased onto <new>: <error>`: the old root was put back (or is, by the next try) and the app
+  update fails as any other ([app-update-transactions.md](app-update-transactions.md)).
+- `Container <name>: the old root of a finished rebase was removed` or `the rootfs of an unfinished rebase was put
+  back`: a move cut short (a power loss) was finished or undone at the next try.
 
 ## SSH: Permission denied (publickey)
 
@@ -147,6 +174,33 @@ Keys added this way are kept on State and survive reboots and image updates. Do 
   access. A demoted or deleted admin is locked at once.
 - **Owner password lost:** boot Recovery, choose "Reset owner password", reboot. The status screen (tty1) shows a
   one-time code (valid 24 hours). Open `https://<box IP address>/settings/reset-owner` (it answers only on the address, not on the name), enter the code and a new password.
+
+## YouEye ID is not answering
+
+Health shows "YouEye ID is not answering" (`service.id.down`, also in `youeye doctor`), the sign-in page says so, and
+the Control Panel's pages answer "YouEye ID is not answering. Try again in a moment." Sign-in with YouEye ID, to the
+Control Panel and to apps, waits for it; apps people are already signed in to keep working until their own sessions
+need YouEye ID again.
+
+- **Reach the Control Panel now:** the box-password sign-in works on the box itself. From your computer:
+  `ssh -L 3000:127.0.0.1:3000 <you>@<box IP address>`, then open `http://localhost:3000` and sign in with your
+  console password (an admin's YouEye ID password, or the separate console password set in Settings → Console
+  access).
+- **Look at it:**
+
+  ```sh
+  incus list youeye-id                                                  # running?
+  youeye logs id -n 200
+  incus restart youeye-id
+  ```
+
+- **Its database:** YouEye ID uses its own database `youeye_id` with the login `youeye_id_app`, allowed only from
+  youeye-id's address. To look at it by hand, as the superuser inside the database container:
+  `incus exec youeye-postgres -- psql -U youeye -d youeye_id` (read only, please: the Control Panel's schema step
+  owns its structure). The `identity_*` and `admission_*` tables still in database `youeye` are the frozen copy from
+  before the move; YouEye ID no longer reads them. "no pg_hba.conf entry" for `youeye_id_app` in its log: the
+  block at the top of `pg_hba.conf` (`# youeye-id begin` … `# youeye-id end`) is missing or was changed by hand;
+  the schema step of the next System update puts it back.
 
 ## Spine is broken
 
@@ -492,12 +546,12 @@ Details: [youeye-names.md](youeye-names.md#the-box-certificate).
 
 ## The Control Panel does not answer
 
-`youeye doctor platform` shows which part is down. Restart the service inside its container:
+`youeye doctor platform` shows which part is down. Restart its container (each runs only its service):
 
 ```sh
-incus exec youeye-control -- systemctl restart youeye-control   # Control Panel
-incus exec youeye-control -- systemctl restart youeye-id        # YouEye ID
-incus exec youeye-ui -- systemctl restart youeye-ui             # dashboard
+incus restart youeye-control   # Control Panel
+incus restart youeye-id        # YouEye ID
+incus restart youeye-ui        # dashboard
 ```
 
 `youeye services restart <name>` goes through the Control Panel API, so it does not help when the Control Panel
@@ -530,7 +584,7 @@ restarted, while `youeye appliance health` and `youeye app list` still showed it
 "UI projection pending" every 20 s). Restart it:
 
 ```sh
-incus exec youeye-ui -- systemctl restart youeye-ui
+incus restart youeye-ui
 ```
 
 From 0.6.11 a start-up that already finished its database work asks nothing; a first start waits up to two
@@ -573,7 +627,7 @@ worked, its image comes through Incus. The Control Panel now waits 2 s per addre
 still fails this way, check that the box reaches the registry:
 
 ```
-incus exec youeye-control -- curl -sS -o /dev/null -w '%{http_code} connect %{time_connect}s\n' https://registry-1.docker.io/v2/
+curl -sS -o /dev/null -w '%{http_code} connect %{time_connect}s\n' https://registry-1.docker.io/v2/
 ```
 
 `401` is the answer of a reachable registry; a connect time above 2 s, or no answer, is the network's.
@@ -581,7 +635,7 @@ incus exec youeye-control -- curl -sS -o /dev/null -w '%{http_code} connect %{ti
 ## An app update says "could not be downloaded"
 
 "Update not started: the new version could not be downloaded. Nothing was changed; the app kept running." The
-Control Panel journal has the reason: "The new version of `<app>` could not be downloaded: …"
+Control Panel log has the reason: "The new version of `<app>` could not be downloaded: …"
 (`image-download-failed`). The update downloads each new image before it stops the app, and this download failed,
 after its retries, or did not finish within 60 minutes. The app runs its old version and no restore point was made;
 a nightly update tries again the next night. The reason after the colon is Incus's: "manifest unknown" (the market
@@ -612,8 +666,8 @@ app's own (some apps also have a time zone of their own in their settings, or pe
   user.youeye.env-restart-pending` says `1` when the values are written but the app has not restarted since.
 - After a change in Settings → Updates the apps move at once, one at a time; after `youeye updates timezone` within a
   minute or two. A box that updated from a release before the box had a time zone moves its apps in the next update
-  window (03:00–05:00 box time by default). The Control Panel log says each move: `incus exec youeye-control --
-  journalctl -u youeye-control --no-pager | grep '\[timezone\]'`.
+  window (03:00–05:00 box time by default). The Control Panel log says each move: `youeye logs control -n 5000 | grep
+  '\[timezone\]'`.
 - A move that failed (the app could not be stopped, its record could not be read) is tried again in the next window;
   restarting the app yourself also gives it the written values. An app the owner stopped reads them at its next start.
 - Native apps (Notes, Wiki and the other YouEye apps) don't see the zone through these values yet, and are not
@@ -631,7 +685,7 @@ after the Control Panel starts. If one stays stopped:
 
 ```
 incus list app-<id>                       # which container is Stopped
-incus exec youeye-control -- journalctl -u youeye-control -b --no-pager | grep '\[app-reconciler\] <id>'
+youeye logs control -n 5000 | grep '\[app-reconciler\] <id>'
 ```
 
 - **"started `<container>` (…)"** and it stops again: the app itself fails. Read its log: `youeye logs <id>`
@@ -953,7 +1007,7 @@ after Radarr's API key was reset, or Nextcloud → Collabora Online while Nextcl
 Redis). The connection stays in place; what failed is the setup inside the apps.
 
 1. Read the reason: Settings → Apps → the app → Connections shows it under "Connected, but setup failed". From the
-   box: `GET /api/bridges?appId=<app>` (`lastWiring.step` and `lastWiring.reason`), or the Control Panel journal's
+   box: `GET /api/bridges?appId=<app>` (`lastWiring.step` and `lastWiring.reason`), or the Control Panel log's
    `[wire] Failed to wire <from> → <to>: …` and `[setup] …` lines (the step's full output, redacted). "Last tried"
    under it says when the setup last ran.
 2. Fix what it names: an app that is still starting, an API key changed by hand, a service the app needs.

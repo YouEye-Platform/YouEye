@@ -31,9 +31,8 @@ see Outputs) or, without one, the packages the build names. Changing the
 snapshot builds a new image, which every box takes through an ordinary System
 update; see `docs/releases.md` ("Debian security updates").
 
-The base image of the Control Panel, dashboard and AI service containers is pinned
-in `appliance/container-base.json`: one build of the official Incus image
-`debian:bookworm:amd64:default`, with its build version, combined fingerprint
+The base image of native apps (and of Market apps that run as system containers) is pinned in `appliance/container-base.json`: one build of the official
+Incus image `debian:trixie:amd64:default`, with its build version, combined fingerprint
 (the Incus image fingerprint) and the SHA-256, size and server path of
 `incus.tar.xz` and `root.squashfs`. `fetch-container-base.sh --into DIR` takes
 both files from a cache folder (`CONTAINER_BASE_CACHE`, default
@@ -44,11 +43,14 @@ for a few days: when the pinned one is neither cached nor listed, the script
 stops and asks for `fetch-container-base.sh --bump`, which writes the newest
 listed build into the pin and fills the cache (like `bump-debian-snapshot`, it
 never moves back). Commit the pin, then build. The build copies the two files and
-the pin into the System image at `/usr/share/youeye/container-base/debian-12/`
-(about 110 MB) and prints the fingerprint; the Recovery image is made without
-them. A new pin means a new image, and boxes move to it with their next System
-update: Spine imports it and moves the `youeye-debian-12` alias, and only
-containers created afterwards use it.
+the pin into the System image at `/usr/share/youeye/container-base/` (about
+110 MB) and prints the fingerprint; the Recovery image is made without them. A
+new pin means a new image, and boxes move to it with their next System update:
+Spine imports it and moves the `youeye-debian` alias, and native apps move onto it
+at their next app update. The Control Panel, dashboard and AI service run from OCI
+images on their own pinned base (`.youeye/build/oci-base.json`) and are never
+rebased. Move the pin with the monthly Debian snapshot bump
+(`fetch-container-base.sh --bump`), so the containers get Debian's fixes too.
 
 `BUILD_INPUTS_PATH` (default `appliance/build-inputs.json`, absent from source)
 names a `youeye.build-inputs.v1` file, validated by `build-inputs.sh`. It names

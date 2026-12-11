@@ -78,6 +78,7 @@ async function harness(options: {
   };
   const tokens = load('src/lib/identity/tokens.ts', {
     crypto, jose, './reserved-claims': reservedClaims, './store': tokenStore,
+    './internal-api': { identityOperation: (_name: string, body: unknown) => body },
     './config': { getIdentityConfig: async () => ({ issuer: 'https://id.box.example.test' }) },
     './issuer': { getClientIssuer: async (clientId: string) => `https://id.box.example.test/application/o/${clientId}/` },
   });

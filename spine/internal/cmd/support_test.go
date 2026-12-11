@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -47,8 +48,10 @@ func TestSupportSectionsAreUniqueBoundedAndOrdered(t *testing.T) {
 
 func withSupportFakes(t *testing.T, files map[string]string, run func(name string, args ...string) ([]byte, error), psql func(string) (string, error)) {
 	t.Helper()
-	oldRead, oldRun, oldPSQL := supportReadFile, supportRun, supportPSQL
-	t.Cleanup(func() { supportReadFile, supportRun, supportPSQL = oldRead, oldRun, oldPSQL })
+	oldRead, oldRun, oldPSQL, oldIdentity := supportReadFile, supportRun, supportPSQL, supportIdentityPSQL
+	t.Cleanup(func() {
+		supportReadFile, supportRun, supportPSQL, supportIdentityPSQL = oldRead, oldRun, oldPSQL, oldIdentity
+	})
 	supportReadFile = func(p string) ([]byte, error) {
 		if v, ok := files[p]; ok {
 			return []byte(v), nil
@@ -64,6 +67,12 @@ func withSupportFakes(t *testing.T, files map[string]string, run func(name strin
 	supportPSQL = func(_ context.Context, q string) (string, error) {
 		if psql == nil {
 			return "", errors.New("no database in tests")
+		}
+		return psql(q)
+	}
+	supportIdentityPSQL = func(_ context.Context, q string) (string, error) {
+		if psql == nil || !strings.Contains(q, "identity_users") {
+			return "", errors.New("no YouEye ID database in tests")
 		}
 		return psql(q)
 	}
@@ -100,25 +109,20 @@ func TestSupportTeachLearnsTheBoxsOwnNames(t *testing.T) {
 	files := map[string]string{
 		supportYouEyeYAML: testYouEyeYAML,
 		supportStateRoot + "/bootstrap/console-access.json": `{"accounts":[{"username":"millerdad","password_hash":"$y$x"}]}`,
+		supportNamesState: `{"name":"calm-heron","fqdn":"calm-heron.youeye.me","privateKeyPem":"x"}`,
 	}
-	psql := func(q string) (string, error) {
+	withSupportFakes(t, files, nil, nil)
+	supportIdentityPSQL = func(_ context.Context, q string) (string, error) {
 		if strings.Contains(q, "identity_users") {
-			return `[{"u":"anna.miller","e":"anna@millers.example","n":"Anna Miller","f":"Anna","l":"Miller"},{"u":"ben","e":null,"n":null,"f":null,"l":null}]`, nil
+			return `[{"u":"anna.miller","e":"anna@millers.example","n":"Anna Miller","f":"Anna","l":"Miller"},{"u":"ben","e":null,"n":null,"f":null,"l":null},{"u":"carla","e":"carla@millers.example","n":null,"f":null,"l":null}]`, nil
 		}
 		return "", errors.New("unexpected query")
 	}
-	run := func(name string, args ...string) ([]byte, error) {
-		if name == "incus" && strings.Contains(strings.Join(args, " "), "lifecycle.json") {
-			return []byte(`{"name":"calm-heron","fqdn":"calm-heron.youeye.me","privateKeyPem":"x"}`), nil
-		}
-		return nil, errors.New("not here")
-	}
-	withSupportFakes(t, files, run, psql)
 	r := supportreport.NewRedactor()
 	supportTeach(context.Background(), r)
-	text := "login anna.miller (Anna Miller, anna@millers.example) and ben; console millerdad; site The Millers at control.family-box.example, Names calm-heron.youeye.me, Millers ID"
+	text := "carla (carla@millers.example); login anna.miller (Anna Miller, anna@millers.example) and ben; console millerdad; site The Millers at control.family-box.example, Names calm-heron.youeye.me, Millers ID"
 	out := r.Text(text)
-	for _, needle := range []string{"anna", "Miller", "ben;", "millerdad", "The Millers", "family-box", "calm-heron", "Millers ID"} {
+	for _, needle := range []string{"carla", "anna", "Miller", "ben;", "millerdad", "The Millers", "family-box", "calm-heron", "Millers ID"} {
 		if strings.Contains(out, needle) {
 			t.Errorf("teach missed %q: %s", needle, out)
 		}
@@ -172,7 +176,7 @@ func TestSupportNamesKeepsNoKeys(t *testing.T) {
 	  "name":"calm-heron","fqdn":"calm-heron.youeye.me","status":"healthy",
 	  "provisioning":{"stage":"activating","startedAt":"t","lastAttemptAt":"t","brokerRequestId":"r","privateKeyPem":"-----BEGIN EC PRIVATE KEY-----\nAAA\n-----END EC PRIVATE KEY-----","csrPem":"CSR"},
 	  "certificate":{"fingerprint":"ab","provider":"letsencrypt","issuedAt":"t","expiresAt":"t"},"lastError":null}`
-	withSupportFakes(t, nil, func(string, ...string) ([]byte, error) { return []byte(state), nil }, nil)
+	withSupportFakes(t, map[string]string{supportNamesState: state}, nil, nil)
 	raw, _ := json.Marshal(supportNames(context.Background()))
 	s := string(raw)
 	if strings.Contains(s, "PRIVATE") || strings.Contains(s, "CSR") || strings.Contains(s, "brokerRequestId") {
@@ -222,8 +226,7 @@ func TestSupportWarningJournalsReadTheNewestLines(t *testing.T) {
 	ctx := context.Background()
 	supportHostJournal(true)(ctx)
 	supportSystemJournal(ctx)
-	supportContainerJournal(supportControlName, true, "youeye-control")(ctx)
-	if len(calls) != 3 {
+	if len(calls) != 2 {
 		t.Fatalf("calls = %v", calls)
 	}
 	for _, c := range calls {
@@ -231,5 +234,36 @@ func TestSupportWarningJournalsReadTheNewestLines(t *testing.T) {
 		if !strings.Contains(line, "-p warning --since "+supportJournalDays+" -n "+supportWarningLines) {
 			t.Errorf("unbounded warning journal: %s", line)
 		}
+	}
+}
+
+// The core containers' sections read their console output: the newest lines, or only those that warn or fail.
+func TestSupportCoreConsoleReadsTheConsoleLogs(t *testing.T) {
+	old := logsIncusLogRoot
+	t.Cleanup(func() { logsIncusLogRoot = old })
+	logsIncusLogRoot = t.TempDir()
+	for name, text := range map[string]string{
+		"youeye-control": "ready on 3000\nWarning: slow query\n",
+		"youeye-id":      "listening\nError: signing key missing\n",
+	} {
+		if err := os.MkdirAll(filepath.Join(logsIncusLogRoot, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(logsIncusLogRoot, name, "console.log"), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	recent, err := supportCoreConsole(false, supportControlName, supportIdentityName)(ctx)
+	if err != nil || !strings.Contains(string(recent), "== youeye-id\nlistening\n") || !strings.Contains(string(recent), "ready on 3000") {
+		t.Fatalf("recent: %v\n%s", err, recent)
+	}
+	warnings, err := supportCoreConsole(true, supportControlName, supportIdentityName)(ctx)
+	if err != nil || strings.Contains(string(warnings), "ready on") || strings.Contains(string(warnings), "listening") ||
+		!strings.Contains(string(warnings), "Warning: slow query") || !strings.Contains(string(warnings), "Error: signing key missing") {
+		t.Fatalf("warnings: %v\n%s", err, warnings)
+	}
+	if _, err := supportCoreConsole(false, supportUIName)(ctx); err == nil {
+		t.Fatal("a missing console log passed")
 	}
 }

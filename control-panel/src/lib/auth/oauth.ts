@@ -13,6 +13,8 @@
  * 5. We exchange code for tokens, extract user info, create JWT session
  */
 
+import { identityInternalOrigin } from '@/lib/identity/location';
+
 /**
  * Get OAuth2 configuration from environment.
  * These values must be provisioned by Spine during setup.
@@ -33,6 +35,17 @@ export function getOAuthConfig() {
     tokenUrl: `${internalUrl}/application/o/token`,
     userinfoUrl: `${internalUrl}/application/o/userinfo`,
   };
+}
+
+/**
+ * The address of the server-side calls (token exchange, userinfo): YouEye ID in its own container, whatever an
+ * environment file written by an earlier release still says (it named YouEye ID beside the Control Panel).
+ */
+export async function oauthServerUrls(
+  origin: () => Promise<string> = () => identityInternalOrigin(),
+): Promise<{ tokenUrl: string; userinfoUrl: string }> {
+  const base = await origin();
+  return { tokenUrl: `${base}/application/o/token`, userinfoUrl: `${base}/application/o/userinfo` };
 }
 
 /**
@@ -67,7 +80,7 @@ export async function exchangeCodeForToken(
     client_secret: config.clientSecret,
   });
 
-  const res = await fetch(config.tokenUrl, {
+  const res = await fetch((await oauthServerUrls()).tokenUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: body.toString(),
@@ -96,7 +109,7 @@ export async function fetchUserInfo(
 }> {
   const config = getOAuthConfig();
 
-  const res = await fetch(config.userinfoUrl, {
+  const res = await fetch((await oauthServerUrls()).userinfoUrl, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
 

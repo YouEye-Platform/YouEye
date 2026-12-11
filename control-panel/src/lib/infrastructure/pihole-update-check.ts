@@ -13,15 +13,13 @@
  * that updated from a release without this).
  *
  * The edit never fails a deploy or an update, and never leaves a broken script: only whole, simple lines are
- * replaced (no continuation, no shell keyword or brace, balanced quotes), the result must leave no GitHub address
- * and pass `bash -n`, and otherwise the original script is kept and the reason logged. A later pin whose script
- * has another form keeps asking GitHub until this learns the form; DNS is never at stake.
+ * replaced (no continuation, no shell keyword or brace, balanced quotes and brackets), each by another simple command
+ * (`echo "null"`), so the script's structure is what it was; the result must leave no GitHub address, and otherwise
+ * the original script is kept and the reason logged. (The Control Panel's image has no shell to run `bash -n` with;
+ * the tests run it on the pinned script.) A later pin whose script has another form keeps asking GitHub until this
+ * learns the form; DNS is never at stake.
  */
 
-import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 import { incusDownloadFile, incusUploadFile } from '@/lib/incus/server';
 
 const SCRIPT = '/opt/pihole/updatecheck.sh';
@@ -87,20 +85,6 @@ export function withoutRemoteUpdateCheck(script: string): string | null {
   return /github\.com/.test(local) ? null : local;
 }
 
-/** `bash -n` on the edited script (here: the Control Panel's bash parses it the same way). */
-export async function bashSyntaxOK(script: string): Promise<boolean> {
-  const dir = await mkdtemp(path.join(tmpdir(), 'youeye-pihole-check-'));
-  try {
-    const file = path.join(dir, 'updatecheck.sh');
-    await writeFile(file, script, { mode: 0o600 });
-    return await new Promise<boolean>(resolve => {
-      execFile('bash', ['-n', file], { timeout: 10_000 }, error => resolve(!error));
-    });
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-}
-
 export type PiholeUpdateCheckEdit = 'changed' | 'unchanged' | 'kept';
 
 /**
@@ -121,10 +105,6 @@ export async function turnOffPiholeUpdateCheck(container = 'youeye-pihole'): Pro
     return 'kept';
   }
   if (local === current) return 'unchanged';
-  if (!await bashSyntaxOK(local).catch(() => false)) {
-    console.warn(`[Pi-hole] Update check left as it is: the edited ${SCRIPT} does not pass bash -n`);
-    return 'kept';
-  }
   try {
     await incusUploadFile(container, SCRIPT, Buffer.from(local, 'utf8'), { mode: '0755', timeout: 15_000 });
     if ((await incusDownloadFile(container, SCRIPT)).toString('utf8') === local) return 'changed';

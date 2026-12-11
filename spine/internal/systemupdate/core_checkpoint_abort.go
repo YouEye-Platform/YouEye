@@ -70,7 +70,7 @@ func (p NativeCoreCheckpoint) AbortCheckpoint(ctx context.Context, request strin
 		return record, err
 	}
 	switch record.Phase {
-	case "prepared", "quiescing", "quiesced", "capturing-roots", "roots-captured", "capturing-files", "files-captured", "capturing-databases", "captured", "aborted-unapplied":
+	case "prepared", "quiescing", "quiesced", "capturing-files", "files-captured", "capturing-databases", "captured", "aborted-unapplied":
 	default:
 		return record, fmt.Errorf("checkpoint already entered restoration or unknown state")
 	}

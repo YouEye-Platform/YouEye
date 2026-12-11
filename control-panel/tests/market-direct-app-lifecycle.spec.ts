@@ -26,7 +26,7 @@ test('direct manifests become instance-local Market entries and open the normal 
   assert.match(await source('src/components/market/install-dialog.tsx'), /I trust this source and want to install it/);
   assert.match(catalog, /listDirectMarketAppViews/);
   assert.match(detail, /getDirectMarketApp/);
-  assert.match(marketPage, /const added = apps\.filter\(\(app\) => app\.sourceId\?\.startsWith\('direct:'\)\)/);
+  assert.match(marketPage, /const added = apps\.filter\(\(app\) => app\.sourceId\?\.startsWith\('direct:'\) \|\| app\.sourceId\?\.startsWith\('file:'\)\)/);
   assert.match(marketPage, /\(category === 'added' \? added : unique\)/);
 });
 
@@ -51,8 +51,10 @@ test('Market preflight precedes app-network mutation and core LXD keeps mandator
   const mutate = engine.indexOf('createAppNetwork(appId');
   assert.ok(stage >= 0 && mutate > stage, 'native artifact staging must happen before app network creation');
   assert.match(deployer, /export async function deployMarketLXDContainer/);
-  assert.match(deployer, /releaseArtifactVerificationShell\('\/tmp\/app\.tar', expected\)/);
+  // The staged package is checked again, then its sha256 inside the container before it is unpacked.
+  assert.match(deployer, /await verifyStagedMarketNativeArtifact\(marketArtifact\)/);
+  assert.match(deployer, /test "\$\(sha256sum \/tmp\/app\.tar \| awk '\{print \$1\}'\)" = \$\{shellQuote\(marketArtifact\.artifactSHA256\)\}/);
   assert.doesNotMatch(deployer, /skipVerification/);
-  // Next exits 143 on SIGTERM; the UI, native app and Pointer units count that as a clean stop.
+  // Next exits 143 on SIGTERM; a native app's unit counts that as a clean stop.
   assert.match(deployer, /Restart=always\nRestartSec=5\nSuccessExitStatus=143\n/);
 });

@@ -56,6 +56,7 @@ function fixture(options: {busy?: boolean; sqlFails?: boolean; pointerFails?: bo
     if(id === '@/lib/pointer/managed-apps') return managed;
     if(id === 'crypto') return require(id);
     if(id === './name') return require('../src/lib/identity/name.ts');
+    if(id === './standalone') return {identityStandalone: () => false};
     if(['./config','@/lib/caddy/client','@/lib/settings'].includes(id)) return {};
     // Console access syncs after the identity commit, never inside identity admission.
     if(id === '@/lib/console-access') return {async afterIdentityChange() {assert.equal(held, false);}};

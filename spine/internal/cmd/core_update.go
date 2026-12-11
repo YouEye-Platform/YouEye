@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/youeye-platform/YouEye/releasecache"
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 	"github.com/youeye-platform/YouEye/spine/internal/util"
 )
@@ -74,7 +75,7 @@ func initializeInstalledCore(ctx context.Context, policyPath string) error {
 				return systemupdate.CoreMachineIdentity{}, "", err
 			}
 			machine, err := installedCoreMachine()
-			return machine, "fresh-media/exact-service-membership/installed-static-files/operational-health/bridge-and-cli-binding", err
+			return machine, "fresh-media/exact-service-membership/installed-images/operational-health/bridge-and-cli-binding", err
 		})
 	if err != nil {
 		return err
@@ -83,32 +84,33 @@ func initializeInstalledCore(ctx context.Context, policyPath string) error {
 	return nil
 }
 
+// verifyFreshCorePayloads checks that first deploy made the core containers from the images of the release this
+// box records as installed: the Control Panel and YouEye ID from the cp file, the dashboard from the ui file.
 func verifyFreshCorePayloads(ctx context.Context, m systemupdate.CoreManager, selection systemupdate.CoreHostSelection) error {
-	configuration := GetConfig()
 	cache := systemupdate.CoreArtifactCache{Root: "/var/lib/youeye/cache/core-update"}
 	release, _, err := cache.StageFreshServices(ctx, selection)
 	if err != nil {
 		return fmt.Errorf("retain fresh service verification inputs: %w", err)
 	}
+	return verifyFreshCoreContainers(ctx, coreHostParts(), release)
+}
+
+// verifyFreshCoreContainers compares each core container's image with the one its release file holds. A fresh
+// install: first deploy made these containers moments ago, so another image refuses the installation.
+func verifyFreshCoreContainers(ctx context.Context, parts corepart.Parts, release releasecache.CoreRelease) error {
+	check := systemupdate.NativeCoreCheckpoint{Parts: parts}
 	for _, member := range release.Members {
 		if member.Role != "cp" && member.Role != "ui" {
 			continue
 		}
-		index, err := cache.IndexMember(member)
-		if err != nil {
-			return fmt.Errorf("derive %s installed payload identity: %w", member.Role, err)
-		}
-		name, appDir := configuration.Deployment.Container.Name, configuration.Deployment.ControlPanel.AppDir
+		names := []string{corepart.Control, corepart.Identity}
 		if member.Role == "ui" {
-			name, appDir = configuration.Deployment.UI.ContainerName, configuration.Deployment.UI.AppDir
+			names = []string{corepart.UI}
 		}
-		// A fresh install: first deploy wrote this tree moments ago, so a missing
-		// or changed shipped file refuses the installation.
-		if _, err := systemupdate.VerifyCoreContainerPayload(ctx, name, appDir, index, systemupdate.CorePayloadStrict); err != nil {
-			return fmt.Errorf("verify installed %s: %w", member.Role, err)
-		}
-		if err := m.SavePayloadIndex(index); err != nil {
-			return err
+		for _, name := range names {
+			if _, err := check.VerifyCoreContainerImage(ctx, name, member.Artifact.SHA256, systemupdate.CorePayloadStrict); err != nil {
+				return fmt.Errorf("verify installed %s: %w", name, err)
+			}
 		}
 	}
 	return nil

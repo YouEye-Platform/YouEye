@@ -81,6 +81,8 @@ if (fs.existsSync(publicSrc)) {
 } else {
   console.log('No public/ folder found, skipping');
 }
+// The image's fontconfig file (FONTCONFIG_FILE, .youeye/build/ui): the fonts in public/fonts, beside it.
+fs.copyFileSync(path.join(rootDir, 'fontconfig', 'fonts.conf'), path.join(standalonePath, 'fonts.conf'));
 for (const legalFile of ['LICENSE', 'TRADEMARK.md', 'THIRD_PARTY_NOTICES.txt']) {
   fs.copyFileSync(path.join(rootDir, '..', legalFile), path.join(standalonePath, legalFile));
 }

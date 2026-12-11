@@ -550,6 +550,15 @@ func (m *Manager) Reconcile(ctx context.Context, options ReconcileOptions) (Reco
 		if output, runErr := m.config.Run(ctx, "bootctl", "set-default", ""); runErr != nil {
 			return ReconcileResult{}, fmt.Errorf("enable counted candidate retries: %w: %s", runErr, strings.TrimSpace(string(output)))
 		}
+		// Also for a trial an earlier release activated (up to 0.8.0-alpha.1 none did this). Best effort: without
+		// it the trial is as that release armed it. Only while the update still applies, under the lock recovery
+		// takes too: recovery-host's own selection of the previous slot (core phase recovering) is never undone,
+		// and a failed health check reboots by the entries' order, as before.
+		if !options.HealthFailed && m.coreUpdateApplying(journal) {
+			if err := m.rearmCountedCandidate(ctx, journal.CandidateSlot); err != nil {
+				fmt.Fprintf(os.Stderr, "the next trial boot is not armed: %v\n", err)
+			}
+		}
 		if options.HealthFailed {
 			journal.Phase = PhaseFailed
 			if journal.TrialFailures < BootAttempts {
@@ -877,6 +886,15 @@ func requiredArtifactBytes(manifest Manifest, transactionDir string) (uint64, er
 		required += uint64(artifact.SizeBytes)
 	}
 	return required, nil
+}
+
+// coreUpdateApplying reports whether the core update that owns this host activation is still applying.
+func (m *Manager) coreUpdateApplying(host Journal) bool {
+	if host.CoreManifestSHA256 == "" {
+		return false
+	}
+	j, err := (CoreManager{Root: m.config.CoreStatePath}).Read()
+	return err == nil && j.ManifestSHA256 == host.CoreManifestSHA256 && j.Phase == "applying"
 }
 
 func stableEntryID(slot string) string { return "youeye-system-" + strings.ToLower(slot) + ".conf" }

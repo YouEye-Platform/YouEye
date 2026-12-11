@@ -83,13 +83,14 @@ done
 bash "$root/appliance/build/build_inputs_test.sh"
 # The container base: pinned, fetched and checked by fetch-container-base.sh, in
 # the System image only.
-jq -e '.schema == "youeye.container-base.v1" and .product == "debian:bookworm:amd64:default"
+jq -e '.schema == "youeye.container-base.v1" and (.product | test("^debian:(bookworm|trixie):amd64:default$"))
     and (.fingerprint | test("^[0-9a-f]{64}$"))
     and ([.files["incus.tar.xz", "root.squashfs"] | .sha256 | test("^[0-9a-f]{64}$")] | all)' \
     "$root/appliance/container-base.json" >/dev/null || fail 'appliance/container-base.json is not a valid pin'
 require_text "$build" '"$script_dir/fetch-container-base.sh" --into "$container_base_dir"'
-require_text "$build" 'container_base_dir="$rootfs/usr/share/youeye/container-base/debian-12"'
+require_text "$build" 'container_base_dir="$rootfs/usr/share/youeye/container-base"'
 require_text "$build" 'rm -rf -- "$rootfs/usr/share/youeye/container-base"'
+require_text "$build" ',squashfs-tools,'
 bash "$root/appliance/build/fetch_container_base_test.sh" >/dev/null
 require_text "$entrypoint" 'export BUILD_INPUTS_PATH="$YOUEYE_BUILD_INPUTS"'
 for retired in APPLIANCE_BUILD_MODE APPLIANCE_SIGNING_KEY_FILE APPLIANCE_SIGNING_PUBLIC_KEY_FILE APPLIANCE_TRUST_CLASS RELEASE_LOCK_PATH embed-public-trust 'appliance-development' 'openssl pkey' sbom.spdx.json provenance.json SHA256SUMS 'trust:{'; do

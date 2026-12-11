@@ -65,6 +65,7 @@ import { syncByoDomainDns } from '@/lib/dns-providers/sync';
 import { validateDnsProvider } from '@/lib/dns-providers/validation';
 import type { ByoDnsProviderConfig } from '@/lib/dns-providers/types';
 import { configurePointerForPlatform } from '@/lib/infrastructure/deployer';
+import { writeSystemDnsmasq } from '@/lib/incus/static-ips';
 import { setupStepReason } from '@/lib/setup/step-reason';
 import {
   runSetupStepsTogether,
@@ -558,6 +559,16 @@ export async function POST(request: NextRequest) {
           stepUpdate('caddy', 'done', 'Already completed');
         }
 
+        // YouEye ID's public name at Caddy on the system bridge (the `ai` step's record, `writeSystemDnsmasq`), before
+        // the steps that run side by side: Incus restarts the bridge's DNS server to apply it, and the Control Panel's
+        // lookups fail meanwhile (the YouEye Names step lost its service that way). The `ai` step then finds it in place.
+        try {
+          await writeSystemDnsmasq(new URL((await getIdentityConfig()).externalUrl).hostname);
+        } catch (err) {
+          console.warn('[setup] the identity name on the system bridge is left to the YouEye AI step:',
+            err instanceof Error ? err.message : String(err));
+        }
+
         // ── Steps 3–7 side by side; finalize waits for all ───────────
         // None of them needs the public certificate: Pointer trusts Caddy's
         // internal CA and its routes are probed with both CAs, and the SSO
@@ -665,23 +676,7 @@ export async function POST(request: NextRequest) {
                 if (body.site_name_style?.mytitle) {
                   await syncSetupBranding(body.site_name, body.site_name_style, body.branding_revision!);
                 } else {
-                  const { execShell } = await import('@/lib/incus/server');
-                  // Fonts for the server-side icon render the branding save starts.
-                  try {
-                    await execShell(
-                      'youeye-ui',
-                      'dpkg -s fontconfig >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq fontconfig fonts-dejavu-core)',
-                      { timeout: 60000 }
-                    );
-                    // Register custom fonts directory
-                    await execShell(
-                      'youeye-ui',
-                      'mkdir -p /etc/fonts/conf.d && echo \'<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "fonts.dtd"><fontconfig><dir>/opt/youeye-ui/public/fonts</dir></fontconfig>\' > /etc/fonts/conf.d/90-youeye-fonts.conf && fc-cache -f',
-                      { timeout: 15000 }
-                    );
-                  } catch (fontErr) {
-                    console.warn('Non-fatal: fontconfig setup failed:', fontErr);
-                  }
+                  // The dashboard draws the icon with the fonts its image carries (ui/fontconfig/fonts.conf).
                   const { writeUISiteName, uiSiteNameFailure } = await import('@/lib/ui/site-name');
                   try {
                     await writeUISiteName({ siteName: body.site_name || 'YouEye', style: body.site_name_style, iconConfig: body.icon_config || undefined });

@@ -13,16 +13,25 @@ function fixture() {
   let available = false;
   let native = true;
   let writes = 0;
+  let scoped: string | null = null;
   const commands: string[] = [];
   const api: { GET?: (request: unknown) => Promise<{ status: number; body: typeof status }> } = {};
   runInNewContext(code, { exports: api, require(id: string) {
     if (id === 'next/server') return { NextResponse: { json: (body: unknown, options?: { status?: number }) => ({ status: options?.status ?? 200, body }) } };
     if (id === '@/lib/auth') return { getSession: async () => ({ isAdmin: true, authMethod: native ? 'cli' : 'browser' }) };
-    if (id === '@/lib/updates/core-schema') return { coreSchemaStatus: async () => status };
-    if (id === '@/lib/identity/store') return {
-      ensureIdentitySchema: async () => { writes++; },
-      identityCommand: async (sql: string) => { commands.push(sql); if (!available) throw new Error('private Incus transport detail'); },
-    };
+    if (id === '@/lib/updates/core-schema') return { coreSchemaStatus: async () => status, runCoreSchemaOnce: async () => { writes++; } };
+    if (id === '@/lib/postgres/identity-database') return { setUpIdentityDatabase: async () => { writes++; } };
+    const command = async (sql: string) => { commands.push(sql); if (!available) throw new Error('private Incus transport detail'); };
+    // The readiness probe is the platform database's; the health probe reads YouEye ID's own, as its owner.
+    if (id === '@/lib/postgres/platform') return { platformCommand: command };
+    if (id === '@/lib/identity/store') return { identityCommand: async (sql: string) => {
+      if (scoped !== 'health') throw new Error('outside the owner scope');
+      return command(sql);
+    } };
+    if (id === '@/lib/identity/database') return { withIdentityDatabase: async (purpose: string, work: () => Promise<unknown>) => {
+      scoped = purpose;
+      try { return await work(); } finally { scoped = null; }
+    } };
     if (id.endsWith('shared/core-component-http')) return {};
     throw new Error(`Unexpected import: ${id}`);
   } });

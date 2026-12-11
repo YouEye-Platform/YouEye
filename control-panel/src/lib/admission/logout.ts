@@ -1,6 +1,7 @@
 import { ensureIdentitySchema, identityRows as rows, identitySql as sql, enqueueLogoutDelivery } from '@/lib/identity/store';
 import { createLogoutToken } from '@/lib/identity/tokens';
-export async function reconcileAdmissionLogouts() {
+import { identityOperation } from '@/lib/identity/internal-api';
+async function reconcileAdmissionLogoutsHere() {
   await ensureIdentitySchema();
   const pending = await rows<{ client_id: string; user_id: string; session_id: string; revision: number; uri: string | null; issued_at: number }>(`
     SELECT o.*, c.backchannel_logout_uri AS uri,
@@ -23,3 +24,6 @@ export async function reconcileAdmissionLogouts() {
       RETURNING client_id`);
   }
 }
+
+// YouEye ID's internal API (lib/identity/internal-api.ts): each runs in YouEye ID.
+export const reconcileAdmissionLogouts = identityOperation('admission.reconcileAdmissionLogouts', reconcileAdmissionLogoutsHere);

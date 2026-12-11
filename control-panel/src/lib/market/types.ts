@@ -94,6 +94,11 @@ export interface ContainerSpec {
   volumes: VolumeSpec[];
   healthCheck?: HealthCheckSpec;
   source?: ContainerSource;
+  /**
+   * Manifest `image_file:` (main only): `image` comes as an OCI archive file, downloaded and checked by size and SHA-256,
+   * then loaded by Spine when it is the image `image`'s digest names (app-image-file.ts). No registry is asked.
+   */
+  imageFile?: NativePackageSpec;
   network: 'isolated' | 'internet';
   /** USB devices the owner may forward to this container (manifest `usb:`). */
   usb?: UsbDeviceSpec[];

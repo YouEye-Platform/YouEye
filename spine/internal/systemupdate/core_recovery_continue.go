@@ -22,6 +22,9 @@ func (e NativeCoreExecutor) ContinueRecoveryHealth(ctx context.Context, j CoreJo
 		return e.Observe(ctx, j, s)
 	}
 	unknown := CoreActionObservation{State: "unknown", Stage: "execute", EffectState: "started", Evidence: "recovery health remains incomplete; retain the same request and checkpoints"}
+	if s.Name == "recovery-paired-restore" {
+		unknown.Evidence = "paired restore remains incomplete; retain the same request and checkpoints"
+	}
 	if err := validateRecoveryHealthContinuation(j, s); err != nil {
 		return unknown, err
 	}
@@ -50,7 +53,7 @@ func (e NativeCoreExecutor) ContinueRecoveryHealth(ctx context.Context, j CoreJo
 		return unknown, err
 	}
 	a.PID, a.ProcessIdentity, a.Active = os.Getpid(), identity, true
-	a.Result = CoreActionObservation{State: "running", Stage: "execute", EffectState: "started", Evidence: "explicit recovery health continuation owns the pending substeps"}
+	a.Result = CoreActionObservation{State: "running", Stage: "execute", EffectState: "started", Evidence: "explicit recovery continuation owns the pending substeps"}
 	if err := e.save(s, a); err != nil {
 		return unknown, err
 	}
@@ -71,18 +74,45 @@ func validateRecoveryHealthContinuation(j CoreJournal, s CoreStep) error {
 	if err := validateNativeIdentity(j, s); err != nil {
 		return err
 	}
-	if j.Phase != "recovering" || s.Name != "recovery-health" || s.State != "started" || len(j.RecoverySteps) == 0 || j.RecoverySteps[len(j.RecoverySteps)-1] != s {
-		return fmt.Errorf("exact started recovery health continuation required")
+	if j.Phase != "recovering" || !coreRecoveryContinued(s.Name) || s.State != "started" {
+		return fmt.Errorf("exact started recovery continuation required")
 	}
-	for _, previous := range j.RecoverySteps[:len(j.RecoverySteps)-1] {
+	at := -1
+	for i, step := range j.RecoverySteps {
+		if step == s {
+			at = i
+			break
+		}
+	}
+	if at < 0 || (s.Name == "recovery-health" && at != len(j.RecoverySteps)-1) {
+		return fmt.Errorf("exact started recovery continuation required")
+	}
+	for _, previous := range j.RecoverySteps[:at] {
 		if previous.State != "succeeded" || previous.Evidence == "" {
 			return fmt.Errorf("recovery predecessors have not completed")
+		}
+	}
+	for _, later := range j.RecoverySteps[at+1:] {
+		if later.State != "pending" {
+			return fmt.Errorf("a later recovery step has begun")
 		}
 	}
 	return nil
 }
 
+// coreRecoveryContinued names the recovery steps an explicit Recover may continue after their child ended without a
+// result it could trust: recovery-health, and recovery-paired-restore. Each restore inside the paired restore keeps its
+// own durable intent (a database's, a file set's, a root's RestoreState), so continuing it runs only what never began
+// and refuses one that may have begun; without this a refusal before any restore (a check that a newer Spine no
+// longer makes, a passing fault) held the box in needs-recovery for good.
+func coreRecoveryContinued(name string) bool {
+	return name == "recovery-health" || name == "recovery-paired-restore"
+}
+
 func (r NativeCoreRuntime) continueRecoveryHealth(ctx context.Context, j CoreJournal, s CoreStep) (CoreActionObservation, error) {
+	// An API recover runs this inside its request: a client that gives up must not cut a restore or a start in half
+	// (a database left "requested" is refused for good). Each restore and start keeps its own time limit.
+	ctx = context.WithoutCancel(ctx)
 	if err := r.Validate(); err != nil {
 		return CoreActionObservation{}, err
 	}
@@ -109,6 +139,11 @@ func (r NativeCoreRuntime) continueRecoveryHealth(ctx context.Context, j CoreJou
 	}
 	if err := r.Checkpoint.requireProviderSettled(ctx); err != nil {
 		return CoreActionObservation{}, err
+	}
+	if s.Name == "recovery-paired-restore" {
+		// RestoreDatabases, RestoreFiles and RestoreRoots recheck the recovery's authority and keep a durable intent
+		// per database, file set and root: what never began runs, what may have begun is refused.
+		return r.execute(ctx, current, s)
 	}
 	// RecoverServices and PrepareHealth each recheck exact machine, checkpoint,
 	// reservation and held container identities. Their durable per-start records

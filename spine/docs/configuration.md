@@ -75,7 +75,7 @@ deployment:
     port: 3000                   # Port to expose
     service_name: "youeye-control" # systemd service name
   ui:
-    app_dir: "/opt/youeye-ui"    # UI app directory inside its container
+    app_dir: "/opt/app"          # UI app directory inside its image
     port: 3000
 ```
 
@@ -162,7 +162,7 @@ deployment:
     port: 3000
     service_name: "youeye-control"
   ui:
-    app_dir: "/opt/youeye-ui"
+    app_dir: "/opt/app"
     port: 3000
 
 # API server configuration
@@ -208,7 +208,7 @@ Spine 0.1.0 introduces the configuration system. Previous versions used hardcode
 | `https://github.com/youeye-platform/YouEye` | `releases.repo_url` | `https://github.com/YouEye-Platform/YouEye` |
 | `youeye-control` | `deployment.container.name` | `youeye-control` |
 | `/opt/app` | `deployment.control_panel.app_dir` | `/opt/app` |
-| `/opt/youeye-ui` | `deployment.ui.app_dir` | `/opt/youeye-ui` |
+| `/opt/youeye-ui` | `deployment.ui.app_dir` | `/opt/app` |
 | Port 3000 | `deployment.control_panel.port` | `3000` |
 
 **No action required** - existing deployments will work unchanged.

@@ -85,6 +85,10 @@ const EXAMPLES: Record<string, { manifest: Record<string, unknown>; setups?: Rec
     manifest: appDocument({ connects: [{ type: 'pvr', name: 'Video managers', setup: 'setup/connect-pvr.yaml' }] }),
     setups: { 'setup/connect-pvr.yaml': { schema: 'youeye.setup.v1', for: 'connect-type:pvr', steps: [{ exec: { run: ['register', '${peer.id}'] } }] } },
   },
+  'app:platform': { manifest: appDocument({ platform: 'native' }) },
+  'app:image_file': {
+    manifest: appDocument({ image_file: { url: 'https://github.com/YouEye-Platform/Notes/releases/download/v0.8.0/image.tar', sha256: 'b'.repeat(64), size: 1000 } }),
+  },
   'app:source.package': {
     manifest: appDocument({ image: undefined, source: { node: '24', package: {
       url: 'https://github.com/YouEye-Platform/Notes/releases/download/v0.6.4/standalone.tar', sha256: 'b'.repeat(64), size: 1000,

@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 )
 
 type CopySourceContext struct {
@@ -165,7 +167,7 @@ func (m CoreManager) setCopyRuntime(ctx context.Context, request CoreCopyRequest
 					break
 				}
 			}
-			if expected == nil || seen[c.Name] != "" || c.Config["volatile.uuid"] != expected.UUID || (c.Status != "Running" && c.Status != "Stopped") {
+			if expected == nil || seen[c.Name] != "" || corepart.IdentityOf(c.Config) != expected.UUID || (c.Status != "Running" && c.Status != "Stopped") {
 				return nil, fmt.Errorf("source copy workload identity or state changed")
 			}
 			original := ""
@@ -188,14 +190,16 @@ func (m CoreManager) setCopyRuntime(ctx context.Context, request CoreCopyRequest
 		switch name {
 		case "youeye-control":
 			return 0
-		case "youeye-ui":
+		case "youeye-id":
 			return 1
+		case "youeye-ui":
+			return 2
 		case "youeye-postgres":
 			return 8
 		case "youeye-caddy", "youeye-pihole":
 			return 9
 		default:
-			return 2
+			return 3
 		}
 	}
 	sort.Slice(names, func(i, j int) bool {

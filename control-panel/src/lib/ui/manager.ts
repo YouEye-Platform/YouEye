@@ -128,7 +128,8 @@ export async function enableUI(params: {
 }
 
 /**
- * Disable UI: remove its YouEye ID client, stop service, remove Caddy route
+ * Disable UI: remove its YouEye ID client and Caddy route; Spine drops its sign-in settings and restarts it. youeye-ui
+ * keeps running: a System update checks, replaces and health-checks it, so a stopped one would hold every update.
  */
 export async function disableUI(): Promise<void> {
   const clientId = 'youeye-ui';
@@ -155,8 +156,8 @@ export async function disableUI(): Promise<void> {
     console.error('[UI] Failed to remove Caddy route:', e);
   }
 
-  // Stop service and remove env vars via Spine
-  console.log('[UI] Disabling: Stopping UI service via Spine...');
+  // Its sign-in settings go through Spine; the container keeps running.
+  console.log('[UI] Disabling: removing its sign-in settings via Spine...');
   await spineClient.deleteUISSO();
   console.log('[UI] UI disabled successfully');
 }

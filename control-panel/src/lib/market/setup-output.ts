@@ -1,6 +1,6 @@
 /**
  * What a failed setup step printed: the last lines of an `exec` step's output or of an `http` step's response,
- * bounded and redacted, for the Control Panel's journal and the install's error. Before, a failing step said only
+ * bounded and redacted, for the Control Panel log and the install's error. Before, a failing step said only
  * "runuser exited with 1", so a first install that failed once could not be explained afterwards.
  *
  * Redaction follows the diagnostics report's rules (Spine's `supportreport`): every secret value the setup file could

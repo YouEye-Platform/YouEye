@@ -14,8 +14,9 @@ The document has the clean shape (from 0.6.13): it names the build
 only by its `version` (the build name X.Y.Z-dev.N on dev; promotion writes a new
 document with the channel's name for the same payload) and `sequence`. There is
 no `build` field and no member `build_version`; members are identified by git
-tree and sha256. `minimum_reader` is 2, so a reader up to 0.6.11 says "needs a
-newer reader" and takes a stepping stone. `--minimum-release` is a line X.Y.Z
+tree and sha256. `minimum_reader` is 3 (0.8.0: core parts from OCI images), so
+every earlier reader says "needs a newer reader"; 0.8.0 is installed from its
+installer, never reached by a stepping stone. `--minimum-release` is a line X.Y.Z
 (publish passes `.youeye/minimum-release`).
 
 --reuse keeps the named members of an earlier release of the same repository:
@@ -71,8 +72,9 @@ SERVICE_ROLES = {"spine", "cp", "ui"}
 # state_schema_* and data_schema_* in the appliance manifest.
 COMPATIBILITY = {"state_min": 1, "state_max": 1, "data_min": 1, "data_max": 1}
 
-# The reader this document needs: 2 reads documents without build names (0.6.12 and later).
-MINIMUM_READER = 2
+# The reader this document needs: 2 reads documents without build names (0.6.12 and later); 3 makes the core parts
+# from OCI images (0.8.0 and later), so no earlier Spine (a pre-OCI build of 0.8.0 included) starts applying one.
+MINIMUM_READER = 3
 
 LINE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 BUILD = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev\.[1-9][0-9]*")

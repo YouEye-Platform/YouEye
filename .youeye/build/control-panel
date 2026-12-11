@@ -4,6 +4,7 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 . "$script_dir/lib.sh"
 . "$script_dir/payload-guard.sh"
+. "$script_dir/oci-image.sh"
 youeye_prepare_contract
 youeye_require_pnpm
 
@@ -22,3 +23,6 @@ pnpm --dir control-panel run build
 standalone_root="$(youeye_find_standalone_root "$YOUEYE_SOURCE_DIR/control-panel/.next/standalone")"
 youeye_package_standalone "$standalone_root"
 youeye_guard_standalone_payload
+# youeye-control and youeye-id mount a tmpfs at /run/youeye for the sockets Incus proxies in (Spine's corepart
+# RunDir); the image carries the folder, or Incus's own /run tmpfs hides that mount on a container's first start.
+youeye_package_oci_image "$standalone_root" --dir /run/youeye

@@ -50,6 +50,8 @@ function loginRoute(language: string | null, options: { sameOrigin?: boolean; at
     '@youeye/branding/server': { prepareDesign: async () => { throw new Error('no design'); }, renderSvg: () => '' },
     fs: { readFileSync: () => { throw new Error('no bridge token here'); } },
     '@/lib/identity/config': { getIdentityConfig: async () => ({ domain: 'example.test', externalUrl: 'https://id.example.test', dashboardUrl: 'https://example.test/', cookieDomain: 'example.test' }) },
+    '@/lib/identity/standalone': { identityStandalone: () => false },
+    '@/lib/spine/client': { spineClient: {} },
     '@/lib/identity/store': { createIdentitySession: async () => ({ id: 's1' }), getClient: async () => null, verifyUser: async () => null },
     '@/lib/auth/client-address': { requestClientAddress: async () => '192.0.2.20' },
     '@/lib/identity/sign-in-limit': {

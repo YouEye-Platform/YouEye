@@ -3,6 +3,18 @@ import { getIdentitySession } from '@/lib/identity/http';
 import { getSession } from '@/lib/auth/session';
 import { getAppConsent, getUserByUsername, revokeAppConsent, type IdentityUser } from '@/lib/identity/store';
 import { getIdentityProviderConfig } from '@/lib/identity/provider';
+import { identityUnavailableResponse } from '@/lib/identity/unavailable';
+
+/** The answer `work` gives; 503 "YouEye ID is not answering" while it does not answer. */
+async function answer(work: () => Promise<NextResponse>): Promise<NextResponse> {
+  try {
+    return await work();
+  } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
+    throw error;
+  }
+}
 
 function clientIdForApp(appId: string): string {
   return appId.startsWith('youeye-app-') ? appId : `youeye-app-${appId}`;
@@ -42,26 +54,30 @@ export async function GET(
   _request: NextRequest,
   { params }: { params: Promise<{ appId: string }> },
 ) {
-  const user = await getConsentUser(_request);
-  if (!user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  return answer(async () => {
+    const user = await getConsentUser(_request);
+    if (!user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
 
-  const { appId } = await params;
-  const consent = await getAppConsent(user.id, clientIdForApp(appId));
-  return NextResponse.json({ app_id: appId, permissions: await permissionRow(appId, consent) });
+    const { appId } = await params;
+    const consent = await getAppConsent(user.id, clientIdForApp(appId));
+    return NextResponse.json({ app_id: appId, permissions: await permissionRow(appId, consent) });
+  });
 }
 
 export async function DELETE(
   request: NextRequest,
   { params }: { params: Promise<{ appId: string }> },
 ) {
-  const user = await getConsentUser(request);
-  if (!user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  return answer(async () => {
+    const user = await getConsentUser(request);
+    if (!user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
 
-  const { appId } = await params;
-  await revokeAppConsent(user.id, clientIdForApp(appId));
-  return NextResponse.json({ success: true });
+    const { appId } = await params;
+    await revokeAppConsent(user.id, clientIdForApp(appId));
+    return NextResponse.json({ success: true });
+  });
 }

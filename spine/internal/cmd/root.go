@@ -6,7 +6,6 @@ import (
 	"os/exec"
 
 	"github.com/spf13/cobra"
-	"github.com/youeye-platform/YouEye/releasecache"
 	"github.com/youeye-platform/YouEye/spine/internal/config"
 	"github.com/youeye-platform/YouEye/spine/internal/controlapi"
 	"github.com/youeye-platform/YouEye/spine/internal/logging"
@@ -129,6 +128,7 @@ func init() {
 	rootCmd.AddCommand(restoreCmd)
 	rootCmd.AddCommand(settingsCmd)
 	rootCmd.AddCommand(storageCmd)
+	rootCmd.AddCommand(imageCmd)
 }
 
 // versionCmd shows version info
@@ -143,10 +143,13 @@ var versionCmd = &cobra.Command{
 			return err
 		}
 		output.Header("YouEye Versions")
+		// The parts this block names; the apps list below skips them (by their id in /api/apps/unified).
+		shown := map[string]bool{"spine": true, "control-panel": true, "incus": true}
 		if runtimeStatus.Kind == "appliance-image" {
 			// The installed release's version, per part (or the release it was
 			// reused from); never a build name. The details add trees and digests.
 			if r, installing, err := installedRelease(); err == nil {
+				shown["ui"] = true
 				for _, line := range releaseVersionLines(r, installing, versionVerboseFlag) {
 					value := line.Value
 					switch line.Label {
@@ -175,18 +178,8 @@ var versionCmd = &cobra.Command{
 		if controlClient != nil && controlClient.Available() && controlClient.HasToken() {
 			if data, err := controlClient.Get("/api/apps/unified"); err == nil {
 				if appsRaw, ok := data["apps"].([]interface{}); ok {
-					for _, a := range appsRaw {
-						if app, ok := a.(map[string]interface{}); ok {
-							name := firstOf(app, "displayName", "id")
-							ver := firstOf(app, "version")
-							// Pointer and native apps are numbered like YouEye ("0.7"); --verbose keeps the full name.
-							if appNumbered(app) && !versionVerboseFlag {
-								ver = releasecache.DisplayVersion(ver)
-							}
-							if name != "" && ver != "" {
-								output.StatusLine(name, ver, "")
-							}
-						}
+					for _, line := range appVersionLines(appsRaw, shown, versionVerboseFlag) {
+						output.StatusLine(line.Label, line.Value, "")
 					}
 				}
 			}
@@ -217,11 +210,12 @@ var statusCmd = &cobra.Command{
 // logsCmd shows service logs (logs_cmd.go)
 var logsCmd = &cobra.Command{
 	Use:   "logs [component]",
-	Short: "View logs (spine, control, ui, or app name)",
+	Short: "View logs (spine, control, id, ui, or app name)",
 	Long: `View logs for a component. Without arguments, shows Spine logs.
   youeye logs           Spine service logs
-  youeye logs control   Control Panel logs
-  youeye logs ui        UI logs
+  youeye logs control   the Control Panel's console output
+  youeye logs id        YouEye ID's console output
+  youeye logs ui        the dashboard's console output
   youeye logs <app>     App container logs: the journal of a native app, the console output of an OCI app;
                         for an app with sidecars, its main container
   youeye logs <app> --sidecar <name>   one of the app's sidecars (an unknown name lists them)

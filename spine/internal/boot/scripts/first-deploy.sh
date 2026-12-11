@@ -163,8 +163,10 @@ if [ -n "$control_state" ]; then
             [ "$control_state" = RUNNING ] || exit 1
         fi
     fi
-    if "$incus" exec youeye-control -- sh -c \
-        'test -e /opt/app/server.js && test -e /etc/systemd/system/youeye-control.service && test -e /etc/systemd/system/youeye-id.service' \
+    # The Control Panel and YouEye ID are made whole from their images (no shell in either): each records the image
+    # it was made from once it is complete.
+    if [ -n "$("$incus" config get youeye-control user.youeye.core.image 2>/dev/null)" ] \
+        && [ -n "$("$incus" config get youeye-id user.youeye.core.image 2>/dev/null)" ] \
         && [ -s "$control_secret" ]; then
         current_stage=resuming
         write_progress server_interface "Reconciling an interrupted complete platform deployment" 52

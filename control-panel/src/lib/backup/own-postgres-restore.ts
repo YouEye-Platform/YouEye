@@ -21,7 +21,7 @@ export function resolveOwnPostgresRestore(manifest: AppManifest, appId: string) 
   const databaseEnv = envOf(databaseContainer);
   const adminUser = resolveAppManifestValue(databaseEnv.POSTGRES_USER || 'postgres', appId);
   if ([own.database, own.user, adminUser].some(value => !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(value))
-    || ['postgres', 'template0', 'template1', 'youeye', 'youeye_ui', 'pointer'].includes(own.database)) {
+    || ['postgres', 'template0', 'template1', 'youeye', 'youeye_ui', 'youeye_id', 'pointer'].includes(own.database)) {
     throw new Error('Application database restore identity is unavailable');
   }
   if (own.user === adminUser) return { ...own, adminUser, passwordFile: undefined };

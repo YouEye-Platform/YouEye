@@ -54,9 +54,9 @@ test('local usage statistics are gone: no tracker, no telemetry routes, no per-r
   assert.doesNotMatch(read('src/proxy.ts'), /telemetry/);
   assert.doesNotMatch(read('../ui/src/middleware.ts'), /telemetry/);
   assert.doesNotMatch(read('../ui/src/components/layout/app-drawer.tsx'), /sendBeacon|telemetry/);
-  // Their files go on the first start of a release without them.
-  assert.match(read('src/instrumentation.ts'), /fs\.rm\("\/opt\/youeye-control-data\/telemetry\.json", \{ force: true \}\)/);
-  assert.match(read('../ui/src/instrumentation.ts'), /fs\.rm\("\/opt\/youeye-ui-data\/telemetry\.json", \{ force: true \}\)/);
+  // Their files went on the first start of 0.6.21; the core parts' folders of this line never held them.
+  assert.doesNotMatch(read('src/instrumentation.ts'), /telemetry/);
+  assert.doesNotMatch(read('../ui/src/instrumentation.ts'), /telemetry/);
 });
 
 test('No raw inputs or radix deps on the Privacy surface', () => {

@@ -33,6 +33,7 @@ import { saveDirectMarketApp } from '@/lib/market/direct-apps';
 import { directAppRefusal } from '@/lib/market/source';
 import { readInputValues } from '@/lib/market/app-format/inputs';
 import { installInputsRefusal } from '@/lib/market/app-inputs';
+import { identityUnavailableResponse } from '@/lib/identity/unavailable';
 
 export const dynamic = 'force-dynamic';
 
@@ -68,11 +69,16 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     const rid = logOperationFailure('Admitting a URL install', error);
     return lifecycleRefusalResponse(error)
-      ?? Response.json({ error: 'The install could not start; the cause is in the Control Panel journal.', request_id: rid }, { status: 500 });
+      ?? Response.json({ error: 'The install could not start; the cause is in the Control Panel log.', request_id: rid }, { status: 500 });
   }
   let streaming = false;
   try {
     return await hold.run(() => admittedUrlInstall(request, auth.session, hold, () => { streaming = true; }));
+  } catch (error) {
+    // YouEye ID not answering (the owner and app records are its): 503, not a 500.
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
+    throw error;
   } finally {
     if (!streaming) hold.release();
   }

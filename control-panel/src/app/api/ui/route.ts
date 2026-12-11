@@ -10,6 +10,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { getUIStatus, enableUI, disableUI, ensureUIDatabase } from '@/lib/ui/manager';
 import { who } from "@/lib/log";
+import { identityUnavailableResponse } from '@/lib/identity/unavailable';
 
 /**
  * GET /api/ui - Get UI installation and service status
@@ -22,6 +23,8 @@ export async function GET() {
     const status = await getUIStatus();
     return NextResponse.json(status);
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     console.error('Error getting UI status:', error);
     return NextResponse.json(
       { error: 'Failed to get UI status', details: error instanceof Error ? error.message : 'Unknown error' },
@@ -75,6 +78,8 @@ export async function POST(request: NextRequest) {
       await ensureUIDatabase();
       console.log('[UI] Database youeye_ui ensured');
     } catch (e) {
+      const unavailable = identityUnavailableResponse(e);
+      if (unavailable) return unavailable;
       console.error('[UI] Failed to ensure database:', e);
       return NextResponse.json(
         { error: 'Failed to create UI database', details: e instanceof Error ? e.message : 'Unknown error' },
@@ -91,6 +96,8 @@ export async function POST(request: NextRequest) {
       domain,
     });
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     console.error('Error enabling UI:', error);
     return NextResponse.json(
       { error: 'Failed to enable UI', details: error instanceof Error ? error.message : 'Unknown error' },
@@ -127,6 +134,8 @@ export async function DELETE(request: NextRequest) {
       message: 'UI has been disabled',
     });
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     console.error('Error disabling UI:', error);
     return NextResponse.json(
       { error: 'Failed to disable UI', details: error instanceof Error ? error.message : 'Unknown error' },

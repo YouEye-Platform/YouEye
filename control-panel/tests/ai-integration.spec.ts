@@ -51,7 +51,7 @@ test('same-origin AI adapter authenticates users server-side and rejects route o
 
 test('Pointer is a managed core service with isolated listeners, database, secrets, update migration, and backup', () => {
   const lifecycle = read('src/lib/pointer/lifecycle.ts');
-  const manifests = read('src/lib/infrastructure/manifests.ts');
+  const runtime = read('src/lib/pointer/runtime.ts');
   const lxdDeployer = read('src/lib/infrastructure/lxd-deployer.ts');
   const definitions = read('src/lib/apps/definitions.ts');
   const backup = read('src/lib/backup/core-backup.ts');
@@ -60,26 +60,24 @@ test('Pointer is a managed core service with isolated listeners, database, secre
   const security = read('src/lib/infrastructure/security-posture.ts');
   const appNetwork = read('src/lib/incus/app-network.ts');
   const spineStaticIps = read('../spine/internal/incus/static_ips.go');
-  assert.match(manifests, /containerName: 'youeye-pointer'/);
-  assert.match(manifests, /runtime: 'bun'/);
+  // Its own OCI container from its release's image; the configuration is a file on the host, read-only inside.
+  assert.match(runtime, /export const POINTER_CONTAINER = 'youeye-pointer'/);
+  assert.match(runtime, /POINTER_IMAGE_ASSET = 'image\.tar'/);
+  assert.match(runtime, /POINTER_ETC = '\/var\/lib\/youeye\/pointer\/etc'/);
+  assert.match(runtime, /container: POINTER_ETC_MOUNT, readOnly: true/);
   assert.match(lifecycle, /const POINTER_DATABASE = 'pointer'/);
-  assert.match(lifecycle, /MANAGEMENT_PORT=4001/);
-  assert.match(lifecycle, /INFERENCE_PORT=4002/);
-  assert.match(lifecycle, /PLATFORM_SIGNING_ALGORITHMS=RS256/);
+  assert.match(runtime, /MANAGEMENT_PORT: '4001'/);
+  assert.match(runtime, /INFERENCE_PORT: '4002'/);
+  assert.match(runtime, /PLATFORM_SIGNING_ALGORITHMS: 'RS256'/);
+  assert.match(runtime, /POINTER_MIGRATE_ON_START: 'pointer'/);
+  assert.match(runtime, /MANAGED_SERVICE_PRINCIPAL_NAME: 'YouEye managed applications'/);
   assert.match(lifecycle, /identity\.externalUrl\}\/oauth\/jwks/);
   assert.doesNotMatch(lifecycle, /application\/o\/jwks/);
-  assert.match(lifecycle, /MANAGED_SERVICE_PRINCIPAL_NAME="YouEye managed applications"/);
-  assert.match(lifecycle, /umask 077/);
-  assert.match(lifecycle, /'\{ :'/);
-  assert.match(lifecycle, /\/etc\/youeye-pointer\.env/);
-  assert.match(lifecycle, /\/opt\/pointer\/bun/);
-  assert.match(lxdDeployer, /digest-verified release artifact/);
-  assert.match(lxdDeployer, /test -x .*appDir.*\/bun/);
-  assert.doesNotMatch(lxdDeployer, /bun\.sh\/install/);
-  assert.match(definitions, /appDir: '\/opt\/pointer'/);
-  assert.match(definitions, /migrationCommand:/);
-  assert.match(definitions, /\/opt\/pointer\/bun \/opt\/pointer\/migrate\.js/);
-  assert.match(definitions, /installStyledJsx: false/);
+  assert.match(lifecycle, /writePointerFile\(POINTER_ENV_FILE, [\s\S]*0o600\)/);
+  assert.match(lifecycle, /\$\{POINTER_APP_DIR\}\/bun/);
+  // Nothing of Pointer is made by the system-container deployer any more.
+  assert.doesNotMatch(lxdDeployer, /youeye-pointer|\/opt\/pointer/);
+  assert.match(definitions, /containers: \[\{ name: 'youeye-pointer', canControl: true \}\]/);
   assert.match(postgres, /'pointer'/);
   assert.match(backup, /'youeye-pointer'/);
   assert.match(backup, /`\$\{YOUEYE_DATA_DIR\}\/pointer\/`/);

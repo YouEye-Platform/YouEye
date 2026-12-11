@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 )
 
 // CopyResourceInventory contains identities and digests, never container config,
@@ -33,7 +35,7 @@ func (p NativeCoreCheckpoint) InspectCopyResources(ctx context.Context, supporte
 	if err != nil {
 		return result, err
 	}
-	expected := map[string]bool{"youeye-control": true, "youeye-ui": true, "youeye-postgres": true, "youeye-caddy": true, "youeye-pihole": true, "youeye-pointer": true}
+	expected := map[string]bool{"youeye-control": true, "youeye-id": true, "youeye-ui": true, "youeye-postgres": true, "youeye-caddy": true, "youeye-pihole": true, "youeye-pointer": true}
 	for _, name := range supportedContainers {
 		if !coreContainerName.MatchString(name) || expected[name] {
 			return result, fmt.Errorf("ambiguous native copy container inventory")
@@ -155,7 +157,7 @@ func validateCopyContainerDevices(raw []byte, dataRoot string) error {
 					return fmt.Errorf("copy workload %s has an external network device", c.Name)
 				}
 			case "proxy":
-				if (c.Name == "youeye-control" || c.Name == "youeye-ui") && d["connect"] == "unix:/var/run/youeye/youeye.sock" && d["listen"] == d["connect"] && (d["bind"] == "container" || d["bind"] == "instance") {
+				if copyCorePartDevice(c.Name, d) {
 					continue
 				}
 				protocol, endpoint, ok := strings.Cut(d["connect"], ":")
@@ -167,7 +169,7 @@ func validateCopyContainerDevices(raw []byte, dataRoot string) error {
 				// The listener owns no external data/credentials. It stays quarantined at
 				// the VM boundary until the destination's platform authority is prepared.
 			case "disk":
-				if c.Name == "youeye-control" && d["source"] == "/proc/meminfo" && d["readonly"] == "true" {
+				if copyCorePartDevice(c.Name, d) {
 					continue
 				}
 				if d["path"] == "/" {
@@ -224,4 +226,32 @@ func validateCopyNetworks(instances, networks []byte) error {
 		}
 	}
 	return nil
+}
+
+// copyCorePartDevice is a device a core part's spec gives it (corepart) that a copied disk carries with it: Spine's
+// sockets in the part's small tmpfs, that tmpfs, the host's memory and route files the Control Panel reads, and the
+// parts' read-only folders on State.
+func copyCorePartDevice(name string, d map[string]string) bool {
+	if !isCorePart(name) {
+		return false
+	}
+	switch d["type"] {
+	case "proxy":
+		return d["bind"] == "container" && strings.HasPrefix(d["connect"], "unix:/") && strings.HasPrefix(d["listen"], "unix:"+corepart.RunDir+"/")
+	case "disk":
+		source := d["source"]
+		if source == "tmpfs:" {
+			return d["path"] == corepart.RunDir
+		}
+		if source == "/proc/meminfo" || source == "/proc/net/route" {
+			return name == corepart.Control
+		}
+		if source == corepart.HostFlock {
+			// The host's own tool, read-only: the copy's host has its own.
+			return name == corepart.Control && d["path"] == corepart.HostFlock && d["readonly"] == "true"
+		}
+		return d["readonly"] == "true" && filepath.IsAbs(source) && filepath.Clean(source) == source &&
+			(strings.HasPrefix(source, corepart.StateRoot+"/") || source == corepart.ReleaseCache)
+	}
+	return false
 }

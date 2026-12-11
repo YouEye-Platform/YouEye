@@ -243,10 +243,8 @@ export async function discardSharedFolderCopies(prepared: PreparedSharedFolder[]
 
 /** The box's current identity of the share (`admission_shares`), never the backup's; null when there is none yet. */
 async function currentShareIdentity(group: string): Promise<{ id: string; ownerId: string } | null> {
-  const { identityRows, identitySql } = await import('@/lib/identity/store');
-  const [share] = await identityRows<{ id: string; owner_id: string }>(`SELECT id::text, owner_id::text FROM admission_shares
-    WHERE share_key = ${identitySql(group)} AND deleted_at IS NULL`);
-  return share ? { id: share.id, ownerId: share.owner_id } : null;
+  const { currentShare } = await import('@/lib/admission/lookups');
+  return currentShare(group);
 }
 
 /**

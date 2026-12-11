@@ -8,44 +8,65 @@ product of the channel, managed by the Control Panel (CP). The CP side lives in 
 
 | | |
 |---|---|
-| Container | Incus system container `youeye-pointer` from the local image `youeye-debian-12`, the Debian 12 base image pinned in the System image (`pointerContainerSpec` in `src/lib/infrastructure/manifests.ts`; [architecture.md](architecture.md)) |
-| Program | `/opt/pointer/bun /opt/pointer/server.js` as `youeye-pointer.service`, env file `/etc/youeye-pointer.env` |
+| Container | Incus OCI container `youeye-pointer`, made from the image Pointer's product release carries (`image.tar` and `image.json`); it has no shell, no init and no package manager (`pointerManifest` in `src/lib/pointer/runtime.ts`) |
+| Program | the image's start: `/opt/pointer/bun --env-file=/etc/youeye-pointer/pointer.env /opt/pointer/start.js` (Pointer's `apps/server/scripts/managed-start.ts`): it makes the engine state folder, copies the release's UI into the kept archives, runs the migration when `POINTER_MIGRATE_ON_START` names the database (a failed migration ends the start, so the container stops), then runs `server.js` in the same process |
+| Configuration | host `/var/lib/youeye/pointer/etc` (mode 0700), read-only at `/etc/youeye-pointer`: `pointer.env` (0600) and `ca-bundle.crt` (the system roots and Caddy's root; `NODE_EXTRA_CA_CERTS` in the instance's environment names it, since Bun reads that variable only from there) |
 | Listeners | `4001` management (CP only), `4002` inference |
 | Database | `pointer` in the shared YouEye PostgreSQL |
-| State | host `/var/lib/youeye/pointer/runtime` (mode 0700) mounted at `/var/lib/pointer`; engine homes in `/var/lib/pointer/engine` |
+| State | host `/var/lib/youeye/pointer/runtime` (mode 0700) mounted at `/var/lib/pointer`; engine homes in `/var/lib/pointer/engine`, kept UI archives in `/var/lib/pointer/ui`. Nothing else is kept in the container: a new container from a new image is the whole update |
+| Installed release | the instance's configuration key `user.youeye.installed-release` (one line of JSON with the container's `volatile.uuid`; `src/lib/releases/product-projection.ts`); YouEye before 0.8.0 wrote `/etc/youeye/installed-release.json` inside the container |
 
-**Install.** Pointer is **built at first boot** and **configured in setup**. Infra step 5 without a domain
-(`buildPointerForSetup` in `src/lib/infrastructure/deployer.ts`) stages the verified release, deploys the container
-from `youeye-debian-12` with its service disabled (`deferPointerServiceUntilSetup`) and records release state `built`
-(`pointer/release-metadata.ts`). The Preparing page shows it as "Building the AI service". A failed build never
-fails first deployment: step 5 reports `skipped` and setup builds it later. Setup's `ai` step
-(`configurePointerForPlatform`, from `/api/setup/run`): `built` → configure → healthy → publish; a container with no
-record → recreate; already configured → reconfigure. It resolves
-product `pointer` from the box's channel index (`deployPointerContainerFromConfiguredSource`). The release has two assets:
-`standalone.tar` and `pointer-build-contract.json`, whose SHA-256 must equal the build's `contract_sha256`. The
-archive is checked like a native app's (`stageVerifiedProductArtifact` in `src/lib/market/native-artifact.ts`),
-deployed, configured and started; only a healthy service gets an installed receipt. An older build than the
-installed one is refused (no downgrade).
+**The image.** The release's signed asset list names `image.tar` (a standard OCI image archive) and `image.json`
+(`youeye.app-image.v1`: the file, its SHA-256 and size, and the image's manifest digest). The CP checks the file
+against the asset list and `image.json` against the file, then has Spine load it (`stagePointerImage`, the image
+loader in [spine.md](spine.md#images-from-files)) under the reference `youeye-pointer@sha256:…`; no registry is read.
+A Pointer release without the image files is refused ("this YouEye needs a newer YouEye AI release"). The image is
+built by YouEye's release tooling from Pointer's `standalone.tar`, with `/opt/pointer` as its folder.
 
-**Updates** (`updateLXDApp` in `src/lib/apps/lxd-updater.ts`). A stopped Pointer container is started first. The same
-build under a promoted name only adopts the new release label (`updateIdenticalPointerRelease` in
-`pointer/release-metadata.ts`), when Pointer runs and answers `/readyz`; otherwise, and for another build, the
-update replaces `/opt/pointer` in the container, configures it, starts the service and checks its health, and
-restores the `pre-update` snapshot on failure.
+**Install.** Pointer is **made at first boot** and **configured in setup**. Infra step 5 without a domain
+(`buildPointerForSetup` in `src/lib/infrastructure/deployer.ts`) resolves product `pointer` from the box's channel
+index (`deployPointerContainerFromConfiguredSource`), loads its image and creates the container stopped, without
+autostart (`deferPointerServiceUntilSetup`), and records release state `built` (`pointer/release-metadata.ts`). The
+Preparing page shows it as "Building the AI service". A failure never fails first deployment: step 5 reports
+`skipped` and setup makes it later. Setup's `ai` step (`configurePointerForPlatform`, from `/api/setup/run`): `built`
+→ configure → ready → publish; a container with no record → recreate; already configured → reconfigure. Only a
+service that answers `/readyz` gets an installed receipt. An older build than the installed one is refused (no
+downgrade).
+
+**Updates** (`updateLXDApp` in `src/lib/apps/lxd-updater.ts`, `replacePointerRuntime` in `runtime.ts`). The same
+build under a promoted name only adopts the new release label (`updateIdenticalPointerRelease`), when Pointer answers
+`/readyz`. Another build: the new image is loaded and checked first, while the old container still runs; then the
+old container is stopped, its network and autostart are taken off (its `eth0` kept in `user.youeye.held-eth0` and
+masked with a `none` device, so Incus releases its DHCP lease and the new container gets the static address at once;
+its autostart in `user.youeye.held-autostart`) and it is renamed `youeye-pointer-previous`; the new container is created from the new
+image, configured and started (the migration runs in its start), and must answer `/readyz` and carry the projection.
+Then the previous container is deleted. A failure at any point deletes the new container and gives the previous one
+back its name, its `eth0` and autostart, and starts it. An update cut half-way (a restart, a power cut) is settled when
+the CP starts (before it reads the app-update journals, and again every 15 minutes; a pass that fails, say while a
+System update or an app update holds the lifecycle, is tried again after 30 s, doubling up to 30 minutes:
+`startPointerSettle`) and before the next update, under the app's lifecycle lock (`settlePointerReplacement`): the new
+container is kept when its projection was recorded, otherwise the previous comes back. A `youeye-pointer` that still
+carries the held keys with no previous (cut before the rename, or while the previous was being put back) gets its
+`eth0` (or, held by an earlier Control Panel, its address from `user.youeye.held-ipv4`) and autostart back and starts when it ran before. A System update's checkpoint leaves a stopped
+`youeye-pointer-previous` where it is (it holds no state) and refuses a running one, by name. The database stays at schema
+1 (below), so the previous release runs on it.
 
 **Configure** (`configurePointerService` in `lifecycle.ts`), at install, after a Pointer update, after a full
-restore and when the box's domain changes (`src/lib/reconfigure/`):
-1. Install the box's Caddy root CA and point the public YouEye ID host name at Caddy with one managed line in
-   `/etc/hosts` (marked `# youeye-managed-pointer-identity`). Unrelated lines are kept; an unmanaged line for the
-   same name is refused. JWKS is still fetched over HTTPS with normal certificate and issuer checks.
-2. When the issuer changed, run `transition-managed-identity.js` in the container (see Identity below).
-3. Write `/etc/youeye-pointer.env` (database URL, secrets, ports, `PLATFORM_ISSUER`, `PLATFORM_JWKS_URL`,
-   `PLATFORM_AUDIENCE`, build identity, `POINTER_ENGINE_STATE_DIR=/var/lib/pointer/engine`).
-4. Run `/opt/pointer/migrate.js --expect-database pointer`, then enable and restart the service.
+restore and when the box's domain changes (`src/lib/reconfigure/`); everything it writes is on the host:
+1. Make the `pointer` database when it is missing, check the state folder's mount, and write `ca-bundle.crt`.
+2. Point the public YouEye ID host name at Caddy for the containers: a `host-record` in the system bridge's
+   `raw.dnsmasq` (`systemDnsmasq` in `src/lib/incus/static-ips.ts`; Spine keeps it when it writes the system
+   records), since Incus rewrites a container's `/etc/hosts` at every start. JWKS is still fetched over HTTPS with
+   normal certificate and issuer checks.
+3. When the issuer changed, run `transition-managed-identity.js` in the container (see Identity below).
+4. Write `pointer.env` (database URL, secrets, ports, `PLATFORM_ISSUER`, `PLATFORM_JWKS_URL`, `PLATFORM_AUDIENCE`, the
+   build identity read from the image's `release-manifest.json`, `POINTER_ENGINE_STATE_DIR=/var/lib/pointer/engine`,
+   `POINTER_MIGRATE_ON_START=pointer`). Values are double-quoted with `$` escaped, as Bun reads them; a value with a
+   quote, a backslash or a line break is refused.
+5. Turn autostart on and start the container again, so the file just written takes effect.
 
-**Storage.** `ensurePointerStorage` (`storage.ts`) attaches the state directory as disk device `pointer-state`. It
-refuses to mount over a non-empty `/var/lib/pointer/engine` that is not already that device, so engine files are
-never hidden.
+Readiness is an HTTP `GET /readyz` on port 4001 from the CP (`waitForPointer`); `youeye doctor` asks the same from
+the host.
 
 ## Database schema
 
@@ -179,7 +200,8 @@ In the Pointer repository (Node 22.24.0, pnpm 10.34.9, Bun 1.4.5): the entrypoin
 `.youeye/build/manifests/pointer.json` (`youeye.build.v1`, build kit `youeye-pointer-build-kit`, kind
 `bun-standalone`, network denied). The engine package pins OpenCodex 2.100.17 (`packages/engine/package.json`); its state in `/var/lib/pointer/engine`
 stays readable by the 2.79.0 engine of earlier releases. The
-output `standalone.tar` carries the Bun runtime, `server.js`, the migrations, provider manifests and the UI.
+output `standalone.tar` carries the Bun runtime, `server.js`, `start.js`, the migrations, provider manifests and the
+UI; the release adds `image.tar` and `image.json`, made from it by the release tooling.
 Builds and promotion follow [releases.md](releases.md): versions `X.Y.Z-dev.N`, promoted without a rebuild.
 Pointer uses YouEye's numbering (since 0.7.0: a normal release raises Y, a patch raises Z). YouEye shows Pointer's
 version as it shows its own, "0.7" or "0.7 Beta 2" (Settings → System, Settings → AI, update messages,

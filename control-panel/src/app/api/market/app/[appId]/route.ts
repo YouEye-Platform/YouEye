@@ -62,6 +62,10 @@ async function installedSource(appId: string): Promise<MarketAppInstalledSource 
   } else if (sourceId?.startsWith('direct:')) {
     sourceName = 'Added';
     sourceAddress = sourceAddress || (await getDirectMarketApp(sourceId).catch(() => null))?.manifestUrl || null;
+  } else if (sourceId?.startsWith('file:')) {
+    sourceName = 'From a file';
+    const { getFileMarketApp } = await import('@/lib/market/file-apps');
+    sourceAddress = (await getFileMarketApp(sourceId, appId).catch(() => null))?.fileName ?? null;
   }
   return {
     sourceId,
@@ -129,21 +133,28 @@ export async function GET(
 
   try {
     // The app in every enabled market and among the apps added by URL.
-    const [allApps, directApps] = await Promise.all([
+    const [allApps, directApps, fileApps] = await Promise.all([
       fetchAvailableApps(),
       listDirectMarketAppViews().catch(() => [] as MarketApp[]),
+      import('@/lib/market/file-apps').then(({ listFileMarketAppViews }) => listFileMarketAppViews()).catch(() => [] as MarketApp[]),
     ]);
     // After the listing: the official Market's address is the one its copy was just read from.
     const installed = await installedSource(appId);
-    const candidates = [...allApps, ...directApps].filter((candidate) => candidate.id === appId);
+    const candidates = [...allApps, ...directApps, ...fileApps].filter((candidate) => candidate.id === appId);
 
     let app: MarketApp | undefined;
     if (sourceId?.startsWith('direct:')) {
       const direct = await getDirectMarketApp(sourceId, appId);
       if (!direct) return NextResponse.json({ error: `App "${appId}" not found` }, { status: 404 });
       app = directMarketAppToMarketApp(direct);
+    } else if (sourceId?.startsWith('file:')) {
+      const files = await import('@/lib/market/file-apps');
+      const fromFile = await files.getFileMarketApp(sourceId, appId);
+      if (!fromFile) return NextResponse.json({ error: `App "${appId}" not found` }, { status: 404 });
+      app = files.fileMarketAppToMarketApp(fromFile);
     } else {
-      app = candidates.find((candidate) => !candidate.sourceId?.startsWith('direct:') && (!sourceId || candidate.sourceId === sourceId))
+      app = candidates.find((candidate) => !candidate.sourceId?.startsWith('direct:') && !candidate.sourceId?.startsWith('file:')
+        && (!sourceId || candidate.sourceId === sourceId))
         // Only added by URL: that app.
         ?? (sourceId ? undefined : candidates[0]);
     }

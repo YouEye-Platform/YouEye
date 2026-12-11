@@ -13,6 +13,8 @@ import { getUser, updateUser } from '@/lib/identity/provider';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { reconcileAdmissionProjections, admissionReconciliationState } from '@/lib/admission/projection';
 import { personRefusal } from '@/lib/identity/refusals';
+import { identityUnavailableResponse } from '@/lib/identity/unavailable';
+import { sessionUnvouchedResponse } from '@/lib/auth/rbac';
 
 interface RouteParams {
   params: Promise<{ id: string }>;
@@ -20,6 +22,8 @@ interface RouteParams {
 
 export async function GET(request: NextRequest, { params }: RouteParams) {
   const session = await getSession();
+  const unvouched = session ? null : await sessionUnvouchedResponse();
+  if (unvouched) return unvouched;
   if (!session?.isAdmin) {
 	return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
   }
@@ -29,6 +33,8 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
     const user = await getUser(id);
     return NextResponse.json(user);
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     const message = error instanceof Error ? error.message : 'Unknown error';
     return NextResponse.json({ error: message }, { status: 500 });
   }
@@ -36,6 +42,8 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
 export async function PATCH(request: NextRequest, { params }: RouteParams) {
   const session = await getSession();
+  const unvouched = session ? null : await sessionUnvouchedResponse();
+  if (unvouched) return unvouched;
   if (!session?.isAdmin) {
 	return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
   }
@@ -57,6 +65,8 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
     const admissionReconciliation = await admissionReconciliationState();
     return NextResponse.json({ ...user, admissionReconciliation }, { status: admissionReconciliation === 'pending' ? 202 : 200 });
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     const refused = personRefusal(error);
     if (refused) return NextResponse.json(refused.body, { status: refused.status });
     const message = error instanceof Error ? error.message : 'Unknown error';

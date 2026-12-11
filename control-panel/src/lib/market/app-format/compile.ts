@@ -4,6 +4,7 @@
  */
 
 import { getContainerName } from '../engine-helpers';
+import { SYSTEM_BASE_IMAGE_ALIAS } from '../../infrastructure/base-image';
 import type {
   AppManifest, ConfigFileSpec, ContainerSpec, FrozenAppSource, HealthCheckSpec, InputSpec, JobSpec, PortSpec, SecretSpec, SetupFile,
   SurfaceSpec, UsbDeviceSpec, GpuSpec, VolumeSpec,
@@ -16,8 +17,12 @@ import { quoteArgv } from './command';
 
 export { quoteArgv };
 
-/** The LXD base image of native app runtimes. */
-export const NATIVE_BASE_IMAGE = 'debian/12';
+/**
+ * A native app runs on the box's own Debian base (the schema gives it no image): the local alias of the image the
+ * System image pins. An app installed on an older base (records say `debian/12`, the image server's name for it)
+ * moves onto this one at its next update.
+ */
+export const NATIVE_BASE_IMAGE = SYSTEM_BASE_IMAGE_ALIAS;
 const DEFAULT_SECRET_LENGTH = 32;
 const DEFAULT_HEALTH_TIMEOUT_SECONDS = 120;
 
@@ -208,14 +213,16 @@ function inputs(declared: NonNullable<AppDocument['inputs']>): InputSpec[] {
 
 export function compileApp(parsed: ParsedApp): AppManifest {
   const { app } = parsed;
-  const native = Boolean(app.source);
+  // A native app uses the platform (app token, surfaces, profile, sign-out): one in a system container (`source:`),
+  // or an OCI image that says so (`platform: native`). Only `source:` decides the kind of container.
+  const native = Boolean(app.source) || app.platform === 'native';
   const network = app.internet ? 'internet' as const : 'isolated' as const;
   const sidecars = app.sidecars ?? [];
   const containerCount = 1 + sidecars.length;
 
   const main: ContainerSpec = {
     name: 'main',
-    type: native ? 'lxd' : 'oci',
+    type: app.source ? 'lxd' : 'oci',
     primary: true,
     image: app.image ?? NATIVE_BASE_IMAGE,
     port: app.port,
@@ -230,6 +237,7 @@ export function compileApp(parsed: ParsedApp): AppManifest {
         artifactSHA256: app.source.package.sha256,
       } : {}),
     } : undefined,
+    ...(app.image_file ? { imageFile: { url: app.image_file.url, sha256: app.image_file.sha256, size: app.image_file.size } } : {}),
     network,
     ...(app.usb ? { usb: usb(app.usb) } : {}),
     ...(app.ports ? { ports: ports(app.ports) } : {}),

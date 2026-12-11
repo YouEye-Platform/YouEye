@@ -125,7 +125,7 @@ func stopAPIServer() error {
 	return nil
 }
 
-// convergeSystemBaseImage points the youeye-debian-12 alias at the base image this System image pins, once a
+// convergeSystemBaseImage points the youeye-debian alias at the base image this System image pins, once a
 // set-up box's Spine starts: that is how a box updated from an older release gets it (first setup imports it
 // itself). It never blocks the API; Incus may still be starting, so it tries a few times, and again at the next
 // start.

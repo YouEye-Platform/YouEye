@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 )
 
 type CoreCheckpointContainer struct {
@@ -72,6 +73,9 @@ type NativeCoreCheckpoint struct {
 	DataRoot             string
 	StatePath            string
 	Capture              func(context.Context, string, ...string) ([]byte, error)
+	// Parts gives the core parts their old containers back in a recovery (core_parts.go). Without an API (tests
+	// of other parts) nothing is restored.
+	Parts corepart.Parts
 }
 
 type coreBoundedOutput struct {
@@ -167,7 +171,7 @@ func (p NativeCoreCheckpoint) installedOwners() (map[string]bool, string, error)
 // app with `exec:` sidecars: Spine runs its commands as Incus exec operations (spine/internal/appexec), and the
 // checkpoint, health and release steps wait for every Incus operation to settle (requireProviderSettled).
 func (p NativeCoreCheckpoint) installedOwnersKeepable() (map[string]bool, map[string]bool, string, error) {
-	owned := map[string]bool{"youeye-control": true, "youeye-ui": true, "youeye-postgres": true, "youeye-caddy": true, "youeye-pihole": true, "youeye-pointer": false}
+	owned := map[string]bool{corepart.Control: true, corepart.Identity: true, corepart.UI: true, "youeye-postgres": true, "youeye-caddy": true, "youeye-pihole": true, "youeye-pointer": false}
 	keepable := map[string]bool{}
 	entries, err := os.ReadDir(p.DataRoot)
 	if err != nil {
@@ -332,6 +336,9 @@ type coreUpdateLabels struct {
 	Finished map[string]bool
 }
 
+// pointerPrevious is YouEye AI's old container while the Control Panel replaces it (lib/pointer/runtime.ts).
+const pointerPrevious = "youeye-pointer" + corepart.PreviousSuffix
+
 func coreCheckpointContainers(raw []byte, owned map[string]bool, updates coreUpdateLabels, snapshot string) ([]CoreCheckpointContainer, error) {
 	updateCopies := updates.Copies
 	var observed []struct {
@@ -346,7 +353,16 @@ func coreCheckpointContainers(raw []byte, owned map[string]bool, updates coreUpd
 	seen := map[string]bool{}
 	var out []CoreCheckpointContainer
 	for _, c := range observed {
-		if _, ok := owned[c.Name]; !ok || seen[c.Name] || c.Config["volatile.uuid"] == "" {
+		if c.Name == pointerPrevious {
+			// YouEye AI's old container, left by an update of it the Control Panel has not settled yet (its
+			// replacement keeps it, stopped, until the new one is proven). It holds no state of its own (Pointer's is
+			// on the host, captured with Data) and is not a writer: the checkpoint leaves it where it is.
+			if c.Status != "Stopped" {
+				return nil, fmt.Errorf("%s is running: an unfinished YouEye AI update holds it; restart the Control Panel to settle it", pointerPrevious)
+			}
+			continue
+		}
+		if _, ok := owned[c.Name]; !ok || seen[c.Name] || corepart.IdentityOf(c.Config) == "" {
 			return nil, fmt.Errorf("foreign or ambiguous container prevents writer closure")
 		}
 		if c.Status != "Running" && c.Status != "Stopped" {
@@ -362,26 +378,20 @@ func coreCheckpointContainers(raw []byte, owned map[string]bool, updates coreUpd
 			return nil, fmt.Errorf("container belongs to retained maintenance")
 		}
 		seen[c.Name] = true
-		entry := CoreCheckpointContainer{Name: c.Name, UUID: c.Config["volatile.uuid"], Running: c.Status == "Running"}
+		entry := CoreCheckpointContainer{Name: c.Name, UUID: corepart.IdentityOf(c.Config), Running: c.Status == "Running"}
 		if value, ok := c.Config["boot.autostart"]; ok {
 			entry.Autostart = &value
 		}
-		if c.Name == "youeye-control" || c.Name == "youeye-ui" {
-			if !entry.Running {
-				return nil, fmt.Errorf("core service containers must be operational before an ordinary update")
-			}
-			pool, err := coreRootPool(c.ExpandedDevices)
-			if err != nil {
-				return nil, err
-			}
-			entry.RootPool, entry.Snapshot = pool, snapshot
+		if (c.Name == corepart.Control || c.Name == corepart.UI || c.Name == corepart.Identity) && !entry.Running {
+			// Replaced, never snapshotted: a part's old container stays as it was until the update commits.
+			return nil, fmt.Errorf("core service containers must be operational before an ordinary update")
 		}
 		if (c.Name == "youeye-postgres" || c.Name == "youeye-caddy" || c.Name == "youeye-pihole") && !entry.Running {
 			return nil, fmt.Errorf("required database and networking services must already be running")
 		}
 		out = append(out, entry)
 	}
-	for _, name := range []string{"youeye-control", "youeye-ui", "youeye-postgres", "youeye-caddy", "youeye-pihole"} {
+	for _, name := range []string{corepart.Control, corepart.Identity, corepart.UI, "youeye-postgres", "youeye-caddy", "youeye-pihole"} {
 		if !seen[name] {
 			return nil, fmt.Errorf("required platform container is missing")
 		}
@@ -463,7 +473,7 @@ func coreCheckpointKeepable(name string, keepableApps map[string]bool) bool {
 	switch name {
 	case "youeye-caddy", "youeye-pihole":
 		return true
-	case "youeye-control", "youeye-ui", "youeye-postgres", "youeye-pointer":
+	case corepart.Control, corepart.Identity, corepart.UI, "youeye-postgres", "youeye-pointer":
 		return false
 	}
 	return keepableApps[name] && !strings.HasPrefix(name, "ye-retained-") && !strings.HasPrefix(name, "ye-rollback-")

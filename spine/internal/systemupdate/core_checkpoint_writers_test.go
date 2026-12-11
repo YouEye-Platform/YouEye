@@ -44,7 +44,7 @@ func (f *coreWriterFixture) checkpoint(t *testing.T) NativeCoreCheckpoint {
 			t.Fatalf("not the scoped writer observation: %s %v", program, args)
 		}
 		query := args[len(args)-1]
-		if !strings.Contains(query, "FROM pg_stat_activity WHERE datname IN ('youeye','youeye_ui','pointer') AND pid <> pg_backend_pid()") {
+		if !strings.Contains(query, "FROM pg_stat_activity WHERE datname IN ('youeye','youeye_ui','pointer','youeye_id') AND pid <> pg_backend_pid()") {
 			t.Fatalf("writer question leaves the platform databases: %s", query)
 		}
 		if strings.Contains(query, "client_addr") || strings.Contains(query, "client_hostname") || strings.Contains(query, " query") {

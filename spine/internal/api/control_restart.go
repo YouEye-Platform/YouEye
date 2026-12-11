@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 	"github.com/youeye-platform/YouEye/spine/internal/logging"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 )
@@ -154,24 +155,23 @@ const (
 const controlBackupOperationLock = "/var/lib/youeye/backups/.operation.flock"
 
 func newControlRestarter(containerName string) *controlRestarter {
-	incusSystemctl := func(ctx context.Context, args ...string) error {
-		command := exec.CommandContext(ctx, "incus", append([]string{"exec", containerName, "--", "systemctl"}, args...)...)
-		if output, err := command.CombinedOutput(); err != nil {
-			return fmt.Errorf("systemctl %v: %w: %s", args, err, strings.TrimSpace(string(output)))
-		}
-		return nil
-	}
+	// youeye-control is an OCI container: its one process is the Control Panel, so restarting the container
+	// restarts it.
+	parts := corepart.Native()
 	return &controlRestarter{
 		tryIdle: func() (func(), bool, error) {
 			return holdPlatformIdle(systemupdate.CoreLifecycleBarrier{Root: systemupdate.CoreAppLifecycleRoot}, controlBackupOperationLock)
 		},
-		restart: func(ctx context.Context) error { return incusSystemctl(ctx, "restart", "youeye-control") },
+		restart: func(ctx context.Context) error { return parts.Restart(ctx, containerName) },
 		kill: func() error {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			return incusSystemctl(ctx, "kill", "--signal=SIGKILL", "youeye-control")
+			if output, err := exec.CommandContext(ctx, "incus", "stop", "--force", containerName).CombinedOutput(); err != nil {
+				return fmt.Errorf("stop %s: %w: %s", containerName, err, strings.TrimSpace(string(output)))
+			}
+			return nil
 		},
-		start:     func(ctx context.Context) error { return incusSystemctl(ctx, "start", "youeye-control") },
+		start:     func(ctx context.Context) error { return parts.Start(ctx, containerName) },
 		poll:      time.Second,
 		stopGrace: 45 * time.Second,
 		maxWait:   controlRestartMaxWait,

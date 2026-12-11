@@ -139,7 +139,8 @@ function formatBytes(value: number | null): string {
   const [aiGroupId, setAIGroupId] = useState('');
   const [aiGroupsLoading, setAIGroupsLoading] = useState(supportsAI);
   const [aiGroupsError, setAIGroupsError] = useState('');
-  const isDirectEntry = app.sourceId?.startsWith('direct:') === true;
+  // Added by address or from a file: the owner says they trust its publisher.
+  const isDirectEntry = app.sourceId?.startsWith('direct:') === true || app.sourceId?.startsWith('file:') === true;
   // An app added by URL needs one confirmation: the owner trusts its publisher and, when it has setup files, lets
   // them run. The dialog shows where it comes from, its images and its setup files.
   const [directConsent, setDirectConsent] = useState(!isDirectEntry);

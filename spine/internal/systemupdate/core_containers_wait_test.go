@@ -234,7 +234,7 @@ func TestCoreContainersWaitReservesNothing(t *testing.T) {
 	if err := r.Executor().AdmitAction(context.Background(), j, j.Steps[0]); err != nil {
 		t.Fatal(err)
 	}
-	if asked["youeye-control"] != 3 || asked["youeye-ui"] != 3 || len(asked) != 2 {
+	if asked["youeye-control"] != 3 || asked["youeye-id"] != 3 || asked["youeye-ui"] != 3 || len(asked) != 3 {
 		t.Fatal(asked)
 	}
 	if _, err := barrier.Read(); !errors.Is(err, os.ErrNotExist) {

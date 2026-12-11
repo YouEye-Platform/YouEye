@@ -353,6 +353,25 @@ func (i InstalledRelease) name() string {
 // channel can be installed from the box's release.
 var ErrNoInstallableRelease = errors.New("no release on this channel can be installed from this version")
 
+// ReinstallError is ErrNoInstallableRelease when the channel head's
+// minimum_release is above the box's line and no stepping stone leads there:
+// the head is installed from its installer, never as an update (0.8.0, the
+// line whose core parts are OCI containers, is one). Head is the refused
+// release, readable for what it is.
+type ReinstallError struct {
+	Channel   string
+	Head      CoreRelease
+	Minimum   string
+	Installed string
+}
+
+func (e *ReinstallError) Error() string {
+	return fmt.Sprintf("%v: channel %s offers %s, which needs YouEye %s or later, and no stepping stone fits %s: it is installed from its installer, not as an update",
+		ErrNoInstallableRelease, e.Channel, e.Head.Version, e.Minimum, e.Installed)
+}
+
+func (e *ReinstallError) Unwrap() error { return ErrNoInstallableRelease }
+
 // FetchCoreRelease resolves the head of the youeye entry of a channel for
 // repository (fresh installs; boxes use ChooseCoreRelease).
 func FetchCoreRelease(ctx context.Context, client *http.Client, repository, channel string) ([]byte, CoreRelease, string, error) {
@@ -382,12 +401,14 @@ func ChooseCoreRelease(ctx context.Context, client *http.Client, repository, cha
 	}
 	raw, release, digest, err := fetchCoreEntry(ctx, client, entry)
 	refused := ""
+	var reinstall *ReinstallError
 	switch {
 	case err == nil && (installed.Fresh || MinimumReleaseMet(installed.Key.Line, release.Compatibility.MinimumRelease)):
 		return CoreChoice{Raw: raw, Release: release, Digest: digest, Entry: entry, Head: entry}, nil
 	case err == nil:
 		minimum, _ := LineOfVersion(release.Compatibility.MinimumRelease)
 		refused = fmt.Sprintf("%s needs YouEye %s or later", entry.Version, minimum)
+		reinstall = &ReinstallError{Channel: channel, Head: release, Minimum: minimum, Installed: installed.name()}
 	case errors.Is(err, ErrNeedsNewerReader) && !installed.Fresh:
 		refused = fmt.Sprintf("%s: %v", entry.Version, err)
 	default:
@@ -422,6 +443,9 @@ func ChooseCoreRelease(ctx context.Context, client *http.Client, repository, cha
 			continue // the box already has this stone, or a newer release of its line
 		}
 		return CoreChoice{Raw: raw, Release: release, Digest: digest, Entry: locator, Stone: true, Head: entry, HeadRefused: refused}, nil
+	}
+	if reinstall != nil {
+		return CoreChoice{}, reinstall
 	}
 	return CoreChoice{}, fmt.Errorf("%w: channel %s offers %s, and no stepping stone fits %s", ErrNoInstallableRelease, channel, refused, installed.name())
 }

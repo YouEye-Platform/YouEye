@@ -110,10 +110,17 @@ export function planAppUpdateInventory(
   if (expectedNames.size !== metadata.containers.length || expectedNames.size === 0) {
     reject('unknown-container-identity', 'Installed container identities are incomplete or duplicated.');
   }
+  // The one type change an update makes: a native app's system container (`source:`) becomes the same app's OCI
+  // container (`platform: native` with `image:`) under the same name, with the same storage (checked below). The
+  // rollback puts the runtime copy of the system container back, as for any update. Never the other way round: the
+  // system container path updates a package inside the container the app already has.
+  const nativeToImage = oldManifest.integration === 'native' && targetManifest.integration === 'native';
+  const sameRuntime = (manifest: AppManifest, c: AppManifest['containers'][number], m: InstallMetadata['containers'][number]) =>
+    m.type === c.type || (nativeToImage && manifest === targetManifest && m.type === 'lxd' && c.type === 'oci');
   for (const manifest of [oldManifest, targetManifest]) {
     if (manifest.containers.length !== metadata.containers.length
       || manifest.containers.some(c => !metadata.containers.some(
-        m => m.name === c.name && m.type === c.type,
+        m => m.name === c.name && sameRuntime(manifest, c, m),
       ))) {
       reject('unsupported-runtime-topology-change',
         'This update changes the app container topology. A compatible recovery declaration is required.');
@@ -243,7 +250,7 @@ export function planAppUpdateInventory(
   }
   const databases: AppUpdateInventory['databases'] = [];
   if (beforeDb?.mode === 'shared') {
-    if (['postgres', 'template0', 'template1', 'youeye', 'youeye_ui', 'pointer'].includes(beforeDb.name)) {
+    if (['postgres', 'template0', 'template1', 'youeye', 'youeye_ui', 'youeye_id', 'pointer'].includes(beforeDb.name)) {
       reject('platform-database-excluded', 'An application update cannot restore a platform or maintenance database.');
     }
     const matches = observed.databases.filter(d => d.engine === beforeDb.engine && d.name === beforeDb.name);

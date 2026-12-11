@@ -47,6 +47,15 @@ export function buildTrustBundle(systemBundle: string, caddyRoot: string): strin
   return `${systemBundle.trim()}\n${root}`;
 }
 
+/** This process's system roots and Caddy's local root, as one bundle (`buildTrustBundle`). */
+export async function caddyTrustBundle(): Promise<string> {
+  const [{ stdout: certPem }, systemBundle] = await Promise.all([
+    execShell('youeye-caddy', 'cat /data/caddy/pki/authorities/local/root.crt', { timeout: 5_000 }),
+    readFile('/etc/ssl/certs/ca-certificates.crt', 'utf8'),
+  ]);
+  return buildTrustBundle(systemBundle, certPem || '');
+}
+
 /**
  * Build an app-owned complete trust bundle on the host before OCI creation.
  * The caller bind-mounts the returned directory read-only, so every configured
@@ -57,11 +66,7 @@ export async function stageCaddyTrustBundle(appId: string): Promise<{
   containerPath: string;
 }> {
   const hostDirectory = `${caddyTrustAppDirectory(appId)}/trust`;
-  const [{ stdout: certPem }, systemBundle] = await Promise.all([
-    execShell('youeye-caddy', 'cat /data/caddy/pki/authorities/local/root.crt', { timeout: 5_000 }),
-    readFile('/etc/ssl/certs/ca-certificates.crt', 'utf8'),
-  ]);
-  const bundle = buildTrustBundle(systemBundle, certPem || '');
+  const bundle = await caddyTrustBundle();
   const hostPath = `${hostDirectory}/ca-bundle.crt`;
   const temporary = `${hostPath}.tmp-${process.pid}-${Date.now()}`;
   await mkdir(hostDirectory, { recursive: true, mode: 0o755 });

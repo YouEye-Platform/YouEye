@@ -40,6 +40,7 @@ import { updateInstalledAppSource } from '@/lib/market/installed-apps';
 import { readInputValues } from '@/lib/market/app-format/inputs';
 import { installInputsRefusal } from '@/lib/market/app-inputs';
 import { installPortRefusal, keptPortsOf } from '@/lib/market/app-ports';
+import { identityUnavailableResponse } from '@/lib/identity/unavailable';
 
 export const dynamic = 'force-dynamic';
 
@@ -76,11 +77,16 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     const rid = logOperationFailure('Admitting an install', error);
     return lifecycleRefusalResponse(error)
-      ?? Response.json({ error: 'The install could not start; the cause is in the Control Panel journal.', request_id: rid }, { status: 500 });
+      ?? Response.json({ error: 'The install could not start; the cause is in the Control Panel log.', request_id: rid }, { status: 500 });
   }
   let streaming = false;
   try {
     return await hold.run(() => admittedInstall(request, auth.session, hold, () => { streaming = true; }));
+  } catch (error) {
+    // YouEye ID not answering (the owner and app records are its): 503, not a 500.
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
+    throw error;
   } finally {
     if (!streaming) hold.release();
   }
@@ -212,6 +218,18 @@ async function admittedInstall(
       config.sourceRepoUrl = direct.manifestUrl;
       config.manifestPath = direct.manifestUrl;
       config.manifestDigest = direct.manifestDigest;
+    } else if (config.sourceId.startsWith('file:')) {
+      // An app from a file: the same consent as an Added app; its image is the one loaded when the file was added.
+      const { getFileMarketApp } = await import('@/lib/market/file-apps');
+      const fromFile = await getFileMarketApp(config.sourceId, config.appId);
+      if (!fromFile) throw new Error('This app\'s file is no longer added; add the file again (Market → Install from a file)');
+      const refusal = directAppRefusal(fromFile.manifest.setups, config);
+      if (refusal) throw refusal;
+      manifest = fromFile.manifest;
+      config.catalogKey = `${fromFile.sourceId}:app:${fromFile.appId}`;
+      config.sourceName = 'From a file';
+      config.manifestPath = `file:${fromFile.fileName}`;
+      config.manifestDigest = fromFile.manifestDigest;
     } else {
       const resolved = await resolveCatalogApp(config.appId, config.sourceId);
       manifest = resolved.manifest;
@@ -233,7 +251,7 @@ async function admittedInstall(
       return Response.json({ error: error.message, code: error.code, ...(error.needsYouEye ? { needsYouEye: error.needsYouEye } : {}) }, { status: 409 });
     }
     // resolveCatalogApp's own messages name only the app, the source and the reason its market or manifest gave.
-    const directError = error instanceof Error && (config.sourceId?.startsWith('direct:')
+    const directError = error instanceof Error && (config.sourceId?.startsWith('direct:') || config.sourceId?.startsWith('file:')
       || /^App "[^"]*" could not be resolved from Market source/.test(error.message))
       ? error.message
       : 'Failed to fetch or verify the app manifest';
@@ -333,6 +351,8 @@ async function admittedInstall(
         ));
         if (config.sourceId?.startsWith('direct:') && config.sourceRepoUrl) {
           await updateInstalledAppSource(config.appId, 'url', config.sourceRepoUrl);
+        } else if (config.sourceId?.startsWith('file:')) {
+          await updateInstalledAppSource(config.appId, 'file');
         }
 
         // Install succeeded

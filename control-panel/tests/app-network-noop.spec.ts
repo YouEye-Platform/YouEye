@@ -79,6 +79,7 @@ function fixture(count = 1, options: { stopped?: boolean; exec?: boolean; reach?
     '../market/app-exec': appExec,
     '../market/install-tracker': { getAllActiveInstalls: () => [], isInterruptedInstallCleanupPending: () => false },
     // The background route check after a network gains its route line logs its failure with it.
+    '@/lib/identity/location': { CONTROL_CONTAINER: 'youeye-control', IDENTITY_CONTAINER: 'youeye-id', IDENTITY_PORT: 3001, identityContainer: async () => 'youeye-control' },
     '@/lib/market/install-tracker': { describeErrorChainForLog: String },
     '../market/app-prober': { shouldSuppressAppRecovery: () => !!options.stopped },
     '../market/metadata': { readInstallMetadata: async (appId: string) => (options.exec

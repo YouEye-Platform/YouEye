@@ -17,7 +17,7 @@ import { removeSetInputs } from './app-inputs';
 import type { SsoBackchannelBefore } from './update-sso';
 import { appServiceCredentials } from '../apps/service-credential-store';
 import { getAdmissionSnapshot } from '../admission/store';
-import { identityRows, identitySql } from '../identity/store';
+import { appWideResources } from '../admission/lookups';
 import { getInstalledApp, restoreInstalledAppUpdateState, type InstalledAppUpdateState } from './installed-apps';
 import { syncAppManifestObjectToUI } from './ui-manifest-sync';
 import { readFrozenUpdateManifest } from './frozen-manifest';
@@ -74,7 +74,18 @@ type RecoveryPlan = {
   /** The app's YouEye ID client and its back-channel logout URI before the update (null: no client); absent in
    *  plans written before the update could set it (update-sso.ts). */
   ssoBackchannel?: SsoBackchannelBefore | null;
+  /** The environment of each system container the update rebuilds from an image (a native app moving to
+   *  `platform: native` with `image:`), by container name: read at preflight, as its `/etc/<name>.env` goes with the
+   *  old root. Absent when no container changes type. */
+  systemEnvironments?: Record<string, Record<string, string>>;
 };
+/** A system container's environment, from its `/etc/<name>.env`. */
+async function readSystemEnvironment(name: string): Promise<Record<string, string>> {
+  const bytes = await incusDownloadFile(name, `/etc/${name}.env`);
+  if (bytes.length > 1024 * 1024) throw new Error('Installed environment is oversized');
+  return Object.fromEntries(bytes.toString().split('\n').filter(line => /^[A-Za-z_][A-Za-z0-9_]*=/.test(line))
+    .map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
+}
 function code(code: string, message: string): never { throw new AppUpdatePreflightError(code, message); }
 /** The empty tmpfs YouEye puts at an image `VOLUME` above a data mount (`@/lib/incus/oci-image-volumes`): no data. */
 function isImageVolumeTmpfs(name: string, device: Record<string, string>): boolean {
@@ -207,9 +218,7 @@ async function securityParts(metadata: InstallMetadata): Promise<SecurityParts> 
   const { appId, ownerId, mode, userIds, groupIds, publicAccess, state } = admission.policy;
   // The policy revision moves when anything that changes this app's admission changes (database triggers), so the
   // box-wide principal list is not needed. Per-user private resources are left out for the same reason.
-  const resources = await identityRows(`SELECT r.resource_id, r.declaration, r.owner_id, r.state
-    FROM admission_resources r JOIN admission_policies p USING (installation_id)
-    WHERE p.app_id = ${identitySql(metadata.appId)} AND r.private_user_id IS NULL ORDER BY r.resource_id`);
+  const resources = await appWideResources(metadata.appId);
   return {
     metadata: updateDigest(stable(fields)),
     files: updateDigest(stable(files)),
@@ -461,10 +470,7 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
         environments[spec.name] = Object.fromEntries(Object.entries(plan.instances.find(c => c.name === name)!.config)
           .filter(([key]) => key.startsWith('environment.')).map(([key, value]) => [key.slice(12), value]));
       } else {
-        const bytes = await incusDownloadFile(name, `/etc/${name}.env`);
-        if (bytes.length > 1024 * 1024) throw new Error('Installed environment is oversized');
-        environments[spec.name] = Object.fromEntries(bytes.toString().split('\n').filter(line => /^[A-Za-z_][A-Za-z0-9_]*=/.test(line))
-          .map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
+        environments[spec.name] = plan.systemEnvironments?.[name] ?? await readSystemEnvironment(name);
       }
     }
     return environments;
@@ -548,6 +554,39 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       || copy.config['user.youeye.update_source'] !== canonical || await containerState(reference) !== 'Stopped'
       || Object.values(copy.expanded_devices).some(d => d.type === 'nic' || d.type === 'proxy')) {
       throw new Error('Runtime checkpoint did not verify its atomic ownership');
+    }
+  }
+  /**
+   * Move a native runtime onto the box's own Debian base (the image the System image pins) before its new package
+   * goes in: Spine rebuilds its root from that image with the app's files carried over (`/opt`, its units and
+   * settings; not NodeSource's Node.js: the update then switches the unit to its package's runtime) and leaves its
+   * volumes alone. A runtime already on that base is left as it is.
+   * The runtime is stopped and checkpointed by now, and the rollback restores its copy, old root and all.
+   *
+   * A runtime Spine will not move (another storage driver, an image that is not Debian, short of space) keeps its
+   * base and the update goes on: nothing was changed then. So does a box whose Spine has no such call (404) or that
+   * is not a sealed appliance. Any other failure fails the update, which is undone.
+   */
+  async rebaseNativeRuntime(record: AppUpdateRecord, name: string): Promise<string> {
+    const plan = this.load(record);
+    if (!plan.instances.some(i => i.name === name) || ownDatabaseEngine(plan.metadata, plan.manifest) === name) {
+      throw new Error('Native rebase is outside the application writer set');
+    }
+    if (await containerState(name) !== 'Stopped') await stopContainer(name, { timeoutSec: this.stopTimeout(plan, name) });
+    const { spineClient, SpineAPIError } = await import('@/lib/spine/client');
+    try {
+      const result = await spineClient.rebaseContainer(name);
+      if (result.state === 'current') return `${name} runs on the current Debian base`;
+      console.log(`[app-update] ${record.appId} ${record.id}: ${name} moved onto the box's Debian base`
+        + `${result.release ? ` (${result.release})` : ''}`);
+      return `${name} moved onto the current Debian base${result.release ? ` (${result.release})` : ''}`;
+    } catch (error) {
+      if (error instanceof SpineAPIError && (error.statusCode === 404 || error.code === 'appliance_required'
+        || error.code === 'rebase_refused')) {
+        console.warn(`[app-update] ${record.appId} ${record.id}: ${name} keeps its base image: ${error.message}`);
+        return `${name} keeps its base image`;
+      }
+      throw new Error(`Moving ${name} onto the box's Debian base failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
     }
   }
   /** Run offline hooks without booting ordinary services/queues from the old app. */
@@ -1624,11 +1663,18 @@ export async function prepareIncusAppUpdate(metadata: InstallMetadata, target: A
   }));
   const installed = await getInstalledApp(metadata.appId);
   if (!installed) throw new Error('Installed app disappeared during preflight');
+  // A system container rebuilt from an image loses its /etc/<name>.env with its root: read it while it is there.
+  const systemEnvironments: Record<string, Record<string, string>> = {};
+  for (const spec of old.containers) {
+    if (spec.type !== 'lxd' || target.containers.find(c => c.name === spec.name)?.type !== 'oci') continue;
+    const name = metadata.containers.find(c => c.name === spec.name)!.containerName;
+    systemEnvironments[name] = await readSystemEnvironment(name);
+  }
   const plan: RecoveryPlan = { metadata, installed: stateOf(installed), manifest: old, inventory, instances,
     postgres, securityParts: await securityParts(metadata), databaseMove,
     ssoBackchannel: await import('./update-sso').then(({ ssoBackchannelBefore }) => ssoBackchannelBefore(metadata)),
     capacity: { pools: observations.pools.map(p => ({ name: p.name, requiredBytes: p.checkpointBytes + p.cleanupReserveBytes })), stateBytes },
-    volumeDescriptions };
+    volumeDescriptions, ...(Object.keys(systemEnvironments).length ? { systemEnvironments } : {}) };
   return { inventory, old, provider: new IncusAppUpdateProvider(plan), databaseMove, ssoBackchannel: plan.ssoBackchannel ?? null,
     sourceArtifacts: [
       ...(metadata.nativeArtifacts?.map(a => a.sha256) ?? []),

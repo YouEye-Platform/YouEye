@@ -1,11 +1,13 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -13,6 +15,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/youeye-platform/YouEye/spine/internal/boxca"
+	"github.com/youeye-platform/YouEye/spine/internal/container"
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 	"github.com/youeye-platform/YouEye/spine/internal/logging"
 	hoststorage "github.com/youeye-platform/YouEye/spine/internal/storage"
 	"github.com/youeye-platform/YouEye/spine/internal/util"
@@ -216,6 +220,9 @@ func runDeploy() error {
 	if err := deployInfrastructureViaCP(); err != nil {
 		return fmt.Errorf("Infrastructure deployment failed: %w", err)
 	}
+	if err := installIdentity(true); err != nil {
+		return fmt.Errorf("YouEye ID deployment failed: %w", err)
+	}
 
 	ip := util.GetPrimaryIP()
 	emitFirstDeployProgress("finalizing", "Finishing the platform deployment", 92)
@@ -249,6 +256,9 @@ func resumeExistingDeployment() error {
 	client := newDeploymentJobClient(deploymentBaseURL, strings.TrimSpace(string(secretBytes)))
 	if err := client.execute("reconcile", hostIP); err != nil {
 		return fmt.Errorf("infrastructure reconciliation failed: %w", err)
+	}
+	if err := installIdentity(false); err != nil {
+		return fmt.Errorf("YouEye ID reconciliation failed: %w", err)
 	}
 	emitFirstDeployProgress("finalizing", "Finishing the platform deployment", 92)
 	if err := finalizeDeployment(hostIP); err != nil {
@@ -287,217 +297,82 @@ type deploymentEvent struct {
 	Terminal   bool   `json:"terminal,omitempty"`
 }
 
-// provisionBridgeToken generates a shared bridge token and pushes it to both
-// the Control Panel and UI containers. This token is used for server-to-server
-// authentication between the UI and CP bridge API.
-//
-// The token is stored on the host at /var/lib/youeye/control/.bridge_token
-// and pushed to /etc/youeye/ui-bridge-token in both containers.
-// If a token already exists on the host, it is reused (idempotent).
+// provisionBridgeToken makes sure the dashboard bridge token (kept on Data, made once) is in the Control Panel's
+// and the dashboard's folders, which they mount read-only as /etc/youeye/ui-bridge-token. Deploying them wrote it;
+// a Control Panel whose copy changed here restarts to read it.
 func provisionBridgeToken() error {
 	fmt.Println("Provisioning UI bridge token...")
-
-	hostTokenPath := "/var/lib/youeye/control/.bridge_token"
-	containerTokenPath := "/etc/youeye/ui-bridge-token"
-
-	// Determine the token to use. Priority:
-	// 1. Existing host-side token (from previous deploy)
-	// 2. Token already inside the CP container (if CP auto-generated one)
-	// 3. Generate a new token
-	var token string
-	if data, err := os.ReadFile(hostTokenPath); err == nil && len(strings.TrimSpace(string(data))) == 64 {
-		token = strings.TrimSpace(string(data))
-		fmt.Println("  Using existing bridge token from host")
-	} else if out, err := exec.Command("incus", "exec", "youeye-control", "--",
-		"cat", containerTokenPath).Output(); err == nil && len(strings.TrimSpace(string(out))) == 64 {
-		token = strings.TrimSpace(string(out))
-		fmt.Println("  Using existing bridge token from Control Panel container")
-	} else {
-		token = util.GenerateBridgeToken()
-		fmt.Println("  Generated new bridge token")
-	}
-
-	// Always persist the token on the host
-	if err := os.MkdirAll("/var/lib/youeye/control", 0700); err != nil {
-		return fmt.Errorf("create bridge token directory: %w", err)
-	}
-	if err := os.WriteFile(hostTokenPath, []byte(token), 0600); err != nil {
-		return fmt.Errorf("persist bridge token on host: %w", err)
-	}
-	if err := os.Chmod(hostTokenPath, 0600); err != nil {
-		return fmt.Errorf("restrict bridge token permissions: %w", err)
-	}
-
-	// Write token to a temp file for pushing to containers
-	tmp, err := os.CreateTemp("/tmp", ".ye-bridge-token-*")
+	token, err := container.BridgeToken()
 	if err != nil {
-		return fmt.Errorf("create temporary bridge token: %w", err)
+		return fmt.Errorf("bridge token: %w", err)
 	}
-	tmpFile := tmp.Name()
-	if err := tmp.Chmod(0600); err != nil {
-		tmp.Close()
-		os.Remove(tmpFile)
-		return fmt.Errorf("restrict temporary bridge token: %w", err)
+	restart := false
+	for _, path := range []string{coreFolderFile(corepart.Control, "ui-bridge-token"), coreFolderFile(corepart.UI, "ui-bridge-token")} {
+		changed, err := corepart.WriteFile(path, []byte(token))
+		if err != nil {
+			return fmt.Errorf("write %s: %w", path, err)
+		}
+		restart = restart || (changed && strings.HasPrefix(path, corepart.ControlEtc()))
 	}
-	if _, err := tmp.WriteString(token); err != nil {
-		tmp.Close()
-		os.Remove(tmpFile)
-		return fmt.Errorf("write temporary bridge token: %w", err)
+	if err := restartControlPanelForFolder(restart); err != nil {
+		return err
 	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmpFile)
-		return fmt.Errorf("close temporary bridge token: %w", err)
-	}
-	defer os.Remove(tmpFile)
-
-	// Push token to both containers
-	containers := []string{"youeye-control", "youeye-ui"}
-	needCPRestart := false
-	for _, ctr := range containers {
-		if err := requireContainerRunning(ctr); err != nil {
-			return err
-		}
-
-		// Ensure /etc/youeye directory exists inside container
-		if out, err := exec.Command("incus", "exec", ctr, "--", "mkdir", "-p", "/etc/youeye").CombinedOutput(); err != nil {
-			return fmt.Errorf("create token directory in %s: %w: %s", ctr, err, strings.TrimSpace(string(out)))
-		}
-
-		// Check if the container already has the correct token
-		existingOut, _ := exec.Command("incus", "exec", ctr, "--", "cat", containerTokenPath).Output()
-		if strings.TrimSpace(string(existingOut)) == token {
-			fmt.Printf("  ✓ %s already has correct token\n", ctr)
-			continue
-		}
-
-		// Push the token file
-		target := ctr + containerTokenPath
-		if err := util.RunCmdQuiet("incus", "file", "push", tmpFile, target); err != nil {
-			return fmt.Errorf("push bridge token to %s: %w", ctr, err)
-		}
-
-		// Set restrictive permissions
-		if out, err := exec.Command("incus", "exec", ctr, "--", "chmod", "600", containerTokenPath).CombinedOutput(); err != nil {
-			return fmt.Errorf("restrict bridge token in %s: %w: %s", ctr, err, strings.TrimSpace(string(out)))
-		}
-
-		fmt.Printf("  ✓ Token pushed to %s\n", ctr)
-
-		// If CP got a new/different token, it needs a restart to clear in-memory cache
-		if ctr == "youeye-control" {
-			needCPRestart = true
-		}
-	}
-
-	// Restart CP if its token file changed (to clear the in-memory token cache)
-	if needCPRestart {
-		fmt.Println("  Restarting Control Panel to apply new token...")
-		if out, err := exec.Command("incus", "exec", "youeye-control", "--",
-			"systemctl", "restart", "youeye-control").CombinedOutput(); err != nil {
-			return fmt.Errorf("restart Control Panel after bridge token update: %w: %s", err, strings.TrimSpace(string(out)))
-		}
-		if err := waitForContainerService("youeye-control", "youeye-control", 60*time.Second); err != nil {
-			return err
-		}
-	}
-
-	if err := verifyHostToken(hostTokenPath, token); err != nil {
+	if err := verifyHostToken(container.BridgeTokenPath, token); err != nil {
 		return fmt.Errorf("verify host bridge token: %w", err)
 	}
-	for _, ctr := range containers {
-		if err := verifyContainerToken(ctr, containerTokenPath, token); err != nil {
-			return fmt.Errorf("verify bridge token in %s: %w", ctr, err)
+	for _, name := range []string{corepart.Control, corepart.UI} {
+		if err := verifyHostToken(coreFolderFile(name, "ui-bridge-token"), token); err != nil {
+			return fmt.Errorf("verify bridge token of %s: %w", name, err)
 		}
 	}
-
 	fmt.Println("✓ Bridge token provisioned")
 	return nil
 }
 
-// provisionCLIToken generates a CLI authentication token and pushes it to the
-// Control Panel container. This token allows the `youeye` CLI tool to call
-// CP API endpoints without a browser session.
-//
-// The token is stored on the host at /var/lib/youeye/config/cli-token (0600)
-// and pushed to /etc/youeye/cli-token in the CP container.
+// provisionCLIToken makes sure the CLI token (kept on Data, made once) is in the Control Panel's folder
+// (/etc/youeye/cli-token), so the youeye CLI can call the Control Panel's API without a browser session.
 func provisionCLIToken() error {
 	fmt.Println("Provisioning CLI authentication token...")
-
-	hostTokenPath := "/var/lib/youeye/config/cli-token"
-	containerTokenPath := "/etc/youeye/cli-token"
-
-	// Reuse existing token if it exists, otherwise generate a new one
-	var token string
-	if data, err := os.ReadFile(hostTokenPath); err == nil && len(strings.TrimSpace(string(data))) == 64 {
-		token = strings.TrimSpace(string(data))
-		fmt.Println("  Using existing CLI token from host")
-	} else {
-		token = util.GenerateBridgeToken()
-		fmt.Println("  Generated new CLI token")
+	token, err := container.CLIToken()
+	if err != nil {
+		return fmt.Errorf("CLI token: %w", err)
 	}
-
-	// Persist on host
-	if err := os.MkdirAll("/var/lib/youeye/config", 0700); err != nil {
-		return fmt.Errorf("create CLI token directory: %w", err)
+	path := coreFolderFile(corepart.Control, "cli-token")
+	changed, err := corepart.WriteFile(path, []byte(token))
+	if err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
 	}
-	if err := os.WriteFile(hostTokenPath, []byte(token), 0600); err != nil {
-		return fmt.Errorf("persist CLI token on host: %w", err)
-	}
-	if err := os.Chmod(hostTokenPath, 0600); err != nil {
-		return fmt.Errorf("restrict CLI token permissions: %w", err)
-	}
-
-	// Push to CP container
-	if err := requireContainerRunning("youeye-control"); err != nil {
+	if err := restartControlPanelForFolder(changed); err != nil {
 		return err
 	}
-
-	if out, err := exec.Command("incus", "exec", "youeye-control", "--", "mkdir", "-p", "/etc/youeye").CombinedOutput(); err != nil {
-		return fmt.Errorf("create CLI token directory in Control Panel: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-
-	existingOut, _ := exec.Command("incus", "exec", "youeye-control", "--", "cat", containerTokenPath).Output()
-	if strings.TrimSpace(string(existingOut)) == token {
-		fmt.Println("  ✓ Control Panel already has correct CLI token")
-	} else {
-		tmp, err := os.CreateTemp("/tmp", ".ye-cli-token-*")
-		if err != nil {
-			return fmt.Errorf("create temporary CLI token: %w", err)
-		}
-		tmpFile := tmp.Name()
-		if err := tmp.Chmod(0600); err != nil {
-			tmp.Close()
-			os.Remove(tmpFile)
-			return fmt.Errorf("restrict temporary CLI token: %w", err)
-		}
-		if _, err := tmp.WriteString(token); err != nil {
-			tmp.Close()
-			os.Remove(tmpFile)
-			return fmt.Errorf("write temporary CLI token: %w", err)
-		}
-		if err := tmp.Close(); err != nil {
-			os.Remove(tmpFile)
-			return fmt.Errorf("close temporary CLI token: %w", err)
-		}
-		defer os.Remove(tmpFile)
-
-		if err := util.RunCmdQuiet("incus", "file", "push", tmpFile, "youeye-control"+containerTokenPath); err != nil {
-			return fmt.Errorf("push CLI token to Control Panel: %w", err)
-		}
-		if out, err := exec.Command("incus", "exec", "youeye-control", "--", "chmod", "600", containerTokenPath).CombinedOutput(); err != nil {
-			return fmt.Errorf("restrict CLI token in Control Panel: %w: %s", err, strings.TrimSpace(string(out)))
-		}
-		fmt.Println("  ✓ CLI token pushed to Control Panel")
-	}
-
-	if err := verifyHostToken(hostTokenPath, token); err != nil {
+	if err := verifyHostToken(container.CLITokenPath, token); err != nil {
 		return fmt.Errorf("verify host CLI token: %w", err)
 	}
-	if err := verifyContainerToken("youeye-control", containerTokenPath, token); err != nil {
-		return fmt.Errorf("verify CLI token in Control Panel: %w", err)
+	if err := verifyHostToken(path, token); err != nil {
+		return fmt.Errorf("verify CLI token in the Control Panel's folder: %w", err)
 	}
-
 	fmt.Println("✓ CLI token provisioned")
+	return nil
+}
+
+// coreFolderFile is a file in a core container's folder on the host (/etc/youeye in the container).
+func coreFolderFile(name, file string) string {
+	if name == corepart.UI {
+		return filepath.Join(corepart.UIEtc(), file)
+	}
+	return filepath.Join(corepart.ControlEtc(), file)
+}
+
+func restartControlPanelForFolder(restart bool) error {
+	if !restart {
+		return nil
+	}
+	fmt.Println("  Restarting the Control Panel to read its folder...")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if err := container.RestartControlPanel(ctx, GetConfig().Deployment.ControlPanel.Port); err != nil {
+		return fmt.Errorf("restart Control Panel: %w", err)
+	}
 	return nil
 }
 

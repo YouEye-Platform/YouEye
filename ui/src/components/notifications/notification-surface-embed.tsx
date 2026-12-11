@@ -27,6 +27,9 @@ interface NotificationSurface {
 
 interface NotificationSurfaceEmbedProps {
   notificationId: string;
+  /** The notification's own title and message: the app wrote them, and cannot read the inbox to find them. */
+  title: string;
+  message: string | null;
   appId: string | null;
   surface?: NotificationSurface | null;
   /** Standard row shown on embed timeout/error (and when there is no surface). */
@@ -37,8 +40,13 @@ interface NotificationSurfaceEmbedProps {
 const MIN_HEIGHT = 56;
 const MAX_HEIGHT = 220;
 
+// What the embed's address carries of the message (an address has to stay short).
+const MAX_MESSAGE = 1000;
+
 export function NotificationSurfaceEmbed({
   notificationId,
+  title,
+  message,
   appId,
   surface,
   fallback,
@@ -46,9 +54,15 @@ export function NotificationSurfaceEmbed({
 }: NotificationSurfaceEmbedProps) {
   const translateInterface = useInterfaceTranslations("interface");
 
-  // The app's page on the address the server gave (never one guessed from the page's host).
+  // The app's page on the address the server gave (never one guessed from the page's host), with the notification's
+  // own title and message: an app may send notifications but not read the inbox, so its page has no other way to them.
   const url = surface
-    ? surfaceEmbedUrl(surface.app_url, surface.embed_path, { notification_id: notificationId, surface_id: surface.surface_id })
+    ? surfaceEmbedUrl(surface.app_url, surface.embed_path, {
+      notification_id: notificationId,
+      surface_id: surface.surface_id,
+      title: title.slice(0, MAX_MESSAGE),
+      ...(message ? { message: message.slice(0, MAX_MESSAGE) } : {}),
+    })
     : null;
   // No app / no surface or address / no DOM (SSR) → the standard row carries the notification.
   if (!appId || !surface || !url || typeof window === "undefined") {

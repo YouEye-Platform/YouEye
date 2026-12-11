@@ -79,6 +79,8 @@ const IDENTITY_SERVICE_ROUTES = [
   '/forward-auth/caddy',
   '/.well-known/openid-configuration',
   '/api/branding/favicon',
+  // The Control Panel's calls (lib/identity/internal-api.ts): the route checks the token and the peer itself.
+  '/internal/v1',
 ];
 
 const SETUP_SESSION_ROUTES = [
@@ -325,6 +327,11 @@ export async function proxy(request: NextRequest) {
     return applySecurityHeaders(NextResponse.next(), pathname, request);
   }
 
+  // YouEye ID's internal API is served only by YouEye ID.
+  if (pathname === '/internal' || pathname.startsWith('/internal/')) {
+    return new NextResponse('Not Found', { status: 404 });
+  }
+
   if (pathname === '/identity/session/check') {
     return applySecurityHeaders(NextResponse.next(), pathname, request);
   }
@@ -481,7 +488,9 @@ export const config = {
      * - _next/image (image optimization files)
      * - favicon.ico (favicon file)
      * - public folder
+     * - the app file upload (api/market/app-file/upload): the proxy would hold its body (up to 1 GiB) in memory and cut
+     *   it at 10 MB; the route checks the session, the CSRF token and the origin itself
      */
-    '/((?!_next/static|_next/image|favicon.ico|icons|manifest.json|manifest.webmanifest|sw.js|swe-worker-).*)',
+    '/((?!_next/static|_next/image|favicon.ico|icons|manifest.json|manifest.webmanifest|sw.js|swe-worker-|api/market/app-file/upload).*)',
   ],
 };

@@ -247,8 +247,9 @@ function cleanupVerifier(response: unknown) {
   const f = runtime(response);
   const lifecycle = loadModule('admission/lifecycle.ts', {
     './store': { getAdmissionPolicy: async () => ({ installationId: binding.installationId }) },
-    '@/lib/identity/store': { identitySql: (value: string) => `'${value}'`,
+    '@/lib/identity/store': { identitySql: (value: string) => `'${value}'`, ensureIdentitySchema: async () => {},
       identityRows: async () => [{ resource_id: `runtime:${binding.name}`, owner_id: binding.ownerId, state: 'active', declaration: {} }] },
+    '@/lib/identity/internal-api': { identityOperation: (_name: string, body: unknown) => body },
     './runtime-ownership': { verifyRuntimeOwnership: f.verify },
     './retained-runtime': { runtimeExists: async () => false },
     '@/lib/market/storage': { verifyAppStorageOwnership: async () => {} },

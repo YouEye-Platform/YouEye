@@ -11,10 +11,14 @@ import { createUser, listUsers } from '@/lib/identity/provider';
 import { validateIdentityPassword } from '@/lib/identity/password-policy';
 import { validateIdentityUsername } from '@/lib/identity/username-policy';
 import { personRefusal } from '@/lib/identity/refusals';
+import { identityUnavailableResponse } from '@/lib/identity/unavailable';
+import { sessionUnvouchedResponse } from '@/lib/auth/rbac';
 
 export async function GET(request: NextRequest) {
   try {
     const session = await getSession();
+    const unvouched = session ? null : await sessionUnvouchedResponse();
+    if (unvouched) return unvouched;
     if (!session?.isAdmin) return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
 
     const search = request.nextUrl.searchParams.get('search') || undefined;
@@ -39,6 +43,8 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({ users, adminGroupPk: 'admin' });
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     console.error('Error listing users:', error);
     return NextResponse.json(
       { error: 'Failed to list users', details: error instanceof Error ? error.message : 'Unknown' },
@@ -50,6 +56,8 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   try {
     const session = await getSession();
+    const unvouched = session ? null : await sessionUnvouchedResponse();
+    if (unvouched) return unvouched;
     if (!session?.isAdmin) {
       return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
     }
@@ -85,6 +93,8 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ user, success: true });
   } catch (error) {
+    const unavailable = identityUnavailableResponse(error);
+    if (unavailable) return unavailable;
     const refused = personRefusal(error);
     if (refused) return NextResponse.json(refused.body, { status: refused.status });
     console.error('Error creating user:', error);

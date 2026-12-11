@@ -7,7 +7,7 @@ import (
 )
 
 // coreStartOrder is the order a System update starts the containers it held: the order Incus's own autostart uses at
-// boot, so a database runs before the apps that use it. The Control Panel and the dashboard come first (as before),
+// boot, so a database runs before the apps that use it. The Control Panel, YouEye ID and the dashboard come first,
 // then the containers with neither boot.autostart.priority nor boot.autostart.delay (an app's database and cache),
 // then the others one by one, highest priority first (the shared PostgreSQL, the platform, app sidecars, workers,
 // main containers; the Control Panel writes the priorities by role), ties by name. config reads a container's
@@ -21,7 +21,7 @@ func coreStartOrder(containers []CoreCheckpointContainer, config func(CoreCheckp
 	entries := make([]entry, 0, len(containers))
 	for _, c := range containers {
 		e := entry{c: c, group: 2}
-		if c.Name == "youeye-control" || c.Name == "youeye-ui" {
+		if isCorePart(c.Name) {
 			e.group = 0
 		} else if values := config(c); values["boot.autostart.priority"] == "" && values["boot.autostart.delay"] == "" {
 			e.group = 1
@@ -37,8 +37,8 @@ func coreStartOrder(containers []CoreCheckpointContainer, config func(CoreCheckp
 			return a.group < b.group
 		}
 		if a.group == 0 {
-			// The Control Panel before the dashboard, as before.
-			return a.c.Name == "youeye-control" && b.c.Name != "youeye-control"
+			// The Control Panel, then YouEye ID, then the dashboard.
+			return corePartRank(a.c.Name) < corePartRank(b.c.Name)
 		}
 		if a.priority != b.priority {
 			return a.priority > b.priority
@@ -62,4 +62,14 @@ func (p NativeCoreCheckpoint) coreStartOrderLive(ctx context.Context, containers
 		}
 		return actual.Config
 	})
+}
+
+// corePartRank is a core container's place in coreParts.
+func corePartRank(name string) int {
+	for i, n := range coreParts {
+		if n == name {
+			return i
+		}
+	}
+	return len(coreParts)
 }

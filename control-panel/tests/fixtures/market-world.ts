@@ -45,6 +45,13 @@ const portsOnAFreeBox = {
     manifest.containers.flatMap((container) => (container.ports ?? []).map((port) => ({ ...port, container: container.name }))),
 };
 
+/** lib/identity/internal-api as it is inside YouEye ID: an operation is its own body. */
+const identityHere = {
+  identityOperation: <F>(_name: string, body: F) => body,
+  operationsRunHere: () => true,
+  isIdentityUnavailable: (error: unknown) => error instanceof Error && error.name === 'IdentityUnavailableError',
+};
+
 export function load(file: string, mocks: Record<string, unknown>): Record<string, any> {
   const output = ts.transpileModule(readFileSync(path.join(root, file), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -70,6 +77,8 @@ export function load(file: string, mocks: Record<string, unknown>): Record<strin
     if (/(^|\/)market\/app-routes$/.test(name) || name === './app-routes') return appRoutes;
     // Whether signing out reaches the app is read from its manifest: pure.
     if (/(^|\/)market\/signs-out$/.test(name) || name === './signs-out') return signsOut;
+    // YouEye ID's internal API: here each operation runs where it is called, as in YouEye ID.
+    if (/(^|\/)identity\/internal-api$/.test(name) || (name === './internal-api' && file.includes('/identity/'))) return identityHere;
     return new Proxy({}, { get: (_target, property) => {
       if (property === '__esModule') return true;
       return () => { throw new Error(`Unexpected use of ${name}.${String(property)} in ${file}`); };

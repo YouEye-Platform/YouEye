@@ -15,19 +15,19 @@ import { readInputValues } from '@/lib/market/app-format/inputs';
 import { displayRelease } from '@/lib/version';
 
 const COMMITTED_PENDING = 'The new version is installed, but the app is still in maintenance: reopening it did not '
-  + 'finish. Retry recovery (youeye app recover <app>); the cause is in the Control Panel journal.';
+  + 'finish. Retry recovery (youeye app recover <app>); the cause is in the Control Panel log.';
 
 const COMMITTED_CLEANUP_PENDING = 'The new version is installed and the app is open; removing the update\'s '
-  + 'recovery points did not finish. Retry recovery (youeye app recover <app>); the cause is in the Control Panel journal.';
+  + 'recovery points did not finish. Retry recovery (youeye app recover <app>); the cause is in the Control Panel log.';
 
 const ROLLED_BACK = 'The update failed and was rolled back: the app runs its previous version. The cause is in the '
-  + 'Control Panel journal.';
+  + 'Control Panel log.';
 
 /** Database moves the new engine refused (update-provider.ts `moveOwnDatabase`), before any data was emptied. */
 const MOVE_REFUSALS = new Set(['database-extension-missing', 'database-engine-downgrade']);
 
 const RECOVERY_REQUIRED = 'The update failed and the app could not be brought back: it stays in maintenance and its '
-  + 'recovery points are kept. Retry recovery (youeye app recover <app>); the cause is in the Control Panel journal.';
+  + 'recovery points are kept. Retry recovery (youeye app recover <app>); the cause is in the Control Panel log.';
 
 const SETUP_CHANGED = 'Setup steps changed: the new version of this app, added by URL, runs different setup files inside '
   + 'its containers. Nothing was changed. Update again and allow them (allowSetup; youeye app update <app> --allow-setup) '
@@ -58,18 +58,18 @@ export function completedMessage(result: { sharedFolders?: string[]; unchanged?:
 function publicUpdateFailure(code: unknown): string {
   if (code === 'unsupported-shared-resource') return 'Update blocked: app storage or its database has writers outside this app.';
   if (code === 'insufficient-recovery-capacity') return 'Update blocked: insufficient space for the new version\'s download, recovery checkpoints and cleanup.';
-  if (code === 'image-download-failed') return 'Update not started: the new version could not be downloaded. Nothing was changed; the app kept running. The cause is in the Control Panel journal.';
-  if (code === 'foreign-or-missing-container') return 'Update blocked: an app container has a network interface or owner the update cannot verify (see the Control Panel journal).';
+  if (code === 'image-download-failed') return 'Update not started: the new version could not be downloaded. Nothing was changed; the app kept running. The cause is in the Control Panel log.';
+  if (code === 'foreign-or-missing-container') return 'Update blocked: an app container has a network interface or owner the update cannot verify (see the Control Panel log).';
   if (code === 'foreign-volume' || code === 'unknown-mutable-volume') return 'Update blocked: app storage ownership could not be verified.';
-  if (code === 'unknown-security-state') return 'Update blocked: the app\'s security files could not be read safely (see the Control Panel journal).';
+  if (code === 'unknown-security-state') return 'Update blocked: the app\'s security files could not be read safely (see the Control Panel log).';
   if (code === 'old-runtime-unavailable') return 'Update blocked: the previous runtime is unavailable for recovery.';
   if (code === 'operation_in_progress') return 'Another update or operation is in progress; try again in a moment.';
   if (code === 'committed-reopen-pending') return COMMITTED_PENDING;
-  if (code === 'committed-post-update-failed') return 'The new version is installed and the app is open, but a step after the update failed; the cause is in the Control Panel journal.';
+  if (code === 'committed-post-update-failed') return 'The new version is installed and the app is open, but a step after the update failed; the cause is in the Control Panel log.';
   if (code === 'recovery_required') return RECOVERY_REQUIRED;
   if (code === 'writer-stop-timeout') return 'Update not started: a container of this app did not stop in time. Nothing was changed.';
   if (code === 'postgres-runtime-change-excluded') return 'Update not possible in place: the new version changes the app\'s own database engine without declaring how to move its data. Nothing was changed.';
-  if (code === 'database-move-unsupported') return 'Update not possible in place: the new version moves the app\'s own database to a new engine, and this installation\'s database can\'t be moved automatically (see the Control Panel journal). Nothing was changed.';
+  if (code === 'database-move-unsupported') return 'Update not possible in place: the new version moves the app\'s own database to a new engine, and this installation\'s database can\'t be moved automatically (see the Control Panel log). Nothing was changed.';
   if (code === 'own-database-storage-undeclared') return 'Update not possible in place: this app\'s own database does not keep its files in a declared volume of its own, so no restore point can be taken. Nothing was changed.';
   if (code === 'sql-migration-own-database-unsupported') return 'Update not possible in place: it runs an SQL migration, which an app with its own database can\'t use. Nothing was changed.';
   if (code === 'connection-interface-missing') return 'Update blocked: a connection of this app lost its network interface. Re-activate the connection, then update.';

@@ -1,5 +1,5 @@
 import { incusRequest } from '@/lib/incus/server';
-import { endConnectionDhcpClients } from '@/lib/incus/snapshot';
+import { endConnectionDhcpClients, letAppFinish } from '@/lib/incus/snapshot';
 import { waitForIncusOperation } from '@/lib/infrastructure/oci-deployer';
 import { isAppId, isUuid } from '../../../../shared/admission';
 
@@ -101,8 +101,10 @@ export async function retainRuntime(binding: RetainedRuntimeBinding) {
   if (source.status !== 'Stopped') {
     // A connection NIC's DHCP client would keep it running past the stop's 30 s.
     await endConnectionDhcpClients(binding.sourceName);
-    await mutate('PUT', `/1.0/instances/${binding.sourceName}/state`,
-      { action: 'stop', timeout: 30 });
+    // The app's own stop first (an OCI database checkpoints), so the copy kept is a clean one.
+    if (await letAppFinish(binding.sourceName, 30) !== 'stopped') {
+      await mutate('PUT', `/1.0/instances/${binding.sourceName}/state`, { action: 'stop', timeout: 30 });
+    }
     const stopped = await read(binding.sourceName);
     if (!stopped || stopped.status !== 'Stopped') throw new Error('Source runtime did not stop');
     verifyTags(stopped, ownership(binding));

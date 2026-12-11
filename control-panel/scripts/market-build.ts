@@ -28,8 +28,9 @@
  * https://my.youeye.me/app?id=<id>; with --address (another market), the pages link
  * https://my.youeye.me/add?market=<address>; with neither, there is no button.
  *
- * An app folder is a container app (`image:`, kind `container`) or a native app (`source:` with
- * `source.package`, the URL, SHA-256 and size of its `standalone.tar`; kind `native`). A native app
+ * An app folder is a container app (`image:`, kind `container`) or a native app (kind `native`): `source:` with
+ * `source.package`, the URL, SHA-256 and size of its `standalone.tar`, or `image:` with `platform: native`
+ * (YouEye 0.8.0 and later, usually with `image_file:`, its OCI archive among the release files). A native app
  * says `requires.youeye: ">=0.6.20"` or higher: older boxes read native apps from their channel index
  * and list a native entry as "needs a newer YouEye". catalog.yaml has no `native:` list any more.
  * --require-provenance (the publish tool passes it for the official lanes) refuses a repository
@@ -338,7 +339,7 @@ export function buildMarket(root: string, options: BuildOptions): BuiltMarket {
       files: sortedRecord(fileMap),
       entry: {
         id,
-        kind: app.source ? 'native' : 'container',
+        kind: app.source || app.platform === 'native' ? 'native' : 'container',
         name: app.name,
         version: app.version,
         tagline: listing.tagline,
@@ -352,7 +353,7 @@ export function buildMarket(root: string, options: BuildOptions): BuiltMarket {
       },
       site: {
         id,
-        kind: app.source ? 'native' : 'container',
+        kind: app.source || app.platform === 'native' ? 'native' : 'container',
         name: app.name,
         version: app.version,
         tagline: listing.tagline,

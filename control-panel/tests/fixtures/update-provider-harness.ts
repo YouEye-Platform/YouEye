@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import zlib from 'node:zlib';
 import { join } from 'node:path';
 import ts from 'typescript';
 
@@ -20,6 +21,8 @@ export const containerOrder = () => loadSource('lib/apps/container-order.ts', ()
 type FakeInstance = {
   name: string; status: 'Running' | 'Stopped' | 'Frozen'; config: Record<string, string>; profiles: string[];
   devices: Record<string, Record<string, string>>; expanded_devices: Record<string, Record<string, string>>;
+  /** A stop Incus is still finishing (`settles`): its state cannot be read from `unreadableAt`, until `at`. */
+  settling?: { unreadableAt: number; at: number };
 };
 type FakeVolume = { name: string; description: string; config: Record<string, string>; content_type: string;
   used_by: string[]; data: string; snapshots: Map<string, { description: string; data: string }>; usage?: number };
@@ -28,9 +31,35 @@ type FakeVolume = { name: string; description: string; config: Record<string, st
  * A small Incus: instances with a state, custom volumes with snapshots. A clean stop of a container in `stuck` times
  * out (the container stays Running, and the whole timeout passes on `clock`); a clean stop of a container in
  * `refused` is rejected at once. A forced stop always works. `log` records every state change and effect.
+ *
+ * An OCI app (`addInstance(…, { config: ociApp(…) })`) is stopped from inside first (`letAppFinish`): its stop script
+ * is logged as `app-stop:<name>:<signal>:<seconds>`, and `appStops` says what its app does: `exits` (the default:
+ * the container stops with it), `orphans` (it exits, other processes keep the container running), `hangs` (still
+ * running when the time is up), `no-shell`, or `settles` (as seen live: Incus reads the container Stopped at once,
+ * cannot read it from 150 ms on, and sends `instance-shutdown` at 1.8 s, when it has finished the stop). The fake
+ * lifecycle event stream (`events`) delivers due events as the fake clock passes them; `eventsDown` keeps it shut. `imageMetadata` holds the Incus metadata of images by fingerprint;
+ * `metadataReads` lists each read of it.
  */
 export function fakeIncus() {
   const instances = new Map<string, FakeInstance>();
+  const appStops = new Map<string, 'exits' | 'orphans' | 'hangs' | 'no-shell' | 'settles'>();
+  const imageMetadata = new Map<string, Buffer>();
+  const metadataReads: string[] = [];
+  /** Incus's lifecycle event stream: subscribers, and events due at a time of the fake clock. */
+  const events = {
+    down: false,
+    subscribers: new Set<(event: { action: string; source: string }) => void>(),
+    due: [] as Array<{ at: number; action: string; source: string }>,
+    opened: 0,
+    tick() {
+      for (const event of events.due.filter(e => e.at <= clock.t)) {
+        events.due.splice(events.due.indexOf(event), 1);
+        for (const subscriber of events.subscribers) subscriber({ action: event.action, source: event.source });
+      }
+    },
+  };
+  /** What snapshot.ts warned (loadSnapshot). */
+  const warnings: string[] = [];
   const volumes = new Map<string, FakeVolume>();
   const stuck = new Set<string>();
   const refused = new Set<string>();
@@ -64,7 +93,12 @@ export function fakeIncus() {
       const instance = instances.get(parts[1]);
       if (parts[2] === 'state') {
         if (!instance) return notFound;
-        if (method === 'GET') return ok({ status: instance.status });
+        if (method === 'GET') {
+          const settling = instance.settling;
+          if (settling && clock.t >= settling.at) delete instance.settling;
+          else if (settling && clock.t >= settling.unreadableAt) return { type: 'error', error_code: 500, status_code: 500, error: 'Invalid PID -1' };
+          return ok({ status: instance.status });
+        }
         if (body.action === 'start') { log.push(`start:${instance.name}`); instance.status = 'Running'; }
         else if (body.force) { log.push(`kill:${instance.name}`); instance.status = 'Stopped'; }
         else {
@@ -164,30 +198,84 @@ export function fakeIncus() {
     }
     throw new Error(`fake Incus: ${method} ${url}`);
   }
-  return { instances, volumes, stuck, refused, faults, clock, log, addInstance, addVolume, incusRequest };
+  return { instances, volumes, stuck, refused, faults, clock, log, addInstance, addVolume, incusRequest, appStops, imageMetadata, metadataReads, warnings, events };
+}
+
+/** An OCI app container's config as Incus keeps it: its app runs under LXC's init unless `entrypoint` is an init. */
+export function ociApp(fingerprint: string, entrypoint = '/usr/local/bin/docker-entrypoint.sh postgres') {
+  return { 'volatile.container.oci': 'true', 'image.type': 'oci', 'oci.entrypoint': entrypoint, 'volatile.base_image': fingerprint };
+}
+
+/** An image's Incus metadata: a tar with umoci's `config.json`, naming its stop signal when `stopSignal` is given. */
+export function ociImageMetadata(stopSignal?: string, args = ['/usr/local/bin/docker-entrypoint.sh', 'postgres']): Buffer {
+  const body = Buffer.from(JSON.stringify({ process: { args },
+    annotations: stopSignal ? { 'org.opencontainers.image.stopSignal': stopSignal } : {} }));
+  const header = Buffer.alloc(512);
+  header.write('config.json', 0);
+  header.write(body.length.toString(8).padStart(11, '0'), 124);
+  header.write('0', 156);
+  return Buffer.concat([header, body, Buffer.alloc(512 - (body.length % 512 || 512)), Buffer.alloc(1024)]);
 }
 
 /** The real snapshot.ts (clean stop, forced stop, timeouts) over a fake Incus. */
 export function loadSnapshot(incus: ReturnType<typeof fakeIncus>,
   options: { routeRepair?: (name: string, reason: string) => Promise<void> } = {}) {
   // Waiting costs no real time: a wait moves the fake's clock and resumes at once.
-  const setTimeout = (run: () => void, ms = 0) => { incus.clock.t += ms; return setImmediate(run); };
+  const setTimeout = (run: () => void, ms = 0) => { incus.clock.t += ms; incus.events.tick(); return setImmediate(run); };
+  const clearTimeout = (handle: ReturnType<typeof setImmediate>) => clearImmediate(handle);
   // The DHCP clients of a container's connection NICs end before its stop: logged as `dhcp-stop:<name>`.
   const execShell = async (name: string, script: string) => {
     if (script.includes('DH=dhclient')) {
       incus.log.push(`dhcp-stop:${name}`);
       return { exitCode: 0, stdout: 'stopped 1\n' };
     }
+    const appStop = /^sig=([A-Z0-9]+); n=(\d+);/.exec(script);
+    if (appStop) {
+      const behaviour = incus.appStops.get(name) ?? 'exits';
+      if (behaviour === 'no-shell') return { exitCode: 127, stdout: '', stderr: 'exec: "sh": executable file not found' };
+      incus.log.push(`app-stop:${name}:${appStop[1]}:${appStop[2]}`);
+      if (behaviour === 'hangs') { incus.clock.t += Number(appStop[2]) * 1000; return { exitCode: 2, stdout: '' }; }
+      if (behaviour === 'orphans') return { exitCode: 0, stdout: '' };
+      if (behaviour === 'settles') {
+        const instance = incus.instances.get(name)!;
+        instance.status = 'Stopped';
+        instance.settling = { unreadableAt: incus.clock.t + 150, at: incus.clock.t + 1800 };
+        incus.events.due.push({ at: incus.clock.t + 1800, action: 'instance-shutdown', source: `/1.0/instances/${name}` });
+        return { exitCode: 0, stdout: '' };
+      }
+      // The app exits, LXC's init with it: the container stops and the exec ends with it.
+      incus.instances.get(name)!.status = 'Stopped';
+      throw new Error(`Incus exec wait failed for ${name}: the instance stopped`);
+    }
     return { exitCode: 0, stdout: 'ready' };
   };
+  const imageMetadataFile = async (fingerprint: string) => {
+    incus.metadataReads.push(fingerprint);
+    const metadata = incus.imageMetadata.get(fingerprint);
+    if (!metadata) throw new Error(`Incus has no image ${fingerprint}`);
+    return metadata;
+  };
+  const ociImageVolumes = loadSource('lib/incus/oci-image-volumes.ts', (name) => name === 'node:zlib' ? zlib : {});
   const caddyNic = loadSource('lib/incus/app-network-caddy-nic.ts', (name) => name === 'node:crypto' ? crypto : {});
+  // Incus's lifecycle events: the real parsing helpers, a fake stream fed by `incus.events`.
+  const realEvents = loadSource('lib/incus/incus-events.ts', (name) => name === 'node:crypto' ? crypto : {});
+  const incusEvents = { ...realEvents, watchLifecycleEvents: (_open: unknown,
+    onEvent: (event: { action: string; source: string }) => void, onOpen: () => void) => {
+    if (incus.events.down) return { close: () => undefined, closed: Promise.reject(new Error('Incus events are down')) };
+    incus.events.opened++;
+    incus.events.subscribers.add(onEvent);
+    queueMicrotask(onOpen);
+    return { close: () => { incus.events.subscribers.delete(onEvent); }, closed: new Promise<void>(() => undefined) };
+  } };
   return loadSource('lib/incus/snapshot.ts', (name) => name === './server'
-    ? { incusRequest: incus.incusRequest, execShell, forgetExecPath: () => {} }
+    ? { incusRequest: incus.incusRequest, execShell, forgetExecPath: () => {}, incusImageMetadataFile: imageMetadataFile }
     : name === './app-network-caddy-nic' ? caddyNic
+    : name === './oci-image-volumes' ? ociImageVolumes
+    : name === './incus-events' ? incusEvents
     : name === '../infrastructure/image-fetch-retry' ? { retryImageFetch: (run: () => Promise<unknown>) => run() }
     // The default route repair after each start (`lib/incus/default-route-repair.ts`): nothing unless a spec asks.
     : name === './default-route-repair' ? { repairDefaultRouteAfterStart: options.routeRepair ?? (async () => undefined) } : {},
-  { Date: { now: () => incus.clock.t }, setTimeout, console: { ...console, log: () => undefined } });
+  { Date: { now: () => incus.clock.t }, setTimeout, clearTimeout, console: { ...console, log: () => undefined, warn: (...args: unknown[]) => { incus.warnings.push(args.map(String).join(' ')); console.warn(...args); } } });
 }
 
 /** Spine's leftover-path call for the restore: `answer` decides (default: nothing was at the path). */

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/youeye-platform/YouEye/releasecache"
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 )
 
 // promotedCoreFixture is another document of the same build: a new release
@@ -43,14 +44,13 @@ func coreFixtureDocument(t *testing.T, r releasecache.CoreRelease) ([]byte, stri
 }
 
 // selectionBox is a box as far as the recorded selection goes: the coordinator's
-// State, the Control Panel's root with its core-release.json, and an executor
+// State, the Control Panel's folder with its core-release.json, and an executor
 // whose selection effects are the real ones. recordsPromotion false is a Spine
 // before 0.6.11, which commits a promotion without rewriting the file.
 type selectionBox struct {
 	*coreTestExecutor
 	t                *testing.T
 	m                CoreManager
-	root             *os.File
 	path             string
 	recordsPromotion bool
 	failUI           bool
@@ -63,12 +63,11 @@ func newSelectionBox(t *testing.T) (*selectionBox, releasecache.CoreRelease) {
 	box := &selectionBox{coreTestExecutor: e, t: t, recordsPromotion: true}
 	m.Executor = box
 	box.m = m
-	rootPath := t.TempDir()
-	dir := filepath.Join(rootPath, coreSelectionDirectory)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	useCoreFolders(t)
+	box.path = coreSelectionPath()
+	if err := os.MkdirAll(filepath.Dir(box.path), 0700); err != nil {
 		t.Fatal(err)
 	}
-	box.path = filepath.Join(dir, "core-release.json")
 	receipt, err := m.ReadReceipt()
 	if err != nil {
 		t.Fatal(err)
@@ -79,10 +78,6 @@ func newSelectionBox(t *testing.T) (*selectionBox, releasecache.CoreRelease) {
 	}
 	// First deployment records the installed document.
 	box.record(installed.Raw)
-	if box.root, err = os.Open(rootPath); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { box.root.Close() })
 	return box, target
 }
 
@@ -107,33 +102,21 @@ func (b *selectionBox) AuthorizeRecovery(context.Context, CoreJournal) error { r
 func (b *selectionBox) Start(ctx context.Context, j CoreJournal, s CoreStep) (CoreActionObservation, error) {
 	var err error
 	switch s.Name {
-	case "checkpoint":
-		b.checkpoint = b.recorded()
+	case "verify-members":
+		b.checkpoint, err = recordCoreSelection(b.m, j)
 	case "apply-cp":
-		var previous, next CoreHostSelection
-		if previous, _, err = b.m.Selection(j.Previous.ManifestSHA256); err != nil {
-			break
-		}
-		if next, _, err = b.m.Selection(j.ManifestSHA256); err != nil {
-			break
-		}
-		stage := CoreServiceStage{Role: "cp", Phase: "swapped", StageName: ".youeye-core-fixture", ManifestSHA256: j.ManifestSHA256}
-		err = installCoreServiceSelection(b.m, b.root, &stage, previous, next, func(CoreServiceStage) error { return nil })
+		err = installCoreSelection(b.m, j)
 	case "apply-ui":
 		if b.failUI {
 			return CoreActionObservation{State: "failed", Evidence: "fixture dashboard failure"}, nil
 		}
 	case "authenticated-health":
 		if j.MetadataOnly && b.recordsPromotion {
-			err = recordPromotedCoreSelection(b.m, b.root, j)
+			err = recordPromotedCoreSelection(b.m, j)
 		}
-	case "recovery-paired-restore":
-		b.record(b.checkpoint)
 	case "recovery-health":
-		var previous CoreHostSelection
-		if previous, _, err = b.m.Selection(j.Previous.ManifestSHA256); err == nil {
-			err = verifyRecoveredCoreSelection(b.m, b.root, previous, coreSelectionTemp(j.RequestID, ".recovery"))
-		}
+		// recoverCoreParts writes back what verify-members recorded.
+		_, err = corepart.WriteFile(b.path, b.checkpoint)
 	}
 	if err != nil {
 		return CoreActionObservation{State: "failed", Evidence: err.Error()}, nil
@@ -233,7 +216,7 @@ func TestCorePromotionRecordsSelectionOverAnEarlierDocumentOfTheBuild(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = recordPromotedCoreSelection(box.m, box.root, current); err != nil || !bytes.Equal(box.recorded(), beta) {
+	if err = recordPromotedCoreSelection(box.m, current); err != nil || !bytes.Equal(box.recorded(), beta) {
 		t.Fatal("repeated record", err)
 	}
 	entries, err := os.ReadDir(filepath.Dir(box.path))
@@ -299,19 +282,14 @@ func TestCoreRecordedSelectionRefusesOtherPayloadsAndUnretainedDocuments(t *test
 				t.Fatal("accepted as the installed release")
 			}
 			box.record(recorded)
-			// An update refuses to replace it.
-			stage := CoreServiceStage{Role: "cp", Phase: "swapped", StageName: ".youeye-core-fixture", ManifestSHA256: targetDigest}
-			err := installCoreServiceSelection(box.m, box.root, &stage, expected, CoreHostSelection{Raw: targetRaw}, func(CoreServiceStage) error { return nil })
-			if err == nil || !strings.Contains(err.Error(), "CP selection differs from retained transition") || stage.SelectionState != "" {
-				t.Fatal("update replaced a foreign selection", err, stage.SelectionState)
-			}
-			// A recovery refuses it and does not repair it.
-			if err = verifyRecoveredCoreSelection(box.m, box.root, expected, ".fixture.core-release.json"); err == nil {
-				t.Fatal("recovery accepted a foreign selection")
+			// An update refuses to start over it.
+			update := CoreJournal{RequestID: "update-fixture", ManifestSHA256: targetDigest, Previous: current}
+			if _, err := recordCoreSelection(box.m, update); err == nil || !strings.Contains(err.Error(), "CP selection differs from retained transition") {
+				t.Fatal("update accepted a foreign selection", err)
 			}
 			// A promotion refuses to replace it.
 			promotion := CoreJournal{MetadataOnly: true, RequestID: "update-fixture", ManifestSHA256: current.ManifestSHA256}
-			if err = recordPromotedCoreSelection(box.m, box.root, promotion); err == nil {
+			if err = recordPromotedCoreSelection(box.m, promotion); err == nil {
 				t.Fatal("promotion replaced a foreign selection")
 			}
 			if !bytes.Equal(box.recorded(), recorded) {
@@ -321,15 +299,15 @@ func TestCoreRecordedSelectionRefusesOtherPayloadsAndUnretainedDocuments(t *test
 	}
 	// The promotion writer is for metadata-only requests alone.
 	box.record(first)
-	if err = recordPromotedCoreSelection(box.m, box.root, CoreJournal{RequestID: "update-fixture", ManifestSHA256: targetDigest}); err == nil || !bytes.Equal(box.recorded(), first) {
+	if err = recordPromotedCoreSelection(box.m, CoreJournal{RequestID: "update-fixture", ManifestSHA256: targetDigest}); err == nil || !bytes.Equal(box.recorded(), first) {
 		t.Fatal("a payload-changing request recorded its selection outside apply-cp", err)
 	}
 }
 
 // A service update fails after apply-cp on a box that an older Spine left
-// stale. The paired restore brings the stale document back; recovery accepts it
-// as the previous release, records the exact previous document, and the request
-// ends rolled back. An observation of the same state accepts it without writing.
+// stale. verify-members accepted the stale document as the previous release and
+// recorded the exact previous document; recovery writes that back, and the
+// request ends rolled back.
 func TestCoreRecoveryOnAStaleSelectionEndsRolledBack(t *testing.T) {
 	box, target := newSelectionBox(t)
 	installed, err := box.m.ReadReceipt()
@@ -339,25 +317,21 @@ func TestCoreRecoveryOnAStaleSelectionEndsRolledBack(t *testing.T) {
 	first := box.recorded()
 	box.recordsPromotion = false
 	_, promoted := box.request("update-promotion", promotedCoreFixture(installed.Release, "0.5.37-alpha.1"))
+	if !bytes.Equal(box.recorded(), first) {
+		t.Fatal("fixture: the older Spine rewrote the selection")
+	}
 	box.failUI = true
 	j, updated := box.request("update-services", target)
 	if j.Phase != "needs-recovery" || !bytes.Equal(box.recorded(), updated) {
 		t.Fatal("fixture: the update did not fail after apply-cp: ", j.Phase, coreFixtureStepEvidence(j, "apply-cp"))
 	}
-	if !bytes.Equal(box.checkpoint, first) {
-		t.Fatal("fixture: the checkpoint does not hold the stale selection")
-	}
 	previous, _, err := box.m.Selection(j.Previous.ManifestSHA256)
 	if err != nil || !bytes.Equal(previous.Raw, promoted) {
 		t.Fatal("fixture: previous release is not the promotion", err)
 	}
-
-	// Observation of the restored state: accepted, nothing written.
-	box.record(box.checkpoint)
-	if err = verifyRecoveredCoreSelection(box.m, box.root, previous, ""); err != nil || !bytes.Equal(box.recorded(), first) {
-		t.Fatal("observation of a stale restored selection", err)
+	if !bytes.Equal(box.checkpoint, promoted) {
+		t.Fatal("verify-members did not record the exact previous document")
 	}
-	box.record(updated)
 
 	j, err = box.m.Recover(context.Background(), j.RequestID)
 	if err != nil || j.Phase != "rolled-back" {
@@ -369,10 +343,6 @@ func TestCoreRecoveryOnAStaleSelectionEndsRolledBack(t *testing.T) {
 	receipt, err := box.m.ReadReceipt()
 	if err != nil || receipt.ManifestSHA256 != j.Previous.ManifestSHA256 {
 		t.Fatal("recovery changed the installed release", err)
-	}
-	// A Spine that compares the bytes (0.6.10 continuing this recovery) accepts the result.
-	if !bytes.Equal(box.recorded(), previous.Raw) {
-		t.Fatal("restored selection is not the exact previous document")
 	}
 	entries, err := os.ReadDir(filepath.Dir(box.path))
 	if err != nil || len(entries) != 1 {

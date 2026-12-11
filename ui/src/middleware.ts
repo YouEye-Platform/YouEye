@@ -29,6 +29,7 @@ const PUBLIC_ROUTES = [
   "/api/apps/v1/proxy",  // Auth at route level via app token and active connection grants
   "/api/apps/v1/internet",  // Auth at route level via app token and internet permission grants
   "/api/apps/v1/credential-probe", // Current app credential only; no user/platform data
+  "/api/apps/v1/platform", // The app's token only (validateAppToken): platform facts, no user data
 ];
 
 /**

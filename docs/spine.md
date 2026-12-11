@@ -62,7 +62,8 @@ reused from an earlier release (the full name on dev, only another line elsewher
 On beta and stable from 0.6.13 on, a part reused from an older line shows the release's version too, without
 `from <line>`: their documents hold every file themselves and name no build, so nothing in them says which release
 first carried the part (dev and alpha documents name the release that stores the file, `artifact.release`).
-`--verbose` tells a reused part by its tree.
+`--verbose` tells a reused part by its tree. Incus follows, then every other app and service with its version (each
+part once: the list leaves out the parts named above).
 `youeye version --verbose` adds the release's tree and each member's tree and sha256; it shows no image identity
 (that is the image build's name, which no screen and no command's normal output shows: `youeye update system
 status` and `youeye appliance commit-healthy-slot` name slots only). The Spine line says what runs: `0.6.13 (current on State, slot A)`, `(seed in the
@@ -78,7 +79,7 @@ the start of its sha256. `youeye channel get` prints only the repository and cha
 0.6.13, its build name before; a 0.6.11 Spine compares it during a Spine trial of 0.6.12), the installed `release`
 (what callers show and compare) and the binary's `source_tree`. `GET /api/releases/channel` no longer has `installed_build`.
 
-Other commands people use on a box: `youeye status`, `youeye doctor`, `youeye logs [control|ui|<app>]`,
+Other commands people use on a box: `youeye status`, `youeye doctor`, `youeye logs [control|id|ui|<app>]`,
 `youeye support report` (the diagnostics report, [diagnostics.md](diagnostics.md)),
 `youeye updates …` (automatic updates, [below](#automatic-updates)), `youeye network refresh|dns-check` (`dns-check`: does the home network's DNS answer the box's name,
 [youeye-names.md](youeye-names.md#routers-that-block-private-answers)), `youeye tls status|fallback on|off` (the
@@ -118,12 +119,16 @@ groups are:
 |---|---|
 | `/api/health`, `/api/version`, `/api/status`, `/api/metrics`, `/api/spine/status` | status |
 | `/api/config` | the platform config (`/var/lib/youeye/config/youeye.yaml`) |
-| `/api/postgres/credentials`, `/api/pihole/credentials`, `/api/control/sso`, `/api/ui/sso` | credentials the Control Panel needs |
+| `/api/postgres/credentials`, `/api/pihole/credentials`, `/api/control/sso`, `/api/ui/sso` | credentials the Control Panel needs (`/api/ui/sso`: POST writes the dashboard's sign-in settings and starts it with its start at boot on; DELETE removes its YouEye ID client settings and restarts it on the rest: `youeye-ui` keeps running, because a System update checks, replaces and health-checks it) |
 | `/api/releases/index`, `/api/releases/channel`, `/api/releases/notes` | the box's channel index (for native apps and Pointer), its release notes ([release-notes.md](release-notes.md)) and its channel (the official Market's lane is not taken from it: every box reads `main`, and `dev` only by the owner's choice, `youeye market official-lane dev`; [market.md](market.md)) |
 | `/api/appliance/core-update/{status,check,stage,activate,resume,recover,cancel}` | System updates |
 | `/api/appliance/remote-access/keys`, `/api/console…` (console access), `/api/appliance/network` | host access and network |
 | `/api/appliance/dns-check` (GET) | whether the home network's DNS servers answer the box's name, compared with a public answer ([youeye-names.md](youeye-names.md#routers-that-block-private-answers)) |
 | `/api/appliance/incus/leftover-instance-path` (POST `{pool, name}`; sealed appliances only, elsewhere 409 `appliance_required`) | an app update's rollback clears what a failed rebuild left mounted at `/var/lib/incus/storage-pools/<pool>/containers/<name>` once Incus has no instance of that name: every mount there of a dataset of that pool's own ZFS pool is unmounted (plain unmounts), then the empty directory is removed (`{state: "absent" \| "removed", path, unmounted}`). Another file system or a mount inside is refused before anything is unmounted, and files left after the unmounts are left as they are: 409 `leftover_refused` with the reason (which says what was done) ([app-update-transactions.md](app-update-transactions.md#how-the-provider-runs-an-update)) |
+| `/api/appliance/incus/rebase` (POST `{name}`; sealed appliances only, elsewhere 409 `appliance_required`) | an app update moves a stopped native app container onto the pinned base image (`youeye-debian`): its root is rebuilt from the image with the app's files carried over, and its devices and volumes stay (`{state: "current" \| "rebased", name, from, to, release}`; `current`: it already runs on it). Refused before any change with 409 `rebase_refused` and the reason: YouEye's own containers (`youeye-*`: the core ones run from OCI images and are never rebased) and an update's copies (`ye-*`), a running container, one not made from a Debian image or not on ZFS, too little space (running out of it before the swap included), a regular user the new root would lose. Any other failure is 500 after the old root was put back, or is put back by the next call ([native-apps.md](native-apps.md#on-the-box), [troubleshooting.md](troubleshooting.md#the-base-image-of-the-system-containers)) |
+| `/api/appliance/images/load` (POST `{path, expect}`; sealed appliances only) | load an OCI image file below `/var/lib/youeye` into Incus ([Images from files](#images-from-files)): `{digest, fingerprint, reused}`; refusals `{code, error}`: 400 `invalid_request` (also a path outside `/var/lib/youeye`, links included), 409 `digest_mismatch`, 422 `invalid_archive`, 507 `no_space` |
+| `/api/core/ui` (POST `{start, restart}`) | make `youeye-ui` from the installed release's dashboard image, or start or restart the one there (its folder changed: the bridge token, the env file the Control Panel or the sign-in settings wrote); `start: false` leaves a new one stopped (a fresh install's dashboard waits for its database) ([Core containers](#core-containers)) |
+| `/api/core/identity/restart` (POST) | restart `youeye-id` and answer once YouEye ID serves its signing keys again (after the box's address changed) |
 | `/api/appliance/usb`, `/api/appliance/lan` (GET) | the host's USB devices and serial ports; the wired interface apps join the home network on |
 | `/api/appliance/disk` (GET) | the pool's and the disks' health ([Disk care](#disk-care-api-service)); 503 `not_read_yet` before the first read, no such route (404) on a Spine older than it |
 | `/api/backup/*` | backups and restore |
@@ -282,8 +287,7 @@ It never restarts under two things:
   6 hours end under one, the log says "a platform backup or restore is still running; the Control Panel restart
   … does not cut it off" and the 6 hours start again, so whatever still holds a lock after the backup gets its
   full time and a lifecycle lock that is truly hung is still restarted over. A backup or restore that itself hangs
-  (one Spine step cannot any more: it ends after 6 hours, above) keeps the restart waiting: restart the Control Panel's service (`incus exec youeye-control -- systemctl restart
-  youeye-control`) or the box, and the waiting restart is made. So that this does not go unseen, from then on
+  (one Spine step cannot any more: it ends after 6 hours, above) keeps the restart waiting: restart the Control Panel (`incus restart youeye-control`) or the box, and the waiting restart is made. So that this does not go unseen, from then on
   Spine looks at the lock once an hour and logs "a platform backup or restore is still running; the Control Panel
   restart asked for … ago has waited for it past its longest wait since …" (the 6 hours start again at each such
   look), and `GET /api/control/restart` answers `{"waiting": true, "waiting_since": …, "backup_held_since": …}`.
@@ -300,7 +304,11 @@ it only when it differs (`RepairControlPanelPortProxy`, `spine/internal/containe
 removed and added the device at every start and in every steady-state repair, which cut every connection through
 it (the CLI's event streams ended with "unexpected EOF"). While a System update or recovery holds the platform the
 check waits and logs "[host-ip-check] waiting: System update or recovery owns the platform lifecycle; checking
-again in …" (it was logged as `ERROR`). The UI's egress block (network ACL `ye-ui-egress-block` on `youeye-ui`,
+again in …" (it was logged as `ERROR`). On an appliance whose first platform deployment has not finished (no
+`/var/lib/youeye-state/first-deploy/complete`), the check waits for it ("[host-ip-check] waiting: the first platform
+deployment owns the core containers until it finishes"): the first deploy starts `api serve` itself, and the check
+used to start the Pi-hole the Control Panel had just created stopped, before its address and update-check edit,
+which failed the first deploy with "The instance is already running". The UI's egress block (network ACL `ye-ui-egress-block` on `youeye-ui`,
 which keeps the UI from calling the Control Panel) is handled the same way: `EnforceUIEgressBlock`
 (`spine/internal/container/ui.go`) verifies it and recreates it only when it differs. Until 0.6.14 every start
 detached, deleted and recreated it, and the UI had no block in between.
@@ -331,6 +339,74 @@ not answered since the start or a channel change) waits up to 10 s for it, below
 
 The update journal's `release_notes` field (`systemupdate`) is older, unused and not this.
 
+## Images from files
+
+YouEye's own container images come as release files, not from a registry ([architecture.md](architecture.md#the-pieces)).
+`youeye image load <file> --expect sha256:<digest> [--json]` (root) and `POST /api/appliance/images/load` load one
+into Incus (`spine/internal/ociimage`):
+
+- **The file** is a standard OCI image archive: an OCI image layout in one tar, as `scripts/build-oci-image.py`,
+  `skopeo copy … oci-archive:` and `docker save` write it, holding exactly one image (an image index is resolved to
+  its linux/amd64 entry). Layers are plain or gzip tars; zstd and foreign layers are refused.
+- **The digest comes first.** `--expect` is the image manifest's digest (what the build prints, `skopeo inspect`'s
+  `Digest`), or the index entry's digest when the archive names an image index. The file is indexed and its index
+  and manifest read and checked; a file that is another image is refused (`digest_mismatch`) before anything is
+  written.
+- **Reuse.** An Incus image whose property `youeye.oci.digest` is that digest is the answer (`reused: true`), and
+  nothing is read further. Loading the same file twice on a box imports it once.
+- **Checks.** The configuration must be linux/amd64 with one `diff_id` per layer; every layer is checked against its
+  digest (as stored) and its `diff_id` (as a plain tar) while it is read, twice (once to list it, once to write it).
+  Names that climb out of the root, device files, and hard links to a file the image does not keep before them are
+  refused (`invalid_archive`), as is a file cut short.
+- **Space.** Before the layers are merged and once their size is known, the data disk must keep 1 GiB free after the
+  work folder, the copy Incus keeps in `/var/lib/incus/images` and the unpacked image (three times the root
+  filesystem when both folders are on one file system): else `no_space`.
+- **What Incus gets.** The layers are merged as an overlay mount would merge them (an upper entry replaces the same
+  path; `.wh.NAME` removes NAME from the layers below; `.wh..wh..opq` hides what lower layers have in that folder)
+  into one root filesystem tar, plus a metadata tar with `config.json` (the command, environment, working folder and
+  the user as numbers, resolved in the image's own `/etc/passwd` and `/etc/group`) and `metadata.yaml` (properties
+  `type: oci`, `description`, `youeye.oci.digest`, and the image's `org.opencontainers.image.*` labels as `oci.*`).
+  That is the shape Incus itself makes for an image it pulls from a registry: an instance from it is an application
+  container. Every property is in `metadata.yaml`: Incus 7.0.2's daemon crashes when properties come on the
+  `incus image import` command line and `metadata.yaml` has none. Incus's fingerprint (the sha256 of the two tars)
+  is computed first and must be what Incus answers; an image Incus does not then show as `type=oci` with the digest
+  is deleted again. The same file gives the same fingerprint on every box.
+- **Files.** The work folder is `/var/lib/youeye/cache/image-load/.load-*` on the data disk (never `/tmp`, which is
+  memory), removed when the load ends, well or not; a folder left by a load that was cut off goes at the next load.
+  Loads run one at a time (`/run/youeye/image-load.lock`).
+
+## Core containers
+
+The Control Panel (`youeye-control`), YouEye ID (`youeye-id`) and the dashboard (`youeye-ui`) are OCI containers
+Spine makes from the installed release's `cp` and `ui` files (`spine/internal/corepart/`,
+`spine/internal/container/core_oci.go`, `spine/internal/identityhost/`): the file is taken from the System update's
+cache or downloaded, checked against the release, and loaded ([Images from files](#images-from-files)); Spine records
+which image digest each release file holds (`<State>/core/images/`), and each container records the digest it was
+made from (`user.youeye.core.image`). The System update and `youeye appliance health` compare the two.
+
+- **No state inside.** The images have no shell. Each container's own files are in a host folder mounted read-only:
+  `/var/lib/youeye-state/core/control/etc` at `/etc/youeye` (`control.env`, `sso.env`, the CLI and bridge tokens,
+  the Incus client certificate, `core-component.json`) and `…/control/selection` at
+  `/var/lib/youeye-state/core-selection`; `/var/lib/youeye-state/core/id/etc` at `/etc/youeye-id`;
+  `/var/lib/youeye/core/ui/etc` at `/etc/youeye` in the dashboard. Spine writes them (whole files, renamed into
+  place) and restarts a running container whose folder changed. The Control Panel also gets the data disk, the
+  release cache (read-only), the host's `/proc/meminfo` and route table, a tmpfs at `/run/youeye` with Spine's socket
+  in it, and the host's `/usr/bin/flock` (read-only, the same path: its locks on Data are the ones Spine takes on the
+  host). YouEye ID gets only its folder and Spine's narrow door, behind its network rules.
+- **Start command.** The part's own Node on `/opt/app/server.js`, with `--env-file-if-exists=` its env files. Node
+  never lets an env file override a variable already set, so the images set only `NODE_ENV` and `HOSTNAME` (the same
+  in every env file) and no `PORT`: each part's env file gives its own (YouEye ID 3001; `server.js` takes 3000 when
+  none is set).
+- **Logs.** The console output (`youeye logs control|id|ui`, the support report); there is no journald inside.
+- **First deployment** makes `youeye-control` (`youeye deploy`), then `youeye-id` once the Control Panel has made its
+  database; the dashboard when the Control Panel asks (`POST /api/core/ui`). First boot's resume check reads
+  `user.youeye.core.image` of `youeye-control` and `youeye-id`.
+- **Replacing** a part keeps the old container, stopped, as `<name>-previous`, with its `eth0` and autostart kept in
+  `user.youeye.core.*` keys until the replacement is committed. Its `eth0` is masked (a `none` device) meanwhile, so
+  Incus releases its DHCP lease: a lease left with the old MAC makes the bridge's DHCP give the new container a dynamic
+  address instead of its static one. Restoring gives the old one back its name, `eth0`, address and devices and
+  removes the new one ([core-release-contract.md](core-release-contract.md#core-parts-from-images)).
+
 ## Host maintenance (API service)
 
 `youeye api serve` runs `internal/cmd/host_maintenance.go` at start and then daily, so it ships with Spine updates:
@@ -349,15 +425,11 @@ The update journal's `release_notes` field (`systemupdate`) is older, unused and
   the Control Panel's unused-image pruning removes the images nothing uses. New boxes get both from the Incus preseed
   (`spine/internal/incus/install.go`); host maintenance sets either one that is not `0` on existing boxes, retrying
   up to 10 times 30 s apart because Incus may still be starting (`✓ Incus cached-image refresh disabled …`, `✓ Incus
-  cached-image expiry disabled …` in `journalctl -u youeye` when it changed one). The Debian base of the system
-  containers is the local image `youeye-debian-12`, which does not refresh by itself either: Spine imports it from
-  the System image, checked against its pin, and moves the alias only when a new System image pins another build
-  (`EnsureSystemBaseImage` in `spine/internal/incus/images.go`; [architecture.md](architecture.md)).
-- **Old service trees:** removes the `/opt/.youeye-core-<hash>` trees that finished System updates left in
-  `youeye-control` and `youeye-ui`, only while no System request is unfinished. Besides the start and daily runs it
-  runs once more 15 minutes after start (at boot the containers are not up yet, and a Spine update restarts the
-  service in the middle of its own request). Rules in
-  [core-release-contract.md](core-release-contract.md#checkpoint-and-recovery).
+  cached-image expiry disabled …` in `journalctl -u youeye` when it changed one). The Debian base of the apps
+  that run as system containers is the local image `youeye-debian`, which does not refresh by itself either: Spine
+  imports it from the System image, checked against its pin, and moves the alias only when a new System image pins
+  another build (`EnsureSystemBaseImage` in `spine/internal/incus/images.go`). An app update then moves such an app
+  onto it ([architecture.md](architecture.md)). The core containers come from their own images.
 - **Old checkpoints and update leftovers:** the same start, 15-minute and daily runs call the System update pruning
   (`youeye update core prune`): besides old checkpoints it removes the System update folders and boot backups that
   nothing reads again and the Spine binaries the selection does not name (since 0.6.22; "Old checkpoints" in

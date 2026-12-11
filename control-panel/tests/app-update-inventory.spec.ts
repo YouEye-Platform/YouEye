@@ -291,3 +291,32 @@ test('an update that adds a job passes the inventory: a job is no container of t
   assert.deepEqual(after.resources, before.resources);
   assert.deepEqual(after.originalRunning, before.originalRunning);
 });
+
+test('a native app\'s system container may become its OCI container (platform: native), never the other way', () => {
+  const native = () => {
+    const f = fixture();
+    f.metadata.containers[0].type = 'lxd';
+    f.old.containers[0].type = 'lxd';
+    f.target.containers[0].type = 'oci';
+    for (const manifest of [f.old, f.target]) manifest.integration = 'native';
+    return f;
+  };
+  const f = native();
+  const inventory = planAppUpdateInventory(f.metadata, f.old, f.target, f.observations);
+  assert.ok(inventory.resources.some((r) => r.kind === 'container' && r.name === 'app-fixture' && r.mutable));
+
+  // Not for an app that is not native on both sides.
+  const basic = native();
+  basic.target.integration = 'basic';
+  rejected(basic, 'unsupported-runtime-topology-change');
+  // Not from an OCI container back to a system container.
+  const back = native();
+  back.metadata.containers[0].type = 'oci';
+  back.old.containers[0].type = 'oci';
+  back.target.containers[0].type = 'lxd';
+  rejected(back, 'unsupported-runtime-topology-change');
+  // The storage must stay as it was.
+  const moved = native();
+  moved.target.containers[0].volumes[0].container = '/elsewhere';
+  rejected(moved, 'unsupported-storage-topology-change');
+});

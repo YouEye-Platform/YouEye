@@ -9,11 +9,11 @@ function read(path) {
   return readFileSync(join(cpRoot, path), 'utf8');
 }
 
-test('LXD updater creates rollback state before trust repair or no-op restart', () => {
+test('the YouEye AI update loads its image before it touches the running container, and keeps the old one until accepted', () => {
   const updater = read('src/lib/apps/lxd-updater.ts');
-
-  assert.match(updater, /injectCaddyRootCA/);
-  assert.match(updater, /Caddy root CA trusted in \$\{containerName\}/);
-  assert.match(updater, /systemctl start \$\{serviceName\}/);
-  assert.ok(updater.indexOf('await createSnapshot(containerName, SNAPSHOT_NAME)') < updater.indexOf('await injectCaddyRootCA(containerName)'));
+  const staged = updater.indexOf('await stagePointerImage(selected)');
+  assert.ok(staged > 0);
+  assert.ok(staged < updater.indexOf('await replacePointerRuntime('));
+  assert.ok(updater.indexOf('await deployPointerContainer(staged, false)') < updater.indexOf('await configurePointerService()'));
+  assert.ok(updater.indexOf('await configurePointerService()') < updater.indexOf('await savePointerReleaseState({ schema'));
 });

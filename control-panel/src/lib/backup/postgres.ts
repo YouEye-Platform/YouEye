@@ -7,20 +7,30 @@ import { restoredAppOwnerSessionPolicy } from './postgres-owner-policy';
 
 export const PLATFORM_POSTGRES_CONTAINER = 'youeye-postgres';
 export const PLATFORM_POSTGRES_ADMIN = 'youeye';
-export const PLATFORM_DATABASES = ['youeye', 'youeye_ui', 'pointer'] as const;
+/** YouEye ID's own database and its two logins (lib/postgres/identity-database.ts). */
+export const IDENTITY_DATABASE_NAME = 'youeye_id';
+/**
+ * The platform databases a core backup holds, each in `backup-meta.json`'s list. `pointer` and `youeye_id` are left out
+ * where they do not exist yet (a box from before YouEye AI, a backup from before YouEye ID had its own database), so a
+ * backup without them restores: YouEye ID's is then made again from the identity tables in `youeye`.
+ */
+export const PLATFORM_DATABASES = ['youeye', 'youeye_ui', 'pointer', IDENTITY_DATABASE_NAME] as const;
+export const REQUIRED_PLATFORM_DATABASES = ['youeye', 'youeye_ui'] as const;
 
 export function isPlatformDatabase(value: string): value is (typeof PLATFORM_DATABASES)[number] {
   return (PLATFORM_DATABASES as readonly string[]).includes(value);
 }
 
-/** The platform's own roles: its administrator and PostgreSQL's superuser. No app may name them. */
+export const IDENTITY_DATABASE_ROLES = ['youeye_id_owner', 'youeye_id_app'] as const;
+
+/** The platform's own roles: its administrator, YouEye ID's logins and PostgreSQL's superuser. No app may name them. */
 function isPlatformRole(value: string): boolean {
-  return value === PLATFORM_POSTGRES_ADMIN || value === 'postgres';
+  return value === PLATFORM_POSTGRES_ADMIN || value === 'postgres' || (IDENTITY_DATABASE_ROLES as readonly string[]).includes(value);
 }
 
 /** The platform's databases and PostgreSQL's own (maintenance and templates). No app may name them. */
 function isReservedDatabase(value: string): boolean {
-  return isPlatformDatabase(value) || ['postgres', 'template0', 'template1'].includes(value);
+  return isPlatformDatabase(value) || [IDENTITY_DATABASE_NAME, 'postgres', 'template0', 'template1'].includes(value);
 }
 
 export async function platformDatabaseExists(databaseInput: string): Promise<boolean> {
@@ -208,6 +218,32 @@ export async function replacePlatformDatabase(databaseInput: string, dump: Buffe
     user: PLATFORM_POSTGRES_ADMIN,
     dump,
   });
+}
+
+/**
+ * YouEye ID's database from a backup: made again empty with its logins, grants and pg_hba lines, then the dump
+ * applied as its owner login, so every object is the owner's as the move makes them. The schema step that follows
+ * (`refreshIdentitySchemaAfterRestore`) finds the move's record in it and adds only this release's changes.
+ */
+export async function replaceIdentityDatabase(dump: Buffer): Promise<void> {
+  await dropIdentityDatabase();
+  const { ensureIdentityDatabase, identityDumpAsOwner } = await import('@/lib/postgres/identity-database');
+  await ensureIdentityDatabase();
+  await applyPostgresDump({
+    container: PLATFORM_POSTGRES_CONTAINER,
+    database: IDENTITY_DATABASE_NAME,
+    user: PLATFORM_POSTGRES_ADMIN,
+    dump: identityDumpAsOwner(dump),
+  });
+}
+
+/**
+ * A backup made before YouEye ID had its own database: the restored `youeye` holds its tables, so YouEye ID's database
+ * goes and the schema step copies them again, as the System update's move did.
+ */
+export async function dropIdentityDatabase(): Promise<void> {
+  const maintenance = ['psql', '--username', PLATFORM_POSTGRES_ADMIN, '--dbname', 'postgres', '--set', 'ON_ERROR_STOP=1'];
+  await dropDatabaseForced(PLATFORM_POSTGRES_CONTAINER, maintenance, IDENTITY_DATABASE_NAME);
 }
 
 /** The apps the restored dashboard database holds a service credential for (active or revoked). */

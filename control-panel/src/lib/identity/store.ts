@@ -1,11 +1,11 @@
 import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'crypto';
-import { platformCommand } from '@/lib/postgres/platform';
+import { identityDatabaseCommand } from './database';
+import { identityOperation, operationsRunHere } from './internal-api';
 import { clearForwardAuthCaches } from './forward-auth-cache';
 import { requireIdentityPassword } from './password-policy';
 import { requireIdentityUsername } from './username-policy';
 import { ADMISSION_COPY_SCHEMA_SQL } from '@/lib/copy/admission-schema';
 import { ADMISSION_SCHEMA_SQL } from '@/lib/admission/schema';
-import { runCoreSchemaOnce } from '@/lib/updates/core-schema';
 import { IDENTITY_HELD_NAMES_SQL, IDENTITY_REMOVAL_COLUMNS_SQL } from './removal-sql';
 
 
@@ -121,7 +121,7 @@ export async function identityStatementRows<T>(ctes: string, outputSelect: strin
     SELECT COALESCE(json_agg(row_to_json(identity_result)), '[]'::json)::text FROM identity_result`);
 }
 
-const psql = platformCommand;
+const psql = identityDatabaseCommand;
 
 async function queryRows<T>(selectSql: string): Promise<T[]> {
   const out = await psql(`WITH t AS (${selectSql}) SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM t`);
@@ -138,10 +138,16 @@ async function queryCommandRows<T>(command: string): Promise<T[]> {
 let schemaReady = false;
 let schemaSetup: Promise<void> | null = null;
 
+/**
+ * Whether YouEye ID's database answers, once per process. Nothing here changes the schema: the Control Panel applies
+ * IDENTITY_SCHEMA_SQL as the database's owner in the schema step of a System update, at a fresh install and after a
+ * restore (lib/postgres/identity-database.ts); YouEye ID's runtime login could not (it has no CREATE).
+ */
 export async function ensureIdentitySchema(): Promise<void> {
-  if (schemaReady) return;
+  // The Control Panel opens no connection here: what it asks goes through the internal API.
+  if (schemaReady || !operationsRunHere()) return;
   if (schemaSetup) return schemaSetup;
-  schemaSetup = psql('SELECT 1').then(() => runCoreSchemaOnce('cp', initializeIdentitySchema));
+  schemaSetup = psql('SELECT 1').then(() => undefined);
   try {
     await schemaSetup;
     schemaReady = true;
@@ -150,18 +156,25 @@ export async function ensureIdentitySchema(): Promise<void> {
   }
 }
 
-/** A full restore replaces the database while this CP process may survive. */
+/** Applies YouEye ID's schema (idempotent) on the connection the caller may hold: the owner login, in the Control Panel. */
+export async function applyIdentitySchema(): Promise<void> {
+  await psql(IDENTITY_SCHEMA_SQL);
+  schemaReady = true;
+}
+
+/** A full restore replaces the databases while this Control Panel process may survive: the schema runs again once. */
 export async function refreshIdentitySchemaAfterRestore(restoreRequest: string): Promise<void> {
   if (schemaSetup) await schemaSetup;
   schemaReady = false;
-  // Historical full restore is a distinct explicit lifecycle attempt. Its
-  // database may predate this installed payload even if this process survived.
-  schemaSetup = psql('SELECT 1').then(() => runCoreSchemaOnce('cp', initializeIdentitySchema, undefined, restoreRequest));
-  try { await schemaSetup; schemaReady = true; } finally { schemaSetup = null; }
+  const [{ runCoreSchemaOnce }, { setUpIdentityDatabase }] = await Promise.all([
+    import('@/lib/updates/core-schema'), import('@/lib/postgres/identity-database'),
+  ]);
+  // A historical full restore is its own lifecycle attempt: its database may predate this installed payload.
+  await runCoreSchemaOnce('cp', async () => { await setUpIdentityDatabase('restore'); }, undefined, restoreRequest);
 }
 
-async function initializeIdentitySchema(): Promise<void> {
-  await psql(`
+/** YouEye ID's tables, functions and triggers: one transaction, safe to run again. */
+export const IDENTITY_SCHEMA_SQL = `
     BEGIN;
     SELECT pg_advisory_xact_lock(hashtext('youeye-identity-schema'));
     CREATE TABLE IF NOT EXISTS identity_users (
@@ -275,6 +288,8 @@ async function initializeIdentitySchema(): Promise<void> {
       revoked_at timestamptz
     );
     CREATE INDEX IF NOT EXISTS identity_refresh_family_idx ON identity_refresh_tokens(family_id);
+    -- A session's back-channel logout reads its refresh tokens by session, and ending a session deletes them (0.8.0 on).
+    CREATE INDEX IF NOT EXISTS identity_refresh_session_idx ON identity_refresh_tokens(session_id);
     CREATE TABLE IF NOT EXISTS identity_refresh_families (
       id uuid PRIMARY KEY,
       revoked_at timestamptz
@@ -368,10 +383,9 @@ async function initializeIdentitySchema(): Promise<void> {
     ${ADMISSION_SCHEMA_SQL}
     ${ADMISSION_COPY_SCHEMA_SQL}
     COMMIT;
-  `);
-}
+  `;
 
-export async function getApplianceClaimStatus(): Promise<ApplianceClaimStatus> {
+async function getApplianceClaimStatusHere(): Promise<ApplianceClaimStatus> {
   await ensureIdentitySchema();
   const rows = await queryRows<{
     claimed: boolean;
@@ -398,6 +412,19 @@ export async function getApplianceClaimStatus(): Promise<ApplianceClaimStatus> {
 }
 
 export async function claimApplianceOwner(input: {
+  username: string;
+  password: string;
+  firstName: string;
+  lastName?: string;
+  email: string;
+}): Promise<IdentityUser | null> {
+  const owner = await claimApplianceOwnerRow(input);
+  // The owner is the first admin: give them a console account with this password (the Control Panel's part).
+  if (owner) await (await import('@/lib/console-access')).afterIdentityChange({ userId: owner.id, password: input.password });
+  return owner;
+}
+
+async function claimApplianceOwnerHere(input: {
   username: string;
   password: string;
   firstName: string;
@@ -433,14 +460,11 @@ export async function claimApplianceOwner(input: {
     )
     SELECT COALESCE(json_agg(row_to_json(linked)), '[]'::json)::text FROM linked
   `);
-  const owner = rows[0] || null;
-  // The owner is the first admin: give them a console account with this password.
-  if (owner) await (await import('@/lib/console-access')).afterIdentityChange({ userId: owner.id, password: input.password });
-  return owner;
+  return rows[0] || null;
 }
 
 /** The YouEye ID user who claimed the box (null before the claim). */
-export async function getApplianceOwnerId(): Promise<string | null> {
+async function getApplianceOwnerIdHere(): Promise<string | null> {
   await ensureIdentitySchema();
   const rows = await queryRows<{ owner_user_id: string | null }>(`
     SELECT owner_user_id::text FROM identity_appliance_claim WHERE singleton = true
@@ -448,7 +472,7 @@ export async function getApplianceOwnerId(): Promise<string | null> {
   return rows[0]?.owner_user_id || null;
 }
 
-export async function verifyApplianceOwner(username: string, password: string): Promise<IdentityUser | null> {
+async function verifyApplianceOwnerHere(username: string, password: string): Promise<IdentityUser | null> {
   const user = await verifyUser(username, password);
   if (!user) return null;
   const rows = await queryRows<{ owner_user_id: string }>(`
@@ -464,7 +488,7 @@ export async function verifyApplianceOwner(username: string, password: string): 
  * (snapshot rollback, reinstall at the same address) an old setup cookie can
  * outlive the claim it was issued for; that browser must claim or sign in again.
  */
-export async function setupOwnerIsCurrent(ownerId: string): Promise<boolean> {
+async function setupOwnerIsCurrentHere(ownerId: string): Promise<boolean> {
   await ensureIdentitySchema();
   const rows = await queryRows<{ current: boolean }>(`
     SELECT true AS current FROM identity_appliance_claim
@@ -473,7 +497,7 @@ export async function setupOwnerIsCurrent(ownerId: string): Promise<boolean> {
   return Boolean(rows[0]?.current);
 }
 
-export async function acquireSetupOperation(ownerId: string, sessionId: string): Promise<boolean> {
+async function acquireSetupOperationHere(ownerId: string, sessionId: string): Promise<boolean> {
   await ensureIdentitySchema();
   const rows = await queryRows<{ acquired: boolean }>(`
     UPDATE identity_appliance_claim
@@ -492,7 +516,7 @@ export async function acquireSetupOperation(ownerId: string, sessionId: string):
   return Boolean(rows[0]?.acquired);
 }
 
-export async function heartbeatSetupOperation(ownerId: string, sessionId: string): Promise<void> {
+async function heartbeatSetupOperationHere(ownerId: string, sessionId: string): Promise<void> {
   await ensureIdentitySchema();
   const rows = await queryRows<{ renewed: boolean }>(`
     UPDATE identity_appliance_claim
@@ -505,7 +529,7 @@ export async function heartbeatSetupOperation(ownerId: string, sessionId: string
   if (!rows[0]?.renewed) throw new Error('The active setup operation lease was lost. Reload setup before retrying.');
 }
 
-export async function releaseSetupOperation(ownerId: string, sessionId: string): Promise<void> {
+async function releaseSetupOperationHere(ownerId: string, sessionId: string): Promise<void> {
   await ensureIdentitySchema();
   await psql(`
     UPDATE identity_appliance_claim
@@ -516,7 +540,7 @@ export async function releaseSetupOperation(ownerId: string, sessionId: string):
   `);
 }
 
-export async function markApplianceSetupComplete(ownerId: string, sessionId: string): Promise<void> {
+async function markApplianceSetupCompleteHere(ownerId: string, sessionId: string): Promise<void> {
   await ensureIdentitySchema();
   const rows = await queryRows<{ completed: boolean }>(`
     UPDATE identity_appliance_claim
@@ -532,7 +556,7 @@ export async function markApplianceSetupComplete(ownerId: string, sessionId: str
 }
 
 /** Repair the one-way boundary when platform config committed before the claim marker. */
-export async function reconcileApplianceSetupComplete(): Promise<void> {
+async function reconcileApplianceSetupCompleteHere(): Promise<void> {
   await ensureIdentitySchema();
   await psql(`
     UPDATE identity_appliance_claim
@@ -543,7 +567,7 @@ export async function reconcileApplianceSetupComplete(): Promise<void> {
   `);
 }
 
-export async function createSetupHandoff(userId: string, targetOrigin: string): Promise<string> {
+async function createSetupHandoffHere(userId: string, targetOrigin: string): Promise<string> {
   await ensureIdentitySchema();
   const code = randomBytes(32).toString('base64url');
   const codeHash = createHash('sha256').update(code).digest('hex');
@@ -559,7 +583,7 @@ export async function createSetupHandoff(userId: string, targetOrigin: string): 
   return code;
 }
 
-export async function consumeSetupHandoff(code: string, targetOrigin: string): Promise<IdentityUser | null> {
+async function consumeSetupHandoffHere(code: string, targetOrigin: string): Promise<IdentityUser | null> {
   await ensureIdentitySchema();
   const codeHash = createHash('sha256').update(code).digest('hex');
   const rows = await queryRows<{ user_id: string }>(`
@@ -605,7 +629,7 @@ export async function ensureUser(input: {
   return user;
 }
 
-async function ensureUserUnderLifecycle(input: {
+async function ensureUserUnderLifecycleHere(input: {
   username: string;
   password: string;
   name: string;
@@ -643,7 +667,7 @@ async function ensureUserUnderLifecycle(input: {
   return rows[0];
 }
 
-export async function verifyUser(username: string, password: string): Promise<IdentityUser | null> {
+async function verifyUserHere(username: string, password: string): Promise<IdentityUser | null> {
   await ensureIdentitySchema();
   const rows = await queryRows<IdentityUser & { password_hash: string }>(`
     SELECT id::text, username, password_hash, name, first_name, last_name, email, groups, is_admin, is_active
@@ -672,7 +696,7 @@ export async function verifyUser(username: string, password: string): Promise<Id
   return safeUser;
 }
 
-export async function getUserById(id: string): Promise<IdentityUser | null> {
+async function getUserByIdHere(id: string): Promise<IdentityUser | null> {
   await ensureIdentitySchema();
   const rows = await queryRows<IdentityUser>(`
     SELECT ${USER_COLUMNS}
@@ -683,7 +707,7 @@ export async function getUserById(id: string): Promise<IdentityUser | null> {
   return rows[0] || null;
 }
 
-export async function getUserByUsername(username: string): Promise<IdentityUser | null> {
+async function getUserByUsernameHere(username: string): Promise<IdentityUser | null> {
   await ensureIdentitySchema();
   const rows = await queryRows<IdentityUser>(`
     SELECT ${USER_COLUMNS}
@@ -694,7 +718,7 @@ export async function getUserByUsername(username: string): Promise<IdentityUser 
   return rows[0] || null;
 }
 
-export async function listIdentityUsers(search?: string): Promise<IdentityUser[]> {
+async function listIdentityUsersHere(search?: string): Promise<IdentityUser[]> {
   await ensureIdentitySchema();
   const where = search
     ? `WHERE username ILIKE '%' || ${sql(search)} || '%' OR name ILIKE '%' || ${sql(search)} || '%' OR email ILIKE '%' || ${sql(search)} || '%'`
@@ -720,7 +744,7 @@ export async function createIdentityUser(input: {
   return withIdentityLifecycle(() => createIdentityUserUnderLifecycle(input));
 }
 
-async function createIdentityUserUnderLifecycle(input: {
+async function createIdentityUserUnderLifecycleHere(input: {
   username: string;
   password: string;
   firstName: string;
@@ -792,7 +816,7 @@ export async function updateIdentityUser(
   });
 }
 
-async function updateIdentityUserUnderLifecycle(id: string, patch: IdentityUserPatch): Promise<IdentityUser> {
+async function updateIdentityUserUnderLifecycleHere(id: string, patch: IdentityUserPatch): Promise<IdentityUser> {
   await ensureIdentitySchema();
   if (patch.isActive === false || patch.isAdmin === false) await assertIdentityDisposition(id, 'disable');
   const assignments: string[] = ['updated_at = now()'];
@@ -856,14 +880,14 @@ export async function deleteIdentityUser(id: string, beforeDelete?: (current: Id
   });
 }
 
-async function deleteIdentityUserUnderLifecycle(id: string): Promise<void> {
+async function deleteIdentityUserUnderLifecycleHere(id: string): Promise<void> {
   await ensureIdentitySchema();
   await assertIdentityDisposition(id, 'delete');
   await psql(`DELETE FROM identity_users WHERE id = ${sql(id)}`);
 }
 
 /** Why a removal's final step waits (`null` once it no longer does); only for a person still removed. */
-export async function setIdentityRemovalError(id: string, message: string | null): Promise<void> {
+async function setIdentityRemovalErrorHere(id: string, message: string | null): Promise<void> {
   await ensureIdentitySchema();
   await psql(`UPDATE identity_users SET removal_error = ${sql(message)}
     WHERE id = ${sql(id)}::uuid AND removed_at IS NOT NULL`);
@@ -880,7 +904,7 @@ export function removalDate(value: string | Date | null | undefined): string {
  * People with a removal mark, oldest due first: removed and not yet final, and any an older release enabled again
  * (`isPersonRemoved` tells them apart).
  */
-export async function listRemovedIdentityUsers(): Promise<IdentityUser[]> {
+async function listRemovedIdentityUsersHere(): Promise<IdentityUser[]> {
   await ensureIdentitySchema();
   return queryRows<IdentityUser>(`SELECT ${USER_COLUMNS} FROM identity_users
     WHERE removed_at IS NOT NULL ORDER BY removal_due_at ASC, username ASC`);
@@ -891,7 +915,7 @@ export async function listRemovedIdentityUsers(): Promise<IdentityUser[]> {
  * deleted, so neither is ever free meanwhile). Market apps find YouEye ID accounts by either: a new person given one
  * would sign in to the old account and see its data.
  */
-export async function holdIdentityNames(user: Pick<IdentityUser, 'id' | 'username' | 'email'>): Promise<void> {
+async function holdIdentityNamesHere(user: Pick<IdentityUser, 'id' | 'username' | 'email'>): Promise<void> {
   await ensureIdentitySchema();
   await psql(`INSERT INTO identity_held_names (removed_id, username, email)
     VALUES (${sql(user.id)}::uuid, ${sql(user.username)}, ${sql((user.email || '').trim())})
@@ -902,7 +926,7 @@ export async function holdIdentityNames(user: Pick<IdentityUser, 'id' | 'usernam
  * Free a removed person's username and email. Only deleting that person's kept data may call this: until then a new
  * person with either would sign in to the old account in apps that match by username or email.
  */
-export async function releaseHeldNames(removedId: string): Promise<void> {
+async function releaseHeldNamesHere(removedId: string): Promise<void> {
   await ensureIdentitySchema();
   await psql(`DELETE FROM identity_held_names WHERE removed_id = ${sql(removedId)}::uuid`);
 }
@@ -936,7 +960,7 @@ async function refuseHeldNames(input: { username?: string; email?: string }): Pr
 }
 
 /** Preflight before external credential mutations; database triggers also guard commit. */
-export async function assertIdentityDisposition(id: string, action: 'disable' | 'delete'): Promise<void> {
+async function assertIdentityDispositionHere(id: string, action: 'disable' | 'delete'): Promise<void> {
   await ensureIdentitySchema();
   const owner = await queryRows(`SELECT owner_user_id FROM identity_appliance_claim WHERE owner_user_id = ${sql(id)}::uuid`);
   if (owner.length) throw dispositionError('Appliance owner and management recovery access must remain active');
@@ -972,7 +996,7 @@ export function isIdentityDispositionError(error: unknown): boolean {
     || /Owned application or private data requires explicit disposition/.test(error.message));
 }
 
-export async function ensureClient(input: {
+async function ensureClientHere(input: {
   clientId: string;
   clientSecret: string;
   name: string;
@@ -1004,7 +1028,7 @@ export async function ensureClient(input: {
   return rows[0];
 }
 
-export async function getClient(clientId: string): Promise<IdentityClient | null> {
+async function getClientHere(clientId: string): Promise<IdentityClient | null> {
   await ensureIdentitySchema();
   const rows = await queryRows<IdentityClient>(`
     SELECT client_id, client_secret, name, redirect_uris, post_logout_redirect_uris, backchannel_logout_uri, scopes, role_claim
@@ -1016,18 +1040,18 @@ export async function getClient(clientId: string): Promise<IdentityClient | null
 }
 
 /** Only the back-channel logout URI (`identity/provider.ts` checks it); waiting deliveries to the old one are dropped. */
-export async function setClientBackchannelLogoutUri(clientId: string, uri: string | null): Promise<void> {
+async function setClientBackchannelLogoutUriHere(clientId: string, uri: string | null): Promise<void> {
   await ensureIdentitySchema();
   await psql(`UPDATE identity_clients SET backchannel_logout_uri = ${sql(uri)}, updated_at = now()
     WHERE client_id = ${sql(clientId)}`);
 }
 
-export async function removeClient(clientId: string): Promise<void> {
+async function removeClientHere(clientId: string): Promise<void> {
   await ensureIdentitySchema();
   await psql(`DELETE FROM identity_clients WHERE client_id = ${sql(clientId)}`);
 }
 
-export async function createAuthCode(input: {
+async function createAuthCodeHere(input: {
   clientId: string;
   userId: string;
   redirectUri: string;
@@ -1059,7 +1083,7 @@ export async function createAuthCode(input: {
   return code;
 }
 
-export async function consumeAuthCode(code: string, clientId: string, redirectUri: string): Promise<AuthCode | null> {
+async function consumeAuthCodeHere(code: string, clientId: string, redirectUri: string): Promise<AuthCode | null> {
   await ensureIdentitySchema();
   const rows = await identityStatementRows<AuthCode>(`
     eligible AS MATERIALIZED (
@@ -1084,7 +1108,7 @@ export async function consumeAuthCode(code: string, clientId: string, redirectUr
 const SESSION_IDLE_DAYS = 7;
 const SESSION_MAX_DAYS = 30;
 
-export async function createIdentitySession(userId: string): Promise<IdentitySession> {
+async function createIdentitySessionHere(userId: string): Promise<IdentitySession> {
   await ensureIdentitySchema();
   const rows = await queryRows<IdentitySession>(`
     INSERT INTO identity_sessions (user_id, idle_expires_at, expires_at)
@@ -1094,7 +1118,7 @@ export async function createIdentitySession(userId: string): Promise<IdentitySes
   return rows[0];
 }
 
-export async function getIdentitySessionById(sessionId: string, touch = false): Promise<IdentitySession | null> {
+async function getIdentitySessionByIdHere(sessionId: string, touch = false): Promise<IdentitySession | null> {
   await ensureIdentitySchema();
   if (!/^[0-9a-f-]{36}$/i.test(sessionId)) return null;
   const rows = await queryRows<IdentitySession>(`
@@ -1108,7 +1132,7 @@ export async function getIdentitySessionById(sessionId: string, touch = false): 
   return rows[0] || null;
 }
 
-export async function revokeIdentitySession(sessionId: string): Promise<void> {
+async function revokeIdentitySessionHere(sessionId: string): Promise<void> {
   await ensureIdentitySchema();
   if (!/^[0-9a-f-]{36}$/i.test(sessionId)) return;
   await psql(`UPDATE identity_sessions SET revoked_at = COALESCE(revoked_at, now()) WHERE id = ${sql(sessionId)}::uuid`);
@@ -1119,14 +1143,14 @@ export async function revokeIdentitySession(sessionId: string): Promise<void> {
  * Whether the session's row is still there, revoked or not. Sessions are never deleted on their own: one is gone only
  * because its person was deleted (ON DELETE CASCADE), with its participants.
  */
-export async function identitySessionExists(sessionId: string): Promise<boolean> {
+async function identitySessionExistsHere(sessionId: string): Promise<boolean> {
   await ensureIdentitySchema();
   if (!/^[0-9a-f-]{36}$/i.test(sessionId)) return false;
   const rows = await queryRows<{ found: number }>(`SELECT 1 AS found FROM identity_sessions WHERE id = ${sql(sessionId)}::uuid`);
   return rows.length > 0;
 }
 
-export async function listSessionLogoutClients(sessionId: string): Promise<Array<{ client_id: string; uri: string; user_id: string }>> {
+async function listSessionLogoutClientsHere(sessionId: string): Promise<Array<{ client_id: string; uri: string; user_id: string }>> {
   await ensureIdentitySchema();
   if (!/^[0-9a-f-]{36}$/i.test(sessionId)) return [];
   return queryRows<{ client_id: string; uri: string; user_id: string }>(`
@@ -1140,7 +1164,7 @@ export async function listSessionLogoutClients(sessionId: string): Promise<Array
   `);
 }
 
-export async function listUserLogoutSessions(userId: string): Promise<Array<{ id: string }>> {
+async function listUserLogoutSessionsHere(userId: string): Promise<Array<{ id: string }>> {
   await ensureIdentitySchema();
   return queryRows<{ id: string }>(`
     SELECT id::text FROM identity_sessions
@@ -1153,7 +1177,7 @@ export async function listUserLogoutSessions(userId: string): Promise<Array<{ id
  * `userId` and `issuedAt` (apps refuse a logout token older than a few minutes), and the stored one is what a release
  * that predates those columns sends after a rollback.
  */
-export async function enqueueLogoutDelivery(input: {
+async function enqueueLogoutDeliveryHere(input: {
   sessionId: string; clientId: string; uri: string; token: string; userId: string; issuedAt?: number; eventKey?: string;
 }): Promise<void> {
   await ensureIdentitySchema();
@@ -1166,7 +1190,7 @@ export async function enqueueLogoutDelivery(input: {
     ON CONFLICT (event_key) DO NOTHING`);
 }
 
-export async function getDueLogoutDeliveries(): Promise<LogoutDelivery[]> {
+async function getDueLogoutDeliveriesHere(): Promise<LogoutDelivery[]> {
   await ensureIdentitySchema();
   return queryRows<LogoutDelivery>(`
     SELECT id::text, client_id, uri, logout_token, attempts, session_id::text, user_id::text, issued_at
@@ -1178,7 +1202,7 @@ export async function getDueLogoutDeliveries(): Promise<LogoutDelivery[]> {
   `);
 }
 
-export async function finishLogoutDelivery(id: string, delivered: boolean): Promise<void> {
+async function finishLogoutDeliveryHere(id: string, delivered: boolean): Promise<void> {
   await ensureIdentitySchema();
   if (!/^[0-9a-f-]{36}$/i.test(id)) return;
   await psql(`UPDATE identity_logout_deliveries
@@ -1189,7 +1213,7 @@ export async function finishLogoutDelivery(id: string, delivered: boolean): Prom
     WHERE id = ${sql(id)}::uuid AND delivered_at IS NULL`);
 }
 
-export async function revokeAllIdentitySessions(userId: string): Promise<number> {
+async function revokeAllIdentitySessionsHere(userId: string): Promise<number> {
   await ensureIdentitySchema();
   const rows = await queryCommandRows<{ count: number }>(`
     WITH cutoff AS (
@@ -1207,7 +1231,7 @@ export async function revokeAllIdentitySessions(userId: string): Promise<number>
   return rows[0]?.count || 0;
 }
 
-export async function isUserTokenInvalidated(userId: string, issuedAt: number): Promise<boolean> {
+async function isUserTokenInvalidatedHere(userId: string, issuedAt: number): Promise<boolean> {
   await ensureIdentitySchema();
   const rows = await queryRows<{ revoked_before: string }>(`
     SELECT revoked_before::text FROM identity_revoked_before WHERE user_id = ${sql(userId)}::uuid
@@ -1215,7 +1239,7 @@ export async function isUserTokenInvalidated(userId: string, issuedAt: number): 
   return rows.length > 0 && issuedAt * 1000 <= Date.parse(rows[0].revoked_before);
 }
 
-export async function isIdentitySessionActiveForUser(sessionId: string, userId: string): Promise<boolean> {
+async function isIdentitySessionActiveForUserHere(sessionId: string, userId: string): Promise<boolean> {
   const session = await getIdentitySessionById(sessionId);
   return session?.user_id === userId;
 }
@@ -1224,8 +1248,22 @@ function tokenHash(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
 
-export class IdentityGrantInvalidated extends Error {}
-export async function issueRefreshToken(input: {
+/**
+ * A grant (a code or a refresh token) whose session or admission changed while it was issued. The routes that issue
+ * grants run in YouEye ID; when a call crosses its internal API the error keeps only its name, so it is known by name.
+ */
+export class IdentityGrantInvalidated extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'IdentityGrantInvalidated';
+  }
+}
+
+/** True for IdentityGrantInvalidated, also after it crossed YouEye ID's internal API. */
+export function isIdentityGrantInvalidated(error: unknown): boolean {
+  return error instanceof Error && error.name === 'IdentityGrantInvalidated';
+}
+async function issueRefreshTokenHere(input: {
   clientId: string;
   userId: string;
   sessionId: string;
@@ -1257,7 +1295,7 @@ export async function issueRefreshToken(input: {
   return token;
 }
 
-export async function rotateRefreshToken(token: string, clientId: string): Promise<{
+async function rotateRefreshTokenHere(token: string, clientId: string): Promise<{
   userId: string; sessionId: string; scope: string; token: string;
 } | null> {
   await ensureIdentitySchema();
@@ -1271,7 +1309,7 @@ export async function rotateRefreshToken(token: string, clientId: string): Promi
   return { userId: row.user_id, sessionId: row.session_id, scope: row.scope, token: replacement };
 }
 
-export async function revokeRefreshToken(token: string, clientId: string): Promise<void> {
+async function revokeRefreshTokenHere(token: string, clientId: string): Promise<void> {
   await ensureIdentitySchema();
   if (!token) return;
   await psql(`UPDATE identity_refresh_families SET revoked_at = COALESCE(revoked_at, now())
@@ -1279,14 +1317,14 @@ export async function revokeRefreshToken(token: string, clientId: string): Promi
     WHERE token_hash = ${sql(tokenHash(token))} AND client_id = ${sql(clientId)})`);
 }
 
-export async function revokeAccessToken(tokenId: string, expiresAt: number): Promise<void> {
+async function revokeAccessTokenHere(tokenId: string, expiresAt: number): Promise<void> {
   await ensureIdentitySchema();
   if (!/^[0-9a-f-]{36}$/i.test(tokenId)) return;
   await psql(`INSERT INTO identity_revoked_access_tokens (token_id, expires_at)
     VALUES (${sql(tokenId)}::uuid, to_timestamp(${sql(expiresAt)})) ON CONFLICT (token_id) DO NOTHING`);
 }
 
-export async function isAccessTokenRevoked(tokenId: string): Promise<boolean> {
+async function isAccessTokenRevokedHere(tokenId: string): Promise<boolean> {
   await ensureIdentitySchema();
   if (!/^[0-9a-f-]{36}$/i.test(tokenId)) return true;
   const rows = await queryRows<{ token_id: string }>(`
@@ -1295,7 +1333,7 @@ export async function isAccessTokenRevoked(tokenId: string): Promise<boolean> {
   return rows.length > 0;
 }
 
-export async function getAppConsent(userId: string, clientId: string): Promise<IdentityAppConsent | null> {
+async function getAppConsentHere(userId: string, clientId: string): Promise<IdentityAppConsent | null> {
   await ensureIdentitySchema();
   const rows = await queryRows<IdentityAppConsent>(`
     SELECT user_id::text, client_id, scopes, granted_at::text, updated_at::text
@@ -1307,7 +1345,7 @@ export async function getAppConsent(userId: string, clientId: string): Promise<I
   return rows[0] || null;
 }
 
-export async function upsertAppConsent(input: {
+async function upsertAppConsentHere(input: {
   userId: string;
   clientId: string;
   scopes: string[];
@@ -1325,7 +1363,7 @@ export async function upsertAppConsent(input: {
   return rows[0];
 }
 
-export async function revokeAppConsent(userId: string, clientId: string): Promise<void> {
+async function revokeAppConsentHere(userId: string, clientId: string): Promise<void> {
   await ensureIdentitySchema();
   await psql(`
     DELETE FROM identity_app_consents
@@ -1361,7 +1399,7 @@ export async function getIdentitySecret(purpose: string): Promise<string | null>
  * Managed clients keep their logical issuer and refresh/session behavior.
  * Users, subjects, consent, signing keys and client registrations are retained.
  */
-export async function invalidatePublicOidcState(): Promise<void> {
+async function invalidatePublicOidcStateHere(): Promise<void> {
   await ensureIdentitySchema();
   await psql(`BEGIN;
     UPDATE identity_auth_codes SET used_at = COALESCE(used_at, now())
@@ -1431,8 +1469,69 @@ export async function withIdentityLifecycle<T>(work: () => Promise<T>): Promise<
 // Independent copies freeze identity and every app: membership and active identity change the authority of every
 // app whose current policy evaluates the principal. Retain all app gates through SQL.
 export async function withIdentityAppLifecycle<T>(work: () => Promise<T>): Promise<T> {
+  const apps = await lifecycleApps();
+  const { withAppLifecycles } = await import('../market/update-admission');
+  return withAppLifecycles(['identity', ...apps], work);
+}
+
+async function lifecycleAppsHere(): Promise<string[]> {
   await ensureIdentitySchema();
   const apps = await queryRows<{app_id: string}>(`SELECT app_id FROM admission_policies WHERE state <> 'deleted' ORDER BY app_id`);
-  const { withAppLifecycles } = await import('../market/update-admission');
-  return withAppLifecycles(['identity', ...apps.map(app => app.app_id)], work);
+  return apps.map(app => app.app_id);
 }
+
+// ─── YouEye ID's internal API (lib/identity/internal-api.ts) ─────────────────────
+// Each runs in YouEye ID; the Control Panel asks for it. The signing secrets above are not among them.
+export const getApplianceClaimStatus = identityOperation('identity.getApplianceClaimStatus', getApplianceClaimStatusHere);
+export const getApplianceOwnerId = identityOperation('identity.getApplianceOwnerId', getApplianceOwnerIdHere);
+export const verifyApplianceOwner = identityOperation('identity.verifyApplianceOwner', verifyApplianceOwnerHere);
+export const setupOwnerIsCurrent = identityOperation('identity.setupOwnerIsCurrent', setupOwnerIsCurrentHere);
+export const acquireSetupOperation = identityOperation('identity.acquireSetupOperation', acquireSetupOperationHere);
+export const heartbeatSetupOperation = identityOperation('identity.heartbeatSetupOperation', heartbeatSetupOperationHere);
+export const releaseSetupOperation = identityOperation('identity.releaseSetupOperation', releaseSetupOperationHere);
+export const markApplianceSetupComplete = identityOperation('identity.markApplianceSetupComplete', markApplianceSetupCompleteHere);
+export const reconcileApplianceSetupComplete = identityOperation('identity.reconcileApplianceSetupComplete', reconcileApplianceSetupCompleteHere);
+export const createSetupHandoff = identityOperation('identity.createSetupHandoff', createSetupHandoffHere);
+export const consumeSetupHandoff = identityOperation('identity.consumeSetupHandoff', consumeSetupHandoffHere);
+export const verifyUser = identityOperation('identity.verifyUser', verifyUserHere);
+export const getUserById = identityOperation('identity.getUserById', getUserByIdHere);
+export const getUserByUsername = identityOperation('identity.getUserByUsername', getUserByUsernameHere);
+export const listIdentityUsers = identityOperation('identity.listIdentityUsers', listIdentityUsersHere);
+export const setIdentityRemovalError = identityOperation('identity.setIdentityRemovalError', setIdentityRemovalErrorHere);
+export const listRemovedIdentityUsers = identityOperation('identity.listRemovedIdentityUsers', listRemovedIdentityUsersHere);
+export const holdIdentityNames = identityOperation('identity.holdIdentityNames', holdIdentityNamesHere);
+export const releaseHeldNames = identityOperation('identity.releaseHeldNames', releaseHeldNamesHere);
+export const assertIdentityDisposition = identityOperation('identity.assertIdentityDisposition', assertIdentityDispositionHere);
+export const ensureClient = identityOperation('identity.ensureClient', ensureClientHere);
+export const getClient = identityOperation('identity.getClient', getClientHere);
+export const setClientBackchannelLogoutUri = identityOperation('identity.setClientBackchannelLogoutUri', setClientBackchannelLogoutUriHere);
+export const removeClient = identityOperation('identity.removeClient', removeClientHere);
+export const createAuthCode = identityOperation('identity.createAuthCode', createAuthCodeHere);
+export const consumeAuthCode = identityOperation('identity.consumeAuthCode', consumeAuthCodeHere);
+export const createIdentitySession = identityOperation('identity.createIdentitySession', createIdentitySessionHere);
+export const getIdentitySessionById = identityOperation('identity.getIdentitySessionById', getIdentitySessionByIdHere);
+export const revokeIdentitySession = identityOperation('identity.revokeIdentitySession', revokeIdentitySessionHere);
+export const identitySessionExists = identityOperation('identity.identitySessionExists', identitySessionExistsHere);
+export const listSessionLogoutClients = identityOperation('identity.listSessionLogoutClients', listSessionLogoutClientsHere);
+export const listUserLogoutSessions = identityOperation('identity.listUserLogoutSessions', listUserLogoutSessionsHere);
+export const enqueueLogoutDelivery = identityOperation('identity.enqueueLogoutDelivery', enqueueLogoutDeliveryHere);
+export const getDueLogoutDeliveries = identityOperation('identity.getDueLogoutDeliveries', getDueLogoutDeliveriesHere);
+export const finishLogoutDelivery = identityOperation('identity.finishLogoutDelivery', finishLogoutDeliveryHere);
+export const revokeAllIdentitySessions = identityOperation('identity.revokeAllIdentitySessions', revokeAllIdentitySessionsHere);
+export const isUserTokenInvalidated = identityOperation('identity.isUserTokenInvalidated', isUserTokenInvalidatedHere);
+export const isIdentitySessionActiveForUser = identityOperation('identity.isIdentitySessionActiveForUser', isIdentitySessionActiveForUserHere);
+export const issueRefreshToken = identityOperation('identity.issueRefreshToken', issueRefreshTokenHere);
+export const rotateRefreshToken = identityOperation('identity.rotateRefreshToken', rotateRefreshTokenHere);
+export const revokeRefreshToken = identityOperation('identity.revokeRefreshToken', revokeRefreshTokenHere);
+export const revokeAccessToken = identityOperation('identity.revokeAccessToken', revokeAccessTokenHere);
+export const isAccessTokenRevoked = identityOperation('identity.isAccessTokenRevoked', isAccessTokenRevokedHere);
+export const getAppConsent = identityOperation('identity.getAppConsent', getAppConsentHere);
+export const upsertAppConsent = identityOperation('identity.upsertAppConsent', upsertAppConsentHere);
+export const revokeAppConsent = identityOperation('identity.revokeAppConsent', revokeAppConsentHere);
+export const invalidatePublicOidcState = identityOperation('identity.invalidatePublicOidcState', invalidatePublicOidcStateHere);
+const ensureUserUnderLifecycle = identityOperation('identity.ensureUser', ensureUserUnderLifecycleHere);
+const createIdentityUserUnderLifecycle = identityOperation('identity.createIdentityUser', createIdentityUserUnderLifecycleHere);
+const updateIdentityUserUnderLifecycle = identityOperation('identity.updateIdentityUser', updateIdentityUserUnderLifecycleHere);
+const deleteIdentityUserUnderLifecycle = identityOperation('identity.deleteIdentityUser', deleteIdentityUserUnderLifecycleHere);
+const claimApplianceOwnerRow = identityOperation('identity.claimApplianceOwner', claimApplianceOwnerHere);
+const lifecycleApps = identityOperation('identity.lifecycleApps', lifecycleAppsHere);

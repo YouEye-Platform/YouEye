@@ -941,7 +941,7 @@ test('without port: no sign-in, gate, public access, surfaces, API or proxy; web
     /health\.tcp must be a TCP port/);
   rejects(() => parseApp(appYAML({ health: { tcp: 8080 }, ports: [{ name: 'web', protocol: 'tcp', container: 8080, host: 18080 }] })),
     /health\.tcp is for an app without port/);
-  rejects(() => parseApp(appYAML(mumbleLike({ image: undefined, source: { node: '24' }, health: undefined }))), /a native app has a web page/);
+  rejects(() => parseApp(appYAML(mumbleLike({ image: undefined, source: { node: '24' }, health: undefined }))), /an app with source: has a web page/);
   rejects(() => parseApp(appYAML(mumbleLike({ listing: { description: 'x', how_to_connect: 'x'.repeat(1001) } }))), /how_to_connect/);
 });
 

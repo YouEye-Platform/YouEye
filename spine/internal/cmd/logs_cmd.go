@@ -159,9 +159,11 @@ func runLogsOf(w io.Writer, component, sidecar string, all bool, lines int) erro
 	case "spine", "youeye":
 		return logsExec(w, "journalctl", "-u", "youeye", "-n", n, "--no-pager")
 	case "control", "control-panel", "cp":
-		return logsExec(w, "incus", "exec", "youeye-control", "--", "journalctl", "-u", "youeye-control", "-n", n, "--no-pager")
+		return tailConsoleLog(w, filepath.Join(logsIncusLogRoot, "youeye-control", "console.log"), lines)
+	case "id", "identity", "youeye-id":
+		return tailConsoleLog(w, filepath.Join(logsIncusLogRoot, "youeye-id", "console.log"), lines)
 	case "ui":
-		return logsExec(w, "incus", "exec", "youeye-ui", "--", "journalctl", "-u", "youeye-ui", "-n", n, "--no-pager")
+		return tailConsoleLog(w, filepath.Join(logsIncusLogRoot, "youeye-ui", "console.log"), lines)
 	}
 	instances, err := logsListInstances()
 	if err != nil {

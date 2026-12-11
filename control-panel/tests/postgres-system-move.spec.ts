@@ -37,7 +37,7 @@ type Database = { extensions: string[]; rows: Record<string, number> };
 type Failure = 'fetch' | 'dump' | 'rebuild' | 'start' | 'restore' | 'verify' | 'undo';
 
 /** A box: youeye-postgres in a fake Incus, its files in a temporary folder, and what the move did, in order. */
-function box(options: { major?: number | null; free?: number; bytes?: number; oldFolders?: string[]; slowRestore?: boolean; clients?: string[]; fail?: Failure; running?: boolean } = {}) {
+function box(options: { major?: number | null; free?: number; bytes?: number; oldFolders?: string[]; slowRestore?: boolean; clients?: string[]; fail?: Failure; running?: boolean; identity?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'pg-move-'));
   const data = join(root, 'data');
   mkdirSync(data, { mode: 0o700 });
@@ -64,6 +64,7 @@ function box(options: { major?: number | null; free?: number; bytes?: number; ol
     postgres: { extensions: ['plpgsql'], rows: {} },
     youeye_platform: { extensions: ['pgcrypto', 'plpgsql'], rows: { 'public.users': 3, 'public.settings': 12 } },
     youeye_ui: { extensions: ['plpgsql'], rows: { 'public.pages': 7 } },
+    ...(options.identity ? { youeye_id: { extensions: ['plpgsql'], rows: { 'public.identity_users': 2 } } } : {}),
   };
   let dumped: Record<string, Database> | null = null;
   const ok = (stdout = '') => ({ exitCode: 0, stdout, stderr: '' });
@@ -142,6 +143,7 @@ function box(options: { major?: number | null; free?: number; bytes?: number; ol
     freeBytes: async () => options.free ?? 50e9,
     pause: async id => { events.push(`pause:${id}`); },
     resume: async () => { events.push('resume'); },
+    identityAccess: async () => { events.push('identity-access'); },
   };
   const move = new PostgresSystemMove(deps);
   const effects = () => events.filter(e => !e.startsWith('log:'));
@@ -152,6 +154,19 @@ async function moveOnce(b: ReturnType<typeof box>) {
   await b.move.begin(REQUEST);
   return b.move.run(REQUEST);
 }
+
+test('YouEye ID\'s database moves with the rest, and its pg_hba lines are put back on the new engine before the check', async () => {
+  const b = box({ identity: true });
+  const record = await moveOnce(b);
+  assert.equal(record.state, 'moved', record.reason);
+  assert.deepEqual(b.databases().youeye_id.rows, { 'public.identity_users': 2 });
+  const effects = b.effects();
+  assert.equal(effects.indexOf('identity-access'), effects.indexOf('restore') + 1, effects.join(' '));
+  // A box YouEye ID has no database on yet: nothing to put back.
+  const plain = box();
+  await moveOnce(plain);
+  assert.ok(!plain.effects().includes('identity-access'));
+});
 
 test('the system database moves to PostgreSQL 18; the old files stay beside it, and the record says so', async () => {
   const b = box();

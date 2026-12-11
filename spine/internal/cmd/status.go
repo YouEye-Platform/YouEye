@@ -10,6 +10,7 @@ import (
 	"github.com/youeye-platform/YouEye/releasecache"
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
 	"github.com/youeye-platform/YouEye/spine/internal/config"
+	"github.com/youeye-platform/YouEye/spine/internal/container"
 )
 
 var statusJSON bool
@@ -260,7 +261,7 @@ func getControlPanelStatus(cfg *config.Config) string {
 	appDir := cfg.Deployment.ControlPanel.AppDir
 
 	// Check if container exists
-	out, err := exec.Command("incus", "list", containerName, "--format", "csv", "-c", "s").Output()
+	out, err := exec.Command("incus", "list", "^"+containerName+"$", "--format", "csv", "-c", "s").Output()
 	if err != nil {
 		return "Not deployed"
 	}
@@ -272,21 +273,13 @@ func getControlPanelStatus(cfg *config.Config) string {
 
 	if strings.ToUpper(status) == "RUNNING" {
 		// Try to get version
-		verOut, err := exec.Command("incus", "exec", containerName, "--",
-			"cat", appDir+"/version.json").Output()
-		if err == nil {
-			var pkg struct {
-				Version    string `json:"version"`
-				SourceTree string `json:"source_tree"`
+		if pkg := container.GetInstalledIdentity(containerName, appDir); pkg.Version != "" {
+			var installed *releasecache.CoreRelease
+			if r, _, err := installedRelease(); err == nil {
+				installed = &r
 			}
-			if json.Unmarshal(verOut, &pkg) == nil {
-				var installed *releasecache.CoreRelease
-				if r, _, err := installedRelease(); err == nil {
-					installed = &r
-				}
-				if shown := containerRelease(installed, "cp", pkg.Version, pkg.SourceTree); shown != "" {
-					return "Running (" + shown + ")"
-				}
+			if shown := containerRelease(installed, "cp", pkg.Version, pkg.SourceTree); shown != "" {
+				return "Running (" + shown + ")"
 			}
 		}
 		return "Running"
@@ -319,7 +312,7 @@ func getContainerCount() string {
 
 // getAppStatus returns a brief status for an app container via Incus CLI.
 func getAppStatus(containerName string) string {
-	out, err := exec.Command("incus", "list", containerName, "--format", "csv", "-c", "s").Output()
+	out, err := exec.Command("incus", "list", "^"+containerName+"$", "--format", "csv", "-c", "s").Output()
 	if err != nil {
 		return "not installed"
 	}

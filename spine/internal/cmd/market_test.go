@@ -405,6 +405,13 @@ func TestAppSourceAndBlockedUpdates(t *testing.T) {
 		t.Fatalf("check-updates with a blocked app: %v\n%s", err, printed)
 	}
 
+	fake.routes["PATCH /api/market/app/homebox/source"] = answer(200, `{"status":"ok","sourceId":"file:homebox","sourceName":"From a file"}`)
+	printed = captureStdout(t, func() { err = appSourceCmd.RunE(appSourceCmd, []string{"homebox", "file"}) })
+	if err != nil || strings.Contains(printed, "From a file") ||
+		!strings.Contains(printed, "homebox now gets its updates from files: add a newer file of it with youeye app install-file") {
+		t.Fatalf("app source file: %v\n%s", err, printed)
+	}
+
 	fake.routes["PATCH /api/market/app/homebox/source"] = answer(403, `{"error":"Accept the market first","code":"source-not-accepted"}`)
 	if err = appSourceCmd.RunE(appSourceCmd, []string{"homebox", "custom-2"}); err == nil || err.Error() != "Accept the market first" {
 		t.Fatalf("a refused switch shows the Control Panel's reason: %v", err)

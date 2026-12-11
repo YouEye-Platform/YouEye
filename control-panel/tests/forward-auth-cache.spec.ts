@@ -5,7 +5,7 @@ import test from 'node:test';
 import { createPlatformDatabase } from '../src/lib/postgres/platform-transport';
 import { checkForwardAuth, matchAdmissionRoute, type ForwardAuthDeps } from '../src/lib/identity/forward-auth';
 import {
-  TtlLruCache, clearForwardAuthCaches, createForwardAuthCaches, forwardAuthCaches,
+  TtlLruCache, clearForwardAuthCaches, createForwardAuthCaches, dropPendingForwardAuthDecisions, forwardAuthCaches,
 } from '../src/lib/identity/forward-auth-cache';
 
 const root = process.env.CONTROL_PANEL_ROOT || path.join(import.meta.dirname, '..');
@@ -99,13 +99,50 @@ test('the process-wide caches are cleared by revocation and policy changes', asy
   assert.equal((await checkForwardAuth({ host: 'mealie.box.test', path: '/', method: 'GET', sessionToken: 'valid-x' }, deps)).kind, 'login');
   assert.equal(forwardAuthCaches(), forwardAuthCaches());
   const identity = readFileSync(path.join(root, 'src/lib/identity/store.ts'), 'utf8');
-  for (const fn of ['revokeIdentitySession', 'revokeAllIdentitySessions']) {
-    const body = identity.slice(identity.indexOf(`export async function ${fn}(`));
+  // The bodies run in YouEye ID (lib/identity/internal-api.ts), where forward-auth keeps these caches.
+  for (const fn of ['revokeIdentitySessionHere', 'revokeAllIdentitySessionsHere']) {
+    const body = identity.slice(identity.indexOf(`async function ${fn}(`));
     assert.match(body.slice(0, body.indexOf('\n}\n')), /clearForwardAuthCaches\(\)/, fn);
   }
   const admission = readFileSync(path.join(root, 'src/lib/admission/store.ts'), 'utf8');
-  const update = admission.slice(admission.indexOf('async function updateAdmissionPolicyUnderLifecycle('));
+  const update = admission.slice(admission.indexOf('async function updateAdmissionPolicyUnderLifecycleHere('));
   assert.match(update.slice(0, update.indexOf('\n}\n')), /clearForwardAuthCaches\(\)/);
+});
+
+test('an acknowledgement ends a kept "pending" answer at once; grants and refusals stay kept', async () => {
+  clearForwardAuthCaches();
+  const { state, deps } = fakeBox();
+  let answer: 'pending' | 'refused' | 'allowed' = 'pending';
+  deps.evaluate = async () => answer === 'allowed'
+    ? { allowed: true, reason: 'allowed', installationId, revision: 3 } as never
+    : { allowed: false, reason: answer === 'pending' ? 'policy_pending' : 'not_allowed', installationId, revision: 3 } as never;
+  const ask = (sessionToken: string) => checkForwardAuth({ host: 'mealie.box.test', path: '/', method: 'GET', sessionToken }, deps);
+  assert.deepEqual(await ask('valid-a'), { kind: 'deny', pending: true });
+  answer = 'refused';
+  assert.deepEqual(await ask('valid-b'), { kind: 'deny', pending: false });
+  answer = 'allowed';
+  assert.equal((await ask('valid-c')).kind, 'allow');
+  // Kept: without the drop the first person waits out the TTL with "pending" although the app is admitted.
+  assert.deepEqual(await ask('valid-a'), { kind: 'deny', pending: true });
+  // The projection acknowledged the app's revision.
+  dropPendingForwardAuthDecisions();
+  const before = state.commands;
+  assert.equal((await ask('valid-a')).kind, 'allow');
+  assert.deepEqual(await ask('valid-b'), { kind: 'deny', pending: false }, 'a refusal is no pending answer: kept');
+  assert.equal((await ask('valid-c')).kind, 'allow');
+  // Only the dropped answer was asked again (one session lookup; this test's admission answer reads no database).
+  assert.equal(state.commands - before, 1);
+  clearForwardAuthCaches();
+});
+
+test('a drop also ends a load still running, so a "pending" answer read before the acknowledgement is not kept', async () => {
+  let release!: () => void;
+  const cache = new TtlLruCache<{ kind: string; pending?: boolean }>(10, 10_000);
+  const first = cache.getOrLoad('k', () => new Promise(resolve => { release = () => resolve({ kind: 'deny', pending: true }); }));
+  cache.dropWhere(value => value.kind === 'deny' && value.pending === true);
+  release();
+  assert.deepEqual(await first, { kind: 'deny', pending: true }, 'the caller still gets its answer');
+  assert.deepEqual(await cache.getOrLoad('k', async () => ({ kind: 'allow' })), { kind: 'allow' });
 });
 
 test('errors and unverified sessions are never cached', async () => {

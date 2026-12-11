@@ -475,7 +475,12 @@
     "adminHint": "Root-Benutzer haben vollen Administratorzugang.",
     "unavailableTitle": "Anmelden ist hier nicht möglich",
     "unavailableHere": "Die Anmeldung mit Passwort ist unter dieser Adresse nicht möglich: localhost funktioniert nur auf der Box selbst. Öffne YouEye von einem anderen Gerät aus unter der IP-Adresse der Box oder unter youeye.local.",
-    "unavailableBeforeYouEyeId": "Bis YouEye ID eingerichtet ist, funktioniert die Anmeldung mit Passwort nur unter der IP-Adresse der Box oder unter youeye.local. Öffne YouEye dort."
+    "unavailableBeforeYouEyeId": "Bis YouEye ID eingerichtet ist, funktioniert die Anmeldung mit Passwort nur unter der IP-Adresse der Box oder unter youeye.local. Öffne YouEye dort.",
+    "identityNotAnsweringTitle": "YouEye ID antwortet nicht",
+    "identityNotAnswering": "Die Anmeldung mit YouEye ID funktioniert wieder, sobald es antwortet. Deine Apps und Daten sind davon nicht betroffen.",
+    "identityNotAnsweringRecovery": "Um das Control Panel jetzt zu nutzen, melde dich mit dem Passwort der Box auf der Box selbst an: Öffne einen SSH-Tunnel zur Box und rufe dann auf diesem Gerät http://localhost:3000 auf.",
+    "identityNotAnsweringCommand": "ssh -L 3000:127.0.0.1:3000 dein-Benutzer@IP-Adresse-der-Box",
+    "identityNotAnsweringRetry": "Erneut versuchen"
   },
   "apps": {
     "title": "Apps",
@@ -2698,7 +2703,18 @@
     "m06f0e210b27d": "Ausschalten",
     "m5a1f096a0d8d": "Einschalten",
     "mc136f2c37d55": "Verbindungen zu Apps, die {type} bereitstellen",
-    "mf5d85a20829f": "{app} wurde neu gestartet, um die Verbindung abzuschließen."
+    "mf5d85a20829f": "{app} wurde neu gestartet, um die Verbindung abzuschließen.",
+    "m3baccce760aa": "Diese Datei aktualisiert die installierte Version {version}.",
+    "m305955c9cbe7": "Die Datei konnte nicht hochgeladen werden",
+    "mb48309893200": "Die App konnte nicht hinzugefügt werden",
+    "m9fd57213b23b": "Datei wird geprüft…",
+    "m4377dd977e7a": "Aus einer Datei installieren",
+    "m8b78db76a07d": "Wähle eine App-Datei (.youeye-app). Dieser Server prüft sie, bevor etwas davon verwendet wird.",
+    "m3e10c3cd6e0d": "Datei wählen",
+    "m7ff20352913c": "YouEye kann nicht erkennen, wer eine Datei erstellt hat. Installiere nur Dateien von jemandem, dem du vertraust.",
+    "mda76c0fdb425": "YouEye hat geprüft, dass die Datei eine gültige App ist und ihr Image das im Manifest genannte ist. Wer sie erstellt hat, kann YouEye nicht erkennen.",
+    "m128b8de2b71a": "Apps aus einer Datei installieren",
+    "mb9908f01f91e": "Hast du eine App als .youeye-app-Datei? Installiere sie hier. Nur für Dateien von jemandem, dem du vertraust."
   },
   "settingsNavigation": {
     "profile": "Profil",
@@ -3285,7 +3301,8 @@
   "settingsSystem": {
     "update": {
       "installed": "Installierte Version",
-      "upToDate": "Sie haben die neueste Version dieses Kanals."
+      "upToDate": "Sie haben die neueste Version dieses Kanals.",
+      "reinstall": "YouEye {version} erfordert eine Neuinstallation: Es lässt sich nicht als Update von dieser Version installieren. Sichern Sie den ganzen Server, installieren Sie {version} mit seinem Installationsprogramm und stellen Sie dann die Sicherung wieder her."
     },
     "channel": {
       "line": "Kanal: {channel}",
@@ -3336,6 +3353,10 @@
       },
       "ai": {
         "desc": "Modelle und Assistenten, die Ihre Apps gemeinsam nutzen"
+      },
+      "id": {
+        "name": "YouEye ID",
+        "desc": "Meldet Personen bei YouEye und bei Apps an"
       },
       "incus": {
         "name": "Container-Engine",
@@ -3604,6 +3625,7 @@
       "current": "Das nächtliche Update installiert gerade YouEye {version}.",
       "checkedUpToDate": "Geprüft {date}: Das ist die neueste Version.",
       "checkedAvailable": "Geprüft {date}: YouEye {version} ist verfügbar und wird im nächsten Fenster installiert.",
+      "checkedReinstall": "Geprüft {date}: YouEye {version} erfordert eine Neuinstallation und wird nicht von selbst installiert. Einstellungen → System erklärt, wie.",
       "checkFailed": "Die letzte Prüfung, {date}, hat den Versionsserver nicht erreicht. Sie wird später wiederholt.",
       "off": "Automatische YouEye-Updates sind aus. Suche und installiere Updates unter <link>Einstellungen → System</link>.",
       "notRetried": "YouEye {version} wurde am {date} nicht installiert und wird nicht erneut versucht. Eine neuere Version schon."

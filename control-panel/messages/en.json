@@ -475,7 +475,12 @@
     "adminHint": "Root users have full administrative access.",
     "unavailableTitle": "Sign-in isn't available here",
     "unavailableHere": "Password sign-in isn't available at this address: localhost works only on the box itself. From another device, open YouEye at the box's IP address or at youeye.local.",
-    "unavailableBeforeYouEyeId": "Password sign-in works only at the box's IP address or at youeye.local until YouEye ID is set up. Open YouEye there."
+    "unavailableBeforeYouEyeId": "Password sign-in works only at the box's IP address or at youeye.local until YouEye ID is set up. Open YouEye there.",
+    "identityNotAnsweringTitle": "YouEye ID is not answering",
+    "identityNotAnswering": "Signing in with YouEye ID works again as soon as it answers. Your apps and data are not affected.",
+    "identityNotAnsweringRecovery": "To use the Control Panel now, sign in with the box password on the box itself: open an SSH tunnel to the box, then go to http://localhost:3000 on this device.",
+    "identityNotAnsweringCommand": "ssh -L 3000:127.0.0.1:3000 your-user@box-IP-address",
+    "identityNotAnsweringRetry": "Try again"
   },
   "apps": {
     "title": "Apps",
@@ -2698,7 +2703,18 @@
     "m06f0e210b27d": "Turn off",
     "m5a1f096a0d8d": "Turn on",
     "mc136f2c37d55": "Connections to apps that provide {type}",
-    "mf5d85a20829f": "{app} restarted to finish the connection."
+    "mf5d85a20829f": "{app} restarted to finish the connection.",
+    "m3baccce760aa": "This file updates the installed {version}.",
+    "m305955c9cbe7": "The file could not be uploaded",
+    "mb48309893200": "The app could not be added",
+    "m9fd57213b23b": "Checking the file…",
+    "m4377dd977e7a": "Install from a file",
+    "m8b78db76a07d": "Choose an app file (.youeye-app). It is checked on this server before anything of it is used.",
+    "m3e10c3cd6e0d": "Choose a file",
+    "m7ff20352913c": "YouEye cannot tell who made a file. Only install files you got from someone you trust.",
+    "mda76c0fdb425": "YouEye checked that the file is a valid app and that its image is the one its manifest names. It cannot tell who made it.",
+    "m128b8de2b71a": "Install apps from a file",
+    "mb9908f01f91e": "Have an app as a .youeye-app file? Install it here. Only do this for files from someone you trust."
   },
   "settingsNavigation": {
     "profile": "Profile",
@@ -3285,7 +3301,8 @@
   "settingsSystem": {
     "update": {
       "installed": "Installed version",
-      "upToDate": "You have the latest version on this channel."
+      "upToDate": "You have the latest version on this channel.",
+      "reinstall": "YouEye {version} needs a reinstall: it can't be installed as an update from this version. Make a backup of the whole server, install {version} from its installer, then restore the backup."
     },
     "channel": {
       "line": "Channel: {channel}",
@@ -3336,6 +3353,10 @@
       },
       "ai": {
         "desc": "Models and assistants your apps share"
+      },
+      "id": {
+        "name": "YouEye ID",
+        "desc": "Signs people in to YouEye and to apps"
       },
       "incus": {
         "name": "Container engine",
@@ -3604,6 +3625,7 @@
       "current": "The nightly update is installing YouEye {version}.",
       "checkedUpToDate": "Checked {date}: this is the latest version.",
       "checkedAvailable": "Checked {date}: YouEye {version} is available and installs in the next window.",
+      "checkedReinstall": "Checked {date}: YouEye {version} needs a reinstall and is not installed by itself. Settings → System says how.",
       "checkFailed": "The last check, {date}, did not reach the release server. It tries again later.",
       "off": "Automatic YouEye updates are off. Check for updates and install them in <link>Settings → System</link>.",
       "notRetried": "YouEye {version} did not install on {date} and is not tried again. A newer release will be."

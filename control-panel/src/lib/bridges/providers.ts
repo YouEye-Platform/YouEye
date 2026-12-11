@@ -143,7 +143,7 @@ export async function switchProvider(from: string, replaces: string, to: string)
       outcome: 'not-connected',
       error: `${fromName} could not be connected to ${toName}, so it still uses ${replacesName}.`
         + (leftover ? ` The unfinished connection to ${toName} is still listed: disconnect it here.` : '')
-        + (setupReason ? ` Its setup failed: ${setupReason}` : ' The cause is in the Control Panel journal.'),
+        + (setupReason ? ` Its setup failed: ${setupReason}` : ' The cause is in the Control Panel log.'),
       cause,
     };
   }
@@ -156,7 +156,7 @@ export async function switchProvider(from: string, replaces: string, to: string)
     return {
       outcome: 'previous-kept',
       bridgeId,
-      error: `${fromName} uses ${toName} now, but ${replacesName} could not be disconnected: disconnect it here. The cause is in the Control Panel journal.`,
+      error: `${fromName} uses ${toName} now, but ${replacesName} could not be disconnected: disconnect it here. The cause is in the Control Panel log.`,
       cause,
     };
   }

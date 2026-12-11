@@ -16,7 +16,7 @@ func Default() *Config {
 			UI: UIConfig{
 				ContainerName: "youeye-ui",
 				Port:          3000,
-				AppDir:        "/opt/youeye-ui",
+				AppDir:        "/opt/app",
 			},
 			Incus: IncusConfig{
 				Network:       "incusbr0",

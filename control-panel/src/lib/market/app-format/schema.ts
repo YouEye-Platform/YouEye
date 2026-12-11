@@ -83,6 +83,16 @@ const NativePackage = xobject({
   sha256: z.string().regex(/^[0-9a-f]{64}$/, 'package sha256 must be 64 lowercase hex characters'),
   size: z.number().int().positive().max(MAX_NATIVE_PACKAGE_BYTES, 'package size must be at most 1 GiB (1073741824 bytes)'),
 });
+/**
+ * `image_file`: the app's image (`image:`, pinned by digest) as a file, a standard OCI image archive (what `docker save`
+ * or `skopeo copy … oci-archive:` writes). The box downloads it as it downloads a native package, checks its size and
+ * SHA-256, and loads it only when the archive is the image `image:`'s digest names: no registry is asked.
+ */
+const ImageFile = xobject({
+  url: z.string().max(2000).refine(isPackageURL, 'image_file url must be an exact https:// URL without credentials, query or fragment'),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/, 'image_file sha256 must be 64 lowercase hex characters'),
+  size: z.number().int().positive().max(MAX_NATIVE_PACKAGE_BYTES, 'image_file size must be at most 1 GiB (1073741824 bytes)'),
+});
 const SetupRef = z.string().regex(/^setup\/[a-z0-9][a-z0-9-]{0,62}\.yaml$/, 'must name a file setup/<name>.yaml');
 
 const Seconds = z.number().int().positive().max(3600);
@@ -419,7 +429,14 @@ export const AppSchema = xobject({
   listing: Listing.optional(),
 
   image: ImageRef.optional(),
-  /** A native app: its Node.js runtime and, from a market, its package (`source.package`, required there). */
+  /** `image:` as a file (an OCI archive) the box downloads and checks, instead of a registry pull. */
+  image_file: ImageFile.optional(),
+  /**
+   * `platform: native`: an app built for YouEye (its app token, dashboard surfaces, `profile:read`, sign-out with the
+   * account, the version shown as YouEye shows it). An app with `source:` is native without it.
+   */
+  platform: z.literal('native').optional(),
+  /** A native app in a system container: its Node.js runtime and, from a market, its package (`source.package`, required there). */
   source: xobject({ node: z.enum(['22', '24']), package: NativePackage.optional() }).optional(),
   /** The app's web page (HTTP). Optional only for an app that declares `ports:` (it has no web page then). */
   port: Port.optional(),
@@ -528,7 +545,11 @@ export const AppSchema = xobject({
     if (sidecars.has(sidecar.name)) issue(['sidecars', index, 'name'], `duplicate sidecar "${sidecar.name}"`);
     sidecars.add(sidecar.name);
   }
-  if (app.source && sidecars.size > 0) issue(['sidecars'], 'native apps have no sidecars');
+  if (app.image_file && !app.image) issue(['image_file'], 'image_file is the file of the app\'s image: it needs image:');
+  else if (app.image_file && !/@sha256:[0-9a-f]{64}$/.test(app.image ?? '')) {
+    issue(['image_file'], 'image_file needs image: pinned by digest (@sha256:…): the file must be that image');
+  }
+  if (app.source && sidecars.size > 0) issue(['sidecars'], 'apps with source: have no sidecars');
   // Short names: every container's name and aliases are one set inside the app.
   const shortNames = new Set<string>(['main', ...sidecars]);
   const aliasesOf = (where: (string | number)[], list: string[] | undefined) => {
@@ -557,7 +578,7 @@ export const AppSchema = xobject({
   }
   if (app.routes && app.port === undefined) issue(['routes'], 'routes needs a web page: an app without port has no web address');
   if (app.aliases && sidecars.size === 0) issue(['aliases'], 'aliases are names main\'s sidecars reach it by: an app without sidecars has none');
-  if (app.source && app.lan) issue(['lan'], 'lan: is for container apps (image:); native apps cannot join the home network');
+  if (app.source && app.lan) issue(['lan'], 'lan: is for container apps (image:); an app with source: cannot join the home network');
   if (app.source && app.usb) issue(['usb'], 'usb: is for container apps (image:)');
   if (app.source && app.gpu) issue(['gpu'], 'gpu: is for container apps (image:)');
   if (app.gpu?.images) issue(['gpu', 'images'], 'images is for sidecars: the app\'s own container runs its image');
@@ -612,7 +633,7 @@ export const AppSchema = xobject({
   if (declaredPorts.length > MAX_APP_PORTS) issue(['ports'], `an app declares at most ${MAX_APP_PORTS} ports (sidecars included)`);
   if (app.port === undefined) {
     if (declaredPorts.length === 0) issue(['port'], 'port is required: the app\'s web page, or ports: for an app with no web page');
-    if (app.source) issue(['port'], 'a native app has a web page: port is required');
+    if (app.source) issue(['port'], 'an app with source: has a web page: port is required');
     for (const field of ['sso', 'forward_auth', 'public_access', 'surfaces', 'api', 'proxy', 'link_handlers'] as const) {
       if (app[field] !== undefined) issue([field], `${field} needs a web page: an app without port cannot have it`);
     }

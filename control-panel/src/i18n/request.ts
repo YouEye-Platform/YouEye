@@ -25,10 +25,11 @@ async function getSystemLanguage(): Promise<string> {
 
   try {
     const http = await import("http");
+    const { SPINE_SOCKET } = await import("@/lib/spine/client");
     const locale = await new Promise<string>((resolve) => {
       const req = http.request(
         {
-          socketPath: "/var/run/youeye/youeye.sock",
+          socketPath: SPINE_SOCKET,
           path: "/api/config",
           method: "GET",
           headers: { "Content-Type": "application/json" },

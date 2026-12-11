@@ -475,7 +475,12 @@
     "adminHint": "Les utilisateurs root ont un accès administrateur complet.",
     "unavailableTitle": "Connexion impossible ici",
     "unavailableHere": "La connexion par mot de passe n'est pas disponible à cette adresse : localhost ne fonctionne que sur le boîtier lui-même. Depuis un autre appareil, ouvrez YouEye à l'adresse IP du boîtier ou sur youeye.local.",
-    "unavailableBeforeYouEyeId": "Tant que YouEye ID n'est pas configuré, la connexion par mot de passe ne fonctionne qu'à l'adresse IP du boîtier ou sur youeye.local. Ouvrez YouEye à cette adresse."
+    "unavailableBeforeYouEyeId": "Tant que YouEye ID n'est pas configuré, la connexion par mot de passe ne fonctionne qu'à l'adresse IP du boîtier ou sur youeye.local. Ouvrez YouEye à cette adresse.",
+    "identityNotAnsweringTitle": "YouEye ID ne répond pas",
+    "identityNotAnswering": "La connexion avec YouEye ID refonctionnera dès qu'il répondra. Vos apps et vos données ne sont pas touchées.",
+    "identityNotAnsweringRecovery": "Pour utiliser le Control Panel maintenant, connectez-vous avec le mot de passe du boîtier sur le boîtier lui-même : ouvrez un tunnel SSH vers le boîtier, puis allez sur http://localhost:3000 depuis cet appareil.",
+    "identityNotAnsweringCommand": "ssh -L 3000:127.0.0.1:3000 votre-utilisateur@adresse-IP-du-boîtier",
+    "identityNotAnsweringRetry": "Réessayer"
   },
   "apps": {
     "title": "Applications",
@@ -2698,7 +2703,18 @@
     "m06f0e210b27d": "Désactiver",
     "m5a1f096a0d8d": "Activer",
     "mc136f2c37d55": "Connexions aux apps qui fournissent {type}",
-    "mf5d85a20829f": "{app} a redémarré pour terminer la connexion."
+    "mf5d85a20829f": "{app} a redémarré pour terminer la connexion.",
+    "m3baccce760aa": "Ce fichier met à jour la version installée {version}.",
+    "m305955c9cbe7": "Le fichier n’a pas pu être envoyé",
+    "mb48309893200": "L’app n’a pas pu être ajoutée",
+    "m9fd57213b23b": "Vérification du fichier…",
+    "m4377dd977e7a": "Installer depuis un fichier",
+    "m8b78db76a07d": "Choisissez un fichier d’app (.youeye-app). Ce serveur le vérifie avant d’en utiliser quoi que ce soit.",
+    "m3e10c3cd6e0d": "Choisir un fichier",
+    "m7ff20352913c": "YouEye ne peut pas savoir qui a créé un fichier. N’installez que des fichiers reçus de quelqu’un de confiance.",
+    "mda76c0fdb425": "YouEye a vérifié que le fichier est une app valide et que son image est celle que nomme son manifeste. Il ne peut pas savoir qui l’a créé.",
+    "m128b8de2b71a": "Installer des apps depuis un fichier",
+    "mb9908f01f91e": "Vous avez une app sous forme de fichier .youeye-app ? Installez-la ici. Uniquement pour des fichiers de quelqu’un de confiance."
   },
   "settingsNavigation": {
     "profile": "Profil",
@@ -3285,7 +3301,8 @@
   "settingsSystem": {
     "update": {
       "installed": "Version installée",
-      "upToDate": "Vous avez la dernière version de ce canal."
+      "upToDate": "Vous avez la dernière version de ce canal.",
+      "reinstall": "YouEye {version} nécessite une réinstallation : il ne peut pas s'installer comme mise à jour depuis cette version. Sauvegardez tout le serveur, installez {version} avec son programme d'installation, puis restaurez la sauvegarde."
     },
     "channel": {
       "line": "Canal : {channel}",
@@ -3336,6 +3353,10 @@
       },
       "ai": {
         "desc": "Modèles et assistants partagés par vos applications"
+      },
+      "id": {
+        "name": "YouEye ID",
+        "desc": "Connecte les personnes à YouEye et aux apps"
       },
       "incus": {
         "name": "Moteur de conteneurs",
@@ -3604,6 +3625,7 @@
       "current": "La mise à jour de nuit installe YouEye {version}.",
       "checkedUpToDate": "Vérifié {date} : c'est la dernière version.",
       "checkedAvailable": "Vérifié {date} : YouEye {version} est disponible et s'installe dans la prochaine plage.",
+      "checkedReinstall": "Vérifié {date} : YouEye {version} nécessite une réinstallation et ne s'installe pas tout seul. Paramètres → Système explique comment.",
       "checkFailed": "La dernière vérification, {date}, n'a pas joint le serveur des versions. Elle sera refaite plus tard.",
       "off": "Les mises à jour automatiques de YouEye sont désactivées. Recherchez et installez les mises à jour dans <link>Paramètres → Système</link>.",
       "notRetried": "YouEye {version} ne s'est pas installé le {date} et ne sera pas réessayé. Une version plus récente le sera."

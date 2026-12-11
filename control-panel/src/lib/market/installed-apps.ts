@@ -65,7 +65,7 @@ export interface InstalledApp {
     lastRestartAt: number;
     healthySince: number | null;
   };
-  source: 'catalog' | 'url';
+  source: 'catalog' | 'url' | 'file';
   sourceUrl: string | null;
   catalogKey?: string | null;
   sourceId?: string | null;
@@ -357,7 +357,7 @@ export async function updateInstalledVersion(appId: string, version: string): Pr
 
 export async function updateInstalledAppSource(
   appId: string,
-  source: 'catalog' | 'url',
+  source: 'catalog' | 'url' | 'file',
   sourceUrl?: string
 ): Promise<void> {
   return mutateStore(s => {
@@ -417,6 +417,16 @@ async function fetchUrlAppManifest(sourceId: string): Promise<AppManifest | null
   }
 }
 
+async function fileAppManifest(sourceId: string, appId: string): Promise<AppManifest | null> {
+  try {
+    const { getFileMarketApp } = await import('./file-apps');
+    return (await getFileMarketApp(sourceId, appId))?.manifest ?? null;
+  } catch (err) {
+    console.warn('[installed-apps] Failed to read the app file entry:', sourceId, err);
+    return null;
+  }
+}
+
 /**
  * Compare each installed app's version against the latest available version.
  * Updates catalogVersion and updateAvailable in the JSON store.
@@ -469,6 +479,10 @@ export async function checkForUpdates(): Promise<InstalledApp[]> {
     const defaultEntry = entryMap.get(app.appId);
     if (recordedSourceId?.startsWith('direct:')) {
       sourceManifest = await fetchUrlAppManifest(recordedSourceId);
+      catalogVersion = sourceManifest?.version ?? null;
+    } else if (recordedSourceId?.startsWith('file:')) {
+      // An app from a file: the newest file of it the owner added (none until one is: nothing is offered).
+      sourceManifest = await fileAppManifest(recordedSourceId, app.appId);
       catalogVersion = sourceManifest?.version ?? null;
     } else if (recordedSourceId || hasRecordedCatalogIdentity(app, installMeta ?? {}) || defaultEntry) {
       // Nothing is offered, and nothing stale stays on offer, when the app's source cannot be used; the reason is kept.

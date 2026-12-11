@@ -19,9 +19,10 @@ test('platform backup uses shared protected staging and exact structured archive
   assert.match(workspace, /!source\.startsWith\(`\$\{BACKUP_ROOT\}\//);
   assert.match(core, /backup_type: 'core'/);
   assert.match(core, /volume_mappings: volumeMappings/);
-  assert.match(postgres, /PLATFORM_DATABASES = \['youeye', 'youeye_ui', 'pointer'\]/);
+  assert.match(postgres, /PLATFORM_DATABASES = \['youeye', 'youeye_ui', 'pointer', IDENTITY_DATABASE_NAME\]/);
+  assert.match(postgres, /REQUIRED_PLATFORM_DATABASES = \['youeye', 'youeye_ui'\]/);
   assert.match(core, /for \(const dbName of PLATFORM_DATABASES\)/);
-  assert.match(core, /dbName === 'pointer'.*platformDatabaseExists/s);
+  assert.match(core, /REQUIRED_PLATFORM_DATABASES.*includes\(dbName\).*platformDatabaseExists/s);
   assert.match(core, /Dumping YouEye ID, UI, and AI databases/);
   assert.doesNotMatch(core, /youeye-authentik/);
   assert.match(packageJson.scripts?.build || '', /node scripts\/build-production\.js/);

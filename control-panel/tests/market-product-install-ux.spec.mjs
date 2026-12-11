@@ -72,7 +72,7 @@ test('market browse keeps other markets\' copies reachable', () => {
 
   // One card per app id (the official one first); apps added by address are all listed under their own chip, and a
   // card for another market's copy links to it with its source.
-  assert.match(market, /const added = apps\.filter\(\(app\) => app\.sourceId\?\.startsWith\('direct:'\)\)/);
+  assert.match(market, /const added = apps\.filter\(\(app\) => app\.sourceId\?\.startsWith\('direct:'\) \|\| app\.sourceId\?\.startsWith\('file:'\)\)/);
   assert.match(market, /key=\{`\$\{app\.id\}-\$\{app\.sourceId \?\? ''\}`\}/);
   assert.match(parts, /\?source=\$\{encodeURIComponent\(app\.sourceId\)\}/);
   // The detail page names the other markets that have the app.

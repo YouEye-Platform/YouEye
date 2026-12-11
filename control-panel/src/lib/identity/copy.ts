@@ -4,6 +4,7 @@ import {assertIndependentCopyLifecycle} from '../market/update-admission';
 import {ensureIdentitySchema,identityCommand,identityRows,withIdentityAppLifecycle,identitySql as sql,identitySqlJson as sqlJson} from './store';
 
 import {independentIdentityRequest,type IndependentIdentityRequest} from '../copy/request';
+import {identityOperation} from './internal-api';
 export {independentIdentityRequest,type IndependentIdentityRequest} from '../copy/request';
 
 /** Internal native-copy step, not a browser/admin reset action. The coordinator
@@ -16,7 +17,7 @@ export async function prepareIndependentIdentity(input:IndependentIdentityReques
   assertIndependentCopyLifecycle({request_id:request.requestId,source_hardware:request.sourceHardware,destination_hardware:request.destinationHardware,source_receipt_sha256:request.sourceReceiptSHA256,manifest_sha256:request.manifestSHA256});
   return withIdentityAppLifecycle(()=>prepareIndependentIdentityUnderLifecycle(request));
 }
-async function prepareIndependentIdentityUnderLifecycle(input:IndependentIdentityRequest){
+async function prepareIndependentIdentityHere(input:IndependentIdentityRequest){
   const {request,fingerprint}=independentIdentityRequest(input);
   await ensureIdentitySchema();
   const existing=await identityRows<{fingerprint:string}>(`SELECT fingerprint FROM identity_copy_preparations WHERE request_id=${sql(request.requestId)}`);
@@ -64,3 +65,6 @@ async function prepareIndependentIdentityUnderLifecycle(input:IndependentIdentit
   }
   return {requestId:request.requestId,state:'authority-prepared' as const};
 }
+
+// YouEye ID's step of the copy (lib/identity/internal-api.ts): the new signing keys are made and kept in YouEye ID.
+const prepareIndependentIdentityUnderLifecycle=identityOperation('identity.prepareIndependentIdentity',prepareIndependentIdentityHere);

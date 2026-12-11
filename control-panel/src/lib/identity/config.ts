@@ -1,5 +1,6 @@
 import { settingsService } from '@/lib/settings';
 import { CONTAINER_DOMAIN } from '@/lib/market/constants';
+import { CONTROL_CONTAINER, IDENTITY_PORT, identityContainer, type IdentityContainer } from './location';
 /** Public/browser authority follows portable server configuration, never a template pin.
  * User subjects and signing secrets belong to the identity store and are retained.
  * Strict public clients must explicitly migrate their issuer after a URL change.
@@ -42,10 +43,12 @@ function normalizeDomain(value: unknown): string {
 
 export async function getIdentityConfig(): Promise<IdentityConfig> {
   const raw = await settingsService.getRaw();
-  return identityConfigFromSettings(raw);
+  return identityConfigFromSettings(raw, await identityContainer());
 }
 
-export function identityConfigFromSettings(raw: { domain?: unknown; subdomains?: { identity?: unknown; ui?: unknown } }): IdentityConfig {
+/** `container`: where YouEye ID runs (lib/identity/location.ts); only its addresses depend on it. */
+export function identityConfigFromSettings(raw: { domain?: unknown; subdomains?: { identity?: unknown; ui?: unknown } },
+  container: IdentityContainer = CONTROL_CONTAINER): IdentityConfig {
   const domain = normalizeDomain(raw.domain);
   const subdomain = normalizeSubdomain(raw.subdomains?.identity);
   const host = `${subdomain}.${domain}`;
@@ -54,8 +57,8 @@ export function identityConfigFromSettings(raw: { domain?: unknown; subdomains?:
     ? '' : normalizeSubdomain(uiLabel);
   const dashboardHost = uiSubdomain ? `${uiSubdomain}.${domain}` : domain;
   if (dashboardHost === host) throw new Error('Dashboard and identity hostnames must be different.');
-  const containerName = 'youeye-control';
-  const port = 3001;
+  const containerName = container;
+  const port = IDENTITY_PORT;
 
   return {
     domain,

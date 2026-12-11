@@ -112,10 +112,14 @@ What the report collects is only as good as the lines the box writes:
 - **Install operations** (`/var/lib/youeye/networks/operations/<app>.json`, `install-tracker.ts`): a finished one
   goes after 24 hours, a failed one after 14 days, and at most the 50 newest failed ones are kept, so the report can
   still name why an install failed last week.
-- **Container journals:** Spine writes `/etc/systemd/journald.conf.d/50-youeye-limits.conf`
-  (`SystemMaxUse=128M`, `MaxRetentionSec=14day`) into `youeye-control` and `youeye-ui` when its API service starts
-  (after every Spine update), 15 minutes later and daily (`spine/internal/cmd/log_retention.go`). The host's journal
-  keeps its own limits (`appliance/systemd/journald.conf.d`: 256 MB, 14 days).
+- **Journals:** Spine writes `/etc/systemd/journald.conf.d/50-youeye-limits.conf` (`SystemMaxUse=128M`,
+  `MaxFileSec=1day`) into `youeye-control` and `youeye-ui` when its API service starts (after every Spine update),
+  15 minutes later and daily; the host's journal keeps its own limits (`appliance/systemd/journald.conf.d`: 256 MB,
+  files of one day). The same runs remove an archived journal file, on the host and in those two containers, once
+  its newest entry is 14 days old (`spine/internal/cmd/log_retention.go`). journald's own `MaxRetentionSec` is not
+  used: it deletes an archived file whole once its *first* entry is 14 days old, and a box updated from an older
+  release has one file that ran for weeks, so the first rotation would take everything from before the update with
+  it. For the same reason a container rebase takes `MaxRetentionSec` out of the journald drop-ins it carries.
 - **Incus's logs** under `/var/log/incus` (on State): a file over 8 MB keeps its last 2 MB, marked `[… N bytes
   removed by YouEye's log cap …]`, and a container's directory over 16 MB loses its rotated files (`*.old`) first.
   Same schedule.
@@ -126,5 +130,4 @@ What the report collects is only as good as the lines the box writes:
 
 Up to 0.6.20 the Control Panel and the dashboard could count page views into `telemetry.json` (off by default,
 never sent). 0.6.21 removed the counters, their routes (`/api/telemetry/*`, `/api/v1/telemetry/*`) and the switch;
-the first start of the new Control Panel and UI deletes `/opt/youeye-control-data/telemetry.json` and
-`/opt/youeye-ui-data/telemetry.json`.
+the first start of that Control Panel and UI deleted their `telemetry.json` files.

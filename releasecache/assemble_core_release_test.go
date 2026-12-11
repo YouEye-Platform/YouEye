@@ -95,8 +95,8 @@ func TestAssembleCoreReleaseScriptOutputParses(t *testing.T) {
 	if r.Authority != CoreReleaseAuthority || r.Tag != "youeye-v0.6.13-dev.3" || r.SourceTree != tree || len(r.Members) != 13 {
 		t.Fatalf("unexpected identity %+v", r)
 	}
-	// The clean shape: no build names, reader 2, a line as the floor.
-	if r.Build != "" || r.MinimumReader != 2 || r.Compatibility.MinimumRelease != "0.6.12" || r.Sequence != 1795200000 {
+	// The clean shape: no build names, reader 3 (the OCI line), a line as the floor.
+	if r.Build != "" || r.MinimumReader != 3 || r.Compatibility.MinimumRelease != "0.6.12" || r.Sequence != 1795200000 {
 		t.Fatalf("not the clean shape: %+v", r)
 	}
 	for _, forbidden := range []string{`"build"`, `"build_version"`, "source\"", "branch", "channel", "source_commit", "url", "https://"} {
@@ -112,8 +112,11 @@ func TestAssembleCoreReleaseScriptOutputParses(t *testing.T) {
 		}
 	}
 	// The same inputs give the payload of the frozen fixture without build
-	// names (TestPayloadDigestIsFrozen), whatever the document is called.
-	if got := r.PayloadSHA256(); got != "28a2bdddb2965a86e281b47ec6a1d4f37d4b43ee44fd1e22a1e471be383351f5" {
+	// names (TestPayloadDigestIsFrozen), whatever the document is called; the
+	// fixture is a reader-2 document, so compare with the reader set back.
+	frozen := r
+	frozen.MinimumReader = 2
+	if got := frozen.PayloadSHA256(); got != "28a2bdddb2965a86e281b47ec6a1d4f37d4b43ee44fd1e22a1e471be383351f5" {
 		t.Errorf("assembled payload %s differs from the frozen fixture's", got)
 	}
 	sums, err := os.ReadFile(filepath.Join(dir, "SHA256SUMS"))

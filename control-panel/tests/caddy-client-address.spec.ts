@@ -408,11 +408,13 @@ test('every Control Panel start, the infrastructure reconcile and the health mon
   const monitor = readFileSync(join(root, 'src/lib/health/monitor.ts'), 'utf8');
   assert.match(monitor, /checkClientAddressDevices\(\);/);
   const deployer = readFileSync(join(root, 'src/lib/infrastructure/deployer.ts'), 'utf8');
-  assert.match(deployer, /await ensureSetupHttpServer\('youeye-control', 3000\);\n(\s+\/\/[^\n]*\n)+\s+await ensureClientAddresses\(\)\.catch\(warnClientAddresses\);/);
+  // After the Caddy lock is released: ensureClientAddresses takes it itself.
+  assert.match(deployer, /await ensureSetupHttpServer\('youeye-control', 3000\);\n\s+\}\);\n(\s+\/\/[^\n]*\n)+\s+await ensureClientAddresses\(\)\.catch\(warnClientAddresses\);/);
   // Fresh deploy and redeploy: after Caddy runs the Control Panel's config, never at instance creation.
-  assert.equal(deployer.match(/await ensureHeaderStrippingRoute\(\);\n(\s+\/\/[^\n]*\n)*\s+await ensureClientAddresses\(\)\.catch\(warnClientAddresses\);/g)?.length, 2);
+  assert.equal(deployer.match(/await loadControlPanelCaddyConfig\(\);\n(\s+\/\/[^\n]*\n)*\s+await ensureClientAddresses\(\)\.catch\(warnClientAddresses\);/g)?.length, 2);
   const oci = readFileSync(join(root, 'src/lib/infrastructure/oci-deployer.ts'), 'utf8');
   assert.doesNotMatch(oci, /proxy_protocol/, 'devices are created without the flag');
   const minimum = readFileSync(join(root, '../.youeye/minimum-release'), 'utf8').trim();
-  assert.equal(minimum, '0.6.16', 'no box reaches this release without the wrappers');
+  const [major, minor, patch] = minimum.split('.').map(Number);
+  assert.ok(major > 0 || minor > 6 || (minor === 6 && patch >= 16), 'no box reaches this release without the wrappers (0.6.16 on)');
 });

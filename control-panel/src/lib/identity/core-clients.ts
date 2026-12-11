@@ -1,6 +1,7 @@
 import { randomBytes } from 'crypto';
 import { spineClient } from '@/lib/spine/client';
 import { getIdentityProviderConfig, createOAuthClient } from './provider';
+import { identityInternalOrigin } from './location';
 
 function secret(bytes = 32): string {
   return randomBytes(bytes).toString('hex');
@@ -50,12 +51,14 @@ export async function configureControlPanelIdentitySSO(params: {
     postLogoutRedirectUris: [params.controlExternalUrl + '/'],
   });
 
+  // Server-side calls reach YouEye ID in its own container.
+  const internalUrl = await identityInternalOrigin();
   await spineClient.setControlSSO({
     identity_url: identity.externalUrl,
     client_id: client.clientId,
     client_secret: client.clientSecret,
-    internal_url: 'http://127.0.0.1:3001',
-    identity_internal_url: 'http://127.0.0.1:3001',
+    internal_url: internalUrl,
+    identity_internal_url: internalUrl,
     control_url: params.controlExternalUrl,
   });
 

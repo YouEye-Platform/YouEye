@@ -4,7 +4,7 @@ import {updateNeedsRecovery} from '../market/update-journal';
 import {lstat,readdir} from 'node:fs/promises';
 import {listInstalledApps,listRetainedApps} from '../market/metadata';
 import {readFrozenUpdateManifest} from '../market/frozen-manifest';
-import {identityRows} from '../identity/store';
+import {clientIds as identityClientIds} from '../admission/lookups';
 import {settingsService} from '../settings';
 import {execCommand} from '../incus/server';
 import {readReconfigureJournal} from '../reconfigure/journal';
@@ -51,7 +51,7 @@ export async function inspectInstalledCopyInventory(){
   if(!credential||credential.status!=='active'||credential.pendingPublications!==0)throw new CopyInventoryError('Native app service authority must settle before copying');
   app.serviceCredential={installationId:credential.installationId,revision:credential.revision};apps.push(app);
  }
- const clients=await identityRows<{client_id:string}>('SELECT client_id FROM identity_clients ORDER BY client_id');
+ const clients=(await identityClientIds()).map(client_id=>({client_id}));
  const clientIds=inspectCopyClients(apps,clients.map(c=>c.client_id));
  const body={schema:'youeye.copy-platform-inventory.v1' as const,sourceDomain:settings.domain,apps,clientIds,pointer:'local-data-without-provider-authority' as const,names};
  return readCopyPlatformInventory({...body,sha256:copyPlatformDigest(body)});

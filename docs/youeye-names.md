@@ -79,8 +79,8 @@ No private install key, TLS key or human-check token ever reaches browser code.
 | Restart during provisioning | The wizard reopens at provisioning and reruns only unfinished steps ([setup-readiness.md](setup-readiness.md)). |
 | Box wiped before setup finished | The name stays held at the broker (no automatic reclaim), as with any reinstall without a saved Names bundle. |
 
-Timing: the CP logs `[youeye-names] certificate for <name> issued in N s` (`journalctl -u youeye-control` in
-`youeye-control`); `setup_step_times.names` in `youeye.yaml` shows how long provisioning waited.
+Timing: the CP logs `[youeye-names] certificate for <name> issued in N s` (`youeye logs control`);
+`setup_step_times.names` in `youeye.yaml` shows how long provisioning waited.
 
 ## Maintenance
 
@@ -191,7 +191,7 @@ There is no way around it without the router: a name for a box on the LAN must p
 
 ## Saved state
 
-The files live inside the `youeye-control` container under `/opt/youeye-control-data/youeye-names/`
+The files live in `/var/lib/youeye/control/youeye-names/` on the host, the same path inside `youeye-control`
 (`YOUEYE_NAMES_DATA_DIR` overrides it).
 
 | File | Contents |
@@ -214,7 +214,7 @@ The recovery bundle lets a reinstalled box keep its name and certificate without
 - Export: `youeye names export --output <new-file>` (writes mode `0600`, never overwrites; `--stdout` must be asked
   for explicitly), or `GET /api/tls/youeye-names/export` (admin).
 - Import: `youeye names import <bundle.json>`.
-  - Before setup, Spine stages it at `/opt/youeye-control-data/youeye-names/import-bundle.json`. Setup sees it
+  - Before setup, Spine stages it at `/var/lib/youeye/control/youeye-names/import-bundle.json`. Setup sees it
     (`GET /api/tls/youeye-names/reuse`), locks the address to that name and validates the bundle again before use.
   - After setup, it calls `POST /api/tls/youeye-names/apply`, which installs the identity and runs the full server
     URL change to the saved name. Settings → Network → Domain offers the same.

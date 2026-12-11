@@ -104,3 +104,21 @@ func TestLogsOfAnAppWithSidecarsShowMainOrTheNamedSidecar(t *testing.T) {
 		t.Fatalf("single: %q %v", out.String(), err)
 	}
 }
+
+// The core containers are OCI containers: `youeye logs control|id|ui` read their console logs, never a journal.
+func TestLogsOfTheCoreContainersReadTheirConsoleLogs(t *testing.T) {
+	calls, root := withLogFakes(t, nil)
+	for _, name := range []string{"youeye-control", "youeye-id", "youeye-ui"} {
+		os.MkdirAll(filepath.Join(root, name), 0o755)
+		os.WriteFile(filepath.Join(root, name, "console.log"), []byte("first\n"+name+" ready\n"), 0o600)
+	}
+	for component, name := range map[string]string{"control": "youeye-control", "id": "youeye-id", "ui": "youeye-ui"} {
+		var out bytes.Buffer
+		if err := runLogs(&out, component, 1); err != nil {
+			t.Fatal(err)
+		}
+		if out.String() != name+" ready\n" || len(*calls) != 0 {
+			t.Fatalf("%s: out %q calls %q", component, out.String(), *calls)
+		}
+	}
+}

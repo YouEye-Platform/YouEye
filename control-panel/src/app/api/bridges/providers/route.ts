@@ -19,6 +19,6 @@ export async function GET(request: Request) {
     return NextResponse.json({ choices: await providerChoices(appId) });
   } catch (error) {
     logOperationFailure(`Listing the providers ${appId} can use`, error);
-    return NextResponse.json({ error: 'The providers could not be listed; the cause is in the Control Panel journal.' }, { status: 500 });
+    return NextResponse.json({ error: 'The providers could not be listed; the cause is in the Control Panel log.' }, { status: 500 });
   }
 }

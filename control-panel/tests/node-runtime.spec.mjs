@@ -41,14 +41,15 @@ process.on('SIGTERM',()=>{fs.writeFileSync(process.env.TEST_TERMINATION_FILE,'te
   } finally { child?.kill('SIGKILL'); rmSync(root, { recursive: true, force: true }); }
 });
 
-test('the launcher gives every request its TCP peer as x-youeye-peer and its forwarded mark, replacing forged ones, and changes nothing else', { timeout: 20000 }, async () => {
+test('the launcher gives every request its TCP peer as x-youeye-peer and its forwarded mark, replacing forged ones, lifts the request bound to 3 hours, and changes nothing else', { timeout: 20000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), 'youeye-node-runtime-peer-'));
   let child;
   try {
     writeFileSync(join(root, 'server.js'), `const http=require('node:http'); const fs=require('node:fs');
 const server=http.createServer({keepAliveTimeout:4321},(q,r)=>{const mark=q.headers['x-youeye-forwarded'];q.headers['x-forwarded-for']??=q.socket.remoteAddress;q.headers['x-forwarded-host']??=q.headers.host;r.end(JSON.stringify({peer:q.headers['x-youeye-peer'],mark,forwarded:q.headers['x-forwarded-for'],port:q.socket.remotePort,raw:q.rawHeaders.filter((h,i)=>i%2===0).map(h=>h.toLowerCase())}));});
 server.on('upgrade',(q,socket)=>{socket.end('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: test\\r\\nConnection: Upgrade\\r\\nX-Upgrade-Peer: '+(q.headers['x-youeye-peer']||'none')+'\\r\\n\\r\\n');});
-server.listen(0,'127.0.0.1',()=>console.log(JSON.stringify({port:server.address().port,keepAliveTimeout:server.keepAliveTimeout,flag:process.env.YOUEYE_PEER_HEADER})));
+const own=http.createServer({requestTimeout:1234},()=>{});
+server.listen(0,'127.0.0.1',()=>console.log(JSON.stringify({port:server.address().port,keepAliveTimeout:server.keepAliveTimeout,requestTimeout:server.requestTimeout,headersTimeout:server.headersTimeout,ownRequestTimeout:own.requestTimeout,flag:process.env.YOUEYE_PEER_HEADER})));
 process.on('SIGTERM',()=>{fs.writeFileSync(process.env.TEST_TERMINATION_FILE,'terminated');server.close(()=>process.exit(0));server.closeIdleConnections();});\n`);
     writeFileSync(join(root, 'package.json'), '{"type":"commonjs","version":"1.0.0"}\n');
     const packaged = spawnSync(process.execPath, [packager, root], { encoding: 'utf8' });
@@ -62,6 +63,9 @@ process.on('SIGTERM',()=>{fs.writeFileSync(process.env.TEST_TERMINATION_FILE,'te
       once(child, 'exit').then(([code]) => { throw new Error(`Launcher exited before readiness: ${code}`); }),
     ]);
     assert.equal(ready.keepAliveTimeout, 4321, 'server options pass through');
+    assert.equal(ready.requestTimeout, 3 * 60 * 60 * 1000, 'a large app file upload is not cut after Node\'s default 300 s');
+    assert.equal(ready.headersTimeout, 60000, 'the headers keep Node\'s bound');
+    assert.equal(ready.ownRequestTimeout, 1234, 'a server made with its own requestTimeout keeps it');
     assert.equal(ready.flag, '1', 'the server knows the peer header is the launcher\'s');
     const http = await import('node:http');
     const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });

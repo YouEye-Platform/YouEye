@@ -10,7 +10,7 @@ export const BYO_DOMAIN_BUNDLE_TYPE = 'youeye-byo-domain';
 export const BYO_DOMAIN_BUNDLE_VERSION = 1;
 
 const DATA_DIR =
-  process.env.BYO_DOMAIN_DATA_DIR || '/opt/youeye-control-data/byo-domain';
+  process.env.BYO_DOMAIN_DATA_DIR || '/var/lib/youeye/control/byo-domain';
 const IMPORT_FILE = path.join(DATA_DIR, 'import-bundle.json');
 
 export interface ByoDomainBundle {

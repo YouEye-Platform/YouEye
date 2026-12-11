@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/youeye-platform/YouEye/spine/internal/container"
 	"github.com/youeye-platform/YouEye/spine/internal/controlapi"
+	"github.com/youeye-platform/YouEye/spine/internal/identityplace"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 	"github.com/youeye-platform/YouEye/spine/internal/util"
 )
@@ -77,7 +78,8 @@ var applianceCopyStartCommand = &cobra.Command{Use: "start-core", Args: cobra.No
 	if err = (systemupdate.CoreManager{Root: systemupdate.CoreStatePath}).PrepareIndependentCopyPostgres(cmd.Context(), request, systemupdate.CoreLifecycleBarrier{Root: systemupdate.CoreAppLifecycleRoot}, runtime.Checkpoint, copyHardware); err != nil {
 		return err
 	}
-	for _, name := range []string{"youeye-caddy", "youeye-pointer", "youeye-ui", "youeye-control"} {
+	platform := []string{"youeye-caddy", "youeye-pointer", "youeye-ui", "youeye-control", identityplace.Container}
+	for _, name := range platform {
 		if err = checkNativeCopyServices(cmd.Context(), request); err != nil {
 			return err
 		}

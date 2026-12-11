@@ -156,6 +156,8 @@ export function NotificationItem({
       {notif.surface ? (
         <NotificationSurfaceEmbed
           notificationId={notif.id}
+          title={notif.title}
+          message={notif.message}
           appId={notif.appId}
           surface={notif.surface}
           fallback={standardRow}

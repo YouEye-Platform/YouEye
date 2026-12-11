@@ -19,6 +19,7 @@ import {
 import { addForwardAuthToRoute, removeForwardAuthFromRoute, resolveCaddyUpstreamDial } from '@/lib/caddy/client';
 import { settingsService } from '@/lib/settings';
 import { afterIdentityChange } from '@/lib/console-access';
+import { identityStandalone } from './standalone';
 
 export type IdentityProvider = 'youeye-id';
 
@@ -68,6 +69,8 @@ export async function getIdentityProvider(): Promise<IdentityProvider> {
       return 'youeye-id';
     }
     providerRepairAttempted = true;
+    // YouEye ID in its own container cannot write settings (Spine's door is read-only): the Control Panel repairs it.
+    if (identityStandalone()) return 'youeye-id';
 
     console.warn('[identity] Repairing migrated config: setting identity.provider=youeye-id because subdomains.identity exists.');
     // Persist through Spine (single writer). This is awaited, not fire-and-forget:

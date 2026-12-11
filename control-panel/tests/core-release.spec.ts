@@ -4,7 +4,7 @@ import { readFileSync, mkdtempSync, writeFileSync, rmSync, unlinkSync, symlinkSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { canonicalReleaseRepository, ReleaseNeedsNewerReader, parseCoreRelease, coreArtifactVerificationShell, releaseAssetURL, selectedCoreRole, loadSelectedCoreDocument, verifyCoreArtifactBuffer } from '../src/lib/releases/core-release';
+import { canonicalReleaseRepository, RELEASE_READER, ReleaseNeedsNewerReader, parseCoreRelease, coreArtifactVerificationShell, releaseAssetURL, selectedCoreRole, loadSelectedCoreDocument, verifyCoreArtifactBuffer } from '../src/lib/releases/core-release';
 import { releaseArtifactVerificationShell, releaseDownloadShell, verifyReleaseArtifactBuffer } from '../src/lib/releases/artifact';
 
 // The same fixtures the Go reader (releasecache) parses: one document, one interpretation.
@@ -49,7 +49,7 @@ test('the shared host-independent core release fixture parses strictly', () => {
   }
   assert.doesNotThrow(() => parseCoreRelease(mutate(r => { r.members[0].sbom = 'x'; r.members[0].artifact.mirrors = ['https://m.test']; })));
   // A higher reader or an unknown role is "needs a newer reader", not an invalid document.
-  assert.throws(() => parseCoreRelease(mutate(r => { r.minimum_reader = 3; r.members = 'another shape'; })), ReleaseNeedsNewerReader);
+  assert.throws(() => parseCoreRelease(mutate(r => { r.minimum_reader = RELEASE_READER + 1; r.members = 'another shape'; })), ReleaseNeedsNewerReader);
   for (const reader of [0, 1.5, '1', undefined]) assert.throws(() => parseCoreRelease(mutate(r => { r.minimum_reader = reader; })), /identity|integer/, String(reader));
   assert.throws(() => parseCoreRelease(mutate(r => { r.members.push({ ...r.members[0], role: 'firmware' }); })), ReleaseNeedsNewerReader);
   assert.throws(() => parseCoreRelease(mutate(r => { r.members.shift(); })), /Incomplete core membership/);
@@ -72,6 +72,9 @@ test('the new shape (no build names, reader 2, a line as minimum_release) parses
   for (const member of r.members) assert.equal(member.build_version, undefined);
   // A reader-2 document with build names is still read (they are ignored).
   assert.doesNotThrow(() => parseCoreRelease(mutate(d => { d.minimum_reader = 2; })));
+  // Reader 3: the OCI line's documents (0.8.0) parse here.
+  assert.equal(RELEASE_READER, 3);
+  assert.equal(parseCoreRelease(mutate(d => { d.minimum_reader = 3; })).minimum_reader, 3);
 });
 
 test('assets are located only by repository, tag and name', () => {

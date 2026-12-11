@@ -175,9 +175,12 @@ export function runtimeContract(manifest: AppManifest): unknown {
  * a channel record (before 0.6.20), or a market record whose manifest the market has changed since.
  * The same package under the same manifest is up to date.
  */
-export function nativeManifestChanged(meta: Pick<InstallMetadata, 'integration' | 'manifestPath' | 'nativeArtifacts' | 'manifestDigest'> | null | undefined,
+export function nativeManifestChanged(meta: (Pick<InstallMetadata, 'integration' | 'manifestPath' | 'nativeArtifacts' | 'manifestDigest'>
+  & { containers?: Pick<InstallMetadata['containers'][number], 'type'>[] }) | null | undefined,
   digest: string | null | undefined): boolean {
   if (!meta || meta.integration !== 'native' || !digest) return false;
+  // A native app in an OCI container (`platform: native`) runs no package: a new manifest is an ordinary update.
+  if (meta.containers?.length && !meta.containers.some((container) => container.type === 'lxd')) return false;
   return isChannelInstalledNative(meta) || meta.manifestDigest !== digest;
 }
 
@@ -230,7 +233,11 @@ export async function adoptNativeMarketManifest(
   const fromChannel = isChannelInstalledNative(before);
   const lxd = manifest.containers.filter(c => c.type === 'lxd');
   const pkg = lxd.length === 1 ? lxd[0].source?.package : undefined;
-  if (!pkg || manifest.integration !== 'native') return no('no-package', `the market's ${before.appId} names no native package`);
+  if (!pkg || manifest.integration !== 'native') {
+    return no('no-package', lxd.length === 0 && manifest.containers.length
+      ? `the market's ${before.appId} ${manifest.version} runs from an image: it is an ordinary update`
+      : `the market's ${before.appId} names no native package`);
+  }
   const artifacts = before.nativeArtifacts ?? [];
   if (!artifacts.length || artifacts.some(a => a.sha256 !== pkg.sha256)) {
     return no('package-differs', `the market's ${before.appId} ${manifest.version} is another package than the installed one`);

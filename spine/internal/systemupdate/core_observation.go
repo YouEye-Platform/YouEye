@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 )
 
 // CoreInstalledObservation is fresh payload evidence, never an update or a
@@ -134,9 +136,9 @@ func (s NativeCoreServices) VerifyInstalled(ctx context.Context, receipt CoreRec
 		if err != nil {
 			return nil, err
 		}
-		container, appDir := "youeye-control", s.CPAppDir
+		container := corepart.Control
 		if role == "ui" {
-			container, appDir = "youeye-ui", s.UIAppDir
+			container = corepart.UI
 		}
 		pid, err := nativeCoreContainerPID(ctx, container)
 		if err != nil {
@@ -146,17 +148,21 @@ func (s NativeCoreServices) VerifyInstalled(ctx context.Context, receipt CoreRec
 		if err != nil {
 			return nil, err
 		}
-		marker, err := readNativeCoreMarker(pid)
-		if err != nil || marker.Role != role || marker.ArtifactSHA256 != member.Artifact.SHA256 {
+		marker, err := readCoreMarker(role)
+		if err != nil || marker.ArtifactSHA256 != member.Artifact.SHA256 {
 			return nil, fmt.Errorf("installed component marker differs")
 		}
-		index, err := m.LoadPayloadIndex(member.Artifact.SHA256)
-		if err != nil {
-			return nil, err
-		}
-		found, err := VerifyCoreContainerPayload(ctx, container, appDir, index, mode)
+		found, err := s.Checkpoint.VerifyCoreContainerImage(ctx, container, member.Artifact.SHA256, mode)
 		if err != nil {
 			return nil, fmt.Errorf("installed %s: %w", role, err)
+		}
+		if role == "cp" {
+			// YouEye ID runs the Control Panel's image in its own container.
+			identity, err := s.Checkpoint.VerifyCoreContainerImage(ctx, corepart.Identity, member.Artifact.SHA256, mode)
+			if err != nil {
+				return nil, fmt.Errorf("installed YouEye ID: %w", err)
+			}
+			found = found.Merge(identity)
 		}
 		members = append(members, CoreInstalledMember{Role: role, Summary: found.Summary(), Findings: found})
 		if err = verifyNativeCoreSchemaReceipt(pid, marker); err != nil {
@@ -170,7 +176,7 @@ func (s NativeCoreServices) VerifyInstalled(ctx context.Context, receipt CoreRec
 		if err != nil || afterProcess != process {
 			return nil, fmt.Errorf("installed process changed")
 		}
-		afterMarker, err := readNativeCoreMarker(pid)
+		afterMarker, err := readCoreMarker(role)
 		if err != nil || afterMarker != marker {
 			return nil, fmt.Errorf("installed component marker changed")
 		}

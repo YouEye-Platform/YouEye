@@ -65,6 +65,7 @@ function logoutRoute(effects: string[]) {
     '@/lib/auth/mode': { secureCookieFor: () => true },
     '@/lib/identity/same-origin': { isSameOriginRequest },
     '@/lib/log': { who: () => 'user' },
+    '@/lib/identity/internal-api': { isIdentityUnavailable: () => false },
   });
 }
 

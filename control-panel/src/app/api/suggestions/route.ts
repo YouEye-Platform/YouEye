@@ -101,7 +101,7 @@ export async function POST(request: Request) {
     } catch (err) {
       logOperationFailure(`Approving connection ${suggestion.fromAppId} → ${suggestion.targetAppId}`, err);
       return lifecycleBusyResponse(err)
-        ?? NextResponse.json({ error: 'The connection could not be set up; the cause is in the Control Panel journal' }, { status: 500 });
+        ?? NextResponse.json({ error: 'The connection could not be set up; the cause is in the Control Panel log' }, { status: 500 });
     }
   }
 

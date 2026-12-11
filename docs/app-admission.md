@@ -22,6 +22,15 @@ household users, selected users or selected groups. The active application owner
 An empty selection admits only that owner. Administrative status alone does
 not admit a user to an application.
 
+Where it lives: the `admission_*` tables are YouEye ID's, in its own database
+`youeye_id` beside the `identity_*` tables ([youeye-id.md](youeye-id.md#its-database)).
+The Control Panel reads and changes them only through YouEye ID's internal API
+(the admission modules' functions are its named operations); the locks of the
+app lifecycle, the installs and the projection to the dashboard stay the
+Control Panel's. While YouEye ID does not answer, Access and installs answer
+503 "YouEye ID is not answering", and the projection tries again on its next
+round.
+
 Missing, malformed, unsupported, pending or quarantined policies deny access.
 Inactive and deleted identities are denied in every mode. A new identity with
 the same username or email does not inherit its predecessor's grants or data.
@@ -183,6 +192,36 @@ can last for its remaining bounded lifetime. Expired and unknown UI policies
 deny locally. Unrelated applications keep independent leases. The CP renewal
 loop pushes every 20 seconds; UI does not poll CP for permission.
 
+**At start** (`reconcileInstalledAdmission` in `lib/admission/lifecycle.ts`,
+from `instrumentation.ts`), a Control Panel process sets every app's
+acknowledged revision back to 0 once, so each app answers "pending" until this
+process has bound it again and the UI holds its policy. It then binds the
+installed apps one at a time (`bindInstalledAdmission`, then the app's routes):
+
+- An app that fails stays pending alone; the others go through. The failure is
+  logged once per app and error, with its step: "[admission] `<app>`: `<step>`
+  failed: `<error>`; the app stays pending and is tried again". A later success
+  logs "[admission] `<app>` is admitted now".
+- An app held by another operation (an update or restore of it running, or the
+  lifecycle lock of another process) is skipped; the operation binds it at its
+  end, or the next pass does.
+- While any app is left, the pass runs again for those apps only, without a
+  second reset: every 5 seconds while they only wait for another operation (an
+  owner's restart takes seconds), every 20 seconds once one has failed. A pass
+  that admitted apps pushes the projections at once instead of waiting for the
+  20-second loop. A pass that leaves nothing logs "[admission] N installed
+  app(s) admitted"; one that leaves apps logs which wait and which failed, once
+  per change.
+- A failure before the per-app steps (the schema, the inventory, the reset, the
+  gateway routes) names its step: "[admission] Installation ownership or
+  ingress reconciliation failed at `<step>`: `<error>`; …", and the whole pass
+  is tried again in 20 seconds.
+- The projection loop leaves out an app not bound since the start
+  (`awaitsStartAdmission`), so a reset app is never acknowledged on an old
+  binding. When it acknowledges a revision, forward auth drops its cached
+  "pending" answers (`dropPendingForwardAuthDecisions`): the app opens at once,
+  not up to 10 seconds later. Grants and refusals stay cached.
+
 An external application's independently cached session may outlive admission
 revocation. Participating native session checks and signed back-channel logout
 provide stronger behavior, but the platform does not promise universal immediate
@@ -303,7 +342,8 @@ acceptance requirements; source tests and Incus root preservation do not prove t
 
 ## Backup and restore
 
-Encrypted core backup contains the authoritative identity database, policies,
+Encrypted core backup contains the authoritative identity database (`youeye_id`;
+in a backup from before YouEye ID had its own database, the tables in `youeye`), policies,
 stable principal/group/share mappings, declarations, revisions, audit and
 tombstones. App archives also contain versioned `admission.json` metadata.
 Unsupported or inconsistent ownership metadata fails closed.

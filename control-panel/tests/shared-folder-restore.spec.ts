@@ -77,9 +77,8 @@ async function world(t: test.TestContext, options: { failSwap?: boolean; unmount
       runningContainers: async (names: string[]) => names.filter(name => running.has(name)).sort(),
     },
     './full-restore': { readBackupEncryption: () => undefined },
-    '@/lib/identity/store': {
-      identitySql: (value: string) => `'${value}'`,
-      identityRows: async (sql: string) => sql.includes("share_key = 'media'") ? [{ id: 'share-1', owner_id: 'owner-1' }] : [],
+    '@/lib/admission/lookups': {
+      currentShare: async (group: string) => group === 'media' ? { id: 'share-1', ownerId: 'owner-1' } : null,
     },
     '@/lib/market/metadata': { listInstalledApps: async () => [JELLYFIN, QBITTORRENT, NOTES] },
     '@/lib/market/storage': {

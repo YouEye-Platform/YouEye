@@ -12,7 +12,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const DATA_DIR =
-  process.env.YOUEYE_NAMES_DATA_DIR || '/opt/youeye-control-data/youeye-names';
+  process.env.YOUEYE_NAMES_DATA_DIR || '/var/lib/youeye/control/youeye-names';
 const IDENTITY_FILE = path.join(DATA_DIR, 'install-identity.json');
 const IDENTITY_LOCK = path.join(DATA_DIR, 'install-identity.lock');
 const LOCK_WAIT_MS = 10_000;

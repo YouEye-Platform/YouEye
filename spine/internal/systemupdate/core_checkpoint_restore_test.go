@@ -52,7 +52,8 @@ func TestCoreDatabaseRestoreRequiresRecoveryAndPreservesSingleTransactionScope(t
 	p.RestoreStream = func(_ context.Context, input io.Reader, program string, args ...string) error {
 		restores++
 		command := strings.Join(args, " ")
-		if program != "incus" || !strings.Contains(command, "--single-transaction --exit-on-error --no-owner") || strings.Contains(command, "--create") || strings.Contains(command, "--no-acl") {
+		if program != "incus" || !strings.Contains(command, "pg_restore --file=- --clean --if-exists --no-owner") || !strings.Contains(command, "BEGIN;") ||
+			!strings.Contains(command, "COMMIT") || !strings.Contains(command, "--set=ON_ERROR_STOP=1") || strings.Contains(command, "--create") || strings.Contains(command, "--no-acl") {
 			t.Fatal("unsafe restore scope")
 		}
 		raw, err := io.ReadAll(input)

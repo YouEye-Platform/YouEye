@@ -44,7 +44,7 @@ test('later fields are ignored; a newer reader is required by minimum_reader onl
     assert.doesNotThrow(() => parseProductRelease(Buffer.from(JSON.stringify({...f.release,build_manifest_base64:Buffer.from(JSON.stringify({...f.build,[field]:'x'})).toString('base64')}))),field);
   }
   assert.doesNotThrow(() => parseProductRelease(Buffer.from(JSON.stringify({...f.release,build_manifest_base64:Buffer.from(JSON.stringify({...f.build,assets:[{...f.build.assets[0],mirrors:['https://m.test']}]})).toString('base64')}))));
-  assert.throws(() => parseProductRelease(Buffer.from(JSON.stringify({...f.release,minimum_reader:3,build_manifest_base64:'?'}))),ReleaseNeedsNewerReader);
+  assert.throws(() => parseProductRelease(Buffer.from(JSON.stringify({...f.release,minimum_reader:4,build_manifest_base64:'?'}))),ReleaseNeedsNewerReader);
   for (const reader of [0,'1',undefined]) assert.throws(() => parseProductRelease(Buffer.from(JSON.stringify({...f.release,minimum_reader:reader}))),/identity/,String(reader));
   // Both shapes are read: reader 2 without a build name (from 0.6.13), and reader 2 with one.
   const clean = productFixture('notes','0.6.4','https://git.example.test/team/Notes',{'standalone.tar':Buffer.from('x')},{clean:true});

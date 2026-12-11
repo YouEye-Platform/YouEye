@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"reflect"
 	"strings"
 	"time"
@@ -22,8 +21,9 @@ import (
 	"github.com/youeye-platform/YouEye/spine/internal/output"
 )
 
-const namesImportPath = "/opt/youeye-control-data/youeye-names/import-bundle.json"
-const namesImportDir = "/opt/youeye-control-data/youeye-names"
+// The Control Panel's YouEye Names folder: on Data, at the same path in youeye-control.
+const namesImportPath = "/var/lib/youeye/control/youeye-names/import-bundle.json"
+const namesImportDir = "/var/lib/youeye/control/youeye-names"
 const maxNamesBundleBytes = 1024 * 1024
 
 type namesIdentity struct {
@@ -165,32 +165,13 @@ var namesImportCmd = &cobra.Command{
 			return streamURLChange("/api/tls/youeye-names/apply", payload)
 		}
 
-		if out, err := exec.Command("incus", "exec", "youeye-control", "--", "mkdir", "-p", namesImportDir).CombinedOutput(); err != nil {
-			return fmt.Errorf("preparing protected bundle directory: %v (%s)", err, strings.TrimSpace(string(out)))
-		}
-		if out, err := exec.Command("incus", "exec", "youeye-control", "--", "chmod", "700", namesImportDir).CombinedOutput(); err != nil {
-			return fmt.Errorf("protecting bundle directory: %v (%s)", err, strings.TrimSpace(string(out)))
-		}
 		if !namesImportReplace {
-			if err := exec.Command("incus", "exec", "youeye-control", "--", "test", "!", "-e", namesImportPath).Run(); err != nil {
+			if _, err := os.Lstat(namesImportPath); err == nil {
 				return fmt.Errorf("a staged YouEye Names bundle already exists; use --replace only if you intend to replace it")
 			}
 		}
-		temporary := fmt.Sprintf("%s/.import-bundle.%d.tmp", namesImportDir, os.Getpid())
-		_ = exec.Command("incus", "exec", "youeye-control", "--", "rm", "-f", temporary).Run()
-		write := exec.Command("incus", "exec", "youeye-control", "--", "tee", temporary)
-		write.Stdin = bytes.NewReader(raw)
-		if out, err := write.CombinedOutput(); err != nil {
-			return fmt.Errorf("staging bundle: %v (%s)", err, strings.TrimSpace(string(out)))
-		}
-		cleanup := func() { _ = exec.Command("incus", "exec", "youeye-control", "--", "rm", "-f", temporary).Run() }
-		if out, err := exec.Command("incus", "exec", "youeye-control", "--", "chmod", "600", temporary).CombinedOutput(); err != nil {
-			cleanup()
-			return fmt.Errorf("protecting staged bundle: %v (%s)", err, strings.TrimSpace(string(out)))
-		}
-		if out, err := exec.Command("incus", "exec", "youeye-control", "--", "mv", temporary, namesImportPath).CombinedOutput(); err != nil {
-			cleanup()
-			return fmt.Errorf("committing staged bundle: %v (%s)", err, strings.TrimSpace(string(out)))
+		if err := stageControlFile(namesImportDir, namesImportPath, raw); err != nil {
+			return fmt.Errorf("staging bundle: %w", err)
 		}
 
 		output.Success(fmt.Sprintf("Staged YouEye Names recovery bundle for %q — setup will validate it again before use", bundle.FQDN))

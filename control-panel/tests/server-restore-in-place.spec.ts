@@ -10,7 +10,7 @@
  */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -31,9 +31,12 @@ import type { AppCredentialProjection } from '../../shared/app-service-credentia
 import { AppServiceCredentialStore } from '../src/lib/apps/service-credential-store';
 import type { FullRestoreConfig, FullRestoreProgress } from '../src/lib/backup/types';
 import * as appRoutes from '../src/lib/market/app-routes';
+import * as caddySerial from '../src/lib/caddy/serial';
 
 const require = createRequire(import.meta.url);
 const DATABASES = ['youeye', 'youeye_ui', 'pointer'];
+/** What the restores did to YouEye ID's database: these backups are from before it had its own. */
+const identityDatabaseCalls: string[] = [];
 const STOPPED_BY_RESTORE = ['youeye-caddy', 'youeye-pihole', 'youeye-pointer', 'youeye-ui'];
 const CORE = [...STOPPED_BY_RESTORE, 'youeye-control', 'youeye-postgres'];
 const NETWORK_CONFIG = { pools: ['10.76.0.0/16'], allocationPrefix: 27 };
@@ -63,7 +66,9 @@ interface SignInClient {
 
 type DashboardCredentials = Array<[string, { projection: AppCredentialProjection; ready: boolean }]>;
 type Archive =
-  | { kind: 'core'; inventory: AppRecord[]; ipam: string | null; dashboard: DashboardCredentials; clients: SignInClient[] }
+  | { kind: 'core'; inventory: AppRecord[]; ipam: string | null; dashboard: DashboardCredentials; clients: SignInClient[];
+    /** The files of the box's config folder (`/var/lib/youeye/config`) when the backup was made. */
+    config: Record<string, string> }
   | { kind: 'app'; record: AppRecord };
 
 /** Load a source file as CommonJS with the given modules in place of its imports (timers do not wait). */
@@ -88,6 +93,9 @@ async function fixture(t: test.TestContext) {
   t.after(() => rm(directory, { recursive: true, force: true }));
   const networks = path.join(directory, 'networks');
   const ipamPath = path.join(networks, 'ipam.json');
+  // The box's config folder (`/var/lib/youeye/config`): a core backup holds it and a core restore replaces it.
+  const configDirectory = path.join(directory, 'config');
+  await mkdir(configDirectory, { recursive: true });
   const maintenanceDirectory = path.join(directory, 'maintenance');
   process.env.YOUEYE_APP_NETWORK_STATE_PATH = ipamPath;
   process.env.YOUEYE_CONTAINER_MAINTENANCE_DIR = maintenanceDirectory;
@@ -97,6 +105,7 @@ async function fixture(t: test.TestContext) {
   const credentials = new AppServiceCredentialStore(path.join(directory, 'credentials'));
   const apps = new Map<string, AppRecord>();
   const containers = new Map<string, 'Running' | 'Stopped'>(CORE.map(name => [name, 'Running']));
+  const pointerSteps: string[] = [];
   const bridges = new Set<string>();
   const archives = new Map<string, Archive>();
   const issues = new Map<string, { severity: string }>();
@@ -209,7 +218,9 @@ async function fixture(t: test.TestContext) {
     await writeFile(core, 'encrypted');
     archives.set(core, { kind: 'core', inventory: [...apps.values()].map(app => structuredClone(app)),
       ipam: existsSync(ipamPath) ? await readFile(ipamPath, 'utf8') : null, dashboard: structuredClone([...dashboard]),
-      clients: structuredClone([...identityClients.values()]) });
+      clients: structuredClone([...identityClients.values()]),
+      config: Object.fromEntries(await Promise.all(readdirSync(configDirectory).map(async name =>
+        [name, await readFile(path.join(configDirectory, name), 'utf8')] as const))) });
     for (const app of apps.values()) {
       const archive = path.join(backupPath, 'youeye/apps', app.appId, `${app.appId}-2026-11-19.tar.enc`);
       await mkdir(path.dirname(archive), { recursive: true });
@@ -245,6 +256,7 @@ async function fixture(t: test.TestContext) {
         await writeFile(path.join(staging, name), content);
       }
       await mkdir(path.join(staging, 'volumes/1-config'), { recursive: true });
+      for (const [name, content] of Object.entries(archive.config)) await writeFile(path.join(staging, 'volumes/1-config', name), content);
       await mkdir(path.join(staging, 'volumes/2-networks'), { recursive: true, mode: 0o700 });
       if (archive.ipam !== null) await writeFile(path.join(staging, 'volumes/2-networks/ipam.json'), archive.ipam, { mode: 0o600 });
     },
@@ -256,6 +268,11 @@ async function fixture(t: test.TestContext) {
       await hooks.replacingVolumes?.();
       for (const volume of map.volumes) {
         appliedVolumes.push(volume.source);
+        if (volume.source === '/var/lib/youeye/config') {
+          await rm(configDirectory, { recursive: true, force: true });
+          await cp(path.join(staging, volume.archive_path), configDirectory, { recursive: true });
+          continue;
+        }
         if (volume.source !== '/var/lib/youeye/networks') continue;
         await rm(networks, { recursive: true, force: true });
         await cp(path.join(staging, volume.archive_path), networks, { recursive: true });
@@ -366,6 +383,7 @@ async function fixture(t: test.TestContext) {
   };
 
   const appNetwork = load('incus/app-network.ts', {
+    '@/lib/identity/location': { CONTROL_CONTAINER: 'youeye-control', IDENTITY_CONTAINER: 'youeye-id', IDENTITY_PORT: 3001, identityContainer: async () => 'youeye-control' },
     '@/lib/market/install-tracker': { describeErrorChainForLog: String },
     './server': incus, './config-equality': configEquality, './app-network-caddy-nic': caddyNic,
     // Closed: the gate's own spec is boot-start-order.spec.ts.
@@ -415,7 +433,18 @@ async function fixture(t: test.TestContext) {
     },
   });
 
+  // The restore's own reads and writes of the box's config folder land in the fixture's.
+  const inConfig = (file: unknown) => typeof file === 'string' && file.startsWith('/var/lib/youeye/config/')
+    ? path.join(configDirectory, file.slice('/var/lib/youeye/config/'.length)) : file;
+  const fsPromises = require('node:fs/promises');
   const restore = load('backup/full-restore.ts', {
+    'fs/promises': {
+      ...fsPromises,
+      readFile: (file: unknown, ...rest: unknown[]) => fsPromises.readFile(inConfig(file), ...rest),
+      writeFile: (file: unknown, ...rest: unknown[]) => fsPromises.writeFile(inConfig(file), ...rest),
+      chmod: (file: unknown, ...rest: unknown[]) => fsPromises.chmod(inConfig(file), ...rest),
+      rm: (file: unknown, ...rest: unknown[]) => fsPromises.rm(inConfig(file), ...rest),
+    },
     '@/lib/spine/client': { spineClient },
     '@/lib/incus/server': incus,
     '@/lib/incus/app-network': appNetwork,
@@ -426,6 +455,8 @@ async function fixture(t: test.TestContext) {
         requireRunning('youeye-caddy', 'Caddy is not running');
       },
     },
+    // The real Caddy lock: the restore's Caddy writes run under it (caddy-writes-locked.spec.ts).
+    '@/lib/caddy/serial': caddySerial,
     // Loads the stored Names certificate unless the box certificate is in use (names-fallback.spec.ts).
     '@/lib/youeye-names/fallback': { loadCertificateIntoCaddy: async () => true },
     '@/lib/market/update-admission': updateAdmission,
@@ -469,15 +500,13 @@ async function fixture(t: test.TestContext) {
     '@/lib/admission/store': {
       getAdmissionPolicy: async (appId: string) => admission.find(row => row.appId === appId) ?? null,
     },
+    '@/lib/admission/lookups': {
+      clientInstallation: async (client: string) => admission.find(row => `youeye-app-${row.appId}` === client)?.installationId ?? null,
+      routeInstallation: async (host: string) => admission.find(row => row.host === host)?.installationId ?? null,
+      resetProjectionAcknowledgements: async () => {},
+    },
     '@/lib/identity/store': {
-      identitySql: (value: string) => `'${value}'`,
-      identityRows: async (sql: string) => {
-        const host = /host = '([^']+)'/.exec(sql)?.[1];
-        const client = /FROM admission_clients WHERE client_id = '([^']+)'/.exec(sql)?.[1];
-        return admission.filter(row => client ? `youeye-app-${row.appId}` === client : row.host === host)
-          .map(row => ({ installation_id: row.installationId }));
-      },
-      identityCommand: async () => {}, refreshIdentitySchemaAfterRestore: async () => {},
+      refreshIdentitySchemaAfterRestore: async () => {},
       getClient: async (clientId: string) => structuredClone(identityClients.get(clientId) ?? null),
       ensureClient: async (input: { clientId: string; clientSecret: string; name: string; redirectUris: string[];
         postLogoutRedirectUris?: string[]; backchannelLogoutUri?: string | null; scopes: string[] }) => {
@@ -497,7 +526,9 @@ async function fixture(t: test.TestContext) {
       runningContainers: async (names: string[]) => [...new Set(names)].filter(name => containers.get(name) === 'Running').sort(),
     },
     './postgres': {
-      PLATFORM_DATABASES: DATABASES, isPlatformDatabase: (name: string) => DATABASES.includes(name),
+      REQUIRED_PLATFORM_DATABASES: ['youeye', 'youeye_ui'], isPlatformDatabase: (name: string) => DATABASES.includes(name),
+      IDENTITY_DATABASE_NAME: 'youeye_id', replaceIdentityDatabase: async () => { identityDatabaseCalls.push('replace'); },
+      dropIdentityDatabase: async () => { identityDatabaseCalls.push('drop'); },
       replacePlatformDatabase: async (name: string, dump: Buffer) => {
         if (fail.databases > 0) { fail.databases--; throw new Error('SQL import failed'); }
         if ((fail.database.get(name) ?? 0) > 0) {
@@ -519,7 +550,16 @@ async function fixture(t: test.TestContext) {
       readCurrentBackupSourceIdentity: async () => ({}), assessBackupCompatibility: () => ({ compatible: true }),
     },
     '@/lib/apps/pihole-api': pihole, '../apps/pihole-api': pihole,
-    '@/lib/identity/config': {}, '@/lib/identity/core-clients': {}, '@/lib/acme/storage': {}, '@/lib/infrastructure/deployer': {},
+    '@/lib/identity/config': {}, '@/lib/identity/core-clients': {}, '@/lib/acme/storage': {},
+    // YouEye AI: this box's folder is kept in the staged volume, and Pointer starts once it is configured again.
+    './pointer-folder': { keepBoxPointerFolder: async () => { pointerSteps.push('keep-folder'); } },
+    '@/lib/pointer/runtime': { POINTER_CONTAINER: 'youeye-pointer' },
+    '@/lib/infrastructure/deployer': {
+      configurePointerForPlatform: async () => {
+        pointerSteps.push(`configure (was ${containers.get('youeye-pointer')})`);
+        containers.set('youeye-pointer', 'Running');
+      },
+    },
     './retained-apps': { readRetainedAppInventory: async () => [], restoreRetainedApps: async () => {} },
     '@/lib/apps/service-credential-bridge': bridge,
     '@/lib/apps/service-credential-operations': operations,
@@ -580,7 +620,7 @@ async function fixture(t: test.TestContext) {
     preRestore: { backupPath: string; apps: string[] }) => FullRestoreConfig | null;
 
   return {
-    apps, containers, bridges, issues, uninstalled, appliedVolumes, fail, credentials, operations, ipamPath,
+    pointerSteps, apps, containers, bridges, issues, uninstalled, appliedVolumes, configDirectory, fail, credentials, operations, ipamPath,
     dashboard: () => dashboard, credentialSides, forgetCredential, record, install: installFromMarket, uninstall,
     remakeSignInClient, signInWorks, hooks, rollBackRestore, startWatchdogContainer, restoreApps: (config: Pick<FullRestoreConfig, 'backupPath' | 'passphrase' | 'appIds'>) =>
       restore.restoreApps(config, () => {}) as Promise<void>, backup, appArchive, leases, assertNetworksMatchApps, heldMaintenance,
@@ -603,7 +643,9 @@ test('a restore that keeps apps reconciles their credentials under the maintenan
   const set = await f.backup();
   const before = await f.leases();
 
+  identityDatabaseCalls.length = 0;
   await f.fullRestore({ backupPath: set.backupPath, passphrase, appIds: ['memos'] });
+  assert.deepEqual(identityDatabaseCalls, ['drop'], 'a backup from before YouEye ID had its own database: it is made again from youeye');
 
   assert.deepEqual([...f.apps.keys()].sort(), ['cinema', 'memos', 'notes', 'wiki']);
   assert.deepEqual(f.uninstalled, ['memos'], 'only the app being restored is removed');
@@ -616,6 +658,10 @@ test('a restore that keeps apps reconciles their credentials under the maintenan
       'a kept app keeps its network');
   }
   assert.deepEqual(f.heldMaintenance(), [], 'every maintenance lease is released');
+  // YouEye AI: this box's folder kept in the backup's volume, then configured from the restored settings while
+  // still stopped (the restart step leaves it), and running at the end.
+  assert.deepEqual(f.pointerSteps, ['keep-folder', 'configure (was Stopped)']);
+  assert.equal(f.containers.get('youeye-pointer'), 'Running');
   assert.ok(!f.appliedVolumes.includes('/var/lib/youeye/networks'));
   await f.assertNetworksMatchApps();
 });
@@ -882,6 +928,35 @@ test('a kept app keeps the YouEye ID client the box has now, not the one in the 
   // A second core restore, with nothing selected, changes nothing either.
   await f.fullRestore({ backupPath: set.backupPath, passphrase, appIds: [] });
   for (const appId of ['audiobookshelf', 'memos', 'wiki']) assert.equal(f.signInWorks(appId), true, appId);
+});
+
+test('a core restore keeps YouEye ID\'s token on this box, not the backup\'s, and leaves no placement record of an earlier release', async t => {
+  const f = await fixture(t);
+  const placement = path.join(f.configDirectory, 'identity-placement.json');
+  const token = path.join(f.configDirectory, 'identity-service-token');
+  const moved = JSON.stringify({ schema: 'youeye.identity-placement.v1', container: 'youeye-id' });
+  // A backup without a record, an older token, and another file of the folder.
+  await writeFile(token, 'a'.repeat(64));
+  await writeFile(path.join(f.configDirectory, 'youeye.yaml'), 'domain: backup.test');
+  const beforeMove = await f.backup();
+  // The box's own token, and a record an earlier release left here.
+  await writeFile(placement, moved, { mode: 0o644 });
+  await writeFile(token, 'b'.repeat(64), { mode: 0o600 });
+  await writeFile(path.join(f.configDirectory, 'youeye.yaml'), 'domain: now.test');
+
+  await f.fullRestore({ backupPath: beforeMove.backupPath, passphrase, appIds: [] });
+
+  assert.equal(readFileSync(path.join(f.configDirectory, 'youeye.yaml'), 'utf8'), 'domain: backup.test', 'the rest is the backup\'s');
+  assert.equal(existsSync(placement), false, 'nothing reads the record: it goes with the restore');
+  assert.equal(readFileSync(token, 'utf8'), 'b'.repeat(64), 'the token youeye-id holds');
+  assert.equal(statSync(token).mode & 0o777, 0o600);
+
+  // A backup from an earlier release, with its record: the record is not restored.
+  await writeFile(placement, moved, { mode: 0o644 });
+  const afterMove = await f.backup();
+  await rm(placement);
+  await f.fullRestore({ backupPath: afterMove.backupPath, passphrase, appIds: [] });
+  assert.equal(existsSync(placement), false, 'the backup\'s record is not restored');
 });
 
 test('the rollback puts back the kept apps\' clients the failed restore had read, not the backup\'s it left', async t => {

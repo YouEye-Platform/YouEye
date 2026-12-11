@@ -96,6 +96,8 @@ export interface PostgresMoveDeps {
   /** Close this process's connections and answer database work with "moving" (and the end of it). */
   pause: (requestId: string) => Promise<void>;
   resume: () => Promise<void>;
+  /** YouEye ID's pg_hba lines on the new engine (initdb wrote a pg_hba.conf of its own); its logins came with the roles. */
+  identityAccess: () => Promise<void>;
   sleep: (ms: number) => Promise<void>;
   log: (line: string) => void;
 }
@@ -480,6 +482,7 @@ export class PostgresSystemMove {
       await this.stage(record, 'restoring');
       await this.exec(systemRestoreScript(files, fresh.databases), 6 * 3600_000,
         `Loading the database into PostgreSQL ${NEWEST_POSTGRES.major}`);
+      if (before.databases.includes('youeye_id')) await this.deps.identityAccess(); // lib/identity/database.ts IDENTITY_DATABASE
 
       await this.stage(record, 'verifying');
       await this.exec(systemAnalyzeScript(), 6 * 3600_000, 'Analyzing the moved database');
@@ -616,6 +619,7 @@ export async function defaultPostgresMoveDeps(): Promise<PostgresMoveDeps> {
     freeBytes: async path => { const s = await statfs(path); return s.bavail * s.bsize; },
     pause: pausePlatformDatabase,
     resume: resumePlatformDatabase,
+    identityAccess: async () => (await import('@/lib/postgres/identity-database')).ensureIdentityHba(),
     sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
     log: line => console.log(`[postgres-move] ${line}`),
   };

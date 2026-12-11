@@ -38,12 +38,8 @@ function usesGroup(meta: InstallMetadata, group: string): boolean {
 
 /** Apps whose admission (installed or kept data) still counts the share of `group`. */
 async function shareConsumers(group: string): Promise<string[]> {
-  const { identityRows, identitySql } = await import('@/lib/identity/store');
-  const rows = await identityRows<{ app_id: string }>(`SELECT DISTINCT p.app_id FROM admission_resources r
-    JOIN admission_policies p USING (installation_id)
-    JOIN admission_shares s ON s.id::text = r.declaration->>'shareId'
-    WHERE s.share_key = ${identitySql(group)} AND r.state <> 'deleted'`);
-  return rows.map(row => row.app_id).filter(Boolean);
+  const { shareConsumers: consumers } = await import('@/lib/admission/lookups');
+  return consumers(group);
 }
 
 export async function listSharedFolders(): Promise<SharedFolder[]> {

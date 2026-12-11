@@ -30,20 +30,31 @@ a successful framework compilation does not substitute for either check.
 CP, UI and native standalone packages include the exact Node executable and
 its upstream licence in `.youeye-runtime`, with a manifest of the reviewed
 hashes (`control-panel/scripts/bundle-node-runtime.mjs` refuses any other Node
-binary or licence). `server.js` remains the service entrypoint;
-it starts the bundled runtime before application code and forwards termination
-signals. Updating or recovering an application switches its runtime with its
+binary or licence). `server.js` remains the service entrypoint: started on the
+bundled runtime it runs the application in the same process; started on any
+other Node it starts the bundled runtime as a child before application code and
+forwards termination signals (that child gets none of the parent's Node flags).
+Updating or recovering an application switches its runtime with its
 digest-bound payload. No guest-wide Node replacement is required. Docker builds use
 the same pinned upstream runtime and frozen pnpm lockfile.
 
-The `youeye-control` and `youeye-ui` containers have no Node package: at first
-deployment Spine (CP) and the Control Panel (UI) copy the bundle's
-`.youeye-runtime/node` to `/usr/bin/node` once the copy's SHA-256 equals
-`binarySHA256` in `.youeye-runtime/manifest.json`, and refuse the deployment
-otherwise. That copy runs only the `server.js` launcher and Spine's System
-update hold script (`incus exec … -- node -e`); it is not refreshed by later
-updates, which is fine for both. Containers deployed by earlier releases keep
-the Node 22 package they were given then.
+The core containers (`youeye-control`, `youeye-id`, `youeye-ui`) run from OCI images that carry no other Node: the
+image's command is the bundle's own runtime, `/opt/app/.youeye-runtime/node --env-file-if-exists=<env file>
+/opt/app/server.js` ([architecture.md](architecture.md#the-pieces)). Nothing runs inside them but that
+process; nothing is copied into them after they are made.
+
+### Native apps
+
+A native app's unit starts `/opt/app/.youeye-runtime/node` itself, with
+`--network-family-autoselection-attempt-timeout=2000`, after the Control Panel
+checked its SHA-256 against the package's runtime manifest at the install and at
+every app update ([native-apps.md](native-apps.md#on-the-box)). There is no
+copy in `/usr/bin`: the unit would start that copy, and `server.js` sees a Node
+that is not the package's own file and starts the bundled runtime as a second
+process, without the flag. A runtime update of a native app is a new package of
+the app, so the app and the Node it runs on always come from the same release.
+Older releases ran `server.js` on NodeSource's Node.js; an app update moves an
+installed app onto its own runtime and removes NodeSource's package.
 
 The CP and UI never write into their installed trees: both set
 `experimental.isrFlushToDisk: false`, and the build guard fails a build whose

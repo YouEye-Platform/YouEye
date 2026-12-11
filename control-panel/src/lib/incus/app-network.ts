@@ -55,6 +55,7 @@ import { parse as parseYaml } from 'yaml';
 import { assertNoCriticalIssues, INSTALL_GATE_IGNORED_ISSUES, observeIssue, resolveIssue } from '@/lib/health/issues';
 import { spineClient } from '@/lib/spine/client';
 import { AppLifecycleAdmissionError, isUserOperationWaiting, withAppLifecycle } from '@/lib/market/update-admission';
+import { CONTROL_CONTAINER, IDENTITY_CONTAINER, IDENTITY_PORT, identityContainer } from '@/lib/identity/location';
 import { containerTargets, orderContainers } from '@/lib/apps/container-order';
 import {
   applyIncusDeviceMergePatch,
@@ -385,6 +386,13 @@ async function loadAppNetworkConfig(): Promise<AppNetworkConfig> {
 
 const HOST_ROUTE_DEVICE = 'youeye-host-ipv4-routes';
 const HOST_ROUTE_PATH = '/host/proc/net/route';
+/** The Control Panel's view of the host's IPv4 routes, exactly; Spine creates the container with it (`ControlSpec`). */
+export const HOST_ROUTE_VIEW: Readonly<Record<string, string>> = Object.freeze({
+  type: 'disk',
+  source: '/proc/net/route',
+  path: HOST_ROUTE_PATH,
+  readonly: 'true',
+});
 
 async function hostRouteCIDRs(): Promise<string[]> {
   // The live Session harness runs this production module on the appliance host,
@@ -392,12 +400,7 @@ async function hostRouteCIDRs(): Promise<string[]> {
   // Deployed CP never sets this test-only override and uses the owned read-only
   // mount below.
   const routeReadPath = process.env.YOUEYE_TEST_HOST_ROUTE_PATH || HOST_ROUTE_PATH;
-  const expectedDevice = {
-    type: 'disk',
-    source: '/proc/net/route',
-    path: HOST_ROUTE_PATH,
-    readonly: 'true',
-  };
+  const expectedDevice = { ...HOST_ROUTE_VIEW };
   const response = await incusRequest<{ devices?: Record<string, Record<string, string>> }>(
     'GET',
     '/1.0/instances/youeye-control',
@@ -1628,12 +1631,14 @@ export async function getSystemServices(options: {
   }
 
   // YouEye ID SSO. Apps access the identity-owned service through a localhost
-  // proxy device rather than by reaching the Control Panel dashboard port.
+  // proxy device rather than by reaching the Control Panel dashboard port. The
+  // device lives on the container YouEye ID runs in (its own, once a System
+  // update moved it there; a NAT doorway connects to its own instance's address).
   if (options.needsSSO) {
     services.push({
       name: 'identity-proxy',
-      containerName: 'youeye-control',
-      port: 3001,
+      containerName: await identityContainer(),
+      port: IDENTITY_PORT,
       listenPort: 3002,
     });
   }
@@ -1767,12 +1772,26 @@ async function addSystemProxiesToProvedGateway(appId: string, services: ProxySer
   if (!readOnlyAudit.getStore()) console.log(`[app-network] Added ${services.length} nat-mode proxy devices for ${appId} on ${gatewayIP}`);
 }
 
+/**
+ * The instances an app's doorways may be on: every system service's, and YouEye ID's own container too when it
+ * exists (a doorway left on the container YouEye ID ran in before, or before a rollback, is still the app's).
+ */
+async function systemProxyInstances(services: ProxyService[]): Promise<string[]> {
+  const instances = new Set(services.map((service) => service.containerName));
+  for (const name of [CONTROL_CONTAINER, IDENTITY_CONTAINER]) {
+    if (instances.has(name)) continue;
+    const res = await incusRequest('GET', `/1.0/instances/${name}`).catch(() => null);
+    if (res && res.type !== 'error') instances.add(name);
+  }
+  return Array.from(instances);
+}
+
 export async function removeSystemProxyDevices(appId: string): Promise<void> {
   const prefix = systemProxyDeviceName(appId, '');
   // nat-mode distributes doorways across the core instances they connect to,
   // so scan every instance a system service can live on (not just control).
   const allServices = await getSystemServices({ needsSharedDb: true, needsSSO: true, needsAI: true });
-  const instances = Array.from(new Set(allServices.map((s) => s.containerName)));
+  const instances = await systemProxyInstances(allServices);
   const failures: string[] = [];
   for (const instance of instances) {
     try {
@@ -1817,7 +1836,7 @@ export async function removeSystemProxyServiceDevices(
   const selected = new Set(serviceNames.map((name) => systemProxyDeviceName(appId, name)));
   if (selected.size === 0) return;
   const allServices = await getSystemServices({ needsSharedDb: true, needsSSO: true, needsAI: true });
-  const instances = Array.from(new Set(allServices.map((service) => service.containerName)));
+  const instances = await systemProxyInstances(allServices);
   for (const instance of instances) {
     const response = await incusRequest<IncusInstanceWritable>('GET', `/1.0/instances/${instance}`);
     const metadata = assertIncusSuccess(response, `Read system proxy target ${instance}`);
@@ -1909,7 +1928,8 @@ export interface AppEgressInputs {
   appId: string;
   leaseCIDR: string;
   pools: readonly string[];
-  core: { ui: string; postgres: string; control: string; caddy?: string | null; pihole?: string | null; pointer?: string | null };
+  /** identity: YouEye ID's own container's address once it runs there; absent, it runs in the Control Panel's. */
+  core: { ui: string; postgres: string; control: string; identity?: string | null; caddy?: string | null; pihole?: string | null; pointer?: string | null };
   /** incusbr0's subnet (the core containers). Needed only when `lanAccess` is false or the internet is off. */
   coreSubnet?: string | null;
   /** The box's own LAN address. */
@@ -1930,7 +1950,7 @@ export function appEgressRuleList(input: AppEgressInputs, opts: AppEgressOptions
     { action: 'allow', protocol: 'tcp', destination: `${core.ui}/32`, destination_port: '3000', description: 'UI bridge' },
   ];
   if (opts.needsSSO) {
-    egress.push({ action: 'allow', protocol: 'tcp', destination: `${core.control}/32`, destination_port: '3001', description: 'identity service' });
+    egress.push({ action: 'allow', protocol: 'tcp', destination: `${core.identity ?? core.control}/32`, destination_port: '3001', description: 'identity service' });
   }
   if (opts.needsSharedDb) {
     egress.push({ action: 'allow', protocol: 'tcp', destination: `${core.postgres}/32`, destination_port: '5432', description: 'shared Postgres' });
@@ -1996,6 +2016,11 @@ async function buildAppEgressRules(
   if (!uiIP || !pgIP || !controlIP) {
     throw new Error(`Cannot resolve core IPs for ${appId} egress ACL`);
   }
+  const identityPlace = opts.needsSSO ? await identityContainer() : CONTROL_CONTAINER;
+  const identityIP = identityPlace === IDENTITY_CONTAINER ? await ip(IDENTITY_CONTAINER) : null;
+  if (identityPlace === IDENTITY_CONTAINER && !identityIP) {
+    throw new Error(`Cannot resolve YouEye ID's IP for ${appId} egress ACL`);
+  }
   const restricted = opts.lanAccess === false || (opts.lanAccess === true && opts.internet === false);
   const boxAddress = restricted ? hostLanAddress() : null;
   if (restricted && !boxAddress) {
@@ -2005,7 +2030,7 @@ async function buildAppEgressRules(
     appId,
     leaseCIDR: lease.cidr,
     pools: config.pools,
-    core: { ui: uiIP, postgres: pgIP, control: controlIP, caddy: caddyIP, pihole: piholeIP, pointer: pointerIP },
+    core: { ui: uiIP, postgres: pgIP, control: controlIP, identity: identityIP, caddy: caddyIP, pihole: piholeIP, pointer: pointerIP },
     coreSubnet: restricted ? `${await getSubnetBase()}.0/24` : null,
     boxAddress,
   }, opts);

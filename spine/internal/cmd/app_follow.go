@@ -29,9 +29,9 @@ const lostProgressNotice = "Lost the live progress; following the update..."
 const (
 	updateCompleteText   = "Update complete"
 	updateRolledBackText = "The update failed and was rolled back: the app runs its previous version. The cause is in the " +
-		"Control Panel journal."
+		"Control Panel log."
 	updateRecoveryRequiredText = "The update failed and the app could not be brought back: it stays in maintenance and its " +
-		"recovery points are kept. Retry recovery (youeye app recover %s); the cause is in the Control Panel journal."
+		"recovery points are kept. Retry recovery (youeye app recover %s); the cause is in the Control Panel log."
 )
 
 // appUpdateOperation is the projection of the status's operation record that the CLI reads.
@@ -252,7 +252,7 @@ func reportAppUpdateResult(name string, result *appUpdateResult) error {
 		return nil
 	}
 	if message == "" {
-		message = "The update failed; the cause is in the Control Panel journal."
+		message = "The update failed; the cause is in the Control Panel log."
 	}
 	output.Error(message)
 	return &ExitError{Code: 1}

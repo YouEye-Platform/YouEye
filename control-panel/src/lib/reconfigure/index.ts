@@ -91,6 +91,7 @@ import { identityConfigFromSettings } from '@/lib/identity/config';
 import { withAppLifecycle, withContainerLifecycle } from '@/lib/market/update-admission';
 import { changePointerIdentity } from '@/lib/pointer/identity-rename';
 import { transitionPointerIdentity } from '@/lib/pointer/identity-transition';
+import { IDENTITY_CONTAINER, IDENTITY_PORT, identityContainer } from '@/lib/identity/location';
 
 /**
  * TLS target for the new domain.
@@ -1187,7 +1188,7 @@ async function reconfigureLocked(
       onEvent({ step: 'caddy', status: 'running', message: 'Updating reverse proxy routes...' });
       await updateCaddyDomain(oldDomain, newDomain, oldSubdomains, newSubdomains);
       await caddy.setDomain(newDomain);
-      await caddy.ensureIdentityRoute(identityHost, 'youeye-control', 3001);
+      await caddy.ensureIdentityRoute(identityHost, await identityContainer(), IDENTITY_PORT);
     }
   };
   const startPointer = async () => {
@@ -1217,7 +1218,7 @@ async function reconfigureLocked(
         await settingsService.setRaw({ ...currentConfig, domain: oldDomain, subdomains: oldSubdomains });
         await updateCaddyDomain(newDomain, oldDomain, newSubdomains, oldSubdomains);
         await caddy.setDomain(oldDomain);
-        await caddy.ensureIdentityRoute(new URL(journal.oldIdentityOrigin).hostname, 'youeye-control', 3001);
+        await caddy.ensureIdentityRoute(new URL(journal.oldIdentityOrigin).hostname, await identityContainer(), IDENTITY_PORT);
       },
       start: startPointer,
     });
@@ -1441,10 +1442,8 @@ async function reconfigureLocked(
   if (reconcileRequired) {
     onEvent({ step: 'identity', status: 'running', message: 'Restarting YouEye ID...' });
     try {
-      const { execFile } = await import('node:child_process');
-      await new Promise<void>((resolve, reject) => {
-        execFile('systemctl', ['restart', 'youeye-id'], (err) => (err ? reject(err) : resolve()));
-      });
+      // youeye-id has no shell: Spine restarts it and answers once it serves its signing keys.
+      await spineClient.restartIdentity();
       onEvent({ step: 'identity', status: 'done', message: 'YouEye ID restarted' });
     } catch (err) {
       console.warn('[Reconfigure] youeye-id restart failed (non-critical):', err);

@@ -616,11 +616,14 @@ func blockedUpdateLines(apps []interface{}) []string {
 }
 
 var appSourceCmd = &cobra.Command{
-	Use:   "source <name> <market id>",
-	Short: "Choose the market an installed app gets its updates from",
+	Use:   "source <name> <market id|file>",
+	Short: "Choose the market an installed app gets its updates from, or a file",
 	Long: `Point an installed app at a market that has the same app (see youeye market list). Its next update comes
 from there, so the market must be one you have accepted. Nothing is installed or changed until that update.
-This is also how an app whose market was removed gets an update source again.`,
+This is also how an app whose market was removed gets an update source again.
+
+'youeye app source <name> file' makes the app one you update from .youeye-app files: its next update is the
+newer file of it you add with 'youeye app install-file'.`,
 	Args: cobra.ExactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if err := requireCP(); err != nil {
@@ -630,6 +633,11 @@ This is also how an app whose market was removed gets an update source again.`,
 			map[string]interface{}{"sourceId": args[1]})
 		if err != nil {
 			return cpPlainError(err)
+		}
+		if strings.HasPrefix(textOf(answer, "sourceId"), "file:") {
+			output.Success(fmt.Sprintf("%s now gets its updates from files: add a newer file of it with youeye app install-file",
+				terminalText(args[0], false)))
+			return nil
 		}
 		output.Success(fmt.Sprintf("%s now gets its updates from %s (%s)", terminalText(args[0], false),
 			textOf(answer, "sourceName", "sourceId"), textOf(answer, "sourceId")))

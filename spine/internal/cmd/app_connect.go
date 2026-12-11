@@ -121,7 +121,7 @@ func connectSetupFailure(from, to string, result map[string]interface{}) error {
 	}
 	reason, _ := result["reason"].(string)
 	if reason == "" {
-		reason = "the cause is in the Control Panel journal"
+		reason = "the cause is in the Control Panel log"
 	}
 	at := ""
 	if step, _ := result["step"].(string); step != "" {

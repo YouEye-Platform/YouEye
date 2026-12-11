@@ -28,7 +28,7 @@ function failure(error: unknown, what: string): NextResponse {
     return NextResponse.json({ error: 'The app is busy with another operation; try again in a moment' }, { status: 409 });
   }
   const requestId = logOperationFailure(what, error);
-  return NextResponse.json({ error: `${what} failed; the cause is in the Control Panel journal.`, request_id: requestId }, { status: 500 });
+  return NextResponse.json({ error: `${what} failed; the cause is in the Control Panel log.`, request_id: requestId }, { status: 500 });
 }
 
 const APP_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;

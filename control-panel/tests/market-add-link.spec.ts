@@ -80,6 +80,8 @@ function fixture(directory: string, homepage?: string): Fixture {
     'next/server': next,
     // The real verifyCSRFToken passes CLI-token requests without a CSRF token (lib/auth/session.ts).
     './session': { getSession: async () => state.session, verifyCSRFToken: async () => state.csrf || state.session?.authMethod === 'cli' },
+    // YouEye ID answers here (its silence has its own spec, identity-unavailable).
+    '@/lib/identity/unavailable': { identityLooksUnavailable: () => false },
   });
   const app = appHost();
   const fetchUrlApp = (url: string) => urlApp.fetchUrlApp(url, app.deps);

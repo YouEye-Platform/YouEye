@@ -9,6 +9,10 @@
  * address: an update refuses a source whose address differs (`source-changed`). It is also how an app whose source
  * went away (`source-unavailable`) gets an update source again.
  *
+ * `sourceId: "file"` (or `file:<appId>`) moves the app to files (file-apps.ts): its updates then come only from a
+ * newer file of it that the owner adds (Market → Install from a file, `youeye app install-file`), with that file's
+ * own consent. Nothing of a file is needed for the move, and none is offered until one is added.
+ *
  * The whole switch holds the platform lifecycle (so a Control Panel restart waits for it). The target is resolved
  * first (network); the install record is then read, changed and saved inside the app's lifecycle lock, so an update
  * that commits meanwhile is never overwritten with stale metadata.
@@ -54,8 +58,14 @@ export async function PATCH(
   // whole switch (it waits for that lock) instead of stopping the Control Panel while the target is being read.
   try {
     return await withUserOperationLockWait(() => withPlatformLifecycle(async () => {
-      let target: { sourceId: string; sourceName: string; sourceRepoUrl: string; url?: string };
-      if (sourceId.startsWith('direct:')) {
+      let target: { sourceId: string; sourceName: string; sourceRepoUrl: string; url?: string; file?: true };
+      if (sourceId === 'file' || sourceId.startsWith('file:')) {
+        // An app's file source is its own: `file:<appId>`.
+        if (sourceId !== 'file' && sourceId !== `file:${appId}`) {
+          return NextResponse.json({ error: `A file source is the app's own (file or file:${appId})` }, { status: 400 });
+        }
+        target = { sourceId: `file:${appId}`, sourceName: 'From a file', sourceRepoUrl: '', file: true };
+      } else if (sourceId.startsWith('direct:')) {
         const direct = await getDirectMarketApp(sourceId, appId);
         if (!direct) {
           return NextResponse.json({ error: `App "${appId}" was not found in Market source "${sourceId}"` }, { status: 404 });
@@ -102,7 +112,7 @@ export async function PATCH(
           sourceName: metadata.sourceName,
           sourceRepoUrl: metadata.sourceRepoUrl,
         });
-        await updateInstalledAppSource(appId, target.url ? 'url' : 'catalog', target.url);
+        await updateInstalledAppSource(appId, target.file ? 'file' : target.url ? 'url' : 'catalog', target.url);
 
         return NextResponse.json({
           status: 'ok',
@@ -121,6 +131,6 @@ export async function PATCH(
     if (error instanceof Error && error.name === 'AppLifecycleAdmissionError') {
       return NextResponse.json({ error: error.message, code: 'recovery_required' }, { status: 409 });
     }
-    return NextResponse.json({ error: 'The app\'s source could not be switched; the cause is in the Control Panel journal.' }, { status: 500 });
+    return NextResponse.json({ error: 'The app\'s source could not be switched; the cause is in the Control Panel log.' }, { status: 500 });
   }
 }

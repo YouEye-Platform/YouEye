@@ -17,6 +17,7 @@ import path from 'path';
 import os from 'os';
 import { spineClient } from '@/lib/spine/client';
 import { execShell } from '@/lib/incus/server';
+import { withSystemContainerLock } from '@/lib/infrastructure/system-container-lock';
 import { withPairedPointerBackup } from '@/lib/pointer/paired-backup';
 import { withAppInventory, withAppLifecycles } from '@/lib/market/update-admission';
 import { listInstalledApps } from '@/lib/market/metadata';
@@ -33,13 +34,14 @@ import {
   dumpPostgresDatabase,
   platformDatabaseExists,
   PLATFORM_DATABASES,
+  REQUIRED_PLATFORM_DATABASES,
   PLATFORM_POSTGRES_ADMIN,
   PLATFORM_POSTGRES_CONTAINER,
 } from './postgres';
 import { readCurrentBackupSourceIdentity } from './compatibility';
 import { stageRetainedApps } from './retained-apps';
 import { runWithBackupAdmission } from './admission';
-import { stageMarketState } from './market-state';
+import { stageFileAppStore, stageMarketState } from './market-state';
 
 const STAGING_BASE = path.join(BACKUP_STAGING_ROOT, 'create');
 const YOUEYE_DATA_DIR = '/var/lib/youeye';
@@ -152,8 +154,8 @@ async function backupCoreUnderLifecycle(config: CoreBackupConfig, onEvent: Backu
     for (const dbName of PLATFORM_DATABASES) {
       try {
         // Appliances updating from a pre-AI release legitimately have no
-        // Pointer database until infrastructure reconciliation provisions it.
-        if (dbName === 'pointer' && !(await platformDatabaseExists(dbName))) {
+        // Pointer database until infrastructure reconciliation provisions it; YouEye ID's has none before its move.
+        if (!(REQUIRED_PLATFORM_DATABASES as readonly string[]).includes(dbName) && !(await platformDatabaseExists(dbName))) {
           continue;
         }
         const dump = await dumpPostgresDatabase({
@@ -204,8 +206,10 @@ async function backupCoreUnderLifecycle(config: CoreBackupConfig, onEvent: Backu
     // The market sources the owner added and the apps added by URL; what the markets hold is read again after a
     // restore (/var/lib/youeye/markets is not backed up).
     let marketFiles: string[];
+    let fileApps: boolean;
     try {
       marketFiles = await stageMarketState(stagingDir, YOUEYE_DATA_DIR);
+      fileApps = await stageFileAppStore(stagingDir, YOUEYE_DATA_DIR);
     } catch (error) {
       throw new Error(`Could not back up the Market sources: ${error}`);
     }
@@ -231,12 +235,12 @@ async function backupCoreUnderLifecycle(config: CoreBackupConfig, onEvent: Backu
     // ── Step 5: Stage Pi-Hole config ───────────────────────
     emit('stage-pihole', 'Staging Network shield configuration...');
     try {
-      // Read pihole.toml from the container
-      const piholeResult = await execShell(
+      // Read pihole.toml from the container, once no System update or time zone move holds Pi-hole (they stop it).
+      const piholeResult = await withSystemContainerLock('youeye-pihole', () => execShell(
         'youeye-pihole',
         'cat /etc/pihole/pihole.toml',
         { timeout: 10000 }
-      );
+      ));
       if (piholeResult.exitCode === 0) {
         await mkdir(path.join(stagingDir, 'pihole'), { recursive: true });
         await writeFile(
@@ -267,6 +271,9 @@ async function backupCoreUnderLifecycle(config: CoreBackupConfig, onEvent: Backu
         infraContainers: INFRA_CONTAINERS,
         // The Market files under market/ (an empty list: the box had none, and a restore removes the target's).
         marketFiles,
+        // The apps added from a file, under market/ too (false: the box had none). Recorded apart from marketFiles,
+        // whose unknown names an older Control Panel refuses.
+        fileApps,
         // Runtime authority is regenerated on restore; keep only provenance.
         serviceCredentials: await Promise.all((await listInstalledApps())
           .map(app => appServiceCredentials.projection(app.appId))),

@@ -34,6 +34,7 @@ import { afterIdentityChange } from '@/lib/console-access';
 import { withAppLifecycles, withUserOperationLockWait } from '@/lib/market/update-admission';
 import { isLifecycleBusy } from '@/lib/http/lifecycle-busy';
 import { errorText, who } from '@/lib/log';
+import { identityOperation } from './internal-api';
 
 /** How long a removed person can be restored. */
 export const PERSON_REMOVAL_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -100,7 +101,7 @@ async function afterChange(id: string): Promise<void> {
 }
 
 /** The apps whose data for the person a removal marked at `removedAt` kept. */
-async function keptApps(id: string, removedAt: string): Promise<string[]> {
+async function keptAppsHere(id: string, removedAt: string): Promise<string[]> {
   return (await identityRows<{ app_id: string }>(removalAppsSql(id, removedAt))).map(row => row.app_id);
 }
 
@@ -127,7 +128,7 @@ async function underKeptDataLocks<T>(
  * where the app is retained). An app counts as restored when a `data_restored` row since then says so, so a Restore
  * tried again after a failure does not name it as lost.
  */
-async function handBackKeptData(id: string, actorId: string, removedAt: string): Promise<PersonRestore> {
+async function handBackKeptDataHere(id: string, actorId: string, removedAt: string): Promise<PersonRestore> {
   const { ctes, output } = restoreRemovedDataSql(id, actorId, removedAt);
   const rows = await identityStatementRows<{ app_id: string; restored: boolean }>(ctes, output);
   return {
@@ -382,3 +383,7 @@ export function startPersonRemovalLoop(): void {
   loop.unref?.();
   pass();
 }
+
+// ─── YouEye ID's rows (lib/identity/internal-api.ts); the locks and the apps' work above stay the Control Panel's.
+const keptApps = identityOperation('identity.keptApps', keptAppsHere);
+const handBackKeptData = identityOperation('identity.handBackKeptData', handBackKeptDataHere);

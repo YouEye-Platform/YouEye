@@ -28,8 +28,10 @@ const CoreReleaseSchema = "youeye.core-release.v1"
 
 // CoreReleaseReader is this reader's number. A document whose minimum_reader
 // is higher needs a newer reader; reader 2 reads documents with and without
-// build names.
-const CoreReleaseReader = 2
+// build names. Reader 3 (0.8.0) is the first whose Spine makes the core parts
+// from OCI images: documents of this line need it, so every earlier Spine
+// refuses them whatever its line (a pre-OCI build of 0.8.0 included).
+const CoreReleaseReader = 3
 
 // ErrNeedsNewerReader marks a release document this reader is too old for:
 // its minimum_reader is higher, or it names a role this reader doesn't know.

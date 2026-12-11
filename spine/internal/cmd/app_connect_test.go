@@ -104,7 +104,7 @@ func TestAppConnectSetupFailedExitsNonZeroWithTheReason(t *testing.T) {
 		"POST /api/suggestions": func(string) (int, string) { return 200, `{"ok":true,"state":"setup-failed"}` },
 	})
 	captureStdout(t, func() { err = appConnectCmd.RunE(appConnectCmd, []string{"radarr", "prowlarr"}) })
-	if err == nil || !strings.Contains(err.Error(), "setup failed: the cause is in the Control Panel journal") {
+	if err == nil || !strings.Contains(err.Error(), "setup failed: the cause is in the Control Panel log") {
 		t.Fatalf("without a reason: %v", err)
 	}
 }

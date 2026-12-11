@@ -9,7 +9,8 @@ containers. This page says what lives where and how the parts talk. Install and 
 
 ```
  Browser ──HTTPS──▶ host :443/:80 ──▶ youeye-caddy ──┬─▶ youeye-ui        (dashboard, :3000)
-                                                     ├─▶ youeye-control   (Control Panel :3000, YouEye ID :3001)
+                                                     ├─▶ youeye-control   (Control Panel :3000)
+                                                     ├─▶ youeye-id        (YouEye ID :3001)
                                                      ├─▶ youeye-pihole    (web UI :80)
                                                      ├─▶ youeye-pointer   (AI inference :4002)
                                                      └─▶ app-<id>         (one or more containers per app)
@@ -20,37 +21,71 @@ containers. This page says what lives where and how the parts talk. Install and 
 | Part | Where it runs | Source |
 |---|---|---|
 | **Spine** | on the host, `youeye.service` (`youeye api serve`) | `spine/` |
-| **Control Panel** + **YouEye ID** | Incus system container `youeye-control` (Debian 12, from the System image's pinned base image); two systemd units, `youeye-control` (port 3000) and `youeye-id` (port 3001), running the same `/opt/app` bundle | `control-panel/` |
-| **Dashboard UI** | Incus system container `youeye-ui` (Debian 12, from the System image's pinned base image), `youeye-ui.service`, port 3000 | `ui/` |
+| **Control Panel** | Incus OCI container `youeye-control`, made by Spine from the release's Control Panel image (`/opt/app`, run by its own Node), port 3000 | `control-panel/` |
+| **YouEye ID** | Incus OCI container `youeye-id`, made by Spine from the same image, port 3001: the Control Panel's code in identity mode, with no Incus certificate, no Control Panel data and only Spine's narrow door ([youeye-id.md](youeye-id.md#where-it-runs)). Its data is its own database `youeye_id` in PostgreSQL, reached with a rows-only login; the Control Panel reaches it only through YouEye ID's internal API ([youeye-id.md](youeye-id.md#its-database)). Boxes before 0.8.0 ran it in a system container, or beside the Control Panel on tables in the platform database | `control-panel/` |
+| **Dashboard UI** | Incus OCI container `youeye-ui`, made by Spine from the release's dashboard image, port 3000 | `ui/` |
 | **Caddy** | OCI container `youeye-caddy`; host ports 80 and 443 | image pinned in the Control Panel |
-| **PostgreSQL** | OCI container `youeye-postgres`; no host port | image pinned in the Control Panel |
+| **PostgreSQL** | OCI container `youeye-postgres`; no host port. Databases `youeye` (the Control Panel), `youeye_ui` (the dashboard), `youeye_id` (YouEye ID), `pointer`, and the apps' own | image pinned in the Control Panel |
 | **Pi-hole** | OCI container `youeye-pihole`; host port 53 (TCP and UDP) | image pinned in the Control Panel |
-| **Pointer** (AI) | Incus system container `youeye-pointer` (the same base image), Bun, ports 4001 and 4002 | Pointer repository |
+| **Pointer** (AI) | Incus OCI container `youeye-pointer`, made by the Control Panel from the image of Pointer's release, Bun, ports 4001 and 4002 ([pointer-runtime.md](pointer-runtime.md)) | Pointer repository |
 | **Apps** | `app-<id>` or `app-<id>-<container>`, one network per app | native app repos, YE-AppMarket |
 
-- Spine creates Incus storage and `youeye-control`, and deploys the Control Panel into it (`youeye deploy`). Spine
-  does not deploy anything else.
-- The Control Panel deploys and manages everything else: PostgreSQL, Caddy, Pi-hole, the UI, Pointer, native apps
+- Spine creates Incus storage and makes the core containers from the release's images (`youeye deploy`,
+  `spine/internal/corepart/`): `youeye-control` first, then `youeye-id` once its database is there and `youeye-ui`
+  when the Control Panel asks (`POST /api/core/ui`). A System update replaces them the same way
+  ([core-release-contract.md](core-release-contract.md#core-parts-from-images)).
+- The Control Panel deploys and manages everything else: PostgreSQL, Caddy, Pi-hole, Pointer, native apps
   and Market apps (`control-panel/src/lib/infrastructure/`). The Caddy, PostgreSQL and Pi-hole images are pinned by
   digest in the Control Panel (`system-images.ts`): they change only with a System release, never come from a Market
   source, and first deployment needs no Market for them.
+- The Control Panel writes Caddy's config one write at a time (`withCaddyMutation`, `lib/caddy/serial.ts`): each
+  write reads the whole config and writes it back, and Caddy refuses one whose config changed in between. The Control
+  Panel's start-up repairs run while its first deployment does, so the deployment's Caddy steps, setup, restores,
+  Names certificates and app routes all take the same lock. Spine's one write (YouEye ID's new address in the routes)
+  reads the config again when Caddy refuses it.
 - The Control Panel reads the Market as static files from each market's HTTPS address (the official one is
   `https://market.youeye.me/`, or `/dev/` on the dev and alpha channels) and keeps a checked copy in
   `/var/lib/youeye/markets/` ([market.md](market.md), [market-format.md](market-format.md)). Native apps and Pointer
   come from the channel index through Spine. No box path calls a release-listing or GitHub API.
 - Both web apps are Next.js 16 and ship with their own Node runtime (Node 24.24.0, copied in by
-  `scripts/bundle-node-runtime.mjs` in each app). The containers' `/usr/bin/node` is that same runtime, copied from
-  the bundle's `.youeye-runtime/node` at first deployment once its SHA-256 matches the bundle's manifest; it runs only
-  the bundle's launcher and Spine's System update hold script. Nothing installs Node from a package repository.
-- **The base image is pinned.** `youeye-control`, `youeye-ui` and `youeye-pointer` start from one build of the
-  official Debian 12 container image, pinned in `appliance/container-base.json` (its fingerprint and the SHA-256 and
-  size of both files) and carried in the System image at `/usr/share/youeye/container-base/debian-12/` (about
-  110 MB; not in the Recovery image). Spine imports it as the local Incus alias `youeye-debian-12` after checking it
-  against the pin, at first deployment and when a set-up box's Spine starts (`EnsureSystemBaseImage`,
-  `spine/internal/incus/images.go`); the Control Panel creates the UI and Pointer from that alias with no image
-  server. A System update moves the alias to the new release's image; running containers are never rebuilt, so only
-  containers created afterwards use it, and the old image stays until no container names it. Native apps still
-  start from the image server's `debian/12` ([native-apps.md](native-apps.md)).
+  `scripts/bundle-node-runtime.mjs` in each app). Their images' command is that runtime,
+  `/opt/app/.youeye-runtime/node`, on the bundle's launcher `server.js`; nothing installs Node from a package
+  repository. Native apps that still run as system containers carry their Node.js the same way and their unit starts
+  it where it is (`/opt/app/.youeye-runtime/node`, checked by its SHA-256 at the install and every app update;
+  [native-apps.md](native-apps.md#on-the-box)).
+- **Core containers keep nothing inside.** The images have no shell, init or package manager (a minimal base: the C
+  library, the C++ runtime and CA certificates, distroless Debian 13, pinned by digest in
+  `.youeye/build/oci-base.json`). What a part reads comes from host folders mounted read-only: the Control Panel's
+  and YouEye ID's on State (`/var/lib/youeye-state/core/control`, `…/core/id`; the Control Panel can't see YouEye
+  ID's), the dashboard's on Data (`/var/lib/youeye/core/ui`), written by Spine (env files, tokens, the Incus client
+  certificate, the selected release) and read when the container starts; a change restarts it. The Control Panel's
+  own state is on the data disk. Each container has a small tmpfs at `/run/youeye` for the sockets Incus proxies in
+  (Spine's API in the Control Panel, its narrow door in YouEye ID); the image carries that empty folder, because
+  Incus mounts its own tmpfs over an empty `/run` on a container's first start, after the container's devices. The
+  dashboard's image carries a fontconfig file (`ui/fontconfig/fonts.conf`, `FONTCONFIG_FILE`) naming its own fonts,
+  so the icon and title art it draws on the server have glyphs with no system fonts. The Control Panel gets the host's `flock`
+  read-only at `/usr/bin/flock`, so it takes the same locks on Data as Spine does on the host, and lists tar archives
+  itself (`lib/market/tar-listing.ts`). Their logs are the containers' console logs (`youeye logs control|id|ui`);
+  there is no journald in them. What the Control Panel once did inside them, it asks Spine for: making or
+  restarting the dashboard (`POST /api/core/ui`), restarting YouEye ID (`POST /api/core/identity/restart`).
+- **The base image is pinned, for the apps that run as system containers.** Apps that run as system containers
+  (native apps until they move to images) start from one build of the official Debian 13 (trixie) container image, pinned in
+  `appliance/container-base.json` (its fingerprint and the SHA-256 and size of both files) and carried in the System
+  image at `/usr/share/youeye/container-base/` (about 110 MB; not in the Recovery image). Spine imports it as the
+  local Incus alias `youeye-debian` after checking it against the pin, at first deployment and when a set-up box's
+  Spine starts (`EnsureSystemBaseImage`, `spine/internal/incus/images.go`); containers are created from that alias
+  with no image server. A System update moves the alias to the new release's image; such an app moves onto it at its
+  next app update (`RebaseContainer`, `spine/internal/incus/rebase.go`, [spine.md](spine.md)), so each System update
+  that carries a newer pinned base (the monthly bump) brings Debian's fixes to them.
+- **Container images: YouEye's own come as files, third-party apps from registries.** YouEye's own parts (the
+  Control Panel, YouEye ID, the dashboard and Pointer; the native apps as they move) are OCI images in release files, checked by
+  sha256 like every other release file, never pulled from a registry: a standard OCI image archive per part, built
+  by `scripts/build-oci-image.py` from the part's standalone folder (no Docker), with the part's own runtime as its
+  command. Two builds of the same folder give the same image digest. Spine loads such a file into Incus after
+  checking its digest (`youeye image load`, [spine.md](spine.md#images-from-files)). Third-party images keep coming
+  from their registries, pinned by digest: Caddy, PostgreSQL and Pi-hole in the Control Panel, Market apps in their
+  manifests. Boxes before 0.8.0, whose parts were system containers, are refused the update to it and reinstall
+  ([core-release-contract.md](core-release-contract.md#the-document)).
 - The Control Panel is served at `https://<domain>/settings`. YouEye ID has its own subdomain
   (`subdomains.identity` in the platform config). The dashboard is the domain itself, or a `subdomains.ui`
   subdomain.
@@ -117,7 +152,8 @@ in containers on Data. See [spine.md](spine.md).
 1. The initramfs mounts State (`youeye-state` hook).
 2. `youeye appliance prepare` (state, then storage) imports the ZFS pool and mounts the datasets. `incus.service`
    counts as started once the Incus daemon answers its API (`youeye-incus-wait answering 60`; a daemon that does not
-   answer in 60 s is restarted). The daemon then starts the containers with `boot.autostart` a few at a time and holds
+   answer in 60 s is restarted; `journalctl -u incus` says how long it took). The daemon then starts the containers
+   with `boot.autostart` a few at a time and holds
    every instance change until it has started them all, which takes longer the more apps a box has: what changes
    instances at boot (the Pi-hole and Control Panel step below, `youeye update core resume --boot`) waits for
    that readiness itself.
@@ -142,7 +178,8 @@ containers it held for a System update in the same order (see
 `ipv6.address` is not `none`, up to 5 s, even on a bridge that has no IPv6 (`incusbr0` and the app bridges have
 none). So the Control Panel writes `ipv6.address: none` on the bridged NICs of OCI containers on such a network: the
 app's `eth0`, its connection NICs, Caddy's per-app NICs and the `eth0` of PostgreSQL, Caddy and Pi-hole
-(`lib/incus/nic-ipv6.ts`). System containers, native apps and `lan0` (macvlan) are left as they are. The key is
+(`lib/incus/nic-ipv6.ts`); Spine makes the core containers with it. System containers and `lan0` (macvlan) are left
+as they are. The key is
 written only when Incus is 7.0.2 or later **and** no System update is unfinished: Incus 7.0.1 refuses the key, so a
 key written during an update that then rolls back to a release with 7.0.1 would leave those containers unable to
 start. Until then every writer keeps the key as it is (neither adds nor removes it); after the update commits, the
@@ -165,6 +202,7 @@ starts Pi-hole (`spine/internal/cmd/hostipcheck.go`). Pi-hole has autostart off 
 | `youeye-ui` | `.15` |
 | `youeye-control` | `.16` |
 | `youeye-pointer` | `.17` |
+| `youeye-id` | `.18` |
 
 Container names resolve under the `youeye` DNS domain (for example `youeye-ui.youeye`).
 
@@ -287,7 +325,7 @@ app and YouEye ID in `X-Forwarded-For`. The fix came in two releases:
   per-client statistics and groups cannot tell devices apart.
 
 **Control Panel restarts behind Caddy (0.6.18).** Every `reverse_proxy` to the Control Panel's container
-(the Control Panel `:3000` and YouEye ID `:3001`, by address or by name: `control.`, the root-domain Settings and
+(the Control Panel `:3000` and YouEye ID `:3001`, in `youeye-control` or `youeye-id`, by address or by name: `control.`, the root-domain Settings and
 Market routes, `/api/ping`, the :80 setup server, YouEye ID and the forward-auth checks of apps that use sign-in)
 has `load_balancing` `try_duration: 10s`, `try_interval: 250ms` (`applyControlPanelRetry` in
 `control-panel/src/lib/caddy/servers.ts`). A Control Panel restart (after setup, a URL change, a restore, an update)
@@ -310,7 +348,7 @@ Control Panel adds them per app (`addSystemProxyDevices` in `app-network.ts`):
 |---|---|---|
 | `:3001` | the UI's app API (`youeye-ui:3000`) | always |
 | `:5432` | PostgreSQL (`youeye-postgres:5432`) | the app uses the shared database |
-| `:3002` | YouEye ID (`youeye-control:3001`) | the app uses sign-in |
+| `:3002` | YouEye ID (`youeye-id:3001`; `youeye-control:3001` on a box not yet moved) | the app uses sign-in |
 | `:3003` | Pointer inference (`youeye-pointer:4002`) | the app uses AI |
 | `:2375` | Spine's Docker API stand-in (not a proxy device: Spine listens there itself) | the app has `exec:` (0.6.21 on) |
 
@@ -344,6 +382,10 @@ Incus `forkproxy` loses the stream when the Docker CLI half-closes after stdin (
   Incus proxy device (`spine/internal/container/control.go`). Spine reads its config, credentials and update state
   for the Control Panel. The Control Panel can read the box's channel and ask to switch channel, but never changes
   the repository.
+- **YouEye ID → Spine:** only through the narrow door, a second Spine socket passed into `youeye-id` as
+  `/var/run/youeye-id/spine.sock`, which answers the few reads sign-in needs and the app-launch consent
+  ([youeye-id.md](youeye-id.md#where-it-runs)). YouEye ID reaches PostgreSQL and the dashboard (`ye-identity` ACL)
+  and nothing else; the dashboard reaches it only through its identity proxy.
 - **Control Panel → Incus:** the Incus HTTPS API on the host (`:8443`, `INCUS_HTTPS_URL`), with a client
   certificate. Incus listens on `incusbr0`'s own address only, and at boot it binds that address before it has
   created the bridge; the image sets `net.ipv4.ip_nonlocal_bind=1` (`/etc/sysctl.d/60-youeye-incus-listener.conf`)
@@ -364,6 +406,7 @@ Incus `forkproxy` loses the stream when the Docker CLI half-closes after stdin (
 | Local setup surface | the box IP and its mDNS name (`youeye.local`, Avahi on the LAN adapter only) serve claim and setup over HTTP and HTTPS; certificates there come from the box CA on State ([install.md](install.md#youeyelocal-and-http)) |
 | Owner claims the box | the first account is created by claiming the box from its IP address (see [install.md](install.md)) |
 | Sign-in | YouEye ID (OIDC) signs users in to the dashboard, the Control Panel and apps |
+| YouEye ID apart from the host | YouEye ID, which answers every app and the LAN, runs in its own container `youeye-id` with no Incus certificate, no Spine control socket and no Control Panel data: Spine's narrow door gives it only what sign-in reads, and its ACL lets it reach only PostgreSQL and the dashboard |
 | CP embed routes | the CP's `/api/ui-bridge/*` routes serve its `/embed/*` pages only; they need an admin CP session and an `X-CSRF-Token` for every change |
 | App isolation | one bridge, one /27 and one egress ACL per app |
 | No signing yet | releases are unsigned; integrity comes from HTTPS and SHA-256 ([releases.md](releases.md)) |
@@ -372,8 +415,8 @@ Incus `forkproxy` loses the stream when the Docker CLI half-closes after stdin (
 
 One System release (`core-release.json`) names every part: installer and media, the image parts, Spine, CP and UI.
 The box compares each part with what it has. Image parts are written to the inactive slot and need a reboot. A
-Spine change is a trial on State without a reboot. CP and UI changes replace the container payloads without a
-reboot. A box never moves to an older build. Details: [core-release-contract.md](core-release-contract.md).
+Spine change is a trial on State without a reboot. CP and UI changes make new containers from the new images
+without a reboot, keeping the old ones until the update commits. A box never moves to an older build. Details: [core-release-contract.md](core-release-contract.md).
 
 ## Repository layout
 
@@ -386,7 +429,7 @@ YouEye/
 ├── control-panel/    Next.js Control Panel, YouEye ID, Market engine
 ├── ui/               Next.js dashboard (Drizzle ORM, schema in src/db/schema.ts)
 ├── packages/, shared/  shared code
-├── scripts/          assemble-core-release.py, public hygiene check
+├── scripts/          assemble-core-release.py, build-oci-image.py, public hygiene check
 ├── .youeye/build/    one build entrypoint per component
 └── docs/             these pages
 ```

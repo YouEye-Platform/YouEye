@@ -4,7 +4,8 @@ import {
 import type { AppManifest, InstallConfig, InstallMetadata, RestoreOptions } from '@/lib/market/types';
 import { getAdmissionPolicy, getAdmissionSnapshot } from './store';
 import { isActiveRetainedOwner } from './retained-answer';
-import { identityRows as rows, identitySql as sql } from '@/lib/identity/store';
+import { ensureIdentitySchema, identityRows as rows, identitySql as sql } from '@/lib/identity/store';
+import { identityOperation } from '@/lib/identity/internal-api';
 import {
   retainRuntime, verifyRetainedRuntime, deleteRetainedRuntime, runtimeRootPool, RetainedRuntimeMismatchError,
   isRetainedRuntimeMismatch,
@@ -14,7 +15,8 @@ import { getContainerName } from '@/lib/market/engine-helpers';
 import { isAppId, isUuid } from '../../../../shared/admission';
 import { PLATFORM_DATABASES } from '@/lib/backup/postgres';
 
-async function runtimeOwners(appId: string) {
+async function runtimeOwnersHere(appId: string): Promise<Record<string, string>> {
+  await ensureIdentitySchema();
   const resources = await rows<{ resource_id: string; owner_id: string }>(`
     SELECT r.resource_id, r.owner_id::text FROM admission_resources r
     JOIN admission_policies USING (installation_id) WHERE app_id = ${sql(appId)} AND resource_id LIKE 'runtime:%'`);
@@ -62,7 +64,7 @@ export function validateRetainedMetadata(metadata: InstallMetadata) {
   if (metadata.databaseMode === 'shared') {
     for (const identifier of [metadata.databaseName, metadata.databaseUser]) {
       if (!identifier || !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(identifier)
-        || ['postgres', 'template0', 'template1', ...PLATFORM_DATABASES].includes(identifier)) {
+        || ['postgres', 'template0', 'template1', 'youeye_id', 'youeye_id_owner', 'youeye_id_app', ...PLATFORM_DATABASES].includes(identifier)) {
         throw new Error('Invalid retained app database identity');
       }
     }
@@ -79,10 +81,7 @@ export async function verifyRetainedAuthority(metadata: InstallMetadata, states 
   for (const root of metadata.retainedRoots!.roots) {
     if (owners[`runtime:${root.sourceName}`] !== root.ownerId) throw new Error('Retained root data owner changed');
   }
-  const resources = await rows<{ resource_id: string; owner_id: string; declaration: {
-    installationId: string; appId: string; shareId: string | null; consumerIds: string[];
-  } }>(`SELECT resource_id, owner_id::text, declaration FROM admission_resources
-    WHERE installation_id = ${sql(metadata.installationId)}::uuid`);
+  const resources = await retainedResources(metadata.installationId!);
   for (const volume of metadata.storageVolumes ?? []) {
     const resource = resources.find(resource => resource.resource_id === `volume:${volume.name}`);
     if (!resource || resource.owner_id !== volume.dataOwnerId
@@ -278,3 +277,18 @@ export async function verifyPreviouslyRetainedRoot(metadata: InstallMetadata, so
   const root = retained.retainedRoots!.roots.find(r => r.sourceName === sourceName);
   if (!root || retained.installationId !== metadata.installationId) throw new Error('Missing retained root');
 }
+
+interface RetainedResource {
+  resource_id: string; owner_id: string;
+  declaration: { installationId: string; appId: string; shareId: string | null; consumerIds: string[] };
+}
+async function retainedResourcesHere(installationId: string): Promise<RetainedResource[]> {
+  if (!isUuid(installationId)) throw new Error('Invalid installation');
+  await ensureIdentitySchema();
+  return rows<RetainedResource>(`SELECT resource_id, owner_id::text, declaration FROM admission_resources
+    WHERE installation_id = ${sql(installationId)}::uuid`);
+}
+
+// ─── YouEye ID's rows (lib/identity/internal-api.ts); the kept copies and their records stay the Control Panel's.
+const runtimeOwners = identityOperation('admission.runtimeOwners', runtimeOwnersHere);
+const retainedResources = identityOperation('admission.retainedResources', retainedResourcesHere);

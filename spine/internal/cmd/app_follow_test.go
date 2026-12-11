@@ -193,7 +193,7 @@ func TestAppUpdateFollowEndsAtAPendingResult(t *testing.T) {
 	fake := &followFake{stream: "drop", statuses: []interface{}{before,
 		status(operation("new", true, true, false, false), result("new", false,
 			"The new version is installed and the app is open; removing the update's recovery points did not finish. "+
-				"Retry recovery (youeye app recover <app>); the cause is in the Control Panel journal.", "t1"), false)}}
+				"Retry recovery (youeye app recover <app>); the cause is in the Control Panel log.", "t1"), false)}}
 	useFollowFake(t, fake)
 	var err error
 	printed := captureStdout(t, func() { err = runAppUpdate("immich", nil) })
@@ -391,7 +391,7 @@ func TestAppInstallStreamEndIsNotFollowed(t *testing.T) {
 // result is still among the kept ones, and it decides: a commit whose later step failed exits 1, not 0.
 func TestAppUpdateFollowFindsItsResultBehindALaterOne(t *testing.T) {
 	failed := result("new", false, "The new version is installed and the app is open, but a step after the update "+
-		"failed; the cause is in the Control Panel journal.", "t1")
+		"failed; the cause is in the Control Panel log.", "t1")
 	later := result("newer", true, "Update complete", "t2")
 	answer := status(operation("newer", false, true, false, false), later, false)
 	answer["results"] = []interface{}{failed, later}
@@ -427,7 +427,7 @@ func TestAppUpdateFollowUsesTheStreamedOperation(t *testing.T) {
 	theirs := status(operation("theirs", true, false, false, false), nil, true)
 	answer := status(operation("theirs", false, true, false, false), result("theirs", true, "Update complete", "t2"), false)
 	answer["results"] = []interface{}{result("mine", false, "The update failed and was rolled back: the app runs its "+
-		"previous version. The cause is in the Control Panel journal.", "t1"), result("theirs", true, "Update complete", "t2")}
+		"previous version. The cause is in the Control Panel log.", "t1"), result("theirs", true, "Update complete", "t2")}
 	fake := &followFake{stream: "named-drop", statuses: []interface{}{before, theirs, answer}}
 	useFollowFake(t, fake)
 	var err error

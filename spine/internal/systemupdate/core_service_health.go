@@ -11,25 +11,20 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 )
 
-// coreHealthPayloadMode decides how the final health gate checks one service
-// tree. Strict only for a tree this request wrote: the request replaces the
-// member (its artifact differs from the installed one), which the journal's
-// step order guarantees happened before authenticated-health may start. Every
-// other tree is one this request did not write and is only recorded: a reused
-// member, both members of a no-op or metadata-only request (their graph has no
-// apply steps), and the restored trees of a recovery.
+// coreHealthPayloadMode decides how the final health gate checks one part. Strict only for a part this request
+// made: it replaces the member (its file differs from the installed one), which the journal's step order guarantees
+// happened before authenticated-health may start. Every other part is one this request did not make and is only
+// recorded: a reused member, both members of a no-op or metadata-only request, and the restored parts of a recovery.
 func coreHealthPayloadMode(j CoreJournal, role string, recovery bool) (CorePayloadMode, error) {
-	target, err := coreServiceMember(j.Target, role)
+	changed, err := coreChanged(j, role)
 	if err != nil {
 		return CorePayloadRecord, err
 	}
-	previous, err := coreServiceMember(j.Previous.Release, role)
-	if err != nil {
-		return CorePayloadRecord, err
-	}
-	if recovery || j.NoOp || j.MetadataOnly || target.Artifact.SHA256 == previous.Artifact.SHA256 {
+	if recovery || j.NoOp || j.MetadataOnly || !changed {
 		return CorePayloadRecord, nil
 	}
 	return CorePayloadStrict, nil
@@ -132,9 +127,9 @@ func (s NativeCoreServices) Health(ctx context.Context, request string, recovery
 		if err != nil {
 			return "", err
 		}
-		container, appDir, path := "youeye-control", s.CPAppDir, "/api/appliance/core-component"
+		container, path := corepart.Control, "/api/appliance/core-component"
 		if role == "ui" {
-			container, appDir, path = "youeye-ui", s.UIAppDir, "/api/appliance/core-ui"
+			container, path = corepart.UI, "/api/appliance/core-ui"
 		}
 		pid, err := nativeCoreContainerPID(ctx, container)
 		if err != nil {
@@ -144,16 +139,23 @@ func (s NativeCoreServices) Health(ctx context.Context, request string, recovery
 		if err != nil {
 			return "", err
 		}
-		marker, err := readNativeCoreMarker(pid)
-		if err != nil || marker.Role != role || marker.ArtifactSHA256 != member.Artifact.SHA256 {
+		marker, err := readCoreMarker(role)
+		if err != nil || marker.ArtifactSHA256 != member.Artifact.SHA256 {
 			return "", fmt.Errorf("health component differs from selected payload")
 		}
-		index, err := m.LoadPayloadIndex(member.Artifact.SHA256)
-		if err != nil {
-			return "", err
+		if found[role], err = s.Checkpoint.VerifyCoreContainerImage(ctx, container, member.Artifact.SHA256, mode); err != nil {
+			return "", fmt.Errorf("%s image health: %w", role, err)
 		}
-		if found[role], err = VerifyCoreContainerPayload(ctx, container, appDir, index, mode); err != nil {
-			return "", fmt.Errorf("%s payload health: %w", role, err)
+		if role == "cp" {
+			// YouEye ID runs the Control Panel's image in its own container, and must be running.
+			if _, err := nativeCoreContainerPID(ctx, corepart.Identity); err != nil {
+				return "", fmt.Errorf("YouEye ID health: %w", err)
+			}
+			identity, err := s.Checkpoint.VerifyCoreContainerImage(ctx, corepart.Identity, member.Artifact.SHA256, mode)
+			if err != nil {
+				return "", fmt.Errorf("YouEye ID image health: %w", err)
+			}
+			found[role] = found[role].Merge(identity)
 		}
 		if err = verifyNativeCoreSchemaReceipt(pid, marker); err != nil {
 			return "", err
@@ -170,7 +172,7 @@ func (s NativeCoreServices) Health(ctx context.Context, request string, recovery
 		if err != nil || afterProcess != process {
 			return "", fmt.Errorf("health process changed")
 		}
-		final, err := readNativeCoreMarker(pid)
+		final, err := readCoreMarker(role)
 		if err != nil || final != marker {
 			return "", fmt.Errorf("health marker changed")
 		}
@@ -180,7 +182,7 @@ func (s NativeCoreServices) Health(ctx context.Context, request string, recovery
 			return "", err
 		}
 	}
-	return coreHealthPayloadEvidence("CP/UI static payloads and schema receipts; authenticated native CP/UI bridge and live database reads", found), nil
+	return coreHealthPayloadEvidence("CP/UI images and schema receipts; authenticated native CP/UI bridge and live database reads", found), nil
 }
 
 func coreAuthenticatedHealthRequest(ctx context.Context, client *http.Client, endpoint, token string, marker coreComponentMarker) error {

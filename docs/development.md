@@ -9,7 +9,7 @@ owner first, with alternatives ([naming rule](#naming-rule)).
 
 | Tool | Version | Why it is exact |
 |---|---|---|
-| Go | toolchain `go1.26.12` (`spine/go.mod`, `installer/go.mod`; language `1.26.0`, the lowest the `golang.org/x` modules take) | Go downloads it automatically when the local Go is older |
+| Go | toolchain `go1.27.5` (`spine/go.mod`, `installer/go.mod`; language `1.26.0`, the lowest the `golang.org/x` modules take) | Go downloads it automatically when the local Go is older |
 | Node | **exactly `v24.24.0`** (`.node-version`) | `scripts/bundle-node-runtime.mjs` (in `control-panel/`, `ui/` and the YouEye-Canvas app template, which pins its own in its `.node-version`) copies the running `node` binary into the package and checks its SHA-256; the build server builds each commit with the Node its `.node-version` names |
 | pnpm | **exactly `10.34.9`** | Node builds run `pnpm install --frozen-lockfile --offline` against `YOUEYE_PNPM_STORE_DIR`; fill that store once online with `pnpm fetch --store-dir <dir>` |
 
@@ -59,13 +59,23 @@ month, and at once for a high-urgency fix; see [releases.md](releases.md#debian-
 list. Each image build prints its Debian package list (package, version, source package and source version) in its
 log and writes it beside the outputs as `debian-packages.tsv` (`PACKAGE_LIST_PATH`); it is not one of the outputs.
 
-The Control Panel, dashboard and AI service containers start from the Debian 12 base image pinned in
-`appliance/container-base.json` and carried in the System image. To move to a newer build of it (when Debian 12
-fixes something the containers use, or when a build stops with "the pinned container base is no longer
-published"), run `appliance/build/fetch-container-base.sh --bump` in your checkout: it pins the newest build the
-image server lists and fills its cache. Commit `appliance/container-base.json` alone, then build the image as
-usual; the image build log prints `container base fingerprint <sha256>`. Boxes take it with their next System
-update ([appliance/build/README.md](../appliance/build/README.md)).
+Native apps (and Market apps that run as system containers) start from the Debian 13 (trixie) base image
+pinned in `appliance/container-base.json` and carried in the System image. To move to a newer build of it (with the
+monthly Debian snapshot bump, at once for a high-urgency fix, or when a build stops with "the pinned container base
+is no longer published"), run `appliance/build/fetch-container-base.sh --bump` in your checkout: it pins the newest
+build the image server lists and fills its cache. Commit `appliance/container-base.json` alone, then build the
+image as usual; the image build log prints `container base fingerprint <sha256>`. Boxes take it with their next
+System update, which imports it and moves the `youeye-debian` alias; native apps move onto it at their next app update
+([appliance/build/README.md](../appliance/build/README.md), [releases.md](releases.md#debian-security-updates)).
+
+YouEye's own OCI images (the `control-panel` and `ui` entrypoints write `image.tar` as their only output;
+[architecture.md](architecture.md#the-pieces)) start from the base pinned by
+digest in `.youeye/build/oci-base.json` (distroless Debian 13: the C library, the C++ runtime, CA certificates).
+`scripts/build-oci-image.py --bump-base` pins the newest build of its tag and fills the cache; move it with the
+Debian snapshot (every month, and at once for a fix the base needs), commit the pin alone, then build. The build
+fetches the base's layers from its registry by digest into `YOUEYE_OCI_BASE_CACHE` (default: the work folder) and
+checks every byte against the pin; `scripts/build-oci-image_test.py` tests it offline. The pin is outside
+`appliance/`, so moving it does not make a new System image.
 
 The image bakes no repository, branch, channel or Market source: the installer records the repository and channel
 in protected State, so one image is promoted unchanged through every channel. Pass the Spine you already built as
@@ -172,6 +182,9 @@ audit):
     them (`minimum_reader: 2`; 0.6.13 and later). Releases are ordered by line and `sequence` only; `build` is
     checked when present and never used. Channel index entries keep a temporary `build` for 0.6.11 readers. The
     old shape, the temporary entry field and the 0.6.12 stones go at the Release cleanup (Backlog).
+  - **Reader 3** (since 0.8.0): the core parts are OCI images. The assembler writes `minimum_reader: 3`, so no
+    earlier Spine, a build of 0.8.0 from before the OCI core included, starts applying such a document; 0.8.0 is
+    installed from its installer, and no stone leads to it.
   - Files may move to any HTTPS host: set `download_base` in the index entry. Never require a query string,
     credentials or a release-listing API on a box path.
 - **Code frozen on a box** (the seed Spine in each image, the other slot after a rollback, Recovery):

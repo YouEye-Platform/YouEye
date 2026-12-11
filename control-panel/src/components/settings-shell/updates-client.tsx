@@ -182,6 +182,7 @@ export function UpdatesClient({ initial = null, appsSection }: { initial?: Updat
               <p className="text-sm text-muted-foreground">
                 {system.lastCheck.result === "up-to-date" ? t("system.checkedUpToDate", { date: when(system.lastCheck.at) })
                   : system.lastCheck.result === "available" ? t("system.checkedAvailable", { date: when(system.lastCheck.at), version: displayRelease(system.lastCheck.version ?? "") })
+                  : system.lastCheck.result === "reinstall" ? t("system.checkedReinstall", { date: when(system.lastCheck.at), version: displayRelease(system.lastCheck.version ?? "") })
                   : t("system.checkFailed", { date: when(system.lastCheck.at) })}
               </p>
             )}

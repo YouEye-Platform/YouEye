@@ -603,3 +603,14 @@ func TestSystemAutoViewOfAPreparationLeftStarted(t *testing.T) {
 		t.Fatalf("%+v", view)
 	}
 }
+
+func TestSystemAutoLeavesAReleaseThatNeedsAReinstall(t *testing.T) {
+	box := newFakeBox(t)
+	box.channel = api.CoreUpdateCandidate{Release: releasecache.CoreRelease{Version: "0.8.0"}, ReinstallRequired: true, Message: "reinstall"}
+	box.at("2026-12-11 03:01")
+	record := box.tick()
+	if record.Current != nil || record.Held != nil || len(box.actions) != 0 || record.LastCheck == nil ||
+		record.LastCheck.Result != "reinstall" || record.LastCheck.Version != "0.8.0" || record.LastCheck.Message != "reinstall" {
+		t.Fatalf("record %+v check %+v actions %v", record, record.LastCheck, box.actions)
+	}
+}

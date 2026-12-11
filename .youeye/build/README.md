@@ -6,9 +6,8 @@ These executable entrypoints are the component build boundary:
 - `installer` emits an unsigned, appliance-owned runtime overlay for the
   reversible development deployment lane; it has no independent release version,
   is not an ISO, and is never an independently publishable release;
-- `control-panel` and `ui` each emit an uncompressed `standalone.tar` rooted at
-  `server.js` (published as `cp-standalone.tar` and `ui-standalone.tar`). Both
-  end with the payload guard (`youeye_guard_standalone_payload` in `payload-guard.sh`,
+- `control-panel` and `ui` each package an uncompressed `standalone.tar` rooted at
+  `server.js` and check it with the payload guard (`youeye_guard_standalone_payload` in `payload-guard.sh`,
   `payload-guard.mjs`): it requires `isrFlushToDisk: false` in
   `.next/required-server-files.json`, runs a copy of the packaged tree,
   requests every prerendered route, `/favicon.ico`, `/manifest.webmanifest`,
@@ -23,6 +22,14 @@ These executable entrypoints are the component build boundary:
   packaged request proxy calls, when it has one (the Control Panel's calls
   `http://localhost:3000`), and the guard fails when that port is in use on
   the build machine: free the port and build again;
+- `control-panel` and `ui` then emit `image.tar` as their only output: the
+  same standalone folder as a standard OCI image archive on the pinned base
+  (`oci-image.sh`, `oci-base.json`, `scripts/build-oci-image.py`; see
+  `docs/architecture.md`), and remove `standalone.tar`. The folder must carry
+  its own Node runtime (`.youeye-runtime/node`), the image's command. The image
+  is the role's file of the System release, published as `cp-standalone.tar`
+  and `ui-standalone.tar` (the names the release tools and earlier readers
+  know; earlier readers are refused this release by its `minimum_release`);
 - `appliance` emits the nine appliance/installer outputs plus
   `appliance-manifest.json`, `system-update-manifest.json` and a copy of
   `build-inputs.json`. See `appliance/build/README.md`.

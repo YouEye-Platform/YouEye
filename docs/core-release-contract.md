@@ -39,6 +39,16 @@ floor: `appliance/recipe.json` `minimum_current_version` (written into `system-u
 `minimum_current_image_version`) is an image identity that the A/B engine compares with image identities, and it
 stays a build name.
 
+**0.8.0 is installed, never updated to.** Its documents say `minimum_reader: 3` and `minimum_release` `0.8.0`, and
+no stepping stone leads to them: their core parts are OCI images ([Core parts from images](#core-parts-from-images)),
+which a box before them can't take by an update. The reader is what refuses every earlier box, whatever its line:
+a build of 0.8.0 from before the OCI core (reader 2) meets `minimum_release` 0.8.0 but not the reader, so it never
+starts applying one. An earlier box's check refuses the document and reports that no release of the channel can be
+installed from its version (a reader-2 box: "needs reader 3"). From 0.8.0 on, a channel head refused by its `minimum_release` with no stone is a
+`ReinstallError` (`releasecache/channel.go`): `youeye update core check` and Spine's check answer
+`reinstall_required` with the release and the words to back up, install it from its installer and restore; Settings
+→ System and Settings → Updates show them, and the nightly job installs nothing and holds nothing.
+
 Each member has `role`, `source_tree`, `input_sha256`, optional `depends_on`, an `artifact` blob
 `{name, sha256, size_bytes, release?}`, and in the old shape `build_version` (the dev name of the build the member's
 file came from; optional, checked when present, used for nothing, absent from 0.6.13 on; a member a 0.6.13 or later
@@ -60,12 +70,16 @@ The 13 roles, in document order:
 | `internal-recovery` | `internal-recovery.img.zst` | image build | yes |
 | `recovery-uki` | `recovery.efi` | image build | yes |
 | `spine` | `spine-linux-amd64` | Spine build | no (trial on State) |
-| `cp` | `cp-standalone.tar` (depends on `spine`) | CP build | no |
-| `ui` | `ui-standalone.tar` (depends on `cp`) | UI build | no |
+| `cp` | `cp-standalone.tar` (depends on `spine`): the Control Panel's OCI image archive, which YouEye ID runs too | CP build | no |
+| `ui` | `ui-standalone.tar` (depends on `cp`): the dashboard's OCI image archive | UI build | no |
 
 The reboot column is the list in `spine/internal/systemupdate/core_journal.go`: a release whose `appliance`,
 `system-root`, either system UKI, `system-updater`, `internal-recovery` or `recovery-uki` digest differs from the
 installed one needs a host restart.
+
+From 0.8.0 the `cp` and `ui` files are OCI image archives under the names above (the build checks the standalone
+folder, makes `image.tar` from it and publishes only that: `.youeye/build/oci-image.sh`); earlier releases carried
+the standalone folder itself.
 
 ### Parser rules
 
@@ -73,9 +87,10 @@ A reader must be able to read documents published years later, so `ParseCoreRele
 (Control Panel) are lenient where a later release may add things and strict where a mistake would matter:
 
 - **Read first:** `schema` must be `youeye.core-release.v1`; a higher `minimum_reader` than this reader's
-  (`CoreReleaseReader` and `RELEASE_READER`, both 2 since 0.6.12) returns `ErrNeedsNewerReader` /
+  (`CoreReleaseReader` and `RELEASE_READER`: 2 since 0.6.12, 3 since 0.8.0) returns `ErrNeedsNewerReader` /
   `ReleaseNeedsNewerReader` before anything else is read. Reader 2 reads both shapes: documents with `build` and
-  member `build_version` (`minimum_reader: 1`) and documents without them (`minimum_reader: 2`). Both parse the
+  member `build_version` (`minimum_reader: 1`) and documents without them (`minimum_reader: 2`). Reader 3 is the
+  first that makes the core parts from OCI images; 0.8.0's documents say `minimum_reader: 3`. Both parse the
   fixtures `releasecache/testdata/core-release.json` (old shape) and `core-release-no-build.json` (new shape).
 - **Ignored:** unknown fields at any level (they are covered by the document digest but never interpreted).
 - **"Needs a newer reader":** a role this reader doesn't know (a later release added one).
@@ -214,9 +229,34 @@ name). Since 0.6.13 nothing built carries a build name: Spine's own `version` an
 - `apply-spine` runs the target Spine as a trial on State and commits it when healthy ([spine.md](spine.md)).
   In a host update the new slot simply selects the release's Spine.
 - `activate-host` arms the new slot for a counted trial boot (three attempts); `commit-host` makes it the
-  known-good default.
-- `apply-cp` and `apply-ui` replace the container payloads from the verified archives and run their schema step
-  once; a completed schema receipt is never replayed.
+  known-good default. While the trial runs no boot default is set, and systemd-boot boots the first entry by
+  version: the installer's `1-a` sorts above every candidate, so once the activation's one-shot was used, an
+  interrupted trial boot fell straight back. From 0.8.0 each trial boot arms the one-shot again while systemd-boot's
+  counter for the candidate (`+<left>-<done>` in its file name) has tries left, also for a trial an earlier release
+  activated; only while the update applies (never once it recovers, nor after a failed health check). It writes EFI
+  variables only, never a file on the ESP (FAT: a file rewritten there can be lost with
+  the power). With its tries used up, the box boots the previous slot.
+- `apply-cp`, `move-postgres`, `apply-ui` and `authenticated-health` of a host update run only on its trial boot.
+  On the previous slot (the candidate's tries used up after `host-health` passed) they fail, also when one begun
+  on the trial boot is observed there, and the update recovers before the new Control Panel runs on the old host
+  (from 0.8.0).
+- `apply-cp` and `apply-ui` make each changed part's new container from its image and run its schema step once; a
+  completed schema receipt is never replayed ([Core parts from images](#core-parts-from-images)). An unchanged
+  part's container is started again.
+  When a create fails on a half-made image volume (a power cut while Incus unpacked the image: on ZFS the dataset
+  without its `@readonly` snapshot), the volume is deleted and the create tried once more; Incus makes the volume
+  again from the image, so a cut-short update can be tried again (from 0.8.0).
+- **YouEye ID.** After the Control Panel's schema step, `apply-cp` makes `youeye-id` from the same image (or starts
+  the one there) and waits until it serves its signing keys (`applyIdentity`).
+- **YouEye ID's database.** The Control Panel's schema step (as the owner login) makes YouEye ID's own database
+  `youeye_id` and its two logins `youeye_id_owner` and `youeye_id_app` when they are missing, puts its `pg_hba` block
+  first, and runs YouEye ID's schema ([youeye-id.md](youeye-id.md#its-database)). Its tables are copied from `youeye`
+  only when a restored backup was made before YouEye ID had its own database. A `youeye_id` the checkpoint holds is
+  restored like the other platform databases, as its owner login, in one transaction that first lifts the owner's
+  default privileges: `pg_dump` writes each table's grants against PostgreSQL's own default, so with the owner's
+  defaults in force a table the runtime login may only read (`identity_database_origin`) would come back writable,
+  and the recovery would stop on the changed permissions. The archive's own grants and default privileges then give
+  back exactly what was captured.
 - `move-postgres` moves the system database to a newer PostgreSQL major when its files are on an older one (see
   [The PostgreSQL move](#the-postgresql-move)). Every service and host request staged by a Spine from this release
   on has the step (the journal's `postgres_move`); a journal staged by an earlier Spine has none and keeps its
@@ -247,7 +287,11 @@ example after a power cut in the middle of a step), it runs the same recovery as
 (`runCoreContinuationToAnEnd`, `spine/internal/cmd/core_commands.go`):
 
 - once per request: a request that already has a recovery graph is only continued, and a recovery that itself
-  fails stays in `needs-recovery` for a person;
+  fails stays in `needs-recovery` for a person. Two recovery steps may then be continued by an explicit `recover`
+  (`core_recovery_continue.go`), once their child is proven gone: `recovery-health`, and `recovery-paired-restore`
+  (0.8.0 on), which resumes at its checkpoint record's stage (databases, files, roots) and runs only the restores
+  that never began; a database, file set or root whose restore may have begun (`requested`) is still refused. So a
+  paired restore refused before it changed anything (open database sessions, a full disk) is not terminal;
 - after one more look, 15 s later, when no step failed and an outcome was only uncertain: a child that runs after
   all is followed to its end and the update commits;
 - only for a step whose child is positively gone (`coreUncertainStep`). A look that failed says nothing about the
@@ -308,22 +352,50 @@ its own transient units (`youeye-core-<hash>.service` and `youeye-core-control-<
 `CoreSystemdRunner.ResetFailedUnits`), so they don't stay in `systemctl --failed`. A request in `needs-recovery`
 keeps its failed units until it ends.
 
+### Core parts from images
+
+From 0.8.0 the Control Panel (`youeye-control`), YouEye ID (`youeye-id`) and the dashboard (`youeye-ui`) are OCI
+containers made by Spine from the release's `cp` and `ui` files (`spine/internal/corepart/`). Their images have no
+shell, init or package manager; the command is the part's own Node runtime on `/opt/app/server.js` with its env
+file. A part's container holds no state: what it reads comes from host folders mounted read-only (its env file,
+tokens, the Incus client certificate, the selected release and its component marker; YouEye ID's in a folder on
+State the Control Panel can't see) or from the data disk, so a new container from a new image is the whole update
+of a part.
+
+- **`verify-members`** loads every image the request changes into Incus, before anything stops (a file that is no
+  OCI image refuses the update there, with the words "this release needs a reinstall from its own installer"), and
+  writes the request's image record: the images loaded, the image each part runs now, and the parts' release files
+  as they are. It first commits what an earlier, finished update left (below).
+- **`apply-cp` / `apply-ui`** write the part's folder (env file, tokens) and its release files, then replace the
+  container (`corepart.Replace`): the old one is stopped, its static address and autostart are moved into
+  `user.youeye.core.*` keys, it is renamed `<name>-previous`, and the new one is made from the image with the same
+  devices and address and started. YouEye ID follows the Control Panel's schema step ([The update transaction](#the-update-transaction)). Run again after an
+  interruption, a step finishes what is left.
+- **Recovery** restores the `-previous` containers ([Checkpoint and recovery](#checkpoint-and-recovery)). **Commit** removes them and their images once no request
+  is unfinished (`commitCoreParts`, at the prune after a request ends); what is left then is removed by the next
+  request's `verify-members`.
+
+**Older releases.** Before 0.8.0 the parts were system containers on the pinned Debian base: an update exchanged
+`/opt/app` inside them, the checkpoint took root snapshots of `youeye-control` and `youeye-ui`, and recovery restored
+those. A box on such a release can't update to 0.8.0 ([The document](#the-document)).
+
 ### The recorded selection
 
 The Control Panel reads the installed release document from
-`/var/lib/youeye-state/core-selection/core-release.json` inside `youeye-control`: it takes the dashboard's archive
-and the place of that file from it. **After a finished request this file holds the installed release document**
+`/var/lib/youeye-state/core-selection/core-release.json` inside `youeye-control`, a read-only mount of Spine's host
+folder `/var/lib/youeye-state/core/control/selection`: it takes the dashboard's file and the place of that file from
+it. **After a finished request this file holds the installed release document**
 (the one `youeye update core status` shows as `installed.manifest_sha256`):
 
 | When | What is written |
 |---|---|
-| first deployment | the installed document (`stageCoreSelection`, `spine/internal/container/core_selection.go`) |
-| `apply-cp` | the target document, behind the service hold, also when the Control Panel itself is reused (`installCoreServiceSelection`) |
+| first deployment | the installed document (`writeCoreSelection`, `spine/internal/container/core_oci.go`) |
+| `apply-cp` | the target document, also when the Control Panel itself is reused (`installCoreSelection`) |
 | `authenticated-health` of a metadata-only request (since 0.6.11) | the promoted document, before the health checks, so the Control Panel answers them with it (`RecordPromotedSelection`) |
-| `recovery-health` | the container root comes back from the checkpoint; when it holds another document of the previous build, the exact previous document is written before the Control Panel's hold is released (`verifyRecoveredCoreSelection`) |
+| `recovery-health` | the files the parts had before the update (the selection and both component markers, kept in the request's image record at `verify-members`) are written back before the old containers start (`recoverCoreParts`) |
 
 Each of these steps reads the file first and goes on only when it **stands for the release the box should hold**
-(`recordedSelectionStandsFor`, `spine/internal/systemupdate/core_service_selection.go`):
+(`recordedSelectionStandsFor`, `spine/internal/systemupdate/core_parts.go`):
 
 - it is the exact document, byte for byte; or
 - it is another document of the same build: this box retains the same bytes in
@@ -366,53 +438,30 @@ Tests: `TestCoreServiceUpdateAfterPromotion`, `TestCorePromotionRecordsSelection
 
 ### Installed-file checks
 
-The CP and UI trees in `youeye-control` (`/opt/app`) and `youeye-ui` are checked against the file index of their
-archive (`VerifyCoreContainerPayload`, `spine/internal/systemupdate/core_payload*.go`). Every check walks the whole
-tree and counts three things: **unrecorded** paths (not shipped), **changed** recorded paths (bytes, mode, link,
-type; an unreadable path or one that changes during the read counts as changed) and **missing** recorded paths.
-Runtime directories are skipped by every check: `.env`, `.next/cache/` and `.next/server/route-cache/`; an archive
-that contains them is refused when it is indexed.
+A core part is a container made from an OCI image; what an installed part holds is the image it was made from, the
+digest in its `user.youeye.core.image` key. Spine records, when it loads a release file, the image digest that file
+holds (`<State>/core/images/<file sha256>`). A check compares the two (`VerifyCoreContainerImage`,
+`spine/internal/systemupdate/core_parts.go`): `youeye-control` and `youeye-id` against the `cp` file, `youeye-ui`
+against the `ui` file. A part made from another image counts as one **changed** entry; a file Spine never loaded on
+this box as one **unrecorded** entry. Nothing inside a container is read.
 
-**The rule.** A check that runs in the installed Spine never refuses an update, a recovery or a boot because of the
-state of a tree this request did not write. Such a tree (about to be replaced, reused, restored or merely
-installed) is checked in **record** mode: the counts go into the evidence, nothing is refused. A tree this request
-wrote is checked in **strict** mode: a changed or missing recorded file is refused. Unrecorded paths are counted and
-never refused in either mode. In both modes the identity checks stay hard failures: marker, schema receipt,
-selection, machine and process identity, a container that is not running, a missing or linked application
-directory, a tree that cannot be listed, a container or process that changed during the walk.
+**The rule.** A check that runs in the installed Spine never refuses an update, a recovery or a boot because of a
+part this request did not make. Such a part (about to be replaced, reused, restored, or merely installed) is
+checked in **record** mode: the counts go into the evidence, nothing is refused. A part this request made is checked
+in **strict** mode: another image is refused. A missing container is an error in both modes.
 
 | Mode | Where |
 |---|---|
-| record | `verify-members` (every request); the checkpoint preflight; the installed tree before the exchange and the old tree under the stage name after it; a reused member (its artifact did not change); the restored tree in recovery; `observe` and the status API's observation |
-| strict | the freshly extracted stage; the application directory after the exchange; `update core initialize` on a fresh install; the destination of an independent copy |
-| strict only for a member this request replaced | `apply-cp`/`apply-ui` start and schema checks (the stage receipt says `swapped` and the artifact changed); `authenticated-health` (not for no-op or metadata-only requests); `recovery-health` is always record |
+| record | `observe` and the status API's observation; `authenticated-health` for a reused member and for no-op and metadata-only requests; `recovery-health` always |
+| strict | `update core initialize` on a fresh install (first deploy made the containers moments ago); `youeye appliance health` until first deployment is complete; `authenticated-health` for a member this request replaced (`coreHealthPayloadMode`); the destination of an independent copy at `commit` |
 
-`TestCorePayloadCheckSitesUseTheDecidedMode` (`core_payload_sites_test.go`) parses the non-test files of
-`systemupdate`, `cmd` and `api` and pins the literal mode argument of each payload-check call, per function in source
-order: a new call site, a flipped mode or two calls of one function that swap modes fails the test. A call that
-passes a computed mode (a `mode` variable, `coreStagePayloadMode(stage)`) is pinned only as that expression; what the
-mode functions return is pinned by `TestCoreStageModeFollowsTheStageReceipt`,
-`TestCoreHealthIsStrictOnlyForATreeThisRequestWrote` and `TestCoreInstalledHealthModeTable` (in `cmd`).
+**What a check reports.** Evidence carries counts, never paths: `authenticated-health` appends `; installed <role>
+differs: …` when a recorded part differs, and `verify-members` names the images it loaded (`cp image sha256:… loaded;
+ui unchanged`).
 
-**What a check reports.** One of three states per member: `verified`, `verified, N extra files` (unrecorded paths
-only), or `modified (N changed, M missing)`. Evidence carries counts and reasons, never paths, for example
-`verify-members`: `complete scoped membership/cache and previous running host verified; installed cp differs: 3
-unrecorded, 1 changed, 0 missing (changed-bytes 1); installed ui verified; continuing`. `authenticated-health`
-appends `; installed <role> differs: …` the same way.
-
-**What gates on it.**
-
-- `youeye appliance health` walks the CP and UI files only until `first-deploy/complete` exists (the fresh-install
-  gate; strict). On a set-up box it does not look at them, so boot blessing and the health call of an update, a
-  recovery or a copy never fail on installed files. The file gate of `authenticated-health` and `recovery-health`
-  is `NativeCoreServices.Health`, with the modes above.
-- **Lost acknowledgement.** When the exchange of the old and new tree was requested but its result was not
-  recorded, the exchange counts as done only when the application directory passes strict against the new index
-  **and** (the stage fails strict against the new index, **or** the application directory has no unrecorded
-  paths). The old tree is never checked strictly, because it may hold all of the new files.
-- **Independent copies** ([independent-copy.md](independent-copy.md)): inventory and `reserve-source` refuse a
-  source that is `modified` (extra files are fine) and say so with the counts; `release-source` accepts `verified`
-  and `modified`, so a source can always release its hold; `commit` checks the destination strictly.
+**Independent copies** ([independent-copy.md](independent-copy.md)): inventory and `reserve-source` refuse a
+source whose part runs another image and say so; `release-source` accepts it, so a source can always release its
+hold; `commit` checks the destination's parts strictly.
 
 ### The PostgreSQL move
 
@@ -480,11 +529,11 @@ The checkpoint lets a failed update return to the previous release:
 1. **Fence:** settle running native actions, close ingress, hold autostart.
 2. **Quiesce:** record each container's power state and stop the writers of what the checkpoint captures. Which
    containers stop depends on the update:
-   - **An update with no host part** (Control Panel, UI and/or Spine) stops the Control Panel, the UI, Pointer,
+   - **An update with no host part** (Control Panel, UI and/or Spine) stops the Control Panel, YouEye ID, the UI, Pointer,
      the apps with a database in the shared PostgreSQL and the apps with `exec:` sidecars. It leaves Caddy, Pi-hole
      and every other app running: their containers are marked `kept` in the checkpoint record and get no hold, no
-     autostart change and no stop. The checkpoint captures and restores only platform state (the `youeye-control`
-     and `youeye-ui` roots, the platform files, the databases `youeye`, `youeye_ui` and `pointer`), and a kept
+     autostart change and no stop. The checkpoint captures and restores only platform state (the core parts'
+     containers, the platform files, the databases `youeye`, `youeye_ui`, `pointer` and `youeye_id`), and a kept
      container writes none of it. Apps with a shared database stay fenced because the rollback's security
      fingerprint covers the roles and databases of the whole cluster: a change such an app made to its own role or
      database during the update would refuse the rollback. An app whose `install.json` has no `databaseMode` (older
@@ -509,13 +558,14 @@ The checkpoint lets a failed update return to the previous release:
    **The first update to a release with `kept`** still stops every app: the installed Spine takes that checkpoint,
    and an earlier Spine fences every container. A record without `kept` (written by an earlier Spine) means every
    container is fenced, in every Spine that reads it ([development.md](development.md#compatibility-rules-for-later-changes)).
-3. **Capture:** root snapshots of `youeye-control` and `youeye-ui`, ZFS snapshots of the datasets that hold platform
-   files, and logical PostgreSQL archives on Data. Capacity is checked first.
+3. **Capture:** ZFS snapshots of the datasets that hold platform files, and logical PostgreSQL archives on Data.
+   Capacity is checked first. The core parts take no snapshot: they keep nothing in their containers, and a part the
+   update replaces keeps its old container (`<name>-previous`, below) until the update commits.
 
 **The order Spine starts held containers in.** When the health step (`PrepareHealth`, after an update or in
 recovery) or the release after a reboot (`startCompletedPower`) starts the containers the checkpoint stopped, it
-starts them in the order Incus uses at boot ([architecture.md](architecture.md#boot)): `youeye-control` and
-`youeye-ui` first, as before; then the containers with neither `boot.autostart.priority` nor
+starts them in the order Incus uses at boot ([architecture.md](architecture.md#boot)): `youeye-control`, `youeye-id`
+and `youeye-ui` first; then the containers with neither `boot.autostart.priority` nor
 `boot.autostart.delay` (an app's database and cache); then the others, highest priority first, ties by name
 (`coreStartOrder`, `core_checkpoint_order.go`). The priorities are read from each container's configuration as
 Incus has it at that moment, so the checkpoint record is unchanged; a container whose configuration cannot be read
@@ -537,8 +587,8 @@ state; never addresses or SQL), as a warning, so a support report keeps it with 
 0.6.22 the check asked once, with no wait, and counted autovacuum workers too: an update started in the first minute
 after a boot could fail there and roll back, and the same update started again later went through.
 
-The preflight only reads. It walks the installed trees in record mode, so it refuses only when a container's tree
-cannot be reached, never because of what the tree holds.
+The preflight only reads. It checks the release files and that `verify-members` loaded the parts' images; what the
+installed parts run never refuses it.
 
 **Waiting for the lifecycle locks.** Activation takes the lifecycle reservation (`core-reservation.json`), which
 keeps new app, container and backup work out; the checkpoint then confirms it under the exclusive lifecycle locks.
@@ -554,30 +604,17 @@ refused (see the checkpoint step)." Nobody has to press Cancel; the update can b
 (`TestCoreCheckpointBusyLifecycleLockEndsAsRefusedPreflight`). The recovery fence and the release of the hold at
 commit or rollback wait the same way.
 
-`youeye update core recover --request <id>` restores the databases first, then the UI data, then the two core
-service roots, recovers the host slot if needed, and checks the previous release's health. The restored trees are
-checked in record mode (their identity is bound by the component marker): whatever differences they had before the
-update, they have again, and these never refuse a recovery. The restored Control Panel must record the previous
-release ([The recorded selection](#the-recorded-selection)). Live configuration, credentials and Pointer's own data
-are kept as they are; old secrets are not copied back.
+`youeye update core recover --request <id>` first gives each replaced part its old container back (the recovery
+fence: the new container goes, the `-previous` one takes back its name, address and autostart, still stopped and
+held; `restoreCoreParts`), then restores the databases and the UI data, recovers the host slot if needed, and in
+`recovery-health` writes the parts' release files back as they were, starts the old containers, checks that each runs
+the image it ran before the update, waits for YouEye ID, and checks the previous release's health
+(`recoverCoreParts`). The restored parts are checked in record mode. The restored Control Panel must record the
+previous release ([The recorded selection](#the-recorded-selection)). Live configuration, credentials and Pointer's
+own data are kept as they are; old secrets are not copied back.
 
-**Old service trees.** Replacing the Control Panel or UI exchanges `/opt/app` with the staged tree, so the old tree
-stays next to it under the request's stage name, `/opt/.youeye-core-<sha256(request, role)>`, in `youeye-control`
-and `youeye-ui` (about 115–120 MB each). Nothing reads it after the exchange (recovery restores the container root
-snapshots). `RemoveFinishedStageTrees` (`core_service_leftovers.go`) removes such trees:
-
-- when a request ends (committed, cancelled or rolled back), after the hold is released;
-- from Spine's host maintenance: at API start, 15 minutes later, and daily, which also catches the trees earlier
-  versions left (they never removed any) and a container that was stopped at the time.
-
-It acts only while no System request is unfinished (none `prepared`, `applying`, `awaiting-restart`,
-`needs-recovery`, `recovering` or `cancelling`, no System or copy reservation, no independent copy in progress),
-takes the names only from retained stage receipts (never from a listing), holds the shared lifecycle admission while
-it removes, and skips a container that is not running. It is best effort and never changes a request. The disk space
-returns only when the checkpoint's container snapshot that still references the tree is gone (see below).
-
-**Old checkpoints** (since 0.6.15; `PruneFinished`, `core_prune.go`). Every update leaves two Incus root snapshots
-(`youeye-control`, `youeye-ui`), a held ZFS snapshot of each platform dataset, SQL dumps under
+**Old checkpoints** (since 0.6.15; `PruneFinished`, `core_prune.go`). Every update leaves a held ZFS snapshot of each platform dataset
+(and, before 0.8.0, two Incus root snapshots of `youeye-control` and `youeye-ui`), SQL dumps under
 `state/core-checkpoints/<sha256(request)>/` on Data, its downloaded release files
 (`/var/lib/youeye/cache/core-update/blobs/`) and, on State, its checkpoint record, action and runner receipts,
 continuation receipts and payload indexes. Earlier Spines never removed any of it. Now:
@@ -926,7 +963,9 @@ Rules for later releases:
 - Adding a field to the document, a role, or a capability is fine: old readers ignore the field and treat the role
   as "needs a newer reader" (so publish a stone when old boxes must still update).
 - Removing a role, renaming a field or changing a field's meaning needs a new `minimum_reader` and a stone.
-- Raising `minimum_release` (`.youeye/minimum-release`, a line) needs a stone for boxes below it. Raising the image
+- Raising `minimum_release` (`.youeye/minimum-release`, a line) needs a stone for boxes below it, unless the
+  release is installed only (0.8.0: reader 3; boxes below it get `reinstall_required` or "needs reader 3", and
+  `Tools/release` publishes the first reader-3 head without a stone). Raising the image
   floor (`appliance/recipe.json` `minimum_current_version`, an image identity) does too.
 - A State or Data schema bump (a release whose `state_min`/`data_min` excludes older boxes) must also raise
   `minimum_release` and publish a stone that migrates: stones are chosen by `minimum_release` and reader only, so
