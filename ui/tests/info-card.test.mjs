@@ -23,12 +23,12 @@ test("timeline info cards render app-declared surfaces through UnifiedEmbed", ()
 });
 
 test("host-side JSON info-card route and renderer are removed", () => {
-  const middleware = read("src/middleware.ts");
+  const proxy = read("src/proxy.ts");
   assert.equal(exists("src/app/api/v1/apps/info-card/route.ts"), false);
   assert.equal(exists("src/app/api/v1/apps/info-cards/route.ts"), false);
   assert.equal(exists("src/components/info-cards/use-info-card.ts"), false);
   assert.equal(exists("src/components/info-cards/info-card.tsx"), false);
-  assert.doesNotMatch(middleware, /\/api\/v1\/apps\/info-card"/);
+  assert.doesNotMatch(proxy, /\/api\/v1\/apps\/info-card"/);
 });
 
 test("the unified surfaces endpoint carries info-card provider fields", () => {

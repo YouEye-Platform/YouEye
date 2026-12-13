@@ -52,8 +52,10 @@ export function AppAutoUpdatesSection({ initialApps }: { initialApps: boolean | 
     }
   }
 
-  const tonight = on ? (overview?.items.filter((item) => item.standing === 'due').length ?? 0) : 0;
-  const waiting = on ? (overview?.items.filter(needsAttention) ?? []) : [];
+  // The apps only: the parts of the System follow the YouEye switch and show on their rows in Settings → Apps.
+  const appItems = overview?.items.filter((item) => !item.part) ?? [];
+  const tonight = on ? appItems.filter((item) => item.standing === 'due').length : 0;
+  const waiting = on ? appItems.filter(needsAttention) : [];
   return (
     <section className="settings-section" aria-labelledby="updates-apps">
       <h2 id="updates-apps" className="settings-section-title">{t('sectionTitle')}</h2>

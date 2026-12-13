@@ -38,7 +38,7 @@ schema: youeye.app.v1
 id: notes
 version: 0.0.0                  # the build writes the release version into the released copy
 name: Notes
-source: {node: '24'}            # 22 | 24; kept for older YouEye releases (below)
+source: {node: '24'}            # 22 | 24, stays '24'; read only by older YouEye releases (below)
 port: 3000
 health: /api/health
 database:
@@ -98,7 +98,9 @@ fails.
   reach the app ([web-runtime.md](web-runtime.md#native-apps)). The flag gives each address of a far host 2 s to
   connect instead of Node's 250 ms (as the UI and the CP do); it is on the command line because the app's own
   `NODE_OPTIONS` in the environment file would replace one set in the unit. The manifest's `source.node` is still
-  accepted and read for nothing: older YouEye releases install that NodeSource line from it, so markets keep it.
+  accepted and read for nothing: older YouEye releases install that NodeSource line from it, and that Node.js only
+  runs the package's launcher, which starts the package's own runtime whatever its version. So it stays `'24'` while
+  the apps build on Node 26: older releases accept only `'22'` and `'24'` and would refuse a manifest with `'26'`.
 - **An installed app moves onto its package's runtime at its next update.** A box set up by an older YouEye runs
   `/usr/bin/node [--network-family-autoselection-attempt-timeout=2000] /opt/app/server.js`, NodeSource's Node.js,
   which only started `server.js`, and that started the package's runtime as a second process without the flag. The
@@ -180,7 +182,7 @@ Gateway routes (`ui/src/app/api/apps/v1/`):
 
 | Route | What it does |
 |---|---|
-| `GET platform` | `version`, `domain`, `locale`, `timezone`, `site_name`, `container_domain`; the token alone (0.8.0; before, also `X-YouEye-User`) |
+| `GET platform` | `version`, `domain`, `locale` (the box's language, as `YOUEYE_LOCALE`), `timezone` (the box's time zone, the same as `YOUEYE_TIMEZONE`; `UTC` only on a box that never had one), `site_name`, `container_domain`; the token alone (0.8.0; before, also `X-YouEye-User`) |
 | `GET credential-probe` | `{ ok, appId }` when the token is valid (used by the CP's probe) |
 | `* internet?url=<https-url>` | calls an outside host declared in the app's `proxy:`. Needs `X-YouEye-User` and the user's grant for that host; see [The internet proxy](#the-internet-proxy) |
 | `* proxy/<targetAppId>/<path>` | calls a connected app. Needs `X-YouEye-User`, an approved active connection, the user admitted to the target app and the user's `connection:<target>` grant; method and path must match the connection's `proxy:` rule |
@@ -194,8 +196,8 @@ The same token also works on these UI routes under `/api/v1/` (Canvas derives th
 `permissions/check`, `permissions/request`, `my-connections`, `apps/surfaces`, `apps/<id>/launch-requirements`.
 Canvas wraps them in `src/lib/api/index.ts` and `src/lib/connections/`.
 
-**Which UI routes an app reaches.** App containers reach the UI directly on port 3000. The UI's middleware
-(`ui/src/middleware.ts`) lets a request with `X-YouEye-App` and `X-YouEye-User` through without a session only to the
+**Which UI routes an app reaches.** App containers reach the UI directly on port 3000. The UI's proxy
+(`ui/src/proxy.ts`) lets a request with `X-YouEye-App` and `X-YouEye-User` through without a session only to the
 gateway routes and the `/api/v1/` routes above (`APP_SERVICE_ROUTES`), each of which checks the app's token itself;
 and a request with `X-UI-Bridge-Token` only to the Control Panel's bridge routes (`BRIDGE_ROUTES`: `ui-bridge/*`,
 `v1/users`, `v1/notifications`, `v1/apps/register`, `v1/apps/sso-entry-url`, `v1/apps/<id>/manifest|status|unregister`),
@@ -211,12 +213,16 @@ the user directory refuses app tokens):
 ```
 POST /api/v1/notifications        (the headers above, X-YouEye-User = the recipient)
 { "title": "Milk added", "message": "Anna added milk to the list", "type": "info",
-  "action": { "url": "https://<the app's address>/" } }
+  "action": { "url": "https://<the app's address>/" }, "surface_id": "list-change" }
 ```
 
-`title` is required; `message`, `type` (`info` by default) and `action.url` (a link the notification opens) are
-optional; `user_id` and `app_id`, when given, must be that person and the app. The answer is 201 with the stored
-notification, 403 `notifications:send permission required` until the person allowed it, 429 past the rate limit.
+`title` is required; `message`, `type` (`info` by default), `action.url` (a link the notification opens: an
+`https:` or `http:` address, or a dashboard path starting with one `/`) and `surface_id` (below) are optional;
+`user_id` and `app_id`, when given, must be that person and the app. The answer is 201 with the stored
+notification, 400 for an `action.url` of any other kind (`javascript:`, `data:`, `//host`), 202
+`{ "delivered": false }` when the person turned the app's notifications off (nothing is stored; treat it as sent),
+403 `notifications:send permission required` until the person allowed it (and always for an app whose id is
+`system` or `youeye`, which name YouEye's own notices), 429 past the rate limit.
 Canvas's `sendNotification()` (`src/lib/api/index.ts`) makes the call. An app cannot read the inbox (it is the
 dashboard's, browser sessions only).
 
@@ -236,11 +242,34 @@ consent page at the first sign-in to the app, or later by the dashboard's approv
 `capabilities: { notifications: true }` only labels the app in the Market ("Sends notifications"); it asks for
 nothing.
 
-**The notification surface.** An app's first `kind: notification` surface with `placement: notification-center`
-draws every notification of that app in the dashboard: the dashboard opens its `embed` page on the app's address with
-`?notification_id=<id>&surface_id=<surface id>&title=<the notification's title>&message=<its message>` (0.8.0 adds
-title and message, at most 1000 characters each), and shows its standard row when the page does not answer within
-3 seconds. Without such a surface the standard row (title, message, `action.url`) is shown.
+**The notification surface.** Only a notification the app sent itself is drawn by the app: each stored
+notification records who sent it (`sender`: `app` when the request carried the app's own token, `youeye` for
+YouEye's notices about the app, which arrive through the Control Panel and keep the standard row). For an app's own
+notification the dashboard picks one of the app's `kind: notification` surfaces with `placement:
+notification-center`:
+
+- `surface_id` absent: the app's first such surface;
+- `surface_id` naming one of them: that one (an unknown id falls back to the first and is logged once);
+- `surface_id: null`: none, the standard row.
+
+It opens the surface's `embed` page on the app's address with
+`?notification_id=<id>&surface_id=<surface id>&title=<the notification's title>&message=<its message>` (title and
+message at most 1000 characters each) and shows the standard row when the page does not answer within 3 seconds.
+The page is shown under a header YouEye draws (the app's mark, name and time, More and ×), at most 220 px tall in
+the menu and 260 px on the Notifications page. Without a surface, and for every notification stored before senders
+were recorded, the standard row (title, message, `action.url`) is shown.
+
+**What the person can do with them.** The menu groups notifications by app (YouEye's notices about an app sit in
+the app's group); a person can clear one, an app's or all (with six seconds to undo), and turn an app's
+notifications off from a card's More menu or the Notifications page. An app turned off gets 202 for each new one,
+its stored ones (with those from before senders were recorded) are hidden until it is turned on again, and YouEye's
+notices about it still come.
+`POST /api/v1/notifications/clear` and `/read` (browser sessions only) take `{ "ids": [...] }`, `{ "app": "<id>" }`
+or `{ "all": true }`, each with an optional `before` (an ISO time; only notifications up to it); the menu reads
+what it shows with `{ "all": true, "before": <the newest shown> }`, so one arriving meanwhile stays new. The list of
+apps turned off is `GET`/`PUT /api/v1/settings/notifications` (`{ "app": "<id>", "off": true|false }`), and
+`GET /api/v1/notifications` names them in `notifications_off`, so an app that is off offers "Turn on" in More. A
+card opens its link only when it is such an address or path (rows stored before the check are shown without it).
 
 ### The internet proxy
 
@@ -281,6 +310,17 @@ A native app is a YouEye ID OAuth client like any Market app (client `youeye-app
 - Every private request re-checks the session at `<identity>/identity/session/check` with the client credentials,
   the expected subject and session ids, and `X-YouEye-Session-Issued-At` (the JWT's `iat`). A session issued
   before a revocation is refused; the user signs in again.
+- **A refused sign-in ends on a page, not in a loop.** YouEye ID answers the callback with `?error=access_denied` and
+  no code when the person may not use the app (the owner took the access away or never gave it) or pressed "Don't
+  allow" on the consent page. Starting the sign-in again would get the same answer forever, so when the callback's
+  `error` comes with this browser's own sign-in `state` (the one in its state cookie), the callback sends the person to
+  the public page `/no-access` ("<App> can't sign you in", the dashboard and a try-again link to `/api/auth/sso`) and
+  drops the sign-in state cookies. An `error` with no `state` or another one starts the sign-in again: keep that state
+  check, or a link from anywhere could show the page. Keep `/no-access` in the proxy's public routes.
+- **Access taken away.** The gate refuses the person at the app's address within seconds, and the session check
+  above refuses the kept cookie on the app's own requests; an app with `backchannel_logout:` in its manifest is also
+  told within about 10 seconds ([app-admission.md](app-admission.md), Revocation). Read the person on every private
+  route through the session check (`getSession`), never from the cookie alone.
 - **Admins are members of the exact group `admin`** (`src/lib/auth/admin.ts`). Never match a substring
   (`includes("admin")` also matches `sysadmins-readonly`).
 - **Sign-out.** The callback keeps the token response's ID token in an httpOnly cookie `<APP_ID>-id-token` (path
@@ -295,7 +335,7 @@ A native app is a YouEye ID OAuth client like any Market app (client `youeye-app
   session_mismatch`, and older releases answered that for an ended session too. Ending the YouEye ID session signs the
   person out of every app, because every app checks the session on each request; there is no shared logout cookie.
 - **Writes come from the app's own origin.** Every app on a box is same-site with every other, so SameSite cookies
-  alone would let another app's page post with the person's cookie. Canvas's middleware refuses a `POST`, `PUT`,
+  alone would let another app's page post with the person's cookie. Canvas's proxy (`src/proxy.ts`) refuses a `POST`, `PUT`,
   `PATCH` or `DELETE` before anything else (public routes included) with `403 {"error":"Cross-site request refused"}`
   unless `Origin` is the app's own (`X-Forwarded-Proto` + `Host`); without `Origin`, `Sec-Fetch-Site` must be
   `same-origin` or `none`, and a request with neither (a server call: back-channel logout, inter-app, the gateway)
@@ -320,12 +360,64 @@ A native app is a YouEye ID OAuth client like any Market app (client `youeye-app
   it when it is on the app's own origin (anything else is ignored). A widget or card links to its app with
   `target="_top"`. Canvas has the helpers in
   `src/lib/embed/` and working examples of all five kinds under `src/app/embed/`.
-- Embed routes must stay public in the app's middleware (Canvas: `publicRoutes: ["/embed/"]`), because the
+- Embed routes must stay public in the app's proxy (Canvas: `publicRoutes: ["/embed/"]`), because the
   dashboard frames them.
+
+## The header: the dashboard's menus in frames
+
+The other way round, an app's header shows the dashboard's own menus as frames of the dashboard's pages, so they look
+and work as on the dashboard and change with YouEye alone: the app drawer (`/embed/drawer`), All apps
+(`/embed/launcher`), notifications (`/embed/notifications`) and the account menu (`/embed/account`, 0.9.0). Each
+frame has the sandbox `allow-scripts allow-same-origin allow-forms allow-popups allow-top-navigation-by-user-activation`
+and `?mode=light|dark` for its first paint. The app keeps only the buttons (their look is copied, as they draw before a
+frame loads); Canvas has them in `src/lib/components/layout/`.
+
+**The account menu** (`/embed/account`) is the panel under your picture at the top right and, on a phone, the body of
+the sheet behind the bar's picture: the same rows as on the dashboard, in Settings and in the Market, plus the app's own
+settings row.
+
+- `?surface=panel`: a transparent full-window frame; the menu draws its panel under the trigger. A click outside the
+  panel or Escape closes it; the focus goes into the panel when it opens, and the app puts it back on the trigger.
+  `?surface=sheet`: the sheet's body, the app's sheet gives the title, the handle and the scrolling.
+- `&app=<the app's id>`: when it is one of the person's native apps, the menu adds "<App> settings"
+  (`/settings/apps/<id>?tab=app-settings`) and talks only to that app's host (with the scheme and port the browser
+  reports for the frame's parent, so a box on another port or on plain http works too). Any other value gets no row,
+  and the menu talks to the frame's parent when it is the dashboard or one subdomain of it.
+- Links (Home, Timeline, Settings, the app's settings) open in the top window (`target="_top"`).
+- Signed out, the sign-in page answers, as for the drawer. Only the dashboard and its own subdomains may frame the
+  page (`Content-Security-Policy: frame-ancestors`, from `ui/src/proxy.ts`).
+- The app shows the frame only once the menu says `youeye:account-ready` (the panel) or tells its height (the sheet),
+  never on the frame's `load`: a dashboard too old to have the menu, or a sign-in page, would otherwise lie over the
+  app and take its clicks and keys. While it waits nothing is drawn, so a click or the focus elsewhere ends the wait.
+  No answer within 4 seconds of opening: the app's own short menu (the menu can't be reached, Home, Sign out;
+  `account-fallback.tsx`) for the rest of that open, even if the menu answers late, and a fresh frame for the next
+  open. Hidden, the panel's frame is `inert` and `aria-hidden`, and the app acts on nothing it says but `ready`.
+- The page's System look follows the device; picking Light or Dark in the menu stops that, including the follower the
+  page's first script started (`window.__youeyeThemeFollow`).
+
+Messages, each checked for its origin on both sides (the menu posts only to the app's origin, never to `*`):
+
+| Direction | Message | Meaning |
+|---|---|---|
+| app → menu | `{type: "youeye:account-anchor", rect: {top, right, bottom, left}}` | where the trigger is (panel) |
+| app → menu | `{type: "youeye:overlay-visibility", kind: "account", open}` | shown or hidden, as the drawer's |
+| menu → app | `{type: "youeye:account-ready"}` | the menu is there: send the anchor and the visibility; only now may the frame show |
+| menu → app | `{type: "youeye:account-close"}` | Escape, a click outside, a link: hide the frame, focus the trigger |
+| menu → app | `{type: "youeye:account-theme", mode}` | `light`, `dark` or `system`, already saved for the person: apply it to the page only (`system` follows the device from then on) |
+| menu → app | `{type: "youeye:account-sign-out"}` | sign out the app's own way (its `/api/auth/logout`) |
+| menu → app | `{type: "youeye:account-open-apps"}` | sheet: open the app list |
+| menu → app | `{type: "youeye:resize", height}` | sheet: the body's height, for the frame |
+| menu → app | `{type: "youeye:notifications", unread_count}` | sheet: the unread count, for the dot on the picture |
+
+The rules are in `ui/src/lib/account-embed.ts`. An app takes a message only when it comes from the dashboard's origin
+and from the menu's own frame (`event.source` is that frame's window), so another page or another of the dashboard's
+frames can neither sign it out nor change its look; the apps' side is `readAccountMessage` in `youeye-links.ts`. The
+header config's `user_menu` fields stay for apps from before.
 
 ## Building and releasing
 
-In an app repository (the exact Node its `.node-version` names, pnpm 10.34.9):
+In an app repository (the exact Node its `.node-version` names, today Node 26.15.0, and pnpm 12.29.0, whose settings
+(`nodeLinker`, `allowBuilds`) are in `pnpm-workspace.yaml`):
 
 ```bash
 pnpm install --frozen-lockfile

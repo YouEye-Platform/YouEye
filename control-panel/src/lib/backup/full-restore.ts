@@ -61,6 +61,8 @@ import {
 } from '@/lib/identity/core-clients';
 import { tlsStorage } from '@/lib/acme/storage';
 import { configurePointerForPlatform } from '@/lib/infrastructure/deployer';
+import { withSystemContainerLocks } from '@/lib/infrastructure/system-container-lock';
+import { SYSTEM_IMAGES } from '@/lib/infrastructure/system-images';
 import { readRetainedAppInventory, restoreRetainedApps } from './retained-apps';
 import { fenceAbsentAppCredential, markCredentialReady, reconcileRetainedAppCredential } from '@/lib/apps/service-credential-bridge';
 import { operateAppCredential } from '@/lib/apps/service-credential-operations';
@@ -70,6 +72,7 @@ import {
 import { releaseAbsentAppNetwork } from '@/lib/incus/app-network';
 import { appServiceCredentials } from '@/lib/apps/service-credential-store';
 import { ROUTE_NAME_PATTERN, routeHosts } from '@/lib/market/app-routes';
+import { forgetDashboardTimezone } from '@/lib/ui/timezone';
 
 const STAGING_BASE = path.join(BACKUP_STAGING_ROOT, 'restore');
 const RESTORE_CONTAINER_START_ATTEMPTS = 5;
@@ -729,8 +732,13 @@ export async function fullRestore(
       throw new Error(`Full restore refused: this backup does not contain ${skipped.join(', ')}, which is installed here; `
         + 'restoring it would remove them. Take a new backup, or restore apps individually.');
     }
+    // Holding Caddy, Pi-hole and PostgreSQL too, which it rewrites: a System update of one (the night's, or a click)
+    // finishes first, and none starts meanwhile; its app restores hold them again (re-entrant). A check changes
+    // nothing and waits for none.
+    const restore = () => fullRestoreUnderLifecycle(config, onEvent);
     return withAppLifecycles(['identity', 'pointer', ...current.map(app => app.appId), ...config.appIds],
-      () => fullRestoreUnderLifecycle(config, onEvent));
+      () => config.checkOnly ? restore()
+        : withSystemContainerLocks(Object.values(SYSTEM_IMAGES).map(image => image.containerName), restore));
   });
 }
 
@@ -1009,29 +1017,36 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
       await quiesceAppCredentialRuntime(quiesced);
       emit('restore-databases', 'Restoring infrastructure databases...');
       const restoredDatabases = new Set<string>();
-      for (const dbFile of [...dbFiles].sort((a, b) =>
-        Number(!a.startsWith('youeye-')) - Number(!b.startsWith('youeye-')))) {
-        // Extract database name from filename pattern: {dbName}-{timestamp}.sql
-        const dbName = dbFile.replace(/-\d{4}-\d{2}.*\.sql$/, '');
-        if (!isPlatformDatabase(dbName)) {
-          throw new Error('Core backup contains an unexpected database dump');
-        }
+      // The dashboard's database comes back from the backup, maybe without the box's zone (a backup from before the
+      // dashboard kept one): the timezone job's next tick hands it the restored youeye.yaml zone again, also when a
+      // later database fails (the dashboard stays stopped until restart-services, so no tick reaches it before).
+      try {
+        for (const dbFile of [...dbFiles].sort((a, b) =>
+          Number(!a.startsWith('youeye-')) - Number(!b.startsWith('youeye-')))) {
+          // Extract database name from filename pattern: {dbName}-{timestamp}.sql
+          const dbName = dbFile.replace(/-\d{4}-\d{2}.*\.sql$/, '');
+          if (!isPlatformDatabase(dbName)) {
+            throw new Error('Core backup contains an unexpected database dump');
+          }
 
-        try {
-          const dump = await readFile(path.join(dbDir, dbFile));
-          if (dbName === IDENTITY_DATABASE_NAME) await replaceIdentityDatabase(dump);
-          else await replacePlatformDatabase(dbName, dump);
-          restoredDatabases.add(dbName);
-        } catch (err) {
-          onEvent({
-            step,
-            totalSteps,
-            status: 'error',
-            stage: 'restore-databases',
-            message: `Failed to restore ${dbName}: ${err}`,
-          });
-          throw new Error(`Failed to restore ${dbName}: ${err}`);
+          try {
+            const dump = await readFile(path.join(dbDir, dbFile));
+            if (dbName === IDENTITY_DATABASE_NAME) await replaceIdentityDatabase(dump);
+            else await replacePlatformDatabase(dbName, dump);
+            restoredDatabases.add(dbName);
+          } catch (err) {
+            onEvent({
+              step,
+              totalSteps,
+              status: 'error',
+              stage: 'restore-databases',
+              message: `Failed to restore ${dbName}: ${err}`,
+            });
+            throw new Error(`Failed to restore ${dbName}: ${err}`);
+          }
         }
+      } finally {
+        forgetDashboardTimezone();
       }
       const databasesNotRestored = REQUIRED_PLATFORM_DATABASES.filter(database => !restoredDatabases.has(database));
       if (databasesNotRestored.length > 0) throw new Error(`Core backup is missing required database dumps: ${databasesNotRestored.join(', ')}`);

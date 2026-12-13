@@ -27,7 +27,8 @@ const (
 const settledDelay = 15 * time.Minute
 
 func startHostMaintenance() {
-	startDiskCare() // hourly: scrub and TRIM at night, the disks' health (disk_care.go)
+	startDiskCare()      // hourly: scrub and TRIM at night, the disks' health (disk_care.go)
+	startSystemReserve() // every minute: room kept for YouEye's own data on a full disk (system_reserve.go)
 	go func() {
 		for first := true; ; first = false {
 			runHostMaintenance()

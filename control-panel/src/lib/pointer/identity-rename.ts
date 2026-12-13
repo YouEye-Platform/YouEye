@@ -1,5 +1,17 @@
 export interface PointerIdentityChange { oldIssuer: string; newIssuer: string }
 
+/**
+ * The change failed and putting the old name back failed too: the box is between the two names. The caller keeps its
+ * journal so the restore runs again (lib/reconfigure/recovery.ts); `cause` is the restore's failure, `failure` the
+ * change's own.
+ */
+export class IdentityRecoveryIncompleteError extends Error {
+  constructor(readonly failure: unknown, cause: unknown) {
+    super('The name change failed and the previous name could not be put back yet', { cause });
+    this.name = 'IdentityRecoveryIncompleteError';
+  }
+}
+
 /** Keep the identity transition and the platform's routing/configuration change together. */
 export async function changePointerIdentity(
   change: PointerIdentityChange,
@@ -29,8 +41,8 @@ export async function changePointerIdentity(
         }
       }
       await operations.start();
-    } catch {
-      throw new Error('Domain change failed and identity recovery is incomplete; retry recovery before another rename');
+    } catch (recoveryFailure) {
+      throw new IdentityRecoveryIncompleteError(failure, recoveryFailure);
     }
     throw failure;
   }

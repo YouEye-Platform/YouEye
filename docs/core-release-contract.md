@@ -255,8 +255,13 @@ name). Since 0.6.13 nothing built carries a build name: Spine's own `version` an
   restored like the other platform databases, as its owner login, in one transaction that first lifts the owner's
   default privileges: `pg_dump` writes each table's grants against PostgreSQL's own default, so with the owner's
   defaults in force a table the runtime login may only read (`identity_database_origin`) would come back writable,
-  and the recovery would stop on the changed permissions. The archive's own grants and default privileges then give
-  back exactly what was captured.
+  and the recovery would stop on the changed permissions. Since 0.9.0 the owner's default privileges for the whole
+  database (no schema) are lifted too, beyond PostgreSQL's own default (the owner's own privileges and PUBLIC's on
+  routines and types stay). The archive's own grants and default privileges then give back exactly what was
+  captured (`TestCoreCheckpointPostgresIdentityRestoreLiftsGlobalDefaultPrivileges`). A database restore that stops
+  says why without SQL: the step's error and a journal line ("the restore of database `<name>` stopped: SQLSTATE
+  42501 (table)") carry the first error's SQLSTATE and the kind of object it names, never the statement, names or
+  rows.
 - `move-postgres` moves the system database to a newer PostgreSQL major when its files are on an older one (see
   [The PostgreSQL move](#the-postgresql-move)). Every service and host request staged by a Spine from this release
   on has the step (the journal's `postgres_move`); a journal staged by an earlier Spine has none and keeps its
@@ -546,9 +551,12 @@ The checkpoint lets a failed update return to the previous release:
    PostgreSQL keeps running for the database capture. A kept app may stop by itself; the checkpoint leaves it
    stopped and never starts it. For a kept container the checkpoint checks only that it is the same instance and
    carries no hold, whatever its power state (a container caught stopping, or in error, never fails the update). After a power cut in the middle of an update, kept containers come back by their
-   own autostart and the checkpoint accepts them running; Pi-hole, which has no autostart (Spine starts it at
-   boot), comes back when Spine's start-up check runs once the update ends (it retries at least every minute while
-   the update holds the platform or its lifecycle lock is busy).
+   own autostart and the checkpoint accepts them running. Pi-hole has no autostart: Spine's start-up check starts it
+   at boot, and that check waits while the update holds the platform (it retries at least every minute). The
+   update's health step needs DNS, so when Pi-hole ran at the checkpoint and is stopped now, the health step (forward
+   or recovery, also when the box restarted during that step) starts it the way that check does (its DNS address on
+   the host's current address, then the start); if it cannot, the step fails like any failed health check. The rest
+   of the start-up check runs once the update ends.
 
    **What a running app sees while the Control Panel is down:** YouEye ID sign-in, token refresh and the YouEye gate
    (Caddy's `forward_auth` to the Control Panel) fail, and so do its calls to the UI's app API and to Pointer. Web access
@@ -603,6 +611,86 @@ unchanged, and the error says "System update stopped before any service was touc
 refused (see the checkpoint step)." Nobody has to press Cancel; the update can be started again
 (`TestCoreCheckpointBusyLifecycleLockEndsAsRefusedPreflight`). The recovery fence and the release of the hold at
 commit or rollback wait the same way.
+
+**Waiting for Incus, and a checkpoint that stops at its start.** Since 0.9.0, after the preflight the checkpoint
+waits up to 2 minutes for Incus to finish what it runs (an app update's containers that are still starting, the
+image refresh after a boot) before it stops anything; Incus still busy then is a refused preflight too ("native
+provider operation remains unsettled"). So is a check of Quiesce that fails before its first effect (the
+reservation, the machine, a container's identity or the apps' ownership changed since the inventory): the record
+it wrote (`prepared`, an inventory only) is removed with its directory, so the request carries no checkpoint record,
+and the coordinator ends it by cancellation as above. A record an earlier try wrote stays, and that failure is
+treated as before (`quiesceCheckpoint`, `core_runtime.go`; `TestCoreCheckpointRefusesBeforeItsFirstEffect`).
+
+**A native command that fails.** A command of the checkpoint, the fence or the release that fails (`incus stop`,
+`incus config set`, `zfs snapshot`, …) names itself in the error: `native command "incus stop" failed (exit status
+1)`. Its whole command line, exit status and the last 2 KiB of what it printed go to the journal of the unit that
+ran it ("native command failed: incus stop app-… --timeout=60 (exit status 1): Error: …"); the step's evidence and
+the status answer carry only the command's name. The journal line leaves out secrets: the value of every environment
+variable given to a command (`--env`, `-e`, `--setenv`, `-E`), of every Incus `environment.` key (`environment.NAME=value`,
+or `config set`/`profile set … environment.NAME <value>`), and of a key or `NAME=value` whose name says it is a
+secret (password, secret, token, key, `PGOPTIONS`); those values (and, for a secret's name, the parts after an `=`)
+are taken out of what the command printed too, and a printed tail that begins inside a line starts at the next line
+or word
+(`coreRedactedArgs`). A failed change of a database role's password says only its SQLSTATE ("role password change
+failed (SQLSTATE …)"): PostgreSQL's own error would quote the password, to the journal and to its own log. An expected end (an app's stop that ends with its container, a look at a container while
+Incus stops it) writes no line. When it fails after the checkpoint's first effect (the ingress gate,
+a hold, a stop), the step ends `failed` with code `native_action_failed` and the evidence "checkpoint stopped while
+closing writers: …", not uncertain, so the coordinator starts the recovery at once instead of after the grace.
+
+**The recovery fence tries again.** Since 0.9.0 the fence runs up to three tries in one action when a try fails at
+a native command, at Incus still busy or at the lifecycle locks; it waits 10 s and for Incus between tries
+(`fenceWithRetries`). Its last try stops a container that is still running after its app's stop and Incus's stop by
+force (`incus stop --force`, said in the journal: "<name> did not stop (…); stopping it by force, the recovery's last
+try"). Any other failure (a changed machine, a changed container identity) fails at once as before. A container that
+reads `Stopped` after a stop that Incus reported failed counts as stopped. With the writers closed, the recovery goes
+on as always: a checkpoint that changed no payload is aborted without a restore (`aborted-unapplied`),
+`recovery-health` starts what ran, and the release opens the box on the installed release
+(`TestCoreRecoveryFenceRetriesAWriterThatDidNotStop`).
+
+**A fence that cannot stop a writer.** When the last try still cannot stop a container (it does not stop even by
+force) and the checkpoint never activated (`coreCheckpointUnapplied`: nothing after `checkpoint` started), the fence
+passes anyway: nothing of the request reached the data or the release, so nothing is restored and a closed writer
+protects nothing. That try still holds and stops every other container, so only those that did not stop are left as
+they are. A core part (Control Panel, YouEye ID, dashboard) is left so only when it runs, or stopped after all (a
+forced stop can fail while the container goes down), since `recovery-health` starts and checks it; one in another
+state, or whose state cannot be read twice, makes the fence give up as below. During such a fence an app
+container an earlier try left neither running nor stopped (Error, Frozen) is one more writer to stop, not a changed
+box (`fenceUnapplied`). The evidence begins "activation never started and nothing is restored; the recovery fence
+left writers open: " and names the command (`coreFenceLeftOpenEvidence`), and the journal says "the recovery fence
+could not stop <names> (…); the update never changed anything, so the box opens again on the installed release with
+<names> left as it is", naming each container in the order tried.
+The paired restore's abort then accepts that container running (it checks only identities), `recovery-health` records
+it as observed instead of starting it, and one Incus shows neither running nor stopped (Error, Frozen) is left as it
+is ("<name> is <state> after the recovery fence could not stop it; it is left as it is and needs attention"; the
+release lists it under "could not be started"). The request ends `rolled-back` with its hold released: Settings →
+System shows "The last update was rolled back", with the checkpoint step and its reason. Other causes on the last try
+(Incus still busy, Incus refusing a setting, open database sessions), and any cause after activation (a restore may
+follow, which needs closed writers), still give up ("recovery fence gave up after 3 tries"): the way on is the
+console steps in [troubleshooting.md](troubleshooting.md) ("The recovery stopped at its fence"). A fence that left
+writers open skips its own wait for Incus to settle; `recovery-health` still waits (up to 10 minutes), so a stop that
+never ended in Incus stops the recovery there ("native provider operation remains unsettled").
+
+**Apps stop by their own signal.** An OCI container whose entry point runs under LXC's init (most Market apps, and
+`youeye-postgres`) is cut off by Incus's stop: that init sends SIGTERM to every process and SIGKILL one second after,
+whatever time the stop allows, so a database starts with crash recovery. Since 0.9.0 the checkpoint and the fence
+first stop such a container's app the way the Control Panel does (`letAppFinish`): its image's STOPSIGNAL (TERM
+when it has none), a PostgreSQL postmaster with a CHECKPOINT and SIGINT, up to 60 s, then Incus's stop for what is
+left (the CHECKPOINT is bounded: 5 s to connect, 30 s to run; the command gets a minute beyond the stop's own
+time). The image's stop signal and entry point come from the OCI config in the image's metadata
+(`/var/lib/incus/images/<fingerprint>`); a container with its own init, one whose entry point can't be read, and one
+with `boot.autorestart` (the core parts: Incus would start it again when its app exits by itself) go straight to
+Incus's stop. So does, after its try, one without `sh` and `sleep` (the stop runs as a small shell script; YouEye AI's
+image has no shell) and one that still runs two seconds after its app's process exited (an app whose child outlives
+it, such as Immich's machine learning server). Before the update's own restarts of the host (`activate-host`, a restart owed after it, the
+recovery's restart into the previous slot) every running container gets the same stop first (`youeye-postgres` up
+to 120 s), and is started again when the restart could not be requested (`LetRunningAppsFinish`; one whose state
+can't be read is started all the same). Each container is named in `/run/youeye/core-restart-stops.json` just
+before its stop and taken out again when it still runs after it (Incus's stop at shutdown is then its stop) or was
+started again; one that could not be seen stopped in time stays named and is started again too; the restart removes the file. When a
+name is still there (the restart was accepted and did not happen, or the action died before asking), the recovery
+fence starts a `youeye-postgres` it names again, where it would otherwise refuse a stopped shared database; not
+during a PostgreSQL move of the request, where `recovery-postgres` puts its image and data back first. The journal says
+"<name> stopped with its app (SIGINT)".
 
 `youeye update core recover --request <id>` first gives each replaced part its old container back (the recovery
 fence: the new container goes, the `-previous` one takes back its name, address and autostart, still stopped and
@@ -900,8 +988,15 @@ once a minute and acts only inside the box's **update window**, read in the box'
   next night. The checkpoint, the counted trial boot and the automatic rollback are the update's own.
 - **What it skips:** it never starts beside an unfinished request it did not start (an owner's update, including one waiting for
   its restart), while the System lifecycle barrier is not quiet (setup or restore, container maintenance, an
-  unsettled app update, a backup status other than idle or completed), or while the backup operation lock is held. It
-  goes on in the same window once that work ends.
+  unsettled app update, a backup status other than idle or completed), or while the backup operation lock is held.
+  Since 0.9.0 it also waits while app work has not settled: in the first 10 minutes after the box started, within 5
+  minutes of an app update's end (the newest `updatedAt`, `commit.verifiedAt` or `rollbackVerifiedAt` in the app
+  update records), while any app or platform work holds the lifecycle lock (an install, update, removal, backup or
+  setup, or the Control Panel's update of an app, a system container or YouEye AI, the night's own included; looked at
+  up to five times a second apart, taking the locks without waiting and letting go at once), and while Incus still runs
+  an operation (up to five looks; one clear look is enough). Each gives `busy` with its own reason. It asks again right
+  before it stages a release it found, and goes on at the first tick after that work ends in the same window; its
+  `busy` or `backup` hold is cleared then.
 - **Back-off:** a target whose automatic update failed or rolled back, that the owner cancelled, or whose update
   by hand rolled back (seen as the current request when the job looks), is not tried again by the job (`failed[]`);
   a newer release is. These end with nothing changed and are tried again in the next window (the one after the

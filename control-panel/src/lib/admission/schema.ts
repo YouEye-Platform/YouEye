@@ -79,6 +79,18 @@ CREATE TABLE IF NOT EXISTS admission_machine_callbacks (
   method text NOT NULL CHECK (method IN ('GET','POST')),
   PRIMARY KEY (installation_id, host, path, method)
 );
+-- The paths of an app that signs in with YouEye only where the app checks its own API key (manifest gate_bypass:,
+-- lib/admission/gate-bypass.ts): forward auth lets them through without YouEye sign-in. Written from the install
+-- record at each admission binding; path is without its trailing /* (prefix true).
+CREATE TABLE IF NOT EXISTS admission_gate_bypass (
+  installation_id uuid NOT NULL REFERENCES admission_policies(installation_id) ON DELETE RESTRICT,
+  host text NOT NULL,
+  path text NOT NULL CHECK (path LIKE '/%'),
+  prefix boolean NOT NULL,
+  methods jsonb NOT NULL CHECK (jsonb_typeof(methods) = 'array'),
+  why text NOT NULL,
+  PRIMARY KEY (installation_id, host, path, prefix)
+);
 CREATE TABLE IF NOT EXISTS admission_resources (
   installation_id uuid NOT NULL REFERENCES admission_policies(installation_id) ON DELETE RESTRICT,
   resource_id text NOT NULL,

@@ -39,12 +39,14 @@
     "serwist": "9.6.0",
     "sharp": "0.35.5",
     "tailwind-merge": "3.7.0",
+    "@youeye/account": "workspace:*",
     "@youeye/branding": "workspace:*",
+    "@youeye/motion": "workspace:*",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "4.3.3",
-    "@types/node": "24.19.2",
+    "@types/node": "26.6.12",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "drizzle-kit": "0.31.11",
@@ -58,9 +60,9 @@
     "esbuild": "0.28.2",
     "shadcn": "4.22.1"
   },
-  "packageManager": "pnpm@10.34.9",
+  "packageManager": "pnpm@12.29.0",
   "engines": {
-    "node": "24.24.0",
-    "pnpm": "10.34.9"
+    "node": "26.15.0",
+    "pnpm": "12.29.0"
   }
 }

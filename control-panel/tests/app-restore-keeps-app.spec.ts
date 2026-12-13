@@ -9,9 +9,18 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import ts from 'typescript';
+import * as systemContainerLock from '../src/lib/infrastructure/system-container-lock';
 const require = createRequire(import.meta.url);
 
+// Caddy, Pi-hole and PostgreSQL, which a restore holds (system-container-lock.ts).
+const systemParts = {
+  '@/lib/infrastructure/system-container-lock': systemContainerLock,
+  '@/lib/infrastructure/system-images': { SYSTEM_IMAGES: {
+    caddy: { containerName: 'youeye-caddy' }, pihole: { containerName: 'youeye-pihole' }, postgresql: { containerName: 'youeye-postgres' },
+  } },
+};
 function loadModule(file: string, mocks: Record<string, unknown>, globals: Record<string, unknown> = {}) {
+  if (file === 'backup/app-restore.ts') mocks = { ...systemParts, ...mocks };
   const exports: Record<string, any> = {};
   vm.runInNewContext(ts.transpileModule(readFileSync(path.join(process.cwd(), 'src/lib', file), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -470,4 +479,21 @@ test('the Caddy root CA step waits longer and is tried again once', async () => 
   // A second timeout is the step's failure.
   failures = 2;
   await assert.rejects(ca.injectCaddyRootCA('app-immich-server', { ...ca.CADDY_CA_TIMING, retryDelayMs: 0 }), /Exec operation timed out/);
+});
+
+test('an app restore waits for a System update of PostgreSQL to end before anything changes, and frees it after', async () => {
+  const f = box({ installs: ['ok'], healthy: always, ownDump: false }, []);
+  let finish!: () => void;
+  const rebuild = systemContainerLock.withSystemContainerLock('youeye-postgres', () => new Promise<void>(done => { finish = done; }));
+  await new Promise(resolve => setImmediate(resolve));
+  const restoring = f.restore();
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.deepEqual(f.effects, [], 'nothing is checked, opened or removed while PostgreSQL is rebuilt');
+  finish();
+  await rebuild;
+  await restoring;
+  assert.ok(f.effects.includes('install'));
+  for (const name of ['youeye-caddy', 'youeye-pihole', 'youeye-postgres']) {
+    assert.equal(systemContainerLock.systemContainerBusy(name), false, name);
+  }
 });

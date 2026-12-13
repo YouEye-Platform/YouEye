@@ -27,11 +27,13 @@ import (
 	"github.com/youeye-platform/YouEye/spine/internal/container"
 	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 	"github.com/youeye-platform/YouEye/spine/internal/hostdevices"
+	"github.com/youeye-platform/YouEye/spine/internal/hostspace"
 	"github.com/youeye-platform/YouEye/spine/internal/identityplace"
 	"github.com/youeye-platform/YouEye/spine/internal/incus"
 	"github.com/youeye-platform/YouEye/spine/internal/logging"
 	"github.com/youeye-platform/YouEye/spine/internal/networkstatus"
 	"github.com/youeye-platform/YouEye/spine/internal/remoteaccess"
+	"github.com/youeye-platform/YouEye/spine/internal/sharedaccess"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 	"github.com/youeye-platform/YouEye/spine/internal/update"
 	"github.com/youeye-platform/YouEye/spine/internal/util"
@@ -66,6 +68,7 @@ type Server struct {
 	supportReport           supportReportStore
 	appExec                 appExecService
 	appExecManager          *appexec.Manager
+	sharedAccess            sharedAccessService
 
 	// Status cache — avoids shelling out on every request
 	statusMu     sync.Mutex
@@ -107,6 +110,7 @@ func NewServer(version string, cfg *config.Config) *Server {
 	s.controlRestart = newControlRestarter(cfg.Deployment.Container.Name)
 	s.appExecManager = appexec.NewManager(appexec.CLIRuntime{}, appexec.DefaultStatePath)
 	s.appExec = s.appExecManager
+	s.sharedAccess = sharedaccess.NewManager(sharedaccess.DefaultHost())
 	s.setupRoutes()
 	return s
 }
@@ -214,6 +218,9 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api/appliance/incus/rebase", s.handleIncusRebase)
 	s.mux.HandleFunc("/api/appliance/images/load", s.handleImageLoad)
 	s.mux.HandleFunc("/api/appliance/disk", s.handleDiskHealth)
+	s.mux.HandleFunc("/api/appliance/space", s.handleHostSpace)
+	s.mux.HandleFunc("/api/appliance/free-space", s.handleFreeSpace)
+	s.mux.HandleFunc("/api/appliance/shared-folders/access", s.handleSharedFolderAccess)
 	s.mux.HandleFunc("/api/backup/run", s.handleBackupRun)
 	s.mux.HandleFunc("/api/backup/status", s.handleBackupStatus)
 	s.mux.HandleFunc("/api/backup/storage-driver", s.handleStorageDriver)
@@ -283,6 +290,13 @@ func (s *Server) ListenAndServe() error {
 		if err := s.appExecManager.Restore(ctx); err != nil {
 			logging.Linef("app-exec", "", "could not restore registrations: %v", err)
 		}
+	}()
+
+	// Household access passes a stopped Spine left unfinished start over.
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		s.sharedAccess.Resume(ctx)
 	}()
 
 	return http.Serve(listener, s.mux)
@@ -1930,6 +1944,11 @@ func (s *Server) handleBackupSharedRestore(w http.ResponseWriter, r *http.Reques
 		errorResponse(w, "invalid shared folder restore request", http.StatusBadRequest)
 		return
 	}
+	// A household access pass on the live folder stops first: the folder is swapped (the Control Panel starts the
+	// pass again on the restored one).
+	if s.sharedAccess != nil {
+		s.sharedAccess.Forget(request.Pool, "ye-shared-"+request.Group)
+	}
 	result, err := backup.RestoreSharedFolder(stepRequestContext(r), request)
 	if err != nil {
 		errorResponse(w, fmt.Sprintf("Shared folder restore failed: %v", err), http.StatusBadRequest)
@@ -2079,9 +2098,14 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		"free_mb":  freeMB,
 	}
 
-	// Disk (root filesystem)
+	// Disk: the Data pool, where apps and their data live. Without one (a mutable host) the root file system; on
+	// a box, / is the read-only System image, whose size says nothing about the room left for apps.
 	totalGB, usedGB, freeGB := 0, 0, 0
-	if out, err := exec.Command("df", "-BG", "/").Output(); err == nil {
+	if data, ok := hostSpaceRead(r.Context(), time.Now()).Find(hostspace.AreaData); ok {
+		// Whole GiB rounded up, as df -BG shows them.
+		gib := func(bytes uint64) int { return int((bytes + 1<<30 - 1) >> 30) }
+		totalGB, usedGB, freeGB = gib(data.TotalBytes), gib(data.UsedBytes), gib(data.AvailableBytes)
+	} else if out, err := exec.Command("df", "-BG", "/").Output(); err == nil {
 		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 		if len(lines) >= 2 {
 			fields := strings.Fields(lines[1])

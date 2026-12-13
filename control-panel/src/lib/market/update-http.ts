@@ -1,6 +1,8 @@
 /**
  * Authenticated Market update endpoint. Retains the CLI's SSE response format.
- * Durable admission in updateMarketApp is authoritative across processes.
+ * An update is checked here, then waits its turn in the app queue (`app-queue.ts`): the stream says where it waits
+ * (`queued`), then its progress once it runs; a JSON caller gets 202 with the job at once. Durable admission in
+ * updateMarketApp is authoritative across processes.
  */
 import { type NextRequest, NextResponse } from 'next/server';
 import { requireAdmin } from '@/lib/auth/rbac';
@@ -9,6 +11,13 @@ import { getInstalledApp } from '@/lib/market/installed-apps';
 import { updateMarketApp } from '@/lib/market/updater';
 import { getAppUpdateOperation } from '@/lib/market/update-operations';
 import { withUserOperationLockWait } from '@/lib/market/update-admission';
+import {
+  AppQueueStoppedError, activeAppJob, appJobsOf, enqueueAppJob, isAppQueueStopped, registerAppJobExecutor, subscribeAppJob,
+  waitForAppJob,
+  type AppJobContext, type AppJobOutcome, type AppJobProgress, type AppJobRecord, type AppJobView,
+} from '@/lib/market/app-queue';
+import type { InstallEvent } from '@/lib/market/types';
+import { APP_UPDATE_STAGE_TEXT, type AppUpdateStage } from '@/lib/market/update-stages';
 import { logOperationFailure } from '@/lib/market/install-tracker';
 import { isLifecycleBusy } from '@/lib/http/lifecycle-busy';
 import { readInputValues } from '@/lib/market/app-format/inputs';
@@ -38,7 +47,8 @@ const SETUP_CHANGED = 'Setup steps changed: the new version of this app, added b
  * A move to the Market and a same-package manifest happen only to native apps: their version is shown as YouEye's ("0.7");
  * an app already up to date shows it so when the updater marks it as numbered like YouEye (`releaseNumbering`).
  */
-export function completedMessage(result: { sharedFolders?: string[]; unchanged?: boolean; moved?: boolean; manifestUpdated?: boolean; newVersion?: string; releaseNumbering?: true }): string {
+export function completedMessage(result: { sharedFolders?: string[]; addedSharedFolders?: string[]; appName?: string; unchanged?: boolean;
+  moved?: boolean; manifestUpdated?: boolean; newVersion?: string; releaseNumbering?: true }): string {
   if (result.moved) {
     return `Already up to date${result.newVersion ? ` (version ${displayRelease(result.newVersion)})` : ''}: it now takes its updates from its Market; nothing was downloaded or restarted.`;
   }
@@ -49,10 +59,22 @@ export function completedMessage(result: { sharedFolders?: string[]; unchanged?:
     const version = result.newVersion && result.releaseNumbering ? displayRelease(result.newVersion) : result.newVersion;
     return `Already up to date${version ? ` (version ${version})` : ''}: nothing was changed.`;
   }
+  // A shared folder the new version started using is mounted at once (the owner's rule: at once, and it says so).
+  const added = addedSharedFoldersSentence(result.appName, result.addedSharedFolders);
   const sharedFolders = result.sharedFolders;
-  return sharedFolders?.length
-    ? `Update complete. Shared folders (${sharedFolders.join(', ')}) are used in place and never rolled back.`
-    : 'Update complete';
+  const parts = [
+    ...(added ? [added] : []),
+    ...(sharedFolders?.length ? [`Shared folders (${sharedFolders.join(', ')}) are used in place and never rolled back.`] : []),
+  ];
+  // Said plainly: the update kept the app's data (a failed one is rolled back to its restore point).
+  return parts.length ? `Update complete; the app's data was kept. ${parts.join(' ')}` : "Update complete; the app's data was kept.";
+}
+
+/** "Audiobookshelf now uses the shared folder media." (several: "the shared folders books and media"); null for none. */
+export function addedSharedFoldersSentence(appName: string | undefined, groups: string[] | undefined): string | null {
+  if (!groups?.length) return null;
+  const list = groups.length === 1 ? groups[0] : `${groups.slice(0, -1).join(', ')} and ${groups[groups.length - 1]}`;
+  return `${appName || 'The app'} now uses the shared folder${groups.length > 1 ? 's' : ''} ${list}.`;
 }
 
 function publicUpdateFailure(code: unknown): string {
@@ -74,6 +96,9 @@ function publicUpdateFailure(code: unknown): string {
   if (code === 'sql-migration-own-database-unsupported') return 'Update not possible in place: it runs an SQL migration, which an app with its own database can\'t use. Nothing was changed.';
   if (code === 'connection-interface-missing') return 'Update blocked: a connection of this app lost its network interface. Re-activate the connection, then update.';
   if (code === 'setup-changed') return SETUP_CHANGED;
+  if (code === 'unsupported-storage-topology-change') return 'Update not possible in place: the new version changes where this app keeps its files (an update may only add a shared folder). Nothing was changed.';
+  if (code === 'shared-folder-unavailable') return 'Update not started: a shared folder the new version uses may be on a storage location that is not connected. Connect it and try again. Nothing was changed.';
+  if (code === 'shared-folder-path-in-use') return 'Update not possible in place: the new version mounts a shared folder where the app already keeps other files. Nothing was changed.';
   if (code === 'requires-newer-youeye') return 'Update blocked: the new version of this app needs a newer YouEye. Update YouEye in Settings, then update the app.';
   if (code === 'source-not-accepted') return 'Update blocked: this app comes from a Market source you have not accepted. Accept the source first (youeye market accept <source>).';
   if (code === 'source-unavailable') return 'Update blocked: this app\'s Market source is turned off or no longer configured. Choose a source for it on the app\'s page (or: youeye app source <app> <market id>).';
@@ -95,6 +120,10 @@ export function resultFailureMessage(result: { errorCode?: string; error?: strin
   if (result.errorCode === 'writer-stop-timeout') {
     return result.error?.startsWith('Update not started: ') ? result.error : publicUpdateFailure(result.errorCode);
   }
+  // A secret the installed version uses is missing: the refusal's own message says what to do (a backup, or
+  // `youeye app secret generate`); it names the app and the secrets, never a value.
+  if (result.errorCode === 'installed-secret-missing' && result.error
+    && /^The update of [a-z0-9][a-z0-9-]* stopped before changing anything: /.test(result.error)) return result.error;
   // A database move refused once the new engine ran: its own message names the extension or the majors (no data, no
   // address); the rollback put the old engine and files back before the database was touched.
   if (own?.rolledBack && MOVE_REFUSALS.has(result.errorCode ?? '') && result.error) {
@@ -125,10 +154,10 @@ function failureMessage(code: unknown, error: unknown): string {
 }
 
 /**
- * What the last update of an app said when it returned, as its stream (or JSON answer) said it. The status endpoint
- * serves it, so a client whose stream dropped learns the update's own outcome, not only its operation record's: a
- * step after the commit can still fail, and an operation can stay pending once the update returned. In memory only:
- * a restarted Control Panel has none, and `running` tells a client that no update is still on its way to one.
+ * What the last updates of an app said when they ended, as their stream (or JSON answer) said it: read from the app
+ * queue's job files, so a client whose stream dropped, or a page opened after a Control Panel restart, learns the
+ * update's own outcome, not only its operation record's (a step after the commit can still fail, and an operation can
+ * stay pending once the update returned).
  */
 export interface MarketUpdateResult {
   /** The journal operation the update created; null when it ended before one (refused, already up to date). */
@@ -139,49 +168,33 @@ export interface MarketUpdateResult {
   at: string;
 }
 
-interface MarketUpdateResults { results: Map<string, MarketUpdateResult[]>; running: Map<string, number> }
-
 /** Results kept per app, newest last: a second update of the app must not hide the first one's from its follower. */
 const KEPT_RESULTS = 5;
 
-function marketUpdateResults(): MarketUpdateResults {
-  const holder = globalThis as typeof globalThis & { [key: symbol]: MarketUpdateResults | undefined };
-  const key = Symbol.for('youeye.market.update-results');
-  return holder[key] ??= { results: new Map(), running: new Map() };
+function resultOf(job: AppJobView): MarketUpdateResult | null {
+  if (job.state === 'waiting' || job.state === 'running' || !job.result) return null;
+  return {
+    operationId: job.result.operationId ?? null,
+    success: job.result.success,
+    errorCode: job.result.errorCode && /^[A-Za-z0-9_-]{1,80}$/.test(job.result.errorCode) ? job.result.errorCode : null,
+    message: forApp(job.result.message, job.appId),
+    at: job.endedAt ?? job.queuedAt,
+  };
 }
 
 export function getMarketUpdateResult(appId: string): MarketUpdateResult | null {
-  return marketUpdateResults().results.get(appId)?.at(-1) ?? null;
+  return getMarketUpdateResults(appId).at(-1) ?? null;
 }
 
-/** The app's last few update results in this Control Panel run, newest last. */
+/** The app's last few update results (kept a day), newest last. */
 export function getMarketUpdateResults(appId: string): MarketUpdateResult[] {
-  return [...(marketUpdateResults().results.get(appId) ?? [])];
+  return appJobsOf(appId, 'update').map(resultOf).filter((result): result is MarketUpdateResult => result !== null)
+    .slice(-KEPT_RESULTS);
 }
 
-/** Whether an update of the app is running in this Control Panel (it records its result as it returns). */
+/** Whether an update of the app waits or runs in the queue. */
 export function isMarketUpdateRunning(appId: string): boolean {
-  return (marketUpdateResults().running.get(appId) ?? 0) > 0;
-}
-
-/** Marks an update of the app running; the returned finish records its result (once) and ends the mark. */
-function trackMarketUpdate(appId: string): (result?: Omit<MarketUpdateResult, 'at'>) => void {
-  const state = marketUpdateResults();
-  state.running.set(appId, (state.running.get(appId) ?? 0) + 1);
-  let finished = false;
-  return (result) => {
-    if (finished) return;
-    finished = true;
-    if (result) {
-      const kept = state.results.get(appId) ?? [];
-      kept.push({ ...result, message: forApp(result.message, appId),
-        errorCode: result.errorCode && /^[A-Za-z0-9_-]{1,80}$/.test(result.errorCode) ? result.errorCode : null,
-        at: new Date().toISOString() });
-      state.results.set(appId, kept.slice(-KEPT_RESULTS));
-    }
-    const left = (state.running.get(appId) ?? 1) - 1;
-    if (left > 0) state.running.set(appId, left); else state.running.delete(appId);
-  };
+  return activeAppJob(appId, ['update']) !== null;
 }
 
 /** Messages name the command to run with `<app>`; the app's own id goes in before a message leaves. */
@@ -192,6 +205,265 @@ function forApp(message: string, appId: string): string {
 function thrownCode(error: unknown): string | null {
   return isLifecycleBusy(error) ? 'operation_in_progress'
     : error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : null;
+}
+
+/** An update as its route checked it, kept in its job until it ends. `inputs` are values the owner typed. */
+export interface UpdateJobRequest {
+  appId: string;
+  allowSetup?: boolean;
+  inputs?: Record<string, string>;
+  /** The night's updates: only this version, else nothing changes (`version-changed`). */
+  expectVersion?: string;
+  /** The GPU switch (`app-gpu.ts`): the installed release set up again with it. */
+  gpu?: boolean;
+}
+
+/** One SSE frame of an update stream (`event: update`). */
+interface UpdateFrame { stage: string; message: string; progress?: number; extra?: Record<string, unknown> }
+
+/** The stage the update is in (`updateStage`), and whether `message` is the updater's own text (`shown`), else the stage's. */
+function stageFrame(appId: string, event: InstallEvent, current: AppUpdateStage | undefined, progress: number,
+  operationId: string | undefined): { frame: UpdateFrame; progress: AppJobProgress } {
+  // Provider messages can contain command output, paths or secrets: only the updater's own fixed texts (a database
+  // move's stages, an image download's percentage) are shown as they are; any other event says the stage it is in.
+  const shown = event.shown === true && !event.updateStage;
+  const message = shown ? event.message : current ? APP_UPDATE_STAGE_TEXT[current] : 'Updating application...';
+  const extra = { ...(current ? { updateStage: current } : {}), ...(shown ? { shown: true } : {}), ...(operationId ? { operationId } : {}) };
+  return {
+    frame: { stage: 'rebuilding', message: forApp(message, appId), progress, ...(Object.keys(extra).length ? { extra } : {}) },
+    progress: { message, progress, stage: 'rebuilding', ...(current ? { updateStage: current } : {}), ...(shown ? { shown: true } : {}) },
+  };
+}
+
+/** How an update ended, in every form its callers read: its stream's last frame, its JSON answer, its kept result. */
+interface SettledUpdate {
+  frame: UpdateFrame;
+  json: { body: Record<string, unknown>; status: number };
+  success: boolean;
+  errorCode: string | null;
+  message: string;
+  operationId: string | null;
+}
+
+/** What a caller in this process gets from its own job's run (never written to disk). */
+export interface UpdateJobValue {
+  result: Awaited<ReturnType<typeof updateMarketApp>> | null;
+  thrown?: unknown;
+  threw: boolean;
+  /** The update took the app's lifecycle, and the app's latest operation then (`onLocked`). */
+  locked: boolean;
+  before: string | null;
+}
+
+function settled(appId: string, frame: UpdateFrame, json: SettledUpdate['json'], record: Omit<SettledUpdate, 'frame' | 'json'>): SettledUpdate {
+  return { frame: { ...frame, message: forApp(frame.message, appId) }, json, ...record, message: forApp(record.message, appId) };
+}
+
+function settleResult(appId: string, result: Awaited<ReturnType<typeof updateMarketApp>>,
+  operation: ReturnType<typeof getAppUpdateOperation>): SettledUpdate {
+  const operationId = result.operationId ?? null;
+  if (operation?.pending) {
+    if (!result.success) console.error(`[Market] Update of ${appId} is pending: ${result.errorCode ?? 'no code'}: ${result.error ?? ''}`);
+    const report = pendingUpdateReport(operation);
+    return settled(appId,
+      { stage: 'pending', message: report.message, ...(report.code === 'recovery_required' ? { extra: { code: report.code } } : {}) },
+      { body: { status: 'pending', ...report, message: forApp(report.message, appId) }, status: 409 },
+      { success: false, errorCode: report.code, message: report.message, operationId });
+  }
+  if (!result.success) console.error(`[Market] Update of ${appId} did not succeed: ${result.errorCode ?? 'no code'}: ${result.error ?? ''}`);
+  if (result.errorCode === 'setup-changed') {
+    const message = forApp(SETUP_CHANGED, appId);
+    return settled(appId,
+      { stage: 'failed', message, progress: 100, extra: { code: 'setup-changed', setups: result.setups ?? [] } },
+      { body: { status: 'error', code: 'setup-changed', error: message, message, setups: result.setups ?? [] }, status: 409 },
+      { success: false, errorCode: 'setup-changed', message, operationId });
+  }
+  if (result.errorCode === 'input-required' || result.errorCode === 'input-invalid') {
+    // Nothing was changed: the app waits for the values. The message names inputs, never a value.
+    const message = result.error ?? 'This version needs values from you';
+    return settled(appId,
+      { stage: 'failed', message, progress: 100, extra: { code: result.errorCode, inputs: result.inputs ?? [] } },
+      { body: { status: 'error', code: result.errorCode, error: message, message, inputs: result.inputs ?? [] },
+        status: result.errorCode === 'input-required' ? 409 : 400 },
+      { success: false, errorCode: result.errorCode, message, operationId });
+  }
+  const message = result.success ? completedMessage(result) : resultFailureMessage(result, operation);
+  return settled(appId,
+    { stage: result.success ? 'completed' : 'failed', message, progress: 100 },
+    { body: { status: result.success ? 'success' : 'error', message: forApp(message, appId),
+      previous_version: result.previousVersion, new_version: result.newVersion },
+    status: result.success ? 200 : result.errorCode === 'operation_in_progress' || result.errorCode === 'not-in-market' ? 409 : 500 },
+    { success: result.success, errorCode: result.errorCode ?? null, message, operationId });
+}
+
+function settleThrown(appId: string, error: unknown): SettledUpdate {
+  logOperationFailure(`Update of ${appId}`, error);
+  // Only known public codes select copy; never serialize an exception.
+  const code = thrownCode(error);
+  const message = failureMessage(code, error);
+  return settled(appId,
+    { stage: 'failed', message, ...(code === 'source-changed' ? { extra: { code } } : {}) },
+    { body: { status: 'error', code: code ?? undefined, message: forApp(message, appId) },
+      status: code === 'operation_in_progress' ? 409
+        : code === 'source-not-accepted' || code === 'source-unavailable' || code === 'source-changed' ? 403 : 500 },
+    { success: false, errorCode: code, message, operationId: null });
+}
+
+/** An update that ends before it starts (its turn came and its check failed). */
+function refused(appId: string, code: string, message: string, status: number): SettledUpdate {
+  return settled(appId, { stage: 'failed', message, extra: { code } },
+    { body: { status: 'error', code, error: forApp(message, appId), message: forApp(message, appId) }, status },
+    { success: false, errorCode: code, message, operationId: null });
+}
+
+/** Percent of an updater event, below 100 until the update has ended. */
+function percent(event: InstallEvent): number {
+  return event.totalSteps > 0 ? Math.max(0, Math.min(99, Math.round(event.step / event.totalSteps * 100))) : 0;
+}
+
+/** Hooks a caller in this process gives its own job (`onLocked`): functions are never written to the job file. */
+const HOOKS = Symbol.for('youeye.market.update-job-hooks');
+function jobHooks(): Map<string, { onLocked?: () => void }> {
+  const holder = globalThis as typeof globalThis & { [HOOKS]?: Map<string, { onLocked?: () => void }> };
+  return holder[HOOKS] ??= new Map();
+}
+
+/**
+ * The queue's runner for an update, at its turn: checked again (a pending operation, the app still installed), then
+ * the update transaction as it always ran, its progress sent to the job's followers, its outcome kept in the job.
+ */
+export async function runUpdateJob(job: AppJobRecord, context: AppJobContext): Promise<AppJobOutcome> {
+  const request = (job.request ?? {}) as Partial<UpdateJobRequest>;
+  const appId = job.appId;
+  const value: UpdateJobValue = { result: null, threw: false, locked: false, before: null };
+  let outcome: SettledUpdate | null = null;
+  try {
+    const operation = getAppUpdateOperation(appId);
+    if (operation?.pending) {
+      outcome = refused(appId, 'operation_pending',
+        'An update is pending. Check its status or retry recovery (youeye app recover <app>).', 409);
+    } else if (!(await getInstalledApp(appId))) {
+      outcome = refused(appId, 'not-installed', 'The app is not installed any more; nothing was updated.', 404);
+    }
+  } catch (error) {
+    logOperationFailure(`Reading the update status of ${appId}`, error);
+    outcome = refused(appId, 'status-unavailable', 'Update status is unavailable; nothing was updated.', 503);
+  }
+  if (!outcome) {
+    let streamedOperation: string | undefined;
+    let stage: AppUpdateStage | undefined;
+    const hooks = jobHooks().get(job.id);
+    const config = {
+      appId,
+      allowSetup: request.allowSetup === true,
+      ...(request.inputs && Object.keys(request.inputs).length ? { inputs: request.inputs } : {}),
+      ...(typeof request.expectVersion === 'string' ? { expectVersion: request.expectVersion } : {}),
+      ...(typeof request.gpu === 'boolean' ? { gpu: request.gpu } : {}),
+      onLocked: () => {
+        value.locked = true;
+        try { value.before = getAppUpdateOperation(appId)?.id ?? null; } catch { value.before = null; }
+        hooks?.onLocked?.();
+      },
+    };
+    try {
+      // The app's own lock can still be held a moment by a start, a stop or a connection change: waited for as a
+      // person's operation waits (30 s), the platform lifecycle already the job's.
+      const result = await withUserOperationLockWait(() => updateMarketApp(config, (event) => {
+        // While this update holds the app's lock, a pending operation of the app is this update's: its id goes
+        // with the progress, so a client whose stream drops later knows which result is its own.
+        if (!streamedOperation) {
+          try { streamedOperation = getAppUpdateOperation(appId)?.pending ? getAppUpdateOperation(appId)?.id : undefined; }
+          catch { /* the next event tries again */ }
+        }
+        if (event.updateStage) stage = event.updateStage;
+        const { frame, progress } = stageFrame(appId, event, stage, percent(event), streamedOperation);
+        context.emit(frame, progress);
+      }));
+      value.result = result;
+      outcome = settleResult(appId, result, getAppUpdateOperation(appId));
+    } catch (error) {
+      value.thrown = error;
+      value.threw = true;
+      outcome = settleThrown(appId, error);
+    }
+  }
+  return {
+    state: outcome.success ? 'done' : 'failed',
+    ...(outcome.success ? {} : { reason: outcome.message }),
+    result: {
+      success: outcome.success, errorCode: outcome.errorCode, message: outcome.message, operationId: outcome.operationId,
+      extra: { frame: outcome.frame, json: outcome.json },
+    },
+    value,
+  };
+}
+
+let registered = false;
+/** The queue runs updates with `runUpdateJob` (instrumentation, before the queue starts). */
+export function registerUpdateJobs(): void {
+  if (registered) return;
+  registered = true;
+  registerAppJobExecutor('update', {
+    run: runUpdateJob,
+    interrupted: 'The Control Panel restarted during the update; the update\'s own recovery finished it or keeps the '
+      + 'app in maintenance (youeye app recover <app>).',
+  });
+}
+
+/** The app's name as installed (its frozen manifest), else its id. */
+async function installedName(appId: string): Promise<string> {
+  try {
+    const { readInstalledAppManifest } = await import('@/lib/market/frozen-manifest');
+    return (await readInstalledAppManifest(appId)).metadata.name || appId;
+  } catch {
+    return appId;
+  }
+}
+
+/** Queue an update; a caller that needs no stream (the night's updates, the GPU switch) then awaits `waitForAppJob`. */
+export async function queueMarketUpdate(request: UpdateJobRequest, origin: 'user' | 'background',
+  hooks?: { onLocked?: () => void }): Promise<{ job: AppJobView; joined: boolean }> {
+  const queued = enqueueAppJob({
+    kind: 'update', appId: request.appId, name: await installedName(request.appId), origin,
+    request: { ...request } as unknown as Record<string, unknown>,
+  });
+  if (hooks && !queued.joined) jobHooks().set(queued.job.id, hooks);
+  if (hooks) void waitForAppJob(queued.job.id).then(() => jobHooks().delete(queued.job.id));
+  return queued;
+}
+
+/**
+ * Queue an update and wait for it, as a caller without a stream does: the update's own result and what it threw, as
+ * calling `updateMarketApp` gave them. A job cancelled before it ran (a restart, a removal of the app) throws busy.
+ */
+export async function runQueuedUpdate(request: UpdateJobRequest, origin: 'user' | 'background',
+  hooks?: { onLocked?: () => void }): Promise<Awaited<ReturnType<typeof updateMarketApp>>> {
+  const { job } = await queueMarketUpdate(request, origin, hooks);
+  const outcome = await waitForAppJob(job.id);
+  const value = outcome.value as UpdateJobValue | undefined;
+  if (value?.threw) throw value.thrown;
+  if (value?.result) return value.result;
+  // The queue stopped (the Control Panel's start gave up) before it ran: refused with that reason, not busy.
+  if (outcome.result?.errorCode === 'queue_stopped') throw new AppQueueStoppedError(outcome.reason);
+  // Ended before it ran (cancelled by a removal or a restart, or its runner failed): the caller's busy answer.
+  throw Object.assign(new Error(outcome.reason ?? 'The update did not run'),
+    { name: 'AppLifecycleBusyError', code: 'operation_in_progress' });
+}
+
+/** The words of a waiting job's place, for a client that shows the message as it is (the CLI). */
+function waitingMessage(job: AppJobView): string {
+  if (job.blockedBy === 'backup') return 'Waiting: a backup or a restore runs';
+  if (job.blockedBy === 'system') return 'Waiting: a System update runs first';
+  if (!job.after) return 'Waiting its turn';
+  return `Waiting, after ${job.after.name}`;
+}
+
+function queuedExtra(job: AppJobView): Record<string, unknown> {
+  return {
+    jobId: job.id, position: job.position ?? 1,
+    after: job.after ? { appId: job.after.appId, name: job.after.name, kind: job.after.kind } : null,
+    ...(job.blockedBy ? { blockedBy: job.blockedBy } : {}),
+  };
 }
 
 export async function handleMarketUpdate(req: NextRequest, routeAppId?: string, format: 'sse' | 'json' = 'sse') {
@@ -219,7 +491,7 @@ export async function handleMarketUpdate(req: NextRequest, routeAppId?: string, 
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : 'Invalid values', code: 'input-invalid' }, { status: 400 });
   }
-  const config = { appId, allowSetup: body.allowSetup === true, ...(inputs && Object.keys(inputs).length ? { inputs } : {}) };
+  const request: UpdateJobRequest = { appId, allowSetup: body.allowSetup === true, ...(inputs && Object.keys(inputs).length ? { inputs } : {}) };
   try {
     if (getAppUpdateOperation(appId)?.pending) {
       return NextResponse.json({
@@ -235,114 +507,61 @@ export async function handleMarketUpdate(req: NextRequest, routeAppId?: string, 
     return NextResponse.json({ error: 'Update status is unavailable' }, { status: 503 });
   }
 
+  let job: AppJobView;
+  try {
+    ({ job } = await queueMarketUpdate(request, 'user'));
+  } catch (error) {
+    if (isAppQueueStopped(error)) return NextResponse.json({ error: error.message, code: error.code }, { status: 503 });
+    logOperationFailure(`Queueing the update of ${appId}`, error);
+    return NextResponse.json({ error: 'The update could not be queued; the cause is in the Control Panel log.' }, { status: 503 });
+  }
+
   if (format === 'json') {
-    const finish = trackMarketUpdate(appId);
-    try {
-      const result = await withUserOperationLockWait(() => updateMarketApp(config, () => {}));
-      const operation = getAppUpdateOperation(appId);
-      const operationId = result.operationId ?? null;
-      if (operation?.pending) {
-        if (!result.success) console.error(`[Market] Update of ${appId} is pending: ${result.errorCode ?? 'no code'}: ${result.error ?? ''}`);
-        const report = pendingUpdateReport(operation);
-        finish({ operationId, success: false, errorCode: report.code, message: report.message });
-        return NextResponse.json({ status: 'pending', ...report, message: forApp(report.message, appId) }, { status: 409 });
-      }
-      if (!result.success) console.error(`[Market] Update of ${appId} did not succeed: ${result.errorCode ?? 'no code'}: ${result.error ?? ''}`);
-      if (result.errorCode === 'setup-changed') {
-        finish({ operationId, success: false, errorCode: 'setup-changed', message: SETUP_CHANGED });
-        return NextResponse.json({ status: 'error', code: 'setup-changed', error: forApp(SETUP_CHANGED, appId),
-          message: forApp(SETUP_CHANGED, appId),
-          setups: result.setups ?? [] }, { status: 409 });
-      }
-      if (result.errorCode === 'input-required' || result.errorCode === 'input-invalid') {
-        // Nothing was changed: the app waits for the values. The message names inputs, never a value.
-        const message = result.error ?? 'This version needs values from you';
-        finish({ operationId, success: false, errorCode: result.errorCode, message });
-        return NextResponse.json({ status: 'error', code: result.errorCode, error: message, message, inputs: result.inputs ?? [] },
-          { status: result.errorCode === 'input-required' ? 409 : 400 });
-      }
-      const message = result.success ? completedMessage(result) : resultFailureMessage(result, operation);
-      finish({ operationId, success: result.success, errorCode: result.errorCode ?? null, message });
-      return NextResponse.json({ status: result.success ? 'success' : 'error', message: forApp(message, appId),
-        previous_version: result.previousVersion, new_version: result.newVersion },
-        { status: result.success ? 200 : result.errorCode === 'operation_in_progress' || result.errorCode === 'not-in-market' ? 409 : 500 });
-    } catch (error) {
-      logOperationFailure(`Update of ${appId}`, error);
-      const code = thrownCode(error);
-      const message = failureMessage(code, error);
-      finish({ operationId: null, success: false, errorCode: code, message });
-      return NextResponse.json({ status: 'error', code: code ?? undefined, message: forApp(message, appId) },
-        { status: code === 'operation_in_progress' ? 409
-          : code === 'source-not-accepted' || code === 'source-unavailable' || code === 'source-changed' ? 403 : 500 });
-    } finally {
-      finish();
-    }
+    // The job is the answer: the screens follow it in the queue (GET /api/market/queue) and its end in the status.
+    return NextResponse.json({ status: 'queued', job }, { status: 202 });
   }
 
   const encoder = new TextEncoder();
+  let stop: (() => void) | null = null;
   const stream = new ReadableStream({
-    async start(controller) {
-      const finish = trackMarketUpdate(appId);
-      let streamedOperation: string | undefined;
-      const emit = (stage: string, message: string, progress?: number, extra?: Record<string, unknown>) => {
+    start(controller) {
+      let closed = false;
+      let lastPlace = '';
+      const send = (frame: UpdateFrame) => {
+        if (closed) return;
         try {
-          controller.enqueue(encoder.encode(
-            `event: update\ndata: ${JSON.stringify({ stage, message: forApp(message, appId), progress, ...extra })}\n\n`,
-          ));
-        } catch { /* The durable operation continues after a client disconnect. */ }
+          controller.enqueue(encoder.encode(`event: update\ndata: ${JSON.stringify({
+            stage: frame.stage, message: frame.message, progress: frame.progress, ...frame.extra,
+          })}\n\n`));
+        } catch { /* The job continues after a client disconnect. */ }
       };
-      try {
-        const result = await withUserOperationLockWait(() => updateMarketApp(
-          config,
-          (event) => {
-            // While this update holds the app's lock, a pending operation of the app is this update's: its id goes
-            // with the progress, so a client whose stream drops later knows which result is its own.
-            if (!streamedOperation) {
-              try { streamedOperation = getAppUpdateOperation(appId)?.pending ? getAppUpdateOperation(appId)?.id : undefined; }
-              catch { /* the next event tries again */ }
-            }
-            // Provider messages can contain command output, paths or secrets: only the updater's own fixed texts
-            // (a database move's stages, an image download's percentage) are shown as they are.
-            emit('rebuilding', event.shown ? event.message : 'Updating application...', event.totalSteps > 0
-              ? Math.max(0, Math.min(99, Math.round(event.step / event.totalSteps * 100)))
-              : 0, streamedOperation ? { operationId: streamedOperation } : undefined);
-          },
-        ));
-        const operation = getAppUpdateOperation(appId);
-        const operationId = result.operationId ?? null;
-        if (operation?.pending) {
-          if (!result.success) console.error(`[Market] Update of ${appId} is pending: ${result.errorCode ?? 'no code'}: ${result.error ?? ''}`);
-          const { message, code } = pendingUpdateReport(operation);
-          finish({ operationId, success: false, errorCode: code, message });
-          emit('pending', message, undefined, code === 'recovery_required' ? { code } : undefined);
-        } else {
-          if (!result.success) console.error(`[Market] Update of ${appId} did not succeed: ${result.errorCode ?? 'no code'}: ${result.error ?? ''}`);
-          if (result.errorCode === 'setup-changed') {
-            finish({ operationId, success: false, errorCode: 'setup-changed', message: SETUP_CHANGED });
-            emit('failed', SETUP_CHANGED, 100, { code: 'setup-changed', setups: result.setups ?? [] });
-            return;
-          }
-          if (result.errorCode === 'input-required' || result.errorCode === 'input-invalid') {
-            const message = result.error ?? 'This version needs values from you';
-            finish({ operationId, success: false, errorCode: result.errorCode, message });
-            emit('failed', message, 100, { code: result.errorCode, inputs: result.inputs ?? [] });
-            return;
-          }
-          const message = result.success ? completedMessage(result) : resultFailureMessage(result, operation);
-          finish({ operationId, success: result.success, errorCode: result.errorCode ?? null, message });
-          emit(result.success ? 'completed' : 'failed', message, 100);
-        }
-      } catch (error) {
-        logOperationFailure(`Update of ${appId}`, error);
-        // Only known public codes select copy; never serialize an exception.
-        const code = thrownCode(error);
-        const message = failureMessage(code, error);
-        finish({ operationId: null, success: false, errorCode: code, message });
-        emit('failed', message, undefined, code === 'source-changed' ? { code } : undefined);
-      } finally {
-        finish();
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        stop?.();
         try { controller.close(); } catch { /* already closed */ }
-      }
+      };
+      stop = subscribeAppJob(job.id, (event) => {
+        if (event.type === 'queued') {
+          // Said once per place (a job ahead that ended moves it up).
+          const place = `${event.job.position}:${event.job.after?.id ?? ''}:${event.job.blockedBy ?? ''}`;
+          if (place === lastPlace) return;
+          lastPlace = place;
+          send({ stage: 'queued', message: waitingMessage(event.job), extra: queuedExtra(event.job) });
+        } else if (event.type === 'progress') {
+          send(event.event as UpdateFrame);
+        } else if (event.type === 'ended') {
+          const frame = event.outcome.result?.extra?.frame as UpdateFrame | undefined;
+          send(frame ?? { stage: 'failed', message: forApp(event.outcome.reason ?? 'The update did not run.', appId),
+            extra: { code: event.outcome.result?.errorCode ?? (event.outcome.state === 'cancelled' ? 'cancelled' : undefined) } });
+          close();
+        }
+      });
+      if (closed) stop();
+    },
+    cancel() {
+      // The client went away: the update keeps its place and runs; only this stream stops following it.
+      stop?.();
     },
   });
   return new Response(stream, {

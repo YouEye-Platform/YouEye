@@ -75,8 +75,9 @@ export function sharedFolderInUse(folder: SharedFolder): string | null {
 /**
  * Deletes a shared folder no app uses, with all its files. Holds the backup operation lock (a backup set, which may
  * be copying the folder, and every restore hold it), then the app inventory (installs, removals and restores hold
- * it) and the update journal's admission, so nothing can start using the folder meanwhile. Its share identity
- * (`admission_shares`) stays: a later install makes a new empty folder under it.
+ * it) and the update journal's admission with no app update open (an update may add a shared folder), so nothing
+ * can start using the folder meanwhile. Its share identity (`admission_shares`) stays: a later install makes a new
+ * empty folder under it.
  */
 export async function deleteUnusedSharedFolder(name: string): Promise<{ name: string; sizeBytes: number | null }> {
   try { sharedVolumeName(name); } catch { throw new SharedFolderRefusedError('Shared folder name is invalid', 400); }
@@ -111,6 +112,13 @@ async function deleteUnderOperationLock(name: string, installing: () => string[]
     const remove = () => store.withAdmission(async () => {
       if (store.isReserved({ kind: 'volume', scope: folder.pool, name: folder.volume, ownerAppId: 'shared-folders', mutable: true })) {
         throw new SharedFolderRefusedError(`${name} is held by an unfinished app update`);
+      }
+      // An update may add a shared folder (it makes or finds the folder, then mounts it): while any app update is
+      // open, the folder may be about to be used, so none is deleted.
+      const updating = (await listInstalledApps()).map(app => app.appId)
+        .filter(appId => store.isReserved({ kind: 'app', scope: 'market', name: appId, ownerAppId: appId, mutable: false }));
+      if (updating.length) {
+        throw new SharedFolderRefusedError(`An app update is running (${updating.join(', ')}); try again when it finishes`);
       }
       await deleteSharedFolderVolume(folder.pool, folder.name);
     });

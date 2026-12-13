@@ -3,6 +3,7 @@ package systemupdate
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"syscall"
 )
@@ -79,6 +80,9 @@ func (p NativeCoreCheckpoint) PrepareHealth(ctx context.Context, request string,
 	if recovery {
 		starts = &record.RecoveryPowerRestores
 	}
+	// After a fence that left writers open (coreFenceLeftOpen) a writer the checkpoint could not stop still runs:
+	// it is recorded as observed, like a DNS container an older host started, never started or stopped again here.
+	leftOpen := recovery && coreFenceLeftOpen(j)
 	seen := map[string]bool{}
 	for _, start := range *starts {
 		found := false
@@ -87,7 +91,7 @@ func (p NativeCoreCheckpoint) PrepareHealth(ctx context.Context, request string,
 				found = true
 			}
 		}
-		observedDNS := start.State == "observed-running" && recoveredHostDNS(j, record, recovery, start.Name)
+		observedDNS := start.State == "observed-running" && (leftOpen || recoveredHostDNS(j, record, recovery, start.Name))
 		if !found || seen[start.Name] || (start.State != "requested" && start.State != "running" && !observedDNS) {
 			return fmt.Errorf("power restoration receipt differs from frozen inventory")
 		}
@@ -97,8 +101,11 @@ func (p NativeCoreCheckpoint) PrepareHealth(ctx context.Context, request string,
 	for _, c := range p.coreStartOrderLive(ctx, record.Inventory.Containers) {
 		if c.Kept {
 			// Never stopped or held by the checkpoint: no start intent and no start. A kept app that stopped by
-			// itself stays stopped; Pi-hole's own start belongs to Spine's host-IP check. Its identity and the
-			// absence of a hold were checked above (verifyContainerIdentities), whatever its power state.
+			// itself stays stopped. Its identity and the absence of a hold were checked above
+			// (verifyContainerIdentities), whatever its power state.
+			if err = p.startKeptDNS(ctx, c); err != nil {
+				return err
+			}
 			continue
 		}
 		actual, err := p.completionContainer(ctx, c)
@@ -144,7 +151,13 @@ func (p NativeCoreCheckpoint) PrepareHealth(ctx context.Context, request string,
 			// when booting the previous image. Accept only this exact, held,
 			// originally running DNS instance after verified host recovery. This
 			// records an observation, not a start we did not perform.
-			observedDNS := actual.Status == "Running" && recoveredHostDNS(j, record, recovery, c.Name)
+			observedDNS := actual.Status == "Running" && (leftOpen || recoveredHostDNS(j, record, recovery, c.Name))
+			if leftOpen && actual.Status != "Stopped" && actual.Status != "Running" {
+				// Neither stopped nor running (Incus could not stop it, nor say it is up): left as it is, and said.
+				// The platform's health decides; the release removes its hold like any other's.
+				coreCheckpointNotice(slog.LevelError, fmt.Sprintf("%s is %s after the recovery fence could not stop it; it is left as it is and needs attention", c.Name, actual.Status))
+				continue
+			}
 			if observeOnly || (actual.Status != "Stopped" && !observedDNS) {
 				return fmt.Errorf("platform start has no owned intent")
 			}
@@ -188,4 +201,29 @@ func recoveredHostDNS(j CoreJournal, record NativeCoreCheckpointRecord, recovery
 		}
 	}
 	return false
+}
+
+// startKeptDNS: Pi-hole's start belongs to Spine's host-IP check, which waits while an update or a recovery holds
+// the platform. A kept Pi-hole that ran at the checkpoint and is stopped now (the box restarted in the middle of an
+// update with no host part: a power cut) would then wait for the update's end, and the health step that ends it
+// needs DNS. The health step starts it the way that check does (StartKeptDNS); the rest of the check runs when the
+// update has ended. Also when a restart observes a health step it interrupted: that observation runs the health
+// check again, and a start of a stopped Pi-hole records nothing and may repeat.
+func (p NativeCoreCheckpoint) startKeptDNS(ctx context.Context, c CoreCheckpointContainer) error {
+	if c.Name != "youeye-pihole" || !c.Running || p.StartKeptDNS == nil {
+		return nil
+	}
+	actual, err := p.completionContainer(ctx, c)
+	if err != nil {
+		return err
+	}
+	if actual.Status != "Stopped" {
+		return nil
+	}
+	coreCheckpointNotice(slog.LevelWarn, "Pi-hole ran when the update began and is stopped now (the box restarted); starting it for the health check")
+	if err = p.StartKeptDNS(ctx); err != nil {
+		coreCheckpointNotice(slog.LevelWarn, fmt.Sprintf("Pi-hole could not be started: %v", err))
+		return fmt.Errorf("kept DNS container could not be started")
+	}
+	return nil
 }

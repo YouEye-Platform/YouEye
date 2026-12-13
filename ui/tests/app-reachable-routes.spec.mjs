@@ -1,10 +1,10 @@
 /**
  * Which UI /api/ routes a request reaches without a session, and what checks it then.
  *
- * App containers reach the UI directly on port 3000. Before 0.6.21 the middleware let any /api/ request through
+ * App containers reach the UI directly on port 3000. Before 0.6.21 the proxy (then middleware) let any /api/ request through
  * that carried bare `X-YouEye-App` + `X-YouEye-User`, or any `X-UI-Bridge-Token`, whatever its value: the routes
- * that only rely on the middleware's session check were open to them. Now:
- * - public: the middleware lets every request through; the route decides (most check a session themselves);
+ * that only rely on the proxy's session check were open to them. Now:
+ * - public: the proxy lets every request through; the route decides (most check a session themselves);
  * - app: an app's service headers reach it, and the route checks the app's credential (resolveServiceAuth,
  *   validateAppToken);
  * - bridge: the Control Panel's bridge header reaches it, and the route checks the token (verifyBridgeToken,
@@ -25,6 +25,7 @@ const root = new URL("..", import.meta.url).pathname;
 
 const ROUTES = [
   ["/api/apps/v1/credential-probe", "public+app"],
+  ["/api/apps/v1/inter-app-ticket", "public+app"],
   ["/api/apps/v1/internet", "public+app"],
   ["/api/apps/v1/platform", "public+app"],
   ["/api/apps/v1/proxy/[targetAppId]/[...path]", "public+app"],
@@ -45,6 +46,7 @@ const ROUTES = [
   ["/api/ui-bridge/core-component", "bridge"],
   ["/api/ui-bridge/language", "bridge"],
   ["/api/ui-bridge/settings/[...path]", "bridge"],
+  ["/api/ui-bridge/timezone", "bridge"],
   ["/api/ui-bridge/user-avatar", "bridge"],
   ["/api/ui-bridge/user-language", "bridge"],
   ["/api/ui-bridge/user-profile", "bridge"],
@@ -55,16 +57,16 @@ const ROUTES = [
   ["/api/v1/apps/[appId]/launch-requirements", "app"],
   ["/api/v1/apps/[appId]/link-handlers", "session"],
   ["/api/v1/apps/[appId]/manifest", "bridge"],
+  ["/api/v1/apps/[appId]/opened", "session"],
   ["/api/v1/apps/[appId]/rate-limit-status", "session"],
   ["/api/v1/apps/[appId]", "session"],
   ["/api/v1/apps/[appId]/status", "bridge"],
   ["/api/v1/apps/[appId]/unregister", "bridge"],
   ["/api/v1/apps/[appId]/user-settings", "app"],
   ["/api/v1/apps/drawer/[appId]", "session"],
-  ["/api/v1/apps/drawer/folders", "session"],
   ["/api/v1/apps/drawer/prefs", "session"],
   ["/api/v1/apps/drawer", "session"],
-  ["/api/v1/apps/drawer/sections", "session"],
+  ["/api/v1/apps/drawer/pins", "session"],
   ["/api/v1/apps/launcher/layout", "session"],
   ["/api/v1/apps/register", "bridge"],
   ["/api/v1/apps/request", "session"],
@@ -77,8 +79,11 @@ const ROUTES = [
   ["/api/v1/branding/upload", "public"],
   ["/api/v1/header/config", "public+app"],
   ["/api/v1/home/phone", "session"],
+  ["/api/v1/home/weather", "session"],
   ["/api/v1/my-connections", "public+app"],
   ["/api/v1/notifications/[id]", "public"],
+  ["/api/v1/notifications/clear", "public"],
+  ["/api/v1/notifications/read", "public"],
   ["/api/v1/notifications", "public+app+bridge"],
   ["/api/v1/onboarding", "public"],
   ["/api/v1/permissions/app/[appId]", "session"],
@@ -91,6 +96,7 @@ const ROUTES = [
   ["/api/v1/pin/status", "session"],
   ["/api/v1/pin/verify", "session"],
   ["/api/v1/settings/background", "session"],
+  ["/api/v1/settings/notifications", "session"],
   ["/api/v1/themes/[id]", "session"],
   ["/api/v1/themes/active", "app"],
   ["/api/v1/themes/presets", "session"],
@@ -113,8 +119,8 @@ const ROUTES = [
   ["/api/v1/widgets", "public"],
 ];
 
-function loadMiddleware() {
-  const source = fs.readFileSync(path.join(root, "src/middleware.ts"), "utf8");
+function loadProxy() {
+  const source = fs.readFileSync(path.join(root, "src/proxy.ts"), "utf8");
   const code = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
@@ -128,12 +134,12 @@ function loadMiddleware() {
         json: (body, options) => ({ body, status: options.status, cookies: { delete() {} } }),
         redirect: (url) => ({ redirect: url.href, cookies: { delete() {} } }),
       } };
-      throw Error(`Unexpected middleware dependency ${id}`);
+      throw Error(`Unexpected proxy dependency ${id}`);
     },
   });
-  return exports.middleware;
+  return exports.proxy;
 }
-const middleware = loadMiddleware();
+const proxy = loadProxy();
 
 function routeFiles(dir) {
   return fs.readdirSync(path.join(root, dir), { withFileTypes: true }).flatMap((entry) => {
@@ -148,9 +154,9 @@ const samplePath = (route) => route.replace(/\[\.\.\.[^\]]+\]/g, "a/b").replace(
 
 async function reach(route, headers = {}) {
   const url = new URL(samplePath(route), "http://10.23.221.20:3000");
-  const result = await middleware({ nextUrl: url, url: url.href, headers: new Headers(headers), cookies: { get: () => undefined } });
+  const result = await proxy({ nextUrl: url, url: url.href, headers: new Headers(headers), cookies: { get: () => undefined } });
   if (result.next) return "through";
-  assert.equal(result.status, 401, `${route}: the middleware answers 401 or lets it through`);
+  assert.equal(result.status, 401, `${route}: the proxy answers 401 or lets it through`);
   return "401";
 }
 

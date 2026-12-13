@@ -47,15 +47,15 @@ containers. This page says what lives where and how the parts talk. Install and 
   `https://market.youeye.me/`, or `/dev/` on the dev and alpha channels) and keeps a checked copy in
   `/var/lib/youeye/markets/` ([market.md](market.md), [market-format.md](market-format.md)). Native apps and Pointer
   come from the channel index through Spine. No box path calls a release-listing or GitHub API.
-- Both web apps are Next.js 16 and ship with their own Node runtime (Node 24.24.0, copied in by
+- Both web apps are Next.js 16 and ship with their own Node runtime (Node 26.15.0, copied in by
   `scripts/bundle-node-runtime.mjs` in each app). Their images' command is that runtime,
   `/opt/app/.youeye-runtime/node`, on the bundle's launcher `server.js`; nothing installs Node from a package
   repository. Native apps that still run as system containers carry their Node.js the same way and their unit starts
   it where it is (`/opt/app/.youeye-runtime/node`, checked by its SHA-256 at the install and every app update;
   [native-apps.md](native-apps.md#on-the-box)).
 - **Core containers keep nothing inside.** The images have no shell, init or package manager (a minimal base: the C
-  library, the C++ runtime and CA certificates, distroless Debian 13, pinned by digest in
-  `.youeye/build/oci-base.json`). What a part reads comes from host folders mounted read-only: the Control Panel's
+  library, the C++ runtime and CA certificates, distroless Debian 13, and the few Debian packages Node.js needs beyond
+  it, such as `libatomic1`, all pinned by digest in `.youeye/build/oci-base.json`). What a part reads comes from host folders mounted read-only: the Control Panel's
   and YouEye ID's on State (`/var/lib/youeye-state/core/control`, `…/core/id`; the Control Panel can't see YouEye
   ID's), the dashboard's on Data (`/var/lib/youeye/core/ui`), written by Spine (env files, tokens, the Incus client
   certificate, the selected release) and read when the container starts; a change restarts it. The Control Panel's
@@ -102,6 +102,14 @@ The installer writes one disk (layout 1, `installer/internal/installer/appliance
 | State | 4 GiB, ext4 | small persistent host state, mounted at `/var/lib/youeye-state` |
 | Data | the rest, ZFS pool `default` | everything else |
 
+**Room.** A System slot never grows by an update, so the System image's size is a hard limit for every later
+release. Each image build prints how full it makes the System image (6 GiB) and the Recovery image (4 GiB), for
+example `System image: 4.31 GiB of 6 GiB (72%)`, writes both into `system-update-manifest.json` (`image_fill`:
+`used_bytes`, `size_bytes`, `percent`, `limit_percent`; readers ignore it) and refuses an image over 90% with a
+message that names it (`appliance/build/image-fill.sh`). On a box, Spine answers how much room State, the running
+System image and Data have (`GET /api/appliance/space`), and Health warns when State or Data runs low
+([control-panel.md](control-panel.md#disk-space)). With the 32 GiB minimum drive Data is about 11 GiB.
+
 **Image** (System slot). Debian trixie built with `mmdebstrap` (`appliance/build/build-appliance.sh`), with ZFS,
 nftables, Incus (`incus-base` from trixie-backports), the systemd units in `appliance/systemd/` (they only call
 `youeye …` or the scripts in `appliance/scripts/`), the initramfs hooks, and the **seed Spine** at
@@ -120,8 +128,11 @@ not the initrd. Apps whose manifest asks (`gpu:`) get the render node of the box
 of `/dev/dri` ([app-manifest.md](app-manifest.md#the-gpu-gpu)).
 
 **State.** The initramfs mounts it and bind-mounts these into the read-only root
-(`appliance/initramfs/youeye-state`): `/etc/machine-id`, `/etc/hostid`, `/etc/shadow`, `/etc/ssh`,
-`/etc/systemd/network`, `/root`, `/var/lib/systemd` and `/var/log`. State also holds:
+(`appliance/initramfs/youeye-state`): `/etc/machine-id`, `/etc/hostid`, `/etc/ssh`, `/etc/systemd/network`,
+`/root`, `/var/lib/systemd` and `/var/log`. These come from State, so an image's own copies of them never reach an
+installed box: an sshd setting changed in a new image does not apply to a box that has one (Spine's own drop-ins
+do). `/etc/shadow` is not kept: at every boot Spine builds it (with `passwd`, `group` and `gshadow`) from the image's
+`/usr/lib/youeye/etc-base` and the admins' console accounts ([spine.md](spine.md#console-access)). State also holds:
 
 | Path under `/var/lib/youeye-state/` | What |
 |---|---|
@@ -392,7 +403,10 @@ Incus `forkproxy` loses the stream when the Docker CLI half-closes after stdin (
   so that first bind succeeds. Without it Incus retries only 30 s later and every Control Panel call to Incus waits
   for it after each boot.
 - **Control Panel → UI:** the Control Panel pushes app, connection and settings state to the UI's `/api/ui-bridge`
-  routes with a shared bridge token. The UI does not call the Control Panel.
+  routes with a shared bridge token. The UI does not call the Control Panel. An app's registration also says whether
+  it is a new Market install and which bundle it came with, so the dashboard places it in each person's All apps
+  ([control-panel.md](control-panel.md#apps-the-drawer-and-all-apps)); what a person pins and arranges stays in the
+  dashboard's database.
 - **Control Panel → Caddy:** Caddy's admin API on `.13:2019`. App egress refuses that address.
 - **Apps → core:** only through the doorways above.
 

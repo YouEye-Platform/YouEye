@@ -21,21 +21,25 @@ import (
 // fakeBox is a box as the nightly job sees it: a clock, the settings, the installed release, the System requests
 // and the channel.
 type fakeBox struct {
-	t         *testing.T
-	now       time.Time
-	settings  autoupdate.Settings
-	zone      *time.Location
-	setup     bool
-	installed string
-	digest    string
-	requests  map[string]*systemAutoRequest
-	current   string // journal.json's request
-	channel   api.CoreUpdateCandidate
-	checkErr  error
-	checks    int
-	actions   []string
-	busy      string
-	backup    bool
+	// duringCheck runs while the channel is read (work that starts meanwhile).
+	duringCheck func()
+	t           *testing.T
+	now         time.Time
+	settings    autoupdate.Settings
+	zone        *time.Location
+	setup       bool
+	installed   string
+	digest      string
+	requests    map[string]*systemAutoRequest
+	current     string // journal.json's request
+	channel     api.CoreUpdateCandidate
+	checkErr    error
+	checks      int
+	actions     []string
+	busy        string
+	backup      bool
+	// probes, when set, are the job's busy check (the live one, on fixtures) instead of busy and backup.
+	probes *systemAutoBusyProbes
 	// cancelFails: how many cancels fail before one is taken.
 	cancelFails int
 	ids         int
@@ -86,9 +90,17 @@ func (b *fakeBox) job() systemAutoJob {
 			}
 			return systemAutoRequest{}, os.ErrNotExist
 		},
-		busy: func() (string, bool) { return b.busy, b.backup },
+		busy: func() (string, bool) {
+			if b.probes != nil {
+				return b.probes.busy()
+			}
+			return b.busy, b.backup
+		},
 		check: func(context.Context) (api.CoreUpdateCandidate, error) {
 			b.checks++
+			if b.duringCheck != nil {
+				b.duringCheck()
+			}
 			return b.channel, b.checkErr
 		},
 		submit: func(_ context.Context, action string, request api.CoreUpdateRequest) error {
@@ -334,6 +346,123 @@ func TestSystemAutoSwitchOffSetupAndBusyWork(t *testing.T) {
 	}
 }
 
+// The live busy check on fixtures: an app update that finished 2 minutes ago, a lifecycle lock held by app work
+// and a running Incus operation each keep the night's update from starting (as seen on a box: it started in the same
+// second as an app update and its checkpoint failed on a container that was still starting); once the update is
+// 6 minutes behind and nothing else runs, it starts.
+func TestSystemAutoWaitsForAppWorkToSettle(t *testing.T) {
+	box := newFakeBox(t)
+	box.offer("0.6.21", false)
+	box.at("2026-12-11 03:00")
+	lifecycle := filepath.Join(t.TempDir(), "app-updates")
+	if err := os.MkdirAll(filepath.Join(lifecycle, "operations"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	finished := box.now.Add(-2 * time.Minute).UTC().Format(time.RFC3339Nano)
+	operation := `{"schema":"youeye.app-update.v1","appId":"immich","phase":"cleanup","cleanupComplete":true,"updatedAt":"` + finished +
+		`","commit":{"metadataAfterSHA256":"` + strings.Repeat("a", 64) + `","verifiedAt":"` + finished + `"}}`
+	if err := os.WriteFile(filepath.Join(lifecycle, "operations", "op1.json"), []byte(operation), 0600); err != nil {
+		t.Fatal(err)
+	}
+	barrier := systemupdate.CoreLifecycleBarrier{Root: lifecycle}
+	backupLock := filepath.Join(t.TempDir(), ".operation.flock")
+	incus := error(nil)
+	looks := 0
+	box.probes = &systemAutoBusyProbes{
+		now:          func() time.Time { return box.now },
+		backupHeld:   func() bool { return backupLockHeld(backupLock) },
+		quiescent:    barrier.Quiescent,
+		lastAppWork:  barrier.LastAppUpdateFinished,
+		platformIdle: func() (bool, error) { return api.PlatformIdle(barrier, backupLock) },
+		incusIdle:    func(context.Context) error { looks++; return incus },
+		uptime:       func() (time.Duration, error) { return time.Hour, nil },
+		pause:        func(time.Duration) {},
+		logf:         func(slog.Level, string, ...any) { t.Fatal("a look failed") },
+	}
+	held := func(want string) {
+		t.Helper()
+		record := box.tick()
+		if record.Current != nil || record.Held == nil || record.Held.Code != autoHeldBusy || !strings.Contains(record.Held.Detail, want) {
+			t.Fatalf("not held for %q: %+v %+v", want, record.Held, record.Current)
+		}
+		if box.checks != 0 || len(box.actions) != 0 {
+			t.Fatalf("checks %d actions %v", box.checks, box.actions)
+		}
+	}
+	held("an update of immich finished less than 5 minutes ago")
+
+	// 6 minutes after the update: app work that holds the lifecycle lock (shared, as the Control Panel's) holds it.
+	box.at("2026-12-11 03:04")
+	fd, err := syscall.Open(filepath.Join(lifecycle, "core-lifecycle.flock"), syscall.O_CREAT|syscall.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(fd, syscall.LOCK_SH); err != nil {
+		t.Fatal(err)
+	}
+	held("app or platform work holds the lifecycle lock")
+	syscall.Close(fd)
+
+	// Incus still starts a container: every look sees it.
+	incus = fmt.Errorf("busy fixture: %w", systemupdateProviderUnsettled(t))
+	held("Incus is still working")
+	if looks != systemAutoLooks {
+		t.Fatalf("Incus was looked at %d times", looks)
+	}
+	// A short command between looks does not hold it (the job looks again right before it stages: the command has
+	// ended by then).
+	looks = 0
+	box.probes.incusIdle = func(context.Context) error {
+		looks++
+		if looks >= 2 {
+			return nil
+		}
+		return incus
+	}
+	box.at("2026-12-11 03:06")
+	if record := box.tick(); record.Current == nil || record.Held != nil || len(box.actions) != 1 {
+		t.Fatalf("did not start: %+v %v", record, box.actions)
+	}
+}
+
+// The box's own start holds the night's update for its first 10 minutes (Incus starts the apps, Spine's boot checks
+// run).
+func TestSystemAutoWaitsAfterTheBoxStarted(t *testing.T) {
+	box := newFakeBox(t)
+	box.offer("0.6.21", false)
+	box.at("2026-12-11 03:00")
+	up := 3 * time.Minute
+	box.probes = &systemAutoBusyProbes{
+		now: func() time.Time { return box.now }, backupHeld: func() bool { return false }, quiescent: func() error { return nil },
+		lastAppWork:  func() (time.Time, string, error) { return time.Time{}, "", nil },
+		platformIdle: func() (bool, error) { return true, nil }, incusIdle: func(context.Context) error { return nil },
+		uptime: func() (time.Duration, error) { return up, nil }, pause: func(time.Duration) {}, logf: func(slog.Level, string, ...any) {},
+	}
+	if record := box.tick(); record.Held == nil || record.Held.Detail != "the box started less than 10 minutes ago" {
+		t.Fatalf("held %+v", record.Held)
+	}
+	up = 11 * time.Minute
+	if record := box.tick(); record.Current == nil {
+		t.Fatalf("did not start: %+v", record)
+	}
+}
+
+// systemupdateProviderUnsettled is the error Incus's operation look gives while one runs.
+func systemupdateProviderUnsettled(t *testing.T) error {
+	t.Helper()
+	bin := t.TempDir()
+	script := "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"sync\",\"status_code\":200,\"error_code\":0,\"error\":\"\",\"metadata\":{\"running\":[{\"id\":\"op1\",\"class\":\"task\",\"status_code\":103}]}}'\n"
+	if err := os.WriteFile(filepath.Join(bin, "incus"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	err := systemupdate.CoreProviderSettledNow(context.Background())
+	if !systemupdate.IsCoreProviderUnsettled(err) {
+		t.Fatalf("not unsettled: %v", err)
+	}
+	return err
+}
+
 func TestSystemAutoDefersARefusedCheckpointToTheNextNight(t *testing.T) {
 	box := newFakeBox(t)
 	box.offer("0.6.21", false)
@@ -466,6 +595,103 @@ func TestSystemAutoRecordIsReadableAndWrittenOnlyOnChange(t *testing.T) {
 	}
 	if record := box.tick(); record.Schema != systemAutoRecordSchema {
 		t.Fatalf("record %+v", record)
+	}
+}
+
+// A System update waits while the Control Panel updates a system container or YouEye AI: that work holds the app
+// lifecycle lock shared and leaves no record the barrier reads.
+func TestSystemAutoBusyWaitsForLifecycleWork(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "app-updates")
+	barrier := systemupdate.CoreLifecycleBarrier{Root: root}
+	backup := filepath.Join(t.TempDir(), ".operation.flock")
+	probes := systemAutoBusyProbes{
+		now:          time.Now,
+		backupHeld:   func() bool { return backupLockHeld(backup) },
+		quiescent:    barrier.Quiescent,
+		lastAppWork:  barrier.LastAppUpdateFinished,
+		platformIdle: func() (bool, error) { return api.PlatformIdle(barrier, backup) },
+		incusIdle:    func(context.Context) error { return nil },
+		uptime:       func() (time.Duration, error) { return time.Hour, nil },
+		pause:        func(time.Duration) {},
+		logf:         func(slog.Level, string, ...any) { t.Fatal("a look failed") },
+	}
+	if reason, held := probes.busy(); reason != "" || held {
+		t.Fatalf("an idle box is busy: %q %v", reason, held)
+	}
+	file, err := os.OpenFile(filepath.Join(root, "core-lifecycle.flock"), os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_SH); err != nil {
+		t.Fatal(err)
+	}
+	reason, held := probes.busy()
+	if held || !strings.Contains(reason, "lifecycle lock") {
+		t.Fatalf("a running system container update: %q %v", reason, held)
+	}
+	box := newFakeBox(t)
+	box.offer("0.6.21", false)
+	box.at("2026-12-11 03:00")
+	box.busy = reason
+	if record := box.tick(); record.Held == nil || record.Held.Code != autoHeldBusy || box.checks != 0 || len(box.actions) != 0 {
+		t.Fatalf("held %+v checks %d actions %v", record.Held, box.checks, box.actions)
+	}
+	file.Close()
+	if reason, held := probes.busy(); reason != "" || held {
+		t.Fatalf("after the update: %q %v", reason, held)
+	}
+	box.busy = ""
+	box.at("2026-12-11 03:01")
+	if box.tick(); box.checks != 1 {
+		t.Fatalf("the job did not go on: checks %d", box.checks)
+	}
+}
+
+// Work that starts after the night's check (the Control Panel's own night updates) holds the job while it runs, and
+// Settings stops saying so once it ends, before the next check.
+func TestSystemAutoBusyHoldEndsWithTheWork(t *testing.T) {
+	box := newFakeBox(t)
+	box.offer(box.installed, false)
+	box.channel.ManifestSHA256 = box.digest
+	box.at("2026-12-11 03:00")
+	if record := box.tick(); record.LastCheck == nil || record.LastCheck.Result != "up-to-date" || box.checks != 1 {
+		t.Fatalf("check %+v checks %d", record.LastCheck, box.checks)
+	}
+	box.busy = "app or platform work in the Control Panel holds the app lifecycle lock"
+	box.at("2026-12-11 03:05")
+	if record := box.tick(); record.Held == nil || record.Held.Code != autoHeldBusy {
+		t.Fatalf("held %+v", record.Held)
+	}
+	box.busy = ""
+	box.at("2026-12-11 03:06")
+	if record := box.tick(); record.Held != nil || box.checks != 1 || len(box.actions) != 0 {
+		t.Fatalf("held %+v checks %d actions %v", record.Held, box.checks, box.actions)
+	}
+}
+
+// Work the Control Panel starts while the channel is read holds the release back; it starts at the first tick after
+// that work ends, not at the next half-hourly check.
+func TestSystemAutoStageWaitsForWorkStartedDuringTheCheck(t *testing.T) {
+	box := newFakeBox(t)
+	box.offer("0.6.21", false)
+	box.at("2026-12-11 03:00")
+	box.duringCheck = func() { box.busy = "app or platform work in the Control Panel holds the app lifecycle lock" }
+	record := box.tick()
+	if record.Held == nil || record.Held.Code != autoHeldBusy || record.Current != nil || len(box.actions) != 0 {
+		t.Fatalf("held %+v current %+v actions %v", record.Held, record.Current, box.actions)
+	}
+	if record.LastCheck == nil || record.LastCheck.Result != "available" {
+		t.Fatalf("check %+v", record.LastCheck)
+	}
+	box.duringCheck = nil
+	box.at("2026-12-11 03:01")
+	if record = box.tick(); record.Current != nil {
+		t.Fatalf("started while the work runs: %+v", record.Current)
+	}
+	box.busy = ""
+	box.at("2026-12-11 03:02")
+	if record = box.tick(); record.Current == nil || record.Held != nil || box.checks != 2 {
+		t.Fatalf("not started once the work ended: current %+v held %+v checks %d", record.Current, record.Held, box.checks)
 	}
 }
 

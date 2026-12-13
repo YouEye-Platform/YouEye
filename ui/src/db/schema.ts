@@ -101,6 +101,8 @@ export const widgets = pgTable("widgets", {
   settings: jsonb("settings").$type<Record<string, unknown>>().default({}),
   /** Display order for overlapping widgets */
   order: integer("order").default(0),
+  /** The desktop home's page the widget is on (0 is the first; every widget saved before pages is there) */
+  page: integer("page").notNull().default(0),
   createdAt: timestamp("created_at", { mode: "date" }).defaultNow(),
 });
 
@@ -143,6 +145,14 @@ export const apps = pgTable("apps", {
   headerDisplayMode: text("header_display_mode").default("logo-text"),
   /** Bridge/connection state pushed from the Control Panel — used by /api/v1/my-connections */
   connections: jsonb("connections").$type<Record<string, unknown>>(),
+  /** The Market bundle that installed this app (its apps arrive together in a folder named after it) */
+  bundleId: text("bundle_id"),
+  bundleName: text("bundle_name"),
+  /**
+   * A fresh install: each person admitted to the app, who existed when it was installed, finds it at the start
+   * of All apps with a New dot (placed when that person's apps are next read). Apps from before stay where they are.
+   */
+  placeAsNew: boolean("place_as_new").default(false),
   createdAt: timestamp("created_at", { mode: "date" }).defaultNow(),
   updatedAt: timestamp("updated_at", { mode: "date" }).defaultNow(),
 });
@@ -164,8 +174,8 @@ export const appServiceCredentials = pgTable("app_service_credentials", {
 // ============================================
 
 /**
- * Per-user app customization — rename, icon, order, visibility.
- * Each user can independently customize their app drawer.
+ * Per-user app customization: name, icon, and the app's place in All apps (its order and folder).
+ * Whether an app is in the person's drawer is the pin list (`user_drawer_pins`), not this row.
  */
 export const userAppConfig = pgTable("user_app_config", {
   id: uuid("id").primaryKey().defaultRandom(),
@@ -178,47 +188,21 @@ export const userAppConfig = pgTable("user_app_config", {
   customName: text("custom_name"),
   /** URL to user-uploaded custom icon */
   customIconUrl: text("custom_icon_url"),
-  /** Whether app is visible in user's drawer */
-  visible: boolean("visible").default(true),
-  /** Whether app is present in the full-screen launcher */
+  /** Kept for API clients that read it; All apps always shows every app */
   launcherVisible: boolean("launcher_visible").default(true),
-  /** User's preferred display order */
+  /** The app's place in All apps (loose, or inside its folder) */
   displayOrder: integer("display_order").default(0),
-  /** Section this app belongs to (references user_drawer_sections) */
-  sectionId: text("section_id"),
-  /** Launcher folder this app belongs to (references user_launcher_folders). */
+  /** All apps folder this app is in (references user_launcher_folders). */
   folderId: text("folder_id"),
+  /** Placed after an install and not opened by this person yet: All apps shows a New dot */
+  isNew: boolean("is_new").default(false),
   /** User's per-app WordArt branding override */
   brandingWordart: jsonb("branding_wordart").$type<Record<string, unknown>>(),
   /** User's per-app header display mode override */
   headerDisplayMode: text("header_display_mode"),
 });
 
-/**
- * User-created app drawer sections/folders.
- * Users can organize apps into custom categories.
- */
-export const userDrawerSections = pgTable("user_drawer_sections", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  userId: uuid("user_id")
-    .notNull()
-    .references(() => users.id, { onDelete: "cascade" }),
-  /** Unique section identifier per user */
-  sectionId: text("section_id").notNull(),
-  /** Display name */
-  name: text("name").notNull(),
-  /** Display order */
-  displayOrder: integer("display_order").default(0),
-  /** Whether section is collapsed in the drawer */
-  collapsed: boolean("collapsed").default(false),
-});
-
-/**
- * User-created launcher folders (iOS-style).
- * Independent of drawer sections: the drawer groups *pinned* apps via
- * `sectionId`; the launcher groups *all* apps via `folderId`. An app's drawer
- * section and its launcher folder are unrelated.
- */
+/** A person's All apps folders. */
 export const userLauncherFolders = pgTable("user_launcher_folders", {
   id: uuid("id").primaryKey().defaultRandom(),
   userId: uuid("user_id")
@@ -228,8 +212,37 @@ export const userLauncherFolders = pgTable("user_launcher_folders", {
   folderId: text("folder_id").notNull(),
   /** Display name */
   name: text("name").notNull(),
-  /** Display order */
+  /** Display order in All apps */
   displayOrder: integer("display_order").default(0),
+  /** The Market bundle this folder was made for (its later apps join it) */
+  bundleId: text("bundle_id"),
+});
+
+/**
+ * The person's app drawer: the apps and All apps folders they pinned, in their order. Nothing else writes a pin:
+ * registering or updating an app never does. Rows go with the person (cascade), the app (unregister) or the folder.
+ */
+export const userDrawerPins = pgTable("user_drawer_pins", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  userId: uuid("user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  /** "app" or "folder" */
+  kind: text("kind").notNull(),
+  /** The app id, or the person's folder id */
+  itemId: text("item_id").notNull(),
+  position: integer("position").notNull().default(0),
+});
+
+/** How often each person opened each app (the empty drawer suggests the household's most opened). */
+export const userAppOpens = pgTable("user_app_opens", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  userId: uuid("user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  appId: text("app_id").notNull(),
+  count: integer("count").notNull().default(0),
+  lastOpenedAt: timestamp("last_opened_at", { mode: "date" }).notNull().defaultNow(),
 });
 
 // ============================================
@@ -255,6 +268,16 @@ export const notifications = pgTable("notifications", {
   appId: text("app_id"),
   /** Optional action (e.g., { type: "navigate", url: "/settings" }) */
   action: jsonb("action").$type<Record<string, unknown>>(),
+  /**
+   * Who sent it: `app` (the app itself) or `youeye` (YouEye's notices, about an app or the box). Null on rows made
+   * before it was recorded: they show as the standard row.
+   */
+  sender: text("sender"),
+  /**
+   * An app's own notification: which of its notification surfaces shows it. Null: its first (default); "": the
+   * standard row (the app sent `surface_id: null`).
+   */
+  surfaceId: text("surface_id"),
   /** Whether user has read it */
   read: boolean("read").default(false),
   createdAt: timestamp("created_at", { mode: "date" }).defaultNow(),

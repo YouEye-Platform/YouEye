@@ -87,34 +87,43 @@ func (p NativeCoreCheckpoint) Quiesce(ctx context.Context, j CoreJournal) (Nativ
 		return NativeCoreCheckpointRecord{}, fmt.Errorf("coordinator checkpoint action is not active")
 	}
 	record, err := p.Read(j)
+	created := false
 	if errors.Is(err, os.ErrNotExist) {
 		inventory, err := p.Inspect(ctx, j)
 		if err != nil {
-			return record, err
+			return record, p.unappliedQuiesce(j, false, err)
 		}
 		record = NativeCoreCheckpointRecord{Schema: "youeye.core-checkpoint.v1", Inventory: inventory, Phase: "prepared"}
 		if err := p.saveRecord(record); err != nil {
 			return record, err
 		}
+		created = true
 	} else if err != nil {
 		return record, err
 	}
 	if record.Phase != "prepared" && record.Phase != "quiescing" && record.Phase != "quiesced" {
 		return record, fmt.Errorf("checkpoint has advanced beyond writer closure")
 	}
+	// Up to the "quiescing" record below, everything only reads: a failure there changed nothing.
+	unapplied := func(err error) error {
+		if record.Phase != "prepared" {
+			return err
+		}
+		return p.unappliedQuiesce(j, created, err)
+	}
 	if err := p.verifyReservation(j); err != nil {
-		return record, err
+		return record, unapplied(err)
 	}
 	machine, err := p.observeMachine()
 	if err != nil || machine != record.Inventory.Machine {
-		return record, fmt.Errorf("native machine changed before writer closure")
+		return record, unapplied(fmt.Errorf("native machine changed before writer closure"))
 	}
 	if err := p.verifyContainerIdentities(ctx, record.Inventory, false); err != nil {
-		return record, err
+		return record, unapplied(err)
 	}
 	_, inventoryDigest, err := p.installedOwners()
 	if err != nil || inventoryDigest != record.Inventory.AppInventorySHA256 {
-		return record, fmt.Errorf("application ownership changed before checkpoint")
+		return record, unapplied(fmt.Errorf("application ownership changed before checkpoint"))
 	}
 	record.Phase = "quiescing"
 	if err := p.saveRecord(record); err != nil {
@@ -129,6 +138,30 @@ func (p NativeCoreCheckpoint) Quiesce(ctx context.Context, j CoreJournal) (Nativ
 	}
 	record.Databases, record.Phase = databases, "quiesced"
 	return record, p.saveRecord(record)
+}
+
+// errCoreCheckpointUnapplied: Quiesce stopped before its first effect, and the record it had written for this
+// request is gone again (or was never written). Nothing was stopped, held or closed.
+var errCoreCheckpointUnapplied = errors.New("the checkpoint stopped before it changed anything")
+
+// unappliedQuiesce answers a Quiesce that failed before its first effect. The record this call wrote ("prepared",
+// an inventory only) is removed with its directory, so that the request carries no checkpoint record and its
+// cancellation can verify that (requireNoCheckpointRecord). A record this call did not write, or a directory that
+// holds anything else, is left: the failure then stays the plain error, and recovery decides as before.
+func (p NativeCoreCheckpoint) unappliedQuiesce(j CoreJournal, created bool, cause error) error {
+	dir := filepath.Dir(p.recordPath(j.RequestID))
+	if created {
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(p.recordPath(j.RequestID)) {
+			return cause
+		}
+		if os.Remove(p.recordPath(j.RequestID)) != nil || os.Remove(dir) != nil || syncDirectory(filepath.Dir(dir)) != nil {
+			return cause
+		}
+	} else if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		return cause
+	}
+	return fmt.Errorf("%w: %w", errCoreCheckpointUnapplied, cause)
 }
 
 // requireNoCheckpointRecord: Quiesce saves the record before its first effect (ingress gate, power holds, stops,
@@ -162,8 +195,15 @@ func (p NativeCoreCheckpoint) containerRunning(ctx context.Context, c CoreCheckp
 		Config map[string]string `json:"config"`
 		Status string            `json:"status"`
 	}
-	if json.Unmarshal(raw, &actual) != nil || corepart.IdentityOf(actual.Config) != c.UUID || (actual.Status != "Running" && actual.Status != "Stopped") {
+	if json.Unmarshal(raw, &actual) != nil || corepart.IdentityOf(actual.Config) != c.UUID {
 		return false, fmt.Errorf("core container identity or state changed")
+	}
+	if actual.Status != "Running" && actual.Status != "Stopped" {
+		if !p.fenceUnapplied || c.Name == "youeye-postgres" || isCorePart(c.Name) {
+			return false, fmt.Errorf("core container identity or state changed")
+		}
+		// An app container an earlier try of this fence left between states (fenceUnapplied): stopped again.
+		return true, nil
 	}
 	return actual.Status == "Running", nil
 }
@@ -237,7 +277,13 @@ func (p NativeCoreCheckpoint) verifyContainerIdentitiesWith(ctx context.Context,
 			continue
 		}
 		if c.Status != "Running" && c.Status != "Stopped" {
-			return fmt.Errorf("native container state is unsettled")
+			// An app container the recovery fence could not stop, of a checkpoint that never activated, may stay in
+			// such a state (Error, Frozen): during the fence it is one more writer to stop (fenceUnapplied), and
+			// after a fence that left it open it stays as it is while the box opens again (coreFenceLeftOpen).
+			if stopped || c.Name == "youeye-postgres" || isCorePart(c.Name) || (!p.fenceUnapplied && !p.fenceLeftOpenFor(inventory.RequestID)) {
+				return fmt.Errorf("native container state is unsettled")
+			}
+			continue
 		}
 		if c.Name == "youeye-postgres" {
 			if c.Status != "Running" && !postgresMayBeStopped {
@@ -302,10 +348,22 @@ func (p NativeCoreCheckpoint) CloseIngress(ctx context.Context, inventory CoreCh
 // coordinator authority, current identities and lifecycle exclusion first.
 // A kept container (see CoreCheckpointContainer.Kept) gets no label, no
 // autostart change, no hold and no stop; the ingress gate covers it as before.
+// coreWriterStopError: fenced containers that are held (labelled, autostart off) but did not stop, even by force.
+// Only the recovery fence's last try returns it (leaveWritersOpen), once every other container is held and stopped:
+// Names lists each that did not stop, in the order tried; the error is the first one's.
+type coreWriterStopError struct {
+	Names []string
+	err   error
+}
+
+func (e *coreWriterStopError) Error() string { return e.err.Error() }
+func (e *coreWriterStopError) Unwrap() error { return e.err }
+
 func (p NativeCoreCheckpoint) closeCheckpointWriters(ctx context.Context, j CoreJournal, inventory CoreCheckpointInventory) error {
 	if err := p.CloseIngress(ctx, inventory); err != nil {
 		return err
 	}
+	var stopErr *coreWriterStopError
 	for _, c := range inventory.Containers {
 		if c.Name == "youeye-postgres" || c.Kept {
 			continue
@@ -326,10 +384,21 @@ func (p NativeCoreCheckpoint) closeCheckpointWriters(ctx context.Context, j Core
 		// Query before each stop: stopped intent is preserved, not implemented by
 		// starting a container just so it can be stopped again.
 		if running {
-			if _, err := p.capture(ctx, "incus", "stop", c.Name, "--timeout=60"); err != nil {
-				return err
+			if err := p.stopWriter(ctx, c.Name); err != nil {
+				if !p.leaveWritersOpen {
+					return err
+				}
+				// The fence's last try (see Fence): the others are still held and stopped, so that only those that
+				// did not stop are left open; the first failure is the answer.
+				if stopErr == nil {
+					stopErr = &coreWriterStopError{err: err}
+				}
+				stopErr.Names = append(stopErr.Names, c.Name)
 			}
 		}
+	}
+	if stopErr != nil {
+		return stopErr
 	}
 	// In a recovery, a PostgreSQL move of this request may have left youeye-postgres stopped (see Fence).
 	if err := p.verifyContainerIdentitiesWith(ctx, inventory, true, p.postgresMoveMayHaveStopped(j)); err != nil {

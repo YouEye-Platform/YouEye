@@ -9,7 +9,8 @@
 
 import { NextResponse } from 'next/server';
 import { listSuggestions, dismissSuggestion, removeSuggestion, suggestionForPair } from '@/lib/bridges/suggestions';
-import { connectApps, loadBridges } from '@/lib/bridges/manager';
+import { loadBridges } from '@/lib/bridges/manager';
+import { approveConnection } from '@/lib/bridges/approve';
 import { requireAdminCsrf, requireAdmin } from '@/lib/auth/rbac';
 import { withUserOperationLockWait } from '@/lib/market/update-admission';
 import { lifecycleBusyResponse } from '@/lib/http/lifecycle-busy';
@@ -77,27 +78,18 @@ export async function POST(request: Request) {
     if (suggestion.type !== 'bridge' || !suggestion.targetAppId) {
       return NextResponse.json({ error: 'Only bridge suggestions can be approved' }, { status: 400 });
     }
-    const targetAppId = suggestion.targetAppId;
+    const approved = suggestion;
 
     try {
       // A user operation: every lifecycle and network lock below waits (up to 30 s) for a busy holder (another
       // app's install, a probe, a backup) instead of failing, and the whole approval runs as one operation.
-      return await withUserOperationLockWait(async () => {
-        // Activation (when the target is installed) also runs the consumer's connect setup file (non-fatal). `state`
-        // says whether it is wired now, or waits for an app to start or the target to be installed, or is
-        // connected but its setup failed (`setup-failed` with `step` and `reason`).
-        const { bridge, waitingFor, setupFailed, restarted } = await connectApps(suggestion.fromAppId, targetAppId, 'settings');
-        if (!connected) await removeSuggestion(suggestion.id);
-        const state = waitingFor ? 'waiting-start' : !bridge.active ? 'waiting-install' : setupFailed ? 'setup-failed' : 'connected';
-        // `restarted`: the apps restarted to finish the connection (an image with no DHCP client takes its connection
-        // NIC at its start); `youeye app connect` and Settings say so.
-        return NextResponse.json({
-          ok: true, bridgeId: bridge.id, state,
-          ...(restarted ? { restarted } : {}),
-          ...(state === 'waiting-start' || state === 'waiting-install' ? { waitingFor: waitingFor ?? targetAppId } : {}),
-          ...(state === 'setup-failed' && setupFailed ? setupFailed : {}),
-        });
-      });
+      // Activation (when the target is installed) also runs the consumer's connect setup file (non-fatal). `state`
+      // says whether it is wired now, or waits for an app to start or the target to be installed, or is connected but
+      // its setup failed (`setup-failed` with `step` and `reason`); `restarted`: the apps restarted to finish the
+      // connection (`youeye app connect` and Settings say so). The same approval runs for the connections ticked in
+      // the install dialog (lib/bridges/approve.ts).
+      return await withUserOperationLockWait(async () =>
+        NextResponse.json({ ok: true, ...await approveConnection(approved, !!connected) }));
     } catch (err) {
       logOperationFailure(`Approving connection ${suggestion.fromAppId} → ${suggestion.targetAppId}`, err);
       return lifecycleBusyResponse(err)

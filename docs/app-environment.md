@@ -48,6 +48,7 @@ The validator refuses an unknown name, and a name the file cannot get (for examp
 | `${gpu.vendor}` | the GPU the app uses now: `amd`, `intel`, or `none` (the box has none, or the app's switch is off); from YouEye 0.6.22 | `gpu:` set; `setup/gpu.yaml` only |
 | `${gpu.render}` | the GPU's render node in the container, always `/dev/dri/renderD128` (whatever its name on the host) | `gpu:` set; `setup/gpu.yaml` only |
 | `${gpu.on}` | `true` while the app uses the GPU, else `false` | `gpu:` set; `setup/gpu.yaml` only |
+| `${access.youeye_sign_in}` | `true` while the app signs in with YouEye only (its own login off; the switch "Sign in with YouEye"), else `false`; from YouEye 0.9.0. `env:`, `command:` and `files[].template` only, and a manifest with `gate_bypass:` must use it ([app-manifest.md](app-manifest.md)) | `gate_bypass:` set; manifest only |
 | `${youeye.gateway_url}` | the UI gateway, `http://<gateway>:3001/api/apps/v1` (native apps) | always |
 | `${youeye.app_token}` | the app's gateway token | manifest only |
 
@@ -95,7 +96,8 @@ to the system services: `:3001` the UI, `:3002` YouEye ID, `:3003` Pointer infer
   `db_password` secret in both cases.
 - `${sso.*}`: while YouEye ID sign-in is off for the app, the client values (`client_id`, `client_secret`,
   `issuer`, `discovery_url`, `authorize_url`, `logout_url`) are empty strings.
-- `${ai.*}`: every value is empty while AI Settings are off for the app.
+- `${ai.*}`: every value is empty while AI Settings are off for the app, also in an update whose new version adds
+  a variable from them.
 - `${secret.<name>}`: every name used anywhere in the manifest or its setup files is generated once and kept
   across updates and reinstalls (a 32-character password unless `secrets:` says otherwise; for `key` and `hex`
   secrets `length` counts random bytes, see [app-manifest.md](app-manifest.md)).

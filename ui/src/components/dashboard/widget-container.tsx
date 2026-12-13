@@ -1,9 +1,11 @@
 /**
  * Widget Container — shadcn/ui styled
  *
- * Wraps widgets with optional glass-morphism card styling,
- * drag handle, resize handles (edges + corners), and edit-mode controls.
- * Supports per-widget background styles: transparent (default), glass, custom.
+ * Wraps widgets with optional glass-morphism card styling, and in edit mode a
+ * drag surface, resize handles (edges + corners) and the widget's controls.
+ * Moving and resizing are the desktop home's (desktop-home.tsx): a press on the
+ * surface or a handle goes to `onEditPointerDown`, which snaps the widget with
+ * smart guides. Supports per-widget background styles: transparent (default), glass, custom.
  *
  * Auto-fit widgets (autoFit: true in WidgetMeta) have height managed by the
  * widget component itself — only width resize handles are shown in edit mode,
@@ -12,20 +14,27 @@
  */
 "use client";
 
-import { useRef, useCallback, useState } from "react";
+import { useRef, useCallback } from "react";
 import { X, Settings2 } from "lucide-react";
 import { WidgetCard } from "./widget-card";
 import { getWidgetMeta } from "@/components/widgets";
 import { cn } from "@/lib/utils";
 import { useTranslations } from "next-intl";
+import type { ResizeSide } from "@/lib/hooks/widget-guides.mjs";
 
-const SNAP = 20;
-const MIN_W = 60;
-const MIN_H = 30;
-
-function snapTo(value: number): number {
-  return Math.round(value / SNAP) * SNAP;
-}
+/** The handles of a widget whose height is its own (autoFit): only across, from its four corners. */
+const ACROSS_HANDLES: Array<{ side: ResizeSide; className: string }> = [
+  { side: "e", className: "-top-2 -right-2 cursor-e-resize" },
+  { side: "e", className: "-bottom-2 -right-2 cursor-e-resize" },
+  { side: "w", className: "-top-2 -left-2 cursor-w-resize" },
+  { side: "w", className: "-bottom-2 -left-2 cursor-w-resize" },
+];
+const CORNER_HANDLES: Array<{ side: ResizeSide; className: string }> = [
+  { side: "se", className: "-bottom-2 -right-2 cursor-se-resize" },
+  { side: "sw", className: "-bottom-2 -left-2 cursor-sw-resize" },
+  { side: "ne", className: "-top-2 -right-2 cursor-ne-resize" },
+  { side: "nw", className: "-top-2 -left-2 cursor-nw-resize" },
+];
 
 export interface WidgetPosition {
   id: string;
@@ -46,6 +55,16 @@ interface WidgetContainerProps {
   onSizeChange: (id: string, w: number, h: number) => void;
   onRemove: (id: string) => void;
   onSettingsOpen?: (id: string) => void;
+  /** Desktop edit mode: a press on the widget (side null: to move it) or on one of its sides or corners. */
+  onEditPointerDown?: (e: React.PointerEvent<HTMLElement>, id: string, side: ResizeSide | null) => void;
+  /** Picked up (being moved or resized): drawn above the others. */
+  active?: boolean;
+  /** While resizing: its size, shown under it (W × H). */
+  sizeTag?: string | null;
+  /** Where its page starts in the pages' track (px), added to its own place. */
+  offset?: { x: number; y: number };
+  /** On a page out of view: not focusable and not reacting. */
+  inert?: boolean;
   /**
    * Phone layout: the widget sits in a one-column flow at this height (px)
    * instead of its saved percentage box. Nothing is dragged, resized or saved
@@ -62,12 +81,15 @@ export function WidgetContainer({
   onSizeChange,
   onRemove,
   onSettingsOpen,
+  onEditPointerDown,
+  active = false,
+  sizeTag = null,
+  offset,
+  inert = false,
   flowHeight,
 }: WidgetContainerProps) {
   const flow = flowHeight !== undefined;
   const containerRef = useRef<HTMLDivElement>(null);
-  const [isDragging, setIsDragging] = useState(false);
-  const [isResizing, setIsResizing] = useState(false);
   const t = useTranslations('widgetGrid');
 
   const meta = getWidgetMeta(widget.widgetType);
@@ -113,94 +135,6 @@ export function WidgetContainer({
     [isAutoFit, isFixedSize, containerSize.height, containerSize.width, widget.id, widget.width, widget.height, widget.positionX, widget.positionY, toPercent, onSizeChange, onPositionChange]
   );
 
-  const handleDragStart = useCallback(
-    (e: React.MouseEvent) => {
-      if (!isEditMode) return;
-      e.preventDefault();
-      e.stopPropagation();
-      setIsDragging(true);
-
-      const startMX = e.clientX;
-      const startMY = e.clientY;
-      const startX = pxX;
-      const startY = pxY;
-
-      const onMove = (ev: MouseEvent) => {
-        const dx = ev.clientX - startMX;
-        const dy = ev.clientY - startMY;
-        const newX = snapTo(startX + dx);
-        const newY = snapTo(startY + dy);
-        onPositionChange(widget.id, toPercent(newX, "x"), toPercent(newY, "y"));
-      };
-
-      const onUp = () => {
-        setIsDragging(false);
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
-      };
-
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp);
-    },
-    [isEditMode, pxX, pxY, widget.id, onPositionChange, toPercent]
-  );
-
-  const handleResizeStart = useCallback(
-    (e: React.MouseEvent, edges: { right?: boolean; bottom?: boolean; left?: boolean; top?: boolean }) => {
-      if (!isEditMode) return;
-      e.preventDefault();
-      e.stopPropagation();
-      setIsResizing(true);
-
-      const startMX = e.clientX;
-      const startMY = e.clientY;
-      const startW = pxW;
-      const startH = pxH;
-      const startX = pxX;
-      const startY = pxY;
-
-      const onMove = (ev: MouseEvent) => {
-        const dx = ev.clientX - startMX;
-        const dy = ev.clientY - startMY;
-
-        let newW = startW;
-        let newH = startH;
-        let newX = startX;
-        let newY = startY;
-
-        if (edges.right) newW = Math.max(MIN_W, startW + dx);
-        // For autoFit widgets, ignore vertical resize — height is auto-managed
-        if (!isAutoFit && edges.bottom) newH = Math.max(MIN_H, startH + dy);
-        if (edges.left) {
-          newW = Math.max(MIN_W, startW - dx);
-          newX = startX + (startW - newW);
-        }
-        if (!isAutoFit && edges.top) {
-          newH = Math.max(MIN_H, startH - dy);
-          newY = startY + (startH - newH);
-        }
-
-        newW = snapTo(newW);
-        newH = snapTo(newH);
-        newX = snapTo(newX);
-        newY = snapTo(newY);
-
-        onSizeChange(widget.id, toPercent(newW, "x"), toPercent(newH, "y"));
-        onPositionChange(widget.id, toPercent(newX, "x"), toPercent(newY, "y"));
-      };
-
-      const onUp = () => {
-        setIsResizing(false);
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
-      };
-
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp);
-    },
-    [isEditMode, isAutoFit, pxW, pxH, pxX, pxY, widget.id, onSizeChange, onPositionChange, toPercent]
-  );
-
   const bgStyle = (widget.settings?.backgroundStyle as string) ?? "transparent";
   const customBgColor = (widget.settings?.customBackgroundColor as string) ?? undefined;
 
@@ -227,22 +161,30 @@ export function WidgetContainer({
     height: `${flowHeight}px`,
     ...(bgStyle === "custom" && customBgColor ? { backgroundColor: customBgColor } : {}),
   } : {
-    left: `${pxX}px`,
-    top: `${pxY}px`,
+    left: `${pxX + (offset?.x ?? 0)}px`,
+    top: `${pxY + (offset?.y ?? 0)}px`,
     width: `${pxW}px`,
     height: `${pxH}px`,
-    transition: isDragging || isResizing ? "none" : "box-shadow 0.2s, transform 0.15s",
+    transition: active ? "none" : "box-shadow 0.2s",
     ...(bgStyle === "custom" && customBgColor ? { backgroundColor: customBgColor } : {}),
   };
+  const editable = isEditMode && !flow;
+  const name = meta?.name ?? widget.widgetType;
+  const press = (side: ResizeSide | null) => (e: React.PointerEvent<HTMLElement>) => onEditPointerDown?.(e, widget.id, side);
 
   return (
     <div
       ref={containerRef}
+      data-widget-id={flow ? undefined : widget.id}
+      tabIndex={editable && !inert ? 0 : undefined}
+      aria-label={editable ? t("widgetKeys", { name }) : undefined}
+      inert={inert || undefined}
       className={cn(
         flow ? "relative group shrink-0" : "absolute group",
         !isTransparent && "rounded-xl border shadow-lg",
         bgClasses,
-        isDragging || isResizing ? "z-50 shadow-xl scale-[1.01]" : "z-10",
+        editable && "outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+        active ? "z-50 shadow-xl" : "z-10",
       )}
       style={inlineStyle}
     >
@@ -251,7 +193,7 @@ export function WidgetContainer({
         <div
           className={cn(
             "absolute -inset-px rounded-xl border-2 border-dashed pointer-events-none z-20 transition-colors",
-            isDragging || isResizing
+            active
               ? "border-primary"
               : "border-muted-foreground/30 group-hover:border-primary/60",
           )}
@@ -266,7 +208,7 @@ export function WidgetContainer({
             ? "absolute -top-3 right-2 z-50 size-11 rounded-full grid place-items-center"
             : "absolute -top-2 right-2 z-50 w-6 h-6 rounded-full bg-destructive text-white flex items-center justify-center shadow-md opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"}
           onClick={() => onRemove(widget.id)}
-          onMouseDown={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
           title={t('removeWidget')}
         >
           {flow
@@ -283,7 +225,7 @@ export function WidgetContainer({
             ? "absolute -top-3 left-2 z-50 size-11 rounded-full grid place-items-center"
             : "absolute -top-2 left-2 z-50 w-6 h-6 rounded-full bg-primary text-primary-foreground flex items-center justify-center shadow-md opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"}
           onClick={() => onSettingsOpen(widget.id)}
-          onMouseDown={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
           title={t('widgetSettings')}
         >
           {flow
@@ -294,6 +236,7 @@ export function WidgetContainer({
 
       {/* Widget content — container-type: size enables cqw/cqh units inside widgets */}
       <div
+        data-widget-body
         className={cn("w-full h-full", allowOverflow ? "overflow-visible" : "overflow-hidden", !isTransparent && `rounded-xl ${paddingClass}`)}
         style={{ containerType: "size" }}
       >
@@ -310,124 +253,63 @@ export function WidgetContainer({
           Also acts as the drag surface so the entire widget body is draggable. */}
       {isEditMode && flow && <div className="absolute inset-0 z-[25]" aria-hidden="true" />}
 
-      {isEditMode && !flow && (
+      {editable && (
         <div
-          className="absolute inset-0 z-[25] cursor-grab active:cursor-grabbing"
-          onMouseDown={handleDragStart}
+          className="absolute inset-0 z-[25] cursor-grab touch-none active:cursor-grabbing"
+          onPointerDown={press(null)}
         />
       )}
 
-      {/* Resize handles — visible in edit mode with corner dots (none for widgets that size themselves) */}
-      {isEditMode && !flow && !isFixedSize && (
+      {/* Resize handles: the sides and corners (none for widgets that size themselves; only across for those
+          whose height is their own). Bigger on touch screens. */}
+      {editable && !isFixedSize && (
         <>
-          {/* Edge handles — invisible hit areas along each edge */}
-          {/* Right edge */}
           <div
-            className="absolute top-2 -right-1.5 w-4 bottom-2 cursor-e-resize z-30"
-            onMouseDown={(e) => handleResizeStart(e, { right: true })}
+            className="absolute top-2 bottom-2 -right-1.5 z-30 w-4 cursor-e-resize touch-none pointer-coarse:-right-3 pointer-coarse:w-6"
+            onPointerDown={press("e")}
           />
-          {/* Left edge */}
           <div
-            className="absolute top-2 -left-1.5 w-4 bottom-2 cursor-w-resize z-30"
-            onMouseDown={(e) => handleResizeStart(e, { left: true })}
+            className="absolute top-2 bottom-2 -left-1.5 z-30 w-4 cursor-w-resize touch-none pointer-coarse:-left-3 pointer-coarse:w-6"
+            onPointerDown={press("w")}
           />
+          <div className="pointer-events-none absolute top-1/2 -right-1 z-30 size-2 -translate-y-1/2 rounded-full bg-primary/50 transition-colors group-hover:bg-primary" />
+          <div className="pointer-events-none absolute top-1/2 -left-1 z-30 size-2 -translate-y-1/2 rounded-full bg-primary/50 transition-colors group-hover:bg-primary" />
 
-          {/* Right edge midpoint dot */}
-          <div
-            className="absolute top-1/2 -right-1 -translate-y-1/2 w-2 h-2 rounded-full bg-primary/50 group-hover:bg-primary transition-colors pointer-events-none z-30"
-          />
-          {/* Left edge midpoint dot */}
-          <div
-            className="absolute top-1/2 -left-1 -translate-y-1/2 w-2 h-2 rounded-full bg-primary/50 group-hover:bg-primary transition-colors pointer-events-none z-30"
-          />
-
-          {/* Bottom, top edges + corners — only for non-autoFit widgets */}
           {!isAutoFit && (
             <>
-              {/* Bottom edge */}
               <div
-                className="absolute -bottom-1.5 left-2 right-2 h-4 cursor-s-resize z-30"
-                onMouseDown={(e) => handleResizeStart(e, { bottom: true })}
+                className="absolute -bottom-1.5 left-2 right-2 z-30 h-4 cursor-s-resize touch-none pointer-coarse:-bottom-3 pointer-coarse:h-6"
+                onPointerDown={press("s")}
               />
-              {/* Top edge */}
               <div
-                className="absolute -top-1.5 left-2 right-2 h-4 cursor-n-resize z-30"
-                onMouseDown={(e) => handleResizeStart(e, { top: true })}
+                className="absolute -top-1.5 left-2 right-2 z-30 h-4 cursor-n-resize touch-none pointer-coarse:-top-3 pointer-coarse:h-6"
+                onPointerDown={press("n")}
               />
-
-              {/* Bottom edge midpoint dot */}
-              <div
-                className="absolute -bottom-1 left-1/2 -translate-x-1/2 w-2 h-2 rounded-full bg-primary/50 group-hover:bg-primary transition-colors pointer-events-none z-30"
-              />
-              {/* Top edge midpoint dot */}
-              <div
-                className="absolute -top-1 left-1/2 -translate-x-1/2 w-2 h-2 rounded-full bg-primary/50 group-hover:bg-primary transition-colors pointer-events-none z-30"
-              />
-
-              {/* Corner handles — visible dots with larger hit areas */}
-              {/* SE corner */}
-              <div
-                className="absolute -bottom-2 -right-2 w-5 h-5 cursor-se-resize z-40 flex items-center justify-center"
-                onMouseDown={(e) => handleResizeStart(e, { right: true, bottom: true })}
-              >
-                <div className="w-2.5 h-2.5 rounded-full bg-primary/50 group-hover:bg-primary transition-colors" />
-              </div>
-              {/* SW corner */}
-              <div
-                className="absolute -bottom-2 -left-2 w-5 h-5 cursor-sw-resize z-40 flex items-center justify-center"
-                onMouseDown={(e) => handleResizeStart(e, { left: true, bottom: true })}
-              >
-                <div className="w-2.5 h-2.5 rounded-full bg-primary/50 group-hover:bg-primary transition-colors" />
-              </div>
-              {/* NE corner */}
-              <div
-                className="absolute -top-2 -right-2 w-5 h-5 cursor-ne-resize z-40 flex items-center justify-center"
-                onMouseDown={(e) => handleResizeStart(e, { right: true, top: true })}
-              >
-                <div className="w-2.5 h-2.5 rounded-full bg-primary/50 group-hover:bg-primary transition-colors" />
-              </div>
-              {/* NW corner */}
-              <div
-                className="absolute -top-2 -left-2 w-5 h-5 cursor-nw-resize z-40 flex items-center justify-center"
-                onMouseDown={(e) => handleResizeStart(e, { left: true, top: true })}
-              >
-                <div className="w-2.5 h-2.5 rounded-full bg-primary/50 group-hover:bg-primary transition-colors" />
-              </div>
+              <div className="pointer-events-none absolute -bottom-1 left-1/2 z-30 size-2 -translate-x-1/2 rounded-full bg-primary/50 transition-colors group-hover:bg-primary" />
+              <div className="pointer-events-none absolute -top-1 left-1/2 z-30 size-2 -translate-x-1/2 rounded-full bg-primary/50 transition-colors group-hover:bg-primary" />
             </>
           )}
 
-          {/* AutoFit widgets still get left/right corner handles for horizontal resize */}
-          {isAutoFit && (
-            <>
-              {/* Right-side corners — horizontal resize only */}
-              <div
-                className="absolute -top-2 -right-2 w-5 h-5 cursor-e-resize z-40 flex items-center justify-center"
-                onMouseDown={(e) => handleResizeStart(e, { right: true })}
-              >
-                <div className="w-2.5 h-2.5 rounded-full bg-primary/50 group-hover:bg-primary transition-colors" />
-              </div>
-              <div
-                className="absolute -bottom-2 -right-2 w-5 h-5 cursor-e-resize z-40 flex items-center justify-center"
-                onMouseDown={(e) => handleResizeStart(e, { right: true })}
-              >
-                <div className="w-2.5 h-2.5 rounded-full bg-primary/50 group-hover:bg-primary transition-colors" />
-              </div>
-              {/* Left-side corners — horizontal resize only */}
-              <div
-                className="absolute -top-2 -left-2 w-5 h-5 cursor-w-resize z-40 flex items-center justify-center"
-                onMouseDown={(e) => handleResizeStart(e, { left: true })}
-              >
-                <div className="w-2.5 h-2.5 rounded-full bg-primary/50 group-hover:bg-primary transition-colors" />
-              </div>
-              <div
-                className="absolute -bottom-2 -left-2 w-5 h-5 cursor-w-resize z-40 flex items-center justify-center"
-                onMouseDown={(e) => handleResizeStart(e, { left: true })}
-              >
-                <div className="w-2.5 h-2.5 rounded-full bg-primary/50 group-hover:bg-primary transition-colors" />
-              </div>
-            </>
-          )}
+          {(isAutoFit ? ACROSS_HANDLES : CORNER_HANDLES).map((handle, i) => (
+            <div
+              key={i}
+              className={cn("absolute z-40 flex size-5 touch-none items-center justify-center pointer-coarse:size-7", handle.className)}
+              onPointerDown={press(handle.side)}
+            >
+              <div className="size-2.5 rounded-full bg-primary/50 transition-colors group-hover:bg-primary" />
+            </div>
+          ))}
         </>
+      )}
+
+      {/* While resizing: the size it has (px). */}
+      {editable && sizeTag && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute -bottom-8 left-1/2 z-50 -translate-x-1/2 whitespace-nowrap rounded-md bg-[#ec4899] px-2 py-0.5 font-mono text-[11px] font-semibold text-white"
+        >
+          {sizeTag}
+        </span>
       )}
     </div>
   );

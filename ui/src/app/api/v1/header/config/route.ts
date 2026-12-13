@@ -88,12 +88,6 @@ export async function GET(request: NextRequest) {
       getDrawerPrefs(userId),
     ]);
 
-  const sections = appsData.sections.map((s) => ({
-    id: s.sectionId,
-    name: s.name,
-    order: s.displayOrder,
-  }));
-
   // Derive base domain for subdomain app URLs.
   // Service-to-service calls arrive on the internal Incus hostname (e.g. youeye-ui.youeye:3000),
   // so use the configured external URL instead when the request comes from a native app.
@@ -159,10 +153,10 @@ export async function GET(request: NextRequest) {
       icon: a.icon,
       custom_icon_url: a.customIconUrl,
       url,
-      order: a.displayOrder,
-      section: a.sectionId,
+      // In the person's drawer, and its place there (else its place in All apps)
+      order: a.pinned && a.pinPosition !== null ? a.pinPosition : a.displayOrder,
       status: a.status,
-      visible: a.visible,
+      visible: a.pinned,
       branding_wordart: bw,
       header_display_mode: a.headerDisplayMode,
       branding_css: brandingCss,
@@ -240,7 +234,7 @@ export async function GET(request: NextRequest) {
       // (non-service) header receives the list; native apps get the launcher as a
       // UI-served /embed/launcher iframe instead (Canvas's AppHeader degrades to an
       // empty drawer via `navigation?.apps ?? []` until apps adopt the iframe).
-      ...(isServiceCall ? {} : { apps, sections }),
+      ...(isServiceCall ? {} : { apps, pins: appsData.pins }),
       // Per-app self branding: always included for the
       // requesting native app so a shared header renders its own logo/wordart,
       // WITHOUT exposing the installed-app list. Null for the UI's own header

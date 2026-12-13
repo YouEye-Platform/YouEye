@@ -1,13 +1,20 @@
 /**
  * Shared folders (admins and the CLI only).
  *
- * GET  /api/shared-folders: each shared folder with its size, the installed apps that mount it and the removed apps
- *      whose kept data still counts it.
+ * GET  /api/shared-folders: each shared folder with its size, the installed apps that mount it, the removed apps
+ *      whose kept data still counts it and its household access (`householdAccess`: ready, running with the files
+ *      looked at so far, pending (no pass asked for yet), waiting for an app to run, failed with why, removing,
+ *      remove-pending, off, unavailable).
  * POST /api/shared-folders  { action: 'delete', name, confirm: true }: deletes a folder nothing uses, with its files.
+ * POST /api/shared-folders  { action: 'access', name, remove?: boolean }: gives the household group access to every
+ *      file in the folder again now (each folder gets it once on its own; this is for files an app set its own
+ *      permissions on since), or with remove takes it off and keeps it off.
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin, requireAdminCsrf } from '@/lib/auth/rbac';
 import { deleteUnusedSharedFolder, isSharedFolderRefused, listSharedFolders } from '@/lib/market/shared-folders';
+import { householdAccessStatus, setSharedFolderHouseholdAccess } from '@/lib/market/shared-folder-access';
+import { listSharedFolderVolumes } from '@/lib/market/storage';
 import { AppLifecycleBusyError, withUserOperationLockWait } from '@/lib/market/update-admission';
 import { isAppUpdateExecutorLockBusy } from '@/lib/market/update-executor-lock';
 
@@ -17,7 +24,9 @@ export async function GET() {
   const auth = await requireAdmin();
   if (auth.error) return auth.error;
   try {
-    return NextResponse.json({ folders: await listSharedFolders() });
+    const folders = await listSharedFolders();
+    return NextResponse.json({ folders: await Promise.all(folders.map(async folder => ({
+      ...folder, householdAccess: await householdAccessStatus(folder.pool, folder.volume) }))) });
   } catch (error) {
     return NextResponse.json({ error: `Shared folders are unavailable: ${error instanceof Error ? error.message : error}` }, { status: 500 });
   }
@@ -26,7 +35,8 @@ export async function GET() {
 export async function POST(request: NextRequest) {
   const auth = await requireAdminCsrf(request);
   if (auth.error) return auth.error;
-  const body = await request.json().catch(() => null) as { action?: unknown; name?: unknown; confirm?: unknown } | null;
+  const body = await request.json().catch(() => null) as { action?: unknown; name?: unknown; confirm?: unknown; remove?: unknown } | null;
+  if (body?.action === 'access') return householdAccess(body.name, body.remove);
   if (!body || body.action !== 'delete' || typeof body.name !== 'string') {
     return NextResponse.json({ error: 'Expected { action: "delete", name, confirm: true }' }, { status: 400 });
   }
@@ -42,5 +52,22 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Apps are being installed, removed or restored; try again when that finishes' }, { status: 409 });
     }
     return NextResponse.json({ error: `Could not delete ${name}: ${error instanceof Error ? error.message : error}` }, { status: 500 });
+  }
+}
+
+async function householdAccess(name: unknown, remove: unknown): Promise<NextResponse> {
+  if (typeof name !== 'string' || (remove !== undefined && typeof remove !== 'boolean')) {
+    return NextResponse.json({ error: 'Expected { action: "access", name, remove?: boolean }' }, { status: 400 });
+  }
+  try {
+    const volumes = (await listSharedFolderVolumes()).filter(volume => volume.group === name);
+    if (!volumes.length) return NextResponse.json({ error: `There is no shared folder ${name}` }, { status: 404 });
+    const access = [];
+    for (const volume of volumes) {
+      access.push({ name, pool: volume.pool, householdAccess: await setSharedFolderHouseholdAccess(volume.pool, volume.name, remove === true) });
+    }
+    return NextResponse.json({ access });
+  } catch (error) {
+    return NextResponse.json({ error: `Household access of ${name} could not be changed: ${error instanceof Error ? error.message : error}` }, { status: 500 });
   }
 }

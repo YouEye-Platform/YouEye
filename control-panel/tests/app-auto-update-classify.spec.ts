@@ -11,12 +11,19 @@ const operation = (overrides: Record<string, unknown> = {}) => ({ committed: fal
 test('a busy app or update queue is busy, not a failure', () => {
   assert.deepEqual(classifyAutomaticUpdate({ thrown: true, busy: true }), { kind: 'busy' });
   assert.deepEqual(classifyAutomaticUpdate({ result: { success: false, errorCode: 'operation_in_progress' } }), { kind: 'busy' });
+  // The app queue stopped (the Control Panel's start gave up): nothing tried, no skipped night counted against the app.
+  assert.deepEqual(classifyAutomaticUpdate({ thrown: true, thrownCode: 'queue_stopped' }), { kind: 'busy' });
 });
 
 test('a committed operation or a successful result is installed; no change is unchanged', () => {
   assert.deepEqual(classifyAutomaticUpdate({ result: { success: true, previousVersion: '1', newVersion: '2' }, operation: operation({ committed: true }) }),
     { kind: 'installed', from: '1', to: '2' });
   assert.deepEqual(classifyAutomaticUpdate({ result: { success: true, unchanged: true } }), { kind: 'unchanged' });
+  // The shared folders the app started using go with it (into the history entry).
+  assert.deepEqual(classifyAutomaticUpdate({ result: { success: true, previousVersion: '1', newVersion: '2', addedSharedFolders: ['media'] },
+    operation: operation({ committed: true }) }), { kind: 'installed', from: '1', to: '2', addedSharedFolders: ['media'] });
+  assert.deepEqual(classifyAutomaticUpdate({ result: { success: true, previousVersion: '1', newVersion: '2', addedSharedFolders: [] } }),
+    { kind: 'installed', from: '1', to: '2' });
 });
 
 test('an update that needs the owner is held', () => {

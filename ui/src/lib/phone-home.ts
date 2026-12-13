@@ -11,6 +11,8 @@
  * Everything here is plain data in, plain data out, so the rules can be tested on their own.
  */
 
+import { markerOffset } from "@youeye/motion";
+
 export const PHONE_COLS = 4;
 /** 1×1 is an app. Widgets come small (2×2), medium (4×2) and large (4×4), and a few, like the
  *  greeting, also as a strip (4×1). */
@@ -46,19 +48,58 @@ export const spanOf = (size: PhoneTileSize): Span => {
   return { w, h };
 };
 
+/** The sizes a widget may take on the phone (small 2×2, medium 4×2, large 4×4; a strip 4×1 for the
+ *  ones that read as a line); the first is where it starts. */
+export function phoneWidgetSizes(type: string): PhoneTileSize[] {
+  switch (type) {
+    case "server-name": return ["4x1"];
+    case "greeting": return ["4x1", "4x2"];
+    case "clock": return ["2x2", "4x1", "4x2"];
+    case "bookmarks": return ["4x2", "4x4", "2x2"];
+    default: return ["4x2", "2x2", "4x4"];
+  }
+}
+
 /** Of the sizes a tile may take (that fit `rows`, when given), the one nearest `w`×`h` cells; the
- *  earlier one on a tie. */
-export function nearestSize(allowed: PhoneTileSize[], w: number, h: number, rows = Infinity): PhoneTileSize {
+ *  earlier one on a tie. `weight` says how much each direction counts (a side drag counts its own
+ *  direction more). */
+export function nearestSize(allowed: PhoneTileSize[], w: number, h: number, rows = Infinity, weight: Span = { w: 1, h: 1 }): PhoneTileSize {
   const fitting = allowed.filter((s) => spanOf(s).h <= rows);
   const pool = fitting.length ? fitting : allowed;
   let best = pool[0];
   let bestDistance = Infinity;
   for (const size of pool) {
     const s = spanOf(size);
-    const distance = (s.w - w) ** 2 + (s.h - h) ** 2;
+    const distance = weight.w * (s.w - w) ** 2 + weight.h * (s.h - h) ** 2;
     if (distance < bestDistance) { best = size; bestDistance = distance; }
   }
   return best;
+}
+
+/** Where a widget is being resized from: one of its sides, or its corner (both directions). */
+export type PhoneResizeSide = "left" | "right" | "bottom" | "corner";
+
+/** A dragged side's own direction counts this many times the other one. */
+export const SIDE_WEIGHT = 4;
+
+/**
+ * The size a widget takes while one of its sides (or its corner) is dragged: the finger's travel in
+ * cells (`cellW`, `cellH`: a cell and its gap, in pixels) added to the size it started at, snapped to
+ * the nearest size it comes in that fits `rows`. The left side grows as the finger goes left; a side
+ * counts its own direction `SIDE_WEIGHT` times, so a bottom drag on a 2×2 reaches 4×4 once nearly that
+ * tall.
+ */
+export function sizeFromTravel(
+  { allowed, from, side, dx, dy, cellW, cellH, rows = Infinity }:
+  { allowed: PhoneTileSize[]; from: PhoneTileSize; side: PhoneResizeSide; dx: number; dy: number; cellW: number; cellH: number; rows?: number },
+): PhoneTileSize {
+  const start = spanOf(from);
+  const across = side === "left" ? -dx : side === "bottom" ? 0 : dx;
+  const down = side === "left" || side === "right" ? 0 : dy;
+  const w = start.w + across / Math.max(1, cellW);
+  const h = start.h + down / Math.max(1, cellH);
+  const weight = side === "corner" ? { w: 1, h: 1 } : side === "bottom" ? { w: 1, h: SIDE_WEIGHT } : { w: SIDE_WEIGHT, h: 1 };
+  return nearestSize(allowed, w, h, rows, weight);
 }
 
 const KEY = /^[aw]:[A-Za-z0-9_.:-]{1,120}$/;
@@ -238,12 +279,14 @@ export function removeTile(pages: PhoneHomePages, key: string): PhoneHomePages {
 }
 
 /** A tile at another size where it is; tiles in its new way make room as with a move. `span` must
- *  already give the new size. */
-export function resizeTile(pages: PhoneHomePages, key: string, span: SpanOf, rows: number): PhoneHomePages {
+ *  already give the new size. Resized by its left side (`keepRight`: the size it had), it keeps its
+ *  right edge where it was, as far as the grid allows. */
+export function resizeTile(pages: PhoneHomePages, key: string, span: SpanOf, rows: number, keepRight?: Span): PhoneHomePages {
   const page = pages.findIndex((p) => p.some((s) => s.key === key));
   if (page < 0) return pages;
   const at = pages[page].find((s) => s.key === key)!;
-  return moveTile(pages, key, { page, row: at.row, col: at.col }, span, rows);
+  const col = keepRight && at.col >= 0 ? at.col + keepRight.w - span(key).w : at.col;
+  return moveTile(pages, key, { page, row: at.row, col }, span, rows);
 }
 
 /**
@@ -289,6 +332,85 @@ export async function loadHomeApps<T>(get: () => Promise<Response>): Promise<T[]
   } catch {
     return null;
   }
+}
+
+// ── Swiping between pages ──────────────────────────────────────────────────────────────────────────
+// The pages follow the finger themselves (pointer events), so a swipe never depends on the browser's own
+// sideways pan of the pages, which a phone's browser may keep for itself.
+
+/** A finger that moves further than this is swiping (or scrolling), not holding or tapping. */
+export const SWIPE_SLOP = 8;
+/** Let go past this part of the page's width, the swipe goes on to the next page. */
+export const SWIPE_DISTANCE = 1 / 3;
+/** A flick at least this fast (px/ms) goes to the next page however short it was. */
+export const SWIPE_FLICK = 0.3;
+/** Past the first or last page the pages follow the finger only this much (and at most a fifth of the
+ *  width), so the end is felt. */
+export const SWIPE_RESISTANCE = 0.3;
+
+/** Whether a finger that has moved this far from where it went down is swiping the pages: past the
+ *  slop, and more sideways than up or down. Null while it has not moved enough to tell. */
+export function swipeStarts(dx: number, dy: number): boolean | null {
+  if (Math.hypot(dx, dy) <= SWIPE_SLOP) return null;
+  return Math.abs(dx) > Math.abs(dy);
+}
+
+/** Where the pages stand while a finger swipes them: `from` is where they stood (scroll position) when
+ *  it went down, `dx` how far it has moved since (negative: towards the next page). `left` is the scroll
+ *  position, `overscroll` how far past the first (positive) or last (negative) page they are pulled. */
+export function swipePosition(from: number, dx: number, width: number, pages: number): { left: number; overscroll: number } {
+  const max = Math.max(0, pages - 1) * width;
+  const wanted = from - dx;
+  const left = Math.min(max, Math.max(0, wanted));
+  const past = left - wanted; // positive past the first page, negative past the last
+  const overscroll = Math.sign(past) * Math.min(Math.abs(past) * SWIPE_RESISTANCE, width / 5);
+  return { left, overscroll };
+}
+
+/** The page a swipe lands on when the finger lets go: the next page one way or the other past a third
+ *  of the width or on a flick (`velocity` in px/ms, the finger's, negative towards the next page), else
+ *  back where it started. `dx` is how far the pages are from the page they started on (negative: towards
+ *  the next), `travel` how far the finger itself went (they differ when it went down mid-glide); a flick
+ *  against the finger's own travel goes back. Never past the first or last page. */
+export function pageAfterSwipe(start: number, dx: number, velocity: number, width: number, pages: number, travel = dx): number {
+  const last = Math.max(0, pages - 1);
+  let step = 0;
+  if (Math.abs(velocity) >= SWIPE_FLICK) {
+    step = velocity < 0 ? 1 : -1;
+    // Swiped one way, then flicked back: it stays.
+    if (Math.abs(travel) > SWIPE_SLOP && step !== (travel < 0 ? 1 : -1)) step = 0;
+  } else if (width > 0 && Math.abs(dx) > width * SWIPE_DISTANCE) {
+    step = dx < 0 ? 1 : -1;
+  }
+  return Math.min(last, Math.max(0, Math.min(Math.max(0, start), last) + step));
+}
+
+/** The page dots: a dot (7 px) and the gap after it (8 px). */
+export const PHONE_DOT_STEP = 15;
+
+/** Where the marker over the page dots stands (px from the first dot) with the pages scrolled to
+ *  `scrollLeft`: it follows the pages as they move, not only once they have settled. */
+export function dotOffset(scrollLeft: number, width: number, pages: number): number {
+  return markerOffset(scrollLeft, width, pages, PHONE_DOT_STEP);
+}
+
+/** A press on an app or a tile shrinks it to this at once… */
+export const PRESS_SCALE = 0.94;
+/** …and lets it go back over this long (ms)… */
+export const PRESS_OUT_MS = 220;
+/** …once the finger has moved this far (px), the pages scroll, or it lifts. */
+export const PRESS_RELEASE_PX = 10;
+/** After a hold, a click within this long (ms) is the hold's own, never a tap that opens an app. */
+export const HOLD_CLICK_GUARD_MS = 400;
+
+/** The finger's speed along x at the end of a swipe (px/ms), from its last moves within `windowMs`. */
+export function swipeVelocity(samples: { t: number; x: number }[], windowMs = 100): number {
+  if (samples.length < 2) return 0;
+  const end = samples[samples.length - 1];
+  let first = end;
+  for (let i = samples.length - 2; i >= 0 && end.t - samples[i].t <= windowMs; i--) first = samples[i];
+  const dt = end.t - first.t;
+  return dt > 0 ? (end.x - first.x) / dt : 0;
 }
 
 // ── Reading a saved layout ─────────────────────────────────────────────────────────────────────────

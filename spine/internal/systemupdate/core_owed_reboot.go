@@ -159,7 +159,9 @@ func (r NativeCoreRuntime) RebootAgain(ctx context.Context, j CoreJournal, s Cor
 	if s.Name == "recovery-host" {
 		return r.Host.rebootCoreRecoveryHostAgain(ctx, j.RequestID)
 	}
+	undo := r.Checkpoint.LetRunningAppsFinish(ctx)
 	if _, err = r.Runner.capture(ctx, "systemctl", "reboot"); err != nil {
+		undo(ctx)
 		return false, fmt.Errorf("the restart into the new system image cannot be requested: %w", err)
 	}
 	return true, nil
@@ -202,7 +204,9 @@ func (m *Manager) rebootCoreRecoveryHostAgain(ctx context.Context, request strin
 			return false, fmt.Errorf("the previous system image cannot be selected for the restart: %w", err)
 		}
 	}
+	undo := m.beforeReboot(ctx)
 	if _, err = m.config.Run(ctx, "systemctl", "--no-block", "reboot"); err != nil {
+		undo(ctx)
 		return false, fmt.Errorf("the restart into the previous system image cannot be requested: %w", err)
 	}
 	return true, nil

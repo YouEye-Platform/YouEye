@@ -2,7 +2,7 @@
 
 import { PageHeader } from "./page-header";
 
-import { useTranslations as useInterfaceTranslations } from "next-intl";
+import { useLocale, useTranslations as useInterfaceTranslations } from "next-intl";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ComponentType, CSSProperties } from "react";
 import Link from "next/link";
@@ -18,6 +18,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
 import { UpdateBlockedNote } from "@/components/market/update-blocked";
+import { QueuedNote, activeJobOf, refreshAppQueue, useAppQueue, useUpdateStageText, type AppJobView } from "@/components/market/app-queue-status";
 import { useAutoUpdateOverview, useAutoUpdateStandingText } from "@/components/market/auto-update-standing";
 import { AppAccessSettings } from "@/components/market/app-access-settings";
 import { AppDefaultCredentials, AppUninstall, AppUpdateSource } from "@/components/market/app-management";
@@ -67,6 +68,8 @@ interface UnifiedApp {
   /** Its removal stopped after the credential was revoked: removing it again finishes it */
   removalUnfinished?: boolean;
   databaseMode?: "shared" | "own" | "none";
+  /** The household shared folders the app mounts (Settings → Apps → Shared folders lists them all). */
+  sharedFolders?: string[];
   /** No web page: devices connect to its ports (the Ports section); no sign-in or gate settings. */
   noWebAddress?: true;
   updateAvailable: boolean;
@@ -94,6 +97,8 @@ interface UpdateStatus {
   progress: number;
   version_after?: string | null;
   error?: string | null;
+  /** `status: "queued"`: the update waits its turn in the app queue, here. */
+  queued?: AppJobView;
 }
 
 interface AppUpdateOperation {
@@ -308,7 +313,12 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
   const marketStoreText = useInterfaceTranslations("marketStore");
   const autoText = useInterfaceTranslations("appAutoUpdates");
   const autoStandingText = useAutoUpdateStandingText();
-  // Where each waiting update stands with the nightly automatic app updates (tonight, held, failed).
+  const queueText = useInterfaceTranslations("appQueue");
+  const stageText = useUpdateStageText();
+  // Installs and updates take turns: what waits and what runs, also those started elsewhere or by the night.
+  const queue = useAppQueue();
+  // Where each waiting update stands with the automatic updates at night (tonight, held, failed; a part of the System
+  // when they are off).
   const { overview: autoOverview, reload: reloadAutoOverview } = useAutoUpdateOverview();
 
   const [apps, setApps] = useState<UnifiedApp[]>([]);
@@ -400,6 +410,19 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
     return () => window.clearInterval(timer);
   }, [hasActiveUpdate, load, loadStatuses]);
 
+  // An update that ends in the queue (one this page did not start: the night's, another page's) changes the list.
+  const queuedUpdates = queue.jobs.filter((job) => job.kind === "update" && (job.state === "waiting" || job.state === "running"))
+    .map((job) => job.id).join(" ");
+  const lastQueuedUpdates = useRef("");
+  useEffect(() => {
+    const before = lastQueuedUpdates.current.split(" ").filter(Boolean);
+    lastQueuedUpdates.current = queuedUpdates;
+    if (before.some((id) => !queuedUpdates.split(" ").includes(id))) {
+      void loadOperations();
+      void load();
+    }
+  }, [queuedUpdates, load, loadOperations]);
+
   async function checkUpdates() {
     setChecking(true);
     // Authoritative "check everything": refreshVersionCheck() runs the market catalog
@@ -472,6 +495,7 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
           body: JSON.stringify({ appId, ...(allowSetup ? { allowSetup: true } : {}), ...(inputs ? { inputs } : {}) }),
         });
         if (!res.ok || !res.body) throw new Error(translateInterface("m149776b4fc95"));
+        void refreshAppQueue();
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
@@ -486,13 +510,25 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
             const line = frame.split("\n").find((line) => line.startsWith("data: "));
             if (!line) continue;
             const event = JSON.parse(line.slice(6));
-            const nextStatus = {
+            const app = apps.find((candidate) => candidate.id === appId);
+            const nextStatus: UpdateStatus = event.stage === "queued" ? {
+              // Its place in the queue: "Waiting, after Immich", with Cancel.
+              component, status: "queued", message: "", progress: 0,
+              queued: {
+                id: event.jobId, kind: "update", appId, apps: [appId], name: app?.displayName ?? appId, origin: "user",
+                state: "waiting", queuedAt: "", position: event.position, after: event.after ?? null,
+                ...(event.blockedBy ? { blockedBy: event.blockedBy } : {}), cancellable: true,
+              },
+            } : event.code === "cancelled" ? {
+              component, status: "idle", message: queueText("cancelled"), progress: 0,
+            } : {
               component,
               status: event.stage === "pending" ? "idle" : event.stage,
-              message: event.message,
+              // A stage the updater names is said in this screen's language.
+              message: event.stage === "rebuilding" ? stageText(event, event.message) : event.message,
               progress: event.progress || 0,
             };
-            if (["pending", "completed", "failed"].includes(event.stage)) {
+            if (["pending", "completed", "failed"].includes(event.stage) || event.code === "cancelled") {
               terminal = true;
               finalStatus = nextStatus;
             }
@@ -518,6 +554,7 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
       } finally {
         activeRequests.current.delete(appId);
         setStatuses((prev) => new Map(prev).set(component, finalStatus));
+        void refreshAppQueue();
         await loadOperations();
         await load();
       }
@@ -701,14 +738,24 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
           )}
             {updates.map((app) => {
               const component = updateStatusComponent(app.id);
-              const status = statuses.get(component);
               const operation = operations.get(app.id);
-              const isUpdating = !operation?.recoveryRequired
-                && !!status && !["idle", "completed", "failed"].includes(status.status);
+              // The queue's view of its update: waiting (also one the night or another page asked for), or running
+              // when this page did not start it (opened later). This page's own stream says the same sooner.
+              const queueJob = app.category === "user" ? activeJobOf(queue.jobs, app.id, ["update"]) : null;
+              const ownStatus = statuses.get(component);
+              const waitingJob = queueJob ? (queueJob.state === "waiting" ? queueJob : null)
+                : ownStatus?.status === "queued" ? ownStatus.queued ?? null : null;
+              const status: UpdateStatus | undefined = queueJob?.state === "running" && !activeRequests.current.has(app.id)
+                ? { component, status: "updating", message: stageText(queueJob.progress), progress: queueJob.progress?.progress ?? 0 }
+                : ownStatus;
+              const isUpdating = !!waitingJob || (!operation?.recoveryRequired
+                && !!status && !["idle", "completed", "failed"].includes(status.status));
               const statusUnavailable = app.category === "user"
                 && (!operations.has(app.id) || operationErrors.has(app.id));
               const auto = autoOverview?.items.find((item) => item.appId === app.id);
-              const autoNote = auto && ["held", "failed", "skipped"].includes(auto.standing) ? autoStandingText(auto) : null;
+              // A part of the System (Caddy, Pi-hole, PostgreSQL, YouEye AI) also says when it installs only on a click.
+              const autoNote = auto && (["held", "failed", "skipped"].includes(auto.standing) || (auto.part && auto.standing === "box-off"))
+                ? autoStandingText(auto) : null;
               return (
                 <div key={app.id} className="min-w-0 px-4 py-3">
                   <div className="flex w-full min-w-0 items-center gap-3">
@@ -726,10 +773,12 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
                       </div>
                     </button>
                     <Button size="sm" className="shrink-0" onClick={() => (app.systemManaged ? openConfirm(app) : updateApp(app.id))} disabled={isUpdating || !!operation?.pending || statusUnavailable}>
-                      {isUpdating ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-                      {operation?.pending ? translateInterface("m331551b0de41") : isUpdating ? translateInterface("m0b5260e1b405") : translateInterface("mc1c1009d3f37")}
+                      {isUpdating && !waitingJob ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+                      {operation?.pending ? translateInterface("m331551b0de41") : waitingJob ? queueText("waiting") : isUpdating ? translateInterface("m0b5260e1b405") : translateInterface("mc1c1009d3f37")}
                     </Button>
                   </div>
+                  {/* The app's job as it is, not only while it waits: a Cancel that came too late keeps its answer. */}
+                  <QueuedNote job={queueJob} className="mt-2" />
                   {operation?.pending && (
                     <div className="mt-2 space-y-2" role="status" aria-live="polite">
                       <p className="text-xs text-muted-foreground">
@@ -754,7 +803,7 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
                   {operation?.rolledBack && operation.cleanupComplete && (
                     <p className="mt-2 text-xs text-muted-foreground">{translateInterface("m950e51efd783")}</p>
                   )}
-                  {status && status.status !== "idle" && (
+                  {status && status.status !== "idle" && status.status !== "queued" && (
                     <div className="mt-2 space-y-1">
                       <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
                         <span className="truncate">{status.message}</span>
@@ -1069,6 +1118,7 @@ const TAB_SECTIONS: Record<AppTab, string | null> = {
 function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin: boolean; hasUserContext: boolean }) {
   const translateInterface = useInterfaceTranslations("interface");
   const t = useInterfaceTranslations("settingsApps");
+  const locale = useLocale();
 function permissionDescription(permission: Permission) {
   if (permission.descriptor?.description) return permission.descriptor.description;
   return translateInterface("m40ff0a06c8a1");
@@ -1332,6 +1382,10 @@ function permissionDescription(permission: Permission) {
             <h1 className="text-2xl font-semibold tracking-tight text-foreground [overflow-wrap:anywhere]">{title}</h1>
             {unifiedApp?.description && <p className="mt-1 text-sm leading-relaxed text-muted-foreground">{unifiedApp.description}</p>}
             {unifiedApp?.version && <p className="mt-1 text-[13px] text-muted-foreground tabular-nums">{t("version", { version: shownVersion(unifiedApp, unifiedApp.version) })}</p>}
+            {!!unifiedApp?.sharedFolders?.length && <p className="mt-1 text-[13px] text-muted-foreground [overflow-wrap:anywhere]">
+              {t("usesSharedFolders", { count: unifiedApp.sharedFolders.length,
+                folders: new Intl.ListFormat(locale, { type: "conjunction" }).format(unifiedApp.sharedFolders) })}
+            </p>}
           </div>
         </div>
 

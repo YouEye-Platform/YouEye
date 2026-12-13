@@ -6,21 +6,15 @@ import { validateStudioStyle } from "@/lib/studio-style";
  * and system-wide settings. Stored as JSONB in user_settings / system_settings tables.
  */
 
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { db, ensureSchema } from "@/db";
 import { userSettings, systemSettings } from "@/db/schema";
 import type { SiteNameStyle } from "@/lib/db/queries/branding";
 import { locales, defaultLocale } from "@/i18n/config";
+import { validTimeZone } from "@/lib/platform-timezone";
 import { parsePhoneHome, type PhoneHomeLayout } from "@/lib/phone-home";
-
-/** Default background: animated smooth-wavy with sunset preset */
-const DEFAULT_BACKGROUND = {
-  type: "animated" as const,
-  settings: {
-    animatedStyle: "smooth-wavy",
-    animatedPreset: "sunset",
-  },
-};
+import { DEFAULT_BACKGROUND, normalizeBackground, type BackgroundConfig } from "@/components/backgrounds/background-config";
+import { parseNotificationsOff, withGroupOff } from "@/lib/notifications/prefs";
 
 /**
  * Get a user's complete settings object.
@@ -40,28 +34,12 @@ export async function getUserSettings(
 }
 
 /**
- * Get only the background portion of user settings.
- * Returns a typed { type, settings } object with sensible defaults.
+ * Get only the background portion of user settings: the saved wallpaper as this release reads it
+ * (an unknown type, live wallpaper or colour preset reads as the default; background-config.ts).
  */
-export async function getUserBackground(userId: string): Promise<{
-  type: "solid" | "animated" | "image";
-  settings: Record<string, unknown>;
-}> {
+export async function getUserBackground(userId: string): Promise<BackgroundConfig> {
   const settings = await getUserSettings(userId);
-  const bg = settings.background as
-    | { type?: string; settings?: Record<string, unknown> }
-    | undefined;
-
-  const validTypes = ["solid", "animated", "image"] as const;
-  const rawType = bg?.type ?? DEFAULT_BACKGROUND.type;
-  const type = validTypes.includes(rawType as typeof validTypes[number])
-    ? (rawType as "solid" | "animated" | "image")
-    : DEFAULT_BACKGROUND.type;
-
-  return {
-    type,
-    settings: bg?.settings ?? DEFAULT_BACKGROUND.settings,
-  };
+  return settings.background === undefined ? normalizeBackground(DEFAULT_BACKGROUND) : normalizeBackground(settings.background);
 }
 
 /**
@@ -198,6 +176,31 @@ export async function setSystemLanguage(language: string): Promise<void> {
   }
 }
 
+// ============================================
+// System Time Zone (One-Way Bridge)
+// ============================================
+
+/** The box's time zone as last handed over by the Control Panel, or null when it never was. */
+export async function getSystemTimezone(): Promise<string | null> {
+  await ensureSchema();
+  const [row] = await db.select().from(systemSettings).where(eq(systemSettings.key, "timezone"));
+  const zone = row?.value;
+  return validTimeZone(zone) ? zone : null;
+}
+
+/**
+ * Store the box's time zone. Called by the Control Panel via PUT /api/ui-bridge/timezone; the same zone again
+ * writes nothing.
+ */
+export async function setSystemTimezone(zone: string): Promise<void> {
+  if (!validTimeZone(zone)) throw new Error(`Invalid time zone: ${zone}`);
+  await ensureSchema();
+  const [existing] = await db.select().from(systemSettings).where(eq(systemSettings.key, "timezone"));
+  if (existing?.value === zone) return;
+  await db.insert(systemSettings).values({ key: "timezone", value: zone })
+    .onConflictDoUpdate({ target: systemSettings.key, set: { value: zone, updatedAt: new Date() } });
+}
+
 /**
  * Get a user's language preference (for i18n resolution).
  * Returns the user's override or null if not set.
@@ -237,6 +240,12 @@ export async function getDrawerPrefs(userId: string): Promise<DrawerPrefs> {
   };
 }
 
+/** The saved drawer preferences after a change: a field the change leaves out (or sends as undefined) keeps its value. */
+export function mergeDrawerPrefs(current: Partial<DrawerPrefs> | undefined, change: Partial<DrawerPrefs>): DrawerPrefs {
+  const given = Object.fromEntries(Object.entries(change).filter(([, value]) => value !== undefined)) as Partial<DrawerPrefs>;
+  return { ...DEFAULT_DRAWER_PREFS, ...(current ?? {}), ...given };
+}
+
 export async function saveDrawerPrefs(
   userId: string,
   prefs: Partial<DrawerPrefs>
@@ -244,7 +253,7 @@ export async function saveDrawerPrefs(
   await ensureSchema();
   const existing = await getUserSettings(userId);
   const current = (existing.drawerPrefs as Partial<DrawerPrefs>) ?? {};
-  const merged = { ...existing, drawerPrefs: { ...DEFAULT_DRAWER_PREFS, ...current, ...prefs } };
+  const merged = { ...existing, drawerPrefs: mergeDrawerPrefs(current, prefs) };
 
   const rows = await db
     .select()
@@ -293,4 +302,54 @@ export async function savePhoneHome(userId: string, layout: PhoneHomeLayout | nu
       .set({ settings: merged, updatedAt: new Date() })
       .where(eq(userSettings.userId, userId));
   }
+}
+
+// ============================================
+// Notifications
+// ============================================
+
+/** The groups (apps) whose own notifications this person turned off. */
+export async function getNotificationsOff(userId: string): Promise<string[]> {
+  return parseNotificationsOff(await getUserSettings(userId));
+}
+
+type SettingsExecutor = Pick<typeof db, "execute">;
+
+/** Writes `notifications.off` only: every other preference, and any other field under `notifications`, is kept. */
+async function writeNotificationsOff(executor: SettingsExecutor, userId: string, off: string[]): Promise<void> {
+  const value = JSON.stringify(off);
+  await executor.execute(sql`
+    INSERT INTO user_settings (user_id, settings, updated_at)
+    VALUES (${userId}, jsonb_build_object('notifications', jsonb_build_object('off', ${value}::jsonb)), NOW())
+    ON CONFLICT (user_id) DO UPDATE SET
+      settings = jsonb_set(
+        COALESCE(user_settings.settings, '{}'::jsonb),
+        '{notifications}',
+        CASE WHEN jsonb_typeof(user_settings.settings -> 'notifications') = 'object'
+          THEN user_settings.settings -> 'notifications' ELSE '{}'::jsonb END
+          || jsonb_build_object('off', ${value}::jsonb)
+      ),
+      updated_at = NOW()`);
+}
+
+/** Replace the whole list of turned-off groups. */
+export async function saveNotificationsOff(userId: string, off: string[]): Promise<void> {
+  await ensureSchema();
+  await writeNotificationsOff(db, userId, off);
+}
+
+/**
+ * Turn one app's notifications off or on. The person's settings row is locked while it changes, so two switches
+ * flipped at the same moment both count. Returns the new list.
+ */
+export async function setNotificationGroupOff(userId: string, group: string, turnedOff: boolean): Promise<string[]> {
+  await ensureSchema();
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`INSERT INTO user_settings (user_id, settings) VALUES (${userId}, '{}'::jsonb) ON CONFLICT (user_id) DO NOTHING`);
+    const rows = await tx.execute(sql`SELECT settings FROM user_settings WHERE user_id = ${userId} FOR UPDATE`);
+    const current = parseNotificationsOff((rows[0] as { settings?: Record<string, unknown> } | undefined)?.settings);
+    const next = withGroupOff(current, group, turnedOff);
+    await writeNotificationsOff(tx, userId, next);
+    return next;
+  });
 }

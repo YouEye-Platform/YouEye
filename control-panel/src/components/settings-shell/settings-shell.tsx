@@ -2,7 +2,10 @@
 
 import { useLocale, useTranslations as useInterfaceTranslations } from "next-intl";
 import Link from "next/link";
-import { usePathname, useSearchParams } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { useRef } from "react";
+import { useSettingsStack } from "./settings-slide";
+import { backTarget } from "./settings-stack";
 import {
   ChevronLeft,
   ChevronRight,
@@ -74,6 +77,9 @@ interface SettingsShellProps {
   aiSections?: PointerSection[] | null;
 }
 
+/** The sections a screen can lead back to (the Back link's targets). */
+const SECTION_HREFS: readonly string[] = [...USER_SECTIONS, ...ADMIN_SECTIONS].map((section) => section.href);
+
 /**
  * Settings: a sidebar beside the page from tablet width up; on a phone a list of sections at /settings, and each
  * section as its own page with a way back to that list (a navigation stack, like a phone's own settings).
@@ -88,16 +94,17 @@ export function SettingsShell({ children, isAdmin, username, hasUserContext = tr
   // A dot on System while this admin has release notes of the installed version to read.
   const releaseNotesUnread = useReleaseNotesUnread(isAdmin, pathname);
   const searchParams = useSearchParams();
+  const router = useRouter();
+  // On a phone, screens slide in and out like a phone's own settings, and the installed app swipes back from the edge.
+  const workspace = useRef<HTMLDivElement>(null);
+  const search = searchParams.toString() ? `?${searchParams.toString()}` : "";
+  useSettingsStack({ workspaceRef: workspace, pathname, search, sections: SECTION_HREFS, navigate: router.push });
   const atRoot = pathname === "/settings";
-  // A page inside a section (/settings/system/health, /settings/apps/notes) leads back to its section, on every
-  // screen; a section's own page leads back to the list of sections, on a phone (the sidebar does it elsewhere).
-  // AI's pages are siblings with their own navigation, not a hierarchy.
-  const segments = pathname.split("/").filter(Boolean);
-  const parentId = segments.length > 2 && segments[1] !== "ai"
-    ? (segments[1] === "apps" && searchParams.get("from") === "system" ? "system" : segments[1])
-    : null;
-  const appPage = segments[1] === "apps" && segments.length > 3 ? `/settings/apps/${segments[2]}` : null;
-  const parent = parentId ? [...USER_SECTIONS, ...ADMIN_SECTIONS].find((section) => section.href === `/settings/${parentId}`) : undefined;
+  // Where Back goes, by the same rule as the swipe from the edge: an app's own sub-page back to that app's page; a page
+  // inside a section back to its section, on every screen; a section's own page (and AI's pages, siblings with their
+  // own navigation) back to the list of sections, on a phone (the sidebar does it elsewhere).
+  const back = backTarget({ pathname, search }, SECTION_HREFS);
+  const backSection = back ? [...USER_SECTIONS, ...ADMIN_SECTIONS].find((section) => section.href === back) : undefined;
   const inAI = pathname === "/settings/ai" || pathname.startsWith("/settings/ai/");
   const aiItems = aiMenu(aiSections, isAdmin, locale, key => aiNavigation(key));
 
@@ -176,7 +183,7 @@ export function SettingsShell({ children, isAdmin, username, hasUserContext = tr
   );
 
   return (
-    <div className="settings-workspace mx-auto flex w-full max-w-[120rem] flex-col gap-4 px-4 py-4 md:flex-row md:gap-8 md:px-6 md:py-8 xl:gap-12 xl:px-10">
+    <div ref={workspace} className="settings-workspace mx-auto flex w-full max-w-[120rem] flex-col gap-4 px-4 py-4 md:flex-row md:gap-8 md:px-6 md:py-8 xl:gap-12 xl:px-10">
       {atRoot ? (
         <nav aria-label={translateInterface("m74a883a037bc")} className="space-y-6 md:hidden">
           <h1 className="px-1 text-[1.75rem] font-semibold leading-tight tracking-tight">{navigation("title")}</h1>
@@ -184,7 +191,7 @@ export function SettingsShell({ children, isAdmin, username, hasUserContext = tr
           {group("thisServer", adminSections)}
           <p className="px-1 text-[13px] text-muted-foreground">{navigation("signedInAs", { username })}</p>
         </nav>
-      ) : parent ? null : (
+      ) : back === "/settings" ? (
         <div className="md:hidden">
           <Link href="/settings" className="settings-back">
             <ChevronLeft className="size-5" aria-hidden="true" />
@@ -210,7 +217,7 @@ export function SettingsShell({ children, isAdmin, username, hasUserContext = tr
             </nav>
           )}
         </div>
-      )}
+      ) : null}
 
       <nav aria-label={translateInterface("m74a883a037bc")} className="hidden w-full shrink-0 md:block md:w-52">
         <div className="space-y-1 md:sticky md:top-20 md:max-h-[calc(100dvh-6rem)] md:overflow-y-auto md:px-1 md:pb-4">
@@ -237,16 +244,11 @@ export function SettingsShell({ children, isAdmin, username, hasUserContext = tr
       </nav>
 
       <main className={cn("settings-main min-w-0 flex-1 pb-8", atRoot && "hidden md:block")} data-settings-page={pathname}>
-        {appPage ? (
-          // An app's own sub-page (its title studio) leads back to that app's page.
-          <Link href={appPage} className="settings-back mb-2">
+        {back && back !== "/settings" && (
+          // A section's own name, or Back from an app's own sub-page (its title studio) to that app's page.
+          <Link href={back} className="settings-back mb-2">
             <ChevronLeft className="size-5" aria-hidden="true" />
-            {navigation("back")}
-          </Link>
-        ) : parent && (
-          <Link href={parent.href} className="settings-back mb-2">
-            <ChevronLeft className="size-5" aria-hidden="true" />
-            {navigation(parent.id)}
+            {backSection ? navigation(backSection.id) : navigation("back")}
           </Link>
         )}
         {children}

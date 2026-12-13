@@ -4,16 +4,20 @@
  * MobileTabBar — the dashboard's floating bar on a phone (≤ 640 px or the installed app).
  *
  * Home's own places, icons only: Home, Search, All apps and Timeline, then YouEye's one button (your
- * picture). Search and All apps open the app list as a full-height sheet (Search with its field ready to
- * type in). Native apps put their own places in the same bar; see each app's header.
+ * picture). Search opens the app drawer as a full-height sheet with its field ready to type in; All apps opens
+ * the All apps page full screen (the same `/embed/launcher` the computer shows). Native apps put their own places
+ * in the same bar; see each app's header.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { animate } from "@youeye/motion";
+import { watchReturn } from "@/lib/app-launch";
 import { usePathname } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { Clock, Home, LayoutGrid, Search } from "lucide-react";
 import { AppDrawer } from "./app-drawer";
 import { BottomSheet } from "./bottom-sheet";
+import { getCurrentThemeMode, PlatformOverlayFrame } from "./platform-overlay-frame";
 import { YouEyeButton } from "./youeye-button";
 import { BarTab, FLOATING_BAR_CLASS } from "./tab-parts";
 
@@ -25,9 +29,24 @@ export const HOME_EDITING_EVENT = "youeye:home-editing";
 export function MobileTabBar({ username, email, isAdmin }: { username: string; email: string; isAdmin: boolean }) {
   const pathname = usePathname() ?? "/";
   const t = useTranslations("shell");
-  const [apps, setApps] = useState<null | "browse" | "search">(null);
+  // The drawer sheet ("drawer", or "search" with its field ready) or the All apps page ("all").
+  const [apps, setApps] = useState<null | "drawer" | "search" | "all">(null);
+  const [mode, setMode] = useState<"light" | "dark">("light");
   const [homeEditing, setHomeEditing] = useState(false);
   const onHome = pathname === "/";
+  // Back from an app opened here (Timeline): the screen fades in. The home plays its own way back.
+  useEffect(() => {
+    if (onHome) return;
+    return watchReturn(() => null);
+  }, [onHome]);
+  // The bar steps aside while Home is edited and comes back with the push spring.
+  const bar = useRef<HTMLElement>(null);
+  const wasEditing = useRef(false);
+  useLayoutEffect(() => {
+    const back = wasEditing.current && !homeEditing;
+    wasEditing.current = homeEditing;
+    if (back) animate(bar.current, [{ opacity: 0, transform: "translateY(24px)" }, { opacity: 1, transform: "none" }], "push");
+  }, [homeEditing]);
 
   useEffect(() => {
     const onState = (event: Event) => setHomeEditing(Boolean((event as CustomEvent).detail?.editing));
@@ -35,25 +54,45 @@ export function MobileTabBar({ username, email, isAdmin }: { username: string; e
     return () => window.removeEventListener(HOME_EDITING_EVENT, onState);
   }, []);
 
+  const openAllApps = () => {
+    setMode(getCurrentThemeMode());
+    setApps("all");
+  };
+
   if (onHome && homeEditing) return null;
 
   return (
-    <nav aria-label={t("navLabel")} className={FLOATING_BAR_CLASS}>
+    <nav ref={bar} aria-label={t("navLabel")} className={FLOATING_BAR_CLASS}>
       <BarTab href="/" active={onHome && !apps} label={t("home")} Icon={Home} />
       <BarTab onClick={() => setApps("search")} expanded={apps === "search"} active={apps === "search"} label={t("search")} Icon={Search} />
-      <BarTab onClick={() => setApps("browse")} expanded={apps === "browse"} active={apps === "browse"} label={t("allApps")} Icon={LayoutGrid} />
+      <BarTab onClick={openAllApps} expanded={apps === "all"} active={apps === "all"} label={t("allApps")} Icon={LayoutGrid} />
       <BarTab href="/timeline" active={pathname.startsWith("/timeline") && !apps} label={t("timeline")} Icon={Clock} />
       <YouEyeButton
         username={username}
         email={email}
         isAdmin={isAdmin}
-        onOpenApps={() => setApps("browse")}
+        onOpenApps={() => setApps("drawer")}
         onEditHome={onHome ? () => window.dispatchEvent(new CustomEvent(EDIT_HOME_EVENT)) : undefined}
       />
 
-      <BottomSheet open={apps !== null} onClose={() => setApps(null)} title={t("apps")} closeLabel={t("close")} tall>
-        <AppDrawer embedded layout="sheet" isAdmin={isAdmin} focusSearch={apps === "search"} onNavigate={() => setApps(null)} />
+      <BottomSheet open={apps === "drawer" || apps === "search"} onClose={() => setApps(null)} title={t("apps")} closeLabel={t("close")} tall>
+        <AppDrawer
+          embedded
+          layout="sheet"
+          isAdmin={isAdmin}
+          focusSearch={apps === "search"}
+          onNavigate={() => setApps(null)}
+          onOpenLauncher={openAllApps}
+        />
       </BottomSheet>
+      <PlatformOverlayFrame
+        kind="launcher"
+        active={apps === "all"}
+        mode={mode}
+        isAdmin={isAdmin}
+        onClose={() => setApps(null)}
+        onOpenDrawerSearch={() => setApps("search")}
+      />
     </nav>
   );
 }

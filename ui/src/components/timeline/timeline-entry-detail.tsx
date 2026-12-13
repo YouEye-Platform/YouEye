@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { TimelineInfoCard } from "./timeline-info-card";
+import { safeActionUrl } from "@/lib/notifications/action-url";
 
 interface TimelineEntry {
   id: string;
@@ -85,7 +86,8 @@ export function TimelineEntryDetail({
     null;
 
   const appName = APP_NAMES[entry.entry.app_id] ?? entry.entry.app_id;
-  const actionUrl = entry.entry.data.actionUrl as string | undefined;
+  // An app writes the entry: only a web address or a dashboard path is offered as its link.
+  const actionUrl = safeActionUrl(entry.entry.data.actionUrl);
 
   const formatDate = (iso: string) => {
     const d = new Date(iso);

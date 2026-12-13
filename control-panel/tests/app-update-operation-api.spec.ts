@@ -6,7 +6,12 @@ import test from 'node:test';
 import ts from 'typescript';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import * as inputRules from '../src/lib/market/app-format/inputs';
+import * as queue from '../src/lib/market/app-queue';
+import * as updateStages from '../src/lib/market/update-stages';
+import { freeLifecycle } from './fixtures/free-lifecycle';
 
 const root = process.env.CONTROL_PANEL_ROOT || join(import.meta.dirname, '..');
 const require = createRequire(import.meta.url);
@@ -44,8 +49,12 @@ function operation(overrides = {}) {
 }
 
 function fixture() {
-  // The update results live on globalThis for the Control Panel's lifetime; each fixture is a fresh Control Panel.
-  delete (globalThis as any)[Symbol.for('youeye.market.update-results')];
+  // The app queue keeps its jobs (and the update results) in its own folder; each fixture is a fresh box.
+  queue.resetAppQueueForTests();
+  queue.configureAppQueue({
+    directory: join(mkdtempSync(join(tmpdir(), 'youeye-update-queue-')), 'app-queue'),
+    hold: freeLifecycle.holdPlatformLifecycle, backupRunning: () => false, outside: (work) => work(), retryMs: 10,
+  });
   const state = {
     session: { isAdmin: true } as { isAdmin: boolean; authMethod?: string } | null,
     csrf: true, reads: 0, updates: 0, recoveries: 0, installed: true,
@@ -90,8 +99,12 @@ function fixture() {
     '@/lib/http/lifecycle-busy': { isLifecycleBusy: (error: unknown) => error instanceof Error && /executor lock is busy|AppLifecycleBusyError/.test(`${error.name} ${error.message}`) },
     // The real display rule: messages and the Apps screen show a native app's version as "0.7".
     '@/lib/version': load('src/lib/version.ts', {}),
+    '@/lib/market/app-queue': queue,
+    '@/lib/market/update-stages': updateStages,
   };
   dependencies['@/lib/market/update-http'] = load('src/lib/market/update-http.ts', dependencies);
+  dependencies['@/lib/market/update-http'].registerUpdateJobs();
+  void queue.startAppQueue();
   Object.assign(dependencies, {
     '@/lib/auth': { getSession: async () => state.session },
     '@/lib/apps/definitions': { getAppDefinition: (appId: string) => appId === 'caddy' ? { id: 'caddy' } : undefined },
@@ -117,6 +130,19 @@ function request(body: unknown = { appId: 'wiki', id }, token = 'csrf') {
     body: JSON.stringify(body),
   });
 }
+/**
+ * A JSON caller gets 202 with its queued job; what the update then answered is kept with the job (`json`): the body
+ * and status it would have answered when the update ran inside the request.
+ */
+async function queuedAnswer(response: Response): Promise<{ status: number; body: Record<string, any>; text: string }> {
+  assert.equal(response.status, 202);
+  const queued = await response.json() as { status: string; job: { id: string } };
+  assert.equal(queued.status, 'queued');
+  const outcome = await queue.waitForAppJob(queued.job.id);
+  const json = outcome.result?.extra?.json as { body: Record<string, any>; status: number };
+  return { status: json.status, body: json.body, text: JSON.stringify(json.body) };
+}
+
 const statusRequest = (appId = 'wiki') =>
   new Request(`https://youeye.test/api/market/update/status?appId=${encodeURIComponent(appId)}`);
 
@@ -174,7 +200,7 @@ test('app and operation IDs are bounded and reject paths, malformed bodies and i
 
 test('status returns a no-store, explicitly projected operation or null without journal handles', async () => {
   const f = fixture();
-  const empty = { market: true, result: null, results: [], running: false };
+  const empty = { market: true, result: null, results: [], running: false, queued: null };
   assert.deepEqual(await (await f.status(statusRequest())).json(), { operation: null, ...empty });
   f.state.operation = Object.assign(operation({ committed: true, phase: 'cleanup', recoveryRequired: false }), {
     checkpoints: [{ reference: '/secret/dump.sql' }], resources: ['private'], credentials: 'hidden',
@@ -283,25 +309,58 @@ test('repeated update requests observe pending state and cannot start a second u
   assert.match(await first.text(), /"stage":"completed"/);
 });
 
-test('pre-journal races rely on parent durable admission and never report a rejected update as successful', async () => {
+test('a second update of an app started while one runs waits its turn instead of failing', async () => {
   const f = fixture();
-  let locked = false;
+  let running = 0;
   let mutations = 0;
   let finish!: () => void;
   const gate = new Promise<void>((resolve) => { finish = resolve; });
   f.state.update = async () => {
-    if (locked) throw new Error('App update executor lock is busy');
-    locked = true;
+    if (running) throw new Error('App update executor lock is busy');
+    running++;
     mutations++;
-    await gate;
+    if (mutations === 1) await gate;
+    running--;
     return { success: true };
   };
   const first = await f.update(request());
   const second = await f.update(request());
-  assert.match(await second.text(), /"stage":"failed"/);
-  assert.equal(mutations, 1);
+  const firstText = first.text();
+  const secondText = second.text();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(mutations, 1, 'the second waits while the first runs');
   finish();
-  assert.match(await first.text(), /"stage":"completed"/);
+  assert.match(await firstText, /"stage":"completed"/);
+  const text = await secondText;
+  assert.match(text, /"stage":"queued"/);
+  assert.match(text, /"stage":"completed"/);
+  assert.doesNotMatch(text, /operation_in_progress|"stage":"failed"/);
+  assert.equal(mutations, 2);
+});
+
+// The 30 s cutoff is gone: updates of four apps started together all finish, one after another, in order.
+test('updates of four apps started at once all finish in order, none refused busy', async () => {
+  const f = fixture();
+  const order: string[] = [];
+  let running = 0;
+  f.state.update = async (config: any) => {
+    if (running) throw new Error('App update executor lock is busy');
+    running++;
+    order.push(config.appId);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    running--;
+    return { success: true, operationId: id };
+  };
+  const apps = ['wiki', 'notes', 'photos', 'media'];
+  const responses = await Promise.all(apps.map((appId) => f.update(request({ appId }))));
+  const texts = await Promise.all(responses.map((response) => response.text()));
+  assert.deepEqual(order, apps);
+  texts.forEach((text, index) => {
+    assert.match(text, /"stage":"completed"/);
+    assert.doesNotMatch(text, /operation_in_progress|"stage":"failed"/);
+    if (index > 0) assert.ok(text.includes(`"after":{"appId":"${apps[index - 1]}"`), 'a waiting update says what it waits after');
+  });
+  assert.match(texts[3], /"position":3/);
 });
 
 test('concurrent recovery requests respect the parent executor without a second recovery mutation', async () => {
@@ -388,10 +447,10 @@ test('status records each update\'s returned result, on the stream and in JSON',
       recoveryRequired: false });
     return { success: true, operationId: id };
   };
-  const json = await f.http.handleMarketUpdate(request(), 'wiki', 'json');
+  const json = await queuedAnswer(await f.http.handleMarketUpdate(request(), 'wiki', 'json'));
   assert.equal(json.status, 200);
   assert.deepEqual((({ at: _at, ...rest }) => rest)((await read()).result),
-    { operationId: id, success: true, errorCode: null, message: 'Update complete' });
+    { operationId: id, success: true, errorCode: null, message: "Update complete; the app's data was kept." });
 
   // A refusal thrown before any operation is recorded too, without one.
   f.state.operation = null;
@@ -443,9 +502,9 @@ test('an update that needs values passes them on, and answers with the inputs to
   const streamed = await (await f.update(request({ appId: 'wiki' }))).text();
   assert.match(streamed, /"code":"input-required"/);
   assert.ok(streamed.includes(JSON.stringify(prompt)));
-  const json = await f.settings(request({}), { params: Promise.resolve({ appId: 'wiki' }) });
+  const json = await queuedAnswer(await f.settings(request({}), { params: Promise.resolve({ appId: 'wiki' }) }));
   assert.equal(json.status, 409);
-  const body = await json.json();
+  const body = json.body;
   assert.equal(body.code, 'input-required');
   assert.deepEqual(body.inputs, prompt);
   assert.equal((await f.update(request({ appId: 'wiki', inputs: { api_key: 'a\nb' } }))).status, 400);
@@ -514,6 +573,12 @@ function uiFixture(op: ReturnType<typeof operation> | null, updateAvailable = fa
     './connection-suggestions-store': { connectionSuggestions: { current: () => null, refresh: async () => null, subscribe: () => () => {} } },
     '@/components/setup/WordArtPickerInline': {},
     '@/components/market/update-blocked': { UpdateBlockedNote: stub },
+    // The app queue: nothing waits or runs.
+    '@/components/market/app-queue-status': {
+      useAppQueue: () => ({ jobs: [], blockedBy: null, loaded: true }), activeJobOf: () => null,
+      refreshAppQueue: async () => {}, QueuedNote: () => null,
+      useUpdateStageText: () => (progress: { message?: string } | undefined, fallback = '') => progress?.message || fallback,
+    },
     './api-base': {},
     './page-header': { PageHeader: stub },
     './update-channels': {},
@@ -639,12 +704,12 @@ for (const [route, parameter] of [['canonical', 'name'], ['settings', 'appId']] 
       f.state.operation = operation({ committed: true, phase: 'cleanup' });
       return { success: true };
     };
-    const response = await f[route](request(), params);
-    const text = await response.text();
+    const answer = async (response: Response) => response.status === 202 ? (await queuedAnswer(response)).text : await response.text();
+    const text = await answer(await f[route](request(), params));
     assert.match(text, /pending/);
     assert.doesNotMatch(text, /secret-provider-output|"stage":"completed"|"status":"success"/);
     f.state.operation = null;
     f.state.update = async () => { throw new Error('secret-provider-output'); };
-    assert.doesNotMatch(await (await f[route](request(), params)).text(), /secret-provider-output/);
+    assert.doesNotMatch(await answer(await f[route](request(), params)), /secret-provider-output/);
   });
 }

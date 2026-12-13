@@ -22,6 +22,7 @@ type IncusCustomVolume = {
   description?: string;
   config?: Record<string, string>;
   used_by?: string[];
+  created_at?: string;
 };
 
 export interface StorageLocation {
@@ -209,6 +210,164 @@ function selectedPool(config: InstallConfig, type: StorageVolumeMeta['type']): s
   return config.storage?.placements?.[type] || config.storage?.pool || DEFAULT_POOL;
 }
 
+/** A new custom volume as an install makes it (empty, open to the app's users, shifted), read back as `expected`. */
+async function createVolume(pool: string, made: { description: string; appId: string; type: StorageVolumeMeta['type'] },
+  expected: Omit<StorageVolumeMeta, 'pool'>): Promise<void> {
+  await complete(await incusRequest('POST', `/1.0/storage-pools/${encode(pool)}/volumes/custom`, {
+    name: expected.name,
+    type: 'custom',
+    content_type: 'filesystem',
+    description: made.description,
+    config: {
+      'initial.mode': '0777',
+      'security.shifted': 'true',
+      'user.youeye.kind': expected.sharedGroup ? 'shared' : 'app',
+      'user.youeye.app_id': made.appId,
+      'user.youeye.logical_name': expected.logicalName,
+      'user.youeye.volume_type': made.type,
+      'user.youeye.storage_group': expected.sharedGroup ?? '',
+      'user.youeye.backup': 'true',
+      ...(expected.installationId ? { 'user.youeye.installation_id': expected.installationId } : {}),
+      ...(expected.dataOwnerId ? { 'user.youeye.data_owner_id': expected.dataOwnerId } : {}),
+    },
+  }));
+  const readBack = await customVolume(pool, expected.name);
+  if (!readBack) throw new Error('Created app storage did not read back');
+  assertOwnedVolume(readBack, expected);
+}
+
+/**
+ * A shared folder no reachable storage location holds while a location set up for apps can't be read (an external
+ * drive unplugged): it may be there, so none is made (a second, empty one would shadow it).
+ */
+export class SharedFolderUnavailableError extends Error {
+  constructor(readonly group: string, readonly locations: string[]) {
+    super(`The shared folder ${group} is not on any connected storage location, and ${locations.join(', ')} `
+      + `${locations.length > 1 ? 'are' : 'is'} not connected: it may be there. Connect it and try again.`);
+    this.name = 'SharedFolderUnavailableError';
+  }
+}
+
+/** Storage locations set up for apps that can't be read now (not in `locations`, listStorageLocations()). */
+async function unreachableAppStorage(locations: StorageLocation[]): Promise<string[]> {
+  const response = await incusRequest<IncusPool[]>('GET', '/1.0/storage-pools?recursion=1');
+  if (response.type === 'error' || !Array.isArray(response.metadata)) throw new Error('Storage locations are unavailable');
+  return response.metadata.filter((pool) => SAFE_NAME.test(pool.name)
+    && (pool.name === DEFAULT_POOL || pool.config?.['user.youeye.app_storage'] === 'true')
+    && !locations.some((location) => location.id === pool.name)).map((pool) => pool.name).sort();
+}
+
+/** Before a shared folder is made: refuse while a location that may hold it can't be read. */
+async function assertSharedFolderNowhere(group: string, locations: StorageLocation[]): Promise<void> {
+  const unreachable = await unreachableAppStorage(locations);
+  if (unreachable.length) throw new SharedFolderUnavailableError(group, unreachable);
+}
+
+/** A shared folder's household volume (`ye-shared-<group>`): where it is, or null when no app has made it yet. */
+export interface SharedFolderPlacement {
+  group: string;
+  pool: string;
+  name: string;
+  /** Made now (by `ensureSharedFolderVolumes` with `create`). */
+  created: boolean;
+}
+
+/**
+ * The household volumes of the shared folders an app update adds (update-inventory.ts `addedSharedFolders`): each one
+ * an app already made (on whichever storage location it is), checked to be a shared volume of that group; one no app
+ * has made yet is made empty on `pool`, as an install makes it, only with `create` (without, it is reported as on
+ * `pool`, not made). A volume made here stays when the update is undone: it is household storage, deletable in
+ * Settings → Apps → Shared folders. The caller holds the app's lifecycle lock (the update does).
+ */
+export async function ensureSharedFolderVolumes(groups: string[], options: { pool: string; create: boolean }):
+  Promise<SharedFolderPlacement[]> {
+  const locations = await listStorageLocations();
+  const placements: SharedFolderPlacement[] = [];
+  for (const group of groups) {
+    const name = sharedVolumeName(group);
+    const expected: Omit<StorageVolumeMeta, 'pool'> = {
+      appId: '', name, logicalName: group, containerName: '', containerPath: '', type: 'media', sharedGroup: group,
+      readOnly: false, backup: true,
+    };
+    const existing = await findCustomVolume(name, locations);
+    if (existing) {
+      assertOwnedVolume(existing.volume, expected);
+      placements.push({ group, pool: existing.pool, name, created: false });
+      continue;
+    }
+    await assertSharedFolderNowhere(group, locations);
+    if (!locations.some((location) => location.id === options.pool)) throw new Error('Selected storage location is unavailable');
+    if (!options.create) {
+      placements.push({ group, pool: options.pool, name, created: false });
+      continue;
+    }
+    try {
+      await createVolume(options.pool, { description: `YouEye shared ${group} storage`, appId: '', type: 'media' }, expected);
+    } catch (error) {
+      // Another app's install made it meanwhile: use that one.
+      const made = await findCustomVolume(name, locations);
+      if (!made) throw error;
+      assertOwnedVolume(made.volume, expected);
+      placements.push({ group, pool: made.pool, name, created: false });
+      continue;
+    }
+    placements.push({ group, pool: options.pool, name, created: true });
+  }
+  return placements;
+}
+
+/**
+ * Where an update makes a shared folder no app has made yet: where the app keeps its own media, else its own data, else
+ * its configuration (the storage location chosen at its install), else internal storage.
+ */
+export function sharedFolderPoolFor(volumes: StorageVolumeMeta[] | undefined): string {
+  const own = (volumes ?? []).filter((volume) => !volume.sharedGroup && !volume.attachmentOnly);
+  for (const type of ['media', 'data', 'config'] as const) {
+    const found = own.find((volume) => volume.type === type);
+    if (found) return found.pool;
+  }
+  return DEFAULT_POOL;
+}
+
+/** The Incus device that mounts shared folder `group` in a container an update gave it (an install's are `volume<i>`). */
+export function sharedFolderDevice(group: string): string {
+  assertName(group, 'Storage group');
+  return `shared-${group}`;
+}
+
+/**
+ * Mount shared folders in an app container (an update that adds them, before the container's rebuild): one disk device
+ * each, `shared-<group>` (pool, volume, path), as an install mounts them. A device of that name that is already the
+ * same mount is left; any other is refused. Read back as set.
+ */
+export async function attachSharedFolders(containerName: string,
+  folders: Array<{ group: string; pool: string; name: string; containerPath: string }>): Promise<void> {
+  const url = `/1.0/instances/${encode(containerName)}`;
+  type Device = Record<string, string>;
+  const current = await incusRequest<Record<string, unknown> & { devices?: Record<string, Device> }>('GET', url);
+  if (current.type === 'error' || !current.metadata) throw new Error(`${containerName} could not be read`);
+  const devices = { ...(current.metadata.devices ?? {}) };
+  const wanted = (folder: (typeof folders)[number]): Device => ({ type: 'disk', pool: folder.pool, source: folder.name, path: folder.containerPath });
+  const same = (a: Device | undefined, b: Device) => !!a && Object.keys(a).length === Object.keys(b).length
+    && Object.entries(b).every(([key, value]) => a[key] === value);
+  let changed = false;
+  for (const folder of folders) {
+    const device = sharedFolderDevice(folder.group);
+    if (same(devices[device], wanted(folder))) continue;
+    if (devices[device]) throw new Error(`${containerName} has a device named ${device} that is not the shared folder ${folder.group}`);
+    devices[device] = wanted(folder);
+    changed = true;
+  }
+  if (!changed) return;
+  const body: Record<string, unknown> = { ...current.metadata, devices };
+  delete body.expanded_devices;
+  await complete(await incusRequest('PUT', url, body));
+  const readBack = await incusRequest<{ devices?: Record<string, Device> }>('GET', url);
+  if (readBack.type === 'error' || folders.some((folder) => !same(readBack.metadata?.devices?.[sharedFolderDevice(folder.group)], wanted(folder)))) {
+    throw new Error(`The shared folders of ${containerName} did not read back as set`);
+  }
+}
+
 export async function ensureAppStorage(
   manifest: AppManifest,
   config: InstallConfig,
@@ -257,35 +416,15 @@ async function ensureAppStorageLocked(
         continue;
       }
       const pool = selectedPool(config, volume.type);
+      if (volume.storageGroup) await assertSharedFolderNowhere(volume.storageGroup, locations);
       if (!locationIds.has(pool)) throw new Error('Selected storage location is unavailable');
-      const create = await incusRequest(
-        'POST',
-        `/1.0/storage-pools/${encode(pool)}/volumes/custom`,
-        {
-          name,
-          type: 'custom',
-          content_type: 'filesystem',
-          description: volume.storageGroup
-            ? `YouEye shared ${volume.storageGroup} storage`
-            : `YouEye ${manifest.metadata.name} ${volume.name} storage`,
-          config: {
-            'initial.mode': '0777',
-            'security.shifted': 'true',
-            'user.youeye.kind': volume.storageGroup ? 'shared' : 'app',
-            'user.youeye.app_id': volume.storageGroup ? '' : manifest.metadata.id,
-            'user.youeye.logical_name': volume.name,
-            'user.youeye.volume_type': volume.type,
-            'user.youeye.storage_group': volume.storageGroup ?? '',
-            'user.youeye.backup': 'true',
-            ...(expected.installationId ? { 'user.youeye.installation_id': expected.installationId } : {}),
-            ...(expected.dataOwnerId ? { 'user.youeye.data_owner_id': expected.dataOwnerId } : {}),
-          },
-        },
-      );
-      await complete(create);
-      const readBack = await customVolume(pool, name);
-      if (!readBack) throw new Error('Created app storage did not read back');
-      assertOwnedVolume(readBack, expected);
+      await createVolume(pool, {
+        description: volume.storageGroup
+          ? `YouEye shared ${volume.storageGroup} storage`
+          : `YouEye ${manifest.metadata.name} ${volume.name} storage`,
+        appId: volume.storageGroup ? '' : manifest.metadata.id,
+        type: volume.type,
+      }, expected);
       planned.push({ ...expected, pool, created: true });
     }
   }
@@ -358,9 +497,11 @@ export interface SharedFolderVolume {
   usedBy: string[];
   /** Space it takes on its storage location; null when Incus can't say. */
   sizeBytes: number | null;
+  /** Its household access marker (HOUSEHOLD_ACCESS_KEY): '1', 'removed' or '' (none). */
+  householdAccess: string;
 }
 
-function sharedFolderVolume(pool: string, volume: IncusCustomVolume): Omit<SharedFolderVolume, 'sizeBytes'> | null {
+function sharedFolderVolume(pool: string, volume: IncusCustomVolume): Omit<SharedFolderVolume, 'sizeBytes' | 'householdAccess'> | null {
   const config = volume.config ?? {};
   const group = config['user.youeye.storage_group'] ?? '';
   if (config['user.youeye.kind'] !== 'shared' || !SAFE_NAME.test(group) || volume.name !== `ye-shared-${group}`) return null;
@@ -379,6 +520,44 @@ async function volumeUsage(pool: string, name: string): Promise<number | null> {
   return typeof used === 'number' && Number.isFinite(used) ? used : null;
 }
 
+/**
+ * The household access marker on a shared folder's volume: "1" once Spine's pass gave the household group (gid 1000)
+ * access to every file in it, "removed" once its owner took that access off (`youeye shared-folders access <name>
+ * --remove`). No marker: the pass is still to run. A shared folder restore imports the volume without it.
+ */
+export const HOUSEHOLD_ACCESS_KEY = 'user.youeye.household_access';
+
+/**
+ * A shared folder's household access marker ('' when none) and when Incus made its volume; null when it is not a
+ * shared folder.
+ */
+export async function sharedFolderAccessMarker(pool: string, name: string): Promise<{ marker: string; created: string } | null> {
+  assertName(pool, 'Storage location');
+  const volume = await customVolume(pool, name);
+  if (!volume || !sharedFolderVolume(pool, volume)) return null;
+  const config = volume.config ?? {};
+  return { marker: config[HOUSEHOLD_ACCESS_KEY] ?? '', created: volume.created_at ?? '' };
+}
+
+/**
+ * Sets a shared folder's household access marker ('' takes it off), only while it still is `expected` (when given):
+ * false when it was changed meanwhile (the owner took access off while a pass finished). Incus merges a PATCH into
+ * the volume's config, so nothing else on it is written back, and '' unsets the key.
+ */
+export async function setSharedFolderAccessMarker(
+  pool: string, name: string, marker: '' | '1' | 'removed', expected?: string,
+): Promise<boolean> {
+  assertName(pool, 'Storage location');
+  const current = await customVolume(pool, name);
+  if (!current || !sharedFolderVolume(pool, current)) throw new Error(`${name} is not a YouEye shared folder`);
+  const now = current.config?.[HOUSEHOLD_ACCESS_KEY] ?? '';
+  if (now === marker) return true;
+  if (expected !== undefined && now !== expected) return false;
+  await complete(await incusRequest('PATCH', `/1.0/storage-pools/${encode(pool)}/volumes/custom/${encode(name)}`,
+    { config: { [HOUSEHOLD_ACCESS_KEY]: marker } }));
+  return true;
+}
+
 /** Every shared folder on the box's reachable storage locations, with its size. */
 export async function listSharedFolderVolumes(): Promise<SharedFolderVolume[]> {
   const found: SharedFolderVolume[] = [];
@@ -388,7 +567,10 @@ export async function listSharedFolderVolumes(): Promise<SharedFolderVolume[]> {
     if (response.type === 'error' || !Array.isArray(response.metadata)) throw new Error('Could not list shared folders');
     for (const volume of response.metadata) {
       const folder = sharedFolderVolume(location.id, volume);
-      if (folder) found.push({ ...folder, sizeBytes: await volumeUsage(location.id, volume.name) });
+      if (folder) {
+        found.push({ ...folder, sizeBytes: await volumeUsage(location.id, volume.name),
+          householdAccess: volume.config?.[HOUSEHOLD_ACCESS_KEY] ?? '' });
+      }
     }
   }
   return found.sort((a, b) => a.group.localeCompare(b.group) || a.pool.localeCompare(b.pool));

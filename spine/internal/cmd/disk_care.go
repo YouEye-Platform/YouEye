@@ -60,6 +60,8 @@ type diskCarePlan struct {
 	// Held is why Next does not start now; HeldDetail says more.
 	Held       string `json:"held,omitempty"`
 	HeldDetail string `json:"held_detail,omitempty"`
+	// Reserve is the system reserve (system_reserve.go), listed by `youeye storage care --json` only.
+	Reserve []reserveState `json:"reserve,omitempty"`
 }
 
 // diskCareGuards are the checks besides the window.
@@ -117,6 +119,8 @@ type diskCareDeps struct {
 	health func(context.Context, storage.PoolStatus, time.Time) diskhealth.Report
 	store  func(diskhealth.Report)
 	logf   func(level slog.Level, format string, args ...any)
+	// reserve reads the system reserve (nil: not listed).
+	reserve func(context.Context) []reserveState
 }
 
 // diskCareJob is the API service's hourly disk care. Its fields remember what the previous tick saw, so the log
@@ -316,6 +320,9 @@ func liveDiskCareDeps() diskCareDeps {
 		start:  startDiskCareOperation,
 		health: host.Read,
 		store:  diskhealth.Store,
+		reserve: func(ctx context.Context) []reserveState {
+			return systemReserveStates(ctx, liveSystemReserveDeps())
+		},
 		logf: func(level slog.Level, format string, args ...any) {
 			logging.LineAt(level, "disk-care", "", format, args...)
 		},

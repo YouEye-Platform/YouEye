@@ -3,8 +3,19 @@ import { requireAdmin } from '@/lib/auth/rbac';
 import { getAppDefinition } from '@/lib/apps/definitions';
 import { getAppUpdateOperation } from '@/lib/market/update-operations';
 import { getMarketUpdateResult, getMarketUpdateResults, isMarketUpdateRunning } from '@/lib/market/update-http';
+import { activeAppJob } from '@/lib/market/app-queue';
 
 export const dynamic = 'force-dynamic';
+
+function queuedView(appId: string) {
+  const job = activeAppJob(appId, ['update']);
+  if (!job) return null;
+  return {
+    jobId: job.id, state: job.state, position: job.position ?? null,
+    after: job.after ? { appId: job.after.appId, name: job.after.name, kind: job.after.kind } : null,
+    ...(job.blockedBy ? { blockedBy: job.blockedBy } : {}),
+  };
+}
 
 export async function GET(request: NextRequest) {
   const auth = await requireAdmin();
@@ -30,10 +41,12 @@ export async function GET(request: NextRequest) {
     } : null,
     // Updated by the Market updater (and so recorded here), not a built-in app's own updater.
     market: !getAppDefinition(appId),
-    // The last update's own outcome in this Control Panel run, and whether one is still on its way to it.
+    // The last updates' own outcomes (kept with their queue jobs a day), and whether one still waits or runs.
     result: getMarketUpdateResult(appId),
     results: getMarketUpdateResults(appId),
     running: isMarketUpdateRunning(appId),
+    // The app's update in the queue: waiting (its place, the job before it) or running.
+    queued: queuedView(appId),
     }, { headers: { 'Cache-Control': 'no-store' } });
   } catch {
     return NextResponse.json({ error: 'Update status is unavailable' }, {

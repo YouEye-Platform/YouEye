@@ -309,7 +309,8 @@ test('--force records its mode first and decides applicability under the lock', 
 });
 
 test('the install-url rollback keeps the data of an install that adopted it', () => {
-  const route = readFileSync(path.join(root, 'src/app/api/market/install-url/route.ts'), 'utf8');
+  // The URL install runs as an install job; its rollback is there.
+  const route = readFileSync(path.join(root, 'src/lib/market/install-jobs.ts'), 'utf8');
   assert.match(route, /uninstallApp\(config\.appId, \{ keepData: config\.adoptRetainedData === true \}\)/);
   assert.doesNotMatch(route, /uninstallApp\(config\.appId, \{ keepData: false \}\)/);
 });

@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { runInNewContext } from "node:vm";
 const require = createRequire(import.meta.url);
 const ts = require("typescript");
-const source = fs.readFileSync(new URL("../src/middleware.ts", import.meta.url), "utf8");
+const source = fs.readFileSync(new URL("../src/proxy.ts", import.meta.url), "utf8");
 const code = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
@@ -19,7 +19,7 @@ runInNewContext(code, {
       json: (body, options) => ({ body, status: options.status }),
       redirect: (url) => ({ redirect: url.href }),
     } };
-    throw Error(`Unexpected middleware dependency ${id}`);
+    throw Error(`Unexpected proxy dependency ${id}`);
   },
 });
 const request = (path) => ({
@@ -30,12 +30,12 @@ const request = (path) => ({
 
 test("first-start and CP-only sessions can fetch pinned lettering without dashboard sign-in", async () => {
   for (const path of ["/mytitle/fonts/abrilfatface.ttf", "/onboarding-fonts/IBMPlexSans-Regular.woff2"]) {
-    assert.deepEqual(await exports.middleware(request(path)), { next: true });
+    assert.deepEqual(await exports.proxy(request(path)), { next: true });
   }
 });
 test("the static lettering exception leaves private pages and APIs protected", async () => {
   for (const path of ["/mytitle/private", "/onboarding-fonts-private", "/timeline"]) {
-    assert.match((await exports.middleware(request(path))).redirect, /\/login\?redirect=/);
+    assert.match((await exports.proxy(request(path))).redirect, /\/login\?redirect=/);
   }
-  assert.equal((await exports.middleware(request("/api/v1/timeline"))).status, 401);
+  assert.equal((await exports.proxy(request("/api/v1/timeline"))).status, 401);
 });

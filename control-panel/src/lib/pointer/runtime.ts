@@ -324,14 +324,30 @@ async function restorePrevious(incus: PointerIncus): Promise<void> {
 }
 
 /**
+ * Why a replacement failed, for a caller that acts on it (the automatic updates at night, auto-update/system-parts.ts):
+ * `pointer-update-refused`, refused before the old container was touched; `pointer-not-put-back`, the new one failed
+ * and the old one could not be put back (YouEye AI may not run until someone looks).
+ */
+export type PointerReplacementCode = 'pointer-update-refused' | 'pointer-not-put-back';
+
+export class PointerReplacementError extends Error {
+  constructor(message: string, readonly code: PointerReplacementCode, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'PointerReplacementError';
+  }
+}
+
+/**
  * Replace the running Pointer container with one from `create` (which makes `youeye-pointer` from the new image),
  * then run `accept` (configure, check, record). The old container waits stopped as `youeye-pointer-previous` until
  * `accept` has finished, and comes back when anything fails; the failure is thrown.
  */
 export async function replacePointerRuntime(create: () => Promise<void>, accept: () => Promise<void>, deps?: { incus?: PointerIncus }): Promise<void> {
   const incus = deps?.incus ?? await defaultIncus();
-  if (await incus.read(POINTER_PREVIOUS)) throw new Error('An earlier YouEye AI update is not settled yet (youeye-pointer-previous exists)');
-  if (!await incus.read(POINTER_CONTAINER)) throw new Error('YouEye AI has no container to update');
+  if (await incus.read(POINTER_PREVIOUS)) {
+    throw new PointerReplacementError('An earlier YouEye AI update is not settled yet (youeye-pointer-previous exists)', 'pointer-update-refused');
+  }
+  if (!await incus.read(POINTER_CONTAINER)) throw new PointerReplacementError('YouEye AI has no container to update', 'pointer-update-refused');
   await incus.stop(POINTER_CONTAINER);
   await hold(incus, POINTER_CONTAINER);
   await incus.rename(POINTER_CONTAINER, POINTER_PREVIOUS);
@@ -343,7 +359,7 @@ export async function replacePointerRuntime(create: () => Promise<void>, accept:
       await restorePrevious(incus);
     } catch (restoreError) {
       console.error('[pointer] the previous YouEye AI could not be put back:', restoreError);
-      throw new Error(`${error instanceof Error ? error.message : String(error)}; the previous YouEye AI could not be put back: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`, { cause: error });
+      throw new PointerReplacementError(`${error instanceof Error ? error.message : String(error)}; the previous YouEye AI could not be put back: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`, 'pointer-not-put-back', { cause: error });
     }
     throw error;
   }

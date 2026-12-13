@@ -11,8 +11,8 @@ const read = (p) => readFileSync(join(root, p), 'utf8');
 
 test('header/config omits the installed-app list for native-app (service) calls', () => {
   const r = read('src/app/api/v1/header/config/route.ts');
-  // service calls (X-YouEye-App) get NO apps/sections; the UI's own header keeps them
-  assert.match(r, /isServiceCall \? \{\} : \{ apps, sections \}/);
+  // service calls (X-YouEye-App) get NO apps/pins; the UI's own header keeps them
+  assert.match(r, /isServiceCall \? \{\} : \{ apps, pins: appsData\.pins \}/);
   assert.match(r, /app-list security fix/);
   // the service-call flag is derived from the app header
   assert.match(r, /const isServiceCall = !!request\.headers\.get\("x-youeye-app"\)/);

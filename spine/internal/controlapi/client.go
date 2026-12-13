@@ -49,6 +49,11 @@ type SSEEvent struct {
 	Version    string `json:"version,omitempty"`
 	// OperationID is the update operation the event belongs to (Market app updates, once it exists).
 	OperationID string `json:"operationId,omitempty"`
+	// UpdateStage is the stage a Market app update is in (download, stopping, restore-point, new-image, starting,
+	// health-check, done); Message is then that stage's fixed text. Shown marks the updater's own fixed words (a
+	// download's percent, a database move's steps), which are printed as they are.
+	UpdateStage string `json:"updateStage,omitempty"`
+	Shown       bool   `json:"shown,omitempty"`
 }
 
 // RequestTimeout bounds an ordinary Control Panel request, which the Control Panel answers at once.

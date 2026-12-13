@@ -11,14 +11,14 @@
  * and shared storage groups (realized by each member's `storageGroup` volume at install).
  */
 
-import { installApp } from './engine';
+import { connectInstalledApp, installApp } from './engine';
 import { logOperationFailure, sanitiseInstallEvent, sensitivitySafeInstallError } from './install-tracker';
 import { resolveCatalogApp } from './catalog';
 import { listInstalledApps } from './metadata';
 import { connectApps } from '../bridges/manager';
 import { forgetBridgeSuggestion } from '../bridges/suggestions';
 import { settingsService } from '../settings';
-import type { InstallConfig, InstallEventCallback, MarketBundle } from './types';
+import type { InstallConfig, InstallEvent, InstallEventCallback, MarketBundle } from './types';
 
 async function platformDomain(): Promise<string> {
   const settings = await settingsService.getRaw();
@@ -118,13 +118,22 @@ export async function installBundle(
         manifestDigest: reference.digest,
         // Bundle members stay household-only (the owner is not asked per member).
         publicAccess: false,
+        // The bundle installs these members and wires its connections after them (below): the member's line counts
+        // neither as left "to approve" or waited for.
+        bundleWiring: { members: bundle.members, connections: bundle.connections.map(({ from, to }) => ({ from, to })) },
+        // Recorded with the app and sent to the dashboard, which keeps the bundle's apps in one folder. A member
+        // installed before keeps its own place.
+        bundle: { id: bundle.id, name: bundle.name },
         // A member removed before installs again like a single app: the owner reopens its policy, and its
         // retained data is adopted only when the owner said so.
         ...(options.admissionActorId ? { admissionActorId: options.admissionActorId } : {}),
         ...(options.adoptRetainedData?.includes(memberId) ? { adoptRetainedData: true } : {}),
       };
       onEvent({ step, totalSteps, status: 'running', message: `Installing ${manifest.metadata.name}…`, phase: 'install' });
-      await installApp(manifest, config, (e) => onEvent(sanitiseInstallEvent({ ...e, step, totalSteps })), signal);
+      const memberEvent = (e: InstallEvent) => onEvent(sanitiseInstallEvent({ ...e, step, totalSteps }));
+      await installApp(manifest, config, memberEvent, signal);
+      // A member has no ticked connections (the bundle wires its own below): only the line about what waits.
+      await connectInstalledApp(manifest, config, memberEvent, { step, totalSteps });
       installed.add(memberId);
       result.members.push({ appId: memberId, status: 'installed' });
       onEvent({ step, totalSteps, status: 'success', message: `Installed ${manifest.metadata.name}`, phase: 'install' });

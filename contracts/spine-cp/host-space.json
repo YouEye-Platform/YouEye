@@ -1,0 +1,30 @@
+{
+  "schema": "youeye.host-space.v1",
+  "read_at": "2026-12-12T10:30:00Z",
+  "areas": [
+    {
+      "name": "state",
+      "path": "/var/lib/youeye-state",
+      "total_bytes": 4294967296,
+      "used_bytes": 3665821696,
+      "free_bytes": 629145600,
+      "available_bytes": 414187520
+    },
+    {
+      "name": "system",
+      "path": "/",
+      "total_bytes": 6442450944,
+      "used_bytes": 4509716480,
+      "free_bytes": 1932734464,
+      "available_bytes": 1610612736
+    },
+    {
+      "name": "data",
+      "path": "default",
+      "total_bytes": 32212254720,
+      "used_bytes": 8589934592,
+      "free_bytes": 23622320128,
+      "available_bytes": 23622320128
+    }
+  ]
+}

@@ -22,6 +22,9 @@ export interface AppUpdateProvider {
   cleanup(record: AppUpdateRecord): Promise<void>;
 }
 
+/** What `prepare` does that a person sees: the app stops, then its restore points are made. */
+export type AppUpdatePreparePhase = 'stopping' | 'restore-point';
+
 export class AppUpdateTransaction {
   constructor(readonly lease: AppUpdateJournalLease, private readonly provider: AppUpdateProvider) {}
   record(): AppUpdateRecord { return this.lease.snapshot(); }
@@ -32,11 +35,14 @@ export class AppUpdateTransaction {
     this.lease.complete(id);
     return result;
   }
-  async prepare(): Promise<void> {
+  /** Stops the app's writers and makes its restore points; `onPhase` hears each of the two as it begins. */
+  async prepare(onPhase?: (phase: AppUpdatePreparePhase) => void): Promise<void> {
     await this.mutate('initialize-recovery-plan', () => this.provider.initialize(this.record()));
     this.lease.transition('quiescing');
+    onPhase?.('stopping');
     await this.mutate('quiesce-writers', () => this.provider.quiesce(this.record()));
     this.lease.transition('checkpointing');
+    onPhase?.('restore-point');
     for (const resource of this.record().resources.filter(r => r.mutable)) {
       const point = await this.mutate(`checkpoint-${updateResourceKey(resource).slice(0, 24)}`,
         () => this.provider.checkpoint(this.record(), resource));
@@ -103,12 +109,13 @@ export async function runAppUpdateTransaction<T>(
   store: AppUpdateJournalStore, input: NewAppUpdate, provider: AppUpdateProvider,
   apply: (transaction: AppUpdateTransaction) => Promise<{ value: T; metadataDigest: string }>,
   onAdmitted?: (operationId: string) => void,
+  onPhase?: (phase: AppUpdatePreparePhase) => void,
 ): Promise<T> {
   return store.withExecutor(input, async lease => {
     const transaction = new AppUpdateTransaction(lease, provider);
     try {
       onAdmitted?.(lease.snapshot().id);
-      await transaction.prepare();
+      await transaction.prepare(onPhase);
       const result = await apply(transaction);
       if (transaction.record().phase !== 'verifying') throw new Error('Update verification phase was not completed');
       await transaction.commit(result.metadataDigest);

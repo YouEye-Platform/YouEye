@@ -17,7 +17,7 @@
  * 12. Register with UI dashboard
  */
 
-import { withAppInventory, withAppLifecycle } from './update-admission';
+import { withAppInventory, withAppLifecycle, withUserOperationLockWait } from './update-admission';
 import { sourceTakesPublicAccess } from './source';
 import type { OCIManifest } from '../infrastructure/types';
 import { SYSTEM_BASE_IMAGE_ALIAS as NATIVE_BASE_IMAGE } from '../infrastructure/base-image';
@@ -50,7 +50,7 @@ import {
   readInstallMetadata,
 } from './metadata';
 import { getInstalledApp, upsertInstalledApp, removeInstalledApp, updateForwardAuthEnabled } from './installed-apps';
-import { explicitInstallPublicAccess, gateOnlyReason } from './public-access';
+import { explicitInstallPublicAccess, gateOnlyReason, installYouEyeSignIn, recordedGateBypass } from './public-access';
 import { deployOCIContainer, startOCIContainer } from '../infrastructure/oci-deployer';
 import type { AppDevicePlan } from './app-devices';
 import { joinHomeNetworkAndWait } from './home-network-join';
@@ -68,10 +68,14 @@ import {
   writeAppSecret,
   deleteAllAppSecrets,
 } from '../infrastructure/secrets';
-import { credentialRecords, secretGenerator } from './manifest-secrets';
+import {
+  credentialRecords, lateSecretRecords, recordRestoreGeneratedSecret, removeRestoreGeneratedSecrets, restoredSecrets,
+  secretGenerator,
+} from './manifest-secrets';
 import { addRoute, getRoutes, removeRoute, migrateSystemUpstreamsToIPv4, resolveCaddyUpstreamDial } from '../caddy/client';
 import { waitForHealthCheck } from './health';
 import { applyAppPorts, keptPortsOf, planAppPorts, withConnect, withPortReservation, type PortPlan } from './app-ports';
+import { installBundleField, uiRegistrationExtras, type UIRegistrationExtras } from './ui-registration';
 import { installSetupPlan, runSetup, setupFor } from './setup-runner';
 import {
   createOAuthClient,
@@ -133,6 +137,7 @@ import {
   type PointerManagedInstallation,
 } from '@/lib/pointer/managed-apps';
 import { deleteAppStorage, ensureAppStorage, findAppOwnedVolumes, volumesForContainer } from './storage';
+import { requestSharedFolderAccess } from './shared-folder-access';
 import { spineClient } from '../spine/client';
 import { fileImageOf, stageFileImage } from './app-image-file';
 import { appServiceCredentials } from '../apps/service-credential-store';
@@ -175,6 +180,11 @@ interface RollbackContext {
    * before (null: none). A rollback that keeps the data puts these back; one that does not deletes every input.
    */
   inputsBefore?: Record<string, string | null>;
+  /**
+   * The secrets a restore generated because no YouEye ever wrote them (see the restore's secrets step). A rollback that
+   * keeps the data deletes them, so a retry finds them missing again and marks them late again.
+   */
+  restoreGeneratedSecrets?: string[];
 }
 
 interface RollbackResult {
@@ -366,6 +376,13 @@ async function rollbackInstall(
       recordFailure('app inputs', err);
     }
   }
+  if (ctx.preserveData && ctx.restoreGeneratedSecrets?.length) {
+    try {
+      await removeRestoreGeneratedSecrets(ctx.appId, ctx.restoreGeneratedSecrets);
+    } catch (err) {
+      recordFailure('secrets the restore generated', err);
+    }
+  }
   if (!ctx.preserveData) {
     try {
       await deleteAllAppSecrets(ctx.appId);
@@ -388,9 +405,11 @@ async function rollbackInstall(
   }
 
   // 6b. Remove any late dashboard registration before releasing recovery
-  // ownership. A missing record is already clean.
+  // ownership. A missing record is already clean. A restore or a kept-data
+  // reinstall keeps each person's place, pins and folders for the app, as the
+  // keep-data removal before it did.
   try {
-    await unregisterAppWithUI(ctx.appId);
+    await unregisterAppWithUI(ctx.appId, Boolean(ctx.preserveData));
     const { isAppRegisteredWithUI } = await import('./reconciler');
     if (await isAppRegisteredWithUI(ctx.appId)) throw new Error('UI registration remains');
   } catch (err) {
@@ -736,13 +755,25 @@ function resolveForwardAuth(manifest: AppManifest, hasSSOEnabled: boolean, expli
  */
 export function installWantsPublicAccess(
   manifest: Pick<AppManifest, 'publicAccess' | 'sso' | 'credentials' | 'env_mapping' | 'containers'>,
-  config: Pick<InstallConfig, 'publicAccess' | 'forwardAuthGate' | 'sourceId'>,
+  config: Pick<InstallConfig, 'publicAccess' | 'forwardAuthGate' | 'sourceId' | 'youeyeSignIn'>,
 ): boolean {
   // Any market's default counts, the official one's or an added market's the owner trusted; never an app added by URL.
   const market = sourceTakesPublicAccess(config.sourceId);
-  // An app without a sign-in of its own (or one that trusts the gate's login header) stays for users only.
-  if (gateOnlyReason(manifest, market)) return false;
+  // An app without a sign-in of its own (or one that trusts the gate's login header, or signs in with YouEye only)
+  // stays for users only.
+  if (gateOnlyReason(manifest, market, config.youeyeSignIn === true)) return false;
   return explicitInstallPublicAccess(config) ?? (manifest.publicAccess === true && market);
+}
+
+/**
+ * The install record's bypass list (`gateBypass`) and the owner's choice (`youeyeSignIn`), present only when the app
+ * has a list from a market.
+ */
+function gateBypassField(
+  manifest: AppManifest, config: Pick<InstallConfig, 'sourceId' | 'youeyeSignIn'>,
+): Pick<InstallMetadata, 'gateBypass' | 'youeyeSignIn'> {
+  const gateBypass = recordedGateBypass(manifest, sourceTakesPublicAccess(config.sourceId));
+  return gateBypass ? { gateBypass, youeyeSignIn: config.youeyeSignIn === true } : {};
 }
 
 /**
@@ -831,6 +862,7 @@ function buildInstallRecoveryMetadata(
     enableSSO: ssoEnabled,
     forwardAuthEnabled,
     protectWithAccountLogin: hasOwnAccountLogin || forwardAuthEnabled,
+    ...gateBypassField(manifest, config),
     installedAt: new Date().toISOString(),
     installedVersion,
     catalogVersion: installedVersion || undefined,
@@ -842,11 +874,14 @@ function buildInstallRecoveryMetadata(
       jobImages: [...new Set(manifest.jobs.map((job) => job.image))] } : {}),
     ...(manifest.routes?.length ? { routes: routeRecordsOf(manifest, manifest.metadata.id) } : {}),
     ...(manifest.noWebAddress ? { noWebAddress: true as const } : {}),
+    ...installBundleField(config),
     ssoSlug,
     ssoClientId: ssoSlug,
     forwardAuthSlug: forwardAuthEnabled ? `youeye-fa-${manifest.metadata.id}` : undefined,
     manifestSource: config.sourceRepoUrl || 'market',
     credentials: credentialRecords(manifest),
+    // A restore or a reinstall from kept data runs no install setup: a credential that was never set up stays so.
+    lateSecrets: restoreOptions?.lateSecrets ? lateSecretRecords(manifest, restoreOptions.lateSecrets, []) : undefined,
     selectedIntegrations,
     databaseMode: manifest.database?.mode ?? 'none',
     databaseName: manifest.database?.mode === 'shared' ? manifest.database.name : undefined,
@@ -1079,6 +1114,7 @@ async function registerAppWithUI(
   ssoEntryUrl?: string,
   linkHandlers?: Array<{ type: string; description: string; endpoint?: string; triggers: string[] }>,
   manifest?: Record<string, unknown>,
+  extras: UIRegistrationExtras = {},
 ): Promise<void> {
   const uiIP = await getIncusContainerIP('youeye-ui');
   if (!uiIP) throw new Error('YE-UI container IP is unavailable');
@@ -1097,6 +1133,8 @@ async function registerAppWithUI(
   if (manifest) {
     payload.manifest = manifest;
   }
+  // The bundle that installed it, and (only for a fresh install) `new_install`: the dashboard places a new app once.
+  Object.assign(payload, extras);
 
   const res = await fetch(`http://${uiIP}:3000/api/v1/apps/register`, {
     method: 'POST',
@@ -1112,14 +1150,14 @@ async function registerAppWithUI(
   }
 }
 
-async function unregisterAppWithUI(appId: string): Promise<void> {
+async function unregisterAppWithUI(appId: string, keepData = false): Promise<void> {
   const uiIP = await getIncusContainerIP('youeye-ui');
   if (!uiIP) throw new Error('YE-UI container IP is unavailable');
   const bridgeToken = await readBridgeToken();
   if (!bridgeToken) throw new Error('UI bridge token is unavailable');
   const response = await fetch(`http://${uiIP}:3000/api/v1/apps/${encodeURIComponent(appId)}/unregister`, {
     method: 'DELETE',
-    headers: { 'X-UI-Bridge-Token': bridgeToken },
+    headers: { 'X-UI-Bridge-Token': bridgeToken, 'X-YouEye-Keep-Data': keepData ? 'true' : 'false' },
   });
   if (!response.ok && response.status !== 404) {
     throw new Error(`UI unregister failed with HTTP ${response.status}`);
@@ -1403,6 +1441,9 @@ export async function installApp(
   restoreOptions?: RestoreOptions
 ): Promise<void> {
   const appId = manifest.metadata.id;
+  // Sign in with YouEye only (an app with `gate_bypass:` from a market): the request's choice, on by default. Decided
+  // once here, so the gate, who may enter, the record and every render (`${access.youeye_sign_in}`) agree.
+  config = { ...config, youeyeSignIn: installYouEyeSignIn(manifest, sourceTakesPublicAccess(config.sourceId), config) };
   const dbMode = manifest.database?.mode ?? 'none';
   const dbName = manifest.database?.name ?? '';
   const dbUser = manifest.database?.user ?? '';
@@ -1417,7 +1458,7 @@ export async function installApp(
     preserveData: !!restoreOptions,
   };
 
-  return withAppInventory(() => withAppLifecycle(appId, () => withPortReservation(appId, () => withAppNetworkOperationLock(appId, 'install', async () => {
+  await withAppInventory(() => withAppLifecycle(appId, () => withPortReservation(appId, () => withAppNetworkOperationLock(appId, 'install', async () => {
     // An app that needs a newer YouEye is refused before anything is created.
     await assertYouEyeRequirement(manifest);
     const restoringBackup = Boolean(restoreOptions);
@@ -1485,6 +1526,13 @@ export async function installApp(
       // Every other web address of the app is behind the same rules.
       ...(rollbackCtx.routeHosts ?? []).map((host) => ({ host })),
     ] });
+    // Its own login off (YouEye sign-in only): a kept open policy closes before anything of the app runs.
+    if (!manifest.noWebAddress && config.youeyeSignIn === true) {
+      const { closeGateForYouEyeSignIn } = await import('@/lib/admission/store');
+      const { closed } = await closeGateForYouEyeSignIn({ appId, actorId: config.admissionActorId, at: 'install',
+        version: manifest.version });
+      if (closed) config.youeyeSignInClosedGate = true;
+    }
     config.admissionInstallationId = admission.installationId;
     rollbackCtx.installationId = admission.installationId;
     config.admissionDataOwnerId = admission.ownerId;
@@ -1560,6 +1608,7 @@ export async function installApp(
           devicePlan,
           inputPlan,
           portPlan,
+          restoringBackup,
         );
       } catch (error) {
         if (error instanceof AppServiceIntegrationPending) throw error;
@@ -1582,6 +1631,34 @@ export async function installApp(
       await stagedNativeArtifacts.cleanup();
     }
   }))));
+}
+
+/**
+ * After `installApp` (never after a backup restore, which brings the app's connections back itself): the connections
+ * the owner ticked in the install dialog are made, each as Settings' Approve makes it (the other app's lock is taken
+ * then), and one line says what was made and what is left (install-connections.ts). The caller runs it once the
+ * install's platform lifecycle hold is released, as a user operation: a consumer's connect file can wait for minutes,
+ * and Spine's Control Panel restart or a System update must not wait for that (an approval in Settings does not hold
+ * the platform either). `at` is the install's last step, for the progress. Never throws: nothing here fails the install.
+ */
+export async function connectInstalledApp(
+  manifest: AppManifest,
+  config: InstallConfig,
+  onEvent: InstallEventCallback,
+  at: { step: number; totalSteps: number },
+): Promise<void> {
+  const appId = manifest.metadata.id;
+  const send = (status: InstallEvent['status'], message: string) => emit(onEvent, at.step, at.totalSteps, status, message);
+  try {
+    const { finishInstallConnections } = await import('./install-connections');
+    await withUserOperationLockWait(() => finishInstallConnections(appId, config.customName || manifest.metadata.name || appId,
+      config.connections ?? [], send, { bundle: config.bundleWiring }));
+  } catch (error) {
+    logOperationFailure(`Connecting ${appId} after its install`, error);
+    if (config.connections?.length) {
+      send('warning', 'The connections you turned on were not made. They wait in Settings → Apps → Connections.');
+    }
+  }
 }
 
 /**
@@ -1609,6 +1686,8 @@ async function installAppLocked(
   devicePlan: AppDevicePlan,
   inputPlan: InstallInputPlan,
   portPlan: PortPlan,
+  /** A backup restore (not a fresh install, nor a reinstall that takes over kept data). */
+  restoringBackup: boolean,
 ): Promise<void> {
   const appId = manifest.metadata.id;
 
@@ -1643,10 +1722,21 @@ async function installAppLocked(
 
   if (restoreOptions?.skipSecrets) {
     emit(onEvent, step, totalSteps, 'running', 'Reading restored secrets...');
-    for (const secret of manifest.secrets) {
-      const secretValue = await readAppSecret(appId, secret.name);
-      if (secretValue === null) throw new Error(`Restored secret ${secret.name} is missing`);
-      secrets[secret.name] = secretValue;
+    // A secret an update before 0.6.20 never wrote is generated, as in an update (restoredSecrets); any other missing
+    // one stops the restore.
+    const restored = await restoredSecrets(appId, manifest, async (name) => {
+      (rollbackCtx.restoreGeneratedSecrets ??= []).push(name);
+      // Recorded before it is written: a restart before the install finishes leaves no secret nobody knows of.
+      const recovery = await readInstallMetadata(appId);
+      if (!recovery || recovery.lifecycleState !== 'installing') {
+        throw new Error('Durable install recovery metadata is unavailable before a secret is generated');
+      }
+      recordRestoreGeneratedSecret(recovery, manifest, name);
+      await saveInstallMetadata(recovery);
+    });
+    Object.assign(secrets, restored.values);
+    for (const name of restored.generated) {
+      emit(onEvent, step, totalSteps, 'success', `Generated ${name}: no earlier YouEye wrote it, and nothing used it`);
     }
     emit(onEvent, step, totalSteps, 'success', 'Secrets read from backup');
   } else {
@@ -2364,6 +2454,7 @@ async function installAppLocked(
     enableSSO: ssoEnabled,
     forwardAuthEnabled,
     protectWithAccountLogin: ssoEnabled || nativeIdentityIntegrationPlanned || forwardAuthEnabled,
+    ...gateBypassField(manifest, config),
     installedAt: provisionalMetadata.installedAt,
     installedVersion,
     catalogVersion: installedVersion || undefined,
@@ -2381,6 +2472,9 @@ async function installAppLocked(
     forwardAuthSlug: rollbackCtx.forwardAuthSlug,
     manifestSource: config.sourceRepoUrl || 'market',
     credentials: credentialRecords(manifest),
+    // A restore or a reinstall from kept data runs no install setup: a credential that was never set up stays so, and
+    // one whose secret this restore generated was never set up either.
+    lateSecrets: lateSecretRecords(manifest, restoreOptions?.lateSecrets, rollbackCtx.restoreGeneratedSecrets ?? []),
     selectedIntegrations,
     ssoEntryUrl: manifest.sso?.entry_url
       ? resolveVariables(manifest.sso.entry_url, ctx)
@@ -2402,6 +2496,8 @@ async function installAppLocked(
     ...(gpuRecord ? { gpu: { ...gpuRecord, ...(gpuSetupFailed ? { setupPending: true as const } : {}) } } : {}),
     ...(portPlan.ports.length ? { ports: portPlan.ports } : {}),
     ...(manifest.noWebAddress ? { noWebAddress: true as const } : {}),
+    // The Market bundle that installed it (the dashboard keeps a bundle's apps in one folder).
+    ...installBundleField(config),
   };
   // Native apps are Market apps: no product release sequence floor is written for them any more.
   await saveInstallMetadata(meta);
@@ -2437,15 +2533,15 @@ async function installAppLocked(
     throw err;
   }
 
-  // ── Step 12: Generate suggestions for unapproved connections ──
+  // ── Step 12: Suggestions for the connections not approved ──
+  // Quietly: what was made and what is left is said in one line once the install is done (installConnectionsLine).
+  // The connections ticked in the install dialog get their suggestion too (kept when their approval fails), but no
+  // notice: the install approves them next.
 
   try {
-    const suggestions = await generateSuggestionsForApp(manifest);
-    if (suggestions.length > 0) {
-      emit(onEvent, step, totalSteps, 'success', `Generated ${suggestions.length} connection suggestions`);
-    }
-  } catch {
-    console.warn('[engine] Suggestions generation failed');
+    await generateSuggestionsForApp(manifest, undefined, { approving: config.connections ?? [] });
+  } catch (error) {
+    logOperationFailure(`Connection suggestions for ${appId}`, error);
   }
 
   } catch (err) {
@@ -2501,6 +2597,8 @@ async function installAppLocked(
       dashboardRegistration.ssoEntryUrl,
       dashboardRegistration.linkHandlers ?? [],
       withConnect(manifest as unknown as Record<string, unknown>, finalMetadata),
+      // A restore registers the app again; a fresh install (kept data taken over included) is new to the dashboard.
+      uiRegistrationExtras(finalMetadata, { newInstall: !restoringBackup }),
     );
     const { isAppRegisteredWithUI } = await import('./reconciler');
     if (!await isAppRegisteredWithUI(appId)) throw new Error('Dashboard registration did not read back after commit');
@@ -2512,6 +2610,7 @@ async function installAppLocked(
       await saveInstallMetadata(finalMetadata);
       emit(onEvent, step, totalSteps, 'success', 'App runtime restored; service credentials await reconciliation');
       await activateWaitingConnections();
+      requestSharedFolderAccess(finalMetadata.storageVolumes ?? []);
       return;
     }
     await activateProvisionedCredential(appId, () => probeNativeAppCredential(appId, manifest));
@@ -2555,6 +2654,23 @@ async function installAppLocked(
         await updateForwardAuthEnabled(appId, !publicNow);
       }
     }
+    // An app that signs in with YouEye only has its own login off: a policy kept open (a reinstall, a restore) closes
+    // (already before its containers were made; again here for a kept policy adopted since).
+    if (!manifest.noWebAddress && config.youeyeSignIn === true) {
+      const { closeGateForYouEyeSignIn } = await import('@/lib/admission/store');
+      const { closed } = await closeGateForYouEyeSignIn({ appId, actorId: config.admissionActorId, at: 'install',
+        version: finalMetadata.installedVersion });
+      if (closed || config.youeyeSignInClosedGate) {
+        emit(onEvent, step, totalSteps, 'success', `${manifest.metadata.name} signs in with YouEye only, so its address `
+          + 'is for your users only again. Who may open it stays as it was.');
+      }
+      if (finalMetadata.forwardAuthEnabled !== true || finalMetadata.protectWithAccountLogin !== true) {
+        finalMetadata.forwardAuthEnabled = true;
+        finalMetadata.protectWithAccountLogin = true;
+        await saveInstallMetadata(finalMetadata);
+        await updateForwardAuthEnabled(appId, true);
+      }
+    }
     await pushConnectionsToUI(appId);
     const { reconcileAdmissionProjections, admissionReconciliationState } = await import('@/lib/admission/projection');
     await reconcileAdmissionProjections();
@@ -2585,6 +2701,8 @@ async function installAppLocked(
     throw error;
   }
   await activateWaitingConnections();
+  // Its shared folders' files open to every app that uses them, in the background (shared-folder-access.ts).
+  requestSharedFolderAccess(finalMetadata?.storageVolumes ?? []);
 
   /**
    * Connections other apps were waiting for (from a bundle) that target this app. They need

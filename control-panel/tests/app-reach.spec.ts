@@ -144,7 +144,7 @@ test('updates keep the record\'s choices; restores carry them; requests can\'t s
   assert.doesNotMatch(updater, /installMeta\.(lanAccess|internet)\b|delete installMeta\.(lanAccess|internet)/);
   // A restore hands the backed-up record's fields to the install (absent stays absent: restoredReachOf).
   assert.match(source('src/lib/backup/app-restore.ts'), /restoredReach: restoredReachOf\(backedUpInstallMeta\),/);
-  assert.match(source('src/app/api/market/install/route.ts'), /delete config\.restoredReach;/);
+  assert.match(source('src/lib/market/install-jobs.ts'), /delete config\.restoredReach;/); // the install route's job
   // The install records them and keeps NAT for the internet or the home network.
   const engine = source('src/lib/market/engine.ts');
   assert.match(engine, /const reach = installReach\(manifest, config\);/);

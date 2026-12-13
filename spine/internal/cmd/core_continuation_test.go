@@ -873,16 +873,31 @@ func TestCoreContinuationGivesUpASucceededStepNoLookCanRecord(t *testing.T) {
 	}
 }
 
-// untilExecutor fails every look at its step until a moment.
-type untilExecutor struct {
+// childEndExecutor fails every look at its step while the step's child runs, and for a few looks more once it ended.
+type childEndExecutor struct {
 	recoveringExecutor
-	step  string
-	until time.Time
+	step string
+	end  *childEnd
 }
 
-func (e untilExecutor) Observe(ctx context.Context, j systemupdate.CoreJournal, s systemupdate.CoreStep) (systemupdate.CoreActionObservation, error) {
-	if s.Name == e.step && time.Now().Before(e.until) {
-		return systemupdate.CoreActionObservation{}, fmt.Errorf("native unit observation unavailable")
+// childEnd is the child's end as the test drives it, look by look: no wall time decides anything.
+type childEnd struct {
+	mu        sync.Mutex
+	ended     bool
+	failsLeft int // looks that still fail once the child ended
+}
+
+func (e childEndExecutor) Observe(ctx context.Context, j systemupdate.CoreJournal, s systemupdate.CoreStep) (systemupdate.CoreActionObservation, error) {
+	if s.Name == e.step {
+		e.end.mu.Lock()
+		fail := !e.end.ended || e.end.failsLeft > 0
+		if e.end.ended && e.end.failsLeft > 0 {
+			e.end.failsLeft--
+		}
+		e.end.mu.Unlock()
+		if fail {
+			return systemupdate.CoreActionObservation{}, fmt.Errorf("native unit observation unavailable")
+		}
 	}
 	return e.recoveringExecutor.Observe(ctx, j, s)
 }
@@ -890,28 +905,46 @@ func (e untilExecutor) Observe(ctx context.Context, j systemupdate.CoreJournal, 
 // The bounded waits count from when their own reason began. Looks that fail while the child runs are waited for
 // without a limit; until 0.6.15 they used up the patience for what follows, so a child that then succeeded (or
 // left processes that ended a moment later) was given up at the first look and a good update was rolled back.
+// The waits run on a clock the test steps at each failed look (coreNow), so a loaded machine cannot reorder them:
+// the child runs for two patiences of that clock, then ends with success while two more looks fail.
 func TestCoreContinuationCountsEachPatienceFromItsOwnBeginning(t *testing.T) {
 	for _, after := range []string{systemupdate.CoreChildGone, systemupdate.CoreChildLingering} {
 		t.Run(after, func(t *testing.T) {
-			oldSucceeded, oldLingering := coreSucceededPatience, coreLingeringPatience
-			coreSucceededPatience, coreLingeringPatience = 400*time.Millisecond, 400*time.Millisecond
-			defer func() { coreSucceededPatience, coreLingeringPatience = oldSucceeded, oldLingering }()
+			patience, shortest := coreLingeringPatience, coreSucceededPatience
+			if shortest > patience {
+				patience, shortest = shortest, patience
+			}
+			var mu sync.Mutex
+			clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			oldNow := coreNow
+			coreNow = func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+			defer func() { coreNow = oldNow }()
 			lines := captureCoreNotices(t)
 			m, base, j := continuationFixture(t, false)
 			base.running = "apply-cp"
-			began := time.Now()
-			// The child runs, unobservable, for longer than either patience; then it ends with success and the
-			// looks keep failing for a moment more.
-			ends := began.Add(2 * coreSucceededPatience)
-			e := untilExecutor{recoveringExecutor: recoveringExecutor{continuationExecutor: base, fail: map[string]bool{}, lose: map[string]bool{}}, step: "apply-cp", until: ends.Add(50 * time.Millisecond)}
+			began := clock
+			ends := began.Add(2 * patience)
+			end := &childEnd{failsLeft: 2}
+			e := childEndExecutor{recoveringExecutor: recoveringExecutor{continuationExecutor: base, fail: map[string]bool{}, lose: map[string]bool{}}, step: "apply-cp", end: end}
 			m.Executor = e
-			var once sync.Once
+			looks := 0
 			c := coreContinuation{manager: m,
 				childState: func(context.Context, systemupdate.CoreJournal, systemupdate.CoreStep) string {
-					if time.Now().Before(ends) {
-						return systemupdate.CoreChildNotKnown
+					mu.Lock()
+					defer mu.Unlock()
+					looks++
+					end.mu.Lock()
+					defer end.mu.Unlock()
+					if !end.ended {
+						clock = clock.Add(patience / 4) // each look while the child runs: a quarter patience
+						if clock.Before(ends) {
+							return systemupdate.CoreChildNotKnown
+						}
+						base.finish(j.RequestID, "apply-cp")
+						end.ended = true
+						return after
 					}
-					once.Do(func() { base.finish(j.RequestID, "apply-cp") })
+					clock = clock.Add(shortest / 10) // the looks that still fail once it ended: a moment of the shorter patience
 					return after
 				},
 				childSucceeded: func(context.Context, systemupdate.CoreJournal, systemupdate.CoreStep) bool { return true }}
@@ -921,6 +954,9 @@ func TestCoreContinuationCountsEachPatienceFromItsOwnBeginning(t *testing.T) {
 			}
 			if e.started("recovery-fence") != 0 || e.started("apply-cp") != 1 {
 				t.Fatalf("starts=%v", e.starts)
+			}
+			if !end.ended || looks < 8 {
+				t.Fatalf("the child ended=%v after %d looks: the waits were not exercised", end.ended, looks)
 			}
 		})
 	}

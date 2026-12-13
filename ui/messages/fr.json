@@ -37,13 +37,7 @@
     "searchApps": "Rechercher des applications",
     "noAppsFound": "Aucune application trouvée",
     "launcherHint": "Ouvrez n’importe laquelle de vos applications",
-    "timeline": "Chronologie",
-    "settings": "Paramètres",
-    "signOut": "Déconnexion",
     "controlPanel": "Panneau de contrôle",
-    "themeLight": "Clair",
-    "themeDark": "Sombre",
-    "themeSystem": "Système",
     "notifications": "Notifications",
     "folder": "Dossier",
     "removeFromFolder": "Retirer du dossier"
@@ -320,43 +314,83 @@
   },
   "appDrawer": {
     "title": "Apps",
-    "description": "Applications installées",
-    "searchApps": "Rechercher des apps...",
-    "noAppsInstalled": "Aucune app installée",
-    "noMatchingApps": "Aucune app correspondante",
-    "other": "Autres",
+    "yourApps": "Vos apps",
+    "searchApps": "Rechercher des apps",
+    "loading": "Chargement de vos apps",
+    "loadFailed": "Impossible de charger vos apps.",
+    "tryAgain": "Réessayer",
+    "saveFailed": "Impossible d'enregistrer votre tiroir. Il affiche ce qui est enregistré.",
+    "emptyTitle": "Épinglez les apps que vous utilisez le plus",
+    "emptyNote": "Votre tiroir ne montre que ce que vous épinglez. Toutes les apps restent dans Toutes les apps.",
+    "suggestionsLabel": "Les plus utilisées dans ce foyer",
+    "noAppsInstalled": "Pas encore d'apps",
+    "noAppsAdmin": "Les apps que vous installez depuis le Market apparaissent ici.",
+    "noAppsPerson": "Les apps apparaissent ici une fois installées.",
+    "visitMarket": "Ouvrir le Market",
+    "resultCount": "{count, plural, one {# app} other {# apps}}",
+    "noAppCalled": "Aucune app nommée « {query} ».",
+    "lookInMarket": "Chercher dans le Market",
+    "inFolder": "Dans {name}",
+    "pin": "Épingler",
+    "pinned": "Épinglée",
+    "pinApp": "Épingler {name} au tiroir",
+    "takeOut": "Retirer {name} du tiroir",
+    "pinnedNotice": "{name} est dans votre tiroir.",
+    "takenOut": "{name} n'est plus dans votre tiroir. Elle reste dans Toutes les apps.",
+    "moved": "{name} est maintenant à la place {place} sur {count}.",
+    "newApp": "Nouvelle",
+    "folderLabel": "{name}, dossier, {count, plural, one {# app} other {# apps}}",
+    "back": "Vos apps",
+    "editDrawer": "Modifier le tiroir",
     "doneEditing": "Terminé",
-    "statusRunning": "En cours",
-    "statusDegraded": "Dégradé",
-    "statusDown": "Hors service",
-    "statusUnknown": "Inconnu",
-    "manageApps": "Gérer les apps",
-    "visitMarket": "Visiter Market",
+    "editHint": "Faites glisser pour changer l'ordre, ou utilisez les flèches. Une app retirée reste dans Toutes les apps.",
     "addApp": "Ajouter une app",
-    "removeApp": "Retirer du tiroir",
+    "addHint": "Cherchez une app, puis épinglez-la.",
     "allApps": "Toutes les apps",
-    "noAppsToAdd": "Tout est déjà dans votre tiroir"
+    "allAppsCount": "Toutes les apps, {count, plural, one {# app} other {# apps}}",
+    "columns": "Colonnes",
+    "iconSize": "Taille des icônes"
   },
   "notifications": {
     "title": "Notifications",
-    "markAllRead": "Tout marquer comme lu",
-    "noNotifications": "Aucune notification",
-    "dismiss": "Ignorer",
-    "system": "Système",
-    "justNow": "à l'instant",
-    "minutesAgo": "il y a {count} min",
-    "hoursAgo": "il y a {count} h",
-    "daysAgo": "il y a {count} j",
-    "viewAll": "Voir toutes les notifications",
+    "titleWithNew": "Notifications, {count} nouvelles",
+    "clearAll": "Tout effacer",
+    "clear": "Effacer",
+    "clearOne": "Effacer {title}",
+    "more": "Plus",
+    "moreFor": "Plus pour {app}",
+    "new": "Nouveau",
+    "today": "Aujourd’hui",
+    "yesterday": "Hier",
+    "warning": "Avertissement",
+    "error": "Erreur",
     "view": "Voir",
+    "moreFrom": "{count} de plus de {app}",
+    "clearFrom": "Effacer {count} de {app}",
+    "clearAllFrom": "Effacer les {count} de {app}",
+    "turnOff": "Désactiver les notifications de {app}",
+    "turnOn": "Activer les notifications de {app}",
+    "settings": "Réglages des notifications",
+    "cleared": "{count, plural, one {# notification effacée} other {# notifications effacées}}",
+    "clearedFrom": "{count, plural, one {# notification de {app} effacée} other {# notifications de {app} effacées}}",
+    "turnedOff": "{app} désactivée. YouEye vous informe toujours de ses mises à jour.",
+    "undo": "Annuler",
+    "empty": "Aucune notification. Les nouvelles de vos apps et de YouEye s’affichent ici.",
+    "allAndSettings": "Toutes les notifications et les réglages",
+    "show": "Afficher",
     "filterAll": "Toutes",
     "filterUnread": "Non lues",
-    "filterRead": "Lues",
-    "searchPlaceholder": "Rechercher des notifications...",
-    "deleteRead": "Supprimer les lues",
-    "noResults": "Aucune notification correspondante",
+    "from": "De",
+    "everyApp": "Toutes les apps",
+    "searchPlaceholder": "Rechercher des notifications",
+    "noResults": "Aucune notification ne correspond.",
+    "noUnread": "Rien de nouveau quand vous avez ouvert cette page.",
     "pageTitle": "Notifications",
-    "loadMore": "Charger plus"
+    "loadMore": "Afficher plus",
+    "appsTitle": "Quelles apps peuvent vous envoyer des notifications",
+    "appsHint": "Quand une app est désactivée, ses propres notifications ne sont pas conservées. YouEye vous informe toujours de ses mises à jour et de son état.",
+    "appsEmpty": "Aucune app n’envoie encore de notifications.",
+    "appSwitch": "Notifications de {app}"
   },
   "themeToggle": {
     "toggleTheme": "Changer de thème",
@@ -364,30 +398,7 @@
     "dark": "Sombre",
     "system": "Système"
   },
-  "backgroundSettings": {
-    "title": "Paramètres d'arrière-plan",
-    "type": "Type",
-    "solid": "Uni",
-    "animated": "Animé",
-    "image": "Image",
-    "color": "Couleur",
-    "customColor": "Couleur personnalisée",
-    "animationStyle": "Style d'animation",
-    "colorPalette": "Palette de couleurs",
-    "advancedSettings": "Paramètres avancés",
-    "speed": "Vitesse",
-    "scale": "Échelle",
-    "intensity": "Intensité",
-    "cursorReactivity": "Réactivité du curseur",
-    "resetToDefaults": "Réinitialiser par défaut",
-    "imageComingSoon": "Téléchargement d'images bientôt disponible",
-    "imageComingDescription": "Vous pourrez télécharger des images d'arrière-plan personnalisées",
-    "disableAnimations": "Désactiver les animations (économie de batterie)",
-    "disableAnimationsHint": "Afficher des couleurs d'arrière-plan statiques au lieu d'animations"
-  },
   "widgetGrid": {
-    "add": "Ajouter",
-    "background": "Arrière-plan",
     "reset": "Réinitialiser",
     "done": "Terminé",
     "builtIn": "Intégrés",
@@ -395,9 +406,16 @@
     "editLayout": "Modifier la disposition",
     "removeWidget": "Supprimer le widget",
     "widgetSettings": "Paramètres du widget",
-    "emptyTitle": "Votre tableau de bord est vide",
-    "emptyDescription": "Ajoutez des widgets pour personnaliser votre tableau de bord avec des informations utiles en un coup d'oeil.",
-    "addFirstWidget": "Ajouter un widget"
+    "addWidget": "Ajouter un widget",
+    "wallpaper": "Fond d’écran",
+    "pages": "Pages d’accueil",
+    "previousPage": "Page précédente",
+    "nextPage": "Page suivante",
+    "addPage": "Ajouter une page",
+    "pageOf": "Page {n} sur {total}",
+    "pageShort": "{n} sur {total}",
+    "addWidgetHere": "Ajouter un widget",
+    "widgetKeys": "{name}. Les flèches le déplacent, Maj et les flèches le redimensionnent."
   },
   "widgetSettings": {
     "title": "Paramètres",
@@ -528,7 +546,6 @@
   "interface": {
     "m050be7950a63": "Vous êtes hors ligne",
     "me213c161d5ce": "Autoriser",
-    "m94a893fb8243": "Ajouter un widget",
     "m942087cc2d41": "Réessayer",
     "m7d9eb7acb13e": "Fermer",
     "m3313b27c5473": "Fermer le panneau du compte",
@@ -537,19 +554,15 @@
     "md18accaf2b74": "Liste des applications",
     "m22614ace1aef": "Lanceur",
     "m3a78695388b3": "Accueil",
-    "mefb52e7172b7": "Thème",
     "m7fb5995bca43": "Menu du compte",
     "m9dcff98e275f": "Chronologie",
-    "med077f3d8125": "Ouvrir",
     "m4bcc8ebc1ddb": "Retour à la chronologie",
     "m1331275bc537": "Étiquettes",
     "mdf6c2b7bec57": "Données",
     "mddd22ce6fc47": "Widget non configuré",
-    "m1f43948106d1": "Intégrés",
     "mca7981b46ecf": "Désactivé",
     "m14d34edf50ef": "Nom du dossier",
     "m67b696468610": "Tableau de bord",
-    "mc88a0b907419": "Succès",
     "m54a0e8c17ebb": "Erreur",
     "m031a8f0f659d": "Échec",
     "ma469ab4ca4e5": "Page introuvable",
@@ -564,7 +577,6 @@
     "m05a2d7332eb9": "Refuser",
     "mb1a1d349cc54": "Autorisation…",
     "mab64614fdfe4": "Dégradés",
-    "m8581f6b1dd27": "Aucun widget disponible dans cette catégorie.",
     "m09bb16e48881": "Impossible de charger les applications.",
     "m53aade77cd69": "Colonnes",
     "ma86cafc75686": "Taille des icônes",
@@ -572,8 +584,6 @@
     "m3a42c252b45b": "Terminer la réorganisation du lanceur",
     "m836e7ea4b20a": "Réorganiser le lanceur",
     "m7d31b8331399": "Notification",
-    "m170322a32f3c": "Information",
-    "me981ddae45d8": "Avertissement",
     "mdcb13702448e": "Cette application a été désinstallée — l’entrée est conservée dans votre historique.",
     "mce2fa0d974db": "Widget introuvable",
     "m4ef86e93324a": "URL d’application non valide",
@@ -593,7 +603,6 @@
     "m4034ecdd3dff": "{app} demande un accès",
     "mf30fd61ae722": "Ouvrir dans {app}",
     "m655d359185b4": "Favoris — {page}",
-    "m48e1645a3bf4": "Bonjour, {name} !",
     "ma4879d190e15": "Se connecter avec votre fournisseur d’identité",
     "m1a46470ba5c2": "{provider} partagera votre nom et votre adresse e-mail avec {app}.",
     "m31fbef162594": "Continuer",
@@ -622,7 +631,6 @@
     "macbfcf2a13fd": "Permet à cette application d’utiliser votre profil pour vous connecter.",
     "me01e81e2fb96": "Permet à cette application d’ajouter des activités à votre chronologie YouEye.",
     "m9532956379b1": "Permet à cette application de se connecter à {host} via le proxy YouEye pour votre compte.",
-    "m86e1f20cef1e": "Aperçu de {value0} {value1}",
     "m82a38802d19d": "Contenu intégré de {value0}",
     "m641cf33675f8": "Ajouter {value0}",
     "m3dfbdb809ebf": "Ouvrir {value0}",
@@ -676,27 +684,23 @@
     },
     "moreApps": "Autres apps",
     "search": "Rechercher",
-    "allApps": "Toutes les apps",
-    "editHomeHint": "Déplacer, ajouter et redimensionner les éléments de l'accueil"
+    "allApps": "Toutes les apps"
   },
   "phoneHome": {
-    "add": "Ajouter",
-    "addTitle": "Ajouter à l'accueil",
-    "background": "Arrière-plan",
     "done": "Terminé",
     "emptyTitle": "Cette page est vide",
-    "emptyHint": "Touchez Ajouter pour y placer des apps et des widgets.",
+    "emptyHint": "Touchez Ajouter un widget pour placer des widgets ici.",
     "kindApp": "App",
     "kindWidget": "Widget",
-    "newWidget": "Nouveau widget",
-    "newWidgetHint": "Horloge, favoris, message d'accueil ou un widget de vos apps",
     "page": "Page {n} sur {total}",
     "pages": "Pages d'accueil",
     "putBack": "Remettre sur l'accueil",
     "remove": "Retirer {name} de l'accueil",
     "resize": "Changer la taille de {name}",
     "settingsOf": "Réglages de {name}",
-    "startOver": "Recommencer l'accueil du téléphone"
+    "startOver": "Recommencer l'accueil du téléphone",
+    "addWidget": "Ajouter un widget",
+    "wallpaper": "Fond d’écran"
   },
   "connect": {
     "pageTitle": "Se connecter à {app}",
@@ -721,5 +725,282 @@
     "copied": "Copié",
     "copyFailed": "Sélectionnez et copiez",
     "copyLabel": "Copier {what}"
+  },
+  "allApps": {
+    "title": "Toutes les apps",
+    "search": "Rechercher des apps",
+    "searchLabel": "Rechercher des apps",
+    "tidyUp": "Ranger",
+    "done": "OK",
+    "close": "Fermer",
+    "back": "Retour",
+    "newFolder": "Nouveau dossier",
+    "undo": "Annuler",
+    "hint": {
+      "desktop": "Faites glisser une app pour la déplacer, ou posez-la sur une autre pour créer un dossier. Clic droit pour plus.",
+      "touch": "Touchez une app longuement pour la déplacer ou pour plus d’options.",
+      "arrange": "Faites glisser les apps pour les déplacer. Au clavier : Espace sur une app, puis les flèches.",
+      "grabbed": "Les flèches la déplacent, Espace la pose, Échap la remet en place."
+    },
+    "results": "{count, plural, one {# app} other {# apps}} pour « {query} »",
+    "noResults": "Aucune app ne correspond à « {query} ».",
+    "lookInMarket": "Chercher dans le Market",
+    "loadError": "Vos apps n’ont pas pu être chargées.",
+    "retry": "Réessayer",
+    "empty": "Pas encore d’apps. Installez-en depuis le Market.",
+    "tile": {
+      "folder": "{name}, dossier, {count, plural, one {# app} other {# apps}}",
+      "new": "nouvelle",
+      "inDrawer": "dans le tiroir",
+      "more": "Plus pour {name}"
+    },
+    "state": {
+      "stopped": "Arrêtée",
+      "notResponding": "Ne répond pas"
+    },
+    "menu": {
+      "open": "Ouvrir",
+      "pin": "Épingler au tiroir",
+      "unpin": "Retirer du tiroir",
+      "moveToFolder": "Déplacer vers un dossier",
+      "newFolder": "Nouveau dossier",
+      "takeOut": "Sortir de {folder}",
+      "arrange": "Organiser les apps",
+      "settings": "Réglages de l’app",
+      "pinFolder": "Épingler le dossier au tiroir",
+      "unpinFolder": "Retirer le dossier du tiroir",
+      "rename": "Renommer",
+      "removeFolder": "Supprimer le dossier"
+    },
+    "tidy": {
+      "about": "Trie une fois. Vous pouvez l’annuler.",
+      "az": "De A à Z, dossiers d’abord",
+      "newest": "Plus récentes d’abord",
+      "category": "Dossiers par catégorie du Market"
+    },
+    "message": {
+      "sortedAz": "Trié de A à Z.",
+      "sortedNewest": "Apps les plus récentes d’abord.",
+      "sortedCategory": "Apps rangées en dossiers par catégorie.",
+      "noCategories": "Aucune catégorie n’a trois apps libres à ranger dans un dossier.",
+      "pinned": "{name} est dans le tiroir.",
+      "unpinned": "{name} n’est plus dans le tiroir.",
+      "movedInto": "{app} est dans {folder}.",
+      "takenOut": "{name} est sortie de son dossier.",
+      "folderRemoved": "Dossier {name} supprimé. Ses apps restent.",
+      "saveFailed": "Votre modification n’a pas pu être enregistrée. Voici vos apps telles qu’elles sont.",
+      "changed": "Vos apps ont changé ailleurs. Les voici telles qu’elles sont maintenant.",
+      "stopped": "{name} ne tourne pas en ce moment."
+    },
+    "folder": {
+      "name": "Nom du dossier",
+      "close": "Fermer le dossier",
+      "count": "{count, plural, one {# app} other {# apps}}",
+      "bundle": "Installées ensemble",
+      "inDrawer": "Dans le tiroir",
+      "rename": "Renommer {name}"
+    },
+    "keyboard": {
+      "pickedUp": "{name} prise. Les flèches la déplacent, Espace la pose, Échap la remet en place.",
+      "moved": "{name}, place {position} sur {total}.",
+      "dropped": "{name} posée.",
+      "cancelled": "{name} remise en place."
+    },
+    "category": {
+      "productivity": "Productivité",
+      "media": "Médias",
+      "search": "Recherche",
+      "social": "Social",
+      "home": "Maison",
+      "utilities": "Outils",
+      "downloaders": "Téléchargements",
+      "ai": "IA"
+    }
+  },
+  "wallpapers": {
+    "aurora": {
+      "name": "Aurore",
+      "description": "Des rideaux de lumière qui ondulent lentement et s’écartent autour du pointeur."
+    },
+    "contours": {
+      "name": "Courbes de niveau",
+      "description": "Les lignes d’une carte mouvante, comme une colline vue d’en haut ; le pointeur soulève une butte."
+    },
+    "silk": {
+      "name": "Soie",
+      "description": "De fins fils portés par un courant lent ; le pointeur le remue."
+    },
+    "constellation": {
+      "name": "Constellation",
+      "description": "Des points qui dérivent et se relient quand ils se croisent ; le pointeur les rassemble."
+    },
+    "liquid": {
+      "name": "Liquide",
+      "description": "Une couleur douce qui fond lentement d’une forme à l’autre et suit un peu le pointeur."
+    },
+    "halftone": {
+      "name": "Trame",
+      "description": "Une trame de points imprimés qui gonflent en vagues lentes ; une touche ou le pointeur envoie une onde."
+    },
+    "horizon": {
+      "name": "Horizon",
+      "description": "Un paysage filaire glisse vers vous sous un soleil bas et rayé ; le pointeur tourne la vue."
+    },
+    "orbits": {
+      "name": "Orbites",
+      "description": "Des anneaux de points tournant chacun à son rythme, où des spirales naissent et s’effacent ; le pointeur incline le centre."
+    },
+    "ripples": {
+      "name": "Ronds dans l’eau",
+      "description": "Des gouttes tombent sur une eau calme, des cercles croisent des cercles ; une touche en fait tomber une."
+    },
+    "drift": {
+      "name": "Dérive",
+      "description": "Des étoiles défilent comme si vous traversiez lentement l’espace ; le pointeur dirige."
+    },
+    "flowing-lines": {
+      "name": "Lignes fluides",
+      "description": "Des lignes ondulées qui se courbent vers le pointeur ; une touche envoie une vague."
+    },
+    "interactive-dots": {
+      "name": "Points interactifs",
+      "description": "Une grille de points qui pulsent et répondent au pointeur."
+    },
+    "vertical-bars": {
+      "name": "Barres verticales",
+      "description": "Des barres verticales qui montent et descendent en un motif doux et changeant."
+    },
+    "horizontal-bars": {
+      "name": "Barres horizontales",
+      "description": "Des barres horizontales fluides qui s’écartent devant le pointeur."
+    },
+    "sliding-ease": {
+      "name": "Glissement doux",
+      "description": "Des barres qui glissent doucement en place puis repartent."
+    },
+    "dot-particles": {
+      "name": "Particules",
+      "description": "Des points qui flottent ; une touche en fait jaillir une gerbe."
+    },
+    "smooth-wavy": {
+      "name": "Vagues douces",
+      "description": "Des couches de lignes ondulées qui bougent dans plusieurs directions."
+    },
+    "flowing-ribbons": {
+      "name": "Rubans fluides",
+      "description": "Un maillage qui se plie et ondule comme des rubans au vent."
+    },
+    "flowing-dots": {
+      "name": "Points fluides",
+      "description": "Des points portés par des courants lents et tourbillonnants."
+    },
+    "weather": {
+      "name": "Météo",
+      "description": "La météo chez vous, depuis l’app Météo de ce serveur, sur un ciel qui suit l’heure de la journée."
+    }
+  },
+  "wallpaperGallery": {
+    "title": "Fond d’écran",
+    "cancel": "Annuler",
+    "done": "OK",
+    "new": "Nouveau",
+    "throughTheDay": "{name}, au fil de la journée",
+    "choosePhoto": "Choisir une photo",
+    "chooseAnother": "Choisir une autre photo",
+    "yourPhoto": "Votre photo",
+    "sections": {
+      "live": {
+        "title": "Animés",
+        "note": "Des motifs animés dans vos couleurs. Ils réagissent au pointeur ; sur certains, une touche fait quelque chose."
+      },
+      "time": {
+        "title": "Heure du jour et météo",
+        "note": "Des couleurs qui suivent l’horloge, de l’aube à la nuit. Météo montre la météo du lieu enregistré dans l’app Météo de ce serveur ; sans l’app Météo, elle montre un ciel dégagé qui suit l’heure de la journée."
+      },
+      "own": {
+        "title": "Le vôtre",
+        "note": "Une photo de cet appareil (JPEG, PNG ou WebP, jusqu’à 20 Mo). Elle est gardée sur votre serveur, avec ses sauvegardes, et vous seul la voyez."
+      },
+      "plain": {
+        "title": "Couleurs unies",
+        "note": "Des couleurs fixes, les plus douces pour la batterie."
+      }
+    },
+    "plain": {
+      "slate": "Ardoise",
+      "mist": "Brume",
+      "harbor": "Port",
+      "clay": "Argile",
+      "dusk": "Crépuscule"
+    },
+    "weatherLine": {
+      "ok": "{weather} à {place}, depuis l’app Météo",
+      "okNoPlace": "{weather}, depuis l’app Météo",
+      "noApp": "Pas d’app Météo : un ciel dégagé toute la journée.",
+      "oldApp": "Mettez Météo à jour pour voir votre météo.",
+      "noPlace": "Enregistrez un lieu dans Météo pour voir sa météo.",
+      "unavailable": "Météo ne répond pas : un ciel dégagé toute la journée.",
+      "waiting": "Interrogation de l’app Météo…",
+      "getWeather": "Obtenir Météo",
+      "updateWeather": "Ouvrir le Market",
+      "openWeather": "Ouvrir Météo"
+    },
+    "weatherKinds": {
+      "clear": "Dégagé",
+      "clouds": "Nuages",
+      "rain": "Pluie",
+      "snow": "Neige",
+      "storm": "Orage",
+      "fog": "Brouillard"
+    },
+    "upload": {
+      "sending": "Envoi… {percent} %",
+      "tooLarge": "Cette photo dépasse 20 Mo. Choisissez-en une plus petite.",
+      "notPhoto": "Choisissez une photo : JPEG, PNG ou WebP.",
+      "failed": "La photo n’a pas pu être envoyée. Réessayez."
+    },
+    "colours": "Couleurs",
+    "colourNames": {
+      "time": "Heure du jour",
+      "purple": "Violet",
+      "blue": "Bleu",
+      "green": "Vert",
+      "orange": "Orange",
+      "pink": "Rose",
+      "gray": "Gris",
+      "sunset": "Coucher de soleil",
+      "ocean": "Océan",
+      "forest": "Forêt",
+      "neon": "Néon"
+    },
+    "reactToMouse": "Réagir à la souris",
+    "reactToTouch": "Réagir au toucher",
+    "moreSettings": "Plus de réglages",
+    "speed": "Vitesse",
+    "size": "Taille",
+    "strength": "Intensité",
+    "howMuchItReacts": "Force de la réaction",
+    "turnOffAnimation": "Désactiver l’animation",
+    "saveFailed": "Le fond d’écran n’a pas pu être enregistré. Appuyez de nouveau sur OK."
+  },
+  "widgetGallery": {
+    "title": "Ajouter des widgets",
+    "search": "Rechercher des widgets",
+    "sources": "Widgets de",
+    "all": "Tous les widgets",
+    "youeye": "YouEye",
+    "noMatch": "Aucun widget ne correspond à « {query} ».",
+    "none": "Pas encore de widgets ici.",
+    "hint": "Chaque widget est dessiné en proportion de sa taille sur votre accueil. Cliquez pour l’ajouter ou faites-le glisser où vous voulez.",
+    "added": "{name} a été ajouté à votre accueil.",
+    "addNamed": "Ajouter {name}",
+    "add": "Ajouter",
+    "size": "Taille",
+    "sizes": {
+      "small": "Petit",
+      "medium": "Moyen",
+      "large": "Grand",
+      "strip": "Bandeau"
+    }
   }
 }

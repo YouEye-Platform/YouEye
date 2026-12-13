@@ -83,7 +83,12 @@ data:                            # private volumes of the main container (named 
 shared:                          # shared folders, approved by the user at install (replaces storageGroup)
   media: /data                   # group name → mount path. The household's: kept when the last app on it is
                                  # removed, never in an app's backup or restore (a backup set holds its own copy
-                                 # when the owner backs up shared folders; control-panel.md#backups)
+                                 # when the owner backs up shared folders; control-panel.md#backups). Sidecars take
+                                 # their own `shared:` (YouEye 0.9.0+); an update may add a group (YouEye 0.9.0+,
+                                 # see "Shared folders")
+                                 # every file in it is readable and writable by group 1000, also files other
+                                 # apps write (household access, market.md#household-access): an app needs no
+                                 # user or umask change to work on what another app downloaded
 
 env:                             # the main container's environment (sidecars have their own `env`);
                                  # sso.env, ai.env and smtp.env are merged into it
@@ -149,6 +154,11 @@ public_access: true              # the app protects itself (its own password, PI
                                  # stays locked on (app-admission.md)
 default_access: owner            # optional (YouEye 0.6.22+): a new install is "Only me" unless the installer
                                  # chooses everyone (an agent that acts for one person)
+gate_bypass:                     # optional (YouEye 0.9.0+): an app with one admin account that can sign in with
+                                 # YouEye only ("Sign in with YouEye (the app's own login off)", see below)
+  - paths: [/api/*, /feed]       # exact paths, or a whole-segment prefix ending /*; never / or /*
+    methods: [GET, POST, PUT, DELETE]  # required: of GET HEAD POST PUT PATCH DELETE OPTIONS
+    why: The app checks its own API key on these paths.   # shown read-only in the app's Access settings
 lan_access:                      # the app needs devices on the home network (YouEye 0.6.22+; see "The home
                                  # network and USB devices" below): "Can reach devices on your home network" starts on
   reason: Reads your films from a network share on your NAS.   # shown next to the switch
@@ -181,6 +191,9 @@ sidecars:                        # extra containers of the same app
       - { path: /app/media, from: main }                      # main's data volume mounted at /app/media
       - { path: /data/users, from: main, main_path: /app/users }   # main mounts it at /app/users
     env: { … }                   # sidecars never inherit main's env: repeat what the worker needs
+  - name: reader                 # a sidecar mounts household shared folders itself (YouEye 0.9.0+)
+    image: ghcr.io/…@sha256:…
+    shared: { media: /books }    # as main's `shared:`; main may mount the same group elsewhere, or not at all
   - name: zwave                  # a sidecar may take USB devices too (`usb:`, as above; YouEye 0.6.21+)
     image: ghcr.io/…@sha256:…
     usb: [{ name: zwave, kind: serial, label: Z-Wave stick, path: /dev/zwave }]
@@ -198,7 +211,7 @@ provides:                        # what other apps can connect to
   - { type: indexer, description: Indexer manager, port: 9696, scope: service }
   - type: page                   # its web page can be shown inside another app (YouEye 0.6.24+; needs `port`)
     page: { title: Devices, icon: "mdi:zigbee", audience: admins }   # all optional (see "Connections by type, …")
-connects:                        # connections this app can make (approved by the user or a bundle)
+connects:                        # connections this app can make (approved by the user at install or later, or a bundle)
   - app: prowlarr                # or `type: indexer`
     name: Prowlarr
     description: Manage indexers for Sonarr in Prowlarr
@@ -228,9 +241,29 @@ x-notes: {}                      # reserved; kept, never read
 
 **`from: main`** mounts the same Incus volume in the sidecar: one volume, attached to two of the app's containers,
 backed up and checkpointed once. It must name one of main's `data:` paths (not `kind: cache`, which is not a volume,
-and not a `shared:` folder). With sidecars every container's runtime name is `app-<id>-<name>` (main becomes
-`app-<id>-main`), and an update refuses container or storage topology changes, so adding a worker to an installed app
-means removing and reinstalling it.
+and not a `shared:` folder: a sidecar mounts a shared folder with its own `shared:`). With sidecars every container's
+runtime name is `app-<id>-<name>` (main becomes `app-<id>-main`), and an update refuses container or storage topology
+changes (adding a shared folder is the one storage change it takes; see "Shared folders"), so adding a worker to an
+installed app means removing and reinstalling it.
+
+**Shared folders** (`shared:` on main or on a sidecar) are the household's: one Incus volume per group
+(`ye-shared-<group>`), made empty by the first app that names the group (on that app's storage location) and mounted
+by every container that names it, at its own path; main and a sidecar on the same group share that one volume (a
+Kavita-shaped app: a web server as main, the reader in a sidecar). No app's removal deletes one; Settings → Apps →
+Shared folders deletes one nothing uses ([market.md](market.md#shared-folders)). The app's page in Settings → Apps
+lists the shared folders it uses.
+
+An **update may add a shared folder** (YouEye 0.9.0+): a group the container did not mount, on main or a sidecar.
+The app uses it at once and the update says so ("Update complete; the app's data was kept. Audiobookshelf now uses the shared folder
+media."), as does an automatic update's history entry. Nothing else in the app's storage may change, and the new path
+may be neither inside nor above another of that container's mounts (`shared-folder-path-in-use`). A group named like
+one of the container's own folders (`shared: { data: … }` beside `data: [/data]`) renames that folder (shared folders
+are named first), so an update refuses it: pick another group name.
+[app-update-transactions.md](app-update-transactions.md#shared-folders-an-update-adds) has how it is made, mounted
+and undone. A release that adds a shared folder sets `requires: { youeye: ">=0.9.0" }` itself: main's `shared:` is
+older than the table of newer fields, so nothing adds the requirement for it, and a box before 0.9.0 would offer the
+update and refuse it with `unsupported-storage-topology-change`. (A `shared:` on a sidecar is in that table:
+`sidecars[].shared`, 0.9.0.)
 
 **An app's own database** (`database: { sidecar: db, name, user }`) is a PostgreSQL server in one of the app's
 sidecars. An app update restores it from a snapshot of its volumes taken with the whole app cleanly stopped, never
@@ -263,7 +296,7 @@ surfaces and reach the platform through the UI gateway:
 
 ```yaml
 source:
-  node: "24"                     # node: 22 | 24; a Debian 13 system container (the box's pinned base), the app in /opt/app
+  node: "24"                     # node: 22 | 24 (older releases install it to start the package's own runtime); a Debian 13 system container (the box's pinned base), the app in /opt/app
   package:                       # in a market (0.6.20 on): the app's standalone.tar, pinned like an image digest
     url: https://github.com/YouEye-Platform/Notes/releases/download/v0.6.4/standalone.tar
     sha256: a32e8740335410066a17564685996d68b2989c82544591af6ec73d1cc6e96cfd
@@ -451,7 +484,8 @@ remove:                          # optional: undo steps, run when the feature is
 - The sign-in setting can change after install (Settings → Apps → the app → Who can use it, "YouEye ID sign-in"; or
   `GET`/`PUT /api/market/app/<id>/sign-in` with `{"enabled": …}`): on creates the OAuth client and runs `steps:`, off
   runs `remove:` and then deletes the client. It is offered for apps with `sso:` and a `setup/sso.yaml`.
-- A `connect:<app>` file runs each time the connection is activated (approved from a suggestion, by a bundle,
+- A `connect:<app>` file runs each time the connection is activated (ticked in the install dialog and made at the
+  end of the install, approved from a suggestion, by a bundle,
   when the target of a waiting bundle connection is installed, or through `/api/bridges`), with both apps' frozen
   installed manifests. Its `remove:` steps run before the connection is deactivated or deleted. Uninstalling either
   app runs them first, while both apps still run and before anything is deleted (since 0.6.20). A step may also
@@ -483,6 +517,14 @@ the type, one connection each, each approved on its own (a suggestion per provid
 provider with that provider's `${peer.*}`. Disconnecting one runs `remove:` for that one only. Settings lists one row
 per provider and offers no "Use …" switch. Without `many` a type entry takes one provider, as before: a second is
 not suggested, and Settings offers "Use …" to switch.
+
+**When a connection is made.** Never by itself (links aside): an administrator approves it. When the app is
+installed, the install dialog's "Connect to" offers each connection that can be made right away, both ways (this
+app's `connects:` whose target is installed, and installed apps whose `connects:` reach this app), switched on, and
+makes the ticked ones at the end of the install ([market.md](market.md#connections-and-bundles)); a type entry
+without `many` is offered one provider there too. Those left off, and those whose target is installed later, are
+suggestions to approve in Settings → Apps → Connections, on the app's page in the Market (Connect) or with
+`youeye app connect`. A bundle approves the connections it declares.
 
 **`link: true`**: the consumer's file configures the consumer alone (a menu entry that opens the other app's page,
 a list of its addresses). No network path joins the apps: no connection NIC, no firewall rule, no gateway grant,
@@ -890,7 +932,7 @@ keeps running, and Spine serves the stand-in again from its saved registrations.
 
 ## Updates that need a person (`manual_update:`)
 
-YouEye installs app updates by itself at night, a day after they reach the market, with restore points first and a
+YouEye installs app updates by itself at night, the first night they are on offer, with restore points first and a
 rollback when the new version fails ([market.md](market.md#automatic-app-updates)). Majors included: most updates
 need nobody. `manual_update:` marks the rare one that does, a step the app can't take by itself (moving data by
 hand, a choice only the owner can make):
@@ -991,6 +1033,51 @@ routes:
 
 A second published web port in Compose (`ports: ["9001:9001"]` beside the app's own) is a route.
 
+## Sign in with YouEye only (`gate_bypass:`)
+
+Since YouEye 0.9.0. An app that has one admin account and checks its API with its own key (Sonarr, Radarr, Prowlarr)
+can leave its sign-in to YouEye. `gate_bypass:` lists the paths its API, feeds and other machine clients use; at most
+16 paths in all, no duplicates. A path is exact (`/api`) or a prefix of whole segments (`/api/*` matches `/api` and
+`/api/v3/series`, not `/apix`); `/` and `/*` are refused, matching is case-sensitive, and a request whose path holds
+dot segments, `//` or encoded slashes never matches. Each entry lists its `methods:` and a `why:` for the owner.
+
+The manifest must use `${access.youeye_sign_in}` (`true` or `false`) in `env:`, `command:` or a `files[].template` of
+the app or a sidecar to turn the app's own login off and on, else it is refused: the switch would change nothing. Jobs
+and setup files cannot use it. The app must apply the value before it serves (its env, or a script that runs before
+the app starts), as the switch restarts it with the new value.
+
+The bypass is only as safe as the app's own key check on the listed paths. Requests reach the app from YouEye's proxy
+on the app's network, so a setting that trusts local addresses (the *arr apps'
+`AuthenticationRequired=DisabledForLocalAddresses`) would let them through without a key: keep such a setting off. An *arr app, for example, whose image runs the scripts in `/custom-cont-init.d` before the app:
+
+```yaml
+gate_bypass:
+  - paths: [/api/*, /feed/*]
+    methods: [GET, POST, PUT, DELETE]
+    why: Other apps and download clients use the API with its key.
+files:
+  - path: /custom-cont-init.d/20-sign-in
+    mode: '0700'
+    template: |
+      #!/bin/sh
+      if [ "${access.youeye_sign_in}" = true ]; then method=External; else method=Forms; fi
+      sed -i "s|<AuthenticationMethod>.*</AuthenticationMethod>|<AuthenticationMethod>$method</AuthenticationMethod>|" /config/config.xml
+```
+
+An update cannot add a data folder, so an installed app whose manifest has no `/custom-cont-init.d` yet applies the
+value from its own start script instead: it compares the setting, and when it differs stops the app's service, writes
+it and starts it again. YouEye's gate is closed while that happens (the update and the switch close it first).
+
+For an app from a market the install dialog shows the switch "Sign in with YouEye (the app's own login off)", on by
+default (CLI and YouEye AI installs take it): on, the gate is locked closed, the listed paths pass without a YouEye
+session and without identity headers, everything else needs YouEye sign-in, the app starts "Only me" and its
+`credentials:` are not shown; off, the app runs with its own login as it would without the list (`public_access:` and
+`credentials:` apply). The Access settings have the same switch; turned off there, the app gets its own login back and
+the gate stays closed until an administrator opens it with "Only users". An app added by URL or file keeps its own
+login. The list covers the app's main address, not `routes:`. Refused together with `sso:` (it has one admin account),
+`forward_auth: false`, `lan:`, no web port, or a `ports:` entry for the web port (the box's address, where the gate
+does not reach). See [app-admission.md](app-admission.md).
+
 ## Fields newer than the format
 
 `youeye.app.v1` first shipped with YouEye 0.6.3. A field added later is unknown to older boxes, whose strict parser
@@ -1033,6 +1120,8 @@ that reads it:
 | setup file | `for` of `connect-type:<type>` | 0.6.24 |
 | `youeye-app.yaml` | `platform` | 0.8.0 |
 | `youeye-app.yaml` | `image_file` | 0.8.0 |
+| `youeye-app.yaml` | `gate_bypass` (and `${access.youeye_sign_in}`) | 0.9.0 |
+| `youeye-app.yaml` | `sidecars[].shared` | 0.9.0 |
 
 (`public_access` is 0.6.4: stable 0.6.3 is build 0.6.3-dev.20, made before the field.)
 

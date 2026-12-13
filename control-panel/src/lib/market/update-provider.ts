@@ -1,4 +1,5 @@
-import { rm, readdir, lstat, readFile, statfs } from 'node:fs/promises';
+import { rm, readdir, lstat, readFile } from 'node:fs/promises';
+import { stagingFreeBytes } from '@/lib/spine/free-space';
 import { incusRequest, execCommand, execShell, incusDownloadFile, incusUploadFile } from '@/lib/incus/server';
 import {
   containerState, stopContainer, forceStopContainer, stopTimeoutSec, ContainerStopTimeoutError,
@@ -12,6 +13,7 @@ import { addRoute, getConfig, getRoutes, removeRoute, setConfig } from '@/lib/ca
 import { routeServers } from '@/lib/caddy/servers';
 import { withCaddyMutation } from '@/lib/caddy/serial';
 import { readInstallMetadata, saveInstallMetadata, listInstalledApps } from './metadata';
+import { ensureSharedFolderVolumes, sharedFolderPoolFor } from './storage';
 import { removeGeneratedSecrets } from './manifest-secrets';
 import { removeSetInputs } from './app-inputs';
 import type { SsoBackchannelBefore } from './update-sso';
@@ -173,10 +175,12 @@ function stateOf(app: NonNullable<Awaited<ReturnType<typeof getInstalledApp>>>):
  * Fields the update itself writes (versions, manifest references, containers, release floors, updatedAt, and the
  * shown `credentials` since 0.6.20) are not here.
  */
+// `sharedFolders` and `storageVolumes` are update-owned since an update may add a shared folder (0.9.0): restore() puts
+// them back with the containers, whose devices it restores.
 const SECURITY_FIELDS = ['appId', 'installationId', 'admissionOwnerId', 'integration', 'enableSSO', 'hasSSO',
   'ssoClientId', 'ssoSlug', 'forwardAuthEnabled', 'forwardAuthSlug', 'protectWithAccountLogin', 'perUserData',
   'subdomain', 'domain', 'selectedIntegrations', 'usePerAppBridge', 'databaseMode', 'databaseName', 'databaseUser',
-  'databasePasswordFile', 'sharedFolders', 'storageVolumes', 'aiConnection',
+  'databasePasswordFile', 'aiConnection',
   'serviceCredentialState'] as const satisfies ReadonlyArray<keyof InstallMetadata>;
 const SECRET_FILE_LIMIT = { files: 256, fileBytes: 1024 * 1024, totalBytes: 16 * 1024 * 1024, depth: 4 };
 type SecurityParts = { metadata: string; files: string; credential: string; admission: string; resources: string };
@@ -927,8 +931,7 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
         code('insufficient-recovery-capacity', 'App storage capacity changed before checkpoint admission.');
       }
     }
-    const state = await statfs('/var/lib/youeye/state');
-    if (state.bavail * state.bsize < this.plan.capacity.stateBytes) {
+    if (await stagingFreeBytes('/var/lib/youeye/state') < this.plan.capacity.stateBytes) {
       code('insufficient-recovery-capacity', 'Protected recovery capacity changed before admission.');
     }
     this.workspace(record).put('plan', Buffer.from(JSON.stringify(this.plan)));
@@ -1344,16 +1347,19 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
         });
       }
       // Current policy and credential metadata wins. Restore only update-owned fields: `credentials` (the sign-in
-      // details shown for the app) is one since an update writes it from its manifest, and so are the home
+      // details shown for the app) and `lateSecrets` are ones since an update writes them, and so are the home
       // network NIC, USB devices and GPU (`lan`, `usbDevices`, `gpu`), whose devices the restore puts back with the
-      // container, and the host ports (`ports`), whose proxy devices come back the same way.
+      // container, the host ports (`ports`), whose proxy devices come back the same way, and the storage record
+      // (`storageVolumes`, `sharedFolders`): a shared folder the update added is unmounted with the container's
+      // devices, so no record names it.
       const current = await readInstallMetadata(record.appId);
       if (!current) throw new Error('App metadata disappeared during recovery');
       const restored = { ...current };
       const keys = ['installedVersion', 'catalogKey', 'itemKind', 'sourceId', 'sourceName', 'sourceRepoUrl',
         'manifestSource', 'manifestPath', 'manifestRepo', 'manifestBranch', 'manifestDigest',
-        'nativeArtifacts', 'containers', 'credentials', 'lan', 'usbDevices', 'gpu', 'execSidecars', 'ports',
-        'jobContainers', 'jobImages', 'routes'] as const;
+        'nativeArtifacts', 'containers', 'credentials', 'lateSecrets',
+        'lan', 'usbDevices', 'gpu', 'execSidecars', 'ports',
+        'jobContainers', 'jobImages', 'routes', 'storageVolumes', 'sharedFolders'] as const;
       for (const key of keys) {
         if (Object.hasOwn(plan.metadata, key)) Object.assign(restored, { [key]: plan.metadata[key] });
         else delete restored[key];
@@ -1646,8 +1652,7 @@ export async function prepareIncusAppUpdate(metadata: InstallMetadata, target: A
     if (staging.availableBytes < staging.reservedBytes + 16 * 1024 * 1024) {
       code('insufficient-recovery-capacity', 'PostgreSQL staging lacks recovery and cleanup capacity.');
     }
-    const state = await statfs('/var/lib/youeye/state');
-    if (state.bavail * state.bsize < staging.reservedBytes + 16 * 1024 * 1024) {
+    if (await stagingFreeBytes('/var/lib/youeye/state') < staging.reservedBytes + 16 * 1024 * 1024) {
       code('insufficient-recovery-capacity', 'Protected update state lacks encrypted recovery capacity.');
     }
     const engine = await read<Instance>(`/1.0/instances/${e(postgres.engine)}`);
@@ -1657,6 +1662,20 @@ export async function prepareIncusAppUpdate(metadata: InstallMetadata, target: A
     observations.databases.push(await pg.observations());
   }
   const inventory = planAppUpdateInventory(metadata, old, target, observations);
+  // The household volumes of shared folders the release adds: one that exists must be that folder's (it is made
+  // inside the update when no app has made it yet). Read only.
+  const sharedFolderPlacements = inventory.addedSharedFolders.length
+    ? await ensureSharedFolderVolumes([...new Set(inventory.addedSharedFolders.map(f => f.group))],
+      { pool: sharedFolderPoolFor(metadata.storageVolumes), create: false })
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (error instanceof Error && error.name === 'SharedFolderUnavailableError') code('shared-folder-unavailable', message);
+        if (/not owned by this YouEye app|foreign or unresolved household ownership|ambiguous across storage locations/.test(message)) {
+          code('foreign-volume', `A shared folder this update adds cannot be used: ${message}`);
+        }
+        throw error;
+      })
+    : [];
   const volumeDescriptions = await Promise.all(inventory.resources.filter(r => r.kind === 'volume' && r.mutable).map(async r => {
     const volume = await read<Volume>(volumeURL(r.scope, r.name));
     return { pool: r.scope, name: r.name, description: volume.description ?? '' };
@@ -1676,6 +1695,7 @@ export async function prepareIncusAppUpdate(metadata: InstallMetadata, target: A
     capacity: { pools: observations.pools.map(p => ({ name: p.name, requiredBytes: p.checkpointBytes + p.cleanupReserveBytes })), stateBytes },
     volumeDescriptions, ...(Object.keys(systemEnvironments).length ? { systemEnvironments } : {}) };
   return { inventory, old, provider: new IncusAppUpdateProvider(plan), databaseMove, ssoBackchannel: plan.ssoBackchannel ?? null,
+    sharedFolderPlacements,
     sourceArtifacts: [
       ...(metadata.nativeArtifacts?.map(a => a.sha256) ?? []),
       ...instances.flatMap(c => /@sha256:([a-f0-9]{64})/.exec(c.config['image.id'] ?? '')?.[1] ?? []),

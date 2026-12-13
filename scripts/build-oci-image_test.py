@@ -6,6 +6,7 @@
 
 import gzip
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -230,6 +231,175 @@ class BuildOciImage(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(os.path.exists(path))
         self.assertFalse(os.path.exists(out))
+
+    def add_package(self, name="libfake1", version="1.2-3", files=None, control_version=None):
+        """A small Debian package in the cache, pinned in the base pin; returns its digest."""
+        files = files or {"usr/lib/x86_64-linux-gnu/libfake.so.1.0.0": b"\x7fELF fake"}
+
+        def tar_of(entries, compression):
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w:" + compression, format=tarfile.GNU_FORMAT) as tar:
+                for entry_name, kind, data in entries:
+                    info = tarfile.TarInfo(entry_name)
+                    info.mtime, info.uid, info.gid, info.uname = 1600000000, 1000, 1000, "builder"
+                    if kind == "dir":
+                        info.type, info.mode = tarfile.DIRTYPE, 0o755
+                        tar.addfile(info)
+                    elif kind == "link":
+                        info.type, info.mode, info.linkname = tarfile.SYMTYPE, 0o777, data
+                        tar.addfile(info)
+                    else:
+                        info.size, info.mode = len(data), 0o644
+                        tar.addfile(info, io.BytesIO(data))
+            return buffer.getvalue()
+
+        data_entries = [("./", "dir", None)]
+        folders = set()
+        for path in files:
+            parts = path.split("/")[:-1]
+            for depth in range(1, len(parts) + 1):
+                folders.add("/".join(parts[:depth]))
+        data_entries += [(f"./{folder}/", "dir", None) for folder in sorted(folders)]
+        for path, data in files.items():
+            if isinstance(data, str):
+                data_entries.append((f"./{path}", "link", data))
+            else:
+                data_entries.append((f"./{path}", "file", data))
+        control = (f"Package: {name}\nVersion: {control_version or version}\nArchitecture: amd64\n"
+                   "Description: a test package\n").encode()
+        control_tar = tar_of([("./", "dir", None), ("./control", "file", control),
+                              ("./md5sums", "file", b"0123  usr/lib/x86_64-linux-gnu/libfake.so.1.0.0\n")], "gz")
+        data_tar = tar_of(data_entries, "xz")
+
+        def ar_member(member_name, data):
+            header = f"{member_name:<16}{0:<12}{0:<6}{0:<6}{'100644':<8}{len(data):<10}`\n".encode()
+            return header + data + (b"\n" if len(data) % 2 else b"")
+
+        deb = b"!<arch>\n" + ar_member("debian-binary", b"2.0\n") + ar_member("control.tar.gz", control_tar) \
+            + ar_member("data.tar.xz", data_tar)
+        with open(os.path.join(self.cache, digest(deb).replace(":", "-")), "wb") as handle:
+            handle.write(deb)
+        with open(self.pin) as handle:
+            pin = json.load(handle)
+        pin.setdefault("packages", []).append({
+            "name": name, "version": version, # Nothing listens on port 9 here: a fetch fails at once, with no name lookup.
+            "urls": [f"https://127.0.0.1:9/{name}_{version}_amd64.deb"],
+            "digest": digest(deb), "size": len(deb)})
+        with open(self.pin, "w") as handle:
+            json.dump(pin, handle)
+        return digest(deb)
+
+    def test_package_layer_between_base_and_folder(self):
+        self.add_package(files={"usr/lib/x86_64-linux-gnu/libfake.so.1.0.0": b"\x7fELF fake",
+                                "usr/lib/x86_64-linux-gnu/libfake.so.1": "libfake.so.1.0.0"})
+        out = os.path.join(self.work, "image.tar")
+        self.build(out)
+        members, index, manifest, config, blob = self.read_archive(out)
+        self.assertEqual(len(manifest["layers"]), 3)
+        self.assertEqual(manifest["layers"][0]["digest"], digest(self.layer))
+        package_layer = blob(manifest["layers"][1]["digest"])
+        self.assertEqual(manifest["layers"][1]["mediaType"], "application/vnd.oci.image.layer.v1.tar")
+        self.assertEqual(config["rootfs"]["diff_ids"][1], digest(package_layer))
+        self.assertEqual(len(config["rootfs"]["diff_ids"]), 3)
+        self.assertEqual([h["created_by"] for h in config["history"]][1:],
+                         ["build-oci-image: Debian package libfake1 1.2-3", "build-oci-image: the folder at /opt/app"])
+        with tarfile.open(fileobj=io.BytesIO(package_layer)) as tar:
+            entries = {m.name: m for m in tar.getmembers()}
+            control = tar.extractfile(entries["var/lib/dpkg/status.d/libfake1"]).read()
+        names = list(entries)
+        self.assertEqual(names[0], "usr")
+        self.assertLess(names.index("usr/lib/x86_64-linux-gnu"), names.index("usr/lib/x86_64-linux-gnu/libfake.so.1"))
+        self.assertEqual(entries["usr/lib/x86_64-linux-gnu/libfake.so.1"].linkname, "libfake.so.1.0.0")
+        self.assertEqual(entries["usr/lib/x86_64-linux-gnu/libfake.so.1.0.0"].mode, 0o644)
+        self.assertIn(b"Package: libfake1\n", control)
+        self.assertIn("var/lib/dpkg/status.d/libfake1.md5sums", entries)
+        self.assertTrue(all(m.uid == 0 and m.gid == 0 and m.uname == "" for m in entries.values()))
+        # The same package gives the same layer: the image is still reproducible.
+        second = os.path.join(self.work, "2.tar")
+        self.build(second)
+        with open(out, "rb") as a, open(second, "rb") as b:
+            self.assertEqual(a.read(), b.read())
+
+    def test_package_off_the_pin_refused(self):
+        # A package whose control file names another version than the pin.
+        self.add_package(control_version="9.9-9")
+        out = os.path.join(self.work, "image.tar")
+        result = self.build(out, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the pin says libfake1 1.2-3", result.stderr)
+        self.assertFalse(os.path.exists(out))
+        self.assertFalse([n for n in os.listdir(self.work) if n.startswith(".oci-image-")])
+
+    def test_cached_package_off_the_pin_refused(self):
+        # Wrong cached bytes are dropped and fetched again; the url here does not exist, so the build fails.
+        package = self.add_package()
+        path = os.path.join(self.cache, package.replace(":", "-"))
+        with open(path, "ab") as handle:
+            handle.write(b"x")
+        out = os.path.join(self.work, "image.tar")
+        result = self.build(out, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("package libfake1 1.2-3", result.stderr)
+        self.assertFalse(os.path.exists(path))
+        self.assertFalse(os.path.exists(out))
+
+    def test_bad_package_pin_refused(self):
+        self.add_package()
+        with open(self.pin) as handle:
+            pin = json.load(handle)
+        pin["packages"][0]["urls"] = ["http://deb.example.test/libfake1.deb"]
+        with open(self.pin, "w") as handle:
+            json.dump(pin, handle)
+        result = self.build(os.path.join(self.work, "image.tar"), check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("needs one or more https urls", result.stderr)
+
+    def module(self):
+        sys.dont_write_bytecode = True  # no __pycache__ beside the script
+        spec = importlib.util.spec_from_file_location("build_oci_image", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_package_outside_usr_refused(self):
+        # The base is merged-/usr (/lib64 is a link to /usr/lib64): a package folder there would replace the link and
+        # with it the program loader every binary in the image names.
+        self.add_package(files={"lib64/ld-linux-x86-64.so.2": b"\x7fELF loader"})
+        out = os.path.join(self.work, "image.tar")
+        result = self.build(out, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the base links /lib64 into /usr", result.stderr)
+        self.assertFalse(os.path.exists(out))
+
+    def test_unreadable_elf_refused_plainly(self):
+        self.write(".youeye-runtime/node", b"\x7fELF\x02\x01" + b"\0" * 20, 0o755)
+        result = self.build(os.path.join(self.work, "image.tar"), check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("an ELF file this build cannot read", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_runtime_libraries_must_be_in_the_image(self):
+        # The folder's own runtime is a real ELF program that needs libc.so.6: the fake base has none, so the build
+        # stops (Node.js 26 needing libatomic.so.1 on distroless was found only as a failed start on a box).
+        if not os.path.isfile("/usr/bin/true") or not self.module().elf_needed("/usr/bin/true"):
+            self.skipTest("needs a dynamically linked /usr/bin/true")
+        shutil.copy("/usr/bin/true", os.path.join(self.folder, ".youeye-runtime", "node"))
+        out = os.path.join(self.work, "image.tar")
+        result = self.build(out, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("libc.so.6", result.stderr)
+        self.assertIn("add the Debian package to the pin's packages", result.stderr)
+        self.assertFalse(os.path.exists(out))
+        needed = self.module().elf_needed("/usr/bin/true")
+        self.assertIn("libc.so.6", needed)
+        # Only where ld.so looks: /usr/lib64 is not on its path.
+        self.add_package(name="liblib64", files={f"usr/lib64/{lib}": b"lib" for lib in needed})
+        result = self.build(out, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("libc.so.6", result.stderr)
+        # A package that carries them where ld.so looks lets the build through.
+        self.add_package(files={f"usr/lib/x86_64-linux-gnu/{lib}": b"lib" for lib in needed})
+        self.build(out)
 
     def test_bad_pin_refused(self):
         with open(self.pin) as handle:

@@ -65,6 +65,8 @@ export interface UnifiedApp {
   /** Its removal stopped after the credential was revoked: removing it again finishes it */
   removalUnfinished?: boolean;
   databaseMode?: 'shared' | 'own' | 'none';
+  /** The household shared folders (`shared:` groups) the app mounts, from its install record. */
+  sharedFolders?: string[];
   /** The app has no web page (devices connect to its ports): no address to open, no sign-in or gate settings. */
   noWebAddress?: true;
   /** An update is available */
@@ -403,6 +405,7 @@ export async function GET() {
         serviceCredentialState: meta.serviceCredentialState,
         ...(unfinishedRemovals.has(meta.appId) ? { removalUnfinished: true } : {}),
         databaseMode: meta.databaseMode ?? 'none',
+        ...(meta.sharedFolders?.length ? { sharedFolders: [...meta.sharedFolders] } : {}),
         ...(meta.noWebAddress ? { noWebAddress: true as const } : {}),
         updateAvailable: marketUpdate,
         updateInfo: marketUpdate && catV ? `${shown(insV ?? '')} → ${shown(catV)}` : undefined,

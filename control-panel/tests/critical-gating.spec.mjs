@@ -8,7 +8,8 @@ const guardedRoutes = [
   // The system container update of /settings/api/apps/<id>/update and /api/apps/<id>/update.
   'src/lib/apps/system-container-update.ts',
   'src/app/api/deploy/infrastructure/system-updates/route.ts',
-  'src/app/api/market/install/route.ts',
+  // The install route queues; the install job checks the gate at its turn.
+  'src/lib/market/install-jobs.ts',
 ];
 
 test('platform update, system operations, and app install all invoke the critical issue gate', () => {
@@ -103,6 +104,12 @@ test('a core container update is not refused for that container being down; othe
   assert.equal(blocked.status, 423);
   assert.match((await blocked.json()).error, /Disk usage is critical/);
   assert.deepEqual(disk.updates, []);
+
+  // A nearly full State does not hold a system container's update: the containers live on Data.
+  const state = updateRoute([issue('host.disk.state', 'YouEye’s own storage is almost full: updates may fail')]);
+  const allowed = await state.post('caddy');
+  assert.equal(allowed.status, 200);
+  assert.deepEqual(state.updates, ['caddy']);
 });
 
 test('the System release parts and Incus have no app update: refused before any status is written', async () => {
@@ -116,17 +123,19 @@ test('the System release parts and Incus have no app update: refused before any 
   assert.deepEqual(route.statuses, []);
 });
 
-test('the install gates ignore only YouEye AI being down', () => {
-  const route = fs.readFileSync(path.join(root, 'src/app/api/market/install/route.ts'), 'utf8');
+test('the install gates ignore only YouEye AI being down and a nearly full State', () => {
+  const route = fs.readFileSync(path.join(root, 'src/lib/market/install-jobs.ts'), 'utf8');
   assert.match(route, /hasOpenCriticalIssue\([^;]*INSTALL_GATE_IGNORED_ISSUES\)/);
   const network = fs.readFileSync(path.join(root, 'src/lib/incus/app-network.ts'), 'utf8');
   assert.equal(network.match(/assertNoCriticalIssues\(`Install \$\{appId\}`, appId, INSTALL_GATE_IGNORED_ISSUES\)/g)?.length, 2);
-  // System and pool operations keep the full gate.
+  // System and pool operations keep the full gate, but for a nearly full State (their containers live on Data).
   for (const relative of ['src/lib/apps/system-container-update.ts', 'src/app/api/deploy/infrastructure/system-updates/route.ts']) {
-    assert.doesNotMatch(fs.readFileSync(path.join(root, relative), 'utf8'), /INSTALL_GATE_IGNORED_ISSUES/, relative);
+    const source = fs.readFileSync(path.join(root, relative), 'utf8');
+    assert.doesNotMatch(source, /INSTALL_GATE_IGNORED_ISSUES/, relative);
+    assert.match(source, /assertNoCriticalIssues\('Pool\/system operation'[^;]*'host\.disk\.state'/, relative);
   }
   const issues = fs.readFileSync(path.join(root, 'src/lib/health/issues.ts'), 'utf8');
-  assert.match(issues, /export const INSTALL_GATE_IGNORED_ISSUES: readonly string\[\] = \['service\.pointer\.down'\];/);
+  assert.match(issues, /export const INSTALL_GATE_IGNORED_ISSUES: readonly string\[\] = \['service\.pointer\.down', 'host\.disk\.state'\];/);
   // The AI preflight that refuses an AI-using install while Pointer is down runs before anything is created.
   const engine = fs.readFileSync(path.join(root, 'src/lib/market/engine.ts'), 'utf8');
   assert.ok(engine.indexOf('await preflightManagedAISelection(manifest, config);') < engine.indexOf('await preflightAppNetwork(appId'));

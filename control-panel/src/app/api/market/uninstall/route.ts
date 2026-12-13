@@ -8,6 +8,9 @@
  * keepData = true (default): removes container, Caddy route, identity provider entries, DNS
  *                              but preserves volume data for reinstall
  * keepData = false:            removes everything including data volumes and shared DB
+ *
+ * An install or update of the app (or a bundle with it) that waits in the app queue does not start during the removal and
+ * is cancelled once it worked; the answer says so (`cancelledJobs`).
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -19,6 +22,7 @@ import { logOperationFailure } from '@/lib/market/install-tracker';
 import { withUserOperationLockWait } from '@/lib/market/update-admission';
 import { isLifecycleBusy, removalBusyMessage } from '@/lib/http/lifecycle-busy';
 import { keepRecordedOf } from '@/lib/incus/app-network';
+import { holdAppJobs } from '@/lib/market/app-queue';
 
 export async function POST(request: NextRequest) {
   const auth = await requireAdmin();
@@ -37,6 +41,28 @@ export async function POST(request: NextRequest) {
   if (!body.appId) {
     return NextResponse.json({ error: 'Missing appId' }, { status: 400 });
   }
+  if (typeof body.appId !== 'string' || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(body.appId)) {
+    return NextResponse.json({ error: 'Invalid appId' }, { status: 400 });
+  }
+
+  // While the app is removed, its waiting install or update (or a bundle with it) keeps its place but does not start;
+  // once the app is gone they would only fail at their turn (or bring the app back): cancelled then, and said. A
+  // removal that failed or was refused lets them carry on.
+  const held = holdAppJobs(body.appId);
+  const cancelQueued = (appId: string): { cancelledJobs: Array<{ id: string; kind: string; name: string }>; notice: string } | Record<string, never> => {
+    try {
+      const jobs = held.cancel('Cancelled: the app was removed before its turn');
+      if (!jobs.length) return {};
+      return {
+        cancelledJobs: jobs.map((job) => ({ id: job.id, kind: job.kind, name: job.name })),
+        notice: `Cancelled what waited in the queue for it: ${jobs.map((job) => `the ${job.kind} of ${job.name}`).join(', ')}.`,
+      };
+    } catch (error) {
+      logOperationFailure(`Cancelling the queued jobs of ${appId}`, error);
+      held.release();
+      return {};
+    }
+  };
 
   try {
     const keepData = body.keepData ?? true;
@@ -56,7 +82,7 @@ export async function POST(request: NextRequest) {
       // A keep request that came in while it ran stopped it before the data: the reply says so.
       const kept = cleaned.unresolved.some((line) => line.startsWith(`data:${appId}:kept,`));
       return NextResponse.json({ success: cleaned.unresolved.length === 0, removed: cleaned.repaired, errors: cleaned.unresolved,
-        ...(kept ? { code: 'kept_during_removal' } : {}) },
+        ...(kept ? { code: 'kept_during_removal' } : {}), ...(cleaned.unresolved.length === 0 ? cancelQueued(appId) : {}) },
         { status: cleaned.unresolved.length === 0 ? 200 : 409 });
     }
     const result = await withUserOperationLockWait(() => uninstallApp(appId, { keepData }));
@@ -66,7 +92,8 @@ export async function POST(request: NextRequest) {
     if (result.success) {
       emitEvent('app.uninstalled', { appId: body.appId, keepData });
     }
-    return NextResponse.json({ ...result, ...(result.keptForKeepRequest ? { code: 'kept_during_removal' } : {}) },
+    const cancelled = result.success ? cancelQueued(appId) : {};
+    return NextResponse.json({ ...result, ...(result.keptForKeepRequest ? { code: 'kept_during_removal' } : {}), ...cancelled },
       { status: result.success ? 200 : 409 });
   } catch (err) {
     logOperationFailure(`Uninstall of ${body.appId}`, err);
@@ -74,11 +101,14 @@ export async function POST(request: NextRequest) {
       // A keep-data request says whether its keep was recorded before it waited.
       const keepRecorded = keepRecordedOf(err);
       return NextResponse.json({
-        success: false, errors: [removalBusyMessage(keepRecorded)], code: 'operation_in_progress',
+        success: false, errors: [removalBusyMessage(keepRecorded, body.appId)], code: 'operation_in_progress',
         ...(keepRecorded !== undefined ? { keepRecorded } : {}),
       }, { status: 409 });
     }
     return NextResponse.json({ success: false, errors: [String(err)] }, { status: 500 });
+  } finally {
+    // Not cancelled (the removal failed, was refused or threw): the held jobs carry on. After a cancel, nothing.
+    held.release();
   }
 }
 

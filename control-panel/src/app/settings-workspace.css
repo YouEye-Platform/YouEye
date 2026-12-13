@@ -444,6 +444,10 @@ button.settings-row:disabled { opacity: .6; }
   .market-action:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
   @media (pointer: coarse) { .market-action { height: 2.5rem; } }
   .market-action-state { position: relative; z-index: 1; flex: none; color: var(--muted-foreground); font-size: 12.5px; font-weight: 500; }
+  .market-action-queued { position: relative; z-index: 1; display: inline-flex; flex: none; flex-direction: column; align-items: flex-end; gap: 0.25rem; }
+  .market-action-queued-row { display: inline-flex; align-items: center; gap: 0.5rem; }
+  .market-action-problem { max-width: 13rem; color: var(--destructive); font-size: 12px; line-height: 1.35; text-align: right; overflow-wrap: anywhere; }
+  .market-action:disabled { opacity: 0.6; cursor: default; }
 
   .market-row-arrow {
     display: inline-flex;

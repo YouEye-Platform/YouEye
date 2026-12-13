@@ -47,7 +47,12 @@ test('both update routes send systemImageId apps to updateSystemContainer throug
   assert.match(canonical, /updateSystemContainerApp\(appDef, body,/);
   assert.match(action, /import \{ updateSystemContainer, /);
   assert.match(action, /assertNoCriticalIssues\('Pool\/system operation', undefined, \[/);
-  assert.match(action, /withUserOperationLockWait\(\(\) => withPlatformLifecycle\(\(\) => updateSystemContainer\(/);
+  assert.match(action, /withUserOperationLockWait\(\(\) => updateSystemContainerUnderChecks\(appDef, body, onEvent\)\)/);
+  assert.match(action, /return withPlatformLifecycle\(\(\) => updateSystemContainer\(/);
+  // The night's update takes the same checks and locks, with the acknowledgements given by the switch, and does not
+  // wait for a busy lifecycle (the job asks again on its next tick).
+  assert.match(action, /export async function updateSystemContainerAtNight\(/);
+  assert.match(action, /return updateSystemContainerUnderChecks\(appDef, \{\s*confirmMaintenanceWindow: true, confirmContainerName: containerName, allowDatabaseUpdate: true,/);
   assert.match(action, /confirmMaintenanceWindow: body\.confirmMaintenanceWindow === true/);
   assert.match(action, /confirmContainerName:/);
   assert.match(action, /allowDatabaseUpdate: body\.allowDatabaseUpdate === true/);
@@ -276,6 +281,9 @@ test('an update that fails its health check, or its rebuild, is rebuilt on the p
   assert.deepEqual(unhealthy.events, ['stop:youeye-caddy', 'rebuild:youeye-caddy>2', 'start:youeye-caddy',
     'stop:youeye-caddy', 'rebuild:youeye-caddy>1', 'start:youeye-caddy']);
   assert.ok(!unhealthy.events.some(e => e.startsWith('record:')), 'the new pin is not recorded');
+  // The night's job tells a failure that was put back from one that changed nothing (system-parts.ts).
+  assert.equal(result.changed, true);
+  assert.equal(result.rolledBack, true);
   // The old image stays held through the way back: the pruning can't delete it while no container names it.
   assert.deepEqual(unhealthy.holders, ['the update of caddy', 'the update of caddy']);
   assert.equal(imageStore.imageStoreUser(), null);
@@ -286,7 +294,10 @@ test('an update that fails its health check, or its rebuild, is rebuilt on the p
   assert.deepEqual(broken.events, ['stop:youeye-postgres', 'rebuild:youeye-postgres>2', 'stop:youeye-postgres', 'rebuild:youeye-postgres>1', 'start:youeye-postgres']);
 
   const twice = guardedUpdater({ id: 'caddy', recordedVersion: '2.10', healthy: [false, false] });
-  assert.match((await twice.run()).error, /Rebuilding youeye-caddy on its previous image failed too: youeye-caddy did not pass its health check on its previous image/);
+  const notBack = await twice.run();
+  assert.match(notBack.error, /Rebuilding youeye-caddy on its previous image failed too: youeye-caddy did not pass its health check on its previous image/);
+  assert.equal(notBack.changed, true);
+  assert.equal(notBack.rolledBack, false);
 });
 
 test('Pi-hole\'s query database is copied before the rebuild, put back on the way back, and dropped once the update holds', async () => {

@@ -58,7 +58,8 @@ export async function POST(request: NextRequest) {
 
   if (!body.dryRun) {
     try {
-      await assertNoCriticalIssues('Pool/system operation');
+      // A nearly full State does not hold them: the containers live on Data (lib/health/host-space.ts).
+      await assertNoCriticalIssues('Pool/system operation', undefined, ['host.disk.state']);
     } catch (err) {
       return NextResponse.json(
         { error: err instanceof Error ? err.message : String(err) },

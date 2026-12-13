@@ -12,19 +12,21 @@
  * The body is optional: `{ "adoptRetainedData": ["<member>", …] }` names the members the owner chose to reinstall with
  * the data they kept, the single install's adoption question. Every member installs as the signed-in
  * administrator, so a member removed before reopens for its owner as a single install does.
+ *
+ * The bundle is one job of the app queue (`app-queue.ts`): it waits its turn (`queued` with its place), then its
+ * members install one after another inside it. A client that goes away stops following; the bundle keeps its place.
  */
 
-import { holdPlatformLifecycle, withUserOperationLockWait, type PlatformLifecycleHold } from '@/lib/market/update-admission';
-import { lifecycleRefusalResponse } from '@/lib/http/lifecycle-busy';
 import { NextRequest } from 'next/server';
 import { fetchBundle } from '@/lib/market/catalog';
-import { installBundle, type BundleInstallOptions } from '@/lib/market/bundle-installer';
 import { requireAdmin } from '@/lib/auth/rbac';
 import { isMarketSourceConsentError, usableMarketSource } from '@/lib/market/source';
-import type { InstallEvent } from '@/lib/market/types';
-import { logOperationFailure, sensitivitySafeInstallError } from '@/lib/market/install-tracker';
+import { logOperationFailure } from '@/lib/market/install-tracker';
 import { admissionAdministrator } from '@/lib/admission/management';
 import { identityUnavailableResponse } from '@/lib/identity/unavailable';
+import { activeAppJob } from '@/lib/market/app-queue';
+import { queueStoppedResponse } from '@/lib/http/lifecycle-busy';
+import { followInstallJob, queueBundle } from '@/lib/market/install-jobs';
 
 export const dynamic = 'force-dynamic';
 
@@ -70,89 +72,27 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   }
   if (!admissionActorId) return Response.json({ error: 'Active administrator required' }, { status: 403 });
 
-  // Held from here until every member has been installed: the bundle and its members are read from the market
-  // between the members' installs, and Spine's Control Panel restart must wait for those reads as for the installs.
-  let hold: PlatformLifecycleHold;
-  try {
-    hold = await withUserOperationLockWait(() => holdPlatformLifecycle());
-  } catch (err) {
-    const rid = logOperationFailure(`Admitting bundle ${id}`, err);
-    return lifecycleRefusalResponse(err)
-      ?? Response.json({ error: 'The bundle install could not start; the cause is in the Control Panel log.', request_id: rid }, { status: 500 });
-  }
-  let streaming = false;
-  try {
-    return await hold.run(() => admittedBundleInstall(id, sourceId, { admissionActorId, adoptRetainedData }, hold,
-      () => { streaming = true; }));
-  } catch (error) {
-    // YouEye ID not answering (the owner and app records are its): 503, not a 500.
-    const unavailable = identityUnavailableResponse(error);
-    if (unavailable) return unavailable;
-    throw error;
-  } finally {
-    if (!streaming) hold.release();
-  }
-}
-
-/** The bundle install under its platform lifecycle hold; `streaming` hands the hold to the install's stream. */
-async function admittedBundleInstall(
-  id: string, sourceId: string | undefined, options: BundleInstallOptions, hold: PlatformLifecycleHold,
-  streaming: () => void,
-): Promise<Response> {
   let bundle;
   try {
     bundle = await fetchBundle(id, sourceId);
   } catch (err) {
     logOperationFailure(`Loading bundle ${id}`, err);
-    return new Response(JSON.stringify({ error: 'The bundle could not be loaded' }), {
-      status: 500,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return Response.json({ error: 'The bundle could not be loaded' }, { status: 500 });
   }
-  if (!bundle) {
-    return new Response(JSON.stringify({ error: `Bundle "${id}" not found` }), {
-      status: 404,
-      headers: { 'Content-Type': 'application/json' },
-    });
+  if (!bundle) return Response.json({ error: `Bundle "${id}" not found` }, { status: 404 });
+  const members = bundle.members;
+  const busy = members.map((member) => activeAppJob(member, ['install', 'bundle'])).find(Boolean);
+  if (busy) {
+    return Response.json({ error: `${busy.name} is already ${busy.state === 'running' ? 'being installed' : 'waiting its turn'}`,
+      code: 'install-queued', jobId: busy.id }, { status: 409 });
   }
-  const theBundle = bundle;
-
-  const abortController = new AbortController();
-  const encoder = new TextEncoder();
-  const stream = new ReadableStream({
-    async start(controller) {
-      const send = (event: InstallEvent | Record<string, unknown>) => {
-        try {
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
-        } catch {
-          // client closed the stream
-        }
-      };
-      try {
-        // A user operation: members' lifecycle and network locks wait for a busy holder instead of failing.
-        const result = await hold.run(() => withUserOperationLockWait(() => installBundle(theBundle, (e) => send(e), abortController.signal, options)));
-        const failed = result.members.some((m) => m.status === 'failed')
-          || result.connections.some((c) => c.status === 'failed' || c.status === 'setup-failed');
-        send({ step: 0, totalSteps: 0, status: failed ? 'error' : 'success', message: failed ? 'done with failures' : 'done', detail: JSON.stringify(result) });
-      } catch (err) {
-        logOperationFailure(`Bundle ${theBundle.id} install`, err);
-        send({ step: 0, totalSteps: 0, status: 'error', message: `Bundle install failed: ${sensitivitySafeInstallError(err)}` });
-      } finally {
-        hold.release();
-        controller.close();
-      }
-    },
-    cancel() {
-      abortController.abort();
-    },
-  });
-  streaming();
-
-  return new Response(stream, {
-    headers: {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-    },
-  });
+  try {
+    const { job } = queueBundle({ id: bundle.id, name: bundle.name, apps: members }, sourceId, { admissionActorId, adoptRetainedData });
+    return followInstallJob(job.id);
+  } catch (error) {
+    const stopped = queueStoppedResponse(error);
+    if (stopped) return stopped;
+    const rid = logOperationFailure(`Queueing bundle ${id}`, error);
+    return Response.json({ error: 'The bundle install could not be queued; the cause is in the Control Panel log.', request_id: rid }, { status: 500 });
+  }
 }

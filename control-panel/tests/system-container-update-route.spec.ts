@@ -87,10 +87,11 @@ test('a system container update through /api/apps/<id>/update rebuilds on the pi
   assert.deepEqual(f.state.order, ['operation-lock', 'platform-lifecycle', 'rebuild']);
   assert.deepEqual(f.state.options, [{
     systemId: 'caddy', hostIP: process.env.HOST_IP || '', confirmMaintenanceWindow: true,
-    confirmContainerName: 'youeye-caddy', allowDatabaseUpdate: false,
+    confirmContainerName: 'youeye-caddy', allowDatabaseUpdate: false, waitForContainer: true,
   }]);
-  // The container's own failure does not block the update that may repair it.
-  assert.deepEqual(f.state.ignoredIssues, [['service.caddy.down', 'container.youeye-caddy.crash-loop']]);
+  // The container's own failure does not block the update that may repair it, nor does a nearly full State (the
+  // container lives on Data).
+  assert.deepEqual(f.state.ignoredIssues, [['service.caddy.down', 'container.youeye-caddy.crash-loop', 'host.disk.state']]);
   assert.deepEqual(events.map((event) => event.stage), ['starting', 'rebuilding', 'completed']);
   assert.equal(events.at(-1).message, 'Caddy updated to 2.10.2');
   assert.doesNotMatch(JSON.stringify(events), /imageRef/);

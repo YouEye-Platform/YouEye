@@ -18,7 +18,11 @@ export function imageExtension(mime: string): string {
 }
 
 /** Public image URLs retain their existing meaning; bytes live outside code. */
-export async function persistentAssetResponse(root: string, parts: string[]): Promise<Response> {
+export async function persistentAssetResponse(
+  root: string,
+  parts: string[],
+  options: { maxBytes?: number; cacheControl?: string } = {},
+): Promise<Response> {
   if (!parts.length || parts.some(part => !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,255}$/.test(part) || part.includes('..'))) {
     return new Response(null, { status: 404 });
   }
@@ -34,7 +38,7 @@ export async function persistentAssetResponse(root: string, parts: string[]): Pr
     const file = await open(join(root, ...parts), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const stat = await file.stat();
-      if (!stat.isFile() || stat.size > 10 * 1024 * 1024) return new Response(null, { status: 404 });
+      if (!stat.isFile() || stat.size > (options.maxBytes ?? 10 * 1024 * 1024)) return new Response(null, { status: 404 });
       const bytes = Buffer.alloc(stat.size + 1);
       let length = 0;
       while (length < bytes.length) {
@@ -46,7 +50,7 @@ export async function persistentAssetResponse(root: string, parts: string[]): Pr
       return new Response(new Uint8Array(bytes.subarray(0, length)), { headers: {
         'Content-Type': contentType, 'X-Content-Type-Options': 'nosniff',
         'Content-Security-Policy': "default-src 'none'; sandbox",
-        'Cache-Control': 'public, max-age=60',
+        'Cache-Control': options.cacheControl ?? 'public, max-age=60',
       } });
     } finally { await file.close(); }
   } catch { return new Response(null, { status: 404 }); }

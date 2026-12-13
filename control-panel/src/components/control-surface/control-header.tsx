@@ -3,34 +3,21 @@
 
 
 
-import { useTranslations as useInterfaceTranslations } from "next-intl";
+import { useLocale, useTranslations as useInterfaceTranslations, useTranslations } from "next-intl";
 import Link from "next/link";
 import { createPortal } from "react-dom";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  Bell,
-  Clock,
-  Home,
-  LogOut,
-  Settings,
-  Shield,
-  Sun,
-  Moon,
-  Monitor,
-} from "lucide-react";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Bell, Clock, Home, LayoutGrid, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
+import { ControlAccountMenu } from "@/components/control-surface/account-menu";
 import { SiteName } from "@/components/control-surface/site-name";
 import { YouEyeButton } from "@/components/control-surface/youeye-button";
-import { CORNER_BUTTON_CLASS } from "@/components/control-surface/tab-parts";
+import { BarTab, CORNER_BUTTON_CLASS, FLOATING_BAR_CLASS } from "@/components/control-surface/tab-parts";
+import { AppsSheet, type AppsSheetKind } from "@/components/control-surface/apps-sheet";
 import { applyThemeMode, THEME_MODE_EVENT, type ThemeMode } from "@/lib/theme";
 import type { SiteNameStyle } from "@/lib/wordart-presets";
 import { subscribeAppearanceChanges } from "@youeye/branding/appearance-events";
+import { isDrawerSearchShortcut } from "../../../../shared/drawer-shortcut";
 
 interface ControlHeaderProps {
   username: string;
@@ -70,16 +57,6 @@ function bridgeApi(path: string) {
   return `${prefix}/${path.replace(/^\/+/, "")}`;
 }
 
-function initials(name: string) {
-  return name
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((part) => part[0])
-    .join("")
-    .toUpperCase()
-    .slice(0, 2) || "YE";
-}
-
 function DotsIcon({ className }: { className?: string }) {
   return (
     <svg viewBox="0 0 24 24" fill="currentColor" className={className}>
@@ -100,6 +77,7 @@ function PlatformOverlayFrame({
   uiBaseOrigin,
   mode,
   isAdmin,
+  focus,
 }: {
   kind: PlatformOverlayKind;
   active: boolean;
@@ -108,6 +86,8 @@ function PlatformOverlayFrame({
   uiBaseOrigin: string;
   mode: "light" | "dark";
   isAdmin: boolean;
+  /** Opened with Ctrl+K / Cmd+K: the drawer puts the cursor in its search. */
+  focus?: "search";
 }) {
   const translateInterface = useInterfaceTranslations("interface");
 
@@ -133,10 +113,10 @@ function PlatformOverlayFrame({
   const postVisibility = useCallback(() => {
     if (!src) return;
     iframeRef.current?.contentWindow?.postMessage(
-      { type: "youeye:overlay-visibility", kind, open: active },
+      { type: "youeye:overlay-visibility", kind, open: active, ...(active && focus ? { focus } : {}) },
       targetOrigin
     );
-  }, [active, kind, src, targetOrigin]);
+  }, [active, focus, kind, src, targetOrigin]);
 
   useEffect(() => {
     if (!mounted || !loaded) return;
@@ -167,7 +147,12 @@ function PlatformOverlayFrame({
 
 export function ControlHeader({ username, isAdmin, hasUserContext = true }: ControlHeaderProps) {
   const translateInterface = useInterfaceTranslations("interface");
+  const shell = useTranslations("shell");
+  const locale = useLocale();
   const [config, setConfig] = useState<HeaderConfig | null>(null);
+  /** The phone's app list sheet: the bar's Search and All apps, and Apps in YouEye's sheet. */
+  const [appsSheet, setAppsSheet] = useState<AppsSheetKind | null>(null);
+  const [appsSheetMode, setAppsSheetMode] = useState<"light" | "dark">("light");
   const [platformOverlay, setPlatformOverlay] = useState<PlatformOverlayKind | null>(null);
   const [prewarmOverlays, setPrewarmOverlays] = useState(false);
   const [embedMode, setEmbedMode] = useState<"light" | "dark">("light");
@@ -242,10 +227,25 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true }: Cont
     setPrewarmOverlays(true);
   }, [resolveEmbedMode, uiBaseUrl]);
 
-  const openPlatformOverlay = useCallback((kind: PlatformOverlayKind) => {
+  const [drawerSearch, setDrawerSearch] = useState(false);
+  const openPlatformOverlay = useCallback((kind: PlatformOverlayKind, search = false) => {
     warmPlatformOverlays();
+    setDrawerSearch(search);
     setPlatformOverlay(kind);
   }, [warmPlatformOverlays]);
+
+  // Ctrl+K (Cmd+K on a Mac) opens the drawer with the cursor in its search, as on the dashboard.
+  useEffect(() => {
+    if (!hasUserContext || !uiBaseUrl) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (!isDrawerSearchShortcut(event)) return;
+      event.preventDefault();
+      setEmbedMode(resolveEmbedMode());
+      openPlatformOverlay("drawer", true);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [hasUserContext, openPlatformOverlay, resolveEmbedMode, uiBaseUrl]);
 
   useEffect(() => {
     if (!hasUserContext || !uiBaseUrl) return;
@@ -277,6 +277,12 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true }: Cont
       if (event.data?.type === "youeye:overlay-command" && event.data?.command === "open-launcher") {
         setEmbedMode(resolveEmbedMode());
         setPlatformOverlay("launcher");
+        return;
+      }
+      if (event.data?.type === "youeye:overlay-command" && event.data?.command === "open-drawer") {
+        setEmbedMode(resolveEmbedMode());
+        setDrawerSearch(true);
+        setPlatformOverlay("drawer");
         return;
       }
       if (event.data?.type === "youeye:notifications" && typeof event.data.unread_count === "number") {
@@ -318,7 +324,6 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true }: Cont
   }, []);
 
   const displayName = config?.user?.name || username;
-  const firstName = displayName.split(" ")[0] || displayName;
   const email = config?.user?.email || username;
   const avatarUrl = config?.user?.avatar_url || null;
   const headerIsAdmin = config?.user?.is_admin ?? isAdmin;
@@ -367,11 +372,29 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true }: Cont
     }, 300);
   }
 
-  const THEME_MODES: { mode: ThemeMode; Icon: typeof Sun; label: string }[] = [
-    { mode: "light", Icon: Sun, label: translateInterface("mdbcd5e7bb7a0") },
-    { mode: "dark", Icon: Moon, label: translateInterface("m60acc53f13a5") },
-    { mode: "system", Icon: Monitor, label: translateInterface("m0286249762f7") },
-  ];
+  const openAppsSheet = (kind: AppsSheetKind) => {
+    setAppsSheetMode(resolveEmbedMode());
+    setAppsSheet(kind);
+  };
+  const closeAppsSheet = useCallback(() => setAppsSheet(null), []);
+
+  const youEyeButton = (
+    <YouEyeButton
+      displayName={displayName}
+      email={email}
+      isAdmin={headerIsAdmin}
+      hasUserContext={hasUserContext}
+      avatarUrl={avatarUrl}
+      unreadCount={unreadCount}
+      uiBaseUrl={uiBaseUrl}
+      uiBaseOrigin={uiBaseOrigin}
+      themeMode={themeMode}
+      resolveMode={resolveEmbedMode}
+      onThemeChange={applyTheme}
+      onLogout={logout}
+      onOpenApps={hasUserContext ? () => openAppsSheet("browse") : undefined}
+    />
+  );
 
   return (
     <>
@@ -398,6 +421,7 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true }: Cont
               aria-label={translateInterface("m89dd748442c1")}
               disabled={!uiBaseUrl}
               onFocus={warmPlatformOverlays}
+              aria-keyshortcuts="Control+K Meta+K"
               onClick={() => openPlatformOverlay("drawer")}
               onPointerEnter={warmPlatformOverlays}
             >
@@ -428,6 +452,7 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true }: Cont
               <PlatformOverlayFrame
                 kind="drawer"
                 active={platformOverlay === "drawer"}
+                focus={drawerSearch ? "search" : undefined}
                 preload={prewarmOverlays}
                 uiBaseUrl={uiBaseUrl}
                 uiBaseOrigin={uiBaseOrigin}
@@ -455,123 +480,43 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true }: Cont
             </>
           )}
 
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <button className="inline-flex h-9 w-9 items-center justify-center rounded-md outline-none transition-colors hover:bg-accent">
-                <Avatar className="size-7">
-                  {avatarUrl && <AvatarImage src={avatarUrl} alt={displayName} />}
-                  <AvatarFallback className="text-xs">{initials(displayName)}</AvatarFallback>
-                </Avatar>
-              </button>
-            </DropdownMenuTrigger>
-            {/* The same toned-down account panel mirrored from the UI:
-                email, big avatar (no pencil-edit), greeting, grouped Timeline/Settings/Theme, Sign out.
-                No "Manage your account" pill and no Privacy · About footer. */}
-            <DropdownMenuContent
-              align="end"
-              sideOffset={8}
-              className="w-[340px] rounded-3xl p-0 overflow-hidden border bg-muted"
-            >
-            {/* Email, centered */}
-            <p className="pt-4 pb-3 text-center text-xs text-muted-foreground truncate px-6">{email}</p>
-
-            {/* Big avatar + greeting — display only */}
-            <div className="flex flex-col items-center gap-2 px-5">
-              <Avatar className="size-[76px]">
-                {avatarUrl && <AvatarImage src={avatarUrl} alt={displayName} />}
-                <AvatarFallback className="text-xl">{initials(displayName)}</AvatarFallback>
-              </Avatar>
-              <div className="flex items-center gap-1.5 text-base font-medium">
-                <span>{translateInterface("m48e1645a3bf4", {name: firstName})}</span>
-                {headerIsAdmin && <Shield className="size-3.5 text-primary" />}
-              </div>
-            </div>
-
-            {/* Grouped card */}
-            <div className="m-3 rounded-2xl bg-card border overflow-hidden">
-              {hasUserContext && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => { window.location.href = "/timeline"; }}
-                    className="flex w-full items-center gap-3 px-4 py-3 text-sm hover:bg-accent transition-colors"
-                  >
-                    <Clock className="size-4 text-muted-foreground" />
-                    {translateInterface("m9dcff98e275f")}</button>
-                  <div className="border-t" />
-                </>
-              )}
-              <button
-                type="button"
-                onClick={() => { window.location.href = hasUserContext ? "/settings" : "/settings/system"; }}
-                className="flex w-full items-center gap-3 px-4 py-3 text-sm hover:bg-accent transition-colors"
-              >
-                <Settings className="size-4 text-muted-foreground" />
-                {translateInterface("m74a883a037bc")}</button>
-              {hasUserContext && (
-                <>
-                  <div className="border-t" />
-                  <div className="flex items-center justify-between gap-3 px-4 py-2.5">
-                    <span className="flex items-center gap-3 text-sm">
-                      <Sun className="size-4 text-muted-foreground" />
-                      {translateInterface("mefb52e7172b7")}</span>
-                    <div className="inline-flex rounded-lg border bg-background p-0.5">
-                      {THEME_MODES.map(({ mode, Icon, label }) => {
-                        const active = themeMode === mode;
-                        return (
-                          <button
-                            key={mode}
-                            type="button"
-                            onClick={() => applyTheme(mode)}
-                            aria-pressed={active}
-                            title={label}
-                            className={`grid place-items-center size-7 rounded-md transition-colors ${
-                              active ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
-                            }`}
-                          >
-                            <Icon className="size-3.5" />
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
-
-            {/* Sign out */}
-            <div className="px-3 pb-3">
-              <button
-                type="button"
-                onClick={logout}
-                className="flex w-full items-center justify-center gap-2 rounded-xl py-2.5 text-sm text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
-              >
-                <LogOut className="size-4" />
-                {translateInterface("m48f0d3d397d4")}</button>
-            </div>
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <ControlAccountMenu
+            user={{ name: displayName, email, avatarUrl, isAdmin: headerIsAdmin }}
+            hasUserContext={hasUserContext}
+            uiBaseUrl={uiBaseUrl}
+            themeMode={themeMode}
+            locale={locale}
+            onThemeChange={applyTheme}
+            onSignOut={logout}
+          />
         </div>
       </header>
 
-      {/* On a phone: YouEye's one button, in the corner (Settings and the Market keep their own
-          navigation in the page). */}
-      <div className={CORNER_BUTTON_CLASS}>
-        <YouEyeButton
-          displayName={displayName}
-          email={email}
-          isAdmin={headerIsAdmin}
-          hasUserContext={hasUserContext}
-          avatarUrl={avatarUrl}
-          unreadCount={unreadCount}
+      {/* On a phone: Home's bar, as on the dashboard (Home, Search, All apps, Timeline, then YouEye's button).
+          No place is the current one here: Settings lives in YouEye's sheet, as on Home. A sign-in without
+          a dashboard (no Home, apps or Timeline) keeps YouEye's button alone, in the corner. Home and Timeline
+          are the dashboard's (its address, as YouEye's sheet links them; this origin until it is known). */}
+      {hasUserContext ? (
+        <nav aria-label={shell("navLabel")} className={FLOATING_BAR_CLASS}>
+          <BarTab href={`${uiBaseUrl}/`} label={shell("home")} Icon={Home} />
+          <BarTab onClick={() => openAppsSheet("search")} expanded={appsSheet === "search"} active={appsSheet === "search"} label={shell("search")} Icon={Search} />
+          <BarTab onClick={() => openAppsSheet("browse")} expanded={appsSheet === "browse"} active={appsSheet === "browse"} label={shell("allApps")} Icon={LayoutGrid} />
+          <BarTab href={`${uiBaseUrl}/timeline`} label={shell("timeline")} Icon={Clock} />
+          {youEyeButton}
+        </nav>
+      ) : (
+        <div className={CORNER_BUTTON_CLASS}>{youEyeButton}</div>
+      )}
+      {hasUserContext && (
+        <AppsSheet
+          open={appsSheet}
+          onClose={closeAppsSheet}
           uiBaseUrl={uiBaseUrl}
           uiBaseOrigin={uiBaseOrigin}
-          themeMode={themeMode}
-          resolveMode={resolveEmbedMode}
-          onThemeChange={applyTheme}
-          onLogout={logout}
+          mode={appsSheetMode}
+          isAdmin={headerIsAdmin}
         />
-      </div>
+      )}
     </>
   );
 }

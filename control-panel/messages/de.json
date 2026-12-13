@@ -961,9 +961,7 @@
     "m3a78695388b3": "Startseite",
     "m89dd748442c1": "Apps",
     "m788011833a5a": "Benachrichtigungen",
-    "m9dcff98e275f": "Zeitachse",
     "m74a883a037bc": "Einstellungen",
-    "mefb52e7172b7": "Thema",
     "m48f0d3d397d4": "Abmelden",
     "m7fb5995bca43": "Kontomenü",
     "m3313b27c5473": "Kontobereich schließen",
@@ -1050,7 +1048,6 @@
     "m025f3d105c5c": "Domain ist erforderlich",
     "mdbcd5e7bb7a0": "Hell",
     "m60acc53f13a5": "Dunkel",
-    "m0286249762f7": "Automatisch",
     "m23e39291d613": "Wird gespeichert…",
     "m45989de49fb7": "Details",
     "mba4520ab4f25": "Subdomain",
@@ -2090,7 +2087,6 @@
     "mbd2ae1d640e9": "{provider}: {state}; Ausweichoption: {fallback}. Verfügbarkeit garantiert keine Ausstellung.",
     "m9f19f38a7e23": "Geben Sie zum Fortfahren {container} ein",
     "m9f896c35a09d": "Regulärer Ausdruck",
-    "m48e1645a3bf4": "Hallo, {name}!",
     "m2f673d027cb1": "Bestellung konnte nicht gestartet werden",
     "mf0f2383f8af8": "Überprüfung fehlgeschlagen",
     "m5aa40c1a8a54": "Quelle konnte nicht gewechselt werden",
@@ -2100,7 +2096,6 @@
     "m1a8ce79186c6": "Diese App konnte nicht aus Market entfernt werden",
     "m802f2bef7c23": "Speichern fehlgeschlagen",
     "mfc992827aa0d": "Kein Antwortdatenstrom",
-    "mfd8014e9ab02": "Melden Sie sich zum Fortfahren als Geräteinhaber an.",
     "mb5ab949113b7": "Verbindung zum Server konnte nicht fortgesetzt werden.",
     "mf1e67275e7de": "Nur ein aktiver Administrator kann den App-Zugriff verwalten.",
     "m2c7d5f3825cc": "Zugriffseinstellungen konnten nicht geladen werden.",
@@ -2714,7 +2709,11 @@
     "m7ff20352913c": "YouEye kann nicht erkennen, wer eine Datei erstellt hat. Installiere nur Dateien von jemandem, dem du vertraust.",
     "mda76c0fdb425": "YouEye hat geprüft, dass die Datei eine gültige App ist und ihr Image das im Manifest genannte ist. Wer sie erstellt hat, kann YouEye nicht erkennen.",
     "m128b8de2b71a": "Apps aus einer Datei installieren",
-    "mb9908f01f91e": "Hast du eine App als .youeye-app-Datei? Installiere sie hier. Nur für Dateien von jemandem, dem du vertraust."
+    "mb9908f01f91e": "Hast du eine App als .youeye-app-Datei? Installiere sie hier. Nur für Dateien von jemandem, dem du vertraust.",
+    "m94ef44dffb13": "Du hast keinen Zugriff auf diese App",
+    "m654d7d9ab20c": "Diese App ist nicht für dich freigegeben, oder dein Zugriff wurde entfernt. Bitte die Person, die dieses Gerät verwaltet, um Zugriff und versuche es dann erneut.",
+    "connectionFailedAtInstallBusy": "Bei der Installation nicht verbunden: Bei einer der Apps lief gerade ein anderer Vorgang. Genehmigen Sie die Verbindung, um es erneut zu versuchen.",
+    "connectionFailedAtInstallError": "Bei der Installation nicht verbunden: Die Verbindung konnte nicht eingerichtet werden. Genehmigen Sie die Verbindung, um es erneut zu versuchen."
   },
   "settingsNavigation": {
     "profile": "Profil",
@@ -2864,6 +2863,12 @@
       "adds": "Fügt {apps} hinzu",
       "install": "{count, plural, one {# App} other {# Apps}} hinzufügen"
     },
+    "pin": {
+      "app": "An App-Übersicht anheften",
+      "folder": "Ordner an App-Übersicht anheften",
+      "pinned": "An Ihre App-Übersicht angeheftet",
+      "failed": "Anheften fehlgeschlagen. Bitte versuchen Sie es erneut."
+    },
     "links": {
       "title": "Links",
       "website": "Website",
@@ -2887,12 +2892,21 @@
       "onlyUsersOffSignIn": "Konten von {site} melden sich weiterhin mit {site} ID an.",
       "onlyUsersLockedNoSignIn": "{app} hat keine eigene Anmeldung und bleibt deshalb nur für Benutzer von {site}.",
       "onlyUsersLockedHeader": "{app} übernimmt die Anmeldung von {site} ID und bleibt deshalb nur für Benutzer von {site}.",
+      "onlyUsersLockedYouEye": "{app} meldet sich nur über {site} an (die eigene Anmeldung ist aus), deshalb bleibt die App nur für Nutzer von {site}.",
+      "youeyeSignIn": "Mit {site} anmelden (eigene Anmeldung der App aus)",
+      "youeyeSignInOn": "Nur die Anmeldung bei {site} öffnet {app}; die eigene Anmeldung ist aus. Handy-Apps und andere Server erreichen die API weiter mit dem eigenen Schlüssel der App.",
+      "youeyeSignInOff": "{app} nutzt die eigene Anmeldung, wie gewohnt.",
+      "youeyeSignInAdmins": "Alle, die Sie hereinlassen, sind Administratoren von {app}: Die App hat ein einziges Konto mit allen Rechten.",
       "nativeTitle": "Eine native App wird Teil deines Dashboards",
       "nativeIntro": "{name} kommt von {market}, nicht aus dem YouEye-eigenen Market. Zusätzlich zu dem, was eine Container-App bekommt, erhält sie:",
       "nativeGateway": "Einen Schlüssel für die App-API von YouEye, um für die Menschen, die sie nutzen, Dinge anzuzeigen und zu lesen",
       "nativeSurfaces": "Plätze im Dashboard: {surfaces}",
       "nativeNotifications": "Benachrichtigungen an die Menschen, die sie nutzen",
-      "nativeProxy": "Aufrufe dieser Seiten über YouEye, sobald jede Person sie erlaubt: {hosts}"
+      "nativeProxy": "Aufrufe dieser Seiten über YouEye, sobald jede Person sie erlaubt: {hosts}",
+      "connectTitle": "Verbinden mit",
+      "connectHint": "{app} wird bei der Installation mit diesen Apps verbunden. Was Sie ausschalten, wartet unter Einstellungen → Apps → Verbindungen.",
+      "connectNoDescription": "{from} wird für die Arbeit mit {to} eingerichtet.",
+      "connectDismissed": "Diese haben Sie früher abgelehnt."
     },
     "trending": "Im Trend",
     "trendingHint": "Beliebte Apps und die, die gerade am schnellsten Sterne sammeln, nach ihren öffentlichen Zahlen.",
@@ -3169,6 +3183,7 @@
     "open": "Öffnen",
     "turnOff": "Ausschalten",
     "version": "Version {version}",
+    "usesSharedFolders": "{count, plural, one {Nutzt den gemeinsamen Ordner {folders}} other {Nutzt die gemeinsamen Ordner {folders}}}",
     "appSettings": "App-Einstellungen",
     "notFound": "Diese App ist auf diesem Server nicht installiert.",
     "backToApps": "Zurück zu Apps",
@@ -3215,10 +3230,16 @@
       "opening": "Wird für alle geöffnet…",
       "notOpen": "{app} ist noch nicht für alle offen: {error}",
       "stillPending": "die Änderung ist gespeichert, aber noch nicht angewendet",
-      "retry": "Erneut versuchen"
+      "retry": "Erneut versuchen",
+      "bypassTitle": "Zugang mit dem eigenen Schlüssel der App",
+      "bypassHint": "Handy-Apps, Browser-Erweiterungen und andere Server erreichen diese Pfade von {app} ohne Anmeldung bei {site}. {app} verlangt von ihnen den eigenen API-Schlüssel.",
+      "bypassAllMethods": "alle Methoden",
+      "youeyeSignInSwitching": "{app} wird neu gestartet…",
+      "youeyeSignInFailed": "{app} konnte nicht umgestellt werden: {error}"
     },
     "defaultSignIn": {
-      "title": "Anmeldedaten aus der Installation"
+      "title": "Anmeldedaten aus der Installation",
+      "notSetUp": "Auf diesem Gerät nicht eingerichtet: Nur eine Neuinstallation der App legt dieses Konto an, und diese App hat die Version mit dem Konto per Update erhalten."
     },
     "diagnostics": {
       "title": "Diagnose",
@@ -3254,12 +3275,21 @@
       "confirmTitle": "Geteilten Ordner {name} löschen?",
       "confirmDescription": "{name} ({size}) wird mit allen Dateien gelöscht. Das kann nicht rückgängig gemacht werden.",
       "deleted": "Der geteilte Ordner {name} wurde gelöscht.",
-      "deleteFailed": "Der geteilte Ordner konnte nicht gelöscht werden."
+      "deleteFailed": "Der geteilte Ordner konnte nicht gelöscht werden.",
+      "householdReady": "Haushaltszugriff: bereit, jede App kann die Dateien ändern",
+      "householdRunning": "Haushaltszugriff: wird eingerichtet (bisher {files, plural, one {# Datei} other {# Dateien}})",
+      "householdPending": "Haushaltszugriff: wird innerhalb der nächsten Stunde eingerichtet",
+      "householdRemovePending": "Haushaltszugriff: wird innerhalb der nächsten Stunde entfernt",
+      "householdWaiting": "Haushaltszugriff: wartet, bis eine App läuft, die ihn nutzt",
+      "householdFailed": "Haushaltszugriff fehlgeschlagen: {error}",
+      "householdRemoving": "Haushaltszugriff: wird entfernt (bisher {files, plural, one {# Datei} other {# Dateien}})",
+      "householdOff": "Haushaltszugriff: aus",
+      "householdUnavailable": "Haushaltszugriff: verfügbar nach dem nächsten YouEye-Update"
     }
   },
   "appAutoUpdates": {
     "switchLabel": "Automatisch aktualisieren",
-    "switchHint": "Neue Versionen werden nachts installiert, einen Tag nach ihrem Erscheinen, mit einem Wiederherstellungspunkt vorher.",
+    "switchHint": "Neue Versionen werden nachts installiert, in der ersten Nacht nach ihrem Erscheinen, mit einem Wiederherstellungspunkt vorher.",
     "boxOff": "Automatische App-Updates sind auf diesem Server ausgeschaltet.",
     "openUpdates": "Update-Einstellungen",
     "turnedOn": "Diese App aktualisiert sich jetzt nachts selbst.",
@@ -3268,7 +3298,6 @@
     "loadFailed": "Die Einstellung für automatische Updates konnte nicht gelesen werden.",
     "retry": "Erneut versuchen",
     "tonight": "{version} wird heute Nacht automatisch installiert.",
-    "later": "{version} wird in einer Nacht automatisch installiert, sobald sie einen Tag alt ist.",
     "skipped": "Das Update auf {version} konnte nicht starten: zu wenig freier Platz für den Download und seinen Wiederherstellungspunkt. In der nächsten Nacht wird es erneut versucht.",
     "pending": "Ein Update dieser App wird noch abgeschlossen.",
     "heldManual": "{version} braucht dich: {reason}",
@@ -3283,7 +3312,7 @@
     "failedRecovery": "Das Update auf {version} ist fehlgeschlagen, und die App wartet auf die Wiederherstellung.",
     "failedOther": "Das Update auf {version} wurde nicht abgeschlossen. Es wird nicht automatisch erneut versucht.",
     "boxSwitchLabel": "App-Updates automatisch installieren",
-    "boxSwitchHint": "Apps erhalten neue Versionen nachts im Update-Fenster, sobald eine Version einen Tag alt ist: eine App nach der anderen, jede mit einem Wiederherstellungspunkt vorher. Ein Update, das dich braucht, wartet mit einer Benachrichtigung auf dich.",
+    "boxSwitchHint": "Apps erhalten neue Versionen nachts im Update-Fenster, in der ersten Nacht nach dem Erscheinen einer Version: eine App nach der anderen, jede mit einem Wiederherstellungspunkt vorher. Ein Update, das dich braucht, wartet mit einer Benachrichtigung auf dich.",
     "boxTurnedOn": "Apps aktualisieren sich jetzt nachts selbst.",
     "boxTurnedOff": "Apps werden jetzt nur aktualisiert, wenn du sie aktualisierst.",
     "tonightCount": "{count, plural, one {# App wird heute Nacht aktualisiert.} other {# Apps werden heute Nacht aktualisiert.}}",
@@ -3296,7 +3325,12 @@
     "skippedDownload": "Das Update auf {version} konnte nicht heruntergeladen werden; die App lief weiter. In der nächsten Nacht wird es erneut versucht.",
     "heldSkippedNightsOther": "{version} konnte drei Nächte nacheinander nicht starten. Aktualisiere die App selbst, um den Grund zu sehen.",
     "heldWebPage": "{version} ändert, wie die App erreicht wird, und braucht dich. Aktualisiere die App selbst.",
-    "whatsNew": "Neuerungen"
+    "whatsNew": "Neuerungen",
+    "partManual": "{version} wird nur installiert, wenn du es selbst aktualisierst: automatische YouEye-Updates sind aus.",
+    "partFailed": "Das Update auf {version} ist fehlgeschlagen und wurde zurückgesetzt. In der nächsten Nacht wird es erneut versucht.",
+    "partRecovery": "Das Update auf {version} ist fehlgeschlagen und konnte nicht zurückgesetzt werden. Aktualisiere es selbst.",
+    "partHeld": "{version} ging drei Nächte nacheinander nicht durch. Aktualisiere es selbst, um den Grund zu sehen.",
+    "partSkipped": "Das Update auf {version} konnte nicht starten. In der nächsten Nacht wird es erneut versucht."
   },
   "settingsSystem": {
     "update": {
@@ -3448,6 +3482,35 @@
         "title": "Serveradresse",
         "change": "Ändern…",
         "import": "Gespeicherten Namen importieren…"
+      },
+      "rename": {
+        "stepReady": "Server bereit",
+        "stepRestore": "Bisheriger Name",
+        "boxStarting": "Der Server startet noch. Versuche es in einer Minute erneut.",
+        "namesUnreachable": "Der Dienst YouEye Names antwortet dem Server nicht. Prüfe die Internetverbindung des Servers oder versuche es später erneut.",
+        "boxStartingParts": "Der Server startet noch; noch nicht bereit: {parts}. Versuche es in einer Minute erneut.",
+        "partStopped": "Diese Änderung braucht etwas, das gestoppt ist: {parts}. Der Server startet es in wenigen Minuten von selbst wieder, oder du startest es jetzt unter „Zustand“; versuche es dann erneut.",
+        "bannerPartStopped": "Der Server kann nicht weitermachen, solange gestoppt ist: {parts}. Er startet es in wenigen Minuten von selbst wieder (oder starte es jetzt unter „Zustand“) und macht dann weiter.",
+        "parts": {
+          "pointer": "YouEye AI",
+          "identity": "YouEye ID",
+          "caddy": "das Web-Gateway",
+          "pihole": "der Netzwerkschutz",
+          "control": "die Startprüfungen des Control Panels",
+          "names": "der Dienst YouEye Names"
+        },
+        "restorePending": "Der neue Name wurde nicht übernommen, und der bisherige konnte noch nicht vollständig wiederhergestellt werden. Der Server versucht es selbst weiter; diese Seite zeigt, wann er fertig ist.",
+        "earlierUnfinished": "Eine frühere Namensänderung wurde nicht abgeschlossen. Schließe sie zuerst ab (diese Seite zeigt, wie), dann nimm diese Änderung vor.",
+        "bannerTitle": "Die letzte Namensänderung wurde nicht abgeschlossen",
+        "bannerRestoring": "Die Änderung zu {newDomain} ist auf halbem Weg stehen geblieben. Der Server stellt {oldDomain} selbst wieder her; du kannst es jetzt erneut versuchen.",
+        "bannerFinishing": "Die Änderung zu {newDomain} ist auf halbem Weg stehen geblieben. Der Server schließt sie selbst ab, und die Systemsteuerung startet danach neu; du kannst es jetzt erneut versuchen.",
+        "bannerRunAgain": "Die Änderung zu {newDomain} ist auf halbem Weg stehen geblieben. Wende denselben Namen oder dieselbe Adresse erneut an, um sie abzuschließen.",
+        "retry": "Jetzt erneut versuchen",
+        "retrying": "Wird versucht…",
+        "nextTry": "Nächster automatischer Versuch um {time}",
+        "running": "Eine Namensänderung läuft bereits. Versuche es erneut, wenn sie abgeschlossen ist.",
+        "bannerExhausted": "Die Änderung zu {newDomain} ist auf halbem Weg stehen geblieben, und der Server hat es nach mehreren Versuchen nicht mehr selbst versucht. „Erneut versuchen“ führt sie noch einmal aus.",
+        "tries": "Bisher fehlgeschlagene Versuche: {attempts}. Das Protokoll der Systemsteuerung nennt den Grund."
       }
     },
     "backups": {
@@ -3538,19 +3601,14 @@
   "shell": {
     "navLabel": "Hauptnavigation",
     "home": "Start",
+    "search": "Suchen",
+    "allApps": "Alle Apps",
     "apps": "Apps",
     "timeline": "Zeitleiste",
     "you": "Du",
     "youWithUnread": "Du, {count, plural, one {# ungelesene Benachrichtigung} other {# ungelesene Benachrichtigungen}}",
     "close": "Schließen",
-    "admin": "Administrator",
     "notifications": "Benachrichtigungen",
-    "settings": "Einstellungen",
-    "theme": "Thema",
-    "themeLight": "Hell",
-    "themeDark": "Dunkel",
-    "themeSystem": "System",
-    "signOut": "Abmelden",
     "appList": "App-Liste",
     "appListUnavailable": "Die App-Liste ist gerade nicht erreichbar."
   },
@@ -3574,8 +3632,8 @@
   "autoUpdates": {
     "noticeTitle": "Automatische Updates sind an",
     "noticeSystem": "Dieser Server installiert YouEye-Updates jetzt selbst, jede Nacht zwischen {start} und {end} (Zeit von {zone}). Die Zeit lässt sich ändern oder das Ganze abschalten unter Einstellungen → Updates.",
-    "noticeApps": "Dieser Server installiert App-Updates jetzt selbst, einen Tag nach ihrem Erscheinen, nachts zwischen {start} und {end} (Zeit von {zone}). Die Zeit lässt sich ändern oder das Ganze abschalten unter Einstellungen → Updates.",
-    "noticeBoth": "Dieser Server installiert YouEye-Updates jetzt selbst, jede Nacht zwischen {start} und {end} (Zeit von {zone}), und App-Updates einen Tag nach ihrem Erscheinen. Die Zeit lässt sich ändern oder das Ganze abschalten unter Einstellungen → Updates.",
+    "noticeApps": "Dieser Server installiert App-Updates jetzt selbst, nachts zwischen {start} und {end} (Zeit von {zone}), in der ersten Nacht nach ihrem Erscheinen. Die Zeit lässt sich ändern oder das Ganze abschalten unter Einstellungen → Updates.",
+    "noticeBoth": "Dieser Server installiert YouEye-Updates jetzt selbst, jede Nacht zwischen {start} und {end} (Zeit von {zone}), und App-Updates in der ersten Nacht nach ihrem Erscheinen. Die Zeit lässt sich ändern oder das Ganze abschalten unter Einstellungen → Updates.",
     "failedTitle": "Ein nächtliches Update wurde nicht installiert",
     "rolledBackBody": "YouEye {version} wurde über Nacht installiert, startete aber nicht richtig, deshalb ist der Server zu {from} zurückgekehrt. {version} wird nicht erneut versucht; die nächste neuere Version wird wie gewohnt installiert. Grund: {reason}",
     "failedBody": "YouEye {version} konnte über Nacht nicht installiert werden; der Server läuft weiter mit {from}. {version} wird nicht erneut versucht; die nächste neuere Version wird wie gewohnt installiert. Grund: {reason}",
@@ -3598,7 +3656,7 @@
     "automatic": {
       "title": "Automatische Updates",
       "system": "YouEye-Updates automatisch installieren",
-      "systemHint": "Neue YouEye-Versionen werden nachts im Zeitfenster unten installiert. Braucht eine davon einen Neustart, startet der Server nur neu, solange noch mindestens 30 Minuten des Fensters übrig sind.",
+      "systemHint": "Neue YouEye-Versionen werden nachts im Zeitfenster unten installiert. Braucht eine davon einen Neustart, startet der Server nur neu, solange noch mindestens 30 Minuten des Fensters übrig sind. Caddy, Pi-hole, die Datenbank und YouEye AI folgen im selben Fenster, eins nach dem anderen; schlägt ein Update fehl, wird es zurückgesetzt. Lässt es sich nicht zurücksetzen, wartet es auf dich.",
       "systemOn": "YouEye-Updates werden jetzt automatisch installiert.",
       "systemOff": "YouEye-Updates werden nicht mehr selbst installiert. Installiere sie unter Einstellungen → System."
     },
@@ -3655,7 +3713,8 @@
       "rolledBack": "Zurückgesetzt",
       "failed": "Fehlgeschlagen",
       "notYet": "Noch nicht installiert",
-      "retryHint": "Nichts wurde geändert; es wird in der nächsten Nacht erneut versucht."
+      "retryHint": "Nichts wurde geändert; es wird in der nächsten Nacht erneut versucht.",
+      "sharedFolders": "{count, plural, one {{name} nutzt jetzt den gemeinsamen Ordner {folders}.} other {{name} nutzt jetzt die gemeinsamen Ordner {folders}.}}"
     },
     "summary": {
       "on": "Updates werden jede Nacht automatisch installiert, {start}–{end} ({zone}).",
@@ -3750,5 +3809,46 @@
       "reallocated_sectors": "Die Festplatte hat {value, plural, one {# abgenutzten Block} other {# abgenutzte Blöcke}} durch Ersatzblöcke ersetzt.",
       "reported_uncorrectable": "Die Festplatte meldet {value, plural, one {# Fehler} other {# Fehler}}, die sie nicht korrigieren konnte."
     }
+  },
+  "appQueue": {
+    "waiting": "Wartet",
+    "waitingAfter": "Wartet, nach {app}",
+    "waitingNext": "Startet gleich",
+    "waitingBackup": "Wartet, bis eine Sicherung oder Wiederherstellung fertig ist",
+    "waitingSystem": "Wartet, bis das System-Update fertig ist",
+    "automatic": "(automatisches Update)",
+    "cancel": "Abbrechen",
+    "cancelling": "Wird abgebrochen…",
+    "cancelInstall": "Installation von {app} abbrechen",
+    "cancelUpdate": "Update von {app} abbrechen",
+    "cancelBundle": "Installation von {app} abbrechen",
+    "cancelTooLate": "Es hat schon begonnen und lässt sich nicht mehr abbrechen.",
+    "cancelFailed": "Abbrechen hat nicht geklappt. Versuche es noch einmal.",
+    "cancelled": "Abgebrochen. Nichts wurde geändert.",
+    "runningInstall": "{app} wird installiert…",
+    "runningUpdate": "{app} wird aktualisiert…",
+    "runningUpdateStage": "{app} wird aktualisiert: {stage}",
+    "runningShortInstall": "Wird installiert",
+    "runningShortUpdate": "Wird aktualisiert",
+    "stageDownload": "Neue Version wird heruntergeladen",
+    "stageStopping": "App wird angehalten",
+    "stageRestorePoint": "Wiederherstellungspunkt wird erstellt",
+    "stageNewImage": "Neue Version wird eingesetzt",
+    "stageStarting": "App wird gestartet",
+    "stageHealthCheck": "Funktion der App wird geprüft",
+    "stageDone": "Wird abgeschlossen"
+  },
+  "hostSpace": {
+    "stateWarningTitle": "Der eigene Speicher von YouEye wird voll",
+    "stateCriticalTitle": "Der eigene Speicher von YouEye ist fast voll: Updates können fehlschlagen",
+    "stateBody": "{free} von {total} sind frei ({percent} %) auf State, dem Teil der Festplatte, auf dem YouEye seine Protokolle, seine früheren Versionen und die Dateien der Systemupdates ablegt.",
+    "stateAdvice": "Einmal am Tag entfernt YouEye alte Versionen und Update-Dateien, die es nicht mehr braucht. Bleibt die Warnung, führe youeye update core prune auf der Konsole des Servers aus, oder erstelle einen Diagnosebericht unter Einstellungen → Allgemein und schicke ihn an den YouEye-Support.",
+    "dataWarningTitle": "Der Speicherplatz wird knapp",
+    "dataErrorTitle": "Wenig Speicherplatz",
+    "dataCriticalTitle": "Die Festplatte ist fast voll",
+    "dataBody": "{percent} % des Platzes für Apps und ihre Daten sind belegt: {free} von {total} frei.",
+    "dataBodyPercent": "{percent} % des Platzes für Apps und ihre Daten sind belegt.",
+    "dataAdvice": "Entferne Apps oder Dateien, die du nicht mehr brauchst, oder plane eine größere Festplatte ein.",
+    "dataAdviceCritical": "App-Installationen und -Wiederherstellungen sowie Updates der eigenen Dienste von YouEye (Datenbank, Webserver, Pi-hole) warten, bis wieder Platz frei ist. Entferne Apps oder Dateien, die du nicht mehr brauchst, oder wechsle auf eine größere Festplatte."
   }
 }

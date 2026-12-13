@@ -1,0 +1,19 @@
+{
+  "you": "Вы",
+  "yourAccount": "Ваша учётная запись",
+  "hi": "Здравствуйте, {name}",
+  "admin": "Администратор",
+  "home": "Главная",
+  "apps": "Приложения",
+  "timeline": "Хроника",
+  "settings": "Настройки",
+  "appSettings": "Настройки {app}",
+  "notifications": "Уведомления",
+  "editHome": "Изменить главную",
+  "appearance": "Внешний вид",
+  "themeLight": "Светлая",
+  "themeDark": "Тёмная",
+  "themeAuto": "Авто",
+  "signOut": "Выйти",
+  "navLabel": "Основное меню"
+}

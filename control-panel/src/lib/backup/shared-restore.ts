@@ -5,10 +5,11 @@
  * decrypted and checked before the restore changes anything; the swap comes after the apps and the core.
  */
 import { existsSync, readdirSync } from 'node:fs';
-import { mkdir, readFile, rm, stat, statfs } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spineClient } from '@/lib/spine/client';
+import { stagingFreeBytes } from '@/lib/spine/free-space';
 import type { InstallMetadata, StorageVolumeMeta } from '@/lib/market/types';
 import { withAppInventory, withAppLifecycles } from '@/lib/market/update-admission';
 import { isAppUpdateExecutorLockBusy } from '@/lib/market/update-executor-lock';
@@ -133,7 +134,7 @@ export class SharedFolderRestoreRefusedError extends Error {
 export async function prepareSharedFolderCopies(
   config: { backupPath: string; passphrase: string; groups: string[]; installed: InstallMetadata[] },
   onEvent: BackupEventCallback,
-  free: () => Promise<number> = stagingFreeBytes,
+  free: () => Promise<number> = restoreFreeBytes,
 ): Promise<PreparedSharedFolder[]> {
   const { readBackupEncryption } = await import('./full-restore');
   const prepared: PreparedSharedFolder[] = [];
@@ -175,10 +176,10 @@ export async function prepareSharedFolderCopies(
 
 const GIB = 1024 ** 3;
 
-async function stagingFreeBytes(): Promise<number> {
+/** Free space on Data outside the system reserve: the restore may not use the room kept for the running box. */
+async function restoreFreeBytes(): Promise<number> {
   await mkdir(STAGING_BASE, { recursive: true, mode: 0o700 });
-  const stats = await statfs(STAGING_BASE);
-  return Number(stats.bavail) * Number(stats.bsize);
+  return stagingFreeBytes(STAGING_BASE);
 }
 
 /**
@@ -346,6 +347,10 @@ async function restoreOneSharedFolder(copy: PreparedSharedFolder, onEvent: Backu
       throw new SharedFolderNotInPlaceError(failure instanceof Error ? failure.message : String(failure), notInPlace);
     }
     if (failure) throw failure;
+    // Another volume holds the folder now: household access is given to its files again, once its apps run (it is
+    // mounted only then). It never fails the restore; the hourly pass tries again.
+    const { sharedFolderRestored } = await import('@/lib/market/shared-folder-access');
+    await sharedFolderRestored(pool, `ye-shared-${copy.group}`);
     emit(`The shared folder ${copy.group} was restored`);
     return notStarted;
   }, { operation: `shared-folder-restore:${copy.group}` }));

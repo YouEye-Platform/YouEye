@@ -24,7 +24,29 @@
 
 import { identityWithName } from '@/lib/identity/name';
 import { replacePlatformUrls } from './urls';
-import { processStartTime, readReconfigureJournal, saveReconfigureJournal, finishReconfigure } from './journal';
+import {
+  clearReconfigureJournal,
+  finishReconfigure,
+  processStartTime,
+  clearReconfigureRequest,
+  readReconfigureJournal,
+  readReconfigureRequest,
+  saveReconfigureJournal,
+  saveReconfigureRequest,
+  type ReconfigureJournal,
+} from './journal';
+import {
+  journalRestorable,
+  renameChangeRunning,
+  renameRecoverySettled,
+  RenameRestorePendingError,
+  RenameRunningError,
+  RenameUnfinishedError,
+  resumeAllowed,
+  scheduleRenameRecovery,
+  type RecoveryResult,
+} from './recovery';
+import { boxWaitingMessage, namesChangeProbes, waitForBoxReady } from '@/lib/health/box-ready';
 import { settingsService } from '@/lib/settings';
 import { spineClient } from '@/lib/spine/client';
 import * as caddy from '@/lib/caddy/client';
@@ -42,6 +64,7 @@ import { containerState } from '@/lib/incus/snapshot';
 import { getContainerName } from '@/lib/market/engine-helpers';
 import { routeVariables } from '@/lib/market/app-routes';
 import { restartContainerAndWait } from '@/lib/infrastructure/oci-deployer';
+import { withSystemContainerLock } from '@/lib/infrastructure/system-container-lock';
 import { containerRole } from '@/lib/apps/container-order';
 import { APP_EXEC_PORT, CONTAINER_DOMAIN } from '@/lib/market/constants';
 import type { InstallMetadata, AppManifest, ConfigFileSpec, StorageVolumeMeta, VariableContext } from '@/lib/market/types';
@@ -89,7 +112,7 @@ import {
 import { configurePointerForPlatform } from '@/lib/infrastructure/deployer';
 import { identityConfigFromSettings } from '@/lib/identity/config';
 import { withAppLifecycle, withContainerLifecycle } from '@/lib/market/update-admission';
-import { changePointerIdentity } from '@/lib/pointer/identity-rename';
+import { changePointerIdentity, IdentityRecoveryIncompleteError } from '@/lib/pointer/identity-rename';
 import { transitionPointerIdentity } from '@/lib/pointer/identity-transition';
 import { IDENTITY_CONTAINER, IDENTITY_PORT, identityContainer } from '@/lib/identity/location';
 
@@ -125,6 +148,66 @@ export interface ReconfigureRequest {
   beforeRestart?: () => Promise<void>;
   /** Native copy only: exact already-installed manifests, without catalog fetch. */
   installedManifests?: ReadonlyMap<string, AppManifest>;
+  /**
+   * A change a person asked for (the settings, Names and domain routes): its request is kept with its journal, so the
+   * box can finish it by itself when it stops past its first stage (recovery.ts). Not for a copy, which has its own.
+   */
+  resumable?: boolean;
+  /** Internal: the box runs an unfinished change again from its kept request (resumeUnfinishedRename). */
+  resume?: boolean;
+}
+
+/** The request fields kept for finishing the change (no callbacks; the Names identity comes from its bundle). */
+const SAVED_REQUEST_FIELDS = ['site_name', 'domain', 'subdomains', 'site_name_style', 'identity_name', 'tls', 'namesBundle', 'byoBundle'] as const;
+
+/** The refusals a client can act on: the error event carries their code. */
+const REFUSAL_EVENT_CODES = new Set(['box_starting', 'box_part_stopped', 'names_unreachable', 'rename_restore_pending', 'rename_unfinished', 'rename_running']);
+
+/**
+ * A progress stream's last event for a failed change: its message, and a code for the refusals a client can act on,
+ * with the parts of the box a wait ended on (`parts`: still starting, or stopped) for Settings to name.
+ * `httpStatus`, never `status`: progress events carry `status` as a string, and the CLI (`youeye domain set`,
+ * `youeye names import`) decodes every event into one shape, so a number there would drop the event and with it the
+ * reason.
+ */
+export function reconfigureErrorEvent(error: unknown): { error: string; code?: string; httpStatus?: number; parts?: string[] } {
+  const message = error instanceof Error ? error.message : 'Unknown error';
+  const code = error instanceof Error && 'code' in error ? (error as { code?: unknown }).code : undefined;
+  if (typeof code === 'string' && REFUSAL_EVENT_CODES.has(code)) {
+    const parts = refusalParts(error);
+    return { error: message, code, httpStatus: 409, ...(parts ? { parts } : {}) };
+  }
+  return { error: message };
+}
+
+/** The parts of the box a refusal names (BoxStartingError's `waitingFor`, BoxPartStoppedError's `parts`). */
+export function refusalParts(error: unknown): string[] | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const parts = (error as { parts?: unknown; waitingFor?: unknown }).parts ?? (error as { waitingFor?: unknown }).waitingFor;
+  return Array.isArray(parts) && parts.length && parts.every((part) => typeof part === 'string') ? parts : undefined;
+}
+
+/** Refusals that leave nothing behind to settle. */
+const REFUSAL_CODES = new Set(['box_starting', 'box_part_stopped', 'names_unreachable', 'rename_unfinished', 'rename_running', 'rename_nothing_left']);
+
+/** The resumed change found its journal gone (finished or put back meanwhile): nothing to run. */
+class NothingLeftToResume extends Error {
+  readonly code = 'rename_nothing_left';
+}
+
+/**
+ * Does this request move the box's address (or settle a change left unfinished)? Only such a change waits for the box
+ * to finish starting: a server name, a title style or YouEye ID's name alone changes no route, identity or certificate.
+ */
+async function changeMovesAddress(req: ReconfigureRequest): Promise<boolean> {
+  if (req.tls === 'names-bundle' || req.tls === 'byo-bundle') return true;
+  if (await readReconfigureJournal()) return true;
+  const current = await settingsService.getRaw();
+  const domain = req.domain || current.domain;
+  const subdomains = req.subdomains || current.subdomains || {};
+  if (domain !== current.domain || JSON.stringify(subdomains) !== JSON.stringify(current.subdomains || {})) return true;
+  return process.env.IDENTITY_URL !== identityConfigFromSettings({ domain, subdomains }).externalUrl
+    || process.env.CONTROL_EXTERNAL_URL !== `https://${subdomains.control || 'control'}.${domain}`;
 }
 
 export interface ReconfigureEvent {
@@ -168,6 +251,11 @@ async function updateCaddyDomain(
   // Also map bare domain
   hostnameMap.set(oldDomain, newDomain);
 
+  // A name already under the new domain stays as it is when the new domain lies inside the old one (old box.test,
+  // new a.box.test): moving it again would nest it (x.a.a.box.test). Putting a change back runs this a second time.
+  const alreadyMoved = (name: string) => newDomain.endsWith(`.${oldDomain}`)
+    && (name === newDomain || name.endsWith(`.${newDomain}`) || name === `*.${newDomain}`);
+
   // Walk all routes and update host matchers
   for (const server of Object.values(servers)) {
     for (const route of server.routes || []) {
@@ -177,6 +265,7 @@ async function updateCaddyDomain(
           m.host = m.host.map((h: string) => {
             // Direct map match
             if (hostnameMap.has(h)) return hostnameMap.get(h)!;
+            if (alreadyMoved(h)) return h;
             // Suffix match for app subdomains (e.g., searx.olddomain -> searx.newdomain)
             if (h.endsWith(`.${oldDomain}`)) {
               const sub = h.slice(0, -(oldDomain.length + 1));
@@ -213,6 +302,7 @@ async function updateCaddyDomain(
       policy.subjects = policy.subjects.map((s: string) => {
         if (s === `*.${oldDomain}`) return `*.${newDomain}`;
         if (s === oldDomain) return newDomain;
+        if (alreadyMoved(s)) return s;
         if (s.endsWith(`.${oldDomain}`)) {
           const sub = s.slice(0, -(oldDomain.length + 1));
           return `${sub}.${newDomain}`;
@@ -225,13 +315,19 @@ async function updateCaddyDomain(
     config.apps.tls.certificates.automate = config.apps.tls.certificates.automate.map((subject) => {
       if (subject === `*.${oldDomain}`) return `*.${newDomain}`;
       if (subject === oldDomain) return newDomain;
+      if (alreadyMoved(subject)) return subject;
       if (subject.endsWith(`.${oldDomain}`)) {
         const sub = subject.slice(0, -(oldDomain.length + 1));
         return `${sub}.${newDomain}`;
       }
       return subject;
     });
+    config.apps.tls.certificates.automate = [...new Set(config.apps.tls.certificates.automate)];
   }
+  // Two policies naming one host after the move (one written back for the old name by a concurrent pass): Caddy
+  // refuses the whole configuration, so each name stays in the first policy only.
+  const repeated = caddy.dropRepeatedPolicySubjects(config);
+  if (repeated) console.warn(`[Reconfigure] ${repeated} TLS subject(s) named twice after the move; kept once`);
 
   await caddy.setConfig(config);
 }
@@ -1084,15 +1180,160 @@ async function applyTlsTarget(
  */
 const renameState = globalThis as typeof globalThis & { youeyeReconfigureRunning?: boolean };
 
+/**
+ * Step 10's restart of the platform's PostgreSQL. It holds the database as a System part too
+ * (system-container-lock.ts), taken after its container lifecycle as every holder does: the night's rebuild of
+ * PostgreSQL and an app backup's dump rely on that lock, and a change the box resumes by itself (at start or on the
+ * back-off) may meet them in the night window.
+ */
+export async function restartPlatformDatabase(): Promise<void> {
+  await withContainerLifecycle('youeye-postgres', () => withSystemContainerLock('youeye-postgres',
+    () => restartContainerAndWait('youeye-postgres', 60, { role: 'database' })));
+}
+
 export async function reconfigure(req: ReconfigureRequest, onEvent: ReconfigureEventCallback): Promise<{ newUrl: string }> {
-  if (renameState.youeyeReconfigureRunning) throw new Error('A server reconfiguration is already running');
-  renameState.youeyeReconfigureRunning = true;
   // Losing the progress connection must not interrupt already-authorized work.
   const report: ReconfigureEventCallback = event => {
     try { onEvent(event); } catch { /* reconnect using the durable journal */ }
   };
-  try { return await withAppLifecycle('pointer', () => reconfigureLocked(req, report)); }
+  if (renameChangeRunning()) throw new RenameRunningError();
+  // An address change waits for a box that is still starting (lib/health/box-ready.ts): up to 3 minutes for YouEye AI,
+  // YouEye ID, Caddy, Pi-hole and the Control Panel's start-up pass, then it refuses (BoxStartingError, 409) before
+  // any journal or setting is written. A Pi-hole stopped while the box ran refuses it at once (BoxPartStoppedError):
+  // its DNS step needs Pi-hole running, and Spine starts it again only up to 5½ minutes later. A YouEye Name also waits
+  // for the Names service (its certificate step, past the first stage, calls it; right after a boot the box's way out
+  // can lag), then refuses with NamesUnreachableError.
+  if (await changeMovesAddress(req)) {
+    let waited = false;
+    await waitForBoxReady({
+      ...(req.tls === 'names-bundle' ? { probes: namesChangeProbes } : {}),
+      onWaiting: (parts) => { waited = true; report({ step: 'ready', status: 'running', message: boxWaitingMessage(parts) }); },
+    });
+    if (waited) report({ step: 'ready', status: 'done', message: 'The box has finished starting' });
+  }
+  try {
+    return await renameExclusive(() => reconfigureLocked(req, report));
+  } catch (error) {
+    // Left unfinished (stopped past its first stage, or its restore failed): the box settles it by itself, on the
+    // back-off (recovery.ts).
+    const code = error instanceof Error && 'code' in error ? (error as { code?: unknown }).code : undefined;
+    if (typeof code !== 'string' || !REFUSAL_CODES.has(code)) {
+      const left = await readReconfigureJournal().catch(() => null);
+      if (left && left.phase !== 'restart-scheduled') scheduleRenameRecovery();
+    }
+    throw error;
+  }
+}
+
+/** One server address change (or the restore of an unfinished one) at a time, holding YouEye AI's lifecycle. */
+async function renameExclusive<T>(work: () => Promise<T>): Promise<T> {
+  if (renameState.youeyeReconfigureRunning) throw new RenameRunningError();
+  renameState.youeyeReconfigureRunning = true;
+  try { return await withAppLifecycle('pointer', work); }
   finally { renameState.youeyeReconfigureRunning = false; }
+}
+
+/**
+ * Put back what the first stage of an unfinished change moved (its journal at stage `identity`; recovery.ts): the
+ * platform settings, Caddy's routes and certificate, and YouEye AI's identity, then YouEye AI is started on the old
+ * name and the journal removed. Each step is safe to repeat: a second run changes nothing. Sessions the change ended
+ * stay ended.
+ */
+async function restoreInterruptedRename(
+  journal: ReconfigureJournal,
+  onEvent: ReconfigureEventCallback,
+  settingsPatch: Record<string, unknown> = {},
+): Promise<void> {
+  const newIdentityOrigin = identityConfigFromSettings({ domain: journal.newDomain, subdomains: journal.newSubdomains }).externalUrl;
+  onEvent({ step: 'restore', status: 'running', message: `Putting back ${journal.oldDomain} after the unfinished change to ${journal.newDomain}...` });
+  await settingsService.setRaw({
+    ...settingsPatch,
+    domain: journal.oldDomain,
+    subdomains: journal.oldSubdomains,
+    ...(journal.oldIdentity !== undefined ? { identity: journal.oldIdentity } : {}),
+  });
+  await restoreRoutes(journal);
+  if (journal.oldIdentityOrigin !== newIdentityOrigin) {
+    const change = { oldIssuer: journal.oldIdentityOrigin, newIssuer: newIdentityOrigin };
+    if (await transitionPointerIdentity(change, true) === 'already-applied') {
+      await transitionPointerIdentity({ oldIssuer: newIdentityOrigin, newIssuer: journal.oldIdentityOrigin }, false);
+    }
+  }
+  await configurePointerForPlatform(undefined, { deferRoutes: true });
+  await caddy.reconcileManagedRoutes(journal.oldDomain);
+  await clearReconfigureJournal();
+  renameRecoverySettled();
+  onEvent({ step: 'restore', status: 'done', message: `${journal.oldDomain} is back in place` });
+}
+
+/** Caddy back on the journal's old name: routes, TLS subjects, YouEye ID's route and the stored certificate. */
+async function restoreRoutes(journal: ReconfigureJournal): Promise<void> {
+  await updateCaddyDomain(journal.newDomain, journal.oldDomain, journal.newSubdomains, journal.oldSubdomains);
+  await caddy.setDomain(journal.oldDomain);
+  await caddy.ensureIdentityRoute(new URL(journal.oldIdentityOrigin).hostname, await identityContainer(), IDENTITY_PORT);
+  // setDomain puts the internal issuer on the name; the old name's own certificate (untouched by the first stage)
+  // is served again, as after a subdomain-only change.
+  const stored = await tlsStorage.getCert();
+  if (stored && (stored.mode === 'acme' || stored.mode === 'manual')) {
+    await loadCertificateIntoCaddy(stored.certPem, stored.keyPem, stored.domains);
+  }
+}
+
+/**
+ * Finish a change that stopped past its first stage, with the request it kept (recovery.ts): the same change, run
+ * again by the box. It ends, like the first run, with the Control Panel's restart. `forward` when no request was kept.
+ */
+export async function resumeUnfinishedRename(onEvent: ReconfigureEventCallback = () => undefined): Promise<RecoveryResult> {
+  const journal = await readReconfigureJournal();
+  if (!journal) return 'none';
+  if (journal.phase === 'restart-scheduled') return 'forward';
+  const saved = await readReconfigureRequest();
+  if (!saved) return 'forward';
+  const req: ReconfigureRequest = { resumable: true, resume: true };
+  for (const field of SAVED_REQUEST_FIELDS) {
+    if (saved[field] !== undefined) (req as Record<string, unknown>)[field] = saved[field];
+  }
+  try {
+    if (req.tls === 'names-bundle' && req.namesBundle) {
+      const { parseNamesBundle } = await import('@/lib/youeye-names/bundle');
+      const { validateStoredIdentity } = await import('@/lib/youeye-names/identity');
+      const { namesBundleBeforeRestart } = await import('@/lib/youeye-names/apply');
+      req.namesBundle = parseNamesBundle(req.namesBundle);
+      req.namesIdentity = validateStoredIdentity(req.namesBundle.identity).identity;
+      req.beforeRestart = namesBundleBeforeRestart(req.namesBundle, req.namesIdentity);
+    }
+    if (req.tls === 'byo-bundle' && req.byoBundle) {
+      const { isByoDomainBundle } = await import('@/lib/byo-domain/bundle');
+      if (!isByoDomainBundle(req.byoBundle)) throw new Error('not a domain bundle');
+    }
+  } catch (error) {
+    // A kept request that no longer reads is dropped: running it again could only fail the same way. The owner runs
+    // the same change again.
+    console.error('[Reconfigure] the kept request of the unfinished change can no longer be used:', error instanceof Error ? error.message : String(error));
+    await clearReconfigureRequest();
+    return 'forward';
+  }
+  try {
+    await reconfigure(req, onEvent);
+  } catch (error) {
+    if (error instanceof NothingLeftToResume) return 'none';
+    throw error;
+  }
+  return 'resumed';
+}
+
+/**
+ * Put the old name back after a change that stopped at its first stage (recovery.ts runs this at start, on a back-off
+ * and from Settings → Network). `forward`: the journal is past that stage (the same change, run again, finishes it).
+ */
+export async function recoverInterruptedRename(onEvent: ReconfigureEventCallback = () => undefined): Promise<RecoveryResult> {
+  return renameExclusive(async () => {
+    const journal = await readReconfigureJournal();
+    if (!journal) return 'none';
+    if (!journalRestorable(journal, await settingsService.getRaw())) return 'forward';
+    await restoreInterruptedRename(journal, onEvent);
+    return 'restored';
+  });
 }
 
 async function reconfigureLocked(
@@ -1101,23 +1342,48 @@ async function reconfigureLocked(
 ): Promise<{ newUrl: string }> {
   // 1. Read current config
   onEvent({ step: 'config', status: 'running', message: 'Reading current configuration...' });
-  const currentConfig = await settingsService.getRaw();
-  const pending = await readReconfigureJournal();
+  let currentConfig = await settingsService.getRaw();
+  let pending = await readReconfigureJournal();
   if (pending?.phase === 'restart-scheduled') throw new Error('Control Panel restart is scheduled; wait for recovery at the new URL before retrying');
+  // An earlier change stopped at its first stage and its old name was not put back yet: put it back first, then this
+  // change starts from there, whatever name it asks for.
+  if (pending && journalRestorable(pending, currentConfig)) {
+    await restoreInterruptedRename(pending, onEvent);
+    pending = null;
+    currentConfig = await settingsService.getRaw();
+  }
   const newDomain = req.domain || currentConfig.domain;
   const newSubdomains = req.subdomains || currentConfig.subdomains || {} as Record<string, string>;
   if (pending && (pending.newDomain !== newDomain || JSON.stringify(pending.newSubdomains) !== JSON.stringify(newSubdomains))) {
-    throw new Error('An interrupted server URL change must be retried with the same domain and subdomains before starting another change');
+    // Past its first stage the earlier change can only be finished (its apps or certificate moved already). The box
+    // finishes it by itself when it kept the request (recovery.ts): at once now, then this change can follow.
+    const kept = Boolean(await readReconfigureRequest());
+    const next = !kept ? 'run-again' : resumeAllowed(pending) ? 'resuming' : 'retry';
+    if (next === 'resuming') scheduleRenameRecovery(0);
+    throw new RenameUnfinishedError(pending.newDomain, next);
+  }
+  if (req.resume) {
+    // The box runs the unfinished change again (recovery.ts): counted here, under the change lock, on the journal as
+    // it is now.
+    if (!pending) throw new NothingLeftToResume('The unfinished change was settled meanwhile');
+    pending.resumes = (pending.resumes ?? 0) + 1;
+    await saveReconfigureJournal(pending);
   }
   const oldDomain = pending?.oldDomain || currentConfig.domain;
   const oldSubdomains = pending?.oldSubdomains || currentConfig.subdomains || {} as Record<string, string>;
-  const journal = {
+  // A new change starts at stage `identity` (put back when it stops there); a retried one keeps its stage.
+  const journal: ReconfigureJournal = {
     ...(pending || {
       oldDomain, oldSubdomains, newDomain, newSubdomains,
       oldIdentityOrigin: process.env.IDENTITY_URL || identityConfigFromSettings({ domain: oldDomain, subdomains: oldSubdomains }).externalUrl,
+      stage: 'identity' as const,
+      ...(currentConfig.identity !== undefined ? { oldIdentity: currentConfig.identity } : {}),
     }),
     phase: 'applying' as const,
     processStartedAt: processStartTime,
+    // A person running the unfinished change again brings a new request (kept in apply below): the box may run that
+    // one MAX_RESUMES times by itself too.
+    ...(pending && req.resumable && !req.resume ? { resumes: 0 } : {}),
   };
   const newSiteName = req.site_name || currentConfig.site_name;
   const configuredIdentityUrl = identityConfigFromSettings({ domain: newDomain, subdomains: newSubdomains }).externalUrl;
@@ -1201,30 +1467,76 @@ async function reconfigureLocked(
       onEvent({ step: 'ai', status: 'done', message: 'YouEye AI identity configuration refreshed' });
     }
   };
+  let journalSaved = false;
   const apply = async () => {
     if (reconcileRequired) {
+      // This change's own request, to finish it if it stops past its first stage. A person running an unfinished
+      // change again (a fresh bundle for the same name) replaces the request the earlier run kept: the box's resumes
+      // and Retry then run the newest one, with the box's own runs counted afresh (journal above). The box's own run
+      // keeps it; a copy keeps none of its own, and leaves an earlier change's request as it is.
+      if (req.resumable && !req.resume) {
+        await saveReconfigureRequest(Object.fromEntries(SAVED_REQUEST_FIELDS
+          .filter((field) => req[field] !== undefined).map((field) => [field, req[field]])));
+      } else if (!req.resume && !pending) {
+        await clearReconfigureRequest();
+      }
       await saveReconfigureJournal({ ...journal, phase: 'applying' });
+      journalSaved = true;
       await invalidatePublicOidcState();
     }
     await applySiteConfiguration();
   };
+  const firstStage = journal.stage === 'identity';
   if (journal.oldIdentityOrigin !== configuredIdentityUrl) {
-    await changePointerIdentity({ oldIssuer: journal.oldIdentityOrigin, newIssuer: configuredIdentityUrl }, {
-      transition: transitionPointerIdentity,
-      apply,
-      restore: async () => {
-        // Retain the journal for an explicit same-target retry. Restoring routes
-        // and configuration never resurrects the sessions invalidated above.
-        await settingsService.setRaw({ ...currentConfig, domain: oldDomain, subdomains: oldSubdomains });
-        await updateCaddyDomain(newDomain, oldDomain, newSubdomains, oldSubdomains);
-        await caddy.setDomain(oldDomain);
-        await caddy.ensureIdentityRoute(new URL(journal.oldIdentityOrigin).hostname, await identityContainer(), IDENTITY_PORT);
-      },
-      start: startPointer,
-    });
+    try {
+      await changePointerIdentity({ oldIssuer: journal.oldIdentityOrigin, newIssuer: configuredIdentityUrl }, {
+        transition: transitionPointerIdentity,
+        apply,
+        restore: async () => {
+          // Restoring routes and configuration never resurrects the sessions invalidated above.
+          await settingsService.setRaw({ ...currentConfig, domain: oldDomain, subdomains: oldSubdomains });
+          await restoreRoutes(journal);
+        },
+        start: startPointer,
+      });
+    } catch (error) {
+      if (firstStage && error instanceof IdentityRecoveryIncompleteError) {
+        // The box is between the two names: recovery.ts puts the old one back (the first try in a minute).
+        console.error('[Reconfigure] the change failed:', error.failure, '; putting the old name back failed:', error.cause);
+        scheduleRenameRecovery();
+        throw new RenameRestorePendingError(oldDomain, newDomain, error);
+      }
+      // Put back completely (or refused before anything moved): nothing is left to retry, and any name may follow.
+      if (firstStage && journalSaved) {
+        await clearReconfigureJournal();
+        renameRecoverySettled();
+      }
+      throw error;
+    }
   } else {
-    await apply();
-    await startPointer();
+    try {
+      await apply();
+      await startPointer();
+    } catch (error) {
+      if (firstStage && journalSaved) {
+        // Put back at once what the first stage moved (no identity to transition back); a restore that fails too is
+        // left to recovery.ts.
+        try {
+          await restoreInterruptedRename({ ...journal, phase: 'applying' }, onEvent, { ...currentConfig });
+        } catch (restoreFailure) {
+          console.error('[Reconfigure] the change failed:', error, '; putting the old name back failed:', restoreFailure);
+          scheduleRenameRecovery();
+          throw new RenameRestorePendingError(oldDomain, newDomain, error);
+        }
+      }
+      throw error;
+    }
+  }
+  // Past the first stage: DNS, the certificate and the apps move next, and a stop from here on is finished by running
+  // the same change again.
+  if (firstStage && reconcileRequired) {
+    journal.stage = 'apps';
+    await saveReconfigureJournal({ ...journal, phase: 'applying' });
   }
 
   if (reconcileRequired) {
@@ -1347,7 +1659,7 @@ async function reconfigureLocked(
   // 10. Refresh infrastructure containers (ensures DNS/DHCP leases are valid before restarting apps)
   if (reconcileRequired && installedApps.length > 0) {
     try {
-      await withContainerLifecycle('youeye-postgres', () => restartContainerAndWait('youeye-postgres', 60, { role: 'database' }));
+      await restartPlatformDatabase();
       // Wait for postgres to be ready
       await new Promise((resolve) => setTimeout(resolve, 5000));
     } catch {
@@ -1501,15 +1813,9 @@ async function getExistingUISecrets(): Promise<{
   try {
     const { readFile } = await import('fs/promises');
     const content = await readFile('/var/lib/youeye/ui/.env', 'utf-8');
-    const vars: Record<string, string> = {};
-    for (const line of content.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      const eqIdx = trimmed.indexOf('=');
-      if (eqIdx > 0) {
-        vars[trimmed.slice(0, eqIdx)] = trimmed.slice(eqIdx + 1);
-      }
-    }
+    // As Spine writes it (values in single quotes once Spine rewrote the file), or bare.
+    const { parseSavedEnv } = await import('@/lib/infrastructure/ui-configuration');
+    const vars: Record<string, string> = Object.fromEntries(parseSavedEnv(content));
     return {
       clientId: vars.IDENTITY_CLIENT_ID || 'youeye-ui',
       clientSecret: vars.IDENTITY_CLIENT_SECRET || '',

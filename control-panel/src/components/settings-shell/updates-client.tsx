@@ -223,6 +223,7 @@ export function UpdatesClient({ initial = null, appsSection }: { initial?: Updat
 
 function HistoryRow({ entry, when }: { entry: UpdatesSettingsResponse["history"][number]; when: (at: string) => string }) {
   const t = useTranslations("settingsUpdates");
+  const locale = useLocale();
   const tApps = useTranslations("appAutoUpdates");
   const name = entry.kind === "system" ? "YouEye" : entry.name || entry.appId || "";
   // YouEye and native apps in the 0.Y.Z numbering ("0.7"); other apps as they report their versions.
@@ -241,6 +242,12 @@ function HistoryRow({ entry, when }: { entry: UpdatesSettingsResponse["history"]
         </span>
         {failed && entry.reason && <span className="settings-item-hint break-words">{t("recent.reason", { reason: entry.reason })}</span>}
         {retry && <span className="settings-item-hint">{t("recent.retryHint")}</span>}
+        {!failed && !!entry.addedSharedFolders?.length && (
+          <span className="settings-item-hint break-words">
+            {t("recent.sharedFolders", { name, count: entry.addedSharedFolders.length,
+              folders: new Intl.ListFormat(locale, { type: "conjunction" }).format(entry.addedSharedFolders) })}
+          </span>
+        )}
         {!failed && entry.notes && (
           <details className="group settings-item-hint">
             <summary className="flex w-fit cursor-pointer list-none items-center gap-1 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">

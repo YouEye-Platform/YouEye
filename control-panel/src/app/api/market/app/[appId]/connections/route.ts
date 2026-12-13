@@ -5,12 +5,20 @@
  * Returns outgoing wants (this app → others), incoming wants (others → this app),
  * and internet access requirements. Used by the install dialog to show
  * connection toggles.
+ *
+ * For an administrator, `connectNow` also lists the connections an install of the app can make right away, both ways
+ * (`connectionsToOfferAtInstall`): the install dialog's "Connect to". Anyone else gets no `connectNow`.
+ *
+ * `?source=<id>`: the Market the app would be installed from (its manifest decides what it connects to and whether it
+ * needs the internet). Without it, or for an app added by URL or file, the official Market's, as before.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { fetchManifest, fetchAvailableApps } from '@/lib/market/catalog';
+import { fetchManifest, fetchManifestFromSource, fetchAvailableApps } from '@/lib/market/catalog';
 import { installedOrCatalogManifest } from '@/lib/market/frozen-manifest';
 import { getAllInstalledApps } from '@/lib/market/installed-apps';
+import { getSession } from '@/lib/auth/session';
+import { connectionsToOfferAtInstall, type InstallConnectionOffer } from '@/lib/bridges/suggestions';
 
 export const dynamic = 'force-dynamic';
 
@@ -31,10 +39,15 @@ export interface ConnectionsResponse {
     /** `internet: true`: the app network's NAT is on (no per-host allowlist). */
     needsInternet: boolean;
   };
+  /**
+   * Administrators only: the connections the install can make now, this app with the installed ones, both ways. Each
+   * is ticked in the dialog unless `dismissed`; the ticked ones go with the install request (`connections`).
+   */
+  connectNow?: InstallConnectionOffer[];
 }
 
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ appId: string }> }
 ) {
   const { appId } = await params;
@@ -44,7 +57,11 @@ export async function GET(
   }
 
   try {
-    const manifest = await installedOrCatalogManifest(appId, () => fetchManifest(appId));
+    const source = request.nextUrl?.searchParams.get('source') ?? '';
+    const fromSource = source && !/^(direct|file):/.test(source) ? source : undefined;
+    const manifest = await installedOrCatalogManifest(appId, () => fromSource
+      ? fetchManifestFromSource(appId, fromSource).catch(() => fetchManifest(appId))
+      : fetchManifest(appId));
     const installedApps = await getAllInstalledApps().catch(() => []);
     const installedIds = new Set(installedApps.map(a => a.appId));
 
@@ -101,7 +118,18 @@ export async function GET(
       needsInternet: manifest.containers.some(c => c.network === 'internet'),
     };
 
-    return NextResponse.json({ outgoing, incoming, internet } satisfies ConnectionsResponse);
+    // What the install can connect now reads the installed apps: for an administrator only (the only one who installs).
+    // The rest of the answer is anyone's (no admin check for the route: a standard user's, tests/route-auth.spec.ts).
+    let connectNow: InstallConnectionOffer[] | undefined;
+    const admin = (await getSession())?.isAdmin === true;
+    if (admin) {
+      connectNow = await connectionsToOfferAtInstall(manifest).catch((error) => {
+        console.warn(`[connections] What ${appId} can connect to now could not be read: ${error instanceof Error ? error.message : String(error)}`);
+        return [];
+      });
+    }
+
+    return NextResponse.json({ outgoing, incoming, internet, ...(connectNow ? { connectNow } : {}) } satisfies ConnectionsResponse);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (message.includes('not found in catalog')) {

@@ -14,12 +14,12 @@ function loadTypeScript(url) {
   const code = ts.transpileModule(readFileSync(url, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  vm.runInNewContext(code, { exports, Buffer, Response, require: name => name.startsWith('.')
+  vm.runInNewContext(code, { exports, Buffer, Response, URL, require: name => name.startsWith('.')
     ? loadTypeScript(new URL(name + '.ts', url)) : nativeRequire(name) });
   return exports;
 }
 
-function notifications({ session = null, serviceUser = null, permission = false, bridge = false, inbox = [], surfaces = {} } = {}) {
+function notifications({ session = null, serviceUser = null, permission = false, bridge = false, inbox = [], surfaces = {}, off = [] } = {}) {
   const calls = [];
   const mocks = {
     'next/server': { NextResponse: { json: (body, init) => Response.json(body, init) } },
@@ -34,10 +34,12 @@ function notifications({ session = null, serviceUser = null, permission = false,
       getUserNotifications: async id => { calls.push(['read', id]); return inbox; },
       getUnreadCount: async () => 0,
       getNotificationCount: async () => 0,
+      getNotificationGroupCounts: async () => ({}),
       createNotification: async data => { calls.push(['create', data]); return data; },
-      markAllNotificationsRead: async id => { calls.push(['mark', id]); },
-      deleteReadNotifications: async id => { calls.push(['delete', id]); },
     },
+    '@/lib/db/queries/settings': { getNotificationsOff: async () => off },
+    '@/lib/notifications/surface': loadTypeScript(new URL('../src/lib/notifications/surface.ts', import.meta.url)),
+    '@/lib/notifications/action-url': loadTypeScript(new URL('../src/lib/notifications/action-url.ts', import.meta.url)),
     '@/lib/db/queries/app-management': {
       getNotificationSurfaceMap: async () => surfaces,
       getAppMetaMap: async () => ({}),
@@ -68,20 +70,19 @@ const request = (method = 'GET', body, headers = {}, machine = true) => new Requ
   ...(body ? { body: JSON.stringify(body) } : {}),
 });
 
-test('admitted app credentials cannot read, mark or delete another app’s inbox messages', async () => {
+test('admitted app credentials cannot read another app’s inbox messages', async () => {
   const { handlers, calls } = notifications({ serviceUser: { id: 'acting-user' }, permission: true });
-  for (const method of ['GET', 'PUT', 'DELETE']) {
-    assert.equal((await handlers[method](request(method))).status, 401);
-  }
+  assert.equal((await handlers.GET(request('GET'))).status, 401);
   assert.deepEqual(calls, []);
+  // Marking all read and deleting the read ones moved to POST clear and read (browser session only).
+  assert.equal(handlers.PUT, undefined);
+  assert.equal(handlers.DELETE, undefined);
 });
 
 test('inbox queries derive the authenticated browser user', async () => {
   const { handlers, calls } = notifications({ session: { userId: 'browser-user' } });
-  for (const method of ['GET', 'PUT', 'DELETE']) {
-    assert.equal((await handlers[method](request(method, undefined, {}, false))).status, 200);
-  }
-  assert.deepEqual(calls, [['read', 'browser-user'], ['mark', 'browser-user'], ['delete', 'browser-user']]);
+  assert.equal((await handlers.GET(request('GET', undefined, {}, false))).status, 200);
+  assert.deepEqual(calls, [['read', 'browser-user']]);
 });
 
 test('service sending requires runtime permission and cannot nominate another recipient', async () => {
@@ -92,8 +93,12 @@ test('service sending requires runtime permission and cannot nominate another re
   const allowed = notifications({ serviceUser: user, permission: true });
   assert.equal((await allowed.handlers.POST(request('POST', { title: 'Test', user_id: 'victim' }))).status, 403);
   assert.ok(!allowed.calls.some(([action]) => action === 'create'));
+  assert.equal((await allowed.handlers.POST(request('POST', { title: 'Test', app_id: 'notes' }))).status, 403);
+  assert.ok(!allowed.calls.some(([action]) => action === 'create'), 'an app cannot send as another app');
   assert.equal((await allowed.handlers.POST(request('POST', { title: 'Test' }))).status, 201);
-  assert.equal(allowed.calls.find(([action]) => action === 'create')[1].userId, 'acting-user');
+  const created = allowed.calls.find(([action]) => action === 'create')[1];
+  assert.equal(created.userId, 'acting-user');
+  assert.equal(created.sender, 'app', 'an app\'s own notification is recorded as the app\'s');
 });
 
 test('authenticated platform bridge still sends system notifications to its explicit recipient', async () => {
@@ -101,6 +106,7 @@ test('authenticated platform bridge still sends system notifications to its expl
   assert.equal((await handlers.POST(request('POST', { title: 'System', user_id: 'recipient' },
     { 'X-UI-Bridge-Token': 'test-bridge' }, false))).status, 201);
   assert.equal(calls[0][1].userId, 'recipient');
+  assert.equal(calls[0][1].sender, 'youeye', 'the Control Panel\'s notices are YouEye\'s');
 });
 
 test('mixed bridge and app credentials cannot use an administrator browser session', async () => {
@@ -114,8 +120,8 @@ test('each notification surface carries its app\'s address on the box\'s domain,
   const surface = { surface_id: 'n', embed_path: '/embed/notification', name: null, description: null };
   const { handlers } = notifications({
     session: { userId: 'browser-user' },
-    inbox: [{ id: '1', appId: 'ye-notes' }, { id: '2', appId: 'wiki' }, { id: '3', appId: null }],
-    surfaces: { notes: { ...surface, subdomain: 'my-notes' }, wiki: { ...surface, subdomain: null } },
+    inbox: [{ id: '1', appId: 'ye-notes', sender: 'app' }, { id: '2', appId: 'wiki', sender: 'app' }, { id: '3', appId: null }],
+    surfaces: { notes: [{ ...surface, subdomain: 'my-notes' }], wiki: [{ ...surface, subdomain: null }] },
   });
   for (const [host, notes] of [['azure-delta.ui.bingo', 'https://my-notes.azure-delta.ui.bingo'], ['home.example:443', 'https://my-notes.home.example'], ['192.168.1.40', null]]) {
     const body = await (await handlers.GET(request('GET', undefined, { host }, false))).json();
@@ -125,4 +131,103 @@ test('each notification surface carries its app\'s address on the box\'s domain,
     assert.equal(body.notification_surfaces.notes.app_url, notes);
     assert.equal('subdomain' in body.notification_surfaces.notes, false);
   }
+});
+
+test('an app the person turned off: its own POST is not stored and answers 202; YouEye\'s notice about it is', async () => {
+  const user = { id: 'acting-user' };
+  const app = notifications({ serviceUser: { ...user, appId: 'wiki' }, permission: true, off: ['wiki'] });
+  const res = await app.handlers.POST(request('POST', { title: 'Featured article' }));
+  assert.equal(res.status, 202);
+  assert.deepEqual(await res.json(), { delivered: false });
+  assert.ok(!app.calls.some(([action]) => action === 'create'));
+
+  const bridge = notifications({ bridge: true, off: ['wiki'] });
+  assert.equal((await bridge.handlers.POST(request('POST', { title: 'Wiki was updated', user_id: 'recipient', app_id: 'ye-wiki' },
+    { 'X-UI-Bridge-Token': 'test-bridge' }, false))).status, 201);
+  const notice = bridge.calls.find(([action]) => action === 'create')[1];
+  assert.equal(notice.sender, 'youeye');
+  assert.equal(notice.appId, 'ye-wiki');
+});
+
+test('an app whose id reads as YouEye\'s own group cannot send under YouEye\'s name', async () => {
+  for (const appId of ['system', 'youeye', 'ye-system']) {
+    const app = notifications({ serviceUser: { id: 'u', appId }, permission: true });
+    const res = await app.handlers.POST(request('POST', { title: 'Your box needs you' }, { 'X-YouEye-App': appId }));
+    assert.equal(res.status, 403, appId);
+    assert.match((await res.json()).error, /reserved/, appId);
+    assert.ok(!app.calls.some(([action]) => action === 'create'), appId);
+  }
+});
+
+test('an app may name one of its surfaces, or null for the standard row; a notice about it never gets one', async () => {
+  const surface = (id) => ({ surface_id: id, embed_path: `/embed/${id}`, name: null, description: null, subdomain: 'notes' });
+  const send = async (body) => {
+    const app = notifications({ serviceUser: { id: 'u', appId: 'notes' }, permission: true });
+    await app.handlers.POST(request('POST', { title: 'T', ...body }));
+    return app.calls.find(([action]) => action === 'create')[1].surfaceId;
+  };
+  assert.equal(await send({}), null);
+  assert.equal(await send({ surface_id: 'reminder' }), 'reminder');
+  assert.equal(await send({ surface_id: null }), '');
+  const bridge = notifications({ bridge: true });
+  await bridge.handlers.POST(request('POST', { title: 'Notes was updated', user_id: 'r', app_id: 'notes', surface_id: 'reminder' },
+    { 'X-UI-Bridge-Token': 'test-bridge' }, false));
+  assert.equal(bridge.calls.find(([action]) => action === 'create')[1].surfaceId, null);
+
+  const { handlers } = notifications({
+    session: { userId: 'browser-user' },
+    inbox: [
+      { id: 'own', appId: 'notes', sender: 'app', surfaceId: null },
+      { id: 'named', appId: 'notes', sender: 'app', surfaceId: 'list' },
+      { id: 'plain', appId: 'notes', sender: 'app', surfaceId: '' },
+      { id: 'notice', appId: 'notes', sender: 'youeye', surfaceId: null },
+      { id: 'old', appId: 'notes', sender: null, surfaceId: null },
+    ],
+    surfaces: { notes: [surface('reminder'), surface('list')] },
+  });
+  const body = await (await handlers.GET(request('GET', undefined, { host: 'home.example' }, false))).json();
+  const byId = Object.fromEntries(body.notifications.map((n) => [n.id, n]));
+  assert.equal(byId.own.surface.surface_id, 'reminder');
+  assert.equal(byId.named.surface.surface_id, 'list');
+  assert.equal(byId.plain.surface, undefined);
+  assert.equal(byId.notice.surface, undefined, 'YouEye\'s notice about Notes is drawn as YouEye\'s standard row');
+  assert.equal(byId.old.surface, undefined, 'rows from before senders were recorded are standard rows');
+  assert.equal(byId.notice.group, 'notes');
+  assert.equal(body.notification_surfaces.notes.surface_id, 'reminder');
+  assert.equal(body.app_meta.youeye.name, 'YouEye');
+});
+
+test('a notification\'s action link: only a web address or a dashboard path is stored, and a stored bad one is not shown', async () => {
+  for (const action of [{ url: "javascript:fetch('/api/v1/notifications/clear',{method:'POST'})" }, { url: 'data:text/html,x' },
+    { url: '//evil.example' }, { url: '/\\evil.example' }]) {
+    const app = notifications({ serviceUser: { id: 'u', appId: 'wiki' }, permission: true });
+    const res = await app.handlers.POST(request('POST', { title: 'Backup finished', action }));
+    assert.equal(res.status, 400, action.url);
+    assert.ok(!app.calls.some(([kind]) => kind === 'create'), action.url);
+  }
+  const app = notifications({ serviceUser: { id: 'u', appId: 'wiki' }, permission: true });
+  assert.equal((await app.handlers.POST(request('POST', { title: 'T', actionUrl: 'javascript:alert(1)' }))).status, 400);
+  assert.equal((await app.handlers.POST(request('POST', { title: 'T', action: { url: 'https://wiki.home.example/a', label: 'Read' } }))).status, 201);
+  assert.deepEqual({ ...app.calls.find(([kind]) => kind === 'create')[1].action }, { url: 'https://wiki.home.example/a', label: 'Read' });
+  const bridge = notifications({ bridge: true });
+  assert.equal((await bridge.handlers.POST(request('POST', { title: 'Update', user_id: 'r', action: { type: 'navigate', url: '/settings/updates' } },
+    { 'X-UI-Bridge-Token': 'test-bridge' }, false))).status, 201);
+  assert.deepEqual({ ...bridge.calls.find(([kind]) => kind === 'create')[1].action }, { type: 'navigate', url: '/settings/updates' });
+
+  const { handlers } = notifications({
+    session: { userId: 'browser-user' },
+    inbox: [
+      { id: 'old', appId: 'wiki', sender: null, action: { type: 'link', url: 'javascript:alert(1)', label: 'View' } },
+      { id: 'fine', appId: 'wiki', sender: 'app', action: { type: 'link', url: '/settings' } },
+    ],
+  });
+  const body = await (await handlers.GET(request('GET', undefined, {}, false))).json();
+  assert.equal(body.notifications[0].action.url, undefined);
+  assert.equal(body.notifications[1].action.url, '/settings');
+});
+
+test('GET says which apps the person turned off (the menu offers Turn on for them)', async () => {
+  const { handlers } = notifications({ session: { userId: 'browser-user' }, off: ['notes'] });
+  const body = await (await handlers.GET(request('GET', undefined, {}, false))).json();
+  assert.deepEqual([...body.notifications_off], ['notes']);
 });

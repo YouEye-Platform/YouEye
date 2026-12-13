@@ -1,19 +1,31 @@
 import { validateStudioStyle } from "@/lib/studio-style";
 /**
- * Apps & App Drawer Queries
+ * Apps, All apps and the drawer.
  *
- * Handles fetching apps from the local database,
- * merging with per-user customizations from user_app_config,
- * and managing drawer sections.
+ * Reads the person's apps (the registered apps they may use, plus Market and Settings) with their own name, icon
+ * and place in All apps (`user_app_config`, `user_launcher_folders`), their drawer pins (`user_drawer_pins`) and,
+ * for an empty drawer, the household's most opened apps (`user_app_opens`). The rules are in
+ * `lib/apps/arrangement.ts`.
  */
 
 import { db, ensureSchema } from "@/db";
-import { apps, userAppConfig, userDrawerSections, userLauncherFolders } from "@/db/schema";
-import { eq, and } from "drizzle-orm";
+import { apps, userAppConfig, userAppOpens, userDrawerPins, userLauncherFolders, users } from "@/db/schema";
+import { eq, and, inArray, sql } from "drizzle-orm";
+import {
+  appsInGridOrder,
+  livePins,
+  manifestCategory,
+  pinnableNow,
+  placeNewApps,
+  suggestPins,
+  type Pin,
+  type PinKind,
+  type PlacementApp,
+} from "@/lib/apps/arrangement";
 
 import type { SiteNameStyle } from "@/lib/db/queries/branding";
 
-interface AppWithConfig {
+export interface AppWithConfig {
   id: string;
   name: string;
   icon: string | null;
@@ -26,13 +38,24 @@ interface AppWithConfig {
   manifest: Record<string, unknown> | null;
   customName: string | null;
   customIconUrl: string | null;
-  visible: boolean;
   launcherVisible: boolean;
   platform: boolean;
+  /** The app's place in All apps */
   displayOrder: number;
-  sectionId: string | null;
-  /** Launcher folder this app is in (null = loose in the launcher grid) */
+  /** All apps folder this app is in (null = loose in the grid) */
   folderId: string | null;
+  /** In the person's drawer */
+  pinned: boolean;
+  /** Its place in the drawer (0-based), or null */
+  pinPosition: number | null;
+  /** Placed after an install and not opened yet */
+  isNew: boolean;
+  /** The app's Market category (from its manifest) */
+  category: string | null;
+  /** When it was installed (registered), ISO */
+  installedAt: string | null;
+  /** The Market bundle that installed it */
+  bundleId: string | null;
   /** Resolved branding WordArt (user override > admin default > null) */
   brandingWordart: SiteNameStyle | null;
   /** Resolved header display mode (user override > admin default > 'logo-text') */
@@ -42,44 +65,157 @@ interface AppWithConfig {
   adminHeaderDisplayMode: string;
 }
 
-interface DrawerSection {
-  sectionId: string;
-  name: string;
-  displayOrder: number;
-  collapsed: boolean;
-}
-
-interface LauncherFolder {
+export interface LauncherFolder {
   folderId: string;
   name: string;
   displayOrder: number;
+  pinned: boolean;
+  bundleId: string | null;
 }
 
-export async function getUserAppsWithConfig(userId: string): Promise<{
+export interface UserApps {
   apps: AppWithConfig[];
-  sections: DrawerSection[];
   folders: LauncherFolder[];
-}> {
+  /** The drawer, in order (only pins that still point at an app or a folder the person has) */
+  pins: Pin[];
+  /** Up to four apps an empty drawer suggests (empty when something is pinned) */
+  suggestions: string[];
+}
+
+export const PLATFORM_APPS = [
+  { id: "platform-market", name: "Market", icon: "Store", containerUrl: "/market" },
+  { id: "platform-settings", name: "Settings", icon: "Settings", containerUrl: "/settings" },
+] as const;
+const PLATFORM_ORDER = 1000;
+
+export function isPlatformApp(appId: string): boolean {
+  return PLATFORM_APPS.some((platform) => platform.id === appId);
+}
+
+type DbOrTx = Pick<typeof db, "select" | "insert" | "update" | "delete" | "execute">;
+
+/** One writer of a person's arrangement at a time (placement, pins, a layout save). */
+async function lockArrangement(tx: DbOrTx, userId: string) {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`youeye-apps:${userId}`}))`);
+}
+
+/** The registered apps this person may use (enabled and admitted), and when the person was created. */
+async function usableApps(userId: string): Promise<{ usable: AppRow[]; userCreatedAt: Date | null }> {
+  const [allApps, [person]] = await Promise.all([
+    db.select().from(apps).where(eq(apps.enabled, true)),
+    db.select({ identityId: users.identityId, createdAt: users.createdAt }).from(users).where(eq(users.id, userId)).limit(1),
+  ]);
+  const { evaluateLocalAdmission } = await import("@/lib/admission/store");
+  const identityId = person?.identityId ?? "";
+  return {
+    usable: allApps.filter((app) => evaluateLocalAdmission(app.id, identityId).allowed),
+    userCreatedAt: person?.createdAt ?? null,
+  };
+}
+
+type AppRow = typeof apps.$inferSelect;
+type ConfigRow = typeof userAppConfig.$inferSelect;
+
+/** A fresh install this person has no place for yet; only people who existed when it was installed get one. */
+function isPending(app: AppRow, config: ConfigRow | undefined, userCreatedAt: Date | null): boolean {
+  if (!app.placeAsNew || config) return false;
+  if (!userCreatedAt || !app.createdAt) return false;
+  return userCreatedAt.getTime() <= app.createdAt.getTime();
+}
+
+/**
+ * Gives freshly installed apps their place for this person (at the start of All apps, a bundle's apps in one folder,
+ * with a New dot), in one transaction under the person's arrangement lock. Admission is the person's now, so an app
+ * someone is admitted to later arrives the same way.
+ */
+async function placePendingApps(userId: string, usable: AppRow[], userCreatedAt: Date | null): Promise<void> {
+  await db.transaction(async (tx) => {
+    await lockArrangement(tx, userId);
+    const [rows, folders] = await Promise.all([
+      tx.select().from(userAppConfig).where(eq(userAppConfig.userId, userId)),
+      tx.select().from(userLauncherFolders).where(eq(userLauncherFolders.userId, userId)),
+    ]);
+    const byApp = new Map(rows.map((row) => [row.appId, row]));
+    const folderIds = new Set(folders.map((folder) => folder.folderId));
+    const inFolder = (folderId: string | null) => (folderId && folderIds.has(folderId) ? folderId : null);
+    const placementApps: PlacementApp[] = [
+      ...usable.map((app) => {
+        const row = byApp.get(app.id);
+        return {
+          id: app.id,
+          row: row ? { order: row.displayOrder ?? 0, folderId: inFolder(row.folderId), isNew: row.isNew ?? false } : null,
+          defaultOrder: app.displayOrder ?? 0,
+          pending: isPending(app, row, userCreatedAt),
+          bundleId: app.bundleId ?? null,
+          bundleName: app.bundleName ?? null,
+          registeredAt: app.createdAt?.getTime() ?? 0,
+        };
+      }),
+      ...PLATFORM_APPS.map((platform) => {
+        const row = byApp.get(platform.id);
+        return {
+          id: platform.id,
+          row: row ? { order: row.displayOrder ?? PLATFORM_ORDER, folderId: inFolder(row.folderId), isNew: false } : null,
+          defaultOrder: PLATFORM_ORDER,
+          pending: false,
+          bundleId: null,
+          bundleName: null,
+          registeredAt: 0,
+        };
+      }),
+    ];
+    const taken = new Set(folders.map((folder) => folder.folderId));
+    const result = placeNewApps(
+      placementApps,
+      folders.map((folder) => ({ id: folder.folderId, name: folder.name, order: folder.displayOrder ?? 0, bundleId: folder.bundleId ?? null })),
+      (bundleId) => {
+        let id = `bundle-${bundleId}`.slice(0, 100);
+        while (taken.has(id)) id = `bundle-${bundleId}-${Math.random().toString(36).slice(2, 7)}`.slice(0, 120);
+        taken.add(id);
+        return id;
+      },
+    );
+    if (!result) return;
+    for (const folder of result.created) {
+      await tx.insert(userLauncherFolders).values({ userId, folderId: folder.id, name: folder.name, displayOrder: folder.order, bundleId: folder.bundleId });
+    }
+    for (const folder of result.folders) {
+      if (result.created.some((made) => made.id === folder.id)) continue;
+      await tx.update(userLauncherFolders).set({ displayOrder: folder.order })
+        .where(and(eq(userLauncherFolders.userId, userId), eq(userLauncherFolders.folderId, folder.id)));
+    }
+    for (const app of result.apps) {
+      await tx.insert(userAppConfig)
+        .values({ userId, appId: app.id, displayOrder: app.order, folderId: app.folderId, isNew: app.isNew, launcherVisible: true })
+        .onConflictDoUpdate({
+          target: [userAppConfig.userId, userAppConfig.appId],
+          set: { displayOrder: app.order, folderId: app.folderId, isNew: app.isNew },
+        });
+    }
+  });
+}
+
+/** The person's apps, All apps folders, drawer pins and (for an empty drawer) suggestions. */
+export async function getUserAppsWithConfig(userId: string): Promise<UserApps> {
   await ensureSchema();
 
-  const [allApps, userConfigs, userSections, userFolders] = await Promise.all([
-    db.select().from(apps).where(eq(apps.enabled, true)),
-    db.select().from(userAppConfig).where(eq(userAppConfig.userId, userId)),
-    db
-      .select()
-      .from(userDrawerSections)
-      .where(eq(userDrawerSections.userId, userId)),
-    db
-      .select()
-      .from(userLauncherFolders)
-      .where(eq(userLauncherFolders.userId, userId)),
+  const { usable, userCreatedAt } = await usableApps(userId);
+
+  let configs = await db.select().from(userAppConfig).where(eq(userAppConfig.userId, userId));
+  if (usable.some((app) => isPending(app, configs.find((row) => row.appId === app.id), userCreatedAt))) {
+    await placePendingApps(userId, usable, userCreatedAt);
+    configs = await db.select().from(userAppConfig).where(eq(userAppConfig.userId, userId));
+  }
+
+  const [userFolders, pinRows] = await Promise.all([
+    db.select().from(userLauncherFolders).where(eq(userLauncherFolders.userId, userId)),
+    db.select().from(userDrawerPins).where(eq(userDrawerPins.userId, userId)),
   ]);
 
-  const configMap = new Map(userConfigs.map((c) => [c.appId, c]));
-
-  const { evaluateUiUserAdmission } = await import('@/lib/admission/store');
-  const admission = await Promise.all(allApps.map(app => evaluateUiUserAdmission(app.id, userId)));
-  const mergedApps: AppWithConfig[] = allApps.filter((_, i) => admission[i].allowed).map((app) => {
+  // An app whose folder is gone shows loose, everywhere.
+  const folderIds = new Set(userFolders.map((folder) => folder.folderId));
+  const configMap = new Map(configs.map((c) => [c.appId, c.folderId && !folderIds.has(c.folderId) ? { ...c, folderId: null } : c]));
+  const mergedApps: AppWithConfig[] = usable.map((app) => {
     const config = configMap.get(app.id);
     const adminWordart = (app.brandingWordart as unknown as SiteNameStyle) ?? null;
     const adminMode = app.headerDisplayMode ?? "logo-text";
@@ -96,12 +232,16 @@ export async function getUserAppsWithConfig(userId: string): Promise<{
       manifest: app.manifest ?? null,
       customName: config?.customName ?? null,
       customIconUrl: config?.customIconUrl ?? null,
-      visible: config?.visible ?? true,
       launcherVisible: config?.launcherVisible ?? true,
       platform: false,
       displayOrder: config?.displayOrder ?? app.displayOrder ?? 0,
-      sectionId: config?.sectionId ?? null,
       folderId: config?.folderId ?? null,
+      pinned: false,
+      pinPosition: null,
+      isNew: config?.isNew ?? false,
+      category: manifestCategory(app.manifest ?? null),
+      installedAt: app.createdAt ? app.createdAt.toISOString() : null,
+      bundleId: app.bundleId ?? null,
       brandingWordart: (config?.brandingWordart as unknown as SiteNameStyle) ?? adminWordart,
       headerDisplayMode: config?.headerDisplayMode ?? adminMode,
       adminBrandingWordart: adminWordart,
@@ -109,10 +249,7 @@ export async function getUserAppsWithConfig(userId: string): Promise<{
     };
   });
 
-  for (const platform of [
-    { id: "platform-market", name: "Market", icon: "Store", containerUrl: "/market" },
-    { id: "platform-settings", name: "Settings", icon: "Settings", containerUrl: "/settings" },
-  ]) {
+  for (const platform of PLATFORM_APPS) {
     const config = configMap.get(platform.id);
     mergedApps.push({
       ...platform,
@@ -124,12 +261,16 @@ export async function getUserAppsWithConfig(userId: string): Promise<{
       manifest: null,
       customName: config?.customName ?? null,
       customIconUrl: config?.customIconUrl ?? null,
-      visible: config?.visible ?? false,
       launcherVisible: config?.launcherVisible ?? false,
       platform: true,
-      displayOrder: config?.displayOrder ?? 1000,
-      sectionId: config?.sectionId ?? null,
+      displayOrder: config?.displayOrder ?? PLATFORM_ORDER,
       folderId: config?.folderId ?? null,
+      pinned: false,
+      pinPosition: null,
+      isNew: false,
+      category: null,
+      installedAt: null,
+      bundleId: null,
       brandingWordart: null,
       headerDisplayMode: "logo-text",
       adminBrandingWordart: null,
@@ -139,24 +280,112 @@ export async function getUserAppsWithConfig(userId: string): Promise<{
 
   mergedApps.sort((a, b) => a.displayOrder - b.displayOrder);
 
-  const sections: DrawerSection[] = userSections.map((s) => ({
-    sectionId: s.sectionId,
-    name: s.name,
-    displayOrder: s.displayOrder ?? 0,
-    collapsed: s.collapsed ?? false,
-  }));
-
-  sections.sort((a, b) => a.displayOrder - b.displayOrder);
+  const folderIdsWithApps = new Set(mergedApps.map((app) => app.folderId).filter((id): id is string => !!id));
+  const pins = livePins(
+    pinRows.sort((a, b) => a.position - b.position).map((row) => ({ kind: row.kind as PinKind, id: row.itemId })),
+    new Set(mergedApps.map((app) => app.id)),
+    new Set(userFolders.filter((folder) => folderIdsWithApps.has(folder.folderId)).map((folder) => folder.folderId)),
+  );
+  pins.forEach((pin, index) => {
+    if (pin.kind !== "app") return;
+    const app = mergedApps.find((candidate) => candidate.id === pin.id);
+    if (app) { app.pinned = true; app.pinPosition = index; }
+  });
 
   const folders: LauncherFolder[] = userFolders
     .map((f) => ({
       folderId: f.folderId,
       name: f.name,
       displayOrder: f.displayOrder ?? 0,
+      pinned: pins.some((pin) => pin.kind === "folder" && pin.id === f.folderId),
+      bundleId: f.bundleId ?? null,
     }))
     .sort((a, b) => a.displayOrder - b.displayOrder);
 
-  return { apps: mergedApps, sections, folders };
+  let suggestions: string[] = [];
+  if (pins.length === 0) {
+    const opens = await householdOpens();
+    const placed = mergedApps.map((app) => ({ id: app.id, order: app.displayOrder, folderId: app.folderId }));
+    const inOrder = appsInGridOrder(placed, folders.map((folder) => ({ id: folder.folderId, order: folder.displayOrder })));
+    const byId = new Map(mergedApps.map((app) => [app.id, app]));
+    suggestions = suggestPins({
+      usable: inOrder.map((id) => byId.get(id)!).filter((app) => app && !app.platform)
+        .map((app) => ({ id: app.id, name: app.customName ?? app.name })),
+      pinned: new Set(),
+      opens,
+    });
+  }
+
+  return { apps: mergedApps, folders, pins, suggestions };
+}
+
+/** Opens per app, summed over everyone on the box. */
+export async function householdOpens(): Promise<Map<string, number>> {
+  const rows = await db
+    .select({ appId: userAppOpens.appId, total: sql<number>`COALESCE(SUM(${userAppOpens.count}), 0)::int` })
+    .from(userAppOpens)
+    .groupBy(userAppOpens.appId);
+  return new Map(rows.map((row) => [row.appId, Number(row.total)]));
+}
+
+/** The person opened an app: count it, and its New dot goes. */
+export async function recordAppOpen(userId: string, appId: string): Promise<number> {
+  await ensureSchema();
+  const [row] = await db.insert(userAppOpens)
+    .values({ userId, appId, count: 1, lastOpenedAt: new Date() })
+    .onConflictDoUpdate({
+      target: [userAppOpens.userId, userAppOpens.appId],
+      set: { count: sql`${userAppOpens.count} + 1`, lastOpenedAt: new Date() },
+    })
+    .returning({ count: userAppOpens.count });
+  await db.update(userAppConfig).set({ isNew: false })
+    .where(and(eq(userAppConfig.userId, userId), eq(userAppConfig.appId, appId), eq(userAppConfig.isNew, true)));
+  return row?.count ?? 1;
+}
+
+/**
+ * Replace the person's drawer (an Edit reorder, a take-out) with `pins`, which the caller checked against `current`.
+ * Pins of what the person does not have right now (an app removed with its data kept, or one they lost access to)
+ * are not in any list they see, so they stay, after the others: the app comes back pinned.
+ */
+export async function setDrawerPins(userId: string, pins: Pin[], current: UserApps): Promise<Pin[]> {
+  await ensureSchema();
+  const unique = livePins(pins, new Set(pins.filter((p) => p.kind === "app").map((p) => p.id)), new Set(pins.filter((p) => p.kind === "folder").map((p) => p.id)));
+  const now = pinnableNow(current);
+  return db.transaction(async (tx) => {
+    await lockArrangement(tx, userId);
+    const stored = await tx.select().from(userDrawerPins).where(eq(userDrawerPins.userId, userId));
+    const dormant = stored
+      .filter((row) => !(row.kind === "app" ? now.apps : now.folders).has(row.itemId))
+      .filter((row) => !unique.some((pin) => pin.kind === row.kind && pin.id === row.itemId))
+      .sort((a, b) => a.position - b.position)
+      .map((row) => ({ kind: row.kind as PinKind, id: row.itemId }));
+    await tx.delete(userDrawerPins).where(eq(userDrawerPins.userId, userId));
+    const all = [...unique, ...dormant];
+    if (all.length > 0) {
+      await tx.insert(userDrawerPins).values(all.map((pin, position) => ({ userId, kind: pin.kind, itemId: pin.id, position })));
+    }
+    return unique;
+  });
+}
+
+/** Pin one app or folder at the end of the person's drawer (nothing changes when it is pinned already). */
+export async function addDrawerPin(userId: string, pin: Pin): Promise<void> {
+  await ensureSchema();
+  await db.transaction(async (tx) => {
+    await lockArrangement(tx, userId);
+    const rows = await tx.select().from(userDrawerPins).where(eq(userDrawerPins.userId, userId));
+    if (rows.some((row) => row.kind === pin.kind && row.itemId === pin.id)) return;
+    const position = rows.reduce((max, row) => Math.max(max, row.position), -1) + 1;
+    await tx.insert(userDrawerPins).values({ userId, kind: pin.kind, itemId: pin.id, position });
+  });
+}
+
+/** Take one app or folder out of the person's drawer (it stays in All apps). */
+export async function removeDrawerPin(userId: string, pin: Pin): Promise<void> {
+  await ensureSchema();
+  await db.delete(userDrawerPins).where(and(
+    eq(userDrawerPins.userId, userId), eq(userDrawerPins.kind, pin.kind), eq(userDrawerPins.itemId, pin.id)));
 }
 
 export async function updateAppConfig(
@@ -165,10 +394,9 @@ export async function updateAppConfig(
   data: {
     customName?: string | null;
     customIconUrl?: string | null;
-    visible?: boolean;
     launcherVisible?: boolean;
+    /** The app's place in All apps */
     displayOrder?: number;
-    sectionId?: string | null;
     folderId?: string | null;
   }
 ) {
@@ -187,10 +415,8 @@ export async function updateAppConfig(
       .set({
         customName: data.customName !== undefined ? data.customName : existing.customName,
         customIconUrl: data.customIconUrl !== undefined ? data.customIconUrl : existing.customIconUrl,
-        visible: data.visible !== undefined ? data.visible : existing.visible,
         launcherVisible: data.launcherVisible !== undefined ? data.launcherVisible : existing.launcherVisible,
         displayOrder: data.displayOrder !== undefined ? data.displayOrder : existing.displayOrder,
-        sectionId: data.sectionId !== undefined ? data.sectionId : existing.sectionId,
         folderId: data.folderId !== undefined ? data.folderId : existing.folderId,
       })
       .where(eq(userAppConfig.id, existing.id))
@@ -205,10 +431,8 @@ export async function updateAppConfig(
       appId,
       customName: data.customName ?? null,
       customIconUrl: data.customIconUrl ?? null,
-      visible: data.visible ?? !appId.startsWith("platform-"),
       launcherVisible: data.launcherVisible ?? !appId.startsWith("platform-"),
       displayOrder: data.displayOrder ?? 0,
-      sectionId: data.sectionId ?? null,
       folderId: data.folderId ?? null,
     })
     .returning();
@@ -216,37 +440,10 @@ export async function updateAppConfig(
 }
 
 /**
- * Replace the user's launcher folders. Mirrors updateDrawerSections —
- * the client sends the full desired folder set (create/rename/delete in one
- * call). App→folder membership lives on user_app_config.folder_id, set via
- * updateAppConfig.
- */
-export async function updateLauncherFolders(
-  userId: string,
-  folders: { id: string; name: string; order: number }[]
-) {
-  await ensureSchema();
-
-  await db
-    .delete(userLauncherFolders)
-    .where(eq(userLauncherFolders.userId, userId));
-
-  if (folders.length === 0) return [];
-
-  const rows = folders.map((f) => ({
-    userId,
-    folderId: f.id,
-    name: f.name,
-    displayOrder: f.order,
-  }));
-
-  return db.insert(userLauncherFolders).values(rows).returning();
-}
-
-/**
- * Persist the complete full-screen launcher layout in one database transaction.
+ * Persist the complete All apps layout in one database transaction.
  * Folder rows and app membership/order must never be observed half-updated: a
  * failed request leaves the previous layout intact and the client can refetch it.
+ * The drawer is not touched, except that a folder that is gone leaves it too.
  */
 export async function updateLauncherLayout(
   userId: string,
@@ -256,24 +453,42 @@ export async function updateLauncherLayout(
   await ensureSchema();
 
   return db.transaction(async (tx) => {
+    await lockArrangement(tx, userId);
+    const before = await tx.select().from(userLauncherFolders).where(eq(userLauncherFolders.userId, userId));
+    const bundleOf = new Map(before.map((folder) => [folder.folderId, folder.bundleId ?? null]));
+    // A folder that still holds apps the person does not see now (removed with their data kept, or no access for
+    // now) is not in the layout they sent; it stays for when those apps come back.
+    const sentApps = new Set(layout.map((item) => item.id));
+    const sentFolders = new Set(folders.map((folder) => folder.id));
+    const configRows = await tx.select().from(userAppConfig).where(eq(userAppConfig.userId, userId));
+    const holding = new Set(configRows.filter((row) => row.folderId && !sentApps.has(row.appId)).map((row) => row.folderId!));
+    const kept = before.filter((folder) => holding.has(folder.folderId) && !sentFolders.has(folder.folderId));
     await tx
       .delete(userLauncherFolders)
       .where(eq(userLauncherFolders.userId, userId));
 
-    if (folders.length > 0) {
-      await tx.insert(userLauncherFolders).values(folders.map((folder) => ({
-        userId,
-        folderId: folder.id,
-        name: folder.name,
-        displayOrder: folder.order,
-      })));
+    if (folders.length > 0 || kept.length > 0) {
+      await tx.insert(userLauncherFolders).values([
+        ...folders.map((folder) => ({
+          userId,
+          folderId: folder.id,
+          name: folder.name,
+          displayOrder: folder.order,
+          bundleId: bundleOf.get(folder.id) ?? null,
+        })),
+        ...kept.map((folder) => ({
+          userId, folderId: folder.folderId, name: folder.name, displayOrder: folder.displayOrder, bundleId: folder.bundleId,
+        })),
+      ]);
+    }
+    const gone = before.map((folder) => folder.folderId)
+      .filter((id) => !sentFolders.has(id) && !kept.some((folder) => folder.folderId === id));
+    if (gone.length > 0) {
+      await tx.delete(userDrawerPins).where(and(
+        eq(userDrawerPins.userId, userId), eq(userDrawerPins.kind, "folder"), inArray(userDrawerPins.itemId, gone)));
     }
 
-    const existingRows = await tx
-      .select()
-      .from(userAppConfig)
-      .where(eq(userAppConfig.userId, userId));
-    const existingByApp = new Map(existingRows.map((row) => [row.appId, row]));
+    const existingByApp = new Map(configRows.map((row) => [row.appId, row]));
 
     for (const item of layout) {
       const existing = existingByApp.get(item.id);
@@ -288,9 +503,7 @@ export async function updateLauncherLayout(
       await tx.insert(userAppConfig).values({
         userId,
         appId: item.id,
-        visible: !item.id.startsWith("platform-"),
-        // The full-screen launcher is an all-app surface and does not read this
-        // placement flag; it stays true for API clients that still show it.
+        // All apps always shows every app and does not read this flag; it stays true for API clients that read it.
         launcherVisible: true,
         displayOrder: item.order,
         folderId: item.folderId,
@@ -299,30 +512,6 @@ export async function updateLauncherLayout(
 
     return { folders, layout };
   });
-}
-
-export async function updateDrawerSections(
-  userId: string,
-  sections: { id: string; name: string; order: number; collapsed?: boolean }[]
-) {
-  await ensureSchema();
-
-  // Delete existing sections for this user
-  await db
-    .delete(userDrawerSections)
-    .where(eq(userDrawerSections.userId, userId));
-
-  if (sections.length === 0) return [];
-
-  const rows = sections.map((s) => ({
-    userId,
-    sectionId: s.id,
-    name: s.name,
-    displayOrder: s.order,
-    collapsed: s.collapsed ?? false,
-  }));
-
-  return db.insert(userDrawerSections).values(rows).returning();
 }
 
 /** Admin: update the server-default branding for an app */

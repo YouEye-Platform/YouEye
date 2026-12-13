@@ -11,7 +11,7 @@ import { NextRequest } from 'next/server';
 import { withUserOperationLockWait } from '@/lib/market/update-admission';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { isReservedSetupDomain, RESERVED_SETUP_DOMAIN_ERROR } from '@/lib/auth/setup-names';
-import { reconfigure } from '@/lib/reconfigure';
+import { reconfigure, reconfigureErrorEvent } from '@/lib/reconfigure';
 import { siteNameProblem } from '@/lib/ui/site-name';
 import { identityNameProblem } from '@/lib/identity/name';
 import type { ReconfigureRequest, ReconfigureTlsTarget } from '@/lib/reconfigure';
@@ -93,15 +93,14 @@ export async function POST(request: NextRequest) {
       }
 
       try {
-        const result = await withUserOperationLockWait(() => reconfigure(body, (event) => {
+        const result = await withUserOperationLockWait(() => reconfigure({ ...body, resumable: true }, (event) => {
           send(event);
         }));
 
         send({ complete: true, newUrl: result.newUrl });
         controller.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'Unknown error';
-        send({ error: message });
+        send(reconfigureErrorEvent(err));
         console.error('Reconfigure failed:', err);
       }
 

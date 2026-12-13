@@ -6,9 +6,11 @@ import { getTimelineCollection, setTimelineCollection, TimelineCollectionError }
 import { getUserSettings, getSystemLanguage } from "@/lib/db/queries/settings";
 import { listThemes, createTheme, getUserActiveTheme, setUserActiveTheme, getDefaultTheme } from "@/lib/db/queries/themes";
 import { generateCSSVariables } from "@/lib/themes/css-generator";
-import { getUserAppsWithConfig, updateAppBranding, updateAppConfig, updateDrawerSections, updateUserAppBranding } from "@/lib/db/queries/apps";
-import { connectPageUrl, opensConnectPage } from "@/lib/apps/connect";
-import { hasSettingsPanel } from "@/lib/surfaces/normalize";
+import { getUserAppsWithConfig, isPlatformApp, updateAppBranding, updateUserAppBranding } from "@/lib/db/queries/apps";
+import { drawerAppJson, drawerJson } from "@/lib/apps/drawer-json";
+import { applyLegacyDrawerUpdate } from "@/lib/apps/legacy-drawer-update";
+import { parsePinTarget, pinTarget } from "@/lib/apps/pin-target";
+import { evaluateLocalAdmission } from "@/lib/admission/store";
 import { getDrawerPrefs, saveDrawerPrefs, saveUserWordartOverride, getUserWordartOverride, deleteUserWordartOverride } from "@/lib/db/queries/settings";
 import { getBranding } from "@/lib/db/queries/branding";
 import { deleteNotification, getUnreadCount, getUserNotifications, markAllNotificationsRead, markNotificationRead } from "@/lib/db/queries/notifications";
@@ -21,6 +23,7 @@ import { eq } from "drizzle-orm";
 import { resolveTitle } from "@youeye/branding/appearance";
 
 import { locales as SUPPORTED_LOCALES, resolvePreferredLocale } from "@/i18n/config";
+import { shownAction } from "@/lib/notifications/action-url";
 
 function validateToken(request: NextRequest): boolean {
   return verifyBridgeToken(request);
@@ -102,21 +105,19 @@ function normalizeAvatarUrl(image: string | null | undefined, uiBaseUrl: string)
 }
 
 
-function buildAppUrl(
-  subdomain: string | null,
-  containerUrl: string | null,
-  appId: string,
-  host: string,
-  ssoEntryUrl: string | null,
-  proto = "https"
-): string {
-  if (!subdomain) return containerUrl ?? `/app/${appId}`;
-  const baseDomain = host.replace(/:\d+$/, "");
-  const baseUrl = `${proto}://${subdomain}.${baseDomain}`;
-  return ssoEntryUrl ? `${baseUrl}${ssoEntryUrl}` : baseUrl;
-}
-
 type RouteContext = { params: Promise<{ path: string[] }> };
+
+/**
+ * The app id after `prefix` in the path. Next has decoded the segments once already; ids that still hold escapes are
+ * decoded as before, and a malformed one (a lone `%`) is null, a 400, never an exception.
+ */
+function idAfter(path: string, prefix: string): string | null {
+  try {
+    return decodeURIComponent(path.slice(prefix.length));
+  } catch {
+    return null;
+  }
+}
 
 export async function GET(request: NextRequest, context: RouteContext) {
   const auth = await getBridgeUser(request);
@@ -174,27 +175,8 @@ export async function GET(request: NextRequest, context: RouteContext) {
       },
       navigation: {
         home_url: "/",
-        apps: appsData.apps.map((a) => ({
-          id: a.id,
-          name: a.customName ?? a.name,
-          original_name: a.name,
-          icon: a.icon,
-          custom_icon_url: a.customIconUrl,
-          visible: a.visible,
-          order: a.displayOrder,
-          section_id: a.sectionId,
-          status: a.status,
-          url: opensConnectPage(a.manifest) ? connectPageUrl(a.id, `${proto}://${host.replace(/:\d+$/, "")}`) : buildAppUrl(a.subdomain, a.containerUrl, a.id, host, a.ssoEntryUrl, proto),
-          subdomain: a.subdomain ?? null,
-          containerUrl: a.containerUrl ?? null,
-          hasSettingsPanel: hasSettingsPanel(a.manifest),
-        })),
-        sections: appsData.sections.map((s) => ({
-          id: s.sectionId,
-          name: s.name,
-          order: s.displayOrder,
-          collapsed: s.collapsed,
-        })),
+        apps: appsData.apps.map((a) => drawerAppJson(a, { host, proto })),
+        pins: appsData.pins,
       },
       drawer_prefs: drawerPrefs,
       user: {
@@ -215,7 +197,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
           appId: n.appId,
           read: n.read,
           createdAt: n.createdAt,
-          action: n.action,
+          action: shownAction(n.action),
         })),
       },
       theme: {
@@ -238,7 +220,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
         appId: n.appId,
         read: n.read,
         createdAt: n.createdAt,
-        action: n.action,
+        action: shownAction(n.action),
       })),
     });
   }
@@ -267,36 +249,8 @@ export async function GET(request: NextRequest, context: RouteContext) {
   }
 
   if (path === "apps/drawer") {
-    const host = getPublicHost(request);
-    const proto = getPublicProto(request);
     const data = await getUserAppsWithConfig(user.id);
-    return NextResponse.json({
-      apps: data.apps.map((a) => ({
-        id: a.id,
-        name: a.customName ?? a.name,
-        original_name: a.name,
-        icon: a.icon,
-        custom_icon_url: a.customIconUrl,
-        visible: a.visible,
-        launcher_visible: a.launcherVisible,
-        platform: a.platform,
-        order: a.displayOrder,
-        section_id: a.sectionId,
-        folder_id: a.folderId,
-        status: a.status,
-        url: opensConnectPage(a.manifest) ? connectPageUrl(a.id, `${proto}://${host.replace(/:\d+$/, "")}`) : buildAppUrl(a.subdomain, a.containerUrl, a.id, host, a.ssoEntryUrl, proto),
-        subdomain: a.subdomain ?? null,
-        containerUrl: a.containerUrl ?? null,
-        hasSettingsPanel: hasSettingsPanel(a.manifest),
-      })),
-      sections: data.sections.map((s) => ({
-        id: s.sectionId,
-        name: s.name,
-        order: s.displayOrder,
-        collapsed: s.collapsed,
-      })),
-      folders: data.folders.map((f) => ({ id: f.folderId, name: f.name, order: f.displayOrder })),
-    });
+    return NextResponse.json(drawerJson(data, { host: getPublicHost(request), proto: getPublicProto(request) }));
   }
 
   if (path === "apps/drawer/prefs") {
@@ -312,7 +266,8 @@ export async function GET(request: NextRequest, context: RouteContext) {
   }
 
   if (path.startsWith("permissions/app/")) {
-    const appId = decodeURIComponent(path.slice("permissions/app/".length));
+    const appId = idAfter(path, "permissions/app/");
+    if (appId === null) return NextResponse.json({ error: "Invalid app id" }, { status: 400 });
     const permissions = await getAppPermissions(user.id, appId);
     const { t } = await getUserTranslator(user.id);
     return NextResponse.json({
@@ -330,7 +285,8 @@ export async function GET(request: NextRequest, context: RouteContext) {
   }
 
   if (path.startsWith("apps/branding/user/")) {
-    const appId = decodeURIComponent(path.slice("apps/branding/user/".length));
+    const appId = idAfter(path, "apps/branding/user/");
+    if (appId === null) return NextResponse.json({ error: "Invalid app id" }, { status: 400 });
     const data = await getUserAppsWithConfig(user.id);
     const app = data.apps.find((item) => item.id === appId);
     if (!app) return NextResponse.json({ error: "App not found" }, { status: 404 });
@@ -349,7 +305,8 @@ export async function GET(request: NextRequest, context: RouteContext) {
 
   if (path.startsWith("apps/branding/server/")) {
     if (!auth.isAdmin) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-    const appId = decodeURIComponent(path.slice("apps/branding/server/".length));
+    const appId = idAfter(path, "apps/branding/server/");
+    if (appId === null) return NextResponse.json({ error: "Invalid app id" }, { status: 400 });
     const data = await getUserAppsWithConfig(user.id);
     const app = data.apps.find((item) => item.id === appId);
     if (!app) return NextResponse.json({ error: "App not found" }, { status: 404 });
@@ -439,28 +396,18 @@ export async function PUT(request: NextRequest, context: RouteContext) {
     return NextResponse.json(await getDrawerPrefs(user.id));
   }
 
-  if (path === "apps/drawer/sections") {
-    if (!Array.isArray(body.sections)) return NextResponse.json({ error: "Missing sections array" }, { status: 400 });
-    const sections = await updateDrawerSections(user.id, body.sections);
-    return NextResponse.json({ sections });
-  }
-
   if (path.startsWith("apps/drawer/")) {
-    const appId = path.slice("apps/drawer/".length);
-    const updated = await updateAppConfig(user.id, appId, {
-      customName: body.custom_name,
-      customIconUrl: body.custom_icon_url,
-      visible: body.visible,
-      launcherVisible: body.launcher_visible,
-      displayOrder: body.order,
-      sectionId: body.section_id,
-      folderId: body.folder_id,
-    });
-    return NextResponse.json(updated);
+    const appId = idAfter(path, "apps/drawer/");
+    if (appId === null) return NextResponse.json({ error: "Invalid app id" }, { status: 400 });
+    if (!isPlatformApp(appId) && !evaluateLocalAdmission(appId, user.identityId ?? "").allowed) {
+      return NextResponse.json({ error: "app_access_denied" }, { status: 403 });
+    }
+    return NextResponse.json(await applyLegacyDrawerUpdate(user.id, appId, body));
   }
 
   if (path.startsWith("apps/branding/user/")) {
-    const appId = decodeURIComponent(path.slice("apps/branding/user/".length));
+    const appId = idAfter(path, "apps/branding/user/");
+    if (appId === null) return NextResponse.json({ error: "Invalid app id" }, { status: 400 });
     await updateUserAppBranding(user.id, appId, {
       brandingWordart: body.brandingWordart,
       headerDisplayMode: body.headerDisplayMode,
@@ -472,7 +419,8 @@ export async function PUT(request: NextRequest, context: RouteContext) {
 
   if (path.startsWith("apps/branding/server/")) {
     if (!isAdmin) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-    const appId = decodeURIComponent(path.slice("apps/branding/server/".length));
+    const appId = idAfter(path, "apps/branding/server/");
+    if (appId === null) return NextResponse.json({ error: "Invalid app id" }, { status: 400 });
     const row = await updateAppBranding(appId, {
       brandingWordart: body.brandingWordart,
       headerDisplayMode: body.headerDisplayMode,
@@ -506,6 +454,14 @@ export async function POST(request: NextRequest, context: RouteContext) {
     } catch (error) {
       return NextResponse.json({ error: error instanceof TimelineCollectionError ? error.code : "Preference was not saved" }, { status: 409 });
     }
+  }
+
+  if (path === "apps/drawer/pin") {
+    const target = parsePinTarget(body);
+    if (!target) return NextResponse.json({ error: "app_id or bundle_id is required" }, { status: 400 });
+    const pinned = await pinTarget(auth.user.id, target);
+    if (!pinned) return NextResponse.json({ error: "Not found" }, { status: 404 });
+    return NextResponse.json({ pinned });
   }
 
   if (path === "pin/create") {
@@ -547,7 +503,8 @@ export async function DELETE(request: NextRequest, context: RouteContext) {
   }
 
   if (path.startsWith("permissions/app/")) {
-    const appId = decodeURIComponent(path.slice("permissions/app/".length));
+    const appId = idAfter(path, "permissions/app/");
+    if (appId === null) return NextResponse.json({ error: "Invalid app id" }, { status: 400 });
     const body = await request.json().catch(() => ({}));
     if (body.permission) {
       await revokePermission(auth.user.id, appId, body.permission);
@@ -561,7 +518,8 @@ export async function DELETE(request: NextRequest, context: RouteContext) {
   }
 
   if (path.startsWith("apps/branding/user/")) {
-    const appId = decodeURIComponent(path.slice("apps/branding/user/".length));
+    const appId = idAfter(path, "apps/branding/user/");
+    if (appId === null) return NextResponse.json({ error: "Invalid app id" }, { status: 400 });
     await updateUserAppBranding(auth.user.id, appId, {
       brandingWordart: null,
       headerDisplayMode: null,

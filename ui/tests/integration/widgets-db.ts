@@ -17,7 +17,23 @@ export function ensureSchema() {
     await admin.unsafe(`CREATE SCHEMA ${namespace}`);
     await admin.unsafe(`CREATE TABLE ${namespace}.widgets (LIKE public.widgets INCLUDING ALL)`);
     await admin.unsafe(`ALTER TABLE ${namespace}.widgets ADD CHECK (width > 0)`);
+    // The column the UI adds at start (src/db/index.ts), for a test database from before pages.
+    await admin.unsafe(`ALTER TABLE ${namespace}.widgets ADD COLUMN IF NOT EXISTS page INTEGER NOT NULL DEFAULT 0`);
   })();
+}
+
+/** A box as it was before pages: the column dropped, `rows` written as an older build wrote them, then the
+ *  column added again the way the UI adds it at start. */
+export async function writeBeforePages(userId: string, rows: Array<{ widgetType: string; positionX: number; positionY: number; width: number; height: number }>) {
+  await ensureSchema();
+  await admin.unsafe(`ALTER TABLE ${namespace}.widgets DROP COLUMN page`);
+  for (const r of rows) {
+    await admin.unsafe(
+      `INSERT INTO ${namespace}.widgets (user_id, widget_type, position_x, position_y, width, height, settings, "order") VALUES ($1, $2, $3, $4, $5, $6, '{}', 0)`,
+      [userId, r.widgetType, r.positionX, r.positionY, r.width, r.height],
+    );
+  }
+  await admin.unsafe(`ALTER TABLE ${namespace}.widgets ADD COLUMN IF NOT EXISTS page INTEGER NOT NULL DEFAULT 0`);
 }
 export async function cleanup() {
   await client.end();

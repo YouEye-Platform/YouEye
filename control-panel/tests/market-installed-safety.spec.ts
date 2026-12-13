@@ -3,7 +3,7 @@
  */
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, stat, writeFile, chmod, readdir } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -23,6 +23,7 @@ import * as inputFormat from '../src/lib/market/app-format/inputs';
 import { installInputsRefusal } from '../src/lib/market/app-inputs';
 import { appFixture } from './fixtures/app-format';
 import { freeLifecycle } from './fixtures/free-lifecycle';
+import * as queue from '../src/lib/market/app-queue';
 
 const require = createRequire(import.meta.url);
 const root = process.env.CONTROL_PANEL_ROOT || path.join(import.meta.dirname, '..');
@@ -687,9 +688,14 @@ function routeModule(file: string, setups: Array<{ name: string; for: string }>,
   const manifest = { metadata: { id: 'demo', name: 'Demo', defaultSubdomain: 'demo' }, version: '1.0.0', setups,
     containers: [], secrets: [], capabilities: {}, ...(options.inputs ? { inputs: options.inputs } : {}) };
   const json = (body: unknown, init?: ResponseInit) => Response.json(body, init);
-  const loaded = loadModule(file, {
+  const direct = { sourceId: 'direct:0123456789abcdef', manifest, manifestUrl: 'https://example.com/youeye-app.yaml', manifestDigest: 'sha256:d' };
+  // The route checks and queues; the install runs as a job of the real app queue (install-jobs.ts) with these mocks.
+  queue.resetAppQueueForTests();
+  queue.configureAppQueue({ directory: path.join(mkdtempSync(path.join(tmpdir(), 'youeye-url-queue-')), 'q'),
+    hold: freeLifecycle.holdPlatformLifecycle, backupRunning: () => false, outside: (fn) => fn(), retryMs: 10 });
+  const mocks: Record<string, unknown> = {
     'next/server': { NextResponse: { json } },
-    '@/lib/market/engine': { installApp: async (_manifest: unknown, config: Record<string, unknown>) => { started.push('install'); configs.push(config); } },
+    '@/lib/market/engine': { installApp: async (_manifest: unknown, config: Record<string, unknown>) => { started.push('install'); configs.push(config); }, connectInstalledApp: async () => {} },
     '@/lib/market/url-app': {
       fetchUrlApp: async () => manifest, validateAppUrl: () => null, isPrivateHostname: () => false,
       resolveAppManifestUrl: (url: string) => url,
@@ -706,13 +712,26 @@ function routeModule(file: string, setups: Array<{ name: string; for: string }>,
     '@/lib/auth/rbac': { requireAdmin: async () => ({ session: { username: 'owner' } }) },
     '@/lib/auth/session': { verifyCSRFToken: async () => true },
     '@/lib/admission/management': { admissionAdministrator: async () => INSTALLATION },
-    '@/lib/market/direct-apps': { saveDirectMarketApp: async () => { started.push('saved'); return {}; } },
+    '@/lib/market/direct-apps': {
+      saveDirectMarketApp: async () => { started.push('saved'); return direct; },
+      // The job reads the saved Added app again at its turn.
+      getDirectMarketApp: async () => direct,
+    },
     '@/lib/market/source': marketSource,
     '@/lib/market/app-format/inputs': inputFormat,
     '@/lib/market/app-inputs': { installInputsRefusal: options.inputs ? installInputsRefusal : async () => null },
     // Port clashes have their own spec (app-ports); these apps open none.
     '@/lib/market/app-ports': { installPortRefusal: async () => null, keptPortsOf: async () => undefined },
-  }, { Response, TextEncoder, ReadableStream });
+    '@/lib/market/app-queue': queue,
+    '@/lib/identity/unavailable': { identityUnavailableResponse: () => null },
+    '@/lib/events/emitter': { emitEvent() {} },
+    '@/lib/health/issues': { hasOpenCriticalIssue: async () => null, INSTALL_GATE_IGNORED_ISSUES: [] },
+  };
+  const globals = { Response, TextEncoder, ReadableStream, structuredClone, AbortController };
+  mocks['@/lib/market/install-jobs'] = loadModule('lib/market/install-jobs.ts', mocks, globals);
+  (mocks['@/lib/market/install-jobs'] as { registerInstallJobs(): void }).registerInstallJobs();
+  void queue.startAppQueue();
+  const loaded = loadModule(file, mocks, globals);
   return { loaded, started, configs };
 }
 

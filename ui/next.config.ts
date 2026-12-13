@@ -16,11 +16,12 @@ const nextConfig = {
   // client-side navigation between them (Home, Settings) applied the other app's data and crashed.
   generateBuildId: async () => (process.env.YOUEYE_BUILD_ID ? `ui-${process.env.YOUEYE_BUILD_ID}` : null),
   output: "standalone" as const,
-  transpilePackages: ["@youeye/branding"],
+  transpilePackages: ["@youeye/account", "@youeye/branding", "@youeye/motion"],
   // Never write rendered routes into the installed tree (.next/server/...):
   // the update check verifies that tree against what was shipped. Build seeds
   // are still read; regenerated responses stay in memory.
-  experimental: { isrFlushToDisk: false },
+  // Requests pass the middleware (proxy) whole only up to this size; a wallpaper photo may be 20 MB.
+  experimental: { isrFlushToDisk: false, proxyClientMaxBodySize: "21mb" as const },
   async headers() {
     return [
       {

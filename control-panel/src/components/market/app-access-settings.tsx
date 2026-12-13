@@ -9,18 +9,23 @@ import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { groupClass, selectClass } from '@/components/settings-shell/app-section';
 import { authenticatedFetch } from '@/lib/api-client';
-import { accessSwitchState, putOnlyUsers } from '@/lib/market/public-access';
+import { accessSwitchState, gateBypassMethodsLabel, gateOnlyMessageKey, putOnlyUsers, type GateOnlyReason } from '@/lib/market/public-access';
+import type { GateBypassEntry } from '@/lib/admission/gate-bypass';
 import type { AdmissionPolicy, ResourceOwnership } from '../../../../shared/admission';
 
 interface AccessData {
   policy: AdmissionPolicy | null;
   reconciliation: 'applied' | 'pending';
   /** Set when "Only <site> users" must stay on, with the reason. */
-  gateOnly?: 'no-sign-in' | 'login-header' | null;
+  gateOnly?: GateOnlyReason | null;
+  /** The paths the gate lets through on the app's own key (manifest `gate_bypass:`), read-only. */
+  gateBypass?: GateBypassEntry[];
   host?: string | null;
   /** Every web address of the app (its own and its other ones). */
   hosts?: string[];
   youEyeSignIn?: boolean;
+  /** The app offers "Sign in with YouEye (its own login off)" (manifest `gate_bypass:`): whether it is on. */
+  youeyeSignInOnly?: { on: boolean } | null;
   siteName?: string;
   users: Array<{ id: string; label: string; username: string; active: boolean }>;
   groups: Array<{ id: string; label: string; key: string }>;
@@ -44,6 +49,9 @@ export function AppAccessSettings({ appId, appName }: { appId: string; appName?:
   // The switch's last request, so "Try again" repeats it (opening, or closing).
   const [lastOnlyUsers, setLastOnlyUsers] = useState<boolean | null>(null);
   const [attempt, setAttempt] = useState(0);
+  // "Sign in with YouEye": the value on its way (the app restarts), and why it failed.
+  const [signInSwitching, setSignInSwitching] = useState<boolean | null>(null);
+  const [signInError, setSignInError] = useState('');
   const url = `/api/market/apps/${encodeURIComponent(appId)}/access`;
   const load = async () => {
     const response = await authenticatedFetch(url);
@@ -116,6 +124,26 @@ export function AppAccessSettings({ appId, appName }: { appId: string; appName?:
       setSwitchError(err instanceof Error ? err.message : translateInterface("m9c6efb45910a"));
     } finally { setPendingPublic(null); }
   };
+  // The switch renders the app again and restarts it; the gate follows on the server (closed while it is on).
+  const setYouEyeSignIn = async (on: boolean) => {
+    setSignInSwitching(on); setSignInError('');
+    try {
+      const response = await authenticatedFetch(url, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'youeye_sign_in', on }),
+      });
+      const answer = await response.json();
+      if (!response.ok) throw new Error(answer.error || translateInterface("m9c6efb45910a"));
+      setData(answer);
+      setDraft(previous => previous && answer.policy ? { ...previous, publicAccess: answer.policy.publicAccess, revision: answer.policy.revision, state: answer.policy.state } : answer.policy);
+    } catch (err) {
+      setSignInError(err instanceof Error ? err.message : translateInterface("m9c6efb45910a"));
+      // A switch that failed half way (the gate closed, the restart failed) changed what the box has: show that.
+      await load().then(current => {
+        setData(current);
+        setDraft(previous => previous && current.policy ? { ...previous, publicAccess: current.policy.publicAccess, revision: current.policy.revision, state: current.policy.state } : current.policy);
+      }).catch(() => undefined);
+    } finally { setSignInSwitching(null); }
+  };
   const toggle = (field: 'userIds' | 'groupIds', id: string) => {
     if (draft) setDraft({ ...draft, [field]: draft[field].includes(id)
       ? draft[field].filter(value => value !== id) : [...draft[field], id] });
@@ -133,12 +161,31 @@ export function AppAccessSettings({ appId, appName }: { appId: string; appName?:
     {data && !draft && <p className="text-sm text-muted-foreground">{translateInterface("m0a2c07dac954")}</p>}
     {draft && data && <div className={groupClass}>
       <div className="space-y-5 p-4">
+        {data.youeyeSignInOnly && (() => {
+          const site = data.siteName || 'YouEye';
+          const app = appName || appId;
+          const on = signInSwitching ?? data.youeyeSignInOnly.on;
+          const label = marketStore('install.youeyeSignIn', { site });
+          return <div className="flex min-w-0 items-start justify-between gap-4">
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-foreground">{label}</p>
+              <p className={`${hint} mt-0.5`}>{marketStore(on ? 'install.youeyeSignInOn' : 'install.youeyeSignInOff', { app, site })}</p>
+              {signInSwitching !== null && <p role="status" className="mt-1 inline-flex items-center gap-1.5 text-[13px]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />{settingsApps('access.youeyeSignInSwitching', { app })}</p>}
+              {signInError && <p role="alert" className="mt-1 text-[13px] text-destructive">
+                {settingsApps('access.youeyeSignInFailed', { app, error: signInError })}</p>}
+            </div>
+            <Switch className="shrink-0" checked={on} aria-label={label}
+              disabled={saving || signInSwitching !== null || pendingPublic !== null || !['ready','quarantined'].includes(draft.state)}
+              onCheckedChange={(checked) => void setYouEyeSignIn(checked)} />
+          </div>;
+        })()}
         {(() => {
           const state = accessSwitchState(data, pendingPublic);
           const site = data.siteName || 'YouEye';
           const app = appName || appId;
           const hintText = state.locked
-            ? marketStore(data.gateOnly === 'login-header' ? 'install.onlyUsersLockedHeader' : 'install.onlyUsersLockedNoSignIn', { app, site })
+            ? marketStore(gateOnlyMessageKey(data.gateOnly), { app, site })
             : state.onlyUsers
               ? settingsApps("access.onlyUsersOn")
               : `${marketStore('install.onlyUsersOff', { app, host: data.hosts?.length ? data.hosts.join(', ') : data.host || app })}${data.youEyeSignIn ? ` ${marketStore('install.onlyUsersOffSignIn', { site })}` : ''}`;
@@ -151,6 +198,18 @@ export function AppAccessSettings({ appId, appName }: { appId: string; appName?:
                   only when the app opens without sign-in. */}
               {(data.hosts?.length ?? 0) > 1 && (state.locked || state.onlyUsers) && <p className={`${hint} mt-0.5 [overflow-wrap:anywhere]`}>
                 {settingsApps('access.addresses', { app, hosts: (data.hosts ?? []).join(', ') })}</p>}
+              {/* An app that signs in with YouEye only: the paths its phone apps and other servers reach with its own key. */}
+              {data.youeyeSignInOnly?.on && (data.gateBypass?.length ?? 0) > 0 && <div className="mt-2 min-w-0">
+                <p className="text-[13px] font-medium text-foreground">{settingsApps('access.bypassTitle')}</p>
+                <p className={hint}>{settingsApps('access.bypassHint', { app, site })}</p>
+                <ul className="mt-1 space-y-1">
+                  {(data.gateBypass ?? []).map((entry, index) => <li key={index} className={`${hint} [overflow-wrap:anywhere]`}>
+                    <span className="font-mono text-foreground">{entry.paths.join(', ')}</span>
+                    {' '}<span className="tabular-nums">({gateBypassMethodsLabel(entry.methods) ?? settingsApps('access.bypassAllMethods')})</span>
+                    <span className="block">{entry.why}</span>
+                  </li>)}
+                </ul>
+              </div>}
               {state.opening && !switchError && <p role="status" className="mt-1 inline-flex items-center gap-1.5 text-[13px]">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />{settingsApps("access.opening")}</p>}
               {switchError && <div role="alert" className="mt-1 flex flex-wrap items-center gap-2 text-[13px] text-destructive">
@@ -161,7 +220,7 @@ export function AppAccessSettings({ appId, appName }: { appId: string; appName?:
               </div>}
             </div>
             <Switch className="shrink-0" checked={state.onlyUsers} aria-label={label}
-              disabled={saving || pendingPublic !== null || state.locked || !['ready','quarantined'].includes(draft.state)}
+              disabled={saving || pendingPublic !== null || signInSwitching !== null || state.locked || !['ready','quarantined'].includes(draft.state)}
               onCheckedChange={(checked) => void setOnlyUsers(checked)} />
           </div>;
         })()}
@@ -174,6 +233,9 @@ export function AppAccessSettings({ appId, appName }: { appId: string; appName?:
               <option value="groups">{translateInterface("m060a3e3bd53a")}</option><option value="users">{translateInterface("m682e39d68f55")}</option>
             </select>
             {accessSwitchState(data, pendingPublic).publicWhoHint && <span className={`${hint} block`}>{settingsApps('access.whoPublic', { app: appName || appId, site: data.siteName || 'YouEye' })}</span>}
+            {/* Signing in with YouEye only, the app has one account: everyone let in is its administrator. */}
+            {data.youeyeSignInOnly?.on && draft.mode !== 'owner' && <span className={`${hint} block`}>
+              {marketStore('install.youeyeSignInAdmins', { app: appName || appId, site: data.siteName || 'YouEye' })}</span>}
           </label>
           <label className="block min-w-0 space-y-1.5 text-sm">
             <span className="font-medium">{translateInterface("m7e00070b3601")}</span>

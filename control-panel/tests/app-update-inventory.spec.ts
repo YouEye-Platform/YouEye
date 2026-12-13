@@ -113,6 +113,108 @@ test('read-only shared folders are not rewound either, and changed definitions r
   rejected(f, 'unsupported-storage-topology-change');
 });
 
+/** The fixture with a second container, `worker` (no volumes of its own). */
+function withSidecar(f: ReturnType<typeof fixture>) {
+  f.metadata.containers.push({ name: 'worker', containerName: 'app-fixture-worker', type: 'oci' } as InstallMetadata['containers'][number]);
+  for (const manifest of [f.old, f.target]) {
+    manifest.containers.unshift({ name: 'worker', type: 'oci', volumes: [] } as unknown as AppManifest['containers'][number]);
+  }
+  f.observations.containers.push({ name: 'app-fixture-worker', ownerAppId: 'fixture', state: 'Stopped', rootPool: 'default',
+    oldRuntimeAvailable: true, restoreSupported: true, volumes: [] });
+  return f;
+}
+const sharedVolume = (group: string, container: string) =>
+  ({ name: group, type: 'media', container, read_only: false, storageGroup: group }) as AppManifest['containers'][number]['volumes'][number];
+
+test('an update may add a shared folder to main or to a sidecar; nothing of it is checkpointed', () => {
+  const f = withSidecar(fixture());
+  // `shared:` compiles first, before the app's own data.
+  f.target.containers.find(c => c.name === 'main')!.volumes.unshift(sharedVolume('media', '/media'));
+  f.target.containers.find(c => c.name === 'worker')!.volumes.unshift(sharedVolume('media', '/books'), sharedVolume('downloads', '/incoming'));
+  const result = planAppUpdateInventory(f.metadata, f.old, f.target, f.observations);
+  assert.deepEqual(result.addedSharedFolders, [
+    { container: 'main', group: 'media', containerPath: '/media' },
+    { container: 'worker', group: 'media', containerPath: '/books' },
+    { container: 'worker', group: 'downloads', containerPath: '/incoming' },
+  ]);
+  // The recovery set is the old one: the added folders are household storage, never rewound.
+  const plain = planAppUpdateInventory(f.metadata, f.old, f.old, f.observations);
+  assert.deepEqual(result.resources, plain.resources);
+  assert.deepEqual(result.sharedFolders, []);
+  assert.deepEqual(plain.addedSharedFolders, []);
+});
+
+test('a folder main already mounts may be added to a sidecar; the same folder moved on main is still refused', () => {
+  const f = withSidecar(fixture());
+  f.metadata.storageVolumes!.push({ appId: 'fixture', pool: 'default', name: 'ye-shared-media', logicalName: 'media',
+    containerName: 'app-fixture', containerPath: '/media', type: 'media', sharedGroup: 'media', readOnly: false, backup: true });
+  for (const manifest of [f.old, f.target]) manifest.containers.find(c => c.name === 'main')!.volumes.unshift(sharedVolume('media', '/media'));
+  f.observations.containers[0].volumes.push({ pool: 'default', name: 'ye-shared-media', readOnly: false, containerPath: '/media' });
+  f.observations.volumes.push({ pool: 'default', name: 'ye-shared-media', sharedGroup: 'media', contentType: 'filesystem',
+    snapshotSupported: true, users: ['app-fixture', 'app-chaptarr'] });
+  f.target.containers.find(c => c.name === 'worker')!.volumes.push(sharedVolume('media', '/books'));
+  const result = planAppUpdateInventory(f.metadata, f.old, f.target, f.observations);
+  assert.deepEqual(result.sharedFolders, ['media']);
+  assert.deepEqual(result.addedSharedFolders, [{ container: 'worker', group: 'media', containerPath: '/books' }]);
+  f.target.containers.find(c => c.name === 'main')!.volumes[0].container = '/library';
+  rejected(f, 'unsupported-storage-topology-change');
+});
+
+test('with a shared folder added, any other storage change is still refused', () => {
+  const added = (f: ReturnType<typeof fixture>) => { f.target.containers[0].volumes.unshift(sharedVolume('media', '/media')); return f; };
+  // An app-owned volume changes (its path, its kind, read-only).
+  let f = added(fixture());
+  f.target.containers[0].volumes[1].container = '/data2';
+  rejected(f, 'unsupported-storage-topology-change');
+  f = added(fixture());
+  f.target.containers[0].volumes[1].read_only = false;
+  rejected(f, 'unsupported-storage-topology-change');
+  // One is removed.
+  f = added(fixture());
+  f.target.containers[0].volumes.pop();
+  rejected(f, 'unsupported-storage-topology-change');
+  // A new app-owned volume (not a shared folder).
+  f = fixture();
+  f.target.containers[0].volumes.push({ name: 'cache2', type: 'data', container: '/cache2', read_only: false });
+  rejected(f, 'unsupported-storage-topology-change');
+  // An added shared folder that is not what `shared:` compiles to (read-only, another name).
+  f = fixture();
+  f.target.containers[0].volumes.unshift({ ...sharedVolume('media', '/media'), read_only: true });
+  rejected(f, 'unsupported-storage-topology-change');
+  f = fixture();
+  f.target.containers[0].volumes.unshift({ ...sharedVolume('media', '/media'), name: 'library' });
+  rejected(f, 'unsupported-storage-topology-change');
+});
+
+test('a shared folder named like one of the app\'s own folders is refused, and the refusal says why', () => {
+  // `shared: { data: /household }` on an app with `data: [/data]`: the compiler names the group first, so the app's own
+  // folder becomes data-2 (another volume): the update can't take it, and says it is the name.
+  const f = fixture();
+  f.target.containers[0].volumes[0].name = 'data-2';
+  f.target.containers[0].volumes.unshift(sharedVolume('data', '/household'));
+  assert.throws(() => planAppUpdateInventory(f.metadata, f.old, f.target, f.observations),
+    (error: unknown) => error instanceof AppUpdatePreflightError && error.code === 'unsupported-storage-topology-change'
+      && /adds the shared folder data to main, which keeps a folder of its own named data/.test(error.message));
+});
+
+test('an added shared folder at, above or inside a path the container already mounts is refused', () => {
+  for (const path of ['/data', '/data/', '/data/media', '/config/books', '/']) {
+    const f = fixture();
+    f.target.containers[0].volumes.unshift(sharedVolume('media', path));
+    assert.throws(() => planAppUpdateInventory(f.metadata, f.old, f.target, f.observations),
+      (error: unknown) => error instanceof AppUpdatePreflightError && error.code === 'shared-folder-path-in-use'
+        && /shared folder media at .* in main, where it already mounts \/(data|config)/.test(error.message), path);
+  }
+  // Two added folders at one path.
+  const f = fixture();
+  f.target.containers[0].volumes.unshift(sharedVolume('media', '/media'), sharedVolume('books', '/media/books'));
+  rejected(f, 'shared-folder-path-in-use');
+  // A path next to another one is fine.
+  const ok = fixture();
+  ok.target.containers[0].volumes.unshift(sharedVolume('media', '/data-media'));
+  assert.equal(planAppUpdateInventory(ok.metadata, ok.old, ok.target, ok.observations).addedSharedFolders.length, 1);
+});
+
 test('platform database, foreign role, target identity change and unknown logical recovery are refused', () => {
   let f = fixture();
   for (const manifest of [f.old, f.target]) manifest.database!.name = 'youeye_ui';

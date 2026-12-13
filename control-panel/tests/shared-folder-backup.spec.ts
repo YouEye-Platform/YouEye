@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, statfs, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -17,6 +17,11 @@ import ts from 'typescript';
 const root = process.env.CONTROL_PANEL_ROOT || path.join(import.meta.dirname, '..');
 const nodeRequire = createRequire(import.meta.url);
 
+async function statfsFreeBytes(folder: string): Promise<number> {
+  const stats = await statfs(folder);
+  return Number(stats.bavail) * Number(stats.bsize);
+}
+
 function load(file: string, mocks: Record<string, unknown>): Record<string, any> {
   const output = ts.transpileModule(readFileSync(path.join(root, file), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -26,6 +31,8 @@ function load(file: string, mocks: Record<string, unknown>): Record<string, any>
   new Function('require', 'exports', output)((name: string) => {
     if (name in mocks) return mocks[name];
     if (name.startsWith('node:')) return nodeRequire(name);
+    // Spine's free space outside the system reserve: here, what statfs says.
+    if (name === '@/lib/spine/free-space') return { stagingFreeBytes: statfsFreeBytes };
     throw new Error(`Unexpected import: ${name}`);
   }, exports);
   return exports;
@@ -186,8 +193,9 @@ test('Data needs room for about three copies of a folder and a margin', async ()
     './workspace': { BACKUP_ROOT: '/', BACKUP_STAGING_ROOT: '/.staging', runningContainers: async () => [] },
   });
   const gib = 1024 ** 3;
-  assert.equal(await shared.sharedFolderSpaceShortfall({ group: 'media', sizeBytes: 5 * gib }, async () => 16 * gib), null);
-  assert.match(String(await shared.sharedFolderSpaceShortfall({ group: 'media', sizeBytes: 5 * gib }, async () => 15 * gib)),
-    /not enough free space on Data to copy media \(needs about 16\.0 GB, 15\.0 GB free\)/);
+  // 5 GiB on disk: its gzip export a tenth more, three times, and a margin: 17.5 GiB.
+  assert.equal(await shared.sharedFolderSpaceShortfall({ group: 'media', sizeBytes: 5 * gib }, async () => 17.5 * gib), null);
+  assert.match(String(await shared.sharedFolderSpaceShortfall({ group: 'media', sizeBytes: 5 * gib }, async () => 17.5 * gib - 1)),
+    /not enough free space on Data to copy media \(needs about 17\.5 GB, 17\.4 GB free\)/);
   assert.equal(await shared.sharedFolderSpaceShortfall({ group: 'media', sizeBytes: null }, async () => 0), null, 'a size Incus can\'t say is tried');
 });

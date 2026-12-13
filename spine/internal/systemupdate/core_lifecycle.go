@@ -426,6 +426,57 @@ func (b CoreLifecycleBarrier) ReleaseRefusedCheckpoint(ctx context.Context, m Co
 	return syncDirectory(b.Root)
 }
 
+// LastAppUpdateFinished is when the latest finished app update in the Control Panel's records finished (its last
+// write: a commit, a verified rollback or the cleanup after them), and which app it was. A zero time: none finished.
+// The nightly System job waits a while after it (an app's containers still start after its update committed).
+func (b CoreLifecycleBarrier) LastAppUpdateFinished() (time.Time, string, error) {
+	var latest time.Time
+	app := ""
+	entries, err := os.ReadDir(filepath.Join(b.Root, "operations"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return latest, app, err
+	}
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		raw, err := ReadCoreState(filepath.Join(b.Root, "operations", entry.Name()), 4<<20)
+		if err != nil {
+			return latest, app, err
+		}
+		var record struct {
+			AppID     string `json:"appId"`
+			UpdatedAt string `json:"updatedAt"`
+			Commit    *struct {
+				VerifiedAt string `json:"verifiedAt"`
+			} `json:"commit"`
+			RollbackVerifiedAt string `json:"rollbackVerifiedAt"`
+		}
+		if err := json.Unmarshal(raw, &record); err != nil {
+			return latest, app, err
+		}
+		times := []string{record.UpdatedAt, record.RollbackVerifiedAt}
+		if record.Commit != nil {
+			times = append(times, record.Commit.VerifiedAt)
+		}
+		for _, value := range times {
+			if at, err := time.Parse(time.RFC3339Nano, value); err == nil && at.After(latest) {
+				latest, app = at, record.AppID
+			}
+		}
+	}
+	return latest, app, nil
+}
+
+// CoreProviderSettledNow reports whether Incus runs no operation at this moment (errCoreProviderUnsettled when one
+// runs), without waiting.
+func CoreProviderSettledNow(ctx context.Context) error {
+	return NativeCoreCheckpoint{}.providerSettledOnce(ctx)
+}
+
+// IsCoreProviderUnsettled: the error says that an Incus operation runs (not that Incus could not be asked).
+func IsCoreProviderUnsettled(err error) bool { return errors.Is(err, errCoreProviderUnsettled) }
+
 // Quiescent reports, without taking any lock, what would make a System checkpoint refuse now: setup or restore,
 // container maintenance or an app update that has not settled, or a backup whose status is not settled. The nightly
 // System job asks it before it starts, so that a night with such work waits instead of failing a checkpoint.

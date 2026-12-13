@@ -35,6 +35,8 @@ interface NotificationSurfaceEmbedProps {
   /** Standard row shown on embed timeout/error (and when there is no surface). */
   fallback: ReactNode;
   mode?: "light" | "dark";
+  /** The height cap: 220 px in the menu (the default), 260 on the Notifications page. */
+  maxHeight?: number;
 }
 
 const MIN_HEIGHT = 56;
@@ -51,6 +53,7 @@ export function NotificationSurfaceEmbed({
   surface,
   fallback,
   mode,
+  maxHeight = MAX_HEIGHT,
 }: NotificationSurfaceEmbedProps) {
   const translateInterface = useInterfaceTranslations("interface");
 
@@ -73,12 +76,14 @@ export function NotificationSurfaceEmbed({
     <UnifiedEmbed
       url={url}
       kind="notification"
-      size={{ default: MIN_HEIGHT, min: MIN_HEIGHT, max: MAX_HEIGHT }}
+      size={{ default: MIN_HEIGHT, min: MIN_HEIGHT, max: maxHeight }}
       timeout={3000}
       mode={mode}
       title={surface.name ?? translateInterface("m7d31b8331399")}
       fallback={fallback}
-      className="overflow-hidden rounded-xl border"
+      // The app's page declares no color-scheme: an iframe whose own scheme differs (the dark dashboard's) gets an
+      // opaque light backdrop, which showed at the card's rounded corners.
+      className="overflow-hidden rounded-[10px] [color-scheme:normal]"
     />
   );
 }

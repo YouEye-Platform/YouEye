@@ -142,7 +142,10 @@ function startBox() {
       },
       reserveAppUserData: async () => {},
       saveResourceOwnership: async () => {},
+      setGateBypass: async () => {},
     },
+    './gate-bypass': { isGateBypassList: () => false },
+    '@/lib/market/public-access': { youeyeSignInOn: () => false },
     './start-pending': startPending,
     './runtime-ownership': { bindRuntimeOwnership: async () => {} },
     '@/lib/identity/store': {
@@ -308,12 +311,15 @@ test('the projection leaves out the apps not bound yet, and drops cached "pendin
       identitySql: (value: unknown) => `'${String(value)}'`,
       identityRows: async (statement: string) => {
         if (/SELECT app_id FROM admission_policies/.test(statement)) return APPS.map(app_id => ({ app_id }));
-        const before = /AS acknowledged\s+FROM admission_outbox WHERE installation_id = 'inst-([a-z]+)'/.exec(statement);
-        if (before) return [{ acknowledged: acknowledged.has(before[1]) }];
         if (/lease_sequence = lease_sequence \+ 1/.test(statement)) return [{ sequence: 1, issued: 1, expires: 2 }];
-        const ack = /SET acknowledged_revision = '2'.*installation_id = 'inst-([a-z]+)'/s.exec(statement);
-        if (ack) { acknowledged.add(ack[1]); return [{ installation_id: `inst-${ack[1]}` }]; }
         return [];
+      },
+      // The acknowledgement: written (and "newly") only when the app is not acknowledged yet.
+      identityStatementRows: async (ctes: string) => {
+        const ack = /SET acknowledged_revision = '2'.*installation_id = 'inst-([a-z]+)'.*acknowledged_revision <> o\.revision/s.exec(ctes);
+        if (!ack || acknowledged.has(ack[1])) return [];
+        acknowledged.add(ack[1]);
+        return [{ newly: true }];
       },
     },
   }, {

@@ -104,8 +104,8 @@ test('the dialog takes the kept policy from the retained route and waits for it'
   assert.match(route, /return \{ retained: false as const, existingAccess \};/);
   assert.match(route, /retained: true as const, version: retained\.installedVersion, existingAccess,/);
   const dialog = read('src/components/market/install-dialog.tsx');
-  assert.match(dialog, /if \(existingAccess\) setOnlyUsers\(defaultOnlyUsers\(app, existingAccess\)\);/);
-  assert.match(dialog, /installAccessFields\(app, \{ onlyUsers, youEyeSignIn: protectWithAccountLogin, existing: existingAccess \}\)/);
+  assert.match(dialog, /if \(existingAccess\) setOnlyUsers\(defaultOnlyUsers\(gateApp\(app, youeyeSignInOnly\), existingAccess\)\);/);
+  assert.match(dialog, /installAccessFields\(gateApp\(app, youeyeSignInOnly\), \{ onlyUsers, youEyeSignIn: protectWithAccountLogin, existing: existingAccess \}\)/);
   // The install is refused until the retained answer is there, so the choice sent is the one shown.
   assert.match(dialog, /if \(!retainedData \|\| \(retainedData\.retained && \(!retainedData\.canAdopt \|\| !adoptRetainedData\)\)\) return;/);
 });

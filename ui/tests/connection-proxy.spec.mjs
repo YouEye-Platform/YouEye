@@ -11,7 +11,7 @@ function read(path) {
 
 test('app connection proxy validates app token and enforces approved route scope', () => {
   const route = read('src/app/api/apps/v1/proxy/[targetAppId]/[...path]/route.ts');
-  const middleware = read('src/middleware.ts');
+  const proxy = read('src/proxy.ts');
   const bridge = read('src/app/api/ui-bridge/app-connections/route.ts');
   const discovery = read('src/app/api/v1/my-connections/route.ts');
 
@@ -29,7 +29,7 @@ test('app connection proxy validates app token and enforces approved route scope
   // The token is passed only on the Caddy grant path (which deletes it); direct connections never receive it.
   assert.match(route, /copyRequestHeaders\(request, connection\.transport \? bearer : null\)/);
   assert.match(route, /fetch\(upstreamUrl, init\)/);
-  assert.match(middleware, /"\/api\/apps\/v1\/proxy"/);
+  assert.match(proxy, /"\/api\/apps\/v1\/proxy"/);
   assert.match(bridge, /available: available \?\? \[\]/);
   assert.match(discovery, /resolveServiceAuth\(request\)/);
   assert.match(discovery, /checkPermission\(serviceUser\.id, appId, permission\)/);

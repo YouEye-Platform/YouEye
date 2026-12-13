@@ -24,7 +24,7 @@ function hintFor(token: string | undefined, identitySessionId: string | undefine
 }
 
 export async function POST(request: NextRequest) {
-  // A public route (the middleware lets it through without a session), so it checks itself: a page elsewhere,
+  // A public route (the proxy lets it through without a session), so it checks itself: a page elsewhere,
   // an app on the box included, must not sign the person out of the dashboard (as the Control Panel's).
   if (!isSameOriginRequest(request)) {
     return NextResponse.json({ error: "Cross-site request refused" }, { status: 403 });

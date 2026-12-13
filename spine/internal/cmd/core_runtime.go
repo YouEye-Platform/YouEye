@@ -67,6 +67,7 @@ func installedCoreRuntime() (systemupdate.NativeCoreRuntime, error) {
 	checkpoint := systemupdate.NativeCoreCheckpoint{Root: systemupdate.CoreStatePath, DataRoot: "/var/lib/youeye", StatePath: appliance.StatePath, Bridge: cfg.Deployment.Incus.Network,
 		Parts:        coreHostParts(),
 		IngressPorts: []uint16{80, 443, uint16(cfg.Deployment.ControlPanel.Port), 3001},
+		StartKeptDNS: startPiholeForCoreHealth,
 		DNSHostAddress: func(ctx context.Context) (string, error) {
 			ip := util.GetPrimaryIP()
 			parsed := net.ParseIP(ip)

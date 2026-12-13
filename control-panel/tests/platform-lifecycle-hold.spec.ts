@@ -6,7 +6,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -14,6 +14,7 @@ import * as admission from '../src/lib/market/update-admission';
 import { AppUpdateJournalStore } from '../src/lib/market/update-journal';
 import { AppUpdateExecutorLock } from '../src/lib/market/update-executor-lock';
 import { load } from './fixtures/market-world';
+import * as queue from '../src/lib/market/app-queue';
 
 /** What Spine's restarter does: true when it could restart now (nothing holds the gate or the lifecycle lock). */
 function restarterFindsIdle(directory: string): boolean {
@@ -76,23 +77,42 @@ test('a System update that owns the platform refuses the hold before anything ru
     assert.equal(restarterFindsIdle(directory), true, 'a refused hold keeps nothing');
   }));
 
-test('the install route holds the lifecycle while it loads the catalog, through the install, and lets go after', () =>
+/** The app queue on this journal: jobs in a temp folder, each holding the real platform lifecycle while it runs. */
+async function realQueue(directory: string) {
+  queue.resetAppQueueForTests();
+  queue.configureAppQueue({
+    directory: path.join(path.dirname(directory), 'app-queue'),
+    hold: () => admission.holdPlatformLifecycle(directory), backupRunning: () => false,
+    outside: admission.outsideOperation, retryMs: 20,
+  });
+  await queue.startAppQueue();
+}
+
+test('an install holds the lifecycle only at its turn: the catalog read there, the install, then lets go before the connections', () =>
   journal(async (directory) => {
-    const resolving = deferred();
+    await realQueue(directory);
+    let reads = 0;
+    const turnRead = deferred();
     const catalogAnswer = deferred();
     const installing = deferred();
     const finishInstall = deferred();
+    const heldAtRead: boolean[] = [];
     let heldDuringInstall: boolean | null = null;
     let cleanupWaitFoundIdle: boolean | undefined;
+    let idleWhileConnecting: boolean | undefined;
+    let connectingHeld: boolean | undefined;
+    let endIfRestartedWhileConnecting: unknown;
     const session = async () => ({ session: { username: 'cli', isAdmin: true, authMethod: 'cli' } });
-    const route = load('src/app/api/market/install/route.ts', {
-      'next/server': {},
+    const jobs = load('src/lib/market/install-jobs.ts', {
+      '@/lib/market/app-queue': queue,
       '@/lib/market/catalog': {
         isMarketAppUnavailable: () => false,
-        // The market answers slowly (a fresh box whose DNS takes 10 s).
+        fetchBundle: async () => null,
+        // The market answers slowly at the job's turn (a fresh box whose DNS takes 10 s).
         resolveCatalogApp: async () => {
-          resolving.resolve();
-          await catalogAnswer.promise;
+          reads++;
+          heldAtRead.push(!restarterFindsIdle(directory));
+          if (reads === 2) { turnRead.resolve(); await catalogAnswer.promise; }
           return {
             manifest: { metadata: { id: 'demo', name: 'Demo', defaultSubdomain: 'demo' }, capabilities: {} },
             source: { id: 'official', name: 'Official', url: '' },
@@ -103,62 +123,93 @@ test('the install route holds the lifecycle while it loads the catalog, through 
       '@/lib/market/source': { directAppRefusal: () => null, isMarketSourceConsentError: () => false, OFFICIAL_MARKET_SOURCE_ID: 'official' },
       '@/lib/market/engine': {
         installApp: async () => {
-          // The install's own lifecycle locks reuse the request's admission.
+          // The install's own lifecycle locks reuse the job's admission.
           await admission.withPlatformLifecycle(async () => {
             heldDuringInstall = !restarterFindsIdle(directory);
             installing.resolve();
             await finishInstall.promise;
-          });
+          }, directory);
+        },
+        // The connections the owner ticked are made after the platform is let go, and take it again themselves.
+        connectInstalledApp: async () => {
+          // Written to the job's file before the platform was let go: a restart from here ends the job done.
+          const queueDir = path.join(path.dirname(directory), 'app-queue');
+          const file = readdirSync(queueDir).find((name) => name.endsWith('.json'));
+          endIfRestartedWhileConnecting = file ? JSON.parse(readFileSync(path.join(queueDir, file), 'utf8')).ifInterrupted : undefined;
+          idleWhileConnecting = restarterFindsIdle(directory);
+          connectingHeld = await admission.withPlatformLifecycle(async () => !restarterFindsIdle(directory), directory);
         },
       },
       // The cleanup of an install a restart cut needs the app's lifecycle: it is waited for before the hold is taken.
       '@/lib/market/reconciler': { waitForInterruptedInstallCleanup: async () => { cleanupWaitFoundIdle = restarterFindsIdle(directory); } },
       '@/lib/market/install-tracker': {
         startTracking: () => new AbortController(), trackEvent() {}, finishTracking() {}, logOperationFailure() {},
-        sanitiseInstallEvent: (event: unknown) => event, sensitivitySafeInstallError: () => 'failed',
+        sanitiseInstallEvent: (event: unknown) => event, sensitivitySafeInstallError: () => 'failed', cancelInstall: () => false,
+        installErrorCode: () => undefined,
       },
       '@/lib/market/update-admission': admission,
-      '@/lib/http/lifecycle-busy': { lifecycleRefusalResponse: () => null },
       '@/lib/health/notification-bridge': { sendNotificationToUI: async () => {} },
       '@/lib/events/emitter': { emitEvent() {} },
       '@/lib/settings': { settingsService: { getRaw: async () => ({ domain: 'box.example.test' }) } },
-      '@/lib/health/issues': { hasOpenCriticalIssue: async () => null },
-      '@/lib/auth/rbac': { requireAdmin: session },
-      '@/lib/auth/session': { verifyCSRFToken: async () => true },
+      '@/lib/health/issues': { hasOpenCriticalIssue: async () => null, INSTALL_GATE_IGNORED_ISSUES: [] },
       '@/lib/admission/management': { admissionAdministrator: async () => '20000000-0000-4000-8000-000000000001' },
       '@/lib/identity/store': {}, '@/lib/market/install-ai-settings': {},
       '@/lib/market/direct-apps': { getDirectMarketApp: async () => null },
       '@/lib/market/installed-apps': { updateInstalledAppSource: async () => {} },
+      '@/lib/market/bundle-installer': {},
     });
-
-    const answer = route.POST(new Request('https://cp.example.test/api', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ appId: 'demo' }),
-    }));
-    await resolving.promise;
-    assert.equal(cleanupWaitFoundIdle, true, 'the wait for an interrupted install\'s cleanup came before the hold');
-    assert.equal(restarterFindsIdle(directory), false, 'the restart waits while the install is loading the catalog');
-    catalogAnswer.resolve();
-    const response: Response = await answer;
-    assert.equal(response.status, 200);
-    await installing.promise;
-    assert.equal(heldDuringInstall, true);
-    assert.equal(restarterFindsIdle(directory), false, 'the request still holds it after its handler returned');
-    finishInstall.resolve();
-    await response.text();
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(restarterFindsIdle(directory), true, 'let go when the install has ended');
-  }));
-
-test('an install refused before its stream lets go of the hold', () =>
-  journal(async (directory) => {
-    const session = async () => ({ session: { username: 'cli', isAdmin: true, authMethod: 'cli' } });
+    jobs.registerInstallJobs();
     const route = load('src/app/api/market/install/route.ts', {
       'next/server': {},
-      '@/lib/market/update-admission': admission,
-      '@/lib/http/lifecycle-busy': { lifecycleRefusalResponse: () => null },
+      '@/lib/market/install-jobs': jobs,
+      '@/lib/market/app-queue': queue,
       '@/lib/market/install-tracker': { logOperationFailure() {} },
-      '@/lib/market/reconciler': { waitForInterruptedInstallCleanup: async () => {} },
-      '@/lib/health/issues': { hasOpenCriticalIssue: async () => ({ title: 'Disk failing' }) },
+      '@/lib/identity/unavailable': { identityUnavailableResponse: () => null },
+      '@/lib/auth/rbac': { requireAdmin: session },
+      '@/lib/auth/session': { verifyCSRFToken: async () => true },
+    });
+
+    const response: Response = await route.POST(new Request('https://cp.example.test/api', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ appId: 'demo' }),
+    }));
+    assert.equal(response.status, 200);
+    assert.equal(heldAtRead[0], false, 'the route\'s own check holds nothing');
+    await turnRead.promise;
+    assert.equal(cleanupWaitFoundIdle, true, 'the wait for an interrupted install\'s cleanup came before the hold');
+    assert.equal(heldAtRead[1], true, 'at its turn the job holds the lifecycle while it reads the catalog again');
+    assert.equal(restarterFindsIdle(directory), false);
+    catalogAnswer.resolve();
+    await installing.promise;
+    assert.equal(heldDuringInstall, true);
+    finishInstall.resolve();
+    const text = await response.text();
+    assert.match(text, /"status":"queued"/);
+    await queue.appQueueIdle();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(restarterFindsIdle(directory), true, 'let go when the install has ended');
+    assert.equal(idleWhileConnecting, true, 'a connect file that waits for minutes does not hold the platform');
+    assert.equal(connectingHeld, true, 'the connections take the platform lifecycle again on their own');
+    assert.deepEqual(endIfRestartedWhileConnecting, { state: 'done', message: jobs.installedBeforeRestartMessage('Demo') },
+      'a Control Panel restart during the connections ends the job done: the app stays installed');
+    queue.resetAppQueueForTests();
+  }));
+
+test('an install refused by its route queues nothing and holds nothing', () =>
+  journal(async (directory) => {
+    await realQueue(directory);
+    const session = async () => ({ session: { username: 'cli', isAdmin: true, authMethod: 'cli' } });
+    const jobs = load('src/lib/market/install-jobs.ts', {
+      '@/lib/market/app-queue': queue,
+      '@/lib/market/update-admission': admission,
+      '@/lib/market/install-tracker': { logOperationFailure() {} },
+      '@/lib/health/issues': { hasOpenCriticalIssue: async () => ({ title: 'Disk failing' }), INSTALL_GATE_IGNORED_ISSUES: [] },
+    });
+    const route = load('src/app/api/market/install/route.ts', {
+      'next/server': {},
+      '@/lib/market/install-jobs': jobs,
+      '@/lib/market/app-queue': queue,
+      '@/lib/market/install-tracker': { logOperationFailure() {} },
+      '@/lib/identity/unavailable': { identityUnavailableResponse: () => null },
       '@/lib/auth/rbac': { requireAdmin: session },
       '@/lib/auth/session': { verifyCSRFToken: async () => true },
     });
@@ -166,8 +217,9 @@ test('an install refused before its stream lets go of the hold', () =>
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ appId: 'demo' }),
     }));
     assert.equal(response.status, 423);
-    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(queue.listAppJobs(), []);
     assert.equal(restarterFindsIdle(directory), true);
+    queue.resetAppQueueForTests();
   }));
 
 /** The restore route with its work replaced: `importing` and `restoring` are the moments a restart could arrive. */

@@ -6,12 +6,20 @@ import { evaluateAppAdmission, listAdmissionHostRoutes } from '@/lib/admission/s
 import { machineCallbacks } from '@/lib/admission/lookups';
 import { admissionReconciliationState } from '@/lib/admission/projection';
 import { checkForwardAuth, type ForwardAuthDeps } from '@/lib/identity/forward-auth';
+import { renderIdentityErrorPage } from '@/lib/identity/error-page';
 
 function originalUrl(request: NextRequest): string {
-  const proto = request.headers.get('x-forwarded-proto') || 'https';
+  const proto = request.headers.get('x-forwarded-proto') === 'http' ? 'http' : 'https';
   const host = request.headers.get('x-forwarded-host') || request.headers.get('host') || '';
   const uri = request.headers.get('x-forwarded-uri') || '/';
   return `${proto}://${host}${uri}`;
+}
+
+/** A browser opening a page: a GET or HEAD that asks for HTML. */
+function wantsPage(request: NextRequest): boolean {
+  const method = request.headers.get('x-forwarded-method') || 'GET';
+  return (method === 'GET' || method === 'HEAD')
+    && (request.headers.get('accept') || '').toLowerCase().includes('text/html');
 }
 
 const deps: ForwardAuthDeps = {
@@ -46,8 +54,10 @@ export async function GET(request: NextRequest) {
   } catch {
     return NextResponse.json({ error: 'unknown_app_route' }, { status: 403 });
   }
+  // The path as the client sent it: an app's bypass list (manifest gate_bypass:) matches only when it is the same.
+  const rawPath = uri.split('?', 1)[0].split('#', 1)[0];
   const result = await checkForwardAuth({
-    host, path,
+    host, path, rawPath,
     method: request.headers.get('x-forwarded-method') || 'GET',
     sessionToken: request.cookies.get(SESSION_COOKIE)?.value,
   }, deps);
@@ -64,6 +74,15 @@ export async function GET(request: NextRequest) {
       return NextResponse.redirect(login);
     }
     case 'deny':
+      // A person opening the app's page gets a page that says why (Caddy passes the answer on); the app's own
+      // requests, and an app that is still being set up, keep the JSON answer.
+      if (!result.pending && wantsPage(request)) {
+        const config = await getIdentityConfig();
+        const page = await renderIdentityErrorPage({ code: 'app_access_denied', status: 403,
+          homeUrl: config.dashboardUrl, retryUrl: originalUrl(request), userId: result.userId, ownFonts: false });
+        page.headers.set('Cache-Control', 'no-store');
+        return page;
+      }
       return NextResponse.json({ error: result.pending ? 'app_policy_pending' : 'app_access_denied' },
         { status: result.pending ? 503 : 403, headers: { 'Cache-Control': 'no-store' } });
     case 'allow': {

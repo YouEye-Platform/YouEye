@@ -66,15 +66,16 @@ export function installReach(
 
 /**
  * Who may use a new install: the installer's choice, else `owner` ("Only me") for a manifest with
- * `default_access: owner`, else everyone. The dialog, the CLI and Pointer installs all come here; with no acting
+ * `default_access: owner` or an app that signs in with YouEye only (everyone let in is its administrator), else
+ * everyone. The dialog, the CLI and Pointer installs all come here; with no acting
  * person (a CLI install as root) the admission policy's owner is the box's owner.
  */
 export function installAccessMode(
   manifest: Pick<AppManifest, 'defaultAccess'>,
-  config: Pick<InstallConfig, 'accessMode'>,
+  config: Pick<InstallConfig, 'accessMode'> & Partial<Pick<InstallConfig, 'youeyeSignIn'>>,
 ): 'all_users' | 'owner' {
   if (config.accessMode === 'owner' || config.accessMode === 'all_users') return config.accessMode;
-  return manifest.defaultAccess === 'owner' ? 'owner' : 'all_users';
+  return manifest.defaultAccess === 'owner' || config.youeyeSignIn === true ? 'owner' : 'all_users';
 }
 
 /** The backed-up record's reach fields for a restore (`InstallConfig.restoredReach`): only those it held. */

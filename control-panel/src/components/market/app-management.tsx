@@ -319,7 +319,7 @@ function AppAutoUpdateRow({ appId }: { appId: string }) {
 export function AppDefaultCredentials({ appId }: { appId: string }) {
   const translateInterface = useInterfaceTranslations('interface');
   const t = useInterfaceTranslations('settingsApps');
-  const [credentials, setCredentials] = useState<{ label: string; username: string; password: string }[]>([]);
+  const [credentials, setCredentials] = useState<{ label: string; username: string; password: string; notSetUp?: boolean }[]>([]);
   const [visible, setVisible] = useState<Set<number>>(new Set());
 
   useEffect(() => {
@@ -354,6 +354,9 @@ export function AppDefaultCredentials({ appId }: { appId: string }) {
                   {copyButton(cred.username, translateInterface('m7ba3cdab9a58'))}
                 </div>
               </div>
+              {cred.notSetUp ? (
+                <p className="min-w-0 text-sm text-muted-foreground">{t('defaultSignIn.notSetUp')}</p>
+              ) : (
               <div className="min-w-0">
                 <p className="text-xs text-muted-foreground">{translateInterface('me7cf3ef4f17c')}</p>
                 <div className="flex items-center gap-1">
@@ -370,6 +373,7 @@ export function AppDefaultCredentials({ appId }: { appId: string }) {
                   {copyButton(cred.password, translateInterface('me8cd8b5d57c9'))}
                 </div>
               </div>
+              )}
             </div>
           </div>
         ))}

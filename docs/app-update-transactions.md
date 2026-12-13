@@ -80,10 +80,15 @@ checks them again before any effect. The inventory:
   container mounts (`own-database-storage-undeclared`, `unsupported-shared-resource`). There is no database
   resource for it (see [Databases](#databases));
 - leaves **shared folders** (`shared:` groups such as `media`) out of the recovery set: they are never checkpointed,
-  restored, reserved or counted, whoever writes them; their definition must not change
-  (`shared-input-definition-changed`); the result names them;
+  restored, reserved or counted, whoever writes them; the result names them;
+- compares every container's storage with the installed version's: each volume it had, shared folders included, must
+  stay exactly as it was (`unsupported-storage-topology-change`). The one change allowed is a **shared folder added**
+  (since 0.9.0): a `shared:` group the container did not mount, on main or on a sidecar, at a path that is neither
+  inside nor above any other mount of that container (`shared-folder-path-in-use`). The folder's household volume
+  must be one YouEye made for that group (`foreign-volume`); see [Shared folders an update adds](#shared-folders-an-update-adds);
 - refuses app storage and database writers outside the app (`unsupported-shared-resource`);
-- refuses container, storage or database topology changes; it does not create new resources.
+- refuses container or database topology changes; the only resource it may create is an added shared folder's
+  volume.
 
 A database in the shared PostgreSQL must prove its ownership: the actual owner, scoped logical recovery and every
 permitted writer. An empty session list does not prove that no one else can write. Client addresses are matched
@@ -102,6 +107,36 @@ tables keep their privilege check. Any other extension, such as `dblink` or `pag
 `dedicated-ownership-unproven`. A rollback leaves members' privileges as the extension's script sets them when the
 restore creates it again (they are neither cleared nor taken from the failed version's database, which may no longer
 have the extension).
+
+### Shared folders an update adds
+
+A release may start using a household shared folder (`shared: { media: /data }` on main or a sidecar; the owner's
+rule: at once, and the update says so). The update:
+
+1. reads, in preflight, where each added group's `ye-shared-<group>` volume is (any storage location) and checks it is
+   that group's shared volume (`foreign-volume`); nothing is made yet. When no connected location holds it while a
+   location set up for apps can't be read (an external drive unplugged), the update does not start
+   (`shared-folder-unavailable`; the night job tries again): the folder may be on that drive, and an empty one made
+   elsewhere would hide it. An install that names a shared folder refuses the same way;
+2. in a journaled step (`ensure-shared-folders`) makes a group no app has made yet, empty, as an install makes it,
+   on the storage location of the app's own media (else data, else configuration; else internal storage). A volume
+   made there stays when the update is undone: it is household storage, deleted only in Settings → Apps → Shared
+   folders;
+3. mounts each container's added folders as disk devices `shared-<group>` in a journaled step per container
+   (`attach-shared-folders-<i>`): an OCI container once it has stopped and before its rebuild, so image volumes are
+   laid out around them; a native container before it moves onto the current Debian base and takes its new package
+   (it may still run: Incus adds a disk to a running container); an app's own database container, which the update
+   does not rebuild, as it is;
+4. records them in the journaled install metadata step: a `storageVolumes` entry per mount and the group in
+   `sharedFolders`; after the commit the admission share is bound as at install.
+
+A rollback puts every container's devices back as they were (so the folder is unmounted) and restores `storageVolumes`
+and `sharedFolders` with them, so no record names a mount that is gone and the next update passes. The result says
+"Update complete; the app's data was kept. <App> now uses the shared folder <group>."; an automatic update's history entry names the folder;
+the app's page in Settings → Apps lists its shared folders.
+
+A box before 0.9.0 refuses such a release with `unsupported-storage-topology-change`, so a release that adds a shared
+folder requires YouEye 0.9.0 ([app-manifest.md](app-manifest.md#the-manifest), "Shared folders").
 
 ## The journal
 
@@ -295,13 +330,20 @@ image before a way back has run.
    [Moving to a newer PostgreSQL](#moving-an-apps-own-postgresql-to-a-newer-major)): then the move runs here, after
    the other containers are replaced and before the generated configuration is written.
    Generated config, env and commands are applied under the checkpoint; existing credentials and settings are
-   kept, not regenerated. A rebuilt OCI container takes its new image's own variables (its `Env`, read from the
-   registry with the image's configuration before anything changes): Incus copies them into the instance at create
-   and keeps the old image's on a rebuild (since 0.6.22; before, a `PATH` or `PG_MAJOR` of the old image stayed). A
-   variable the manifest declares, a platform variable and the trust bundle's keep their values; one only the old
-   image had stays. An image `VOLUME` above a data path gets an empty tmpfs device
+   kept, not regenerated. A credential or setting the new version needs that the box never installed (an empty
+   `${sso.*}`, `${database.*}`, `${identity.*}` or `${youeye.*}`) stops the update and rolls it back; an empty
+   `${ai.*}` does only while AI Settings are on: with them off (no `${ai.*}` value installed) every one is empty
+   by design, so a variable a new version adds from them starts empty, as an install renders it (since 0.9.0;
+   before, Open WebUI's update to 0.14.0 stopped wherever AI Settings were off for it). A rebuilt OCI container
+   takes its new image's own variables (its `Env`, read from the registry with the image's configuration before
+   anything changes): Incus copies them into the instance at create and keeps the old image's on a rebuild (since
+   0.6.22; before, a `PATH` or `PG_MAJOR` of the old image stayed). A variable the manifest declares, a platform
+   variable and the trust bundle's keep their values; one only the old image had stays. An image `VOLUME` above a data path gets an empty tmpfs device
    ([app-manifest.md](app-manifest.md#image-volumes-above-a-data-path)). A secret new in the release (never declared by the installed version) is generated first, one journal step
-   each (`generate-secret-<name>`, since 0.6.20). Config in custom volumes is written through the volume API while
+   each (`generate-secret-<name>`, since 0.6.20), and so is one the installed version declared that no YouEye ever
+   wrote and nothing a running install ran used (since 0.9.0, [market.md](market.md#updates)); any other
+   declared secret without a value stopped the update in preflight (`installed-secret-missing`: restore the app from a
+   backup, or `youeye app secret generate <app> <name> --yes` when nothing used it). Config in custom volumes is written through the volume API while
    stopped.
 5. Start the new version in start order with ingress still fenced. The release's jobs (`jobs:` with `update` in
    `when`, since 0.6.24) run after every container but main is started and healthy and before main starts, one
@@ -459,7 +501,7 @@ can't be snapshotted alone.
 
 ## Refusals
 
-Refusals for databases and stops, with their messages from `lib/market/update-http.ts`:
+Refusals for databases, storage and stops, with their messages from `lib/market/update-http.ts`:
 
 | Code | When | Message |
 |---|---|---|
@@ -470,6 +512,9 @@ Refusals for databases and stops, with their messages from `lib/market/update-ht
 | `database-engine-downgrade`, `database-extension-missing` | the new image's PostgreSQL is an older major, or lacks an extension a database uses; found in the move's `check` (or `initialize`) stage, before anything is emptied, and rolled back | the refusal itself (it names the majors or the extensions), then "The update was rolled back: the app runs its previous version, its database unchanged." |
 | `sql-migration-own-database-unsupported` | an SQL migration for an app with its own database (no manifest field declares SQL migrations today) | "Update not possible in place: it runs an SQL migration, which an app with its own database can't use. Nothing was changed." |
 | `own-database-storage-undeclared` | the app's own database engine has no writable declared volume of its own | "Update not possible in place: this app's own database does not keep its files in a declared volume of its own, so no restore point can be taken. Nothing was changed." |
+| `unsupported-storage-topology-change` | the new version changes, removes or moves a volume a container had, or adds one that is not a shared folder | "Update not possible in place: the new version changes where this app keeps its files (an update may only add a shared folder). Nothing was changed." |
+| `shared-folder-unavailable` | no connected storage location holds a shared folder the new version adds, and a location set up for apps can't be read (it may be there) | "Update not started: a shared folder the new version uses may be on a storage location that is not connected. Connect it and try again. Nothing was changed." |
+| `shared-folder-path-in-use` | the new version mounts an added shared folder at a path inside or above another mount of that container | "Update not possible in place: the new version mounts a shared folder where the app already keeps other files. Nothing was changed." |
 
 Boxes before 0.6.14 refused every app with its own PostgreSQL that had extensions or a single superuser login
 (`own-postgres-update-unsupported`), and one without `backup.ownPostgres` (`own-postgres-recovery-undeclared`);
@@ -528,8 +573,8 @@ stops its writers for the dump and file capture, then restores its running state
 The nightly automatic app updates ([market.md](market.md#automatic-app-updates)) run this same transaction,
 unchanged, through `updateMarketApp` as a background caller (it waits its turn in the one-update-at-a-time queue,
 with no user time budget). It asks for exactly the version it decided on (`expectVersion`): when the market offers
-another one by the time the update starts, nothing is changed (`version-changed`) and a later night takes the new
-version a day after it appeared. Before it starts, the job reads that version's manifest for `manual_update`; when the
+another one by the time the update starts, nothing is changed (`version-changed`) and the job takes the new version
+on its next tick or night. Before it starts, the job reads that version's manifest for `manual_update`; when the
 manifest can't be read, or is another version, it does not start the update that night (`manifest-unavailable`,
 skipped). Only an operation made after the update took the app counts as its own: an owner's update that ran while
 it waited is not. How an update ended decides what happens next (`auto-update/classify.ts`):

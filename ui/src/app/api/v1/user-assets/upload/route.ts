@@ -1,11 +1,14 @@
 /**
  * User Assets Upload API
  *
- * POST /api/user-assets/upload — Upload a user asset (icon, avatar)
+ * POST /api/user-assets/upload — Upload a user asset (icon, avatar, the person's wallpaper photo)
  *
  * Form data:
  *   file: image binary
- *   type: "app-icon" | "avatar"
+ *   type: "app-icon" | "avatar" | "wallpaper"
+ *
+ * A wallpaper is a JPEG, PNG or WebP up to 20 MB (its kind read from its first bytes); a new one replaces
+ * the person's earlier one, unless their saved wallpaper still shows it (lib/wallpaper-upload.ts).
  */
 
 import { NextRequest, NextResponse } from "next/server";
@@ -16,6 +19,24 @@ import { join } from "path";
 import { randomUUID } from "crypto";
 
 import { USER_ASSET_DIR as ASSET_DIR, imageExtension } from '@/lib/persistent-assets';
+import { WALLPAPER_ASSET_TYPE, WALLPAPER_MAX_BYTES, storeWallpaper, wallpaperInUse } from "@/lib/wallpaper-upload";
+import { wallpaperStore } from "@/lib/wallpaper-store";
+import { getUserBackground } from "@/lib/db/queries/settings";
+
+async function uploadWallpaper(userId: string, file: File) {
+  // The photo the saved wallpaper shows stays until another wallpaper is saved.
+  const inUse = wallpaperInUse(await getUserBackground(userId), userId);
+  const result = await storeWallpaper(
+    userId,
+    { name: file.name, size: file.size, bytes: async () => new Uint8Array(await file.arrayBuffer()) },
+    wallpaperStore(userId),
+    inUse,
+  );
+  if (!result.ok) return NextResponse.json({ error: result.error }, { status: result.status });
+  return NextResponse.json({ id: result.id, url: result.url }, { status: 201 });
+}
+/** Room for the form's own parts around the file. */
+const FORM_OVERHEAD_BYTES = 64 * 1024;
 const MAX_SIZE = 2 * 1024 * 1024; // 2MB
 const ALLOWED_TYPES = [
   "image/png",
@@ -31,6 +52,12 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  // A body over the limit would reach here cut short (the proxy's 21 MB): refuse it by its declared size.
+  const declared = Number(request.headers.get("content-length") ?? 0);
+  if (declared > WALLPAPER_MAX_BYTES + FORM_OVERHEAD_BYTES) {
+    return NextResponse.json({ error: "The photo is larger than 20 MB" }, { status: 413 });
+  }
+
   try {
     const formData = await request.formData();
     const file = formData.get("file") as File | null;
@@ -43,9 +70,11 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    if (type === WALLPAPER_ASSET_TYPE) return await uploadWallpaper(session.userId, file);
+
     if (!["app-icon", "avatar"].includes(type)) {
       return NextResponse.json(
-        { error: "Invalid type (app-icon|avatar)" },
+        { error: "Invalid type (app-icon|avatar|wallpaper)" },
         { status: 400 }
       );
     }

@@ -14,7 +14,7 @@ test('app detail keeps its one action in the header and install progress right u
   const detail = read('src/app/market/[appId]/page.tsx');
 
   // The action (Install, or Open + Manage in Settings) sits in the header; while this app installs, progress replaces it.
-  assert.match(detail, /const action = thisInstall \? null : isInstalled \?/);
+  assert.match(detail, /const action = thisInstall \|\| otherInstall \? null : isInstalled \?/);
   assert.match(detail, /\{action && <div className="flex shrink-0/);
   assert.match(detail, /\{thisInstall && \(\s*<section aria-live="polite"/);
   assert.match(detail, /Installing \{(?:app\.name|String\(app\.name\))\}/);
@@ -57,7 +57,7 @@ test('install dialog submits an immediate manifest-defaulted account-login choic
   assert.match(dialog, /const accountLoginLocked = app\.supportsSSO \|\| loginIntegration\?\.required;/);
   assert.match(dialog, /appHasOwnLogin && row\('account', accountLoginLabel, accountLoginHint, protectWithAccountLogin, \(\) => toggleAccountLogin\(\), !!accountLoginLocked\)/);
   assert.match(dialog, /Sign in with YouEye ID/);
-  assert.match(dialog, /installAccessFields\(app, \{ onlyUsers, youEyeSignIn: protectWithAccountLogin, existing: existingAccess \}\)/);
+  assert.match(dialog, /installAccessFields\(gateApp\(app, youeyeSignInOnly\), \{ onlyUsers, youEyeSignIn: protectWithAccountLogin, existing: existingAccess \}\)/);
   assert.match(dialog, /type="submit"/);
   assert.match(types, /protectWithAccountLogin\?: boolean/);
   // The record's gate flag: apps with their own login keep the old optional flag; the others follow the switch.
@@ -77,4 +77,54 @@ test('market browse keeps other markets\' copies reachable', () => {
   assert.match(parts, /\?source=\$\{encodeURIComponent\(app\.sourceId\)\}/);
   // The detail page names the other markets that have the app.
   assert.match(read('src/app/market/[appId]/page.tsx'), /variants\.map\(\(variant\) =>/);
+});
+
+test('an install or update that waits its turn says after which app, with Cancel, on the app page and the cards', () => {
+  const detail = read('src/app/market/[appId]/page.tsx');
+  const rows = read('src/components/market/market-rows.tsx');
+  const queue = read('src/components/market/app-queue-status.tsx');
+  const queueRoute = read('src/app/api/market/queue/[id]/route.ts');
+
+  // One shared look at the queue for every screen; a page opened later sees the same jobs.
+  assert.match(queue, /fetch\('\/api\/market\/queue', \{ cache: 'no-store' \}\)/);
+  assert.match(queue, /authenticatedFetch\(`\/api\/market\/queue\/\$\{encodeURIComponent\(job\.id\)\}`, \{ method: 'DELETE' \}\)/);
+  assert.match(queue, /if \(job\.after\) return "Waiting, after \{job\.after\.name\}"/);
+  // Not waiting: nothing, unless a Cancel came too late (its answer stays while the job runs).
+  assert.match(queue, /if \(job\.state !== 'waiting'\) return problem \? <p className=\{`text-xs text-destructive \$\{className\}`\} role="status">\{problem\}<\/p> : null;/);
+  assert.match(queue, /job\.cancellable && \(/);
+  // The route behind Cancel is for administrators with the CSRF token.
+  assert.match(queueRoute, /requireAdmin/);
+  assert.match(queueRoute, /verifyCSRFToken/);
+
+  // The app page: a waiting install shows its place and Cancel in place of the progress bar; one cancelled while it
+  // waited leaves the page back at Install; an update (or an install asked elsewhere) shows the same note.
+  assert.match(detail, /<QueuedNote job=\{waitingInstall \?\? \(queueJob && queueJob\.kind !== 'update' \? queueJob : null\)\} className="mt-2\.5" \/>\n\s+\{!waitingInstall && \(/);
+  assert.match(detail, /setInstallPlace\(placeOf\(data\)\)/);
+  assert.match(detail, /if \(data\.cancelled\) \{/);
+  assert.match(detail, /<QueuedNote job=\{appUpdate \?\? otherInstall\} \/>/);
+  assert.match(detail, /<RunningJobNote job=\{appUpdate \?\? otherInstall\} \/>/);
+  // The cards: Waiting (the place for a pointer and a screen reader), with Cancel.
+  assert.match(rows, /const job = useAppJob\(app\.id\);/);
+  assert.match(rows, /if \(job\?\.state === 'waiting'\) \{/);
+  assert.match(rows, /title=\{place\}/);
+  // A Cancel that did not go says why on the card.
+  assert.match(rows, /const text = await cancel\(job\);\n\s+setCancelling\(false\);\n\s+if \(text\) setCancelProblem\(\{ jobId: job\.id, text \}\);/);
+});
+
+test('a running update says its stage in the screen\'s language, by the stage\'s name, never the provider\'s words', () => {
+  const queue = read('src/components/market/app-queue-status.tsx');
+  const settings = read('src/components/settings-shell/apps-client.tsx');
+  const embed = read('src/app/embed/apps/client.tsx');
+  const catalogues = ['en', 'ru', 'es', 'de', 'fr'].map((lang) => JSON.parse(read(`messages/${lang}.json`)).appQueue);
+  const keys = ['stageDownload', 'stageStopping', 'stageRestorePoint', 'stageNewImage', 'stageStarting', 'stageHealthCheck', 'stageDone'];
+  for (const catalogue of catalogues) for (const key of keys) assert.ok(catalogue[key], `appQueue.${key} in every language`);
+  assert.match(queue, /download: 'stageDownload', stopping: 'stageStopping', 'restore-point': 'stageRestorePoint', 'new-image': 'stageNewImage',\n\s+starting: 'stageStarting', 'health-check': 'stageHealthCheck', done: 'stageDone',/);
+  assert.match(queue, /const key = progress\.shown \? undefined : STAGE_KEYS\[progress\.updateStage as keyof typeof STAGE_KEYS\];/);
+  // Settings: the stream it started and an update it only sees in the queue; the dashboard's card; the Market's note.
+  assert.match(settings, /message: event\.stage === "rebuilding" \? stageText\(event, event\.message\) : event\.message,/);
+  assert.match(settings, /message: stageText\(queueJob\.progress\)/);
+  assert.match(embed, /\{stageText\(job\.progress, /);
+  // Said in words ("Updating Immich: Stopping the app"), in every language.
+  assert.match(queue, /\{stage \? "Updating \{job\.name\}: \{stage\}"/);
+  for (const catalogue of catalogues) assert.match(catalogue.runningUpdateStage, /\{app\}.*\{stage\}/);
 });

@@ -6,7 +6,11 @@ export type IncusEndpoint =
   | { tls: true; host: string; port: number; cert?: Buffer; key?: Buffer };
 
 /** Bounded connection reuse. Only a GET reset on a reused socket before its
- * response may retry once. Mutations are never replayed: they may have committed. */
+ * response may retry once. Mutations are never replayed: they may have committed.
+ * The absolute deadline and the connection wait settle the caller themselves: a
+ * request still queued for one of the pool's sockets emits no error of its own
+ * until a socket frees, which may be long after its deadline. Its admission slot
+ * is kept until the request is really gone, so stuck sockets still bound the queue. */
 export function createIncusTransport(endpoint: () => IncusEndpoint) {
   // Keep the bounded burst pool across 30-second audits; active requests still
   // retain their independent inactivity/absolute deadlines below.
@@ -22,16 +26,26 @@ export function createIncusTransport(endpoint: () => IncusEndpoint) {
     pending++;
     return new Promise<T>((resolve, reject) => {
       let settled = false;
+      let released = false;
+      let requestOpen = false;
       let activeRequest: import('node:http').ClientRequest | undefined;
       let deadline: ReturnType<typeof setTimeout> | undefined;
       let connectionDeadline: ReturnType<typeof setTimeout> | undefined;
+      const release = () => {
+        if (settled && !requestOpen && !released) { released = true; pending--; }
+      };
       const finish = (error?: Error, value?: T) => {
         if (settled) return;
         settled = true;
-        pending--;
         if (deadline) clearTimeout(deadline);
         if (connectionDeadline) clearTimeout(connectionDeadline);
+        release();
         if (error) reject(error); else resolve(value as T);
+      };
+      // Settle first (the request's own error, whenever it comes, is then ignored), then end the request.
+      const abandon = (message: string) => {
+        finish(new Error(`Socket error: ${message}`));
+        activeRequest?.destroy(new Error(message));
       };
       const receive = (response: import('node:http').IncomingMessage) => {
         const chunks: Buffer[] = [];
@@ -54,6 +68,8 @@ export function createIncusTransport(endpoint: () => IncusEndpoint) {
             ? httpsRequest({ ...common, host: ep.host, port: ep.port, cert: ep.cert, key: ep.key, rejectUnauthorized: false, agent: httpsAgent }, response => { responseStarted = true; receive(response); })
             : httpRequest({ ...common, socketPath: ep.socketPath, agent: httpAgent }, response => { responseStarted = true; receive(response); });
           activeRequest = req;
+          requestOpen = true;
+          req.once('close', () => { if (activeRequest === req) { requestOpen = false; release(); } });
           req.on('error', (error: NodeJS.ErrnoException) => {
             if (!settled && !retried && !responseStarted && method === 'GET'
               && body === undefined && req.reusedSocket && error.code === 'ECONNRESET') {
@@ -68,7 +84,7 @@ export function createIncusTransport(endpoint: () => IncusEndpoint) {
           req.setTimeout(options?.timeout ?? 30_000, () => req.destroy(new Error('Socket timeout')));
           // Bound waiting for a pooled connection without turning an inactivity
           // timeout into a new absolute limit on long, actively streaming reads.
-          connectionDeadline = setTimeout(() => req.destroy(new Error('Socket connection timeout')), options?.timeout ?? 30_000);
+          connectionDeadline = setTimeout(() => abandon('Socket connection timeout'), options?.timeout ?? 30_000);
           req.once('socket', socket => {
             const connected = () => { if (connectionDeadline) clearTimeout(connectionDeadline); };
             if (!socket.connecting) connected();
@@ -78,7 +94,7 @@ export function createIncusTransport(endpoint: () => IncusEndpoint) {
         } catch (error) { finish(error instanceof Error ? error : new Error('Incus request failed')); }
       };
       if (options?.deadlineMs !== undefined) {
-        deadline = setTimeout(() => activeRequest?.destroy(new Error('Socket absolute timeout')), options.deadlineMs);
+        deadline = setTimeout(() => abandon('Socket absolute timeout'), options.deadlineMs);
       }
       attempt(false);
     });

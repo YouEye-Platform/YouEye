@@ -49,5 +49,5 @@ for (const failure of ['apply', 'before-commit', 'lost-response', 'start'] as co
 }
 test('incomplete rollback is reported explicitly rather than claimed as success', async () => {
   const f = fixture('restore');
-  await assert.rejects(changePointerIdentity(change, f.operations), /recovery is incomplete/);
+  await assert.rejects(changePointerIdentity(change, f.operations), /could not be put back yet/);
 });

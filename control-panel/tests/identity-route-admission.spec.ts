@@ -38,6 +38,8 @@ function fixture() {
     '@/lib/market/update-admission': { ...admission, AppLifecycleBusyError },
     '@/lib/incus/app-network-ipam': { AppNetworkLockBusyError: class extends Error {} },
     '@/lib/identity/unavailable': { identityUnavailableResponse: () => null },
+    // Nothing in the app queue holds the lane here.
+    '@/lib/market/app-queue': { laneHolderText: () => null },
   });
   const route = load('src/app/api/identity/route/route.ts', {
     'next/server': next,

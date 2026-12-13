@@ -88,6 +88,9 @@ func runStorageCare(ctx context.Context, w io.Writer, now, asJSON bool, deps dis
 	}
 	if !now {
 		if asJSON {
+			if deps.reserve != nil {
+				plan.Reserve = deps.reserve(ctx)
+			}
 			return writeIndentedJSON(w, plan)
 		}
 		printDiskCarePlan(w, plan)

@@ -8,6 +8,7 @@ import type { AppStatusInfo, MarketApp } from '@/lib/market/types';
 import { trendFact } from '@/lib/market/home-order';
 import { pluralNumber } from '@/lib/market/popularity-view';
 import { installBlockedLabel } from '@/components/market/update-blocked';
+import { useAppJob, useCancelAppJob, useWaitingText } from '@/components/market/app-queue-status';
 import { DEFAULT_TILE, MarketIcon, MarketPicture, SourceTag, appHref } from '@/components/market/market-parts';
 
 type Tile = { bg: string; fg: string };
@@ -26,7 +27,46 @@ export function getHref(app: Pick<MarketApp, 'id' | 'sourceId'>): string {
 export function AppAction({ app, status }: { app: MarketApp; status?: AppStatusInfo }) {
   const translateInterface = useInterfaceTranslations('interface');
   const market = useInterfaceTranslations('marketStore');
+  const queueText = useInterfaceTranslations('appQueue');
+  const waitingText = useWaitingText();
+  const cancel = useCancelAppJob();
+  const [cancelling, setCancelling] = useState(false);
+  // A Cancel that did not go ("It has already started…"), for the job it was pressed for.
+  const [cancelProblem, setCancelProblem] = useState<{ jobId: string; text: string } | null>(null);
+  const job = useAppJob(app.id);
+  const problem = job && cancelProblem?.jobId === job.id ? cancelProblem.text : null;
+  const problemLine = problem ? <span className="market-action-problem" role="status">{problem}</span> : null;
   const installed = (status?.status ?? 'not-installed') !== 'not-installed';
+  // Its install or update waits its turn: say so (the place in full for a pointer and a screen reader), with Cancel.
+  if (job?.state === 'waiting') {
+    const place = waitingText(job);
+    return (
+      <span className="market-action-queued">
+        <span className="market-action-queued-row">
+          <span className="market-action-state" title={place}>{queueText('waiting')}<span className="sr-only">: {place}</span></span>
+          {job.cancellable && (
+            <button type="button" className="market-action" disabled={cancelling}
+              aria-label={queueText(job.kind === 'update' ? 'cancelUpdate' : job.kind === 'bundle' ? 'cancelBundle' : 'cancelInstall', { app: job.name })}
+              onClick={async () => {
+                setCancelling(true);
+                setCancelProblem(null);
+                const text = await cancel(job);
+                setCancelling(false);
+                if (text) setCancelProblem({ jobId: job.id, text });
+              }}>
+              {cancelling ? queueText('cancelling') : queueText('cancel')}
+            </button>
+          )}
+        </span>
+        {problemLine}
+      </span>
+    );
+  }
+  if (job?.state === 'running') {
+    const percent = job.progress?.progress;
+    const running = <span className="market-action-state">{queueText(job.kind === 'update' ? 'runningShortUpdate' : 'runningShortInstall')}{percent !== undefined ? ` ${Math.round(percent)}%` : ''}</span>;
+    return problemLine ? <span className="market-action-queued">{running}{problemLine}</span> : running;
+  }
   if (installed) {
     if (status?.url && status.status !== 'installing') {
       return (

@@ -1,7 +1,8 @@
 /**
  * When the box first saw an app's update (`installed-apps.json` candidateSeen*): the update check records the version
  * on offer with its market state's `sequence`, keeps them while the same version stays on offer, sets them again for
- * a newer one and clears them when nothing is offered. An update is due a day after its market state.
+ * a newer one and clears them when nothing is offered. Nothing here holds an update back: it is due the first night
+ * it is on offer (app-auto-update-job.spec.ts).
  */
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -14,7 +15,6 @@ import * as seen from '../src/lib/market/auto-update/seen';
 import { load, root, withMarketState } from './fixtures/market-world';
 
 const nodeRequire = createRequire(import.meta.url);
-const DAY = 24 * 60 * 60;
 
 test('first sight, a later refresh, a newer version and an app the market dropped', withMarketState(async (directory) => {
   const previous = process.env.YOUEYE_INSTALLED_APPS_PATH;
@@ -66,7 +66,7 @@ test('first sight, a later refresh, a newer version and an app the market droppe
     market.version = '2.1.0';
     await apps.checkForUpdates();
     assert.equal(read().candidateSeenVersion, '2.1.0');
-    assert.equal(read().candidateSeenSequence, 1_790_003_600, 'a newer version starts its own day');
+    assert.equal(read().candidateSeenSequence, 1_790_003_600, 'a newer version is recorded as first seen in its own market state');
 
     market.listed = false;
     await apps.checkForUpdates();
@@ -86,17 +86,6 @@ test('first sight, a later refresh, a newer version and an app the market droppe
     else process.env.YOUEYE_INSTALLED_APPS_PATH = previous;
   }
 }));
-
-test('due a day after the market state; never for another version or without a record', () => {
-  const at = new Date('2026-12-03T03:00:00Z');
-  const sequence = Math.floor(at.getTime() / 1000) - DAY;
-  const record = { candidateSeenVersion: '2.0.0', candidateSeenSequence: sequence, candidateSeenAt: at.toISOString() };
-  assert.equal(seen.isUpdateDue(record, '2.0.0', at), true, 'exactly a day');
-  assert.equal(seen.isUpdateDue(record, '2.0.0', new Date(at.getTime() - 1000)), false, 'a second short');
-  assert.equal(seen.isUpdateDue(record, '2.1.0', at), false, 'another version waits for its own day');
-  assert.equal(seen.isUpdateDue({}, '2.0.0', at), false, 'nothing recorded (a box that just took this release)');
-  assert.equal(seen.isUpdateDue(record, null, at), false);
-});
 
 test('an app added by URL has no market state: the check\'s own time counts', () => {
   const now = new Date('2026-12-03T10:00:00Z');

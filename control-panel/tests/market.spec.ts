@@ -73,7 +73,7 @@ test('Sources toggles persist to the real source API (no fake control)', () => {
 test('App detail is a store page: header with the one action, facts, screenshots, About', () => {
   const d = read('src/app/market/[appId]/page.tsx');
   assert.match(d, /<MarketIcon app=\{app\} size=\{88\} tile=\{categories\.tile\(app\.category\)\} \/>/);
-  assert.match(d, /const action = thisInstall \? null : isInstalled \?/);
+  assert.match(d, /const action = thisInstall \|\| otherInstall \? null : isInstalled \?/);
   assert.match(d, /className="market-facts/);
   assert.match(d, /market\("facts\.signIn"\)/);
   assert.match(d, /market\("facts\.access"\)/);

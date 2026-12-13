@@ -77,6 +77,9 @@ export interface SystemUpdateOptions {
   confirmMaintenanceWindow?: boolean;
   confirmContainerName?: string;
   dryRun?: boolean;
+  /** false: throw SystemContainerBusyError instead of waiting while a backup, a restore or another update holds the
+   * container (the night's update, which asks again on its next tick, after its window and backup checks). */
+  waitForContainer?: boolean;
 }
 
 export interface SystemUpdateResult {
@@ -87,6 +90,9 @@ export interface SystemUpdateResult {
   message: string;
   plan: SystemUpdatePlan;
   error?: string;
+  /** A failed update had stopped the container (it changed something): `rolledBack` says whether it runs its previous image again. */
+  changed?: boolean;
+  rolledBack?: boolean;
 }
 
 type EventCallback = (event: {
@@ -420,7 +426,7 @@ export function updateSystemContainer(
   // A dry run only plans: it changes nothing, so it neither waits for nor blocks a move.
   if (options.dryRun) return update();
   const containerName = SYSTEM_IMAGES[options.systemId]?.containerName ?? String(options.systemId);
-  return withSystemContainerLock(containerName, update);
+  return withSystemContainerLock(containerName, update, { wait: options.waitForContainer !== false });
 }
 
 async function updateSystemContainerHoldingImages(
@@ -577,10 +583,12 @@ async function updateSystemContainerHoldingImages(
     };
   } catch (error) {
     let message = error instanceof Error ? error.message : String(error);
+    let rolledBack = false;
     if (stopped && previous) {
       emit(onEvent, 0, totalSteps, 'running', `Rebuilding ${plan.containerName} on its previous image`, previous.reference);
       try {
         await rebuildBack(plan, previous, queryDatabaseCopied);
+        rolledBack = true;
         message += `. ${plan.containerName} was rebuilt on its previous image${plan.currentVersion ? ` (${plan.currentVersion})` : ''} `
           + 'and runs again.';
       } catch (backError) {
@@ -599,6 +607,8 @@ async function updateSystemContainerHoldingImages(
       message,
       plan,
       error: message,
+      changed: stopped,
+      rolledBack,
     };
   }
 }

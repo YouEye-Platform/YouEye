@@ -32,7 +32,8 @@ test('Caddy configured-domain helper preserves leased subdomain domains', () => 
 });
 
 test('catalog installs canonicalize browser-supplied domains server-side', () => {
-  const source = read('src/app/api/market/install/route.ts');
+  // The install route queues the install; install-jobs checks the request and canonicalizes the domain.
+  const source = read('src/lib/market/install-jobs.ts');
 
   assert.match(source, /import \{ settingsService \} from '@\/lib\/settings'/);
   assert.match(source, /async function canonicalPlatformDomain\(\)/);
@@ -46,8 +47,7 @@ test('catalog installs canonicalize browser-supplied domains server-side', () =>
 test('URL installs canonicalize browser-supplied domains server-side', () => {
   const source = read('src/app/api/market/install-url/route.ts');
 
-  assert.match(source, /import \{ settingsService \} from '@\/lib\/settings'/);
-  assert.match(source, /async function canonicalPlatformDomain\(\)/);
+  assert.match(source, /import \{ canonicalPlatformDomain,[^}]*\} from '@\/lib\/market\/install-jobs'/);
   assert.match(source, /domain = await canonicalPlatformDomain\(\)/);
   assert.match(source, /Ignoring client-supplied URL install domain/);
   assert.match(source, /Subdomain must be a single DNS label/);

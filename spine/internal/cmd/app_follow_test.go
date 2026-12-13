@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -454,3 +455,71 @@ func errText(err error) string {
 	}
 	return err.Error()
 }
+
+// An update's stream says each stage once with its percent, its place in the queue once, and the updater's own words
+// when they change; the provider's words never reach it (the Control Panel sends the stage's text in their place).
+func TestAppUpdatePrintsEachStageOnce(t *testing.T) {
+	frame := func(body string) string { return "event: update\ndata: " + body + "\n\n" }
+	stream := frame(`{"stage":"queued","message":"Waiting, after Wiki","position":1}`) +
+		frame(`{"stage":"queued","message":"Waiting, after Wiki","position":1}`) +
+		frame(`{"stage":"rebuilding","message":"Downloading the new version","progress":5,"updateStage":"download"}`) +
+		frame(`{"stage":"rebuilding","message":"Downloading the new version of immich... 10%","progress":10,"shown":true}`) +
+		frame(`{"stage":"rebuilding","message":"Downloading the new version of immich... 45%","progress":12,"shown":true}`) +
+		frame(`{"stage":"rebuilding","message":"Downloading the new version","progress":15,"updateStage":"download"}`)
+	for _, stage := range [][2]string{{"stopping", "Stopping the app"}, {"restore-point", "Making a restore point"},
+		{"new-image", "Putting the new version in place"}, {"starting", "Starting the app"},
+		{"health-check", "Checking that the app works"}, {"done", "Finishing"}} {
+		for i := 0; i < 3; i++ { // the provider's events in a stage come as the stage's text again
+			stream += frame(`{"stage":"rebuilding","message":"` + stage[1] + `","progress":` + map[string]string{
+				"stopping": "30", "restore-point": "40", "new-image": "60", "starting": "70", "health-check": "80", "done": "95"}[stage[0]] +
+				`,"updateStage":"` + stage[0] + `"}`)
+		}
+	}
+	stream += frame(`{"stage":"completed","message":"Update complete; the app's data was kept.","progress":100}`)
+	fake := &followFake{stream: stream, statuses: []interface{}{before}}
+	useFollowFake(t, fake)
+	var err error
+	printed := captureStdout(t, func() { err = runAppUpdate("immich", nil) })
+	if err != nil {
+		t.Fatalf("update failed: %v; printed %q", err, printed)
+	}
+	var lines []string
+	for _, line := range strings.Split(strings.TrimSpace(printed), "\n") {
+		lines = append(lines, strings.TrimSpace(stripANSI(line)))
+	}
+	want := []string{
+		"⏳ Waiting, after Wiki",
+		"⏳ Downloading the new version (5%)",
+		"⏳ Downloading the new version of immich... 10%",
+		"⏳ Stopping the app (30%)",
+		"⏳ Making a restore point (40%)",
+		"⏳ Putting the new version in place (60%)",
+		"⏳ Starting the app (70%)",
+		"⏳ Checking that the app works (80%)",
+		"⏳ Finishing (95%)",
+		"✓ Update complete; the app's data was kept.",
+	}
+	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("printed:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// A Control Panel without stages (an older one) still has its lines printed, each text once while it repeats.
+func TestAppUpdateWithoutStagesPrintsEachTextOnce(t *testing.T) {
+	frame := func(body string) string { return "event: update\ndata: " + body + "\n\n" }
+	stream := frame(`{"stage":"rebuilding","message":"Updating application...","progress":40}`) +
+		frame(`{"stage":"rebuilding","message":"Updating application...","progress":40}`) +
+		frame(`{"stage":"rebuilding","message":"Moving the database to PostgreSQL 18: saving the database...","progress":40}`) +
+		frame(`{"stage":"completed","message":"Update complete","progress":100}`)
+	fake := &followFake{stream: stream, statuses: []interface{}{before}}
+	useFollowFake(t, fake)
+	printed := stripANSI(captureStdout(t, func() { _ = runAppUpdate("immich", nil) }))
+	if strings.Count(printed, "Updating application...") != 1 || !strings.Contains(printed, "saving the database") ||
+		!strings.Contains(printed, "Update complete") {
+		t.Fatalf("printed %q", printed)
+	}
+}
+
+var ansiCodes = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+func stripANSI(text string) string { return ansiCodes.ReplaceAllString(text, "") }

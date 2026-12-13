@@ -11,12 +11,10 @@ async function getExistingUIJwtSecret(): Promise<string | undefined> {
   try {
     const { readFile } = await import('fs/promises');
     const content = await readFile('/var/lib/youeye/ui/.env', 'utf-8');
-    for (const line of content.split('\n')) {
-      const trimmed = line.trim();
-      if (trimmed.startsWith('JWT_SECRET=')) {
-        return trimmed.slice('JWT_SECRET='.length) || undefined;
-      }
-    }
+    // As Spine writes it (values in single quotes once Spine rewrote the file), or bare.
+    const { parseSavedEnv } = await import('@/lib/infrastructure/ui-configuration');
+    const secret = parseSavedEnv(content).find(([key]) => key === 'JWT_SECRET')?.[1];
+    if (secret !== undefined) return secret || undefined;
   } catch {
     // Missing UI env means this is a first-time configuration.
   }

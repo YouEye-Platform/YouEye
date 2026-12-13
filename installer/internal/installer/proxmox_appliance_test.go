@@ -587,6 +587,7 @@ func TestSensitiveProxmoxAnswerMediaIsProtectedAndRemoved(t *testing.T) {
 	runner := &recordingProxmoxRunner{outputs: map[string]string{
 		"pvesm path local:iso/answer.iso": destination,
 		"qm status 9002":                  "status: running",
+		"qm config 9002":                  "sata0: local:iso/answer.iso,media=cdrom\nide2: local:iso/youeye.iso,media=cdrom\nboot: order=ide2;scsi0\nscsi0: local-lvm:vm-9002-disk-1,size=64G",
 	}}
 	_, path, err := stageProxmoxSensitiveISO("local", source, "answer.iso", runner)
 	if err != nil {
@@ -599,7 +600,7 @@ func TestSensitiveProxmoxAnswerMediaIsProtectedAndRemoved(t *testing.T) {
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("sensitive staged mode=%#o, want 0600", info.Mode().Perm())
 	}
-	if err := cleanupProxmoxAnswerMedia(9002, path, true, runner); err != nil {
+	if err := cleanupProxmoxAnswerMedia(9002, "local:iso/answer.iso", path, true, runner); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {

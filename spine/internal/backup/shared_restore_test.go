@@ -53,6 +53,7 @@ storage)
 		echo shared > "$S/cfg-$6--user.youeye.kind"
 		echo media > "$S/cfg-$6--user.youeye.storage_group"
 		echo 00000000-0000-0000-0000-00000000000f > "$S/cfg-$6--user.youeye.share_id"
+		echo 1 > "$S/cfg-$6--user.youeye.household_access"
 		exit 0 ;;
 	"volume set") echo "${6#*=}" > "$S/cfg-$5--${6%%=*}"; exit 0 ;;
 	"volume unset") rm -f "$S/cfg-$5--$6"; exit 0 ;;
@@ -167,6 +168,28 @@ func TestRestoreSharedFolderSwapsTheCopyIn(t *testing.T) {
 	}
 	if deleted < 0 || deleted < indexOfLine(lines, "config device add app-qbittorrent downloads disk path=/data pool=default source=ye-shared-media") {
 		t.Fatalf("the live folder must be deleted last: %v", lines)
+	}
+}
+
+// The backup's household access marker never comes along (the copy may lack the access); access the owner took off
+// the live folder stays off.
+func TestRestoreSharedFolderHouseholdAccessMarker(t *testing.T) {
+	for _, live := range []string{"", "1", "removed"} {
+		state, request := sharedRestoreBox(t)
+		if live != "" {
+			writeTestFile(t, filepath.Join(state, "cfg-ye-shared-media--user.youeye.household_access"), live+"\n")
+		}
+		if _, err := RestoreSharedFolder(context.Background(), request); err != nil {
+			t.Fatal(err)
+		}
+		marker := filepath.Join(state, "cfg-ye-shared-media--user.youeye.household_access")
+		if live == "removed" {
+			if readState(t, state, "cfg-ye-shared-media--user.youeye.household_access") != "removed" {
+				t.Fatal("household access taken off came back with the restore")
+			}
+		} else if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("live %q: the restored folder keeps a household access marker", live)
+		}
 	}
 }
 

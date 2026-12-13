@@ -17,6 +17,7 @@ import * as popularityView from '../../src/lib/market/popularity-view';
 import * as publicAccess from '../../src/lib/market/public-access';
 import * as usbDevices from '../../src/lib/market/usb-devices';
 import * as gpu from '../../src/lib/market/gpu';
+import * as updateStages from '../../src/lib/market/update-stages';
 import * as sources from '../../src/lib/market/source';
 import * as routing from '../../src/lib/market/update-routing';
 import * as realVersion from '../../src/lib/version';
@@ -30,6 +31,7 @@ import * as candidateSeen from '../../src/lib/market/auto-update/seen';
 import * as imageStoreUse from '../../src/lib/incus/image-store-use';
 import * as appRoutes from '../../src/lib/market/app-routes';
 import * as signsOut from '../../src/lib/market/signs-out';
+import * as installConnectionPairs from '../../src/lib/market/install-connection-pairs';
 
 export const root = process.env.CONTROL_PANEL_ROOT || path.join(import.meta.dirname, '..', '..');
 const nodeRequire = createRequire(import.meta.url);
@@ -67,6 +69,8 @@ export function load(file: string, mocks: Record<string, unknown>): Record<strin
     // The rules for the values the owner types are pure; the store is read only for kept data (absent here).
     if (/(^|\/)app-format\/inputs$/.test(name)) return inputRules;
     if (/(^|\/)market\/app-inputs$/.test(name)) return appInputs;
+    // An app update's stages and their words: pure.
+    if (/(^|\/)market\/update-stages$/.test(name) || name === './update-stages') return updateStages;
     // When the box first saw an update is pure bookkeeping on the record.
     if (/(^|\/)auto-update\/seen$/.test(name)) return candidateSeen;
     // Who holds the image store is in-process bookkeeping (the image pruning reads it).
@@ -75,6 +79,8 @@ export function load(file: string, mocks: Record<string, unknown>): Record<strin
     if (name === '@/lib/market/app-ports') return portsOnAFreeBox;
     // The app's web addresses (its own and its other ones) are the real module's.
     if (/(^|\/)market\/app-routes$/.test(name) || name === './app-routes') return appRoutes;
+    // The install request's connections are checked by a pure reader.
+    if (/(^|\/)market\/install-connection-pairs$/.test(name)) return installConnectionPairs;
     // Whether signing out reaches the app is read from its manifest: pure.
     if (/(^|\/)market\/signs-out$/.test(name) || name === './signs-out') return signsOut;
     // YouEye ID's internal API: here each operation runs where it is called, as in YouEye ID.
@@ -85,6 +91,17 @@ export function load(file: string, mocks: Record<string, unknown>): Record<strin
     } });
   }, mod.exports, mod);
   return mod.exports;
+}
+
+/**
+ * `POST /api/suggestions` over `mocks`: its approval (lib/bridges/approve.ts, shared with the install's connections) is
+ * the real one, over the same mocked manager and suggestions.
+ */
+export function loadSuggestionsRoute(mocks: Record<string, unknown>): Record<string, any> {
+  const approve = load('src/lib/bridges/approve.ts', {
+    './manager': mocks['@/lib/bridges/manager'], './suggestions': mocks['@/lib/bridges/suggestions'],
+  });
+  return load('src/app/api/suggestions/route.ts', { ...mocks, '@/lib/bridges/approve': approve });
 }
 
 /** A temporary state directory (`YOUEYE_MARKET_STATE_DIR`) and a clean store memory for one test. */

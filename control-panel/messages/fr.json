@@ -961,9 +961,7 @@
     "m3a78695388b3": "Accueil",
     "m89dd748442c1": "Applications",
     "m788011833a5a": "Notifications",
-    "m9dcff98e275f": "Chronologie",
     "m74a883a037bc": "Paramètres",
-    "mefb52e7172b7": "Thème",
     "m48f0d3d397d4": "Déconnexion",
     "m7fb5995bca43": "Menu du compte",
     "m3313b27c5473": "Fermer le panneau du compte",
@@ -1050,7 +1048,6 @@
     "m025f3d105c5c": "Le domaine est requis",
     "mdbcd5e7bb7a0": "Clair",
     "m60acc53f13a5": "Sombre",
-    "m0286249762f7": "Automatique",
     "m23e39291d613": "Enregistrement…",
     "m45989de49fb7": "Détails",
     "mba4520ab4f25": "Sous-domaine",
@@ -2090,7 +2087,6 @@
     "mbd2ae1d640e9": "{provider} : {state} ; repli : {fallback}. La disponibilité ne garantit pas l’émission.",
     "m9f19f38a7e23": "Saisissez {container} pour continuer",
     "m9f896c35a09d": "Expression régulière",
-    "m48e1645a3bf4": "Bonjour, {name} !",
     "m2f673d027cb1": "Impossible de lancer la commande",
     "mf0f2383f8af8": "Échec de la vérification",
     "m5aa40c1a8a54": "Impossible de changer de source",
@@ -2100,7 +2096,6 @@
     "m1a8ce79186c6": "Impossible de retirer cette application de Market",
     "m802f2bef7c23": "Échec de l’enregistrement",
     "mfc992827aa0d": "Aucun flux de réponse",
-    "mfd8014e9ab02": "Connectez-vous en tant que propriétaire de l’appareil pour continuer.",
     "mb5ab949113b7": "Impossible de poursuivre vers le serveur.",
     "mf1e67275e7de": "Seul un administrateur actif peut gérer l’accès aux applications.",
     "m2c7d5f3825cc": "Impossible de charger les paramètres d’accès.",
@@ -2714,7 +2709,11 @@
     "m7ff20352913c": "YouEye ne peut pas savoir qui a créé un fichier. N’installez que des fichiers reçus de quelqu’un de confiance.",
     "mda76c0fdb425": "YouEye a vérifié que le fichier est une app valide et que son image est celle que nomme son manifeste. Il ne peut pas savoir qui l’a créé.",
     "m128b8de2b71a": "Installer des apps depuis un fichier",
-    "mb9908f01f91e": "Vous avez une app sous forme de fichier .youeye-app ? Installez-la ici. Uniquement pour des fichiers de quelqu’un de confiance."
+    "mb9908f01f91e": "Vous avez une app sous forme de fichier .youeye-app ? Installez-la ici. Uniquement pour des fichiers de quelqu’un de confiance.",
+    "m94ef44dffb13": "Vous n’avez pas accès à cette application",
+    "m654d7d9ab20c": "Cette application n’est pas partagée avec vous, ou votre accès a été retiré. Demandez l’accès à la personne qui gère cet appareil, puis réessayez.",
+    "connectionFailedAtInstallBusy": "Non connectée lors de l’installation de l’app : une autre opération était en cours sur l’une des apps. Approuvez-la pour réessayer.",
+    "connectionFailedAtInstallError": "Non connectée lors de l’installation de l’app : la connexion n’a pas pu être configurée. Approuvez-la pour réessayer."
   },
   "settingsNavigation": {
     "profile": "Profil",
@@ -2864,6 +2863,12 @@
       "adds": "Ajoute {apps}",
       "install": "Ajouter {count, plural, one {# app} other {# apps}}"
     },
+    "pin": {
+      "app": "Épingler à la liste des applications",
+      "folder": "Épingler le dossier à la liste des applications",
+      "pinned": "Épinglé à votre liste des applications",
+      "failed": "Impossible de l’épingler. Réessayez."
+    },
     "links": {
       "title": "Liens",
       "website": "Site web",
@@ -2887,12 +2892,21 @@
       "onlyUsersOffSignIn": "Les comptes {site} se connectent toujours avec {site} ID.",
       "onlyUsersLockedNoSignIn": "{app} n’a pas de connexion propre ; elle reste donc réservée aux utilisateurs de {site}.",
       "onlyUsersLockedHeader": "{app} reprend la connexion de {site} ID ; elle reste donc réservée aux utilisateurs de {site}.",
+      "onlyUsersLockedYouEye": "{app} se connecte uniquement avec {site} (sa propre connexion est désactivée), donc l’app reste réservée aux utilisateurs de {site}.",
+      "youeyeSignIn": "Se connecter avec {site} (connexion propre de l’app désactivée)",
+      "youeyeSignInOn": "Seule la connexion {site} ouvre {app} ; sa propre connexion est désactivée. Les apps mobiles et les autres serveurs atteignent toujours son API avec la clé propre de l’app.",
+      "youeyeSignInOff": "{app} utilise sa propre connexion, comme d’habitude.",
+      "youeyeSignInAdmins": "Toutes les personnes que vous laissez entrer sont administratrices de {app} : elle n’a qu’un compte, avec tous les droits.",
       "nativeTitle": "Une app native rejoint votre tableau de bord",
       "nativeIntro": "{name} vient de {market}, pas du Market de YouEye. En plus de ce que reçoit une app conteneur, elle reçoit :",
       "nativeGateway": "Une clé pour l’API des apps de YouEye, pour afficher et lire des choses pour les personnes qui l’utilisent",
       "nativeSurfaces": "Des emplacements sur le tableau de bord : {surfaces}",
       "nativeNotifications": "Des notifications aux personnes qui l’utilisent",
-      "nativeProxy": "Des appels à ces sites via YouEye, une fois que chaque personne les autorise : {hosts}"
+      "nativeProxy": "Des appels à ces sites via YouEye, une fois que chaque personne les autorise : {hosts}",
+      "connectTitle": "Connecter à",
+      "connectHint": "{app} est connectée à ces apps pendant l’installation. Celles que vous désactivez vous attendent dans Réglages → Apps → Connexions.",
+      "connectNoDescription": "{from} est configurée pour fonctionner avec {to}.",
+      "connectDismissed": "Vous l’aviez refusée auparavant."
     },
     "trending": "Tendances",
     "trendingHint": "Les apps populaires et celles qui gagnent le plus vite des étoiles, d’après leurs chiffres publics.",
@@ -3169,6 +3183,7 @@
     "open": "Ouvrir",
     "turnOff": "Éteindre",
     "version": "Version {version}",
+    "usesSharedFolders": "{count, plural, one {Utilise le dossier partagé {folders}} other {Utilise les dossiers partagés {folders}}}",
     "appSettings": "Réglages de l’app",
     "notFound": "Cette app n’est pas installée sur ce serveur.",
     "backToApps": "Retour aux apps",
@@ -3215,10 +3230,16 @@
       "opening": "Ouverture à tout le monde…",
       "notOpen": "{app} n’est pas encore ouverte à tout le monde : {error}",
       "stillPending": "la modification est enregistrée mais pas encore appliquée",
-      "retry": "Réessayer"
+      "retry": "Réessayer",
+      "bypassTitle": "Accès avec la clé propre de l’app",
+      "bypassHint": "Les apps mobiles, les extensions de navigateur et les autres serveurs atteignent ces chemins de {app} sans connexion à {site}. {app} leur demande sa propre clé d’API.",
+      "bypassAllMethods": "toutes les méthodes",
+      "youeyeSignInSwitching": "Redémarrage de {app}…",
+      "youeyeSignInFailed": "Impossible de changer {app} : {error}"
     },
     "defaultSignIn": {
-      "title": "Identifiants créés à l’installation"
+      "title": "Identifiants créés à l’installation",
+      "notSetUp": "Non créé sur cet appareil : seule une nouvelle installation de l’application crée ce compte, et cette application a reçu cette version par une mise à jour."
     },
     "diagnostics": {
       "title": "Diagnostic",
@@ -3254,12 +3275,21 @@
       "confirmTitle": "Supprimer le dossier partagé {name} ?",
       "confirmDescription": "{name} ({size}) et tous ses fichiers sont supprimés. Impossible d'annuler.",
       "deleted": "Le dossier partagé {name} a été supprimé.",
-      "deleteFailed": "Le dossier partagé n'a pas pu être supprimé."
+      "deleteFailed": "Le dossier partagé n'a pas pu être supprimé.",
+      "householdReady": "Accès du foyer : prêt, chaque app peut modifier ses fichiers",
+      "householdRunning": "Accès du foyer : en cours de mise en place ({files, plural, one {# fichier} other {# fichiers}} jusqu'ici)",
+      "householdPending": "Accès du foyer : mis en place dans l'heure",
+      "householdRemovePending": "Accès du foyer : retiré dans l'heure",
+      "householdWaiting": "Accès du foyer : en attente qu'une app qui l'utilise démarre",
+      "householdFailed": "L'accès du foyer a échoué : {error}",
+      "householdRemoving": "Accès du foyer : en cours de retrait ({files, plural, one {# fichier} other {# fichiers}} jusqu'ici)",
+      "householdOff": "Accès du foyer : désactivé",
+      "householdUnavailable": "Accès du foyer : disponible après la prochaine mise à jour de YouEye"
     }
   },
   "appAutoUpdates": {
     "switchLabel": "Mettre à jour automatiquement",
-    "switchHint": "Les nouvelles versions s'installent la nuit, un jour après leur sortie, après la création d'un point de restauration.",
+    "switchHint": "Les nouvelles versions s'installent la nuit, la première nuit après leur sortie, après la création d'un point de restauration.",
     "boxOff": "Les mises à jour automatiques des apps sont désactivées sur ce serveur.",
     "openUpdates": "Réglages des mises à jour",
     "turnedOn": "Cette app se met maintenant à jour toute seule la nuit.",
@@ -3268,7 +3298,6 @@
     "loadFailed": "Le réglage des mises à jour automatiques n'a pas pu être lu.",
     "retry": "Réessayer",
     "tonight": "{version} s'installe toute seule cette nuit.",
-    "later": "{version} s'installe toute seule une nuit, une fois âgée d'un jour.",
     "skipped": "La mise à jour vers {version} n'a pas pu démarrer : pas assez d'espace libre pour son téléchargement et son point de restauration. Elle est réessayée la nuit suivante.",
     "pending": "Une mise à jour de cette app est encore en train de se terminer.",
     "heldManual": "{version} a besoin de vous : {reason}",
@@ -3283,7 +3312,7 @@
     "failedRecovery": "La mise à jour vers {version} a échoué et l'app attend une récupération.",
     "failedOther": "La mise à jour vers {version} ne s'est pas terminée. Elle n'est pas réessayée automatiquement.",
     "boxSwitchLabel": "Installer automatiquement les mises à jour des apps",
-    "boxSwitchHint": "Les apps reçoivent les nouvelles versions la nuit, dans la fenêtre de mise à jour, une fois qu'une version a un jour : une app à la fois, chacune avec un point de restauration avant. Une mise à jour qui a besoin de vous vous attend, avec une notification.",
+    "boxSwitchHint": "Les apps reçoivent les nouvelles versions la nuit, dans la fenêtre de mise à jour, la première nuit après la sortie d'une version : une app à la fois, chacune avec un point de restauration avant. Une mise à jour qui a besoin de vous vous attend, avec une notification.",
     "boxTurnedOn": "Les apps se mettent maintenant à jour toutes seules la nuit.",
     "boxTurnedOff": "Les apps ne sont maintenant mises à jour que lorsque vous les mettez à jour.",
     "tonightCount": "{count, plural, one {# app se met à jour cette nuit.} other {# apps se mettent à jour cette nuit.}}",
@@ -3296,7 +3325,12 @@
     "skippedDownload": "La mise à jour vers {version} n'a pas pu être téléchargée ; l'application a continué de fonctionner. Elle est réessayée la nuit suivante.",
     "heldSkippedNightsOther": "{version} n'a pas pu démarrer trois nuits de suite. Mettez l'app à jour vous-même pour en voir la raison.",
     "heldWebPage": "{version} change la façon d'accéder à l'app et a besoin de vous. Mettez l'app à jour vous-même.",
-    "whatsNew": "Nouveautés"
+    "whatsNew": "Nouveautés",
+    "partManual": "{version} ne s'installe que si vous le mettez à jour vous-même : les mises à jour automatiques de YouEye sont désactivées.",
+    "partFailed": "La mise à jour vers {version} a échoué et tout a été remis comme avant. Elle est réessayée la nuit suivante.",
+    "partRecovery": "La mise à jour vers {version} a échoué et n'a pas pu être annulée. Mettez-le à jour vous-même.",
+    "partHeld": "{version} n'a pas pu s'installer trois nuits de suite. Mettez-le à jour vous-même pour voir pourquoi.",
+    "partSkipped": "La mise à jour vers {version} n'a pas pu démarrer. Elle est réessayée la nuit suivante."
   },
   "settingsSystem": {
     "update": {
@@ -3448,6 +3482,35 @@
         "title": "Adresse du serveur",
         "change": "Modifier…",
         "import": "Importer un nom enregistré…"
+      },
+      "rename": {
+        "stepReady": "Serveur prêt",
+        "stepRestore": "Nom précédent",
+        "boxStarting": "Le serveur démarre encore. Réessayez dans une minute.",
+        "namesUnreachable": "Le service YouEye Names ne répond pas au serveur. Vérifiez la connexion Internet du serveur ou réessayez plus tard.",
+        "boxStartingParts": "Le serveur démarre encore ; pas encore prêt : {parts}. Réessayez dans une minute.",
+        "partStopped": "Cette modification a besoin d’un élément arrêté : {parts}. Le serveur le redémarre tout seul d’ici quelques minutes, ou vous pouvez le redémarrer maintenant depuis Santé ; puis réessayez.",
+        "bannerPartStopped": "Le serveur ne peut pas continuer tant que cet élément est arrêté : {parts}. Il le redémarre tout seul d’ici quelques minutes (ou redémarrez-le maintenant depuis Santé), puis reprend.",
+        "parts": {
+          "pointer": "YouEye AI",
+          "identity": "YouEye ID",
+          "caddy": "la passerelle web",
+          "pihole": "la protection réseau",
+          "control": "les vérifications de démarrage du panneau de contrôle",
+          "names": "le service YouEye Names"
+        },
+        "restorePending": "Le nouveau nom n'a pas été appliqué et l'ancien n'a pas encore pu être entièrement rétabli. Le serveur continue d'essayer de lui-même ; cette page indique quand c'est terminé.",
+        "earlierUnfinished": "Un changement de nom précédent ne s'est pas terminé. Terminez-le d'abord (cette page indique comment), puis faites ce changement.",
+        "bannerTitle": "Le dernier changement de nom ne s'est pas terminé",
+        "bannerRestoring": "Le changement vers {newDomain} s'est arrêté à mi-chemin. Le serveur rétablit {oldDomain} de lui-même ; vous pouvez réessayer maintenant.",
+        "bannerFinishing": "Le changement vers {newDomain} s'est arrêté à mi-chemin. Le serveur le termine de lui-même et le Panneau de contrôle redémarre ensuite ; vous pouvez réessayer maintenant.",
+        "bannerRunAgain": "Le changement vers {newDomain} s'est arrêté à mi-chemin. Appliquez à nouveau le même nom ou la même adresse pour le terminer.",
+        "retry": "Réessayer maintenant",
+        "retrying": "Essai en cours…",
+        "nextTry": "Prochain essai automatique à {time}",
+        "running": "Un changement de nom est déjà en cours. Réessayez une fois qu'il est terminé.",
+        "bannerExhausted": "Le changement vers {newDomain} s'est arrêté à mi-chemin, et le serveur a cessé d'essayer de lui-même après plusieurs essais. Réessayer le relance.",
+        "tries": "Essais infructueux jusqu'ici : {attempts}. Le journal du Panneau de contrôle indique pourquoi."
       }
     },
     "backups": {
@@ -3538,19 +3601,14 @@
   "shell": {
     "navLabel": "Principale",
     "home": "Accueil",
+    "search": "Rechercher",
+    "allApps": "Toutes les apps",
     "apps": "Apps",
     "timeline": "Chronologie",
     "you": "Vous",
     "youWithUnread": "Vous, {count, plural, one {# notification non lue} other {# notifications non lues}}",
     "close": "Fermer",
-    "admin": "Administrateur",
     "notifications": "Notifications",
-    "settings": "Réglages",
-    "theme": "Thème",
-    "themeLight": "Clair",
-    "themeDark": "Sombre",
-    "themeSystem": "Système",
-    "signOut": "Déconnexion",
     "appList": "Liste des apps",
     "appListUnavailable": "La liste des apps est indisponible pour le moment."
   },
@@ -3574,8 +3632,8 @@
   "autoUpdates": {
     "noticeTitle": "Les mises à jour automatiques sont activées",
     "noticeSystem": "Ce serveur installe désormais lui-même les mises à jour de YouEye chaque nuit entre {start} et {end} (heure de {zone}). Vous pouvez changer l'horaire ou désactiver cela dans Paramètres → Mises à jour.",
-    "noticeApps": "Ce serveur installe désormais lui-même les mises à jour des apps un jour après leur sortie, la nuit entre {start} et {end} (heure de {zone}). Vous pouvez changer l'horaire ou désactiver cela dans Paramètres → Mises à jour.",
-    "noticeBoth": "Ce serveur installe désormais lui-même les mises à jour de YouEye chaque nuit entre {start} et {end} (heure de {zone}), et celles des apps un jour après leur sortie. Vous pouvez changer l'horaire ou désactiver cela dans Paramètres → Mises à jour.",
+    "noticeApps": "Ce serveur installe désormais lui-même les mises à jour des apps la nuit entre {start} et {end} (heure de {zone}), la première nuit après leur sortie. Vous pouvez changer l'horaire ou désactiver cela dans Paramètres → Mises à jour.",
+    "noticeBoth": "Ce serveur installe désormais lui-même les mises à jour de YouEye chaque nuit entre {start} et {end} (heure de {zone}), et celles des apps la première nuit après leur sortie. Vous pouvez changer l'horaire ou désactiver cela dans Paramètres → Mises à jour.",
     "failedTitle": "Une mise à jour de nuit ne s'est pas installée",
     "rolledBackBody": "YouEye {version} a été installé cette nuit mais n'a pas démarré correctement, le serveur est donc revenu à {from}. Il ne réessaiera pas {version} ; la prochaine version plus récente s'installera comme d'habitude. Raison : {reason}",
     "failedBody": "YouEye {version} n'a pas pu être installé cette nuit ; le serveur fonctionne toujours avec {from}. Il ne réessaiera pas {version} ; la prochaine version plus récente s'installera comme d'habitude. Raison : {reason}",
@@ -3598,7 +3656,7 @@
     "automatic": {
       "title": "Mises à jour automatiques",
       "system": "Installer automatiquement les mises à jour de YouEye",
-      "systemHint": "Les nouvelles versions de YouEye s'installent la nuit, dans la plage ci-dessous. Si l'une d'elles demande un redémarrage, le serveur ne redémarre que s'il reste au moins 30 minutes dans la plage.",
+      "systemHint": "Les nouvelles versions de YouEye s'installent la nuit, dans la plage ci-dessous. Si l'une d'elles demande un redémarrage, le serveur ne redémarre que s'il reste au moins 30 minutes dans la plage. Caddy, Pi-hole, la base de données et YouEye AI suivent dans la même plage, un à la fois, et chacun est remis comme avant si sa mise à jour échoue. Si l'un d'eux ne peut pas être remis comme avant, il vous attend.",
       "systemOn": "Les mises à jour de YouEye s'installent maintenant automatiquement.",
       "systemOff": "Les mises à jour de YouEye ne s'installent plus d'elles-mêmes. Installez-les dans Paramètres → Système."
     },
@@ -3655,7 +3713,8 @@
       "rolledBack": "Annulée",
       "failed": "Échec",
       "notYet": "Pas encore installée",
-      "retryHint": "Rien n'a changé ; nouvel essai la nuit prochaine."
+      "retryHint": "Rien n'a changé ; nouvel essai la nuit prochaine.",
+      "sharedFolders": "{count, plural, one {{name} utilise désormais le dossier partagé {folders}.} other {{name} utilise désormais les dossiers partagés {folders}.}}"
     },
     "summary": {
       "on": "Les mises à jour s'installent automatiquement chaque nuit, {start}–{end} ({zone}).",
@@ -3750,5 +3809,46 @@
       "reallocated_sectors": "Le disque a remplacé {value, plural, one {# bloc usé} other {# blocs usés}} par des blocs de réserve.",
       "reported_uncorrectable": "Le disque signale {value, plural, one {# erreur} other {# erreurs}} qu'il n'a pas pu corriger."
     }
+  },
+  "appQueue": {
+    "waiting": "En attente",
+    "waitingAfter": "En attente, après {app}",
+    "waitingNext": "Va bientôt commencer",
+    "waitingBackup": "En attente de la fin d’une sauvegarde ou d’une restauration",
+    "waitingSystem": "En attente de la fin de la mise à jour du système",
+    "automatic": "(mise à jour automatique)",
+    "cancel": "Annuler",
+    "cancelling": "Annulation…",
+    "cancelInstall": "Annuler l’installation de {app}",
+    "cancelUpdate": "Annuler la mise à jour de {app}",
+    "cancelBundle": "Annuler l’installation de {app}",
+    "cancelTooLate": "C’est déjà commencé, l’annulation n’est plus possible.",
+    "cancelFailed": "L’annulation a échoué. Réessayez.",
+    "cancelled": "Annulé. Rien n’a changé.",
+    "runningInstall": "Installation de {app}…",
+    "runningUpdate": "Mise à jour de {app}…",
+    "runningUpdateStage": "Mise à jour de {app} : {stage}",
+    "runningShortInstall": "Installation",
+    "runningShortUpdate": "Mise à jour",
+    "stageDownload": "Téléchargement de la nouvelle version",
+    "stageStopping": "Arrêt de l’application",
+    "stageRestorePoint": "Création d’un point de restauration",
+    "stageNewImage": "Mise en place de la nouvelle version",
+    "stageStarting": "Démarrage de l’application",
+    "stageHealthCheck": "Vérification du fonctionnement de l’application",
+    "stageDone": "Finalisation"
+  },
+  "hostSpace": {
+    "stateWarningTitle": "Le stockage propre de YouEye se remplit",
+    "stateCriticalTitle": "Le stockage propre de YouEye est presque plein : les mises à jour peuvent échouer",
+    "stateBody": "{free} libres sur {total} ({percent} %) sur State, la partie du disque où YouEye garde ses journaux, ses versions précédentes et les fichiers des mises à jour du système.",
+    "stateAdvice": "Une fois par jour, YouEye supprime les anciennes versions et les fichiers de mise à jour dont il n'a plus besoin. Si l'avertissement reste, lancez youeye update core prune sur la console du serveur, ou préparez un rapport de diagnostic dans Paramètres → Général et envoyez-le au support YouEye.",
+    "dataWarningTitle": "L'espace disque commence à manquer",
+    "dataErrorTitle": "L'espace disque est faible",
+    "dataCriticalTitle": "Le disque est presque plein",
+    "dataBody": "{percent} % de l'espace pour les apps et leurs données est utilisé : {free} libres sur {total}.",
+    "dataBodyPercent": "{percent} % de l'espace pour les apps et leurs données est utilisé.",
+    "dataAdvice": "Supprimez les apps ou les fichiers dont vous n'avez plus besoin, ou prévoyez un disque plus grand.",
+    "dataAdviceCritical": "Les installations et restaurations d'apps, et les mises à jour des services propres à YouEye (la base de données, le serveur web, Pi-hole), attendent qu'il y ait de nouveau de la place. Supprimez les apps ou les fichiers dont vous n'avez plus besoin, ou passez à un disque plus grand."
   }
 }

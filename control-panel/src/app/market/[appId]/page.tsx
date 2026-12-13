@@ -36,8 +36,10 @@ import { InstallDialog } from '@/components/market/install-dialog';
 import { InstallBlockedNotice } from '@/components/market/update-blocked';
 import { useHomeNetworkError } from '@/components/market/app-devices';
 import { AppTile, MarketIcon, MarketPicture, categoryLookup } from '@/components/market/market-parts';
-import { BundleAdoption, BundleProblems, useBundleInstall } from '@/components/market/bundle-install';
+import { BundleAdoption, BundlePinToDrawer, BundleProblems, useBundleInstall } from '@/components/market/bundle-install';
+import { PinToDrawer } from '@/components/market/pin-to-drawer';
 import { authenticatedFetch } from '@/lib/api-client';
+import { QueuedNote, RunningJobNote, refreshAppQueue, useAppJob, type AppJobView } from '@/components/market/app-queue-status';
 import { byPopularity, popularityLine } from '@/lib/market/popularity-view';
 import type {
   MarketApp, AppStatusInfo, MarketBundle, InstallConfig, InstallEvent, MarketAppPack, MarketAppPeer, MarketAppVariant, MarketCategory,
@@ -56,6 +58,17 @@ import { displayAppVersion } from '@/lib/version';
  * approval Settings → Apps → Connections makes (`POST /api/suggestions`, the pair named by its apps); a bundle
  * installs as on the Market's home (components/market/bundle-install.tsx), adding only the members not installed.
  */
+/** The place install-status gives an install that waits its turn, as the queue shows a job; null when it does not wait. */
+function placeOf(data: { queued?: boolean; jobId?: string; appId?: string; appName?: string; position?: number | null;
+  after?: AppJobView['after']; blockedBy?: AppJobView['blockedBy'] }): AppJobView | null {
+  if (!data.queued || !data.jobId || !data.appId) return null;
+  return {
+    id: data.jobId, kind: 'install', appId: data.appId, apps: [data.appId], name: data.appName ?? data.appId, origin: 'user',
+    state: 'waiting', queuedAt: '', position: data.position ?? undefined, after: data.after ?? null,
+    ...(data.blockedBy ? { blockedBy: data.blockedBy } : {}), cancellable: true,
+  };
+}
+
 export default function AppDetailPage() {
   const translateInterface = useInterfaceTranslations("interface");
   const market = useInterfaceTranslations("marketStore");
@@ -98,6 +111,10 @@ export default function AppDetailPage() {
   const [installError, setInstallError] = useState<string | null>(null);
   const [installOperationAppId, setInstallOperationAppId] = useState<string | null>(null);
   const [pollingAppId, setPollingAppId] = useState<string | null>(null);
+  // The install waits its turn in the app queue: its place, as install-status says it.
+  const [installPlace, setInstallPlace] = useState<AppJobView | null>(null);
+  // This app's install, bundle or update that waits or runs in the queue (also one started elsewhere).
+  const queueJob = useAppJob(appId);
   const [removeMessage, setRemoveMessage] = useState<string | null>(null);
   const [removingDirectEntry, setRemovingDirectEntry] = useState(false);
 
@@ -222,6 +239,7 @@ export default function AppDetailPage() {
     setInstallError(null);
     setInstallOperationAppId(null);
     setPollingAppId(null);
+    setInstallPlace(null);
   }, [appId]);
 
   useEffect(() => {
@@ -234,6 +252,18 @@ export default function AppDetailPage() {
         if (res.ok) {
           const data = await res.json();
           if (!active || data.appId !== expectedAppId || expectedAppId !== appId) return;
+          setInstallPlace(placeOf(data));
+          if (data.cancelled) {
+            // Cancelled while it waited: nothing was installed; the page is back to Install.
+            setInstalling(false);
+            setInstallEvents([]);
+            setInstallDone(false);
+            setInstallError(null);
+            setInstallOperationAppId(null);
+            clearInterval(interval);
+            setPollingAppId(null);
+            return;
+          }
           setInstallOperationAppId(expectedAppId);
           if (data.events?.length) setInstallEvents(data.events);
           setInstallError(data.error || null);
@@ -264,7 +294,9 @@ export default function AppDetailPage() {
         if (!res.ok) return;
         const data = await res.json();
         if (!active || data.appId !== appId) return;
+        if (data.cancelled) return;
         if (!data.done && (!data.events || data.events.length === 0)) {
+          setInstallPlace(placeOf(data));
           setInstalling(true);
           setInstallOperationAppId(appId);
           setInstallEvents([preparingInstallEvent]);
@@ -308,6 +340,7 @@ export default function AppDetailPage() {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
       try { res.body?.cancel(); } catch { /* already closed */ }
+      void refreshAppQueue();
     } catch (err) {
       setInstallEvents([{ step: 0, totalSteps: 0, status: 'error', message: translateInterface("m545028cf06c9"), detail: String(err) }]);
       setInstallError(err instanceof Error ? err.message : String(err));
@@ -451,7 +484,8 @@ export default function AppDetailPage() {
   const ownAccountSignIn = app.supportsSSO || !!app.integrations?.some((integration) => integration.type === 'identity');
   const gate = app.forwardAuth !== 'disabled';
   // Admission applies to every app; only public access (the "Only <site> users" switch off) opens one.
-  const everyone = !!app.publicAccess && !app.gateOnly;
+  // An app that offers YouEye sign-in only starts with it on: for the site's users.
+  const everyone = !!app.publicAccess && !app.gateOnly && !app.youeyeSignIn;
   const signIn = ownAccountSignIn ? market("facts.signInAccount", { site: siteName }) : gate ? market("facts.signInGate", { site: siteName }) : market("facts.signInOwn");
   const access = everyone ? market("facts.accessAnyone") : market("facts.accessUsers", { site: siteName });
   // Whether signing out of the box's account signs the person out of the app too (native apps and apps YouEye ID tells
@@ -520,11 +554,18 @@ export default function AppDetailPage() {
   const eventText = (event: InstallEvent) => (app && homeNetworkError(event.code, app.name)) || event.message;
   const installPercent = latestInstallEvent?.totalSteps ? Math.round((latestInstallEvent.step / latestInstallEvent.totalSteps) * 100) : 0;
   const thisInstall = installing && installOperationAppId === appId && installEvents.length > 0;
+  // While the install waits its turn: "Waiting, after Immich" with Cancel in place of its progress. The queue's view
+  // is fresher; install-status says it first.
+  const waitingInstall = queueJob ? (queueJob.state === 'waiting' && queueJob.kind !== 'update' ? queueJob : null)
+    : !installDone && installPlace ? installPlace : null;
+  const appUpdate = queueJob?.kind === 'update' ? queueJob : null;
+  // Its install (or a bundle with it) was asked for elsewhere and waits or runs: no second Install here.
+  const otherInstall = !thisInstall && !isInstalled && queueJob && queueJob.kind !== 'update' ? queueJob : null;
   const installFailed = installOperationAppId === appId && installDone && (!!installError || latestInstallEvent?.status === 'error');
 
   // ── The one action, in the header ───────────────────
 
-  const action = thisInstall ? null : isInstalled ? (
+  const action = thisInstall || otherInstall ? null : isInstalled ? (
     <>
       {status?.url && (
         <Button asChild className="rounded-full px-6">
@@ -574,6 +615,13 @@ export default function AppDetailPage() {
       </header>
 
       {!thisInstall && !isInstalled && app.installBlocked && <div className="mt-5"><InstallBlockedNotice app={app} /></div>}
+      {/* Its update waits its turn or runs (asked here, in Settings or by the night). */}
+      {(isInstalled && appUpdate) || otherInstall ? (
+        <div className="mt-5 rounded-xl border bg-card p-4">
+          <QueuedNote job={appUpdate ?? otherInstall} />
+          <RunningJobNote job={appUpdate ?? otherInstall} />
+        </div>
+      ) : null}
       {removeMessage && <p role="alert" className="mt-3 text-[13px] text-destructive">{removeMessage}</p>}
 
       {thisInstall && (
@@ -582,12 +630,16 @@ export default function AppDetailPage() {
             <span className="font-medium">
               {installDone ? (installFailed ? translateInterface("md472ecf6a07e") : market("installed", { app: app.name })) : translateInterface("m336d8f982177", { value0: String(app.name) })}
             </span>
-            {!installDone && <span className="text-muted-foreground tabular-nums">{installPercent}%</span>}
+            {!installDone && !waitingInstall && <span className="text-muted-foreground tabular-nums">{installPercent}%</span>}
           </div>
-          <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-muted">
-            <div className={`h-full rounded-full transition-all duration-500 ${installFailed ? 'bg-destructive' : 'bg-primary'}`} style={{ width: `${installDone ? 100 : installPercent}%` }} />
-          </div>
-          {latestInstallEvent?.message && <p className="mt-2.5 text-[13px] text-muted-foreground">{eventText(latestInstallEvent)}</p>}
+          {/* Kept in place while the install runs too: a Cancel that came too late keeps its answer. */}
+          <QueuedNote job={waitingInstall ?? (queueJob && queueJob.kind !== 'update' ? queueJob : null)} className="mt-2.5" />
+          {!waitingInstall && (
+            <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-muted">
+              <div className={`h-full rounded-full transition-all duration-500 ${installFailed ? 'bg-destructive' : 'bg-primary'}`} style={{ width: `${installDone ? 100 : installPercent}%` }} />
+            </div>
+          )}
+          {latestInstallEvent?.message && !waitingInstall && <p className="mt-2.5 text-[13px] text-muted-foreground">{eventText(latestInstallEvent)}</p>}
           {installFailed && latestInstallEvent?.detail && !latestInstallEvent.code && <p className="mt-1 text-[13px] text-destructive [overflow-wrap:anywhere]">{latestInstallEvent.detail}</p>}
           {installEvents.length > 1 && (
             <details className="settings-details mt-2">
@@ -609,6 +661,8 @@ export default function AppDetailPage() {
               {!installFailed && status?.url && (
                 <Button asChild className="rounded-full px-6"><a href={status.url} target="_blank" rel="noopener noreferrer">{translateInterface("med077f3d8125")}<ExternalLink /></a></Button>
               )}
+              {/* Pinning is for the person who installed it, and only for an app with a page to open. */}
+              {!installFailed && !app.noWebAddress && <PinToDrawer target={{ appId: app.id }} />}
               <Button variant="outline" className="rounded-full" onClick={() => { setInstalling(false); setInstallEvents([]); setInstallDone(false); }}>
                 {installFailed ? translateInterface("m48845bff334a") : market("done")}
               </Button>
@@ -785,6 +839,9 @@ export default function AppDetailPage() {
                     </Button>
                     )}
                     {result && result.problems.length > 0 && <BundleProblems problems={result.problems} appName={peerName} />}
+                    {!busy && bundleResult?.bundleId === bundle.id && bundleResult.installed.length > 0 && (
+                      <div className="basis-full"><BundlePinToDrawer result={bundleResult} memberApps={missingApps} /></div>
+                    )}
                     {bundleAdoption?.bundleId === bundle.id && (
                       <BundleAdoption adoption={bundleAdoption} onChange={setBundleAdoption}
                         onInstall={() => void handleInstallBundle(bundle.id, bundleAdoption.sourceId, bundleAdoption.adopt)}

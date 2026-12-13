@@ -16,6 +16,19 @@ export function postOpenLauncher() {
   }
 }
 
+/**
+ * Ctrl+K / Cmd+K pressed inside an overlay (the keys reach the iframe, not its host): asks the host to open the
+ * drawer with the cursor in its search. The drawer itself just focuses its search.
+ */
+export function postOpenDrawerSearch() {
+  if (typeof window !== "undefined" && window.parent !== window) {
+    window.parent.postMessage({ type: "youeye:overlay-command", command: "open-drawer", focus: "search" }, "*");
+  }
+}
+
+/** Ctrl+K on Windows and Linux, Cmd+K on a Mac: open the drawer's search. */
+export { isDrawerSearchShortcut } from "../../../../shared/drawer-shortcut";
+
 export function postUnreadCount(count: number) {
   if (typeof window !== "undefined" && window.parent !== window) {
     window.parent.postMessage({ type: "youeye:notifications", unread_count: count }, "*");
@@ -47,6 +60,9 @@ export function EmbedOverlayShell({
       <button
         type="button"
         aria-label={translateInterface("m7fe936c30723")}
+        // A click outside the panel closes it; keyboards and screen readers close with Escape or the panel's own button.
+        tabIndex={-1}
+        aria-hidden="true"
         className="absolute inset-0 block h-full w-full cursor-default bg-transparent"
         onClick={onClose}
       />

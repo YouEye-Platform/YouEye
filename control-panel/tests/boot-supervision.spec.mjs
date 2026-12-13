@@ -69,7 +69,7 @@ test('version-checker and health-checker start only from instrumentation, not mo
 });
 
 test('market install resolves subdomain and source server-side for thin clients', () => {
-  const route = read('src/app/api/market/install/route.ts');
+  const route = read('src/lib/market/install-jobs.ts');
   // appId is the only hard-required field (CLI sends {appId} alone).
   assert.doesNotMatch(route, /Missing required fields: appId, subdomain/);
   assert.match(route, /manifest\.metadata\?\.defaultSubdomain \|\| config\.appId/);

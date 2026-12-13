@@ -143,7 +143,7 @@ func (r CoreSystemdRunner) settleApplyChild(ctx context.Context, j CoreJournal, 
 	if unit["ActiveState"] != "inactive" && unit["ActiveState"] != "failed" {
 		// Do not trust the stop acknowledgement. Reconcile service state and
 		// cgroup even when the transport loses that acknowledgement.
-		_, _ = r.capture(ctx, "systemctl", "stop", launch.Unit)
+		_, _ = CoreControlRunner{Capture: r.Capture}.captureQuiet(ctx, "systemctl", "stop", launch.Unit)
 		unit, err = r.observeUnit(ctx, launch)
 		if err != nil {
 			return err

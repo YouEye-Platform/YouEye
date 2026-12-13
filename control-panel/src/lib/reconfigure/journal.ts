@@ -1,7 +1,21 @@
 import { mkdir, readFile, rename, writeFile, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { decryptTLSSecret, encryptTLSSecret, isEncryptedTLSSecret } from '@/lib/acme/secret-crypto';
 
 const JOURNAL = process.env.YOUEYE_RECONFIGURE_JOURNAL || '/var/lib/youeye/config/server-url-change.json';
+/**
+ * The change's own request beside its journal, so a change that stopped past its first stage can be finished without
+ * the person who started it (recovery.ts): the target address and TLS choice, and a Name's or a domain's bundle with
+ * its keys and DNS token. Encrypted with the box's deploy secret as its TLS keys are (0600); a copy on another box (a
+ * backup restored elsewhere) cannot read it and counts as none. Removed with the journal.
+ */
+const REQUEST = `${JOURNAL.replace(/\.json$/, '')}.request.json`;
+const DEPLOY_SECRET_FILE = process.env.YOUEYE_DEPLOY_SECRET_FILE || '/var/lib/youeye/control/.deploy_secret';
+async function deploySecret(): Promise<Buffer> {
+  const secret = await readFile(DEPLOY_SECRET_FILE);
+  if (secret.length === 0) throw new Error(`the deploy secret is empty at ${DEPLOY_SECRET_FILE}`);
+  return secret;
+}
 export const processStartTime = Math.round(Date.now() - process.uptime() * 1000);
 
 export interface ReconfigureJournal {
@@ -13,6 +27,23 @@ export interface ReconfigureJournal {
   phase: 'applying' | 'restart-pending' | 'restart-scheduled';
   processStartedAt: number;
   scheduledAt?: number;
+  /**
+   * How far the change got. `identity`: only the platform settings, Caddy's routes and YouEye AI's identity may have
+   * moved; a change stopped there is put back to the old name (lib/reconfigure/recovery.ts). `apps`: past that (DNS,
+   * the certificate, the apps); it is finished by running the same change again. Absent in a journal written before
+   * this field: judged by the settings (recovery.ts `journalRestorable`).
+   */
+  stage?: 'identity' | 'apps';
+  /** How many times the box finished this change by itself (recovery.ts stops after a few and asks the owner). */
+  resumes?: number;
+  /** YouEye ID's settings (`identity`, its name) before the change, put back with the old address. */
+  oldIdentity?: unknown;
+}
+
+/** What `reconfigure` was asked, kept to finish the change (see REQUEST). */
+export interface SavedReconfigureRequest {
+  schema: 'youeye.reconfigure-request.v1';
+  request: Record<string, unknown>;
 }
 
 export async function readReconfigureJournal(): Promise<ReconfigureJournal | null> {
@@ -23,7 +54,8 @@ export async function readReconfigureJournal(): Promise<ReconfigureJournal | nul
     throw error;
   }
   if (!value.oldDomain || !value.newDomain || !value.oldIdentityOrigin || !Number.isFinite(value.processStartedAt) || !value.oldSubdomains || !value.newSubdomains
-    || !['applying', 'restart-pending', 'restart-scheduled'].includes(value.phase)) throw new Error('Invalid server URL change journal');
+    || !['applying', 'restart-pending', 'restart-scheduled'].includes(value.phase)
+    || (value.stage !== undefined && !['identity', 'apps'].includes(value.stage))) throw new Error('Invalid server URL change journal');
   // The persisted restart receipt is reconciled against the actual new process,
   // rather than a timer or a successful scheduling HTTP response.
   const identity = `https://${value.newSubdomains.identity}.${value.newDomain}`;
@@ -31,6 +63,7 @@ export async function readReconfigureJournal(): Promise<ReconfigureJournal | nul
   if (value.phase !== 'applying' && value.processStartedAt !== processStartTime && process.env.IDENTITY_URL === identity
     && process.env.CONTROL_EXTERNAL_URL === control) {
     await rm(JOURNAL);
+    await rm(REQUEST, { force: true });
     return null;
   }
   // An acknowledged restart that never recovers must be retryable after its
@@ -39,6 +72,46 @@ export async function readReconfigureJournal(): Promise<ReconfigureJournal | nul
     return { ...value, phase: 'applying' };
   }
   return value;
+}
+
+/** The change is over (put back or finished): nothing is left to retry. */
+export async function clearReconfigureJournal(): Promise<void> {
+  await rm(JOURNAL, { force: true });
+  await rm(REQUEST, { force: true });
+}
+
+export async function saveReconfigureRequest(request: Record<string, unknown>): Promise<void> {
+  await mkdir(dirname(REQUEST), { recursive: true });
+  const value: SavedReconfigureRequest = { schema: 'youeye.reconfigure-request.v1', request };
+  await writeFile(`${REQUEST}.tmp`, `${encryptTLSSecret(JSON.stringify(value), await deploySecret())}\n`, { mode: 0o600 });
+  await rename(`${REQUEST}.tmp`, REQUEST);
+}
+
+/**
+ * The saved request, or null when there is none: a change started by an earlier Control Panel or a copy, or a file
+ * this box cannot read (another box's, damaged).
+ */
+export async function readReconfigureRequest(): Promise<Record<string, unknown> | null> {
+  let stored: string;
+  try { stored = await readFile(REQUEST, 'utf8'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  let value: SavedReconfigureRequest;
+  try {
+    if (!isEncryptedTLSSecret(stored)) return null;
+    value = JSON.parse(decryptTLSSecret(stored, await deploySecret()));
+  } catch {
+    return null;
+  }
+  if (value?.schema !== 'youeye.reconfigure-request.v1' || !value.request || typeof value.request !== 'object') return null;
+  return value.request;
+}
+
+/** A new change starts without a request of an earlier one. */
+export async function clearReconfigureRequest(): Promise<void> {
+  await rm(REQUEST, { force: true });
 }
 
 export async function saveReconfigureJournal(value: ReconfigureJournal): Promise<void> {

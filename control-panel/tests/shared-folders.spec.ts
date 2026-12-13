@@ -31,7 +31,7 @@ const app = (appId: string, groups: string[]) => ({ appId, containers: [{ name: 
   storageVolumes: groups.map(group => ({ pool: 'default', name: `ye-shared-${group}`, sharedGroup: group, containerName: `app-${appId}` })) });
 
 function world(options: { installed?: unknown[]; retained?: unknown[]; consumers?: Record<string, string[]>; installing?: string[];
-  reserved?: boolean; volumes?: Array<Record<string, unknown>>; backupRunning?: boolean } = {}) {
+  reserved?: boolean; volumes?: Array<Record<string, unknown>>; backupRunning?: boolean; updating?: string[] } = {}) {
   const sql: string[] = [];
   const deleted: string[] = [];
   const locks: string[] = [];
@@ -61,7 +61,8 @@ function world(options: { installed?: unknown[]; retained?: unknown[]; consumers
       withAppInventory: (work: () => unknown) => { locks.push('inventory'); return work(); },
       appUpdateJournalStore: () => ({
         withAdmission: (work: () => unknown) => work(),
-        isReserved: () => options.reserved === true,
+        isReserved: (resource: { kind: string; name: string }) => resource.kind === 'app'
+          ? (options.updating ?? []).includes(resource.name) : options.reserved === true,
       }),
     },
     './update-executor-lock': { isAppUpdateExecutorLockBusy: (error: unknown) => error instanceof Error && error.name === 'AppUpdateExecutorLockBusyError' },
@@ -105,6 +106,9 @@ test('a folder in use is never deleted, and the refusal says why', async () => {
   await refused({ retained: [app('qbittorrent', ['media'])] }, 'media', /kept data of qbittorrent/);
   await refused({ installing: ['qbittorrent'] }, 'media', /An install is running \(qbittorrent\)/);
   await refused({ reserved: true }, 'media', /held by an unfinished app update/);
+  // An update may be about to mount it (an update may add a shared folder): none is deleted while one is open.
+  await refused({ installed: [app('audiobookshelf', [])], updating: ['audiobookshelf'] }, 'media',
+    /An app update is running \(audiobookshelf\)/);
   await refused({ volumes: [{ group: 'media', pool: 'default', name: 'ye-shared-media', usedBy: ['app-stray'], sizeBytes: 1 }] }, 'media', /mounted by app-stray/);
   await refused({ volumes: [
     { group: 'media', pool: 'default', name: 'ye-shared-media', usedBy: [], sizeBytes: 1 },
@@ -241,7 +245,11 @@ test('after a delete, installing qBittorrent makes a new empty ye-shared-media b
       reserveAppUserData: async () => undefined,
       saveResourceOwnership: async (record: Record<string, unknown>) => { saved.push(record); },
       getAdmissionPolicy: async () => null,
+      setGateBypass: async () => undefined,
     },
+    './gate-bypass': { isGateBypassList: () => false },
+    '@/lib/market/public-access': { youeyeSignInOn: () => false },
+    '@/lib/identity/forward-auth-cache': none,
     '@/lib/identity/store': identity,
     '@/lib/identity/internal-api': { identityOperation: (_name: string, body: unknown) => body },
     './lookups': { resetProjectionAcknowledgements: async () => undefined },
@@ -264,4 +272,206 @@ test('after a delete, installing qBittorrent makes a new empty ye-shared-media b
   assert.equal(JSON.stringify(saved.map(record => [record.resourceId, record.scope, record.shareId])),
     JSON.stringify([['volume:ye-shared-media', 'shared', SHARE]]));
   assert.ok(sql.every(query => !/UPDATE admission_shares|DELETE FROM admission_shares/.test(query)), sql.join('\n'));
+});
+
+// An in-memory Incus with storage locations, custom volumes and app containers, for the storage functions alone.
+function incusWorld(options: { pools?: string[]; unplugged?: string[]; volumes?: Record<string, { pool: string; config: Record<string, string> }>;
+  instances?: Record<string, Record<string, Record<string, string>>>; readBackDrops?: boolean } = {}) {
+  const pools = options.pools ?? ['default'];
+  const volumes = new Map(Object.entries(options.volumes ?? {}));
+  const instances = new Map(Object.entries(options.instances ?? {}).map(([name, devices]) => [name, { devices }]));
+  const calls: string[] = [];
+  const incusRequest = async (method: string, url: string, body?: any) => {
+    calls.push(`${method} ${url}`);
+    if (url === '/1.0/storage-pools?recursion=1') {
+      return { type: 'sync', metadata: pools.map(name => ({ name, status: 'Created', driver: 'zfs',
+        config: name === 'default' ? {} : { 'user.youeye.app_storage': 'true' } })) };
+    }
+    if (/^\/1\.0\/storage-pools\/[^/]+\/resources$/.test(url)) {
+      // An unplugged external drive: Incus still lists the pool as Created, its resources can't be read.
+      if (options.unplugged?.some(pool => url.includes(`/${pool}/`))) return { type: 'error', error_code: 500 };
+      return { type: 'sync', metadata: { space: { total: 100, used: 10 } } };
+    }
+    const create = /^\/1\.0\/storage-pools\/([^/]+)\/volumes\/custom$/.exec(url);
+    if (method === 'POST' && create) {
+      if (volumes.has(body.name)) return { type: 'error', error_code: 409, error: 'exists' };
+      volumes.set(body.name, { pool: decodeURIComponent(create[1]), config: { ...body.config } });
+      return { type: 'sync', metadata: {} };
+    }
+    const custom = /^\/1\.0\/storage-pools\/([^/]+)\/volumes\/custom\/([^/?]+)$/.exec(url);
+    if (custom) {
+      const name = decodeURIComponent(custom[2]);
+      const volume = volumes.get(name);
+      if (method === 'GET' && volume && volume.pool === decodeURIComponent(custom[1])) {
+        return { type: 'sync', metadata: { name, type: 'custom', content_type: 'filesystem', description: '', used_by: [], config: volume.config } };
+      }
+      return { type: 'error', error_code: 404 };
+    }
+    const instance = /^\/1\.0\/instances\/([^/?]+)$/.exec(url);
+    if (instance) {
+      const current = instances.get(decodeURIComponent(instance[1]));
+      if (!current) return { type: 'error', error_code: 404 };
+      if (method === 'GET') {
+        return { type: 'sync', metadata: { name: instance[1], devices: structuredClone(current.devices),
+          expanded_devices: { root: { type: 'disk', pool: 'default', path: '/' }, ...structuredClone(current.devices) } } };
+      }
+      if (method === 'PUT') {
+        assert.equal(body.expanded_devices, undefined, 'a PUT never sends expanded_devices back');
+        const devices = structuredClone(body.devices);
+        if (options.readBackDrops) for (const name of Object.keys(devices)) if (name.startsWith('shared-')) delete devices[name];
+        current.devices = devices;
+        return { type: 'sync', metadata: {} };
+      }
+    }
+    return { type: 'error', error_code: 404 };
+  };
+  const storage = load('src/lib/market/storage.ts', {
+    '../incus/server': { incusRequest, waitForOperation: async () => undefined },
+    './update-admission': { withAppLifecycle: (_id: string, work: () => unknown) => work() },
+  });
+  return { storage, volumes, instances, calls };
+}
+
+const sharedConfig = (group: string, extra: Record<string, string> = {}) => ({ 'user.youeye.kind': 'shared',
+  'user.youeye.storage_group': group, 'user.youeye.app_id': '', ...extra });
+
+test('a sidecar and main that both name a shared folder get one volume, mounted in each (Kavita in a sidecar)', async () => {
+  const { storage, volumes } = incusWorld();
+  const manifest = { metadata: { id: 'kavita', name: 'Kavita' }, containers: [
+    { name: 'reader', volumes: [{ name: 'media', type: 'media', container: '/books', storageGroup: 'media', read_only: false }] },
+    { name: 'main', volumes: [{ name: 'media', type: 'media', container: '/srv/media', storageGroup: 'media', read_only: false }] },
+  ] };
+  const planned = await storage.ensureAppStorage(manifest, {});
+  assert.deepEqual([...volumes.keys()], ['ye-shared-media'], 'one household volume');
+  assert.deepEqual(planned.map((volume: any) => [volume.containerName, volume.containerPath, volume.name, volume.sharedGroup, volume.created]), [
+    ['app-kavita-reader', '/books', 'ye-shared-media', 'media', true],
+    ['app-kavita-main', '/srv/media', 'ye-shared-media', 'media', false],
+  ]);
+  assert.equal(volumes.get('ye-shared-media')?.config['user.youeye.kind'], 'shared');
+});
+
+test('an update finds the shared folders it adds where they are, and makes one no app has only when it may', async () => {
+  const { storage, volumes } = incusWorld({ pools: ['default', 'disk2'], volumes: {
+    'ye-shared-media': { pool: 'disk2', config: sharedConfig('media', { 'user.youeye.share_id': 'S' }) },
+  } });
+  // Preflight: read only. media is where qBittorrent made it; books is not made yet.
+  assert.deepEqual(await storage.ensureSharedFolderVolumes(['media', 'books'], { pool: 'default', create: false }), [
+    { group: 'media', pool: 'disk2', name: 'ye-shared-media', created: false },
+    { group: 'books', pool: 'default', name: 'ye-shared-books', created: false },
+  ]);
+  assert.equal(volumes.has('ye-shared-books'), false, 'the preflight makes nothing');
+  // The update's journaled step makes it, as an install would: empty, open to the app's users, shifted, household.
+  assert.deepEqual(await storage.ensureSharedFolderVolumes(['media', 'books'], { pool: 'default', create: true }), [
+    { group: 'media', pool: 'disk2', name: 'ye-shared-media', created: false },
+    { group: 'books', pool: 'default', name: 'ye-shared-books', created: true },
+  ]);
+  const books = volumes.get('ye-shared-books');
+  assert.equal(books?.pool, 'default');
+  assert.deepEqual([books?.config['user.youeye.kind'], books?.config['user.youeye.storage_group'], books?.config['user.youeye.app_id'],
+    books?.config['initial.mode'], books?.config['security.shifted']], ['shared', 'books', '', '0777', 'true']);
+  // Run again (a resumed update): nothing new.
+  assert.equal((await storage.ensureSharedFolderVolumes(['books'], { pool: 'default', create: true }))[0].created, false);
+  assert.equal(storage.sharedFolderPoolFor([
+    { pool: 'disk2', sharedGroup: 'media', type: 'media' }, { pool: 'default', type: 'config' }, { pool: 'disk3', type: 'data' }]), 'disk3');
+  assert.equal(storage.sharedFolderPoolFor([{ pool: 'disk2', type: 'media', attachmentOnly: true }]), 'default');
+});
+
+test('with a drive set up for apps unplugged, no shared folder is made: it may be on that drive', async () => {
+  const { storage, volumes } = incusWorld({ pools: ['default', 'usb'], unplugged: ['usb'] });
+  for (const create of [false, true]) {
+    await assert.rejects(storage.ensureSharedFolderVolumes(['media'], { pool: 'default', create }), (error: Error & { locations?: string[] }) => {
+      assert.equal(error.name, 'SharedFolderUnavailableError');
+      assert.deepEqual(error.locations, ['usb']);
+      assert.match(error.message, /The shared folder media is not on any connected storage location, and usb is not connected/);
+      return true;
+    });
+  }
+  // An install that names the folder refuses the same way, before it makes anything.
+  await assert.rejects(storage.ensureAppStorage({ metadata: { id: 'qbittorrent', name: 'qBittorrent' }, containers: [{ name: 'main',
+    volumes: [{ name: 'media', type: 'media', container: '/downloads', storageGroup: 'media', read_only: false }] }] }, {}),
+  { name: 'SharedFolderUnavailableError' });
+  assert.equal(volumes.size, 0);
+  // One that is found on a connected location is used as it is.
+  const found = incusWorld({ pools: ['default', 'usb'], unplugged: ['usb'], volumes: {
+    'ye-shared-media': { pool: 'default', config: sharedConfig('media') } } });
+  assert.equal((await found.storage.ensureSharedFolderVolumes(['media'], { pool: 'default', create: true }))[0].pool, 'default');
+});
+
+test('the update\'s preflight says why an added folder cannot be used: unplugged, foreign, or the error itself', () => {
+  const provider = readFileSync(path.join(root, 'src/lib/market/update-provider.ts'), 'utf8');
+  assert.match(provider, /error\.name === 'SharedFolderUnavailableError'\) code\('shared-folder-unavailable', message\)/);
+  assert.match(provider, /not owned by this YouEye app\|foreign or unresolved household ownership\|ambiguous across storage locations[\s\S]{0,120}code\('foreign-volume'[\s\S]{0,120}throw error;/);
+});
+
+test('a volume of that name that is not the shared folder, or a gone storage location, is refused', async () => {
+  const { storage } = incusWorld({ volumes: {
+    'ye-shared-media': { pool: 'default', config: { 'user.youeye.kind': 'app', 'user.youeye.app_id': 'jellyfin' } },
+    'ye-shared-books': { pool: 'default', config: sharedConfig('comics') },
+  } });
+  await assert.rejects(storage.ensureSharedFolderVolumes(['media'], { pool: 'default', create: true }), /not owned by this YouEye app/);
+  await assert.rejects(storage.ensureSharedFolderVolumes(['books'], { pool: 'default', create: true }), /not owned by this YouEye app/);
+  await assert.rejects(storage.ensureSharedFolderVolumes(['films'], { pool: 'gone', create: false }), /storage location is unavailable/);
+  await assert.rejects(storage.ensureSharedFolderVolumes(['Bad'], { pool: 'default', create: false }), /invalid/);
+});
+
+test('an update mounts an added shared folder as shared-<group>, once, and refuses a device of that name that is not it', async () => {
+  const { storage, instances, calls } = incusWorld({ instances: {
+    'app-audiobookshelf': { volume0: { type: 'disk', pool: 'default', source: 'ye-app-audiobookshelf-main-config', path: '/config' } },
+    'app-kavita-reader': { 'shared-media': { type: 'disk', pool: 'default', source: 'ye-shared-other', path: '/books' } },
+  } });
+  const media = { group: 'media', pool: 'default', name: 'ye-shared-media', containerPath: '/data' };
+  await storage.attachSharedFolders('app-audiobookshelf', [media]);
+  assert.deepEqual(instances.get('app-audiobookshelf')?.devices, {
+    volume0: { type: 'disk', pool: 'default', source: 'ye-app-audiobookshelf-main-config', path: '/config' },
+    'shared-media': { type: 'disk', pool: 'default', source: 'ye-shared-media', path: '/data' },
+  });
+  const puts = calls.filter(call => call.startsWith('PUT')).length;
+  await storage.attachSharedFolders('app-audiobookshelf', [media]);
+  assert.equal(calls.filter(call => call.startsWith('PUT')).length, puts, 'already mounted: nothing written');
+  await assert.rejects(storage.attachSharedFolders('app-kavita-reader', [{ ...media, containerPath: '/books' }]),
+    /device named shared-media that is not the shared folder media/);
+  await assert.rejects(storage.attachSharedFolders('app-gone', [media]), /could not be read/);
+});
+
+test('a mount that does not read back as set fails the step', async () => {
+  const { storage } = incusWorld({ readBackDrops: true, instances: { 'app-audiobookshelf': {} } });
+  await assert.rejects(storage.attachSharedFolders('app-audiobookshelf',
+    [{ group: 'media', pool: 'default', name: 'ye-shared-media', containerPath: '/data' }]), /did not read back as set/);
+});
+
+test('the updater makes the added folders first, mounts each container\'s before its rebuild, and records them with the release', () => {
+  const updater = readFileSync(path.join(root, 'src/lib/market/updater.ts'), 'utf8');
+  const at = (pattern: RegExp) => {
+    const match = pattern.exec(updater);
+    assert.ok(match, `${pattern} is in updater.ts`);
+    return match.index;
+  };
+  const ensure = at(/transaction\.mutate\('ensure-shared-folders', \(\) => ensureSharedFolderVolumes\(/);
+  const attach = at(/transaction\.mutate\(`attach-shared-folders-\$\{i\}`, \(\) => attachSharedFolders\(/);
+  assert.ok(ensure < at(/── Step 5: Update containers by type/) && attach < at(/── Step 5/), 'both before the containers change');
+  // OCI: stopped, then mounted, then rebuilt (its image volumes are made around the mounts it has).
+  const oci = updater.slice(at(/transaction\.mutate\(`stop-runtime-\$\{i\}`/), at(/transaction\.mutate\(`oci-replace-\$\{i\}`/));
+  assert.match(oci, /await mountAddedFolders\(i\);/);
+  // Native: mounted before the rebase and the new package.
+  const native = updater.slice(at(/const stagedArtifact = stagedNativeArtifacts/), at(/transaction\.mutate\(`native-rebase-\$\{i\}`/));
+  assert.match(native, /await mountAddedFolders\(i\);/);
+  // The record names them in the journaled metadata step, which the rollback restores (update-provider.ts restore()).
+  const record = at(/installMeta\.sharedFolders = \[\.\.\.new Set/);
+  assert.ok(record < at(/transaction\.mutate\('publish-install-metadata'/));
+  const provider = readFileSync(path.join(root, 'src/lib/market/update-provider.ts'), 'utf8');
+  assert.match(provider, /'jobContainers', 'jobImages', 'routes', 'storageVolumes', 'sharedFolders'\] as const/);
+});
+
+test('the app\'s page lists its shared folders from its install record, and an update history entry names the added ones', () => {
+  const read = (file: string) => readFileSync(path.join(root, file), 'utf8');
+  assert.match(read('src/app/api/apps/unified/route.ts'),
+    /\.\.\.\(meta\.sharedFolders\?\.length \? \{ sharedFolders: \[\.\.\.meta\.sharedFolders\] \} : \{\}\)/);
+  assert.match(read('src/components/settings-shell/apps-client.tsx'), /t\("usesSharedFolders", \{/);
+  assert.match(read('src/components/settings-shell/updates-client.tsx'), /t\("recent\.sharedFolders", \{/);
+  for (const locale of ['en', 'ru', 'es', 'de', 'fr']) {
+    const messages = JSON.parse(read(`messages/${locale}.json`));
+    for (const text of [messages.settingsApps.usesSharedFolders, messages.settingsUpdates.recent.sharedFolders]) {
+      assert.match(text, /\{count, plural, one \{.*\{folders\}.*\} other \{.*\{folders\}.*\}\}/, `${locale}: ${text}`);
+    }
+  }
 });

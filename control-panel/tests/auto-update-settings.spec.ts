@@ -116,3 +116,13 @@ test('the zone apps get: youeye.yaml\'s when Spine knows it, else the host\'s, e
   assert.equal(platformTimezone({ timezone: 'UTC' }, null), 'UTC');
   assert.equal(platformTimezone({ timezone: 'Europe/London' }, 'Etc/UTC\n'), 'Europe/London');
 });
+
+test('platformTimezoneOf: the zone apps get, from settings already read (the dashboard gets it every minute)', async () => {
+  const { platformTimezoneOf } = await import('../src/lib/updates/auto-settings');
+  const { readFileSync } = await import('node:fs');
+  let host: string | null = null;
+  try { host = readFileSync('/etc/timezone', 'utf8'); } catch { /* none here */ }
+  assert.equal(platformTimezoneOf({ timezone: 'Europe/Berlin', timezoneSet: true }), platformTimezone({ timezone: 'Europe/Berlin' }, host));
+  assert.equal(platformTimezoneOf({ timezone: 'UTC', timezoneSet: false }), platformTimezone({}, host));
+  assert.equal(platformTimezoneOf({ timezone: 'Australia/Melbourne', timezoneSet: true }), 'Australia/Melbourne');
+});

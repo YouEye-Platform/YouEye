@@ -1,7 +1,8 @@
 /**
- * The nightly automatic app updates (`lib/market/auto-update/job.ts`) with a fake clock and a fake updater: inside the
- * window only, after the System job, never during a backup or restore, one app at a time, a day after the update
- * appeared; held, skipped and failed updates as the plan says.
+ * The automatic updates at night (`lib/market/auto-update/job.ts`) with a fake clock and a fake updater: inside the
+ * window only, after the System job, never during a backup or restore, one update at a time, the first night an update
+ * is on offer; the System's parts (Pi-hole, Caddy, PostgreSQL, YouEye AI) before the apps; held, skipped and failed
+ * updates as the plan says.
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -28,10 +29,12 @@ function world(options: {
   meta?: Record<string, Record<string, unknown>>;
   results?: Record<string, job.AutomaticUpdateResult[]>;
   candidates?: Record<string, job.CandidateInfo>;
+  parts?: job.SystemPartUpdate[];
+  partResults?: Record<string, job.AutomaticUpdateResult[]>;
 } = {}) {
   const w = {
     clock: new Date('2026-12-04T03:10:00Z'),
-    settings: { apps: true, window: { start: '03:00', end: '05:00' }, timezone: 'UTC' },
+    settings: { system: true, apps: true, window: { start: '03:00', end: '05:00' }, timezone: 'UTC' },
     systemDone: true,
     systemBusy: false,
     recovery: new Set<string>(),
@@ -49,6 +52,11 @@ function world(options: {
     notices: [] as job.AutoUpdateNotice[],
     history: [] as job.AutoUpdateHistoryEntry[],
     checks: 0,
+    /** Run by each update check (an update that reaches the market). */
+    onCheck: null as null | ((checks: number) => void),
+    parts: options.parts ?? [] as job.SystemPartUpdate[],
+    partResults: options.partResults ?? {},
+    partsFail: false,
     logs: [] as string[],
     failNotify: false,
   };
@@ -65,7 +73,20 @@ function world(options: {
     systemJobDoneSince: async () => w.systemDone,
     systemHeldForAppWorkSince: async () => w.systemBusy,
     backupOrRestoreRunning: () => w.backup,
-    refreshChecks: async () => { w.checks += 1; },
+    systemParts: async () => {
+      if (w.partsFail) throw new Error('Incus is not answering');
+      return structuredClone(w.parts);
+    },
+    updateSystemPart: async (id, version) => {
+      w.updates.push(id);
+      w.versions.push(version);
+      const queue = w.partResults[id];
+      const part = w.parts.find((candidate) => candidate.id === id)!;
+      const result = queue?.length ? queue.shift()! : { kind: 'installed' as const, from: part.from, to: part.version };
+      if (result.kind === 'installed') w.parts = w.parts.filter((candidate) => candidate.id !== id);
+      return result;
+    },
+    refreshChecks: async () => { w.checks += 1; w.onCheck?.(w.checks); },
     listApps: async () => structuredClone(w.apps),
     readMetadata: async (appId) => {
       if (w.metaFails.has(appId)) throw new Error('Unexpected end of JSON input');
@@ -110,6 +131,14 @@ test('a due app updates inside the window: a quiet history entry with its releas
   assert.equal(w.checks, 1);
 });
 
+test('an update that adds a shared folder says so in its history entry (at once, and it says so)', async () => {
+  const { w, tick } = world({ results: { memos: [{ kind: 'installed', from: '1.0.0', to: '2.0.0', addedSharedFolders: ['media'] }] } });
+  assert.equal(await tick(), 'installed:memos');
+  assert.deepEqual({ ...w.history[0], at: undefined }, { appId: 'memos', name: 'MEMOS', from: '1.0.0', to: '2.0.0', at: undefined,
+    result: 'installed', notes: 'What\'s new in memos', addedSharedFolders: ['media'] });
+  assert.deepEqual(w.notices, [], 'still a quiet entry: no notice');
+});
+
 test('nothing outside the window, with the switch off, before the System job is done, or during a backup or restore', async () => {
   const { w, tick } = world();
   w.clock = new Date('2026-12-04T02:59:00Z');
@@ -117,8 +146,10 @@ test('nothing outside the window, with the switch off, before the System job is 
   w.clock = new Date('2026-12-04T05:00:00Z');
   assert.equal(await tick(), 'outside', 'the window ends at 05:00');
   w.clock = new Date('2026-12-04T03:01:00Z');
-  w.settings = { ...w.settings, apps: false };
+  w.settings = { ...w.settings, apps: false, system: false };
   assert.equal(await tick(), 'off');
+  w.settings = { ...w.settings, system: true };
+  assert.equal(await tick(), 'nothing', 'the apps\' switch off: no app is taken');
   w.settings = { ...w.settings, apps: true };
   w.systemDone = false;
   assert.equal(await tick(), 'system-job', 'after Spine\'s System job of the night');
@@ -143,13 +174,41 @@ test('one app at a time, in a steady order; the window closing stops the next st
   assert.equal(await tick(), 'installed:wiki');
 });
 
-test('a day after the update appeared on the box\'s market, not before', async () => {
-  const fresh = Math.floor(new Date('2026-12-04T03:10:00Z').getTime() / 1000) - DAY + 600;
-  const { w, tick } = world({ apps: [app('memos', { candidateSeenSequence: fresh })] });
-  assert.equal(await tick(), 'nothing', 'on the market 23 h 50 min');
-  w.clock = new Date('2026-12-04T03:21:00Z');
-  w.state.attempted = [];
-  assert.equal(await tick(), 'installed:memos', 'a day by 03:20: the same window takes it');
+test('an update seen ten minutes before the window opens installs in that window', async () => {
+  const seenAt = WINDOW_START.getTime() - 10 * 60_000;
+  const { w, tick } = world({ apps: [app('memos', { candidateSeenSequence: Math.floor(seenAt / 1000), candidateSeenAt: new Date(seenAt).toISOString() })] });
+  w.clock = new Date('2026-12-04T03:01:00Z');
+  assert.equal(await tick(), 'installed:memos', 'no day\'s wait');
+  // An app the box has no seen record for (it just took this release) is due as well.
+  const { tick: unseenTick } = world({ apps: [app('wiki', { candidateSeenVersion: null, candidateSeenSequence: null, candidateSeenAt: null })] });
+  assert.equal(await unseenTick(), 'installed:wiki');
+});
+
+test('an update that reaches the market while the window is open installs in it: the markets are read every half hour', async () => {
+  const { w, tick } = world({ apps: [app('memos', { updateAvailable: false, candidateVersion: null, catalogVersion: '1.0.0' })] });
+  // The market gets memos 2.0.0 after the window's first check.
+  w.onCheck = (checks) => {
+    if (checks === 2) Object.assign(w.apps[0], { updateAvailable: true, candidateVersion: '2.0.0', catalogVersion: '2.0.0' });
+  };
+  w.clock = new Date('2026-12-04T03:00:30Z');
+  assert.equal(await tick(), 'nothing');
+  w.clock = new Date('2026-12-04T03:29:00Z');
+  assert.equal(await tick(), 'nothing', 'the half hour is not over: no second check yet');
+  assert.equal(w.checks, 1);
+  w.clock = new Date('2026-12-04T03:31:00Z');
+  assert.equal(await tick(), 'installed:memos', 'the second check sees it and the same window installs it');
+  assert.equal(w.checks, 2);
+});
+
+test('an update seen after the window has closed waits for the next night', async () => {
+  const { w, tick } = world();
+  w.clock = new Date('2026-12-04T05:10:00Z');
+  assert.equal(await tick(), 'outside');
+  w.clock = new Date('2026-12-04T23:00:00Z');
+  assert.equal(await tick(), 'outside');
+  assert.deepEqual(w.updates, []);
+  w.clock = new Date('2026-12-05T03:00:30Z');
+  assert.equal(await tick(), 'installed:memos');
 });
 
 test('left alone: the app\'s own switch off, no update, a blocked update, a channel switch, a pending recovery, System apps', async () => {
@@ -282,13 +341,14 @@ test('a busy app is tried again on the next tick; a notice that could not be sen
   assert.equal(w.notices.length, 1, 'once');
 });
 
-test('where each app stands, for Settings: tonight, a later night, held, off', () => {
+test('where each app stands, for Settings: tonight, held, off', () => {
   const state = emptyAutoUpdateState();
   state.apps.held = { outcome: 'held', from: '1.0.0', version: '2.0.0', code: 'manual-update', message: 'x', nights: 1, night: 'n', at: '' };
   const standing = (a: any, extra: Partial<Parameters<typeof job.appStanding>[0]> = {}) =>
-    job.appStanding({ app: a, meta: null, state, boxOn: true, pending: false, by: WINDOW_END, ...extra }).standing;
+    job.appStanding({ app: a, meta: null, state, boxOn: true, pending: false, ...extra }).standing;
   assert.equal(standing(app('memos')), 'due');
-  assert.equal(standing(app('memos', { candidateSeenSequence: Math.floor(WINDOW_END.getTime() / 1000) })), 'waiting');
+  assert.equal(standing(app('memos', { candidateSeenSequence: Math.floor(WINDOW_END.getTime() / 1000) })), 'due',
+    'whenever it was seen: tonight');
   assert.equal(standing(app('held')), 'held');
   assert.equal(standing(app('held', { catalogVersion: '2.1.0', candidateVersion: '2.1.0', candidateSeenVersion: '2.1.0' })), 'due',
     'a newer version is not held by the older one\'s entry');
@@ -340,4 +400,152 @@ test('a notice that could not be sent goes out with the next tick, once, without
   w.clock = new Date('2026-12-04T03:12:00Z');
   await tick();
   assert.equal(w.notices.length, 2);
+});
+
+// ── The System's parts: Pi-hole, Caddy, PostgreSQL, YouEye AI ──────────────────────────────────────────────────────
+
+const PARTS: job.SystemPartUpdate[] = [
+  { id: 'pointer', name: 'YouEye AI', from: '0.7.0', version: '0.8.0' },
+  { id: 'postgres', name: 'PostgreSQL', from: '18.7', version: '18.8' },
+  { id: 'caddy', name: 'Caddy', from: '2.11.4', version: '2.11.9' },
+  { id: 'pihole', name: 'Pi-Hole', from: '2026.05.0', version: '2026.11.0' },
+];
+
+test('the System\'s parts go first, one per tick: Pi-hole, Caddy, PostgreSQL, YouEye AI, then the apps; each in the history', async () => {
+  const { w, tick } = world({ parts: structuredClone(PARTS) });
+  const outcomes: string[] = [];
+  for (let minute = 1; minute <= 6; minute += 1) {
+    w.clock = new Date(Date.UTC(2026, 11, 4, 3, minute));
+    outcomes.push(await tick());
+  }
+  assert.deepEqual(outcomes, ['installed:pihole', 'installed:caddy', 'installed:postgres', 'installed:pointer', 'installed:memos', 'nothing']);
+  assert.deepEqual(w.versions, ['2026.11.0', '2.11.9', '18.8', '0.8.0', '2.0.0'], 'each to the version it was offered');
+  assert.deepEqual(w.history.map((entry) => [entry.appId, entry.name, entry.from, entry.to, entry.result]), [
+    ['pihole', 'Pi-Hole', '2026.05.0', '2026.11.0', 'installed'],
+    ['caddy', 'Caddy', '2.11.4', '2.11.9', 'installed'],
+    ['postgres', 'PostgreSQL', '18.7', '18.8', 'installed'],
+    ['pointer', 'YouEye AI', '0.7.0', '0.8.0', 'installed'],
+    ['memos', 'MEMOS', '1.0.0', '2.0.0', 'installed'],
+  ]);
+  assert.deepEqual(w.notices, []);
+});
+
+test('the parts wait for the night\'s System update like the apps, never run beside a backup, and follow the System\'s switch', async () => {
+  const { w, tick } = world({ parts: structuredClone(PARTS.filter((part) => part.id === 'caddy')) });
+  w.systemDone = false;
+  assert.equal(await tick(), 'system-job', 'Spine\'s System update of the night goes first');
+  w.systemDone = true;
+  w.backup = true;
+  assert.equal(await tick(), 'backup');
+  w.backup = false;
+  w.settings = { ...w.settings, system: false };
+  assert.equal(await tick(), 'installed:memos', 'automatic YouEye updates off: the parts wait for a click, the apps go on');
+  assert.deepEqual(w.updates, ['memos']);
+  w.settings = { ...w.settings, system: true, apps: false };
+  w.clock = new Date('2026-12-04T03:11:00Z');
+  assert.equal(await tick(), 'installed:caddy', 'the parts follow the System\'s switch, not the apps\'');
+});
+
+test('a part busy with other work is asked again on the next tick, and the parts after it wait for it', async () => {
+  const { w, tick } = world({ parts: structuredClone(PARTS), partResults: { pihole: [{ kind: 'busy' }] } });
+  assert.equal(await tick(), 'busy:pihole');
+  assert.deepEqual(w.updates, ['pihole'], 'Caddy does not go before Pi-hole');
+  w.clock = new Date('2026-12-04T03:11:00Z');
+  assert.equal(await tick(), 'installed:pihole');
+});
+
+test('a part that failed was put back: one notice, a history entry, not again that night; the next nights try again, then it waits for the owner', async () => {
+  const rolledBack = { kind: 'rolled-back' as const, code: 'rolled-back' };
+  const { w, tick } = world({ apps: [], parts: structuredClone(PARTS.filter((part) => part.id === 'caddy')),
+    partResults: { caddy: [rolledBack, rolledBack, rolledBack] } });
+  assert.equal(await tick(), 'rolled-back:caddy');
+  assert.deepEqual(w.notices.map((notice) => [notice.kind, notice.part, notice.appId, notice.code]), [['failed', true, 'caddy', 'rolled-back']]);
+  assert.match(w.notices[0].message, /put back as it was\. It is tried again the next night/);
+  assert.deepEqual(w.history.map((entry) => [entry.appId, entry.result]), [['caddy', 'rolled-back']]);
+  assert.equal(job.partStanding({ part: w.parts[0], state: w.state, boxOn: true, night: WINDOW_START.toISOString() }).standing, 'failed');
+  w.clock = new Date('2026-12-04T03:40:00Z');
+  assert.equal(await tick(), 'nothing', 'not again that night, even after the half-hour check');
+  assert.equal(job.partStanding({ part: w.parts[0], state: w.state, boxOn: true, night: null }).standing, 'due', 'the next night tries again');
+  w.clock = new Date('2026-12-05T03:05:00Z');
+  assert.equal(await tick(), 'rolled-back:caddy');
+  assert.equal(w.notices.length, 1, 'the same update is told once');
+  w.clock = new Date('2026-12-06T03:05:00Z');
+  assert.equal(await tick(), 'rolled-back:caddy');
+  assert.equal(w.state.parts.caddy.outcome, 'held');
+  assert.equal(w.state.parts.caddy.code, 'skipped-nights');
+  assert.deepEqual(w.notices.map((notice) => notice.kind), ['failed'], 'held after three nights; the update was told once');
+  w.clock = new Date('2026-12-07T03:05:00Z');
+  assert.equal(await tick(), 'nothing');
+  assert.equal(w.updates.length, 3);
+  // A newer pin is a new update: tried again.
+  w.parts = [{ ...w.parts[0], version: '2.11.10' }];
+  w.partResults.caddy = [];
+  w.clock = new Date('2026-12-08T03:05:00Z');
+  assert.equal(await tick(), 'installed:caddy');
+  assert.equal(w.state.parts.caddy, undefined);
+});
+
+test('a part that could not be put back waits for the owner: one notice, a history entry, never tried again by itself', async () => {
+  const { w, tick } = world({ apps: [], parts: structuredClone(PARTS.filter((part) => part.id === 'pihole')),
+    partResults: { pihole: [{ kind: 'recovery-required', code: 'recovery-required' }] } });
+  assert.equal(await tick(), 'recovery-required:pihole');
+  assert.equal(w.state.parts.pihole.outcome, 'held');
+  assert.equal(w.state.parts.pihole.code, 'recovery-required');
+  assert.deepEqual(w.notices.map((notice) => [notice.kind, notice.code]), [['failed', 'recovery-required']]);
+  assert.deepEqual(w.history.map((entry) => [entry.appId, entry.result]), [['pihole', 'failed']]);
+  w.clock = new Date('2026-12-05T03:05:00Z');
+  assert.equal(await tick(), 'nothing', 'not the next night either');
+  assert.deepEqual(w.updates, ['pihole']);
+});
+
+test('a held part keeps its entry through a read that left it out, and is not tried again', async () => {
+  const { w, tick } = world({ apps: [], parts: structuredClone(PARTS.filter((part) => part.id === 'pihole')),
+    partResults: { pihole: [{ kind: 'recovery-required', code: 'recovery-required' }] } });
+  assert.equal(await tick(), 'recovery-required:pihole');
+  const listed = w.parts;
+  w.parts = [];
+  w.clock = new Date('2026-12-05T03:05:00Z');
+  assert.equal(await tick(), 'nothing', 'Incus did not answer: the list is short');
+  assert.equal(w.state.parts.pihole.outcome, 'held');
+  w.parts = listed;
+  w.clock = new Date('2026-12-06T03:05:00Z');
+  assert.equal(await tick(), 'nothing');
+  assert.deepEqual(w.updates, ['pihole'], 'never tried again by itself');
+  assert.equal(w.notices.length, 1);
+  w.parts = [{ ...listed[0], version: '2026.12.0' }];
+  w.clock = new Date('2026-12-07T03:05:00Z');
+  assert.equal(await tick(), 'installed:pihole', 'another version is a new update');
+});
+
+test('a part that could not start is skipped without a notice and tried the next night; an unreadable list does not stop the apps', async () => {
+  const { w, tick } = world({ parts: structuredClone(PARTS.filter((part) => part.id === 'postgres')),
+    partResults: { postgres: [{ kind: 'not-started', code: 'image-download-failed' }] } });
+  assert.equal(await tick(), 'not-started:postgres');
+  assert.equal(w.state.parts.postgres.outcome, 'skipped');
+  assert.deepEqual(w.notices, []);
+  assert.deepEqual(w.history, [], 'nothing changed: no history entry');
+  w.clock = new Date('2026-12-04T03:11:00Z');
+  assert.equal(await tick(), 'installed:memos', 'the apps go on that night');
+  w.clock = new Date('2026-12-05T03:05:00Z');
+  assert.equal(await tick(), 'installed:postgres');
+  w.partsFail = true;
+  w.apps = [app('wiki')];
+  w.clock = new Date('2026-12-05T03:06:00Z');
+  assert.equal(await tick(), 'installed:wiki');
+});
+
+test('where a part stands, for Settings: tonight with the System\'s switch on, a click only with it off', () => {
+  const part = PARTS[2];
+  const state = emptyAutoUpdateState();
+  assert.equal(job.partStanding({ part, state, boxOn: true, night: null }).standing, 'due');
+  assert.equal(job.partStanding({ part, state, boxOn: false, night: null }).standing, 'box-off');
+  state.parts.caddy = { outcome: 'held', from: part.from, version: part.version, code: 'skipped-nights', message: 'x', nights: 3, night: 'n', at: '' };
+  assert.equal(job.partStanding({ part, state, boxOn: true, night: null }).standing, 'held');
+  assert.equal(job.partStanding({ part: { ...part, version: '2.12.0' }, state, boxOn: true, night: null }).standing, 'due',
+    'an entry about another version does not count');
+  // The state file keeps the parts beside the apps, and an older file without them reads as none.
+  const read = readAutoUpdateStateValue(JSON.parse(JSON.stringify({ ...state, checkedAt: '2026-12-04T03:00:00.000Z' })));
+  assert.equal(read.parts.caddy.outcome, 'held');
+  assert.equal(read.checkedAt, '2026-12-04T03:00:00.000Z');
+  assert.deepEqual(readAutoUpdateStateValue({ schema: 'youeye.app-auto-updates.v1', attempted: [], apps: {} }).parts, {});
 });

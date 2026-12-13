@@ -10,6 +10,7 @@ import { z } from 'zod/v4';
 import { RESERVED_ROLE_CLAIMS } from '@/lib/identity/reserved-claims';
 import { INPUT_HELP_VARIABLES, InputValueError, isInputName, MAX_INPUTS, checkInputValue } from './inputs';
 import { reservedHostPortReason } from './reserved-ports';
+import { GATE_BYPASS_METHODS, MAX_GATE_BYPASS_PATHS, isGateBypassPattern } from '@/lib/admission/gate-bypass';
 
 // ─── Helpers ──────────────────────────────────────────────
 
@@ -291,6 +292,8 @@ const Sidecar = xobject({
   usb: UsbList.optional(),
   ports: PortList.optional(),
   gpu: Gpu.optional(),
+  /** Household shared folders (group → path) this sidecar mounts, as main's `shared:` (since 0.9.0). */
+  shared: z.record(GroupName, AbsPath).optional(),
 });
 
 /**
@@ -488,6 +491,18 @@ export const AppSchema = xobject({
   public_access: z.boolean().optional(),
   // Who may use a new install: `owner` starts the install on "Only me" (an agent that acts for one person).
   default_access: z.enum(['owner']).optional(),
+  /**
+   * A single-admin app that may sign in with YouEye only (the owner's switch, on by default; its own login off behind
+   * YouEye's proxy through `${access.youeye_sign_in}`): the paths where the app itself always checks its own API key,
+   * which the gate then lets through without YouEye sign-in (phone apps, browser extensions, other servers).
+   * `admission/gate-bypass.ts`.
+   */
+  gate_bypass: z.array(xobject({
+    paths: z.array(z.string().refine(isGateBypassPattern,
+      'a gate_bypass path is absolute, of plain characters, without "." or "..", a "*" only as the whole last segment, and not "/" or "/*"')).min(1),
+    methods: z.array(z.enum(GATE_BYPASS_METHODS)).min(1),
+    why: z.string().trim().min(1).max(500),
+  })).min(1).optional(),
 
   sidecars: z.array(Sidecar).optional(),
   jobs: z.array(Job).min(1).max(MAX_JOBS).optional(),
@@ -634,7 +649,7 @@ export const AppSchema = xobject({
   if (app.port === undefined) {
     if (declaredPorts.length === 0) issue(['port'], 'port is required: the app\'s web page, or ports: for an app with no web page');
     if (app.source) issue(['port'], 'an app with source: has a web page: port is required');
-    for (const field of ['sso', 'forward_auth', 'public_access', 'surfaces', 'api', 'proxy', 'link_handlers'] as const) {
+    for (const field of ['sso', 'forward_auth', 'public_access', 'gate_bypass', 'surfaces', 'api', 'proxy', 'link_handlers'] as const) {
       if (app[field] !== undefined) issue([field], `${field} needs a web page: an app without port cannot have it`);
     }
     if (app.listing?.web_page === true) issue(['listing', 'web_page'], 'web_page: true needs port (the web page)');
@@ -671,6 +686,31 @@ export const AppSchema = xobject({
       + 'the shared PostgreSQL is YouEye\'s');
   } else if (engineUpgrade !== undefined && !ENGINE_UPGRADES.includes(engineUpgrade)) {
     issue(['database', 'engine_upgrade'], `unknown engine_upgrade "${engineUpgrade}" (the one way is "dump-restore")`);
+  }
+  // The bypass list is for a single-admin app the owner may put behind YouEye sign-in only (its own login off, the gate
+  // locked on). With the switch off it is the app it was: its own login (credentials:) and its public_access default.
+  // Never with a YouEye ID login of its own, without the gate, or with its own address on the home network.
+  if (app.gate_bypass) {
+    if (app.sso) issue(['gate_bypass'], 'gate_bypass is for an app with one admin account: not with sso:');
+    if (app.forward_auth === false) issue(['gate_bypass'], 'gate_bypass needs the YouEye gate: not with forward_auth: false');
+    if (app.lan) issue(['gate_bypass'], 'gate_bypass: an app behind YouEye sign-in only cannot have its own address on the home network (lan:)');
+    // Its web page on the box's own address would skip the gate with the app's login off.
+    for (const [index, port] of (app.ports ?? []).entries()) {
+      if (port.container === app.port && port.protocol !== 'udp') {
+        issue(['ports', index, 'container'], 'gate_bypass: the web port cannot also be a port on the box\'s address (ports:), where the YouEye gate does not reach');
+      }
+    }
+    const seen = new Set<string>();
+    let count = 0;
+    for (const [index, entry] of app.gate_bypass.entries()) {
+      for (const [at, path] of entry.paths.entries()) {
+        count++;
+        if (seen.has(path)) issue(['gate_bypass', index, 'paths', at], `the path ${path} is listed twice`);
+        seen.add(path);
+      }
+      if (new Set(entry.methods).size !== entry.methods.length) issue(['gate_bypass', index, 'methods'], 'a method is listed twice');
+    }
+    if (count > MAX_GATE_BYPASS_PATHS) issue(['gate_bypass'], `gate_bypass lists at most ${MAX_GATE_BYPASS_PATHS} paths`);
   }
   const ids = new Set<string>();
   for (const [index, surface] of (app.surfaces ?? []).entries()) {

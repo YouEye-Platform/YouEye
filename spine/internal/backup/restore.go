@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/youeye-platform/YouEye/spine/internal/storage"
 )
 
 // RestoreConfig is the request body for POST /api/backup/restore.
@@ -112,11 +114,13 @@ func validateRestoreTar(tarPath, stagingDir string) error {
 		return err
 	}
 	defer file.Close()
+	storage.SettleReserve()
 	var filesystem syscall.Statfs_t
 	if err := syscall.Statfs(stagingDir, &filesystem); err != nil {
 		return fmt.Errorf("inspect restore capacity: %w", err)
 	}
-	available := int64(filesystem.Bavail) * int64(filesystem.Bsize)
+	// The unpacked archive is staging: it may not use the system reserve.
+	available := int64(storage.OutsideReserve(stagingDir, filesystem.Bavail*uint64(filesystem.Bsize)))
 	const headroom = int64(512 * 1024 * 1024)
 	var expanded int64
 	type archiveLink struct {

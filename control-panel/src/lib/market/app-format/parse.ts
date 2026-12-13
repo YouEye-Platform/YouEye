@@ -93,8 +93,8 @@ function* strings(value: unknown, path: string): Generator<[string, string]> {
 }
 
 /**
- * Where an app document may use `${input.<name>}`: what a change in Settings renders again (env, `command`, file
- * templates). Setup files may use it anywhere; connect files never (variables.ts).
+ * Where an app document may use `${input.<name>}` and `${access.youeye_sign_in}`: what a change in Settings renders
+ * again (env, `command`, file templates). Setup files may use an input anywhere; connect files never (variables.ts).
  */
 const INPUT_PLACES = /^(?:(?:sso|ai|smtp)\.)?env\.[^.[]+$|^(?:(?:sidecars|jobs)\[\d+\]\.)?(?:env\.[^.[]+|command\[\d+\])$|^files\[\d+\]\.template$/;
 
@@ -102,8 +102,13 @@ function checkVariables(value: unknown, scope: VariableScope): string[] {
   const issues: string[] = [];
   for (const [path, text] of strings(value, '')) {
     for (const name of variableReferences(text)) {
-      if (scope.setupFor === undefined && /^input\./.test(name) && !INPUT_PLACES.test(path)) {
+      if (scope.setupFor === undefined && /^(input|access)\./.test(name) && !INPUT_PLACES.test(path)) {
         issues.push(`${path || '<root>'}: \${${name}} works only in env, command and files[].template`);
+        continue;
+      }
+      // A job runs on its own schedule with what it was given: the sign-in switch renders the app and its sidecars.
+      if (scope.setupFor === undefined && /^access\./.test(name) && /^jobs\[/.test(path)) {
+        issues.push(`${path}: \${${name}} works only in the app's and its sidecars' env, command and files[].template, not a job's`);
         continue;
       }
       const problem = checkVariable(name, scope);
@@ -134,6 +139,7 @@ export function variableScope(app: AppDocument, setupFor?: string, name?: string
     smtp: Boolean(app.smtp),
     ai: Boolean(app.ai),
     exec: Boolean(app.exec?.length),
+    gateBypass: Boolean(app.gate_bypass?.length),
     gpu: appAsksGpu(app),
     inputs: new Set(Object.keys(app.inputs ?? {})),
     routes: new Set((app.routes ?? []).map((route) => route.name)),
@@ -164,6 +170,12 @@ export function parseApp(text: string, options: ParseOptions = {}): AppDocument 
     issues.push('source.package: a native app from a market names its package (url, sha256 and size of its standalone.tar)');
   }
   issues.push(...checkVariables(app, variableScope(app)));
+  // The YouEye sign-in switch turns the app's own login off and on: a manifest with the list says how.
+  if (app.gate_bypass?.length && ![...strings(app, '')].some(([path, text]) => INPUT_PLACES.test(path)
+    && variableReferences(text).includes('access.youeye_sign_in'))) {
+    issues.push('gate_bypass: the app turns its own login off with ${access.youeye_sign_in} (env, command or files[].template), '
+      + 'or the YouEye sign-in switch would change nothing');
+  }
   if (app.api_key && !appSecretNames(app).has(app.api_key.secret)) {
     issues.push(`api_key.secret: "${app.api_key.secret}" is not a secret of this app (declare it under secrets: or use \${secret.${app.api_key.secret}})`);
   }

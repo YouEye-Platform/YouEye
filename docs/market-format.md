@@ -224,7 +224,8 @@ skipped; other folders (`drafts/`, `tests/`) are not published. A symbolic link 
   a size of at most 1 GiB; kind `native`), or from 0.8.0 an `image:` app with `platform: native` (kind `native`,
   usually with `image_file`, the same kind of pin for its `image.tar`; a since-row asks for `requires.youeye` of at
   least 0.8.0). A `source:` app's `source.node` (`'22'` or `'24'`) stays required: older YouEye releases install that
-  NodeSource line, while newer ones run the Node.js the package carries and read it for nothing
+  NodeSource line to start the package's launcher, while newer ones run the Node.js the package carries and read it
+  for nothing; it stays `'24'` for a package that carries Node 26 (older releases refuse any other value)
   ([native-apps.md](native-apps.md#on-the-box)). A native app needs `requires.youeye` of at least 0.6.20 (a since-row of
   `source.package`). An app with `exec:` names only its own sidecars (never `main`) and needs `requires.youeye` of
   at least 0.6.21, as does an app with `ports:` (on main or a sidecar), `health.tcp`, `listing.web_page` or

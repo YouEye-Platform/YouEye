@@ -33,6 +33,7 @@ function fixture(session: { isAdmin: boolean } | null) {
   const calls: string[] = [];
   const status = { use: ['video'], required: false, on: true, active: true, host: { vendor: 'intel' }, known: true };
   let change: () => Promise<unknown> = async () => ({ status });
+  let queued: () => Promise<unknown> = async () => ({ success: true });
   const appRoute = load('src/app/api/apps/[name]/gpu/route.ts', {
     '@/lib/auth': { getSession: async () => session, verifyCSRFToken: async (token: string) => token === 'ok' },
     '@/lib/market/app-gpu': {
@@ -45,8 +46,15 @@ function fixture(session: { isAdmin: boolean } | null) {
       withUserOperationLockWait: async (work: () => unknown) => work(),
     },
     '@/lib/market/install-tracker': { logOperationFailure: () => undefined },
-    '@/lib/market/updater': {
-      updateMarketApp: async (config: { appId: string; gpu: boolean }) => { calls.push(`update ${config.appId} ${config.gpu}`); return { success: true }; },
+    '@/lib/http/lifecycle-busy': {
+      queueStoppedResponse: (error: unknown) => error instanceof Error && error.name === 'AppQueueStoppedError'
+        ? nextServer.NextResponse.json({ error: error.message, code: 'queue_stopped' }, { status: 503 }) : null,
+    },
+    // An image change waits its turn in the app queue, then runs the update transaction.
+    '@/lib/market/update-http': {
+      runQueuedUpdate: async (config: { appId: string; gpu: boolean }, origin: string) => {
+        calls.push(`update ${config.appId} ${config.gpu} (${origin})`); return queued();
+      },
     },
   });
   const systemRoute = load('src/app/api/system/gpu/route.ts', {
@@ -60,7 +68,8 @@ function fixture(session: { isAdmin: boolean } | null) {
       }),
     },
   });
-  return { appRoute, systemRoute, calls, setChange: (next: typeof change) => { change = next; } };
+  return { appRoute, systemRoute, calls, setChange: (next: typeof change) => { change = next; },
+    setQueued: (next: typeof queued) => { queued = next; } };
 }
 
 const systemGet = (query = '') => new Request(`http://box.test/api/system/gpu${query}`);
@@ -105,20 +114,26 @@ test('PATCH changes the switch while holding the app; an image change runs the u
   f.setChange(async () => ({ update: true }));
   const updated = await f.appRoute.PATCH(patch({ on: true }), params('immich'));
   assert.equal(updated.status, 200);
-  assert.deepEqual(f.calls, ['hold immich', 'change immich true', 'update immich true', 'read immich']);
+  assert.deepEqual(f.calls, ['hold immich', 'change immich true', 'update immich true (user)', 'read immich']);
   f.setChange(async () => { throw new GpuSwitchError(409, 'This box has no GPU (AMD or Intel)'); });
   const refused = await f.appRoute.PATCH(patch({ on: true }), params('immich'));
   assert.equal(refused.status, 409);
   assert.equal((await refused.json()).error, 'This box has no GPU (AMD or Intel)');
   assert.equal((await f.appRoute.GET(patch({}), params('plain'))).status, 404);
+  // The app queue stopped (the Control Panel's start gave up): the image change is refused with the reason, at once.
+  f.setChange(async () => ({ update: true }));
+  f.setQueued(async () => { throw Object.assign(new Error('App installs and updates are refused: …'), { name: 'AppQueueStoppedError' }); });
+  const stopped = await f.appRoute.PATCH(patch({ on: true }), params('immich'));
+  assert.equal(stopped.status, 503);
+  assert.deepEqual(await stopped.json(), { error: 'App installs and updates are refused: …', code: 'queue_stopped' });
 });
 
 test('an install takes gpu as true or false, never a restore-only field, and answers a refused GPU with gpu-refused', () => {
-  const route = readFileSync(join(root, 'src/app/api/market/install/route.ts'), 'utf8');
+  const route = readFileSync(join(root, 'src/lib/market/install-jobs.ts'), 'utf8');
   assert.match(route, /delete config\.restoredGpu;/);
   assert.match(route, /if \(config\.gpu !== undefined && typeof config\.gpu !== 'boolean'\)/);
   assert.match(route, /await planAppGpu\(manifest, config, \{ restoring: false \}\);/);
-  assert.match(route, /code: 'gpu-refused' \}, \{ status: 409 \}/);
+  assert.match(route, /409, \{ code: 'gpu-refused' \}\)/);
   const restore = readFileSync(join(root, 'src/lib/backup/app-restore.ts'), 'utf8');
   assert.match(restore, /restoredGpu: backedUpGpu\.on/);
 });

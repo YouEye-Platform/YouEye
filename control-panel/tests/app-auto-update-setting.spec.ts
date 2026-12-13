@@ -86,6 +86,6 @@ test('a restore keeps the owner\'s "off"; an install request can\'t set it', () 
   const engine = readFileSync(path.join(root, 'src/lib/market/engine.ts'), 'utf8');
   assert.equal(engine.match(/\.\.\.\(config\.autoUpdate === false \? \{ autoUpdate: false \} : \{\}\),/g)?.length, 2,
     'both install records take it');
-  const install = readFileSync(path.join(root, 'src/app/api/market/install/route.ts'), 'utf8');
+  const install = readFileSync(path.join(root, 'src/lib/market/install-jobs.ts'), 'utf8');
   assert.match(install, /delete config\.autoUpdate;/);
 });

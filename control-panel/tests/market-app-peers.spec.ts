@@ -13,7 +13,7 @@ import * as peersModule from '../src/lib/market/app-peers';
 import { OFFICIAL_MARKET_ADDRESSES } from '../src/lib/market/source';
 import type { MarketApp, MarketBundle } from '../src/lib/market/types';
 import { buildFixtureMarket } from './fixtures/market';
-import { load, marketWorld, root, withMarketState } from './fixtures/market-world';
+import { load, loadSuggestionsRoute, marketWorld, root, withMarketState } from './fixtures/market-world';
 
 const OFFICIAL = OFFICIAL_MARKET_ADDRESSES.main;
 type Listed = Parameters<typeof appPeers>[0];
@@ -213,7 +213,7 @@ test('the detail API serves each peer with its state on this box, and the packs 
 // ─── Connect: the approval, the pair named by its two apps ───
 
 function approveRoute(suggestionForPair: (from: string, to: string) => Promise<unknown>, connected: string[]) {
-  return load('src/app/api/suggestions/route.ts', {
+  return loadSuggestionsRoute({
     'next/server': { NextResponse: { json: (body: unknown, init?: { status?: number }) => ({ body, status: init?.status ?? 200 }) } },
     '@/lib/auth/rbac': { requireAdminCsrf: async () => ({}), requireAdmin: async () => ({}) },
     '@/lib/bridges/suggestions': {

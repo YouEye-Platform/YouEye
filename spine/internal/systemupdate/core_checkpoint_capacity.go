@@ -112,6 +112,19 @@ func coreCheckpointPreflightFailure(err error) CoreActionObservation {
 		Evidence: "checkpoint preflight refused before any writer was stopped: " + msg}
 }
 
+// coreCheckpointQuiesceFailure: the checkpoint stopped at a native command after it began closing writers (the
+// ingress gate, a hold, a stop). The child knows the cause, so the step ends failed, not uncertain: the coordinator
+// recovers at once, and the recovery fence closes the rest (it may run the command again) before the box reopens on
+// the installed release. The evidence names the command; what it printed is in the journal.
+func coreCheckpointQuiesceFailure(err error) CoreActionObservation {
+	msg := err.Error()
+	if len(msg) > 1024 {
+		msg = msg[:1024] + "…"
+	}
+	return CoreActionObservation{State: "failed", Stage: "execute", Code: "native_action_failed", EffectState: "started",
+		Evidence: "checkpoint stopped while closing writers: " + msg + "; recovery closes the rest and reopens the installed release"}
+}
+
 // PreflightCheckpoint runs after lifecycle admission but before closing ingress
 // or stopping writers. It checks the target cache/member authority, that
 // verify-members loaded the parts' images (its image record), and the capacity

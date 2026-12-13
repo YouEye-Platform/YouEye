@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"reflect"
+	"regexp"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -154,22 +157,27 @@ BEGIN
 END
 $youeye_restore_clear$;`
 
-// coreIdentityRestorePrologue opens YouEye ID's restore: its owner login's default privileges in a schema are lifted,
-// so the tables the archive makes again start from PostgreSQL's own default (the owner's privileges only) and the
-// archive's GRANTs and its DEFAULT ACL entries give back exactly what was captured. With the defaults in force, a table
-// the runtime login may only read (identity_database_origin) would get INSERT, UPDATE and DELETE again: pg_dump writes
-// each table's grants against PostgreSQL's default, never against ALTER DEFAULT PRIVILEGES, so the archive holds no
-// REVOKE for them. The permission digest then differs and the paired recovery stops with the box down.
+// coreIdentityRestorePrologue opens YouEye ID's restore: its owner login's default privileges are lifted, those in a
+// schema and its global ones (of a global entry only what goes beyond PostgreSQL's own default: the owner's own
+// privileges and PUBLIC's on routines and types stay; kinds a later PostgreSQL adds, such as large objects, are
+// left), so the tables the archive makes again start from PostgreSQL's own default (the owner's privileges only) and
+// the archive's GRANTs and its DEFAULT ACL entries give back exactly what was captured. With the defaults in force, a
+// table the runtime login may only read (identity_database_origin) would get INSERT, UPDATE and DELETE again: pg_dump
+// writes each table's grants against PostgreSQL's default, never against ALTER DEFAULT PRIVILEGES, so the archive
+// holds no REVOKE for them. The permission digest then differs and the paired recovery stops with the box down.
 const coreIdentityRestorePrologue = `BEGIN;
 DO $youeye_id_restore$
 DECLARE entry record;
 BEGIN
   FOR entry IN SELECT n.nspname AS schema, d.defaclobjtype AS kind, a.grantee
-      FROM pg_default_acl d JOIN pg_namespace n ON n.oid = d.defaclnamespace, aclexplode(d.defaclacl) a
-      WHERE d.defaclrole = 'youeye_id_owner'::regrole
+      FROM pg_default_acl d LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace, aclexplode(d.defaclacl) a
+      WHERE d.defaclrole = 'youeye_id_owner'::regrole AND d.defaclobjtype IN ('r', 'S', 'f', 'T', 'n')
+        AND (d.defaclnamespace <> 0 OR NOT EXISTS (SELECT 1 FROM aclexplode(acldefault((CASE d.defaclobjtype WHEN 'S' THEN 's'
+          ELSE d.defaclobjtype::text END)::"char", d.defaclrole)) x WHERE x.grantee = a.grantee AND x.privilege_type = a.privilege_type))
   LOOP
-    EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE youeye_id_owner IN SCHEMA %I REVOKE ALL ON %s FROM %s', entry.schema,
-      CASE entry.kind WHEN 'r' THEN 'TABLES' WHEN 'S' THEN 'SEQUENCES' WHEN 'f' THEN 'FUNCTIONS' WHEN 'T' THEN 'TYPES' END,
+    EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE youeye_id_owner %s REVOKE ALL ON %s FROM %s',
+      CASE WHEN entry.schema IS NULL THEN '' ELSE format('IN SCHEMA %I', entry.schema) END,
+      CASE entry.kind WHEN 'r' THEN 'TABLES' WHEN 'S' THEN 'SEQUENCES' WHEN 'f' THEN 'FUNCTIONS' WHEN 'T' THEN 'TYPES' WHEN 'n' THEN 'SCHEMAS' END,
       CASE WHEN entry.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(entry.grantee)) END);
   END LOOP;
 END
@@ -185,7 +193,7 @@ set -o pipefail
   printf '%s\n' "$1"
   pg_restore --file=- --clean --if-exists --no-owner --role=youeye_id_owner || exit 1
   printf 'COMMIT;\n'
-} | psql --no-psqlrc --no-password --username=youeye --dbname=youeye_id --set=ON_ERROR_STOP=1 --quiet --output=/dev/null`
+} | psql --no-psqlrc --no-password --username=youeye --dbname=youeye_id --set=ON_ERROR_STOP=1 --set=VERBOSITY=verbose --quiet --output=/dev/null`
 
 // coreDatabaseRestoreScript restores youeye or youeye_ui ($2) the same way, in one transaction: the prologue ($1),
 // then the archive as SQL applied as youeye. A cut archive or a failed statement changes nothing.
@@ -195,7 +203,7 @@ set -o pipefail
   printf '%s\n' "$1"
   pg_restore --file=- --clean --if-exists --no-owner || exit 1
   printf 'COMMIT;\n'
-} | psql --no-psqlrc --no-password --username=youeye --dbname="$2" --set=ON_ERROR_STOP=1 --quiet --output=/dev/null`
+} | psql --no-psqlrc --no-password --username=youeye --dbname="$2" --set=ON_ERROR_STOP=1 --set=VERBOSITY=verbose --quiet --output=/dev/null`
 
 func (p NativeCoreCheckpoint) restoreDatabase(ctx context.Context, database string, input io.Reader) error {
 	if !corePlatformDatabase(database) {
@@ -217,11 +225,41 @@ func (p NativeCoreCheckpoint) restoreDatabase(ctx context.Context, database stri
 	defer cancel()
 	args = append([]string{"--force-local", "--project", "default"}, args...)
 	cmd := exec.CommandContext(ctx, "incus", args...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = input, io.Discard, io.Discard
+	stderr := &coreTailOutput{limit: 16 << 10}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = input, io.Discard, stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("native database restore outcome requires reconciliation")
+		reason := coreRestoreFailureReason(stderr.String())
+		coreCheckpointNotice(slog.LevelWarn, fmt.Sprintf("the restore of database %s stopped: %s", database, reason))
+		return fmt.Errorf("native database restore outcome requires reconciliation (%s)", reason)
 	}
 	return nil
+}
+
+var coreRestoreErrorLine = regexp.MustCompile(`(?m)^(?:psql:[^\n]*?)?ERROR:\s+([0-9A-Z]{5}):\s*(.*)$`)
+
+// coreRestoreObjectKinds are the object kinds a restore's error may name, longest first.
+var coreRestoreObjectKinds = []string{"materialized view", "foreign table", "default privileges", "large object", "constraint", "extension", "function", "procedure", "aggregate", "sequence", "schema", "domain", "trigger", "policy", "index", "table", "view", "type", "role", "column", "database", "relation"}
+
+// coreRestoreFailureReason is the short reason of a failed restore: the first ERROR's SQLSTATE and the kind of
+// object it names, never the statement, names or rows (the restore scripts run psql with VERBOSITY verbose, which
+// puts the SQLSTATE on the line). Without an ERROR line (pg_restore could not read the archive, the command was
+// cut) it says so.
+func coreRestoreFailureReason(stderr string) string {
+	match := coreRestoreErrorLine.FindStringSubmatch(stderr)
+	if match == nil {
+		if strings.Contains(stderr, "pg_restore:") {
+			return "pg_restore stopped before any SQL ran"
+		}
+		return "no SQL error was reported"
+	}
+	reason := "SQLSTATE " + match[1]
+	message := strings.ToLower(match[2])
+	for _, kind := range coreRestoreObjectKinds {
+		if strings.Contains(" "+message+" ", " "+kind+" ") {
+			return reason + " (" + kind + ")"
+		}
+	}
+	return reason
 }
 
 // RestoreDatabases never retries an uncertain restore. PostgreSQL applies each

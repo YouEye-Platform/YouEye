@@ -24,7 +24,7 @@ import {
 } from '@/components/ui/select';
 import { useTranslations } from 'next-intl';
 import type { MarketApp, InstallConfig } from '@/lib/market/types';
-import { defaultOnlyUsers, installAccessFields, installSwitchLocked } from '@/lib/market/public-access';
+import { defaultAccessMode, defaultOnlyUsers, gateApp, installAccessFields, installSwitchLocked, gateOnlyMessageKey } from '@/lib/market/public-access';
 import type { ConnectionsResponse } from '@/app/api/market/app/[appId]/connections/route';
 import { homeNetworkInstallChoice } from '@/lib/market/usb-choices';
 import { NO_DEVICE, UsbSlotPicker, useHomeNetworkHint, useHostDevices, useLanAccessHint } from '@/components/market/app-devices';
@@ -32,6 +32,7 @@ import { gpuInstallChoice, gpuLowMemory, useGpuHint, useHostGpu } from '@/compon
 import { InputFields, inputProblem, missingInputs, typedInputs, useInputProblemText, type InputValues } from '@/components/market/app-inputs';
 import { InstallPorts, installPortChoices, installPortsReady, keptOwnerPorts, keptPortChoices, useBoxPorts, useProtocolText, type KeptPort, type PortChoices } from '@/components/market/app-ports';
 import { displayAppVersion } from '@/lib/version';
+import { InstallConnections, defaultConnectChoices, tickedConnections, type ConnectChoices } from '@/components/market/install-connections';
 
 interface InstallDialogProps {
   app: MarketApp;
@@ -119,16 +120,21 @@ function formatBytes(value: number | null): string {
   const [subdomain, setSubdomain] = useState(app.defaultSubdomain);
   const [subdomainManuallyEdited, setSubdomainManuallyEdited] = useState(false);
   const [connections, setConnections] = useState<ConnectionsResponse | null>(null);
+  // "Connect to": the connections the install makes with the apps already on the box (administrators only).
+  const [connectChoices, setConnectChoices] = useState<ConnectChoices>({});
   const [integrationToggles, setIntegrationToggles] = useState<Record<string, boolean>>({});
   const [allowInternet, setAllowInternet] = useState(false);
   const [protectWithAccountLogin, setProtectWithAccountLogin] = useState(() => defaultAccountLogin(app));
   // "Only <site> users" is the one control for the gate: on keeps it (for who the access choice below names), off is public
   // access. It starts off only for apps that protect themselves (manifest `public_access`), and stays on, with the
   // reason, for apps without a sign-in of their own or that trust the YouEye sign-in header.
-  const [onlyUsers, setOnlyUsers] = useState(() => defaultOnlyUsers(app));
+  // "Sign in with YouEye (the app's own login off)", for an app that offers it (`gate_bypass:`): on by default. While on,
+  // "Only <site> users" stays on and the app starts "Only me" (everyone let in is its administrator).
+  const [youeyeSignInOnly, setYouEyeSignInOnly] = useState(() => Boolean(app.youeyeSignIn));
+  const [onlyUsers, setOnlyUsers] = useState(() => defaultOnlyUsers(gateApp(app, Boolean(app.youeyeSignIn))));
   // Who in the household may use a new install: everyone unless the administrator picks "Only me". A reinstall
   // that kept a policy keeps it, so the choice is not shown then.
-  const [accessMode, setAccessMode] = useState<'all_users' | 'owner'>(() => app.defaultAccess === 'owner' ? 'owner' : 'all_users');
+  const [accessMode, setAccessMode] = useState<'all_users' | 'owner'>(() => defaultAccessMode(app, Boolean(app.youeyeSignIn)));
   // "Can reach devices on your home network": on only for an app that asks (`lan_access:` or `lan:`).
   const [lanAccess, setLanAccess] = useState(() => Boolean(app.lanAccess));
   // Apps with their own YouEye ID login (native, or through a setup file) also get the "Sign in with YouEye ID" row.
@@ -196,29 +202,34 @@ function formatBytes(value: number | null): string {
     }
     setIntegrationToggles(toggles);
     setProtectWithAccountLogin(defaultAccountLogin(app));
-    setOnlyUsers(defaultOnlyUsers(app));
-    setAccessMode(app.defaultAccess === 'owner' ? 'owner' : 'all_users');
+    setYouEyeSignInOnly(Boolean(app.youeyeSignIn));
+    setOnlyUsers(defaultOnlyUsers(gateApp(app, Boolean(app.youeyeSignIn))));
+    setAccessMode(defaultAccessMode(app, Boolean(app.youeyeSignIn)));
     setLanAccess(Boolean(app.lanAccess));
   }, [app]);
   // A reinstall starts from the policy the app kept. The install waits for this answer, so what is sent is
   // what the dialog showed.
   const existingAccess = retainedData?.existingAccess;
   useEffect(() => {
-    if (existingAccess) setOnlyUsers(defaultOnlyUsers(app, existingAccess));
-  }, [app, existingAccess]);
+    // With YouEye sign-in on the gate is locked closed, whatever the kept policy says.
+    if (existingAccess) setOnlyUsers(defaultOnlyUsers(gateApp(app, youeyeSignInOnly), existingAccess));
+  }, [app, existingAccess, youeyeSignInOnly]);
 
   // Fetch connections
   useEffect(() => {
-    fetch(`/api/market/app/${encodeURIComponent(app.id)}/connections`)
+    // From the Market the app is installed from: its manifest says what it connects to.
+    const source = app.sourceId ? `?source=${encodeURIComponent(app.sourceId)}` : '';
+    fetch(`/api/market/app/${encodeURIComponent(app.id)}/connections${source}`)
       .then(res => res.ok ? res.json() : null)
       .then((data: ConnectionsResponse | null) => {
         if (data) {
           setConnections(data);
           setAllowInternet(data.internet.needsInternet);
+          setConnectChoices(defaultConnectChoices(data.connectNow));
         }
       })
       .catch(() => {});
-  }, [app.id]);
+  }, [app.id, app.sourceId]);
 
   useEffect(() => {
     if (!supportsAI) return;
@@ -313,8 +324,9 @@ function formatBytes(value: number | null): string {
       domain,
       customName: trimmedName !== app.name ? trimmedName : undefined,
       selectedIntegrations: (app.integrations?.length ?? 0) > 0 ? selectedIntegrations : undefined,
-      ...installAccessFields(app, { onlyUsers, youEyeSignIn: protectWithAccountLogin, existing: existingAccess }),
+      ...installAccessFields(gateApp(app, youeyeSignInOnly), { onlyUsers, youEyeSignIn: protectWithAccountLogin, existing: existingAccess }),
       accessMode: existingAccess ? undefined : accessMode,
+      ...(app.youeyeSignIn ? { youeyeSignIn: youeyeSignInOnly } : {}),
       allowInternet,
       lanAccess,
       ...homeNetworkFields(),
@@ -322,6 +334,7 @@ function formatBytes(value: number | null): string {
       ...(appPorts.length && installPortChoices(portChoices) ? { ports: installPortChoices(portChoices) } : {}),
       ...(usbSlotsOfApp.length ? { usb: Object.fromEntries(Object.entries(usbPicks).filter(([, value]) => value !== NO_DEVICE)) } : {}),
       ...(app.inputs?.length ? { inputs: typedInputs(inputValues) } : {}),
+      ...(connections?.connectNow?.length ? { connections: tickedConnections(connections.connectNow, connectChoices) } : {}),
       aiSettings: supportsAI
         ? { enabled: useAISettings, ...(useAISettings ? { modelGroupId: aiGroupId } : {}) }
         : undefined,
@@ -358,11 +371,12 @@ function formatBytes(value: number | null): string {
   const accountLoginHint = translateInterface("m58ce1fed0ab1", { value0: String(siteName) });
   // What the switch does right now, in plain words (never "reverse proxy" or "forward-auth").
   const youEyeSignIn = app.supportsSSO || (!!loginIntegration && protectWithAccountLogin);
-  const onlyUsersLocked = installSwitchLocked(app, existingAccess);
+  const accessApp = gateApp(app, youeyeSignInOnly);
+  const onlyUsersLocked = installSwitchLocked(accessApp, existingAccess);
   // The kept policy's mode on a reinstall (an older Control Panel's answer has none), else the choice below.
   const whoMayUse = existingAccess ? existingAccess.mode : accessMode;
   const onlyUsersHint = onlyUsersLocked
-    ? marketStore(app.gateOnly === 'login-header' ? 'install.onlyUsersLockedHeader' : 'install.onlyUsersLockedNoSignIn', { app: app.name, site: siteName })
+    ? marketStore(gateOnlyMessageKey(accessApp.gateOnly), { app: app.name, site: siteName })
     : onlyUsers
       ? (whoMayUse === 'owner' ? marketStore('install.onlyUsersOn', { app: app.name })
         : whoMayUse === 'all_users' ? marketStore('install.onlyUsersOnEveryone', { app: app.name })
@@ -492,9 +506,21 @@ function formatBytes(value: number | null): string {
             <h3 id="install-access" className="settings-section-title">{marketStore("install.access")}</h3>
             <ul className="settings-group">
               {appHasOwnLogin && row('account', accountLoginLabel, accountLoginHint, protectWithAccountLogin, () => toggleAccountLogin(), !!accountLoginLocked)}
+              {app.youeyeSignIn && row('youeye-sign-in', marketStore('install.youeyeSignIn', { site: siteName }),
+                [marketStore(youeyeSignInOnly ? 'install.youeyeSignInOn' : 'install.youeyeSignInOff', { app: app.name, site: siteName }),
+                  ...(youeyeSignInOnly && whoMayUse !== 'owner' ? [marketStore('install.youeyeSignInAdmins', { app: app.name, site: siteName })] : []),
+                ].join(' '), youeyeSignInOnly, (on) => {
+                  // The other choices follow, as the dialog would start with this one.
+                  setYouEyeSignInOnly(on);
+                  setOnlyUsers(defaultOnlyUsers(gateApp(app, on), existingAccess));
+                  setAccessMode(defaultAccessMode(app, on));
+                })}
               {row('only-users', translateInterface("mc664ff9c2740", { site: siteName }), onlyUsersHint, onlyUsers, setOnlyUsers, onlyUsersLocked)}
             </ul>
           </section>}
+
+          <InstallConnections offers={connections?.connectNow} choices={connectChoices} onChange={setConnectChoices}
+            appId={app.id} appName={displayName.trim() || app.name} />
 
           {(appPorts.length > 0 || ownerKeptPorts.length > 0) && (
             <section aria-labelledby="install-ports" className="settings-section">

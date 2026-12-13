@@ -140,12 +140,12 @@ test('a Pi-hole that restarted on the zone but does not answer yet is reported, 
   assert.equal(frozen.box.config[MARK], '1');
 });
 
-test('the move never runs beside a System update of Pi-hole, and a System update or a backup read waits for the move', async () => {
+test('the move never runs beside a System update of Pi-hole, and a System update waits for the move', async () => {
   // A System update holds Pi-hole: the move does nothing and the next night tries again.
   const during = piholeWorld();
   let endUpdate!: () => void;
   const update = systemContainerLock.withSystemContainerLock('youeye-pihole', () => new Promise<void>(done => { endUpdate = done; }));
-  await assert.rejects(during.module.movePiholeToTimezone('Europe/Berlin'), /Pi-hole is busy \(a System update of it, or a backup reading it\)/);
+  await assert.rejects(during.module.movePiholeToTimezone('Europe/Berlin'), /Pi-hole is busy \(a System update of it, or a backup or restore of the platform\)/);
   assert.deepEqual(during.events, []);
   assert.equal(during.box.config['environment.TZ'], 'America/New_York');
   endUpdate();
@@ -166,11 +166,9 @@ test('the move never runs beside a System update of Pi-hole, and a System update
   await waiting;
   assert.deepEqual(order, ['update after health'], 'only once Pi-hole is back and answering');
 
-  // The updater and the backup's read of Pi-hole's config take the lock.
+  // The updater takes the lock; a core backup holds it for the whole set (backup-system-parts.spec.ts).
   const updater = readFileSync(path.join(root, 'src/lib/infrastructure/system-updater.ts'), 'utf8');
-  assert.match(updater, /if \(options\.dryRun\) return update\(\);[\s\S]{0,200}return withSystemContainerLock\(containerName, update\);/);
-  const backup = readFileSync(path.join(root, 'src/lib/backup/core-backup.ts'), 'utf8');
-  assert.match(backup, /await withSystemContainerLock\('youeye-pihole', \(\) => execShell\(\s*'youeye-pihole',\s*'cat \/etc\/pihole\/pihole\.toml'/);
+  assert.match(updater, /if \(options\.dryRun\) return update\(\);[\s\S]{0,200}return withSystemContainerLock\(containerName, update, \{ wait: options\.waitForContainer !== false \}\);/);
 });
 
 

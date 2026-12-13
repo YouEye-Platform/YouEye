@@ -202,6 +202,8 @@ export async function prepareRetainedAdoption(
       [root.sourceName, { name: root.retainedName, ownerId: root.ownerId, pool: root.pool }])),
     // The kept copies run the images chosen for the GPU the app used when it was removed.
     keptImageGpu: { applied: metadata.gpu?.applied, held: metadata.gpu?.held },
+    // The kept data never ran the install setup with a secret an update generated late.
+    lateSecrets: metadata.lateSecrets,
     recoveredNativeArtifacts: metadata.nativeArtifacts };
 }
 

@@ -3,11 +3,13 @@
  * removed before (its data deleted or kept) installs again; kept data is adopted only for the members the owner named.
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { load, root } from './fixtures/market-world';
 import { freeLifecycle } from './fixtures/free-lifecycle';
+import * as queue from '../src/lib/market/app-queue';
 
 const OWNER = '7f2c1e4a-9b3d-4c5e-8f6a-1b2c3d4e5f60';
 const bundle = { id: 'smart-home', name: 'Smart home', description: 'd', members: ['mosquitto', 'home-assistant'],
@@ -15,7 +17,7 @@ const bundle = { id: 'smart-home', name: 'Smart home', description: 'd', members
 
 function installer(installs: Array<Record<string, unknown>>, forgotten: string[] = [], connected: Record<string, unknown> = { activated: true }) {
   return load('src/lib/market/bundle-installer.ts', {
-    './engine': { installApp: async (_manifest: unknown, config: Record<string, unknown>) => { installs.push(config); } },
+    './engine': { installApp: async (_manifest: unknown, config: Record<string, unknown>) => { installs.push(config); }, connectInstalledApp: async () => {} },
     './install-tracker': { logOperationFailure() {}, sanitiseInstallEvent: (event: unknown) => event, sensitivitySafeInstallError: () => 'failed' },
     './catalog': { resolveCatalogApp: async (id: string) => ({
       manifest: { metadata: { id, name: id } }, reference: { path: `apps/${id}`, repo: 'r', branch: 'main', digest: 'sha256:x' },
@@ -50,20 +52,42 @@ test('every member installs as the administrator; kept data is adopted only wher
   assert.ok(bare.every((config) => !('admissionActorId' in config) && !('adoptRetainedData' in config)));
 });
 
-function route(administrator: string | null, calls: unknown[]) {
-  return load('src/app/api/market/bundles/[id]/install/route.ts', {
-    'next/server': {},
-    '@/lib/auth/rbac': { requireAdmin: async () => ({ session: { username: 'owner', identityId: OWNER, isAdmin: true } }) },
-    '@/lib/market/source': { usableMarketSource: async () => ({}), isMarketSourceConsentError: () => false },
+function route(administrator: string | null, calls: unknown[], atItsTurn: () => string | null = () => administrator) {
+  // The route checks and queues; the bundle's job (install-jobs.ts) runs it in the real app queue.
+  queue.resetAppQueueForTests();
+  queue.configureAppQueue({ directory: path.join(mkdtempSync(path.join(tmpdir(), 'youeye-bundle-queue-')), 'q'),
+    hold: freeLifecycle.holdPlatformLifecycle, backupRunning: () => false, outside: (fn) => fn(), retryMs: 10 });
+  const catalog = { fetchBundle: async () => bundle, resolveCatalogApp: async () => null, isMarketAppUnavailable: () => false };
+  const jobs = load('src/lib/market/install-jobs.ts', {
+    '@/lib/market/app-queue': queue,
+    '@/lib/market/catalog': catalog,
     '@/lib/market/update-admission': freeLifecycle,
-    '@/lib/http/lifecycle-busy': { lifecycleRefusalResponse: () => undefined },
-    '@/lib/market/catalog': { fetchBundle: async () => bundle },
+    '@/lib/market/reconciler': { waitForInterruptedInstallCleanup: async () => {} },
     '@/lib/market/bundle-installer': {
       installBundle: async (_bundle: unknown, _onEvent: unknown, _signal: unknown, options: unknown) => {
         calls.push(options);
         return { bundleId: bundle.id, members: [], connections: [] };
       },
     },
+    '@/lib/market/install-tracker': { logOperationFailure: () => 'rid', sensitivitySafeInstallError: () => 'failed',
+      sanitiseInstallEvent: (event: unknown) => event },
+    '@/lib/market/source': { directAppRefusal: () => null, isMarketSourceConsentError: () => false, OFFICIAL_MARKET_SOURCE_ID: 'official' },
+    '@/lib/market/engine': {}, '@/lib/health/notification-bridge': {}, '@/lib/events/emitter': {}, '@/lib/settings': {},
+    '@/lib/health/issues': {}, '@/lib/identity/store': {}, '@/lib/market/install-ai-settings': {},
+    // At its turn the bundle's job asks again whether the asker is still the administrator.
+    '@/lib/admission/management': { admissionAdministrator: async () => atItsTurn() },
+    '@/lib/market/direct-apps': {}, '@/lib/market/installed-apps': {},
+  });
+  jobs.registerInstallJobs();
+  void queue.startAppQueue();
+  return load('src/app/api/market/bundles/[id]/install/route.ts', {
+    'next/server': {},
+    '@/lib/auth/rbac': { requireAdmin: async () => ({ session: { username: 'owner', identityId: OWNER, isAdmin: true } }) },
+    '@/lib/market/source': { usableMarketSource: async () => ({}), isMarketSourceConsentError: () => false },
+    '@/lib/market/catalog': catalog,
+    '@/lib/market/app-queue': queue,
+    '@/lib/market/install-jobs': jobs,
+    '@/lib/identity/unavailable': { identityUnavailableResponse: () => null },
     '@/lib/market/install-tracker': { logOperationFailure: () => 'rid', sensitivitySafeInstallError: () => 'failed' },
     '@/lib/admission/management': { admissionAdministrator: async () => administrator },
   });
@@ -100,6 +124,17 @@ test('the bundle route passes the administrator and the adoption answers, and re
   assert.equal(nobody.length, 0);
 });
 
+test('a bundle whose asker is no longer the administrator at its turn installs nothing', async () => {
+  const calls: unknown[] = [];
+  const request = new Request('https://cp.example.test/api/market/bundles/smart-home/install', { method: 'POST' });
+  Object.assign(request, { nextUrl: new URL(request.url) });
+  const response: Response = await route(OWNER, calls, () => null).POST(request, { params: Promise.resolve({ id: 'smart-home' }) });
+  assert.equal(response.status, 200);
+  const stream = await response.text();
+  assert.match(stream, /administrator/);
+  assert.deepEqual(calls, []);
+});
+
 test('the Market asks the single install\'s adoption question before a bundle installs', () => {
   // The Market's home and an app's page install bundles through the one hook and show its one question.
   const page = readFileSync(path.join(root, 'src/components/market/bundle-install.tsx'), 'utf8');
@@ -118,7 +153,7 @@ test('the Market asks the single install\'s adoption question before a bundle in
 test('a bundle with a member that asks for values installs nothing and names the member', async () => {
   const installs: Array<Record<string, unknown>> = [];
   const asking = load('src/lib/market/bundle-installer.ts', {
-    './engine': { installApp: async (_manifest: unknown, config: Record<string, unknown>) => { installs.push(config); } },
+    './engine': { installApp: async (_manifest: unknown, config: Record<string, unknown>) => { installs.push(config); }, connectInstalledApp: async () => {} },
     './install-tracker': { logOperationFailure() {}, sanitiseInstallEvent: (event: unknown) => event, sensitivitySafeInstallError: () => 'failed' },
     './catalog': { resolveCatalogApp: async (id: string) => ({
       manifest: { metadata: { id, name: id === 'home-assistant' ? 'Home Assistant' : id },
@@ -147,7 +182,7 @@ test('a connection whose setup failed is reported as setup-failed with its reaso
   // The bundle finishes with failures, naming the connection.
   assert.equal(events.at(-1)!.status, 'error');
   assert.match(events.at(-1)!.message, /finished with failures: home-assistant → mosquitto/);
-  // The route's final event says so too.
-  const route = readFileSync(path.join(root, 'src/app/api/market/bundles/[id]/install/route.ts'), 'utf8');
+  // The bundle job's final event says so too.
+  const route = readFileSync(path.join(root, 'src/lib/market/install-jobs.ts'), 'utf8');
   assert.match(route, /result\.connections\.some\(\(c\) => c\.status === 'failed' \|\| c\.status === 'setup-failed'\)/);
 });

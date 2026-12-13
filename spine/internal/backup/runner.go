@@ -171,6 +171,10 @@ func runPipeline(backupID string, cfg BackupConfig, stages []string) {
 		Fail(backupID, fmt.Sprintf("Invalid volume plan: %v", err))
 		return
 	}
+	if err := checkStagingRoom(cfg, mappings); err != nil {
+		Fail(backupID, err.Error())
+		return
+	}
 
 	// Helper to advance the step counter
 	nextStep := func(status, stage, message string, progress int) {

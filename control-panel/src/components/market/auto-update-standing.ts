@@ -1,18 +1,20 @@
 'use client';
 
 /**
- * Where an app stands with the nightly automatic app updates, in words, for its page, Settings → Apps' update list
- * and Settings → Updates. The data comes from GET /api/market/auto-updates (`lib/market/auto-update/server.ts`).
+ * Where an app, or a part of the System (Caddy, Pi-hole, PostgreSQL, YouEye AI), stands with the automatic updates at
+ * night, in words, for its page, Settings → Apps' update list and Settings → Updates. The data comes from GET /api/market/auto-updates (`lib/market/auto-update/server.ts`).
  */
 
 import { useTranslations } from 'next-intl';
 import { useCallback, useEffect, useState } from 'react';
 import { displayRelease } from '@/lib/version';
 
-export type AutoUpdateStanding = 'off' | 'box-off' | 'pending' | 'held' | 'failed' | 'skipped' | 'due' | 'waiting';
+export type AutoUpdateStanding = 'off' | 'box-off' | 'pending' | 'held' | 'failed' | 'skipped' | 'due';
 
 export interface AutoUpdateView {
   appId: string;
+  /** A part of the System: it follows "Install YouEye updates automatically" (`box-off` when that is off). */
+  part?: true;
   name: string;
   from: string;
   version: string | null;
@@ -26,6 +28,7 @@ export interface AutoUpdateView {
 
 export interface AutoUpdateOverview {
   apps: boolean;
+  system: boolean;
   window: { start: string; end: string };
   timezone: string;
   tonight: { start: string; end: string };
@@ -64,9 +67,18 @@ export function useAutoUpdateStandingText(): (view: AutoUpdateView) => string | 
   const t = useTranslations('appAutoUpdates');
   return (view) => {
     const version = shownAutoUpdateVersion(view, view.version ?? '');
+    if (view.part) {
+      switch (view.standing) {
+        case 'due': return t('tonight', { version });
+        case 'box-off': return t('partManual', { version });
+        case 'failed': return t('partFailed', { version });
+        case 'held': return view.code === 'recovery-required' ? t('partRecovery', { version }) : t('partHeld', { version });
+        case 'skipped': return t('partSkipped', { version });
+        default: return null;
+      }
+    }
     switch (view.standing) {
       case 'due': return t('tonight', { version });
-      case 'waiting': return t('later', { version });
       case 'skipped':
         if (view.code === 'insufficient-recovery-capacity') return t('skipped', { version });
         return view.code === 'image-download-failed' ? t('skippedDownload', { version }) : t('skippedOther', { version });

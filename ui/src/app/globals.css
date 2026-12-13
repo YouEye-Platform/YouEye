@@ -1,6 +1,8 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
+/* The shared account menu lives outside this folder, so Tailwind is told to read its classes. */
+@source "../../../packages/account";
 
 /* ─── YouEye UI type: IBM Plex Sans and Plex Mono (as Settings; OFL, public/fonts/plex/LICENSE.txt) ─── */
 @font-face { font-family: "YouEye Plex Sans"; src: url("/fonts/plex/IBMPlexSans-Regular.woff2") format("woff2"); font-weight: 400 500; font-style: normal; font-display: swap; }
@@ -314,6 +316,12 @@ html:has([data-youeye-overlay-embed]) body {
     padding-bottom: 0;
     overflow: hidden;
   }
+
+  /* Nothing pans, bounces or pulls to refresh behind the pages, so a swipe always reaches them. */
+  html:has(.ye-phone-home),
+  body:has(.ye-phone-home) {
+    overscroll-behavior: none;
+  }
 }
 
 /* The phone's home while editing: each tile wobbles a little (on an inner element, so the tile's own
@@ -339,3 +347,31 @@ html:has([data-youeye-overlay-embed]) body {
 .title-studio-widget { --mytitle-width: var(--home-title-w, 100%); --mytitle-height: var(--home-title-h, auto); }
 
 .greeting-studio-title { --mytitle-width: 100%; --mytitle-height: auto; width: min(100%, 36rem); }
+
+/* The installed phone app never rubber-bands as a whole; lists and sheets inside still scroll. */
+@media (display-mode: standalone) and (max-width: 640px) {
+  html,
+  body {
+    overscroll-behavior: none;
+  }
+}
+
+/* Going between the dashboard and Settings (and between the dashboard's own places) cross-fades: the
+   feel's tab fade, a little shorter with reduced motion, and no slide. Browsers without view transitions
+   switch at once. */
+@view-transition {
+  navigation: auto;
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 160ms;
+  animation-timing-function: ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation-duration: 150ms;
+  }
+}

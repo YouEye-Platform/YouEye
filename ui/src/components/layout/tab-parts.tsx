@@ -1,10 +1,11 @@
 /**
  * The phone's floating bar (≤ 640 px or the installed app): a rounded bar that floats above the page with
  * the surface's own places, icons only, and YouEye's one button (your picture) at the end. The current
- * place sits on a soft pill; every tab has its name for screen readers and as a tooltip.
+ * place sits on a soft pill; every tab has its name for screen readers and as a tooltip. Going to another place
+ * cross-fades (TransitionLink).
  */
 
-import Link from "next/link";
+import { TransitionLink } from "./transition-link";
 import type { ComponentType } from "react";
 
 /** The bar itself. `ye-mobile-shell-only` shows it on a phone only; `ye-shell` gives it YouEye's colours. */
@@ -55,9 +56,9 @@ export function BarTab({
   );
   if (href) {
     return (
-      <Link href={href} aria-label={label} title={label} aria-current={active ? "page" : undefined} className={SLOT_CLASS}>
+      <TransitionLink href={href} aria-label={label} title={label} aria-current={active ? "page" : undefined} className={SLOT_CLASS}>
         {pill}
-      </Link>
+      </TransitionLink>
     );
   }
   return (

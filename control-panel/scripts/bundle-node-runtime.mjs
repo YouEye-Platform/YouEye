@@ -4,9 +4,9 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Exact public Node release bytes, carried inside the signed application payload.
-const version = '24.24.0';
-const binarySHA256 = '33a44002e9325102d5c6b62ded489d780fa5de598991538bc3c83187718ce48f';
-const licenseSHA256 = '0d3371e921ea91519c5fb046f169eb2fb3ac3a9cee53d06a7e87604425dc491b';
+const version = '26.15.0';
+const binarySHA256 = '8d6c23efd53826dd23137d83c44b504c0909357067947bfc3245513ad42027c6';
+const licenseSHA256 = '8e603aa87c70d36e497004f0dec63111511cb61b7d65ace12e10ea791599286c';
 const sha = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
 if (process.platform !== 'linux' || process.arch !== 'x64' || process.version !== `v${version}`) {
   throw new Error(`Standalone release packaging requires the pinned Linux x64 Node ${version} toolchain`);

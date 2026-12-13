@@ -7,13 +7,23 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { AppSection, groupClass } from "./app-section";
 
+interface HouseholdAccess {
+  state: "ready" | "running" | "pending" | "remove-pending" | "waiting" | "failed" | "removing" | "off" | "unavailable";
+  files?: number;
+  error?: string;
+}
+
 interface SharedFolder {
   name: string;
   sizeBytes: number | null;
   apps: string[];
   keptBy: string[];
   mountedBy: string[];
+  householdAccess?: HouseholdAccess;
 }
+
+/** While a household access pass runs, the list is read again this often. */
+const ACCESS_REFRESH_MS = 5_000;
 
 async function fetchSharedFolders(): Promise<SharedFolder[]> {
   const response = await fetch("/settings/api/shared-folders", { cache: "no-store" }).catch(() => null);
@@ -23,7 +33,8 @@ async function fetchSharedFolders(): Promise<SharedFolder[]> {
 
 /**
  * Settings → Apps → Shared folders (admins): the folders several apps use, such as the household's media. Removing
- * an app never deletes one; here one no app uses can be deleted, with all its files, after a confirmation.
+ * an app never deletes one; here one no app uses can be deleted, with all its files, after a confirmation. Each shows
+ * its household access: whether every app that uses it can change all its files yet.
  */
 export function SharedFoldersSection() {
   const t = useTranslations("settingsApps.sharedFolders");
@@ -44,6 +55,27 @@ export function SharedFoldersSection() {
     void fetchSharedFolders().then(list => { if (live) { setFolders(list); setLoaded(true); } });
     return () => { live = false; };
   }, []);
+  const passRunning = folders.some(folder => folder.householdAccess?.state === "running" || folder.householdAccess?.state === "removing");
+  useEffect(() => {
+    if (!passRunning) return;
+    const timer = setTimeout(() => { void load(); }, ACCESS_REFRESH_MS);
+    return () => clearTimeout(timer);
+  }, [passRunning, folders, load]);
+
+  const access = (value: HouseholdAccess | undefined) => {
+    switch (value?.state) {
+      case "ready": return t("householdReady");
+      case "running": return t("householdRunning", { files: value.files ?? 0 });
+      case "removing": return t("householdRemoving", { files: value.files ?? 0 });
+      case "pending": return t("householdPending");
+      case "remove-pending": return t("householdRemovePending");
+      case "waiting": return t("householdWaiting");
+      case "failed": return t("householdFailed", { error: value.error ?? "" });
+      case "off": return t("householdOff");
+      case "unavailable": return t("householdUnavailable");
+      default: return "";
+    }
+  };
 
   const size = (bytes: number | null) => {
     if (bytes === null) return t("sizeUnknown");
@@ -93,6 +125,11 @@ export function SharedFoldersSection() {
                   {users.length ? t("usedBy", { apps: users.join(", ") })
                     : folder.keptBy.length ? t("keptBy", { apps: folder.keptBy.join(", ") }) : t("unused")}
                 </span>
+                {access(folder.householdAccess) && (
+                  <span className={`block text-xs ${folder.householdAccess?.state === "failed" ? "text-destructive" : "text-muted-foreground"}`}>
+                    {access(folder.householdAccess)}
+                  </span>
+                )}
               </span>
               {unused && (
                 <Button variant="outline" size="sm" className="shrink-0" disabled={busy} onClick={() => setTarget(folder)}>

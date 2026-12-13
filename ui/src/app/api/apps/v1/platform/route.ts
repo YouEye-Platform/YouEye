@@ -15,6 +15,8 @@ import { validateAppToken } from "@/lib/auth/app-token";
 import { db, ensureSchema } from "@/db";
 import { systemSettings } from "@/db/schema";
 import { eq } from "drizzle-orm";
+import { getSystemLanguage, getSystemTimezone } from "@/lib/db/queries/settings";
+import { platformTimezone } from "@/lib/platform-timezone";
 
 async function getSystemSetting(key: string): Promise<unknown | null> {
   const [row] = await db
@@ -37,23 +39,19 @@ export async function GET(request: Request) {
 
   const version = youeyeVersion();
 
-
-  const [siteName, language] = await Promise.all([
+  // The box's language and time zone as the Control Panel handed them over through the UI bridge (the same as the
+  // app's YOUEYE_LOCALE and YOUEYE_TIMEZONE); the dashboard container's own zone is never the box's.
+  const [siteName, locale, timezone] = await Promise.all([
     getSystemSetting("site_name"),
-    getSystemSetting("language"),
+    getSystemLanguage(),
+    getSystemTimezone(),
   ]);
-
-  let timezone = "UTC";
-  try {
-    const { readFileSync } = await import("fs");
-    timezone = readFileSync("/etc/timezone", "utf-8").trim() || "UTC";
-  } catch {}
 
   return NextResponse.json({
     version,
     domain,
-    locale: (language as string) ?? "en",
-    timezone,
+    locale,
+    timezone: platformTimezone(timezone),
     site_name: (siteName as string) ?? "YouEye",
     container_domain: "youeye",
   });

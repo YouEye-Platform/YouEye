@@ -41,6 +41,24 @@ interface DnsProviderState {
     nextCertRenewalDueAt: string | null;
   };
 }
+/** GET /api/setup/reconfigure/recovery (lib/reconfigure/recovery.ts). */
+interface RenameRecovery {
+  pending: boolean;
+  unfinished: boolean;
+  resumable: boolean;
+  exhausted: boolean;
+  changeRunning: boolean;
+  oldDomain?: string;
+  newDomain?: string;
+  running: boolean;
+  attempts: number;
+  lastError?: string;
+  nextAttemptAt?: number;
+  /** Parts of the box that are stopped and held the last try (lib/health/box-ready.ts BoxPart). */
+  stoppedParts?: string[];
+}
+/** The parts of the box a refusal or the banner can name (lib/health/box-ready.ts BoxPart). */
+const BOX_PARTS = ["pointer", "identity", "caddy", "pihole", "control", "names"] as const;
 interface NamesStatus {
   active: boolean;
   /** Whether the home network's DNS answers the name (the box asks with each heartbeat); null before the first. */
@@ -488,6 +506,7 @@ function RoutesPanel() {
 function DomainPanel() {
   const translateInterface = useInterfaceTranslations("interface");
   const t = useInterfaceTranslations("settingsServer.network");
+  const locale = useLocale();
   const importInput = useRef<HTMLInputElement>(null);
 function stepLabel(step: string): string {
   const labels: Record<string, string> = {
@@ -506,6 +525,8 @@ function stepLabel(step: string): string {
     identity: "YouEye ID",
     identity_import: translateInterface("m3a1f32ecad45"),
     cp_env: translateInterface("m1687f61e9b04"),
+    ready: t("rename.stepReady"),
+    restore: t("rename.stepRestore"),
   };
   if (labels[step]) return labels[step];
   if (step.startsWith("app_")) return translateInterface("m6b7f4e994075", {app: step.slice(4)});
@@ -536,6 +557,49 @@ function stepLabel(step: string): string {
   const [progress, setProgress] = useState<Array<{ step: string; status: string; message?: string }>>([]);
   const [changeRunning, setChangeRunning] = useState(false);
   const [changeDone, setChangeDone] = useState<null | { newUrl: string }>(null);
+  const [recovery, setRecovery] = useState<RenameRecovery | null>(null);
+  const [recoveryRetrying, setRecoveryRetrying] = useState(false);
+
+  const loadRecovery = useCallback(async () => {
+    const res = await fetch("/api/setup/reconfigure/recovery", { cache: "no-store" }).catch(() => null);
+    if (res?.ok) setRecovery(await res.json());
+  }, []);
+  useEffect(() => { loadRecovery(); }, [loadRecovery]);
+  // While a change is left unfinished, follow what the box does about it (it tries by itself).
+  const recoveryOpen = Boolean(recovery?.pending || recovery?.unfinished);
+  useEffect(() => {
+    if (!recoveryOpen) return;
+    const timer = setInterval(loadRecovery, 10_000);
+    return () => clearInterval(timer);
+  }, [recoveryOpen, loadRecovery]);
+
+  async function retryRecovery() {
+    setRecoveryRetrying(true);
+    try {
+      const res = await fetch("/api/setup/reconfigure/recovery", { method: "POST", headers: await csrfHeaders() });
+      if (res.ok) setRecovery(await res.json());
+    } finally {
+      setRecoveryRetrying(false);
+    }
+  }
+
+  /** The parts of the box, named in the owner's language; unknown ones are left out. */
+  function partNames(parts: string[] | undefined): string {
+    return (parts ?? []).filter((part): part is typeof BOX_PARTS[number] => (BOX_PARTS as readonly string[]).includes(part))
+      .map((part) => t(`rename.parts.${part}`)).join(", ");
+  }
+
+  /** The owner's words for a refusal the server names by its code; null: the generic failure line. */
+  function refusalText(code: string | undefined, parts?: string[]): string | null {
+    const named = partNames(parts);
+    if (code === "box_part_stopped") return named ? t("rename.partStopped", { parts: named }) : t("rename.boxStarting");
+    if (code === "box_starting") return named ? t("rename.boxStartingParts", { parts: named }) : t("rename.boxStarting");
+    if (code === "names_unreachable") return t("rename.namesUnreachable");
+    if (code === "rename_restore_pending") return t("rename.restorePending");
+    if (code === "rename_unfinished") return t("rename.earlierUnfinished");
+    if (code === "rename_running") return t("rename.running");
+    return null;
+  }
 
   const load = useCallback(async () => {
     setLoading(true); setError("");
@@ -568,7 +632,9 @@ function stepLabel(step: string): string {
       const res = await fetch(url, { method: "POST", headers: await csrfHeaders(), body: JSON.stringify(body) });
       if (!res.ok || !res.body) {
         const data = await res.json().catch(() => ({}));
-        throw new Error((data as { error?: string }).error || translateInterface("mcfce761befa8"));
+        throw Object.assign(new Error((data as { error?: string }).error || translateInterface("mcfce761befa8")), {
+          code: (data as { code?: string }).code, parts: (data as { parts?: string[] }).parts,
+        });
       }
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
@@ -587,9 +653,9 @@ function stepLabel(step: string): string {
           if (!line) continue;
           const payload = line.slice(6);
           if (payload === "[DONE]") continue;
-          let evt: { step?: string; status?: string; message?: string; complete?: boolean; newUrl?: string; error?: string };
+          let evt: { step?: string; status?: string; message?: string; complete?: boolean; newUrl?: string; error?: string; code?: string; parts?: string[] };
           try { evt = JSON.parse(payload); } catch { continue; }
-          if (evt.error) throw new Error(evt.error);
+          if (evt.error) throw Object.assign(new Error(evt.error), { code: evt.code, parts: evt.parts });
           if (evt.complete && evt.newUrl) { sawComplete = { newUrl: evt.newUrl }; continue; }
           if (evt.step && evt.step !== "complete") {
             setProgress((prev) => {
@@ -606,7 +672,9 @@ function stepLabel(step: string): string {
       if (!sawComplete) throw new Error(translateInterface("md545fe2b210b"));
       setChangeDone(sawComplete);
     } catch (e) {
-      setError(translateInterface("mbe8b39c9424a"));
+      const { code, parts } = e as { code?: string; parts?: string[] };
+      setError(refusalText(code, parts) ?? translateInterface("mbe8b39c9424a"));
+      if (code === "rename_restore_pending" || code === "rename_unfinished") void loadRecovery();
     } finally {
       setChangeRunning(false);
     }
@@ -841,6 +909,40 @@ function stepLabel(step: string): string {
   return (
     <div>
       {error && <div role="alert" className="mb-6 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-2 text-sm text-destructive">{error}</div>}
+      {recovery && recoveryOpen && (
+        <div role="status" className="mb-6 rounded-lg border border-amber-500/40 bg-amber-500/5 p-3 text-sm">
+          <p className="flex items-center gap-2 font-medium"><AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />{t("rename.bannerTitle")}</p>
+          <p className="mt-1 max-w-[65ch] text-muted-foreground">
+            {recovery.pending
+              ? t("rename.bannerRestoring", { oldDomain: recovery.oldDomain ?? "", newDomain: recovery.newDomain ?? "" })
+              : recovery.resumable
+                ? t("rename.bannerFinishing", { newDomain: recovery.newDomain ?? "" })
+                : recovery.exhausted
+                  ? t("rename.bannerExhausted", { newDomain: recovery.newDomain ?? "" })
+                  : t("rename.bannerRunAgain", { newDomain: recovery.newDomain ?? "" })}
+          </p>
+          {recovery.attempts > 0 && recovery.lastError && !recovery.running && (
+            <p className="mt-1 max-w-[65ch] text-muted-foreground">
+              {partNames(recovery.stoppedParts)
+                ? t("rename.bannerPartStopped", { parts: partNames(recovery.stoppedParts) })
+                : t("rename.tries", { attempts: recovery.attempts })}
+            </p>
+          )}
+          {(recovery.pending || recovery.resumable || recovery.exhausted) && (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="outline" className="h-8" disabled={recovery.running || recoveryRetrying} onClick={retryRecovery}>
+                {recovery.running || recoveryRetrying ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="mr-1.5 h-3.5 w-3.5" />}
+                {recovery.running ? t("rename.retrying") : t("rename.retry")}
+              </Button>
+              {!recovery.running && recovery.nextAttemptAt ? (
+                <span className="text-xs text-muted-foreground">
+                  {t("rename.nextTry", { time: new Date(recovery.nextAttemptAt).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }) })}
+                </span>
+              ) : null}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="divide-y">
       {/* Server URL */}

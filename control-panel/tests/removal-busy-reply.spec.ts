@@ -15,7 +15,7 @@ import { removalBusyMessage } from '../src/lib/http/lifecycle-busy';
 const root = process.env.CONTROL_PANEL_ROOT || process.cwd();
 
 function route(keepRecorded: boolean | undefined, forced = false,
-  outcome: { uninstall?: () => unknown; scan?: () => unknown } = {}) {
+  outcome: { uninstall?: () => unknown; scan?: () => unknown; waiting?: Array<{ id: string; kind: string; name: string }> } = {}) {
   const source = readFileSync(path.join(root, 'src/app/api/market/uninstall/route.ts'), 'utf8');
   const exports: { POST?: (request: Request) => Promise<Response> } = {};
   const busy = () => {
@@ -38,6 +38,7 @@ function route(keepRecorded: boolean | undefined, forced = false,
       removalBusyMessage,
     },
     '@/lib/incus/app-network': { keepRecordedOf: (error: { keepRecorded?: boolean }) => error.keepRecorded },
+    '@/lib/market/app-queue': { holdAppJobs: () => ({ cancel: () => outcome.waiting ?? [], release() {} }) },
   };
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText,
     { exports, Response, require: (name: string) => {
@@ -88,4 +89,53 @@ test('a delete-data removal a keep request stopped midway says so (code kept_dur
   assert.equal('code' in body, false);
   body = await (await route(undefined, true, { scan: () => ({ repaired: [], unresolved: ['instance:app-fixture:boom'] }) })).json();
   assert.equal('code' in body, false);
+});
+
+test('a removal that worked cancels the app\'s install or update waiting in the queue, and says so; one that did not cancels nothing', async () => {
+  const done = { success: true, errors: [], warnings: [], connectionsLeft: [], verification: {} };
+  const body = await (await route(undefined, false, { uninstall: () => done,
+    waiting: [{ id: 'job-a-00000001', kind: 'update', name: 'Fixture' }] })).json();
+  assert.equal(body.success, true);
+  assert.deepEqual(body.cancelledJobs, [{ id: 'job-a-00000001', kind: 'update', name: 'Fixture' }]);
+  assert.equal(body.notice, 'Cancelled what waited in the queue for it: the update of Fixture.');
+  // A forced removal that cleaned everything cancels too.
+  const forced = await (await route(undefined, true, { scan: () => ({ repaired: ['instance:app-fixture'], unresolved: [] }),
+    waiting: [{ id: 'job-a-00000001', kind: 'update', name: 'Fixture' }] })).json();
+  assert.equal(forced.cancelledJobs.length, 1);
+  // Refused busy, failed, or a forced removal that left something: the app is still there, its update still waits.
+  const waiting = [{ id: 'job-a-00000001', kind: 'install', name: 'Fixture' }];
+  const busy = await (await route(true, false, { waiting })).json();
+  assert.equal(busy.cancelledJobs, undefined);
+  const failed = await (await route(undefined, false, { waiting,
+    uninstall: () => ({ ...done, success: false, errors: ['boom'] }) })).json();
+  assert.equal(failed.cancelledJobs, undefined);
+  const left = await (await route(undefined, true, { waiting, scan: () => ({ repaired: [], unresolved: ['instance:app-fixture:boom'] }) })).json();
+  assert.equal(left.cancelledJobs, undefined);
+});
+
+test('a removal refused while the app\'s own update runs in the queue names it', async () => {
+  const queue = await import('../src/lib/market/app-queue');
+  const { mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  queue.resetAppQueueForTests();
+  queue.configureAppQueue({ directory: path.join(mkdtempSync(path.join(tmpdir(), 'youeye-busy-')), 'q'),
+    hold: freeLifecycle.holdPlatformLifecycle, backupRunning: () => false, outside: (work) => work(), retryMs: 10 });
+  let release!: () => void;
+  const running = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const startedNow = new Promise<void>((resolve) => { started = resolve; });
+  queue.registerAppJobExecutor('update', { interrupted: 'x', run: async () => { started(); await running; return { state: 'done' }; } });
+  await queue.startAppQueue();
+  queue.enqueueAppJob({ kind: 'update', appId: 'fixture', name: 'Fixture', origin: 'user', request: {} });
+  await startedNow;
+  try {
+    assert.equal(removalBusyMessage(undefined, 'fixture'), 'The update of Fixture is running; try again when it finishes.');
+    assert.match(removalBusyMessage(true, 'fixture'), /^The update of Fixture is running, so this removal did not start\. Your choice to keep the data is recorded\./);
+    // Another app's job is not this app's holder.
+    assert.equal(removalBusyMessage(undefined, 'other'), 'Another operation on this app is in progress; try again in a moment.');
+  } finally {
+    release();
+    await queue.appQueueIdle();
+    queue.resetAppQueueForTests();
+  }
 });

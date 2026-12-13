@@ -238,14 +238,21 @@ func RestoreSharedFolder(ctx context.Context, request SharedFolderRestoreRequest
 	if err := runIncus(ctx, "storage", "volume", "import", request.Pool, archive, temporaryName); err != nil {
 		return nil, err
 	}
-	// The box's identity of the share, never the backup's.
+	// The box's identity of the share, never the backup's. The household access marker goes: the copy may lack the
+	// ACLs it stands for, so the Control Panel gives the restored folder household access again. Household access the
+	// owner took off stays off ("removed"): the Control Panel takes it off the restored copy too.
 	identity := map[string]string{
-		"user.youeye.kind":          "shared",
-		"user.youeye.storage_group": request.Group,
-		"user.youeye.share_id":      request.ShareID,
-		"user.youeye.data_owner_id": request.DataOwnerID,
+		"user.youeye.kind":             "shared",
+		"user.youeye.storage_group":    request.Group,
+		"user.youeye.share_id":         request.ShareID,
+		"user.youeye.data_owner_id":    request.DataOwnerID,
+		"user.youeye.household_access": "",
 	}
-	for _, key := range []string{"user.youeye.kind", "user.youeye.storage_group", "user.youeye.share_id", "user.youeye.data_owner_id"} {
+	if !absent && live.Config["user.youeye.household_access"] == "removed" {
+		identity["user.youeye.household_access"] = "removed"
+	}
+	for _, key := range []string{"user.youeye.kind", "user.youeye.storage_group", "user.youeye.share_id", "user.youeye.data_owner_id",
+		"user.youeye.household_access"} {
 		args := []string{"storage", "volume", "set", request.Pool, temporaryName, key + "=" + identity[key]}
 		if identity[key] == "" {
 			args = []string{"storage", "volume", "unset", request.Pool, temporaryName, key}

@@ -37,13 +37,7 @@
     "searchApps": "Search apps",
     "noAppsFound": "No apps found",
     "launcherHint": "Open any of your apps",
-    "timeline": "Timeline",
-    "settings": "Settings",
-    "signOut": "Sign out",
     "controlPanel": "Control Panel",
-    "themeLight": "Light",
-    "themeDark": "Dark",
-    "themeSystem": "System",
     "notifications": "Notifications",
     "folder": "Folder",
     "removeFromFolder": "Remove from folder"
@@ -320,43 +314,83 @@
   },
   "appDrawer": {
     "title": "Apps",
-    "description": "Installed applications",
-    "searchApps": "Search apps...",
-    "noAppsInstalled": "No apps installed",
-    "noMatchingApps": "No matching apps",
-    "other": "Other",
-    "doneEditing": "Done editing",
-    "statusRunning": "Running",
-    "statusDegraded": "Degraded",
-    "statusDown": "Down",
-    "statusUnknown": "Unknown",
-    "manageApps": "Manage Apps",
-    "visitMarket": "Visit Market",
+    "yourApps": "Your apps",
+    "searchApps": "Search apps",
+    "loading": "Loading your apps",
+    "loadFailed": "Your apps could not be loaded.",
+    "tryAgain": "Try again",
+    "saveFailed": "Your drawer could not be saved. It shows what is saved now.",
+    "emptyTitle": "Pin the apps you use most",
+    "emptyNote": "Your drawer shows only what you pin. Every app is always in All apps.",
+    "suggestionsLabel": "Most used in this household",
+    "noAppsInstalled": "No apps yet",
+    "noAppsAdmin": "Apps you install from the Market show up here.",
+    "noAppsPerson": "Apps show up here once they are installed.",
+    "visitMarket": "Open the Market",
+    "resultCount": "{count, plural, one {# app} other {# apps}}",
+    "noAppCalled": "No app called “{query}”.",
+    "lookInMarket": "Look in the Market",
+    "inFolder": "In {name}",
+    "pin": "Pin",
+    "pinned": "Pinned",
+    "pinApp": "Pin {name} to the drawer",
+    "takeOut": "Take {name} out of the drawer",
+    "pinnedNotice": "{name} is in your drawer.",
+    "takenOut": "{name} is out of your drawer. It stays in All apps.",
+    "moved": "{name} is now in place {place} of {count}.",
+    "newApp": "New",
+    "folderLabel": "{name}, folder, {count, plural, one {# app} other {# apps}}",
+    "back": "Your apps",
+    "editDrawer": "Edit the drawer",
+    "doneEditing": "Done",
+    "editHint": "Drag to change the order, or use the arrow keys. Taking an app out keeps it in All apps.",
     "addApp": "Add app",
-    "removeApp": "Remove from drawer",
+    "addHint": "Search for an app, then pin it.",
     "allApps": "All apps",
-    "noAppsToAdd": "Everything is already in your drawer"
+    "allAppsCount": "All apps, {count, plural, one {# app} other {# apps}}",
+    "columns": "Columns",
+    "iconSize": "Icon size"
   },
   "notifications": {
     "title": "Notifications",
-    "markAllRead": "Mark all read",
-    "noNotifications": "No notifications",
-    "dismiss": "Dismiss",
-    "system": "System",
-    "justNow": "just now",
-    "minutesAgo": "{count}m ago",
-    "hoursAgo": "{count}h ago",
-    "daysAgo": "{count}d ago",
-    "viewAll": "View all notifications",
+    "titleWithNew": "Notifications, {count} new",
+    "clearAll": "Clear all",
+    "clear": "Clear",
+    "clearOne": "Clear {title}",
+    "more": "More",
+    "moreFor": "More for {app}",
+    "new": "New",
+    "today": "Today",
+    "yesterday": "Yesterday",
+    "warning": "Warning",
+    "error": "Error",
     "view": "View",
+    "moreFrom": "{count} more from {app}",
+    "clearFrom": "Clear {count} from {app}",
+    "clearAllFrom": "Clear all {count} from {app}",
+    "turnOff": "Turn off {app} notifications",
+    "turnOn": "Turn on {app} notifications",
+    "settings": "Notification settings",
+    "cleared": "{count, plural, one {Cleared # notification} other {Cleared # notifications}}",
+    "clearedFrom": "{count, plural, one {Cleared # notification from {app}} other {Cleared # notifications from {app}}}",
+    "turnedOff": "{app} turned off. YouEye still tells you about its updates.",
+    "undo": "Undo",
+    "empty": "No notifications. New ones from your apps and from YouEye show here.",
+    "allAndSettings": "All notifications and settings",
+    "show": "Show",
     "filterAll": "All",
     "filterUnread": "Unread",
-    "filterRead": "Read",
-    "searchPlaceholder": "Search notifications...",
-    "deleteRead": "Delete read",
-    "noResults": "No notifications match your filters",
+    "from": "From",
+    "everyApp": "Every app",
+    "searchPlaceholder": "Search notifications",
+    "noResults": "No notifications match.",
+    "noUnread": "Nothing was new when you opened this page.",
     "pageTitle": "Notifications",
-    "loadMore": "Load more"
+    "loadMore": "Show more",
+    "appsTitle": "Which apps may notify you",
+    "appsHint": "When an app is off, its own notifications are not kept. YouEye still tells you about its updates and its health.",
+    "appsEmpty": "No app sends notifications yet.",
+    "appSwitch": "Notifications from {app}"
   },
   "themeToggle": {
     "toggleTheme": "Toggle theme",
@@ -364,30 +398,7 @@
     "dark": "Dark",
     "system": "System"
   },
-  "backgroundSettings": {
-    "title": "Background Settings",
-    "type": "Type",
-    "solid": "Solid",
-    "animated": "Animated",
-    "image": "Image",
-    "color": "Color",
-    "customColor": "Custom color",
-    "animationStyle": "Animation Style",
-    "colorPalette": "Color Palette",
-    "advancedSettings": "Advanced Settings",
-    "speed": "Speed",
-    "scale": "Scale",
-    "intensity": "Intensity",
-    "cursorReactivity": "Cursor Reactivity",
-    "resetToDefaults": "Reset to defaults",
-    "imageComingSoon": "Image upload coming soon",
-    "imageComingDescription": "You'll be able to upload custom background images",
-    "disableAnimations": "Disable animations (better battery life)",
-    "disableAnimationsHint": "Show static background colors instead of animations"
-  },
   "widgetGrid": {
-    "add": "Add",
-    "background": "Background",
     "reset": "Reset",
     "done": "Done",
     "builtIn": "Built-in",
@@ -395,9 +406,16 @@
     "editLayout": "Edit layout",
     "removeWidget": "Remove widget",
     "widgetSettings": "Widget settings",
-    "emptyTitle": "Your dashboard is empty",
-    "emptyDescription": "Add widgets to personalize your dashboard with useful information at a glance.",
-    "addFirstWidget": "Add Widget"
+    "addWidget": "Add widget",
+    "wallpaper": "Wallpaper",
+    "pages": "Home pages",
+    "previousPage": "Previous page",
+    "nextPage": "Next page",
+    "addPage": "Add a page",
+    "pageOf": "Page {n} of {total}",
+    "pageShort": "{n} of {total}",
+    "addWidgetHere": "Add a widget",
+    "widgetKeys": "{name}. Arrows move it, Shift and arrows resize it."
   },
   "widgetSettings": {
     "title": "Settings",
@@ -528,7 +546,6 @@
   "interface": {
     "m050be7950a63": "You're offline",
     "me213c161d5ce": "Allow",
-    "m94a893fb8243": "Add Widget",
     "m942087cc2d41": "Retry",
     "m7d9eb7acb13e": "Close",
     "m3313b27c5473": "Close account sheet",
@@ -537,19 +554,15 @@
     "md18accaf2b74": "App drawer",
     "m22614ace1aef": "Launcher",
     "m3a78695388b3": "Home",
-    "mefb52e7172b7": "Theme",
     "m7fb5995bca43": "Account menu",
     "m9dcff98e275f": "Timeline",
-    "med077f3d8125": "Open",
     "m4bcc8ebc1ddb": "Back to timeline",
     "m1331275bc537": "Tags",
     "mdf6c2b7bec57": "Entry Data",
     "mddd22ce6fc47": "Widget not configured",
-    "m1f43948106d1": "Built-in",
     "mca7981b46ecf": "Off",
     "m14d34edf50ef": "Folder name",
     "m67b696468610": "Dashboard",
-    "mc88a0b907419": "Success",
     "m54a0e8c17ebb": "Error",
     "m031a8f0f659d": "Failed",
     "ma469ab4ca4e5": "Page not found",
@@ -564,7 +577,6 @@
     "m05a2d7332eb9": "Deny",
     "mb1a1d349cc54": "Allowing...",
     "mab64614fdfe4": "Gradients",
-    "m8581f6b1dd27": "No widgets available in this category.",
     "m09bb16e48881": "Apps could not be loaded.",
     "m53aade77cd69": "Columns",
     "ma86cafc75686": "Icon size",
@@ -572,8 +584,6 @@
     "m3a42c252b45b": "Done rearranging launcher",
     "m836e7ea4b20a": "Rearrange launcher",
     "m7d31b8331399": "Notification",
-    "m170322a32f3c": "Info",
-    "me981ddae45d8": "Warning",
     "mdcb13702448e": "This app was uninstalled — the entry is kept from your timeline history.",
     "mce2fa0d974db": "Widget not found",
     "m4ef86e93324a": "Invalid app URL",
@@ -593,7 +603,6 @@
     "m4034ecdd3dff": "{app} wants access",
     "mf30fd61ae722": "Open in {app}",
     "m655d359185b4": "Bookmarks — {page}",
-    "m48e1645a3bf4": "Hello, {name}!",
     "ma4879d190e15": "Sign in with your identity provider",
     "m1a46470ba5c2": "{provider} will share your name and email address with {app}.",
     "m31fbef162594": "Continue",
@@ -622,7 +631,6 @@
     "macbfcf2a13fd": "Lets this app use your account profile to sign you in.",
     "me01e81e2fb96": "Lets this app add activity entries to your YouEye timeline.",
     "m9532956379b1": "Lets this app connect to {host} through the YouEye proxy for your account.",
-    "m86e1f20cef1e": "{value0} {value1} preview",
     "m82a38802d19d": "{value0} embed",
     "m641cf33675f8": "Add {value0}",
     "m3dfbdb809ebf": "Open {value0}",
@@ -676,27 +684,23 @@
     },
     "moreApps": "More apps",
     "search": "Search",
-    "allApps": "All apps",
-    "editHomeHint": "Move, add and resize what's on your home"
+    "allApps": "All apps"
   },
   "phoneHome": {
-    "add": "Add",
-    "addTitle": "Add to home",
-    "background": "Background",
     "done": "Done",
     "emptyTitle": "Nothing on this page",
-    "emptyHint": "Tap Add to put apps and widgets here.",
+    "emptyHint": "Tap Add widget to put widgets here.",
     "kindApp": "App",
     "kindWidget": "Widget",
-    "newWidget": "New widget",
-    "newWidgetHint": "Clock, bookmarks, greeting or one from your apps",
     "page": "Page {n} of {total}",
     "pages": "Home pages",
     "putBack": "Put back on home",
     "remove": "Take {name} off home",
     "resize": "Change the size of {name}",
     "settingsOf": "Settings for {name}",
-    "startOver": "Start the phone's home over"
+    "startOver": "Start the phone's home over",
+    "addWidget": "Add widget",
+    "wallpaper": "Wallpaper"
   },
   "connect": {
     "pageTitle": "How to connect to {app}",
@@ -721,5 +725,282 @@
     "copied": "Copied",
     "copyFailed": "Select and copy",
     "copyLabel": "Copy {what}"
+  },
+  "allApps": {
+    "title": "All apps",
+    "search": "Search apps",
+    "searchLabel": "Search apps",
+    "tidyUp": "Tidy up",
+    "done": "Done",
+    "close": "Close",
+    "back": "Back",
+    "newFolder": "New folder",
+    "undo": "Undo",
+    "hint": {
+      "desktop": "Drag an app to move it, or rest it on another app to make a folder. Right-click for more.",
+      "touch": "Touch and hold an app to move it, or for more.",
+      "arrange": "Drag apps to move them. With a keyboard: Space on an app, then the arrow keys.",
+      "grabbed": "Arrow keys move it, Space puts it down, Escape puts it back."
+    },
+    "results": "{count, plural, one {# app} other {# apps}} for “{query}”",
+    "noResults": "No apps match “{query}”.",
+    "lookInMarket": "Look in the Market",
+    "loadError": "Your apps could not be loaded.",
+    "retry": "Try again",
+    "empty": "No apps yet. Install some from the Market.",
+    "tile": {
+      "folder": "{name}, folder, {count, plural, one {# app} other {# apps}}",
+      "new": "new",
+      "inDrawer": "in the drawer",
+      "more": "More for {name}"
+    },
+    "state": {
+      "stopped": "Stopped",
+      "notResponding": "Not responding"
+    },
+    "menu": {
+      "open": "Open",
+      "pin": "Pin to drawer",
+      "unpin": "Take out of drawer",
+      "moveToFolder": "Move to folder",
+      "newFolder": "New folder",
+      "takeOut": "Take out of {folder}",
+      "arrange": "Arrange apps",
+      "settings": "App settings",
+      "pinFolder": "Pin folder to drawer",
+      "unpinFolder": "Take folder out of drawer",
+      "rename": "Rename",
+      "removeFolder": "Remove folder"
+    },
+    "tidy": {
+      "about": "Sorts once. You can undo it.",
+      "az": "A to Z, folders first",
+      "newest": "Newest first",
+      "category": "Folders by Market category"
+    },
+    "message": {
+      "sortedAz": "Sorted A to Z.",
+      "sortedNewest": "Newest apps first.",
+      "sortedCategory": "Apps put in folders by category.",
+      "noCategories": "No category has three loose apps to put in a folder.",
+      "pinned": "{name} is in the drawer.",
+      "unpinned": "{name} is out of the drawer.",
+      "movedInto": "{app} is in {folder}.",
+      "takenOut": "{name} is out of its folder.",
+      "folderRemoved": "Folder {name} removed. Its apps stay.",
+      "saveFailed": "Your change could not be saved. Here are your apps as they are.",
+      "changed": "Your apps changed somewhere else. Here they are as they are now.",
+      "stopped": "{name} is not running right now."
+    },
+    "folder": {
+      "name": "Folder name",
+      "close": "Close folder",
+      "count": "{count, plural, one {# app} other {# apps}}",
+      "bundle": "Installed together",
+      "inDrawer": "In the drawer",
+      "rename": "Rename {name}"
+    },
+    "keyboard": {
+      "pickedUp": "{name} picked up. Arrow keys move it, Space puts it down, Escape puts it back.",
+      "moved": "{name}, place {position} of {total}.",
+      "dropped": "{name} put down.",
+      "cancelled": "{name} put back."
+    },
+    "category": {
+      "productivity": "Productivity",
+      "media": "Media",
+      "search": "Search",
+      "social": "Social",
+      "home": "Home",
+      "utilities": "Utilities",
+      "downloaders": "Downloads",
+      "ai": "AI"
+    }
+  },
+  "wallpapers": {
+    "aurora": {
+      "name": "Aurora",
+      "description": "Curtains of light that sway slowly and part around the pointer."
+    },
+    "contours": {
+      "name": "Contours",
+      "description": "The lines of a moving map, like a hillside seen from above; the pointer raises a hill."
+    },
+    "silk": {
+      "name": "Silk",
+      "description": "Fine threads carried by a slow current; the pointer stirs it."
+    },
+    "constellation": {
+      "name": "Constellation",
+      "description": "Drifting points that link up when they pass close; the pointer gathers them."
+    },
+    "liquid": {
+      "name": "Liquid",
+      "description": "Soft colour that slowly melts from one shape into another and follows the pointer a little."
+    },
+    "halftone": {
+      "name": "Halftone",
+      "description": "A grid of printed dots that swell in slow waves; a tap or the pointer sends a ripple."
+    },
+    "horizon": {
+      "name": "Horizon",
+      "description": "A wireframe landscape gliding towards you under a low striped sun; the pointer turns your view."
+    },
+    "orbits": {
+      "name": "Orbits",
+      "description": "Rings of dots, each turning at its own pace, so spirals form and fade; the pointer tilts the centre."
+    },
+    "ripples": {
+      "name": "Ripples",
+      "description": "Drops falling on still water, rings crossing rings; a tap drops one."
+    },
+    "drift": {
+      "name": "Drift",
+      "description": "Stars gliding past as if you were moving slowly through space; the pointer steers."
+    },
+    "flowing-lines": {
+      "name": "Flowing Lines",
+      "description": "Wavy lines across the screen that bend towards the pointer; a tap sends a wave."
+    },
+    "interactive-dots": {
+      "name": "Interactive Dots",
+      "description": "A grid of dots that pulse and answer the pointer."
+    },
+    "vertical-bars": {
+      "name": "Vertical Bars",
+      "description": "Upright bars that rise and fall in a soft, shifting pattern."
+    },
+    "horizontal-bars": {
+      "name": "Horizontal Bars",
+      "description": "Flowing horizontal bars that move aside for the pointer."
+    },
+    "sliding-ease": {
+      "name": "Sliding Ease",
+      "description": "Bars that slide smoothly into place and away again."
+    },
+    "dot-particles": {
+      "name": "Dot Particles",
+      "description": "Floating dots; a tap sets off a burst of them."
+    },
+    "smooth-wavy": {
+      "name": "Smooth Wavy",
+      "description": "Layers of wavy lines moving in several directions."
+    },
+    "flowing-ribbons": {
+      "name": "Flowing Ribbons",
+      "description": "A mesh that folds and waves like ribbons in the wind."
+    },
+    "flowing-dots": {
+      "name": "Flowing Dots",
+      "description": "Dots carried along on slow, swirling currents."
+    },
+    "weather": {
+      "name": "Weather",
+      "description": "The weather where you are, from the Weather app on this box, over a sky that follows the time of day."
+    }
+  },
+  "wallpaperGallery": {
+    "title": "Wallpaper",
+    "cancel": "Cancel",
+    "done": "Done",
+    "new": "New",
+    "throughTheDay": "{name}, through the day",
+    "choosePhoto": "Choose a photo",
+    "chooseAnother": "Choose another photo",
+    "yourPhoto": "Your photo",
+    "sections": {
+      "live": {
+        "title": "Live",
+        "note": "Moving patterns in your colours. They react to the pointer; a tap does something on some."
+      },
+      "time": {
+        "title": "Time of day and weather",
+        "note": "Colours that follow the clock, from dawn to night. Weather shows the weather at the place saved in the Weather app on this box; without the Weather app it shows a clear sky that follows the time of day."
+      },
+      "own": {
+        "title": "Your own",
+        "note": "A photo from this device (JPEG, PNG or WebP, up to 20 MB). It is kept on your box, with its backups, and only you can see it."
+      },
+      "plain": {
+        "title": "Plain colours",
+        "note": "Still colours, the gentlest on a battery."
+      }
+    },
+    "plain": {
+      "slate": "Slate",
+      "mist": "Mist",
+      "harbor": "Harbor",
+      "clay": "Clay",
+      "dusk": "Dusk"
+    },
+    "weatherLine": {
+      "ok": "{weather} at {place}, from the Weather app",
+      "okNoPlace": "{weather}, from the Weather app",
+      "noApp": "No Weather app: a clear sky through the day.",
+      "oldApp": "Update Weather to see your weather.",
+      "noPlace": "Save a place in Weather to see its weather.",
+      "unavailable": "Weather isn't answering: a clear sky through the day.",
+      "waiting": "Asking the Weather app…",
+      "getWeather": "Get Weather",
+      "updateWeather": "Open the Market",
+      "openWeather": "Open Weather"
+    },
+    "weatherKinds": {
+      "clear": "Clear",
+      "clouds": "Clouds",
+      "rain": "Rain",
+      "snow": "Snow",
+      "storm": "Storm",
+      "fog": "Fog"
+    },
+    "upload": {
+      "sending": "Sending… {percent}%",
+      "tooLarge": "That photo is over 20 MB. Choose a smaller one.",
+      "notPhoto": "Choose a photo: JPEG, PNG or WebP.",
+      "failed": "The photo couldn't be sent. Try again."
+    },
+    "colours": "Colours",
+    "colourNames": {
+      "time": "Time of day",
+      "purple": "Purple",
+      "blue": "Blue",
+      "green": "Green",
+      "orange": "Orange",
+      "pink": "Pink",
+      "gray": "Gray",
+      "sunset": "Sunset",
+      "ocean": "Ocean",
+      "forest": "Forest",
+      "neon": "Neon"
+    },
+    "reactToMouse": "React to mouse",
+    "reactToTouch": "React to touch",
+    "moreSettings": "More settings",
+    "speed": "Speed",
+    "size": "Size",
+    "strength": "Strength",
+    "howMuchItReacts": "How much it reacts",
+    "turnOffAnimation": "Turn off animation",
+    "saveFailed": "The wallpaper couldn't be saved. Try Done again."
+  },
+  "widgetGallery": {
+    "title": "Add widgets",
+    "search": "Search widgets",
+    "sources": "Widgets from",
+    "all": "All widgets",
+    "youeye": "YouEye",
+    "noMatch": "No widget matches “{query}”.",
+    "none": "No widgets here yet.",
+    "hint": "Each widget is drawn in proportion to its size on your home. Click to add it, or drag it where you want it.",
+    "added": "{name} added to your home.",
+    "addNamed": "Add {name}",
+    "add": "Add",
+    "size": "Size",
+    "sizes": {
+      "small": "Small",
+      "medium": "Medium",
+      "large": "Large",
+      "strip": "Strip"
+    }
   }
 }

@@ -961,9 +961,7 @@
     "m3a78695388b3": "Home",
     "m89dd748442c1": "Apps",
     "m788011833a5a": "Notifications",
-    "m9dcff98e275f": "Timeline",
     "m74a883a037bc": "Settings",
-    "mefb52e7172b7": "Theme",
     "m48f0d3d397d4": "Sign out",
     "m7fb5995bca43": "Account menu",
     "m3313b27c5473": "Close account sheet",
@@ -1050,7 +1048,6 @@
     "m025f3d105c5c": "Domain is required",
     "mdbcd5e7bb7a0": "Light",
     "m60acc53f13a5": "Dark",
-    "m0286249762f7": "Auto",
     "m23e39291d613": "Saving…",
     "m45989de49fb7": "Details",
     "mba4520ab4f25": "Subdomain",
@@ -2090,7 +2087,6 @@
     "mbd2ae1d640e9": "{provider}: {state}; fallback: {fallback}. Availability is not an issuance promise.",
     "m9f19f38a7e23": "Type {container} to continue",
     "m9f896c35a09d": "Regular expression",
-    "m48e1645a3bf4": "Hello, {name}!",
     "m2f673d027cb1": "Failed to start order",
     "mf0f2383f8af8": "Verification failed",
     "m5aa40c1a8a54": "Failed to switch source",
@@ -2100,7 +2096,6 @@
     "m1a8ce79186c6": "Could not remove this app from Market",
     "m802f2bef7c23": "save failed",
     "mfc992827aa0d": "No response stream",
-    "mfd8014e9ab02": "Sign in as the appliance owner to continue.",
     "mb5ab949113b7": "Could not continue to the server.",
     "mf1e67275e7de": "Only an active administrator can manage app access.",
     "m2c7d5f3825cc": "App access settings could not be loaded.",
@@ -2714,7 +2709,11 @@
     "m7ff20352913c": "YouEye cannot tell who made a file. Only install files you got from someone you trust.",
     "mda76c0fdb425": "YouEye checked that the file is a valid app and that its image is the one its manifest names. It cannot tell who made it.",
     "m128b8de2b71a": "Install apps from a file",
-    "mb9908f01f91e": "Have an app as a .youeye-app file? Install it here. Only do this for files from someone you trust."
+    "mb9908f01f91e": "Have an app as a .youeye-app file? Install it here. Only do this for files from someone you trust.",
+    "m94ef44dffb13": "You don’t have access to this app",
+    "m654d7d9ab20c": "This app isn’t shared with you, or your access to it was taken away. Ask the person who runs this box for access, then try again.",
+    "connectionFailedAtInstallBusy": "Not connected when the app was installed: another operation was running on one of the apps. Approve it to try again.",
+    "connectionFailedAtInstallError": "Not connected when the app was installed: the connection could not be set up. Approve it to try again."
   },
   "settingsNavigation": {
     "profile": "Profile",
@@ -2864,6 +2863,12 @@
       "adds": "Adds {apps}",
       "install": "Add {count, plural, one {# app} other {# apps}}"
     },
+    "pin": {
+      "app": "Pin to drawer",
+      "folder": "Pin folder to drawer",
+      "pinned": "Pinned to your drawer",
+      "failed": "Couldn't pin it. Try again."
+    },
     "links": {
       "title": "Links",
       "website": "Website",
@@ -2887,12 +2892,21 @@
       "onlyUsersOffSignIn": "{site} accounts still sign in with {site} ID.",
       "onlyUsersLockedNoSignIn": "{app} has no sign-in of its own, so it stays for {site} users only.",
       "onlyUsersLockedHeader": "{app} takes who is signed in from {site} ID, so it stays for {site} users only.",
+      "onlyUsersLockedYouEye": "{app} signs in with {site} only (its own login is off), so it stays for {site} users only.",
+      "youeyeSignIn": "Sign in with {site} (the app’s own login off)",
+      "youeyeSignInOn": "Only {site} sign-in opens {app}; its own login is off. Phone apps and other servers still reach its API with its own key.",
+      "youeyeSignInOff": "{app} uses its own login, as usual.",
+      "youeyeSignInAdmins": "Everyone you let in is an administrator of {app}: it has one account, with full admin rights.",
       "nativeTitle": "A native app joins your dashboard",
       "nativeIntro": "{name} comes from {market}, not from YouEye's own Market. Beyond what a container app gets, it gets:",
       "nativeGateway": "A key to YouEye's app API, to show and read things for the people who use it",
       "nativeSurfaces": "Places on the dashboard: {surfaces}",
       "nativeNotifications": "Notifications to the people who use it",
-      "nativeProxy": "Calls to these sites through YouEye, once each person allows them: {hosts}"
+      "nativeProxy": "Calls to these sites through YouEye, once each person allows them: {hosts}",
+      "connectTitle": "Connect to",
+      "connectHint": "{app} is connected to these apps as part of the install. One you turn off waits for you in Settings → Apps → Connections.",
+      "connectNoDescription": "{from} is set up to work with {to}.",
+      "connectDismissed": "You turned this one down before."
     },
     "trending": "Trending",
     "trendingHint": "Popular apps and the ones gaining stars fastest, from their public numbers.",
@@ -3169,6 +3183,7 @@
     "open": "Open",
     "turnOff": "Turn off",
     "version": "Version {version}",
+    "usesSharedFolders": "{count, plural, one {Uses the shared folder {folders}} other {Uses the shared folders {folders}}}",
     "appSettings": "App settings",
     "notFound": "This app isn’t installed on this server.",
     "backToApps": "Back to Apps",
@@ -3215,10 +3230,16 @@
       "opening": "Opening to everyone…",
       "notOpen": "{app} is not open to everyone yet: {error}",
       "stillPending": "the change is saved but not applied yet",
-      "retry": "Try again"
+      "retry": "Try again",
+      "bypassTitle": "Open with the app’s own key",
+      "bypassHint": "Phone apps, browser extensions and other servers reach these paths of {app} without {site} sign-in. {app} asks them for its own API key.",
+      "bypassAllMethods": "all methods",
+      "youeyeSignInSwitching": "Restarting {app}…",
+      "youeyeSignInFailed": "{app} could not be switched: {error}"
     },
     "defaultSignIn": {
-      "title": "Sign-in it was installed with"
+      "title": "Sign-in it was installed with",
+      "notSetUp": "Not set up on this box: only a new install of the app creates this account, and this app reached the version that has it by an update."
     },
     "diagnostics": {
       "title": "Diagnostics",
@@ -3254,12 +3275,21 @@
       "confirmTitle": "Delete the shared folder {name}?",
       "confirmDescription": "{name} ({size}) and all its files are deleted. This cannot be undone.",
       "deleted": "The shared folder {name} was deleted.",
-      "deleteFailed": "The shared folder could not be deleted."
+      "deleteFailed": "The shared folder could not be deleted.",
+      "householdReady": "Household access: ready, every app can change its files",
+      "householdRunning": "Household access: being set up ({files, plural, one {# file} other {# files}} so far)",
+      "householdPending": "Household access: set up within the hour",
+      "householdRemovePending": "Household access: taken off within the hour",
+      "householdWaiting": "Household access: waiting for an app that uses it to run",
+      "householdFailed": "Household access failed: {error}",
+      "householdRemoving": "Household access: being taken off ({files, plural, one {# file} other {# files}} so far)",
+      "householdOff": "Household access: off",
+      "householdUnavailable": "Household access: available after the next YouEye update"
     }
   },
   "appAutoUpdates": {
     "switchLabel": "Update automatically",
-    "switchHint": "New versions install at night, a day after they come out, with a restore point made first.",
+    "switchHint": "New versions install at night, the first night they are out, with a restore point made first.",
     "boxOff": "Automatic app updates are off on this server.",
     "openUpdates": "Update settings",
     "turnedOn": "This app now updates by itself at night.",
@@ -3268,7 +3298,6 @@
     "loadFailed": "The automatic update setting could not be read.",
     "retry": "Try again",
     "tonight": "{version} installs by itself tonight.",
-    "later": "{version} installs by itself on a night once it is a day old.",
     "skipped": "The update to {version} could not start: too little free space for its download and restore point. It is tried again the next night.",
     "pending": "An update of this app is still finishing.",
     "heldManual": "{version} needs you: {reason}",
@@ -3283,7 +3312,7 @@
     "failedRecovery": "The update to {version} failed and the app waits for recovery.",
     "failedOther": "The update to {version} did not finish. It is not tried again automatically.",
     "boxSwitchLabel": "Install app updates automatically",
-    "boxSwitchHint": "Apps take new versions at night, inside the update window, once a version is a day old: one app at a time, each with a restore point first. An update that needs you waits for you, with a notice.",
+    "boxSwitchHint": "Apps take new versions at night, inside the update window, the first night a version is out: one app at a time, each with a restore point first. An update that needs you waits for you, with a notice.",
     "boxTurnedOn": "Apps now update by themselves at night.",
     "boxTurnedOff": "Apps now update only when you update them.",
     "tonightCount": "{count, plural, one {# app updates tonight.} other {# apps update tonight.}}",
@@ -3296,7 +3325,12 @@
     "skippedDownload": "The update to {version} could not be downloaded; the app kept running. It is tried again the next night.",
     "heldSkippedNightsOther": "{version} could not start three nights in a row. Update the app yourself to see why.",
     "heldWebPage": "{version} changes how the app is reached and needs you. Update the app yourself.",
-    "whatsNew": "What's new"
+    "whatsNew": "What's new",
+    "partManual": "{version} installs only when you update it: automatic YouEye updates are off.",
+    "partFailed": "The update to {version} failed and was put back as it was. It is tried again the next night.",
+    "partRecovery": "The update to {version} failed and could not be put back. Update it yourself.",
+    "partHeld": "{version} did not go through three nights in a row. Update it yourself to see why.",
+    "partSkipped": "The update to {version} could not start. It is tried again the next night."
   },
   "settingsSystem": {
     "update": {
@@ -3448,6 +3482,35 @@
         "title": "Server address",
         "change": "Change…",
         "import": "Import saved name…"
+      },
+      "rename": {
+        "stepReady": "Box ready",
+        "stepRestore": "Previous name",
+        "boxStarting": "The box is still starting. Try again in a minute.",
+        "namesUnreachable": "The YouEye Names service does not answer the box. Check the box's internet connection, or try again later.",
+        "boxStartingParts": "The box is still starting; not ready yet: {parts}. Try again in a minute.",
+        "partStopped": "This change needs {parts}, which is stopped. The box starts it again by itself within a few minutes, or you can start it now from Health; then try again.",
+        "bannerPartStopped": "The box cannot go on while {parts} is stopped. It starts it again by itself within a few minutes (or start it now from Health), then goes on.",
+        "parts": {
+          "pointer": "YouEye AI",
+          "identity": "YouEye ID",
+          "caddy": "the web gateway",
+          "pihole": "the network shield",
+          "control": "the Control Panel's start-up checks",
+          "names": "the YouEye Names service"
+        },
+        "restorePending": "The new name did not go through, and the previous one could not be fully put back yet. The box keeps trying by itself; this page shows when it is done.",
+        "earlierUnfinished": "An earlier name change did not finish. Finish it first (this page shows how), then make this change.",
+        "bannerTitle": "The last name change did not finish",
+        "bannerRestoring": "The change to {newDomain} stopped half-way. The box is putting {oldDomain} back by itself; you can try again now.",
+        "bannerFinishing": "The change to {newDomain} stopped half-way. The box finishes it by itself, and the Control Panel restarts when it is done; you can try again now.",
+        "bannerRunAgain": "The change to {newDomain} stopped half-way. Apply the same name or address again to finish it.",
+        "retry": "Retry now",
+        "retrying": "Trying…",
+        "nextTry": "Next try by itself at {time}",
+        "running": "A name change is already running. Try again when it has finished.",
+        "bannerExhausted": "The change to {newDomain} stopped half-way, and the box stopped trying by itself after several tries. Retry runs it again.",
+        "tries": "Tries that did not work so far: {attempts}. The Control Panel log says why."
       }
     },
     "backups": {
@@ -3538,19 +3601,14 @@
   "shell": {
     "navLabel": "Main",
     "home": "Home",
+    "search": "Search",
+    "allApps": "All apps",
     "apps": "Apps",
     "timeline": "Timeline",
     "you": "You",
     "youWithUnread": "You, {count, plural, one {# unread notification} other {# unread notifications}}",
     "close": "Close",
-    "admin": "Administrator",
     "notifications": "Notifications",
-    "settings": "Settings",
-    "theme": "Theme",
-    "themeLight": "Light",
-    "themeDark": "Dark",
-    "themeSystem": "System",
-    "signOut": "Sign out",
     "appList": "App list",
     "appListUnavailable": "The app list can't be reached right now."
   },
@@ -3574,8 +3632,8 @@
   "autoUpdates": {
     "noticeTitle": "Automatic updates are on",
     "noticeSystem": "This server now installs YouEye updates by itself every night between {start} and {end} ({zone} time). You can change the time or turn this off in Settings → Updates.",
-    "noticeApps": "This server now installs app updates by itself a day after they come out, at night between {start} and {end} ({zone} time). You can change the time or turn this off in Settings → Updates.",
-    "noticeBoth": "This server now installs YouEye updates every night between {start} and {end} ({zone} time), and app updates a day after they come out. You can change the time or turn this off in Settings → Updates.",
+    "noticeApps": "This server now installs app updates by itself, at night between {start} and {end} ({zone} time), the first night after they come out. You can change the time or turn this off in Settings → Updates.",
+    "noticeBoth": "This server now installs YouEye updates every night between {start} and {end} ({zone} time), and app updates the first night after they come out. You can change the time or turn this off in Settings → Updates.",
     "failedTitle": "A nightly update did not install",
     "rolledBackBody": "YouEye {version} was installed overnight but did not start correctly, so the server went back to {from}. It will not try {version} again; the next newer release installs as usual. Reason: {reason}",
     "failedBody": "YouEye {version} could not be installed overnight; the server still runs {from}. It will not try {version} again; the next newer release installs as usual. Reason: {reason}",
@@ -3598,7 +3656,7 @@
     "automatic": {
       "title": "Automatic updates",
       "system": "Install YouEye updates automatically",
-      "systemHint": "New versions of YouEye install at night, inside the window below. When one needs a restart, the server restarts only while at least 30 minutes of the window are left.",
+      "systemHint": "New versions of YouEye install at night, inside the window below. When one needs a restart, the server restarts only while at least 30 minutes of the window are left. Caddy, Pi-hole, the database and YouEye AI follow in the same window, one at a time, each put back as it was if its update fails. One that can't be put back waits for you.",
       "systemOn": "YouEye updates now install automatically.",
       "systemOff": "YouEye updates no longer install by themselves. Install them in Settings → System."
     },
@@ -3655,7 +3713,8 @@
       "rolledBack": "Rolled back",
       "failed": "Failed",
       "notYet": "Not installed yet",
-      "retryHint": "Nothing changed; it tries again the next night."
+      "retryHint": "Nothing changed; it tries again the next night.",
+      "sharedFolders": "{count, plural, one {{name} now uses the shared folder {folders}.} other {{name} now uses the shared folders {folders}.}}"
     },
     "summary": {
       "on": "Updates install automatically every night, {start}–{end} ({zone}).",
@@ -3750,5 +3809,46 @@
       "reallocated_sectors": "The disk has replaced {value, plural, one {# worn block} other {# worn blocks}} with spares.",
       "reported_uncorrectable": "The disk reports {value, plural, one {# error} other {# errors}} it could not correct."
     }
+  },
+  "appQueue": {
+    "waiting": "Waiting",
+    "waitingAfter": "Waiting, after {app}",
+    "waitingNext": "Waiting to start",
+    "waitingBackup": "Waiting for a backup or restore to finish",
+    "waitingSystem": "Waiting for the System update to finish",
+    "automatic": "(automatic update)",
+    "cancel": "Cancel",
+    "cancelling": "Cancelling…",
+    "cancelInstall": "Cancel the install of {app}",
+    "cancelUpdate": "Cancel the update of {app}",
+    "cancelBundle": "Cancel the install of {app}",
+    "cancelTooLate": "It has already started, so it can no longer be cancelled.",
+    "cancelFailed": "It could not be cancelled. Try again.",
+    "cancelled": "Cancelled. Nothing changed.",
+    "runningInstall": "Installing {app}…",
+    "runningUpdate": "Updating {app}…",
+    "runningUpdateStage": "Updating {app}: {stage}",
+    "runningShortInstall": "Installing",
+    "runningShortUpdate": "Updating",
+    "stageDownload": "Downloading the new version",
+    "stageStopping": "Stopping the app",
+    "stageRestorePoint": "Making a restore point",
+    "stageNewImage": "Putting the new version in place",
+    "stageStarting": "Starting the app",
+    "stageHealthCheck": "Checking that the app works",
+    "stageDone": "Finishing"
+  },
+  "hostSpace": {
+    "stateWarningTitle": "YouEye’s own storage is filling up",
+    "stateCriticalTitle": "YouEye’s own storage is almost full: updates may fail",
+    "stateBody": "{free} of {total} is free ({percent}%) on State, the part of the disk where YouEye keeps its logs, its earlier versions and the files of System updates.",
+    "stateAdvice": "Once a day YouEye removes the old versions and update files it no longer needs. If this stays, run youeye update core prune on the server’s console, or prepare a diagnostics report in Settings → General and send it to YouEye support.",
+    "dataWarningTitle": "Disk space is running low",
+    "dataErrorTitle": "Disk space is low",
+    "dataCriticalTitle": "The disk is almost full",
+    "dataBody": "{percent}% of the space for apps and their data is in use: {free} free of {total}.",
+    "dataBodyPercent": "{percent}% of the space for apps and their data is in use.",
+    "dataAdvice": "Remove apps or files you no longer need, or plan for a larger disk.",
+    "dataAdviceCritical": "App installs and restores, and updates of YouEye’s own services (the database, the web server, Pi-hole), wait until there is room again. Remove apps or files you no longer need, or move to a larger disk."
   }
 }

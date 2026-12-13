@@ -9,6 +9,7 @@ import { eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db, ensureSchema } from "@/db";
 import { widgets } from "@/db/schema";
+import { closeUpPages } from "@/lib/hooks/home-pages.mjs";
 
 /** Default widget layout for new users */
 const DEFAULT_WIDGETS = [
@@ -61,6 +62,8 @@ export interface WidgetData {
   height: number;
   settings: Record<string, unknown>;
   order: number;
+  /** The desktop home's page (0 is the first; widgets saved before pages are there). */
+  page: number;
 }
 
 const widgetLayoutSchema = z.array(z.object({
@@ -72,7 +75,25 @@ const widgetLayoutSchema = z.array(z.object({
   height: z.number().finite(),
   settings: z.record(z.string(), z.unknown()).optional(),
   order: z.number().int().optional(),
+  page: z.number().int().min(0).max(999).optional(),
 }));
+
+const homeKeyOf = (settings: unknown) => {
+  const key = (settings as { homeKey?: unknown } | null | undefined)?.homeKey;
+  return typeof key === "string" ? key : null;
+};
+
+/**
+ * A layout to save, checked: refused (throws) unless every widget is well formed. A widget without a page (sent by
+ * a page open since before pages) keeps the page its saved copy is on (`savedPage`, by its home key), else goes on
+ * the first. Pages nothing is on are dropped (the pages after them move down), so the home never keeps an empty page.
+ */
+export function parseWidgetLayout(widgetData: unknown, savedPage: (homeKey: string) => number | undefined = () => undefined) {
+  return closeUpPages(widgetLayoutSchema.parse(widgetData).map((w) => {
+    const key = homeKeyOf(w.settings);
+    return { ...w, page: w.page ?? (key ? savedPage(key) : undefined) ?? 0 };
+  })).widgets;
+}
 
 /** Get all widgets for a user. Returns defaults if user has none. */
 export async function getUserWidgets(userId: string): Promise<WidgetData[]> {
@@ -112,14 +133,21 @@ export async function saveUserWidgets(
     height: number;
     settings?: Record<string, unknown>;
     order?: number;
+    page?: number;
   }>
 ): Promise<WidgetData[]> {
   // Validate the complete replacement before touching the saved layout.
-  const replacement = widgetLayoutSchema.parse(widgetData);
+  let replacement = parseWidgetLayout(widgetData);
   await ensureSchema();
   return db.transaction(async (tx) => {
     // Serialize replacements even when this account currently has no rows.
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`youeye:widgets:${userId}`}, 0))`);
+    if (widgetData.some((w) => w.page === undefined)) {
+      // Sent without pages (a page left open across the update): each widget stays on the page it is saved on.
+      const saved = await tx.select({ settings: widgets.settings, page: widgets.page }).from(widgets).where(eq(widgets.userId, userId));
+      const pages = new Map(saved.flatMap((row) => { const key = homeKeyOf(row.settings); return key ? [[key, row.page] as const] : []; }));
+      replacement = parseWidgetLayout(widgetData, (key) => pages.get(key));
+    }
     await tx.delete(widgets).where(eq(widgets.userId, userId));
     if (replacement.length === 0) return [];
 
@@ -134,6 +162,7 @@ export async function saveUserWidgets(
         height: w.height,
         settings: w.settings ?? {},
         order: w.order ?? i,
+        page: w.page,
       })),
     ).returning();
     return created.map(toWidgetData);
@@ -141,7 +170,7 @@ export async function saveUserWidgets(
 }
 
 /** Map a database widget row to the client-facing shape */
-function toWidgetData(row: typeof widgets.$inferSelect): WidgetData {
+export function toWidgetData(row: typeof widgets.$inferSelect): WidgetData {
   return {
     id: row.id,
     widgetType: row.widgetType,
@@ -152,5 +181,6 @@ function toWidgetData(row: typeof widgets.$inferSelect): WidgetData {
     height: row.height,
     settings: (row.settings as Record<string, unknown>) ?? {},
     order: row.order ?? 0,
+    page: row.page ?? 0,
   };
 }

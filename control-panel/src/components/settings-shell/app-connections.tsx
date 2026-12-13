@@ -268,6 +268,11 @@ export function AppConnections({ appId, appName, nameOf }: {
                     {installed ? translateInterface("m8c8eb54074f4", { from }) : translateInterface("me1d37689abed", { to })}
                     {s.scope === "user" ? ` ${translateInterface("m6f90797e1749")}` : s.scope === "service" ? ` ${translateInterface("m287ff2d5346e")}` : ""}
                   </p>
+                  {s.failure && installed && (
+                    <p className="mt-0.5 flex items-start gap-1.5 text-[13px] leading-relaxed text-destructive [overflow-wrap:anywhere]">
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />{translateInterface(s.failure.code === "busy" ? "connectionFailedAtInstallBusy" : "connectionFailedAtInstallError")}
+                    </p>
+                  )}
                   {errorFor(s.id)}
                 </div>
                 <div className="flex shrink-0 items-center gap-2">

@@ -59,7 +59,7 @@ test('the install dialog shows the section only for apps that ask, and sends bot
 test('the install dialog: "Can reach devices on your home network" on for apps that ask, in the advanced options for the others', () => {
   const dialog = read('src/components/market/install-dialog.tsx');
   assert.match(dialog, /useState\(\(\) => Boolean\(app\.lanAccess\)\)/);
-  assert.match(dialog, /useState<'all_users' \| 'owner'>\(\(\) => app\.defaultAccess === 'owner' \? 'owner' : 'all_users'\)/);
+  assert.match(dialog, /useState<'all_users' \| 'owner'>\(\(\) => defaultAccessMode\(app, Boolean\(app\.youeyeSignIn\)\)\)/);
   assert.match(dialog, /\{app\.lanAccess && row\('lan-access', marketStore\('devices\.lanAccess'\),\n\s+lanAccessHint\(\{ app: app\.name, asks: true, reason: app\.lanAccess\.reason \}\), lanAccess, setLanAccess\)\}/);
   assert.match(dialog, /\{!app\.lanAccess && row\('lan-access', marketStore\('devices\.lanAccess'\),\n\s+lanAccessHint\(\{ app: app\.name, asks: false \}\), lanAccess, setLanAccess\)\}/);
   assert.match(dialog, /internetChoice && row\('internet', marketStore\('devices\.internet'\)/);
@@ -158,8 +158,12 @@ test("home network refusals reach the screens as codes, shown in the owner's lan
   assert.match(screens, /throw new Error\(homeNetworkError\(payload\.code, appName\) \?\? /);
   assert.match(read('src/app/market/[appId]/page.tsx'), /homeNetworkError\(event\.code, app\.name\)/);
   assert.match(read('src/components/market/install-from-url-dialog.tsx'), /homeNetworkError\(event\.code, preview\?\.name \?\? ''\)/);
+  // Both install routes run their install as a job of the app queue (install-jobs.ts), whose error event keeps the code.
+  const jobs = read('src/lib/market/install-jobs.ts');
+  assert.match(jobs, /const code = installErrorCode\(err\);\s*const event = errorEvent\(errorMsg, code\);/);
+  assert.match(jobs, /\.\.\.\(code \? \{ code \} : \{\}\)/);
   for (const route of ['src/app/api/market/install/route.ts', 'src/app/api/market/install-url/route.ts']) {
-    assert.match(read(route), /\.\.\.\(installErrorCode\(err\) \? \{ code: installErrorCode\(err\) \} : \{\}\)/);
+    assert.match(read(route), /followInstallJob\(/);
   }
 });
 

@@ -12,6 +12,8 @@ package_list="${PACKAGE_LIST_PATH:-$(realpath -m -- "$output_dir/..")/debian-pac
 build_inputs="${BUILD_INPUTS_PATH:-$source_dir/appliance/build-inputs.json}"
 # shellcheck source=build-inputs.sh
 . "$script_dir/build-inputs.sh"
+# shellcheck source=image-fill.sh
+. "$script_dir/image-fill.sh"
 if ! build_inputs_validate "$build_inputs"; then
     printf 'BUILD_INPUTS_PATH must name valid youeye.build-inputs.v1 appliance build inputs: %s\n' "$build_inputs_error" >&2
     exit 1
@@ -511,18 +513,34 @@ make_ext4_image() {
     local size=$2
     local label=$3
     local uuid=$4
+    local name=$5
+    if ! image_fill_tree "$name" "$rootfs" "$size"; then
+        printf 'Refusing appliance image: %s\n' "$image_fill_error" >&2
+        exit 1
+    fi
     rm -f "$image"
     truncate -s "$size" "$image"
     # Kernel-mounted population changes ext4 allocation and journal metadata.
     # Feed one sorted archive to mke2fs so every inode is created offline in a
     # stable order, and set the hash seed before backup superblocks are written.
+    local -a pipe_status=()
     tar --sort=name --format=posix --numeric-owner --acls --xattrs --selinux \
         --mtime="@$source_date_epoch" --pax-option=delete=atime,delete=ctime \
         -C "$rootfs" -cf - . | \
         E2FSPROGS_FAKE_TIME="$source_date_epoch" mkfs.ext4 -q -F \
             -L "$label" -U "$uuid" -O ^orphan_file \
             -E "lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0,hash_seed=$uuid" \
-            -d - "$image"
+            -d - "$image" || pipe_status=("${PIPESTATUS[@]}")
+    if ((${#pipe_status[@]} > 0)); then
+        if ((pipe_status[0] != 0 && pipe_status[1] == 0)); then
+            printf 'Refusing appliance image: %s: tar could not read the image tree (exit %d; its error is above).\n' "$name" "${pipe_status[0]}" >&2
+        else
+            image_fill_no_room "$name" "$rootfs" "$size"
+            printf 'Refusing appliance image: %s (mkfs.ext4 exit %d, tar exit %d; their errors are above)\n' \
+                "$image_fill_error" "${pipe_status[1]}" "${pipe_status[0]}" >&2
+        fi
+        exit 1
+    fi
     local check_status=0
     E2FSPROGS_FAKE_TIME="$source_date_epoch" e2fsck -fyD "$image" >/dev/null || check_status=$?
     if ((check_status > 1)); then
@@ -536,6 +554,10 @@ make_ext4_image() {
         "set_super_value mkfs_time @$source_date_epoch" \
         "set_super_value wtime @$source_date_epoch" > "$debugfs_commands"
     debugfs -w -f "$debugfs_commands" "$image" >/dev/null 2>&1
+    if ! image_fill_check "$name" "$image" "$size"; then
+        printf 'Refusing appliance image: %s\n' "$image_fill_error" >&2
+        exit 1
+    fi
 }
 
 deterministic_uuid() {
@@ -545,10 +567,12 @@ deterministic_uuid() {
 }
 system_uuid="$(deterministic_uuid "$source_tree-system")"
 recovery_uuid="$(deterministic_uuid "$source_tree-recovery")"
-make_ext4_image "$artifacts/system-root.img" 6G YE-SYSTEM-IMAGE "$system_uuid"
+make_ext4_image "$artifacts/system-root.img" 6G YE-SYSTEM-IMAGE "$system_uuid" 'System image'
+system_image_fill="$(image_fill_json)"
 # Recovery creates no containers: it is made without the container base.
 rm -rf -- "$rootfs/usr/share/youeye/container-base"
-make_ext4_image "$artifacts/internal-recovery.img" 4G YE-RECOVERY-IMG "$recovery_uuid"
+make_ext4_image "$artifacts/internal-recovery.img" 4G YE-RECOVERY-IMG "$recovery_uuid" 'Recovery image'
+recovery_image_fill="$(image_fill_json)"
 # Compression is a source-owned reproducibility input, never host-adaptive.
 # One worker stays within each bounded executor slot when A/B run together.
 [[ $(zstd --version) == *"v1.5.7,"* ]] || { printf 'Expected Zstandard 1.5.7 for reproducible appliance compression.\n' >&2; exit 1; }
@@ -648,6 +672,7 @@ jq -S -n \
 	--arg cp_version "$cp_version" --arg cp_tree "$cp_tree" --arg cp_sha256 "$cp_sha256" \
 	--arg ui_version "$ui_version" --arg ui_tree "$ui_tree" --arg ui_sha256 "$ui_sha256" \
 	--argjson source_date_epoch "$source_date_epoch" \
+	--argjson system_image_fill "$system_image_fill" --argjson recovery_image_fill "$recovery_image_fill" \
 	'{schema:"youeye.system-update.v1",target_image_version:$target_image_version,
 	  build_id:$build_id,source_tree:$source_tree,
 	  architecture:"amd64",firmware_mode:"uefi",hardware_profile:"youeye-appliance-amd64-v1",
@@ -661,6 +686,7 @@ jq -S -n \
 	    spine:{version:$spine_version,source_tree:$spine_tree,artifact_sha256:$spine_sha256},
 	    control_panel:{version:$cp_version,source_tree:$cp_tree,artifact_sha256:$cp_sha256},
 	    ui:{version:$ui_version,source_tree:$ui_tree,artifact_sha256:$ui_sha256}},
+	  image_fill:{system:$system_image_fill,recovery:$recovery_image_fill},
 	  artifacts:$artifacts[0],source_date_epoch:$source_date_epoch}' > "$artifacts/system-update-manifest.json"
 
 
@@ -951,7 +977,18 @@ fi
 hybrid_tree="$work_dir/hybrid-tree"
 rm -rf "$hybrid_tree"
 install -d -m 0755 "$hybrid_tree"
-xorriso -osirrox on -indev "$live_iso" -extract / "$hybrid_tree" >/dev/null 2>&1
+# Quiet when it works; when it fails, its own words and the free space say why
+# (a full build file system ends it with exit 5 and nothing else on screen).
+extract_log="$work_dir/xorriso-extract.log"
+extract_status=0
+xorriso -osirrox on -indev "$live_iso" -extract / "$hybrid_tree" >"$extract_log" 2>&1 || extract_status=$?
+if ((extract_status != 0)); then
+    printf 'Extracting the live-build ISO failed (xorriso exit %d). Its last lines:\n' "$extract_status" >&2
+    tail -n 30 -- "$extract_log" >&2 || true
+    printf 'Free space where the build writes:\n' >&2
+    df -h -- "$hybrid_tree" >&2 || true
+    exit "$extract_status"
+fi
 if [[ ! -f $hybrid_tree/boot/grub/efi.img ]]; then
     printf 'live-build ISO is missing boot/grub/efi.img.\n' >&2
     exit 1

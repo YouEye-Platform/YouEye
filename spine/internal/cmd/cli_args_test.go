@@ -178,8 +178,10 @@ func TestAppCredentialsPathAndEntries(t *testing.T) {
 	entries := appCredentialEntries(map[string]interface{}{"credentials": []interface{}{
 		map[string]interface{}{"label": "Admin", "username": "admin", "password": "fixture"},
 		"not an object",
+		map[string]interface{}{"label": "Late", "username": "admin@localhost", "password": "", "notSetUp": true},
 	}})
-	if len(entries) != 1 || entries[0] != (appCredentialEntry{"Admin", "admin", "fixture"}) {
+	if len(entries) != 2 || entries[0] != (appCredentialEntry{Label: "Admin", Username: "admin", Password: "fixture"}) ||
+		entries[1] != (appCredentialEntry{Label: "Late", Username: "admin@localhost", NotSetUp: true}) {
 		t.Fatalf("entries = %+v", entries)
 	}
 	if len(appCredentialEntries(map[string]interface{}{"credentials": []interface{}{}})) != 0 {

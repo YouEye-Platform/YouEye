@@ -45,7 +45,7 @@ test('phone: /settings is the list of sections; a section leads back to it, a su
   assert.match(shell, /className="space-y-6 md:hidden"/);
   assert.match(shell, /className="hidden w-full shrink-0 md:block md:w-52"/);
   assert.match(shell, /<Link href="\/settings" className="settings-back">/);
-  assert.match(shell, /<Link href=\{parent\.href\} className="settings-back mb-2">/);
+  assert.match(shell, /<Link href=\{back\} className="settings-back mb-2">/);
   // Role-gated: personal sections need a user context, server sections an admin.
   assert.match(shell, /hasUserContext \? \[\.\.\.USER_SECTIONS\] : \[\]/);
   assert.match(shell, /isAdmin \? \[\.\.\.ADMIN_SECTIONS\] : \[\]/);

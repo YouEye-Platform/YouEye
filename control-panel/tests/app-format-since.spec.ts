@@ -89,6 +89,13 @@ const EXAMPLES: Record<string, { manifest: Record<string, unknown>; setups?: Rec
   'app:image_file': {
     manifest: appDocument({ image_file: { url: 'https://github.com/YouEye-Platform/Notes/releases/download/v0.8.0/image.tar', sha256: 'b'.repeat(64), size: 1000 } }),
   },
+  'app:gate_bypass': {
+    manifest: appDocument({ gate_bypass: [{ paths: ['/api/*'], methods: ['GET'], why: 'The app checks its own API key.' }],
+      env: { AUTH_OFF: '${access.youeye_sign_in}' } }),
+  },
+  'app:sidecars[].shared': {
+    manifest: appDocument({ sidecars: [{ name: 'kavita', image: `ghcr.io/example/kavita${PIN}`, shared: { media: '/books' } }] }),
+  },
   'app:source.package': {
     manifest: appDocument({ image: undefined, source: { node: '24', package: {
       url: 'https://github.com/YouEye-Platform/Notes/releases/download/v0.6.4/standalone.tar', sha256: 'b'.repeat(64), size: 1000,
@@ -226,6 +233,7 @@ test('a variable newer than the first format needs its YouEye version, like a fi
     { variable: 'peer.page.title', since: '0.6.24' },
     { variable: 'peer.page.icon', since: '0.6.24' },
     { variable: 'peer.page.audience', since: '0.6.24' },
+    { variable: 'access.youeye_sign_in', since: '0.9.0' },
   ]);
   for (const row of VARIABLES_SINCE) assert.ok(findVariable(row.variable), row.variable);
   const example = { manifest: appDocument({ env: { ND_REVERSEPROXYWHITELIST: '${app.network_cidr}' } }) };

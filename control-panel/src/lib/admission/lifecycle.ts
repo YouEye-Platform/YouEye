@@ -1,5 +1,8 @@
-import { ensureAppAdmission, getAdmissionPolicy, reserveAppUserData, saveResourceOwnership } from './store';
+import { ensureAppAdmission, getAdmissionPolicy, reserveAppUserData, saveResourceOwnership, setGateBypass } from './store';
 import { ensureIdentitySchema, getClient, identityCommand as command, identityRows as rows, identitySql as sql } from '@/lib/identity/store';
+import { clearForwardAuthCaches } from '@/lib/identity/forward-auth-cache';
+import { isGateBypassList } from './gate-bypass';
+import { youeyeSignInOn } from '@/lib/market/public-access';
 import { listInstalledApps, readInstallMetadata, readRetainedInstallMetadata, saveInstallMetadata } from '@/lib/market/metadata';
 import { getConfig, setConfig, buildForwardAuthHandler, currentControlPanelDials, resolveCaddyUpstreamDial } from '@/lib/caddy/client';
 import { applyControlPanelRetry, canonicalJSON } from '@/lib/caddy/servers';
@@ -79,6 +82,11 @@ async function bindInstalledAdmissionUnderLifecycle(metadata: InstallMetadata, a
       }
     }
   }
+  // The paths the gate lets through on the app's own key: the record's list while the app signs in with YouEye only
+  // (none removes earlier ones). A list that is not well formed (edited by hand) lets nothing through: the safe side.
+  onStep('gate bypass');
+  await setGateBypass(policy.installationId, host,
+    youeyeSignInOn(metadata) && isGateBypassList(metadata.gateBypass) ? metadata.gateBypass : []);
   onStep('volumes');
   for (const volume of metadata.storageVolumes || []) {
     // Existing shared-group mounts need a separately resolved share declaration;
@@ -335,7 +343,9 @@ async function retainAdmissionOnUninstallHere(appId: string, keepData: boolean) 
       declaration = jsonb_set(declaration, '{state}', ${sql(JSON.stringify(keepData ? 'retained' : 'deleted'))}::jsonb)
       WHERE installation_id = ${sql(policy.installationId)}::uuid AND state <> 'quarantined';
     DELETE FROM admission_routes WHERE installation_id = ${sql(policy.installationId)}::uuid;
+    DELETE FROM admission_gate_bypass WHERE installation_id = ${sql(policy.installationId)}::uuid;
     COMMIT;`);
+  clearForwardAuthCaches();
 }
 
 /**

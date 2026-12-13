@@ -5,12 +5,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -59,8 +62,21 @@ type CoreCheckpointInventory struct {
 // SQL, container environments or owner values.
 type NativeCoreCheckpoint struct {
 	DNSHostAddress func(context.Context) (string, error)
+	// StartKeptDNS starts Pi-hole the way Spine's host-IP check does, for a health step after a restart of the box
+	// (startKeptDNS). Nil: the health step leaves it to that check.
+	StartKeptDNS func(context.Context) error
 	// Set only while the exact original recovery child is locked and settled.
-	allowDNSRepairStart  bool
+	allowDNSRepairStart bool
+	// forceStop: the recovery fence's last try stops by force a writer that does not stop by itself (stopWriter).
+	forceStop bool
+	// leaveWritersOpen: on the same last try, closeCheckpointWriters holds and stops every other container after one
+	// that did not stop, and a fence of a checkpoint that never activated then passes with that one left as it is
+	// (Fence, coreFenceLeftOpenEvidence), so that the box opens again on its installed release.
+	leaveWritersOpen bool
+	// fenceUnapplied: the recovery fence of a checkpoint that never activated (coreCheckpointUnapplied), on every
+	// try. An app container that an earlier try left neither running nor stopped (Error, Frozen) is then one more
+	// writer to stop, not a changed box: it is stopped again, and the last try may leave it open as above.
+	fenceUnapplied       bool
 	recoveryPreviousBoot string
 	recoveryCurrentBoot  string
 	AvailableDataBytes   func(string) (uint64, error)
@@ -91,8 +107,15 @@ func (w *coreBoundedOutput) Write(p []byte) (int, error) {
 }
 
 func captureCoreNative(ctx context.Context, program string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	return runCoreNative(ctx, 2*time.Minute, false, program, args...)
+}
+
+// runCoreNative runs one native command within limit. quiet leaves a failure out of the journal: the caller
+// expects it (an app's stop that ends with its container, a state look while Incus stops it) and says what counts.
+func runCoreNative(ctx context.Context, limit time.Duration, quiet bool, program string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
+	asked := args // the journal and the error name the command as its caller wrote it
 	if program == "incus" {
 		var err error
 		args, err = coreNativeIncusArgs(args)
@@ -101,13 +124,210 @@ func captureCoreNative(ctx context.Context, program string, args ...string) ([]b
 		}
 	}
 	cmd := exec.CommandContext(ctx, program, args...)
+	cmd.WaitDelay = 5 * time.Second // a child that keeps the output open does not outlast the time limit
 	out := &coreBoundedOutput{limit: 32 << 20}
-	cmd.Stdout, cmd.Stderr = out, io.Discard
+	stderr := &coreTailOutput{limit: coreNativeStderrLimit}
+	cmd.Stdout, cmd.Stderr = out, stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("native checkpoint observation failed")
+		if quiet {
+			return nil, coreNativeCommandFailure(ctx, err, program, asked)
+		}
+		return nil, coreNativeCommandFailed(ctx, err, program, asked, stderr.String())
 	}
 	return out.Bytes(), nil
 }
+
+// coreNativeStderrLimit bounds what a failed native command leaves in the journal.
+const coreNativeStderrLimit = 2 << 10
+
+// errCoreNativeCommand: a native command of the checkpoint, the recovery fence or the release ended with an error
+// (its exit status, a time limit, or a program that could not run). The error names the command (program and
+// subcommand) and nothing it printed: the text reaches the action's evidence and the status answer
+// (coreRunnerEffectEvidence). What Incus or the program said goes to the journal only (coreNativeCommandFailed).
+var errCoreNativeCommand = errors.New("native command failed")
+
+type coreNativeCommandError struct {
+	Command  string
+	ExitCode int // -1: it did not exit by itself (time limit, could not be started)
+}
+
+func (e *coreNativeCommandError) Error() string {
+	if e.ExitCode < 0 {
+		return fmt.Sprintf("native command %q did not finish", e.Command)
+	}
+	return fmt.Sprintf("native command %q failed (exit status %d)", e.Command, e.ExitCode)
+}
+
+func (e *coreNativeCommandError) Unwrap() error { return errCoreNativeCommand }
+
+// coreNativeCommandName is a command's program and subcommand ("incus stop", "incus config set", "nft"): never its
+// arguments, which name containers and paths but may also carry SQL or a script.
+func coreNativeCommandName(program string, args []string) string {
+	name := program
+	if program != "incus" {
+		return name
+	}
+	words := 0
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		name += " " + arg
+		words++
+		if words == 2 || (arg != "config" && arg != "image" && arg != "network" && arg != "storage" && arg != "snapshot" && arg != "profile") {
+			break
+		}
+	}
+	return name
+}
+
+// coreNativeCommandFailed writes the failed command with its arguments, exit status and a bounded tail of its error
+// output to the journal, and returns the error that names only the command.
+func coreNativeCommandFailed(ctx context.Context, err error, program string, args []string, stderr string) error {
+	failure := coreNativeCommandFailure(ctx, err, program, args)
+	redacted, secrets := coreRedactedArgs(args)
+	line := strings.Join(append([]string{program}, redacted...), " ")
+	if len(stderr) >= coreNativeStderrLimit {
+		// The kept tail may begin inside a value: it starts at its first full line, or (one long line) its first
+		// full word.
+		cut := strings.TrimRight(stderr, "\n")
+		if i := strings.IndexByte(cut, '\n'); i >= 0 {
+			stderr = "… " + cut[i+1:]
+		} else if i := strings.IndexAny(cut, " \t"); i >= 0 {
+			stderr = "… " + cut[i+1:]
+		} else {
+			stderr = ""
+		}
+	}
+	// What the command printed may repeat a value it was given; the longest first, so a shorter value inside a
+	// longer one does not break the longer one's match. A value under 4 characters is not looked for: it would
+	// blank ordinary words.
+	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
+	for _, secret := range secrets {
+		if len(secret) >= 4 {
+			stderr = strings.ReplaceAll(stderr, secret, "…")
+		}
+	}
+	if len(line) > 512 {
+		line = strings.ToValidUTF8(line[:512], "") + "…"
+	}
+	cause := strings.Join(strings.Fields(stderr), " ")
+	switch {
+	case failure.ExitCode >= 0:
+		line += fmt.Sprintf(" (exit status %d)", failure.ExitCode)
+	case ctx.Err() != nil:
+		line += " (time limit reached)"
+	default:
+		line += " (" + err.Error() + ")"
+	}
+	if cause != "" {
+		line += ": " + cause
+	}
+	coreCheckpointNotice(slog.LevelWarn, "native command failed: "+line)
+	return failure
+}
+
+func coreNativeCommandFailure(_ context.Context, err error, program string, args []string) *coreNativeCommandError {
+	failure := &coreNativeCommandError{Command: coreNativeCommandName(program, args), ExitCode: -1}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() >= 0 {
+		failure.ExitCode = exit.ExitCode()
+	}
+	return failure
+}
+
+// coreSecretWord: an argument naming one of these carries a secret in its value.
+var coreSecretWord = regexp.MustCompile(`(?i)pass|secret|token|key|pgoptions|credential`)
+
+// coreRedactedArgs is a failed command's arguments as the journal may keep them, with the values it took out. "…"
+// stands for the value of every environment variable given to a command (`--env NAME=value`, `--env=NAME=value`,
+// `-e`, `--setenv`, `-E`, before any `--`), of every Incus `environment.` key (`environment.NAME=value`, or
+// `config set`/`profile set <name> environment.NAME <value>`), of a key or NAME=value whose name says it is a
+// secret, and of nothing else (the box's database passwords travel those ways). SQL given as an argument is kept: it
+// names no secret.
+func coreRedactedArgs(args []string) (out, secrets []string) {
+	out = make([]string, len(args))
+	copy(out, args)
+	redactValue := func(arg string) string {
+		value, name := arg, ""
+		if i := strings.Index(arg, "="); i >= 0 {
+			value, name = arg[i+1:], arg[:i]
+			arg = arg[:i+1]
+		} else {
+			arg = ""
+		}
+		if value != "" {
+			secrets = append(secrets, value)
+			// A value such as PGOPTIONS's "-c name=secret" carries the secret after an '=' of its own (and base64
+			// ends in '=' itself): every part after an '=' is looked for too, for a variable whose name says secret.
+			for rest := value; coreSecretWord.MatchString(name) && strings.Contains(rest, "="); {
+				rest = rest[strings.Index(rest, "=")+1:]
+				if trimmed := strings.TrimRight(rest, "="); trimmed != "" {
+					secrets = append(secrets, rest, trimmed)
+				}
+			}
+		}
+		return arg + "…"
+	}
+	secretKey := func(key string) bool {
+		return strings.HasPrefix(key, "environment.") || coreSecretWord.MatchString(key)
+	}
+	// `config set [<instance>] <key> <value>` (and profile set), with any flags: the value after a secret key,
+	// whole (it may hold '=' or begin with '-').
+	keyValue := map[int]bool{}
+	setAt := -1
+	for i := 1; i < len(args); i++ {
+		if setAt < 0 {
+			if args[i] == "set" && (args[i-1] == "config" || args[i-1] == "profile") {
+				setAt = i
+			}
+			continue
+		}
+		if i+1 < len(args) && !strings.HasPrefix(args[i], "-") && !strings.Contains(args[i], "=") && secretKey(args[i]) {
+			keyValue[i+1] = true
+			i++
+		}
+	}
+	options := true // a command's own options end at "--"; what follows belongs to the program it runs
+	for i, arg := range out {
+		if arg == "--" {
+			options = false
+		}
+		previous := ""
+		if i > 0 {
+			previous = args[i-1]
+		}
+		switch {
+		case keyValue[i]:
+			out[i] = "…"
+			secrets = append(secrets, arg)
+		case options && (previous == "--env" || previous == "-e" || previous == "--setenv" || previous == "-E"):
+			out[i] = redactValue(arg)
+		case options && (strings.HasPrefix(arg, "--env=") || strings.HasPrefix(arg, "--setenv=")):
+			flag := arg[:strings.Index(arg, "=")+1]
+			out[i] = flag + redactValue(strings.TrimPrefix(arg, flag))
+		case strings.Contains(arg, "=") && secretKey(arg[:strings.Index(arg, "=")]):
+			out[i] = redactValue(arg)
+		}
+	}
+	return out, secrets
+}
+
+// coreTailOutput keeps the last limit bytes written to it.
+type coreTailOutput struct {
+	buffer []byte
+	limit  int
+}
+
+func (w *coreTailOutput) Write(p []byte) (int, error) {
+	w.buffer = append(w.buffer, p...)
+	if len(w.buffer) > w.limit {
+		w.buffer = append(w.buffer[:0], w.buffer[len(w.buffer)-w.limit:]...)
+	}
+	return len(p), nil
+}
+
+func (w *coreTailOutput) String() string { return string(w.buffer) }
 
 // Incus query rejects the global --project option. Its raw API URI must carry
 // the same explicit project boundary; ordinary commands retain the CLI option.

@@ -62,6 +62,7 @@ type CLIOptions struct {
 	ProxmoxImportHostSSHKeys  bool
 	ProxmoxSSHKeysPath        string
 	ProxmoxEraseConfirmed     bool
+	ProxmoxUnitRequestPath    string
 	ApplianceChannel          string
 	ApplianceServiceSelection string
 	ApplianceReleaseTag       string
@@ -102,7 +103,7 @@ func ParseOptions(args []string, _ io.Reader, stderr io.Writer) (CLIOptions, err
 	fs.IntVar(&opts.RAMMB, "memory", 0, "memory in MiB")
 
 	fs.StringVar(&opts.ApplianceSeedPath, "seed", "", "Infra automation seed JSON")
-	fs.StringVar(&opts.ApplianceAnswerPath, "answer", "", "non-secret installer answer JSON")
+	fs.StringVar(&opts.ApplianceAnswerPath, "answer", "", "installer answer JSON")
 	fs.StringVar(&opts.ApplianceManifestPath, "manifest", "", "appliance image manifest JSON")
 	fs.StringVar(&opts.ApplianceTargetDisk, "target-disk", "", "installation drive path for plan-only validation")
 	fs.IntVar(&opts.ApplianceTargetDiskGB, "target-disk-size-gb", 0, "installation drive size in GiB for plan-only validation")
@@ -119,6 +120,7 @@ func ParseOptions(args []string, _ io.Reader, stderr io.Writer) (CLIOptions, err
 	fs.BoolVar(&opts.ProxmoxImportHostSSHKeys, "import-host-ssh-keys", opts.ProxmoxImportHostSSHKeys, "import Proxmox root public keys")
 	fs.StringVar(&opts.ProxmoxSSHKeysPath, "ssh-keys-file", "", "additional public SSH keys file")
 	fs.BoolVar(&opts.ProxmoxEraseConfirmed, "erase-confirmed", false, "confirm destructive reinstall disk erasure")
+	fs.StringVar(&opts.ProxmoxUnitRequestPath, "config", "", "internal: the install unit's request file (proxmox --silent --yes)")
 	fs.StringVar(&opts.ApplianceChannel, "channel", opts.ApplianceChannel, "release channel the box follows: dev, alpha, beta or stable")
 	fs.StringVar(&opts.ApplianceServiceSelection, "service-selection", opts.ApplianceServiceSelection, "first-boot services: current selection or sealed image pins")
 	fs.StringVar(&opts.ApplianceReleaseTag, "release-tag", "", "install this exact youeye-v release of the channel (needs --core-manifest-sha256)")

@@ -1,12 +1,14 @@
 /**
  * Single App Config API
  *
- * PUT /api/apps/drawer/[appId] — Update per-user app config
+ * PUT /api/v1/apps/drawer/[appId] — the person's name and icon for an app, and (v1) whether it is pinned in their
+ * drawer and where: `lib/apps/legacy-drawer-update.ts`.
  */
 
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
-import { updateAppConfig } from "@/lib/db/queries/apps";
+import { isPlatformApp } from "@/lib/db/queries/apps";
+import { applyLegacyDrawerUpdate } from "@/lib/apps/legacy-drawer-update";
 import { evaluateLocalAdmission } from '@/lib/admission/store';
 
 export async function PUT(
@@ -20,21 +22,11 @@ export async function PUT(
 
   try {
     const { appId } = await params;
-    if (!evaluateLocalAdmission(appId, session.identityId).allowed) {
+    if (!isPlatformApp(appId) && !evaluateLocalAdmission(appId, session.identityId).allowed) {
       return NextResponse.json({ error: 'app_access_denied' }, { status: 403 });
     }
     const body = await request.json();
-
-    const updated = await updateAppConfig(session.userId, appId, {
-      customName: body.custom_name,
-      customIconUrl: body.custom_icon_url,
-      visible: body.visible,
-      launcherVisible: body.launcher_visible,
-      displayOrder: body.order,
-      sectionId: body.section_id,
-      folderId: body.folder_id,
-    });
-
+    const updated = await applyLegacyDrawerUpdate(session.userId, appId, body);
     return NextResponse.json(updated);
   } catch {
     return NextResponse.json(

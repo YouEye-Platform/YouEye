@@ -203,7 +203,7 @@ test('an app update is seen as running from taking the app until it lets go, als
 
 test('the updater holds the app as its update; withAppLifecycle with update marks it while the work runs', async t => {
   const source = readFileSync(path.join(root, 'src/lib/market/updater.ts'), 'utf8');
-  assert.match(source, /oneUpdateAtATime\(\(\) => withAppLifecycle\(config\.appId, \(\) => updateMarketAppUnderLifecycle\(config, onEvent\),\s*\{ update: true \}\)\)/);
+  assert.match(source, /oneUpdateAtATime\(\(\) => withAppLifecycle\(config\.appId, \(\) => updateMarketAppUnderLifecycle\(config, onEvent\),\s*\{ update: true \}\), UPDATE_EXCLUSION_WAIT_MS\)/);
   const directory = await mkdtemp(path.join(tmpdir(), 'update-running-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const { AppUpdateJournalStore } = await import('../src/lib/market/update-journal');
