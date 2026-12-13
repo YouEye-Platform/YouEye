@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -200,6 +201,16 @@ func TestCoreFinishedRequestResetsOnlyItsOwnFailedUnits(t *testing.T) {
 				t.Fatal("reset a unit that is not this request's", unit)
 			}
 		}
+	}
+	// On the box, units that are not loaded any more fail reset-failed: an expected end, no journal line.
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\necho 'Unit not loaded.' >&2\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	notices := recordNotices(t)
+	if units := (CoreSystemdRunner{Root: m.Root, Executable: "/usr/local/bin/youeye"}).ResetFailedUnits(context.Background(), j); len(units) == 0 || notices.text() != "" {
+		t.Fatalf("units %v, journal %q", units, notices.text())
 	}
 	// Nothing ran: no unit, so no call (a bare reset-failed clears the whole host).
 	calls = nil

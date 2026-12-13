@@ -12,7 +12,7 @@ import { appFixture } from './fixtures/app-format';
 import { load, root } from './fixtures/market-world';
 import { freeLifecycle } from './fixtures/free-lifecycle';
 import {
-  accessSwitchState, defaultOnlyUsers, explicitInstallPublicAccess, gateOnlyReason, installAccessFields,
+  accessSwitchState, defaultOnlyUsers, explicitInstallPublicAccess, gateOnlyReason, installAccessFields, youeyeSignInOn,
 } from '../src/lib/market/public-access';
 import { installWantsPublicAccess } from '../src/lib/market/engine';
 import { OFFICIAL_MARKET_SOURCE_ID, sourceTakesPublicAccess } from '../src/lib/market/source';
@@ -106,7 +106,7 @@ test('Access settings: the switch shows the policy, never the record; "Opening t
 });
 
 /** The access route over mocks: `policy` is the stored one, `gateOnly` the installed app's lock. */
-function accessRoute(state: { policy: any; gateOnly: 'no-sign-in' | 'login-header' | null }) {
+function accessRoute(state: { policy: any; gateOnly: 'no-sign-in' | 'login-header' | 'youeye-sign-in' | null; lockLater?: boolean }) {
   const updates: any[] = [];
   const records: Array<[string, boolean]> = [];
   const session = async () => ({ session: { username: 'owner', isAdmin: true } });
@@ -128,7 +128,12 @@ function accessRoute(state: { policy: any; gateOnly: 'no-sign-in' | 'login-heade
     },
     '@/lib/admission/projection': { reconcileAdmissionProjections: async () => {}, admissionReconciliationState: async () => 'pending' },
     '@/lib/market/access-switch': {
-      installedGateOnlyReason: async () => state.gateOnly,
+      installedGateOnlyReason: async () => {
+        const reason = state.gateOnly;
+        // The sign-in switch (or an update) locks the app while this request waits for it.
+        if (state.lockLater) state.gateOnly = 'youeye-sign-in';
+        return reason;
+      },
       installedAccessFacts: async () => ({ gateOnly: state.gateOnly, host: 'app.example.test', youEyeSignIn: false, siteName: 'Home' }),
       recordOnlyUsers: async (appId: string, onlyUsers: boolean) => { records.push([appId, onlyUsers]); return true; },
     },
@@ -168,6 +173,17 @@ test('the Access route opens Open WebUI, refuses to open SearXNG, and dual-write
   assert.equal((await legacy.put('navidrome', { ...base, appId: 'navidrome', revision: 3, publicAccess: true })).status, 409);
 });
 
+test('opening waits for the app and asks again: a lock that came meanwhile refuses it, nothing saved', async () => {
+  const base = { installationId: 'i', ownerId: '10000000-0000-4000-8000-000000000001', mode: 'owner', userIds: [], groupIds: [],
+    revision: 1, state: 'ready', publicAccess: false };
+  const sonarr = accessRoute({ policy: { ...base, appId: 'sonarr' }, gateOnly: null, lockLater: true });
+  const refused = await sonarr.put('sonarr', { ...base, appId: 'sonarr', publicAccess: true });
+  assert.equal(refused.status, 409);
+  assert.equal((await refused.json()).gateOnly, 'youeye-sign-in');
+  assert.equal(sonarr.updates.length, 0);
+  assert.equal(sonarr.records.length, 0);
+});
+
 test('the record dual-write: apps without their own login follow the switch; a 0.6.18 SSO record keeps its flag', async () => {
   const records: Record<string, any> = {
     searxng: { appId: 'searxng', enableSSO: false, forwardAuthEnabled: true, protectWithAccountLogin: true, sourceId: OFFICIAL },
@@ -188,7 +204,8 @@ test('the record dual-write: apps without their own login follow the switch; a 0
       readInstallMetadata: async (appId: string) => structuredClone(records[appId] ?? null),
       saveInstallMetadata: async (value: any) => { saved.push(value.appId); records[value.appId] = value; },
     },
-    './public-access': { gateOnlyReason },
+    './public-access': { gateOnlyReason, youeyeSignInOn },
+    '@/lib/admission/gate-bypass': { isGateBypassList: () => false },
     './source': { OFFICIAL_MARKET_SOURCE_ID: OFFICIAL, sourceTakesPublicAccess },
     './update-admission': { withAppLifecycle: async (_appId: string, work: () => unknown) => work() },
     './platform-env': { getPlatformContext: async () => ({ siteName: 'Home' }) },
@@ -210,7 +227,7 @@ test('the record dual-write: apps without their own login follow the switch; a 0
   assert.equal(await accessSwitch.installedGateOnlyReason('nextcloud'), 'no-sign-in', 'no readable model: locked (the safe side)');
   assert.equal(await accessSwitch.installedGateOnlyReason('missing'), null);
   assert.deepEqual(await accessSwitch.installedAccessFacts('open-webui'),
-    { gateOnly: null, host: null, hosts: [], youEyeSignIn: true, siteName: 'Home' });
+    { gateOnly: null, host: null, hosts: [], youEyeSignIn: true, siteName: 'Home', gateBypass: [], youeyeSignInOnly: null });
   // Every web address of the app is listed: the switch applies to its other ones (`routes:`) too.
   Object.assign(records['open-webui'], { subdomain: 'chat', domain: 'home.test',
     routes: [{ name: 'api', containerName: 'app-open-webui', port: 8081 }] });
@@ -253,13 +270,13 @@ test('one control in the dialog and in Access settings, in plain words in every 
   assert.match(access, /marketStore\('install\.onlyUsersOff', \{ app, host: data\.hosts\?\.length \? data\.hosts\.join\(', '\)/);
   assert.match(read('src/app/market/[appId]/page.tsx'), /status\?\.otherUrls\?\.map\(\(other\) => \(\s*<Button key=\{other\.name\}[^>]*>\s*<a href=\{other\.url\}/);
   // Both install routes refuse any other access choice; the engine defaults to everyone.
-  for (const route of ['src/app/api/market/install/route.ts', 'src/app/api/market/install-url/route.ts']) {
-    assert.match(read(route), /accessMode !== undefined && [a-z.]*accessMode !== 'all_users' && [a-z.]*accessMode !== 'owner'\) \{\s*return Response\.json\(\{ error: 'Invalid access choice: use all_users or owner' \}, \{ status: 400 \}\)/, route);
-  }
+  // (The Market install route reads its request in install-jobs.ts.)
+  assert.match(read('src/lib/market/install-jobs.ts'), /accessMode !== undefined && [a-z.]*accessMode !== 'all_users' && [a-z.]*accessMode !== 'owner'\) \{\s*return refusal\('Invalid access choice: use all_users or owner', 400\)/);
+  assert.match(read('src/app/api/market/install-url/route.ts'), /accessMode !== undefined && [a-z.]*accessMode !== 'all_users' && [a-z.]*accessMode !== 'owner'\) \{\s*return Response\.json\(\{ error: 'Invalid access choice: use all_users or owner' \}, \{ status: 400 \}\)/);
   // The engine: the choice made, else the manifest's `default_access`, else everyone (app-reach.spec.ts).
   assert.match(read('src/lib/market/engine.ts'), /mode: installAccessMode\(manifest, config\),/);
   // The install dialog's household choice: everyone unless the app says "Only me", not shown when a kept policy decides.
-  assert.match(dialog, /useState<'all_users' \| 'owner'>\(\(\) => app\.defaultAccess === 'owner' \? 'owner' : 'all_users'\)/);
+  assert.match(dialog, /useState<'all_users' \| 'owner'>\(\(\) => defaultAccessMode\(app, Boolean\(app\.youeyeSignIn\)\)\)/);
   assert.match(dialog, /accessMode: existingAccess \? undefined : accessMode,/);
   assert.match(dialog, /\{!existingAccess && \(\s*<div className="space-y-1\.5">\s*<Label htmlFor="access-mode">/);
 

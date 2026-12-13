@@ -1,9 +1,10 @@
 /**
  * Notifications API
  *
- * GET  /api/notifications — List user's notifications
- * POST /api/notifications — Create notification (system/app use)
- * PUT  /api/notifications — Mark all as read
+ * GET  /api/v1/notifications — the person's notifications (`limit`, `offset`, `read`, `search`, `app` = a group),
+ *                              each with `group`, and `surface` only for an app's own notification that its app draws
+ * POST /api/v1/notifications — make one (an app for its admitted acting user, the Control Panel's bridge, a session)
+ * Clearing and reading in bulk: `clear/route.ts` and `read/route.ts`; one at a time: `[id]/route.ts`.
  *
  * Inbox management requires a platform browser session. App services may
  * send to their admitted acting user with notifications:send permission;
@@ -20,17 +21,34 @@ import {
   getUserNotifications,
   getUnreadCount,
   getNotificationCount,
+  getNotificationGroupCounts,
   createNotification,
-  markAllNotificationsRead,
-  deleteReadNotifications,
 } from "@/lib/db/queries/notifications";
+import { getNotificationsOff } from "@/lib/db/queries/settings";
 import { getNotificationSurfaceMap, getAppMetaMap, type NotificationSurfaceEntry } from "@/lib/db/queries/app-management";
 import { publicAppOrigin, publicBaseDomain } from "@/lib/surfaces/app-url";
 import { checkRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
+import {
+  chooseNotificationSurface,
+  notificationGroup,
+  notificationSender,
+  storedSurfaceId,
+  YOUEYE_GROUP,
+} from "@/lib/notifications/surface";
+import { notificationAction, shownAction } from "@/lib/notifications/action-url";
 
 async function resolveInboxUserId(): Promise<string | null> {
   const session = await getSession();
   return session?.userId ?? null;
+}
+
+/** An unknown `surface_id` is logged once per app and id (the row falls back to the app's first surface). */
+const reportedUnknownSurfaces = new Set<string>();
+function reportUnknownSurface(appId: string, surfaceId: string) {
+  const key = `${appId}\u0000${surfaceId}`;
+  if (reportedUnknownSurfaces.has(key) || reportedUnknownSurfaces.size > 500) return;
+  reportedUnknownSurfaces.add(key);
+  console.warn(`[notifications] ${appId} named notification surface "${surfaceId}", which it does not declare; its first one shows instead`);
 }
 
 export async function GET(request: NextRequest) {
@@ -40,51 +58,61 @@ export async function GET(request: NextRequest) {
   }
 
   const { searchParams } = new URL(request.url);
-  const limit = Math.min(parseInt(searchParams.get("limit") ?? "20"), 100);
-  const offset = parseInt(searchParams.get("offset") ?? "0");
+  const limit = Math.max(1, Math.min(parseInt(searchParams.get("limit") ?? "20") || 20, 100));
+  const offset = Math.max(0, parseInt(searchParams.get("offset") ?? "0") || 0);
   const type = searchParams.get("type") || undefined;
   const readParam = searchParams.get("read");
   const read = readParam === "true" ? true : readParam === "false" ? false : undefined;
-  const search = searchParams.get("search") || undefined;
+  const search = searchParams.get("search")?.slice(0, 200) || undefined;
+  const app = searchParams.get("app") ? notificationGroup(searchParams.get("app")) : undefined;
 
-  const filters = { limit, offset, type, read, search };
+  const off = await getNotificationsOff(userId);
+  const filters = { type, read, search, app, off };
 
-  const [notifs, unreadCount, totalCount, surfaceEntries, appMeta] = await Promise.all([
-    getUserNotifications(userId, filters),
-    getUnreadCount(userId),
-    getNotificationCount(userId, { type, read, search }),
+  const [notifs, unreadCount, totalCount, groupCounts, surfaceEntries, appMetaById] = await Promise.all([
+    getUserNotifications(userId, { ...filters, limit, offset }),
+    getUnreadCount(userId, off),
+    getNotificationCount(userId, filters),
+    getNotificationGroupCounts(userId, filters),
     getNotificationSurfaceMap(),
-    // App icon/accent/name for the per-notification `.via` attribution chip
-    // (same source the timeline feed uses — anti-impersonation: UI-rendered, not app-supplied).
+    // App icon/accent/name for each notification's header (same source the timeline feed uses — anti-impersonation:
+    // drawn by YouEye, not supplied by the app).
     getAppMetaMap(),
   ]);
   // Each surface carries its app's public address: `https://<its subdomain>.<the box's domain>`, built here
   // like every other app link, so the embed never guesses a host from the page's address. None (no subdomain, or
   // the dashboard reached by IP address): the notification shows its standard row.
   const baseDomain = publicBaseDomain(request.headers.get("host"), false);
-  const notificationSurfaces = Object.fromEntries(Object.entries(surfaceEntries).map(([appId, entry]) => {
-    const { subdomain, ...surface }: NotificationSurfaceEntry = entry;
-    return [appId, { ...surface, app_url: publicAppOrigin(subdomain, baseDomain) }];
-  }));
+  const withAddress = ({ subdomain, ...surface }: NotificationSurfaceEntry) =>
+    ({ ...surface, app_url: publicAppOrigin(subdomain, baseDomain) });
+  const surfacesByApp = Object.fromEntries(Object.entries(surfaceEntries).map(([appId, entries]) => [appId, entries.map(withAddress)]));
   const notifications = notifs.map((notif) => {
-    const appId = notif.appId;
-    const surface = appId
-      ? notificationSurfaces[appId] ?? notificationSurfaces[appId.replace(/^ye-/, "")]
-      : undefined;
-    return surface
-      ? {
-          ...notif,
-          surface,
-        }
-      : notif;
+    const surface = chooseNotificationSurface(notif, surfacesByApp, reportUnknownSurface);
+    // Rows from earlier builds were stored unchecked: a link that is not safe is left out.
+    const row = { ...notif, action: shownAction(notif.action), group: notificationGroup(notif.appId) };
+    return surface ? { ...row, surface } : row;
   });
+
+  // Each group's name, icon and colour, keyed by group (an app's id without `ye-`; YouEye's own as "YouEye").
+  const appMeta: Record<string, { name: string; icon: string | null; accent_color: string | null }> = {
+    [YOUEYE_GROUP]: { name: "YouEye", icon: null, accent_color: null },
+  };
+  for (const [appId, meta] of Object.entries(appMetaById)) {
+    const group = notificationGroup(appId);
+    if (group === YOUEYE_GROUP || (appMeta[group] && appId !== group)) continue;
+    appMeta[group] = { name: meta.name, icon: meta.icon, accent_color: meta.accent_color };
+  }
 
   return NextResponse.json({
     notifications,
     unread_count: unreadCount,
     total: totalCount,
-    notification_surfaces: notificationSurfaces,
+    group_counts: groupCounts,
+    // Each app's default (first) notification surface, as before.
+    notification_surfaces: Object.fromEntries(Object.entries(surfacesByApp).map(([appId, list]) => [appId, list[0]])),
     app_meta: appMeta,
+    // The apps whose own notifications this person turned off (their groups may still hold YouEye's notices).
+    notifications_off: off,
   });
 }
 
@@ -163,7 +191,31 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const appId = serviceUser?.appId ?? body.app_id;
+    // Who sent it: the app itself (its credential, or its own browser origin) or YouEye (the bridge, a session).
+    const from = notificationSender({
+      bridge: isBridgeAuth,
+      serviceApp: serviceUser ? serviceUser.appId ?? actingApp : null,
+      actingApp: serviceUser ? null : session?.actingAppId,
+    });
+    if (from.sender === "app" && body.app_id !== undefined && body.app_id !== from.appId) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+    // An app whose id reads as YouEye's own group would show its notifications under YouEye's name and mark.
+    if (from.sender === "app" && notificationGroup(from.appId) === YOUEYE_GROUP) {
+      return NextResponse.json({ error: "This app id is reserved for YouEye's own notices" }, { status: 403 });
+    }
+    const appId = from.sender === "app" ? from.appId : body.app_id;
+    // A click on the card goes to its action link, inside the dashboard: only a web address or a dashboard path.
+    const action = notificationAction(body);
+    if (action === false) {
+      return NextResponse.json({ error: "action url must be an http(s) address or a path starting with /" }, { status: 400 });
+    }
+
+    // The person turned this app's notifications off: nothing is stored, and the app still hears success, so it
+    // does not try again. YouEye's own notices about the app still come.
+    if (from.sender === "app" && (await getNotificationsOff(userId)).includes(notificationGroup(from.appId))) {
+      return NextResponse.json({ delivered: false }, { status: 202 });
+    }
 
     const notif = await createNotification({
       userId,
@@ -171,7 +223,9 @@ export async function POST(request: NextRequest) {
       title: body.title,
       message: body.message ?? body.body,
       appId,
-      action: body.action ?? (body.actionUrl ? { type: "link", url: body.actionUrl } : undefined),
+      action: action ? { ...action } : undefined,
+      sender: from.sender,
+      surfaceId: from.sender === "app" ? storedSurfaceId(body) : null,
     });
 
     return NextResponse.json(notif, { status: 201 });
@@ -181,24 +235,4 @@ export async function POST(request: NextRequest) {
       { status: 400 }
     );
   }
-}
-
-export async function PUT() {
-  const userId = await resolveInboxUserId();
-  if (!userId) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  await markAllNotificationsRead(userId);
-  return NextResponse.json({ success: true });
-}
-
-export async function DELETE() {
-  const userId = await resolveInboxUserId();
-  if (!userId) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  await deleteReadNotifications(userId);
-  return NextResponse.json({ success: true });
 }

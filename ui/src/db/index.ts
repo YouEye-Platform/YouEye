@@ -125,6 +125,8 @@ async function initSchema() {
         "order" INTEGER DEFAULT 0,
         created_at TIMESTAMP DEFAULT NOW()
       )`;
+    // The desktop home's pages (an older build ignores the column and shows every widget on one page).
+    await queryClient`ALTER TABLE widgets ADD COLUMN IF NOT EXISTS page INTEGER NOT NULL DEFAULT 0`;
 
     await queryClient`
       CREATE TABLE IF NOT EXISTS apps (
@@ -166,6 +168,11 @@ async function initSchema() {
     // Bridge/connection state (pushed from the Control Panel)
     await queryClient`ALTER TABLE apps ADD COLUMN IF NOT EXISTS connections JSONB`;
 
+    // The bundle that installed the app, and whether a fresh install still has to be placed for each person
+    await queryClient`ALTER TABLE apps ADD COLUMN IF NOT EXISTS bundle_id TEXT`;
+    await queryClient`ALTER TABLE apps ADD COLUMN IF NOT EXISTS bundle_name TEXT`;
+    await queryClient`ALTER TABLE apps ADD COLUMN IF NOT EXISTS place_as_new BOOLEAN DEFAULT FALSE`;
+
     await queryClient`
       CREATE TABLE IF NOT EXISTS user_settings (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -188,9 +195,7 @@ async function initSchema() {
         app_id TEXT NOT NULL,
         custom_name TEXT,
         custom_icon_url TEXT,
-        visible BOOLEAN DEFAULT TRUE,
         display_order INTEGER DEFAULT 0,
-        section_id TEXT,
         UNIQUE(user_id, app_id)
       )`;
 
@@ -198,22 +203,20 @@ async function initSchema() {
     await queryClient`ALTER TABLE user_app_config ADD COLUMN IF NOT EXISTS branding_wordart JSONB`;
     await queryClient`ALTER TABLE user_app_config ADD COLUMN IF NOT EXISTS header_display_mode TEXT`;
 
-    // Launcher folder membership (which launcher folder an app is in)
+    // All apps folder membership (which folder an app is in)
     await queryClient`ALTER TABLE user_app_config ADD COLUMN IF NOT EXISTS folder_id TEXT`;
     await queryClient`ALTER TABLE user_app_config ADD COLUMN IF NOT EXISTS launcher_visible BOOLEAN DEFAULT TRUE`;
+    // Placed after an install and not opened yet (the New dot)
+    await queryClient`ALTER TABLE user_app_config ADD COLUMN IF NOT EXISTS is_new BOOLEAN DEFAULT FALSE`;
 
-    await queryClient`
-      CREATE TABLE IF NOT EXISTS user_drawer_sections (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        section_id TEXT NOT NULL,
-        name TEXT NOT NULL,
-        display_order INTEGER DEFAULT 0,
-        collapsed BOOLEAN DEFAULT FALSE,
-        UNIQUE(user_id, section_id)
-      )`;
+    // The drawer holds only what each person pins (user_drawer_pins). Before, every app was in every drawer unless
+    // taken out (`visible`), and drawer sections grouped them: both go, so after this update every drawer starts
+    // empty and every app stays in All apps in its order (`display_order`, `folder_id` are kept).
+    await queryClient`ALTER TABLE user_app_config DROP COLUMN IF EXISTS visible`;
+    await queryClient`ALTER TABLE user_app_config DROP COLUMN IF EXISTS section_id`;
+    await queryClient`DROP TABLE IF EXISTS user_drawer_sections`;
 
-    // Launcher folders (iOS-style, independent of drawer sections)
+    // All apps folders
     await queryClient`
       CREATE TABLE IF NOT EXISTS user_launcher_folders (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -222,6 +225,29 @@ async function initSchema() {
         name TEXT NOT NULL,
         display_order INTEGER DEFAULT 0,
         UNIQUE(user_id, folder_id)
+      )`;
+    await queryClient`ALTER TABLE user_launcher_folders ADD COLUMN IF NOT EXISTS bundle_id TEXT`;
+
+    // Each person's drawer: the apps and folders they pinned, in their order
+    await queryClient`
+      CREATE TABLE IF NOT EXISTS user_drawer_pins (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('app', 'folder')),
+        item_id TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(user_id, kind, item_id)
+      )`;
+
+    // App opens per person (the empty drawer's suggestions)
+    await queryClient`
+      CREATE TABLE IF NOT EXISTS user_app_opens (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        app_id TEXT NOT NULL,
+        count INTEGER NOT NULL DEFAULT 0,
+        last_opened_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        UNIQUE(user_id, app_id)
       )`;
 
     await queryClient`
@@ -240,6 +266,9 @@ async function initSchema() {
     await queryClient`
       CREATE INDEX IF NOT EXISTS idx_notif_user_unread
         ON notifications(user_id, read) WHERE read = false`;
+    // Who sent each notification: only an app's own shows in its style. Older builds ignore both.
+    await queryClient`ALTER TABLE notifications ADD COLUMN IF NOT EXISTS sender TEXT`;
+    await queryClient`ALTER TABLE notifications ADD COLUMN IF NOT EXISTS surface_id TEXT`;
 
     await queryClient`
       CREATE TABLE IF NOT EXISTS user_assets (

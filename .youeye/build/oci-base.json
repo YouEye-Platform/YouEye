@@ -117,5 +117,17 @@
       "digest": "sha256:1a4be5562d92d659f95e0b44b245ea5208bf5317481b9a351b07fad7fe5265ec",
       "size": 51535
     }
+  ],
+  "packages": [
+    {
+      "name": "libatomic1",
+      "version": "14.2.0-19",
+      "urls": [
+        "https://deb.debian.org/debian/pool/main/g/gcc-14/libatomic1_14.2.0-19_amd64.deb",
+        "https://snapshot.debian.org/archive/debian/20261202T083307Z/pool/main/g/gcc-14/libatomic1_14.2.0-19_amd64.deb"
+      ],
+      "digest": "sha256:212b399aae2f7299203d261a57e49372e09565a9a5ea971905f94a3960366c05",
+      "size": 9308
+    }
   ]
 }

@@ -22,9 +22,9 @@ test("launch requirements derive internet permissions from manifest proxy scopes
 
 test("internet proxy validates app token, user permission, scope, and SSRF guards", () => {
   const route = read("src/app/api/apps/v1/internet/route.ts");
-  const middleware = read("src/middleware.ts");
+  const proxy = read("src/proxy.ts");
 
-  assert.match(middleware, /"\/api\/apps\/v1\/internet"/);
+  assert.match(proxy, /"\/api\/apps\/v1\/internet"/);
   assert.match(route, /validateAppToken\(request\)/);
   assert.match(route, /resolveServiceAuth\(request\)/);
   assert.match(route, /findInternetScope\(manifest, targetUrl, request\.method\)/);

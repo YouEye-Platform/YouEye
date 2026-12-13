@@ -1,6 +1,8 @@
 /**
- * What the automatic app updates remember between nights (`/var/lib/youeye/state/app-auto-updates.json`):
- * the night of the last pass, the apps tried that night, and per app the update that is held, skipped or failed.
+ * What the automatic updates at night remember between nights (`/var/lib/youeye/state/app-auto-updates.json`):
+ * the night of the last pass and when its update check ran, the apps and parts tried that night, and per app (`apps`)
+ * and per part of the System (`parts`: Pi-hole, Caddy, PostgreSQL, YouEye AI by their app ids) the update that is
+ * held, skipped or failed.
  *
  * An entry is about one update: the installed version it starts from and the version it goes to. It stops counting
  * once either changes (the owner updated the app, or the market offers another version), and is then dropped.
@@ -49,34 +51,32 @@ export interface AutoUpdateState {
   night?: string;
   /** The night whose update check ran. */
   checked?: string;
-  /** The updates tried during `night`, as `appId@version`. */
+  /** When the last update check of the night ran (ISO): the window reads the markets again every half hour. */
+  checkedAt?: string;
+  /** The updates tried during `night`, as `appId@version` (a part of the System by its app id). */
   attempted: string[];
   apps: Record<string, AppAutoUpdateEntry>;
+  /** The parts of the System, by their app ids (`pihole`, `caddy`, `postgres`, `pointer`). */
+  parts: Record<string, AppAutoUpdateEntry>;
 }
 
 export function emptyAutoUpdateState(): AutoUpdateState {
-  return { schema: AUTO_UPDATE_STATE_SCHEMA, attempted: [], apps: {} };
+  return { schema: AUTO_UPDATE_STATE_SCHEMA, attempted: [], apps: {}, parts: {} };
 }
 
 const APP_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const ATTEMPT = /^[a-z0-9][a-z0-9-]{0,62}@[^\s@]{0,128}$/;
 const OUTCOMES = new Set<AutoUpdateOutcome>(['held', 'skipped', 'failed']);
 
-/** A stored state, with anything malformed dropped (a damaged file starts over: the worst case is one more try). */
-export function readAutoUpdateStateValue(value: unknown): AutoUpdateState {
-  const state = emptyAutoUpdateState();
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return state;
-  const record = value as Record<string, unknown>;
-  if (typeof record.night === 'string') state.night = record.night;
-  if (typeof record.checked === 'string') state.checked = record.checked;
-  if (Array.isArray(record.attempted)) state.attempted = record.attempted.filter((key): key is string => typeof key === 'string' && ATTEMPT.test(key));
-  const apps = record.apps && typeof record.apps === 'object' && !Array.isArray(record.apps) ? record.apps as Record<string, unknown> : {};
-  for (const [appId, raw] of Object.entries(apps)) {
+function readEntries(value: unknown): Record<string, AppAutoUpdateEntry> {
+  const entries: Record<string, AppAutoUpdateEntry> = {};
+  const map = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  for (const [appId, raw] of Object.entries(map)) {
     if (!APP_ID.test(appId) || !raw || typeof raw !== 'object') continue;
     const entry = raw as Record<string, unknown>;
     if (!OUTCOMES.has(entry.outcome as AutoUpdateOutcome) || typeof entry.from !== 'string' || typeof entry.version !== 'string'
       || typeof entry.code !== 'string' || typeof entry.night !== 'string') continue;
-    state.apps[appId] = {
+    entries[appId] = {
       outcome: entry.outcome as AutoUpdateOutcome,
       ...(typeof entry.name === 'string' && entry.name ? { name: entry.name } : {}),
       from: entry.from,
@@ -89,6 +89,20 @@ export function readAutoUpdateStateValue(value: unknown): AutoUpdateState {
       ...(entry.notified === true ? { notified: true } : {}),
     };
   }
+  return entries;
+}
+
+/** A stored state, with anything malformed dropped (a damaged file starts over: the worst case is one more try). */
+export function readAutoUpdateStateValue(value: unknown): AutoUpdateState {
+  const state = emptyAutoUpdateState();
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return state;
+  const record = value as Record<string, unknown>;
+  if (typeof record.night === 'string') state.night = record.night;
+  if (typeof record.checked === 'string') state.checked = record.checked;
+  if (Array.isArray(record.attempted)) state.attempted = record.attempted.filter((key): key is string => typeof key === 'string' && ATTEMPT.test(key));
+  if (typeof record.checkedAt === 'string') state.checkedAt = record.checkedAt;
+  state.apps = readEntries(record.apps);
+  state.parts = readEntries(record.parts);
   return state;
 }
 
@@ -122,4 +136,10 @@ export async function saveAutoUpdateState(state: AutoUpdateState): Promise<void>
 export function currentEntry(state: AutoUpdateState, appId: string, installedVersion: string, version: string | null | undefined): AppAutoUpdateEntry | null {
   const entry = state.apps[appId];
   return entry && version && entry.from === installedVersion && entry.version === version ? entry : null;
+}
+
+/** A part's entry when it is still about the update on offer (from what runs to `version`), else null. */
+export function currentPartEntry(state: AutoUpdateState, partId: string, from: string, version: string): AppAutoUpdateEntry | null {
+  const entry = state.parts[partId];
+  return entry && entry.from === from && entry.version === version ? entry : null;
 }

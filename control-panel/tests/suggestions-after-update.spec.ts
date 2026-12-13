@@ -179,8 +179,10 @@ test('a disconnect does not bring back a suggestion the admin dismissed', async 
 // `youeye app connect` and a bundle now share connectApps, with no port lookup; the consumer reads its peer's port
 // from the connection projection (the target's primary container).
 test('approving a suggestion and wiring a bundle both connect through connectApps, with no port lookup', () => {
-  const route = readFileSync(new URL('../src/app/api/suggestions/route.ts', import.meta.url), 'utf8');
-  assert.match(route, /const \{ bridge, waitingFor, setupFailed, restarted \} = await connectApps\(suggestion\.fromAppId, targetAppId, 'settings'\);\s*if \(!connected\) await removeSuggestion\(suggestion\.id\);/);
+  // The suggestions route and the install both approve through lib/bridges/approve.ts.
+  const route = readFileSync(new URL('../src/lib/bridges/approve.ts', import.meta.url), 'utf8');
+  assert.match(route, /const \{ bridge, waitingFor, setupFailed, restarted \} = await connectApps\(suggestion\.fromAppId, targetAppId, 'settings'\);\s*if \(!alreadyConnected\) await removeSuggestion\(suggestion\.id\);/);
+  assert.match(readFileSync(new URL('../src/app/api/suggestions/route.ts', import.meta.url), 'utf8'), /await approveConnection\(approved, !!connected\)/);
   const bundle = readFileSync(new URL('../src/lib/market/bundle-installer.ts', import.meta.url), 'utf8');
   assert.match(bundle, /await connectApps\(conn\.from, conn\.to, 'bundle'\)/);
   for (const source of [route, bundle]) {

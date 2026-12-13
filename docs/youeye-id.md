@@ -379,11 +379,20 @@ Rules (`application/o/authorize/route.ts`, `token/route.ts`):
     after it. A row queued by an earlier release is sent with the token it stored.
   - A delivery is dropped if the client or its URI changed meanwhile, if the client no longer takes part in a session
     that is still there, or if the URI is not one a client may register. A session that is gone went with its person
-    (Remove now deletes them right after queueing their sign-outs): its deliveries are still sent.
+    (Remove now deletes them right after queueing their sign-outs) or ended more than a day ago (below): its
+    deliveries are still sent.
   - For app clients, an HTTPS URI is delivered straight to the app's primary container on its own network, at an
     address the host checks, with the URI's path and query string. The request names the app as it is reached from
     outside: `Host` and `X-Forwarded-Host` are the app's host and `X-Forwarded-Proto` is `https` (apps that check
     their trusted domains, Nextcloud among them, refuse a bare address).
+- **What it keeps** (`lib/identity/prune.ts`): YouEye ID removes ended sign-ins a minute after it starts and then
+  daily, in its own container. Authorization codes go an hour after they were used or expired; sessions a day after
+  they ended (signed out, revoked, 7 days idle or 30 days old), with the apps that took part and their refresh tokens.
+  Refresh tokens go a whole family at a time, once the family was revoked a day ago or none of its tokens has been
+  usable for a day; while one is usable the family stays whole, so a used token presented again still revokes the
+  family and the session; a family left with no tokens (its app or person was removed) goes an hour after it was made.
+  Revoked access tokens go once they expire, and sign-out notices after two days (they are
+  sent for 23 hours at most). A token or code that was removed is refused like an unknown one.
 - **Sign out everywhere** (Settings → Profile; `POST /api/identity/sign-out-everywhere`) needs the current
   password. It queues logout for all of the user's sessions and revokes them.
 - Apps with their own session can stay signed in until their session ends. Back-channel logout and native session
@@ -424,6 +433,10 @@ Every app route in Caddy first calls `/forward-auth/caddy` on YouEye ID (`lib/id
    `403`).
 2. The host and path select the app's admission route. No match → `403`.
 3. An exact registered machine callback (a native app's back-channel logout POST) passes.
+   So does a request on the app's `gate_bypass:` list (since 0.9.0, an app that signs in with YouEye only, while
+   that switch is on): the method and the path as the client sent it, which must equal its normalised form, match a
+   listed path by whole segments. It gets no identity headers; the app checks its own API key
+   ([app-admission.md](app-admission.md), "Sign in with YouEye only").
 4. If public access is on and applied, the request passes.
 5. Otherwise the request needs a live `ye-id-session`. No session → redirect to `/identity/login`. Not admitted →
    `403` (`503` while the policy is pending).
@@ -443,6 +456,9 @@ The Market does the wiring from the manifest; see [market.md](market.md) (Sign-i
 - **Setup file:** `setup/sso.yaml` configures OIDC through the app's API, CLI or a config file. Sign-in can be
   turned on and off (`GET`/`PUT /api/market/app/<id>/sign-in`); off runs `remove:` and deletes the client.
 - **No `sso:`:** the app keeps its own accounts. It is still behind the forward-auth check.
+- **`gate_bypass:`:** an app with one admin account turns its own login off (`${access.youeye_sign_in}`) and
+  signs in with YouEye only; its API paths pass on its own key. The administrator chooses at install and in the
+  app's Access settings.
 
 An app with `sso:` gets an Incus proxy device to YouEye ID (gateway port 3002), egress to it, and the Caddy root CA
 in its OCI containers. The first time a user opens an app client, YouEye ID shows a consent page with the scopes
@@ -461,8 +477,10 @@ rename first checks that the installed Pointer has its identity-transition comma
 (`lib/pointer/identity-transition.ts`). If not, or if Pointer's stored identity is unexpected, the rename stops
 before any change. During the identity stage the CP changes settings and routes, runs Pointer's transition, writes
 its env and checks readiness. If that stage fails, the CP restores the old settings and routes and reverses the
-transition. Later DNS, certificate and app steps are not part of that rollback. Never repair a failed rename by
-deleting Pointer's database.
+transition; if that fails too, the CP keeps trying it by itself. Later DNS, certificate and app steps are not part of
+that rollback: a rename stopped there is run again (by the box from its kept request, or by the owner). See
+[Changing the server address](control-panel.md#changing-the-server-address). Never repair a failed rename by deleting
+Pointer's database.
 
 ## Sign-in return addresses
 

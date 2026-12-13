@@ -28,7 +28,7 @@ import { popularityOf } from './popularity-view';
 import { currentMarket, requestMarketRefresh, type AcceptedMarket } from './market-store';
 import { nativePackageOf } from './native-artifact';
 import type { CatalogWarning } from './partial-catalog';
-import { gateOnlyReason } from './public-access';
+import { gateOnlyReason, recordedGateBypass } from './public-access';
 import { usbSlots } from './usb-devices';
 import { appNeedsGpu, appUsesGpu, gpuHeldByMemory, gpuUses } from './gpu';
 import { inputPrompt } from './app-format/inputs';
@@ -388,6 +388,7 @@ export function manifestToMarketApp(manifest: AppManifest, source?: MarketSource
     // Every market's listing may default an app to public access, an added market's as the official one's.
     publicAccess: sourceTakesPublicAccess(source?.id) ? manifest.publicAccess : undefined,
     gateOnly: gateOnlyReason(manifest, sourceTakesPublicAccess(source?.id)) ?? undefined,
+    ...(recordedGateBypass(manifest, sourceTakesPublicAccess(source?.id)) ? { youeyeSignIn: true as const } : {}),
     // The home network and USB devices: the install dialog's rows.
     ...(manifest.lan ? { lan: { reason: manifest.lan.reason, discovery: [...manifest.lan.discovery],
       ...(gateOnlyReason(manifest, sourceTakesPublicAccess(source?.id)) ? { refused: true as const } : {}) } } : {}),

@@ -410,7 +410,7 @@ export async function solveProofOfWork(challenge: ProofChallenge): Promise<Proof
       reject(
         new NamesBrokerError({
           status: 500,
-          code: `proof_worker_failed:${error.name}`,
+          code: `proof_worker_failed:${error instanceof Error ? error.name : 'Error'}`,
         }),
       );
     });

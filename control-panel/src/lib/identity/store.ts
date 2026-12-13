@@ -294,6 +294,9 @@ export const IDENTITY_SCHEMA_SQL = `
       id uuid PRIMARY KEY,
       revoked_at timestamptz
     );
+    -- When the family was made: one left without tokens (its issuance failed, its client was removed) is removed an
+    -- hour later (lib/identity/prune.ts).
+    ALTER TABLE identity_refresh_families ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
     CREATE TABLE IF NOT EXISTS identity_revoked_access_tokens (
       token_id uuid PRIMARY KEY,
       expires_at timestamptz NOT NULL
@@ -1140,8 +1143,8 @@ async function revokeIdentitySessionHere(sessionId: string): Promise<void> {
 }
 
 /**
- * Whether the session's row is still there, revoked or not. Sessions are never deleted on their own: one is gone only
- * because its person was deleted (ON DELETE CASCADE), with its participants.
+ * Whether the session's row is still there, revoked or not. A session is gone because its person was deleted (ON
+ * DELETE CASCADE), with its participants, or because it ended more than a day ago (lib/identity/prune.ts).
  */
 async function identitySessionExistsHere(sessionId: string): Promise<boolean> {
   await ensureIdentitySchema();

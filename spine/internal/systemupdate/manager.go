@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
+	"github.com/youeye-platform/YouEye/spine/internal/storage"
 )
 
 const (
@@ -131,6 +132,9 @@ type Config struct {
 	RemoveBootEntries   func(Layout) error
 	ExecutablePath      func() (string, error)
 	AvailableBytes      func(string) (uint64, error)
+	// BeforeReboot runs before a System update's recovery restarts the host; it returns what undoes it when the
+	// restart cannot be requested (NativeCoreCheckpoint.LetRunningAppsFinish). Nil does nothing.
+	BeforeReboot func(context.Context) func(context.Context)
 }
 
 type Manager struct{ config Config }
@@ -161,6 +165,7 @@ func DefaultConfig() Config {
 		},
 		ExecutablePath: os.Executable,
 		AvailableBytes: filesystemAvailableBytes,
+		BeforeReboot:   NativeCoreCheckpoint{}.LetRunningAppsFinish,
 	}
 }
 
@@ -862,15 +867,18 @@ func (m *Manager) lock() (func(), error) {
 	}, nil
 }
 
+// filesystemAvailableBytes is what a System update may stage at path: free space outside the system reserve, which
+// is kept for the running box (storage.OutsideReserve).
 func filesystemAvailableBytes(path string) (uint64, error) {
 	if err := os.MkdirAll(path, 0700); err != nil {
 		return 0, err
 	}
+	storage.SettleReserve()
 	var stat syscall.Statfs_t
 	if err := syscall.Statfs(path, &stat); err != nil {
 		return 0, err
 	}
-	return stat.Bavail * uint64(stat.Bsize), nil
+	return storage.OutsideReserve(path, stat.Bavail*uint64(stat.Bsize)), nil
 }
 
 func requiredArtifactBytes(manifest Manifest, transactionDir string) (uint64, error) {

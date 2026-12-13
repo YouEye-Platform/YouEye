@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, statfs, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -14,6 +14,11 @@ import ts from 'typescript';
 const root = process.env.CONTROL_PANEL_ROOT || path.join(import.meta.dirname, '..');
 const nodeRequire = createRequire(import.meta.url);
 
+async function statfsFreeBytes(folder: string): Promise<number> {
+  const stats = await statfs(folder);
+  return Number(stats.bavail) * Number(stats.bsize);
+}
+
 function load(file: string, mocks: Record<string, unknown>): Record<string, any> {
   const output = ts.transpileModule(readFileSync(path.join(root, file), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -23,6 +28,8 @@ function load(file: string, mocks: Record<string, unknown>): Record<string, any>
   new Function('require', 'exports', output)((name: string) => {
     if (name in mocks) return mocks[name];
     if (name.startsWith('node:')) return nodeRequire(name);
+    // Spine's free space outside the system reserve: here, what statfs says.
+    if (name === '@/lib/spine/free-space') return { stagingFreeBytes: statfsFreeBytes };
     throw new Error(`Unexpected import: ${name}`);
   }, exports);
   return exports;
@@ -97,6 +104,10 @@ async function world(t: test.TestContext, options: { failSwap?: boolean; unmount
     '@/lib/incus/snapshot': {
       stopContainer: async (name: string) => { calls.push(`stop ${name}`); running.delete(name); },
       startContainer: async (name: string) => { calls.push(`start ${name}`); running.add(name); },
+    },
+    // The restored folder's marker is cleared and its household access asked for again.
+    '@/lib/market/shared-folder-access': {
+      sharedFolderRestored: async (pool: string, volume: string) => { calls.push(`household access ${pool}/${volume}`); return { state: 'running' }; },
     },
   };
   const restore = load('src/lib/backup/shared-restore.ts', mocks);
@@ -196,7 +207,8 @@ test('the swap stops the apps on the folder, gives it the box\'s share identity 
   await restore.restoreSharedFolders([{ group: 'media', stagingDir, from: { kind: 'shared' } }], () => undefined);
   assert.deepEqual(calls, ['lifecycles jellyfin,qbittorrent', 'hold app-jellyfin,app-qbittorrent', 'reserved? volume tank/ye-shared-media',
     'stop app-jellyfin', 'stop app-qbittorrent',
-    'swap media tank share-1 staged', 'bind tank/ye-shared-media share-1', 'start app-jellyfin', 'start app-qbittorrent', 'release']);
+    'swap media tank share-1 staged', 'bind tank/ye-shared-media share-1', 'start app-jellyfin', 'start app-qbittorrent',
+    'household access tank/ye-shared-media', 'release']);
 });
 
 test('a swap that fails starts the apps again and says the folder is as it was', async t => {

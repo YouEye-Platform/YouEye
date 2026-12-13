@@ -45,18 +45,26 @@ export function inputRenders(
   /** Only what uses one of these inputs (the changed ones); all inputs when absent. */
   names?: readonly string[],
 ): InputRender[] {
+  return templateRenders(manifest, meta, ctx, (text) => usesInput(text, names));
+}
+
+/** `inputRenders` for any change: the env values, entrypoints and files whose template `uses` says need it. */
+export function templateRenders(
+  manifest: AppManifest, meta: Pick<InstallMetadata, 'containers' | 'storageVolumes'>, ctx: Partial<VariableContext>,
+  uses: (text: string | undefined) => boolean,
+): InputRender[] {
   const renders: InputRender[] = [];
   for (const spec of manifest.containers) {
     const installed = meta.containers.find((container) => container.name === spec.name);
     if (!installed?.containerName) continue;
     const declarations = { ...(spec.primary ? manifest.env_mapping : {}), ...spec.environment };
     const env = Object.fromEntries(Object.entries(declarations)
-      .filter(([, template]) => usesInput(template, names))
+      .filter(([, template]) => uses(template))
       .map(([key, template]) => [key, resolveUpdateTemplate(template, ctx)]));
-    const entrypoint = spec.type === 'oci' && spec.command && usesInput(spec.command, names)
+    const entrypoint = spec.type === 'oci' && spec.command && uses(spec.command)
       ? resolveCommand(spec.command, (word) => resolveUpdateTemplate(word, ctx))
       : undefined;
-    const files = (manifest.configFiles ?? []).filter((file) => file.container === spec.name && usesInput(file.template, names));
+    const files = (manifest.configFiles ?? []).filter((file) => file.container === spec.name && uses(file.template));
     for (const file of files) resolveUpdateTemplate(file.template, ctx);
     if (!Object.keys(env).length && !entrypoint && !files.length) continue;
     renders.push({
@@ -72,7 +80,7 @@ export function inputRenders(
 }
 
 /** The render context of an installed app with the given inputs (stored, else default, else ''). */
-function withInputs(manifest: AppManifest, ctx: Partial<VariableContext>, stored: Record<string, string | null>): Partial<VariableContext> {
+export function withInputs(manifest: AppManifest, ctx: Partial<VariableContext>, stored: Record<string, string | null>): Partial<VariableContext> {
   return { ...ctx, input: Object.fromEntries((manifest.inputs ?? []).map((input) => [input.name, stored[input.name] ?? input.default ?? ''])) };
 }
 
@@ -111,7 +119,7 @@ async function viewsOf(meta: InstallMetadata, manifest: AppManifest, call: Input
  * Render every container's share with `ctx` and restart the app, unless the owner stopped it or nothing it runs uses
  * an input (an input only a setup file uses: setup files are not run again). True when it restarted.
  */
-async function apply(meta: InstallMetadata, renders: InputRender[], ctx: Partial<VariableContext>, call: InputSettingsDeps): Promise<boolean> {
+export async function applyRenders(meta: InstallMetadata, renders: InputRender[], ctx: Partial<VariableContext>, call: InputSettingsDeps): Promise<boolean> {
   for (const render of renders) {
     if (Object.keys(render.env).length || render.entrypoint) await call.writeContainer(render);
     for (const file of render.files) await call.writeFile(render, file, ctx);
@@ -170,13 +178,13 @@ export async function changeAppInputs(
   await write(change.next, change.changed);
   let restarted: boolean;
   try {
-    restarted = await apply(meta, renders, nextCtx, call);
+    restarted = await applyRenders(meta, renders, nextCtx, call);
   } catch (error) {
     // Back to what the app had: the old values, rendered and started again. The owner sees the first failure.
     try {
       await write(stored, change.changed);
       const oldCtx = withInputs(manifest, base, stored);
-      await apply(meta, inputRenders(manifest, meta, oldCtx, change.changed), oldCtx, call);
+      await applyRenders(meta, inputRenders(manifest, meta, oldCtx, change.changed), oldCtx, call);
     } catch (restoreError) {
       console.error(`[app-inputs] ${appId}: the old values could not be applied again:`, restoreError);
     }
@@ -230,7 +238,7 @@ export function setEnvFileValues(content: string, values: Record<string, string>
   return `${next.join('\n')}\n`;
 }
 
-async function serverDeps(): Promise<InputSettingsDeps> {
+export async function serverDeps(): Promise<InputSettingsDeps> {
   const { readInstallMetadata } = await import('./metadata');
   const { readInstalledAppManifest } = await import('./frozen-manifest');
   const { buildCanonicalContext } = await import('./platform-env');

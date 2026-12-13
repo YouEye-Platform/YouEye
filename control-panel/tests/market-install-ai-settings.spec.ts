@@ -30,9 +30,10 @@ test('AI Settings off is honoured for everyone; on without a user is still refus
 });
 
 test('the install route never maps the CLI session to a YouEye ID user by name', () => {
-  const route = readFileSync(path.join(root, 'src/app/api/market/install/route.ts'), 'utf8');
-  assert.match(route, /auth\.session\.authMethod === 'cli' \? null : await getUserByUsername\(auth\.session\.username\)/);
-  assert.match(route, /resolveInstallAISettings\(config\.aiSettings, user\)/);
+  // The route reads the person when the install is asked; the install job decides with it at its turn.
+  const jobs = readFileSync(path.join(root, 'src/lib/market/install-jobs.ts'), 'utf8');
+  assert.match(jobs, /if \(session\.authMethod === 'cli'\) return null;\n  const user = await getUserByUsername\(session\.username\);/);
+  assert.match(jobs, /resolveInstallAISettings\(config\.aiSettings, options\.aiUser\)/);
 });
 
 test('every ${ai.*} value is empty while AI Settings are off', () => {

@@ -69,9 +69,9 @@ Installer flags for unattended runs (`installer/internal/installer/options.go`):
 
 | Flag | Meaning |
 |---|---|
-| `--silent --yes` | no interface; confirm the installation |
-| `--operation create\|reinstall` | new VM (default) or reinstall a stopped one-drive YouEye VM |
-| `--erase-confirmed` | confirm erasing the drive on reinstall |
+| `--silent --yes` | no interface: starts the install unit and prints its progress; the install goes on if the command ends |
+| `--operation create\|reinstall` | new VM (default; refused before anything is downloaded when a VM or container of the cluster already has that VM ID) or reinstall a stopped one-drive YouEye VM |
+| `--erase-confirmed` | confirm erasing the drive; a `--silent` install needs it, for a new VM too |
 | `--vmid <id>`, `--hostname <name>` | VM ID and name |
 | `--cpu <n>`, `--memory <MiB>`, `--target-disk-gb <GiB>` | resources (minimums: 2, 4096, 32) |
 | `--target-storage <id>`, `--iso-storage <id>`, `--bridge <name>` | Proxmox storages and bridge |
@@ -81,18 +81,58 @@ Installer flags for unattended runs (`installer/internal/installer/options.go`):
 Example unattended test install:
 
 ```sh
-curl -fsSLo install.sh https://releases.youeye.me/install.sh && sh install.sh --channel beta --silent --yes \
+curl -fsSLo install.sh https://releases.youeye.me/install.sh && sh install.sh --channel beta --silent --yes --erase-confirmed \
   --vmid 360 --target-storage local-lvm --iso-storage local --cpu 4 --memory 8192 --target-disk-gb 64
 ```
 
-The Proxmox host never writes the guest's partitions. It uploads the verified ISO and a non-secret answer medium,
-boots the VM, and the ISO does every disk write. The installer waits up to 45 minutes for the install and 30
-minutes for setup to become reachable. It reports success only when the box has finished first deployment, passed
-its health checks, and blessed the current boot (`proxmoxDurableReadinessScript` in
-`proxmox_appliance_host.go`).
+The Proxmox host never writes the guest's partitions. It uploads the verified ISO and an answer medium, boots the
+VM, and the ISO does every disk write. The installer waits up to 45 minutes for the install and 30 minutes for setup
+to become reachable. It reports success only when the box has finished first deployment, passed its health checks,
+and blessed the current boot (`proxmoxDurableReadinessScript` in `proxmox_appliance_host.go`).
 
 The ISO is cached under `/var/cache/youeye-installer/` on the Proxmox host and uploaded to the ISO storage; neither
 is removed afterwards.
+
+#### The install runs on its own
+
+From the erase confirmation on, the install runs in its own systemd unit, `youeye-install-<vmid>`, until the box is
+ready (`proxmox_appliance_unit.go`): it goes on when the window it was started from closes (closing the Proxmox web
+shell ends everything started in it) or when you press Ctrl+C. The installer's screen, or a `--silent` run's output,
+only follows it; the progress page says so. Follow it anywhere with:
+
+```sh
+journalctl -fu youeye-install-<vmid>
+```
+
+The unit's request is `/run/youeye-installer/<vmid>/config-<run>.json` (0600, deleted as soon as the unit has read it) and
+its progress `/run/youeye-installer/<vmid>/progress.ndjson` (`youeye.proxmox.progress.v1` lines, the same as a
+`--silent` run prints; it points at the latest run's own `progress-<run>.ndjson`). The unit keeps the host's proxy and
+CA settings (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, `ALL_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`) and
+`YOUEYE_RELEASE_CACHE` from the shell that started it, and a relative `--ssh-keys-file` is made absolute first. A
+second install into the same VM ID is refused while its unit runs. `systemctl stop youeye-install-<vmid>` stops the
+install: the VM is stopped, its media removed, and it boots from its drive.
+
+**The answer medium.** It holds the permission to erase that VM's drive (by its serial), the root password hash when
+one was set, the network and release settings and the SSH public keys. The cache copy is deleted as soon as it is in
+the ISO storage; the staged copy (`youeye-answer-<vmid>-<run>.iso`, a name no other run uses; mode 0600) is
+detached and deleted however the install ends (success, failure, the 45-minute limit, a stopped unit), and the VM
+then boots from its drive, never from the installer ISO again. Every start of the installer also deletes `youeye-answer-*` files in the ISO storages
+and in the cache that no running install owns; it keeps the answer of a VM that is running (an install by an older
+installer, or a failed one still showing its error), of a VM on another node of the cluster (shared ISO storage) and
+files written in the last 10 minutes.
+
+**A half-done install.** When the unit itself was killed or the host lost power, a VM can be left with its installer
+media still attached. Don't start such a VM by hand: it would boot the installer again with its answer, which erases
+the drive. Run the installer instead; it lists the VM first:
+
+- **Follow the install into VM N:** its unit still runs.
+- **Finish installation of VM N:** no unit, the VM is off. In a new unit, the installer detaches the installer ISO
+  and the answer medium, deletes the answer, boots the drive and waits until the box is ready. Nothing is erased; a
+  drive whose install did not finish never gets ready, and the message says to reinstall (Advanced, operation
+  Reinstall). When the VM still runs the installer, it first waits (up to 45 minutes) for it to power off.
+- **Stop VM N and remove its installer media:** no unit, the VM still runs (a failed install keeps the VM running
+  to show its error). The VM is not started again; reinstall it. A VM that another run has finished meanwhile is
+  left as it is.
 
 ## Install from the ISO
 
@@ -316,7 +356,11 @@ After the claim the browser goes to the Control Panel's `/setup` page (`control-
 8. **Provisioning.** Save config and Caddy, then YouEye Names, DNS, AI (configures the Pointer built at first boot),
    sign-in for the Control Panel and for the dashboard at the same time, then finalize.
 9. **Done.** Uploaded certificates get their upload step; every other choice waits for the Control Panel to restart
-   with sign-in and opens `/setup-complete`, which explains DNS for the new address. The owner's first visit to the
+   with sign-in and opens `/setup-complete`, which explains DNS for the new address. Its button goes to the box:
+   with the setup session from the claim it signs the owner straight in (a one-time code posted to YouEye ID's
+   `/identity/handoff`); without one (another browser, an expired session, the setup address opened again later) it
+   opens the dashboard address, where YouEye ID's sign-in page asks (`POST /api/appliance/handoff`,
+   `lib/identity/setup-handoff.ts`). The owner's first visit to the
    dashboard then opens `/onboarding`, which greets them by first name (their full name, then their username, when
    YouEye ID has none).
 

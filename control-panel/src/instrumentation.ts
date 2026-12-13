@@ -41,6 +41,9 @@ export async function register() {
     const isIdentityService = process.env.IDENTITY_SERVICE === "true";
     if (isIdentityService) {
       console.log("[instrumentation] identity service mode — platform background jobs skipped");
+      // Its own job: ended sign-ins are removed a minute after start and then daily (in its own container only).
+      const { startIdentityPrune } = await import('@/lib/identity/prune');
+      startIdentityPrune();
       return;
     }
 
@@ -121,7 +124,35 @@ export async function register() {
       await reconcileAppUpdateOperations();
     } catch (error) {
       console.error("[instrumentation] app-update journals could not be inspected; platform reconciliation remains stopped:", error);
+      // Nothing starts the app queue now: installs and updates are refused with the reason, never left waiting.
+      try {
+        (await import("@/lib/market/app-queue")).stopAppQueue();
+      } catch (stopError) {
+        console.error("[instrumentation] the app queue could not be stopped:", stopError);
+      }
       return;
+    }
+
+    // The app queue: installs and updates wait their turn and run one at a time. After update recovery (a running
+    // update a restart cut is the journal's) and after the interrupted installs are marked (their cleanup is the
+    // reconciler's); a person's waiting jobs resume from here, each checked again at its turn.
+    try {
+      const { recoverInterruptedInstalls } = await import("@/lib/market/install-tracker");
+      recoverInterruptedInstalls();
+      const { registerUpdateJobs } = await import("@/lib/market/update-http");
+      registerUpdateJobs();
+      const { registerInstallJobs } = await import("@/lib/market/install-jobs");
+      registerInstallJobs();
+      const { startAppQueue } = await import("@/lib/market/app-queue");
+      await startAppQueue();
+    } catch (error) {
+      console.error("[instrumentation] the app queue could not start; installs and updates are refused until the Control Panel restarts:", error);
+      try {
+        const { APP_QUEUE_START_FAILED_MESSAGE, stopAppQueue } = await import("@/lib/market/app-queue");
+        stopAppQueue(APP_QUEUE_START_FAILED_MESSAGE);
+      } catch (stopError) {
+        console.error("[instrumentation] the app queue could not be stopped:", stopError);
+      }
     }
 
     // An app never has a host port on every address of the box: one the Market's native deploy used to add,
@@ -189,6 +220,9 @@ export async function register() {
     // App images no container uses any more: after app updates and removals, 15 minutes from now and daily.
     const { startImagePruning } = await import("@/lib/incus/image-prune");
     startImagePruning();
+    // Household access to shared folders: every folder not marked done gets Spine's pass, a minute from now and hourly.
+    const { startSharedFolderAccessPass } = await import("@/lib/market/shared-folder-access");
+    startSharedFolderAccessPass();
     // Automatic updates: the box's time zone on a box set up before it had one, the notice that they are on, and
     // the nightly System job's results in the update history, the bell and Health.
     const { startAutomaticUpdatesWatch } = await import("@/lib/updates/auto-update-watch");
@@ -248,6 +282,14 @@ export async function register() {
     const { runStartupReconciliation } = await import("@/lib/incus/startup-reconciliation");
     void runStartupReconciliation().catch(() => {
       console.error("[instrumentation] startup reconciliation exhausted; see System Health for repair");
+    });
+
+    // A server address change left half-done (by a power cut, or a restore that failed) is settled once the box has
+    // finished starting, the start-up pass above included: put back, or run again from its kept request; a failure
+    // tries again after 1, 2, 5 and then every 10 minutes (lib/reconfigure/recovery.ts).
+    const { startRenameRecovery } = await import("@/lib/reconfigure/recovery");
+    void startRenameRecovery().catch((error: unknown) => {
+      console.error("[instrumentation] settling an unfinished server address change:", error instanceof Error ? error.message : String(error));
     });
   }
 }

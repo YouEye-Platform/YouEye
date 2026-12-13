@@ -146,7 +146,7 @@ export async function assertYouEyeRequirement(manifest: Pick<AppManifest, 'requi
 
 export async function buildCanonicalContext(
   manifest: AppManifest,
-  config: Pick<InstallConfig, 'appId' | 'subdomain' | 'domain' | 'aiSettings'>,
+  config: Pick<InstallConfig, 'appId' | 'subdomain' | 'domain' | 'aiSettings'> & Partial<Pick<InstallConfig, 'youeyeSignIn'>>,
   ssoResult?: { clientId: string; clientSecret: string; slug: string },
   dbPassword?: string,
   appToken?: string,
@@ -260,6 +260,16 @@ export async function buildCanonicalContext(
   // No gateway (no app network): ${exec.docker_host} stays unset, so a template that uses it fails to render.
   if (manifest.exec?.length && systemProxyHost) {
     ctx.exec = { docker_host: `tcp://${systemProxyHost}:${APP_EXEC_PORT}` };
+  }
+
+  // YouEye sign-in only (`gate_bypass:`): the caller's choice (an install, an update, the switch), else the record's.
+  if (manifest.gateBypass?.length) {
+    let on = config.youeyeSignIn;
+    if (on === undefined) {
+      const [{ readInstallMetadata }, { youeyeSignInOn }] = await Promise.all([import('./metadata'), import('./public-access')]);
+      on = youeyeSignInOn(await readInstallMetadata(config.appId));
+    }
+    ctx.access = { youeye_sign_in: on ? 'true' : 'false' };
   }
 
   // Database: the shared YouEye PostgreSQL, or the app's own database sidecar.

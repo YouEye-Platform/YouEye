@@ -326,6 +326,24 @@ person.
   cancelled. The installed release is unchanged." with the checkpoint step and this reason. Start the update again
   after a long app operation or Names maintenance has finished. Older Spines failed at once and left the request
   in `needs-recovery`, which only `recover` ended.
+- **The update stopped at the checkpoint because Incus was busy, or the box changed under it** (since 0.9.0;
+  "checkpoint preflight refused before any writer was stopped: native provider operation remains unsettled …" or
+  "… the checkpoint stopped before it changed anything: …"). Incus was still working 2 minutes after the checkpoint
+  began (an app's containers still starting, the image refresh after a boot), or a container or the apps changed
+  between the checkpoint's inventory and its first stop. Nothing was stopped; Spine cancels the request by itself as
+  above. Start the update again; the nightly job tries again the next night.
+- **The checkpoint stopped at a command** (since 0.9.0; "checkpoint stopped while closing writers: native command
+  \"incus stop\" failed (exit status 1); recovery closes the rest and reopens the installed release"). A container
+  did not stop, or Incus refused a change. The recovery starts at once and restores the installed release by itself.
+  What Incus said is in the journal: `journalctl -u 'youeye-core-*' | grep "native command failed"`. The recovery's
+  fence tries up to three times and its last try stops such a container by force ("… did not stop (…); stopping it
+  by force, the recovery's last try"). When even that fails, the update had changed nothing yet, so the box opens
+  again on the installed release with that container left as it is ("the recovery fence could not stop <name> …"
+  in the journal) and the update ends rolled back. Check the container with `incus info <container>` and
+  `journalctl -u incus`; restart it from Settings → Apps or with `incus restart <container>` once Incus answers.
+  If the recovery stops at its fence anyway ("recovery fence gave up after 3 tries: …", after the update had
+  begun to change the box, or on 0.8), see "The recovery stopped at its fence" below: `recover` alone does not
+  run the fence again.
 - **A step's outcome is uncertain** (`needs-recovery` with a step left `started`, for example after a crash). When
   the step's action recorded an error, the panel shows it next to the step as "Reason: …"; when the action left no
   result (a killed child), nothing is shown. Since 0.6.15 the coordinator recovers such a request by itself when it
@@ -386,6 +404,54 @@ person.
   the favicon usually doesn't), and the old Spine then refuses once more at `verify-members` or the checkpoint
   preflight. From `apply-cp` on, the steps run in the new Spine, which no longer refuses it.
 
+### The recovery stopped at its fence
+
+The recovery's first step, `recovery-fence`, stops what still writes before anything is restored. When a container does
+not stop there, the request stays in `needs-recovery` with `recovery-fence` left `started` (on 0.8: "native checkpoint
+observation failed"; since 0.9.0: "recovery fence gave up after 3 tries: …"). The Control Panel, YouEye ID and YouEye AI
+can stay stopped. `youeye update core recover` then only answers "native action acknowledgement uncertain; reconcile
+the same request": a step's action runs once, and a second `recover` never starts it again, even after the cause is
+gone. Since 0.9.0 a fence that cannot stop a container before the update changed anything opens the box again by
+itself (see "The checkpoint stopped at a command" above). The steps below are for a 0.8 box, and for a fence that gave
+up after the update had begun to change the box.
+
+1. See where it stands. Go on only when the phase is `needs-recovery` or `recovering`, `recovery-fence` is the step
+   left `started`, and no `youeye-core-*` unit is active:
+   ```sh
+   jq '{request_id, phase, error, recovery: [.recovery_steps[] | {name, state, evidence}]}' \
+     /var/lib/youeye-state/core-update/journal.json
+   systemctl list-units --no-legend --state=active,activating 'youeye-core-*'
+   ```
+2. Remove the cause first. `journalctl -u 'youeye-core-*' | grep "native command failed"` names the command; `incus
+   list` shows the containers that did not stop. Stop each with `incus stop <container>` (`--force` if it hangs) or
+   fix what keeps it running, until `incus list` shows it `STOPPED`. Then `incus operation list` must show no
+   operation still `RUNNING`: the fence and `recovery-health` wait up to 10 minutes for Incus to settle, and a stop that
+   never ended stops it again ("native provider operation remains unsettled"). Wait for it to end, or cancel it with
+   `incus operation delete <id>`.
+3. Run the fence again: set its action receipt and its runner folder aside (each kept with a `.stuck-<time>` suffix,
+   when it is there), mark the step not started, and recover:
+   ```sh
+   R=/var/lib/youeye-state/core-update
+   id=$(jq -r .request_id $R/journal.json); manifest=$(jq -r .manifest_sha256 $R/journal.json)
+   unit=youeye-core-$(printf '%s/recovery-fence\0%s' "$id" "$manifest" | sha256sum | cut -c1-64).service
+   action=$(printf '%s/recovery-fence' "$id" | sha256sum | cut -c1-64).json
+   flock $R/lock sh -c "
+     set -e; t=\$(date +%s)
+     if [ -e $R/actions/$action ]; then mv $R/actions/$action $R/actions/$action.stuck-\$t; fi
+     if [ -e $R/runners/$unit ]; then mv $R/runners/$unit $R/runners/$unit.stuck-\$t; fi
+     jq -c '(.recovery_steps[] | select(.name == \"recovery-fence\")) |= (.state = \"pending\" | del(.evidence)) | .phase = \"needs-recovery\"' $R/journal.json > $R/journal.json.new
+     chmod 600 $R/journal.json.new; mv $R/journal.json.new $R/journal.json"
+   systemctl reset-failed "$unit"
+   youeye update core recover --request "$id"
+   ```
+   The recovery then runs to its end: `recovery-fence`, `recovery-paired-restore` (when the update had not begun to
+   change the box: "activation never started; current data preserved and incomplete checkpoint aborted") and
+   `recovery-health` succeed, the phase is `rolled-back`, every container runs again and Settings → System shows "The
+   last update was rolled back. The installed release is unchanged." Start the update again afterwards.
+
+If the fence stops again, the cause is still there: step 2 again, then step 3. Moving only the journal step back is
+not enough: the action receipt in `actions/` still says the fence ran, and `recover` would only observe it.
+
 ## An automatic update did not install, or waits
 
 `youeye updates` shows the settings and what the nightly job last did; Settings → Updates shows the same in words.
@@ -396,7 +462,7 @@ contain "automatic System update"
 |---|---|
 | nothing happens at night | the switch is off, setup is not finished, or the window is read in another zone than you think: check `youeye updates` (window and time zone) and `date` on the box |
 | `owner-request`, `owner-request-awaiting-restart` | an update someone started is unfinished: finish or cancel it in Settings → System (`youeye update core status`); the job goes on the next night |
-| `busy`, `backup` | an app update, container maintenance or a backup or restore was running; it tries again in the same window once that ends |
+| `busy`, `backup` | an app update (the night's own app updates included), an update of Caddy, Pi-hole, the database or YouEye AI, container maintenance, or a backup or restore was running; it tries again in the same window once that ends, and the line goes away then. Since 0.9.0 the reason says what it waits for: "the box started less than 10 minutes ago", "an update of `<app>` finished less than 5 minutes ago", "app or platform work holds the lifecycle lock …" or "Incus is still working …" |
 | `window-short` | the release restarts the box and less than 30 minutes of the window were left; it installs the next night (or widen the window) |
 | `waiting-restart` | staged; it restarts the box in the next window while 30 minutes are left. Settings → System restarts it now |
 | `admission` | the apps could not be paused for the checkpoint, or the core containers were not up for the member check; nothing ran, and it tries again the next night |
@@ -591,6 +657,18 @@ From 0.6.11 a start-up that already finished its database work asks nothing; a f
 minutes for the database and, if it still does not answer, ends the process so that systemd starts it again
 (`journalctl` in the container shows "[startup] the database did not answer in time").
 
+## Repair stopped at the dashboard: "Persistent UI configuration is invalid"
+
+Before this release, Settings → Repair (and `youeye deploy --resume`) stopped at its dashboard step on a box whose
+dashboard was turned off: it took the missing sign-in for a lost one, tried to write it back from the saved file
+(which turning the dashboard off leaves without its YouEye ID client), and stopped there, before YouEye AI and the
+later steps. Now a dashboard turned off stays off: the step says "YouEye UI turned off; service and HTTP health
+verified" and Repair goes on. Turning it on again (`POST /settings/api/ui` with `{"domain": "<its name>"}`, as an
+admin) gives it its sign-in back.
+
+The same error now means the saved file (`/var/lib/youeye/ui/.env` on the host) really is incomplete: a line missing,
+or only one of `IDENTITY_CLIENT_ID` and `IDENTITY_CLIENT_SECRET`. Turning the dashboard on (as above) writes it anew.
+
 ## A Market app update is stuck and the System update waits for it
 
 Before 0.6.9, every Market app update stuck after its commit ("Update committed; cleanup requires attention", the app
@@ -615,6 +693,23 @@ update…" and reads the update's status until the update returns, then prints i
 ([market.md](market.md#updates)); a built-in app's update (Pointer, Caddy, Pi-hole, Postgres) is not followed. On
 an older CLI, or if the follow says the final result was not recorded, wait a few minutes, then check the app with
 `youeye app info <app>`; an update left pending is finished with `youeye app recover <app>`.
+
+## An install or update that waited failed after a restart
+
+Since 0.9.0 installs and updates wait their turn in one queue ([market.md](market.md#installs-and-updates-wait-in-one-queue)),
+and the queue is kept across a Control Panel restart (a System update, `youeye restart`, a reboot). After the restart:
+
+| What you see | Meaning and what to do |
+|---|---|
+| "The Control Panel restarted during the update; …" | the update was running. Its own recovery finished it or rolled it back, as before the queue: `youeye app info <app>` shows the version it runs; an update left pending is finished with `youeye app recover <app>` |
+| "The Control Panel restarted during the install; …" | the install was running; what it had made is removed. Install the app again |
+| A waiting install or update failed with a reason, such as the app is not installed, its market is not accepted, "setup steps changed" or a port is taken | the job waited, and at its turn it was checked again against the box as it is now; something changed meanwhile and it was refused, with nothing changed. Do what the reason says, then ask again |
+| "The install could not be checked at its turn; the cause is in the Control Panel log." | the check itself failed (a market that does not answer, YouEye ID not answering). The log line starts with "Checking the install of `<app>` at its turn"; try again once that is answered |
+| An automatic update is gone from the queue | the night's waiting updates (and a GPU change made by the GPU watch) are cancelled by a restart; the next night's pass asks again |
+
+`GET /api/market/queue` (admins) lists how each job ended, with its reason, for an hour after it ended.
+A job that waits for a backup or the System update says so ("Waiting for a backup or restore to finish"); that is
+not a failure, it starts once that ends.
 
 ## An app update fails at once with "fetch failed"
 
@@ -673,6 +768,11 @@ app's own (some apps also have a time zone of their own in their settings, or pe
 - Native apps (Notes, Wiki and the other YouEye apps) don't see the zone through these values yet, and are not
   restarted when it changes.
 - A box with no zone of its own gives apps the Control Panel's `/etc/timezone` (UTC).
+- An app that asks the dashboard (`GET $YOUEYE_GATEWAY/platform`, `timezone`) gets the box's zone too, from the
+  dashboard's own copy: at once after a change in Settings (within a minute when apps are still moving to an earlier
+  change), within a minute after `youeye updates timezone` or a Control Panel start. Before this release it answered the dashboard container's own zone (UTC). When it still answers
+  another zone, the log says why: `youeye logs control -n 5000 | grep 'dashboard was not given'`; Settings → Repair
+  gives it the zone again.
 
 ## An app stays stopped after a reboot
 
@@ -975,6 +1075,35 @@ HTTP check fails or it has none. To count: `timeout 60 incus monitor --type=logg
 GetInstanceUsage`. Incus's `Failed to unmount instance … In use` warnings come from every `incus exec` that records
 its output (the Control Panel's execs); they are harmless.
 
+## Health: "YouEye's own storage is filling up" or "Disk space is running low"
+
+`host.disk.state` is State, the 4 GiB partition at `/var/lib/youeye-state` (logs, the selected Spine binaries,
+boot backups, System update records); `host.disk.root` is Data, the pool with the apps
+([control-panel.md](control-panel.md#disk-space) has the levels).
+
+```sh
+curl -s --unix-socket /var/run/youeye/youeye.sock http://localhost/api/appliance/space   # what Health reads
+df -h /var/lib/youeye-state /     # State and the System image (Avail leaves out root's 5%, Health's free counts it)
+zfs list default                  # Data
+du -xh -d 2 /var/lib/youeye-state | sort -h | tail -15
+journalctl --disk-usage           # the journal is capped at 256 MB
+```
+
+State normally stays well below half full: the journal is capped and old Spine binaries and boot backups are
+pruned daily (below). If it fills anyway, `youeye update core prune` removes what no update can read again; what
+else grows there is a fault worth a diagnostics report. Below 5% free a System update may fail to write its records
+or keep its backups. For Data, remove apps or files you don't need or move the box to a larger disk (backup and
+restore onto a fresh install).
+
+## The build says the System image no longer fits
+
+The image build prints `System image: <used> GiB of 6 GiB (<n>%)` and `Recovery image: … of 4 GiB` after making
+them, and refuses an image over 90% (`Refusing appliance image: System image is 93% full, over the 90% limit …`, or
+`… no longer fits: its files take …` before `mkfs.ext4` runs). A System slot never grows by an update, so the fix
+is a smaller image: drop a package, firmware or file it does not need. The numbers of every build are in its
+`system-update-manifest.json` (`image_fill`). When extracting the live-build ISO fails, the build prints xorriso's
+last 30 lines and the free space where it writes.
+
 ## Disk use after updates
 
 Every update used to leave files behind for ever: a System update folder on Data (about 590 MB each, under
@@ -999,6 +1128,52 @@ incus image list -f csv -c lfu  # alias, fingerprint, uploaded; an image with no
 ```
 
 Nothing is removed while a System update or an app operation runs; `left` (or a later run) says what waits.
+
+## File Browser can't delete a downloaded file
+
+Each app writes its files as its own user, so before household access (an update brings it) File Browser (user
+1000) could not rename or delete a file qBittorrent (root) had downloaded: "Permission denied" or a delete that
+does nothing. Every shared folder now gets household access: group 1000 may read and write every file in it
+([market.md](market.md#household-access)). Look at it:
+
+```sh
+youeye shared-folders            # HOUSEHOLD ACCESS: ready, being set up (n files so far), waiting for an app …, failed: why
+youeye shared-folders access media   # give it again now (prints the new state)
+```
+
+- **being set up:** the pass runs; a large folder takes a minute at most. **set up within the hour:** no pass has
+  run on the folder yet (right after an update or a restore); the Control Panel asks for one a minute after it starts
+  and every hour. **waiting:** no app that uses the folder
+  runs; start one and it is set up within the hour, or at once with `youeye shared-folders access <name>`.
+- **failed:** the reason names the first file it could not change (a file system without ACLs, a file that
+  vanished is not one); it is tried again every hour.
+- **ready, and one file still refuses:** an app set that file's permissions itself after writing it (the *arr apps'
+  "Set Permissions" option, or a start script's `chmod`). Turn that option off in the app, then run `youeye
+  shared-folders access <name>`.
+- **off:** someone ran `youeye shared-folders access <name> --remove`; run it without `--remove` to give it back.
+  **being taken off:** that pass runs; while no app on the folder runs it shows **waiting** and runs once one does.
+
+## Data is full
+
+An app filled the disk (a download, a recording). Since the system reserve ([spine.md](spine.md#the-system-reserve))
+the box keeps running: apps report "no space left on device", while the Control Panel, sign-in, Incus and
+`youeye status` keep working, and YouEye's own containers start again after a backup or a restart (an app's
+container that stopped may not start until there is space). Free space, then the apps go on by themselves:
+
+```sh
+zfs list -o name,used,avail,reservation default default/data default/incus-state
+zfs get -r -s local youeye:reserve default   # every dataset the system reserve covers, core containers' roots too
+youeye shared-folders            # the shared folders and their size
+youeye storage care --json       # "reserve": what the system keeps back
+```
+
+Delete what filled it (in File Browser, or the app's own downloads), or delete an unused shared folder
+(`youeye shared-folders delete <name>`). The reserve is not space to free: it is a few GB the system keeps for
+itself. A System update, a shared folder's backup or restore, an app update or an uploaded app file started on a
+full disk refuses with "not enough free space" and leaves the reserve as it is: free space first, then start it
+again. On a box from before the reserve, the same full disk can stop Incus ("Failed to chmod dir /var/lib/incus: no
+space left on device"); free space from the host (`zfs list` shows the largest datasets): Incus comes back by
+itself, else `systemctl restart incus`, then `youeye status`.
 
 ## A connection says "Connected, but setup failed"
 
@@ -1179,4 +1354,5 @@ broken app. Anything that must know who owns a container, volume or route (orpha
 restore, starting or stopping a container no readable record owns) refuses until the record is fixed, so the broken
 app's resources are never mistaken for leftovers. If only the owner or mode changed, set them back; otherwise restore
 the app from a backup. An update record written before 0.6.9 (`operations/<operation>.json`) names no app, so a damaged
-one still blocks every app update.
+one still blocks every app update: every install and update is then refused at once with `queue_stopped` (503), until
+the record is fixed and the Control Panel restarted ([the queue](market.md#installs-and-updates-wait-in-one-queue)).

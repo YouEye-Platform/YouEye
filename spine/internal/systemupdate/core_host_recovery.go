@@ -131,7 +131,9 @@ func (m *Manager) RecoverCoreHost(ctx context.Context, request string, observeOn
 				return unknown, fmt.Errorf("previous boot selection acknowledgement unavailable; inspect retained recovery")
 			}
 		}
+		undo := m.beforeReboot(ctx)
 		if _, err = m.config.Run(ctx, "systemctl", "--no-block", "reboot"); err != nil {
+			undo(ctx)
 			return unknown, fmt.Errorf("recovery reboot acknowledgement unavailable; observe the same request")
 		}
 		return unknown, nil
@@ -180,4 +182,12 @@ func (m *Manager) RecoverCoreHost(ctx context.Context, request string, observeOn
 		return unknown, err
 	}
 	return coreActionPassed("actual previous immutable host resumed and failed candidate boot selection cleared", nil)
+}
+
+// beforeReboot lets the apps that still run finish before a recovery's restart of the host (Config.BeforeReboot).
+func (m *Manager) beforeReboot(ctx context.Context) func(context.Context) {
+	if m.config.BeforeReboot == nil {
+		return func(context.Context) {}
+	}
+	return m.config.BeforeReboot(ctx)
 }

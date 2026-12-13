@@ -37,13 +37,7 @@
     "searchApps": "Apps suchen",
     "noAppsFound": "Keine Apps gefunden",
     "launcherHint": "Öffne eine deiner Apps",
-    "timeline": "Zeitachse",
-    "settings": "Einstellungen",
-    "signOut": "Abmelden",
     "controlPanel": "Systemsteuerung",
-    "themeLight": "Hell",
-    "themeDark": "Dunkel",
-    "themeSystem": "System",
     "notifications": "Benachrichtigungen",
     "folder": "Ordner",
     "removeFromFolder": "Aus Ordner entfernen"
@@ -320,43 +314,83 @@
   },
   "appDrawer": {
     "title": "Apps",
-    "description": "Installierte Anwendungen",
-    "searchApps": "Apps suchen...",
-    "noAppsInstalled": "Keine Apps installiert",
-    "noMatchingApps": "Keine passenden Apps",
-    "other": "Andere",
+    "yourApps": "Deine Apps",
+    "searchApps": "Apps suchen",
+    "loading": "Deine Apps werden geladen",
+    "loadFailed": "Deine Apps konnten nicht geladen werden.",
+    "tryAgain": "Erneut versuchen",
+    "saveFailed": "Deine Leiste konnte nicht gespeichert werden. Sie zeigt jetzt, was gespeichert ist.",
+    "emptyTitle": "Hefte die Apps an, die du am meisten nutzt",
+    "emptyNote": "Deine Leiste zeigt nur, was du anheftest. Jede App ist immer unter Alle Apps.",
+    "suggestionsLabel": "In diesem Haushalt am meisten genutzt",
+    "noAppsInstalled": "Noch keine Apps",
+    "noAppsAdmin": "Apps, die du aus dem Market installierst, erscheinen hier.",
+    "noAppsPerson": "Apps erscheinen hier, sobald sie installiert sind.",
+    "visitMarket": "Market öffnen",
+    "resultCount": "{count, plural, one {# App} other {# Apps}}",
+    "noAppCalled": "Keine App namens „{query}“.",
+    "lookInMarket": "Im Market suchen",
+    "inFolder": "In {name}",
+    "pin": "Anheften",
+    "pinned": "Angeheftet",
+    "pinApp": "{name} an die Leiste anheften",
+    "takeOut": "{name} aus der Leiste nehmen",
+    "pinnedNotice": "{name} ist in deiner Leiste.",
+    "takenOut": "{name} ist nicht mehr in deiner Leiste. Die App bleibt unter Alle Apps.",
+    "moved": "{name} ist jetzt an Platz {place} von {count}.",
+    "newApp": "Neu",
+    "folderLabel": "{name}, Ordner, {count, plural, one {# App} other {# Apps}}",
+    "back": "Deine Apps",
+    "editDrawer": "Leiste bearbeiten",
     "doneEditing": "Fertig",
-    "statusRunning": "Läuft",
-    "statusDegraded": "Eingeschränkt",
-    "statusDown": "Ausgefallen",
-    "statusUnknown": "Unbekannt",
-    "manageApps": "Apps verwalten",
-    "visitMarket": "Market besuchen",
+    "editHint": "Ziehen ändert die Reihenfolge, die Pfeiltasten auch. Eine herausgenommene App bleibt unter Alle Apps.",
     "addApp": "App hinzufügen",
-    "removeApp": "Aus Leiste entfernen",
+    "addHint": "Suche eine App und hefte sie an.",
     "allApps": "Alle Apps",
-    "noAppsToAdd": "Alles ist bereits in deiner Leiste"
+    "allAppsCount": "Alle Apps, {count, plural, one {# App} other {# Apps}}",
+    "columns": "Spalten",
+    "iconSize": "Symbolgröße"
   },
   "notifications": {
     "title": "Benachrichtigungen",
-    "markAllRead": "Alle als gelesen markieren",
-    "noNotifications": "Keine Benachrichtigungen",
-    "dismiss": "Verwerfen",
-    "system": "System",
-    "justNow": "gerade eben",
-    "minutesAgo": "vor {count} Min.",
-    "hoursAgo": "vor {count} Std.",
-    "daysAgo": "vor {count} T.",
-    "viewAll": "Alle Benachrichtigungen",
+    "titleWithNew": "Benachrichtigungen, {count} neu",
+    "clearAll": "Alle entfernen",
+    "clear": "Entfernen",
+    "clearOne": "{title} entfernen",
+    "more": "Mehr",
+    "moreFor": "Mehr zu {app}",
+    "new": "Neu",
+    "today": "Heute",
+    "yesterday": "Gestern",
+    "warning": "Warnung",
+    "error": "Fehler",
     "view": "Ansehen",
+    "moreFrom": "{count} weitere von {app}",
+    "clearFrom": "{count} von {app} entfernen",
+    "clearAllFrom": "Alle {count} von {app} entfernen",
+    "turnOff": "Benachrichtigungen von {app} ausschalten",
+    "turnOn": "Benachrichtigungen von {app} einschalten",
+    "settings": "Einstellungen für Benachrichtigungen",
+    "cleared": "{count, plural, one {# Benachrichtigung entfernt} other {# Benachrichtigungen entfernt}}",
+    "clearedFrom": "{count, plural, one {# Benachrichtigung von {app} entfernt} other {# Benachrichtigungen von {app} entfernt}}",
+    "turnedOff": "{app} ausgeschaltet. YouEye informiert dich weiterhin über seine Updates.",
+    "undo": "Rückgängig",
+    "empty": "Keine Benachrichtigungen. Neue von deinen Apps und von YouEye erscheinen hier.",
+    "allAndSettings": "Alle Benachrichtigungen und Einstellungen",
+    "show": "Anzeigen",
     "filterAll": "Alle",
     "filterUnread": "Ungelesen",
-    "filterRead": "Gelesen",
-    "searchPlaceholder": "Benachrichtigungen suchen...",
-    "deleteRead": "Gelesene löschen",
-    "noResults": "Keine passenden Benachrichtigungen",
+    "from": "Von",
+    "everyApp": "Alle Apps",
+    "searchPlaceholder": "Benachrichtigungen suchen",
+    "noResults": "Keine passenden Benachrichtigungen.",
+    "noUnread": "Als du diese Seite geöffnet hast, war nichts neu.",
     "pageTitle": "Benachrichtigungen",
-    "loadMore": "Mehr laden"
+    "loadMore": "Mehr anzeigen",
+    "appsTitle": "Welche Apps dich benachrichtigen dürfen",
+    "appsHint": "Ist eine App ausgeschaltet, werden ihre eigenen Benachrichtigungen nicht behalten. YouEye informiert dich weiterhin über ihre Updates und ihren Zustand.",
+    "appsEmpty": "Noch keine App sendet Benachrichtigungen.",
+    "appSwitch": "Benachrichtigungen von {app}"
   },
   "themeToggle": {
     "toggleTheme": "Thema umschalten",
@@ -364,30 +398,7 @@
     "dark": "Dunkel",
     "system": "System"
   },
-  "backgroundSettings": {
-    "title": "Hintergrundeinstellungen",
-    "type": "Typ",
-    "solid": "Einfarbig",
-    "animated": "Animiert",
-    "image": "Bild",
-    "color": "Farbe",
-    "customColor": "Eigene Farbe",
-    "animationStyle": "Animationsstil",
-    "colorPalette": "Farbpalette",
-    "advancedSettings": "Erweiterte Einstellungen",
-    "speed": "Geschwindigkeit",
-    "scale": "Skalierung",
-    "intensity": "Intensität",
-    "cursorReactivity": "Cursor-Reaktivität",
-    "resetToDefaults": "Auf Standard zurücksetzen",
-    "imageComingSoon": "Bild-Upload kommt bald",
-    "imageComingDescription": "Sie können bald eigene Hintergrundbilder hochladen",
-    "disableAnimations": "Animationen deaktivieren (Akkusparmodus)",
-    "disableAnimationsHint": "Statische Hintergrundfarben statt Animationen anzeigen"
-  },
   "widgetGrid": {
-    "add": "Hinzufügen",
-    "background": "Hintergrund",
     "reset": "Zurücksetzen",
     "done": "Fertig",
     "builtIn": "Eingebaut",
@@ -395,9 +406,16 @@
     "editLayout": "Layout bearbeiten",
     "removeWidget": "Widget entfernen",
     "widgetSettings": "Widget-Einstellungen",
-    "emptyTitle": "Ihr Dashboard ist leer",
-    "emptyDescription": "Fügen Sie Widgets hinzu, um Ihr Dashboard mit nützlichen Informationen auf einen Blick zu personalisieren.",
-    "addFirstWidget": "Widget hinzufügen"
+    "addWidget": "Widget hinzufügen",
+    "wallpaper": "Hintergrund",
+    "pages": "Startseiten",
+    "previousPage": "Vorherige Seite",
+    "nextPage": "Nächste Seite",
+    "addPage": "Seite hinzufügen",
+    "pageOf": "Seite {n} von {total}",
+    "pageShort": "{n} von {total}",
+    "addWidgetHere": "Widget hinzufügen",
+    "widgetKeys": "{name}. Pfeiltasten verschieben es, Umschalt und Pfeiltasten ändern die Größe."
   },
   "widgetSettings": {
     "title": "Einstellungen",
@@ -528,7 +546,6 @@
   "interface": {
     "m050be7950a63": "Du bist offline",
     "me213c161d5ce": "Erlauben",
-    "m94a893fb8243": "Widget hinzufügen",
     "m942087cc2d41": "Erneut versuchen",
     "m7d9eb7acb13e": "Schließen",
     "m3313b27c5473": "Kontobereich schließen",
@@ -537,19 +554,15 @@
     "md18accaf2b74": "App-Übersicht",
     "m22614ace1aef": "Schnellstart",
     "m3a78695388b3": "Startseite",
-    "mefb52e7172b7": "Thema",
     "m7fb5995bca43": "Kontomenü",
     "m9dcff98e275f": "Zeitachse",
-    "med077f3d8125": "Öffnen",
     "m4bcc8ebc1ddb": "Zurück zur Timeline",
     "m1331275bc537": "Schlagwörter",
     "mdf6c2b7bec57": "Eintragsdetails",
     "mddd22ce6fc47": "Widget nicht konfiguriert",
-    "m1f43948106d1": "Eingebaut",
     "mca7981b46ecf": "Aus",
     "m14d34edf50ef": "Ordnername",
     "m67b696468610": "Dashboard",
-    "mc88a0b907419": "Erfolg",
     "m54a0e8c17ebb": "Fehler",
     "m031a8f0f659d": "Fehlgeschlagen",
     "ma469ab4ca4e5": "Seite nicht gefunden",
@@ -564,7 +577,6 @@
     "m05a2d7332eb9": "Ablehnen",
     "mb1a1d349cc54": "Wird erlaubt…",
     "mab64614fdfe4": "Farbverläufe",
-    "m8581f6b1dd27": "Keine Widgets in dieser Kategorie verfügbar.",
     "m09bb16e48881": "Apps konnten nicht geladen werden.",
     "m53aade77cd69": "Spalten",
     "ma86cafc75686": "Symbolgröße",
@@ -572,8 +584,6 @@
     "m3a42c252b45b": "Anordnung des Starters abschließen",
     "m836e7ea4b20a": "Starter neu anordnen",
     "m7d31b8331399": "Benachrichtigung",
-    "m170322a32f3c": "Information",
-    "me981ddae45d8": "Warnung",
     "mdcb13702448e": "Diese App wurde deinstalliert – der Eintrag bleibt in deiner Chronik erhalten.",
     "mce2fa0d974db": "Widget nicht gefunden",
     "m4ef86e93324a": "Ungültige App-URL",
@@ -593,7 +603,6 @@
     "m4034ecdd3dff": "{app} möchte Zugriff",
     "mf30fd61ae722": "In {app} öffnen",
     "m655d359185b4": "Lesezeichen – {page}",
-    "m48e1645a3bf4": "Hallo, {name}!",
     "ma4879d190e15": "Mit deinem Identitätsanbieter anmelden",
     "m1a46470ba5c2": "{provider} teilt deinen Namen und deine E-Mail-Adresse mit {app}.",
     "m31fbef162594": "Weiter",
@@ -622,7 +631,6 @@
     "macbfcf2a13fd": "Erlaubt dieser App, dein Profil zur Anmeldung zu verwenden.",
     "me01e81e2fb96": "Erlaubt dieser App, Aktivitäten zu deiner YouEye-Chronik hinzuzufügen.",
     "m9532956379b1": "Erlaubt dieser App, {host} über den YouEye-Proxy für dein Konto zu erreichen.",
-    "m86e1f20cef1e": "Vorschau von {value0} {value1}",
     "m82a38802d19d": "Einbettung von {value0}",
     "m641cf33675f8": "{value0} hinzufügen",
     "m3dfbdb809ebf": "{value0} öffnen",
@@ -676,27 +684,23 @@
     },
     "moreApps": "Weitere Apps",
     "search": "Suchen",
-    "allApps": "Alle Apps",
-    "editHomeHint": "Verschieben, hinzufügen und Größe ändern"
+    "allApps": "Alle Apps"
   },
   "phoneHome": {
-    "add": "Hinzufügen",
-    "addTitle": "Zum Startbildschirm hinzufügen",
-    "background": "Hintergrund",
     "done": "Fertig",
     "emptyTitle": "Diese Seite ist leer",
-    "emptyHint": "Tippe auf Hinzufügen, um Apps und Widgets hier abzulegen.",
+    "emptyHint": "Tippe auf Widget hinzufügen, um hier Widgets abzulegen.",
     "kindApp": "App",
     "kindWidget": "Widget",
-    "newWidget": "Neues Widget",
-    "newWidgetHint": "Uhr, Lesezeichen, Begrüßung oder eines deiner Apps",
     "page": "Seite {n} von {total}",
     "pages": "Startseiten",
     "putBack": "Zurück auf den Startbildschirm",
     "remove": "{name} vom Startbildschirm nehmen",
     "resize": "Größe von {name} ändern",
     "settingsOf": "Einstellungen für {name}",
-    "startOver": "Startbildschirm des Telefons neu beginnen"
+    "startOver": "Startbildschirm des Telefons neu beginnen",
+    "addWidget": "Widget hinzufügen",
+    "wallpaper": "Hintergrund"
   },
   "connect": {
     "pageTitle": "So verbindest du dich mit {app}",
@@ -721,5 +725,282 @@
     "copied": "Kopiert",
     "copyFailed": "Markieren und kopieren",
     "copyLabel": "{what} kopieren"
+  },
+  "allApps": {
+    "title": "Alle Apps",
+    "search": "Apps suchen",
+    "searchLabel": "Apps suchen",
+    "tidyUp": "Aufräumen",
+    "done": "Fertig",
+    "close": "Schließen",
+    "back": "Zurück",
+    "newFolder": "Neuer Ordner",
+    "undo": "Rückgängig",
+    "hint": {
+      "desktop": "Ziehen Sie eine App, um sie zu verschieben, oder lassen Sie sie auf einer anderen ruhen, um einen Ordner zu bilden. Rechtsklick für mehr.",
+      "touch": "Halten Sie eine App gedrückt, um sie zu verschieben oder für mehr.",
+      "arrange": "Ziehen Sie Apps, um sie zu verschieben. Mit der Tastatur: Leertaste auf einer App, dann die Pfeiltasten.",
+      "grabbed": "Pfeiltasten verschieben, Leertaste legt ab, Escape legt zurück."
+    },
+    "results": "{count, plural, one {# App} other {# Apps}} für „{query}“",
+    "noResults": "Keine App passt zu „{query}“.",
+    "lookInMarket": "Im Market suchen",
+    "loadError": "Ihre Apps konnten nicht geladen werden.",
+    "retry": "Erneut versuchen",
+    "empty": "Noch keine Apps. Installieren Sie welche aus dem Market.",
+    "tile": {
+      "folder": "{name}, Ordner, {count, plural, one {# App} other {# Apps}}",
+      "new": "neu",
+      "inDrawer": "in der App-Leiste",
+      "more": "Mehr für {name}"
+    },
+    "state": {
+      "stopped": "Gestoppt",
+      "notResponding": "Reagiert nicht"
+    },
+    "menu": {
+      "open": "Öffnen",
+      "pin": "In der App-Leiste anheften",
+      "unpin": "Aus der App-Leiste nehmen",
+      "moveToFolder": "In Ordner verschieben",
+      "newFolder": "Neuer Ordner",
+      "takeOut": "Aus {folder} nehmen",
+      "arrange": "Apps anordnen",
+      "settings": "App-Einstellungen",
+      "pinFolder": "Ordner in der App-Leiste anheften",
+      "unpinFolder": "Ordner aus der App-Leiste nehmen",
+      "rename": "Umbenennen",
+      "removeFolder": "Ordner auflösen"
+    },
+    "tidy": {
+      "about": "Sortiert einmal. Sie können es rückgängig machen.",
+      "az": "A bis Z, Ordner zuerst",
+      "newest": "Neueste zuerst",
+      "category": "Ordner nach Market-Kategorie"
+    },
+    "message": {
+      "sortedAz": "Von A bis Z sortiert.",
+      "sortedNewest": "Neueste Apps zuerst.",
+      "sortedCategory": "Apps nach Kategorie in Ordner gelegt.",
+      "noCategories": "Keine Kategorie hat drei lose Apps für einen Ordner.",
+      "pinned": "{name} ist in der App-Leiste.",
+      "unpinned": "{name} ist nicht mehr in der App-Leiste.",
+      "movedInto": "{app} ist in {folder}.",
+      "takenOut": "{name} ist aus seinem Ordner genommen.",
+      "folderRemoved": "Ordner {name} aufgelöst. Seine Apps bleiben.",
+      "saveFailed": "Ihre Änderung konnte nicht gespeichert werden. Hier sind Ihre Apps, wie sie sind.",
+      "changed": "Ihre Apps wurden anderswo geändert. Hier sind sie, wie sie jetzt sind.",
+      "stopped": "{name} läuft gerade nicht."
+    },
+    "folder": {
+      "name": "Ordnername",
+      "close": "Ordner schließen",
+      "count": "{count, plural, one {# App} other {# Apps}}",
+      "bundle": "Zusammen installiert",
+      "inDrawer": "In der App-Leiste",
+      "rename": "{name} umbenennen"
+    },
+    "keyboard": {
+      "pickedUp": "{name} aufgenommen. Pfeiltasten verschieben, Leertaste legt ab, Escape legt zurück.",
+      "moved": "{name}, Platz {position} von {total}.",
+      "dropped": "{name} abgelegt.",
+      "cancelled": "{name} zurückgelegt."
+    },
+    "category": {
+      "productivity": "Produktivität",
+      "media": "Medien",
+      "search": "Suche",
+      "social": "Soziales",
+      "home": "Zuhause",
+      "utilities": "Werkzeuge",
+      "downloaders": "Downloads",
+      "ai": "KI"
+    }
+  },
+  "wallpapers": {
+    "aurora": {
+      "name": "Polarlicht",
+      "description": "Lichtvorhänge, die sich langsam wiegen und um den Zeiger herum teilen."
+    },
+    "contours": {
+      "name": "Höhenlinien",
+      "description": "Die Linien einer bewegten Karte, wie ein Hang von oben gesehen; der Zeiger hebt einen Hügel."
+    },
+    "silk": {
+      "name": "Seide",
+      "description": "Feine Fäden in einer langsamen Strömung; der Zeiger wirbelt sie auf."
+    },
+    "constellation": {
+      "name": "Sternbild",
+      "description": "Treibende Punkte, die sich verbinden, wenn sie nah vorbeiziehen; der Zeiger sammelt sie."
+    },
+    "liquid": {
+      "name": "Flüssig",
+      "description": "Weiche Farbe, die langsam von einer Form in die nächste fließt und dem Zeiger ein wenig folgt."
+    },
+    "halftone": {
+      "name": "Raster",
+      "description": "Ein Raster gedruckter Punkte, die in langsamen Wellen anschwellen; ein Tippen oder der Zeiger schickt eine Welle."
+    },
+    "horizon": {
+      "name": "Horizont",
+      "description": "Eine Drahtgitter-Landschaft gleitet unter einer tiefen, gestreiften Sonne auf dich zu; der Zeiger dreht den Blick."
+    },
+    "orbits": {
+      "name": "Umlaufbahnen",
+      "description": "Punktringe, jeder in seinem eigenen Tempo, sodass Spiralen entstehen und vergehen; der Zeiger neigt die Mitte."
+    },
+    "ripples": {
+      "name": "Wellenringe",
+      "description": "Tropfen fallen auf stilles Wasser, Ringe kreuzen Ringe; ein Tippen lässt einen fallen."
+    },
+    "drift": {
+      "name": "Drift",
+      "description": "Sterne gleiten vorbei, als flögest du langsam durchs All; der Zeiger lenkt."
+    },
+    "flowing-lines": {
+      "name": "Fließende Linien",
+      "description": "Wellige Linien, die sich zum Zeiger biegen; ein Tippen schickt eine Welle."
+    },
+    "interactive-dots": {
+      "name": "Interaktive Punkte",
+      "description": "Ein Punktraster, das pulsiert und auf den Zeiger antwortet."
+    },
+    "vertical-bars": {
+      "name": "Senkrechte Balken",
+      "description": "Senkrechte Balken, die in einem sanften, wechselnden Muster steigen und fallen."
+    },
+    "horizontal-bars": {
+      "name": "Waagerechte Balken",
+      "description": "Fließende waagerechte Balken, die dem Zeiger ausweichen."
+    },
+    "sliding-ease": {
+      "name": "Sanftes Gleiten",
+      "description": "Balken, die sanft an ihren Platz gleiten und wieder fort."
+    },
+    "dot-particles": {
+      "name": "Partikel",
+      "description": "Schwebende Punkte; ein Tippen löst einen Schwall aus."
+    },
+    "smooth-wavy": {
+      "name": "Sanfte Wellen",
+      "description": "Schichten welliger Linien, die sich in mehrere Richtungen bewegen."
+    },
+    "flowing-ribbons": {
+      "name": "Fließende Bänder",
+      "description": "Ein Netz, das sich faltet und wie Bänder im Wind weht."
+    },
+    "flowing-dots": {
+      "name": "Fließende Punkte",
+      "description": "Punkte, getragen von langsamen, wirbelnden Strömungen."
+    },
+    "weather": {
+      "name": "Wetter",
+      "description": "Das Wetter bei dir, aus der Wetter-App auf dieser Box, über einem Himmel, der der Tageszeit folgt."
+    }
+  },
+  "wallpaperGallery": {
+    "title": "Hintergrundbild",
+    "cancel": "Abbrechen",
+    "done": "Fertig",
+    "new": "Neu",
+    "throughTheDay": "{name}, im Lauf des Tages",
+    "choosePhoto": "Foto auswählen",
+    "chooseAnother": "Anderes Foto auswählen",
+    "yourPhoto": "Dein Foto",
+    "sections": {
+      "live": {
+        "title": "Bewegt",
+        "note": "Bewegte Muster in deinen Farben. Sie reagieren auf den Zeiger; bei manchen bewirkt ein Tippen etwas."
+      },
+      "time": {
+        "title": "Tageszeit und Wetter",
+        "note": "Farben, die der Uhr folgen, vom Morgengrauen bis zur Nacht. Wetter zeigt das Wetter am Ort, der in der Wetter-App auf dieser Box gespeichert ist; ohne die Wetter-App zeigt es einen klaren Himmel, der der Tageszeit folgt."
+      },
+      "own": {
+        "title": "Eigenes",
+        "note": "Ein Foto von diesem Gerät (JPEG, PNG oder WebP, bis 20 MB). Es bleibt auf deiner Box, mit ihren Sicherungen, und nur du siehst es."
+      },
+      "plain": {
+        "title": "Einfarbig",
+        "note": "Ruhige Farben, am sparsamsten für den Akku."
+      }
+    },
+    "plain": {
+      "slate": "Schiefer",
+      "mist": "Nebel",
+      "harbor": "Hafen",
+      "clay": "Ton",
+      "dusk": "Dämmerung"
+    },
+    "weatherLine": {
+      "ok": "{weather} in {place}, aus der Wetter-App",
+      "okNoPlace": "{weather}, aus der Wetter-App",
+      "noApp": "Keine Wetter-App: ein klarer Himmel über den Tag.",
+      "oldApp": "Aktualisiere Wetter, um dein Wetter zu sehen.",
+      "noPlace": "Speichere einen Ort in Wetter, um sein Wetter zu sehen.",
+      "unavailable": "Wetter antwortet nicht: ein klarer Himmel über den Tag.",
+      "waiting": "Frage die Wetter-App…",
+      "getWeather": "Wetter holen",
+      "updateWeather": "Market öffnen",
+      "openWeather": "Wetter öffnen"
+    },
+    "weatherKinds": {
+      "clear": "Klar",
+      "clouds": "Wolken",
+      "rain": "Regen",
+      "snow": "Schnee",
+      "storm": "Gewitter",
+      "fog": "Nebel"
+    },
+    "upload": {
+      "sending": "Wird gesendet… {percent}%",
+      "tooLarge": "Das Foto ist größer als 20 MB. Wähle ein kleineres.",
+      "notPhoto": "Wähle ein Foto: JPEG, PNG oder WebP.",
+      "failed": "Das Foto konnte nicht gesendet werden. Versuche es noch einmal."
+    },
+    "colours": "Farben",
+    "colourNames": {
+      "time": "Tageszeit",
+      "purple": "Lila",
+      "blue": "Blau",
+      "green": "Grün",
+      "orange": "Orange",
+      "pink": "Rosa",
+      "gray": "Grau",
+      "sunset": "Sonnenuntergang",
+      "ocean": "Ozean",
+      "forest": "Wald",
+      "neon": "Neon"
+    },
+    "reactToMouse": "Auf die Maus reagieren",
+    "reactToTouch": "Auf Berührung reagieren",
+    "moreSettings": "Weitere Einstellungen",
+    "speed": "Tempo",
+    "size": "Größe",
+    "strength": "Stärke",
+    "howMuchItReacts": "Wie stark es reagiert",
+    "turnOffAnimation": "Animation ausschalten",
+    "saveFailed": "Das Hintergrundbild konnte nicht gespeichert werden. Tippe noch einmal auf Fertig."
+  },
+  "widgetGallery": {
+    "title": "Widgets hinzufügen",
+    "search": "Widgets suchen",
+    "sources": "Widgets von",
+    "all": "Alle Widgets",
+    "youeye": "YouEye",
+    "noMatch": "Kein Widget passt zu „{query}“.",
+    "none": "Hier gibt es noch keine Widgets.",
+    "hint": "Jedes Widget ist im Verhältnis zu seiner Größe auf deiner Startseite gezeichnet. Klicke zum Hinzufügen oder zieh es an die gewünschte Stelle.",
+    "added": "{name} wurde zu deiner Startseite hinzugefügt.",
+    "addNamed": "{name} hinzufügen",
+    "add": "Hinzufügen",
+    "size": "Größe",
+    "sizes": {
+      "small": "Klein",
+      "medium": "Mittel",
+      "large": "Groß",
+      "strip": "Leiste"
+    }
   }
 }

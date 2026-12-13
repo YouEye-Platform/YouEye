@@ -16,8 +16,10 @@ import { existsSync } from 'fs';
 import path from 'path';
 import os from 'os';
 import { spineClient } from '@/lib/spine/client';
+import { stagingFreeBytes } from '@/lib/spine/free-space';
 import { execShell } from '@/lib/incus/server';
-import { withSystemContainerLock } from '@/lib/infrastructure/system-container-lock';
+import { systemContainerBusy, withSystemContainerLocks } from '@/lib/infrastructure/system-container-lock';
+import { SYSTEM_IMAGES } from '@/lib/infrastructure/system-images';
 import { withPairedPointerBackup } from '@/lib/pointer/paired-backup';
 import { withAppInventory, withAppLifecycles } from '@/lib/market/update-admission';
 import { listInstalledApps } from '@/lib/market/metadata';
@@ -33,6 +35,7 @@ import { BACKUP_STAGING_ROOT, runningContainers, volumeMappings } from './worksp
 import {
   dumpPostgresDatabase,
   platformDatabaseExists,
+  platformDatabasesBytes,
   PLATFORM_DATABASES,
   REQUIRED_PLATFORM_DATABASES,
   PLATFORM_POSTGRES_ADMIN,
@@ -121,8 +124,43 @@ export async function backupCore(
   );
 }
 
-/** Returns how Spine encrypted the archive (undefined from a Spine that does not say: the parameters before 0.6.15). */
+/**
+ * Caddy, Pi-hole and PostgreSQL stay as they are from the database dumps through Spine's volume copy: a set that
+ * starts while a System update rebuilds one of them (the night's, or a click) waits for it to finish, a rebuild asked
+ * for meanwhile waits for the set, and Pi-hole's time zone move is refused and tried the next night
+ * (system-container-lock.ts).
+ */
 async function backupCoreUnderLifecycle(config: CoreBackupConfig, onEvent: BackupEventCallback): Promise<BackupEncryption | undefined> {
+  const parts = Object.values(SYSTEM_IMAGES).map(image => image.containerName);
+  const updating = parts.filter(systemContainerBusy);
+  if (updating.length) {
+    onEvent({ step: 0, totalSteps: 7, status: 'progress', stage: 'dump-databases', progress: 0,
+      message: `Waiting for the update of ${updating.join(', ')} to end before backing up` });
+  }
+  return withSystemContainerLocks(parts, () => backupCoreHoldingParts(config, onEvent));
+}
+
+const GIB = 1024 ** 3;
+
+/**
+ * Whether Data has room for the server's part of a backup: each platform database's dump passes through PostgreSQL's
+ * container and is staged on Data, so about twice their size, and a margin, free outside the system reserve (on a
+ * full disk the dumps would use it up and fail half-way). Null when it has room, else why not. A size that can't be
+ * read counts as none: the dumps then fail as before.
+ */
+export async function coreBackupSpaceShortfall(folder: string,
+  databases: () => Promise<number> = platformDatabasesBytes,
+  free: (folder: string) => Promise<number> = stagingFreeBytes): Promise<string | null> {
+  const needed = 2 * await databases().catch(() => 0) + GIB;
+  const available = await free(folder);
+  if (available >= needed) return null;
+  // Need rounded up and free down, so a refusal never reads as needing what is free.
+  const gib = (bytes: number, round: (x: number) => number) => `${(round(bytes / GIB * 10) / 10).toFixed(1)} GB`;
+  return `not enough free space on Data for a backup (needs about ${gib(needed, Math.ceil)}, ${gib(available, Math.floor)} free): free some space first`;
+}
+
+/** Returns how Spine encrypted the archive (undefined from a Spine that does not say: the parameters before 0.6.15). */
+async function backupCoreHoldingParts(config: CoreBackupConfig, onEvent: BackupEventCallback): Promise<BackupEncryption | undefined> {
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const stagingDir = path.join(STAGING_BASE, `core-${timestamp}`);
 
@@ -146,6 +184,8 @@ async function backupCoreUnderLifecycle(config: CoreBackupConfig, onEvent: Backu
     await mkdir(path.join(stagingDir, 'databases'), { recursive: true });
     await mkdir(path.join(stagingDir, 'configs'), { recursive: true });
     await mkdir(path.join(stagingDir, 'caddy'), { recursive: true });
+    const shortfall = await coreBackupSpaceShortfall(stagingDir);
+    if (shortfall) throw new Error(shortfall);
 
     // ── Step 1: Dump PostgreSQL databases ──────────────────
     emit('dump-databases', 'Dumping YouEye ID, UI, and AI databases...');
@@ -235,12 +275,13 @@ async function backupCoreUnderLifecycle(config: CoreBackupConfig, onEvent: Backu
     // ── Step 5: Stage Pi-Hole config ───────────────────────
     emit('stage-pihole', 'Staging Network shield configuration...');
     try {
-      // Read pihole.toml from the container, once no System update or time zone move holds Pi-hole (they stop it).
-      const piholeResult = await withSystemContainerLock('youeye-pihole', () => execShell(
+      // Read pihole.toml from the container; the set holds Pi-hole (backupCoreUnderLifecycle), so no System update or
+      // time zone move stops it meanwhile.
+      const piholeResult = await execShell(
         'youeye-pihole',
         'cat /etc/pihole/pihole.toml',
         { timeout: 10000 }
-      ));
+      );
       if (piholeResult.exitCode === 0) {
         await mkdir(path.join(stagingDir, 'pihole'), { recursive: true });
         await writeFile(

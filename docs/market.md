@@ -14,7 +14,7 @@ variables are in [app-environment.md](app-environment.md); who may open an app i
 | Market reader, sources and consent | `catalog.ts`, `source.ts`, `update-routing.ts`, `direct-apps.ts` (apps added by URL), `file-apps.ts` and `app-file.ts` (apps from a file) |
 | Install, update, uninstall | `engine.ts`, `updater.ts`, `uninstaller.ts`, `install-tracker.ts`, `instance-ownership.ts` |
 | Setup files and connections | `setup-runner.ts`, `setup-context.ts`, `wire-runner.ts`, `bundle-installer.ts`, `src/lib/bridges/` |
-| HTTP API | `control-panel/src/app/api/market/**`, `/api/apps/<id>/{update,control}`, `/api/suggestions` |
+| HTTP API | `control-panel/src/app/api/market/**`, `/api/apps/<id>/{update,control,secrets}`, `/api/suggestions` |
 | CLI | `youeye app …` and `youeye market …` in `spine/internal/cmd/app.go`, `market.go` (they call the CP API) |
 
 ## Where the apps come from
@@ -126,7 +126,8 @@ official Market).
   icons, on the pictures for cards). An app's page has its one action in the header (Install; Open and Manage in
   Settings once installed), its facts, screenshots, what installing it adds, the apps it works with and the bundles
   that add to it ([Connections and bundles](#connections-and-bundles)), and links. The install dialog asks where
-  (address) and who (sign-in, access) first, folds the rest and
+  (address) and who (sign-in, access) first, then, for an administrator, what to connect it to ("Connect to", see
+  [Connections at install](#connections-and-bundles)), folds the rest and
   keeps Install in view. Everything that changes an installed app (update source, manifest sync, default sign-in,
   uninstall) is on its page in Settings → Apps ([control-panel.md](control-panel.md#settings-pages)).
 - **One card per app.** The Market home shows one entry per id, the official Market's first. An app's page lists the
@@ -351,9 +352,10 @@ is not recorded per app and is never "changed": after a lane change apps compare
 
 Caddy, PostgreSQL and Pi-hole run images pinned by digest in the Control Panel
 (`control-panel/src/lib/infrastructure/system-images.ts`). They change only with a System release and are never
-read from any market, official or custom; first deployment does not need the Market. They are updated from
-Settings → System (or Settings → Apps), with a maintenance acknowledgement, onto the pinned image
-([control-panel.md](control-panel.md#updates)). The catalog has no `system/` files.
+read from any market, official or custom; first deployment does not need the Market. With automatic YouEye
+updates on, each follows its new pin the next night ([The System's parts at night](#the-systems-parts-at-night));
+otherwise an admin updates it from Settings → System (or Settings → Apps), with a maintenance acknowledgement, onto
+the pinned image ([control-panel.md](control-panel.md#updates)). The catalog has no `system/` files.
 
 ## Pictures
 
@@ -382,12 +384,64 @@ The dashboard has no image route of its own. An installed app's dashboard icon i
 read from the store of the market it is installed from (`app-icon.ts`); anything else falls back to the listing's
 Lucide icon name.
 
+## Installs and updates wait in one queue
+
+App installs, updates and bundle installs take turns: one runs at a time and the others wait, in the order they were
+asked for (`lib/market/app-queue.ts`). Since 0.9.0; before, a second install or update started while one ran waited up
+to 30 s for the lifecycle lock and then failed with `operation_in_progress`.
+
+- **Asking.** A route checks the request as before (admin, CSRF, the source, consent, inputs, ports) and refuses at
+  once what it would refuse; what it accepts becomes a job and is answered straight away. A stream (`POST
+  /api/market/install`, `/api/market/install-url`, `/api/market/bundles/<id>/install`, `POST /api/market/update`,
+  `POST /api/apps/<id>/update`) first sends the job's place, `queued` with "Waiting, after `<app>`" (or "Waiting for
+  a backup or restore to finish", "Waiting for the System update to finish"), again whenever it moves up, then the
+  job's own progress once it runs. The dashboard's JSON update (`POST /settings/api/apps/<id>/update`) answers 202
+  `{ status: "queued", job }` and the dashboard follows the job in the queue. A second install of an app whose install
+  already waits or runs is refused with 409 `install-queued` (`jobId` names it); the same update asked twice joins
+  the waiting one.
+- **Its turn.** At its turn the job is checked again against the box as it is then (the app still installed for an
+  update, no unfinished update; for an install the market and the manifest again, the box's address now, and that
+  whoever asked is still an administrator) and runs as an install or update always has. A job holds the platform
+  lifecycle only while it runs, never while it waits, and the next one starts 2 s after the last ended, so a System
+  update or a Control Panel restart (which only tries the locks, once a second) gets in between two jobs. While a backup or a restore runs, the queue waits for it.
+- **Seeing it.** `GET /api/market/queue` (admins) lists every job that waits or runs, and those that ended in the
+  last hour, with each waiting job's place (`position`, `after`), `blockedBy` (`backup`, `system`) and a running
+  job's progress. Settings → Apps, the Market's app page and cards and the dashboard's Apps panel read it, so a page
+  opened later shows the same: "Waiting, after Immich" with Cancel, or "Updating Immich… 40%". A dropped stream does
+  not stop the job.
+- **Cancel.** `DELETE /api/market/queue/<job>` (admins, CSRF): a waiting job ends `cancelled` and never starts
+  (200); a running install is cancelled as before, removing what it made (202); a running update is not
+  cancellable (409, its own rollback is the way back), nor a job that has ended (409). While an app is removed,
+  stopped or started, its own waiting install or update (for a removal, a bundle with the app too) keeps its place
+  but does not start; once the action worked it is cancelled and the answer says so (`cancelledJobs`), and when it
+  failed or was refused it carries on. A start or stop leaves a bundle with the app alone. Restarting an app cancels
+  nothing.
+- **A Control Panel restart.** Jobs live in `/var/lib/youeye/state/app-queue` (one 0600 file each; values the owner
+  typed, such as an API key, stay in the file only while the job waits or runs; a file that can't be read is removed,
+  said in the log). A job that was running when the
+  Control Panel stopped ends `failed` (`interrupted`): an update's journal recovers it as before, an install's
+  leftovers are removed, and the job says so. A person's waiting jobs carry on in their order after the restart and
+  are checked again at their turn; one that no longer holds (the app was removed meanwhile, its market changed) ends
+  `failed` with the reason ([troubleshooting](troubleshooting.md#an-install-or-update-that-waited-failed-after-a-restart)).
+  The night's waiting updates and the GPU watch's end `cancelled`: they ask again on their next pass.
+- **When the queue can't start.** The queue starts after the Control Panel has looked at unfinished app updates.
+  When that look fails (an update record that names no app is damaged; Health shows it as critical), or the queue's
+  own start fails (the reason then points to the Control Panel log), nothing would ever run a job: a job the stopped
+  Control Panel left running ends `failed` (`interrupted`), waiting jobs end `failed` (`queue_stopped`), and every new
+  install, update, bundle or GPU change is refused at once with 503 `queue_stopped` and the reason, instead of showing
+  "Waiting its turn" forever. The night's updates count it as busy, not as a skipped night. Fix what the reason names,
+  then restart the Control Panel.
+- **The night's updates and the GPU watch** queue their jobs as `background`; the screens show them as an automatic
+  update. They never wait: with anything running or waiting, or the queue paused for a backup or a System update,
+  they are refused busy (or end `cancelled` with `busy` when the queue pauses before their turn), and ask again on
+  their next pass in the update window.
+
 ## Installing an app
 
-Every install is admin-only and CSRF-checked and streams progress as server-sent events. From its start (before the
-market, the manifest or the bundle is read) to the end of its stream it holds the platform lifecycle, so a Control
-Panel restart waits for it; while a System update owns the platform it is refused with 409 and that reason, and a
-gate held by a waiting System update is waited for up to 30 s (then 409 `operation_in_progress`):
+Every install is admin-only and CSRF-checked and streams progress as server-sent events. It waits its turn in the app
+queue (above); from its turn to its end it holds the platform lifecycle, so a Control Panel restart waits for it.
+While a System update owns the platform the install waits ("Waiting for the System update to finish") instead of
+being refused:
 
 - **`POST /api/market/install`** with `{ appId }`. Optional: `sourceId`, `subdomain`, `selectedIntegrations`
   (`["youeye-id"]` turns YouEye ID sign-in on for an app with `setup/sso.yaml`; on by default), `aiSettings`,
@@ -531,7 +585,8 @@ on, a failure rolls the install back (`rollbackInstall`).
 13. **Records.** `install.json` (`youeye.install.v1`: installation id, manifest digest, approved shared folders),
     the installed-apps record, and the dashboard registration, which holds the frozen copy of the manifest and
     setup files. From then on the installed app is read from these, not from the live catalog.
-14. **Suggestions** for new connections are made (see Connections).
+14. **Suggestions** for new connections are made (see Connections), without a notice for those the owner ticked in
+    the install dialog (they are approved next).
 15. NAT is turned off unless the app may reach the internet (`internet: true`, or the install's `allowInternet`)
     or the home network (`lanAccess`), the network lease becomes active and the install is committed.
     `install.json` records both choices (`internet`, `lanAccess`; see "The home network" below).
@@ -539,6 +594,19 @@ on, a failure rolls the install back (`rollbackInstall`).
     inside the container), and public access is turned on when the install asked for it (see below).
 17. **Connections** approved earlier while this app was not installed are activated and wired. This needs the new
     app's network lease to be active; a failure is logged and does not fail or roll back the install.
+18. **Connections ticked at install.** Once the install is committed and has let go of its locks and of the
+    platform lifecycle (a connect file can wait for minutes, and Spine's Control Panel restart or a System update
+    does not wait for it), each pair the owner ticked in the install dialog (`connections` in the request) is
+    approved, one after the other, as Settings' Approve does it (`connectInstalledApp` in `engine.ts`, then
+    `approveConnection` in `lib/bridges/approve.ts`; the consumer's connect file runs), each with its own line in the
+    progress, which goes on until they are made. None of them fails the install: one the installed apps no longer
+    declare is left; one that could not be made keeps its suggestion, shown again even if it was dismissed before,
+    with why (another operation held one of the apps, or an error; Settings says it in the owner's language, beside
+    a pair whose target is installed, until the pair is dismissed, the other app is uninstalled or either app is
+    installed again); one whose connect file failed is connected with "setup failed" and Try again in Settings.
+    Then one line says what was made and what is left: "Connected 3 apps; 2 more when Byparr and SABnzbd are installed" (also the connections
+    not made and the suggestions left to approve; for a bundle's member, not the connections the bundle wires or
+    the members it installs). Not run for a backup restore, which brings the app's connections back itself.
 
 Only one operation per app runs at a time. Progress is also kept on disk, so a browser can reconnect with
 `GET /api/market/install-status?app=<id>`.
@@ -574,6 +642,16 @@ An app signs in with YouEye ID in one of three ways:
   and deletes the client.
 - **None:** an app without `sso:` has its own accounts or none. Like every app, it is reached only through YouEye
   ID's forward-auth check.
+- **YouEye sign-in only (0.9.0):** an app with one admin account and a `gate_bypass:` list (the *arr apps) turns its
+  own login off when the switch **"Sign in with YouEye (the app's own login off)"** is on: on by default in the
+  install dialog for an app from a market (the CLI and YouEye AI take the default), and in the app's Access settings
+  afterwards (`PUT /api/market/apps/<id>/access` with `action: "youeye_sign_in"`; audited, renders the app's env
+  and files again and restarts it). On, the gate is locked closed and the app starts "Only me": everyone let in is
+  its admin, and "Who may enter" says so when others are added. Only the listed API paths pass on the app's own
+  key; its credentials are not shown. Off is the app's own login, public as its manifest says on install; switched off
+  afterwards, the gate stays closed until an administrator opens it with "Only users". An app added by URL
+  keeps its own login. An update that brings the list moves the app there (the gate closes first, chosen people
+  stay). See [app-admission.md](app-admission.md).
 
 Admins: YouEye ID admins are in group `admin`. The ID token and userinfo carry `groups` and `is_admin`, and
 `${sso.admin_group}` (default `admin`) tells the app which group marks its admins. An app that needs its own claim
@@ -598,7 +676,7 @@ public access ([app-admission.md](app-admission.md)). An app whose manifest sets
 protects itself (its own password, PINs or accounts). Installed from a market, the official one or one the owner
 added and trusted, it starts with the switch off (the installer can turn it on; `--public-access=false` on the CLI):
 markets differ only in system updates, never in what an app starts with. Apps without a sign-in of their own, or that
-trust the YouEye sign-in header, stay locked on. Then Caddy's forward-auth check lets every request
+trust the YouEye sign-in header, or that sign in with YouEye only, stay locked on. Then Caddy's forward-auth check lets every request
 through to the app (`src/lib/identity/forward-auth.ts`). Apps added by URL never take this default from the
 manifest (`sourceTakesPublicAccess` in `lib/market/source.ts`). A reinstall, from any source, never reopens an app an
 administrator closed: the manifest's default does not override an administrator's earlier change. It is applied after the app is installed and healthy; if that fails, the app stays
@@ -625,6 +703,20 @@ sign-in runs ([youeye-id.md](youeye-id.md#endpoints)).
   approves one. It waits for the answer, which comes once the consumer's connect setup has run (up to 30 minutes;
   before 0.6.21 it gave up after 2, while Nextcloud's ONLYOFFICE step can retry for 8).
   Uninstalling an app drops its suggestions and marks suggestions pointing at it as waiting again.
+- **Connections at install.** The install dialog's "Connect to" (after "Who can use it", for an administrator only)
+  lists the connections the install can make right away, both ways: the app's `connects:` whose target is installed,
+  and installed apps whose `connects:` reach it (by name, or by a type it provides). `GET /api/market/app/<id>/connections`
+  answers them as `connectNow` (`[{ from, to, fromName, toName, description?, dismissed? }]`) to an administrator
+  only (`connectionsToOfferAtInstall`, `lib/bridges/suggestions.ts`), from the manifest of the Market the dialog
+  installs from (`?source=<id>`; the official Market's without it, or for an app added by URL or file). Each is a pair `{ action: approve, from, to }`
+  takes once the app is installed: a type entry without `many: true` gets one provider (one it names outright wins,
+  else the first installed), an app already connected to a provider of the type is not offered a second one, and a
+  pair already connected (or approved and waiting for this app) or a link is not offered. Every switch starts on,
+  except for a pair whose suggestion the admin dismissed before. The ticked pairs go with the install request as
+  `connections: [{ from, to }]` (at most 64, each with the app being installed on one side; anything else is a 400)
+  and are made at the end of the install (step 18 above). The ones left off stay suggestions, as before. The CLI's
+  `youeye app install` sends none: its last line says how many connections wait to be approved (in Settings, or
+  with `youeye app connect`).
   An update drops the suggestions its new release no longer asks for and adds the new ones, and each start of
   the CP drops what installed apps no longer ask for (`dropSuggestionsOfDroppedWants`; an update before 0.6.15
   kept them). What an app wants and what a target provides are both read from the installed copy (the frozen
@@ -1008,12 +1100,21 @@ reads `GET /api/market/updates` and calls the same route for each app with an up
 (SSE, used by Settings → Apps) and `POST /settings/api/apps/<id>/update` (JSON for a Market app, used by the
 dashboard's Apps panel) end in the same `updateMarketApp`.
 
-The progress stream (the CLI prints each event's `message`, Settings → Apps shows it) says "Updating
-application..." for most steps, since the engine's own messages can carry command output, paths or secrets. Steps
-the updater writes only from fixed words and names it knows are shown as they are (`InstallEvent.shown`): the new
-image's download ("Downloading the new version of `<app>`... 45%") and an own-database move's stages ("Moving the
-database to PostgreSQL 18: saving the database...", then "Moved the database from PostgreSQL 16 to PostgreSQL 18").
-Since 0.6.22; before, a database move of several minutes showed only "Updating application...".
+An update waits its turn in the app queue ([above](#installs-and-updates-wait-in-one-queue)); its stream starts with
+its place there.
+
+The progress stream never carries the engine's own messages, which can hold command output, paths or secrets. It
+names the stage the update is in (`updateStage`), each once and in this order, with that stage's fixed text and the
+percent: `download` "Downloading the new version", `stopping` "Stopping the app", `restore-point` "Making a restore
+point", `new-image` "Putting the new version in place", `starting` "Starting the app", `health-check` "Checking that
+the app works", `done` "Finishing" (`lib/market/update-stages.ts`). Settings → Apps, the dashboard and the Market say
+the stage in the screen's language; the CLI prints one line per stage with its percent ("Stopping the app (30%)"),
+and its place in the queue once. Steps the updater writes only from fixed words and names it knows are also shown as
+they are (`shown`): the new image's download ("Downloading the new version of `<app>`... 45%") and an own-database
+move's stages ("Moving the database to PostgreSQL 18: saving the database...", then "Moved the database from
+PostgreSQL 16 to PostgreSQL 18"); the CLI prints one of those again only when its words change, not its number. A
+finished update says "Update complete; the app's data was kept." Since 0.9.0; from 0.6.22 every other step said
+"Updating application...".
 
 The CLI's progress stream is only a view: a dropped stream of a Market app's update (`unexpected EOF`, a reset, or
 a stream that ends without `completed`, `failed` or `pending`) does not fail the command. It prints "Lost the live
@@ -1058,7 +1159,7 @@ Control Panel reads).
 - Only a newer `version` is installed (`src/lib/version.ts`): a new image digest under the same version is never
   offered. An update that needs a newer YouEye is refused (`requires-newer-youeye`) and waits. Checks run 45 s after
   the CP starts and then every 6 hours (plus up to 10 % jitter), and ask the markets first. Updates are installed
-  automatically at night a day after they appear ([Automatic app updates](#automatic-app-updates)).
+  automatically the first night they are on offer ([Automatic app updates](#automatic-app-updates)).
 - **The new version is downloaded first, while the app still runs.** Each new OCI image, pinned to the digest its
   registry gives, goes into the box's image store (`POST /1.0/images`; one already there is used as it is) before
   anything stops; the update shows the download's progress in its own words ("Downloading the new version of
@@ -1083,14 +1184,41 @@ Control Panel reads).
   `${secret.<name>}` (say the admin password of an app moving to its own login) resolves. Each is one journal step
   (`generate-secret-<name>`); a rollback, also one resumed after a restart, deletes exactly those, never a secret the
   app had.
-- **A secret the installed version already declared is never made again**, also when it reads as missing,
-  empty, whitespace only or unreadable: the app's data (an encryption key, a session secret) was made with the old
-  value. An app installed before 0.6.3 kept its secrets at `app-<id>/<file>`, which the store
+- **A secret the installed version already declared is never made again** while that version uses it, also when it
+  reads as missing, empty, whitespace only or unreadable: the app's data (an encryption key, a session secret) was
+  made with the old value. An app installed before 0.6.3 kept its secrets at `app-<id>/<file>`, which the store
   (`app-<id>/secrets/<name>`) does not read. The update stops before changing anything:
-  `installed-secret-missing`, naming the secret, never its value ("Restore the secret file, then update again").
+  `installed-secret-missing`, naming the secret, never its value. The owner sees that message as it is (the CLI, the
+  dashboard; since 0.9.0, before only "Update failed"), and it says what to do: restore the app from
+  a backup made before the secret went missing, or, if you know nothing used it, `youeye app secret generate <app>
+  <name> --yes` (without `--yes` it only explains that a new value can make data saved with the old one unreadable;
+  it refuses a secret that has a value or cannot be read, and a name the installed version does not declare, and
+  never prints the value; `POST /api/apps/<app>/secrets {generate}`, administrators only), then update again.
+- **A secret no YouEye ever wrote is generated** (since 0.9.0): before 0.6.20 an update did not generate a secret its
+  release added (`${secret.x}` rendered empty), so a box that took such a release as an update has it declared with no
+  file, and every later update stopped on it (Open WebUI's `admin_password`, added in 0.13.4.1). When the secret has
+  no file at all (not an empty one, not one where an install before 0.6.3 kept it, not an unreadable one), and the
+  installed version uses it nowhere a running install ran (`env`, containers and sidecars, jobs, config templates,
+  routes, `api_key`, the database, setup files other than `setup/install.yaml`, which runs only on a fresh install;
+  `credentials:` only shows it), it is generated like a new one, in its own `generate-secret-<name>` step, and the
+  update log says "Generated <name>: no earlier YouEye wrote it, and nothing used it" (`neverWrittenSecrets` in
+  `manifest-secrets.ts`). A restore (and a reinstall from kept data) applies the same rule to the restored files: a
+  backup of such a box has no file for it either, and a box on the OCI line (0.8 and later) can take its apps only
+  by a restore from one. It is generated once nothing stops the restore, listed in `lateSecrets`, and removed again
+  if the restore rolls back. The install's recovery record names it (`restoreGeneratedSecrets`) before it is written,
+  so when a restart cuts the restore off, the cleanup that keeps the app's data removes it too and the next restore
+  generates it again. Any other missing secret still stops it ("Restored secret <name> is missing";
+  `restoredSecrets`).
 - **The shown credentials are the new release's:** the install record's `credentials` is written from the new
   manifest's `credentials:` (Settings → Apps → Credentials, `GET /api/market/credentials`), and cleared when it has
-  none; a rollback puts the previous ones back.
+  none; a rollback puts the previous ones back. A secret an update generated that the new release uses only in
+  `setup/install.yaml` is listed in the record's `lateSecrets` (since 0.9.0): the install setup never ran with it on
+  this box, so the account built on it was never made, and a credential on it shows "Not set up on this box"
+  (`notSetUp: true`, no password) instead of a password that would not work. A name stays until a release no longer
+  declares it (a later release that uses it elsewhere still makes no account); a rollback puts the previous list back,
+  and a restore from a backup or a reinstall from kept data (neither runs the install setup) keeps the backed-up or
+  kept record's list. A secret an update generated between 0.6.20 and 0.9.0 is not in the list (those updates did not
+  record it), so such a box still shows its password.
 - **`exec:` follows the release**: the record's `execSidecars` is the new manifest's, and the reopen after
   the update (or after its rollback, with the restored record) registers the Docker API stand-in again, or removes it
   when the record no longer has `exec:`.
@@ -1115,26 +1243,30 @@ Control Panel reads).
 
 ### Automatic app updates
 
-Installed apps update by themselves at night, majors included, a day after the update reached the box's market
-(since 0.6.22; on by default, new and existing boxes alike). Code: `control-panel/src/lib/market/auto-update/`.
+Installed apps update by themselves at night, majors included, in the first update window in which the box's market
+offers the update (since 0.6.22, without the earlier day's wait since 0.8.0; on by default, new and existing
+boxes alike). With the automatic System updates on, Pi-hole, Caddy, PostgreSQL and YouEye AI update in the same
+window ([The System's parts at night](#the-systems-parts-at-night)). Code: `control-panel/src/lib/market/auto-update/`.
 
 - **When.** The update check records, per app, the version on offer, the `sequence` of the market state in which the
   box first saw it (the market's commit time; for an app added by URL, the time of the check) and the box's own time
   (`installed-apps.json` `candidateSeenVersion`, `candidateSeenSequence`, `candidateSeenAt`). They stay while the
   same version is on offer, are set again for a newer one and are cleared when nothing is offered (an app its market
-  no longer lists has no update source, `not-in-market`). An update is **due** when `now ≥ candidateSeenSequence +
-  24 h`.
+  no longer lists has no update source, `not-in-market`). An update on offer is **due** at once: the first window
+  installs it. The fields stay for what reads them (an older Control Panel after a rollback waits its day on them).
 - **The job.** A Control Panel timer ticks once a minute (`startAppAutoUpdates`, after app update recovery). It acts
   only inside the update window of Settings → Updates (03:00–05:00 box time by default; the `updates:` block of
   youeye.yaml, `apps: false` turns it off), after the System job of that night has finished or was not needed, and
   never starts an update while a backup set or a restore runs (a set that starts during the job's update backs that app up
   once the update has ended). An app update that waits for recovery holds the System job every night
   (`busy`) until the owner recovers that app; the other apps don't wait for it (any other unfinished work is waited
-  for, so the System job keeps its turn first). At the start of each night it reads the markets again (the update
-  check). Then it takes **one app per tick**, in app id order, through the ordinary update
+  for, so the System job keeps its turn first). At the start of each night, and again every 30 minutes while the
+  window is open, it reads the markets again (the update check), so an update that comes out during the window is
+  installed in it. Then it updates the System's parts (below), and after them takes **one app per tick**, in app id
+  order, through the ordinary update
   ([app-update-transactions.md](app-update-transactions.md#automatic-updates)): restore points first, rollback on a
   failure. An update that started inside the window finishes after it; no new one starts after the window ends.
-  Native apps are included; Pointer and the system containers update with the System.
+  Native apps are included; YouEye AI and the system containers are the System's parts (below).
 - **Left alone:** an app whose own switch is off (install.json `autoUpdate: false`; Settings → Apps → the app →
   Updates, `PATCH /api/apps/<id>/auto-update {autoUpdate}`, `youeye app auto-update <id> on|off`; a restore keeps
   it), an update that is blocked (`updateBlocked`) or a pending channel switch, and an app whose earlier update waits
@@ -1151,13 +1283,48 @@ Installed apps update by themselves at night, majors included, a day after the u
   owner. That version is not tried again automatically; a newer one is.
 - **Installed:** a quiet entry in the update history (`/var/lib/youeye/state/update-history.json`, Settings → Updates
   → Recently updated) with the new version's `listing.release_notes`, folded under "What's new" on its row; no notice.
+  An update that added a shared folder names it (`addedSharedFolders`; the row says "Audiobookshelf now uses the
+  shared folder media.").
 - What the job remembers is in `/var/lib/youeye/state/app-auto-updates.json` (`youeye.app-auto-updates.v1`: the
   night, the apps tried that night, and per app the held, skipped or failed update with its from and to versions; an
-  entry stops counting when either version changes). `GET /api/market/auto-updates` (admin) lists where each app with
-  an update stands: `due` (tonight), `waiting` (a later night), `held`, `skipped`, `failed`, `off`, `box-off`,
-  `pending`. The health monitor's "Updates available for N apps" counts only apps the job does not take care of.
+  entry stops counting when either version changes; `parts` holds the same per part, `checkedAt` the last check).
+  `GET /api/market/auto-updates` (admin) lists where each app with an update stands: `due` (tonight), `held`,
+  `skipped`, `failed`, `off`, `box-off`, `pending`; and each System part with an update (`part: true`): `due`
+  (tonight), `box-off` (automatic System updates are off: only the Update button installs it), `failed` (tonight's
+  failure), `skipped`, `held`. The health monitor's "Updates available for N apps" counts only apps the job does not
+  take care of.
 - A Control Panel rolled back to a release before 0.6.22 has no job: it lists updates as before and ignores the new
   fields.
+
+#### The System's parts at night
+
+With the automatic System updates on (Settings → Updates, `updates: system:`), the same job also updates the parts of
+the System that change without a System release: **Pi-hole, Caddy and PostgreSQL** when the image they run differs
+from the one this release pins (`system-images.ts`), and **YouEye AI** when its channel offers a newer release. The
+app switch (`apps:`) does not matter for them; the System switch does.
+
+- **When.** In the update window, after the System job of that night (the same wait as the apps), before the apps,
+  one at a time in the order Pi-hole, Caddy, PostgreSQL, YouEye AI. A part that waits for other work (`busy`: an
+  update, a backup or a restore holds the box) is tried again the next minute, and the parts after it wait too.
+- **How.** Each goes through the path of its Update button in Settings → Apps: a system container through
+  `updateSystemContainerAtNight` (`lib/apps/system-container-update.ts`; a check for open critical health issues, the
+  new image downloaded first, its health check and the rebuild on the previous image when the new one fails (its
+  volumes stay as they are; there is no snapshot); the maintenance
+  and database acknowledgements are implied by the automatic System updates being on), YouEye AI through
+  `updateLXDApp` (`lib/apps/lxd-updater.ts`; the old container is kept and started again when the new one fails;
+  an update that could not put it back counts as waiting for recovery).
+  While one runs it holds the platform lifecycle lock, which Spine's System job sees as work in progress and waits for.
+- **Never taken:** a PostgreSQL major move (it moves with a System update), an untracked system container (one
+  without a recorded pin is adopted by hand), and a YouEye AI release that needs a newer YouEye.
+- **Installed, failed, skipped, held** much as for apps: an installed or failed one is an entry in the update history.
+  One that failed and was put back gets one notice and is not tried again that night; one that could not start is
+  skipped without a notice; either is tried again the next night, and after three nights in a row it is held
+  (`skipped-nights`, with a notice unless that update was already told as failed). A part left out of a night's list
+  (Incus or the channel did not answer) keeps what the job remembers of it. One that failed and could not be put back (`recovery-required`) is held at once, with a
+  notice: nothing is tried again by itself. A held part waits until the owner updates it or another version is on
+  offer.
+- **Settings → Apps → updates** shows "Tonight" on each such row while the System switch is on; with it off, the row
+  says it installs only when the owner updates it.
 
 ## The GPU
 
@@ -1247,11 +1414,67 @@ it. `POST /api/shared-folders` with `{ action: "delete", name, confirm: true }` 
 <name>`, which asks first unless `--yes` is given) deletes one with all its files. It holds the backup operation lock (as a
 backup set, which may be copying the folder, and every restore do), then the app inventory (as installs, removals
 and restores do) and the update journal's admission. It refuses (409, naming why) while a backup or restore runs, an
-app mounts it, the kept data of a removed app counts it, an install runs or an unfinished app update holds it. Then it
+app mounts it, the kept data of a removed app counts it, an install runs, an unfinished app update holds it or any app
+update is running (since 0.9.0 an update may add a shared folder: it makes or finds the folder, then mounts it). Then it
 deletes the Incus volume and reads that it is gone. The folder's share identity (`admission_shares`) stays: a share
 marked deleted can't be made again, so a later install of an app on that folder makes a new empty one under the
 same share. Settings → Apps offers Delete only on an unused folder, behind a confirmation that names it and its
 size and says it cannot be undone.
+
+Each app's page in Settings → Apps lists the shared folders it uses ("Uses the shared folder media", under its
+version; from its install record's `sharedFolders`, given by `GET /api/apps/unified`). Main and its sidecars may name
+shared folders (`shared:`; a sidecar since 0.9.0). An app update may add one (since 0.9.0): the app uses it at once,
+the update's result says so ("Update complete; the app's data was kept. Audiobookshelf now uses the shared folder media."), an automatic
+update's history entry does too, and its page lists it; a rollback unmounts it and the page no longer lists it
+([app-update-transactions.md](app-update-transactions.md#shared-folders-an-update-adds)). A folder that update made
+stays, empty or not, until it is deleted here.
+
+#### Household access
+
+Apps run as different users (File Browser as 1000, qBittorrent as root, the *arr apps as their own) and each writes
+files with its own owner and mode, so without help one app could not rename or delete what another wrote. Every
+shared folder therefore has **household access**: each file and folder in it can be read and written by the
+household group, gid 1000 (POSIX ACLs: `group:1000:rw-` on files, `rwx` on folders, plus a default ACL on each
+folder, so a new file inherits it whichever app writes it). Each file's owner, group and other entries keep what they
+could do: the ACL mask, which POSIX shows in the mode's group bits (`ls -l` shows `rw-` there), opens only for the
+household, and an entry the old mask held back is cut to what it let through. A folder's default ACL gives the owner,
+group and others of new files what the folder's own mode lets them do, never more than the apps' umask 022 would
+(a default ACL takes the umask's place): a folder an app keeps private stays so, and the 0777 a shared folder is made
+with opens nothing new to others.
+
+- **Who gives it:** Spine's pass (`POST /api/appliance/shared-folders/access`, [spine.md](spine.md#the-api)) walks
+  the folder at the lowest CPU and I/O priority, one folder at a time on the box, without following a symbolic
+  link or leaving the folder's file system. The Control Panel asks for it after each install (also an app restore),
+  after an app update (a folder the update added), after a shared folder restore, a minute after it starts and every hour, for each folder not marked done
+  (`control-panel/src/lib/market/shared-folder-access.ts`); none of them waits for it or fails because of it.
+- **The marker:** the first ask after a pass finished (the hourly pass at the latest) marks the folder's volume
+  `user.youeye.household_access=1`, and the hourly pass skips it from then on. A restored folder is a new volume without the marker, so it gets its pass again. The marker is
+  written alone (an Incus PATCH of that one key) and only while it is still what was read, and what the Control Panel
+  decides about one folder (an install's ask, the hourly pass, the owner's command) it decides one at a time, so a
+  pass that finishes while the owner takes access off never marks the folder done. The first update
+  to a release with household access gives it to every existing folder within the hour after the Control Panel
+  starts (a folder with a few hundred thousand files takes seconds; the walk only reads a file that already has it).
+- **Waiting:** Incus mounts a shared folder only while an app on it runs. A folder no running app uses is "waiting"
+  and gets its pass when one runs (the next hourly pass); a running pass stops and waits as soon as the last app on
+  the folder stops, so that Incus can unmount it (the pass walks a private copy of the mount, never Incus's own).
+- **Status:** `GET /api/shared-folders` gives each folder `householdAccess`: `ready`, `running` with the files looked
+  at so far, `pending` (no pass asked for on this volume yet: the minute after the Control Panel starts, or a
+  restored folder), `waiting`, `failed` with why (a file it could not change; tried again an hour later), `removing`,
+  `remove-pending`, `off` or `unavailable` (a Spine before it). Settings → Apps → Shared folders and `youeye shared-folders` show it.
+- **Taking it off:** `youeye shared-folders access <name> --remove` (`POST /api/shared-folders` `{ action: "access",
+  name, remove: true }`) marks the folder `removed`, so no later pass gives it again, and Spine puts each file's own
+  permissions back: an ACL a file had before is kept in `trusted.youeye.household_before` and restored exactly, the
+  household entries are taken off the others (an ACL that has the household entry already, from an earlier pass or
+  inherited, is never kept as the file's own; so a `group:1000` entry someone set by hand before goes with it too). Until that pass has finished on the folder (it waits for an app to run,
+  or failed), the hourly pass asks for it again; a shared folder restore keeps `removed` and takes access off the
+  restored copy too. When Spine can't be asked (an older one), the marker is put back and the command says why.
+  `youeye shared-folders access <name>` gives it again: a new pass over every file, also on a folder marked done.
+- **Apps that set permissions themselves:** an app that changes a file's mode after writing it (the *arr apps' "Set
+  Permissions" option, a `chmod` in a start script) can take group write off that file again, and so does one that
+  creates a file or folder with a narrower mode of its own (0644, 0755) instead of leaving it to its umask, as the
+  apps in the Market do: the new entry inherits the household entry, but its mode limits it (POSIX ACLs). The hourly pass does
+  not walk a folder marked done; run `youeye shared-folders access <name>` to give it again, and leave such an option
+  off.
 
 If any step fails, `install.json` stays with `cleanupPending: true`, the network lease is kept, and the next uninstall
 or cleanup retries. Since 0.6.20:

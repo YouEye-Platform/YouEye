@@ -16,10 +16,11 @@
  * The answer is what the owner agrees to before anything is used: { token, app, setups, mode, installedVersion }.
  * Step 2 is POST /api/market/app-file/<token> (or DELETE to discard it); an upload left alone is removed after an hour.
  */
-import { statfs, mkdir, rm } from 'node:fs/promises';
+import { mkdir, rm } from 'node:fs/promises';
 import { type NextRequest, NextResponse } from 'next/server';
 
 import { requireAdminCsrf } from '@/lib/auth/rbac';
+import { stagingFreeBytes } from '@/lib/spine/free-space';
 import { isSameOriginRequest } from '@/lib/identity/same-origin';
 import { AppFileError, MAX_APP_FILE_BYTES } from '@/lib/market/app-file';
 import { AppFormatError } from '@/lib/market/app-format/parse';
@@ -65,8 +66,7 @@ export async function POST(request: NextRequest) {
   if (!request.body) return NextResponse.json({ error: 'The upload is empty' }, { status: 400 });
 
   await mkdir(APP_FILE_UPLOAD_ROOT, { recursive: true, mode: 0o700 });
-  const space = await statfs(APP_FILE_UPLOAD_ROOT);
-  if (space.bavail * space.bsize < uploadSpaceNeeded(declared)) {
+  if (await stagingFreeBytes(APP_FILE_UPLOAD_ROOT) < uploadSpaceNeeded(declared)) {
     return NextResponse.json({ error: 'There is not enough free space on the data disk for this file', code: 'no-space' }, { status: 507 });
   }
 

@@ -5,12 +5,10 @@
  * market state in which the box first saw it (the market's commit time in seconds; for an app added by URL, which has
  * no market, the time of the check) and the box's own time of that check. They are kept while the same version stays
  * on offer, set again for a newer one, and cleared when nothing is offered (the app is up to date, its source can't
- * be used, or the market no longer lists it). An update is due a day after its market state:
- * `now ≥ candidateSeenSequence + 24 h`.
+ * be used, or the market no longer lists it). An update is due the first night it is on offer: nothing here holds it
+ * back (until 0.8 it waited a day after its market state). The record is kept for what reads it: when the box first
+ * saw the version.
  */
-
-/** How long an update waits on the market before it is installed automatically. */
-export const AUTO_UPDATE_DELAY_SECONDS = 24 * 60 * 60;
 
 export interface CandidateSeen {
   /** The version on offer when these were recorded. */
@@ -38,12 +36,4 @@ export function candidateSeenAfterCheck(previous: CandidateSeen, offered: string
   }
   const seconds = Number.isInteger(sequence) && sequence! > 0 ? sequence! : Math.floor(now.getTime() / 1000);
   return { candidateSeenVersion: offered, candidateSeenSequence: seconds, candidateSeenAt: now.toISOString() };
-}
-
-/** Whether the offered version `version` has been on the market a day at `now`. False when nothing was recorded for it. */
-export function isUpdateDue(seen: CandidateSeen, version: string | null | undefined, now: Date): boolean {
-  if (!version || seen.candidateSeenVersion !== version) return false;
-  const sequence = seen.candidateSeenSequence;
-  if (typeof sequence !== 'number' || !Number.isFinite(sequence)) return false;
-  return now.getTime() >= (sequence + AUTO_UPDATE_DELAY_SECONDS) * 1000;
 }

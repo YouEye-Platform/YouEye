@@ -13,7 +13,7 @@ release's Control Panel image ([spine.md](spine.md#core-containers)).
 | Item | Value |
 |---|---|
 | Incus container | `youeye-control`, an OCI container from the release's `cp` file (an OCI image archive: distroless Debian 13, no shell) |
-| App | `/opt/app` (Next.js standalone) in the image; the command is the bundled Node 24.24.0, `/opt/app/.youeye-runtime/node --env-file-if-exists=/etc/youeye/control.env --env-file-if-exists=/etc/youeye/sso.env /opt/app/server.js` ([web-runtime.md](web-runtime.md)) |
+| App | `/opt/app` (Next.js standalone) in the image; the command is the bundled Node 26.15.0, `/opt/app/.youeye-runtime/node --env-file-if-exists=/etc/youeye/control.env --env-file-if-exists=/etc/youeye/sso.env /opt/app/server.js` ([web-runtime.md](web-runtime.md)) |
 | YouEye ID | runs the same image in its own container `youeye-id` (port 3001, `IDENTITY_SERVICE=true`; [youeye-id.md](youeye-id.md#where-it-runs)) |
 | YouEye ID's data | its own database `youeye_id`; the CP opens none of its tables and asks YouEye ID through its internal API (`lib/identity/internal-api.ts`, [youeye-id.md](youeye-id.md#the-control-panels-way-in-the-internal-api)). Only the schema step, backups, restores and the independent copy use the owner login `youeye_id_owner` (`withIdentityDatabase`). While YouEye ID does not answer, API calls that need it answer 503 `identity_unavailable` ([youeye-id.md](youeye-id.md#when-it-does-not-answer)) |
 | Its own files | `/etc/youeye` and `/var/lib/youeye-state/core-selection`, read-only mounts of Spine's host folders on State (env files, tokens, the Incus client certificate, the selected release). It writes nothing into its container: its state is on the data disk |
@@ -65,7 +65,8 @@ Background jobs start in `src/instrumentation.ts`, only in the CP process (none 
 - the Market version checker (45 s after start, then every 6 hours plus jitter), the UI and Pointer update checks
   (`lib/apps/update-cache.ts`, every 3 hours plus jitter), the backup scheduler;
 - automatic app updates (`lib/market/auto-update/`, a look every minute): inside the update window, once the night's
-  System job is settled and no backup or restore runs, one app at a time; see
+  System job is settled and no backup or restore runs, the System's parts (Pi-hole, Caddy, PostgreSQL, YouEye AI)
+  and then the apps, one at a time; see
   [Automatic app updates](market.md#automatic-app-updates). `GET /api/market/auto-updates` lists what it will do
   tonight and what it held, skipped or failed; `GET|PATCH /api/apps/<id>/auto-update` is the per-app switch
   (`youeye app auto-update <id> on|off`);
@@ -192,6 +193,33 @@ Panel reads its report through `GET /api/appliance/disk` (admins; the settings s
   the issues as they are; the monitor asks again after 5 minutes. A disk that does not pass its readings through is
   never a warning.
 
+## Disk space
+
+The health monitor reads Spine's `GET /api/appliance/space` every 5 minutes (`lib/health/host-space.ts`; source
+`disk-watcher`; [spine.md](spine.md#disk-space)) and keeps two Health issues, in the box language:
+
+| Issue | Warning | Error | Critical |
+|---|---|---|---|
+| `host.disk.state`: State (YouEye's logs, its earlier versions, the files of System updates) | below 15% free | | below 5% free: updates may fail |
+| `host.disk.root`: Data (apps and their data) | 75% used | 90% | 95% |
+
+The State issue says how much is free and what to do: YouEye prunes old versions and update files daily; if it
+stays, `youeye update core prune` on the console, or a diagnostics report for support. A critical Data issue holds
+app installs, app restores and system-container updates (Caddy, Pi-hole, PostgreSQL) like any critical issue; a
+critical State issue holds none of them (apps and the system containers live on Data; `INSTALL_GATE_IGNORED_ISSUES`,
+and the system gates pass `host.disk.state`). Admins get a notice when an issue is new or its level rises (compared
+with the issue store, so a restart never sends it again). An open issue steps down a level, or resolves, only once
+the area is 2 points past that level's line (State: critical kept below 7% free, warning below 17%; Data: critical kept
+from 93% used, error from 88%, warning from 73%); until then it keeps its level with the current numbers, so a box
+on a line neither flaps nor notifies every 5 minutes, and a lower level never notifies. So installs still wait at
+93-94% used after a critical Data issue, and a box that freed room 2 points past a line steps down at once: a critical
+Data issue at 74% used becomes a warning, so installs no longer wait and its text is true again. The State issue's "free" counts the 5% only root may use (df's Avail shows less):
+Spine and the journal write State as root. An older Spine (404): Data is measured from inside `youeye-control` (its root and
+`/var/lib/youeye`, both on the pool), and State is left as it is. A State Spine could not read changes nothing; a
+Data pool it could not read is measured from inside `youeye-control` the same way. That reading counts the unused
+part of the system reserve as free (a few points below Spine's), so it may raise an open Data issue or keep it, but
+never lowers or resolves it: one round whose `zfs list` ran out of time never opens the install gate.
+
 ## Deploy job
 
 Spine's `youeye deploy` creates the CP container, then calls `POST /api/deploy/infrastructure` with the deploy
@@ -226,7 +254,9 @@ dropped stream and retry with the same ID without starting a second job.
    when setup has set the domain; then started, checked (`/readyz`) and routed ([pointer-runtime.md](pointer-runtime.md)).
 
 The images of PostgreSQL, Caddy and Pi-hole are pinned by digest in `lib/infrastructure/system-images.ts`. They
-ship with the Control Panel and change only with a System release; no Market source can supply or replace them, so
+ship with the Control Panel and change only with a System release (a container follows its new pin the next night
+with the automatic System updates on, else when an admin updates it in Settings → Apps; see the Updates table);
+no Market source can supply or replace them, so
 first deployment does not need the Market for them. Each container records its image in the Incus keys
 `user.youeye.market.image` and `user.youeye.market.version` (the names are older than the pins and are kept so that
 existing containers stay tracked). Each container gets the `critical` resource policy.
@@ -254,7 +284,11 @@ stays and `[Pi-hole] Update check left as it is: …` is logged.
 Pi-hole's block list still comes from GitHub (`raw.githubusercontent.com`, weekly) until it moves to a YouEye host.
 
 `POST /api/deploy/infrastructure/reconcile` (used by `youeye deploy --resume`) creates only missing containers and
-re-checks the security posture; it never replaces running ones.
+re-checks the security posture; it never replaces running ones. A dashboard turned off (`DELETE /api/ui`: its saved
+file `/var/lib/youeye/ui/.env` keeps everything but its YouEye ID client) stays off: Repair gives it no sign-in back,
+and still checks its health, resource policy and egress ACL ("YouEye UI turned off; service and HTTP health
+verified"). A saved file missing anything else, or holding only half of the client, still fails the step. Repair then
+gives the dashboard the box's time zone again ([the box's time zone in apps](#the-boxs-time-zone-in-apps)).
 
 ## Who may call what
 
@@ -493,6 +527,16 @@ wins. When the apps move (`lib/market/timezone-move.ts`):
   this release moves its apps in its first night, not in a burst of restarts at the update. Each move is a log line
   (`[timezone] … now on <zone>`, or why not).
 
+**The dashboard** answers apps' `GET $YOUEYE_GATEWAY/platform` with the box's zone (`timezone`, the same as
+`YOUEYE_TIMEZONE`), never its container's own (UTC on the OCI image). It keeps a copy in its database
+(`system_settings` key `timezone`), handed over through the UI bridge (`PUT /api/ui-bridge/timezone`,
+`lib/ui/timezone.ts`): at a zone change before the apps move (a change while apps still move to an earlier one: when
+that move ends, or at the next tick), at the minute tick whenever this Control Panel has not
+given it the zone yet (after a start, setup, the first start's zone, the CLI, a failed try, a full restore that put
+back the dashboard's database), and at Repair. A write,
+no restart; the same zone again writes nothing. A hand-over that fails is logged once per zone and tried again at the
+next tick; it never stops a move or Repair. A dashboard that never got a zone answers `UTC`.
+
 **Pi-hole** (`TZ` of `youeye-pihole`, `lib/infrastructure/pihole-timezone.ts`) follows the zone too, but **only in the
 update window, also after a zone change**: its restart drops the home network's DNS for some seconds, and nothing in it
 needs the zone sooner (its weekly list update and nightly log rotation, its log times). It is one more item after the
@@ -502,7 +546,7 @@ the zone is written with the mark and a running Pi-hole is restarted, then its h
 and could not start it starts it again. A stopped Pi-hole reads the zone at its next start (Spine starts it). The log
 line is `[timezone] Pi-hole now on <zone>`, or why not. The move holds the platform lifecycle (a core update and the
 Control Panel's restart wait for it) and Pi-hole itself (`lib/infrastructure/system-container-lock.ts`): a System
-update of Pi-hole (not a dry run), and a backup's read of Pi-hole's config, wait for it; while one of them holds
+update of Pi-hole (not a dry run), a core backup and a full restore wait for it; while one of them holds
 Pi-hole, the move does nothing that night, and a move that waited for an update which wrote the zone restarts nothing
 (`[timezone] Pi-hole already on <zone>`). A zone change makes a settled night look again, so Pi-hole takes the new zone in the
 same window while it is open: a night is the window's start, which moves with the zone's offset, so a change to a zone
@@ -514,11 +558,100 @@ owed; a write that fails is logged, never stops the update, and the window moves
 The backup schedule is also in `youeye.yaml`, but Spine reads and writes it (`spine/internal/backup/scheduler.go`).
 The release channel and repository are Spine's host policy (`youeye channel get|set`, `/api/releases/channel`).
 
+### Changing the server address
+
+A server address change (Settings → Network, a Name applied there or with `youeye names import`, `youeye domain set`;
+`lib/reconfigure/index.ts`) streams its steps over Server-Sent Events.
+
+**A box still starting.** Before it changes anything, a change that moves the address (a new domain or subdomains,
+a Name or domain bundle, or a change left unfinished; not a server name, title style or YouEye ID name alone) waits
+until the box has finished starting
+(`lib/health/box-ready.ts`): YouEye AI's `/readyz`, YouEye ID, Caddy with its routes loaded, Pi-hole's web API, and
+the Control Panel's own start-up pass (`startupReconciliationSettled`; that pass writes Caddy's routes from the
+settings it read when it began, and a change running beside it ended with two TLS policies for one host, which Caddy
+refuses). The wait shows as the step `ready` and lasts up to 3 minutes; then the change is refused before any journal
+or setting is written, with "The box is still starting. Try again in a minute." (code `box_starting`, 409: the
+stream's error event carries `code` and `httpStatus`, as the stream has already answered 200; `status` stays a
+string in every event, as `youeye domain set` reads it; a refusal before the stream
+is a 409 response). A YouEye Name (`tls: names-bundle`) also waits for the YouEye Names service to answer its
+service document: right after a boot the box's own way out can lag its parts, and the Name's certificate step calls
+the service past the change's first stage. When only the service is left at the end of the wait, the refusal is "The
+YouEye Names service does not answer the box. Check the box's internet connection, or try again later." (code `names_unreachable`,
+409). A part that is stopped is not waited for as starting: Pi-hole stopped while the box ran (by an admin, or by a
+step that did not start it again) refuses the change at once with "The network shield is stopped, and this change
+needs it. The box starts it again by itself within a few minutes, or you can start it now from Health; then try
+again." (code `box_part_stopped`, 409), as its DNS step needs Pi-hole running. The watchdog never starts Pi-hole;
+Spine's steady-state check (every 5 minutes, confirmed 30 s later; `spine/internal/cmd/hostipcheck.go`) does, up to
+5½ minutes after it stopped, longer than the wait. Right after a boot Pi-hole is stopped until Spine
+starts it (its `boot.autostart` is false); Incus's `volatile.last_state.power` is still RUNNING then, so it is waited
+for, and refused as stopped only if it is the only part left when the wait runs out. The
+refusals `box_starting` and `box_part_stopped` carry `parts` (`pointer`, `identity`, `caddy`, `pihole`, `control`,
+`names`), and Settings names them. The wait runs inside the stream because `youeye domain set` and `youeye names import` give up on
+a response that takes more than 2 minutes to start.
+
+**Its journal.** `/var/lib/youeye/config/server-url-change.json` (`lib/reconfigure/journal.ts`) records the old and
+new address and how far the change got: stage `identity` while only the settings, Caddy's routes and YouEye AI's
+identity have moved, stage `apps` once DNS, the certificate and the apps move. A change asked for in Settings, by a
+Name or a domain bundle keeps its request beside it, `server-url-change.request.json` (0600, encrypted with the deploy
+secret as the TLS keys are: it holds the bundle's keys and a DNS token; another box's copy reads as none), removed with
+the journal. The journal also keeps YouEye ID's settings from before the change, put back with the old address.
+
+**A change that stops half-way settles by itself** (`lib/reconfigure/recovery.ts`):
+
+- Stopped at stage `identity`: the change puts the old address back at once. When that restore fails too (YouEye AI
+  stopped during the change, say), the box puts it back (settings, Caddy's routes and certificate, YouEye ID's route, YouEye AI's identity; each step
+  safe to repeat). The change answers 409 `rename_restore_pending`. A journal written before stages existed counts as
+  this stage while the settings still name the old address.
+- Stopped at stage `apps`: the same change is run again from its kept request, at most 3 times by itself (counted in
+  the journal under the change lock; a run that finishes ends with a Control Panel restart, one that fails leaves the
+  journal for the next try on the back-off); then only Retry runs it. The kept request is the last one a person ran:
+  running the same change again (a fresh bundle for the same name, say) replaces it and counts the box's own runs
+  afresh, so they and Retry use the newest. A copy's run leaves an earlier request as it is. A change
+  with no kept request (started by an older Control Panel), or one whose request no longer reads (it is then dropped),
+  is finished by applying the same name or address again. A restart that ends a change but did not take is looked at
+  again 30 s after it was scheduled.
+- When: at Control Panel start once the box has finished starting; after a failed try, again after 1, 2, 5 and then
+  every 10 minutes; at once with Retry. Sessions the change ended stay ended. Each try waits only for the parts it
+  uses: putting the old address back for YouEye AI, Caddy and the start-up pass (`restoreProbes`; not YouEye ID or
+  Pi-hole, which a restore does not touch), a run of the change for all of them. A stopped part (Pi-hole) fails a run
+  with that reason, and the banner names it.
+- A new change to another address first puts back a stage-`identity` leftover, then goes ahead from the old address.
+  Behind a stage-`apps` leftover it is refused (409 `rename_unfinished`) and the box finishes the earlier change at
+  once when it kept its request and has runs left. A change while another runs is refused with 409 `rename_running`;
+  the box's own attempts skip while one runs.
+- Settings → Network shows "The last name change did not finish" with what the box is doing and a Retry button:
+  `GET /api/setup/reconfigure/recovery` (admin) gives `pending` (being put back), `unfinished` (past the first stage),
+  `resumable` (the box runs it), `exhausted` (only Retry does), `changeRunning`, the addresses, `attempts`,
+  `lastError`, `nextAttemptAt` and `stoppedParts` (stopped parts that held the last try); `POST` (admin, CSRF) tries now (202), a change the box stopped running included.
+- The Control Panel log has each try: `[Reconfigure] … was undone`, `… was finished`, or `settling the unfinished
+  change failed (attempt N; next in M min)`.
+
 ### Settings pages
 
 `app/settings/(shell)/` and `components/settings-shell/`. The menu has two groups: **You** (Profile,
 Appearance, Language, Privacy, Apps, AI; every user) and **This server** (General, Users, Network, Backup, Updates,
-System; admins). On a phone it is a list of sections, each page with a back link.
+System; admins). On a phone it is a list of sections, each page with a back link, moving like a phone's own
+settings (`settings-stack.ts` for the rules, `settings-slide.ts` for the motion): going deeper slides the new screen
+in from the right with the push spring over an `inert`, `aria-hidden` copy of the screen before (taken on the
+link's click or the browser's Back), which moves a third to the left and dims; Back reverses it, by history when
+the screen before was the Back link's target. Only in the installed app (`display-mode: standalone` or
+`navigator.standalone`), a swipe from the left 20 px drags the screen 1:1 and goes back past half the width or on a
+flick faster than 500 px/s; not while a sheet or dialog is open over Settings. The back link and the swipe go where
+`backTarget` says. Moves between sections and between AI's pages don't slide. On a phone and in the installed
+app, Settings and the Market show the home's floating bar (`control-header.tsx`, `tab-parts.tsx` `BarTab`): Home and
+Timeline go to the dashboard, Search and All apps open one full-height sheet with the dashboard's app list
+(`apps-sheet.tsx`, `/embed/drawer?surface=sheet`, Search adds `focus=search`), then YouEye's button. No place is
+marked current; Search or All apps is lit while its sheet is open. Signed in with the server's own account (no
+YouEye ID person), only YouEye's button shows, in the corner.
+
+The account menu (the picture at the top right, and on a phone the sheet behind YouEye's button) is the
+dashboard's, from the shared package `packages/account` (`@youeye/account`: `AccountTrigger`, `AccountPanel`,
+`AccountSheet`, `accountItems`, with its own five catalogues): the same rows, look and words on the home, in
+Settings and in the Market. The Control Panel gives it its own links (Home and Timeline on the dashboard's address)
+and its sign out; the look it picks is saved for the person and put on at once. In the sheet, the notifications are
+the dashboard's list in a frame (`/embed/notifications?surface=sheet`), as tall as that list says
+(`youeye:resize`). Signed in with the server's own account, the menu is short: the account's name, Settings (System)
+and Sign out. Native apps show the same menu as a frame of the dashboard (`docs/native-apps.md`, "The header").
 
 - **General** (`/settings/general`): the installed release (below), the server title studio (`general/title`: the
   server's name and title for everyone) and the licences (`general/licenses`).
@@ -587,7 +720,7 @@ selection (`/var/lib/youeye-state/core-selection/core-release.json` in `youeye-c
 
 | Path | Contents |
 |---|---|
-| `/var/lib/youeye/config/` | `youeye.yaml`, `tls/` (certificates), `cli-token`, `server-url-change.json` |
+| `/var/lib/youeye/config/` | `youeye.yaml`, `tls/` (certificates), `cli-token`, `server-url-change.json` and its kept request `server-url-change.request.json` ([changing the server address](#changing-the-server-address)) |
 | `/var/lib/youeye/control/` | deploy secret, UI bridge token, SMTP password, `deployments/`; YouEye Names (`youeye-names/`) and own-domain (`byo-domain/`) state; `release-notes/seen.json`, per person the version whose release notes they have seen (`{<YouEye ID user id>: <version>}`, [release-notes.md](release-notes.md#what-the-box-shows)) |
 | `/var/lib/youeye/state/` | `installed-apps.json`, `update-status.json`, `app-updates/` (update journals), `app-service-credentials/`, `container-maintenance/`, `core-component-schemas/` |
 | `/var/lib/youeye/app-<id>/` | per app: `install.json`, `secrets/` (mode 0600), app volumes |
@@ -605,7 +738,8 @@ YouEye ID and the admission tables are in PostgreSQL (`youeye` database); the da
 | Spine, CP, dashboard, image (Incus and the host packages with it) | the System release, applied by Spine. Settings → System; `GET /api/appliance/core-update/check`, then `POST …/core-update/{stage,activate,resume,recover,cancel}` with exact request, command and manifest IDs. The CP only forwards; see [releases.md](releases.md) and [spine.md](spine.md). |
 | Release notes | `GET /settings/api/appliance/release-notes[?candidate=<version>]` (admins): Spine's `notes.json` lines for that update, the installed line, the history and whether this person has unread notes, in their language; `POST …/release-notes/seen` (CSRF) marks the installed version's notes seen for them. [release-notes.md](release-notes.md#what-the-box-shows). |
 | Release channel and repository | `GET`/`PUT /api/releases/channel` (admins; `{"channel"}` with `dev`, `alpha`, `beta`, `stable`, and optionally `"repository"`, which Spine checks first: [releases.md](releases.md#the-boxs-channel)). The form offers only the official repository; any other is typed. The official repository publishes `stable` and `beta` only: Spine refuses `alpha` and `dev` there (400), unless the box already follows that channel and nothing changes. The box never downgrades. |
-| PostgreSQL, Caddy, Pi-hole | Settings → System: `GET`/`POST /api/deploy/infrastructure/system-updates` compares each container with the image pinned in `system-images.ts` and rebuilds it on that image (`lib/infrastructure/system-updater.ts`). Settings → Apps and the `/embed/apps` page use `POST /settings/api/apps/{postgres,caddy,pihole}/update` with the same acknowledgements (`confirmMaintenanceWindow`, `confirmContainerName`, and `allowDatabaseUpdate` for PostgreSQL). `POST /api/apps/{postgres,caddy,pihole}/update` (the progress stream behind `youeye app update <id>`) runs the same action (`lib/apps/system-container-update.ts`) when the body carries those acknowledgements; without them, as from the CLI, which has no flags for them, its stream ends `failed` with "… is a system container … Update it in Settings → Apps" before anything is touched. The two JSON routes answer HTTP 423 naming the issue while a critical health issue is open. The `/settings/api/apps/<id>/update` route ignores that container's own issue (`service.<id>.down`, `container.<name>.crash-loop`), which the update may repair; `system-updates` makes no such exception. There is no moving-tag update path (`updateOCIApp`, which no built-in app could use, was deleted in 0.6.15). An update whose rebuild, start or health check fails is rebuilt on the previous image. Pi-hole's query database (`/etc/pihole/pihole-FTL.db`, on its volume) is migrated by a newer FTL at its first start and refused by the older one ("Expected query database version 21 but found 22": no query log or statistics, DNS unaffected), so before the stop the updater copies it with SQLite's online backup to `pihole-FTL.db.before-update`; the way back puts the copy in place and restarts Pi-hole, and an update that holds removes it (`lib/infrastructure/pihole-query-db.ts`). A copy that fails is logged and never stops the update. |
+| PostgreSQL, Caddy, Pi-hole | Settings → System: `GET`/`POST /api/deploy/infrastructure/system-updates` compares each container with the image pinned in `system-images.ts` and rebuilds it on that image (`lib/infrastructure/system-updater.ts`). Settings → Apps and the `/embed/apps` page use `POST /settings/api/apps/{postgres,caddy,pihole}/update` with the same acknowledgements (`confirmMaintenanceWindow`, `confirmContainerName`, and `allowDatabaseUpdate` for PostgreSQL). `POST /api/apps/{postgres,caddy,pihole}/update` (the progress stream behind `youeye app update <id>`) runs the same action (`lib/apps/system-container-update.ts`) when the body carries those acknowledgements; without them, as from the CLI, which has no flags for them, its stream ends `failed` with "… is a system container … Update it in Settings → Apps" before anything is touched. The two JSON routes answer HTTP 423 naming the issue while a critical health issue is open. The `/settings/api/apps/<id>/update` route ignores that container's own issue (`service.<id>.down`, `container.<name>.crash-loop`), which the update may repair; `system-updates` makes no such exception. There is no moving-tag update path (`updateOCIApp`, which no built-in app could use, was deleted in 0.6.15). An update whose rebuild, start or health check fails is rebuilt on the previous image. A core backup holds the three containers (`system-container-lock.ts`) from its database dumps through Spine's volume copy, an app's backup holds PostgreSQL while it dumps the app's database, and a full restore (not its check) and an app's restore hold all three while they write them: one that starts during a rebuild waits for it (a backup set says "Waiting for the update of …"), and a rebuild clicked meanwhile waits for them; the night's update does not wait, it is busy and asks again on its next tick (after its window and backup checks). Pi-hole's query database (`/etc/pihole/pihole-FTL.db`, on its volume) is migrated by a newer FTL at its first start and refused by the older one ("Expected query database version 21 but found 22": no query log or statistics, DNS unaffected), so before the stop the updater copies it with SQLite's online backup to `pihole-FTL.db.before-update`; the way back puts the copy in place and restarts Pi-hole, and an update that holds removes it (`lib/infrastructure/pihole-query-db.ts`). A copy that fails is logged and never stops the update. **When:** with the automatic System updates on, a container whose image differs from its pin is updated the next night through the same action (`updateSystemContainerAtNight`, the acknowledgements implied; a PostgreSQL major move only with the System update); with them off, only when an admin updates it ([market.md](market.md#the-systems-parts-at-night)). |
+| YouEye AI | Settings → Apps: `POST /settings/api/apps/pointer/update` loads the new release's image, replaces the container and puts the old one back when the new one fails (`lib/apps/lxd-updater.ts`, [pointer-runtime.md](pointer-runtime.md)). A release that needs a newer YouEye waits. **When:** with the automatic System updates on, the night after its channel offers it; with them off, only when an admin updates it. |
 | Incus, host packages | only with the image of a System release. There is no apt route: `/settings/api/apps/<id>/update` and `/api/apps/<id>/update` answer that Spine, the Control Panel, the UI and Incus have no app update (HTTP 404, nothing recorded). |
 | Market apps | `POST /api/market/update`; a journaled, recoverable transaction. Status and recovery: `GET /api/market/update/status?appId=…`, `POST /api/market/update/recovery`. See [app-update-transactions.md](app-update-transactions.md). |
 
@@ -645,7 +779,9 @@ Spine installs System updates by itself in a nightly window, read in the box's t
 - **For the automatic app updates:** `lib/updates/system-auto.ts` reads the job's record (`systemJobSettled`,
   `systemJobDoneSince`), so app work starts only once the System side is done with the night.
 - **Automatic app updates** (`lib/market/auto-update/`): the job that installs app updates in the same window, after
-  the System side; its outcomes are in [app-update-transactions.md](app-update-transactions.md#automatic-updates) and
+  the System side; with the System switch on it first updates Pi-hole, Caddy, PostgreSQL (within its major) and
+  YouEye AI through their Update buttons' paths ([The System's parts at night](market.md#the-systems-parts-at-night));
+  its outcomes are in [app-update-transactions.md](app-update-transactions.md#automatic-updates) and
   what the owner sees in [market.md](market.md#automatic-app-updates). Its installed updates are app entries in the
   same history (with the release's notes); held and failed ones send one notice each. Settings → Updates gets its
   apps part from `components/settings-shell/app-auto-updates-section.tsx` (the `apps` switch through the route
@@ -696,7 +832,7 @@ key and the backups cannot be read.
   running apps that mount it are frozen while its volume is snapshotted, as for an app. The copy holds those apps'
   lifecycles (no update, removal, restore or device change of them), not the app inventory, so installs and removals
   of other apps go on; the set's backup operation lock keeps restores and shared folder deletes out. One that Data lacks the room
-  to copy (about three times its size plus 1 GiB free) is left out with its reason (`skippedSharedFolders`, like
+  to copy (about three times its size on disk and a tenth, plus 1 GiB, free outside the system reserve) is left out with its reason (`skippedSharedFolders`, like
   `skippedApps`), and the set still completes. The set's record lists the folders it holds (`sharedFolders`), and so
   does the drive's catalog (`shared_folders`). Both are always written since 0.6.22: an empty list when the
   choice is off and in the pre-restore backup of a restore, which never holds shared folders; missing (or `null` in
@@ -918,7 +1054,11 @@ Rules:
   again either way, except after a failure that left an app without its device on the folder: that app stays off,
   and the restore says the folder's files are kept whole and put back at the next restore of the folder or the next
   start of the system service. A shared folder that fails after the apps and the core rolls nothing back: the
-  restore fails saying the rest was restored and that folder is as it was.
+  restore fails saying the rest was restored and that folder is as it was. A restored folder is another volume:
+  Spine stops and forgets the folder's household access pass before the swap and imports the copy without the
+  household access marker (a folder its owner took access off keeps `removed`), and once the apps run again the
+  Control Panel asks for the pass again, so the restored files get household access too (or have it taken off) ([market.md](market.md#household-access)); that never fails
+  the restore.
 - Progress streams as SSE; the result is kept in `/var/lib/youeye/backups/.restore-status/<operationId>.json`.
   Only one backup or restore runs at a time (a kernel lock).
 
@@ -930,8 +1070,95 @@ in [setup-readiness.md](setup-readiness.md).
 The dashboard (`ui/`, container `youeye-ui`) is a separate Next.js app on the main domain. The CP deploys it,
 creates its YouEye ID client and pushes data to it over the authenticated UI bridge (`/api/ui-bridge/*` on the
 dashboard). Its home page holds widgets: server name, greeting, clock, bookmarks, and widgets from installed native
-apps (`ui/src/components/widgets/`). It also has the Timeline ([timeline-collection.md](timeline-collection.md)),
+apps (`ui/src/components/widgets/`), on the person's wallpaper ([home.md](home.md)). It also has the Timeline ([timeline-collection.md](timeline-collection.md)),
 notifications and an app drawer, and works as an installable web app.
+
+### The home: pages, guides and the phone's sizes
+
+- **Desktop pages.** Each widget row has a `page` (0 is the first; the column is added with a default of 0, so a
+  layout saved before pages is one page). Saving closes up gaps: a page left empty goes and the pages after it
+  move up (`closeUpPages` in `ui/src/lib/hooks/home-pages.mjs`, also run by `parseWidgetLayout` on the server).
+  `DesktopHome` (`ui/src/components/dashboard/desktop-home.tsx`) draws the pages side by side and turns them with
+  the side arrows (a + on the last page adds an empty one), the arrow, Page and Home/End keys, one page per
+  sideways trackpad gesture (a 450 ms lock), or a drag on an empty spot that settles with the motion package's
+  push spring. The page in view is kept per device and account in `localStorage` (`youeye:home:page:<user>`). A save sent without pages (a tab open since before them) keeps each widget on its saved page, matched by its home key. In edit mode a widget
+  held at the screen's side for 0.6 s moves to the page beyond (carried right, it arrives just past an open gallery); empty pages go when editing ends.
+- **Guides.** A moved or resized widget snaps within 8 px to the page's edges and centre, to the edges and centres
+  of the widgets on its page, and to a 16 px gap beside one (`snapMove`, `snapResize` and `nudge` in
+  `ui/src/lib/hooks/widget-guides.mjs`); Alt places freely. A focused widget moves 10 px with the arrows and
+  resizes with Shift and the arrows.
+- **Phone sizes.** The phone's home has its own layout (`ui/src/lib/phone-home.ts`). A widget's left, right and
+  bottom sides and its corner resize it to the nearest size it comes in (`sizeFromTravel`; a side counts its own
+  direction four times); the left side keeps the right edge where it is.
+- **Motion on the phone.** Everything that moves uses `@youeye/motion` (`packages/motion`: the feel's springs,
+  Reduce Motion, FLIP, release velocity), on `transform` and `opacity` only. The pager follows the finger and a
+  release settles with the push spring at the finger's speed; the dots' marker follows the scroll each frame
+  (`markerOffset`). A press shrinks an app or a tile to 0.94 at once and lets go past 10 px. In Edit home every
+  change of layout (a tile making room, a page carry, a resize, × taking a tile off) is one FLIP with the reflow
+  spring from where each tile is drawn at that moment (`flipOffset`), a held tile lifts with the lift spring (apps
+  1.12, widgets 1.04), and once a hold has fired the document's `touchmove` is cancelled (nothing scrolls) and the
+  click after it is swallowed for 400 ms. A tap on an app (the home, the drawer, All apps) grows an overlay from
+  its icon with the app spring while the browser opens the app, and leaves `{ app, page, time }` in
+  `sessionStorage` (`ui/src/lib/app-launch.ts`); back on the home within 10 minutes a cover goes up as the home
+  mounts (before its apps have loaded) and shrinks into the icon once that is found on the page in view, else it
+  fades (`returnMotion`; after 800 ms without the icon). The drawer embedded in Settings, the Market and native apps
+  opens apps as before and leaves no note. The phone's sheets (both `bottom-sheet.tsx`, through `useSheetMotion` in
+  `packages/motion/react.ts`, rules in `sheet.ts`) rise with the sheet spring and the backdrop's dimming follows
+  them; a drag down from the handle or title follows 1:1 and resists upwards; a touch drag from the list does the
+  same only while the list is at its top (a list scrolled down scrolls, and a touch something in the list takes
+  first, such as a held icon, never moves the sheet); let go past a third or with a flick faster than 500 px/s and
+  it closes at the finger's speed, else it springs back; a new touch catches it mid-way. The Control Panel's
+  `flush` sheet (the app list's frame) drags from its handle and title only. Escape, the backdrop and Close slide
+  it away; taps reach the page behind while it goes. The dashboard's tabs (`BarTab` through `TransitionLink`) cross-fade inside
+  `document.startViewTransition`, and the dashboard and Settings both opt into `@view-transition` with the same
+  160 ms fade (150 ms with Reduce Motion). In the installed app at a phone's width the document never
+  rubber-bands. With Reduce Motion nothing grows, shrinks, slides or springs; fades stay.
+
+### Apps: the drawer and All apps
+
+Each person arranges their apps twice, and the two never change each other:
+
+- **The drawer** (the header's apps button, `/embed/drawer`) holds only what the person pins: apps and All apps
+  folders, in the order they put them (`user_drawer_pins`: kind `app` or `folder`, the id, a position). Pinning and
+  unpinning happen in the drawer, in All apps and after an install; a pin of an app the person can no longer use, or
+  of a folder that is gone, is not shown (it stays stored, so the app comes back pinned when the person may use it
+  again). Edit also sets the drawer's columns (2 to 6) and icon size (`PUT /api/v1/apps/drawer/prefs`). On a phone
+  the Control Panel and the native apps show the drawer in a sheet (`/embed/drawer?surface=sheet`), whose All apps
+  opens in the same sheet with Back to the drawer. An empty drawer suggests up to four apps: the ones the
+  household opens most (`user_app_opens`, one count per person and app, added by
+  `POST /api/v1/apps/<id>/opened` from the dashboard's own pages; another origin gets `403`), ties by name, then the
+  first apps of All apps. Ctrl+K (Cmd+K on a Mac) opens the drawer with the cursor in its search from the dashboard,
+  Settings and the native apps.
+- **All apps** (`/embed/launcher`) is one grid of apps and folders the person orders by dragging; dropping one app
+  onto another makes a folder of the two, named after their Market category when they share one
+  (`user_app_config` order and folder, `user_launcher_folders`).
+
+**New apps.** An app installed from the Market (not a restore or an update) is marked new once, when it is first
+registered (`apps.place_as_new`). The next time each person who may use it reads their apps, it lands at the start
+of their All apps with a New dot, which goes once they open it; apps installed together as a bundle (the Market's
+bundles: the Control Panel registers each with the bundle's id and name) land together in one folder named after
+the bundle, and a bundle app installed later joins that folder. It is never pinned by itself: the Market's install
+done state, and each bundle row, offer **Pin to drawer** (the Control Panel's
+`POST /api/ui-settings/apps/drawer/pin` with `{appId}` or `{bundleId}`, passed to the dashboard's bridge; a bundle
+pins its folder, or its apps when the person has no folder for it). The placement runs in one transaction under a
+lock per person (`getUserAppsWithConfig` in `ui/src/lib/db/queries/apps.ts`; the rules in
+`ui/src/lib/apps/arrangement.ts`), so two tabs never place an app twice. Someone admitted to an app later finds it
+the same way; a person added after the install finds it among their apps without a New dot.
+
+**APIs.** `GET /api/v1/apps/drawer` answers `apps`, `folders`, `pins` and `suggestions`. For the apps that read the
+version 1 fields: `pinned` and `visible` both mean "in the drawer"; `order` is the place in the drawer when pinned,
+else in All apps; `launcher_order` is always the place in All apps. `PUT /api/v1/apps/drawer/pins` saves the whole
+drawer (at most 500 pins, `400` for a malformed list; a pin of an app or folder the person does not have is left
+out, and the answer is the drawer as saved).
+`PUT /api/v1/apps/drawer/<id>` keeps working for older callers: `visible`/`pinned` pin or unpin, `order` moves the pin
+(or the All apps place when it is not pinned). `PUT /api/v1/apps/launcher/layout` saves All apps and leaves the drawer
+alone, except that a folder that is gone leaves it. Removing an app removes its pins, opens and arrangement for
+everyone, and the folders it leaves empty. Removing it with its data kept (and a restore, or a failed one) keeps
+them: its pins and a folder that holds it outlast later drawer and All apps saves, and it comes back where it was.
+
+**The update to this release** removes the drawer's sections and its separate visibility (`user_drawer_sections`,
+`user_app_config.visible` and `section_id`): every drawer starts empty and shows its suggestions until the person
+pins something. All apps keeps its order and folders.
 
 The dashboard keeps its own copy of the server name and title (`system_settings` in its database; see
 [title-studio.md](title-studio.md)); YouEye ID (its name, sign-in, sign-out and error pages), the apps

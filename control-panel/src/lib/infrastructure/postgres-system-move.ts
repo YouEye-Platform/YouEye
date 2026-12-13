@@ -16,7 +16,8 @@
  * fails the step, and its recovery puts the old files and image back the same way the undo here does.
  */
 
-import { rename, rm, mkdir, statfs, lstat, readdir } from 'node:fs/promises';
+import { rename, rm, mkdir, lstat, readdir } from 'node:fs/promises';
+import { stagingFreeBytes } from '@/lib/spine/free-space';
 import { join } from 'node:path';
 import {
   POSTGRES_MOVE_SCHEMA,
@@ -616,7 +617,8 @@ export async function defaultPostgresMoveDeps(): Promise<PostgresMoveDeps> {
       await applyImageVolumeDevices(name, image);
     },
     record: pin => recordSystemContainerImage('postgresql', pin),
-    freeBytes: async path => { const s = await statfs(path); return s.bavail * s.bsize; },
+    // The copy may not use the system reserve kept for the running box.
+    freeBytes: path => stagingFreeBytes(path),
     pause: pausePlatformDatabase,
     resume: resumePlatformDatabase,
     identityAccess: async () => (await import('@/lib/postgres/identity-database')).ensureIdentityHba(),

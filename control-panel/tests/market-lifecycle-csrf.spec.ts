@@ -6,10 +6,10 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { freeLifecycle } from './fixtures/free-lifecycle';
 
+const root = process.env.CONTROL_PANEL_ROOT || process.cwd();
+
 function fixture(route: string, administrator = true) {
   const effects: Array<unknown> = [];
-  const source = readFileSync(path.join(process.env.CONTROL_PANEL_ROOT || process.cwd(),
-    'src/app/api/market', route, 'route.ts'), 'utf8');
   const exports: { POST?: (request: Request) => Promise<Response> } = {};
   const mocks: Record<string, unknown> = {
     'next/server': { NextResponse: { json: Response.json } },
@@ -25,16 +25,24 @@ function fixture(route: string, administrator = true) {
     '@/lib/market/install-tracker': { logOperationFailure: () => {} },
     // An install first waits for the cleanup of one a Control Panel restart cut (none here).
     '@/lib/market/reconciler': { waitForInterruptedInstallCleanup: async () => {} },
+    // Nothing waits in the app queue; a removal that worked cancels what waits for its app (nothing).
+    '@/lib/market/app-queue': { activeAppJob: () => null, holdAppJobs: () => ({ cancel: () => [], release() {} }) },
   };
-  vm.runInNewContext(ts.transpileModule(source, { compilerOptions: {
-    module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
-  } }).outputText, { exports, Response, require(name: string) {
-    if (name in mocks) return mocks[name];
-    return new Proxy({}, { get: (_target, property) => {
-      if (property === '__esModule') return true;
-      return () => { effects.push([name, String(property)]); throw Error('Unexpected effect'); };
+  function run(file: string, into: Record<string, unknown>) {
+    vm.runInNewContext(ts.transpileModule(readFileSync(file, 'utf8'), { compilerOptions: {
+      module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
+    } }).outputText, { exports: into, Response, require(name: string) {
+      if (name in mocks) return mocks[name];
+      return new Proxy({}, { get: (_target, property) => {
+        if (property === '__esModule') return true;
+        return () => { effects.push([name, String(property)]); throw Error('Unexpected effect'); };
+      } });
     } });
-  } });
+    return into;
+  }
+  // The install route reads its request with install-jobs (the real one, the same mocks).
+  mocks['@/lib/market/install-jobs'] = run(path.join(root, 'src/lib/market/install-jobs.ts'), {});
+  run(path.join(root, 'src/app/api/market', route, 'route.ts'), exports);
   return { effects, POST: exports.POST! };
 }
 function request(token?: string, body = '{}') {

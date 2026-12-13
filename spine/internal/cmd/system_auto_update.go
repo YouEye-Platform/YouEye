@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -283,7 +285,13 @@ func (j systemAutoJob) tick(ctx context.Context) {
 		hold(autoHeldBusy, reason)
 		return
 	}
-	if record.LastCheck != nil {
+	// The work it waited for has ended: Settings no longer says it waits (the next check may not come tonight).
+	waited := record.Held != nil && (record.Held.Code == autoHeldBusy || record.Held.Code == autoHeldBackup)
+	if waited {
+		record.Held = nil
+	}
+	// A release found while other work held the job starts as soon as that work ends, not at the next check.
+	if record.LastCheck != nil && !(waited && record.LastCheck.Result == "available") {
 		if at, err := time.Parse(time.RFC3339, record.LastCheck.At); err == nil && now.Sub(at) < systemAutoCheckEvery && now.Sub(at) >= 0 {
 			return
 		}
@@ -316,6 +324,15 @@ func (j systemAutoJob) tick(ctx context.Context) {
 	// A release that restarts the box starts only when it can finish tonight; else it waits for the next window.
 	if candidate.RestartRequired && end.Sub(now) < systemAutoActivateMargin {
 		hold(autoHeldWindowShort, candidate.Release.Version)
+		return
+	}
+	// Asked again: the check takes a while, and the Control Panel's night job may have started an update meanwhile
+	// (it goes on until it sees this check's "available").
+	if reason, backup := j.deps.busy(); backup {
+		hold(autoHeldBackup, "")
+		return
+	} else if reason != "" {
+		hold(autoHeldBusy, reason)
 		return
 	}
 	request := api.CoreUpdateRequest{RequestID: systemAutoRequestTag + j.deps.newID(), CommandID: j.deps.newID(), ManifestSHA256: candidate.ManifestSHA256}
@@ -603,15 +620,7 @@ func liveSystemAutoDeps() systemAutoDeps {
 			}
 			return systemAutoView(m, j), nil
 		},
-		busy: func() (string, bool) {
-			if backupLockHeld(systemAutoBackupLock) {
-				return "", true
-			}
-			if err := (systemupdate.CoreLifecycleBarrier{Root: systemupdate.CoreAppLifecycleRoot}).Quiescent(); err != nil {
-				return err.Error(), false
-			}
-			return "", false
-		},
+		busy:  liveSystemAutoBusy(logf).busy,
 		check: coreAPIOperations{}.Check,
 		submit: func(ctx context.Context, action string, request api.CoreUpdateRequest) error {
 			_, err := coreAPIOperations{}.Submit(ctx, action, request)
@@ -652,6 +661,108 @@ func systemAutoView(m systemupdate.CoreManager, j systemupdate.CoreJournal) syst
 	}
 	view.StoppedStep, view.StoppedEvidence = api.CoreStoppedStep(m.Root, j)
 	return view
+}
+
+// systemAutoBusyProbes are the looks of the job's busy check. The job starts a System update only on a box at
+// rest: a System update stops every writer, and a stop that meets an app's containers while they still start (an
+// app update that just committed, the box's own boot) failed and left the box closed.
+type systemAutoBusyProbes struct {
+	now          func() time.Time
+	backupHeld   func() bool
+	quiescent    func() error
+	lastAppWork  func() (time.Time, string, error)
+	platformIdle func() (bool, error)
+	incusIdle    func(context.Context) error // nil when no Incus operation runs, systemupdate.IsCoreProviderUnsettled when one does
+	uptime       func() (time.Duration, error)
+	pause        func(time.Duration)
+	logf         func(level slog.Level, format string, args ...any)
+}
+
+const (
+	// systemAutoAppSettle: how long after an app update finished the job waits (its containers start after it).
+	systemAutoAppSettle = 5 * time.Minute
+	// systemAutoBootSettle: how long after the box started the job waits (Incus starts every app, Spine's boot checks).
+	systemAutoBootSettle = 10 * time.Minute
+	// systemAutoLooks: the lock and Incus looks are taken this many times, a second apart; one clear look is enough.
+	// The Control Panel's prober passes the admission gate for a moment every 30 s per app, and its health checks
+	// run short Incus commands: work that lasts is seen in every look.
+	systemAutoLooks = 5
+)
+
+func liveSystemAutoBusy(logf func(level slog.Level, format string, args ...any)) systemAutoBusyProbes {
+	barrier := systemupdate.CoreLifecycleBarrier{Root: systemupdate.CoreAppLifecycleRoot}
+	return systemAutoBusyProbes{
+		now:          time.Now,
+		backupHeld:   func() bool { return backupLockHeld(systemAutoBackupLock) },
+		quiescent:    barrier.Quiescent,
+		lastAppWork:  barrier.LastAppUpdateFinished,
+		platformIdle: func() (bool, error) { return api.PlatformIdle(barrier, systemAutoBackupLock) },
+		incusIdle:    systemupdate.CoreProviderSettledNow,
+		uptime: func() (time.Duration, error) {
+			raw, err := os.ReadFile("/proc/uptime")
+			if err != nil {
+				return 0, err
+			}
+			fields := strings.Fields(string(raw))
+			if len(fields) == 0 {
+				return 0, errors.New("/proc/uptime is empty")
+			}
+			seconds, err := strconv.ParseFloat(fields[0], 64)
+			return time.Duration(seconds * float64(time.Second)), err
+		},
+		pause: time.Sleep,
+		logf:  logf,
+	}
+}
+
+// busy names the work that keeps the job from starting a System update now ("" when none), and backup says that a
+// backup or restore runs. A look that could not be taken (a file, a lock or Incus that can't be read) is logged and
+// holds nothing: the checkpoint's own admission still refuses unsettled work.
+func (p systemAutoBusyProbes) busy() (string, bool) {
+	if p.backupHeld() {
+		return "", true
+	}
+	if err := p.quiescent(); err != nil {
+		return err.Error(), false
+	}
+	now := p.now()
+	if up, err := p.uptime(); err == nil && up < systemAutoBootSettle {
+		return fmt.Sprintf("the box started less than %d minutes ago", int(systemAutoBootSettle/time.Minute)), false
+	}
+	if at, app, err := p.lastAppWork(); err != nil {
+		p.logf(slog.LevelWarn, "the app update records can't be read: %v", err)
+	} else if since := now.Sub(at); !at.IsZero() && since < systemAutoAppSettle && since > -time.Minute {
+		return fmt.Sprintf("an update of %s finished less than %d minutes ago", app, int(systemAutoAppSettle/time.Minute)), false
+	}
+	idle, err := false, error(nil)
+	for look := 0; look < systemAutoLooks && !idle; look++ {
+		if look > 0 {
+			p.pause(time.Second)
+		}
+		if idle, err = p.platformIdle(); err != nil {
+			p.logf(slog.LevelWarn, "the platform locks can't be read: %v", err)
+			idle = true
+		}
+	}
+	if !idle {
+		return "app or platform work holds the lifecycle lock (an install, update, removal, backup or setup)", false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for look := 0; look < systemAutoLooks; look++ {
+		if look > 0 {
+			p.pause(time.Second)
+		}
+		err = p.incusIdle(ctx)
+		if err == nil {
+			return "", false
+		}
+		if !systemupdate.IsCoreProviderUnsettled(err) {
+			p.logf(slog.LevelWarn, "Incus's operations can't be read: %v", err)
+			return "", false
+		}
+	}
+	return "Incus is still working (" + err.Error() + ")", false
 }
 
 // backupLockHeld reports that a platform backup or restore holds the Control Panel's backup operation lock. It looks

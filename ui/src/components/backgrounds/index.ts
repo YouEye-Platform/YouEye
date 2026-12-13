@@ -1,94 +1,42 @@
 /**
- * Animated Backgrounds Registry
- *
- * Central registry of all animated background styles, color presets, and types.
- * To add a new background:
- * 1. Create component in this folder (e.g., my-background.tsx)
- * 2. Register it in ANIMATED_BACKGROUNDS below
- * 3. It will automatically appear in the settings dialog
+ * The live wallpapers. Each is a painter (painter.ts) run by the frame governor (governor.ts); names
+ * and descriptions are in the messages under `wallpapers.<id>`. To add one: write its painter, add its
+ * id to background-config.ts, register it here, and give it a name and a description in every language.
  */
 
-import { FlowingLines } from "./flowing-lines";
-import { InteractiveDots } from "./interactive-dots";
-import { VerticalBars } from "./vertical-bars";
-import { HorizontalBars } from "./horizontal-bars";
-import { SlidingEase } from "./sliding-ease";
-import { DotParticles } from "./dot-particles";
-import { SmoothWavy } from "./smooth-wavy";
-import { FlowingRibbons } from "./flowing-ribbons";
-import { FlowingDots } from "./flowing-dots";
-
+import { CLASSIC_PAINTERS } from "./painters-classic";
+import { NEW_PAINTERS } from "./painters-new";
+import { weatherPainter } from "./painter-weather";
+import type { PainterFactory } from "./painter";
+import { WALLPAPER_DEFAULT_PRESETS, type AnimatedStyle } from "./background-config";
+import type { ColorPreset } from "./shared";
 
 export * from "./shared";
 
-// ============================================
-// Background Registry
-// ============================================
+export type WallpaperGroup = "new" | "classic" | "weather";
 
-export const ANIMATED_BACKGROUNDS = {
-  "flowing-lines": {
-    id: "flowing-lines",
-    name: "Flowing Lines",
-    description: "Horizontal wavy lines that respond to mouse",
-    icon: "〰️",
-    component: FlowingLines,
-  },
-  "interactive-dots": {
-    id: "interactive-dots",
-    name: "Interactive Dots",
-    description: "Grid of dots that pulse and react to cursor",
-    icon: "⚬",
-    component: InteractiveDots,
-  },
-  "vertical-bars": {
-    id: "vertical-bars",
-    name: "Vertical Bars",
-    description: "Animated vertical bars with noise pattern",
-    icon: "▮",
-    component: VerticalBars,
-  },
-  "horizontal-bars": {
-    id: "horizontal-bars",
-    name: "Horizontal Bars",
-    description: "Flowing horizontal bars with mouse interaction",
-    icon: "▬",
-    component: HorizontalBars,
-  },
-  "sliding-ease": {
-    id: "sliding-ease",
-    name: "Sliding Ease",
-    description: "Smooth sliding bars with easing transitions",
-    icon: "◫",
-    component: SlidingEase,
-  },
-  "dot-particles": {
-    id: "dot-particles",
-    name: "Dot Particles",
-    description: "Click to create particle bursts",
-    icon: "✦",
-    component: DotParticles,
-  },
-  "smooth-wavy": {
-    id: "smooth-wavy",
-    name: "Smooth Wavy",
-    description: "Layered wavy lines in multiple directions",
-    icon: "≋",
-    component: SmoothWavy,
-  },
-  "flowing-ribbons": {
-    id: "flowing-ribbons",
-    name: "Flowing Ribbons",
-    description: "Deforming grid mesh with wave effects",
-    icon: "⌇",
-    component: FlowingRibbons,
-  },
-  "flowing-dots": {
-    id: "flowing-dots",
-    name: "Flowing Dots",
-    description: "Dots that flow in noise-based patterns",
-    icon: "⁘",
-    component: FlowingDots,
-  },
-} as const;
+export interface LiveWallpaper {
+  id: AnimatedStyle;
+  painter: PainterFactory;
+  group: WallpaperGroup;
+  /** The colours a tile shows when the wallpaper is not the one in use. */
+  defaultPreset: ColorPreset;
+}
 
-export type AnimatedBackgroundStyle = keyof typeof ANIMATED_BACKGROUNDS;
+export const ANIMATED_BACKGROUNDS: Record<AnimatedStyle, LiveWallpaper> = {
+  ...(Object.fromEntries(
+    (Object.keys(NEW_PAINTERS) as (keyof typeof NEW_PAINTERS)[]).map((id) => [
+      id,
+      { id, painter: NEW_PAINTERS[id], group: "new", defaultPreset: WALLPAPER_DEFAULT_PRESETS[id] },
+    ]),
+  ) as Record<keyof typeof NEW_PAINTERS, LiveWallpaper>),
+  ...(Object.fromEntries(
+    (Object.keys(CLASSIC_PAINTERS) as (keyof typeof CLASSIC_PAINTERS)[]).map((id) => [
+      id,
+      { id, painter: CLASSIC_PAINTERS[id], group: "classic", defaultPreset: WALLPAPER_DEFAULT_PRESETS[id] },
+    ]),
+  ) as Record<keyof typeof CLASSIC_PAINTERS, LiveWallpaper>),
+  weather: { id: "weather", painter: weatherPainter, group: "weather", defaultPreset: WALLPAPER_DEFAULT_PRESETS.weather },
+};
+
+export type AnimatedBackgroundStyle = AnimatedStyle;

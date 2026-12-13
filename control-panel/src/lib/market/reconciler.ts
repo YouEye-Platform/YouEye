@@ -13,6 +13,7 @@ import { routeHost, routeHosts, writeAppRoute } from './app-routes';
 import { APP_TAG, deleteOwnedInstance, INSTALLATION_TAG } from './instance-ownership';
 import { removeCaddyTrustBundle } from './caddy-ca';
 import { deleteAllAppSecrets } from '@/lib/infrastructure/secrets';
+import { removeRestoreGeneratedSecrets } from './manifest-secrets';
 import { getContainerIP } from '@/lib/incus/container-ip';
 import { execCommand, incusRequest } from '@/lib/incus/server';
 import { stopContainerOrForce, stopTimeoutSec } from '@/lib/incus/snapshot';
@@ -26,6 +27,7 @@ import { repairRouteForCurrentDomain } from '@/lib/reconfigure/route-repair';
 import { deleteAppStorage, findAppOwnedVolumes } from './storage';
 import { AppLifecycleAdmissionError, withAppInventory, withAppLifecycle } from './update-admission';
 import { pushConnectionsToUI, refreshConnectionGrants, startRewirePass, UIProjectionDriftError } from '../bridges/manager';
+import { uiRegistrationExtras } from './ui-registration';
 import { getIdentityProviderConfig, removeForwardAuth, removeOAuthClient } from '@/lib/identity/provider';
 import { appContainerAddress, hasActiveAppNetwork, listAppNetworks, reconcileAppNetworks } from '@/lib/incus/app-network';
 import {
@@ -825,6 +827,9 @@ async function cleanupAppByScanUnderLifecycle(
       const freshFailedInstall = interruptedInstall && !recoveryMetadata.recoveryPreserveData;
       const preserveData = !freshFailedInstall && (options.keepData !== false
         || (interruptedInstall && recoveryMetadata.recoveryPreserveData));
+      // Kept data with a secret the unfinished restore generated: it goes, so the next restore generates it again
+      // and marks its account not set up, instead of reading it as a restored value.
+      if (preserveData && interruptedInstall) await removeRestoreGeneratedSecrets(appId, recoveryMetadata.restoreGeneratedSecrets);
       if (preserveData) await removeInstallMetadataRecord(appId);
       else await removeInstallMetadata(appId);
       repaired.push(`metadata:${appId}`);
@@ -1298,6 +1303,8 @@ async function registerAppWithUI(meta: InstallMetadata): Promise<void> {
       subdomain: meta.subdomain,
       sso_entry_url: meta.ssoEntryUrl,
       manifest: { integration: meta.integration },
+      // The bundle that installed it; never `new_install`: registering again never places the app anew.
+      ...uiRegistrationExtras(meta),
     }),
   });
 

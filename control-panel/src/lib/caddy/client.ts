@@ -620,6 +620,32 @@ function withPageFrame(handlers: RouteHandler[], domain: string | null): RouteHa
 }
 
 /**
+ * Caddy refuses a TLS configuration where two automation policies name one host ("cannot apply more than one
+ * automation policy to host"). A server address change maps every policy's subjects to the new name, and a policy
+ * that a concurrent writer added back for the old name then repeats another one's. Keeps each subject in the first
+ * policy that names it and drops a policy left with none (a policy that never had subjects stays: it is the
+ * catch-all). Changes `config` in place; returns how many subjects were dropped.
+ */
+export function dropRepeatedPolicySubjects(config: CaddyConfig): number {
+  const policies = config.apps?.tls?.automation?.policies;
+  if (!policies) return 0;
+  const seen = new Set<string>();
+  let dropped = 0;
+  const kept = policies.filter((policy) => {
+    if (!policy.subjects?.length) return true;
+    const subjects = policy.subjects.filter((subject) => {
+      if (seen.has(subject)) { dropped += 1; return false; }
+      seen.add(subject);
+      return true;
+    });
+    policy.subjects = subjects;
+    return subjects.length > 0;
+  });
+  config.apps!.tls!.automation!.policies = kept;
+  return dropped;
+}
+
+/**
  * The box's domain changed: page providers' frame headers (`pageFrameHandlers`) name the new one. Changes `config` in
  * place; returns how many headers changed.
  */
@@ -1774,6 +1800,7 @@ function configureControlSettingsRoutes(config: CaddyConfig, domain: string, ups
         '/api/people*',
         '/api/setup/config',
         '/api/setup/reconfigure',
+        '/api/setup/reconfigure/recovery',
         '/api/ui-bridge/*',
         '/api/ui-settings/*',
         '/api/ui/*',

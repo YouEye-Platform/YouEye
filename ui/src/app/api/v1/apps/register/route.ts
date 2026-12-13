@@ -24,6 +24,17 @@ function validateBridgeAuth(request: Request): boolean {
   return authorizeCredentialBridge(request, getBridgeToken());
 }
 
+const BUNDLE_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+
+/** `{ id, name }` of the Market bundle that installed the app, or null when it is missing or malformed. */
+function parseBundle(value: unknown): { id: string; name: string } | null {
+  if (!value || typeof value !== "object") return null;
+  const { id, name } = value as { id?: unknown; name?: unknown };
+  if (typeof id !== "string" || !BUNDLE_ID.test(id)) return null;
+  const label = typeof name === "string" ? name.trim().slice(0, 60) : "";
+  return { id, name: label || id };
+}
+
 export async function POST(request: Request) {
   // Allow Control Panel bridge token auth for automated registration (server-to-server)
   const isBridgeAuth = validateBridgeAuth(request);
@@ -40,6 +51,9 @@ export async function POST(request: Request) {
 
   const body = await request.json();
   const { id, name, container_url, subdomain, icon, sso_entry_url, link_handlers, manifest: cpManifest } = body;
+  // Only the Control Panel says which bundle installed an app and that this is a fresh install.
+  const bundle = isBridgeAuth ? parseBundle(body.bundle) : null;
+  const newInstall = isBridgeAuth && body.new_install === true;
 
   if (!isCanonicalAppId(id) || !name || !container_url) {
     return NextResponse.json(
@@ -68,6 +82,8 @@ export async function POST(request: Request) {
     icon: manifest?.icon ?? icon,
     manifest: manifest ? (manifest as unknown as Record<string, unknown>) : undefined,
     ssoEntryUrl: sso_entry_url,
+    bundle,
+    newInstall,
   });
 
   // Cache the manifest if we have one from either source. Merge in link_handlers from the Control Panel registration.

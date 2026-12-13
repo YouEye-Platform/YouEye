@@ -700,8 +700,32 @@ test('a sidecar mounts main\'s data volume with from: main (not a cache path or 
   rejects(() => loadApp({ manifest: doc([{ path: '/nowhere', from: 'main' }]) }), /main has no data volume at \/nowhere/);
   rejects(() => loadApp({ manifest: doc([{ path: '/app/cache', from: 'main' }]) }), /kind: cache/);
   rejects(() => loadApp({ manifest: doc([{ path: '/app/media', from: 'main' }]) }), /shared folder/);
+  // The refusal says how a sidecar gets the folder instead.
+  rejects(() => loadApp({ manifest: doc([{ path: '/srv/books', from: 'main', main_path: '/app/media' }]) }),
+    /main's shared folder media; a sidecar mounts a shared folder itself \(shared: \{ media: \/srv\/books \} on the sidecar\)/);
   // from: is for sidecars only.
   rejects(() => parseApp(stringify(appDocument({ data: [{ path: '/x', from: 'main' }] }))), /data/);
+});
+
+test('a sidecar mounts a shared folder with its own shared: (Kavita in a sidecar, main a web server)', () => {
+  const manifest = loadApp({ manifest: stringify(appDocument({
+    data: ['/config'],
+    sidecars: [{ name: 'kavita', image: `redis${PIN}`, data: ['/kavita/config'], shared: { media: '/books', downloads: '/incoming' } }],
+  })) });
+  const kavita = manifest.containers.find(c => c.name === 'kavita')!;
+  assert.deepEqual(kavita.volumes.filter(v => v.storageGroup).map(v => [v.name, v.container, v.type, v.storageGroup, v.read_only]),
+    [['media', '/books', 'media', 'media', false], ['downloads', '/incoming', 'media', 'downloads', false]]);
+  assert.ok(kavita.volumes.some(v => v.container === '/kavita/config' && !v.storageGroup));
+  // Main and a sidecar on the same group: one folder, each mounts it at its own path.
+  const both = loadApp({ manifest: stringify(appDocument({
+    shared: { media: '/media' },
+    sidecars: [{ name: 'worker', image: `redis${PIN}`, shared: { media: '/data/media' } }],
+  })) });
+  assert.deepEqual(both.containers.map(c => [c.name, c.volumes.filter(v => v.storageGroup).map(v => `${v.storageGroup}:${v.container}`)]),
+    [['worker', ['media:/data/media']], ['main', ['media:/media']]]);
+  // The group name and path rules are main's.
+  rejects(() => loadApp({ manifest: stringify(appDocument({ sidecars: [{ name: 'w', image: `redis${PIN}`, shared: { Media: '/m' } }] })) }), /sidecars.0.shared.Media/);
+  rejects(() => loadApp({ manifest: stringify(appDocument({ sidecars: [{ name: 'w', image: `redis${PIN}`, shared: { media: 'm' } }] })) }), /sidecars.0.shared.media/);
 });
 
 // ─── Home network and USB devices ────────────────

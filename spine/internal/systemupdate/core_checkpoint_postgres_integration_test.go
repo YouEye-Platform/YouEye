@@ -360,6 +360,38 @@ func TestCoreCheckpointPostgresIdentityDatabaseRoundTrip(t *testing.T) {
 	}
 }
 
+// A default privilege of the owner login for the whole database (no schema), as an older Control Panel or a manual
+// fix may have left, is lifted for the restore like the per-schema ones: the archive's tables come back with their
+// own grants only (the origin record stays read-only for the runtime login), and the default privilege itself comes
+// back with the archive.
+func TestCoreCheckpointPostgresIdentityRestoreLiftsGlobalDefaultPrivileges(t *testing.T) {
+	pg := startRealCheckpointPostgres(t)
+	checkpointPlatformFixture(t, pg)
+	identityDatabaseLikeTheControlPanel(t, pg)
+	pg.sql("youeye_id", "ALTER DEFAULT PRIVILEGES FOR ROLE youeye_id_owner GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO youeye_id_app")
+	record := captureRealCheckpoint(t, pg)
+	before := pg.sql("youeye_id", "SELECT string_agg(defaclnamespace::text || ':' || defaclobjtype::text || ':' || defaclacl::text, ';' ORDER BY defaclnamespace, defaclobjtype::text) FROM pg_default_acl")
+	pg.sql("youeye_id", "UPDATE admission_policies SET revision=7")
+	j := activatePairedRecoveryFixture(t, pg.p, pg.j)
+	restored, err := pg.p.RestoreDatabases(context.Background(), j)
+	if err != nil {
+		t.Fatal("the paired restore of youeye_id failed", err)
+	}
+	if pg.sql("youeye_id", "SELECT string_agg(app_id || ':' || revision, ',') FROM admission_policies") != "notes:3" {
+		t.Fatal("youeye_id's rows were not restored")
+	}
+	if pg.sql("youeye_id", "SELECT has_table_privilege('youeye_id_app','identity_database_origin','SELECT') AND NOT has_table_privilege('youeye_id_app','identity_database_origin','INSERT')") != "t" {
+		t.Fatal("the global default privilege gave the runtime login writes on the origin record")
+	}
+	if after := pg.sql("youeye_id", "SELECT string_agg(defaclnamespace::text || ':' || defaclobjtype::text || ':' || defaclacl::text, ';' ORDER BY defaclnamespace, defaclobjtype::text) FROM pg_default_acl"); after != before {
+		t.Fatalf("default privileges changed across the restore:\n%s\n%s", before, after)
+	}
+	if err := pg.p.VerifyDatabaseSecurity(context.Background(), restored.Databases); err != nil {
+		t.Fatal("permission fingerprint changed across restore", err)
+	}
+	_ = record
+}
+
 // A cut archive changes nothing in youeye_id: no COMMIT is written, so neither the lifted default privileges nor any
 // dropped table stays behind, and the restore reports a failure.
 func TestCoreCheckpointPostgresIdentityRestoreCutArchiveChangesNothing(t *testing.T) {

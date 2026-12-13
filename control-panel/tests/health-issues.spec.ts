@@ -87,7 +87,7 @@ test('YouEye AI being down does not refuse an app install; any other critical bo
   applyObservation(store, { ...input, id: 'service.pointer.down', title: 'YouEye AI is down', debounce: 1 },
     '2026-11-24T16:40:00.000Z');
   let issues = Object.values(store.issues);
-  assert.deepEqual([...INSTALL_GATE_IGNORED_ISSUES], ['service.pointer.down']);
+  assert.deepEqual([...INSTALL_GATE_IGNORED_ISSUES], ['service.pointer.down', 'host.disk.state']);
   assert.equal(findOpenCriticalIssue(issues, 'sonarr', INSTALL_GATE_IGNORED_ISSUES), null, 'the install goes ahead');
   // It stays a critical issue: Health shows it, and system and pool operations still wait for it.
   assert.equal(findOpenCriticalIssue(issues)?.id, 'service.pointer.down');
@@ -96,4 +96,13 @@ test('YouEye AI being down does not refuse an app install; any other critical bo
     '2026-11-24T16:41:00.000Z');
   issues = Object.values(store.issues);
   assert.equal(findOpenCriticalIssue(issues, 'sonarr', INSTALL_GATE_IGNORED_ISSUES)?.id, 'service.postgres.down');
+});
+
+test('a nearly full State does not refuse an app install; system and pool operations still wait for it', () => {
+  const store = emptyStore();
+  applyObservation(store, { ...input, id: 'host.disk.state', title: 'YouEye’s own storage is almost full: updates may fail', debounce: 1 },
+    '2026-12-12T10:40:00.000Z');
+  const issues = Object.values(store.issues);
+  assert.equal(findOpenCriticalIssue(issues, 'sonarr', INSTALL_GATE_IGNORED_ISSUES), null, 'apps live on Data');
+  assert.equal(findOpenCriticalIssue(issues)?.id, 'host.disk.state');
 });

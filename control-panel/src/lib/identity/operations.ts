@@ -8,6 +8,7 @@ import './tokens';
 import './removal';
 import './copy';
 import './ping';
+import './prune';
 import '@/lib/admission/store';
 import '@/lib/admission/management';
 import '@/lib/admission/backup';

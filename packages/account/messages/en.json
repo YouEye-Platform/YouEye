@@ -1,0 +1,19 @@
+{
+  "you": "You",
+  "yourAccount": "Your account",
+  "hi": "Hi, {name}",
+  "admin": "Administrator",
+  "home": "Home",
+  "apps": "Apps",
+  "timeline": "Timeline",
+  "settings": "Settings",
+  "appSettings": "{app} settings",
+  "notifications": "Notifications",
+  "editHome": "Edit home",
+  "appearance": "Appearance",
+  "themeLight": "Light",
+  "themeDark": "Dark",
+  "themeAuto": "Auto",
+  "signOut": "Sign out",
+  "navLabel": "Main"
+}

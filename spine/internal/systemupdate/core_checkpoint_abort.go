@@ -74,7 +74,9 @@ func (p NativeCoreCheckpoint) AbortCheckpoint(ctx context.Context, request strin
 	default:
 		return record, fmt.Errorf("checkpoint already entered restoration or unknown state")
 	}
-	if err = p.verifyContainerIdentities(ctx, record.Inventory, true); err != nil {
+	// A fence that left writers open (coreFenceLeftOpen) proved everything else; the identities still hold.
+	open := coreFenceLeftOpen(j)
+	if err = p.verifyContainerIdentities(ctx, record.Inventory, !open); err != nil {
 		return record, err
 	}
 	_, digest, err := p.installedOwners()
@@ -83,8 +85,10 @@ func (p NativeCoreCheckpoint) AbortCheckpoint(ctx context.Context, request strin
 	}
 	// This also proves no unowned database writer remains. Do not compare an
 	// incomplete capture's security digest or rewind a new grant/user change.
-	if err = p.requireClosedDatabaseWriters(ctx); err != nil {
-		return record, err
+	if !open {
+		if err = p.requireClosedDatabaseWriters(ctx); err != nil {
+			return record, err
+		}
 	}
 	record.Phase = "aborted-unapplied"
 	return record, p.saveRecord(record)

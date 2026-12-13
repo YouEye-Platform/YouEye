@@ -12,6 +12,7 @@ export type VariableAvailability =
   | 'smtp'        // only when `smtp:` is set
   | 'ai'          // only when `ai:` is set
   | 'exec'        // only when `exec:` is set
+  | 'gate_bypass' // only when `gate_bypass:` is set (the manifest only)
   | 'gpu'         // only in the `gpu` setup file of an app with `gpu:` (on the app or a sidecar)
   | 'input'       // only for an input the app declares (`inputs:`)
   | 'routes'      // only for a route the app declares (`routes:`)
@@ -89,6 +90,7 @@ export const APP_VARIABLES: readonly VariableDefinition[] = [
   define('gpu.vendor', 'the GPU the app uses now: amd, intel, or none (no GPU, or the switch is off)', 'gpu'),
   define('gpu.render', "the GPU's render node in the container (/dev/dri/renderD128)", 'gpu'),
   define('gpu.on', 'true while the app uses the GPU, else false', 'gpu'),
+  define('access.youeye_sign_in', 'true while the app signs in with YouEye only (its own login off), else false', 'gate_bypass'),
   define('youeye.gateway_url', 'the YouEye app gateway', 'always'),
   define('youeye.app_token', "the app's gateway token", 'always'),
   define('vars.<name>…', 'a value saved by an earlier step', 'setup', new RegExp(`^vars\\.${SEGMENT}(\\.${SEGMENT})*$`)),
@@ -130,6 +132,8 @@ export interface VariableScope {
   smtp: boolean;
   ai: boolean;
   exec: boolean;
+  /** The app lists `gate_bypass:`. */
+  gateBypass?: boolean;
   /** The app or a sidecar says `gpu:`. */
   gpu?: boolean;
   /** The names under `inputs:`. */
@@ -151,10 +155,11 @@ export function isConnectPurpose(setupFor: string | undefined): boolean {
 export const NOT_IN_LINK = /^(peer|self)\.(host|url|api_key)$/;
 
 /**
- * Names no setup file gets: re-runs (url-change, the sign-in toggle) have no gateway token and no Pointer key, and the
- * Docker API stand-in answers the app's main container only, never a setup step.
+ * Names no setup file gets: re-runs (url-change, the sign-in toggle) have no gateway token and no Pointer key, the
+ * Docker API stand-in answers the app's main container only, never a setup step, and the YouEye sign-in switch
+ * renders env, command and files again but runs no setup file.
  */
-const NOT_IN_SETUP = /^(youeye\.app_token|ai\.|exec\.)/;
+const NOT_IN_SETUP = /^(youeye\.app_token|ai\.|exec\.|access\.)/;
 /**
  * Besides vars, item, peer and self, a connect:<app> file gets only the consumer's own identity and secrets (never an
  * input: the owner's values stay with the app they were given to).
@@ -190,6 +195,8 @@ export function checkVariable(name: string, scope: VariableScope): string | null
     case 'ai':
     case 'exec':
       return scope[definition.available] ? null : `\${${name}} needs \`${definition.available}:\` in the manifest`;
+    case 'gate_bypass':
+      return scope.gateBypass ? null : `\${${name}} needs \`gate_bypass:\` in the manifest`;
     case 'gpu':
       if (scope.setupFor !== 'gpu') return `\${${name}} is only available in the gpu setup file (setup/gpu.yaml)`;
       return scope.gpu ? null : `\${${name}} needs \`gpu:\` in the manifest`;

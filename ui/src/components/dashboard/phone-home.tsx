@@ -6,25 +6,34 @@
  *
  * - Apps are the person's apps (the app list's order); widgets are the same widgets as the desktop home,
  *   each at a phone size: small (2×2), medium (4×2) or large (4×4), a few also as a strip (4×1).
- * - Every tile has its own place on its page, so there can be room anywhere. A flick always changes
- *   page. Hold anything (or Edit home in YouEye's sheet) to edit and pick it up; while editing, a
+ * - Swiping sideways from anywhere (an empty spot, an app, a widget) changes page: the pages follow the
+ *   finger themselves (pointer events), so the swipe never depends on the browser's own sideways pan,
+ *   which an iPhone did not hand to them. Past a third of the width or a flick goes on, else back.
+ *   Nothing around the pages scrolls. Wheel, trackpad and keys keep the pages' own scroll. An app's own
+ *   widget is that app's page in a frame and keeps its touches; so does a widget's own sideways list.
+ * - Every tile has its own place on its page, so there can be room anywhere. Hold anything (or Edit home in YouEye's sheet) to edit and pick it up; while editing, a
  *   shorter hold picks something up. Drag it where it should go: when it rests over a place, the tiles
  *   in the way move along (animated) to the next free places; hold it at the screen's edge to carry it
  *   to the next page. × takes it off home (a widget stays on the desktop home; both can be put back).
- *   A widget's corner handle resizes it: drag it and the widget snaps to the nearest size it comes in
- *   while the others make room (a tap on the handle, or Enter, steps to the next size). Add puts
- *   widgets on. Done, or a tap on an empty spot, leaves.
+ *   A widget's sides (left, right, bottom) and its corner handle resize it: drag one and the widget
+ *   snaps to the nearest size it comes in while the others make room (the left side keeps the right
+ *   edge where it is; a tap on a handle, or Enter on the corner, steps to the next size). While
+ *   editing the page shows its grid cells. Add widget opens the widget gallery and Wallpaper the
+ *   wallpaper gallery, each a sheet from the bottom. Done, or a tap on an empty spot, leaves.
  * - The layout is the phone's own (user settings `phoneHome`, /api/v1/home/phone), so the desktop
  *   layout is never moved by it; it is saved once a tile is dropped. A tile that no longer fits a
  *   smaller screen moves to the next free place, or the next page.
  */
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { animate, measure, play, prefersReducedMotion, spring, type FlipRects, type SpringHandle } from "@youeye/motion";
 import { createPortal } from "react-dom";
 import { useTranslations } from "next-intl";
 import { Check, Image as ImageIcon, MoveDiagonal2, Plus, RotateCcw, Settings2, Undo2, X } from "lucide-react";
 import { AppIcon } from "@/components/layout/app-drawer";
 import { appState } from "@/components/layout/app-state";
+import { recordAppOpen } from "@/lib/apps/record-open";
+import { launchFromIcon, watchReturn } from "@/lib/app-launch";
 import { BottomSheet } from "@/components/layout/bottom-sheet";
 import { EDIT_HOME_EVENT, HOME_EDITING_EVENT } from "@/components/layout/mobile-tab-bar";
 import { FLOATING_BAR_CLASS } from "@/components/layout/tab-parts";
@@ -33,18 +42,31 @@ import { getWidgetMeta } from "@/components/widgets";
 import {
   PHONE_COLS as COLS,
   addTile,
+  dotOffset,
   dropEmptyPages,
+  HOLD_CLICK_GUARD_MS,
   moveTile,
   nearestSize,
   homePages,
+  pageAfterSwipe,
+  phoneWidgetSizes,
+  PRESS_OUT_MS,
+  PRESS_RELEASE_PX,
+  PRESS_SCALE,
+  swipePosition,
+  swipeStarts,
+  swipeVelocity,
   loadHomeApps,
   removeTile,
   resizeTile,
+  sizeFromTravel,
   spanOf,
+  SWIPE_SLOP,
   type PhoneHomeLayout,
   type PhoneHomePages,
   type PhoneHomeSpot,
   type PhoneHomeTarget,
+  type PhoneResizeSide,
   type PhoneTileSize,
   type SpanOf,
 } from "@/lib/phone-home";
@@ -66,56 +88,77 @@ type Item =
   | { key: string; kind: "app"; size: PhoneTileSize; app: HomeApp | null }
   | { key: string; kind: "widget"; size: PhoneTileSize; widget: WidgetData };
 
-/** A tile picked up: where the finger is, where on the tile it holds it, the pages as they were when
- *  it was picked up, and the place it would go (once it has rested over one). */
+/** A tile picked up: where the finger is (and was when it picked it up), where on the tile it holds
+ *  it, the tile's box then, how far it lifts, the pages as they were when it was picked up, and the place
+ *  it would go (once it has rested over one). */
 interface Drag {
   key: string;
   x: number;
   y: number;
+  x0: number;
+  y0: number;
   dx: number;
   dy: number;
+  left: number;
+  top: number;
   w: number;
   h: number;
+  lift: number;
   base: PhoneHomePages;
   target: PhoneHomeTarget | null;
 }
+
+/** How far a picked-up tile lifts: apps more than widgets. */
+const LIFT = { app: 1.12, widget: 1.04 } as const;
+/** Every tile on the pages, by its key (for FLIP). */
+const TILE_SELECTOR = "[data-home-key]";
+const tileKey = (el: Element) => el.getAttribute("data-home-key");
 
 const ROW = 86;
 const ROW_GAP = 14;
 const COL_GAP = 10;
 /** The pages' side padding (px-4) and the room above the grid. */
 const SIDE = 16;
+/** The grid's measures, for the widget gallery's true-size tiles. */
+export const PHONE_GRID = { rowHeight: ROW, rowGap: ROW_GAP, columnGap: COL_GAP, side: SIDE, columns: COLS } as const;
 const TOP = 20;
 /** Holding this long while browsing starts editing and picks the tile up. */
 const LONG_PRESS_MS = 450;
 /** While editing, a shorter hold picks a tile up; a flick before it still changes page. */
 const EDIT_HOLD_MS = 180;
-/** A finger that moves further than this is flicking or scrolling, not holding. */
-const MOVE_SLOP = 8;
+/** A finger that moves further than this is swiping or scrolling, not holding. */
+const MOVE_SLOP = SWIPE_SLOP;
 /** How long a dragged tile rests over a place before the others make room, so they do not flap. */
 const DWELL_MS = 150;
 /** Held this close to the screen's side for this long, a dragged tile goes to the page beyond. */
 const EDGE_PX = 40;
 const EDGE_HOLD_MS = 400;
 
-/** The sizes a widget may take on the phone (small 2×2, medium 4×2, large 4×4; a strip 4×1 for the
- *  ones that read as a line); the first is where it starts. */
-function widgetSizes(type: string): PhoneTileSize[] {
-  switch (type) {
-    case "server-name": return ["4x1"];
-    case "greeting": return ["4x1", "4x2"];
-    case "clock": return ["2x2", "4x1", "4x2"];
-    case "bookmarks": return ["4x2", "4x4", "2x2"];
-    default: return ["4x2", "2x2", "4x4"];
-  }
+/** The sides that can change a widget's size: left and right when it comes in more than one width, the
+ *  bottom when it comes in more than one height. */
+type SideHandle = Exclude<PhoneResizeSide, "corner">;
+function resizeSides(type: string): SideHandle[] {
+  const sizes = phoneWidgetSizes(type).map(spanOf);
+  const across = new Set(sizes.map((s) => s.w)).size > 1;
+  const down = new Set(sizes.map((s) => s.h)).size > 1;
+  return [...(across ? (["left", "right"] as const) : []), ...(down ? (["bottom"] as const) : [])];
 }
+
+/** Where each side's handle sits (a 30 px strip half outside the widget, clear of the corner buttons)
+ *  and where its grip shows. */
+const SIDE_HANDLE: Record<SideHandle, { box: string; grip: string }> = {
+  left: { box: "-left-[9px] top-9 bottom-5 w-[30px] cursor-ew-resize", grip: "left-[9px] top-1/2 h-8 max-h-full w-[5px] -translate-y-1/2" },
+  right: { box: "-right-[9px] top-9 bottom-9 w-[30px] cursor-ew-resize", grip: "right-[9px] top-1/2 h-8 max-h-full w-[5px] -translate-y-1/2" },
+  bottom: { box: "-bottom-[9px] left-5 right-9 h-[30px] cursor-ns-resize", grip: "bottom-[9px] left-1/2 h-[5px] w-8 max-w-full -translate-x-1/2" },
+};
 
 export const widgetKey = (w: WidgetData) => `w:${typeof w.settings?.homeKey === "string" ? w.settings.homeKey : w.id}`;
 
-/** A widget being resized by its corner handle: where the finger started, the sizes it comes in, the
- *  pages as they were, and the size it would take now. */
+/** A widget being resized by a side or its corner handle: which, where the finger started, the sizes
+ *  it comes in, the pages as they were, and the size it would take now. */
 interface Sizing {
   key: string;
+  side: PhoneResizeSide;
   x: number;
   y: number;
   from: PhoneTileSize;
@@ -125,20 +168,36 @@ interface Sizing {
   moved: boolean;
 }
 
+/** A swipe of the pages: the pointer, where it went down, where the pages stood then (px) and on which
+ *  page, whether it has become a swipe yet, and its last moves (for the flick's speed). */
+interface Swipe {
+  id: number;
+  x: number;
+  y: number;
+  from: number;
+  start: number;
+  active: boolean;
+  samples: { t: number; x: number }[];
+}
+
 const sameTarget = (a: PhoneHomeTarget | null, b: PhoneHomeTarget | null) =>
   !!a && !!b && a.page === b.page && a.row === b.row && a.col === b.col;
 
 export function PhoneHome({
   widgets,
   initialLayout,
-  onOpenAddWidget,
-  onOpenBackground,
+  renderWidgetGallery,
+  onOpenWallpaper,
+  wallpaperOpen = false,
   onOpenSettings,
 }: {
   widgets: WidgetData[];
   initialLayout: PhoneHomeLayout | null;
-  onOpenAddWidget: () => void;
-  onOpenBackground: () => void;
+  /** The widget gallery, in the Add widget sheet; `close` closes the sheet (after an add). */
+  renderWidgetGallery: (close: () => void) => ReactNode;
+  onOpenWallpaper: () => void;
+  /** The wallpaper gallery is open over the home (Esc is its own then). */
+  wallpaperOpen?: boolean;
   onOpenSettings: (widgetId: string) => void;
 }) {
   const t = useTranslations("phoneHome");
@@ -152,8 +211,6 @@ export function PhoneHome({
   const [page, setPage] = useState(0);
   const [drag, setDrag] = useState<Drag | null>(null);
   const [sizing, setSizing] = useState<Sizing | null>(null);
-  /** A dropped tile, drawn this far from its place for a frame, then left to glide in. */
-  const [landing, setLanding] = useState<{ key: string; dx: number; dy: number } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const pagesRef = useRef<HTMLDivElement>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -168,6 +225,26 @@ export function PhoneHome({
   const finger = useRef<{ x: number; y: number } | null>(null);
   const scrollTo = useRef<number | null>(null);
   const suppressClick = useRef(false);
+  /** A finger (or button) down on the pages that may become a swipe, and the swipe once it is one. */
+  const swipe = useRef<Swipe | null>(null);
+  /** After a swipe, the pages gliding to their page; snapping comes back once they are there.
+   *  `finish(true)` puts them on it at once. */
+  const settling = useRef<{ finish: (place: boolean) => void } | null>(null);
+  /** Glides the pages to a page with the push spring (set by the pointer listeners below). */
+  const settleTo = useRef<(page: number, velocity?: number) => void>(() => {});
+  /** The marker over the page dots: moved by the scroll itself, without a render. */
+  const markerRef = useRef<HTMLSpanElement>(null);
+  /** The picked-up tile, drawn under the finger, and its lift. */
+  const ghostRef = useRef<HTMLDivElement>(null);
+  const lift = useRef<{ scale: number; spring: SpringHandle | null }>({ scale: 1, spring: null });
+  /** Where every tile was drawn right before a change of layout (FLIP), with when that was. */
+  const flipBefore = useRef<{ rects: FlipRects; at: number } | null>(null);
+  /** The app or tile pressed (shrunk) right now. */
+  const pressed = useRef<{ el: HTMLElement; x: number; y: number } | null>(null);
+  /** A hold fired during this touch: the finger never scrolls the pages and its lift is not a tap. */
+  const holdFired = useRef(false);
+  /** Until when a click is the end of a hold, not a tap (performance.now()). */
+  const clickGuard = useRef(0);
 
   // The person's apps, in the app list's order. A failed request leaves them unknown (saved app tiles
   // stay where they are) and is tried again a little later.
@@ -184,6 +261,20 @@ export function PhoneHome({
     void load(0);
     return () => { stopped = true; if (timer) clearTimeout(timer); };
   }, []);
+
+  // Back from an app (or from the back/forward cache): the screen is covered at once, before the apps are known,
+  // and the cover shrinks into the app's icon when it is on the page in view once they are, else it fades.
+  const appsKnown = useRef(false);
+  useLayoutEffect(() => {
+    appsKnown.current = apps !== null;
+  }, [apps]);
+  useLayoutEffect(() => watchReturn((id) => {
+    const el = pagesRef.current;
+    if (!el) return null;
+    if (!appsKnown.current) return undefined;
+    const section = el.querySelectorAll("section")[Math.round(el.scrollLeft / Math.max(1, el.clientWidth))];
+    return section?.querySelector(`[data-home-key="a:${CSS.escape(id)}"] [data-launch-icon]`) ?? null;
+  }), []);
 
   // How many rows of the grid fit on a page: the pages' own height (the screen less the dots and the
   // bar's room, safe area included), less the space above the grid; and how wide the grid is.
@@ -210,10 +301,15 @@ export function PhoneHome({
   useEffect(() => {
     window.dispatchEvent(new CustomEvent(HOME_EDITING_EVENT, { detail: { editing } }));
     if (!editing) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !addOpen) setEditing(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !addOpen && !wallpaperOpen) setEditing(false); };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [editing, addOpen]);
+  }, [editing, addOpen, wallpaperOpen]);
+  // The edit bar takes the floating bar's place with the push spring.
+  const editBar = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (editing) animate(editBar.current, [{ opacity: 0, transform: "translateY(24px)" }, { opacity: 1, transform: "none" }], "push");
+  }, [editing]);
   useEffect(() => () => { window.dispatchEvent(new CustomEvent(HOME_EDITING_EVENT, { detail: { editing: false } })); }, []);
 
   const widgetByKey = useMemo(() => new Map(widgets.map((w) => [widgetKey(w), w])), [widgets]);
@@ -222,9 +318,11 @@ export function PhoneHome({
   const sizeOf = useCallback((key: string): PhoneTileSize => {
     const widget = widgetByKey.get(key);
     if (!widget) return "1x1";
-    const allowed = widgetSizes(widget.widgetType);
+    const allowed = phoneWidgetSizes(widget.widgetType);
     const saved = layout?.sizes[key];
-    if (!saved) return allowed[0];
+    // A widget added from the phone's gallery starts at the size picked there.
+    const picked = widget.settings?.phoneSize;
+    if (!saved) return allowed.find((size) => size === picked) ?? allowed[0];
     // A size this widget does not come in (saved before, or by another version): the nearest it does.
     return allowed.includes(saved) ? saved : nearestSize(allowed, spanOf(saved).w, spanOf(saved).h);
   }, [widgetByKey, layout]);
@@ -235,7 +333,7 @@ export function PhoneHome({
    *  longer exists. Without a saved layout: the widgets in the desktop's reading order, then every app,
    *  from the top. */
   const settled: PhoneHomePages = useMemo(() => {
-    const reading = [...widgets].sort((a, b) => a.positionY - b.positionY || a.positionX - b.positionX).map(widgetKey);
+    const reading = [...widgets].sort((a, b) => (a.page ?? 0) - (b.page ?? 0) || a.positionY - b.positionY || a.positionX - b.positionX).map(widgetKey);
     const appKeys = apps === null ? null : [...apps]
       .sort((a, b) => Number(b.pinned ?? false) - Number(a.pinned ?? false) || a.order - b.order)
       .map((a) => `a:${a.id}`);
@@ -247,7 +345,7 @@ export function PhoneHome({
   const shown: PhoneHomePages = useMemo(() => {
     if (sizing) {
       const span: SpanOf = (k) => (k === sizing.key ? spanOf(sizing.size) : spanFn(k));
-      return resizeTile(sizing.base, sizing.key, span, rows);
+      return resizeTile(sizing.base, sizing.key, span, rows, sizing.side === "left" ? spanOf(sizing.from) : undefined);
     }
     if (!drag) return settled;
     const pages = drag.target ? moveTile(drag.base, drag.key, drag.target, spanFn, rows) : drag.base.map((p) => [...p]);
@@ -277,30 +375,104 @@ export function PhoneHome({
   }, [layout, widgetByKey, sizeOf, persist]);
 
   const pageCount = shown.length;
-  const goTo = useCallback((index: number, behavior: ScrollBehavior = "smooth") => {
+  /** Shows a page: gliding with the push spring, or at once. */
+  const goTo = useCallback((index: number, behavior: "smooth" | "instant" = "smooth") => {
     const el = pagesRef.current;
     if (!el) return;
-    el.scrollTo({ left: index * el.clientWidth, behavior });
+    if (behavior === "smooth") { settleTo.current(index); return; }
+    settling.current?.finish(false);
+    el.scrollTo({ left: index * el.clientWidth, behavior: "instant" });
   }, []);
 
+  // ── Every change of layout is one FLIP with the reflow spring: each tile moves from where it is drawn
+  // at that moment (mid-flight too) to its new place; a new size is drawn as a scale from the old box.
+  /** Measures every tile right before a change of layout; `from` overrides one tile's start (a dropped
+   *  tile starts where it was let go). */
+  const captureLayout = useCallback((from?: { key: string; rect: DOMRect }) => {
+    const el = pagesRef.current;
+    if (!el) return;
+    const rects = measure(el.querySelectorAll(TILE_SELECTOR), tileKey);
+    if (from) rects.set(from.key, from.rect);
+    flipBefore.current = { rects, at: performance.now() };
+  }, []);
+  useLayoutEffect(() => {
+    const before = flipBefore.current;
+    const el = pagesRef.current;
+    // An emptied page that went takes the view with it first, so the tiles move from where they are drawn.
+    if (scrollTo.current !== null) { goTo(scrollTo.current, "instant"); scrollTo.current = null; }
+    if (!before || !el) return;
+    flipBefore.current = null;
+    // A capture that no render followed soon is stale.
+    if (performance.now() - before.at > 1000) return;
+    play(before.rects, el.querySelectorAll(TILE_SELECTOR), tileKey, { name: "reflow" });
+  });
+
+  // ── A press shrinks an app or a tile at once; it lets go when the finger moves, the pages scroll or
+  // it lifts. Not while editing (a hold picks it up there), and not with reduced motion.
+  const pressIn = (el: HTMLElement, x: number, y: number) => {
+    releasePress();
+    if (prefersReducedMotion()) return;
+    el.style.transform = `scale(${PRESS_SCALE})`;
+    pressed.current = { el, x, y };
+  };
+  const releasePress = () => {
+    const p = pressed.current;
+    if (!p) return;
+    pressed.current = null;
+    p.el.style.transform = "";
+    try { p.el.animate([{ transform: `scale(${PRESS_SCALE})` }, { transform: "none" }], { duration: PRESS_OUT_MS, easing: "ease-out" }); } catch { /* no Web Animations */ }
+  };
+
   // What the pointer listeners (set once) need from the latest render.
-  const live = useRef({ settled, spanFn, rows, gridW, pageCount, save, goTo });
-  useEffect(() => { live.current = { settled, spanFn, rows, gridW, pageCount, save, goTo }; });
+  const hiddenKeys = layout?.hidden;
+  const live = useRef({ settled, spanFn, rows, gridW, pageCount, save, goTo, hidden: hiddenKeys ?? [] });
+  useEffect(() => { live.current = { settled, spanFn, rows, gridW, pageCount, save, goTo, hidden: hiddenKeys ?? [] }; });
 
   // ── Picking up and dragging ─────────────────────────────────────────────────────────────────────
   const cancelPress = () => { if (press.current) { clearTimeout(press.current.timer); press.current = null; } };
 
   const startDrag = (key: string, target: HTMLElement) => {
+    // A glide still going on ends on its page, so the carried tile aims at the page it will be on.
+    settling.current?.finish(true);
+    releasePress();
+    holdFired.current = true;
     const r = target.getBoundingClientRect();
     const { x, y } = finger.current ?? { x: r.left + r.width / 2, y: r.top + r.height / 2 };
     suppressClick.current = true;
     window.getSelection()?.removeAllRanges();
-    const d: Drag = { key, x, y, dx: x - r.left, dy: y - r.top, w: r.width, h: r.height, base: live.current.settled, target: null };
+    const d: Drag = {
+      key, x, y, x0: x, y0: y, dx: x - r.left, dy: y - r.top, left: r.left, top: r.top, w: r.width, h: r.height,
+      lift: key.startsWith("a:") ? LIFT.app : LIFT.widget, base: live.current.settled, target: null,
+    };
     dragRef.current = d;
     setDrag(d);
     setEditing(true);
     navigator.vibrate?.(10);
   };
+
+  /** The picked-up tile follows the finger 1:1, lifted (set straight on the element, without a render). */
+  const paintGhost = () => {
+    const d = dragRef.current;
+    const ghost = ghostRef.current;
+    if (!d || !ghost) return;
+    ghost.style.transform = `translate3d(${d.x - d.x0}px, ${d.y - d.y0}px, 0) scale(${lift.current.scale})`;
+  };
+  // Picked up: it lifts with the lift spring (at once with reduced motion).
+  const dragKey = drag?.key ?? null;
+  useLayoutEffect(() => {
+    const d = dragRef.current;
+    const state = lift.current;
+    if (!dragKey || !d) return;
+    state.spring?.stop();
+    state.scale = 1;
+    paintGhost();
+    state.spring = spring({
+      from: 1, to: d.lift, name: "lift",
+      onUpdate: (scale) => { state.scale = scale; paintGhost(); },
+      onDone: () => { state.spring = null; },
+    });
+    return () => { state.spring?.stop(); state.spring = null; };
+  }, [dragKey]);
 
   /** A hold picks a tile up (and, while browsing, starts editing); moving first is a flick, left to
    *  the pages. */
@@ -310,6 +482,8 @@ export function PhoneHome({
     cancelPress();
     const target = e.currentTarget;
     finger.current = { x: e.clientX, y: e.clientY };
+    const face = target.querySelector<HTMLElement>("[data-tile-face]");
+    if (!editing && face) pressIn(face, e.clientX, e.clientY);
     press.current = { x: e.clientX, y: e.clientY, timer: setTimeout(() => { press.current = null; startDrag(key, target); }, editing ? EDIT_HOLD_MS : LONG_PRESS_MS) };
   };
 
@@ -317,45 +491,90 @@ export function PhoneHome({
   const onEmptyPointerDown = (e: ReactPointerEvent<HTMLElement>) => {
     if (e.button > 0 || editing || dragRef.current) return;
     cancelPress();
-    press.current = { x: e.clientX, y: e.clientY, timer: setTimeout(() => { press.current = null; suppressClick.current = true; setEditing(true); navigator.vibrate?.(10); }, LONG_PRESS_MS) };
+    press.current = { x: e.clientX, y: e.clientY, timer: setTimeout(() => { press.current = null; holdFired.current = true; suppressClick.current = true; setEditing(true); navigator.vibrate?.(10); }, LONG_PRESS_MS) };
   };
 
   // Each press starts afresh: a click after a drag or a hold is not a tap.
-  const onRootPointerDownCapture = () => { if (!dragRef.current && !sizingRef.current) { suppressClick.current = false; sizedByDrag.current = false; } };
+  const onRootPointerDownCapture = () => { if (!dragRef.current && !sizingRef.current) { suppressClick.current = false; sizedByDrag.current = false; holdFired.current = false; } };
 
-  /** The corner handle: dragging it resizes the widget (see the pointer listeners below). */
-  const onHandlePointerDown = (item: Item) => (e: ReactPointerEvent<HTMLElement>) => {
+  /** Any press on the pages, on a tile or between them, may become a swipe (see the pointer listeners
+   *  below); a widget's corner handle and the buttons on a tile keep theirs, and so do a field and
+   *  anything in a widget that scrolls sideways itself (Bookmarks' tabs). A new press replaces one that
+   *  never became a swipe (its pointerup may have been lost). */
+  const onPagesPointerDownCapture = (e: ReactPointerEvent<HTMLElement>) => {
+    const el = pagesRef.current;
+    if (!el || e.button > 0 || !e.isPrimary || swipe.current?.active || dragRef.current || sizingRef.current) return;
+    swipe.current = null;
+    const target = e.target as HTMLElement;
+    if (target.closest("[data-cell-action], input, textarea, select, [contenteditable]")) return;
+    for (let node: HTMLElement | null = target; node && node !== el; node = node.parentElement) {
+      const overflow = getComputedStyle(node).overflowX;
+      if ((overflow === "auto" || overflow === "scroll") && node.scrollWidth > node.clientWidth + 1) return;
+    }
+    const width = Math.max(1, el.clientWidth);
+    swipe.current = {
+      id: e.pointerId, x: e.clientX, y: e.clientY, from: el.scrollLeft, start: Math.round(el.scrollLeft / width),
+      active: false, samples: [{ t: e.timeStamp, x: e.clientX }],
+    };
+  };
+
+  /** A side or the corner handle: dragging it resizes the widget (see the pointer listeners below). */
+  const onHandlePointerDown = (item: Item, side: PhoneResizeSide) => (e: ReactPointerEvent<HTMLElement>) => {
     if (item.kind !== "widget" || e.button > 0 || dragRef.current || sizingRef.current) return;
     e.stopPropagation();
     cancelPress();
+    settling.current?.finish(true);
     window.getSelection()?.removeAllRanges();
-    const s: Sizing = { key: item.key, x: e.clientX, y: e.clientY, from: item.size, allowed: widgetSizes(item.widget.widgetType), base: settled, size: item.size, moved: false };
+    const s: Sizing = { key: item.key, side, x: e.clientX, y: e.clientY, from: item.size, allowed: phoneWidgetSizes(item.widget.widgetType), base: settled, size: item.size, moved: false };
     sizingRef.current = s;
     setSizing(s);
   };
 
-  // The pages' own scrolling stays with a flick; once something is picked up, the finger moves it
-  // instead (one listener, not passive, so it can say no to the scroll). A pending hold or a drag never
-  // selects text or opens the press menu, anywhere on the page.
+  // Touch: once a hold has fired, and while a swipe, a drag or a resize goes on, the finger never
+  // scrolls or pans anything (on the document, not the pages: a carried tile changes its parent, and
+  // a finger that has not moved yet has not started a scroll, so its next touchmove can still say no).
+  // Lifting the finger after a hold is no tap (its touchend is cancelled, then clicks are held off for
+  // a moment), and the long-press menu (Android) never opens. A pending hold, a swipe or a drag never
+  // selects text.
   useEffect(() => {
-    const root = rootRef.current;
-    if (!root) return;
-    const onTouchMove = (e: TouchEvent) => { if ((dragRef.current || sizingRef.current) && e.cancelable) e.preventDefault(); };
-    const onSelectStart = (e: Event) => { if (press.current || dragRef.current || sizingRef.current) e.preventDefault(); };
-    root.addEventListener("touchmove", onTouchMove, { passive: false });
+    const busy = () => holdFired.current || !!dragRef.current || !!sizingRef.current || !!swipe.current?.active;
+    const onTouchMove = (e: TouchEvent) => { if (busy() && e.cancelable) e.preventDefault(); };
+    // The finger that went down first is the one a hold belongs to; a second finger's tap (Done, +) stays a tap.
+    let firstFinger: number | null = null;
+    const onTouchStart = (e: TouchEvent) => { if (e.touches.length === 1) firstFinger = e.changedTouches[0]?.identifier ?? null; };
+    const onTouchEnd = (e: TouchEvent) => {
+      if (!holdFired.current) return;
+      if (e.touches.length === 0) holdFired.current = false;
+      else if (![...e.changedTouches].some((t) => t.identifier === firstFinger)) return;
+      clickGuard.current = performance.now() + HOLD_CLICK_GUARD_MS;
+      if (e.cancelable) e.preventDefault();
+    };
+    const onContextMenu = (e: Event) => { if (press.current || busy() || rootRef.current?.contains(e.target as Node)) e.preventDefault(); };
+    const onSelectStart = (e: Event) => { if (press.current || busy()) e.preventDefault(); };
+    document.addEventListener("touchstart", onTouchStart, { passive: true });
+    document.addEventListener("touchmove", onTouchMove, { passive: false });
+    document.addEventListener("touchend", onTouchEnd, { passive: false });
+    document.addEventListener("touchcancel", onTouchEnd);
+    document.addEventListener("contextmenu", onContextMenu);
     document.addEventListener("selectstart", onSelectStart);
     return () => {
-      root.removeEventListener("touchmove", onTouchMove);
+      document.removeEventListener("touchstart", onTouchStart);
+      document.removeEventListener("touchmove", onTouchMove);
+      document.removeEventListener("touchend", onTouchEnd);
+      document.removeEventListener("touchcancel", onTouchEnd);
+      document.removeEventListener("contextmenu", onContextMenu);
       document.removeEventListener("selectstart", onSelectStart);
     };
   }, []);
 
   useEffect(() => {
-    const patch = (change: Partial<Drag>) => {
+    /** The place the carried tile would go changed: the others make room (one FLIP). */
+    const retarget = (target: PhoneHomeTarget) => {
       const d = dragRef.current;
       if (!d) return;
-      const next = { ...d, ...change };
+      const next = { ...d, target };
       dragRef.current = next;
+      captureLayout();
       setDrag(next);
     };
     const clearAim = () => { if (aimed.current) { clearTimeout(aimed.current.timer); aimed.current = null; } };
@@ -386,7 +605,7 @@ export function PhoneHome({
       if (sameTarget(target, d.target)) { clearAim(); return; }
       if (sameTarget(target, aimed.current?.target ?? null)) return;
       clearAim();
-      aimed.current = { target, timer: setTimeout(() => { aimed.current = null; patch({ target }); }, DWELL_MS) };
+      aimed.current = { target, timer: setTimeout(() => { aimed.current = null; retarget(target); }, DWELL_MS) };
     };
 
     /** Held at the screen's side: the page beyond (a new one past the last), again while held. */
@@ -412,39 +631,155 @@ export function PhoneHome({
       if (!s) return;
       const { gridW: width, rows: n } = live.current;
       const colW = (width - (COLS - 1) * COL_GAP) / COLS;
-      const start = spanOf(s.from);
       const moved = s.moved || Math.hypot(e.clientX - s.x, e.clientY - s.y) > MOVE_SLOP;
-      const next = nearestSize(s.allowed, start.w + (e.clientX - s.x) / (colW + COL_GAP), start.h + (e.clientY - s.y) / (ROW + ROW_GAP), n);
+      const next = sizeFromTravel({
+        allowed: s.allowed, from: s.from, side: s.side, dx: e.clientX - s.x, dy: e.clientY - s.y,
+        cellW: colW + COL_GAP, cellH: ROW + ROW_GAP, rows: n,
+      });
       if (next === s.size && moved === s.moved) return;
       const updated = { ...s, size: next, moved };
       sizingRef.current = updated;
+      // The widget morphs to its new size and the others make room, from where each is drawn now.
+      if (next !== s.size) captureLayout();
       setSizing(updated);
+    };
+
+    // ── Swiping between pages: the pages follow the finger 1:1 (snapping off meanwhile), and on letting
+    // go glide to the page `pageAfterSwipe` picks with the push spring, starting at the finger's speed.
+    // A new touch catches the glide where it is. Wheel, trackpad and keys keep the pages' own scroll.
+    const settleOn = (dest: number, velocity = 0) => {
+      const el = pagesRef.current;
+      if (!el) return;
+      settling.current?.finish(false);
+      const left = dest * el.clientWidth;
+      let glide: SpringHandle | null = null;
+      const finish = (place: boolean) => {
+        glide?.stop();
+        glide = null;
+        if (settling.current?.finish === finish) settling.current = null;
+        if (place && Math.abs(el.scrollLeft - left) > 1) el.scrollTo({ left, behavior: "instant" });
+        el.style.scrollSnapType = "";
+      };
+      settling.current = { finish };
+      if (Math.abs(el.scrollLeft - left) <= 1) { finish(true); return; }
+      el.style.scrollSnapType = "none";
+      glide = spring({
+        from: el.scrollLeft, to: left, velocity, name: "push",
+        onUpdate: (x) => { el.scrollLeft = x; },
+        onDone: () => finish(true),
+      });
+    };
+    settleTo.current = (page, velocity) => settleOn(page, velocity);
+
+    /** Past the first or last page the pages are pulled a little (set while the finger moves); let go,
+     *  they spring back with the push spring. */
+    let pulled = 0;
+    let pullBack: SpringHandle | null = null;
+    const pull = (el: HTMLElement, overscroll: number) => {
+      pullBack?.stop();
+      pullBack = null;
+      pulled = overscroll;
+      el.style.transform = overscroll ? `translate3d(${overscroll}px,0,0)` : "";
+    };
+    const releasePull = (el: HTMLElement) => {
+      if (!pulled) return;
+      pullBack = spring({
+        from: pulled, to: 0, name: "push",
+        onUpdate: (x) => { pulled = x; el.style.transform = Math.abs(x) < 0.1 ? "" : `translate3d(${x}px,0,0)`; },
+        onDone: () => { pullBack = null; pulled = 0; el.style.transform = ""; },
+      });
+    };
+
+    /** The finger moved: once it is past the slop and mostly sideways, it swipes the pages. True while it does. */
+    const swipeMove = (e: PointerEvent) => {
+      const sw = swipe.current;
+      const el = pagesRef.current;
+      if (!sw || e.pointerId !== sw.id || !el) return false;
+      if (dragRef.current || sizingRef.current) { swipe.current = null; return false; }
+      // A mouse whose button came up where we did not hear it.
+      if (e.pointerType === "mouse" && e.buttons === 0) { swipeEnd(e); return true; }
+      const dx = e.clientX - sw.x;
+      if (!sw.active) {
+        const starts = swipeStarts(dx, e.clientY - sw.y);
+        if (starts === null) return false;
+        if (!starts) { swipe.current = null; return false; }
+        sw.active = true;
+        cancelPress();
+        releasePress();
+        suppressClick.current = true;
+        window.getSelection()?.removeAllRanges();
+        // A glide still going on stops where it is, and the pages follow the finger from there.
+        settling.current?.finish(false);
+        el.style.scrollSnapType = "none";
+        el.scrollTo({ left: el.scrollLeft, behavior: "instant" });
+        sw.from = el.scrollLeft + dx;
+        sw.start = Math.round(el.scrollLeft / Math.max(1, el.clientWidth));
+        try { el.setPointerCapture(e.pointerId); } catch { /* the pointer is already gone */ }
+      }
+      sw.samples.push({ t: e.timeStamp, x: e.clientX });
+      if (sw.samples.length > 12) sw.samples.shift();
+      const { left, overscroll } = swipePosition(sw.from, dx, el.clientWidth, live.current.pageCount);
+      el.scrollLeft = left;
+      pull(el, overscroll);
+      return true;
+    };
+
+    /** Let go of a swipe: on to the next page, or back. */
+    const swipeEnd = (e: PointerEvent) => {
+      const sw = swipe.current;
+      if (!sw || e.pointerId !== sw.id) return false;
+      swipe.current = null;
+      const el = pagesRef.current;
+      if (!sw.active || !el) return false;
+      try { el.releasePointerCapture(e.pointerId); } catch { /* already released */ }
+      const width = el.clientWidth;
+      // Where it let go counts too: a finger that stopped before lifting is no flick.
+      if (e.type !== "pointercancel") sw.samples.push({ t: e.timeStamp, x: e.clientX });
+      const last = sw.samples[sw.samples.length - 1];
+      const travel = last.x - sw.x;
+      // How far the pages are from the page they stood on when the swipe began.
+      const dx = travel + (sw.start * width - sw.from);
+      const velocity = e.type === "pointercancel" ? 0 : swipeVelocity(sw.samples);
+      releasePull(el);
+      // The finger's speed (px/ms, negative towards the next page) is the glide's start speed (px/s of scroll).
+      const dest = pageAfterSwipe(sw.start, dx, velocity, width, live.current.pageCount, travel);
+      settleOn(dest, Math.sign(dest * width - el.scrollLeft) === Math.sign(-velocity) ? -velocity * 1000 : 0);
+      return true;
     };
 
     const onMove = (e: PointerEvent) => {
       finger.current = { x: e.clientX, y: e.clientY };
       if (press.current && Math.hypot(e.clientX - press.current.x, e.clientY - press.current.y) > MOVE_SLOP) cancelPress();
+      if (pressed.current && Math.hypot(e.clientX - pressed.current.x, e.clientY - pressed.current.y) > PRESS_RELEASE_PX) releasePress();
+      if (swipeMove(e)) return;
       if (sizingRef.current) { size(e); return; }
-      if (!dragRef.current) return;
-      patch({ x: e.clientX, y: e.clientY });
+      const d = dragRef.current;
+      if (!d) return;
+      dragRef.current = { ...d, x: e.clientX, y: e.clientY };
+      paintGhost();
       aim();
       watchEdge(e.clientX);
     };
 
     /** Let go: the tile goes where it was aiming (or back where it was) and the home is saved once. */
-    const onUp = () => {
+    const onUp = (e: PointerEvent) => {
       cancelPress();
+      releasePress();
+      if (swipeEnd(e)) return;
       const s = sizingRef.current;
       if (s) {
         // Let go of the handle: the widget keeps the size it shows; a tap is left to the button.
         sizingRef.current = null;
         setSizing(null);
         if (s.moved) {
+          // The click after a drag that ended off the tile is not a tap on an empty spot (which leaves editing).
           sizedByDrag.current = true;
+          suppressClick.current = true;
           if (s.size !== s.from) {
+            captureLayout();
             const { spanFn: span, rows: n, save: saveNow } = live.current;
             const sized: SpanOf = (k) => (k === s.key ? spanOf(s.size) : span(k));
-            saveNow(resizeTile(s.base, s.key, sized, n), { sizes: { [s.key]: s.size } });
+            saveNow(resizeTile(s.base, s.key, sized, n, s.side === "left" ? spanOf(s.from) : undefined), { sizes: { [s.key]: s.size } });
           }
         }
         return;
@@ -457,13 +792,11 @@ export function PhoneHome({
       const { spanFn: span, rows: n, save: saveNow } = live.current;
       const pages = d.target ? moveTile(d.base, d.key, d.target, span, n) : d.base;
       const pageOf = pages.findIndex((p) => p.some((s) => s.key === d.key));
-      const spot = pages[pageOf]?.find((s) => s.key === d.key);
-      const grid = pagesRef.current?.querySelectorAll<HTMLElement>("[data-home-grid]")[pageOf];
-      if (spot && grid) {
-        const r = grid.getBoundingClientRect();
-        const colW = (r.width - (COLS - 1) * COL_GAP) / COLS;
-        setLanding({ key: d.key, dx: d.x - d.dx - (r.left + spot.col * (colW + COL_GAP)), dy: d.y - d.dy - (r.top + spot.row * (ROW + ROW_GAP)) });
-      }
+      // It springs from under the finger (lifted as it is drawn now) into its place.
+      lift.current.spring?.stop();
+      lift.current.spring = null;
+      const ghost = ghostRef.current?.getBoundingClientRect();
+      captureLayout(ghost ? { key: d.key, rect: ghost } : undefined);
       if (d.target) {
         // Pages left empty go; keep the dropped tile's page in view.
         const kept = dropEmptyPages(pages);
@@ -474,9 +807,16 @@ export function PhoneHome({
       setDrag(null);
     };
 
-    // While a tile is carried to another page, aim again once the page has moved under it.
+    // While a tile is carried to another page, aim again once the page has moved under it. The page
+    // dots' marker follows the scroll as it moves, and a press lets go once the pages scroll.
     const el = pagesRef.current;
-    const onScroll = () => { if (dragRef.current) aim(); };
+    const onScroll = () => {
+      if (!el) return;
+      if (dragRef.current) aim();
+      releasePress();
+      const marker = markerRef.current;
+      if (marker) marker.style.transform = `translateX(${dotOffset(el.scrollLeft, el.clientWidth, live.current.pageCount)}px)`;
+    };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
@@ -488,34 +828,53 @@ export function PhoneHome({
       el?.removeEventListener("scroll", onScroll);
       clearAim();
       clearEdge();
+      settling.current?.finish(false);
+      pullBack?.stop();
     };
+    // The listeners are set once; what they need from later renders is in `live` and the refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // A dropped tile starts where it was let go and glides into its place; an emptied page that went
-  // takes the view with it.
+  // The dots' marker stands on the page in view when the pages come and go.
   useLayoutEffect(() => {
-    if (scrollTo.current !== null) { goTo(scrollTo.current, "instant"); scrollTo.current = null; }
-    if (!landing) return;
-    let second = 0;
-    const first = requestAnimationFrame(() => { second = requestAnimationFrame(() => setLanding(null)); });
-    return () => { cancelAnimationFrame(first); cancelAnimationFrame(second); };
-  }, [landing, goTo]);
+    const el = pagesRef.current;
+    const marker = markerRef.current;
+    if (el && marker) marker.style.transform = `translateX(${dotOffset(el.scrollLeft, el.clientWidth, pageCount)}px)`;
+  }, [pageCount, editing]);
 
-  const remove = (key: string) => save(removeTile(settled, key), { hidden: [...(layout?.hidden ?? []).filter((k) => k !== key), key] });
+  /** × takes a tile off: it shrinks away, then the others close up (one FLIP). */
+  const remove = (key: string) => {
+    // Read when it lands (a second × may have landed first): the newest pages and hidden list, kept current at once.
+    const off = () => {
+      captureLayout();
+      const now = live.current;
+      const pages = removeTile(now.settled, key);
+      const hidden = [...now.hidden.filter((k) => k !== key), key];
+      now.save(pages, { hidden });
+      live.current = { ...now, settled: pages, hidden };
+    };
+    const el = pagesRef.current?.querySelector<HTMLElement>(`[data-home-key="${CSS.escape(key)}"]`);
+    const going = animate(el, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "scale(0.3)" }], "reflow", { fill: "forwards" });
+    if (!going) { off(); return; }
+    going.finished.then(off, off);
+  };
   const putBack = (key: string) => {
     const hidden = (layout?.hidden ?? []).filter((k) => k !== key);
+    captureLayout();
     save(addTile(settled, key, spanFn, rows, page), { hidden });
     setAddOpen(false);
   };
   const resize = (item: Item) => {
     if (item.kind !== "widget" || sizedByDrag.current) { sizedByDrag.current = false; return; }
-    const allowed = widgetSizes(item.widget.widgetType);
+    const allowed = phoneWidgetSizes(item.widget.widgetType);
     const next = allowed[(allowed.indexOf(item.size) + 1) % allowed.length];
     const span: SpanOf = (k) => (k === item.key ? spanOf(next) : spanFn(k));
+    captureLayout();
     save(resizeTile(settled, item.key, span, rows), { sizes: { [item.key]: next } });
   };
   const startOver = () => {
     if (saveTimer.current) clearTimeout(saveTimer.current);
+    captureLayout();
     setLayout(null);
     fetch("/api/v1/home/phone", { method: "DELETE" }).catch(() => {});
     setAddOpen(false);
@@ -538,18 +897,17 @@ export function PhoneHome({
   // ── Drawing ─────────────────────────────────────────────────────────────────────────────────────
   const colW = (gridW - (COLS - 1) * COL_GAP) / COLS;
   const cellHeight = (size: PhoneTileSize) => spanOf(size).h * ROW + (spanOf(size).h - 1) * ROW_GAP;
-  /** A tile's box on its page: placed by a transform, so every move glides (not with reduced motion). */
+  /** A tile's box on its page, set at once: the move to it is drawn by FLIP (the tile's transform is
+   *  left to that). */
   const tileStyle = (spot: PhoneHomeSpot, size: PhoneTileSize): CSSProperties => {
     const { w, h } = spanOf(size);
-    const land = landing?.key === spot.key ? landing : null;
-    const x = spot.col * (colW + COL_GAP) + (land?.dx ?? 0);
-    const y = spot.row * (ROW + ROW_GAP) + (land?.dy ?? 0);
     return {
+      left: spot.col * (colW + COL_GAP),
+      top: spot.row * (ROW + ROW_GAP),
       width: w * colW + (w - 1) * COL_GAP,
       height: h * ROW + (h - 1) * ROW_GAP,
-      transform: `translate3d(${x}px, ${y}px, 0)`,
-      transition: land ? "none" : undefined,
-      touchAction: "pan-x",
+      // Sideways moves are the pages' (they follow the finger themselves); up and down stay a widget's own.
+      touchAction: "pan-y",
     };
   };
 
@@ -560,7 +918,7 @@ export function PhoneHome({
       const state = appState(app.status);
       const body = (
         <>
-          <span className="grid size-[58px] place-items-center overflow-hidden rounded-[17px] border border-border/60 bg-card shadow-sm [&>img]:size-full [&>img]:rounded-none">
+          <span data-launch-icon className="grid size-[58px] place-items-center overflow-hidden rounded-[17px] border border-border/60 bg-card shadow-sm [&>img]:size-full [&>img]:rounded-none">
             <AppIcon icon={app.icon} customIconUrl={app.custom_icon_url} name={app.name} size={58} />
           </span>
           <span className="w-full truncate px-0.5 text-center text-[12.5px] font-medium leading-tight text-foreground [text-shadow:0_1px_3px_var(--background)]">{app.name}</span>
@@ -576,7 +934,7 @@ export function PhoneHome({
           draggable={false}
           aria-disabled={!state.openable || undefined}
           className={`flex h-full w-full flex-col items-center gap-1.5 rounded-2xl pt-0.5 outline-none focus-visible:ring-2 focus-visible:ring-ring ${!state.openable ? "opacity-60" : ""}`}
-          onClick={(e) => { if (!opens || suppressClick.current) e.preventDefault(); }}
+          onClick={(e) => { if (!opens || suppressClick.current || performance.now() < clickGuard.current) { e.preventDefault(); return; } recordAppOpen(app.id); launchFromIcon(app.id, e.currentTarget, page); }}
         >
           {body}
         </a>
@@ -612,11 +970,13 @@ export function PhoneHome({
       <div
         ref={pagesRef}
         onScroll={(e) => { const el = e.currentTarget; setPage(Math.round(el.scrollLeft / Math.max(1, el.clientWidth))); }}
+        onPointerDownCapture={onPagesPointerDownCapture}
         onPointerDown={onEmptyPointerDown}
+        onDragStart={(e) => e.preventDefault()}
         onClick={(e) => {
-          if (editing && !suppressClick.current && !(e.target as HTMLElement).closest("[data-home-key], button")) setEditing(false);
+          if (editing && !suppressClick.current && performance.now() >= clickGuard.current && !(e.target as HTMLElement).closest("[data-home-key], button")) setEditing(false);
         }}
-        className="relative flex min-h-0 flex-1 snap-x snap-mandatory overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="relative flex min-h-0 flex-1 touch-pan-y snap-x snap-mandatory overflow-x-auto overflow-y-hidden overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         aria-label={t("pages")}
       >
         {shown.map((spots, p) => (
@@ -627,6 +987,18 @@ export function PhoneHome({
             style={{ paddingTop: TOP, paddingLeft: SIDE, paddingRight: SIDE }}
           >
             <div data-home-grid className="relative" style={{ height: rows * ROW + (rows - 1) * ROW_GAP }}>
+              {editing && gridW > 0 && (
+                // The grid's cells while editing: faint, stronger while something is held.
+                <div aria-hidden="true" className={`pointer-events-none absolute inset-0 transition-opacity duration-200 motion-reduce:transition-none ${drag || sizing ? "opacity-100" : "opacity-50"}`}>
+                  {Array.from({ length: rows * COLS }, (_, i) => (
+                    <span
+                      key={i}
+                      className="absolute rounded-[18px] border border-dashed border-white/35 bg-white/[0.08]"
+                      style={{ left: (i % COLS) * (colW + COL_GAP), top: Math.floor(i / COLS) * (ROW + ROW_GAP), width: colW, height: ROW }}
+                    />
+                  ))}
+                </div>
+              )}
               {gridW > 0 && spots.map((spot, i) => {
                 const item = toItem(spot.key);
                 if (!item) return null;
@@ -638,9 +1010,9 @@ export function PhoneHome({
                     data-home-key={item.key}
                     style={tileStyle(spot, item.size)}
                     onPointerDown={onTilePointerDown(item.key)}
-                    className={`absolute left-0 top-0 min-w-0 transition-[transform,width,height] duration-[250ms] ease-[cubic-bezier(0.2,0.8,0.2,1)] motion-reduce:transition-none ${held ? "rounded-3xl bg-primary/10 outline-2 outline-dashed outline-primary/50 [&>*]:invisible" : ""} ${resizing ? "z-10 rounded-[22px] outline-2 outline-offset-2 outline-primary" : ""}`}
+                    className={`absolute min-w-0 ${editing && item.kind === "widget" ? "z-[5]" : ""} ${held ? "rounded-3xl bg-primary/10 outline-2 outline-dashed outline-primary/50 [&>*]:invisible" : ""} ${resizing ? "z-10 rounded-[22px] outline-2 outline-offset-2 outline-primary" : ""}`}
                   >
-                    <div className={`h-full w-full ${editing && !held && !resizing ? "ye-jiggle" : ""}`} style={editing ? { animationDelay: `${-((i * 97) % 300)}ms` } : undefined}>
+                    <div data-tile-face className={`h-full w-full ${editing && !held && !resizing ? "ye-jiggle" : ""}`} style={editing ? { animationDelay: `${-((i * 97) % 300)}ms` } : undefined}>
                       {renderTile(item)}
                     </div>
                     {editing && !held && (
@@ -654,11 +1026,26 @@ export function PhoneHome({
                         >
                           <span className="grid size-[26px] place-items-center rounded-full border border-border bg-background text-foreground shadow-md"><X className="size-3.5" /></span>
                         </button>
-                        {item.kind === "widget" && widgetSizes(item.widget.widgetType).length > 1 && (
+                        {item.kind === "widget" && resizeSides(item.widget.widgetType).map((side) => (
+                          // A side: drag it to resize (a tap steps sizes, as the corner does); the corner
+                          // button is the one keyboards and screen readers use.
+                          <div
+                            key={side}
+                            data-cell-action
+                            aria-hidden="true"
+                            onPointerDown={onHandlePointerDown(item, side)}
+                            onClick={() => resize(item)}
+                            style={{ touchAction: "none" }}
+                            className={`absolute z-20 ${SIDE_HANDLE[side].box}`}
+                          >
+                            <span className={`absolute rounded-full bg-white/80 shadow-[0_0_4px_rgb(0_0_0/0.4)] ${SIDE_HANDLE[side].grip}`} />
+                          </div>
+                        ))}
+                        {item.kind === "widget" && phoneWidgetSizes(item.widget.widgetType).length > 1 && (
                           <button
                             type="button"
                             data-cell-action
-                            onPointerDown={onHandlePointerDown(item)}
+                            onPointerDown={onHandlePointerDown(item, "corner")}
                             onClick={() => resize(item)}
                             aria-label={t("resize", { name: label(item.key) })}
                             style={{ touchAction: "none" }}
@@ -698,22 +1085,24 @@ export function PhoneHome({
           grid. */}
       <div className="pointer-events-none relative z-20 flex h-[34px] items-center justify-center px-6 pb-[calc(14px+62px+12px+env(safe-area-inset-bottom))] box-content">
         {pageCount > 1 || editing ? (
-          <div className="flex gap-2" aria-hidden="true">
+          // A dot per page, and a marker over them that follows the pages as they move.
+          <div className="relative flex gap-2" aria-hidden="true">
             {shown.map((_, i) => (
-              <span key={i} className={`size-[7px] rounded-full bg-foreground [box-shadow:0_0_0_1px_var(--background)] ${i === page ? "opacity-90" : "opacity-35"}`} />
+              <span key={i} className="size-[7px] rounded-full bg-foreground opacity-35 [box-shadow:0_0_0_1px_var(--background)]" />
             ))}
+            <span ref={markerRef} data-page-marker className="absolute left-0 top-0 size-[7px] rounded-full bg-foreground opacity-90" />
           </div>
         ) : null}
       </div>
 
-      {/* While editing, the floating bar's place holds Add, Background and Done. */}
+      {/* While editing, the floating bar's place holds Add widget, Wallpaper and Done. */}
       {editing && (
-        <div role="toolbar" aria-label={shell("editHome")} className={`${FLOATING_BAR_CLASS} gap-1.5 px-2`}>
-          <button type="button" onClick={() => setAddOpen(true)} className="inline-flex h-12 flex-1 items-center justify-center gap-1.5 rounded-full text-[15px] font-semibold hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring">
-            <Plus className="size-[18px]" />{t("add")}
+        <div ref={editBar} role="toolbar" data-no-wallpaper-tap aria-label={shell("editHome")} className={`${FLOATING_BAR_CLASS} gap-1.5 px-2`}>
+          <button type="button" onClick={() => setAddOpen(true)} className="inline-flex h-12 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-full text-[15px] font-semibold hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring">
+            <Plus className="size-[18px]" />{t("addWidget")}
           </button>
-          <button type="button" onClick={onOpenBackground} className="inline-flex h-12 flex-1 items-center justify-center gap-1.5 rounded-full text-[15px] font-medium hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring">
-            <ImageIcon className="size-[18px]" />{t("background")}
+          <button type="button" onClick={onOpenWallpaper} className="inline-flex h-12 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-full text-[15px] font-medium hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring">
+            <ImageIcon className="size-[18px]" />{t("wallpaper")}
           </button>
           <button type="button" onClick={() => setEditing(false)} className="inline-flex h-12 flex-1 items-center justify-center gap-1.5 rounded-full bg-primary text-[15px] font-semibold text-primary-foreground hover:bg-primary/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
             <Check className="size-[18px]" />{t("done")}
@@ -723,27 +1112,21 @@ export function PhoneHome({
 
       {drag && dragged && typeof document !== "undefined" && createPortal(
         <div
+          ref={ghostRef}
           aria-hidden="true"
-          className="pointer-events-none fixed z-[90] scale-[1.06] [filter:drop-shadow(0_12px_22px_rgb(0_0_0/0.25))]"
-          style={{ left: drag.x - drag.dx, top: drag.y - drag.dy, width: drag.w, height: drag.h }}
+          className="pointer-events-none fixed z-[90] [filter:drop-shadow(0_12px_22px_rgb(0_0_0/0.25))]"
+          style={{ left: drag.left, top: drag.top, width: drag.w, height: drag.h, transformOrigin: `${drag.dx}px ${drag.dy}px` }}
         >
           {renderTile(dragged)}
         </div>,
         document.body,
       )}
 
-      <BottomSheet open={addOpen} onClose={() => setAddOpen(false)} title={t("addTitle")} closeLabel={shell("close")}>
-        <button
-          type="button"
-          onClick={() => { setAddOpen(false); onOpenAddWidget(); }}
-          className="flex min-h-14 w-full items-center gap-3 rounded-2xl bg-muted/70 px-4 text-left text-[15px] font-medium hover:bg-accent"
-        >
-          <Plus className="size-5 text-muted-foreground" />
-          <span className="flex-1">{t("newWidget")}<span className="block text-[13px] font-normal text-muted-foreground">{t("newWidgetHint")}</span></span>
-        </button>
+      <BottomSheet open={addOpen} onClose={() => setAddOpen(false)} title={t("addWidget")} closeLabel={shell("close")} height="86dvh">
+        {renderWidgetGallery(() => setAddOpen(false))}
         {offHome.length > 0 && (
           <>
-            <h3 className="mb-1.5 mt-4 px-1 text-[13px] font-semibold text-muted-foreground">{t("putBack")}</h3>
+            <h3 className="mb-1.5 mt-6 px-1 text-[13px] font-semibold text-muted-foreground">{t("putBack")}</h3>
             <div className="overflow-hidden rounded-2xl bg-muted/70">
               {offHome.map((key, i) => (
                 <button key={key} type="button" onClick={() => putBack(key)} className={`flex min-h-12 w-full items-center gap-3 px-4 text-left text-[15px] hover:bg-accent ${i ? "border-t border-border" : ""}`}>

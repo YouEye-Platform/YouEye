@@ -24,6 +24,8 @@ const ERROR_COPY: Record<string, ErrorCopy> = {
   unsupported_response_type: { title: 'm29a54ec72fa0', message: 'mfe74d1c7ed3d' },
   // Something was missing from that request / Part of the sign-in request was incomplete…
   invalid_request: { title: 'm6e3f811c2d28', message: 'm5e1275548954' },
+  // You don’t have access to this app / This app isn’t shared with you, or your access to it was taken away…
+  app_access_denied: { title: 'm94ef44dffb13', message: 'm654d7d9ab20c' },
   // Something needs attention / Something went wrong completing this request…
   default: { title: 'm709b8bec79cb', message: 'm32b7d7959cc2' },
 };
@@ -47,6 +49,8 @@ async function brandName(): Promise<string> {
   }
 }
 
+const FONT_FACES = `@font-face{font-family:"YouEye Plex Sans";src:url("/onboarding-fonts/IBMPlexSans-Regular.woff2") format("woff2");font-weight:400 500;font-display:swap}@font-face{font-family:"YouEye Plex Sans";src:url("/onboarding-fonts/IBMPlexSans-SemiBold.woff2") format("woff2");font-weight:600 900;font-display:swap}@font-face{font-family:"YouEye Plex Mono";src:url("/onboarding-fonts/IBMPlexMono-Regular.woff2") format("woff2");font-weight:400;font-display:swap}`;
+
 /**
  * Render the friendly identity error page as an HTML NextResponse.
  * `code` selects human copy; `technical` is shown only inside <details>.
@@ -59,6 +63,11 @@ export async function renderIdentityErrorPage(opts: {
   retryUrl?: string;
   /** The signed-in YouEye ID user (verified), if any: their language; else the box's. */
   userId?: string | null;
+  /**
+   * false: the page is answered at another app's address (the gate), where the box's fonts can't be loaded (the gate
+   * refuses them too): the system fonts are used.
+   */
+  ownFonts?: boolean;
 }): Promise<NextResponse> {
   const copy = ERROR_COPY[opts.code] || ERROR_COPY.default;
   const [brand, { locale, direction, t }] = await Promise.all([brandName(), identityPageLanguage(opts.userId ?? null)]);
@@ -75,7 +84,7 @@ export async function renderIdentityErrorPage(opts: {
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>${escapeHtml(t("m9f5c0c20c831", { brand }))}</title>
 <style>
-@font-face{font-family:"YouEye Plex Sans";src:url("/onboarding-fonts/IBMPlexSans-Regular.woff2") format("woff2");font-weight:400 500;font-display:swap}@font-face{font-family:"YouEye Plex Sans";src:url("/onboarding-fonts/IBMPlexSans-SemiBold.woff2") format("woff2");font-weight:600 900;font-display:swap}@font-face{font-family:"YouEye Plex Mono";src:url("/onboarding-fonts/IBMPlexMono-Regular.woff2") format("woff2");font-weight:400;font-display:swap}
+${opts.ownFonts === false ? '' : FONT_FACES}
   :root{
     --bg:#f1f4f5; --surface:#ffffff; --border:#dce2e6; --text:#242a30; --muted:#5e6b75;
     --faint:#7a8792; --accent:#2c617f; --accent-hover:#234f68; --on-accent:#ffffff; --warn:#d97706; --warn-soft:#fef3c7;

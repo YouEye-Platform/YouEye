@@ -89,6 +89,8 @@ certificate, and where a YouEye Names name stands; the box certificate for it,
 `app update <id> [--allow-setup] [--set name=value]`, `app auto-update <id> [on|off]` (whether the nightly job updates the app,
 [market.md](market.md#automatic-app-updates)), `app inputs <id> [--set name=value]` (the values an app asked
 for at install; `name=-` types one without echo, [app-manifest.md](app-manifest.md#values-the-owner-types-inputs)),
+`app secret generate <id> <name> --yes` (a secret an update stopped on, `installed-secret-missing`; it never replaces
+one and never prints it, [market.md](market.md#updates)),
 `app usb [<id>]`: the box's USB devices and whether it can put apps on the home
 network, or what an app was given; see [market.md](market.md) and
 [app-manifest.md](app-manifest.md#the-home-network-and-usb-devices); `youeye gpu` and `app gpu <id> [on|off]`: the
@@ -97,13 +99,14 @@ box's GPU and whether an app uses it, [market.md](market.md#the-gpu); `app ports
 <name>=<number>|closed`: an app's ports on the box,
 [app-manifest.md](app-manifest.md#ports-on-the-box-and-apps-with-no-web-page)), `youeye market list|add|remove|accept|refresh|search|info|official-lane`
 (markets by address, [market.md](market.md#markets-and-consent); `youeye market source …` and `repo …` no longer
-exist), `youeye shared-folders [delete <name> [--yes]]` (the household's shared folders, and deleting one no app
-uses; [market.md](market.md#shared-folders)) and `youeye backup …`. `youeye --help` lists all of them;
+exist), `youeye shared-folders [delete <name> [--yes] | access <name> [--remove]]` (the household's shared
+folders with their household access, deleting one no app uses, and giving household access again or taking it off;
+[market.md](market.md#household-access)) and `youeye backup …`. `youeye --help` lists all of them;
 [troubleshooting.md](troubleshooting.md) shows them in use.
 
 The commands that talk to the Control Panel (`spine/internal/controlapi`) give an ordinary request 2 minutes. A
 request the Control Panel answers only when its work is done gets 30 minutes: `youeye orphans clean`,
-`shared-folders delete`, `app remove`, `app start|stop|restart`, `app recover` and `app gpu <id> on|off`. Streamed operations (install, update, backup, restore)
+`shared-folders delete`, `shared-folders access`, `app remove`, `app start|stop|restart`, `app recover` and `app gpu <id> on|off`. Streamed operations (install, update, backup, restore)
 bound only the wait for the first answer. When the bound passes, the command says the operation may still be
 running, not that the Control Panel is unreachable.
 
@@ -131,6 +134,9 @@ groups are:
 | `/api/core/identity/restart` (POST) | restart `youeye-id` and answer once YouEye ID serves its signing keys again (after the box's address changed) |
 | `/api/appliance/usb`, `/api/appliance/lan` (GET) | the host's USB devices and serial ports; the wired interface apps join the home network on |
 | `/api/appliance/disk` (GET) | the pool's and the disks' health ([Disk care](#disk-care-api-service)); 503 `not_read_yet` before the first read, no such route (404) on a Spine older than it |
+| `/api/appliance/space` (GET) | the room left on State, the running System image and Data ([Disk space](#disk-space)); no such route (404) on a Spine older than it |
+| `/api/appliance/free-space?path=` (GET) | `{path, free_bytes}`: the space staging may use at a path under `/var/lib/youeye`, without the system reserve ([The system reserve](#the-system-reserve)); 400 for any other path, 404 on a Spine older than it |
+| `/api/appliance/shared-folders/access` (GET `?pool=&volume=`, POST `{pool, volume, remove}`) | household access of a shared folder (`ye-shared-<name>`, only a volume Incus marks `user.youeye.kind=shared`; its path is worked out by Spine, never taken from the caller): POST starts the pass that gives the household group (1000) read and write on every file (`remove`: the one that takes it off and puts back each file's own permissions) and answers at once with the status; GET is the status: `{state: none \| running \| done \| failed \| waiting, remove, files, changed, errors, error, volume_created_at, started_at, ended_at}`. One pass at a time on the box, at the lowest CPU and I/O priority; a folder not mounted (no app on it runs) is `waiting`, and a running pass stops as `waiting` when the last app on it stops. Kept in `/var/lib/youeye/shared-access/<pool>_<volume>.json`; a Spine that restarts starts a running pass over; a shared folder restore stops and forgets it. 400 for a name that is not a shared folder; no such route (404) on a Spine older than it ([market.md](market.md#household-access)) |
 | `/api/backup/*` | backups and restore |
 | `/api/support/report`, `/api/support/report/<id>` | the diagnostics report ([diagnostics.md](diagnostics.md)) |
 | `/api/app-exec`, `/api/app-exec/<app>` (`GET`, `PUT`, `DELETE`) | the apps' Docker API stand-ins for manifest `exec:` ([architecture.md](architecture.md#app-doorways)) |
@@ -406,6 +412,28 @@ made from (`user.youeye.core.image`). The System update and `youeye appliance he
   Incus releases its DHCP lease: a lease left with the old MAC makes the bridge's DHCP give the new container a dynamic
   address instead of its static one. Restoring gives the old one back its name, `eth0`, address and devices and
   removes the new one ([core-release-contract.md](core-release-contract.md#core-parts-from-images)).
+- **Trying a locally built image** (test boxes only; hidden from help): `youeye core try control|ui <image.tar>
+  --expect sha256:<digest>` makes the part's containers (`control`: `youeye-control` and `youeye-id`, which run the
+  same image; `ui`: `youeye-ui`) from that image with the same replacement (`spine/internal/coretry/`). Each must
+  answer (the sign-in page, YouEye ID's keys, the dashboard's `/api/health`), and the image's schema step runs
+  through the Control Panel (`core-component.json` gets a request of the try's own, `try-<digest>-<time>`; the
+  release and file it names stay the installed ones). A failure gives the kept container back (the release's, or a
+  try kept with `--keep`). A tried container carries `user.youeye.core.try` and keeps the marker from before the
+  first try in `user.youeye.core.try.marker`. Another try replaces the tried container and keeps the release's.
+  `--undo` gives the kept container back (with its marker); `--keep` removes it, and `--undo` then makes the part
+  from the release's file (should that fail, the kept try runs again under the release's marker; `--undo` once more
+  finishes it). Whatever makes a part from the release (a deploy, the dashboard's `POST /api/core/ui`) undoes a try
+  first (`corepart.UndoTry`); the daily prune of finished updates leaves a try's kept container, and a tried
+  container kept as `-previous` while a try runs (it holds `/run/youeye-core-try.lock`; the prune takes it for its
+  loop). A System update commits a pending try and replaces the part only when it changes it; the tried container it
+  keeps then is removed by the next prune or the next `core try`. Each command first mends what a try cut short: a
+  part missing beside its `-previous` gets the kept container back under its name; a release's container left
+  stopped or held is released and started; the marker comes back from `core-component.json.before-try` (kept only
+  until the tried container holds it, and written back only over a try's own marker); the image the try loaded,
+  named in `try-image` beside the parts' folders while a try runs, goes unless a container uses it. A try holds the platform's
+  lifecycle lock shared, as ordinary work does, so no System update begins meanwhile; it is refused while a System
+  update, a recovery or an independent copy is unfinished. See
+  [development.md](development.md#the-quick-loop-on-a-test-box).
 
 ## Host maintenance (API service)
 
@@ -467,12 +495,78 @@ report older than a minute is read again when asked for. The journal says when a
 when the level changes (component `disk-care`). The Control Panel shows it on Settings → System → This machine and
 raises Health issues from it ([control-panel.md](control-panel.md#disk-health)).
 
+### The system reserve
+
+Apps share the pool with YouEye's own data, so an app that fills the disk (a download, a camera recording) used to
+stop the box itself: Incus could not write its database and stopped, `youeye status` and the Control Panel hung,
+sign-in failed. Every minute the same service keeps a ZFS `reservation` on these datasets
+(`internal/cmd/system_reserve.go`), on an installed appliance's marked pool only:
+
+| Dataset | Holds | Reservation |
+|---|---|---|
+| `default/data` | PostgreSQL, the Control Panel's and Spine's files | its used space + min(2 GiB, 5 % of the pool) |
+| `default/incus-state` | Incus's database and logs | its used space + min(512 MiB, 1 % of the pool) |
+| `default/incus/containers/youeye-*` | each core container's root (Incus writes there each time it starts one) | its used space + min(64 MiB, 1 % of the pool) |
+
+Without the last, a core container that stopped on a full pool (YouEye AI for a backup, the Control Panel for a
+restart) could not start again: Incus failed with "Failed to create credentials directory". A core root a later
+update replaced gets its reservation at the next tick; one Incus keeps under `default/incus/deleted` has Spine's
+reservation taken off again. App containers get none. A reservation only holds space back for
+the dataset; it limits no app beyond that and is never a quota. It follows the dataset's use up and down (a quarter
+of the headroom's slack either way), is never set above what the pool can give (then it stays as it is, logged
+once), and is a `reservation`, never a `refreservation` (a snapshot of `default/data` would need its whole size
+free). Spine marks the reservations it set with the property `youeye:reserve` (the value it set); a reservation
+without it was set by someone else and is left alone. On a full pool the box keeps running: apps get "no space
+left", while Incus, PostgreSQL, YouEye ID and the Control Panel go on, so the owner can sign in and free space
+([troubleshooting.md](troubleshooting.md#data-is-full)).
+
+YouEye's own staging never uses the reserve. `statfs` of `default/data` counts its unused reservation as free, so
+every check of room for staging asks `storage.OutsideReserve` instead: on the pool, never more than the root
+dataset `default` has available, which leaves out every unused reservation. Spine uses it for a System update's
+downloads, core cache and checkpoints, an image load's work files, a backup restore's unpacked archive and each
+backup archive (`internal/backup/staging_room.go`, checked before anything is frozen or copied: each copy, its tar
+and the encrypted archive as they land on the compressing pool, and 1 GiB. A folder copied as it is (an app's data)
+counts twice its size on disk and once in full, as the encrypted archive does not compress; what the Control Panel
+staged already (its database dumps) once on disk and once in full; an Incus volume or system container, exported as
+gzip, three times its size on disk and a tenth; an OCI app's image three times as Incus stores it, once per image.
+It syncs the pool first, so what was written seconds before counts. The Control Panel's own check for a shared folder
+counts about the same from what Incus reports the volume uses); the Control Panel asks `GET
+/api/appliance/free-space?path=/var/lib/youeye/…` (`lib/spine/free-space.ts`; `statfs` on a Spine without the
+route, which keeps no reserve) for a backup's database dumps, a shared folder's backup and restore, an app update's
+recovery copy, an uploaded app file and the PostgreSQL move. On a full pool these refuse cleanly ("not enough
+space") and the reserve stays. A rollback's restore of the box's own files may use it: that is putting the box
+right. While staging grows the reservation follows it; once the staging is deleted the next tick, within a minute,
+lowers it, so the apps get the space back at once. Each of these checks first settles the reserve
+(`storage.SettleReserve`): a reservation of Spine's above its dataset's use plus headroom comes down to exactly that,
+so staging deleted seconds before (the last app's backup copies, a database dump that passed through PostgreSQL's
+container) is not counted as taken and the next backup is not refused. `youeye storage care --json` lists each dataset's
+`reserve` (`dataset`, `used`, `reservation`, `target`, `managed`, `note`); `zfs get -r reservation,youeye:reserve
+default` shows the same.
+
 | Command | Does |
 |---|---|
-| `youeye storage care [--json]` | whether the scrub and TRIM are due and why, the night window, what holds the next one |
+| `youeye storage care [--json]` | whether the scrub and TRIM are due and why, the night window, what holds the next one; with `--json` also the system reserve |
 | `youeye storage care --now [--json]` | starts what is due now, outside the night window, and waits until nothing is due (Ctrl-C stops the waiting, not the scrub) |
 | `youeye storage health [--json]` | reads the pool and the disks now |
 | `youeye doctor disk` | the same as doctor checks; the support report carries it as `storage/disk-health.json` |
+
+## Disk space
+
+`GET /api/appliance/space` (schema `youeye.host-space.v1`, `contracts/spine-cp/host-space.json`,
+`internal/hostspace`) reads, when asked, three areas, always in this order:
+
+| Area | `path` | Read from |
+|---|---|---|
+| `state` | `/var/lib/youeye-state` | statfs; only when it is a mounted file system (a plain folder there would show the root's numbers) |
+| `system` | `/` | statfs of the running System image (read-only: as full as its build made it) |
+| `data` | `default` | `zfs list -Hp -o used,available default`: the whole pool's use, as `zfs list` shows it |
+
+Each area has `total_bytes`, `used_bytes`, `free_bytes` and `available_bytes`, df's Size, Used and Avail for State
+and the System image (`free_bytes` also counts the 5% only root may use: Spine and the journal write State as root).
+For Data, total is used plus available and free equals available. An area that can't be read has `error` and zeros;
+the answer is still 200. `/api/metrics`' `disk` (the Disk card on Settings → System) is the Data area when Spine can
+read it, else `df /` (whole GiB, rounded up as `df -BG`). `df /var/lib/youeye-state /` shows the same Size, Used and
+Avail (Avail is about 5% below `free_bytes`, which counts root's reserve), and `zfs list default` the same Data.
 
 ## Automatic updates
 

@@ -117,18 +117,18 @@ test('an acknowledgement ends a kept "pending" answer at once; grants and refusa
     ? { allowed: true, reason: 'allowed', installationId, revision: 3 } as never
     : { allowed: false, reason: answer === 'pending' ? 'policy_pending' : 'not_allowed', installationId, revision: 3 } as never;
   const ask = (sessionToken: string) => checkForwardAuth({ host: 'mealie.box.test', path: '/', method: 'GET', sessionToken }, deps);
-  assert.deepEqual(await ask('valid-a'), { kind: 'deny', pending: true });
+  assert.deepEqual(await ask('valid-a'), { kind: 'deny', pending: true, userId });
   answer = 'refused';
-  assert.deepEqual(await ask('valid-b'), { kind: 'deny', pending: false });
+  assert.deepEqual(await ask('valid-b'), { kind: 'deny', pending: false, userId });
   answer = 'allowed';
   assert.equal((await ask('valid-c')).kind, 'allow');
   // Kept: without the drop the first person waits out the TTL with "pending" although the app is admitted.
-  assert.deepEqual(await ask('valid-a'), { kind: 'deny', pending: true });
+  assert.deepEqual(await ask('valid-a'), { kind: 'deny', pending: true, userId });
   // The projection acknowledged the app's revision.
   dropPendingForwardAuthDecisions();
   const before = state.commands;
   assert.equal((await ask('valid-a')).kind, 'allow');
-  assert.deepEqual(await ask('valid-b'), { kind: 'deny', pending: false }, 'a refusal is no pending answer: kept');
+  assert.deepEqual(await ask('valid-b'), { kind: 'deny', pending: false, userId }, 'a refusal is no pending answer: kept');
   assert.equal((await ask('valid-c')).kind, 'allow');
   // Only the dropped answer was asked again (one session lookup; this test's admission answer reads no database).
   assert.equal(state.commands - before, 1);

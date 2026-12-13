@@ -223,6 +223,27 @@ export interface SpineDiskReason {
   text: string;
 }
 
+/** One file system's room (Spine `GET /api/appliance/space`, contracts/spine-cp/host-space.json); df's numbers. */
+export interface SpineHostSpaceArea {
+  name: 'state' | 'system' | 'data' | string;
+  /** The mount point, or the pool's name for Data. */
+  path: string;
+  total_bytes: number;
+  used_bytes: number;
+  /** Every free block, root's reserve included (Spine writes State as root). */
+  free_bytes: number;
+  /** What an ordinary process may still write (df's Avail). */
+  available_bytes: number;
+  /** Set when the area could not be read; its numbers are zero then. */
+  error?: string;
+}
+
+export interface SpineHostSpace {
+  schema: 'youeye.host-space.v1';
+  read_at: string;
+  areas: SpineHostSpaceArea[];
+}
+
 export interface SpineDiskHealth {
   schema: 'youeye.disk-health.v1';
   read_at: string;
@@ -483,6 +504,22 @@ export interface SpineReleaseNotes {
 /** Console access calls run inside identity requests; never hold one for long. */
 const CONSOLE_TIMEOUT_MS = 15_000;
 const DNS_CHECK_TIMEOUT_MS = 25_000;
+
+/** Spine's household access pass over one shared folder. */
+export interface SharedFolderAccessStatus {
+  pool: string;
+  volume: string;
+  remove: boolean;
+  state: 'running' | 'done' | 'failed' | 'waiting' | 'none';
+  files: number;
+  changed: number;
+  errors: number;
+  error?: string;
+  /** When Incus made the volume the pass was asked for. */
+  volume_created_at?: string;
+  started_at?: string;
+  ended_at?: string;
+}
 
 export class SpineAPIError extends Error {
   constructor(
@@ -800,6 +837,22 @@ export class SpineClient {
     return this.request('/api/appliance/disk');
   }
 
+  /**
+   * Room left on State, the running System image and Data, read when asked. An older Spine has no such route (404):
+   * the Control Panel then measures Data from inside its own container, and State not at all.
+   */
+  async hostSpace(): Promise<SpineHostSpace> {
+    return this.request('/api/appliance/space');
+  }
+
+  /**
+   * The space YouEye's own staging may use at a path under /var/lib/youeye: free space without the system reserve,
+   * which the Control Panel's statfs counts as free. A Spine before it answers 404 (it keeps no reserve then).
+   */
+  async freeSpace(path: string): Promise<{ path: string; free_bytes: number }> {
+    return this.request(`/api/appliance/free-space?path=${encodeURIComponent(path)}`, 'GET', undefined, 15_000);
+  }
+
   async getUsbDevices(): Promise<SpineUsbDevices> {
     return this.request('/api/appliance/usb');
   }
@@ -1100,6 +1153,20 @@ export class SpineClient {
     data_owner_id?: string;
   }): Promise<{ status: 'restored'; volume: string; replaced: boolean; instances: string[]; leftover?: string }> {
     return this.request('/api/backup/shared/restore', 'POST', params, BACKUP_STEP_TIMEOUT_MS);
+  }
+
+  /** The household access pass of a shared folder (state none: never asked). A Spine before it answers 404. */
+  async sharedFolderAccess(pool: string, volume: string): Promise<SharedFolderAccessStatus> {
+    return this.request(`/api/appliance/shared-folders/access?pool=${encodeURIComponent(pool)}&volume=${encodeURIComponent(volume)}`,
+      'GET', undefined, 15_000);
+  }
+
+  /**
+   * Starts the pass that gives the household group access to a shared folder's files (remove: the one that takes it
+   * off); one already running goes on. Answers at once: running, or waiting while no app that uses the folder runs.
+   */
+  async startSharedFolderAccess(pool: string, volume: string, remove = false): Promise<SharedFolderAccessStatus> {
+    return this.request('/api/appliance/shared-folders/access', 'POST', { pool, volume, remove }, 30_000);
   }
 
   async applyBackupVolumes(stagingDir: string): Promise<{ status: string; restored: number }> {

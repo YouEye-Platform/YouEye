@@ -14,7 +14,7 @@ import {
   postgresManifest,
 } from './manifests';
 import { getOrCreateSecret, generatePassword, readSecret } from './secrets';
-import { reapplySavedUIConfiguration, reapplySavedUIBridgeToken, reconcileUIBridgeFile } from './ui-configuration';
+import { reapplySavedUIConfiguration, reapplySavedUIBridgeToken, reconcileExistingUI, reconcileUIBridgeFile } from './ui-configuration';
 import { spineClient } from '../spine/client';
 import { deployOCIContainer, containerExists, startOCIContainer } from './oci-deployer';
 import { turnOffPiholeUpdateCheck } from './pihole-update-check';
@@ -56,6 +56,7 @@ import { postgresPinForData } from './postgres-major';
 import { repairControlPanelProxy, repairUIEgressAcl } from './security-posture';
 import { sanitizeDeploymentDetail } from './deployment-safety';
 import { readPlatformTimezone } from '@/lib/updates/auto-settings';
+import { forgetDashboardTimezone, giveDashboardTimezone } from '@/lib/ui/timezone';
 import { getCoreProvenance, recordCoreProvenance } from '@/lib/updates/provenance';
 import {
   configurePointerService,
@@ -155,7 +156,7 @@ async function deployUIContainerFromConfiguredSource(replaceExisting = false): P
     settings.setup_completed === true,
     configuration => spineClient.setUISSO(configuration),
   );
-  if (freshIdentity && !restored) await bootstrapFreshUIEnvironment(freshIdentity);
+  if (freshIdentity && restored === 'none') await bootstrapFreshUIEnvironment(freshIdentity);
 }
 
 /** A small root-only file in a host folder, or undefined when there is none; a link or a wider file is refused. */
@@ -749,28 +750,34 @@ export async function reconcileInfrastructure(
   } else {
     remit(5, 'running', 'Verifying YouEye UI service and HTTP health...');
     try {
-      if ((await settingsService.getRaw()).setup_completed === true
-        && !(await spineClient.getUISSO()).configured) {
-        await reapplySavedUIConfiguration(true, configuration => spineClient.setUISSO(configuration));
-      }
-      await restoreUIBridgeAuthority((await settingsService.getRaw()).setup_completed === true);
-      const result = await repairThenVerify(
-        'YouEye UI',
-        (stage) => waitForYouEyeUI('youeye-ui', stage === 'initial' ? 10_000 : 120_000),
-        async () => {
-          remit(5, 'running', 'YouEye UI exists but its service is unhealthy; recreating the deployment container...');
-          await deployUIContainerFromConfiguredSource(true);
+      // A dashboard turned off (its saved file without a YouEye ID client) stays off: no sign-in is written back.
+      remit(5, 'success', await reconcileExistingUI({
+        setupCompleted: async () => (await settingsService.getRaw()).setup_completed === true,
+        signInConfigured: async () => (await spineClient.getUISSO()).configured,
+        reapply: () => reapplySavedUIConfiguration(true, configuration => spineClient.setUISSO(configuration)),
+        restoreBridge: restoreUIBridgeAuthority,
+        verify: () => repairThenVerify(
+          'YouEye UI',
+          (stage) => waitForYouEyeUI('youeye-ui', stage === 'initial' ? 10_000 : 120_000),
+          async () => {
+            remit(5, 'running', 'YouEye UI exists but its service is unhealthy; recreating the deployment container...');
+            await deployUIContainerFromConfiguredSource(true);
+          },
+        ),
+        secure: async () => {
+          await applyResourcePolicy('youeye-ui', 'critical');
+          await repairUIEgressAcl();
         },
-      );
-      await applyResourcePolicy('youeye-ui', 'critical');
-      await repairUIEgressAcl();
-      remit(5, 'success', result === 'repaired'
-        ? 'YouEye UI container repaired and HTTP health verified'
-        : 'YouEye UI service and HTTP health verified');
+      }));
     } catch (err) {
       failReconcile(5, 'YouEye UI reconciliation failed', err);
     }
   }
+
+  // The box's zone for the dashboard's platform answer, given again: a recreated or restored dashboard database may hold
+  // another. Never fails Repair (the timezone job tries again every minute).
+  forgetDashboardTimezone();
+  await giveDashboardTimezone(await readPlatformTimezone());
 
   // ─── Step 6: Pointer AI service ──────────────────────────
   let pointerMissing = missing.includes('youeye-pointer');

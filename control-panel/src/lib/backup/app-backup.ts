@@ -29,6 +29,7 @@ import { readCurrentBackupSourceIdentity } from './compatibility';
 import { dumpAppOwnedPostgresDatabase, dumpPostgresDatabase, PLATFORM_POSTGRES_ADMIN, PLATFORM_POSTGRES_CONTAINER } from './postgres';
 import { resolveOwnPostgres } from './manifest-values';
 import { withAppLifecycle } from '@/lib/market/update-admission';
+import { withSystemContainerLock } from '@/lib/infrastructure/system-container-lock';
 import { appServiceCredentials } from '@/lib/apps/service-credential-store';
 import { runWithBackupAdmission } from './admission';
 import type { StorageVolumeMeta } from '@/lib/market/types';
@@ -177,11 +178,12 @@ async function backupAppUnderLifecycle(
     if (typeof installMeta.databaseName === 'string') {
       try {
         const database = installMeta.databaseName;
-        const dump = await dumpPostgresDatabase({
+        // Once no System update rebuilds PostgreSQL (system-container-lock.ts), and none starts during the dump.
+        const dump = await withSystemContainerLock(PLATFORM_POSTGRES_CONTAINER, () => dumpPostgresDatabase({
           container: PLATFORM_POSTGRES_CONTAINER,
           database,
           user: PLATFORM_POSTGRES_ADMIN,
-        });
+        }));
         await writeFile(path.join(stagingDir, 'databases', `${appId}-shared.sql`), dump);
       } catch (err) {
 		throw new Error(`Required shared database dump failed for ${appId}: ${err}`);

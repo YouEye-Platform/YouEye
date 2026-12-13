@@ -187,11 +187,11 @@ func (p NativeCoreCheckpoint) CaptureDatabases(ctx context.Context, j CoreJourna
 	if err := protectedCoreDirectory(p.DataRoot, filepath.Dir(first)); err != nil {
 		return record, err
 	}
-	var capacity syscall.Statfs_t
-	if err := syscall.Statfs(filepath.Dir(first), &capacity); err != nil {
+	available, err := filesystemAvailableBytes(filepath.Dir(first))
+	if err != nil {
 		return record, err
 	}
-	if capacity.Bsize <= 0 || capacity.Bavail < uint64(required)/uint64(capacity.Bsize)+1 {
+	if available < uint64(required) {
 		return record, fmt.Errorf("insufficient database checkpoint and restore capacity")
 	}
 	record.Phase = "capturing-databases"

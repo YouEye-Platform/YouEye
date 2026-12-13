@@ -4,6 +4,14 @@ Pointer is YouEye's AI service: provider accounts, model groups, per-app keys an
 compatible inference API. Its code is the separate **Pointer** repository; on a box it runs as the `pointer`
 product of the channel, managed by the Control Panel (CP). The CP side lives in `control-panel/src/lib/pointer/`.
 
+Pointer offers only providers whose terms let a product like YouEye offer them: API keys billed to their owner,
+plans whose terms allow any tool, model servers on the owner's network and custom endpoints; subscription
+sign-ins whose terms forbid other apps (ChatGPT, Claude and the like) are not offered, and ChatGPT models are
+reached with an OpenAI API key. A provider's models are listed only once it is set up, so a new person has none
+until they add one. An update deletes the sign-ins and keys a person's engine stored for providers no longer
+offered. The list, and how a provider is added, is in Pointer's `docs/opencodex-engine.md` ("Which providers
+Pointer offers").
+
 ## The container
 
 | | |
@@ -168,8 +176,9 @@ speech: listed, but no route serves it yet), kept in the model's `raw_metadata` 
 screen (with a "Makes" filter) and puts media models in their own section of a group. The chat routes and the
 `default`/`utility` aliases and routing rules take chat models only. A model whose reference entry answers in
 text is a chat model even with "image" in its name. Media requests go to their own routes, with the same key and
-group checks: `POST /v1/images/generations` and `/v1/images/edits` (an image model from the ChatGPT sign-in: the
-engine sends these jobs there and never to an OpenAI API key while that connection is on, which it always is),
+group checks: `POST /v1/images/generations` and `/v1/images/edits` (an image model from an OpenAI API key: while
+the key is usable Pointer makes it the engine's default and turns the engine's built-in ChatGPT connection off, so
+the engine sends these jobs through the key; without one they are refused with `400 media_connection_unsupported`),
 `POST /v1/audio/transcriptions` (a speech model, the same way), `POST /v1/videos` and
 `GET /v1/videos/{id}[/content]` (a video model, through a custom endpoint marked for OpenAI video jobs). A
 model of the wrong kind is refused with `400 model_kind_mismatch`, naming the route that serves it.
@@ -184,8 +193,9 @@ When the issuer changes (a new box domain), `transitionPointerIdentity` runs
 `pointer.identity-transition.v1` receipt with result `ready`, `changed` or `already-applied`; anything else stops
 the change. The domain change (`src/lib/reconfigure/`, `changePointerIdentity` in `identity-rename.ts`) checks
 first, applies the new site configuration, then runs the transition. If that fails, it restores the old domain
-and routes and reverses a transition that was already applied; if even that fails, it stops with an error and
-the change must be retried.
+and routes and reverses a transition that was already applied; if even that fails, it answers 409
+`rename_restore_pending` and the Control Panel puts the old domain back by itself, at once once YouEye AI answers
+again and then on a back-off (control-panel.md, [Changing the server address](control-panel.md#changing-the-server-address)).
 
 ## Backups
 
@@ -196,10 +206,10 @@ exist, there is no `pointer` database and the state directory is empty; any othe
 
 ## Building Pointer
 
-In the Pointer repository (Node 22.24.0, pnpm 10.34.9, Bun 1.4.5): the entrypoint `.youeye/build/pointer` with
+In the Pointer repository (Node 26.15.0, pnpm 12.29.0, Bun 1.4.5): the entrypoint `.youeye/build/pointer` with
 `.youeye/build/manifests/pointer.json` (`youeye.build.v1`, build kit `youeye-pointer-build-kit`, kind
-`bun-standalone`, network denied). The engine package pins OpenCodex 2.100.17 (`packages/engine/package.json`); its state in `/var/lib/pointer/engine`
-stays readable by the 2.79.0 engine of earlier releases. The
+`bun-standalone`, network denied). The engine package pins OpenCodex 2.100.22 (`packages/engine/package.json`); its state in `/var/lib/pointer/engine`
+stays readable by the 2.100.21 engine of the previous release. The
 output `standalone.tar` carries the Bun runtime, `server.js`, `start.js`, the migrations, provider manifests and the
 UI; the release adds `image.tar` and `image.json`, made from it by the release tooling.
 Builds and promotion follow [releases.md](releases.md): versions `X.Y.Z-dev.N`, promoted without a rebuild.

@@ -348,6 +348,10 @@ func (h Host) Install(ctx context.Context, image corepart.Image) error {
 		return err
 	}
 	parts := h.parts()
+	// A tried image (youeye core try) goes first: a pending try gives the release's container back.
+	if _, _, err := parts.UndoTry(ctx, identityplace.Container); err != nil {
+		return err
+	}
 	replaced := false
 	instance, found, err := parts.Inspect(ctx, identityplace.Container)
 	switch {

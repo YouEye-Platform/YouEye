@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -285,7 +286,10 @@ func (r NativeCoreRuntime) execute(ctx context.Context, j CoreJournal, s CoreSte
 		if _, _, err := r.Services.PreflightCheckpoint(ctx, j.RequestID); err != nil {
 			return coreCheckpointPreflightFailure(err), nil
 		}
-		record, err := r.Checkpoint.Quiesce(ctx, j)
+		record, refused, err := r.quiesceCheckpoint(ctx, j)
+		if refused != nil {
+			return *refused, nil
+		}
 		if err != nil {
 			return CoreActionObservation{}, err
 		}
@@ -306,7 +310,9 @@ func (r NativeCoreRuntime) execute(ctx context.Context, j CoreJournal, s CoreSte
 		}
 		// The runner's child intent is already durable. A reboot may prevent a
 		// terminal acknowledgement; Observe accepts only actual selected boot.
+		undo := r.Checkpoint.LetRunningAppsFinish(ctx)
 		if _, err = r.Runner.capture(ctx, "systemctl", "reboot"); err != nil {
+			undo(ctx)
 			return CoreActionObservation{}, err
 		}
 		return CoreActionObservation{State: "unknown", Evidence: "counted host boot requested; awaiting actual boot observation"}, nil
@@ -377,7 +383,7 @@ func (r NativeCoreRuntime) execute(ctx context.Context, j CoreJournal, s CoreSte
 		}
 		return r.Host.CommitCoreHost(ctx, j.RequestID, false)
 	case "recovery-fence":
-		return coreActionPassed(r.Checkpoint.Fence(ctx, j.RequestID, r.Runner))
+		return coreActionPassed(r.fenceWithRetries(ctx, j))
 	case "recovery-postgres":
 		// Before the paired restore: its archives belong to the old cluster.
 		return coreActionPassed(r.Checkpoint.RecoverPostgres(ctx, j))
@@ -645,4 +651,74 @@ func (r NativeCoreRuntime) authorizeRecovery(ctx context.Context, j CoreJournal)
 		}
 	}
 	return nil
+}
+
+// coreFenceAttempts: how often the recovery fence is tried in its one child before it gives up. A fence that ends
+// uncertain is never run again (RunAction refuses a replay), and the box then stays closed with its Control Panel
+// stopped. A native command that failed (a container still starting when it was stopped) or Incus still busy is
+// tried again after Incus settled; the last try stops by force a writer that does not stop by itself. If even that
+// try cannot stop a writer of a checkpoint that never activated, the fence passes with it left as it is
+// (coreFenceLeftOpenEvidence): the recovery then aborts the checkpoint without a restore, starts what the
+// checkpoint stopped and opens the box on its installed release. An activated checkpoint still needs closed writers.
+var coreFenceAttempts = 3
+
+// coreFenceRetryPause is the pause before Incus is asked again between tries.
+var coreFenceRetryPause = 10 * time.Second
+
+func (r NativeCoreRuntime) fenceWithRetries(ctx context.Context, j CoreJournal) (string, error) {
+	for attempt := 1; ; attempt++ {
+		checkpoint := r.Checkpoint
+		checkpoint.forceStop = attempt >= coreFenceAttempts
+		checkpoint.leaveWritersOpen = attempt >= coreFenceAttempts
+		evidence, err := checkpoint.Fence(ctx, j.RequestID, r.Runner)
+		if err == nil {
+			if attempt > 1 && !strings.HasPrefix(evidence, coreFenceLeftOpenEvidence) {
+				evidence += fmt.Sprintf("; closed on try %d of %d", attempt, coreFenceAttempts)
+			}
+			return evidence, nil
+		}
+		if !coreFenceRetryable(err) || attempt >= coreFenceAttempts || ctx.Err() != nil {
+			if attempt > 1 {
+				return "", fmt.Errorf("recovery fence gave up after %d tries: %w", attempt, err)
+			}
+			return "", err
+		}
+		coreCheckpointNotice(slog.LevelWarn, fmt.Sprintf("the recovery fence stopped (%v); waiting for Incus, then try %d of %d", err, attempt+1, coreFenceAttempts))
+		timer := time.NewTimer(coreFenceRetryPause)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", err
+		case <-timer.C:
+		}
+		// Unsettled after its own bound: the next try says so itself.
+		_ = r.Checkpoint.requireProviderSettled(ctx)
+	}
+}
+
+// quiesceCheckpoint closes the writers once the preflight passed. A known outcome comes back as the step's result:
+// Incus still busy after coreCheckpointProviderWait, or a Quiesce that stopped before its first effect, is a refused
+// preflight (the request ends by cancellation, nothing was stopped); a native command that failed after the first
+// effect is a failed step whose evidence names the command (the recovery fence closes the rest and the recovery
+// reopens the box). Any other error stays the action's error.
+func (r NativeCoreRuntime) quiesceCheckpoint(ctx context.Context, j CoreJournal) (NativeCoreCheckpointRecord, *CoreActionObservation, error) {
+	known := func(observation CoreActionObservation) (NativeCoreCheckpointRecord, *CoreActionObservation, error) {
+		return NativeCoreCheckpointRecord{}, &observation, nil
+	}
+	// Nothing is stopped while Incus still works on something (an app update's containers that are still
+	// starting, Spine's own boot work): a stop then fails, or races it.
+	if err := r.Checkpoint.requireProviderSettledWithin(ctx, coreCheckpointProviderWait); err != nil {
+		return known(coreCheckpointPreflightFailure(err))
+	}
+	record, err := r.Checkpoint.Quiesce(ctx, j)
+	if errors.Is(err, errCoreCheckpointUnapplied) {
+		// Quiesce stopped before its first effect: only its record was written, and it is gone again. The same
+		// refusal as a preflight's: the request ends by cancellation, and the box is as it was.
+		return known(coreCheckpointPreflightFailure(err))
+	}
+	var command *coreNativeCommandError
+	if errors.As(err, &command) {
+		return known(coreCheckpointQuiesceFailure(err))
+	}
+	return record, nil, err
 }

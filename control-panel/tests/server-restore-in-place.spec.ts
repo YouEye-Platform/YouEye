@@ -32,6 +32,7 @@ import { AppServiceCredentialStore } from '../src/lib/apps/service-credential-st
 import type { FullRestoreConfig, FullRestoreProgress } from '../src/lib/backup/types';
 import * as appRoutes from '../src/lib/market/app-routes';
 import * as caddySerial from '../src/lib/caddy/serial';
+import * as systemContainerLock from '../src/lib/infrastructure/system-container-lock';
 
 const require = createRequire(import.meta.url);
 const DATABASES = ['youeye', 'youeye_ui', 'pointer'];
@@ -554,6 +555,12 @@ async function fixture(t: test.TestContext) {
     // YouEye AI: this box's folder is kept in the staged volume, and Pointer starts once it is configured again.
     './pointer-folder': { keepBoxPointerFolder: async () => { pointerSteps.push('keep-folder'); } },
     '@/lib/pointer/runtime': { POINTER_CONTAINER: 'youeye-pointer' },
+    // The dashboard is handed the restored zone again at its next tick (ui/timezone.ts); nothing to do here.
+    '@/lib/ui/timezone': { forgetDashboardTimezone: () => {} },
+    '@/lib/infrastructure/system-container-lock': systemContainerLock,
+    '@/lib/infrastructure/system-images': { SYSTEM_IMAGES: {
+      caddy: { containerName: 'youeye-caddy' }, pihole: { containerName: 'youeye-pihole' }, postgresql: { containerName: 'youeye-postgres' },
+    } },
     '@/lib/infrastructure/deployer': {
       configurePointerForPlatform: async () => {
         pointerSteps.push(`configure (was ${containers.get('youeye-pointer')})`);
@@ -1259,4 +1266,42 @@ test('every archive of a set is restored with the encryption the set records, an
   await assert.rejects(f.fullRestore({ backupPath: unreadable.backupPath, passphrase, appIds: ['memos'] }), /encryption in a form/);
   const badMac = await f.backup({ encryption: { ...withoutMac, mac: 7 } });
   await assert.rejects(f.fullRestore({ backupPath: badMac.backupPath, passphrase, appIds: ['memos'] }), /encryption in a form/);
+});
+
+test('a server restore waits for a System update of PostgreSQL to end, a check does not, and a failed one frees the containers', async t => {
+  const f = await fixture(t);
+  await f.install(f.record('memos'));
+  await f.install(f.record('notes'));
+  const set = await f.backup();
+  const parts = ['youeye-caddy', 'youeye-pihole', 'youeye-postgres'];
+
+  // The night's rebuild of PostgreSQL holds it (system-updater.ts).
+  let finish!: () => void;
+  const order: string[] = [];
+  const rebuild = systemContainerLock.withSystemContainerLock('youeye-postgres', async () => {
+    order.push('rebuild');
+    await new Promise<void>(done => { finish = done; });
+    order.push('rebuilt');
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  await f.fullRestore({ backupPath: set.backupPath, passphrase, appIds: ['memos'], checkOnly: true });
+  assert.deepEqual(f.uninstalled, [], 'a check changes nothing and waits for nothing');
+  const restoring = f.fullRestore({ backupPath: set.backupPath, passphrase, appIds: ['memos'] }).then(() => { order.push('restored'); });
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.deepEqual(f.uninstalled, [], 'nothing is replaced while PostgreSQL is rebuilt');
+  assert.deepEqual(f.pointerSteps, []);
+  finish();
+  await rebuild;
+  await restoring;
+  assert.deepEqual(order, ['rebuild', 'rebuilt', 'restored']);
+  assert.deepEqual(f.uninstalled, ['memos']);
+  for (const name of parts) assert.equal(systemContainerLock.systemContainerBusy(name), false, name);
+
+  // While it runs it holds all three (a rebuild asked for meanwhile waits, or is refused at night).
+  let held: boolean[] = [];
+  f.hooks.appRestoreFailed = () => { held = parts.map(systemContainerLock.systemContainerBusy); };
+  f.fail.restoreApp.add(f.appArchive(set, 'notes'));
+  await assert.rejects(f.fullRestore({ backupPath: set.backupPath, passphrase, appIds: ['notes'] }), /Failed to restore notes/);
+  assert.deepEqual(held, [true, true, true]);
+  for (const name of parts) assert.equal(systemContainerLock.systemContainerBusy(name), false, `${name} is free after the failure`);
 });

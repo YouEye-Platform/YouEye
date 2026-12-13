@@ -14,13 +14,15 @@ import (
 // sharedFoldersInput is where `shared-folders delete` reads its confirmation; a test replaces it.
 var sharedFoldersInput io.Reader = os.Stdin
 var sharedFoldersDeleteYes bool
+var sharedFoldersAccessRemove bool
 
 var sharedFoldersCmd = &cobra.Command{
 	Use:   "shared-folders",
 	Short: "List shared folders and what uses them",
 	Long: `List the shared folders on this server: folders several apps use, such as the household's media.
 Removing an app never deletes one. Each is shown with its size, the installed apps that use it, and the
-removed apps whose kept data still counts it. Delete one no app uses with 'youeye shared-folders delete'.`,
+removed apps whose kept data still counts it, and its household access: whether every app that uses it can
+change all its files yet ('youeye shared-folders access'). Delete one no app uses with 'youeye shared-folders delete'.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if err := requireCP(); err != nil {
 			return err
@@ -36,9 +38,9 @@ removed apps whose kept data still counts it. Delete one no app uses with 'youey
 		rows := [][]string{}
 		for _, folder := range folders {
 			rows = append(rows, []string{folder.name, folder.size(), orDash(strings.Join(folder.apps, ", ")),
-				orDash(strings.Join(folder.keptBy, ", "))})
+				orDash(strings.Join(folder.keptBy, ", ")), shortened(householdAccessText(folder.access), 60)})
 		}
-		output.Table([]string{"NAME", "SIZE", "USED BY", "KEPT DATA OF"}, rows)
+		output.Table([]string{"NAME", "SIZE", "USED BY", "KEPT DATA OF", "HOUSEHOLD ACCESS"}, rows)
 		return nil
 	},
 }
@@ -86,12 +88,79 @@ removed app counts it, or while an install runs. This cannot be undone. Asks fir
 	},
 }
 
+var sharedFoldersAccessCmd = &cobra.Command{
+	Use:   "access <name>",
+	Short: "Give every app that uses a shared folder access to all its files again, or take that off",
+	Long: `Household access lets every app that uses a shared folder change all its files: each file and folder in it
+can be read and written by the household group (1000), and new files inherit that, whichever app wrote them. YouEye
+gives it once to every shared folder (again after a shared folder restore), so this is rarely needed: it walks every
+file again now (for files an app set its own permissions on since). With --remove it is taken off and stays off:
+each file gets back its own permissions from before, and nothing gives it again until this command is run without
+--remove.`,
+	Args: cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if err := requireCP(); err != nil {
+			return err
+		}
+		name := strings.TrimSpace(args[0])
+		data, err := controlClient.PostLong("/api/shared-folders", map[string]interface{}{
+			"action": "access", "name": name, "remove": sharedFoldersAccessRemove,
+		})
+		if err != nil {
+			return err
+		}
+		items, _ := data["access"].([]interface{})
+		for _, item := range items {
+			entry, _ := item.(map[string]interface{})
+			access, _ := entry["householdAccess"].(map[string]interface{})
+			output.Success(fmt.Sprintf("Household access of %s: %s", name, householdAccessText(access)))
+		}
+		return nil
+	},
+}
+
 type sharedFolderRow struct {
 	name      string
 	sizeBytes float64
 	sizeKnown bool
 	apps      []string
 	keptBy    []string
+	// access is the folder's householdAccess as the Control Panel lists it (nil from an older one).
+	access map[string]interface{}
+}
+
+// householdAccessText is a folder's household access in words.
+func householdAccessText(access map[string]interface{}) string {
+	files, _ := access["files"].(float64)
+	reason, _ := access["error"].(string)
+	switch access["state"] {
+	case "ready":
+		return "ready"
+	case "running":
+		return fmt.Sprintf("being set up (%d files so far)", int64(files))
+	case "removing":
+		return fmt.Sprintf("being taken off (%d files so far)", int64(files))
+	case "pending":
+		return "set up within the hour"
+	case "remove-pending":
+		return "taken off within the hour"
+	case "waiting":
+		return "waiting for an app that uses it to run"
+	case "failed":
+		return "failed: " + orDash(reason)
+	case "off":
+		return "off"
+	case "unavailable":
+		return "after the next YouEye update"
+	}
+	return "-"
+}
+
+func shortened(text string, limit int) string {
+	if runes := []rune(text); len(runes) > limit {
+		return string(runes[:limit-1]) + "…"
+	}
+	return text
 }
 
 func (row sharedFolderRow) size() string {
@@ -138,8 +207,9 @@ func listSharedFoldersFromCP() ([]sharedFolderRow, error) {
 			continue
 		}
 		size, known := folder["sizeBytes"].(float64)
+		access, _ := folder["householdAccess"].(map[string]interface{})
 		rows = append(rows, sharedFolderRow{name: firstOf(folder, "name"), sizeBytes: size, sizeKnown: known,
-			apps: stringsOf(folder["apps"]), keptBy: stringsOf(folder["keptBy"])})
+			apps: stringsOf(folder["apps"]), keptBy: stringsOf(folder["keptBy"]), access: access})
 	}
 	return rows, nil
 }
@@ -147,4 +217,7 @@ func listSharedFoldersFromCP() ([]sharedFolderRow, error) {
 func init() {
 	sharedFoldersDeleteCmd.Flags().BoolVarP(&sharedFoldersDeleteYes, "yes", "y", false, "delete without asking")
 	sharedFoldersCmd.AddCommand(sharedFoldersDeleteCmd)
+	sharedFoldersAccessCmd.Flags().BoolVar(&sharedFoldersAccessRemove, "remove", false,
+		"take household access off and keep it off (each file gets back its own permissions)")
+	sharedFoldersCmd.AddCommand(sharedFoldersAccessCmd)
 }

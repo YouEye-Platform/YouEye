@@ -66,6 +66,7 @@ wording about YouEye must match it; a change that adds or limits a fact updates 
 | Page | What it covers |
 |---|---|
 | [Setup readiness](setup-readiness.md) | What setup checks before it changes the box, and how it survives a lost browser or a crash |
+| [The home](home.md) | Wallpaper and widgets: Edit home on a computer and a phone, the galleries, live, time of day and Weather wallpapers, your own photo, React to mouse |
 | [Timeline collection](timeline-collection.md) | The dashboard's encrypted activity history: the per-person switch and its secret |
 | [Title Studio](title-studio.md) | The shared title and sticker designer |
 | [Localization](localization.md) | Languages (en, ru, es, de, fr) and how strings are translated |

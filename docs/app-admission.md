@@ -64,7 +64,9 @@ Unknown clients are denied.
 
 Caddy supplies installed host, path and method context, removes supplied app
 and identity headers, and applies the same decision to direct application URLs
-and registered alternate routes. App manifests cannot disable this boundary.
+and registered alternate routes. App manifests cannot disable this boundary;
+the one exception is the exact `gate_bypass:` list of an app that signs in
+with YouEye only (below), on its main address and only while that choice is on.
 The administrator's explicit public exposure setting bypasses browser admission
 for the application's URLs; protected UI services remain user authenticated.
 
@@ -81,6 +83,14 @@ settings say "Opening to everyone…" until the public projection is applied
 with a retry when it is not. The retry reads the policy again first, so a
 revision conflict (another administrator saved meanwhile) resolves on the next
 try.
+
+The dashboard lists an app (All apps, the drawer's suggestions, search) only
+to the people admitted to it. A new Market install lands at the start of each
+admitted person's All apps the next time they open it, and someone admitted
+later finds it there the same way; it is pinned to nobody's drawer
+([control-panel.md](control-panel.md#apps-the-drawer-and-all-apps)). A person
+who loses admission no longer sees the app; their pin and place come back with
+it.
 
 - **Default.** A manifest with `public_access: true` (an app that protects
   itself) from a market, the official one or one the owner added and trusted,
@@ -116,6 +126,53 @@ try.
   `false` is no choice, as it never opened an app before.
 - **Installed boxes.** Nothing changes on update: the switch shows the
   installation's policy, never the record, until an administrator flips it.
+
+**Sign in with YouEye only (since 0.9.0).** An app with one admin account and
+an API it checks with its own key (Sonarr, Radarr, Prowlarr) can declare
+`gate_bypass:` in its manifest: the paths and methods its API and feeds use
+(`docs/app-manifest.md`). For such an app from a market the install dialog
+shows the switch **"Sign in with YouEye (the app's own login off)"**, on by
+default; the CLI and YouEye AI take the default. An app added by URL or file
+keeps its own login and gets no bypass.
+
+- **On.** The gate is locked closed ("Only users" on, reason `youeye-sign-in`),
+  the app renders `${access.youeye_sign_in}` as `true` and turns its own login
+  off, and forward auth passes exactly the listed paths and methods with no
+  session: the raw path and its normalised form must both match, whole
+  segments, case-sensitive (`lib/admission/gate-bypass.ts`). A passed request
+  carries no identity: Caddy deletes every `X-YouEye-*` header the client sent,
+  and the app checks its own key. Everything else (the web UI, its scripts)
+  needs a YouEye session and admission. The install starts "Only me", as
+  everyone let in is the app's admin; "Who may enter" can add others, with a
+  line saying they get full admin rights in this app. The app's credentials
+  are not shown.
+- **Off.** The app installs the old way: its own login, public where the
+  manifest says `public_access: true`, no bypass.
+- **Switch afterwards.** The same switch is in the app's Access settings
+  (`PUT /api/market/apps/<id>/access`, `action: "youeye_sign_in"`). On closes
+  the gate first, applies the list, then renders the app's env, command and
+  files again and restarts it; off brings the app's own login back first
+  (render and restart), then removes the list and unlocks "Only users". Off
+  never opens the gate by itself: an administrator opens it with "Only
+  users" once the app's own login is back. Audited as `youeye_sign_in_on` / `youeye_sign_in_off`. A
+  failed restart puts the earlier choice back (the gate stays closed); a
+  template that cannot be rendered changes nothing (409 `render-failed`).
+- **Update.** An installed app whose new release brings `gate_bypass:` moves
+  to YouEye sign-in only (unless an administrator turned it off): the gate
+  closes before the update's transaction, audited as
+  `public_access_closed_youeye_sign_in` with the release; the people chosen
+  stay. An "everyone" no administrator ever chose people for becomes "Only me"
+  (turning "Only users" on or off is not choosing people).
+- **Data (v1).** The install record keeps `gateBypass` (the frozen list) and
+  `youeyeSignIn` (absent means on); YouEye ID keeps the list per host in
+  `admission_gate_bypass`, written by the binding. The manifest refuses
+  `gate_bypass:` together with `sso:`, `forward_auth: false`, `lan:` or a
+  `ports:` entry for the web port (where the gate does not reach).
+- **The app's own key check.** The bypass is only as safe as the app's key
+  check on the listed paths. Requests come from Caddy's address on the app
+  bridge, so an app setting that trusts "local addresses" (the *arr apps'
+  `AuthenticationRequired=DisabledForLocalAddresses`) would let them in
+  without a key; the app's manifest keeps that setting at "Enabled".
 Caddy's interface on each app bridge is named `eth-` plus the first 11 hex
 characters of the SHA-256 of the complete app ID, within Linux's 15-byte name
 limit, so apps sharing an ID prefix keep distinct interfaces
@@ -192,6 +249,14 @@ can last for its remaining bounded lifetime. Expired and unknown UI policies
 deny locally. Unrelated applications keep independent leases. The CP renewal
 loop pushes every 20 seconds; UI does not poll CP for permission.
 
+An idle box writes only the leases: each round renews every app's lease in
+`admission_outbox` (one row per app) and nothing else. A principal mapping is
+written once, when the person is first mapped; the acknowledgement only when it
+changes (a new revision, or an error cleared); the pending error once; and the
+UI's `admission_projections` receipt only when the projection itself changed
+(installation, revision, policy or people), never for the lease fields alone,
+which the UI keeps in memory.
+
 **At start** (`reconcileInstalledAdmission` in `lib/admission/lifecycle.ts`,
 from `instrumentation.ts`), a Control Panel process sets every app's
 acknowledged revision back to 0 once, so each app answers "pending" until this
@@ -226,6 +291,32 @@ An external application's independently cached session may outlive admission
 revocation. Participating native session checks and signed back-channel logout
 provide stronger behavior, but the platform does not promise universal immediate
 logout of independent applications.
+
+**Taking a person's access away** (the owner changes who can use an app, or
+removes the person). Measured on a 0.8.0 box with a person who kept the app open
+in their browser:
+
+- **The gate**, within seconds (every request after the change, at most 4 s in
+  the measurement): a policy change clears forward auth's caches, and the next
+  request at the app's address is refused. A page the browser opens (`GET` or
+  `HEAD` asking for `text/html`) gets a page that says so, "You don't have
+  access to this app", with the dashboard and a try-again link (`403`,
+  `Cache-Control: no-store`); the app's own requests, writes and anything that
+  does not ask for HTML keep `403 {"error":"app_access_denied"}`. An app still
+  waiting for its policy answers `503 {"error":"app_policy_pending"}`.
+- **YouEye ID** answers a new sign-in, silent or from the consent page, with
+  `error=access_denied` and no code. A native app shows its no-access page
+  ([native-apps.md](native-apps.md), Sign-in) instead of signing in again.
+- **The native app itself**, for a request that reaches it past the gate:
+  its session check refuses the kept cookie (`401` for its API, a new sign-in
+  for a page, the cookie dropped), and Notes also gets the signed back-channel
+  logout within about 10 seconds.
+- **An app with public access on** (it protects itself) is not behind the gate,
+  so only its own session decides: a Market app such as Memos keeps a person who
+  signed in through YouEye ID until its own session ends. Turn public access off
+  to shut such a session out at once.
+- **Giving the access back** does not revive the kept cookie: it was issued
+  before the revocation and stays refused; the person signs in again.
 
 ## Persistent resources and lifecycle
 

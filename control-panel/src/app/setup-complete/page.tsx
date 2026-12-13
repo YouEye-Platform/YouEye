@@ -59,15 +59,22 @@ export default function SetupCompletePage() {
     setContinuing(true);
     setContinueError(null);
     try {
-      const csrfResponse = await fetch('/api/auth/csrf', { cache: 'no-store' });
-      const { csrfToken } = await csrfResponse.json();
-      if (!csrfToken) throw new Error(translateInterface("mfd8014e9ab02"));
+      // The setup session's token, when this browser still has one: the hand-off then signs the owner straight in.
+      // Without one it answers the server's address, whose sign-in page asks.
+      const csrfToken = await fetch('/api/auth/csrf', { cache: 'no-store' })
+        .then(res => res.json())
+        .then((answer: { csrfToken?: string | null }) => answer.csrfToken || null)
+        .catch(() => null);
       const response = await fetch('/api/appliance/handoff', {
         method: 'POST',
-        headers: { 'X-CSRF-Token': csrfToken },
+        headers: csrfToken ? { 'X-CSRF-Token': csrfToken } : {},
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || translateInterface("mb5ab949113b7"));
+      if (typeof body.url === 'string') {
+        window.location.assign(body.url);
+        return;
+      }
 
       const form = document.createElement('form');
       form.method = 'POST';

@@ -157,6 +157,29 @@ test('a rollback deletes only the secrets its update generated and restores the 
   assert.equal(Object.hasOwn(restored, 'credentials'), false, 'the release before had none: none are shown again');
 });
 
+test('a rollback of an update that added a shared folder unmounts it and leaves no record naming it', async () => {
+  const f = fixture();
+  f.instances.set('retained', { ...structuredClone(f.original), name: 'retained',
+    config: { ...f.original.config, 'user.youeye.update_operation': f.id, 'user.youeye.update_source': 'app-fixture' } });
+  const own = { appId: 'fixture', pool: 'default', name: 'ye-app-fixture-main-data', logicalName: 'data',
+    containerName: 'app-fixture', containerPath: '/data', type: 'data', readOnly: false, backup: true };
+  f.metadata.storageVolumes = [own];
+  // The update mounted ye-shared-media at /media (its attach step) and recorded it (publish-install-metadata), then failed.
+  const canonical = f.instances.get('app-fixture');
+  canonical.devices = { ...canonical.devices, 'shared-media': { type: 'disk', pool: 'default', source: 'ye-shared-media', path: '/media' } };
+  f.record.steps.push({ id: 'ensure-shared-folders', phase: 'applying', state: 'completed' } as any,
+    { id: 'attach-shared-folders-0', phase: 'applying', state: 'completed' } as any);
+  f.current.value = { ...f.metadata, installedVersion: '2.0.0', sharedFolders: ['media'], storageVolumes: [own,
+    { appId: 'fixture', pool: 'default', name: 'ye-shared-media', logicalName: 'media', containerName: 'app-fixture',
+      containerPath: '/media', type: 'media', sharedGroup: 'media', readOnly: false, backup: true }] };
+  await f.provider.restore(f.record);
+  assert.deepEqual(f.instances.get('app-fixture').devices, f.original.devices, 'the shared folder is no longer mounted');
+  const restored = f.saved.at(-1)!;
+  assert.deepEqual(restored.storageVolumes, [own], 'the record names only what is mounted');
+  assert.equal(Object.hasOwn(restored, 'sharedFolders'), false, 'the release before used no shared folder');
+  assert.ok(f.effects.every((effect) => !/storage-pools/.test(effect)), 'the folder itself stays (household storage)');
+});
+
 test('a rollback of an app that had credentials shows the ones it had', async () => {
   const f = fixture();
   f.instances.set('retained', { ...structuredClone(f.original), name: 'retained',

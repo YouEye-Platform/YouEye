@@ -156,6 +156,14 @@ function readHostTimezone(): string | null {
   }
 }
 
+/**
+ * `platformTimezone` from settings already read (`readAutoUpdateSettings`), without reading youeye.yaml again: the
+ * timezone job's minute tick hands it to the dashboard.
+ */
+export function platformTimezoneOf(settings: Pick<AutoUpdateSettings, 'timezone' | 'timezoneSet'>): string {
+  return platformTimezone(settings.timezoneSet ? { timezone: settings.timezone } : {}, readHostTimezone());
+}
+
 /** `platformTimezone` of the box as it is now: Spine's config (the file while Spine restarts), else the host's zone. */
 export async function readPlatformTimezone(): Promise<string> {
   let raw: Record<string, unknown> = {};

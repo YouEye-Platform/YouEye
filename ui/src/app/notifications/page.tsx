@@ -41,7 +41,7 @@ export default async function NotificationsPage() {
         logoUrl={branding.logo_url}
         showLogo={branding.site_name_style?.showHeaderLogo === true}
       />
-      <main className="mx-auto max-w-3xl px-4 py-8">
+      <main className="mx-auto max-w-[672px] px-4 py-8">
         <h1 className="text-2xl font-bold mb-6">{t("pageTitle")}</h1>
         <NotificationsList />
       </main>

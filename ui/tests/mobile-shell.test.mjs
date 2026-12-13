@@ -18,8 +18,12 @@ test('navbar exposes the phone bar: the Apps sheet and the one YouEye button wit
 
   assert.match(navbar, /<MobileTabBar /);
   assert.match(bar, /<YouEyeButton/);
-  assert.match(bar, /<AppDrawer embedded layout="sheet"/);
+  assert.match(bar, /<AppDrawer\s+embedded\s+layout="sheet"/);
+  // All apps is the All apps page, not the drawer (which holds only pins).
+  assert.match(bar, /<PlatformOverlayFrame\s+kind="launcher"/);
+  assert.match(bar, /onOpenLauncher=\{openAllApps\}/);
   assert.match(button, /<BottomSheet /);
   assert.match(button, /<NotificationBell embedded inSheet/);
+  assert.match(button, /<AccountSheet/);
   assert.match(css, /display-mode: standalone/);
 });

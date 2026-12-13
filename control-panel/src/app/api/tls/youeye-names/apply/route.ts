@@ -16,13 +16,10 @@
 import { NextRequest } from 'next/server';
 import { withUserOperationLockWait } from '@/lib/market/update-admission';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
-import { reconfigure } from '@/lib/reconfigure';
-import { applyBundleIdentity, parseNamesBundle, type NamesBundle } from '@/lib/youeye-names/bundle';
+import { reconfigure, reconfigureErrorEvent } from '@/lib/reconfigure';
+import { parseNamesBundle, type NamesBundle } from '@/lib/youeye-names/bundle';
 import { validateStoredIdentity } from '@/lib/youeye-names/identity';
-import { writeNamesLifecycleState } from '@/lib/youeye-names/state';
-import { tlsStorage } from '@/lib/acme/storage';
-import { validateCertificateMaterial } from '@/lib/youeye-names/certificate';
-import { getCurrentCertificate } from '@/lib/youeye-names/client';
+import { namesBundleBeforeRestart } from '@/lib/youeye-names/apply';
 
 export async function POST(request: NextRequest) {
   const session = await getSession();
@@ -61,48 +58,18 @@ export async function POST(request: NextRequest) {
         const importedIdentity = validateStoredIdentity(appliedBundle.identity).identity;
         send({ step: 'identity_import', status: 'running', message: `Validating the saved identity for ${newDomain}...` });
 
+        // A box still starting is waited for (up to 3 minutes) before anything changes; past that the change is
+        // refused (code box_starting). A change that stops half-way is finished or put back by the box itself.
         const result = await withUserOperationLockWait(() => reconfigure(
           {
             domain: newDomain,
             tls: 'names-bundle',
             namesBundle: appliedBundle,
             namesIdentity: importedIdentity,
-            beforeRestart: async () => {
-              await applyBundleIdentity(appliedBundle);
-              const activeCertificate = await tlsStorage.getCert();
-              if (!activeCertificate) throw new Error('Imported certificate state is missing after reconfigure.');
-              const validatedCertificate = validateCertificateMaterial({
-                certificateChain: activeCertificate.certPem,
-                privateKeyPem: activeCertificate.keyPem,
-                fqdn: newDomain,
-              });
-              const brokerCertificate = await getCurrentCertificate(appliedBundle.name, importedIdentity);
-              const activatedAt = new Date().toISOString();
-              await writeNamesLifecycleState({
-                schemaVersion: 1,
-                service: appliedBundle.service,
-                name: appliedBundle.name,
-                fqdn: newDomain,
-                status: 'healthy',
-                provisioning: null,
-                termsVersion: appliedBundle.consent.termsVersion,
-                certificateTransparencyAcceptedAt: appliedBundle.consent.certificateTransparencyAcceptedAt,
-                certificate: {
-                  fingerprint: validatedCertificate.fingerprint,
-                  provider:
-                    brokerCertificate?.fingerprint === validatedCertificate.brokerFingerprint
-                      ? brokerCertificate.provider
-                      : appliedBundle.certificate.provider,
-                  issuedAt: validatedCertificate.issuedAt,
-                  expiresAt: validatedCertificate.expiresAt,
-                },
-                lastBrokerContactAt: activatedAt,
-                lastHeartbeatAt: null,
-                nextCheckAt: new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(),
-                lastError: null,
-              });
+            resumable: true,
+            beforeRestart: namesBundleBeforeRestart(appliedBundle, importedIdentity, () => {
               send({ step: 'identity_import', status: 'done', message: 'Saved name identity installed' });
-            },
+            }),
           },
           (event) => send(event),
         ));
@@ -110,8 +77,7 @@ export async function POST(request: NextRequest) {
         send({ complete: true, newUrl: result.newUrl });
         controller.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'Unknown error';
-        send({ error: message });
+        send(reconfigureErrorEvent(err));
         console.error('[names apply] failed:', err);
       }
 

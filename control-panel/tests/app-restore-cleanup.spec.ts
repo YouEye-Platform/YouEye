@@ -6,12 +6,20 @@ import vm from 'node:vm';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 import ts from 'typescript';
+import * as systemContainerLock from '../src/lib/infrastructure/system-container-lock';
 
+// Caddy, Pi-hole and PostgreSQL, which a restore holds (system-container-lock.ts).
+const systemParts = {
+  '@/lib/infrastructure/system-container-lock': systemContainerLock,
+  '@/lib/infrastructure/system-images': { SYSTEM_IMAGES: {
+    caddy: { containerName: 'youeye-caddy' }, pihole: { containerName: 'youeye-pihole' }, postgresql: { containerName: 'youeye-postgres' },
+  } },
+};
 // The restore's checks before the removal pass (tests/app-restore-keeps-app.spec.ts covers them).
 const passingPreflight = { assertRestoreGate: async () => {}, assertManifestRestorable: async () => {},
   archivedNativeRuntimes: async () => ({}) };
 function loadModule(file: string, mocks: Record<string, unknown>, globals: Record<string, unknown> = {}) {
-  if (file === 'backup/app-restore.ts') mocks = { './app-restore-preflight': passingPreflight, ...mocks };
+  if (file === 'backup/app-restore.ts') mocks = { './app-restore-preflight': passingPreflight, ...systemParts, ...mocks };
   const exports: Record<string, any> = {};
   vm.runInNewContext(ts.transpileModule(readFileSync(path.join(process.cwd(), 'src/lib', file), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },

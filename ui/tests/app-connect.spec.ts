@@ -78,12 +78,15 @@ test('the page address is on the dashboard and escapes the app id', () => {
 });
 
 test('every app list opens the connect page for such an app: drawer, app header and settings bridge', () => {
-  const drawer = read('src/app/api/v1/apps/drawer/route.ts');
-  assert.match(drawer, /url: opensConnectPage\(a\.manifest\)\n\s+\? connectPageUrl\(a\.id,/);
-  assert.match(drawer, /connect: appConnect\(a\.manifest\),/);
+  // The drawer and the bridge's two app lists answer through one mapping.
+  const mapping = read('src/lib/apps/drawer-json.ts');
+  assert.match(mapping, /if \(opensConnectPage\(app\.manifest\)\) return connectPageUrl\(app\.id,/);
+  assert.match(mapping, /connect: appConnect\(app\.manifest\),/);
+  assert.match(read('src/app/api/v1/apps/drawer/route.ts'), /drawerJson\(data,/);
   assert.match(read('src/app/api/v1/header/config/route.ts'), /if \(opensConnectPage\(a\.manifest\)\) \{\n\s+url = connectPageUrl\(a\.id, `https:\/\/\$\{baseDomain\}`\);/);
   const bridge = read('src/app/api/ui-bridge/settings/[...path]/route.ts');
-  assert.equal(bridge.match(/url: opensConnectPage\(a\.manifest\) \? connectPageUrl\(/g)?.length, 2);
+  assert.match(bridge, /apps: appsData\.apps\.map\(\(a\) => drawerAppJson\(a, \{ host, proto \}\)\)/);
+  assert.match(bridge, /drawerJson\(data, \{ host: getPublicHost\(request\), proto: getPublicProto\(request\) \}\)/);
 });
 
 test('the page: only for apps the person may use, sign-in details for admins, ask for everyone else', () => {

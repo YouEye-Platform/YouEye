@@ -305,6 +305,63 @@ func TestAFinishedUpdateRemovesThePreviousContainersAndTheirImage(t *testing.T) 
 	}
 }
 
+// The daily prune leaves a tried part's kept container (`youeye core try`), and one whose container is missing.
+func TestTheFinishedUpdatePruneLeavesATry(t *testing.T) {
+	oldLock := corepart.TryLockPath
+	corepart.TryLockPath = filepath.Join(t.TempDir(), "core-try.lock")
+	t.Cleanup(func() { corepart.TryLockPath = oldLock })
+	w := corePartsFixture(t)
+	ctx := context.Background()
+	w.apply(t)
+	if err := w.runtime.applyIdentity(ctx, w.j); err != nil {
+		t.Fatal(err)
+	}
+	w.j.Phase = "committed"
+	for i := range w.j.Steps {
+		w.j.Steps[i].State, w.j.Steps[i].Evidence = "succeeded", "fixture"
+	}
+	if err := w.m.saveCore(&w.j); err != nil {
+		t.Fatal(err)
+	}
+	w.incus.Instances[corepart.Control].Config[corepart.KeyTry] = "true"
+	if err := w.incus.Do(ctx, "PUT", "/1.0/instances/"+corepart.Identity+"/state", map[string]any{"action": "stop"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.incus.Do(ctx, "DELETE", "/1.0/instances/"+corepart.Identity, nil); err != nil {
+		t.Fatal(err)
+	}
+	var out CorePruneResult
+	w.runtime.commitCoreParts(ctx, &out)
+	if len(out.Pruned) != 0 || len(out.Left) != 0 {
+		t.Fatalf("committed %q, left %q", out.Pruned, out.Left)
+	}
+	for _, name := range []string{corepart.Control, corepart.Identity} {
+		if w.incus.Instance(name+corepart.PreviousSuffix) == nil {
+			t.Fatalf("%s%s was removed", name, corepart.PreviousSuffix)
+		}
+	}
+	// The kept container is a try: an --undo of a kept try under way (the try holds its lock) keeps it; with no try
+	// running it is what a System update left over a try, and goes.
+	delete(w.incus.Instances[corepart.Control].Config, corepart.KeyTry)
+	w.incus.Instances[corepart.Control+corepart.PreviousSuffix].Config[corepart.KeyTry] = "true"
+	unlock, err := corepart.LockTry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.runtime.commitCoreParts(ctx, &out)
+	if len(out.Pruned) != 0 || w.incus.Instance(corepart.Control+corepart.PreviousSuffix) == nil {
+		t.Fatalf("a kept try was committed while a try runs: %q", out.Pruned)
+	}
+	unlock()
+	w.runtime.commitCoreParts(ctx, &out)
+	if len(out.Pruned) != 1 || w.incus.Instance(corepart.Control+corepart.PreviousSuffix) != nil {
+		t.Fatalf("a tried container an update kept stays: %q", out.Pruned)
+	}
+	if _, err := corepart.LockTry(); err != nil {
+		t.Fatalf("the prune kept the try lock: %v", err)
+	}
+}
+
 // A replacement a finished update left (its commit failed) is committed by the next update's verify-members.
 func TestVerifyMembersCommitsWhatAnEarlierUpdateLeft(t *testing.T) {
 	w := corePartsFixture(t)

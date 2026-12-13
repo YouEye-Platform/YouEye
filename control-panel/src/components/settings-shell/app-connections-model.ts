@@ -11,6 +11,8 @@ export interface ConnectionSuggestion {
   targetInstalled?: boolean;
   scope?: "user" | "service";
   dismissed: boolean;
+  /** Ticked in the install dialog but not made then: why (lib/bridges/suggestions.ts). */
+  failure?: { code: 'busy' | 'error'; at: string };
 }
 
 /** A connection, as `GET /api/bridges?appId=` lists it (lib/bridges/store.ts). */

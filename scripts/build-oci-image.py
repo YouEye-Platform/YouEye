@@ -6,8 +6,11 @@
     build-oci-image.py --bump-base
 
 The image is the pinned base (.youeye/build/oci-base.json: the C library, the C++
-runtime and CA certificates, pinned by digest) with one layer on top: the
-folder at --app-dir (default /opt/app). It is written as an OCI image layout in
+runtime and CA certificates, pinned by digest), one layer for each Debian
+package the pin adds to it (its "packages": name, version, the https urls to
+fetch it from, tried in order, and its sha256 digest and size; libatomic1,
+which Node.js from 26 needs and distroless leaves out), and one layer on top:
+the folder at --app-dir (default /opt/app). It is written as an OCI image layout in
 one tar (what `skopeo copy … oci-archive:` and `docker save` write), so any OCI
 tool reads it and a box loads it from the file (`youeye image load`).
 
@@ -56,11 +59,13 @@ Prints "IMAGE <file> sha256:<manifest digest> <bytes>" as its last line.
 import argparse
 import datetime
 import hashlib
+import http.client
 import io
 import json
 import os
 import re
 import stat
+import struct
 import sys
 import tarfile
 import tempfile
@@ -82,6 +87,9 @@ MT_DOCKER_MANIFEST = "application/vnd.docker.distribution.manifest.v2+json"
 
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 REPO_RE = re.compile(r"^([a-z0-9.-]+(?::[0-9]+)?)/([a-z0-9._/-]+)$")
+MERGED_USR = ("bin", "sbin", "lib", "lib32", "lib64", "libx32")
+PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+$")
+VERSION_RE = re.compile(r"^[0-9A-Za-z.+~:-]+$")
 
 
 def fail(message):
@@ -127,6 +135,19 @@ def read_pin(path, complete=True):
     for layer in pin["layers"]:
         if layer.get("mediaType") not in (MT_LAYER_GZIP, MT_LAYER_TAR, "application/vnd.docker.image.rootfs.diff.tar.gzip"):
             fail(f"{path}: layer {layer['digest']} has an unsupported media type {layer.get('mediaType')}")
+    packages = pin.get("packages", [])
+    if not isinstance(packages, list):
+        fail(f"{path}: packages must be a list")
+    for package in packages:
+        if not isinstance(package, dict) or not PACKAGE_RE.match(str(package.get("name", ""))) \
+                or not VERSION_RE.match(str(package.get("version", ""))):
+            fail(f"{path}: every package needs a Debian name and version")
+        urls = package.get("urls")
+        if not isinstance(urls, list) or not urls or not all(isinstance(u, str) and u.startswith("https://") for u in urls):
+            fail(f"{path}: package {package['name']} needs one or more https urls")
+        if not DIGEST_RE.match(str(package.get("digest", ""))) or not isinstance(package.get("size"), int) \
+                or package["size"] <= 0:
+            fail(f"{path}: package {package['name']} needs a sha256 digest and a positive size")
     return pin
 
 
@@ -245,6 +266,226 @@ def bump_base(pin_path, cache):
 
 
 # ---------------------------------------------------------------------------
+# Debian packages on top of the base
+
+
+def cached_package(cache, package):
+    """The path of a pinned Debian package in the cache, fetched from the first of its urls that gives the pinned
+    bytes. Any byte off the pin is refused."""
+    descriptor = {"digest": package["digest"], "size": package["size"]}
+    path = os.path.join(cache, package["digest"].replace(":", "-"))
+    if os.path.exists(path):
+        if check_file(path, descriptor):
+            return path
+        os.unlink(path)
+    os.makedirs(cache, exist_ok=True)
+    partial = path + ".partial"
+    errors = []
+    for url in package["urls"]:
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response, open(partial, "wb") as out:
+                # Never more than one byte past the pinned size: a wrong answer cannot fill the disk.
+                out.write(response.read(package["size"] + 1))
+        except (OSError, urllib.error.URLError, http.client.HTTPException) as error:
+            errors.append(f"{url}: {error}")
+            continue
+        if check_file(partial, descriptor):
+            os.replace(partial, path)
+            return path
+        errors.append(f"{url}: not the pinned bytes")
+    if os.path.exists(partial):
+        os.unlink(partial)
+    fail(f"package {package['name']} {package['version']}: " + "; ".join(errors))
+
+
+def deb_members(path):
+    """The members of a Debian package (an ar archive) as {name: bytes}."""
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if not data.startswith(b"!<arch>\n"):
+        fail(f"{path} is not a Debian package")
+    members, offset = {}, 8
+    while offset < len(data):
+        header = data[offset:offset + 60]
+        if len(header) != 60 or header[58:60] != b"`\n":
+            fail(f"{path}: a damaged package archive")
+        name = header[:16].decode("ascii", "replace").strip().rstrip("/")
+        size_field = header[48:58].decode("ascii", "replace").strip()
+        size = int(size_field) if size_field.isdigit() else -1
+        start = offset + 60
+        if size < 0 or start + size > len(data):
+            fail(f"{path}: a damaged package archive")
+        members[name] = data[start:start + size]
+        offset = start + size + (size & 1)
+    return members
+
+
+def deb_tar(members, prefix, path):
+    names = [name for name in members if name in (prefix + ".tar", prefix + ".tar.gz", prefix + ".tar.xz")]
+    if len(names) != 1:
+        fail(f"{path}: no {prefix}.tar, .tar.gz or .tar.xz")
+    return tarfile.open(fileobj=io.BytesIO(members[names[0]]), mode="r:*")
+
+
+class Hashing(io.RawIOBase):
+    """A write-only file that passes every byte on to out and into digest."""
+
+    def __init__(self, out, digest):
+        self.out, self.digest = out, digest
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        self.digest.update(data)
+        return self.out.write(data)
+
+
+def write_package_layer(path, package, out):
+    """Write a pinned Debian package's files as a layer (an uncompressed tar) to the open file out, with its control
+    file and md5sums in var/lib/dpkg/status.d as distroless records its own packages (what image scanners read);
+    return its sha256 digest. The same package gives the same bytes: owners 0:0, the package's own times."""
+    members = deb_members(path)
+    if members.get("debian-binary", b"").strip() != b"2.0":
+        fail(f"{path}: not a version 2.0 Debian package")
+    control = md5sums = None
+    control_mtime = 0
+    with deb_tar(members, "control", path) as tar:
+        for member in tar.getmembers():
+            name = member.name.removeprefix("./")
+            if name == "control" and member.isfile():
+                control, control_mtime = tar.extractfile(member).read(), member.mtime
+            elif name == "md5sums" and member.isfile():
+                md5sums = tar.extractfile(member).read()
+    if control is None:
+        fail(f"{path}: no control file")
+    fields = {}
+    for line in control.decode("utf-8", "replace").splitlines():
+        if line and not line[0].isspace() and ":" in line:
+            key, _, value = line.partition(":")
+            fields[key] = value.strip()
+    if (fields.get("Package"), fields.get("Version")) != (package["name"], package["version"]) \
+            or fields.get("Architecture") not in ("amd64", "all"):
+        fail(f"{path} is {fields.get('Package')} {fields.get('Version')} ({fields.get('Architecture')}), "
+             f"the pin says {package['name']} {package['version']} (amd64)")
+
+    entries = {}
+
+    def entry(name, kind, mode, mtime, data=None, linkname=""):
+        info = tarfile.TarInfo(name)
+        info.type, info.mode, info.mtime, info.linkname = kind, mode, mtime, linkname
+        info.uid = info.gid = 0
+        info.uname = info.gname = ""
+        if data is not None:
+            info.size = len(data)
+        entries[name] = (info, data)
+
+    with deb_tar(members, "data", path) as tar:
+        for member in tar.getmembers():
+            name = member.name.removeprefix("./").rstrip("/")
+            if name in ("", "."):
+                continue
+            if name.startswith("/") or ".." in name.split("/"):
+                fail(f"{path}: {member.name} is outside the image")
+            if name.split("/")[0] in MERGED_USR:
+                # The base is merged-/usr: /lib, /bin, … are links into /usr, which a folder here would replace.
+                fail(f"{path}: {member.name} is outside /usr, and the base links /{name.split('/')[0]} into /usr")
+            if member.isdir():
+                entry(name, tarfile.DIRTYPE, member.mode & 0o7777, member.mtime)
+            elif member.issym():
+                entry(name, tarfile.SYMTYPE, 0o777, member.mtime, linkname=member.linkname)
+            elif member.isfile():
+                entry(name, tarfile.REGTYPE, member.mode & 0o7777, member.mtime, tar.extractfile(member).read())
+            else:
+                fail(f"{path}: {member.name} is not a file, folder or link")
+    status = "var/lib/dpkg/status.d"
+    parts = status.split("/")
+    for depth in range(1, len(parts) + 1):
+        name = "/".join(parts[:depth])
+        if name not in entries:
+            entry(name, tarfile.DIRTYPE, 0o755, control_mtime)
+    entry(f"{status}/{package['name']}", tarfile.REGTYPE, 0o644, control_mtime, control)
+    if md5sums is not None:
+        entry(f"{status}/{package['name']}.md5sums", tarfile.REGTYPE, 0o644, control_mtime, md5sums)
+
+    digest = hashlib.sha256()
+    with tarfile.open(fileobj=Hashing(out, digest), mode="w|", format=tarfile.PAX_FORMAT) as layer:
+        # Sorted by path components, so a folder comes before what it holds.
+        for name in sorted(entries, key=lambda n: n.split("/")):
+            info, data = entries[name]
+            layer.addfile(info, io.BytesIO(data) if data is not None else None)
+    return "sha256:" + digest.hexdigest()
+
+
+def elf_needed(path):
+    """The shared libraries (DT_NEEDED) a 64-bit little-endian ELF file names; None when it is no such file."""
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if data[:4] != b"\x7fELF":
+        return None
+    try:
+        return _elf_needed(data, path)
+    except (struct.error, IndexError, ValueError, UnicodeDecodeError):
+        fail(f"{path}: an ELF file this build cannot read")
+
+
+def _elf_needed(data, path):
+    if data[4] != 2 or data[5] != 1:
+        fail(f"{path}: not a 64-bit little-endian ELF file")
+    phoff, phentsize, phnum = struct.unpack_from("<Q", data, 0x20)[0], *struct.unpack_from("<HH", data, 0x36)
+    loads, dynamic = [], None
+    for number in range(phnum):
+        kind, _, offset, vaddr, _, filesz = struct.unpack_from("<IIQQQQ", data, phoff + number * phentsize)
+        if kind == 1:
+            loads.append((vaddr, offset, filesz))
+        elif kind == 2:
+            dynamic = (offset, filesz)
+    if dynamic is None:
+        return []
+    needed, strtab = [], None
+    for at in range(dynamic[0], dynamic[0] + dynamic[1], 16):
+        tag, value = struct.unpack_from("<qQ", data, at)
+        if tag == 0:
+            break
+        if tag == 1:
+            needed.append(value)
+        elif tag == 5:
+            strtab = value
+    if strtab is None:
+        return []
+    base = next((offset + strtab - vaddr for vaddr, offset, size in loads if vaddr <= strtab < vaddr + size), None)
+    if base is None:
+        fail(f"{path}: its dynamic string table is outside its loaded segments")
+    return [data[base + n:data.index(b"\0", base + n)].decode() for n in needed]
+
+
+# The folders Debian's ld.so searches on amd64 (the base has no ld.so.cache), /lib ones as their /usr targets.
+LIBRARY_DIRS = ("usr/lib/x86_64-linux-gnu", "usr/lib")
+
+
+def check_runtime_libraries(runtime, layer_paths):
+    """Refuse an image whose own Node.js would not start: every library it names must be in the base or a package
+    layer (Node.js 26 needs libatomic.so.1, which distroless leaves out; the box only saw it as a failed start)."""
+    needed = elf_needed(runtime)
+    if not needed:
+        return
+    present = set()
+    for path in layer_paths:
+        with tarfile.open(path) as tar:
+            for member in tar:
+                if member.isfile() or member.issym():
+                    name = member.name.removeprefix("./")
+                    # Debian 13 is merged-/usr: /lib and /lib64 are links to their /usr folders.
+                    if name.startswith("lib/"):
+                        name = "usr/" + name
+                    present.add(name)
+    missing = [lib for lib in needed if not any(f"{folder}/{lib}" in present for folder in LIBRARY_DIRS)]
+    if missing:
+        fail(f"{runtime} needs {', '.join(missing)}, which the base and its packages do not carry: "
+             "add the Debian package to the pin's packages")
+
+
+# ---------------------------------------------------------------------------
 # The folder's layer
 
 
@@ -278,16 +519,7 @@ def layer_entries(folder, app_dir, empty_dirs=()):
 def write_layer(folder, app_dir, epoch, out, empty_dirs=()):
     """Write the folder's layer (an uncompressed tar) to the open file out; return its sha256 digest."""
     digest = hashlib.sha256()
-
-    class Hashing(io.RawIOBase):
-        def writable(self):
-            return True
-
-        def write(self, data):
-            digest.update(data)
-            return out.write(data)
-
-    with tarfile.open(fileobj=Hashing(), mode="w|", format=tarfile.PAX_FORMAT) as tar:
+    with tarfile.open(fileobj=Hashing(out, digest), mode="w|", format=tarfile.PAX_FORMAT) as tar:
         for name, path, is_dir in layer_entries(folder, app_dir, empty_dirs):
             info = tarfile.TarInfo(name)
             info.mtime = epoch
@@ -373,6 +605,7 @@ def build(args):
         os.environ.get("YOUEYE_WORK_DIR", os.path.join(SOURCE_DIR, ".build")), "oci-base-cache")
     config_path = cached_blob(registry, cache, pin["config"])
     base_layers = [(layer, cached_blob(registry, cache, layer)) for layer in pin["layers"]]
+    packages = [(package, cached_package(cache, package)) for package in pin.get("packages", [])]
     with open(config_path, "rb") as handle:
         base_config = json.load(handle)
     if base_config.get("os") != "linux" or base_config.get("architecture") != "amd64":
@@ -414,6 +647,20 @@ def build(args):
     out = os.path.abspath(args.out)
     work = tempfile.mkdtemp(prefix=".oci-image-", dir=os.path.dirname(out))
     try:
+        # One layer per pinned package, between the base and the folder.
+        package_layers = []
+        for number, (package, deb) in enumerate(packages):
+            package_path = os.path.join(work, f"package-{number}.tar")
+            with open(package_path, "wb") as handle:
+                package_digest = write_package_layer(deb, package, handle)
+            package_layers.append(({"mediaType": MT_LAYER_TAR, "digest": package_digest,
+                                    "size": os.path.getsize(package_path)}, package_path, package))
+        # The start command's own program, when the folder carries it (its Node.js, Pointer's Bun), must find
+        # every library it needs in the image.
+        program = command[0]
+        if program.startswith(app_dir + "/") and os.path.isfile(os.path.join(folder, program[len(app_dir) + 1:])):
+            check_runtime_libraries(os.path.join(folder, program[len(app_dir) + 1:]),
+                                    [path for _, path in base_layers] + [path for _, path, _ in package_layers])
         layer_path = os.path.join(work, "layer.tar")
         with open(layer_path, "wb") as handle:
             diff_id = write_layer(folder, app_dir, epoch, handle, empty_dirs)
@@ -436,8 +683,11 @@ def build(args):
             "os": "linux",
             "created": iso(epoch),
             "config": image_config,
-            "rootfs": {"type": "layers", "diff_ids": base_diff_ids + [diff_id]},
+            "rootfs": {"type": "layers",
+                       "diff_ids": base_diff_ids + [l["digest"] for l, _, _ in package_layers] + [diff_id]},
             "history": (base_config.get("history") or []) + [
+                {"created": iso(epoch), "created_by": f"build-oci-image: Debian package {p['name']} {p['version']}"}
+                for _, _, p in package_layers] + [
                 {"created": iso(epoch), "created_by": f"build-oci-image: the folder at {app_dir}"}],
         }
         config_bytes = canonical(config)
@@ -446,7 +696,7 @@ def build(args):
             "mediaType": MT_MANIFEST,
             "config": {"mediaType": MT_CONFIG, "digest": sha256_digest(config_bytes), "size": len(config_bytes)},
             "layers": [{"mediaType": l["mediaType"], "digest": l["digest"], "size": l["size"]}
-                       for l, _ in base_layers] + [layer],
+                       for l, _ in base_layers] + [l for l, _, _ in package_layers] + [layer],
         }
         if labels:
             manifest["annotations"] = labels
@@ -463,6 +713,8 @@ def build(args):
                  diff_id: (None, layer_path)}
         for base_layer, path in base_layers:
             blobs[base_layer["digest"]] = (None, path)
+        for package_layer, path, _ in package_layers:
+            blobs[package_layer["digest"]] = (None, path)
         partial = os.path.join(work, "image.tar")
         with tarfile.open(partial, "w", format=tarfile.PAX_FORMAT) as tar:
             add_dir(tar, "blobs", epoch)

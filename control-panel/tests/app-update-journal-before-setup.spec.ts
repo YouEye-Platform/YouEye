@@ -60,7 +60,12 @@ test('a damaged receipt still fails closed without the registry: its alarm can n
     /names no app is damaged/);
 });
 
-test('the start logs why the journal could not be inspected', () => {
+test('the start logs why the journal could not be inspected, stops the app queue, and goes no further', () => {
   const instrumentation = readFileSync(join(root, 'src/instrumentation.ts'), 'utf8');
-  assert.match(instrumentation, /\} catch \(error\) \{\n\s+console\.error\("\[instrumentation\] app-update journals could not be inspected; platform reconciliation remains stopped:", error\);\n\s+return;/);
+  const gaveUp = instrumentation.match(/\} catch \(error\) \{\n\s+console\.error\("\[instrumentation\] app-update journals could not be inspected; platform reconciliation remains stopped:", error\);\n([\s\S]*?)\n\s+return;\n/);
+  assert.ok(gaveUp, 'the journal catch logs and returns');
+  // Nothing would ever start the queue after this return: installs and updates are refused with the reason instead.
+  assert.match(gaveUp[1], /\.stopAppQueue\(\)/);
+  // The queue's own start failing stops it too.
+  assert.match(instrumentation, /the app queue could not start; installs and updates are refused until the Control Panel restarts:", error\);\n\s+try \{\n\s+const \{ APP_QUEUE_START_FAILED_MESSAGE, stopAppQueue \} = await import\("@\/lib\/market\/app-queue"\);\n\s+stopAppQueue\(APP_QUEUE_START_FAILED_MESSAGE\);/);
 });

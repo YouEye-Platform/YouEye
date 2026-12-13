@@ -410,14 +410,29 @@ func (r NativeCoreRuntime) recoverCoreParts(ctx context.Context, j CoreJournal) 
 }
 
 // commitCoreParts removes the old containers a finished update kept, and their images. Best effort: what is left
-// stays for the next finished update (verify-members commits it first).
+// stays for the next finished update (verify-members commits it first). A part that runs a tried image (`youeye core
+// try`) keeps the release's container its try kept, and one whose container is missing (a replacement under way)
+// keeps what it has. A tried container an update kept goes like any other, but not while a try runs (it holds the try
+// lock; this holds it for the loop): its --undo of a kept try keeps the try so until the release's answers.
 func (r NativeCoreRuntime) commitCoreParts(ctx context.Context, out *CorePruneResult) {
 	if r.Parts.Parts.API == nil || !r.Services.coreNoUnfinishedRequest() {
 		return
 	}
+	tryRunning := true
+	if unlock, err := corepart.LockTry(); err == nil {
+		tryRunning = false
+		defer unlock()
+	}
 	for _, name := range coreParts {
 		pending, err := r.Parts.Parts.Pending(ctx, name)
 		if err != nil || !pending {
+			continue
+		}
+		current, found, err := r.Parts.Parts.Inspect(ctx, name)
+		if err != nil || !found || corepart.IsTry(current) {
+			continue
+		}
+		if kept, found, err := r.Parts.Parts.Inspect(ctx, name+corepart.PreviousSuffix); err != nil || !found || (tryRunning && corepart.IsTry(kept)) {
 			continue
 		}
 		if err := r.Parts.Parts.Commit(ctx, name); err != nil {
@@ -432,6 +447,13 @@ func (r NativeCoreRuntime) commitCoreParts(ctx context.Context, out *CorePruneRe
 // NoUnfinishedRequest reports that no System update request is unfinished and the platform is not reserved (the
 // guard the pruning of finished updates uses); disk care starts a scrub or TRIM only then.
 func (r NativeCoreRuntime) NoUnfinishedRequest() bool { return r.Services.coreNoUnfinishedRequest() }
+
+// CoreSystemIdle is that guard for work outside an update that changes a core part (`youeye core try`): no System
+// update request is unfinished, no independent copy is being prepared and nothing reserved the platform. stateRoot is
+// the System update's state (CoreStatePath), dataRoot the data disk.
+func CoreSystemIdle(stateRoot, dataRoot string) bool {
+	return NativeCoreServices{Checkpoint: NativeCoreCheckpoint{Root: stateRoot, DataRoot: dataRoot}}.coreNoUnfinishedRequest()
+}
 
 // coreNoUnfinishedRequest: nothing owns the platform lifecycle and the current
 // request, if any, has ended. Unreadable state counts as unfinished.

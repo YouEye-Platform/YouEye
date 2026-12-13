@@ -11,7 +11,7 @@ import {
   type AppConnection, type AppLink, type ConnectionSuggestion,
 } from '../src/components/settings-shell/app-connections-model';
 import { createSuggestionsStore } from '../src/components/settings-shell/connection-suggestions-store';
-import { load } from './fixtures/market-world';
+import { load, loadSuggestionsRoute } from './fixtures/market-world';
 
 const ROOT = process.env.CONTROL_PANEL_ROOT || join(import.meta.dirname, '..');
 const read = (p: string) => englishInterfaceSource(readFileSync(join(ROOT, p), 'utf8'));
@@ -476,7 +476,7 @@ function approveRoute(
   result: { bridge: Record<string, unknown>; activated: boolean; waitingFor?: string; setupFailed?: { step?: string; reason: string } },
   world: { suggestions?: unknown[]; bridges?: unknown[]; connected?: string[]; removed?: string[] } = {},
 ) {
-  return load('src/app/api/suggestions/route.ts', {
+  return loadSuggestionsRoute({
     'next/server': { NextResponse: { json: (body: unknown, init?: { status?: number }) => ({ body, status: init?.status ?? 200 }) } },
     '@/lib/auth/rbac': { requireAdminCsrf: async () => ({}), requireAdmin: async () => ({}) },
     '@/lib/bridges/suggestions': {
@@ -559,7 +559,7 @@ test('the Market approves a pair by its two apps: the suggestion it finds, remov
   const bridge = { id: 'sonarr-to-prowlarr', active: true };
   const asked: string[] = [];
   const world = { suggestions: [] as unknown[], bridges: [], connected: [] as string[], removed: [] as string[] };
-  const route = load('src/app/api/suggestions/route.ts', {
+  const route = loadSuggestionsRoute({
     'next/server': { NextResponse: { json: (body: unknown, init?: { status?: number }) => ({ body, status: init?.status ?? 200 }) } },
     '@/lib/auth/rbac': { requireAdminCsrf: async () => ({}), requireAdmin: async () => ({}) },
     '@/lib/bridges/suggestions': {
@@ -662,7 +662,7 @@ test('a bundle install keeps what it left undone on screen instead of "Done — 
   const hook = read('src/components/market/bundle-install.tsx');
   assert.match(hook, /if \(evt\.message === 'done' \|\| evt\.message === 'done with failures'\) \{\s*if \(evt\.detail\) problems = bundleProblems\(evt\.detail\);/);
   assert.match(hook, /if \(problems\.length > 0\) \{\s*failed = true;\s*message = "Not everything in this bundle worked";\s*\} else if \(!failed\) \{\s*message = "Done — wired and ready\.";/);
-  assert.match(hook, /setBundleResult\(\{ bundleId, failed, message, problems \}\);/);
+  assert.match(hook, /setBundleResult\(\{ bundleId, failed, message, problems, installed \}\);/);
   // A setup failure without a reason says so without a dangling colon.
   assert.match(hook, /\{problem\.reason\s*\? "\{appName\(problem\.from\)\} is connected to \{appName\(problem\.to\)\}, but setup failed: \{problem\.reason\}"\s*: "\{appName\(problem\.from\)\} is connected to \{appName\(problem\.to\)\}, but setup failed\."\}/);
   assert.match(read('src/app/market/page.tsx'), /\{bundleResult\?\.bundleId === b\.id && bundleResult\.problems\.length > 0 && \(\s*<BundleProblems problems=\{bundleResult\.problems\} appName=\{appName\} \/>/);

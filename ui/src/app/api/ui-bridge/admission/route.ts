@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyBridgeToken } from '@/lib/admin/bridge-client';
-import { admissionLeases } from '@/lib/admission/store';
+import { admissionLeases, saveProjectionReceipt } from '@/lib/admission/store';
 import { db, ensureSchema } from '@/db';
-import { users, admissionProjections, identityDeletions } from '@/db/schema';
-import { eq } from 'drizzle-orm';
+import { users, identityDeletions } from '@/db/schema';
 import { isAdmissionPolicy, isAdmissionPrincipal, type AdmissionProjection } from '../../../../../../shared/admission';
 
 export const dynamic = 'force-dynamic';
@@ -41,12 +40,7 @@ export async function POST(request: NextRequest) {
   }
   const deleted = payload.principals.filter(p => p.deleted).map(p => ({ identityId: p.id }));
   if (deleted.length) await db.insert(identityDeletions).values(deleted).onConflictDoNothing();
-  await db.insert(admissionProjections).values({
-    appId: payload.policy.appId, installationId: payload.policy.installationId,
-    revision: String(payload.policy.revision), snapshot: payload,
-  }).onConflictDoUpdate({ target: admissionProjections.appId, set: {
-    installationId: payload.policy.installationId, revision: String(payload.policy.revision), snapshot: payload,
-  } });
+  await saveProjectionReceipt(payload);
   return NextResponse.json({
     installationId: payload.policy.installationId, revision: payload.policy.revision,
     sequence: payload.sequence, challenge: admissionLeases.challenge,

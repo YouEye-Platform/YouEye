@@ -1,6 +1,7 @@
 package installer
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strconv"
@@ -32,7 +33,26 @@ const (
 
 type proxmoxInventoryMsg struct {
 	Inventory proxmoxApplianceInventory
-	Err       error
+	Pending   []proxmoxPendingInstall
+	// Warning is a start-time check that failed without stopping the installer (stray answer discs it could not
+	// delete).
+	Warning error
+	Err     error
+}
+
+// proxmoxCleanedMsg ends "Stop the VM and remove its installer media".
+type proxmoxCleanedMsg struct {
+	VMID int
+	Err  error
+}
+
+// proxmoxStartChoice is a row of the first page: a pending install to follow, finish or clean up, then Quick and
+// Advanced.
+type proxmoxStartChoice struct {
+	Kind   string
+	VMID   int
+	Label  string
+	Detail string
 }
 
 type proxmoxExistingMsg struct {
@@ -85,10 +105,16 @@ var proxmoxAdvancedFields = []proxmoxFormField{
 
 type proxmoxApplianceModel struct {
 	opts      CLIOptions
+	runner    proxmoxCommandRunner
 	phase     proxmoxTUIPhase
 	inventory proxmoxApplianceInventory
 	config    proxmoxApplianceConfig
 	existing  compatibleProxmoxApplianceVM
+	pending   []proxmoxPendingInstall
+	warning   error
+	// followVMID is the VM whose install unit the progress page follows.
+	followVMID int
+	notice     string
 
 	choice       int
 	cursor       int
@@ -117,16 +143,62 @@ func newProxmoxApplianceModel(opts CLIOptions) proxmoxApplianceModel {
 	bar := newProgressBar()
 	bar.Width = proxmoxSideWidth - 5
 	return proxmoxApplianceModel{
-		opts: opts, phase: proxmoxPhaseLoading, inputs: make(map[string]textinput.Model), releaseAPIs: make(map[string]string),
+		opts: opts, runner: execProxmoxCommandRunner{}, phase: proxmoxPhaseLoading, inputs: make(map[string]textinput.Model), releaseAPIs: make(map[string]string),
 		bar: bar, game: tetris.New(), stage: "Inspecting Proxmox host",
 	}
 }
 
 func (m proxmoxApplianceModel) Init() tea.Cmd {
+	runner := m.runner
 	return func() tea.Msg {
-		inventory, err := discoverProxmoxApplianceInventory(execProxmoxCommandRunner{})
-		return proxmoxInventoryMsg{Inventory: inventory, Err: err}
+		inventory, err := discoverProxmoxApplianceInventory(runner)
+		if err != nil {
+			return proxmoxInventoryMsg{Err: err}
+		}
+		pending, warning := prepareProxmoxInstallerStart(inventory, proxmoxDefaultCacheRoot, runner)
+		return proxmoxInventoryMsg{Inventory: inventory, Pending: pending, Warning: warning}
 	}
+}
+
+// startChoices are the first page's rows: what a half-done or running install needs, then Quick and Advanced.
+func (m proxmoxApplianceModel) startChoices() []proxmoxStartChoice {
+	var choices []proxmoxStartChoice
+	for _, pending := range m.pending {
+		vm := fmt.Sprintf("VM %d", pending.VMID)
+		if pending.Name != "" {
+			vm += " (" + pending.Name + ")"
+		}
+		switch pending.State {
+		case proxmoxPendingRunning:
+			choices = append(choices, proxmoxStartChoice{Kind: "follow", VMID: pending.VMID, Label: "Follow the install into " + vm,
+				Detail: "It runs on its own; this screen only shows its progress"})
+		case proxmoxPendingStopped:
+			choices = append(choices, proxmoxStartChoice{Kind: "finish", VMID: pending.VMID, Label: "Finish installation of " + vm,
+				Detail: "Its install stopped before the first boot: detach the installer media and boot it; nothing is erased"})
+		case proxmoxPendingAttached:
+			choices = append(choices,
+				proxmoxStartChoice{Kind: "finish", VMID: pending.VMID, Label: "Finish installation of " + vm,
+					Detail: "It still runs the installer: wait for it to power off, then boot it; nothing is erased"},
+				proxmoxStartChoice{Kind: "clean", VMID: pending.VMID, Label: "Stop " + vm + " and remove its installer media",
+					Detail: "For an install that failed; reinstall it afterwards"})
+		}
+	}
+	return append(choices,
+		proxmoxStartChoice{Kind: "quick", Label: "Quick install", Detail: "4 CPU · 8 GiB RAM · 128 GiB installation drive"},
+		proxmoxStartChoice{Kind: "advanced", Label: "Advanced", Detail: "VM, storage, network, release source, and reinstall controls"},
+	)
+}
+
+// followInstall shows the progress of VM vmid's install unit; leaving the screen never stops the install.
+func (m proxmoxApplianceModel) followInstall(vmid int, progressPath, stage string) (tea.Model, tea.Cmd) {
+	m.err = nil
+	m.followVMID = vmid
+	m.phase = proxmoxPhaseProgress
+	m.stage = stage
+	m.detail = ""
+	m.percent = 0
+	m.progressCh = followProxmoxInstall(context.Background(), vmid, progressPath, m.runner)
+	return m, tea.Batch(listenProxmoxProgress(m.progressCh), m.game.Init())
 }
 
 func (m proxmoxApplianceModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -140,6 +212,16 @@ func (m proxmoxApplianceModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch m.phase {
 	case proxmoxPhaseLoading:
+		if result, ok := msg.(proxmoxCleanedMsg); ok {
+			if result.Err != nil {
+				m.err = result.Err
+				m.phase = proxmoxPhaseError
+				return m, nil
+			}
+			m.notice = fmt.Sprintf("VM %d was stopped and its installer media removed. Its install did not finish: reinstall it (Advanced, operation Reinstall).", result.VMID)
+			m.phase = proxmoxPhaseDone
+			return m, nil
+		}
 		if result, ok := msg.(proxmoxInventoryMsg); ok {
 			if result.Err != nil {
 				m.err = result.Err
@@ -147,19 +229,44 @@ func (m proxmoxApplianceModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.inventory = result.Inventory
+			m.pending = result.Pending
+			m.warning = result.Warning
 			m.config = proxmoxApplianceConfigFromOptions(m.opts, m.inventory)
 			m.initAdvancedInputs()
+			m.choice = 0
 			m.phase = proxmoxPhaseChoice
 		}
 		return m, nil
 
 	case proxmoxPhaseChoice:
 		if key, ok := msg.(tea.KeyMsg); ok {
+			choices := m.startChoices()
 			switch key.String() {
-			case "up", "k", "down", "j":
-				m.choice = 1 - m.choice
+			case "up", "k":
+				m.choice = (m.choice - 1 + len(choices)) % len(choices)
+			case "down", "j":
+				m.choice = (m.choice + 1) % len(choices)
 			case "enter":
-				if m.choice == 0 {
+				choice := choices[min(m.choice, len(choices)-1)]
+				switch choice.Kind {
+				case "follow":
+					return m.followInstall(choice.VMID, "", fmt.Sprintf("Following the install into VM %d", choice.VMID))
+				case "finish":
+					request := proxmoxUnitRequest{Action: proxmoxUnitActionFinish, Config: proxmoxApplianceConfig{VMID: choice.VMID}}
+					progressPath, err := startProxmoxInstallUnit(request, m.runner)
+					if err != nil {
+						m.err = err
+						m.phase = proxmoxPhaseError
+						return m, nil
+					}
+					return m.followInstall(choice.VMID, progressPath, fmt.Sprintf("Finishing the installation of VM %d", choice.VMID))
+				case "clean":
+					m.phase = proxmoxPhaseLoading
+					m.stage = fmt.Sprintf("Stopping VM %d and removing its installer media", choice.VMID)
+					vmid, runner := choice.VMID, m.runner
+					return m, func() tea.Msg { return proxmoxCleanedMsg{VMID: vmid, Err: cleanUpProxmoxInstall(vmid, runner)} }
+				}
+				if choice.Kind == "quick" {
 					m.quick = true
 					m.config.Operation = "create"
 					m.config.CPUCores = proxmoxQuickCPU
@@ -238,11 +345,14 @@ func (m proxmoxApplianceModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if key.String() == "enter" {
 				m.config.EraseConfirmed = true
 				m.err = nil
-				m.phase = proxmoxPhaseProgress
-				m.stage = "Starting installation"
-				m.percent = 0
-				m.progressCh = startProxmoxApplianceProvision(m.config, m.inventory)
-				return m, tea.Batch(listenProxmoxProgress(m.progressCh), m.game.Init())
+				// From here the install runs in its own unit: closing this window only stops following it.
+				progressPath, err := startProxmoxInstallUnit(proxmoxUnitRequest{Action: proxmoxUnitActionInstall, Config: m.config}, m.runner)
+				if err != nil {
+					m.err = err
+					m.phase = proxmoxPhaseError
+					return m, nil
+				}
+				return m.followInstall(m.config.VMID, progressPath, "Starting installation")
 			}
 		}
 		return m, nil
@@ -429,7 +539,7 @@ func (m *proxmoxApplianceModel) validateAdvancedPage() error {
 		if m.config.Name == "" {
 			return fmt.Errorf("VM name is required")
 		}
-		return nil
+		return refuseExistingProxmoxVMID(m.config)
 	}
 	validateResources := func() error {
 		if m.config.CPUCores < proxmoxMinimumCPU {
@@ -560,9 +670,9 @@ func (m proxmoxApplianceModel) prepareProxmoxReview() (tea.Model, tea.Cmd) {
 	m.eraseChoice = 0
 	if m.config.Operation == "reinstall" {
 		m.phase = proxmoxPhaseReviewLoading
-		vmid := m.config.VMID
+		vmid, runner := m.config.VMID, m.runner
 		return m, func() tea.Msg {
-			existing, err := inspectCompatibleProxmoxApplianceVM(vmid, execProxmoxCommandRunner{})
+			existing, err := inspectCompatibleProxmoxApplianceVM(vmid, runner)
 			return proxmoxExistingMsg{Existing: existing, Err: err}
 		}
 	}
@@ -840,13 +950,21 @@ func (m proxmoxApplianceModel) View() string {
 	case proxmoxPhaseLoading:
 		content = m.centeredPanel("YouEye Installer", m.stage, "")
 	case proxmoxPhaseChoice:
-		body := strings.Join([]string{
-			theme.Title.Render("YouEye Installer"), "",
-			theme.Row(m.choice == 0, "Quick install"), theme.Dim.Render("  4 CPU · 8 GiB RAM · 128 GiB installation drive"), "",
-			theme.Row(m.choice == 1, "Advanced"), theme.Dim.Render("  VM, storage, network, release source, and reinstall controls"),
-			"", proxmoxKeys("Up/Down select", "Enter continue", "Esc quit"),
-		}, "\n")
-		content = m.panel(body)
+		rows := []string{theme.Title.Render("YouEye Installer"), ""}
+		for index, choice := range m.startChoices() {
+			if index > 0 {
+				rows = append(rows, "")
+			}
+			rows = append(rows, theme.Row(m.choice == index, choice.Label))
+			for _, line := range wrapText(choice.Detail, proxmoxPanelWidth-4) {
+				rows = append(rows, theme.Dim.Render("  "+line))
+			}
+		}
+		if m.warning != nil {
+			rows = append(rows, "", theme.Caution.Render(strings.Join(wrapText(m.warning.Error(), proxmoxPanelWidth-2), "\n")))
+		}
+		rows = append(rows, "", proxmoxKeys("Up/Down select", "Enter continue", "Esc quit"))
+		content = m.panel(strings.Join(rows, "\n"))
 	case proxmoxPhaseAdvanced:
 		content = m.advancedView()
 	case proxmoxPhaseReviewLoading:
@@ -856,6 +974,10 @@ func (m proxmoxApplianceModel) View() string {
 	case proxmoxPhaseProgress:
 		content = m.progressView()
 	case proxmoxPhaseDone:
+		if m.resultURL == "" {
+			content = m.centeredPanel("YouEye Installer", m.notice, "Enter close")
+			break
+		}
 		content = m.panel(strings.Join([]string{
 			theme.Done.Render("YouEye is ready"), "",
 			theme.Key.Render(m.resultURL), "",
@@ -1036,7 +1158,9 @@ func (m proxmoxApplianceModel) progressView() string {
 		theme.Body.Render(m.stage),
 		theme.Dim.Render(wrapFixed(m.detail, proxmoxSideWidth, 2)), "",
 		m.bar.View() + " " + pct,
-		"", "", "",
+		"",
+		theme.Dim.Render("You can close this window: the install goes on."),
+		theme.Dim.Render("Watch it: " + proxmoxInstallWatchHint(m.followVMID)),
 		tetris.Header(), m.game.Stats(), "", m.game.Next(),
 	}
 	if status := m.game.Status(); status != "" {

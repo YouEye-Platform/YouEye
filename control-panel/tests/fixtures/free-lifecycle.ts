@@ -4,6 +4,7 @@
  */
 export const freeLifecycle = {
   withUserOperationLockWait: <T>(work: () => T | Promise<T>) => Promise.resolve().then(work),
+  withAppLifecycle: <T>(_appId: string, work: () => T | Promise<T>) => Promise.resolve().then(work),
   withPlatformLifecycle: <T>(work: () => T | Promise<T>) => Promise.resolve().then(work),
   holdPlatformLifecycle: async () => ({
     run: <T>(work: () => T | Promise<T>) => Promise.resolve().then(work),

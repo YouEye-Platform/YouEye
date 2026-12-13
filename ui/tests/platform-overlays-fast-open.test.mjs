@@ -29,13 +29,12 @@ test("drawer and launcher embeds never show a false empty-app state while loadin
   const drawer = read("src/components/layout/app-drawer.tsx");
   const launcher = read("src/components/layout/launcher.tsx");
 
-  assert.match(drawer, /appsLoaded/);
-  assert.match(drawer, /appsError/);
-  assert.match(drawer, /!appsLoaded/);
+  assert.match(drawer, /loadState === "loading" && !data/);
+  assert.match(drawer, /loadState === "error" && !data/);
   assert.match(drawer, /youeye:overlay-visibility/);
-  assert.match(launcher, /loaded/);
+  assert.match(launcher, /useState<"loading" \| "ready" \| "error">\("loading"\)/);
   assert.match(launcher, /loadError/);
-  assert.match(launcher, /!loaded/);
+  assert.match(launcher, /\{loading \? \(/);
   assert.match(launcher, /youeye:overlay-visibility/);
 });
 

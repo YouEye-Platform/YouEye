@@ -13,6 +13,7 @@ import { identityOperation } from '../identity/internal-api';
 import { clearForwardAuthCaches } from '../identity/forward-auth-cache';
 import { assertRestoredAdmission } from '../backup/app-restore-intent';
 import { reopenRetainedPolicySql } from './reopen-sql';
+import { gateBypassRules, isGateBypassList, type GateBypassEntry, type GateBypassRule } from './gate-bypass';
 
 export { evaluateAdmission };
 const POLICY_SELECT = `
@@ -199,8 +200,11 @@ async function resolveAdmissionRouteHere(host: string, path: string): Promise<Ad
     ORDER BY length(r.path_prefix) DESC LIMIT 1`);
   return match[0] ? getAdmissionPolicy(match[0].app_id) : null;
 }
-/** Every admission route on a host with its app's policy, for in-memory matching. */
-async function listAdmissionHostRoutesHere(host: string): Promise<Array<{ pathPrefix: string; policy: AdmissionPolicy }>> {
+/**
+ * Every admission route on a host with its app's policy, for in-memory matching, and the paths of that app the gate
+ * lets through on the app's own key on this host (`gateBypass`, manifest `gate_bypass:`; absent when none).
+ */
+async function listAdmissionHostRoutesHere(host: string): Promise<Array<{ pathPrefix: string; policy: AdmissionPolicy; gateBypass?: GateBypassRule[] }>> {
   await ensureIdentitySchema();
   if (!/^[a-z0-9.-]+$/.test(host)) return [];
   const routes = await rows<{ path_prefix: string; app_id: string }>(`
@@ -208,9 +212,22 @@ async function listAdmissionHostRoutesHere(host: string): Promise<Array<{ pathPr
     WHERE r.host = ${sql(host)}`);
   const policies = new Map<string, AdmissionPolicy | null>();
   for (const appId of new Set(routes.map(route => route.app_id))) policies.set(appId, await getAdmissionPolicy(appId));
+  const bypass = new Map<string, GateBypassRule[]>();
+  if (routes.length) {
+    for (const rule of await rows<{ installation_id: string; path: string; prefix: boolean; methods: string[] }>(`
+      SELECT installation_id::text, path, prefix, methods FROM admission_gate_bypass WHERE host = ${sql(host)}
+      ORDER BY installation_id, path, prefix`)) {
+      if (!Array.isArray(rule.methods)) continue;
+      const list = bypass.get(rule.installation_id) ?? [];
+      list.push({ path: rule.path, prefix: rule.prefix === true, methods: rule.methods.filter(m => typeof m === 'string') });
+      bypass.set(rule.installation_id, list);
+    }
+  }
   return routes.flatMap(route => {
     const policy = policies.get(route.app_id);
-    return policy ? [{ pathPrefix: route.path_prefix, policy }] : [];
+    if (!policy) return [];
+    const gateBypass = bypass.get(policy.installationId);
+    return [{ pathPrefix: route.path_prefix, policy, ...(gateBypass?.length ? { gateBypass } : {}) }];
   });
 }
 export async function updateAdmissionPolicy(input: {
@@ -302,6 +319,125 @@ async function applyInstallPublicAccessHere(input: {
   return (await getAdmissionPolicy(input.appId))?.publicAccess === true;
 }
 
+/**
+ * Closes an app's gate (public access off) because the app now signs in with YouEye only: its own login is off behind
+ * YouEye's proxy (manifest `gate_bypass:`, the owner's choice), so an open address would let anyone in. Called by the
+ * update that moves an installed app there (before the new release runs) and by an install that kept an open policy.
+ * Who may enter stays as it is, except with `onlyMeUnlessChosen` (the update that moves an app there): "everyone" that
+ * no administrator ever chose people for becomes "Only me", because everyone let in is the app's administrator. Only a
+ * `policy_changed` row that set people counts as a choice ("Only me", users or groups), or any change of a policy that
+ * did not start as "everyone" (made "Only me" at install or by a recovery path: its "everyone" was chosen); one that
+ * only turned "Only users" on or off, or changed the owner, of an install that started as "everyone" does not. Audited as `public_access_closed_youeye_sign_in` by the
+ * administrator who acts, or by the app's owner for an unattended update.
+ */
+async function closeGateForYouEyeSignInHere(input: {
+  appId: string; actorId?: string; at: 'install' | 'update'; version?: string; onlyMeUnlessChosen?: boolean;
+}): Promise<{ closed: boolean; onlyMe: boolean }> {
+  if (!isAppId(input.appId) || (input.actorId !== undefined && !isUuid(input.actorId))) throw new Error('Invalid app');
+  await ensureIdentitySchema();
+  const details = json({ publicAccess: false, at: input.at, ...(input.version ? { version: String(input.version).slice(0, 128) } : {}) });
+  const actor = input.actorId
+    ? `(SELECT id FROM admission_principals WHERE id = ${sql(input.actorId)}::uuid)` : 'NULL::uuid';
+  const onlyMe = input.onlyMeUnlessChosen === true ? 'true' : 'false';
+  const changed = await statementRows<{ installation_id: string; was_public: boolean; only_me: boolean }>(`
+    eligible AS (
+      SELECT p.installation_id, p.public_access, ${onlyMe} AND p.mode = 'all_users' AND p.user_ids = '[]'::jsonb
+        AND p.group_ids = '[]'::jsonb AND NOT EXISTS (SELECT 1 FROM admission_audit a
+          WHERE a.installation_id = p.installation_id AND a.action = 'policy_changed'
+            AND (COALESCE(a.details->>'mode', 'all_users') <> 'all_users'
+              OR COALESCE(a.details->'userIds', '[]'::jsonb) NOT IN ('[]'::jsonb, 'null'::jsonb)
+              OR COALESCE(a.details->'groupIds', '[]'::jsonb) NOT IN ('[]'::jsonb, 'null'::jsonb)
+              OR NOT EXISTS (SELECT 1 FROM admission_audit b WHERE b.installation_id = p.installation_id
+                AND b.action = 'install_baseline' AND b.details->>'mode' = 'all_users'))) AS unchosen
+      FROM admission_policies p WHERE p.app_id = ${sql(input.appId)} AND p.state IN ('ready','pending','quarantined')
+      FOR UPDATE OF p
+    ), changed AS (
+      UPDATE admission_policies p SET public_access = false,
+        mode = CASE WHEN e.unchosen THEN 'owner' ELSE p.mode END, revision = p.revision + 1, updated_at = now()
+      FROM eligible e WHERE p.installation_id = e.installation_id AND (e.public_access OR e.unchosen)
+      RETURNING p.installation_id, p.revision, p.owner_id, p.mode, e.public_access AS was_public, e.unchosen AS only_me
+    ), audited AS (
+      INSERT INTO admission_audit (installation_id, actor_id, action, revision, details)
+      SELECT installation_id, COALESCE(${actor}, owner_id), 'public_access_closed_youeye_sign_in', revision,
+        ${details} || jsonb_build_object('mode', mode)
+      FROM changed
+    )`, 'SELECT installation_id::text, was_public, only_me FROM changed');
+  clearForwardAuthCaches();
+  return { closed: changed.some(row => row.was_public === true), onlyMe: changed.some(row => row.only_me === true) };
+}
+
+/**
+ * The switch "Sign in with YouEye" in an app's Access settings, on the gate's side (the caller renders the app again).
+ * On closes the gate (who may enter stays); off leaves it as it is: the app's own login is back and "Only users" is
+ * unlocked, so an administrator may open it there. Audited as `youeye_sign_in_on` or `youeye_sign_in_off` by the
+ * administrator, also when the gate did not change. Returns the gate after it.
+ */
+async function switchYouEyeSignInGateHere(input: {
+  appId: string; actorId: string; on: boolean;
+}): Promise<{ publicAccess: boolean }> {
+  if (!isAppId(input.appId) || !isUuid(input.actorId)) throw new Error('Invalid app');
+  await ensureIdentitySchema();
+  // On closes the gate; off leaves it as it is (an administrator opens it with "Only users").
+  const target = input.on ? 'false' : 'e.public_access';
+  const rowsChanged = await statementRows<{ public_access: boolean }>(`
+    eligible AS (
+      SELECT installation_id, public_access, revision, owner_id FROM admission_policies
+      WHERE app_id = ${sql(input.appId)} AND state IN ('ready','pending','quarantined')
+      FOR UPDATE
+    ), changed AS (
+      UPDATE admission_policies p SET public_access = ${target}, revision = p.revision + 1, updated_at = now()
+      FROM eligible e WHERE p.installation_id = e.installation_id AND p.public_access <> ${target}
+      RETURNING p.installation_id, p.revision, p.public_access
+    ), audited AS (
+      INSERT INTO admission_audit (installation_id, actor_id, action, revision, details)
+      SELECT e.installation_id, COALESCE((SELECT id FROM admission_principals WHERE id = ${sql(input.actorId)}::uuid), e.owner_id),
+        ${sql(input.on ? 'youeye_sign_in_on' : 'youeye_sign_in_off')}, COALESCE(c.revision, e.revision),
+        jsonb_build_object('youeyeSignIn', ${input.on ? 'true' : 'false'}, 'publicAccess', COALESCE(c.public_access, e.public_access))
+      FROM eligible e LEFT JOIN changed c USING (installation_id)
+    )`, 'SELECT COALESCE(c.public_access, e.public_access) AS public_access FROM eligible e LEFT JOIN changed c USING (installation_id)');
+  if (!rowsChanged.length) throw new Error('The app has no access policy');
+  clearForwardAuthCaches();
+  return { publicAccess: rowsChanged[0].public_access === true };
+}
+
+/**
+ * The installation's bypass list (manifest `gate_bypass:`, from its install record) on its own host, replacing what
+ * was there (another host's rows too: the address changed). Written only when it differs; forward auth in this
+ * process sees a change at once, and others' caches within their 10 s.
+ */
+async function setGateBypassHere(installationId: string, host: string, entries: GateBypassEntry[]): Promise<void> {
+  if (!isUuid(installationId) || !/^[a-z0-9.-]+$/.test(host) || !isGateBypassList(entries)) {
+    throw new Error('Invalid gate bypass list');
+  }
+  await ensureIdentitySchema();
+  const wanted = new Map<string, { path: string; prefix: boolean; methods: string[]; why: string }>();
+  for (const entry of entries) {
+    for (const rule of gateBypassRules([entry])) {
+      const key = `${rule.path}|${rule.prefix}`;
+      const known = wanted.get(key);
+      // The schema refuses a path listed twice; a record that has one keeps every method it names, once.
+      if (known) known.methods = [...new Set([...known.methods, ...rule.methods])];
+      else wanted.set(key, { ...rule, why: entry.why });
+    }
+  }
+  const current = await rows<{ host: string; path: string; prefix: boolean; methods: string[]; why: string }>(`
+    SELECT host, path, prefix, methods, why FROM admission_gate_bypass
+    WHERE installation_id = ${sql(installationId)}::uuid ORDER BY host, path, prefix`);
+  const same = current.length === wanted.size && current.every(row => {
+    const want = wanted.get(`${row.path}|${row.prefix}`);
+    return row.host === host && want !== undefined && want.why === row.why
+      && JSON.stringify(row.methods) === JSON.stringify(want.methods);
+  });
+  if (same) return;
+  await command(`BEGIN;
+    DELETE FROM admission_gate_bypass WHERE installation_id = ${sql(installationId)}::uuid;
+    ${[...wanted.values()].map(rule => `INSERT INTO admission_gate_bypass (installation_id, host, path, prefix, methods, why)
+      VALUES (${sql(installationId)}::uuid, ${sql(host)}, ${sql(rule.path)}, ${rule.prefix ? 'true' : 'false'},
+        ${json(rule.methods)}, ${sql(rule.why)});`).join('\n    ')}
+    COMMIT;`);
+  clearForwardAuthCaches();
+}
+
 async function saveResourceOwnershipHere(resource: ResourceOwnership): Promise<void> {
   if (!isResourceOwnership(resource)) throw new Error('Invalid persistent resource declaration');
   await ensureIdentitySchema();
@@ -362,6 +498,9 @@ export const forgetAppAdmissionRoutes = identityOperation('admission.forgetAppAd
 export const resolveAdmissionRoute = identityOperation('admission.resolveAdmissionRoute', resolveAdmissionRouteHere);
 export const listAdmissionHostRoutes = identityOperation('admission.listAdmissionHostRoutes', listAdmissionHostRoutesHere);
 export const applyInstallPublicAccess = identityOperation('admission.applyInstallPublicAccess', applyInstallPublicAccessHere);
+export const closeGateForYouEyeSignIn = identityOperation('admission.closeGateForYouEyeSignIn', closeGateForYouEyeSignInHere);
+export const switchYouEyeSignInGate = identityOperation('admission.switchYouEyeSignInGate', switchYouEyeSignInGateHere);
+export const setGateBypass = identityOperation('admission.setGateBypass', setGateBypassHere);
 export const saveResourceOwnership = identityOperation('admission.saveResourceOwnership', saveResourceOwnershipHere);
 export const getAdmissionResourceOwners = identityOperation('admission.getAdmissionResourceOwners', getAdmissionResourceOwnersHere);
 export const setAdmissionAppEnabled = identityOperation('admission.setAdmissionAppEnabled', setAdmissionAppEnabledHere);

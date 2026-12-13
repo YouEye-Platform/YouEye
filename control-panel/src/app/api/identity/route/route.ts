@@ -41,7 +41,7 @@ export async function POST(request: NextRequest) {
   if (raw.setup_completed) {
     // A server rename is a user operation: it waits for a busy lifecycle lock like the other reconfigure routes.
     try {
-      await withUserOperationLockWait(() => reconfigure({ subdomains }, () => undefined));
+      await withUserOperationLockWait(() => reconfigure({ subdomains, resumable: true }, () => undefined));
     } catch (error) {
       const refused = lifecycleRefusalResponse(error);
       if (refused) return refused;

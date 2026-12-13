@@ -1,33 +1,28 @@
 /**
- * NotificationItem.
+ * NotificationItem: one notification as a card at the full width of the menu, the phone's sheet or the page.
  *
- * One notification rendered to the `notifications.html` shape, shared by the bell
- * popover and the full /notifications page:
- *   - an unread blue dot at the left edge,
- *   - a `.via` attribution row (16px app chip + app name + time) rendered by the UI
- *     OUTSIDE the embed (anti-impersonation) with a hover-revealed dismiss,
- *   - a body that is the app's own <UnifiedEmbed kind="notification"> when it declares
- *     a notification surface, otherwise the standard fallback row. The embed's
- *     timeout fallback is that same standard row — never silent.
+ * A small header drawn by YouEye (the app's icon in its colour, its name or "YouEye", the time it came, a dot while
+ * it is new, More and ×), outside anything the app draws (attribution), and below it the body at the full width:
+ * the app's own embed when the server gave it a `surface` (only an app's own notification), else the plain body
+ * (title, bold while new, message, action link). Clicking the card opens its action; Delete or Backspace clears a
+ * focused card; on a touch screen a card swipes left to clear (past a third of its width, or a flick).
  */
 
 "use client";
 
-import {
-  Info,
-  AlertTriangle,
-  XCircle,
-  CheckCircle2,
-  Settings,
-  X,
-  type LucideIcon,
-} from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { AlertTriangle, MoreHorizontal, X, XCircle } from "lucide-react";
+import { useLocale, useTranslations } from "next-intl";
+import { prefersReducedMotion, releaseVelocity, settle, spring, type PointerSample } from "@youeye/motion";
 import { resolveLucideIcon } from "@/lib/timeline/icon-map";
+import { YOUEYE_SYMBOL_DATA_URL } from "@/lib/youeye-symbol";
+import { cardTime } from "@/lib/notifications/days";
+import { YOUEYE_GROUP } from "@/lib/notifications/surface";
+import { safeActionUrl } from "@/lib/notifications/action-url";
 import { NotificationSurfaceEmbed } from "./notification-surface-embed";
-import { NotificationStandardRow } from "./notification-standard-row";
 
 export interface NotificationAppMeta {
+  name?: string;
   icon: string | null;
   accent_color: string | null;
 }
@@ -38,6 +33,10 @@ export interface NotificationData {
   title: string;
   message: string | null;
   appId: string | null;
+  /** The menu's group: the app's id without `ye-`, or `youeye`. */
+  group?: string;
+  /** `app` (the app's own), `youeye`, or null for rows made before senders were recorded. */
+  sender?: string | null;
   read: boolean;
   createdAt: string;
   action: { type?: string; url?: string; label?: string } | null;
@@ -50,121 +49,279 @@ export interface NotificationData {
   };
 }
 
-interface NotificationItemProps {
-  notif: NotificationData;
-  appMeta?: Record<string, NotificationAppMeta>;
-  onAction?: (notif: NotificationData) => void;
-  onDismiss?: (id: string) => void;
-  mode?: "light" | "dark";
+export interface NotificationMenuItem {
+  key: string;
+  label: string;
+  onSelect: () => void;
 }
 
-const TYPE_ICONS: Record<string, LucideIcon> = {
-  success: CheckCircle2,
-  warning: AlertTriangle,
-  error: XCircle,
-  info: Info,
-};
+interface NotificationItemProps {
+  notif: NotificationData;
+  /** The group's name, icon and colour (from the server's `app_meta`). */
+  meta?: NotificationAppMeta;
+  /** Show it as new (the dot and the bold title): it was unread when the list was shown. */
+  unread: boolean;
+  onOpen?: (notif: NotificationData) => void;
+  onClear?: (notif: NotificationData, how: "swipe" | "button") => void;
+  /** The card's More menu. */
+  moreItems?: NotificationMenuItem[];
+  /** The embed's height cap: 220 px in the menu, 260 on the page. */
+  embedMaxHeight?: number;
+  mode?: "light" | "dark";
+  timeZone?: string;
+}
 
-/** Soft-tinted chip from a hex accent (bg ~12%, fg full) — matches `.via .mini`. */
-function chipStyle(hex: string | null | undefined): React.CSSProperties | undefined {
-  if (!hex || !/^#[0-9a-fA-F]{6}$/.test(hex)) return undefined;
-  const r = parseInt(hex.slice(1, 3), 16);
-  const g = parseInt(hex.slice(3, 5), 16);
-  const b = parseInt(hex.slice(5, 7), 16);
-  return { background: `rgba(${r}, ${g}, ${b}, 0.12)`, color: hex };
+/** The app's mark: its icon, white on its colour; YouEye's own symbol for YouEye. */
+function AppMark({ group, meta }: { group: string; meta?: NotificationAppMeta }) {
+  if (group === YOUEYE_GROUP) {
+    // eslint-disable-next-line @next/next/no-img-element -- a data URL, nothing to optimise
+    return <img src={YOUEYE_SYMBOL_DATA_URL} alt="" className="size-[18px] shrink-0" />;
+  }
+  const accent = meta?.accent_color && /^#[0-9a-fA-F]{6}$/.test(meta.accent_color) ? meta.accent_color : undefined;
+  const style: CSSProperties | undefined = accent ? { background: accent } : undefined;
+  const icon = meta?.icon ?? null;
+  const isImage = !!icon && /^(https?:|\/|data:image\/)/.test(icon);
+  const Icon = resolveLucideIcon(isImage ? null : icon);
+  return (
+    <span aria-hidden className="grid size-[18px] shrink-0 place-items-center overflow-hidden rounded-[5px] bg-primary text-white" style={style}>
+      {isImage
+        // eslint-disable-next-line @next/next/no-img-element -- the app's own icon address
+        ? <img src={icon} alt="" className="size-[18px] object-cover" />
+        : <Icon className="size-3" strokeWidth={2.2} />}
+    </span>
+  );
 }
 
 export function NotificationItem({
   notif,
-  appMeta,
-  onAction,
-  onDismiss,
+  meta,
+  unread,
+  onOpen,
+  onClear,
+  moreItems = [],
+  embedMaxHeight = 220,
   mode,
+  timeZone,
 }: NotificationItemProps) {
   const t = useTranslations("notifications");
+  const locale = useLocale();
+  const group = notif.group ?? YOUEYE_GROUP;
+  const actionUrl = safeActionUrl(notif.action?.url);
+  const appName = meta?.name ?? (group === YOUEYE_GROUP ? "YouEye" : group.charAt(0).toUpperCase() + group.slice(1));
+  const card = useRef<HTMLElement>(null);
+  const moreButton = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [swiping, setSwiping] = useState(false);
 
-  const meta = notif.appId ? appMeta?.[notif.appId] : undefined;
-  const isSystem = !notif.appId;
-  const appName = isSystem
-    ? t("system")
-    : (() => {
-        const s = notif.appId!.replace(/^ye-/, "");
-        return s.charAt(0).toUpperCase() + s.slice(1);
-      })();
+  // Close the More menu on a click outside or Escape (focus back on More).
+  useEffect(() => {
+    if (!menuOpen) return;
+    menu.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    const onDown = (event: PointerEvent) => {
+      if (!menu.current?.contains(event.target as Node) && !moreButton.current?.contains(event.target as Node)) setMenuOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      setMenuOpen(false);
+      moreButton.current?.focus();
+    };
+    document.addEventListener("pointerdown", onDown, true);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("pointerdown", onDown, true);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, [menuOpen]);
 
-  // Chip icon: app icon from manifest > notification-type icon > settings (System).
-  const ChipIcon: LucideIcon = meta?.icon
-    ? resolveLucideIcon(meta.icon)
-    : isSystem
-      ? Settings
-      : TYPE_ICONS[notif.type] ?? Info;
-  const chip = chipStyle(meta?.accent_color);
+  const time = cardTime(notif.createdAt, { timeZone, locale });
+  const timeText = time.kind === "yesterday" ? t("yesterday") : time.text;
+  const Severity = notif.type === "error" ? XCircle : notif.type === "warning" ? AlertTriangle : null;
 
-  const timeAgo = (() => {
-    const seconds = Math.floor((Date.now() - new Date(notif.createdAt).getTime()) / 1000);
-    if (seconds < 60) return t("justNow");
-    if (seconds < 3600) return t("minutesAgo", { count: Math.floor(seconds / 60) });
-    if (seconds < 86400) return t("hoursAgo", { count: Math.floor(seconds / 3600) });
-    return t("daysAgo", { count: Math.floor(seconds / 86400) });
-  })();
+  const plain = (
+    <div className="grid gap-0.5 leading-snug">
+      <div className={`text-[14px] text-foreground ${unread ? "font-semibold" : ""}`}>
+        {Severity && (
+          <Severity
+            aria-label={notif.type === "error" ? t("error") : t("warning")}
+            className={`mr-1 inline size-3.5 -translate-y-px ${notif.type === "error" ? "text-destructive" : "text-amber-500"}`}
+            strokeWidth={2.2}
+          />
+        )}
+        {notif.title}
+      </div>
+      {notif.message && <div className="text-[13px] text-muted-foreground">{notif.message}</div>}
+      {actionUrl && (
+        <a
+          href={actionUrl}
+          onClick={(event) => { event.preventDefault(); event.stopPropagation(); onOpen?.(notif); }}
+          className="mt-1 inline-block w-fit text-[13px] text-primary hover:underline"
+        >
+          {notif.action?.label ?? t("view")}
+        </a>
+      )}
+    </div>
+  );
 
-  const standardRow = (
-    <NotificationStandardRow
-      Icon={ChipIcon}
-      title={notif.title}
-      message={notif.message}
-      action={notif.action}
-      actionLabel={t("view")}
-      onAction={() => onAction?.(notif)}
-    />
+  let body: ReactNode = plain;
+  if (notif.surface) {
+    body = (
+      <NotificationSurfaceEmbed
+        notificationId={notif.id}
+        title={notif.title}
+        message={notif.message}
+        appId={notif.appId}
+        surface={notif.surface}
+        fallback={plain}
+        mode={mode}
+        maxHeight={embedMaxHeight}
+      />
+    );
+  }
+
+  // ── Swipe left to clear (touch and pen; a mouse uses ×) ──
+  const drag = useRef<{ id: number; x: number; y: number; dx: number; on: boolean; samples: PointerSample[] } | null>(null);
+  const setX = (x: number) => { if (card.current) card.current.style.transform = x ? `translateX(${x}px)` : ""; };
+  const onPointerDown = (event: React.PointerEvent) => {
+    if (event.pointerType === "mouse" || !event.isPrimary || !onClear) return;
+    if ((event.target as Element).closest("button, a")) return;
+    drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, dx: 0, on: false, samples: [[performance.now(), event.clientX, event.clientY]] };
+  };
+  const onPointerMove = (event: React.PointerEvent) => {
+    const d = drag.current;
+    if (!d || d.id !== event.pointerId) return;
+    const dx = event.clientX - d.x, dy = event.clientY - d.y;
+    if (!d.on) {
+      if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) { drag.current = null; return; } // a scroll
+      if (Math.abs(dx) < 8) return;
+      d.on = true;
+      setSwiping(true);
+      try { card.current?.setPointerCapture(event.pointerId); } catch { /* the pointer is gone */ }
+    }
+    d.samples.push([performance.now(), event.clientX, event.clientY]);
+    if (d.samples.length > 8) d.samples.shift();
+    d.dx = Math.min(0, dx);
+    setX(d.dx);
+  };
+  const endSwipe = (event: React.PointerEvent) => {
+    const d = drag.current;
+    if (!d || d.id !== event.pointerId) return;
+    drag.current = null;
+    if (!d.on) return;
+    // The release is not a click on the card. A touch that moved usually fires no click at all, so the guard ends
+    // soon after: the next tap opens the card.
+    const el = card.current;
+    if (el) {
+      const swallow = (e: Event) => e.stopPropagation();
+      el.addEventListener("click", swallow, { once: true, capture: true });
+      setTimeout(() => el.removeEventListener("click", swallow, { capture: true }), 400);
+    }
+    const width = card.current?.offsetWidth ?? 1;
+    const { vx } = event.type === "pointercancel" ? { vx: 0 } : releaseVelocity(d.samples);
+    const goes = event.type !== "pointercancel" && settle({ offset: d.dx, size: width, velocity: vx }) < 0;
+    const done = () => { setSwiping(false); if (goes) onClear?.(notif, "swipe"); else setX(0); };
+    if (prefersReducedMotion()) return done();
+    spring({ from: d.dx, to: goes ? -width * 1.1 : 0, velocity: vx, name: goes ? "push" : "reflow", onUpdate: setX, onDone: done });
+  };
+
+  /** A clear by × or the keyboard: focus moves to the next card (or the one before), so it is not lost. */
+  const clearByButton = () => {
+    const cards = [...document.querySelectorAll<HTMLElement>("article[data-notification-card]")];
+    const at = card.current ? cards.indexOf(card.current) : -1;
+    const next = at >= 0 ? cards[at + 1] ?? cards[at - 1] : undefined;
+    if (card.current?.contains(document.activeElement)) next?.focus({ preventScroll: true });
+    onClear?.(notif, "button");
+  };
+
+  const header = (
+    <header className="flex min-h-[26px] items-center gap-1.5 text-[12px] text-muted-foreground">
+      <AppMark group={group} meta={meta} />
+      <b className="truncate font-semibold text-foreground">{appName}</b>
+      <span aria-hidden>·</span>
+      <time dateTime={new Date(notif.createdAt).toISOString()} className="shrink-0 tabular-nums">{timeText}</time>
+      {unread && <span role="img" aria-label={t("new")} className="ml-0.5 size-[7px] shrink-0 rounded-full bg-primary" />}
+      <span className="flex-1" />
+      {moreItems.length > 0 && (
+        <button
+          ref={moreButton}
+          type="button"
+          aria-label={t("moreFor", { app: appName })}
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          title={t("more")}
+          onClick={(event) => { event.stopPropagation(); setMenuOpen((open) => !open); }}
+          className="grid h-[26px] w-7 shrink-0 place-items-center rounded-md hover:bg-border hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:h-9 pointer-coarse:w-10"
+        >
+          <MoreHorizontal className="size-[15px]" />
+        </button>
+      )}
+      {onClear && (
+        <button
+          type="button"
+          aria-label={t("clearOne", { title: notif.title })}
+          title={t("clear")}
+          onClick={(event) => { event.stopPropagation(); clearByButton(); }}
+          className="grid h-[26px] w-7 shrink-0 place-items-center rounded-md hover:bg-border hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:h-9 pointer-coarse:w-10"
+        >
+          <X className="size-[15px]" />
+        </button>
+      )}
+    </header>
   );
 
   return (
-    <div className="group relative grid gap-1.5">
-      {/* unread blue dot at the left edge */}
-      {!notif.read && (
-        <span
-          aria-hidden
-          className="absolute -left-2 top-1.5 h-1.5 w-1.5 rounded-full bg-primary"
-        />
+    <div className="relative">
+      {swiping && (
+        <div aria-hidden className="absolute inset-0 flex items-center justify-end rounded-xl bg-destructive pr-[18px] text-[13px] font-semibold text-white">
+          {t("clear")}
+        </div>
       )}
-
-      {/* attribution row (.via) — UI-rendered, outside the embed */}
-      <div className="flex items-center gap-1.5 px-0.5 text-[11.5px] text-muted-foreground">
-        <span
-          className="grid h-4 w-4 place-items-center rounded bg-accent text-muted-foreground"
-          style={chip}
+      <article
+        ref={card}
+        data-notification-card=""
+        tabIndex={0}
+        aria-label={`${appName}: ${notif.title}`}
+        onClick={() => onOpen?.(notif)}
+        onKeyDown={(event) => {
+          if (event.target !== event.currentTarget) return;
+          if ((event.key === "Delete" || event.key === "Backspace") && onClear) { event.preventDefault(); clearByButton(); }
+          if (event.key === "Enter") { event.preventDefault(); onOpen?.(notif); }
+        }}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={endSwipe}
+        onPointerCancel={endSwipe}
+        className="relative grid cursor-pointer touch-pan-y gap-1.5 rounded-xl bg-muted px-2.5 pb-2.5 pt-2 transition-colors hover:bg-accent/70 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary"
+      >
+        {header}
+        {body}
+      </article>
+      {menuOpen && (
+        <div
+          ref={menu}
+          role="menu"
+          className="absolute right-9 top-[34px] z-10 grid min-w-[220px] rounded-lg border bg-popover p-1 text-popover-foreground shadow-lg animate-in fade-in-0 zoom-in-95 duration-100 motion-reduce:animate-none"
+          onKeyDown={(event) => {
+            if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+            event.preventDefault();
+            const items = [...(menu.current?.querySelectorAll<HTMLButtonElement>("button") ?? [])];
+            const at = items.indexOf(document.activeElement as HTMLButtonElement);
+            items[(at + (event.key === "ArrowDown" ? 1 : items.length - 1)) % items.length]?.focus();
+          }}
         >
-          <ChipIcon className="h-2.5 w-2.5" />
-        </span>
-        <span className="font-medium text-foreground/90">{appName}</span>
-        <time className="ml-auto tabular-nums">{timeAgo}</time>
-        {onDismiss && (
-          <button
-            type="button"
-            onClick={() => onDismiss(notif.id)}
-            className="rounded p-0.5 opacity-0 transition-opacity hover:text-foreground focus:opacity-100 group-hover:opacity-100"
-            aria-label={t("dismiss")}
-            title={t("dismiss")}
-          >
-            <X className="h-3 w-3" />
-          </button>
-        )}
-      </div>
-
-      {/* body — the app's notification embed (with std-row fallback) or the std row */}
-      {notif.surface ? (
-        <NotificationSurfaceEmbed
-          notificationId={notif.id}
-          title={notif.title}
-          message={notif.message}
-          appId={notif.appId}
-          surface={notif.surface}
-          fallback={standardRow}
-          mode={mode}
-        />
-      ) : (
-        standardRow
+          {moreItems.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              role="menuitem"
+              onClick={(event) => { event.stopPropagation(); setMenuOpen(false); item.onSelect(); }}
+              className="min-h-9 rounded-md px-3 text-left text-[13.5px] hover:bg-muted focus-visible:bg-muted focus-visible:outline-none pointer-coarse:min-h-11"
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
       )}
     </div>
   );

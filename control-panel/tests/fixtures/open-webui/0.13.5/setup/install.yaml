@@ -1,0 +1,17 @@
+# The admin account, before the app has a route: while Open WebUI has no users, POST /api/v1/auths/signup takes
+# anyone's sign-up whatever ENABLE_SIGNUP says and makes that account admin (backend/open_webui/routers/auths.py,
+# signup(), 0.13.4 and 0.13.5). So the install makes the first account itself, with a generated password (YouEye's rule:
+# the install creates the admin where the app would hand it to its first visitor). After that, sign-up follows
+# ENABLE_SIGNUP (off) and people come in with YouEye ID. `@localhost` passes Open WebUI's email check
+# (utils/misc.py validate_email_format) and can't belong to a YouEye ID user.
+schema: youeye.setup.v1
+for: install
+steps:
+  - wait: {http: /health}
+  - http:
+      method: POST
+      path: /api/v1/auths/signup
+      body:
+        name: Admin
+        email: admin@localhost
+        password: ${secret.admin_password}

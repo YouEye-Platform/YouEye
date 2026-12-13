@@ -7,7 +7,8 @@ import { Button } from '@/components/ui/button';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { authenticatedFetch } from '@/lib/api-client';
 import type { MarketApp, MarketBundle } from '@/lib/market/types';
-import { bundleProblems, type BundleProblem } from '@/components/market/bundle-outcome';
+import { bundleInstalledMembers, bundleProblems, type BundleProblem } from '@/components/market/bundle-outcome';
+import { PinToDrawer } from '@/components/market/pin-to-drawer';
 import { displayAppVersion } from '@/lib/version';
 
 /** How a bundle's install ended: `problems` lists what it left undone (empty when it is all done or it never ran). */
@@ -16,6 +17,8 @@ export interface BundleResult {
   failed: boolean;
   message: string;
   problems: BundleProblem[];
+  /** The members this install installed (the dashboard puts them in the bundle's folder); empty when none. */
+  installed: string[];
 }
 
 /** A bundle whose members kept data from an earlier install: the single install's adoption question, per member. */
@@ -62,6 +65,7 @@ export function useBundleInstall(onFinished: () => Promise<unknown> | void) {
       let buf = '';
       let failed = false;
       let problems: BundleProblem[] = [];
+      let installed: string[] = [];
       let message = translateInterface("m530bcc355f0a");
       for (;;) {
         const { done, value } = await reader.read();
@@ -83,6 +87,7 @@ export function useBundleInstall(onFinished: () => Promise<unknown> | void) {
           // left undone is listed under the bundle.
           if (evt.message === 'done' || evt.message === 'done with failures') {
             if (evt.detail) problems = bundleProblems(evt.detail);
+            installed = bundleInstalledMembers(evt.detail);
             continue;
           }
           if (evt.message) message = evt.message;
@@ -98,12 +103,12 @@ export function useBundleInstall(onFinished: () => Promise<unknown> | void) {
         message = translateInterface("m256c43047177");
       }
       setBundleMsg(message);
-      setBundleResult({ bundleId, failed, message, problems });
+      setBundleResult({ bundleId, failed, message, problems, installed });
       await onFinished();
     } catch (err) {
       const message = `${translateInterface("m33b4717bdc2f")}: ${err instanceof Error ? err.message : String(err)}`;
       setBundleMsg(message);
-      setBundleResult({ bundleId, failed: true, message, problems: [] });
+      setBundleResult({ bundleId, failed: true, message, problems: [], installed: [] });
     } finally {
       setTimeout(() => setInstallingBundle(null), 2500);
     }
@@ -202,4 +207,14 @@ export function BundleProblems({ problems, appName }: { problems: BundleProblem[
       </AlertDescription>
     </Alert>
   );
+}
+
+/**
+ * Once a bundle's install is done: "Pin folder to drawer", for the folder its apps arrived in, when this install
+ * installed at least one member with a page to open (`memberApps`: the bundle's apps as the Market lists them).
+ */
+export function BundlePinToDrawer({ result, memberApps }: { result: BundleResult; memberApps: Pick<MarketApp, 'id' | 'noWebAddress'>[] }) {
+  const opensAPage = result.installed.some((id) => !memberApps.find((app) => app.id === id)?.noWebAddress);
+  if (!opensAPage) return null;
+  return <PinToDrawer target={{ bundleId: result.bundleId }} />;
 }

@@ -6,6 +6,25 @@ export const STARTUP_RECONCILIATION_ISSUE = 'platform.startup-reconciliation';
 let inFlight: Promise<void> | null = null;
 let outcome: 'pending' | 'failed' | 'healthy' = 'pending';
 
+/**
+ * Whether this start's pass is running, on globalThis: a route's bundle may hold its own copy of this module, and
+ * the box-readiness wait (lib/health/box-ready.ts) reads it there. A server address change waits for the pass, which
+ * read the settings before the change and would write the old name's routes back into Caddy beside the new ones.
+ */
+const passHost = globalThis as typeof globalThis & { youeyeStartupReconciliation?: { running: number } };
+function markPass(delta: 1 | -1): void {
+  const pass = passHost.youeyeStartupReconciliation ??= { running: 0 };
+  pass.running = Math.max(0, pass.running + delta);
+}
+
+/**
+ * False while a start-up pass (or a repair from System Health, perhaps in another bundle's copy of this module) runs;
+ * true once every one has ended, either way.
+ */
+export function startupReconciliationSettled(): boolean {
+  return !(passHost.youeyeStartupReconciliation?.running ?? 0);
+}
+
 export interface StartupReconciliationDependencies {
   ready: () => Promise<void>;
   bootstrap: () => Promise<unknown>;
@@ -90,6 +109,7 @@ export function runStartupReconciliation(
     console.warn('[instrumentation] the first watchdog pass failed:', error instanceof Error ? error.message : String(error));
   });
   outcome = 'pending';
+  markPass(1);
   inFlight = (async () => {
     for (let attempt = 0; attempt < (options.attempts ?? 5); attempt++) {
       try {
@@ -129,7 +149,7 @@ export function runStartupReconciliation(
     outcome = 'failed';
     void watchdogPass();
     throw new Error('Startup reconciliation exhausted; check Incus and use System Health repair');
-  })().finally(() => { inFlight = null; });
+  })().finally(() => { inFlight = null; markPass(-1); });
   return inFlight;
 }
 

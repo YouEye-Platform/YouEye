@@ -42,6 +42,14 @@ func (r CoreControlRunner) capture(ctx context.Context, name string, args ...str
 	}
 	return captureCoreNative(ctx, name, args...)
 }
+
+// captureQuiet runs a best-effort command whose failure is expected (a unit that is already gone): no journal line.
+func (r CoreControlRunner) captureQuiet(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if r.Capture != nil {
+		return r.Capture(ctx, name, args...)
+	}
+	return runCoreNative(ctx, 2*time.Minute, true, name, args...)
+}
 func (r CoreControlRunner) Start(ctx context.Context, request, command string) (CoreControlObservation, error) {
 	unknown := CoreControlObservation{RequestID: request, CommandID: command, State: "unknown"}
 	if !filepath.IsAbs(r.Root) || !filepath.IsAbs(r.Executable) || strings.ContainsAny(r.Executable, "\n\r$%") || !coreRequestPattern.MatchString(request) || !coreRequestPattern.MatchString(command) {
@@ -180,8 +188,8 @@ func (r CoreControlRunner) Forget(ctx context.Context, request, command string) 
 	if observed.State != "absent" {
 		// An exited unit is unloaded by stop, a failed one by reset-failed; each
 		// may have nothing to do, and the look after them is what counts.
-		_, _ = r.capture(ctx, "systemctl", "stop", unit)
-		_, _ = r.capture(ctx, "systemctl", "reset-failed", unit)
+		_, _ = r.captureQuiet(ctx, "systemctl", "stop", unit)
+		_, _ = r.captureQuiet(ctx, "systemctl", "reset-failed", unit)
 		if observed, err = r.observe(ctx, receipt); err != nil {
 			return err
 		}
@@ -249,7 +257,7 @@ func (r CoreSystemdRunner) ResetFailedUnits(ctx context.Context, j CoreJournal) 
 	named = append(named, CoreBootContinuationUnit)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	_, _ = r.capture(ctx, "systemctl", named...)
+	_, _ = CoreControlRunner{Capture: r.Capture}.captureQuiet(ctx, "systemctl", named...) // a unit that is not loaded fails it
 	return named[1:]
 }
 

@@ -7,8 +7,10 @@ import (
 )
 
 const sharedFoldersFixture = `{"folders":[
-	{"name":"media","pool":"default","volume":"ye-shared-media","sizeBytes":5368709120,"apps":["jellyfin","qbittorrent"],"keptBy":[],"mountedBy":[]},
-	{"name":"books","pool":"default","volume":"ye-shared-books","sizeBytes":null,"apps":[],"keptBy":["calibre"],"mountedBy":[]}]}`
+	{"name":"media","pool":"default","volume":"ye-shared-media","sizeBytes":5368709120,"apps":["jellyfin","qbittorrent"],"keptBy":[],"mountedBy":[],
+	 "householdAccess":{"state":"running","files":1200}},
+	{"name":"books","pool":"default","volume":"ye-shared-books","sizeBytes":null,"apps":[],"keptBy":["calibre"],"mountedBy":[],
+	 "householdAccess":{"state":"waiting"}}]}`
 
 func TestSharedFoldersList(t *testing.T) {
 	useFakeControlPanel(t, map[string]func(string) (int, string){"GET /api/shared-folders": answer(200, sharedFoldersFixture)})
@@ -17,7 +19,8 @@ func TestSharedFoldersList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"media", "5.0 GB", "jellyfin, qbittorrent", "books", "size unknown", "calibre"} {
+	for _, want := range []string{"media", "5.0 GB", "jellyfin, qbittorrent", "books", "size unknown", "calibre", "HOUSEHOLD ACCESS",
+		"being set up (1200 files so far)", "waiting for an app that uses it to run"} {
 		if !strings.Contains(printed, want) {
 			t.Fatalf("missing %q in:\n%s", want, printed)
 		}
@@ -72,5 +75,45 @@ func TestSharedFoldersDeleteRefused(t *testing.T) {
 	captureStdout(t, func() { err = sharedFoldersDeleteCmd.RunE(sharedFoldersDeleteCmd, []string{"media"}) })
 	if err == nil || !strings.Contains(err.Error(), "remove those apps first") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+// access gives household access again, or with --remove takes it off; the Control Panel's answer is printed.
+func TestSharedFoldersAccess(t *testing.T) {
+	fake := useFakeControlPanel(t, map[string]func(string) (int, string){
+		"POST /api/shared-folders": answer(200, `{"access":[{"name":"media","pool":"default","householdAccess":{"state":"running","files":0}}]}`),
+	})
+	t.Cleanup(func() { sharedFoldersAccessRemove = false })
+	var err error
+	printed := captureStdout(t, func() { err = sharedFoldersAccessCmd.RunE(sharedFoldersAccessCmd, []string{"media"}) })
+	if err != nil || !strings.Contains(printed, "Household access of media: being set up (0 files so far)") {
+		t.Fatalf("give: %v\n%s", err, printed)
+	}
+	checkSent(t, fake, `POST /api/shared-folders {"action":"access","name":"media","remove":false}`)
+	sharedFoldersAccessRemove = true
+	captureStdout(t, func() { err = sharedFoldersAccessCmd.RunE(sharedFoldersAccessCmd, []string{"media"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSent(t, fake, `POST /api/shared-folders {"action":"access","name":"media","remove":true}`)
+}
+
+func TestHouseholdAccessText(t *testing.T) {
+	for _, c := range []struct {
+		access map[string]interface{}
+		want   string
+	}{
+		{nil, "-"},
+		{map[string]interface{}{"state": "ready"}, "ready"},
+		{map[string]interface{}{"state": "failed", "error": "3 could not be changed"}, "failed: 3 could not be changed"},
+		{map[string]interface{}{"state": "removing", "files": 7.0}, "being taken off (7 files so far)"},
+		{map[string]interface{}{"state": "pending"}, "set up within the hour"},
+		{map[string]interface{}{"state": "remove-pending"}, "taken off within the hour"},
+		{map[string]interface{}{"state": "off"}, "off"},
+		{map[string]interface{}{"state": "unavailable"}, "after the next YouEye update"},
+	} {
+		if got := householdAccessText(c.access); got != c.want {
+			t.Errorf("%v: %q, want %q", c.access, got, c.want)
+		}
 	}
 }

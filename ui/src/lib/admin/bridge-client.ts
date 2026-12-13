@@ -49,7 +49,7 @@ export function clearTokenCache(): void {
 
 /**
  * Whether the request carries the Control Panel's bridge token (`X-UI-Bridge-Token`), compared in constant time.
- * Every `/api/ui-bridge/*` route checks it: the middleware lets a request with the header through to them
+ * Every `/api/ui-bridge/*` route checks it: the proxy lets a request with the header through to them
  * only, and app containers reach the UI directly on port 3000.
  */
 export function verifyBridgeToken(request: { headers: Pick<Headers, "get"> }): boolean {

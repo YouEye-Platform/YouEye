@@ -3,26 +3,38 @@ import { join } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+// The menu's own rules (no "Manage your account", the 76 px picture, the responsive width, Light/Dark/Auto)
+// are tested where it lives: node --test packages/account/tests/*.spec.mjs. Here: the dashboard shows it.
 const uiRoot = process.env.UI_ROOT || join(import.meta.dirname, '..');
 function read(path: string): string {
   return readFileSync(join(uiRoot, path), 'utf8');
 }
 
-test('account menu is the owner-approved structured panel', () => {
+test('the top right menu is the shared account panel in a popover (Tab reaches every row)', () => {
   const src = read('src/components/layout/user-menu.tsx');
-  assert.match(src, /translateInterface\("m48e1645a3bf4", \{ name: firstName \}\)/);
-  assert.doesNotMatch(src, />Manage your account</);
-  assert.doesNotMatch(src, />About this server</);
-  assert.match(src, /size-\[76px\]/); // big avatar
-  assert.match(src, /w-\[min\(340px,calc\(100vw-24px\)\)\]/); // wide panel, inside a narrow window
+  assert.match(src, /from "@youeye\/account"/);
+  assert.match(src, /<PopoverPrimitive\.Trigger asChild>\s*<AccountTrigger /);
+  assert.match(src, /<AccountPanel/);
+  assert.match(src, /items=\{accountItems\(\)\}/);
+  assert.match(src, /sideOffset=\{ACCOUNT_PANEL_OFFSET\}/);
+  // The shared panel's box, scrolling inside itself on a short window.
+  assert.match(src, /ACCOUNT_PANEL_CLASS\.replace\("overflow-hidden", "overflow-x-hidden overflow-y-auto"\)/);
+  assert.match(src, /\$\{POPOVER_PANEL_CLASS\}/);
+  // A dropdown menu would keep Tab from its rows.
+  assert.doesNotMatch(src, /DropdownMenu/);
+  // The cover that holds the live wallpaper still while the menu is open.
+  assert.match(src, /open && createPortal\(<div aria-hidden="true" className="fixed inset-0 z-40"/);
+  // The mode is saved for the person, so Settings, the Market and the native apps follow it.
+  assert.match(src, /\/api\/v1\/themes\/active/);
+  // The picture and name follow the profile page.
+  assert.match(src, /"avatar-updated"/);
+  assert.match(src, /"name-updated"/);
 });
 
-test('theme is a Light/Dark/Auto segmented control, not a cycle button', () => {
-  const src = read('src/components/layout/user-menu.tsx');
-  assert.match(src, /aria-pressed=\{active\}/);
-  assert.match(src, /applyTheme\(mode\)/);
-  // the three modes are rendered together (segmented), and DB-synced for native apps
-  assert.match(src, /mode: "light"[\s\S]*mode: "dark"[\s\S]*mode: "system"/);
-  assert.match(src, /\/api\/v1\/themes\/active/);
-  assert.doesNotMatch(src, /DropdownMenuItem/); // no longer the plain dropdown
+test('the phone sheet is the shared account sheet with the notifications and Edit home', () => {
+  const src = read('src/components/layout/youeye-button.tsx');
+  assert.match(src, /<AccountSheet/);
+  assert.match(src, /accountItems\(\{ surface: "sheet", apps: true, notifications: true, editHome: !!onEditHome \}\)/);
+  assert.match(src, /notifications=\{<NotificationBell embedded inSheet /);
+  assert.match(src, /<AccountLocaleProvider locale=\{locale\}>/);
 });

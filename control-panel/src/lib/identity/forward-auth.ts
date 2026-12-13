@@ -5,12 +5,16 @@
 import { createHash } from 'node:crypto';
 import type { AdmissionDecision, AdmissionPolicy } from '../../../../shared/admission';
 import { forwardAuthCaches, type ForwardAuthCaches } from './forward-auth-cache';
+import { bypassablePath, matchGateBypass, type GateBypassRule } from '../admission/gate-bypass';
 
 export interface ForwardAuthIdentity { userId: string; headers: Record<string, string> }
 
 export interface ForwardAuthDeps {
-  /** Every admission route on this host, with its app's policy. */
-  hostRoutes(host: string): Promise<Array<{ pathPrefix: string; policy: AdmissionPolicy }>>;
+  /**
+   * Every admission route on this host, with its app's policy and the paths of that app the gate lets through on the
+   * app's own key (manifest `gate_bypass:`).
+   */
+  hostRoutes(host: string): Promise<Array<{ pathPrefix: string; policy: AdmissionPolicy; gateBypass?: GateBypassRule[] }>>;
   /** Exact machine callbacks for an installation on this host. */
   machineCallbacks(installationId: string, host: string): Promise<Array<{ method: string; path: string }>>;
   /** Whether the app's public-access projection is applied. */
@@ -24,7 +28,7 @@ export type ForwardAuthResult =
   | { kind: 'unknown_route' }
   | { kind: 'pass' }
   | { kind: 'login' }
-  | { kind: 'deny'; pending: boolean }
+  | { kind: 'deny'; pending: boolean; userId?: string }
   | { kind: 'allow'; headers: Record<string, string> };
 
 /** Same rule as the SQL route match: exact, '/' or a whole-segment prefix; longest wins. */
@@ -38,20 +42,27 @@ export function matchAdmissionRoute<T extends { pathPrefix: string }>(routes: T[
   return best;
 }
 
-type SessionDecision = { kind: 'login' } | { kind: 'deny'; pending: boolean } | { kind: 'allow'; headers: Record<string, string> };
+type SessionDecision = { kind: 'login' } | { kind: 'deny'; pending: boolean; userId?: string } | { kind: 'allow'; headers: Record<string, string> };
 
+type HostRoute = { pathPrefix: string; policy: AdmissionPolicy; gateBypass?: GateBypassRule[] };
+
+/**
+ * `path` is the request's path as the URL parser reads it (dot segments resolved); `rawPath` the path as the client
+ * sent it (before any `?`). The bypass list matches only a request whose two are the same plain path
+ * (`bypassablePath`); without `rawPath` it matches nothing.
+ */
 export async function checkForwardAuth(
-  input: { host: string; path: string; method: string; sessionToken?: string | null },
+  input: { host: string; path: string; rawPath?: string; method: string; sessionToken?: string | null },
   deps: ForwardAuthDeps,
   caches: ForwardAuthCaches = forwardAuthCaches(),
 ): Promise<ForwardAuthResult> {
   const { host, path, method } = input;
   if (!/^[a-z0-9.-]+$/.test(host) || !path.startsWith('/')) return { kind: 'unknown_route' };
 
-  const routes = await caches.hostRoutes.getOrLoad(host, () => deps.hostRoutes(host)) as
-    Array<{ pathPrefix: string; policy: AdmissionPolicy }>;
-  const policy = matchAdmissionRoute(routes, path)?.policy;
-  if (!policy) return { kind: 'unknown_route' };
+  const routes = await caches.hostRoutes.getOrLoad(host, () => deps.hostRoutes(host)) as HostRoute[];
+  const route = matchAdmissionRoute(routes, path);
+  const policy = route?.policy;
+  if (!route || !policy) return { kind: 'unknown_route' };
 
   // Exact native signed-logout transport authenticates itself; no identity
   // headers or browser admission are supplied for machine callbacks.
@@ -59,6 +70,10 @@ export async function checkForwardAuth(
     const callbacks = await caches.callbacks.getOrLoad(`${policy.installationId}|${host}`, async () =>
       new Set((await deps.machineCallbacks(policy.installationId, host)).map(c => `${c.method} ${c.path}`))) as Set<string>;
     if (callbacks.has(`${method} ${path}`)) return { kind: 'pass' };
+    // An app that signs in with YouEye only: the paths where it checks its own API key pass without sign-in, and
+    // without identity headers (Caddy removes any the client sent and sets none on a pass).
+    const plain = route.gateBypass?.length && input.rawPath !== undefined ? bypassablePath(input.rawPath, path) : null;
+    if (plain && matchGateBypass(route.gateBypass!, method, plain)) return { kind: 'pass' };
   }
   if (policy.publicAccess && policy.state === 'ready'
     && await caches.publicApplied.getOrLoad(policy.appId, () => deps.publicAccessApplied(policy.appId))) {
@@ -78,7 +93,7 @@ export async function checkForwardAuth(
         // outcome is shared with concurrent waiters but never cached.
         if (!identity) throw new UncachedLogin();
         const admission = await deps.evaluate(policy.appId, identity.userId);
-        if (!admission.allowed) return { kind: 'deny', pending: admission.reason === 'policy_pending' };
+        if (!admission.allowed) return { kind: 'deny', pending: admission.reason === 'policy_pending', userId: identity.userId };
         return { kind: 'allow', headers: identity.headers };
       },
     ) as SessionDecision;

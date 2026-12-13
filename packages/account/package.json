@@ -1,0 +1,22 @@
+{
+  "name": "@youeye/account",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./items": "./items.ts",
+    "./locale": "./locale.tsx",
+    "./messages": "./messages/index.ts"
+  },
+  "scripts": {
+    "test": "node --test tests/*.spec.mjs"
+  },
+  "peerDependencies": {
+    "react": "19.3.1",
+    "lucide-react": "0.563.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.0"
+  }
+}

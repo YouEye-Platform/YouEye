@@ -1,8 +1,11 @@
 /**
  * The phone's floating bar (≤ 640 px or the installed app), as on the dashboard: a rounded bar that floats
- * above the page with this app's own places, icons only, and YouEye's one button (your picture) at the
- * end. An app with fewer than two places shows only YouEye's button, small, in the corner.
+ * above the page with Home's places (Home, Search, All apps, Timeline), icons only, and YouEye's one button
+ * (your picture) at the end. A sign-in without a dashboard (no Home, apps or Timeline) shows only YouEye's
+ * button, small, in the corner.
  */
+
+import type { ComponentType } from "react";
 
 /** The bar itself. `ye-mobile-shell-only` shows it on a phone only; `ye-shell` gives it YouEye's colours. */
 export const FLOATING_BAR_CLASS =
@@ -24,4 +27,41 @@ export function pillClassName(active: boolean, primary = false) {
       ? "w-14 bg-accent text-primary"
       : "w-14 text-muted-foreground group-hover:text-foreground";
   return `relative grid h-12 place-items-center rounded-full transition-colors [&>svg]:size-[22px] ${look}`;
+}
+
+/** One place in the bar, as on the dashboard: a link, or a button for something that opens here (a sheet).
+ *  Links are plain links: Home and Timeline are the dashboard's pages, not the Control Panel's. */
+export function BarTab({
+  href,
+  onClick,
+  label,
+  Icon,
+  active = false,
+  expanded,
+}: {
+  href?: string;
+  onClick?: () => void;
+  label: string;
+  Icon: ComponentType<{ className?: string }>;
+  active?: boolean;
+  /** For a tab that opens a sheet. */
+  expanded?: boolean;
+}) {
+  const pill = (
+    <span className={pillClassName(active)}>
+      <Icon className="size-[22px]" />
+    </span>
+  );
+  if (href) {
+    return (
+      <a href={href} aria-label={label} title={label} aria-current={active ? "page" : undefined} className={SLOT_CLASS}>
+        {pill}
+      </a>
+    );
+  }
+  return (
+    <button type="button" onClick={onClick} aria-label={label} title={label} aria-haspopup={expanded === undefined ? undefined : "dialog"} aria-expanded={expanded} className={SLOT_CLASS}>
+      {pill}
+    </button>
+  );
 }

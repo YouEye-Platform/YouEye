@@ -105,6 +105,21 @@ directory's parent), and the build log prints it between
 `== Debian packages in the System image (snapshot …) ==` and
 `== end of Debian packages ==`.
 
+## How full the images are
+
+A System slot is 6 GiB and never grows by an update. After making each image the
+build prints its fill level, `System image: <used> GiB of 6 GiB (<n>%)` and
+`Recovery image: <used> GiB of 4 GiB (<n>%)` (blocks in use from the ext4
+superblock, file system metadata included), and refuses an image over 90%
+(`IMAGE_FILL_LIMIT_PERCENT` in `image-fill.sh`) with a message that names it:
+before `mkfs.ext4` when the files alone are over the limit, after it when the
+image is, and in its place when `mkfs.ext4` can't fit them. Both levels go into
+`system-update-manifest.json` as `image_fill.system` and `image_fill.recovery`
+(`used_bytes`, `size_bytes`, `percent`, `limit_percent`), an optional field that
+Spine's reader ignores; `appliance-manifest.json` is unchanged, because the
+installer reads it strictly. `image_fill_test.sh` checks the helper on small
+images.
+
 ## Reproducibility
 
 Filesystem UUIDs, the ISO GPT GUID and all timestamps derive from the source

@@ -34,6 +34,7 @@ import { stopContainer, rebuildContainer, fetchImage, findLocalImage, type Local
 import { withImageStoreUse } from '@/lib/incus/image-store-use';
 import { clearCatalogCache, isMarketAppUnavailable, resolveCatalogApp } from './catalog';
 import { readInstallMetadata, saveInstallMetadata } from './metadata';
+import { attachSharedFolders, ensureSharedFolderVolumes, sharedFolderPoolFor } from './storage';
 import {
   getInstalledApp,
   recordCatalogAppUpdate,
@@ -50,7 +51,8 @@ import { assertYouEyeRequirement, buildCanonicalContext, generateAppToken } from
 import { withAppNetworkOperationLock, writeAppShortNames } from '../incus/app-network';
 import { readAppSecret } from '../infrastructure/secrets';
 import {
-  createMissingSecret, credentialRecords, generatedSecretStep, InstalledSecretMissingError, lostInstalledSecrets, missingSecrets,
+  createMissingSecret, credentialRecords, generatedSecretStep, InstalledSecretMissingError, lateSecretRecords, lostInstalledSecrets,
+  missingSecrets, neverWrittenSecrets, secretFileWritten,
 } from './manifest-secrets';
 import { waitForHealthCheck } from './health';
 import {
@@ -65,7 +67,8 @@ import {
 } from './update-routing';
 import { fetchDirectMarketAppUpdate, saveDirectMarketApp } from './direct-apps';
 import { readFrozenUpdateManifest } from './frozen-manifest';
-import { isMarketSourceConsentError, MarketSourceConsentError, OFFICIAL_MARKET_SOURCE_ID, setupFilesChanged } from './source';
+import { isMarketSourceConsentError, MarketSourceConsentError, OFFICIAL_MARKET_SOURCE_ID, setupFilesChanged, sourceTakesPublicAccess } from './source';
+import { installYouEyeSignIn, recordedGateBypass, youeyeSignInOn } from './public-access';
 import { stageMarketNativeArtifacts, type StagedMarketNativeArtifact } from './native-artifact';
 import { sameBuild } from './update-routing';
 import { adoptNativeMarketManifest, nativeManifestChanged, olderMarketVersion } from './update-release-metadata';
@@ -77,6 +80,7 @@ import type {
   InstallEvent,
   JobSpec,
 } from './types';
+import { APP_UPDATE_STAGES, APP_UPDATE_STAGE_TEXT, type AppUpdateStage } from './update-stages';
 
 // ─── Types ────────────────────────────────────────────────
 
@@ -117,6 +121,10 @@ export interface UpdateResult {
   manifestUpdated?: boolean;
   /** Shared folders the app mounts (e.g. `media`): updated in place and never rolled back. */
   sharedFolders?: string[];
+  /** Shared folders the app uses from this update on (the new release mounts them; it used none of them before). */
+  addedSharedFolders?: string[];
+  /** The app's name, for the final message ("Audiobookshelf now uses the shared folder media"). */
+  appName?: string;
   /** A native app, numbered like YouEye: the final message shows its version as "0.7". */
   releaseNumbering?: true;
   error?: string;
@@ -158,6 +166,20 @@ function emit(
   detail?: string
 ) {
   cb({ step, totalSteps, status, message, detail });
+}
+
+/**
+ * The update's stages (`APP_UPDATE_STAGES`) as it reaches them, each said once and never going back: a second
+ * container's start after the first one's health check stays in the health check.
+ */
+function updateStages(cb: InstallEventCallback) {
+  let reached = -1;
+  return (stage: AppUpdateStage, step: number, totalSteps: number) => {
+    const index = APP_UPDATE_STAGES.indexOf(stage);
+    if (index <= reached) return;
+    reached = index;
+    cb({ step, totalSteps, status: 'running', message: APP_UPDATE_STAGE_TEXT[stage], updateStage: stage });
+  };
 }
 
 /** An event the update's stream shows as it is (`InstallEvent.shown`): only fixed words and names the updater knows. */
@@ -541,6 +563,7 @@ async function updateMarketAppLocked(
   totalSteps += 3; // sync UI manifest + save metadata + cleanup
 
   let step = 0;
+  const stage = updateStages(onEvent);
 
   // ── Step 1: Preflight ──────────────────────────────────
 
@@ -550,10 +573,17 @@ async function updateMarketAppLocked(
     ? `Turning the GPU of ${appId} ${config.gpu ? 'on' : 'off'}: its images change, so v${shownVersion(installedApp, installedVersion)} is set up again (containers: ${containerTypes})`
     : `Updating ${appId} from v${shownVersion(installedApp, installedVersion)} to v${shownVersion(installedApp, targetVersion)} (containers: ${containerTypes})`);
 
+  // The release signs in with YouEye only (`gate_bypass:` from a market, and the owner's switch not off; a record from
+  // before the list takes the default, on): its gate closes before it runs, below. An app that moves there now (its
+  // record had no list) and whose policy no administrator ever chose starts "Only me".
+  const signsInWithYouEyeOnly = installYouEyeSignIn(manifest, sourceTakesPublicAccess(sourceId),
+    { youeyeSignIn: installMeta.youeyeSignIn });
+  const movesToYouEyeSignIn = signsInWithYouEyeOnly && config.gpu === undefined && !youeyeSignInOn(installMeta);
+
   // Build variable context — preserves existing secrets
   let ctx = await buildCanonicalContext(
     manifest,
-    { appId, subdomain: installMeta.subdomain, domain: installMeta.domain },
+    { appId, subdomain: installMeta.subdomain, domain: installMeta.domain, youeyeSignIn: signsInWithYouEyeOnly },
     undefined, undefined, await generateAppToken(appId),
     installMeta.usePerAppBridge === true,
   );
@@ -592,7 +622,15 @@ async function updateMarketAppLocked(
     ctx = await preflight.provider.configurationContext(ctx);
     // A secret the installed version already declared is never made again, also when it reads as missing or empty
     // (an install before 0.6.3 kept it elsewhere): its data was made with the old value. Stop before any change.
-    const lost = lostInstalledSecrets(manifest, preflight.old, ctx.secret ?? {});
+    // Unless no YouEye ever wrote it and nothing a running install ran used it (an update before 0.6.20 did not
+    // generate a secret its release added): that one is generated below like a new one.
+    // A file that exists but reads as missing (empty, or in the place an install before 0.6.3 used) was written.
+    const unusableSecrets = new Set(unreadableSecrets);
+    for (const secret of manifest.secrets) {
+      if (!ctx.secret?.[secret.name] && await secretFileWritten(appId, secret.name)) unusableSecrets.add(secret.name);
+    }
+    const neverWritten = neverWrittenSecrets(manifest, preflight.old, ctx.secret ?? {}, unusableSecrets);
+    const lost = lostInstalledSecrets(manifest, preflight.old, ctx.secret ?? {}, unusableSecrets);
     if (lost.length) throw new InstalledSecretMissingError(appId, lost);
     // The release's devices: USB, the home network NIC and the GPU (read again now; a GPU the box could not read
     // leaves the GPU device, images and record as they are).
@@ -658,6 +696,7 @@ async function updateMarketAppLocked(
       const what = containersOf.length
         ? `the new version of ${appName}${containerSpecs.length > 1 ? ` (${containersOf.join(', ')})` : ''}`
         : `the ${specs.length > 1 ? 'jobs' : 'job'} ${specs.map((spec) => spec.slice(4)).join(', ')} of ${appName}`;
+      stage('download', step, totalSteps);
       emitShown(onEvent, step, totalSteps, 'running', `Downloading ${what}...`);
       let shownProgress: string | null = null;
       try {
@@ -694,6 +733,29 @@ async function updateMarketAppLocked(
       if (!local) throw new Error(`The image ${image} was not downloaded before the update`);
       return local;
     };
+    // A release that signs in with YouEye only (its own login off behind YouEye's proxy, `gate_bypass:`) never runs
+    // on an open address: the gate closes before it starts, people an administrator chose keep access ("everyone" nobody
+    // chose becomes "Only me"), and an update that is
+    // undone leaves it closed (the earlier release then has its own login behind the gate; Access settings can open it
+    // again). Closing changes nothing else, so it comes before the transaction.
+    if (signsInWithYouEyeOnly && !manifest.noWebAddress) {
+      const { closeGateForYouEyeSignIn } = await import('@/lib/admission/store');
+      const gate = await closeGateForYouEyeSignIn({ appId, at: 'update', version: targetVersion,
+        onlyMeUnlessChosen: movesToYouEyeSignIn });
+      if (gate.closed || gate.onlyMe) {
+        const { reconcileAdmissionProjections } = await import('@/lib/admission/projection');
+        await reconcileAdmissionProjections()
+          .catch((error) => logOperationFailure(`Access projection after closing ${appId} for its update`, error));
+        // Older readers' flag follows the policy (the install record's is written with the update below).
+        const { updateForwardAuthEnabled } = await import('./installed-apps');
+        await updateForwardAuthEnabled(appId, true)
+          .catch((error) => logOperationFailure(`The access flag of ${appId} after closing it for its update`, error));
+        emit(onEvent, step, totalSteps, 'success', `${appName} now signs in with YouEye only: its own login is off, so `
+          + 'its address is for your users only. ' + (gate.onlyMe
+          ? 'Only its owner may open it for now; Access settings add others (each gets full admin rights in the app).'
+          : 'The people chosen in its Access settings keep access; each has full admin rights in the app.'));
+      }
+    }
     const result = await runAppUpdateTransaction(appUpdateJournalStore(), {
       appId, resources: preflight.inventory.resources,
       originalRunning: preflight.inventory.originalRunning,
@@ -708,17 +770,47 @@ async function updateMarketAppLocked(
     // automatic first-start migration. Ordinary ingress remains fenced.
     const runner = <T>(name: string, run: () => Promise<T>) =>
       preflight.provider.withMigrationRunner(transaction.record(), name, run);
+    // Shared folders the release adds (`shared:` on main or a sidecar; update-inventory.ts): their household volumes
+    // first, one no app has made yet made empty now (it stays if the update is undone: household storage, deletable in
+    // Settings → Apps → Shared folders). Each container mounts its own before its rebuild, so its image volumes are made
+    // around them; the restore puts the container's old devices back.
+    const addedFolders = preflight.inventory.addedSharedFolders;
+    // The ones the app did not use at all before (a sidecar may mount one main already has): said in the result.
+    const newSharedFolders = [...new Set(addedFolders.map(folder => folder.group))]
+      .filter(group => !preflight.inventory.sharedFolders.includes(group)).sort();
+    const sharedVolumes = new Map<string, { pool: string; name: string }>();
+    if (addedFolders.length) {
+      const placements = await transaction.mutate('ensure-shared-folders', () => ensureSharedFolderVolumes(
+        [...new Set(addedFolders.map(folder => folder.group))],
+        { pool: sharedFolderPoolFor(originalInstallMeta.storageVolumes), create: true }));
+      for (const placement of placements) {
+        sharedVolumes.set(placement.group, { pool: placement.pool, name: placement.name });
+        if (placement.created) emit(onEvent, step, totalSteps, 'success', `Made the shared folder ${placement.group}`);
+      }
+    }
+    const mountAddedFolders = async (i: number) => {
+      const folders = addedFolders.filter(folder => folder.container === containerSpecs[i].name);
+      if (!folders.length) return;
+      await transaction.mutate(`attach-shared-folders-${i}`, () => attachSharedFolders(containerNames[i], folders.map(folder => ({
+        group: folder.group, containerPath: folder.containerPath, ...sharedVolumes.get(folder.group)!,
+      }))));
+      emit(onEvent, step, totalSteps, 'success', `${containerNames[i]} mounts the shared folder${folders.length > 1 ? 's' : ''} `
+        + folders.map(folder => `${folder.group} at ${folder.containerPath}`).join(', '));
+    };
+
     // ── Step 5: Update containers by type ────────────────
 
     for (let i = 0; i < containerSpecs.length; i++) {
       const spec = containerSpecs[i];
       const name = containerNames[i];
       if (installMeta.databaseMode === 'own' && installMeta.containers.find(c => c.containerName === name)?.role === 'database') {
+        await mountAddedFolders(i);
         // A database that moves to a new engine moves once the new version's secrets and inputs exist (below).
         if (databaseMove?.container !== name) emit(onEvent, step, totalSteps, 'success', `${name} keeps its database engine`);
         continue;
       }
 
+      stage('new-image', step, totalSteps);
       if (spec.type === 'lxd' && spec.source) {
         // ── LXD path: the package the manifest pins, staged and checked above; extract, restart service ──
         const appDir = '/opt/app';
@@ -726,6 +818,7 @@ async function updateMarketAppLocked(
         const port = spec.port || 3000;
         const stagedArtifact = stagedNativeArtifacts.byContainerName.get(spec.name);
         if (!stagedArtifact) throw new Error(`Native artifact preflight is missing for ${spec.name}`);
+        await mountAddedFolders(i);
         // A runtime made from an older Debian base moves onto the box's own first (its data volumes stay as they are),
         // so the app gets Debian's fixes with its update.
         const rebased = await transaction.mutate(`native-rebase-${i}`,
@@ -742,6 +835,7 @@ async function updateMarketAppLocked(
         emit(onEvent, step, totalSteps, 'running', `Stopping ${name}...`);
         await transaction.mutate(`stop-runtime-${i}`, () => stopContainer(name));
         emit(onEvent, step, totalSteps, 'success', `${name} stopped`);
+        await mountAddedFolders(i);
 
         step++;
         emit(onEvent, step, totalSteps, 'running', `Rebuilding ${name} with ${containerImage(spec, devices.gpuPlacement)}...`);
@@ -777,13 +871,19 @@ async function updateMarketAppLocked(
     }
     // A secret new in this release (the installed version never declared it; say its new admin password) is generated
     // now, before the configuration is rendered: one journaled step each, so a rollback deletes only these.
-    for (const secret of missingSecrets(manifest, preflight.old, ctx.secret ?? {}, unreadableSecrets)) {
+    // A secret the installed version declared that no YouEye ever wrote, and nothing used, is generated the same way.
+    const generatedSecrets: string[] = [];
+    const neverWrittenNames = new Set(neverWritten.map((secret) => secret.name));
+    for (const secret of [...missingSecrets(manifest, preflight.old, ctx.secret ?? {}, unreadableSecrets), ...neverWritten]) {
       // Checked again before the journal names it: a rollback deletes what a generate step names, so never one
       // that exists.
       if (await readAppSecret(appId, secret.name) !== null) throw new Error(`The secret ${secret.name} of ${appId} appeared during the update`);
       const value = await transaction.mutate(generatedSecretStep(secret.name), () => createMissingSecret(appId, secret));
       ctx = { ...ctx, secret: { ...ctx.secret, [secret.name]: value } };
-      emit(onEvent, step, totalSteps, 'success', `Generated the new secret ${secret.name}`);
+      generatedSecrets.push(secret.name);
+      emit(onEvent, step, totalSteps, 'success', neverWrittenNames.has(secret.name)
+        ? `Generated ${secret.name}: no earlier YouEye wrote it, and nothing used it`
+        : `Generated the new secret ${secret.name}`);
     }
     // The values given with this update, for inputs the app had none for: one journaled step each, so a rollback
     // deletes only these, never a value the app had before.
@@ -827,6 +927,7 @@ async function updateMarketAppLocked(
     const startRuntime = async (name: string) => {
       const i = containerNames.indexOf(name);
       if (i < 0) throw new Error(`Installed container ${name} is not in the target manifest`);
+      stage('starting', step, totalSteps);
       await transaction.mutate(`first-start-${i}`, () => preflight.provider.startRuntime(transaction.record(), name, manifest));
     };
     const healthChecked = new Set<string>();
@@ -836,6 +937,7 @@ async function updateMarketAppLocked(
       if (!spec?.healthCheck || healthChecked.has(name)) return;
       healthChecked.add(name);
       step++;
+      stage('health-check', step, totalSteps);
       emit(onEvent, step, totalSteps, 'running', `Waiting for ${name} to be healthy...`);
       const healthy = await waitForHealthCheck(name, spec.healthCheck, spec.port);
       emit(onEvent, step, totalSteps, healthy ? 'success' : 'error',
@@ -887,6 +989,7 @@ async function updateMarketAppLocked(
       // Check health only after every runtime has the target code/configuration.
       if (spec.healthCheck && !healthChecked.has(name)) {
           step++;
+          stage('health-check', step, totalSteps);
           emit(onEvent, step, totalSteps, 'running', `Waiting for ${name} to be healthy...`);
 
           const healthy = await waitForHealthCheck(name, spec.healthCheck, spec.port);
@@ -928,6 +1031,22 @@ async function updateMarketAppLocked(
     // The sign-in details Settings → Apps shows are the new release's (an app that gains its own login lists them;
     // one that drops `credentials:` lists none). A rollback restores the previous ones.
     installMeta.credentials = credentialRecords(manifest);
+    // The paths the gate lets through on the app's own key follow the release (from a market only); the admission
+    // binding after the update hands them to forward auth.
+    const gateBypass = recordedGateBypass(manifest, sourceTakesPublicAccess(sourceId));
+    if (gateBypass) {
+      installMeta.gateBypass = gateBypass;
+      installMeta.youeyeSignIn = signsInWithYouEyeOnly;
+    } else {
+      // The owner's choice stays for a later release with a list again.
+      delete installMeta.gateBypass;
+    }
+    if (signsInWithYouEyeOnly) {
+      installMeta.forwardAuthEnabled = true;
+      installMeta.protectWithAccountLogin = true;
+    }
+    // A generated secret only the install setup would have used: the sign-in built on it was never set up here.
+    installMeta.lateSecrets = lateSecretRecords(manifest, installMeta.lateSecrets, generatedSecrets);
     // productReleaseFloors are not written for native apps any more; a record's old floors stay, unread.
     // Where the release came from (the GPU switch applies the installed release again: its source stays).
     if (directEntry || resolvedCatalog) {
@@ -969,6 +1088,16 @@ async function updateMarketAppLocked(
     // The other web addresses the app now has (a skipped one is not the app's: nothing removes it with the app).
     if (appRoutes.length) installMeta.routes = appRoutes;
     else delete installMeta.routes;
+    // The shared folders the release added, recorded as an install records them (the admission share is bound after
+    // the commit). A rollback restores the old record with the old devices (update-provider.ts restore()).
+    if (addedFolders.length) {
+      installMeta.storageVolumes = [...(installMeta.storageVolumes ?? []), ...addedFolders.map((folder) => ({
+        appId, ...sharedVolumes.get(folder.group)!, logicalName: folder.group,
+        containerName: containerNames[containerSpecs.findIndex((spec) => spec.name === folder.container)],
+        containerPath: folder.containerPath, type: 'media' as const, sharedGroup: folder.group, readOnly: false, backup: true as const,
+      }))];
+      installMeta.sharedFolders = [...new Set([...(installMeta.sharedFolders ?? []), ...addedFolders.map((folder) => folder.group)])].sort();
+    }
     // The new release's job containers (held against other apps' names).
     if (manifest.jobs?.length) {
       installMeta.jobContainers = manifest.jobs.map((job) => jobContainerName(appId, job.name));
@@ -1000,9 +1129,11 @@ async function updateMarketAppLocked(
     }
     return { value: {
       success: true, previousVersion: installedVersion, newVersion: targetVersion,
-      migrationsRun: 0, sharedFolders: preflight.inventory.sharedFolders,
+      migrationsRun: 0, sharedFolders: preflight.inventory.sharedFolders, appName,
+      ...(newSharedFolders.length ? { addedSharedFolders: newSharedFolders } : {}),
     }, metadataDigest: updateDigest(JSON.stringify(saved)) };
-    }, id => { attemptedOperation = id; });
+    }, id => { attemptedOperation = id; }, (phase) => stage(phase, step, totalSteps));
+    if (result.success) stage('done', step, totalSteps);
     // Current ownership is reconciled only after durable commit and cleanup.
     // Namespace declarations are additive and do not restore old grants.
     const { bindInstalledAdmission } = await import('@/lib/admission/lifecycle');
@@ -1051,6 +1182,9 @@ async function updateMarketAppLocked(
         .then(({ requestLinkReconcile }) => requestLinkReconcile(appId))
         .catch((error) => console.warn(`[links] Links could not be brought up to date: ${error instanceof Error ? error.message : String(error)}`));
     }
+    // The shared folders the release added get their household access pass, as after an install (in the background;
+    // a folder already marked done is left as it is, one its owner took access off keeps it off).
+    if (result.success) requestAccessOfSharedFolders(installMeta.storageVolumes);
     // The Market listing of an Added app now shows what is installed (the copy the owner agreed to).
     if (directUpdate && result.success) {
       await saveDirectMarketApp({
@@ -1071,6 +1205,8 @@ async function updateMarketAppLocked(
     if (attemptedOperation) {
       await writeAppShortNames(appId).catch((failure) => logOperationFailure(`The short names of ${appId} after its update`, failure));
     }
+    // Installed, but a step after the commit failed: the shared folders it added still get their pass.
+    if (committed) requestAccessOfSharedFolders(installMeta.storageVolumes);
     // Installed, but a step after the commit failed before the `gpu` setup file ran: it is left pending, and the GPU
     // watch runs it once the app runs.
     if (committed && setupFor(manifest, 'gpu')) {
@@ -1103,6 +1239,14 @@ async function updateMarketAppLocked(
   }
 }
 
+/** After an update: its shared folders' household access pass (shared-folder-access.ts), never awaited, never thrown. */
+function requestAccessOfSharedFolders(volumes: ReadonlyArray<{ pool?: string; name: string; sharedGroup?: string }> | undefined): void {
+  if (!volumes?.some((volume) => volume.sharedGroup)) return;
+  void import('./shared-folder-access')
+    .then(({ requestSharedFolderAccess }) => requestSharedFolderAccess(volumes))
+    .catch((error) => console.warn(`[shared-folders] Household access could not be asked for: ${error instanceof Error ? error.message : String(error)}`));
+}
+
 /** Every active network connection of the app still has its NIC, and its ACL points at the peer's current address. */
 async function verifyConnections(appId: string, containerNames: string[]): Promise<void> {
   const { refreshConnectionGrants } = await import('@/lib/bridges/manager');
@@ -1125,29 +1269,30 @@ async function verifyConnections(appId: string, containerNames: string[]): Promi
 }
 
 /**
- * One app update at a time on the box. Updates no longer reserve shared resources (a stuck one must not block other
- * apps), so this in-process queue keeps two from racing each other's Caddy fence writes and free-space checks.
+ * One app update at a time in this Control Panel. Updates and installs take their turn in the app queue
+ * (`app-queue.ts`), which runs one job at a time; this exclusion keeps a native app's manifest adoption (which runs
+ * outside the queue, from the update check) from racing an update's Caddy fence writes and free-space checks. An
+ * update waits for it at most `waitMs` (it runs inside the queue's platform hold, which a System update and a Control
+ * Panel restart wait for), then answers busy; the adoption waits its turn.
  */
 const updateQueue = globalThis as typeof globalThis & { __youeyeAppUpdateTail?: Promise<void>; __youeyeAppUpdateRunning?: number };
-async function oneUpdateAtATime<T>(work: () => Promise<T>): Promise<T> {
+const UPDATE_EXCLUSION_WAIT_MS = 2 * 60_000;
+async function oneUpdateAtATime<T>(work: () => Promise<T>, waitMs?: number): Promise<T> {
   const previous = updateQueue.__youeyeAppUpdateTail ?? Promise.resolve();
   let release!: () => void;
   const mine = new Promise<void>(resolve => { release = resolve; });
   updateQueue.__youeyeAppUpdateTail = previous.then(() => mine, () => mine);
-  // A user's update waits as long as any user operation (30 s) for the one before it, then answers busy; outside a
-  // user operation it waits its turn.
-  const budget = (globalThis as Record<symbol, { getStore?: () => { timeoutMs?: number } | undefined } | undefined>)[
-    Symbol.for('youeye.lifecycle-lock-wait')]?.getStore?.()?.timeoutMs;
-  if (budget !== undefined) {
+  if (waitMs !== undefined) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const turn = await Promise.race([
       previous.then(() => true, () => true),
-      new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), budget); }),
+      new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), waitMs); }),
     ]);
     clearTimeout(timer);
     if (!turn) {
       release();
-      throw Object.assign(new Error('Another app update is running; try again when it finishes'), { code: 'operation_in_progress' });
+      throw Object.assign(new Error('A manifest update of an app is still running; try again when it finishes'),
+        { name: 'AppLifecycleBusyError', code: 'operation_in_progress' });
     }
   } else {
     await previous.catch(() => undefined);
@@ -1237,5 +1382,5 @@ function moveAttempts(): Map<string, string> {
 
 export async function updateMarketApp(config: UpdateConfig, onEvent: InstallEventCallback): Promise<UpdateResult> {
   return oneUpdateAtATime(() => withAppLifecycle(config.appId, () => updateMarketAppUnderLifecycle(config, onEvent),
-    { update: true }));
+    { update: true }), UPDATE_EXCLUSION_WAIT_MS);
 }

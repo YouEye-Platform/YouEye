@@ -433,6 +433,16 @@ func holdPlatformIdle(barrier systemupdate.CoreLifecycleBarrier, backupLock stri
 	return release, true, nil
 }
 
+// PlatformIdle reports whether the platform is idle now by holdPlatformIdle's non-waiting try (the admission gate,
+// the lifecycle lock and the backup operation lock, and no System reservation), and lets go at once.
+func PlatformIdle(barrier systemupdate.CoreLifecycleBarrier, backupLock string) (bool, error) {
+	release, ok, err := holdPlatformIdle(barrier, backupLock)
+	if ok {
+		release()
+	}
+	return ok, err
+}
+
 // tryExclusiveLock flocks path exclusively without waiting. The file must be what the lifecycle protocol keeps
 // there: a private, empty regular file owned by this user (it is created so when missing, as the others do).
 func tryExclusiveLock(path string) (release func(), busy bool, err error) {

@@ -14,9 +14,13 @@ import {
   webhookSubscriptions,
   interAppLog,
   userAppConfig,
+  userAppOpens,
+  userDrawerPins,
+  userLauncherFolders,
 } from "@/db/schema";
-import { eq, or } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 import { normalizeAppSurfaces, type AppSurface } from "@/lib/surfaces/normalize";
+import { caddyAppUpstreams } from "@/lib/caddy-upstreams";
 
 export interface AppManifest {
   id: string;
@@ -79,6 +83,13 @@ export async function registerApp(data: {
   icon?: string;
   manifest?: Record<string, unknown>;
   ssoEntryUrl?: string;
+  /** The Market bundle that installed it: its apps share one folder in All apps */
+  bundle?: { id: string; name: string } | null;
+  /**
+   * A fresh install (not a restore, a re-registration or an update): each person who may use it finds it at the start
+   * of All apps with a New dot. Only a first registration counts: an app registered already keeps its places.
+   */
+  newInstall?: boolean;
 }): Promise<void> {
   await ensureSchema();
 
@@ -101,6 +112,8 @@ export async function registerApp(data: {
         // Display/manifest refresh cannot change credential authority.
         // Current installation verifiers are published through the lifecycle bridge.
         ssoEntryUrl: data.ssoEntryUrl ?? existing[0].ssoEntryUrl,
+        bundleId: data.bundle ? data.bundle.id : existing[0].bundleId,
+        bundleName: data.bundle ? data.bundle.name : existing[0].bundleName,
         updatedAt: new Date(),
       })
       .where(eq(apps.id, data.id));
@@ -114,6 +127,9 @@ export async function registerApp(data: {
       icon: data.icon,
       manifest: data.manifest ?? {},
       ssoEntryUrl: data.ssoEntryUrl,
+      bundleId: data.bundle?.id ?? null,
+      bundleName: data.bundle?.name ?? null,
+      placeAsNew: data.newInstall === true,
     });
   }
   invalidateAppSurfaceCache();
@@ -161,8 +177,29 @@ export async function unregisterApp(appId: string, keepData = false): Promise<vo
       or(eq(interAppLog.fromAppId, appId), eq(interAppLog.toAppId, appId))
     );
 
-  // Remove user app configs
-  if (!keepData) await db.delete(userAppConfig).where(eq(userAppConfig.appId, appId));
+  // Remove user app configs, the app's drawer pins and opens, and All apps folders it leaves empty (with their pins).
+  // With keepData they stay, so a reinstall comes back where it was, pinned as before.
+  if (!keepData) {
+    await db.transaction(async (tx) => {
+      const left = await tx.delete(userAppConfig).where(eq(userAppConfig.appId, appId))
+        .returning({ userId: userAppConfig.userId, folderId: userAppConfig.folderId });
+      await tx.delete(userDrawerPins).where(and(eq(userDrawerPins.kind, "app"), eq(userDrawerPins.itemId, appId)));
+      await tx.delete(userAppOpens).where(eq(userAppOpens.appId, appId));
+      const emptied: { userId: string; folderId: string }[] = [];
+      for (const { userId, folderId } of left) {
+        if (!folderId) continue;
+        const gone = await tx.delete(userLauncherFolders)
+          .where(and(eq(userLauncherFolders.userId, userId), eq(userLauncherFolders.folderId, folderId),
+            sql`NOT EXISTS (SELECT 1 FROM user_app_config c WHERE c.user_id = ${userId} AND c.folder_id = ${folderId})`))
+          .returning({ userId: userLauncherFolders.userId, folderId: userLauncherFolders.folderId });
+        emptied.push(...gone);
+      }
+      for (const folder of emptied) {
+        await tx.delete(userDrawerPins).where(and(eq(userDrawerPins.userId, folder.userId),
+          eq(userDrawerPins.kind, "folder"), eq(userDrawerPins.itemId, folder.folderId)));
+      }
+    });
+  }
 
   // Remove the app itself
   await db.delete(apps).where(eq(apps.id, appId));
@@ -252,6 +289,8 @@ export async function getApp(appId: string) {
 
 /** App metadata for timeline rendering (icon, color, per-entry-type icons) */
 export interface AppMeta {
+  /** The app's display name. */
+  name: string;
   icon: string | null;
   accent_color: string | null;
   /** Map of entry_type -> lucide icon name from timeline declarations in manifest */
@@ -267,6 +306,7 @@ export async function getAppMetaMap(): Promise<Record<string, AppMeta>> {
   const allApps = await db
     .select({
       id: apps.id,
+      name: apps.name,
       icon: apps.icon,
       manifest: apps.manifest,
     })
@@ -300,6 +340,7 @@ export async function getAppMetaMap(): Promise<Record<string, AppMeta>> {
     }
 
     result[app.id] = {
+      name: app.name,
       icon: app.icon ?? null,
       accent_color: accentColor,
       entry_icons: entryIcons,
@@ -309,7 +350,7 @@ export async function getAppMetaMap(): Promise<Record<string, AppMeta>> {
   return result;
 }
 
-/** Get notification embed surfaces keyed by app id */
+/** An app's notification surface (`kind: notification, placement: notification-center`). */
 export type NotificationSurfaceEntry = {
   surface_id: string;
   embed_path: string;
@@ -319,23 +360,24 @@ export type NotificationSurfaceEntry = {
   subdomain: string | null;
 };
 
-export async function getNotificationSurfaceMap(): Promise<Record<string, NotificationSurfaceEntry>> {
+/** Every notification surface of each app, keyed by app id, in manifest order: the first is the app's default. */
+export async function getNotificationSurfaceMap(): Promise<Record<string, NotificationSurfaceEntry[]>> {
   const declarations = await getAppSurfaceDeclarations();
-  const result: Record<string, NotificationSurfaceEntry> = {};
+  const result: Record<string, NotificationSurfaceEntry[]> = {};
 
   for (const declaration of declarations) {
-    const surface = declaration.surfaces.find(
+    const surfaces = declaration.surfaces.filter(
       (item) => item.kind === "notification" && item.placement === "notification-center"
     );
-    if (!surface) continue;
+    if (!surfaces.length) continue;
 
-    result[declaration.appId] = {
+    result[declaration.appId] = surfaces.map((surface) => ({
       surface_id: surface.id,
       embed_path: surface.embedPath,
       name: surface.name ?? null,
       description: surface.description ?? null,
       subdomain: declaration.subdomain,
-    };
+    }));
   }
 
   return result;
@@ -448,67 +490,15 @@ export async function fetchAppManifest(
   }
 }
 
-/**
- * Discover app backend URLs from Caddy's admin API.
- * Caddy is on the same Incus bridge as UI (youeye-caddy.youeye resolves),
- * and its config contains the actual app container IPs as upstreams.
- * Returns a map of subdomain → "http://<ip>:<port>".
- *
- * Uses Node http module instead of fetch — fetch adds an Origin header
- * that Caddy's admin API rejects.
- */
-async function discoverAppUpstreams(): Promise<Map<string, string>> {
-  const map = new Map<string, string>();
-  try {
-    const http = await import("http");
-    const data = await new Promise<string>((resolve, reject) => {
-      const req = http.get(
-        "http://youeye-caddy.youeye:2019/config/apps/http/servers",
-        (res) => {
-          let body = "";
-          res.on("data", (chunk: string) => (body += chunk));
-          res.on("end", () => resolve(body));
-        }
-      );
-      req.on("error", reject);
-      req.setTimeout(5000, () => {
-        req.destroy();
-        reject(new Error("timeout"));
-      });
-    });
+/** Where the box reaches an app's own server: its Caddy upstream, else the URL it registered. */
+export async function appServerUrl(app: { subdomain: string | null; containerUrl: string | null }): Promise<string | null> {
+  const upstream = app.subdomain ? (await discoverAppUpstreams()).get(app.subdomain) : undefined;
+  return upstream || app.containerUrl || null;
+}
 
-    const servers = JSON.parse(data) as Record<
-      string,
-      {
-        routes?: Array<{
-          match?: Array<{ host?: string[] }>;
-          handle?: Array<{
-            handler?: string;
-            upstreams?: Array<{ dial?: string }>;
-          }>;
-        }>;
-      }
-    >;
-
-    for (const server of Object.values(servers)) {
-      for (const route of server.routes ?? []) {
-        const hosts = route.match?.[0]?.host ?? [];
-        const proxy = route.handle?.find((h) => h.handler === "reverse_proxy");
-        const dial = proxy?.upstreams?.[0]?.dial;
-        if (!dial) continue;
-
-        for (const host of hosts) {
-          const dot = host.indexOf(".");
-          if (dot > 0) {
-            map.set(host.substring(0, dot), `http://${dial}`);
-          }
-        }
-      }
-    }
-  } catch {
-    // Caddy unreachable — fall back to DB containerUrl
-  }
-  return map;
+/** Where each app's own server is, from Caddy's admin API (Caddy is on the same Incus bridge as the dashboard). */
+function discoverAppUpstreams(): Promise<Map<string, string>> {
+  return caddyAppUpstreams();
 }
 
 /** Check app health */

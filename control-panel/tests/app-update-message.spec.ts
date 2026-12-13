@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import * as queue from '../src/lib/market/app-queue';
+import { freeLifecycle } from './fixtures/free-lifecycle';
 import { completedMessage, resultFailureMessage } from '../src/lib/market/update-http';
 import { loadSource } from './fixtures/update-provider-harness';
 
@@ -9,15 +13,40 @@ test('an update that had nothing to do says so instead of "Update complete"', ()
   assert.equal(completedMessage({ unchanged: true }), 'Already up to date: nothing was changed.');
   assert.equal(completedMessage({ unchanged: true, newVersion: '0.7.0', releaseNumbering: true }), 'Already up to date (version 0.7): nothing was changed.');
   assert.equal(completedMessage({ unchanged: true, newVersion: '0.7.0' }), 'Already up to date (version 0.7.0): nothing was changed.');
-  assert.equal(completedMessage({ newVersion: '26.11.2' }), 'Update complete');
+  assert.equal(completedMessage({ newVersion: '26.11.2' }), "Update complete; the app's data was kept.");
   assert.equal(completedMessage({ unchanged: true, manifestUpdated: true, newVersion: '0.6.5' }),
     "Update complete (version 0.6.5): the Market's new manifest for the same package; nothing was downloaded or restarted.");
-  assert.match(completedMessage({ sharedFolders: ['media'] }), /^Update complete\. Shared folders \(media\)/);
+  assert.match(completedMessage({ sharedFolders: ['media'] }), /^Update complete; the app's data was kept\. Shared folders \(media\)/);
   // The updater marks both of its no-op returns, and only those.
   const updater = readFileSync(new URL('../src/lib/market/updater.ts', import.meta.url), 'utf8');
   assert.equal(updater.match(/is already up to date/g)?.length, 2);
   // Both say a native app's version in YouEye's numbering in the final message too.
   assert.equal(updater.match(/migrationsRun: 0, unchanged: true,\s*\.\.\.\(installedApp\.type === 'native' \? \{ releaseNumbering: true as const \} : \{\}\) \}/g)?.length, 2);
+});
+
+test('an update that adds a shared folder says the app now uses it, before the in-place line', () => {
+  assert.equal(completedMessage({ newVersion: '2.17.0', appName: 'Audiobookshelf', addedSharedFolders: ['media'] }),
+    "Update complete; the app's data was kept. Audiobookshelf now uses the shared folder media.");
+  assert.equal(completedMessage({ appName: 'Kavita', addedSharedFolders: ['books', 'downloads', 'media'] }),
+    "Update complete; the app's data was kept. Kavita now uses the shared folders books, downloads and media.");
+  assert.equal(completedMessage({ appName: 'Kavita', addedSharedFolders: ['books', 'media'] }),
+    "Update complete; the app's data was kept. Kavita now uses the shared folders books and media.");
+  // One it already used stays on the in-place line, after the new one.
+  assert.equal(completedMessage({ appName: 'Audiobookshelf', addedSharedFolders: ['media'], sharedFolders: ['downloads'] }),
+    "Update complete; the app's data was kept. Audiobookshelf now uses the shared folder media. Shared folders (downloads) are used in place and never rolled back.");
+  // None added: the message is as before.
+  assert.equal(completedMessage({ appName: 'Audiobookshelf', addedSharedFolders: [] }), "Update complete; the app's data was kept.");
+  assert.equal(completedMessage({ appName: 'Audiobookshelf', sharedFolders: ['media'] }),
+    "Update complete; the app's data was kept. Shared folders (media) are used in place and never rolled back.");
+  // Never on an update that changed nothing.
+  assert.equal(completedMessage({ unchanged: true, appName: 'Audiobookshelf', addedSharedFolders: ['media'] }), 'Already up to date: nothing was changed.');
+  // Refusals of the storage check say what the update would have changed.
+  assert.match(resultFailureMessage({ errorCode: 'unsupported-storage-topology-change' }, null),
+    /^Update not possible in place: .*only add a shared folder.*Nothing was changed\.$/);
+  assert.match(resultFailureMessage({ errorCode: 'shared-folder-path-in-use' }, null),
+    /^Update not possible in place: the new version mounts a shared folder where the app already keeps other files\. Nothing was changed\.$/);
+  assert.match(resultFailureMessage({ errorCode: 'shared-folder-unavailable' }, null),
+    /^Update not started: a shared folder .* not connected\. Connect it and try again\. Nothing was changed\.$/);
 });
 
 test('a stop that timed out names its container and says nothing was changed, even though the operation was rolled back', () => {
@@ -77,6 +106,12 @@ test('a recovery that failed is never reported as "Nothing was changed"', () => 
 /** The real update handler over a stubbed updater: `operation` is what the app's update record says once it returned. */
 function updateHandler(result: Record<string, unknown>, operation: Record<string, unknown> | null, events: Record<string, unknown>[] = []) {
   let returned = false;
+  // Updates take their turn in the real app queue, in a fresh folder for each handler.
+  queue.resetAppQueueForTests();
+  queue.configureAppQueue({
+    directory: join(mkdtempSync(join(tmpdir(), 'youeye-update-message-')), 'app-queue'),
+    hold: freeLifecycle.holdPlatformLifecycle, backupRunning: () => false, outside: (work) => work(), retryMs: 10,
+  });
   const stubs: Record<string, unknown> = {
     'next/server': { NextResponse: { json: (body: unknown, init?: { status?: number }) => Response.json(body, init) } },
     '@/lib/auth/rbac': { requireAdmin: async () => ({}) },
@@ -92,14 +127,21 @@ function updateHandler(result: Record<string, unknown>, operation: Record<string
     '@/lib/market/update-admission': { withUserOperationLockWait: (work: () => unknown) => work() },
     '@/lib/market/install-tracker': { logOperationFailure() {} },
     '@/lib/http/lifecycle-busy': { isLifecycleBusy: () => false },
+    '@/lib/market/app-queue': queue,
   };
   const http = loadSource('lib/market/update-http.ts', name => stubs[name] ?? {});
+  http.registerUpdateJobs();
+  void queue.startAppQueue();
   const request = () => ({ headers: new Headers(), json: async () => ({ appId: 'immich' }) });
   return {
     json: async () => {
       returned = false;
-      const answer = await http.handleMarketUpdate(request(), 'immich', 'json');
-      return { status: answer.status, body: await answer.json() };
+      // A JSON caller gets the job at once (202); the answer it would have had is the job's result.
+      const accepted = await http.handleMarketUpdate(request(), 'immich', 'json');
+      assert.equal(accepted.status, 202);
+      const outcome = await queue.waitForAppJob((await accepted.json()).job.id);
+      const answer = outcome.result?.extra?.json as { status: number; body: Record<string, any> };
+      return { status: answer.status, body: answer.body };
     },
     stream: async () => {
       returned = false;
@@ -191,4 +233,44 @@ test('the updater marks only its fixed texts as shown: the database move\'s stag
     'Moved the database from PostgreSQL ${majors.from} to PostgreSQL ${majors.to}',
   ]);
   assert.equal(updater.match(/emitShown\(/g)?.length, shown.length + 1, 'plus its definition');
+});
+
+test('each update stage sends its own name and fixed words, once, and never the provider\'s text', async () => {
+  const stages = ['download', 'stopping', 'restore-point', 'new-image', 'starting', 'health-check', 'done'];
+  const texts: Record<string, string> = { download: 'Downloading the new version', stopping: 'Stopping the app',
+    'restore-point': 'Making a restore point', 'new-image': 'Putting the new version in place', starting: 'Starting the app',
+    'health-check': 'Checking that the app works', done: 'Finishing' };
+  const secret = 'pg_dump: error: password=secret at /var/lib/incus/storage-pools/default';
+  const events: Record<string, unknown>[] = [];
+  stages.forEach((stage, index) => {
+    events.push({ step: index + 1, totalSteps: 8, status: 'running', message: texts[stage], updateStage: stage });
+    events.push({ step: index + 1, totalSteps: 8, status: 'running', message: `${secret} (${stage})` });
+  });
+  const handler = updateHandler({ success: true, previousVersion: '1.0.0', newVersion: '1.1.0', operationId: 'op' }, null, events);
+  const frames = (await handler.stream()).filter((event: { stage: string }) => event.stage === 'rebuilding');
+  // Every frame names the stage it is in; the provider's own words in between repeat the stage's, never their own.
+  assert.equal(frames.length, events.length);
+  for (const frame of frames) assert.doesNotMatch(JSON.stringify(frame), /secret|pg_dump|storage-pools/);
+  const changes = frames.filter((frame: { updateStage: string }, index: number) => index === 0 || frames[index - 1].updateStage !== frame.updateStage);
+  assert.deepEqual(changes.map((frame: { updateStage: string; message: string }) => [frame.updateStage, frame.message]),
+    stages.map((stage) => [stage, texts[stage]]));
+  assert.ok(frames.every((frame: { shown?: boolean }) => frame.shown === undefined), 'a stage is translated by its name, not shown as it is');
+  const progress = changes.map((frame: { progress: number }) => frame.progress);
+  assert.deepEqual([...progress].sort((a, b) => a - b), progress, 'the percent only goes up');
+  const last = (await handler.stream()).at(-1);
+  assert.equal(last.stage, 'completed');
+  assert.match(last.message, /the app's data was kept/);
+});
+
+test('the updater says each of its stages, in order, and the transaction says when it stops the app and makes the restore point', () => {
+  const stages = readFileSync(new URL('../src/lib/market/update-stages.ts', import.meta.url), 'utf8');
+  assert.match(stages, /APP_UPDATE_STAGES = \['download', 'stopping', 'restore-point', 'new-image', 'starting', 'health-check', 'done'\] as const/);
+  const updater = readFileSync(new URL('../src/lib/market/updater.ts', import.meta.url), 'utf8');
+  for (const stage of ['download', 'new-image', 'starting', 'health-check', 'done']) assert.match(updater, new RegExp(`stage\\('${stage}', step, totalSteps\\)`));
+  assert.match(updater, /\(phase\) => stage\(phase, step, totalSteps\)\);\n\s+if \(result\.success\) stage\('done', step, totalSteps\);/);
+  // A stage that was passed is never said again (several containers start and are checked in turn).
+  assert.match(updater, /if \(index <= reached\) return;/);
+  const transaction = readFileSync(new URL('../src/lib/market/update-transaction.ts', import.meta.url), 'utf8');
+  const prepare = transaction.slice(transaction.indexOf('async prepare('));
+  assert.ok(prepare.indexOf("onPhase?.('stopping')") < prepare.indexOf("onPhase?.('restore-point')"));
 });

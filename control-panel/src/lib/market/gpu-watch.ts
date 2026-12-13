@@ -35,8 +35,9 @@ export interface GpuWatchUpdateResult { success: boolean; error?: string; errorC
 
 // Codes of an update that never started: the one-at-a-time queue or a lifecycle lock stayed busy for its wait
 // (`operation_in_progress`), or the admission refused it (`recovery_required`: a System update or an unfinished update
-// owns the way). Only before a journal operation: a recovery that failed has one and is a real failure.
-const NOT_STARTED = new Set(['operation_in_progress', 'recovery_required']);
+// owns the way), or the app queue is stopped (`queue_stopped`: the Control Panel's start gave up). Only before a
+// journal operation: a recovery that failed has one and is a real failure.
+const NOT_STARTED = new Set(['operation_in_progress', 'recovery_required', 'queue_stopped']);
 const BUSY_NAMES = /AppLifecycleBusyError|AppNetworkLockBusyError|AppLifecycleAdmissionError|executor lock is busy/;
 
 /** The update did not start (busy, or refused at admission): nothing changed, so the next pass tries again. */
@@ -152,7 +153,7 @@ export function startGpuWatch(): void {
   void (async () => {
     const { listInstalledApps, saveInstallMetadata } = await import('./metadata');
     const { readInstalledAppManifest } = await import('./frozen-manifest');
-    const { isAppHeld, withAppLifecycle, withUserOperationLockWait } = await import('./update-admission');
+    const { isAppHeld, withAppLifecycle } = await import('./update-admission');
     const { setContainerGpu, runGpuSetup } = await import('./app-gpu');
     const watch = createGpuWatch({
       gpus: () => readHostGpus({ refresh: true }),
@@ -160,10 +161,8 @@ export function startGpuWatch(): void {
       manifest: readInstalledAppManifest,
       busy: isAppHeld,
       hold: (appId, work) => withAppLifecycle(appId, work),
-      update: async (appId, on) => {
-        const { updateMarketApp } = await import('./updater');
-        return withUserOperationLockWait(() => updateMarketApp({ appId, gpu: on }, () => {}));
-      },
+      // Through the app queue, as a background job: it waits for the installs and updates ahead of it.
+      update: async (appId, on) => (await import('./update-http')).runQueuedUpdate({ appId, gpu: on }, 'background'),
       setGpuDevice: setContainerGpu,
       runSetup: runGpuSetup,
       saveMetadata: saveInstallMetadata,

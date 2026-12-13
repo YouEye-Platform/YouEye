@@ -10,6 +10,7 @@ import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { changeAppGpu, GpuSwitchError, readAppGpuStatus } from '@/lib/market/app-gpu';
 import { withAppLifecycle, withUserOperationLockWait } from '@/lib/market/update-admission';
 import { logOperationFailure } from '@/lib/market/install-tracker';
+import { queueStoppedResponse } from '@/lib/http/lifecycle-busy';
 
 export const dynamic = 'force-dynamic';
 
@@ -24,6 +25,8 @@ async function admin(): Promise<NextResponse | null> {
 
 function failure(error: unknown, what: string): NextResponse {
   if (error instanceof GpuSwitchError) return NextResponse.json({ error: error.message }, { status: error.status });
+  const stopped = queueStoppedResponse(error);
+  if (stopped) return stopped;
   if (error instanceof Error && error.name === 'AppLifecycleBusyError') {
     return NextResponse.json({ error: 'The app is busy with another operation; try again in a moment' }, { status: 409 });
   }
@@ -61,9 +64,9 @@ export async function PATCH(request: NextRequest, { params }: Params) {
   try {
     const changed = await withUserOperationLockWait(() => withAppLifecycle(name, () => changeAppGpu(name, on)));
     if ('status' in changed) return NextResponse.json(changed.status);
-    // An image changes: the update transaction, which holds the app itself.
-    const { updateMarketApp } = await import('@/lib/market/updater');
-    const result = await withUserOperationLockWait(() => updateMarketApp({ appId: name, gpu: on as boolean }, () => {}));
+    // An image changes: the update transaction, which holds the app itself, at its turn in the app queue.
+    const { runQueuedUpdate } = await import('@/lib/market/update-http');
+    const result = await runQueuedUpdate({ appId: name, gpu: on as boolean }, 'user');
     if (!result.success) {
       return NextResponse.json({ error: result.error || 'The GPU could not be changed', ...(result.errorCode ? { code: result.errorCode } : {}) },
         { status: result.errorCode === 'operation_in_progress' ? 409 : 500 });

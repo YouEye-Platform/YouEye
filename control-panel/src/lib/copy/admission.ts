@@ -45,6 +45,7 @@ async function rebindIndependentAdmissionHere(input:IndependentIdentityRequest,a
      UPDATE admission_clients SET installation_id=${sql(a.destination)}::uuid WHERE installation_id=${sql(a.installationId)}::uuid;
      UPDATE admission_routes SET installation_id=${sql(a.destination)}::uuid WHERE installation_id=${sql(a.installationId)}::uuid;
      UPDATE admission_machine_callbacks SET installation_id=${sql(a.destination)}::uuid WHERE installation_id=${sql(a.installationId)}::uuid;
+     UPDATE admission_gate_bypass SET installation_id=${sql(a.destination)}::uuid WHERE installation_id=${sql(a.installationId)}::uuid;
      UPDATE admission_resources SET installation_id=${sql(a.destination)}::uuid,declaration=jsonb_set(declaration,'{installationId}',to_jsonb(${sql(a.destination)}::text)) WHERE installation_id=${sql(a.installationId)}::uuid;
      UPDATE admission_user_data_contracts SET installation_id=${sql(a.destination)}::uuid WHERE installation_id=${sql(a.installationId)}::uuid;
      UPDATE admission_audit SET installation_id=${sql(a.destination)}::uuid WHERE installation_id=${sql(a.installationId)}::uuid;

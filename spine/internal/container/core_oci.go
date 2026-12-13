@@ -388,6 +388,11 @@ func ensureCorePart(ctx context.Context, parts corepart.Parts, spec corepart.Spe
 	if err := corepart.EnsureFolders(spec); err != nil {
 		return false, err
 	}
+	// A part a developer tried another image of (youeye core try) is made from the release again: a pending try
+	// gives the release's container back first; a kept one is replaced below like any other image.
+	if _, _, err := parts.UndoTry(ctx, spec.Name); err != nil {
+		return false, err
+	}
 	if pending, err := parts.Pending(ctx, spec.Name); err != nil {
 		return false, err
 	} else if pending {
@@ -509,6 +514,43 @@ func RestartControlPanel(ctx context.Context, port int) error {
 	return waitForControlPanel(port, time.Minute)
 }
 
+// WaitForControlPanel waits until the Control Panel answers its sign-in page on its localhost port, at most limit.
+func WaitForControlPanel(port int, limit time.Duration) error {
+	return waitForControlPanel(port, limit)
+}
+
+// WaitForUI waits until the dashboard answers /api/health on its address, at most limit; the error ends with the end
+// of its log.
+func WaitForUI(ctx context.Context, port int, limit time.Duration) error {
+	ip, err := incus.GetSystemContainerIP(corepart.UI)
+	if err != nil {
+		return err
+	}
+	url := fmt.Sprintf("http://%s:%d/api/health", ip, port)
+	util.LogSubStep(fmt.Sprintf("Waiting for %s ...", url))
+	client := &http.Client{Timeout: 5 * time.Second}
+	deadline := time.Now().Add(limit)
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		if resp, err := client.Get(url); err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return nil
+			}
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return fmt.Errorf("the dashboard did not answer within %s; its log ends: %s", limit, consoleTail(corepart.UI))
+}
+
+func consoleTail(name string) string {
+	log, _ := exec.Command("incus", "console", name, "--show-log").CombinedOutput()
+	text := strings.TrimSpace(string(log))
+	if len(text) > 4096 {
+		text = text[len(text)-4096:]
+	}
+	return text
+}
+
 // waitForControlPanel waits for the Control Panel's sign-in page on its localhost port.
 func waitForControlPanel(port int, limit time.Duration) error {
 	util.LogSubStep(fmt.Sprintf("Waiting for http://127.0.0.1:%d/login ...", port))
@@ -521,12 +563,7 @@ func waitForControlPanel(port int, limit time.Duration) error {
 		}
 		time.Sleep(2 * time.Second)
 	}
-	log, _ := exec.Command("incus", "console", corepart.Control, "--show-log").CombinedOutput()
-	text := strings.TrimSpace(string(log))
-	if len(text) > 4096 {
-		text = text[len(text)-4096:]
-	}
-	return fmt.Errorf("the Control Panel did not answer within %s; its log ends: %s", limit, text)
+	return fmt.Errorf("the Control Panel did not answer within %s; its log ends: %s", limit, consoleTail(corepart.Control))
 }
 
 // UIOptions are what EnsureUI does.

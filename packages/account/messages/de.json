@@ -1,0 +1,19 @@
+{
+  "you": "Du",
+  "yourAccount": "Dein Konto",
+  "hi": "Hallo, {name}",
+  "admin": "Administrator",
+  "home": "Start",
+  "apps": "Apps",
+  "timeline": "Zeitleiste",
+  "settings": "Einstellungen",
+  "appSettings": "{app}-Einstellungen",
+  "notifications": "Benachrichtigungen",
+  "editHome": "Startseite bearbeiten",
+  "appearance": "Darstellung",
+  "themeLight": "Hell",
+  "themeDark": "Dunkel",
+  "themeAuto": "Auto",
+  "signOut": "Abmelden",
+  "navLabel": "Hauptnavigation"
+}

@@ -41,3 +41,30 @@ test('Settings app update route is admin-scoped and reuses existing update engin
   // Incus and the host packages update with the System release: no apt route through Spine.
   assert.doesNotMatch(route, /spineClient|host-system|incus/);
 });
+
+test('an update that waits its turn shows after which app, with Cancel, in Settings and the dashboard', () => {
+  const client = read('src/components/settings-shell/apps-client.tsx');
+  const embed = read('src/app/embed/apps/client.tsx');
+
+  // The stream's queued frame is the update's place; the shared queue also shows one the night or another page asked
+  // for, and a running one this page did not start (opened later).
+  assert.match(client, /event\.stage === "queued" \? \{/);
+  assert.match(client, /const queueJob = app\.category === "user" \? activeJobOf\(queue\.jobs, app\.id, \["update"\]\) : null;/);
+  // The app's job as it is (it shows only while waiting, or a too-late Cancel's answer while it runs).
+  assert.match(client, /<QueuedNote job=\{queueJob\} className="mt-2" \/>/);
+  assert.match(client, /status\.status !== "idle" && status\.status !== "queued"/);
+  assert.match(client, /queueJob\?\.state === "running" && !activeRequests\.current\.has\(app\.id\)/);
+  // A cancelled update is not a failure.
+  assert.match(client, /event\.code === "cancelled" \? \{/);
+
+  // The dashboard embed gets the job (202) and follows it in the queue: waiting with Cancel, then progress, then what
+  // the end asks for (setup files, values) or why it failed.
+  assert.match(embed, /if \(res\.status === 202\) \{/);
+  assert.match(embed, /ownJobs\.current\.set\(body\.job\.id, appId\)/);
+  assert.match(embed, /if \(code === "setup-changed"\) setSetupChangedId\(appId\);/);
+  assert.match(embed, /else if \(code === "input-required"\) setInputsNeededId\(appId\);/);
+  assert.match(embed, /const job = useAppJob\(isUserApp \? app\.id : null, \["update"\]\);/);
+  assert.match(embed, /\{job\?\.state === "waiting" && \(/);
+  assert.match(embed, /cancelJob\(job\)/);
+  assert.match(embed, /\{job\?\.state === "running" && \(/);
+});

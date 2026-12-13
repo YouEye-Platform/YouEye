@@ -48,6 +48,8 @@ import { finishTracking, startTracking, trackEvent } from '@/lib/market/install-
 import { beginContainerMaintenance } from '@/lib/maintenance/container-maintenance';
 import { deleteCreatedRecoveryStorage, listSharedFolderVolumes, listStorageLocations } from '@/lib/market/storage';
 import { withAppInventory, withAppLifecycle } from '@/lib/market/update-admission';
+import { withSystemContainerLocks } from '@/lib/infrastructure/system-container-lock';
+import { SYSTEM_IMAGES } from '@/lib/infrastructure/system-images';
 import { prepareRestoredAppCredential } from '@/lib/apps/service-credential-bridge';
 import { operateAppCredential } from '@/lib/apps/service-credential-operations';
 import { logOperationFailure, sanitiseInstallEvent } from '@/lib/market/install-tracker';
@@ -55,7 +57,7 @@ import { readAppRestoreIntent } from './app-restore-intent';
 import { getAdmissionPolicy } from '@/lib/admission/store';
 import { readRestoredManagedAI } from '@/lib/market/restored-managed-ai';
 import { ownPostgresBackupProblem, resolveOwnPostgresRestore } from './own-postgres-restore';
-import { appSecretNameFromFile, readAppSecret, writeAppSecret } from '@/lib/infrastructure/secrets';
+import { appSecretNameFromFile, isAppSecretName, readAppSecret, writeAppSecret } from '@/lib/infrastructure/secrets';
 
 const STAGING_BASE = path.join(BACKUP_STAGING_ROOT, 'restore');
 const RESTORE_CONTAINER_STATE_ATTEMPTS = 5;
@@ -191,7 +193,12 @@ export async function restoreApp(
   protectCurrentState = true,
   run: AppRestoreRun = {},
 ): Promise<void> {
-  await withAppInventory(() => withAppLifecycle(config.appId, () => restoreAppOnce(config, onEvent, protectCurrentState, run)));
+  // Holding Caddy, Pi-hole and PostgreSQL, which the restore writes (its database, its routes and names): a System
+  // update of one (the night's, or a click) finishes first and none starts meanwhile; inside a full restore, which
+  // holds them already, at once (system-container-lock.ts).
+  const parts = Object.values(SYSTEM_IMAGES).map(image => image.containerName);
+  await withAppInventory(() => withAppLifecycle(config.appId,
+    () => withSystemContainerLocks(parts, () => restoreAppOnce(config, onEvent, protectCurrentState, run))));
   // Links (`connects: - link: true`) of the restored app run their file again, and those it reaches are made.
   void import('@/lib/bridges/link-manager')
     .then(({ requestLinkReconcile }) => requestLinkReconcile(config.appId))
@@ -483,6 +490,9 @@ async function restoreAppOnce(
       ...(typeof backedUpInstallMeta?.manifestBranch === 'string' ? { manifestBranch: backedUpInstallMeta.manifestBranch } : {}),
       ...(typeof backedUpInstallMeta?.manifestDigest === 'string' ? { manifestDigest: backedUpInstallMeta.manifestDigest } : {}),
       ...(selectedIntegrations ? { selectedIntegrations } : {}),
+      // The Market bundle it was installed with stays on its record (a record from before has none); the engine keeps
+      // only a well-formed one.
+      ...(backedUpInstallMeta?.bundle ? { bundle: backedUpInstallMeta.bundle as InstallConfig['bundle'] } : {}),
       ...(typeof backedUpInstallMeta?.protectWithAccountLogin === 'boolean'
         ? { protectWithAccountLogin: backedUpInstallMeta.protectWithAccountLogin }
         : {}),
@@ -499,6 +509,8 @@ async function restoreAppOnce(
       // The internet and home network choices come back as the record held them; a record from before they were
       // kept stays without them (the app keeps reaching what it reached).
       restoredReach: restoredReachOf(backedUpInstallMeta),
+      // The app's own login comes back as the owner chose it (YouEye sign-in only stays the default).
+      ...(backedUpInstallMeta?.youeyeSignIn === false ? { youeyeSignIn: false } : {}),
       // An app the owner kept out of automatic updates stays out.
       ...(backedUpInstallMeta?.autoUpdate === false ? { autoUpdate: false as const } : {}),
       // The GPU switch as it was; on a box without a GPU the app comes back using the processor.
@@ -544,6 +556,10 @@ async function restoreAppOnce(
           runtimeImages,
           // The backed-up images are the ones chosen for the GPU the app used then.
           keptImageGpu: { applied: backedUpGpu?.applied, held: backedUpGpu?.held },
+          // A credential the backed-up box never set up (its secret came by an update) stays shown as not set up.
+          lateSecrets: Array.isArray(backedUpInstallMeta?.lateSecrets)
+            ? backedUpInstallMeta.lateSecrets.filter((name): name is string => typeof name === 'string' && isAppSecretName(name))
+            : undefined,
           runtimeInstances,
           recoveredNativeArtifacts: backedUpInstallMeta?.nativeArtifacts,
           recoveryCreatedStorage: createdRecoveryStorage.map((volume) => `${volume.pool}/${volume.name}`),

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { getAdmissionSnapshot } from './store';
-import { ensureIdentitySchema, identityRows as rows, identitySql as sql } from '@/lib/identity/store';
+import { ensureIdentitySchema, identityRows as rows, identitySql as sql, identityStatementRows as statementRows }
+  from '@/lib/identity/store';
 import type { AdmissionPolicy, AdmissionPrincipal, AdmissionProjection } from '../../../../shared/admission';
 import { identityOperation } from '@/lib/identity/internal-api';
 import { reconcileAdmissionLogouts } from './logout';
@@ -86,26 +87,45 @@ async function acknowledgeProjectionHere(installationId: string, revision: numbe
   for (const mapping of mappings) {
     if (!isUuid(mapping.identityId) || !isUuid(mapping.uiUserId)
       || !principalIds.includes(mapping.identityId)) throw new Error('Invalid principal mapping');
-    const bound = await rows<{ ui_user_id: string }>(`
-      INSERT INTO admission_ui_mappings (identity_id, ui_user_id)
-      VALUES (${sql(mapping.identityId)}::uuid, ${sql(mapping.uiUserId)}::uuid)
-      ON CONFLICT (identity_id) DO UPDATE SET ui_user_id = EXCLUDED.ui_user_id
-        WHERE admission_ui_mappings.ui_user_id = EXCLUDED.ui_user_id RETURNING ui_user_id::text`);
-    if (!bound.length) throw new Error('Immutable principal mapping conflict');
+    // Written once, when the person is first mapped: a mapping already there is only read (every round sends it).
+    let bound = await statementRows<{ ui_user_id: string }>(`
+      inserted AS (
+        INSERT INTO admission_ui_mappings (identity_id, ui_user_id)
+        VALUES (${sql(mapping.identityId)}::uuid, ${sql(mapping.uiUserId)}::uuid)
+        ON CONFLICT (identity_id) DO NOTHING RETURNING ui_user_id
+      )`, `SELECT ui_user_id::text AS ui_user_id FROM inserted
+      UNION ALL
+      SELECT ui_user_id::text FROM admission_ui_mappings WHERE identity_id = ${sql(mapping.identityId)}::uuid`);
+    // A mapping another round inserted at the same moment is not in this statement's snapshot: read it once more.
+    if (!bound.length) {
+      bound = await rows<{ ui_user_id: string }>(`SELECT ui_user_id::text AS ui_user_id FROM admission_ui_mappings
+        WHERE identity_id = ${sql(mapping.identityId)}::uuid`);
+    }
+    if (!bound.length) throw new Error('Principal mapping was not saved');
+    if (bound.some(row => row.ui_user_id !== mapping.uiUserId)) throw new Error('Immutable principal mapping conflict');
   }
-  const [before] = await rows<{ acknowledged: boolean }>(`SELECT acknowledged_revision = revision AS acknowledged
-    FROM admission_outbox WHERE installation_id = ${sql(installationId)}::uuid AND revision = ${sql(revision)}`);
-  const acknowledged = await rows(`UPDATE admission_outbox SET acknowledged_revision = ${sql(revision)}, last_error = NULL
-    WHERE installation_id = ${sql(installationId)}::uuid AND revision = ${sql(revision)}
-    RETURNING installation_id`);
+  // Written only when it changes: an app already acknowledged at this revision, with no error, is left alone (the
+  // projection sends every app every 20 s; only the lease, in reserveProjection, is renewed each time).
+  const acknowledged = await statementRows<{ newly: boolean }>(`
+    before AS (SELECT acknowledged_revision FROM admission_outbox
+      WHERE installation_id = ${sql(installationId)}::uuid AND revision = ${sql(revision)}),
+    changed AS (
+      UPDATE admission_outbox o SET acknowledged_revision = ${sql(revision)}, last_error = NULL
+      FROM before
+      WHERE o.installation_id = ${sql(installationId)}::uuid AND o.revision = ${sql(revision)}
+        AND (o.acknowledged_revision <> o.revision OR o.last_error IS NOT NULL)
+      RETURNING before.acknowledged_revision <> o.revision AS newly
+    )`, 'SELECT newly FROM changed');
   // Newly acknowledged: a "pending" answer forward auth keeps for this app would deny it for 10 s more. Forward auth
   // runs in YouEye ID, where this operation runs too, so its cache is this process's.
-  if (acknowledged.length && before && !before.acknowledged) dropPendingForwardAuthDecisions();
+  if (acknowledged.some(row => row.newly)) dropPendingForwardAuthDecisions();
 }
 
 async function projectionPendingHere(installationId: string, revision: number): Promise<void> {
+  // Once: a UI that stays away fails every round, and the row already says so (updated_at: since when).
   await rows(`UPDATE admission_outbox SET last_error = 'UI projection pending', updated_at = now()
     WHERE installation_id = ${sql(installationId)}::uuid AND revision = ${sql(revision)}
+      AND last_error IS DISTINCT FROM 'UI projection pending'
     RETURNING installation_id`);
 }
 

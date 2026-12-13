@@ -2,3 +2,11 @@ packages:
   - 'control-panel'
   - 'ui'
   - 'packages/*'
+
+# Packages whose install scripts never run (none is needed: each ships its binary as a prebuilt optional package).
+# pnpm 11+ fails an install on a build script it is not told about.
+allowBuilds:
+  '@parcel/watcher': false
+  '@swc/core': false
+  esbuild: false
+  unrs-resolver: false

@@ -30,6 +30,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/youeye-platform/YouEye/spine/internal/storage"
 )
 
 // DigestProperty is the Incus image property that holds the OCI manifest digest a loaded image came from.
@@ -316,6 +318,7 @@ func (l *Loader) checkSpace(archiveSize, rootfs int64) error {
 }
 
 func statfsFree(path string) (uint64, string, error) {
+	storage.SettleReserve()
 	var stat syscall.Statfs_t
 	for {
 		if err := syscall.Statfs(path, &stat); err == nil {
@@ -325,7 +328,13 @@ func statfsFree(path string) (uint64, string, error) {
 		}
 		path = filepath.Dir(path)
 	}
-	return stat.Bavail * uint64(stat.Bsize), fmt.Sprintf("%x:%x", stat.Fsid.X__val[0], stat.Fsid.X__val[1]), nil
+	// Work files and the loaded image are staging: they may not use the system reserve. Everywhere on the YouEye pool
+	// is one space (the work folder on default/data, Incus's images on default/incus-state).
+	free, onPool := storage.OutsideReserveOnPool(path, stat.Bavail*uint64(stat.Bsize))
+	if onPool {
+		return free, "pool:" + storage.PoolName, nil
+	}
+	return free, fmt.Sprintf("%x:%x", stat.Fsid.X__val[0], stat.Fsid.X__val[1]), nil
 }
 
 func sizeText(bytes uint64) string {

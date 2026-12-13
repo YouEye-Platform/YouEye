@@ -8,7 +8,7 @@ import type { MarketApp, AppStatusInfo, MarketCategory, MarketCuration, MarketBu
 import { Button } from '@/components/ui/button';
 import { AppCard, MarketIcon, categoryLookup, lucideByName } from '@/components/market/market-parts';
 import { byPopularity } from '@/lib/market/popularity-view';
-import { BundleAdoption, BundleProblems, useBundleInstall } from '@/components/market/bundle-install';
+import { BundleAdoption, BundlePinToDrawer, BundleProblems, useBundleInstall } from '@/components/market/bundle-install';
 import { RowApp, ScrollRow, TrendingCard } from '@/components/market/market-rows';
 import { categoryParts, rowLines, trendingApps } from '@/lib/market/home-order';
 
@@ -309,6 +309,9 @@ export default function MarketPage() {
                       </Button>
                       {bundleResult?.bundleId === b.id && bundleResult.problems.length > 0 && (
                         <BundleProblems problems={bundleResult.problems} appName={appName} />
+                      )}
+                      {bundleResult?.bundleId === b.id && bundleResult.installed.length > 0 && (
+                        <div className="basis-full"><BundlePinToDrawer result={bundleResult} memberApps={b.memberApps} /></div>
                       )}
                       {bundleAdoption?.bundleId === b.id && (
                         <BundleAdoption adoption={bundleAdoption} onChange={setBundleAdoption}

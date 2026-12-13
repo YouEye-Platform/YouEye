@@ -512,10 +512,11 @@ test('install: ports are planned (and a clash refused) before anything is create
   assert.ok(open > engine.indexOf('Step 7c') && open < engine.indexOf('Step 8'), 'ports open after the health checks, before the route');
   assert.match(engine, /if \(manifest\.noWebAddress\) \{\n\s+emit\(onEvent, step, totalSteps, 'skipped'/);
   assert.match(engine, /if \(fa === 'disabled' \|\| manifest\.noWebAddress\) return false;/);
-  for (const route of ['src/app/api/market/install/route.ts', 'src/app/api/market/install-url/route.ts']) {
-    assert.match(source(route), /const portRefusal = await installPortRefusal\(manifest, (config|body)\.ports, undefined,\n\s+\{ keptPorts: (config|body)\.adoptRetainedData === true \? await keptPortsOf\((config\.appId|manifest\.metadata\.id)\) : undefined \}\);\n\s+if \(portRefusal\) return Response\.json/);
+  // The install route's checks run in its job (install-jobs.ts), when the request is made and again at its turn.
+  for (const route of ['src/lib/market/install-jobs.ts', 'src/app/api/market/install-url/route.ts']) {
+    assert.match(source(route), /const portRefusal = await installPortRefusal\(manifest, (config|body)\.ports, undefined,\n\s+\{ keptPorts: (config|body)\.adoptRetainedData === true \? await keptPortsOf\((config\.appId|manifest\.metadata\.id)\) : undefined \}\);\n\s+if \(portRefusal\) return (Response\.json|\{ refusal: \{ body: portRefusal\.body)/);
   }
-  assert.match(source('src/app/api/market/install/route.ts'), /delete config\.restoredPorts;\n\s+delete config\.keptPorts;/);
+  assert.match(source('src/lib/market/install-jobs.ts'), /delete config\.restoredPorts;\n\s+delete config\.keptPorts;/);
 });
 
 test('update, rollback, restore, reconciler, domain change and status know about ports and apps with no web page', () => {
@@ -523,7 +524,7 @@ test('update, rollback, restore, reconciler, domain change and status know about
   assert.match(updater, /const ports = updatedAppPorts\(installMeta, manifest\);\n\s+if \(installMeta\.ports\?\.length\) \{\n\s+await transaction\.mutate\('apply-app-ports'/);
   assert.match(updater, /if \(ports\.length\) installMeta\.ports = ports;\n\s+else delete installMeta\.ports;/);
   assert.match(updater, /errorCode: 'web-page-changed'/);
-  assert.match(source('src/lib/market/update-provider.ts'), /'lan', 'usbDevices', 'gpu', 'execSidecars', 'ports',\s+'jobContainers', 'jobImages', 'routes'\] as const;/);
+  assert.match(source('src/lib/market/update-provider.ts'), /'lan', 'usbDevices', 'gpu', 'execSidecars', 'ports',\s+'jobContainers', 'jobImages', 'routes', 'storageVolumes', 'sharedFolders'\] as const;/);
   assert.match(source('src/lib/backup/app-restore.ts'), /restoredPorts: Array\.isArray\(backedUpInstallMeta\?\.ports\) \? backedUpInstallMeta\.ports : \[\],/);
   assert.match(source('src/lib/market/reconciler.ts'), /if \(meta\.noWebAddress \|\| routesPresent\(meta, routes\)\) continue;/);
   assert.match(source('src/lib/reconfigure/index.ts'), /if \(primaryPort <= 0 && primary\?\.healthCheck\?\.type === 'tcp'\)/);

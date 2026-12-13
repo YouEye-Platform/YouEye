@@ -54,7 +54,7 @@ func (m CoreManager) PrepareIndependentCopyPostgres(ctx context.Context, request
 	}
 	// Incus environment carries the secret; SQL/diagnostics never include it.
 	encoded := base64.StdEncoding.EncodeToString([]byte(secret.Content))
-	query := `DO $copy$ BEGIN EXECUTE format('ALTER ROLE youeye PASSWORD %L',convert_from(decode(current_setting('youeye.copy_password'),'base64'),'UTF8')); END $copy$;`
+	query := `DO $copy$ BEGIN EXECUTE format('ALTER ROLE youeye PASSWORD %L',convert_from(decode(current_setting('youeye.copy_password'),'base64'),'UTF8'));` + copyPasswordFailure + ` END $copy$;`
 	if _, err = p.capture(ctx, "incus", "exec", "youeye-postgres", "--env", "PGOPTIONS=-c youeye.copy_password="+encoded, "--", "psql", "--no-psqlrc", "-U", "youeye", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-tAc", query); err != nil {
 		return fmt.Errorf("database role credential requires reconciliation")
 	}
@@ -68,6 +68,11 @@ func (m CoreManager) PrepareIndependentCopyPostgres(ctx context.Context, request
 	return nil
 }
 
+// copyPasswordFailure ends a DO block that sets a role's password: a failed ALTER ROLE is raised again with its
+// SQLSTATE only. PostgreSQL's own error would quote the statement, the password in it, to psql's error output (which
+// the journal keeps) and to the server's log.
+const copyPasswordFailure = ` EXCEPTION WHEN OTHERS THEN RAISE EXCEPTION 'role password change failed (SQLSTATE %)', SQLSTATE;`
+
 // setCopyIdentityPasswords gives YouEye ID's two database logins the passwords the copy wrote into their files (a box
 // where YouEye ID moved into youeye-id): the copy shares no database password with the box it was copied from.
 func setCopyIdentityPasswords(ctx context.Context, p NativeCoreCheckpoint, files []copyAuthorityFile) error {
@@ -80,7 +85,7 @@ func setCopyIdentityPasswords(ctx context.Context, p NativeCoreCheckpoint, files
 			return fmt.Errorf("prepared YouEye ID database credential changed")
 		}
 		encoded := base64.StdEncoding.EncodeToString([]byte(file.Content))
-		query := `DO $copy$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='` + role + `') THEN EXECUTE format('ALTER ROLE ` + role + ` PASSWORD %L',convert_from(decode(current_setting('youeye.copy_password'),'base64'),'UTF8')); END IF; END $copy$;`
+		query := `DO $copy$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='` + role + `') THEN EXECUTE format('ALTER ROLE ` + role + ` PASSWORD %L',convert_from(decode(current_setting('youeye.copy_password'),'base64'),'UTF8')); END IF;` + copyPasswordFailure + ` END $copy$;`
 		if _, err = p.capture(ctx, "incus", "exec", "youeye-postgres", "--env", "PGOPTIONS=-c youeye.copy_password="+encoded, "--", "psql", "--no-psqlrc", "-U", "youeye", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-tAc", query); err != nil {
 			return fmt.Errorf("YouEye ID's database credential requires reconciliation")
 		}

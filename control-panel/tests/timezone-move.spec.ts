@@ -4,6 +4,7 @@ import {
   moveAppsToTimezoneNow, nightWorkDoneAfter, resetTimezoneMoveState, timezoneMoveTick, type TimezoneMoveDeps,
 } from '../src/lib/market/timezone-move';
 import type { InstallMetadata } from '../src/lib/market/types';
+import { forgetDashboardTimezone, giveDashboardTimezone } from '../src/lib/ui/timezone';
 
 const app = (appId: string) => ({ appId, containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci' }] }) as unknown as InstallMetadata;
 
@@ -29,7 +30,11 @@ function world(input: { zone?: string | null; inside?: boolean; nightDone?: bool
     piholeFails: null as string | null,
     piholeMoves: [] as string[],
     piholeRestarts: 0,
+    /** The zones handed to the dashboard, and why its bridge fails (null: it answers). */
+    dashboard: [] as string[],
+    dashboardFails: null as string | null,
   };
+  forgetDashboardTimezone();
   const deps: TimezoneMoveDeps = {
     now: () => new Date('2026-12-10T02:30:00Z'),
     settings: async () => ({ timezone: w.zone ?? 'UTC', timezoneSet: w.zone !== null, window: { start: '03:00', end: '05:00' } }),
@@ -62,6 +67,10 @@ function world(input: { zone?: string | null; inside?: boolean; nightDone?: bool
       w.piholeRestarts += 1;
       return 'restarted';
     },
+    dashboard: (zone) => giveDashboardTimezone(zone, async (given) => {
+      if (w.dashboardFails) throw new Error(w.dashboardFails);
+      w.dashboard.push(given);
+    }, (message) => w.logs.push(message)),
     log: (message) => w.logs.push(message),
   };
   return { w, deps };
@@ -357,4 +366,52 @@ test('a zone changed in the window after the night settled: Pi-hole moves in thi
   w.windowStart = new Date('2026-12-11T02:00:00Z');
   assert.equal(await timezoneMoveTick(deps), 'moved:pihole');
   assert.deepEqual(w.piholeMoves, ['Asia/Tokyo', 'Asia/Seoul']);
+});
+
+test('the dashboard gets the box zone at the first tick, once, and every change at once (apps ask it for the platform)', async () => {
+  resetTimezoneMoveState();
+  const { w, deps } = world({ zone: 'Europe/Berlin', inside: false });
+  assert.equal(await timezoneMoveTick(deps), 'outside');
+  assert.equal(await timezoneMoveTick(deps), 'outside');
+  assert.deepEqual(w.dashboard, ['Europe/Berlin']);
+  // Settings → Updates: the dashboard before the apps.
+  w.zone = 'Australia/Melbourne';
+  await moveAppsToTimezoneNow(deps, 'the time zone changed to Australia/Melbourne in Settings', 'Australia/Melbourne');
+  assert.deepEqual(w.dashboard, ['Europe/Berlin', 'Australia/Melbourne']);
+  // The CLI: seen at the next tick.
+  w.zone = 'Asia/Tokyo';
+  assert.equal(await timezoneMoveTick(deps), 'changed');
+  assert.equal(await timezoneMoveTick(deps), 'outside');
+  assert.deepEqual(w.dashboard, ['Europe/Berlin', 'Australia/Melbourne', 'Asia/Tokyo']);
+});
+
+test('a box without a zone of its own gives the dashboard the zone apps get; a set zone given later follows', async () => {
+  resetTimezoneMoveState();
+  const { w, deps } = world({ zone: null, inside: false });
+  const settings = deps.settings;
+  deps.settings = async () => ({ ...(await settings()), platformZone: w.zone ?? 'Etc/UTC' });
+  await timezoneMoveTick(deps);
+  assert.deepEqual(w.dashboard, ['Etc/UTC']);
+  w.zone = 'Europe/Berlin';
+  await timezoneMoveTick(deps);
+  assert.deepEqual(w.dashboard, ['Etc/UTC', 'Europe/Berlin']);
+});
+
+test('a dashboard that cannot take the zone is said once and tried every minute; the apps still move', async () => {
+  resetTimezoneMoveState();
+  const { w, deps } = world({ zone: 'Europe/Prague', inside: false });
+  w.dashboardFails = 'the dashboard did not answer';
+  await timezoneMoveTick(deps);
+  await timezoneMoveTick(deps);
+  w.zone = 'Europe/Berlin';
+  await moveAppsToTimezoneNow(deps, 'the time zone changed to Europe/Berlin in Settings', 'Europe/Berlin');
+  assert.deepEqual([...w.held.values()], ['Europe/Berlin', 'Europe/Berlin', 'Europe/Berlin']);
+  assert.deepEqual(w.dashboard, []);
+  assert.deepEqual(w.logs.filter(line => line.includes('dashboard')), [
+    '[timezone] the dashboard was not given Europe/Prague yet (tried again every minute): the dashboard did not answer',
+    '[timezone] the dashboard was not given Europe/Berlin yet (tried again every minute): the dashboard did not answer',
+  ]);
+  w.dashboardFails = null;
+  await timezoneMoveTick(deps);
+  assert.deepEqual(w.dashboard, ['Europe/Berlin']);
 });

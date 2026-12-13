@@ -2,6 +2,7 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { ControlHeader } from "@/components/control-surface/control-header";
 import { SignInRedirect } from "@/components/market/sign-in-redirect";
+import { MarketPersonProvider } from "@/components/market/market-person";
 import { getAuthModeForRequest } from "@/lib/auth/mode";
 import { getSession } from "@/lib/auth/session";
 
@@ -17,7 +18,9 @@ export async function MarketShell({ children }: { children: React.ReactNode }) {
     <div className="min-h-screen bg-background">
       <ControlHeader username={session.username} isAdmin={session.isAdmin} hasUserContext={hasUserContext} />
       {/* The Market takes YouEye's own type and colours (Plex Sans, the quiet neutrals and teal), as Settings does. */}
-      <main className="settings-workspace market-workspace mx-auto max-w-6xl px-4 py-6 md:px-6 md:py-10">{children}</main>
+      <main className="settings-workspace market-workspace mx-auto max-w-6xl px-4 py-6 md:px-6 md:py-10">
+        <MarketPersonProvider hasUserContext={hasUserContext}>{children}</MarketPersonProvider>
+      </main>
     </div>
   );
 }

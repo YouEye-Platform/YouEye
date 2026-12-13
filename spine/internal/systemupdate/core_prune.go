@@ -399,7 +399,7 @@ func (p NativeCoreCheckpoint) pruneFilesSnapshot(ctx context.Context, inventory 
 	name := file.Dataset + "@" + file.Snapshot
 	// The hold's tag is the snapshot's name (holdFilesSnapshot). Releasing a
 	// hold that is not there fails; the destroy decides.
-	_, _ = p.capture(ctx, "zfs", "release", file.Snapshot, name)
+	_, _ = p.run(ctx, 2*time.Minute, true, "zfs", "release", file.Snapshot, name)
 	_, _ = p.capture(ctx, "zfs", "destroy", name)
 	_, exists, err = p.observeFilesSnapshot(ctx, inventory, file.Dataset, file.Snapshot)
 	if err != nil {

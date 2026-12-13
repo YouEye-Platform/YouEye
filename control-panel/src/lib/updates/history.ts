@@ -29,6 +29,8 @@ export interface UpdateHistoryEntry {
   reason?: string;
   /** A failed nightly attempt that changed nothing: the same release is tried again the next night. */
   retry?: boolean;
+  /** Shared folders the app uses from this update on (an app update that added them; shown as "now uses …"). */
+  addedSharedFolders?: string[];
 }
 
 interface HistoryFile {

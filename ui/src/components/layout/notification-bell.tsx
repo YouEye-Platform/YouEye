@@ -1,35 +1,34 @@
 /**
  * Notification Bell.
  *
- * Bell icon + unread badge, opening the `notifications.html` popover: a 400px
- * panel ("Notifications" / "Mark all read"), then a feed where each entry is a
- * <NotificationItem> — a `.via` attribution row + the app's own
- * <UnifiedEmbed kind="notification"> (with a standard-row fallback) or the
- * standard row directly.
+ * The bell with its unread badge, and the notifications menu it opens: each notification a card at the menu's full
+ * width (420 px) under a small header YouEye draws, the cards grouped by app (two each, then "N more" and "Clear N
+ * from <app>"), Clear all at the top, Undo for six seconds after a clear, "All notifications and settings" at the
+ * foot. Opening the menu reads what it shows: the badge goes at once, the cards that were new keep their dot while
+ * it stays open.
  *
- * The trigger stays in the host header, but the panel itself is rendered by the
- * UI-owned /embed/notifications route. Embedded mode is the panel content used
- * inside that route; default mode opens the same route in a fullscreen
- * transparent iframe so every host shares one surface.
+ * The trigger stays in the host header, but the menu itself is rendered by the UI-owned /embed/notifications route.
+ * Embedded mode is that route's content (and, `inSheet`, the phone's You sheet: the same cards and groups, no title
+ * and no inner scroll); default mode opens the route in a fullscreen transparent iframe so every host shares one.
  */
 
 "use client";
 
-import { useTranslations as useInterfaceTranslations } from "next-intl";
-
-
-import { useState, useEffect, useCallback } from "react";
-import { Bell, Check } from "lucide-react";
+import { useState, useEffect, useCallback, useRef } from "react";
+import { Bell } from "lucide-react";
 import { useTranslations } from "next-intl";
-import {
-  NotificationItem,
-  type NotificationData,
-  type NotificationAppMeta,
-} from "@/components/notifications/notification-item";
+import type { NotificationAppMeta, NotificationData } from "@/components/notifications/notification-item";
+import { NotificationFeed, UndoBar, appNameOf } from "@/components/notifications/notification-feed";
+import { sendBulk, useNotificationActions } from "@/components/notifications/use-notification-actions";
+import { safeActionUrl } from "@/lib/notifications/action-url";
+import { groupOf } from "@/lib/notifications/groups";
 import {
   getCurrentThemeMode,
   PlatformOverlayFrame,
 } from "./platform-overlay-frame";
+
+/** How many notifications the menu loads. */
+const MENU_LIMIT = 50;
 
 export function NotificationBell({
   embedded = false,
@@ -43,21 +42,28 @@ export function NotificationBell({
   mode?: "light" | "dark";
   onUnreadCountChange?: (count: number) => void;
 }) {
-  const translateInterface = useInterfaceTranslations("interface");
-
   const [open, setOpen] = useState(false);
   const [overlayMode, setOverlayMode] = useState<"light" | "dark">("light");
   const [prewarm, setPrewarm] = useState(false);
-  const [panelActive, setPanelActive] = useState(!embedded);
+  // The list is on screen: the overlay was opened, or the sheet that holds it is (it mounts when it opens).
+  const [panelActive, setPanelActive] = useState(!embedded || inSheet);
   const [notifications, setNotifications] = useState<NotificationData[]>([]);
   const [appMeta, setAppMeta] = useState<Record<string, NotificationAppMeta>>({});
+  const [appsOff, setAppsOff] = useState<string[]>([]);
+  const [counts, setCounts] = useState<Record<string, number>>({});
   const [unreadCount, setUnreadCount] = useState(0);
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  // The cards that were new when the list was shown keep their dot and bold title while it stays open.
+  const [shownUnread, setShownUnread] = useState<ReadonlySet<string>>(() => new Set());
   // Gates the empty state: until the FIRST fetch succeeds we show a loading
   // skeleton, not "No notifications" — the API can be slow on a cold request and
   // the embed makes that the first visible thing. A failed/slow fetch retries via
   // the 30s poll rather than masking as empty (no silent failure).
   const [loaded, setLoaded] = useState(false);
   const t = useTranslations("notifications");
+  const feedRef = useRef<HTMLDivElement>(null);
+  // Only the list itself (embedded) reads notifications; the header's bell only counts them.
+  const reads = embedded && (inSheet || panelActive);
 
   const warmOverlay = useCallback(() => {
     setOverlayMode(getCurrentThemeMode());
@@ -87,23 +93,44 @@ export function NotificationBell({
     });
   }, [onUnreadCountChange]);
 
+  const readsRef = useRef(reads);
+  useEffect(() => { readsRef.current = reads; }, [reads]);
+
+  /** Opening reads them: everything up to the newest shown is read (one that arrives later still counts). */
+  const readShown = useCallback(async (list: NotificationData[]) => {
+    const unread = list.filter((n) => !n.read);
+    if (!unread.length) return;
+    setShownUnread((prev) => new Set([...prev, ...unread.map((n) => n.id)]));
+    setNotifications((prev) => prev.map((n) => (n.read ? n : { ...n, read: true })));
+    const res = await sendBulk("read", { all: true, before: list[0].createdAt });
+    const data = res?.ok ? await res.json().catch(() => null) : null;
+    if (typeof data?.unread_count === "number") setUnreadAndNotify(data.unread_count);
+  }, [setUnreadAndNotify]);
+
   const fetchNotifications = useCallback(async () => {
     try {
-      const res = await fetch("/api/v1/notifications?limit=20");
+      const res = await fetch(`/api/v1/notifications?limit=${MENU_LIMIT}`);
       if (!res.ok) return;
       const data = await res.json();
-      setNotifications(data.notifications);
+      const list: NotificationData[] = data.notifications ?? [];
+      setNotifications(list);
       setUnreadAndNotify(data.unread_count ?? 0);
       if (data.app_meta) setAppMeta(data.app_meta);
+      setCounts(data.group_counts ?? {});
+      if (Array.isArray(data.notifications_off)) setAppsOff(data.notifications_off);
       setLoaded(true);
+      if (readsRef.current) await readShown(list);
     } catch {
       // Leave loaded=false so the next poll retries instead of showing a false empty.
     }
-  }, [setUnreadAndNotify]);
+  }, [readShown, setUnreadAndNotify]);
 
+  const actions = useNotificationActions({ rootRef: feedRef, off: appsOff, onCommitted: fetchNotifications, onAppsChanged: fetchNotifications });
+
+  // The overlay's list loads once ahead of its first opening (the sheet's loads as it opens, below).
   useEffect(() => {
-    if (embedded) fetchNotifications();
-  }, [embedded, fetchNotifications]);
+    if (embedded && !inSheet) fetchNotifications();
+  }, [embedded, inSheet, fetchNotifications]);
 
   useEffect(() => {
     if (!panelActive) return;
@@ -112,106 +139,133 @@ export function NotificationBell({
     return () => clearInterval(interval);
   }, [fetchNotifications, panelActive]);
 
+  const { flush } = actions;
   useEffect(() => {
-    if (!embedded) return;
+    if (!embedded || inSheet) return;
     const handleVisibility = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
       if (event.data?.type !== "youeye:overlay-visibility" || event.data?.kind !== "notifications") return;
       const nextActive = event.data.open === true;
       setPanelActive(nextActive);
-      if (nextActive) fetchNotifications();
+      if (!nextActive) {
+        // Closed: a clear waiting for Undo is sent now, and the next opening starts fresh.
+        flush();
+        setShownUnread(new Set());
+        setExpanded(new Set());
+      }
     };
     window.addEventListener("message", handleVisibility);
     return () => window.removeEventListener("message", handleVisibility);
-  }, [embedded, fetchNotifications]);
+  }, [embedded, inSheet, flush]);
 
-  // In an iframe, navigate the top window so links open at the top level.
-  const go = (url: string) => {
+  // In an iframe, navigate the top window so links open at the top level. Only a web address or a dashboard path:
+  // an app's notification from an earlier build may hold any link (javascript: would run in the dashboard).
+  const go = (link: string) => {
+    const url = safeActionUrl(link);
+    if (!url) return;
+    flush();
     if (embedded && typeof window !== "undefined" && window.top) window.top.location.href = url;
     else window.location.href = url;
   };
 
-  const markRead = async (id: string) => {
-    await fetch(`/api/v1/notifications/${id}`, { method: "PUT" });
-    setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
-    setUnreadAndNotify((c) => Math.max(0, c - 1));
+  const visible = notifications.filter(actions.visible);
+  const nameOf = (group: string) => appNameOf(group, appMeta);
+  const clearedText = (count: number, group?: string) =>
+    group ? t("clearedFrom", { count, app: nameOf(group) }) : t("cleared", { count });
+
+  const clearAll = () => {
+    if (!visible.length) return;
+    const total = Math.max(visible.length, Object.values(counts).reduce((a, b) => a + b, 0));
+    actions.clear(visible, { all: true, before: visible[0].createdAt }, clearedText(total));
   };
 
-  const markAllRead = async () => {
-    await fetch("/api/v1/notifications", { method: "PUT" });
-    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
-    setUnreadAndNotify(0);
+  const handlers = {
+    onOpen: (notif: NotificationData) => {
+      if (notif.action?.url) go(notif.action.url);
+    },
+    onClear: (notif: NotificationData, how: "swipe" | "button") =>
+      actions.clear([notif], { ids: [notif.id] }, clearedText(1), how === "swipe" ? [notif.id] : []),
+    onClearGroup: (group: string, count: number) => {
+      const items = visible.filter((n) => groupOf(n) === group);
+      if (items.length) actions.clear(items, { app: group, before: items[0].createdAt }, clearedText(count, group));
+    },
+    onTurnOff: (group: string) => actions.turnOff(group, t("turnedOff", { app: nameOf(group) })),
+    onTurnOn: (group: string) => { void actions.setAppOff(group, false); },
+    onSettings: () => go("/notifications#apps"),
+    onExpand: (group: string) => {
+      actions.capture();
+      setExpanded((prev) => new Set([...prev, group]));
+    },
   };
 
-  const dismiss = async (id: string) => {
-    await fetch(`/api/v1/notifications/${id}`, { method: "DELETE" });
-    const removed = notifications.find((n) => n.id === id);
-    setNotifications((prev) => prev.filter((n) => n.id !== id));
-    if (removed && !removed.read) setUnreadAndNotify((c) => Math.max(0, c - 1));
-  };
-
-  const handleAction = (notif: NotificationData) => {
-    if (notif.action?.url) go(notif.action.url);
-    if (!notif.read) markRead(notif.id);
-  };
+  const linkClass = "rounded-md px-2 text-[12.5px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring";
 
   const content = (
-    <div className={`flex flex-col ${embedded ? "w-full" : ""}`}>
+    <div className={`flex flex-col ${embedded ? "w-full" : ""} ${inSheet ? "" : "max-h-[calc(100vh-80px)]"}`}>
       {/* Header */}
       {inSheet ? (
-        unreadCount > 0 && (
-          <div className="flex justify-end border-b px-2">
-            <button onClick={markAllRead} className="flex min-h-11 items-center gap-1.5 rounded-md px-2 text-[13px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">
-              <Check className="h-3.5 w-3.5" />
-              {t("markAllRead")}
-            </button>
+        visible.length > 0 && (
+          <div className="flex justify-end px-1.5 pt-1">
+            <button type="button" onClick={clearAll} className={`min-h-10 ${linkClass}`}>{t("clearAll")}</button>
           </div>
         )
       ) : (
-        <div className="flex items-center justify-between border-b px-[18px] py-3.5">
-          <h2 className="text-[15px] font-semibold">{t("title")}</h2>
-          {unreadCount > 0 && (
-            <button onClick={markAllRead} className="flex items-center gap-1 text-[12.5px] text-muted-foreground transition-colors hover:text-foreground">
-              <Check className="h-3 w-3" />
-              {t("markAllRead")}
-            </button>
+        <div className="flex items-center gap-1 pb-2 pl-[18px] pr-2.5 pt-3">
+          <h2 className="mr-auto text-[15px] font-semibold">{t("title")}</h2>
+          {visible.length > 0 && (
+            <button type="button" onClick={clearAll} className={`min-h-8 ${linkClass}`}>{t("clearAll")}</button>
           )}
         </div>
       )}
 
       {/* Feed */}
       {!loaded ? (
-        <div className="grid gap-3 px-3.5 py-3.5" aria-busy="true">
+        <div className="grid gap-2.5 px-2.5 pb-2.5" aria-busy="true">
           {[0, 1, 2].map((i) => (
-            <div key={i} className="flex gap-3 rounded-xl border border-border/40 p-3">
-              <div className="h-8 w-8 shrink-0 animate-pulse rounded-lg bg-muted" />
-              <div className="flex-1 space-y-2 py-0.5">
-                <div className="h-3 w-2/3 animate-pulse rounded bg-muted" />
-                <div className="h-2.5 w-full animate-pulse rounded bg-muted/70" />
+            <div key={i} className="grid gap-2 rounded-xl bg-muted px-2.5 pb-3 pt-2.5">
+              <div className="flex items-center gap-1.5">
+                <div className="size-[18px] animate-pulse rounded-[5px] bg-muted-foreground/20" />
+                <div className="h-2.5 w-24 animate-pulse rounded bg-muted-foreground/20" />
               </div>
+              <div className="h-3 w-2/3 animate-pulse rounded bg-muted-foreground/20" />
+              <div className="h-2.5 w-full animate-pulse rounded bg-muted-foreground/15" />
             </div>
           ))}
         </div>
-      ) : notifications.length === 0 ? (
-        <div className={`px-4 text-center text-sm text-muted-foreground ${inSheet ? "py-6" : "py-10"}`}>{t("noNotifications")}</div>
       ) : (
-        <div className={`grid gap-3 px-3.5 py-3.5 ${inSheet ? "" : `overflow-y-auto ${embedded ? "max-h-[440px]" : "max-h-[60vh]"}`}`}>
-          {(inSheet ? notifications.slice(0, 3) : notifications).map((notif) => (
-            <NotificationItem key={notif.id} notif={notif} appMeta={appMeta} onAction={handleAction} onDismiss={dismiss} mode={mode} />
-          ))}
+        <div
+          ref={feedRef}
+          className={`grid content-start gap-2.5 px-2.5 pb-2.5 ${inSheet ? "" : "min-h-0 flex-1 overflow-y-auto overscroll-contain"} ${embedded && !inSheet ? "max-h-[min(560px,calc(100vh-200px))]" : ""}`}
+        >
+          {visible.length === 0 ? (
+            <div className={`px-4 text-center text-[13px] text-muted-foreground ${inSheet ? "py-6" : "py-9"}`}>{t("empty")}</div>
+          ) : (
+            <NotificationFeed
+              notifications={visible}
+              appMeta={appMeta}
+              counts={counts}
+              expanded={expanded}
+              isUnread={(n) => !n.read || shownUnread.has(n.id)}
+              isOff={actions.isOff}
+              handlers={handlers}
+              mode={mode}
+            />
+          )}
         </div>
       )}
 
-      {/* View all */}
-      <div className={`border-t ${inSheet ? "" : "px-4 py-2.5"}`}>
+      <UndoBar pending={actions.pending} onUndo={actions.undo} className={inSheet ? "sticky bottom-2 z-10 px-2.5 empty:hidden" : "px-2.5 pb-2.5 empty:hidden"} />
+
+      {/* All notifications and the settings */}
+      <div className={`border-t ${inSheet ? "" : "px-[18px] py-2.5"}`}>
         <button
           type="button"
           onClick={() => { go("/notifications"); setOpen(false); }}
           className={inSheet
             ? "flex min-h-11 w-full items-center px-4 text-left text-sm text-foreground transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
-            : "text-xs text-muted-foreground transition-colors hover:text-foreground"}
+            : "text-[12.5px] text-primary transition-colors hover:underline focus-visible:outline-2 focus-visible:outline-ring"}
         >
-          {t("viewAll")}
+          {t("allAndSettings")}
         </button>
       </div>
     </div>
@@ -225,7 +279,7 @@ export function NotificationBell({
     <>
       <button
         className="relative inline-flex h-9 w-9 items-center justify-center rounded-md transition-colors hover:bg-accent"
-        aria-label={t("title")}
+        aria-label={unreadCount > 0 ? t("titleWithNew", { count: unreadCount }) : t("title")}
         onPointerEnter={warmOverlay}
         onFocus={warmOverlay}
         onClick={() => {

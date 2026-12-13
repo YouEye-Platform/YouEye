@@ -3,10 +3,12 @@
  * is refused, and that listing never waits for the network.
  */
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { loadApp } from '../src/lib/market/app-format/compile';
+import * as queue from '../src/lib/market/app-queue';
 import { resolveAppIcon } from '../src/lib/market/app-icon';
 import { parseFrozenAppManifest } from '../src/lib/market/frozen-manifest';
 import { MARKET_POINTER_FILE, sha256Hex } from '../src/lib/market/market-format';
@@ -204,24 +206,41 @@ test('the install route refuses an app that needs a newer YouEye, with the reaso
   const installs: any[] = [];
   const session = async () => ({ session: { username: 'cli', isAdmin: true, authMethod: 'cli' } });
   const admin = { requireAdmin: session, requireAdminCsrf: session };
-  const route = (await import('./fixtures/market-world')).load('src/app/api/market/install/route.ts', {
-    'next/server': {}, '@/lib/market/catalog': world.catalog, '@/lib/market/source': world.sources,
-    '@/lib/market/engine': { installApp: async (_manifest: unknown, config: unknown) => { installs.push(config); } },
+  // The route checks and queues; its job (install-jobs.ts) checks again at its turn and installs, in the real queue.
+  const { load } = await import('./fixtures/market-world');
+  queue.resetAppQueueForTests();
+  queue.configureAppQueue({ directory: path.join(mkdtempSync(path.join(tmpdir(), 'youeye-catalog-queue-')), 'q'),
+    hold: freeLifecycle.holdPlatformLifecycle, backupRunning: () => false, outside: (work) => work(), retryMs: 10 });
+  const jobs = load('src/lib/market/install-jobs.ts', {
+    '@/lib/market/app-queue': queue,
+    '@/lib/market/catalog': world.catalog, '@/lib/market/source': world.sources,
+    '@/lib/market/engine': { installApp: async (_manifest: unknown, config: unknown) => { installs.push(config); }, connectInstalledApp: async () => {} },
     '@/lib/market/reconciler': { waitForInterruptedInstallCleanup: async () => {} },
     '@/lib/market/install-tracker': {
       startTracking: () => new AbortController(), trackEvent() {}, finishTracking() {}, logOperationFailure() {},
-      sanitiseInstallEvent: (event: unknown) => event, sensitivitySafeInstallError: () => 'failed',
+      sanitiseInstallEvent: (event: unknown) => event, sensitivitySafeInstallError: () => 'failed', cancelInstall: () => false,
+      installErrorCode: () => undefined,
     },
     '@/lib/market/update-admission': freeLifecycle,
     '@/lib/health/notification-bridge': { sendNotificationToUI: async () => {} },
     '@/lib/events/emitter': { emitEvent() {} },
     '@/lib/settings': { settingsService: { getRaw: async () => ({ domain: 'box.example.test' }) } },
-    '@/lib/health/issues': { hasOpenCriticalIssue: async () => null },
-    '@/lib/auth/rbac': admin, '@/lib/auth/session': { verifyCSRFToken: async () => true },
+    '@/lib/health/issues': { hasOpenCriticalIssue: async () => null, INSTALL_GATE_IGNORED_ISSUES: [] },
     '@/lib/admission/management': { admissionAdministrator: async () => '20000000-0000-4000-8000-000000000001' },
     '@/lib/identity/store': {}, '@/lib/market/install-ai-settings': {},
     '@/lib/market/direct-apps': { getDirectMarketApp: async () => null },
     '@/lib/market/installed-apps': { updateInstalledAppSource: async () => {} },
+    '@/lib/market/bundle-installer': {},
+  });
+  jobs.registerInstallJobs();
+  void queue.startAppQueue();
+  const route = load('src/app/api/market/install/route.ts', {
+    'next/server': {},
+    '@/lib/market/install-jobs': jobs,
+    '@/lib/market/app-queue': queue,
+    '@/lib/market/install-tracker': { logOperationFailure() {} },
+    '@/lib/identity/unavailable': { identityUnavailableResponse: () => null },
+    '@/lib/auth/rbac': admin, '@/lib/auth/session': { verifyCSRFToken: async () => true },
   });
   const post = async (body: unknown) => {
     const response = await route.POST(new Request('https://cp.example.test/api', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }));

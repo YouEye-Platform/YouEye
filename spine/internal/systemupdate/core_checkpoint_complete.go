@@ -282,8 +282,15 @@ type coreCompletionContainer struct {
 func (p NativeCoreCheckpoint) completionContainer(ctx context.Context, c CoreCheckpointContainer) (coreCompletionContainer, error) {
 	var actual coreCompletionContainer
 	raw, err := p.capture(ctx, "incus", "query", "/1.0/instances/"+c.Name)
-	if err != nil || json.Unmarshal(raw, &actual) != nil || corepart.IdentityOf(actual.Config) != c.UUID || (actual.Status != "Running" && actual.Status != "Stopped") {
+	if err != nil || json.Unmarshal(raw, &actual) != nil || corepart.IdentityOf(actual.Config) != c.UUID {
 		return actual, fmt.Errorf("completed container identity or power state changed")
+	}
+	if actual.Status != "Running" && actual.Status != "Stopped" {
+		// An app container a recovery fence could not stop may stay between (coreFenceLeftOpen); see
+		// verifyContainerIdentitiesWith.
+		if c.Name == "youeye-postgres" || isCorePart(c.Name) || !p.fenceLeftOpenNow() {
+			return actual, fmt.Errorf("completed container identity or power state changed")
+		}
 	}
 	return actual, nil
 }

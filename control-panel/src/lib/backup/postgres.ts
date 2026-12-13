@@ -43,6 +43,18 @@ export async function platformDatabaseExists(databaseInput: string): Promise<boo
   return result.stdout.trim() === '1';
 }
 
+/** The platform databases' size on disk together (a dump of each is about as large or smaller). */
+export async function platformDatabasesBytes(): Promise<number> {
+  const names = PLATFORM_DATABASES.map(name => `'${sqlLiteral(checkedIdentifier(name, 'Database name'))}'`).join(', ');
+  const result = await checkedExec(PLATFORM_POSTGRES_CONTAINER, [
+    'psql', '--username', PLATFORM_POSTGRES_ADMIN, '--dbname', 'postgres',
+    '--tuples-only', '--no-align', '--command',
+    `SELECT coalesce(sum(pg_database_size(datname)), 0) FROM pg_database WHERE datname IN (${names})`,
+  ], 10_000, 'PostgreSQL platform database sizes');
+  const bytes = Number(result.stdout.trim());
+  return Number.isFinite(bytes) && bytes >= 0 ? bytes : 0;
+}
+
 const POSTGRES_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
 
 function checkedIdentifier(value: string, label: string): string {

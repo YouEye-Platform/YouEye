@@ -12,6 +12,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useTranslations } from "next-intl";
 import { DotsIcon } from "./app-drawer";
+import { isDrawerSearchShortcut } from "./embed-overlay-shell";
 import {
   getCurrentThemeMode,
   PlatformOverlayFrame,
@@ -22,6 +23,7 @@ export function DrawerAndLauncher({ isAdmin = false }: { isAdmin?: boolean }) {
   const [overlay, setOverlay] = useState<PlatformOverlayKind | null>(null);
   const [mode, setMode] = useState<"light" | "dark">("light");
   const [prewarm, setPrewarm] = useState(false);
+  const [focusSearch, setFocusSearch] = useState(false);
   const t = useTranslations("appDrawer");
 
   const warmOverlays = useCallback(() => {
@@ -43,10 +45,22 @@ export function DrawerAndLauncher({ isAdmin = false }: { isAdmin?: boolean }) {
     return () => window.clearTimeout(id);
   }, [warmOverlays]);
 
-  const openOverlay = useCallback((nextOverlay: PlatformOverlayKind) => {
+  const openOverlay = useCallback((nextOverlay: PlatformOverlayKind, search = false) => {
     warmOverlays();
+    setFocusSearch(search);
     setOverlay(nextOverlay);
   }, [warmOverlays]);
+
+  // Ctrl+K (Cmd+K on a Mac) anywhere on the page opens the drawer with the cursor in its search.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!isDrawerSearchShortcut(event)) return;
+      event.preventDefault();
+      openOverlay("drawer", true);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [openOverlay]);
 
   return (
     <>
@@ -57,6 +71,7 @@ export function DrawerAndLauncher({ isAdmin = false }: { isAdmin?: boolean }) {
         aria-label={t("title")}
         onPointerEnter={warmOverlays}
         onFocus={warmOverlays}
+        aria-keyshortcuts="Control+K Meta+K"
         onClick={() => openOverlay("drawer")}
       >
         <DotsIcon className="h-4 w-4" />
@@ -68,8 +83,10 @@ export function DrawerAndLauncher({ isAdmin = false }: { isAdmin?: boolean }) {
         preload={prewarm}
         mode={mode}
         isAdmin={isAdmin}
+        focus={focusSearch ? "search" : undefined}
         onClose={() => setOverlay(null)}
         onOpenLauncher={() => setOverlay("launcher")}
+        onOpenDrawerSearch={() => openOverlay("drawer", true)}
       />
       <PlatformOverlayFrame
         kind="launcher"
@@ -78,6 +95,7 @@ export function DrawerAndLauncher({ isAdmin = false }: { isAdmin?: boolean }) {
         mode={mode}
         isAdmin={isAdmin}
         onClose={() => setOverlay(null)}
+        onOpenDrawerSearch={() => openOverlay("drawer", true)}
       />
     </>
   );

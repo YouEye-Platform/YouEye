@@ -6,7 +6,7 @@
  *
  * Flow:
  * 1. User visits https://yourdomain.com
- * 2. Middleware redirects unauthenticated user to /api/auth/sso
+ * 2. The proxy redirects unauthenticated user to /api/auth/sso
  * 3. SSO route redirects to the identity authorize URL
  * 4. User authenticates with the identity provider
  * 5. The identity provider redirects back to /api/auth/callback with code

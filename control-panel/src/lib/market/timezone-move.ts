@@ -11,6 +11,10 @@
  * A zone set for the first time (setup, the first start's zone from the first admin's profile) is not a change: its
  * apps move in the window.
  *
+ * The dashboard (its app gateway's `platform` answer, `ui/timezone.ts`) gets the zone first at a change, and at the
+ * next tick whenever this Control Panel has not given it the zone yet (a start, setup, a failed try): a write, no
+ * restart.
+ *
  * Pi-hole (`TZ` of its container, pihole-timezone.ts) is one more item after the apps, in the update window only, also
  * after a zone change: its restart drops the home network's DNS for some seconds, and nothing in it needs the zone
  * sooner. Same rules as an app: after the night's other work, never started during a backup or restore, once a night
@@ -24,6 +28,8 @@ export interface TimezoneMoveSettings {
   timezone: string;
   timezoneSet: boolean;
   window: { start: string; end: string };
+  /** The zone apps get (`platformTimezoneOf`), handed to the dashboard; `timezone` when not given. */
+  platformZone?: string;
 }
 
 export interface TimezoneMoveDeps {
@@ -42,6 +48,8 @@ export interface TimezoneMoveDeps {
   move(apps?: InstallMetadata[]): Promise<PropagationResult>;
   /** Pi-hole holds the zone, with no restart owed (no Pi-hole: true). */
   piholeHolds(zone: string): Promise<boolean>;
+  /** `giveDashboardTimezone`: the dashboard's copy of the zone (its platform answer); never throws. */
+  dashboard(zone: string): Promise<boolean>;
   /** `movePiholeToTimezone`: the zone written and Pi-hole restarted ('stopped': it reads it at its next start). */
   movePihole(zone: string): Promise<'restarted' | 'stopped' | 'held'>;
   log(message: string): void;
@@ -85,7 +93,7 @@ function report(deps: Pick<TimezoneMoveDeps, 'log'>, zone: string, result: Propa
  * after it, so the last zone written wins. `zone`, when given, is the zone just written: the job does not take it for
  * a change made elsewhere.
  */
-export async function moveAppsToTimezoneNow(deps: Pick<TimezoneMoveDeps, 'move' | 'platform' | 'log'>, why: string, zone?: string): Promise<void> {
+export async function moveAppsToTimezoneNow(deps: Pick<TimezoneMoveDeps, 'move' | 'platform' | 'dashboard' | 'log'>, why: string, zone?: string): Promise<void> {
   const s = state();
   if (zone) s.lastZone = zone;
   // A settled night looks again: Pi-hole moves in this window if it still holds another zone and was not tried yet.
@@ -101,6 +109,8 @@ export async function moveAppsToTimezoneNow(deps: Pick<TimezoneMoveDeps, 'move' 
       s.again = null;
       try {
         const target = (await deps.platform()).timezone;
+        // The dashboard first: one quick write, and apps asking it for the platform's details get the new zone at once.
+        await deps.dashboard(target);
         report(deps, target, await deps.move(), why);
       } catch (error) {
         deps.log(`[timezone] ${why}: the apps were not moved yet (tried again in the update window): ${error instanceof Error ? error.message : String(error)}`);
@@ -126,6 +136,8 @@ export async function timezoneMoveTick(deps: TimezoneMoveDeps): Promise<string> 
   } else {
     s.lastZone = null;
   }
+  // Nothing when the dashboard was given this zone already; else (a start, setup, the CLI, a failed try) now.
+  await deps.dashboard(settings.platformZone ?? settings.timezone);
   if (s.busy) return 'busy';
   const window = deps.windowAt(deps.now(), settings.window, settings.timezone);
   if (!window.inside) return 'outside';
@@ -211,7 +223,11 @@ export function nightWorkDoneAfter(outcome: string, systemJobDoneSince: (windowS
 export function serverTimezoneMoveDeps(nightWorkDone: TimezoneMoveDeps['nightWorkDone']): TimezoneMoveDeps {
   return {
     now: () => new Date(),
-    settings: async () => (await import('@/lib/updates/auto-settings')).readAutoUpdateSettings(),
+    settings: async () => {
+      const { platformTimezoneOf, readAutoUpdateSettings } = await import('@/lib/updates/auto-settings');
+      const settings = await readAutoUpdateSettings();
+      return { ...settings, platformZone: platformTimezoneOf(settings) };
+    },
     windowAt: (now, window, zone) => windowAtImpl!(now, window, zone),
     nightWorkDone,
     backupOrRestoreRunning: () => backupRunningImpl?.() ?? true,
@@ -221,6 +237,7 @@ export function serverTimezoneMoveDeps(nightWorkDone: TimezoneMoveDeps['nightWor
     move: async (apps) => (await import('./propagation')).propagateTimezoneToApps(apps),
     piholeHolds: async (zone) => (await import('@/lib/infrastructure/pihole-timezone')).piholeHoldsTimezone(zone),
     movePihole: async (zone) => (await import('@/lib/infrastructure/pihole-timezone')).movePiholeToTimezone(zone),
+    dashboard: async (zone) => (await import('@/lib/ui/timezone')).giveDashboardTimezone(zone),
     log: (message) => console.log(message),
   };
 }

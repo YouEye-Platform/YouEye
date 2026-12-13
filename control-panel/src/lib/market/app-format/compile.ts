@@ -87,10 +87,11 @@ function volumes(data: AppDocument['data'], shared?: AppDocument['shared']): Vol
   return result;
 }
 
-/** A sidecar's volumes: its own, plus aliases of main's data volumes (`from: main`). */
-function sidecarVolumes(sidecar: string, data: NonNullable<AppDocument['sidecars']>[number]['data'], main: VolumeSpec[]): VolumeSpec[] {
+/** A sidecar's volumes: its shared folders and its own, plus aliases of main's data volumes (`from: main`). */
+function sidecarVolumes(sidecar: string, data: NonNullable<AppDocument['sidecars']>[number]['data'], main: VolumeSpec[],
+  shared?: NonNullable<AppDocument['sidecars']>[number]['shared']): VolumeSpec[] {
   const own = (data ?? []).filter((item) => typeof item === 'string' || !('from' in item)) as AppDocument['data'];
-  const result = volumes(own);
+  const result = volumes(own, shared);
   const taken = new Set(result.map((volume) => volume.name));
   for (const item of data ?? []) {
     if (typeof item === 'string' || !('from' in item)) continue;
@@ -99,7 +100,10 @@ function sidecarVolumes(sidecar: string, data: NonNullable<AppDocument['sidecars
     const where = `sidecars.${sidecar}.data: ${item.path}`;
     if (!source) throw new AppFormatError('youeye-app.yaml', [`${where}: main has no data volume at ${mainPath}`]);
     if (source.type === 'cache') throw new AppFormatError('youeye-app.yaml', [`${where}: a kind: cache path is not a volume and cannot be shared`]);
-    if (source.storageGroup) throw new AppFormatError('youeye-app.yaml', [`${where}: ${mainPath} is a shared folder; only main's own data can be mounted from main`]);
+    if (source.storageGroup) {
+      throw new AppFormatError('youeye-app.yaml', [`${where}: ${mainPath} is main's shared folder ${source.storageGroup}; `
+        + `a sidecar mounts a shared folder itself (shared: { ${source.storageGroup}: ${item.path} } on the sidecar), not from main`]);
+    }
     result.push({ name: volumeName(item.path, taken), container: item.path, type: source.type, read_only: false,
       sourceVolume: source.name, sourceContainer: 'main' });
   }
@@ -256,7 +260,7 @@ export function compileApp(parsed: ParsedApp): AppManifest {
     port: sidecar.port,
     command: sidecar.command ? quoteArgv(sidecar.command) : undefined,
     environment: env(sidecar.env),
-    volumes: sidecarVolumes(sidecar.name, sidecar.data, main.volumes),
+    volumes: sidecarVolumes(sidecar.name, sidecar.data, main.volumes, sidecar.shared),
     healthCheck: health(sidecar.health),
     network,
     ...(sidecar.usb ? { usb: usb(sidecar.usb) } : {}),
@@ -410,6 +414,9 @@ export function compileApp(parsed: ParsedApp): AppManifest {
     },
     forwardAuth: app.forward_auth === undefined ? 'default' : app.forward_auth ? 'enabled' : 'disabled',
     publicAccess: app.public_access === true ? true : undefined,
+    ...(app.gate_bypass?.length ? { gateBypass: app.gate_bypass.map((entry) => ({
+      paths: [...entry.paths], methods: [...entry.methods], why: entry.why,
+    })) } : {}),
     sso: app.sso ? {
       callback_path: app.sso.callback,
       entry_url: app.sso.entry,

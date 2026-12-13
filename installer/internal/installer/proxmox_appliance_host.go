@@ -30,21 +30,26 @@ import (
 )
 
 const (
-	proxmoxMinimumCPU          = 2
-	proxmoxMinimumRAMMiB       = 4096
-	proxmoxQuickCPU            = 4
-	proxmoxQuickRAMMiB         = 8192
-	proxmoxMinimumTargetGiB    = 32
-	proxmoxQuickTargetGiB      = 128
-	proxmoxLowCapacityGiB      = 64
-	proxmoxInstallTimeout      = 45 * time.Minute
-	proxmoxGuestStartupTimeout = 10 * time.Minute
-	proxmoxSetupTimeout        = 30 * time.Minute
+	proxmoxMinimumCPU       = 2
+	proxmoxMinimumRAMMiB    = 4096
+	proxmoxQuickCPU         = 4
+	proxmoxQuickRAMMiB      = 8192
+	proxmoxMinimumTargetGiB = 32
+	proxmoxQuickTargetGiB   = 128
+	proxmoxLowCapacityGiB   = 64
 )
 
+// Seams for tests: the waits, the time an install may take and the VM's serial console.
 var (
+	proxmoxInstallTimeout          = 45 * time.Minute
+	proxmoxGuestStartupTimeout     = 10 * time.Minute
+	proxmoxSetupTimeout            = 30 * time.Minute
 	proxmoxInstallerStatusInterval = 5 * time.Second
 	proxmoxReadyPollInterval       = 10 * time.Second
+	proxmoxGuestIPPollInterval     = 5 * time.Second
+	proxmoxSetupPollInterval       = 10 * time.Second
+	proxmoxSerialSocketPath        = func(vmid int) string { return fmt.Sprintf("/var/run/qemu-server/%d.serial0", vmid) }
+	proxmoxWaitForSetupPage        = waitForYouEyeSetup
 )
 
 const proxmoxDurableReadinessScript = `set -eu
@@ -216,7 +221,7 @@ func proxmoxApplianceConfigFromOptions(opts CLIOptions, inventory proxmoxApplian
 		ServiceSelection:   opts.ApplianceServiceSelection,
 		ISOSHA256:          opts.ApplianceISOSHA256, ReleaseProvider: defaultApplianceProvider,
 		RepositoryURL: opts.ApplianceRepository,
-		CacheRoot:     "/var/cache/youeye-installer/releases",
+		CacheRoot:     proxmoxDefaultCacheRoot,
 		ConsoleAccess: defaultConsoleAccessPolicy(),
 	}
 	if opts.ApplianceRepository != "" && opts.ApplianceRepository != releasecache.OfficialRepository {
@@ -275,12 +280,30 @@ func estimatedProxmoxDataGiB(targetGiB int) int {
 	return targetGiB - fixedGiB
 }
 
+// refuseExistingProxmoxVMID refuses a create into a VM id the cluster already uses, before anything is downloaded
+// or staged: that VM (another install's, perhaps) is never touched.
+func refuseExistingProxmoxVMID(config proxmoxApplianceConfig) error {
+	if config.Operation != "create" {
+		return nil
+	}
+	switch kind, node := proxmoxVMIDInUse(config.VMID); kind {
+	case "qemu-server":
+		return fmt.Errorf("VMID %d already exists: a VM on node %s has it; choose another VMID, or reinstall that VM (operation Reinstall: Advanced in the installer, --operation reinstall with --silent)", config.VMID, node)
+	case "lxc":
+		return fmt.Errorf("VMID %d already exists: a container on node %s has it; choose another VMID", config.VMID, node)
+	}
+	return nil
+}
+
 func validateProxmoxApplianceConfig(config proxmoxApplianceConfig, inventory proxmoxApplianceInventory) error {
 	if config.Operation != "create" && config.Operation != "reinstall" {
 		return fmt.Errorf("Proxmox appliance operation must be create or reinstall")
 	}
 	if config.VMID < 100 || config.VMID > 999999999 {
 		return fmt.Errorf("Proxmox VMID must be between 100 and 999999999")
+	}
+	if err := refuseExistingProxmoxVMID(config); err != nil {
+		return err
 	}
 	if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$`).MatchString(config.Name) {
 		return fmt.Errorf("VM name must be 1-63 DNS-safe characters")
@@ -334,18 +357,7 @@ func containsString(values []string, value string) bool {
 	return false
 }
 
-func startProxmoxApplianceProvision(config proxmoxApplianceConfig, inventory proxmoxApplianceInventory) <-chan proxmoxApplianceProgress {
-	progress := make(chan proxmoxApplianceProgress, 32)
-	go func() {
-		defer close(progress)
-		if err := provisionProxmoxAppliance(context.Background(), config, inventory, execProxmoxCommandRunner{}, applianceHTTPClient(), progress); err != nil {
-			progress <- proxmoxApplianceProgress{Stage: "Installation failed", Detail: err.Error(), Err: err, Done: true}
-		}
-	}()
-	return progress
-}
-
-func provisionProxmoxAppliance(ctx context.Context, config proxmoxApplianceConfig, inventory proxmoxApplianceInventory, runner proxmoxCommandRunner, client *http.Client, progress chan<- proxmoxApplianceProgress) (returnErr error) {
+func provisionProxmoxAppliance(ctx context.Context, config proxmoxApplianceConfig, inventory proxmoxApplianceInventory, runner proxmoxCommandRunner, client *http.Client, progress chan<- proxmoxApplianceProgress) error {
 	if err := validateProxmoxApplianceConfig(config, inventory); err != nil {
 		return err
 	}
@@ -394,6 +406,9 @@ func provisionProxmoxAppliance(ctx context.Context, config proxmoxApplianceConfi
 	if !config.EraseConfirmed {
 		return fmt.Errorf("disk erasure was not confirmed; no VM or disk was changed")
 	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("the install was stopped before any VM or disk was changed: %w", err)
+	}
 	transactionID, err := newApplianceTransactionID()
 	if err != nil {
 		return err
@@ -406,70 +421,133 @@ func provisionProxmoxAppliance(ctx context.Context, config proxmoxApplianceConfi
 	if err := writeApplianceAnswerISO(answerPath, answer); err != nil {
 		return err
 	}
-	defer func() {
-		if err := os.Remove(answerPath); err != nil && !os.IsNotExist(err) {
-			returnErr = errors.Join(returnErr, fmt.Errorf("remove sensitive answer media cache: %w", err))
-		}
-	}()
 
 	emitProxmoxProgress(progress, "Stage installer media", "Copying verified ISO and protected answer media into Proxmox storage", 0.42)
-	isoVolume, isoHostPath, err := stageProxmoxISO(config.ISOStorage, verified.ISOPath, fmt.Sprintf("youeye-appliance-%s.iso", verified.ISOSHA[:12]), runner)
+	isoVolume, _, err := stageProxmoxISO(config.ISOStorage, verified.ISOPath, fmt.Sprintf("youeye-appliance-%s.iso", verified.ISOSHA[:12]), runner)
+	if err != nil {
+		return errors.Join(err, removeProxmoxAnswerCacheCopy(answerPath))
+	}
+	answerName, err := proxmoxAnswerFilename(config.VMID)
+	if err != nil {
+		return errors.Join(err, removeProxmoxAnswerCacheCopy(answerPath))
+	}
+	answerVolume, answerHostPath, err := stageProxmoxAnswer(config.ISOStorage, answerPath, answerName, runner)
 	if err != nil {
 		return err
 	}
-	answerVolume, answerHostPath, err := stageProxmoxSensitiveISO(config.ISOStorage, answerPath, fmt.Sprintf("youeye-answer-%d-%s.iso", config.VMID, verified.ISOSHA[:12]), runner)
+	setupURL, err := runProxmoxInstallerVM(ctx, config, targetSerial, isoVolume, answerVolume, answerHostPath, release.TagName, runner, progress)
 	if err != nil {
 		return err
 	}
+	progress <- proxmoxApplianceProgress{Stage: "YouEye is ready", Detail: setupURL, Percent: 1, Done: true, URL: setupURL}
+	return nil
+}
+
+// stageProxmoxAnswer copies the answer disc into the ISO storage (0600) and deletes the cache copy at once: the
+// staged copy is the only one the VM reads, and it is deleted when the install ends.
+// proxmoxAnswerFilename names one run's answer disc: youeye-answer-<vmid>-<12 hex of a new run id>. No other run
+// writes a file of that name, so a VM holding it holds this run's answer.
+func proxmoxAnswerFilename(vmid int) (string, error) {
+	runID, err := newApplianceTransactionID()
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("youeye-answer-%d-%s.iso", vmid, runID[:12]), nil
+}
+
+// proxmoxVMIDInUse says what of the cluster has that id ("qemu-server" for a VM, "lxc" for a container) and on
+// which node; kind is "" when nothing has it.
+func proxmoxVMIDInUse(vmid int) (kind, node string) {
+	for _, kind := range []string{"qemu-server", "lxc"} {
+		if found, _ := filepath.Glob(filepath.Join(proxmoxClusterNodesDir, "*", kind, strconv.Itoa(vmid)+".conf")); len(found) > 0 {
+			return kind, filepath.Base(filepath.Dir(filepath.Dir(found[0])))
+		}
+	}
+	return "", ""
+}
+
+func stageProxmoxAnswer(storage, answerPath, filename string, runner proxmoxCommandRunner) (string, string, error) {
+	volume, hostPath, err := stageProxmoxSensitiveISO(storage, answerPath, filename, runner)
+	if err != nil {
+		return "", "", errors.Join(err, removeProxmoxAnswerCacheCopy(answerPath))
+	}
+	if err := removeProxmoxAnswerCacheCopy(answerPath); err != nil {
+		return "", "", errors.Join(err, removeFileIfPresent(hostPath, "remove sensitive staged answer media"))
+	}
+	return volume, hostPath, nil
+}
+
+func removeProxmoxAnswerCacheCopy(answerPath string) error {
+	return removeFileIfPresent(answerPath, "remove sensitive answer media cache")
+}
+
+func removeFileIfPresent(path, what string) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	return nil
+}
+
+// runProxmoxInstallerVM creates (or prepares, for a reinstall) the VM with the staged media, runs the ISO
+// installer and boots the installed drive; it returns the setup address once the box is ready. Whatever the end
+// (success, failure, timeout, a stopped unit), the answer disc is detached and deleted, and a VM that is left
+// powered off boots from its drive.
+func runProxmoxInstallerVM(ctx context.Context, config proxmoxApplianceConfig, targetSerial, isoVolume, answerVolume, answerHostPath, releaseTag string, runner proxmoxCommandRunner, progress chan<- proxmoxApplianceProgress) (setupURL string, returnErr error) {
 	answerAttached := false
 	defer func() {
-		if cleanupErr := cleanupProxmoxAnswerMedia(config.VMID, answerHostPath, answerAttached, runner); cleanupErr != nil {
+		if cleanupErr := cleanupProxmoxAnswerMedia(config.VMID, answerVolume, answerHostPath, answerAttached, runner); cleanupErr != nil {
 			returnErr = errors.Join(returnErr, cleanupErr)
 		}
 	}()
 	if config.Operation == "create" {
 		emitProxmoxProgress(progress, "Create Proxmox VM", "Creating Q35/OVMF with one appliance installation drive", 0.48)
 		answerAttached = true
-		if err := createProxmoxApplianceVM(config, targetSerial, isoVolume, answerVolume, release.TagName, runner); err != nil {
-			return err
+		if err := createProxmoxApplianceVM(config, targetSerial, isoVolume, answerVolume, releaseTag, runner); err != nil {
+			return "", err
 		}
 	} else {
 		emitProxmoxProgress(progress, "Prepare reinstall", "Attaching verified media to the confirmed compatible one-drive VM", 0.48)
 		answerAttached = true
-		if err := attachProxmoxApplianceMedia(config.VMID, isoVolume, answerVolume, release.TagName, runner); err != nil {
-			return err
+		if err := attachProxmoxApplianceMedia(config.VMID, isoVolume, answerVolume, releaseTag, runner); err != nil {
+			return "", err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("the install was stopped before VM %d started: %w", config.VMID, err)
+	}
 	if _, err := runner.Run("qm", "start", strconv.Itoa(config.VMID)); err != nil {
-		return fmt.Errorf("start YouEye Installer VM: %w", err)
+		return "", fmt.Errorf("start YouEye Installer VM: %w", err)
 	}
 
 	emitProxmoxProgress(progress, "Run ISO installer", "The verified ISO now owns discovery, validation, and disk writes", 0.55)
 	installCtx, cancelInstall := context.WithTimeout(ctx, proxmoxInstallTimeout)
 	defer cancelInstall()
 	serial := make(chan applianceProgressRecord, 16)
-	go streamProxmoxSerialProgress(installCtx, config.VMID, serial)
+	go streamProxmoxSerialProgress(installCtx, proxmoxSerialSocketPath(config.VMID), serial)
 	if err := waitForProxmoxInstaller(installCtx, config.VMID, runner, serial, progress); err != nil {
-		return err
+		return "", err
 	}
 
 	emitProxmoxProgress(progress, "Boot installed appliance", "Detaching installer media and booting the verified installation drive", 0.90)
 	if err := detachAndBootProxmoxAppliance(config.VMID, runner); err != nil {
-		return err
+		return "", err
 	}
 	answerAttached = false
-	ip, err := waitForProxmoxGuestIP(ctx, config.VMID, runner, proxmoxGuestStartupTimeout)
+	return waitForProxmoxBootedAppliance(ctx, config.VMID, runner, progress)
+}
+
+// waitForProxmoxBootedAppliance waits for a booted install's address and for its first deployment to finish.
+func waitForProxmoxBootedAppliance(ctx context.Context, vmid int, runner proxmoxCommandRunner, progress chan<- proxmoxApplianceProgress) (string, error) {
+	ip, err := waitForProxmoxGuestIP(ctx, vmid, runner, proxmoxGuestStartupTimeout)
 	if err != nil {
-		return err
+		return "", err
 	}
 	setupURL := "https://" + net.JoinHostPort(ip, "443") + "/login"
 	emitProxmoxProgress(progress, "Wait for YouEye setup", "Exact first deployment is running at "+ip, 0.94)
-	if err := waitForProxmoxApplianceReady(ctx, config.VMID, setupURL, runner, progress, proxmoxSetupTimeout); err != nil {
-		return err
+	if err := waitForProxmoxApplianceReady(ctx, vmid, setupURL, runner, progress, proxmoxSetupTimeout); err != nil {
+		return "", err
 	}
-	_ = isoHostPath
-	progress <- proxmoxApplianceProgress{Stage: "YouEye is ready", Detail: setupURL, Percent: 1, Done: true, URL: setupURL}
-	return nil
+	return setupURL, nil
 }
 
 // proxmoxApplianceAnswer is the answer media's content: the ISO installer erases the target drive and
@@ -666,10 +744,24 @@ func copyVerifiedFileWithMode(source, destination string, mode os.FileMode) erro
 	return nil
 }
 
-func cleanupProxmoxAnswerMedia(vmid int, answerHostPath string, attached bool, runner proxmoxCommandRunner) error {
+// cleanupProxmoxAnswerMedia ends an install that did not boot its drive: when the VM holds this run's answer disc,
+// a VM still running the installer is stopped, the answer disc and the installer ISO are detached and the VM boots
+// from its drive (starting it by hand can never erase-install again). The staged answer file is always deleted. A
+// VM without this run's answer disc (another VM of that id, or a reinstall whose media never got attached) is left
+// alone.
+func cleanupProxmoxAnswerMedia(vmid int, answerVolume, answerHostPath string, attached bool, runner proxmoxCommandRunner) error {
 	var cleanupErr error
+	id := strconv.Itoa(vmid)
+	holdsAnswer := false
 	if attached {
-		id := strconv.Itoa(vmid)
+		if raw, err := runner.Run("qm", "config", id); err == nil {
+			attachedVolume, _, _ := strings.Cut(parseProxmoxVMConfig(raw)["sata0"], ",")
+			holdsAnswer = attachedVolume == answerVolume
+		} else {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("read VM %d to remove its answer media (it may still be attached; run the installer again to clean up): %w: %s", vmid, err, clip(raw, 300)))
+		}
+	}
+	if holdsAnswer {
 		if status, err := runner.Run("qm", "status", id); err == nil && !strings.Contains(status, "stopped") {
 			if output, stopErr := runner.Run("qm", "stop", id); stopErr != nil {
 				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("stop VM to remove sensitive answer media: %w: %s", stopErr, clip(output, 300)))
@@ -678,11 +770,38 @@ func cleanupProxmoxAnswerMedia(vmid int, answerHostPath string, attached bool, r
 		if output, err := runner.Run("qm", "set", id, "--delete", "sata0"); err != nil && !strings.Contains(strings.ToLower(output), "does not exist") {
 			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("detach sensitive answer media: %w: %s", err, clip(output, 300)))
 		}
+		if cleanupErr == nil {
+			if err := restoreProxmoxDriveBoot(vmid, runner); err != nil {
+				cleanupErr = errors.Join(cleanupErr, err)
+			}
+		}
 	}
-	if err := os.Remove(answerHostPath); err != nil && !os.IsNotExist(err) {
-		cleanupErr = errors.Join(cleanupErr, fmt.Errorf("remove sensitive staged answer media: %w", err))
+	if err := removeFileIfPresent(answerHostPath, "remove sensitive staged answer media"); err != nil {
+		cleanupErr = errors.Join(cleanupErr, err)
 	}
 	return cleanupErr
+}
+
+// restoreProxmoxDriveBoot detaches the installer ISO and boots the VM from its drive; a VM that no longer exists
+// (its creation failed) is left alone.
+func restoreProxmoxDriveBoot(vmid int, runner proxmoxCommandRunner) error {
+	id := strconv.Itoa(vmid)
+	raw, err := runner.Run("qm", "config", id)
+	if err != nil {
+		return nil
+	}
+	config := parseProxmoxVMConfig(raw)
+	if _, ok := config["ide2"]; ok {
+		if output, err := runner.Run("qm", "set", id, "--delete", "ide2"); err != nil {
+			return fmt.Errorf("detach installer media: %w: %s", err, clip(output, 300))
+		}
+	}
+	if _, ok := config["scsi0"]; ok && config["boot"] != "order=scsi0" {
+		if output, err := runner.Run("qm", "set", id, "--boot", "order=scsi0"); err != nil {
+			return fmt.Errorf("boot VM %d from its drive: %w: %s", vmid, err, clip(output, 300))
+		}
+	}
+	return nil
 }
 
 func fileSHA256(path string) (string, error) {
@@ -875,9 +994,8 @@ func summarizeProxmoxDiskContents(contents string) string {
 	return summary
 }
 
-func streamProxmoxSerialProgress(ctx context.Context, vmid int, output chan<- applianceProgressRecord) {
+func streamProxmoxSerialProgress(ctx context.Context, socket string, output chan<- applianceProgressRecord) {
 	defer close(output)
-	socket := fmt.Sprintf("/var/run/qemu-server/%d.serial0", vmid)
 	var connection net.Conn
 	for connection == nil {
 		if ctx.Err() != nil {
@@ -888,9 +1006,14 @@ func streamProxmoxSerialProgress(ctx context.Context, vmid int, output chan<- ap
 			connection = conn
 			break
 		}
-		time.Sleep(time.Second)
+		if sleepContext(ctx, time.Second) != nil {
+			return
+		}
 	}
 	defer connection.Close()
+	// A cancelled wait closes the connection, so a blocked read ends with it.
+	stop := context.AfterFunc(ctx, func() { connection.Close() })
+	defer stop()
 	scanner := bufio.NewScanner(connection)
 	scanner.Buffer(make([]byte, 4096), 8<<20)
 	for scanner.Scan() {
@@ -929,7 +1052,7 @@ func waitForProxmoxInstaller(ctx context.Context, vmid int, runner proxmoxComman
 	for {
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("ISO installer did not complete within %s; VM %d and media were preserved", proxmoxInstallTimeout, vmid)
+			return proxmoxInstallerWaitEnded(ctx, vmid)
 		case record, ok := <-serial:
 			if !ok {
 				serial = nil
@@ -953,7 +1076,7 @@ func waitForProxmoxInstaller(ctx context.Context, vmid int, runner proxmoxComman
 						case record, ok := <-serial:
 							if !ok {
 								grace.Stop()
-								return fmt.Errorf("ISO installer powered off without a terminal success record; VM %d and media were preserved", vmid)
+								return fmt.Errorf("ISO installer powered off without a terminal success record; VM %d was kept and its installer media removed", vmid)
 							}
 							recordComplete, recordErr := handleProxmoxInstallerRecord(record, vmid, progress)
 							if recordErr != nil {
@@ -962,10 +1085,10 @@ func waitForProxmoxInstaller(ctx context.Context, vmid int, runner proxmoxComman
 							}
 							complete = recordComplete
 						case <-grace.C:
-							return fmt.Errorf("ISO installer powered off without a terminal success record; VM %d and media were preserved", vmid)
+							return fmt.Errorf("ISO installer powered off without a terminal success record; VM %d was kept and its installer media removed", vmid)
 						case <-ctx.Done():
 							grace.Stop()
-							return fmt.Errorf("ISO installer completion could not be verified: %w; VM %d and media were preserved", ctx.Err(), vmid)
+							return proxmoxInstallerWaitEnded(ctx, vmid)
 						}
 					}
 					grace.Stop()
@@ -977,11 +1100,31 @@ func waitForProxmoxInstaller(ctx context.Context, vmid int, runner proxmoxComman
 	}
 }
 
+// proxmoxInstallerWaitEnded says why the wait for the ISO installer ended early: its time ran out, or the
+// install was stopped.
+func proxmoxInstallerWaitEnded(ctx context.Context, vmid int) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("ISO installer did not complete within %s; VM %d was stopped and its installer media removed", proxmoxInstallTimeout, vmid)
+	}
+	return fmt.Errorf("the install was stopped while the ISO installer ran; VM %d was stopped and its installer media removed", vmid)
+}
+
+func sleepContext(ctx context.Context, wait time.Duration) error {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func handleProxmoxInstallerRecord(record applianceProgressRecord, vmid int, progress chan<- proxmoxApplianceProgress) (bool, error) {
 	percent := 0.55 + record.Percent*0.34
 	emitProxmoxProgress(progress, firstSelected(record.Stage, []string{"Run ISO installer"}), record.Detail, percent)
 	if record.State == "failed" {
-		return false, fmt.Errorf("ISO installer failed at %s: %s; VM %d was preserved", record.Stage, record.Detail, vmid)
+		return false, fmt.Errorf("ISO installer failed at %s: %s; VM %d was stopped and its installer media removed", record.Stage, record.Detail, vmid)
 	}
 	return record.State == "complete", nil
 }
@@ -1017,7 +1160,9 @@ func waitForProxmoxGuestIP(ctx context.Context, vmid int, runner proxmoxCommandR
 				}
 			}
 		}
-		time.Sleep(5 * time.Second)
+		if err := sleepContext(ctx, proxmoxGuestIPPollInterval); err != nil {
+			return "", err
+		}
 	}
 	return "", fmt.Errorf("installed appliance VM %d did not report an IPv4 address within %s", vmid, timeout)
 }
@@ -1038,10 +1183,9 @@ func waitForYouEyeSetup(ctx context.Context, setupURL string, timeout time.Durat
 				return nil
 			}
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if err := sleepContext(ctx, proxmoxSetupPollInterval); err != nil {
+			return err
 		}
-		time.Sleep(10 * time.Second)
 	}
 	return fmt.Errorf("YouEye setup page did not become reachable within %s", timeout)
 }
@@ -1062,7 +1206,7 @@ func waitForProxmoxApplianceReady(ctx context.Context, vmid int, setupURL string
 			if remaining <= 0 {
 				break
 			}
-			return waitForYouEyeSetup(ctx, setupURL, remaining)
+			return proxmoxWaitForSetupPage(ctx, setupURL, remaining)
 		}
 		if guestProgress, ok := readProxmoxGuestProgress(vmid, runner); ok {
 			if guestProgress.Stage != lastStage {
@@ -1074,7 +1218,9 @@ func waitForProxmoxApplianceReady(ctx context.Context, vmid int, setupURL string
 				return err
 			}
 		}
-		time.Sleep(proxmoxReadyPollInterval)
+		if err := sleepContext(ctx, proxmoxReadyPollInterval); err != nil {
+			return err
+		}
 	}
 	return fmt.Errorf("installed appliance VM %d did not record a healthy first deployment and current-boot blessing within %s", vmid, timeout)
 }
@@ -1150,43 +1296,4 @@ func proxmoxGuestExecSucceeded(output string) bool {
 		return false
 	}
 	return result.Exited == 1 && result.ExitCode == 0
-}
-
-// RunProxmoxApplianceSilent runs the host-side provisioner without Bubble Tea.
-func RunProxmoxApplianceSilent(opts CLIOptions) error {
-	if !opts.Yes {
-		return fmt.Errorf("--silent requires --yes")
-	}
-	inventory, err := discoverProxmoxApplianceInventory(execProxmoxCommandRunner{})
-	if err != nil {
-		return err
-	}
-	config := proxmoxApplianceConfigFromOptions(opts, inventory)
-	progress := make(chan proxmoxApplianceProgress, 32)
-	go func() {
-		defer close(progress)
-		if err := provisionProxmoxAppliance(context.Background(), config, inventory, execProxmoxCommandRunner{}, applianceHTTPClient(), progress); err != nil {
-			progress <- proxmoxApplianceProgress{Stage: "Installation failed", Detail: err.Error(), Err: err, Done: true}
-		}
-	}()
-	encoder := json.NewEncoder(os.Stdout)
-	for update := range progress {
-		record := map[string]any{
-			"schema": "youeye.proxmox.progress.v1", "stage": update.Stage,
-			"detail": update.Detail, "percent": update.Percent, "done": update.Done,
-		}
-		if update.URL != "" {
-			record["url"] = update.URL
-		}
-		if update.Err != nil {
-			record["error"] = update.Err.Error()
-		}
-		if err := encoder.Encode(record); err != nil {
-			return err
-		}
-		if update.Err != nil {
-			return update.Err
-		}
-	}
-	return nil
 }

@@ -2,7 +2,8 @@
  * Background Settings API
  *
  * GET  /api/settings/background — Get current user's background preferences
- * PUT  /api/settings/background — Save background preferences
+ * PUT  /api/settings/background — Save background preferences (an unknown type is refused; Time of day
+ *      colours are stored so an earlier release still reads them, background-config.ts savedBackground)
  */
 
 import { NextRequest, NextResponse } from "next/server";
@@ -11,6 +12,9 @@ import {
   getUserBackground,
   saveUserBackground,
 } from "@/lib/db/queries/settings";
+import { backgroundSaveProblem, normalizeBackground, savedBackground, type BackgroundType } from "@/components/backgrounds/background-config";
+import { pruneWallpapers, wallpaperInUse } from "@/lib/wallpaper-upload";
+import { wallpaperStore } from "@/lib/wallpaper-store";
 
 export async function GET() {
   const session = await getSession();
@@ -30,20 +34,20 @@ export async function PUT(request: NextRequest) {
 
   try {
     const body = await request.json();
-    const { type, settings } = body;
-
-    if (!type || typeof type !== "string") {
-      return NextResponse.json(
-        { error: "Missing or invalid 'type'" },
-        { status: 400 }
-      );
+    const problem = backgroundSaveProblem(body);
+    if (problem) {
+      return NextResponse.json({ error: problem }, { status: 400 });
     }
+    const { type, settings } = body as { type: BackgroundType; settings?: Record<string, unknown> };
 
     const saved = await saveUserBackground(
       session.userId,
       type,
-      settings ?? {}
+      savedBackground(type, settings ?? {})
     );
+    // Photos neither on the home now nor the newest upload go (an earlier photo the home showed).
+    await pruneWallpapers(session.userId, wallpaperInUse(normalizeBackground(saved), session.userId), wallpaperStore(session.userId))
+      .catch((error) => console.error("Removing old wallpaper photos failed:", error));
     return NextResponse.json(saved);
   } catch (error) {
     console.error("Background settings save error:", error);

@@ -69,7 +69,8 @@ test('reconfigure engine restarts YouEye ID and defers the CP restart to last', 
 
 test('reconfigure refreshes Pointer issuer and routing after persisting the new domain', () => {
   const yamlIdx = engine.indexOf("step: 'yaml', status: 'done'");
-  const pointerIdx = engine.indexOf('await configurePointerForPlatform(undefined');
+  // In the change itself (restoreInterruptedRename, above it, starts YouEye AI on the old name).
+  const pointerIdx = engine.indexOf('await configurePointerForPlatform(undefined', engine.indexOf('async function reconfigureLocked'));
   assert.ok(yamlIdx > 0 && pointerIdx > yamlIdx, 'Pointer must read the newly persisted platform identity');
   assert.match(engine, /reconcileManagedRoutes\(activeConfig\.domain\)/);
 });
@@ -98,7 +99,9 @@ test('reconfigure route sanitizes wire input — bundle targets are programmatic
 });
 
 test('post-setup apply endpoints exist for names and domain bundles', () => {
-  const namesApply = read('src/app/api/tls/youeye-names/apply/route.ts');
+  // The bundle's identity and certificate are installed by lib/youeye-names/apply.ts (shared with the box finishing
+  // an unfinished change by itself).
+  const namesApply = read('src/app/api/tls/youeye-names/apply/route.ts') + read('src/lib/youeye-names/apply.ts');
   assert.match(namesApply, /applyBundleIdentity/);
   assert.match(namesApply, /parseNamesBundle/);
   assert.match(namesApply, /validateCertificateMaterial/);

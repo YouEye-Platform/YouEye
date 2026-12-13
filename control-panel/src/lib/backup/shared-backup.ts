@@ -4,9 +4,10 @@
  * folders (Settings → Backup → Shared folders); the running apps that mount it are frozen while its volume is
  * snapshotted, as for an app.
  */
-import { mkdir, rm, statfs, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { spineClient } from '@/lib/spine/client';
+import { stagingFreeBytes } from '@/lib/spine/free-space';
 import type { InstallMetadata } from '@/lib/market/types';
 import type { SharedFolderVolume } from '@/lib/market/storage';
 import { withAppLifecycles } from '@/lib/market/update-admission';
@@ -21,23 +22,25 @@ const MAX_WAIT_MS = 6 * 60 * 60 * 1000;
 const GIB = 1024 ** 3;
 
 /**
- * Whether Data has room for a folder's copy: Spine exports the volume into staging, archives it and encrypts the
- * archive, so at the peak it holds about three copies; and a margin so the box keeps working. Null when it has room,
- * else why not.
+ * Whether Data has room for a folder's copy: Spine exports the volume into staging as gzip, archives it and encrypts
+ * the archive, so at the peak Data holds about three copies of its size on disk (gzip packs a little worse than the
+ * pool's zstd: a tenth more, as Spine's own check counts it); and a margin so the box keeps working. Null when it has
+ * room, else why not.
  */
 export async function sharedFolderSpaceShortfall(folder: Pick<SharedFolderVolume, 'group' | 'sizeBytes'>,
   free: () => Promise<number> = dataFreeBytes): Promise<string | null> {
   if (folder.sizeBytes === null) return null;
-  const needed = folder.sizeBytes * 3 + GIB;
+  const needed = 3 * (folder.sizeBytes + Math.floor(folder.sizeBytes / 10)) + GIB;
   const available = await free();
   if (available >= needed) return null;
-  const gib = (bytes: number) => `${Math.max(0.1, bytes / GIB).toFixed(1)} GB`;
-  return `not enough free space on Data to copy ${folder.group} (needs about ${gib(needed)}, ${gib(available)} free)`;
+  // Need rounded up and free down, so a refusal never reads as needing what is free.
+  const gib = (bytes: number, round: (x: number) => number) => `${(round(bytes / GIB * 10) / 10).toFixed(1)} GB`;
+  return `not enough free space on Data to copy ${folder.group} (needs about ${gib(needed, Math.ceil)}, ${gib(available, Math.floor)} free)`;
 }
 
-async function dataFreeBytes(): Promise<number> {
-  const stats = await statfs(BACKUP_ROOT);
-  return Number(stats.bavail) * Number(stats.bsize);
+/** Free space on Data outside the system reserve: the copy may not use the room kept for the running box. */
+function dataFreeBytes(): Promise<number> {
+  return stagingFreeBytes(BACKUP_ROOT);
 }
 
 /** The instances that mount the folder (frozen while it is snapshotted): what Incus says, and what the apps record. */

@@ -27,6 +27,8 @@ bash -n \
     "$build" \
     "$root/appliance/build/build-inputs.sh" \
     "$root/appliance/build/build_inputs_test.sh" \
+    "$root/appliance/build/image-fill.sh" \
+    "$root/appliance/build/image_fill_test.sh" \
     "$root/appliance/build/fetch-container-base.sh" \
     "$root/appliance/build/fetch_container_base_test.sh" \
     "$entrypoint" \
@@ -81,6 +83,16 @@ for default in \
     require_default "$default"
 done
 bash "$root/appliance/build/build_inputs_test.sh"
+bash "$root/appliance/build/image_fill_test.sh" >/dev/null
+# Both images are measured and refused over the limit by name; the numbers go
+# into the System update manifest. A failed ISO extract says why.
+require_text "$build" '. "$script_dir/image-fill.sh"'
+require_text "$build" 'make_ext4_image "$artifacts/system-root.img" 6G YE-SYSTEM-IMAGE "$system_uuid" '"'System image'"
+require_text "$build" 'make_ext4_image "$artifacts/internal-recovery.img" 4G YE-RECOVERY-IMG "$recovery_uuid" '"'Recovery image'"
+require_text "$build" 'image_fill:{system:$system_image_fill,recovery:$recovery_image_fill},'
+require_text "$build" 'xorriso -osirrox on -indev "$live_iso" -extract / "$hybrid_tree" >"$extract_log" 2>&1 || extract_status=$?'
+require_text "$build" 'tail -n 30 -- "$extract_log" >&2'
+require_text "$build" '-d - "$image" || pipe_status=("${PIPESTATUS[@]}")'
 # The container base: pinned, fetched and checked by fetch-container-base.sh, in
 # the System image only.
 jq -e '.schema == "youeye.container-base.v1" and (.product | test("^debian:(bookworm|trixie):amd64:default$"))

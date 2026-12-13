@@ -3,6 +3,7 @@ package systemupdate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -261,9 +262,18 @@ func TestCoreHealthPowerLeavesKeptContainersAlone(t *testing.T) {
 				}
 				p := b.checkpoint(m, j)
 				record := b.keptFenced(t, p, j, legacy)
+				dnsStarts := 0
+				p.StartKeptDNS = func(context.Context) error {
+					dnsStarts++
+					b.rows["youeye-pihole"].Status = "Running"
+					return nil
+				}
 				if !legacy {
 					b.rows["app-notes"].Status = "Stopped" // a kept app stopped by itself during the update
 					b.rows["app-paused"].Status = "Error"  // and one failed to start by itself
+					// The box restarted (a power cut): Pi-hole, whose start belongs to the host-IP check that waits
+					// for the update, is stopped. Health needs DNS: it is started the way that check does.
+					b.rows["youeye-pihole"].Status = "Stopped"
 				}
 				b.rows["youeye-control"].Status, b.rows["youeye-id"].Status, b.rows["youeye-ui"].Status = "Running", "Running", "Running" // the apply steps
 				record.Phase = "captured"
@@ -289,8 +299,14 @@ func TestCoreHealthPowerLeavesKeptContainersAlone(t *testing.T) {
 				if err := p.PrepareHealth(ctx, j.RequestID, recovery, false); err != nil {
 					t.Fatal(err)
 				}
+				if !legacy {
+					b.rows["youeye-pihole"].Status = "Stopped" // power lost again during the health step
+				}
 				if err := p.PrepareHealth(ctx, j.RequestID, recovery, true); err != nil {
 					t.Fatal("observation after health power", err)
+				}
+				if want := map[bool]int{false: 2, true: 0}[legacy]; dnsStarts != want || b.rows["youeye-pihole"].Status != "Running" {
+					t.Fatalf("kept Pi-hole: %d starts (want %d), %s", dnsStarts, want, b.rows["youeye-pihole"].Status)
 				}
 				after, err := p.Read(j)
 				if err != nil {
@@ -343,5 +359,58 @@ func TestCoreHealthPowerLeavesKeptContainersAlone(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestCoreHealthPowerKeptPihole(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		ranAtStart  bool
+		hook        error
+		wantStarts  int
+		wantFailure string
+	}{
+		{name: "stopped when the update began stays stopped", ranAtStart: false},
+		{name: "a start that fails fails the step", ranAtStart: true, hook: errors.New("no address"), wantStarts: 1, wantFailure: "kept DNS container could not be started"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			m, j := keptJournal(t, "service")
+			b := newKeptBox(t)
+			if err := (CoreLifecycleBarrier{Root: filepath.Join(b.data, "state", "app-updates")}).Begin(j); err != nil {
+				t.Fatal(err)
+			}
+			p := b.checkpoint(m, j)
+			record := b.keptFenced(t, p, j, false)
+			starts := 0
+			p.StartKeptDNS = func(context.Context) error { starts++; return tc.hook }
+			b.rows["youeye-pihole"].Status = "Stopped"
+			b.rows["youeye-control"].Status, b.rows["youeye-id"].Status, b.rows["youeye-ui"].Status = "Running", "Running", "Running"
+			record.Phase = "captured"
+			keptSteps(j.Steps, "authenticated-health")
+			if err := m.saveCore(&j); err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for i, c := range record.Inventory.Containers {
+				if c.Name == "youeye-pihole" {
+					found = c.Kept && c.Running
+					record.Inventory.Containers[i].Running = tc.ranAtStart
+				}
+			}
+			if !found {
+				t.Fatal("fixture: a kept running Pi-hole expected")
+			}
+			if err := p.saveRecord(record); err != nil {
+				t.Fatal(err)
+			}
+			err := p.PrepareHealth(ctx, j.RequestID, false, false)
+			if tc.wantFailure == "" && err != nil || tc.wantFailure != "" && (err == nil || !strings.Contains(err.Error(), tc.wantFailure)) {
+				t.Fatalf("health power: %v (want %q)", err, tc.wantFailure)
+			}
+			if starts != tc.wantStarts {
+				t.Fatalf("%d Pi-hole starts, want %d", starts, tc.wantStarts)
+			}
+		})
 	}
 }

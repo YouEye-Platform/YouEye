@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
+import * as uiRegistration from '../src/lib/market/ui-registration';
 
 function fixture() {
   const registered = new Set(Array.from({ length: 17 }, (_, i) => `example${i}`));
@@ -10,6 +11,7 @@ function fixture() {
   let batchBroken = false;
   const mocks: Record<string, unknown> = {
     'fs/promises': { readFile: async () => 'fixture-token' },
+    './ui-registration': uiRegistration,
     '@/lib/incus/container-ip': { getContainerIP: async () => '192.0.2.10' },
     '../bridges/manager': { refreshConnectionGrants: async () => [], startRewirePass: async () => [], pushConnectionsToUI: async (id: string) => { if (!registered.has(id)) throw Error('UI app absent'); projected.push(id); } },
     '@/lib/incus/server': { execCommand: async (_container: string, argv: string[]) => {

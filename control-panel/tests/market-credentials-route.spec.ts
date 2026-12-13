@@ -15,8 +15,11 @@ function fixture(administrator: boolean) {
     'next/server': { NextResponse: { json: Response.json } },
     '@/lib/auth/rbac': { requireAdmin: async () => administrator
       ? { session: { isAdmin: true } } : { error: Response.json({ error: 'Denied' }, { status: 403 }) } },
-    '@/lib/market/metadata': { readInstallMetadata: async (appId: string) => appId === 'demo'
-      ? { credentials: [{ label: 'Admin', username: 'admin', passwordSecret: 'admin_password' }] } : null },
+    '@/lib/market/metadata': { readInstallMetadata: async (appId: string) => appId === 'demo' || appId === 'arr'
+      ? { credentials: [{ label: 'Admin', username: 'admin', passwordSecret: 'admin_password' }],
+        ...(appId === 'arr' ? { gateBypass: [{ paths: ['/api/*'], methods: ['GET'], why: 'key' }] } : {}) } : null },
+    '@/lib/market/public-access': { youeyeSignInOn: (record: { gateBypass?: unknown[]; youeyeSignIn?: boolean } | null) =>
+      Boolean(record?.gateBypass?.length) && record?.youeyeSignIn !== false },
     '@/lib/infrastructure/secrets': {
       isAppSecretName: (name: string) => /^[a-z0-9_]+$/.test(name),
       readAppSecret: async (appId: string, name: string) => { reads.push(`${appId}/${name}`); return 'generated-fixture'; },
@@ -48,4 +51,12 @@ test('an administrator gets the credential list for ?app=', async () => {
   });
   assert.equal((await GET(request(''))).status, 400);
   assert.equal((await GET(request('?app=missing'))).status, 404);
+});
+
+test('an app that signs in with YouEye only shows no login of its own, and its password is not read', async () => {
+  const { GET, reads } = fixture(true);
+  const response = await GET(request('?app=arr'));
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { credentials: [] });
+  assert.deepEqual(reads, []);
 });

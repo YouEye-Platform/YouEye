@@ -17,7 +17,7 @@
 import { NextRequest } from 'next/server';
 import { withUserOperationLockWait } from '@/lib/market/update-admission';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
-import { reconfigure } from '@/lib/reconfigure';
+import { reconfigure, reconfigureErrorEvent } from '@/lib/reconfigure';
 import {
   isByoDomainBundle,
   byoDomainBundleCertStillValid,
@@ -74,15 +74,14 @@ export async function POST(request: NextRequest) {
 
       try {
         const result = await withUserOperationLockWait(() => reconfigure(
-          { domain: appliedBundle.domain, tls: 'byo-bundle', byoBundle: appliedBundle },
+          { domain: appliedBundle.domain, tls: 'byo-bundle', byoBundle: appliedBundle, resumable: true },
           (event) => send(event),
         ));
 
         send({ complete: true, newUrl: result.newUrl });
         controller.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'Unknown error';
-        send({ error: message });
+        send(reconfigureErrorEvent(err));
         console.error('[domain apply] failed:', err);
       }
 

@@ -13,6 +13,7 @@ import {
 import type { SetupRestoreCheckpoint } from '../src/lib/backup/types';
 import * as appRoutes from '../src/lib/market/app-routes';
 import * as caddySerial from '../src/lib/caddy/serial';
+import * as systemContainerLock from '../src/lib/infrastructure/system-container-lock';
 
 const require = createRequire(import.meta.url);
 const databases = ['youeye', 'youeye_ui', 'pointer'];
@@ -84,7 +85,10 @@ async function fixture(t: { after: (work: () => Promise<void>) => void }, machin
       getIdentityConfig: async () => ({ issuer: 'https://id.example.test', containerName: 'youeye-identity', port: 8080 }),
     },
     '@/lib/identity/core-clients': {}, '@/lib/acme/storage': {}, '@/lib/infrastructure/deployer': {},
+    '@/lib/infrastructure/system-container-lock': systemContainerLock,
+    '@/lib/infrastructure/system-images': { SYSTEM_IMAGES: { caddy: { containerName: 'youeye-caddy' } } },
     './pointer-folder': { keepBoxPointerFolder: async () => {} }, '@/lib/pointer/runtime': { POINTER_CONTAINER: 'youeye-pointer' },
+    '@/lib/ui/timezone': { forgetDashboardTimezone: () => {} },
     './retained-apps': { readRetainedAppInventory: async () => [], restoreRetainedApps: forbidden },
     '@/lib/apps/service-credential-bridge': {}, '@/lib/apps/service-credential-operations': {},
     '@/lib/maintenance/container-maintenance': { holdContainersForOperation: () => () => {} },

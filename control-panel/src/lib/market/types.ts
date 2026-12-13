@@ -8,6 +8,7 @@
 
 import type { SetupStep } from './app-format/schema';
 import type { GateOnlyReason } from './public-access';
+import type { GateBypassEntry } from '../admission/gate-bypass';
 
 // ─── Internal app model ────────────────────────────────────
 
@@ -451,6 +452,11 @@ export interface AppManifest {
   forwardAuth?: 'default' | 'enabled' | 'disabled';
   /** Manifest `public_access: true`: the app protects itself, so installs default to public access. */
   publicAccess?: true;
+  /**
+   * Manifest `gate_bypass:`: an app that signs in with YouEye only; the paths where it checks its own API key, which
+   * the gate lets through (`admission/gate-bypass.ts`).
+   */
+  gateBypass?: GateBypassEntry[];
   sso?: SSOConfig;
   backup?: BackupSpec;
   detail?: AppDetail;
@@ -512,13 +518,26 @@ export interface Catalog {
 
 // ─── Install Config ────────────────────────────────────────
 
+/**
+ * The Market bundle an app was installed with (its id and name as the bundle's market lists it). Kept in install.json
+ * and sent with the app's dashboard registration, so the dashboard keeps the bundle's apps together in one folder.
+ */
+export interface InstallBundleRecord {
+  id: string;
+  name: string;
+}
+
 export interface InstallConfig {
   appId: string;
+  /** Set by the bundle installer for each member it installs; never accepted from an install request. */
+  bundle?: InstallBundleRecord;
   /** Server-resolved authenticated installation actor; never accepted from JSON. */
   admissionActorId?: string;
   /** Explicit authenticated owner request to reuse retained data. */
   adoptRetainedData?: boolean;
   /** Set by the engine after authoritative ownership resolution. */
+  /** Internal: the install closed a kept open policy for YouEye sign-in before it made the containers. */
+  youeyeSignInClosedGate?: boolean;
   admissionInstallationId?: string;
   admissionDataOwnerId?: string;
   admissionResourceOwners?: Record<string, string>;
@@ -569,6 +588,12 @@ export interface InstallConfig {
    * Applies only when the app's access policy is created; a reinstall that kept a policy keeps it.
    */
   accessMode?: 'all_users' | 'owner';
+  /**
+   * For an app with `gate_bypass:` from a market: sign in with YouEye only (its own login off; the default) or, when
+   * false, with the app's own login as before. With it on, "Only <site> users" stays on and a new policy starts
+   * "Only me" (everyone let in is the app's administrator). Undefined: on.
+   */
+  youeyeSignIn?: boolean;
   /** The installer's internet choice (bridge NAT). Undefined: what the manifest's `internet:` says. */
   allowInternet?: boolean;
   /**
@@ -637,6 +662,17 @@ export interface InstallConfig {
   restoredPorts?: unknown[];
   /** Server-set only (reinstall from kept data): the open ports of the kept record, for ports the owner did not choose. */
   keptPorts?: unknown[];
+  /**
+   * The connections the owner ticked in the install dialog ("Connect to"): each `from` → `to` names this app on one
+   * side and an installed app on the other. Made once the app is installed, as Settings' Approve makes them; one that
+   * fails stays a suggestion and never fails the install. Undefined (the CLI, an older dialog): none is made.
+   */
+  connections?: Array<{ from: string; to: string }>;
+  /**
+   * Server-set only: a bundle installs this app with `members` and wires `connections` itself. Those are not left "to
+   * approve", nor waited for ("1 more when …"); the app's other suggestions are.
+   */
+  bundleWiring?: { members: string[]; connections: Array<{ from: string; to: string }> };
 }
 
 /**
@@ -766,6 +802,11 @@ export interface InstallMetadata {
   serviceCredentialDesiredState?: 'running' | 'stopped';
   /** Restores retain pre-existing datasets when an interrupted install is reconciled. */
   recoveryPreserveData?: boolean;
+  /**
+   * Secrets a restore generated in this install (no earlier YouEye wrote them; recordRestoreGeneratedSecret): the
+   * cleanup of the install, if it never finishes, removes them while it keeps the app's data. Recovery record only.
+   */
+  restoreGeneratedSecrets?: string[];
   /** Exact Incus custom-volume ownership and attachment map. */
   storageVolumes?: StorageVolumeMeta[];
   catalogKey?: string;
@@ -801,6 +842,18 @@ export interface InstallMetadata {
   enableSSO: boolean;
   forwardAuthEnabled?: boolean;
   protectWithAccountLogin?: boolean;
+  /**
+   * The paths the gate lets through on the app's own API key (the manifest's `gate_bypass:`, from a market only;
+   * absent when none). Written by the install and each update; the admission binding copies it to YouEye ID, where
+   * forward auth reads it. Optional and additive (v1).
+   */
+  gateBypass?: GateBypassEntry[];
+  /**
+   * The owner's choice for an app with `gateBypass`: false = the app's own login (as before the list); absent or
+   * true = YouEye sign-in only (`youeyeSignInOn`). Written by the install, each update and the switch in Access
+   * settings. Optional and additive (v1).
+   */
+  youeyeSignIn?: boolean;
   installedAt: string;
   installedVersion?: string;
   /** Catalog version at install time — persisted so update detection never
@@ -850,6 +903,12 @@ export interface InstallMetadata {
   manifestSource?: string;
   /** Admin-visible default credentials (references secrets by name) */
   credentials?: CredentialMeta[];
+  /**
+   * Secrets an update generated that the app's install setup alone uses (`setup/install.yaml`): that setup never ran
+   * with them on this box, so a credential built on one was never set up, and the Credentials card says so. Set by
+   * updates since 0.9.0 (absent: none).
+   */
+  lateSecrets?: string[];
   /** `youeye-id` when YouEye ID sign-in was chosen for an app whose SSO needs a setup file */
   selectedIntegrations?: string[];
   /** SSO entry URL path (e.g. /sso/OID/start/provider) — appended to app URL for direct login */
@@ -935,9 +994,14 @@ export interface InstallMetadata {
   ports?: AppPortRecord[];
   /** The app has no web address (its manifest has no `port`): no route, no HTTP health. */
   noWebAddress?: true;
+  /** The Market bundle that installed the app. Absent: installed on its own (or before bundles were recorded). */
+  bundle?: InstallBundleRecord;
 }
 
 // ─── Install Events (SSE) ──────────────────────────────────
+
+import type { AppUpdateStage } from './update-stages';
+export type { AppUpdateStage } from './update-stages';
 
 export interface InstallEvent {
   step: number;
@@ -953,6 +1017,11 @@ export interface InstallEvent {
    * other messages can carry command output, paths or secrets.
    */
   shown?: true;
+  /**
+   * An app update's stage, from the updater's fixed list (`APP_UPDATE_STAGES`): the stream names it in place of the
+   * event's own message, the screens in the owner's language, the CLI once per stage.
+   */
+  updateStage?: AppUpdateStage;
   phase?: 'install' | 'verify';
   duration?: number;
   errorContext?: {
@@ -1155,6 +1224,8 @@ export interface VariableContext {
   exec?: { docker_host: string };
   /** Setup files of apps with `gpu:` only: the GPU the app uses now (`gpu.ts` gpuVariables). */
   gpu?: { vendor: 'amd' | 'intel' | 'none'; render: string; on: 'true' | 'false' };
+  /** Apps with `gate_bypass:` only (manifest, not setup files): whether the app signs in with YouEye only now. */
+  access?: { youeye_sign_in: 'true' | 'false' };
   /** Setup files only: values saved by earlier steps. */
   vars?: Record<string, unknown>;
   /** Setup files only: the current item of a for_each step. */
@@ -1225,8 +1296,16 @@ export interface MarketApp {
   forwardAuth?: 'default' | 'enabled' | 'disabled';
   /** Manifest `public_access: true`: the app protects itself, so installs default to public access. */
   publicAccess?: true;
-  /** Set when the app must stay for the site's users only ("Only <site> users" locked on), with the reason. */
+  /**
+   * Set when the app must stay for the site's users only ("Only <site> users" locked on), with the reason; for an
+   * app that offers YouEye sign-in only (`youeyeSignIn`), the reason with that switch off.
+   */
   gateOnly?: GateOnlyReason;
+  /**
+   * The app offers to sign in with YouEye only (manifest `gate_bypass:`, from a market): the install dialog's
+   * "Sign in with YouEye" switch, on by default.
+   */
+  youeyeSignIn?: true;
   /**
    * The manifest's `lan:`: the install dialog's "Join your home network" row. `refused`: the app is protected
    * only by the YouEye gate, so it cannot join (the switch is off and locked).
@@ -1315,6 +1394,11 @@ export interface RestoreOptions {
    * them (`recordedGpuPlacement`).
    */
   keptImageGpu?: { applied?: unknown; held?: unknown };
+  /**
+   * The backed-up or kept record's `lateSecrets`: the data comes back without running the install setup, so a
+   * credential that was never set up on this box stays shown as such.
+   */
+  lateSecrets?: string[];
   runtimeInstances?: Record<string, { archivePath: string; pool: string }>;
   /** Verified offline root copies; never accepted from an HTTP request body. */
   retainedRuntimes?: Record<string, { name: string; ownerId: string; pool: string }>;

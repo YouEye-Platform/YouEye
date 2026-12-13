@@ -1,4 +1,4 @@
-import { withUserOperationLockWait } from '@/lib/market/update-admission';
+import { withAppLifecycle, withUserOperationLockWait } from '@/lib/market/update-admission';
 import { isLifecycleBusy, lifecycleBusyResponse } from '@/lib/http/lifecycle-busy';
 import { NextRequest, NextResponse } from 'next/server';
 import { logOperationFailure } from '@/lib/market/install-tracker';
@@ -32,19 +32,44 @@ export async function PUT(request: NextRequest, context: Context) {
   const { appId } = await context.params;
   try {
     const body = await request.json();
-    if (body.action === 'retain_quarantined') {
+    if (body.action === 'youeye_sign_in') {
+      // "Sign in with YouEye (the app's own login off)": renders the app again and restarts it.
+      if (typeof body.on !== 'boolean') return NextResponse.json({ error: 'on must be true or false' }, { status: 400 });
+      const { changeYouEyeSignIn } = await import('@/lib/market/youeye-sign-in');
+      const { withAppNetworkOperationLock } = await import('@/lib/incus/app-network-ipam');
+      try {
+        await withUserOperationLockWait(() => withAppLifecycle(appId,
+          () => withAppNetworkOperationLock(appId, 'youeye-sign-in', () => changeYouEyeSignIn(appId, body.on, actorId))));
+      } catch (error) {
+        const { InputSettingsError } = await import('@/lib/market/app-inputs-settings');
+        if (error instanceof InputSettingsError) {
+          return NextResponse.json({ error: error.message, ...(error.code ? { code: error.code } : {}) }, { status: error.status });
+        }
+        throw error;
+      }
+    } else if (body.action === 'retain_quarantined') {
       await withUserOperationLockWait(() => quarantineAdmissionData({ appId, actorId, principalId: body.principalId, expectedRevision: body.expectedRevision }));
     } else {
       if (body.policy?.appId !== appId) return NextResponse.json({ error: 'Application mismatch' }, { status: 400 });
-      // "Only <site> users" stays on for an app without a sign-in of its own: opening it is refused.
-      const gateOnly = body.policy?.publicAccess === true && !(await getAdmissionPolicy(appId))?.publicAccess
+      // "Only <site> users" stays on for an app without a sign-in of its own: opening it is refused. Checked again
+      // while the app is held, right before the write: the sign-in switch or an update may have locked it while
+      // this request waited (the policy's revision alone does not show that).
+      const lockedReason = async () => body.policy?.publicAccess === true && !(await getAdmissionPolicy(appId))?.publicAccess
         ? await installedGateOnlyReason(appId) : null;
-      if (gateOnly) {
-        return NextResponse.json({ error: gateOnly === 'login-header'
-          ? 'This app trusts the YouEye sign-in, so it stays for users only.'
+      const refused = (gateOnly: string) => NextResponse.json({ error: gateOnly === 'login-header'
+        ? 'This app trusts the YouEye sign-in, so it stays for users only.'
+        : gateOnly === 'youeye-sign-in'
+          ? 'This app signs in with YouEye only (its own login is off), so it stays for users only.'
           : 'This app has no sign-in of its own, so it stays for users only.', gateOnly }, { status: 409 });
-      }
-      await withUserOperationLockWait(() => updateAdmissionPolicy({ actorId, policy: body.policy, expectedRevision: body.expectedRevision }));
+      const gateOnly = await lockedReason();
+      if (gateOnly) return refused(gateOnly);
+      const lockedMeanwhile = await withUserOperationLockWait(() => withAppLifecycle(appId, async () => {
+        const reason = await lockedReason();
+        if (reason) return reason;
+        await updateAdmissionPolicy({ actorId, policy: body.policy, expectedRevision: body.expectedRevision });
+        return null;
+      }));
+      if (lockedMeanwhile) return refused(lockedMeanwhile);
       // The install record's flag follows the switch for older readers; the policy above is what decides.
       await recordOnlyUsers(appId, body.policy.publicAccess !== true)
         .catch(error => logOperationFailure(`Access record of ${appId}`, error));

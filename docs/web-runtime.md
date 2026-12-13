@@ -13,10 +13,10 @@ Independent comparison still checks paths, modes and bytes with only the
 declared Next build-ID exception; no new comparison exemptions are introduced.
 
 The Control Panel, the dashboard, the six native Web apps (Notes, Wiki, Search,
-Translate, Weather, Cinema) and Canvas use Next.js 16.5.1 (Pointer has its own
-stack: Next.js 15.5). All use React/React DOM 19.3.1, next-intl 4.14.9,
-TypeScript 5.9.3, Serwist 9.6.0 and pnpm 10.34.9, and each pins Node to a public
-Linux x64 LTS distribution in its `.node-version`, today Node 24.24.0. They move
+Translate, Weather, Cinema) and Canvas use Next.js 16.5.1 (Pointer keeps its own
+pins: its web interface is on Next.js 16.5.1 too, its server runs on Bun). All use React/React DOM 19.3.1, next-intl 4.14.9,
+TypeScript 5.9.3, Serwist 9.6.0 and pnpm 12.29.0, and each pins Node to a public
+Linux x64 LTS distribution in its `.node-version`, today Node 26.15.0. They move
 together: a dependency round updates every one of them on the same day. Canvas is
 a source template, so its generated host must provide the declared Node version.
 

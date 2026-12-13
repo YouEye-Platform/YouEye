@@ -10,8 +10,8 @@ owner first, with alternatives ([naming rule](#naming-rule)).
 | Tool | Version | Why it is exact |
 |---|---|---|
 | Go | toolchain `go1.27.5` (`spine/go.mod`, `installer/go.mod`; language `1.26.0`, the lowest the `golang.org/x` modules take) | Go downloads it automatically when the local Go is older |
-| Node | **exactly `v24.24.0`** (`.node-version`) | `scripts/bundle-node-runtime.mjs` (in `control-panel/`, `ui/` and the YouEye-Canvas app template, which pins its own in its `.node-version`) copies the running `node` binary into the package and checks its SHA-256; the build server builds each commit with the Node its `.node-version` names |
-| pnpm | **exactly `10.34.9`** | Node builds run `pnpm install --frozen-lockfile --offline` against `YOUEYE_PNPM_STORE_DIR`; fill that store once online with `pnpm fetch --store-dir <dir>` |
+| Node | **exactly `v26.15.0`** (`.node-version`) | `scripts/bundle-node-runtime.mjs` (in `control-panel/`, `ui/` and the YouEye-Canvas app template, which pins its own in its `.node-version`) copies the running `node` binary into the package and checks its SHA-256; the build server builds each commit with the Node its `.node-version` names |
+| pnpm | **exactly `12.29.0`** (`packageManager`; pnpm 11 and later read their settings only from `pnpm-workspace.yaml`) | Node builds run `pnpm install --frozen-lockfile --offline` against `YOUEYE_PNPM_STORE_DIR`; fill that store once online with `pnpm fetch --store-dir <dir>` |
 
 ## Building
 
@@ -70,11 +70,16 @@ System update, which imports it and moves the `youeye-debian` alias; native apps
 
 YouEye's own OCI images (the `control-panel` and `ui` entrypoints write `image.tar` as their only output;
 [architecture.md](architecture.md#the-pieces)) start from the base pinned by
-digest in `.youeye/build/oci-base.json` (distroless Debian 13: the C library, the C++ runtime, CA certificates).
-`scripts/build-oci-image.py --bump-base` pins the newest build of its tag and fills the cache; move it with the
-Debian snapshot (every month, and at once for a fix the base needs), commit the pin alone, then build. The build
-fetches the base's layers from its registry by digest into `YOUEYE_OCI_BASE_CACHE` (default: the work folder) and
-checks every byte against the pin; `scripts/build-oci-image_test.py` tests it offline. The pin is outside
+digest in `.youeye/build/oci-base.json` (distroless Debian 13: the C library, the C++ runtime, CA certificates),
+plus one layer for each Debian package the pin's `packages` adds (today `libatomic1`, which Node.js from 26 needs and
+distroless leaves out; each pinned by name, version, sha256 and size, fetched from its first url that gives those
+bytes, and recorded in `/var/lib/dpkg/status.d` as distroless records its own). The build refuses an image whose own
+start program (`.youeye-runtime/node`, Pointer's Bun) names a library the base and its packages don't carry: add the
+Debian package of the base's Debian release to `packages`. `scripts/build-oci-image.py --bump-base` pins the newest
+build of its tag and fills the cache; move it with the Debian snapshot (every month, and at once for a fix the base
+needs), move each package to the version that release carries, commit the pin alone, then build. The build fetches
+the base's layers from its registry by digest into `YOUEYE_OCI_BASE_CACHE` (default: the work folder) and checks
+every byte against the pin; `scripts/build-oci-image_test.py` tests it offline. The pin is outside
 `appliance/`, so moving it does not make a new System image.
 
 The image bakes no repository, branch, channel or Market source: the installer records the repository and channel
@@ -128,13 +133,46 @@ curl -fsSLo install.sh https://<forge>/<owner>/YouEye/releases/download/<tag>/in
   To try a binary by hand, `youeye spine install <file> --sha256 <d> --version <v>` runs it as a trial and rolls
   back if it is unhealthy ([spine.md](spine.md)).
 
+## The quick loop on a test box
+
+A branch build and an update through the Spine API is the real test of a change (the developer's gate tests, and
+every change to what a box does at install, update, boot or rollback). Between those, a part can be swapped on a test
+box in minutes:
+
+| Change | Quick loop | Undo |
+|---|---|---|
+| Spine | build `.youeye/build/spine`, then `youeye spine install <file> --sha256 <d> --version <v>` (a trial that rolls back when unhealthy) | `youeye spine rollback` |
+| Control Panel (and YouEye ID) | build `.youeye/build/control-panel`, copy `image.tar` to the box, `youeye core try control image.tar --expect sha256:<digest>` | `youeye core try control --undo` |
+| Dashboard | build `.youeye/build/ui`, then `youeye core try ui image.tar --expect sha256:<digest>` | `youeye core try ui --undo` |
+
+- **The digest** is the image's manifest digest: the build prints it (`IMAGE <file> sha256:<digest> <bytes>`), and
+  `python3 scripts/build-oci-image.py --digest image.tar` prints it again. A file that is another image is refused
+  before anything changes.
+- **What it does** ([spine.md](spine.md#core-containers)): the part's containers are made from the image as a System
+  update makes them, the release's kept stopped beside them; each must answer within three minutes and the image's
+  schema step runs; any failure gives the kept container back by itself. Trying another image keeps the release's
+  container; `--undo` gives the release's container back at once. `--keep` removes it (and frees its image); a
+  failure after that gives the kept try back, and `--undo` makes the part from the release's file again.
+- **What it does not undo:** a schema change the tried image made to a database stays after `--undo`; use a box you
+  can throw away.
+- **A Spine change that `core try` needs** (a new Spine with a branch's Control Panel): `youeye spine install` the
+  branch's Spine first, then `youeye core try`.
+- **Before an update** on the same box, `--undo` first. A deploy puts the release's image back by itself; a System
+  update commits a pending try and replaces the part only when the update changes it (the tried container it keeps
+  goes with the next `core try` or the daily prune).
+- **A try cut short** (the SSH session dropped, Ctrl-C): the next `youeye core try … --undo` gives the part its kept
+  container back, started, with its marker, and removes the image the try loaded.
+- Refused while a System update, a recovery or an independent copy is unfinished. Root only; hidden from help;
+  never for a box in real use.
+
 ## Tests
 
 | Suite | Command |
 |---|---|
 | Go | `umask 022` first, then `go vet ./... && go test ./...` in `releasecache`, `spine`, `installer` and `appliance/ordering`. With a group-writable umask (0002) some Spine tests fail with "unsafe … directory". |
-| Control Panel | each spec file with `node --import tsx --test <file>` from `control-panel/`, using Node 24.24.0, plus `tsc --noEmit` |
+| Control Panel | each spec file with `node --import tsx --test <file>` from `control-panel/`, using Node 26.15.0, plus `tsc --noEmit` |
 | UI | `pnpm --dir ui run typecheck` |
+| Motion (`packages/motion`, the one motion system of the dashboard and the Control Panel) | `pnpm --dir packages/motion test`; in a browser (the lockfile's Playwright Chromium) `pnpm --dir packages/motion run test:browser` |
 
 Where two components exchange a document, a fixture in `contracts/` is written by the producer's test and parsed by
 the consumer's real code (`contracts/README.md`). Regenerate it with `YOUEYE_UPDATE_CONTRACTS=1` after an intended

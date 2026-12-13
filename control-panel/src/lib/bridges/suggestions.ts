@@ -37,6 +37,11 @@ export interface Suggestion {
   scope?: 'user' | 'service';
   dismissed: boolean;
   createdAt: string;
+  /**
+   * The owner ticked it in the install dialog and it could not be made then (`code` why, `at` when):
+   * it waits here for a new approval, and Settings says why. A later approval removes the suggestion.
+   */
+  failure?: { code: InstallConnectionFailure; at: string };
 }
 
 async function readStore(): Promise<Suggestion[]> {
@@ -79,6 +84,7 @@ export function dismissSuggestion(id: string): Promise<void> {
     const s = suggestions.find(s => s.id === id);
     if (s) {
       s.dismissed = true;
+      delete s.failure; // the owner has decided: why an install did not make it no longer matters
       await writeStore(suggestions);
     }
   });
@@ -179,6 +185,102 @@ export async function suggestionForPair(fromAppId: string, targetAppId: string):
   };
 }
 
+/** Why a connection ticked in the install dialog was not made: another operation held one of the apps, or an error. */
+export type InstallConnectionFailure = 'busy' | 'error';
+
+/**
+ * A connection ticked in the install dialog could not be made: its suggestion keeps why (a code, worded in each
+ * language by Settings → Apps → Connections), shown again if it was dismissed before, and stored if the install's
+ * suggestions did not store it (`suggestion` is then the one `suggestionForPair` made for the pair).
+ */
+export function noteSuggestionFailure(suggestion: Suggestion, code: InstallConnectionFailure): Promise<void> {
+  return withSuggestionStore(async () => {
+    const suggestions = await readStore();
+    let s = suggestions.find((c) => c.type === 'bridge' && c.fromAppId === suggestion.fromAppId && c.targetAppId === suggestion.targetAppId);
+    if (!s) {
+      s = { ...suggestion };
+      suggestions.push(s);
+    }
+    // The owner turned it on in the install dialog: it is shown again, even if it was dismissed before.
+    s.dismissed = false;
+    s.failure = { code, at: new Date().toISOString() };
+    await writeStore(suggestions);
+  });
+}
+
+/** One connection the install dialog offers: `from` takes `to` (one of them is the app being installed). */
+export interface InstallConnectionOffer {
+  from: string;
+  to: string;
+  fromName: string;
+  toName: string;
+  /** The consumer's words for it (`connects:` `description`), when it has them. */
+  description?: string;
+  /** The owner dismissed this pair's suggestion before (an earlier install of the app): offered, but not ticked. */
+  dismissed?: true;
+}
+
+/**
+ * The connections an install of `manifest` can make right away, both ways: its `connects:` whose target is installed,
+ * and the installed apps whose `connects:` reach it (by name, or by a type it provides). Each pair is one
+ * `suggestionForPair` approves once the app is installed, every offered pair approved: a type entry without
+ * `many: true` takes one provider (the first installed one, unless the consumer is connected to a provider of that
+ * type already), and a pair already connected (or approved and waiting for this app) is not offered. Links are never
+ * offered (they need no approval). Names are the installed apps' own; the new app's is its manifest's.
+ */
+export async function connectionsToOfferAtInstall(manifest: AppManifest): Promise<InstallConnectionOffer[]> {
+  const appId = manifest.metadata.id;
+  const installed = (await listReadableInstalledApps()).filter((m) => m.appId !== appId);
+  if (installed.length === 0) return [];
+  const bridges = await loadBridges();
+  const stored = await readStore();
+  const providesByApp = await installedProvidesByApp(installed);
+  const names = new Map<string, string>([[appId, manifest.metadata.name || appId]]);
+  for (const meta of installed) {
+    names.set(meta.appId, await readInstalledAppManifest(meta.appId).then((m) => m.metadata.name || meta.appId, () => meta.appId));
+  }
+  const offers: InstallConnectionOffer[] = [];
+  const offer = (from: string, to: string, want: WantSpec) => {
+    const dismissed = stored.some((s) => s.type === 'bridge' && s.fromAppId === from && s.targetAppId === to && s.dismissed);
+    offers.push({
+      from, to, fromName: names.get(from) ?? from, toName: names.get(to) ?? to,
+      ...(want.description ? { description: want.description } : {}),
+      ...(dismissed ? { dismissed: true as const } : {}),
+    });
+  };
+  /** The entry of `wants` that governs `from` → `target` (as `suggestionForPair` picks it). */
+  const governing = (wants: WantSpec[], target: string, targetProvides: ProvidesSpec[] | undefined) =>
+    wants.find((w) => w.appId === target && !w.link) ?? wants.find((w) => wantResolvesToApp(w, target, targetProvides));
+  /** `from` already takes `type` from an installed app other than `except` (a connection, or one offered here). */
+  const takesTypeElsewhere = (from: string, type: string, except: string) =>
+    [...bridges.filter((b) => b.from === from).map((b) => b.to), ...offers.filter((o) => o.from === from).map((o) => o.to)]
+      .some((to) => to !== except && (providesByApp.get(to) ?? []).some((p) => p.type === type));
+  const connected = (from: string, to: string) => bridges.some((b) => b.from === from && b.to === to);
+
+  // This app's connections. Named apps first: a type entry's single provider never displaces one named outright.
+  const wants = (manifest.wants ?? []).filter((w) => !w.link);
+  const forward: Array<{ to: string; want: WantSpec }> = [];
+  for (const meta of installed) {
+    const want = governing(wants, meta.appId, providesByApp.get(meta.appId));
+    if (want && !connected(appId, meta.appId)) forward.push({ to: meta.appId, want });
+  }
+  for (const { to, want } of forward.filter((f) => f.want.appId)) offer(appId, to, want);
+  for (const { to, want } of forward.filter((f) => !f.want.appId)) {
+    if (!want.many && want.type && takesTypeElsewhere(appId, want.type, to)) continue;
+    offer(appId, to, want);
+  }
+
+  // Installed apps that connect to this one.
+  for (const consumer of installed) {
+    if (connected(consumer.appId, appId)) continue;
+    const want = governing(await installedWants(consumer), appId, manifest.provides);
+    if (!want) continue;
+    if (!want.appId && want.type && !want.many && takesTypeElsewhere(consumer.appId, want.type, appId)) continue;
+    offer(consumer.appId, appId, want);
+  }
+  return offers;
+}
+
 /**
  * A connection `from` → `target` was approved without its suggestion (a bundle, a restore putting it back):
  * drop that pair's bridge suggestion, as approving it in Settings does, so it is not listed as waiting for approval.
@@ -193,7 +295,7 @@ export function forgetBridgeSuggestion(fromAppId: string, targetAppId: string): 
 
 /**
  * Forget an uninstalled app: drop the suggestions it made, and mark suggestions that point at it
- * as waiting for their target again.
+ * as waiting for their target again (without why an install of it did not make them: that install is gone).
  */
 export function forgetSuggestionsForApp(appId: string): Promise<void> {
   return withSuggestionStore(async () => {
@@ -201,8 +303,9 @@ export function forgetSuggestionsForApp(appId: string): Promise<void> {
     const kept = suggestions.filter((s) => s.fromAppId !== appId);
     let changed = kept.length !== suggestions.length;
     for (const s of kept) {
-      if (s.targetAppId === appId && s.targetInstalled !== false) {
+      if (s.targetAppId === appId && (s.targetInstalled !== false || s.failure)) {
         s.targetInstalled = false;
+        delete s.failure;
         changed = true;
       }
     }
@@ -377,22 +480,32 @@ async function notifyNewConnections(newBridges: Suggestion[]): Promise<void> {
  * (target installed) — whether created this pass or flipped to approvable by the reverse-scan.
  *
  * @param skipTargetIds - target app IDs to skip (already approved at install time)
+ * @param install - set by the app's install: `approving` are the pairs ticked in its dialog. The app's pairs start
+ *   afresh (an earlier install's failure note is dropped).
  */
 export async function generateSuggestionsForApp(
   manifest: AppManifest,
   skipTargetIds?: Set<string>,
+  install?: { approving: ReadonlyArray<{ from: string; to: string }> },
 ): Promise<Suggestion[]> {
-  const { created, actionable } = await withSuggestionStore(() => generateSuggestionsInStore(manifest, skipTargetIds));
+  const approving = install?.approving ?? [];
+  const { created, actionable } = await withSuggestionStore(() => generateSuggestionsInStore(manifest, skipTargetIds, !!install));
   // Heads-up notification for connections that can be approved right now (outside the store's queue: it waits
-  // for the dashboard).
-  await notifyNewConnections(actionable);
+  // for the dashboard). Not for those the install approves next (`approving`, ticked in the install dialog): their
+  // suggestion is made all the same, and stays when the approval fails.
+  await notifyNewConnections(actionable.filter((s) => !approving.some((p) => p.from === s.fromAppId && p.to === s.targetAppId)));
   return created;
 }
 
-/** `generateSuggestionsForApp` without the queue and the notification, for callers that hold the queue. */
+/**
+ * `generateSuggestionsForApp` without the queue and the notification, for callers that hold the queue. `installing`:
+ * an install of the app, whose pairs start afresh, without why an earlier install did not make them (the install
+ * notes its own failures after this).
+ */
 async function generateSuggestionsInStore(
   manifest: AppManifest,
   skipTargetIds?: Set<string>,
+  installing = false,
 ): Promise<{ created: Suggestion[]; actionable: Suggestion[] }> {
   const existing = await readStore();
   const bridges = await loadBridges();
@@ -421,10 +534,13 @@ async function generateSuggestionsInStore(
     targetInstalled: boolean;
   }): void => {
     const { fromAppId, fromAppName, targetAppId, targetAppName, scope, targetInstalled } = args;
-    if (hasBridge(fromAppId, targetAppId)) return; // already connected
     const prior = existing.find(
       (s) => s.type === 'bridge' && s.fromAppId === fromAppId && s.targetAppId === targetAppId,
     );
+    // An install starts the pair afresh, connected or not (an approval that connected it and then failed to remove
+    // its suggestion left a note beside the connection).
+    if (installing && prior?.failure) { delete prior.failure; storeChanged = true; }
+    if (hasBridge(fromAppId, targetAppId)) return; // already connected
     if (prior) {
       // The target may have just become installed, or its scope may have changed — refresh.
       let changed = false;

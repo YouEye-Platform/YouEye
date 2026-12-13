@@ -13,6 +13,7 @@ import {
 import type { ComponentType } from "react";
 import { authenticatedFetch } from "@/lib/api-client";
 import { useUpdateBlockedText } from "@/components/market/update-blocked";
+import { refreshAppQueue, useAppJob, useAppQueue, useCancelAppJob, useUpdateStageText, useWaitingText } from "@/components/market/app-queue-status";
 import type { UpdateBlocked } from "@/lib/market/types";
 import { displayAppVersion } from "@/lib/version";
 
@@ -126,6 +127,12 @@ const CATEGORY_LABELS: Record<string, string> = {
   const [inputsNeededId, setInputsNeededId] = useState<string | null>(null);
   const [restartOverlay, setRestartOverlay] = useState<string | null>(null);
   const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Market updates take turns in the app queue (the update answers with its job). The ones asked for here say at
+  // their end what to ask next (setup files, values) or why they failed; any that ends changes the list.
+  const queue = useAppQueue();
+  const ownJobs = useRef(new Map<string, string>());
+  const [failedUpdates, setFailedUpdates] = useState<Map<string, string>>(new Map());
+  const activeUpdates = useRef<string[]>([]);
 
   const fetchApps = useCallback(async (refresh = false) => {
     try {
@@ -186,6 +193,24 @@ const CATEGORY_LABELS: Record<string, string> = {
     return () => { if (pollingRef.current) { clearInterval(pollingRef.current); pollingRef.current = null; } };
   }, [statuses, fetchStatuses, fetchApps]);
 
+  useEffect(() => {
+    const active = queue.jobs.filter((job) => job.kind === "update" && (job.state === "waiting" || job.state === "running")).map((job) => job.id);
+    const ended = activeUpdates.current.some((id) => !active.includes(id));
+    activeUpdates.current = active;
+    for (const job of queue.jobs) {
+      const appId = ownJobs.current.get(job.id);
+      if (!appId || job.state === "waiting" || job.state === "running") continue;
+      ownJobs.current.delete(job.id);
+      const code = job.result?.errorCode;
+      if (code === "setup-changed") setSetupChangedId(appId);
+      else if (code === "input-required") setInputsNeededId(appId);
+      else if (job.state === "failed") {
+        setFailedUpdates((prev) => new Map(prev).set(appId, job.result?.message || job.reason || translateInterface("me58282fd73fb")));
+      }
+    }
+    if (ended) void fetchApps();
+  }, [queue.jobs, fetchApps, translateInterface]);
+
   // Notify parent of update count whenever apps change
   // (must be before any conditional returns to satisfy Rules of Hooks)
   useEffect(() => {
@@ -202,6 +227,12 @@ const CATEGORY_LABELS: Record<string, string> = {
     }
     setConfirmId(null);
     setSetupChangedId(null);
+    setFailedUpdates((prev) => {
+      if (!prev.has(appId)) return prev;
+      const next = new Map(prev);
+      next.delete(appId);
+      return next;
+    });
 
     if (SELF_DESTRUCTIVE.has(appId)) {
       const action = appId === "control-panel" ? "control-restarting" : "ui-restarting";
@@ -220,6 +251,13 @@ const CATEGORY_LABELS: Record<string, string> = {
       ...(confirm ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(confirm) } : {}),
     })
       .then(async (res) => {
+        if (res.status === 202) {
+          // A Market app's update waits its turn in the queue: the card follows its job.
+          const body = await res.json().catch(() => ({}));
+          if (typeof body.job?.id === "string") ownJobs.current.set(body.job.id, appId);
+          await refreshAppQueue();
+          return;
+        }
         if (!res.ok) {
           const body = await res.json().catch(() => ({ error: "Update failed" }));
           // An app added by URL whose new version changes its setup files: nothing changed, ask the owner.
@@ -278,7 +316,8 @@ const CATEGORY_LABELS: Record<string, string> = {
           <AppCard key={app.id} app={app} statuses={statuses} confirmId={confirmId}
             onUpdate={handleUpdate} onCancelConfirm={() => setConfirmId(null)}
             setupChanged={setupChangedId === app.id} onCancelSetup={() => setSetupChangedId(null)}
-            inputsNeeded={inputsNeededId === app.id} onCloseInputs={() => setInputsNeededId(null)} />
+            inputsNeeded={inputsNeededId === app.id} onCloseInputs={() => setInputsNeededId(null)}
+            failedUpdate={failedUpdates.get(app.id)} />
         ))}
       </div>
     );
@@ -304,7 +343,8 @@ const CATEGORY_LABELS: Record<string, string> = {
                 <AppCard key={app.id} app={app} statuses={statuses} confirmId={confirmId}
                   onUpdate={handleUpdate} onCancelConfirm={() => setConfirmId(null)}
             setupChanged={setupChangedId === app.id} onCancelSetup={() => setSetupChangedId(null)}
-            inputsNeeded={inputsNeededId === app.id} onCloseInputs={() => setInputsNeededId(null)} />
+            inputsNeeded={inputsNeededId === app.id} onCloseInputs={() => setInputsNeededId(null)}
+            failedUpdate={failedUpdates.get(app.id)} />
               ))}
             </div>
           );
@@ -342,7 +382,8 @@ const CATEGORY_LABELS: Record<string, string> = {
             <AppCard key={app.id} app={app} statuses={statuses} confirmId={confirmId}
               onUpdate={handleUpdate} onCancelConfirm={() => setConfirmId(null)}
             setupChanged={setupChangedId === app.id} onCancelSetup={() => setSetupChangedId(null)}
-            inputsNeeded={inputsNeededId === app.id} onCloseInputs={() => setInputsNeededId(null)} />
+            inputsNeeded={inputsNeededId === app.id} onCloseInputs={() => setInputsNeededId(null)}
+            failedUpdate={failedUpdates.get(app.id)} />
           ))}
         </div>
       )}
@@ -360,7 +401,8 @@ const CATEGORY_LABELS: Record<string, string> = {
               <AppCard key={app.id} app={app} statuses={statuses} confirmId={confirmId}
                 onUpdate={handleUpdate} onCancelConfirm={() => setConfirmId(null)}
             setupChanged={setupChangedId === app.id} onCancelSetup={() => setSetupChangedId(null)}
-            inputsNeeded={inputsNeededId === app.id} onCloseInputs={() => setInputsNeededId(null)} />
+            inputsNeeded={inputsNeededId === app.id} onCloseInputs={() => setInputsNeededId(null)}
+            failedUpdate={failedUpdates.get(app.id)} />
             ))}
           </div>
         );
@@ -416,7 +458,7 @@ function AppIconBox({ app, isUserApp, onClick }: { app: AppInfo; isUserApp: bool
   );
 }
 
-function AppCard({ app, statuses, confirmId, onUpdate, onCancelConfirm, setupChanged, onCancelSetup, inputsNeeded, onCloseInputs }: {
+function AppCard({ app, statuses, confirmId, onUpdate, onCancelConfirm, setupChanged, onCancelSetup, inputsNeeded, onCloseInputs, failedUpdate }: {
   app: AppInfo;
   statuses: Map<string, UpdateStatus>;
   confirmId: string | null;
@@ -426,9 +468,17 @@ function AppCard({ app, statuses, confirmId, onUpdate, onCancelConfirm, setupCha
   onCancelSetup: () => void;
   inputsNeeded: boolean;
   onCloseInputs: () => void;
+  /** Why the last update asked for here failed. */
+  failedUpdate?: string;
 }) {
   const translateInterface = useInterfaceTranslations("interface");
   const marketStoreText = useInterfaceTranslations("marketStore");
+  const queueText = useInterfaceTranslations("appQueue");
+  const waitingText = useWaitingText();
+  const cancelJob = useCancelAppJob();
+  const stageText = useUpdateStageText();
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelProblem, setCancelProblem] = useState<string | null>(null);
   const describeUpdateBlocked = useUpdateBlockedText();
 const STATUS_LABELS: Record<string, string> = {
   running: translateInterface("mf4ccae29e1bb"),
@@ -445,9 +495,12 @@ const STATUS_LABELS: Record<string, string> = {
   const containerName = app.containers[0]?.name ?? "";
   const component = COMPONENT_MAP[app.id] || app.id;
   const ps = statuses.get(component);
-  const isUpdating = ps && !["idle", "completed", "failed"].includes(ps.status);
-  const statusColor = STATUS_COLORS[app.status] || STATUS_COLORS.unknown;
   const isUserApp = app.category === "user";
+  // A Market app's update in the app queue: waiting its turn, or running.
+  const job = useAppJob(isUserApp ? app.id : null, ["update"]);
+  const isUpdating = !!job || (ps && !["idle", "completed", "failed"].includes(ps.status));
+  const percent = Math.max(0, Math.min(100, Math.round(job?.progress?.progress ?? 0)));
+  const statusColor = STATUS_COLORS[app.status] || STATUS_COLORS.unknown;
 
   const handleNavigate = () => {
     if (isUserApp) {
@@ -492,11 +545,47 @@ const STATUS_LABELS: Record<string, string> = {
               borderColor: "var(--embed-primary)", color: "var(--embed-primary)",
             }}
               onClick={() => onUpdate(app.id)} disabled={!!isUpdating}>
-              {isUpdating ? "..." : translateInterface("mc1c1009d3f37")}
+              {job?.state === "waiting" ? queueText("waiting") : isUpdating ? "..." : translateInterface("mc1c1009d3f37")}
             </button>
           )}
         </div>
       </div>
+
+      {/* Its update waits its turn ("Waiting, after Immich", with Cancel), then shows its progress */}
+      {job?.state === "waiting" && (
+        <div role="status" aria-live="polite" style={{ marginTop: 6, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 12 }}>
+          <span style={{ flex: 1, minWidth: 0 }}>
+            {waitingText(job)}
+            {job.origin === "background" && <span className="embed-muted"> {queueText("automatic")}</span>}
+          </span>
+          {job.cancellable && (
+            <button className="embed-btn" style={{ padding: "3px 10px", fontSize: 12 }} disabled={cancelling}
+              aria-label={queueText(job.kind === 'update' ? 'cancelUpdate' : job.kind === 'bundle' ? 'cancelBundle' : 'cancelInstall', { app: job.name })}
+              onClick={async () => {
+                setCancelling(true);
+                setCancelProblem(await cancelJob(job));
+                setCancelling(false);
+              }}>
+              {cancelling ? queueText("cancelling") : queueText("cancel")}
+            </button>
+          )}
+          {cancelProblem && <span style={{ width: "100%", color: "var(--embed-danger)" }}>{cancelProblem}</span>}
+        </div>
+      )}
+      {job?.state === "running" && (
+        <div role="status" aria-live="polite" style={{ marginTop: 6, fontSize: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+            <span className="embed-muted" style={{ minWidth: 0, overflowWrap: "anywhere" }}>{stageText(job.progress, queueText(job.kind === 'update' ? 'runningUpdate' : 'runningInstall', { app: job.name }))}</span>
+            <span className="embed-muted" style={{ fontVariantNumeric: "tabular-nums" }}>{percent}%</span>
+          </div>
+          <div style={{ marginTop: 4, height: 4, borderRadius: 999, background: "var(--embed-border)", overflow: "hidden" }}>
+            <div style={{ width: `${Math.max(4, percent)}%`, height: "100%", borderRadius: 999, background: "var(--embed-primary)", transition: "width 0.3s" }} />
+          </div>
+        </div>
+      )}
+      {failedUpdate && !job && (
+        <div role="alert" style={{ marginTop: 6, fontSize: 12, color: "var(--embed-danger)", overflowWrap: "anywhere" }}>{failedUpdate}</div>
+      )}
 
       {/* A Market app that gets no updates: why, and where to act (a Control Panel page, in a new tab) */}
       {app.updateBlocked && !app.updateAvailable && (() => {

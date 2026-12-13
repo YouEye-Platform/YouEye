@@ -16,39 +16,22 @@
 
 import { installPortRefusal, keptPortsOf } from '@/lib/market/app-ports';
 import { NextRequest } from 'next/server';
-import { installApp } from '@/lib/market/engine';
 import { fetchUrlApp, UrlAppError, validateAppUrl } from '@/lib/market/url-app';
-import {
-  finishTracking, logOperationFailure, sanitiseInstallEvent, installErrorCode, sensitivitySafeInstallError, startTracking, trackEvent,
-} from '@/lib/market/install-tracker';
-import { holdPlatformLifecycle, withUserOperationLockWait, type PlatformLifecycleHold } from '@/lib/market/update-admission';
-import { lifecycleRefusalResponse } from '@/lib/http/lifecycle-busy';
-import { sendNotificationToUI } from '@/lib/health/notification-bridge';
-import { settingsService } from '@/lib/settings';
+import { logOperationFailure } from '@/lib/market/install-tracker';
 import { requireAdmin } from '@/lib/auth/rbac';
 import { verifyCSRFToken, type SessionPayload } from '@/lib/auth/session';
 import { admissionAdministrator } from '@/lib/admission/management';
-import type { AppManifest, InstallConfig, InstallEvent } from '@/lib/market/types';
+import type { AppManifest, InstallConfig } from '@/lib/market/types';
 import { saveDirectMarketApp } from '@/lib/market/direct-apps';
 import { directAppRefusal } from '@/lib/market/source';
 import { readInputValues } from '@/lib/market/app-format/inputs';
 import { installInputsRefusal } from '@/lib/market/app-inputs';
 import { identityUnavailableResponse } from '@/lib/identity/unavailable';
+import { activeAppJob } from '@/lib/market/app-queue';
+import { queueStoppedResponse } from '@/lib/http/lifecycle-busy';
+import { canonicalPlatformDomain, followInstallJob, queueInstall, validAppSubdomain } from '@/lib/market/install-jobs';
 
 export const dynamic = 'force-dynamic';
-
-function validAppSubdomain(value: string): boolean {
-  return /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(value);
-}
-
-async function canonicalPlatformDomain(): Promise<string> {
-  const settings = await settingsService.getRaw();
-  const domain = typeof settings.domain === 'string' ? settings.domain.trim() : '';
-  if (!domain) {
-    throw new Error('Platform domain is not configured');
-  }
-  return domain;
-}
 
 export async function POST(request: NextRequest) {
   const auth = await requireAdmin();
@@ -56,38 +39,22 @@ export async function POST(request: NextRequest) {
   if (!await verifyCSRFToken(request.headers.get('X-CSRF-Token') || '')) {
     return Response.json({ error: 'Invalid CSRF token' }, { status: 403 });
   }
-
-  // The leftovers of installs a Control Panel restart cut are removed first, when that is under way or due: before the
-  // hold, which their removal needs. Rare (right after a restart that cut an install) and bounded (60 s).
-  await (await import('@/lib/market/reconciler')).waitForInterruptedInstallCleanup().catch(() => undefined);
-
-  // Held from here until the install has ended, the manifest fetch included, as the catalog install holds it: Spine's
-  // Control Panel restart waits for it instead of stopping the Control Panel under a request that is still fetching.
-  let hold: PlatformLifecycleHold;
   try {
-    hold = await withUserOperationLockWait(() => holdPlatformLifecycle());
-  } catch (error) {
-    const rid = logOperationFailure('Admitting a URL install', error);
-    return lifecycleRefusalResponse(error)
-      ?? Response.json({ error: 'The install could not start; the cause is in the Control Panel log.', request_id: rid }, { status: 500 });
-  }
-  let streaming = false;
-  try {
-    return await hold.run(() => admittedUrlInstall(request, auth.session, hold, () => { streaming = true; }));
+    return await checkedUrlInstall(request, auth.session);
   } catch (error) {
     // YouEye ID not answering (the owner and app records are its): 503, not a 500.
-    const unavailable = identityUnavailableResponse(error);
+    const unavailable = identityUnavailableResponse(error) ?? queueStoppedResponse(error);
     if (unavailable) return unavailable;
-    throw error;
-  } finally {
-    if (!streaming) hold.release();
+    const rid = logOperationFailure('Queueing a URL install', error);
+    return Response.json({ error: 'The install could not be queued; the cause is in the Control Panel log.', request_id: rid }, { status: 500 });
   }
 }
 
-/** The URL install request under its platform lifecycle hold; `streaming` hands the hold to the install's stream. */
-async function admittedUrlInstall(
-  request: NextRequest, session: SessionPayload, hold: PlatformLifecycleHold, streaming: () => void,
-): Promise<Response> {
+/**
+ * The URL install's checks (the address, the app it serves, consent, ports, inputs), then its turn in the app queue:
+ * the stream says `queued` with its place, then the install's events. At its turn the saved Added app is checked again.
+ */
+async function checkedUrlInstall(request: NextRequest, session: SessionPayload): Promise<Response> {
   const auth = { session };
   let body: { manifestUrl?: string; url?: string; subdomain?: string; domain?: string; acceptUnverifiedPublisher?: boolean; allowSetup?: boolean; adoptRetainedData?: boolean; publicAccess?: boolean; accessMode?: unknown; lanAccess?: unknown; inputs?: unknown; ports?: unknown; homeNetworkAddress?: unknown };
   try {
@@ -236,102 +203,13 @@ async function admittedUrlInstall(
     ...(body.ports !== undefined ? { ports: body.ports as InstallConfig['ports'] } : {}),
   };
 
-  // Start tracking this install for reconnection support
-  let abortController: AbortController;
-  try {
-    abortController = startTracking(config.appId, appName);
-  } catch (err) {
-    return new Response(
-      JSON.stringify({ error: err instanceof Error ? err.message : 'Install operation could not start' }),
-      { status: 409, headers: { 'Content-Type': 'application/json' } },
-    );
+  const queued = activeAppJob(config.appId, ['install', 'bundle']);
+  if (queued) {
+    return Response.json({ error: `An install of this app is already ${queued.state === 'running' ? 'running' : 'waiting its turn'}`,
+      code: 'install-queued', jobId: queued.id }, { status: 409 });
   }
-
-  // SSE stream installation progress
-  const encoder = new TextEncoder();
-  const stream = new ReadableStream({
-    async start(controller) {
-      let baseInstallComplete = false;
-      const onEvent = (event: InstallEvent) => {
-        const safeEvent = sanitiseInstallEvent(event);
-        trackEvent(config.appId, safeEvent);
-        try {
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(safeEvent)}\n\n`));
-        } catch { /* Stream closed */ }
-      };
-
-      try {
-        await hold.run(() => withUserOperationLockWait(
-          () => installApp(manifest, config, onEvent, abortController.signal),
-          { signal: abortController.signal },
-        ));
-        baseInstallComplete = true;
-
-        // After install, update metadata to track URL source
-        const { updateInstalledAppSource } = await import('@/lib/market/installed-apps');
-        await updateInstalledAppSource(manifest.metadata.id, 'url', manifestUrl);
-
-        // Install succeeded
-        finishTracking(config.appId);
-        await sendNotificationToUI({
-          title: `${appName} installed`,
-          message: `${appName} has been installed successfully and is ready to use`,
-          type: 'success',
-          source: 'system',
-          userId: null,
-          appId: config.appId,
-        }).catch(() => { /* best effort */ });
-      } catch (err) {
-        logOperationFailure(`URL install of ${config.appId}`, err);
-        const errorMsg = sensitivitySafeInstallError(err);
-        if (baseInstallComplete) {
-          const { uninstallApp } = await import('@/lib/market/uninstaller');
-          const rollback = await hold.run(() => withUserOperationLockWait(
-            // An install that adopted kept data rolls back keeping it: the kept copy was consumed by the adoption, and a
-            // delete-data rollback would delete the owner's data. A plain install deletes what it created.
-            () => uninstallApp(config.appId, { keepData: config.adoptRetainedData === true }),
-          )).catch(() => null);
-          if (!rollback?.success) {
-            onEvent({
-              step: 0,
-              totalSteps: 0,
-              status: 'warning',
-              message: 'URL install rollback retained cleanup_pending resources',
-            });
-          }
-        }
-        finishTracking(config.appId, errorMsg);
-
-        const errorEvent: InstallEvent = {
-          step: 0, totalSteps: 0, status: 'error',
-          message: errorMsg, detail: errorMsg, ...(installErrorCode(err) ? { code: installErrorCode(err) } : {}),
-        };
-        trackEvent(config.appId, errorEvent);
-        try {
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(errorEvent)}\n\n`));
-        } catch { /* Stream closed */ }
-
-        await sendNotificationToUI({
-          title: `${appName} installation failed`,
-          message: `Failed to install ${appName}; open System Health for cleanup and repair status.`,
-          type: 'error',
-          source: 'system',
-          userId: null,
-          appId: config.appId,
-        }).catch(() => { /* best effort */ });
-      } finally {
-        hold.release();
-        try { controller.close(); } catch { /* Already closed */ }
-      }
-    },
-  });
-  streaming();
-
-  return new Response(stream, {
-    headers: {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      Connection: 'keep-alive',
-    },
-  });
+  // The consent the owner gave stays with the job: its turn checks the saved Added app again with it.
+  const { job } = queueInstall({ ...config, acceptUnverifiedPublisher: true, allowSetup: body.allowSetup === true },
+    appName, null, manifestUrl);
+  return followInstallJob(job.id);
 }

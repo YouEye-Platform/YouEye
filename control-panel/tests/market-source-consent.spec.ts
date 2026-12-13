@@ -5,10 +5,12 @@
  */
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { stringify } from 'yaml';
+import * as queue from '../src/lib/market/app-queue';
 import * as format from '../src/lib/market/market-format';
 import * as realSources from '../src/lib/market/source';
 import * as routing from '../src/lib/market/update-routing';
@@ -208,28 +210,43 @@ test('installs resolve the official Market by default and never an unaccepted so
 
 function installRoute(catalog: Record<string, any>, sources: Record<string, any>, direct: unknown = null) {
   const installs: any[] = [];
-  const route = load('src/app/api/market/install/route.ts', {
-    'next/server': {},
+  // The route checks and queues; its job (install-jobs.ts) checks again at its turn and installs, in the real queue.
+  queue.resetAppQueueForTests();
+  queue.configureAppQueue({ directory: path.join(mkdtempSync(path.join(tmpdir(), 'youeye-consent-queue-')), 'q'),
+    hold: freeLifecycle.holdPlatformLifecycle, backupRunning: () => false, outside: (work) => work(), retryMs: 10 });
+  const jobs = load('src/lib/market/install-jobs.ts', {
+    '@/lib/market/app-queue': queue,
     '@/lib/market/catalog': catalog,
     '@/lib/market/source': sources,
-    '@/lib/market/engine': { installApp: async (_manifest: unknown, config: unknown) => { installs.push(config); } },
+    '@/lib/market/engine': { installApp: async (_manifest: unknown, config: unknown) => { installs.push(config); }, connectInstalledApp: async () => {} },
     '@/lib/market/reconciler': { waitForInterruptedInstallCleanup: async () => {} },
     '@/lib/market/install-tracker': {
       startTracking: () => new AbortController(), trackEvent() {}, finishTracking() {}, logOperationFailure() {},
-      sanitiseInstallEvent: (event: unknown) => event, sensitivitySafeInstallError: () => 'failed',
+      sanitiseInstallEvent: (event: unknown) => event, sensitivitySafeInstallError: () => 'failed', cancelInstall: () => false,
+      installErrorCode: () => undefined,
     },
     '@/lib/market/update-admission': freeLifecycle,
     '@/lib/health/notification-bridge': { sendNotificationToUI: async () => {} },
     '@/lib/events/emitter': { emitEvent() {} },
     '@/lib/settings': { settingsService: { getRaw: async () => ({ domain: 'box.example.test' }) } },
-    '@/lib/health/issues': { hasOpenCriticalIssue: async () => null },
-    '@/lib/auth/rbac': admin,
-    '@/lib/auth/session': { verifyCSRFToken: async () => true },
+    '@/lib/health/issues': { hasOpenCriticalIssue: async () => null, INSTALL_GATE_IGNORED_ISSUES: [] },
     '@/lib/admission/management': { admissionAdministrator: async () => '20000000-0000-4000-8000-000000000001' },
     '@/lib/identity/store': {},
     '@/lib/market/install-ai-settings': {},
     '@/lib/market/direct-apps': { getDirectMarketApp: async () => direct },
     '@/lib/market/installed-apps': { updateInstalledAppSource: async () => {} },
+    '@/lib/market/bundle-installer': {},
+  });
+  jobs.registerInstallJobs();
+  void queue.startAppQueue();
+  const route = load('src/app/api/market/install/route.ts', {
+    'next/server': {},
+    '@/lib/market/install-jobs': jobs,
+    '@/lib/market/app-queue': queue,
+    '@/lib/market/install-tracker': { logOperationFailure() {} },
+    '@/lib/identity/unavailable': { identityUnavailableResponse: () => null },
+    '@/lib/auth/rbac': admin,
+    '@/lib/auth/session': { verifyCSRFToken: async () => true },
   });
   return { installs, post: async (body: unknown) => {
     const response = await route.POST(request(body));
@@ -310,7 +327,7 @@ test('a bundle installs its members from its own accepted source and records it'
   const catalog = catalogModule(sources);
   const installs: any[] = [];
   const installer = load('src/lib/market/bundle-installer.ts', {
-    './engine': { installApp: async (_manifest: unknown, config: unknown) => { installs.push(config); } },
+    './engine': { installApp: async (_manifest: unknown, config: unknown) => { installs.push(config); }, connectInstalledApp: async () => {} },
     './install-tracker': { logOperationFailure() {}, sanitiseInstallEvent: (event: unknown) => event, sensitivitySafeInstallError: () => 'failed' },
     './catalog': catalog,
     './metadata': { listInstalledApps: async () => [] },
@@ -722,10 +739,29 @@ test('an update whose manifest a later build of the box\'s line reads is not off
   assert.equal(result.errorCode, 'requires-newer-youeye');
 }));
 
+/** The update API over the real app queue (a fresh one each time): `deps` replace the updater and its neighbours. */
+function updateApi(deps: Record<string, unknown>) {
+  queue.resetAppQueueForTests();
+  queue.configureAppQueue({ directory: path.join(mkdtempSync(path.join(tmpdir(), 'youeye-consent-update-')), 'q'),
+    hold: freeLifecycle.holdPlatformLifecycle, backupRunning: () => false, outside: (work) => work(), retryMs: 10 });
+  const http = load('src/lib/market/update-http.ts', { ...deps, '@/lib/market/app-queue': queue, '@/lib/version': version });
+  http.registerUpdateJobs();
+  void queue.startAppQueue();
+  return http;
+}
+
+/** A JSON caller gets the job at once (202); the answer it would have had is the job's result. */
+async function jobAnswer(accepted: Response): Promise<{ status: number; json: () => Promise<any> }> {
+  assert.equal(accepted.status, 202);
+  const outcome = await queue.waitForAppJob((await accepted.json()).job.id);
+  const answer = outcome.result?.extra?.json as { status: number; body: Record<string, unknown> };
+  return { status: answer.status, json: async () => answer.body };
+}
+
 test('the update API answers source-changed with 403 and the refusal\'s own message', async () => {
   const refusal = Object.assign(new Error('This app was installed from A; the Market source "x" now points at B.'),
     { name: 'MarketSourceConsentError', code: 'source-changed' });
-  const http = load('src/lib/market/update-http.ts', {
+  const http = updateApi({
     'next/server': next,
     '@/lib/auth/rbac': admin,
     '@/lib/auth/session': { verifyCSRFToken: async () => true },
@@ -736,7 +772,7 @@ test('the update API answers source-changed with 403 and the refusal\'s own mess
     '@/lib/market/install-tracker': { logOperationFailure() {} },
     '@/lib/http/lifecycle-busy': { isLifecycleBusy: () => false },
   });
-  const answer = await http.handleMarketUpdate(request({}), 'demo', 'json');
+  const answer = await jobAnswer(await http.handleMarketUpdate(request({}), 'demo', 'json'));
   assert.equal(answer.status, 403);
   const body = await answer.json();
   assert.equal(body.code, 'source-changed');
@@ -907,7 +943,7 @@ test('an update of an app added by URL whose setup files changed needs allowSetu
 
 test('the update API passes allowSetup and answers setup-changed with the setup files', async () => {
   const configs: any[] = [];
-  const http = load('src/lib/market/update-http.ts', {
+  const http = updateApi({
     'next/server': next,
     '@/lib/auth/rbac': admin,
     '@/lib/auth/session': { verifyCSRFToken: async () => true },
@@ -922,16 +958,18 @@ test('the update API passes allowSetup and answers setup-changed with the setup 
     '@/lib/market/install-tracker': { logOperationFailure() {} },
     '@/lib/http/lifecycle-busy': { isLifecycleBusy: () => false },
   });
-  const jsonAnswer = await http.handleMarketUpdate(request({ allowSetup: true }), 'demo', 'json');
+  const jsonAnswer = await jobAnswer(await http.handleMarketUpdate(request({ allowSetup: true }), 'demo', 'json'));
   assert.equal(jsonAnswer.status, 409);
   const body = await jsonAnswer.json();
   assert.equal(body.code, 'setup-changed');
   assert.match(body.error, /Setup steps changed/);
   assert.deepEqual(body.setups, [{ name: 'setup/install.yaml', for: 'install' }]);
-  assert.deepEqual(configs[0], { appId: 'demo', allowSetup: true });
+  // What the updater is asked (its turn's lock callback aside).
+  const asked = (config: Record<string, unknown>) => Object.fromEntries(Object.entries(config).filter(([key]) => key !== 'onLocked'));
+  assert.deepEqual(asked(configs[0]), { appId: 'demo', allowSetup: true });
 
   const stream = await (await http.handleMarketUpdate(request({ appId: 'demo' }))).text();
   assert.match(stream, /"stage":"failed".*"code":"setup-changed"/);
-  assert.deepEqual(configs[1], { appId: 'demo', allowSetup: false });
+  assert.deepEqual(asked(configs[1]), { appId: 'demo', allowSetup: false });
   assert.equal((await http.handleMarketUpdate(request({ appId: 'demo', allowSetup: 'yes' }))).status, 400);
 });

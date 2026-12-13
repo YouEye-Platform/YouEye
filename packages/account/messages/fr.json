@@ -1,0 +1,19 @@
+{
+  "you": "Vous",
+  "yourAccount": "Votre compte",
+  "hi": "Bonjour, {name}",
+  "admin": "Administrateur",
+  "home": "Accueil",
+  "apps": "Apps",
+  "timeline": "Chronologie",
+  "settings": "Réglages",
+  "appSettings": "Réglages de {app}",
+  "notifications": "Notifications",
+  "editHome": "Modifier l'accueil",
+  "appearance": "Apparence",
+  "themeLight": "Clair",
+  "themeDark": "Sombre",
+  "themeAuto": "Auto",
+  "signOut": "Déconnexion",
+  "navLabel": "Principale"
+}

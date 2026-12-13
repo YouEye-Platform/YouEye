@@ -399,7 +399,7 @@ function marketUpdate(options: { local?: boolean; fetch?: () => Promise<unknown>
     './gpu': { readHostGpus: async () => ({}), containerImage: (spec: { image: string }) => spec.image, appUsesGpu: () => false, appliedGpu: () => null },
     './app-devices': { updatedAppDevices: () => ({}) },
     './native-artifact': { stageMarketNativeArtifacts: async () => ({ byContainerName: new Map(), cleanup: async () => {} }) },
-    './manifest-secrets': { lostInstalledSecrets: () => [] },
+    './manifest-secrets': { lostInstalledSecrets: () => [], neverWrittenSecrets: () => [], secretFileWritten: async () => false },
     './update-provider': { prepareIncusAppUpdate: async () => ({ old: manifest, inventory: { resources: [], originalRunning: [] }, provider: {
       configurationContext: async (ctx: unknown) => ctx,
       assertImageDownloadRoom: async (containers: string[], bytes: number) => { events.push(`room:${containers}:${bytes}`); await options.room?.(); },
@@ -440,6 +440,9 @@ function marketUpdate(options: { local?: boolean; fetch?: () => Promise<unknown>
     './install-tracker': { logOperationFailure: () => {} },
     '@/lib/http/lifecycle-busy': { isLifecycleBusy: () => false },
     './update-workspace': { updateDigest: () => 'digest' },
+    // An app added by URL: no market, so it keeps its own login (no `gate_bypass:` applies).
+    './source': { sourceTakesPublicAccess: () => false },
+    './public-access': { installYouEyeSignIn: () => false, youeyeSignInOn: () => false, recordedGateBypass: () => undefined },
   };
   const updater = loadSource('lib/market/updater.ts', (name) => stubs[name] ?? {});
   const messages: string[] = [];

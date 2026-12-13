@@ -10,12 +10,17 @@ import {
   loadHomeApps,
   moveTile,
   nearestSize,
+  pageAfterSwipe,
   parsePhoneHome,
   placeInOrder,
   removeTile,
   resizeTile,
   settle,
+  sizeFromTravel,
   spanOf,
+  swipePosition,
+  swipeStarts,
+  swipeVelocity,
   type PhoneHomePages,
   type PhoneTileSize,
   type SpanOf,
@@ -169,6 +174,57 @@ test("a resize snaps to the nearest size the widget comes in, and one that fits 
   assert.equal(nearestSize(["4x1", "4x2"], 1, 1), "4x1");
 });
 
+// ── Resizing by a side ───────────────────────────────────────────────────────────────────────────────
+
+/** A cell and its gap, in pixels, for the travel below. */
+const CELL = { cellW: 80, cellH: 100 };
+const travel = (from: PhoneTileSize, side: "left" | "right" | "bottom" | "corner", dx: number, dy: number, allowed: PhoneTileSize[] = ["4x2", "2x2", "4x4"], rows?: number) =>
+  sizeFromTravel({ allowed, from, side, dx, dy, ...CELL, rows });
+
+test("the right side grows and shrinks a widget across, and ignores the finger going down", () => {
+  assert.equal(travel("2x2", "right", 0.9 * 80, 0), "2x2", "not yet halfway to the next width");
+  assert.equal(travel("2x2", "right", 1.1 * 80, 0), "4x2");
+  assert.equal(travel("2x2", "right", 160, 0), "4x2");
+  assert.equal(travel("2x2", "right", 0, 300), "2x2", "a right-side drag never makes it taller");
+  assert.equal(travel("4x2", "right", -160, 0), "2x2");
+  assert.equal(travel("4x4", "right", -160, 0), "2x2", "the only narrower size it comes in");
+});
+
+test("the bottom grows and shrinks a widget down; a 2×2 reaches 4×4 once nearly that tall", () => {
+  assert.equal(travel("2x2", "bottom", 0, 100), "2x2", "three rows tall: still nearer 2×2");
+  assert.equal(travel("2x2", "bottom", 0, 150), "4x4", "three and a half rows: its own direction counts four times");
+  assert.equal(travel("4x2", "bottom", 0, 200), "4x4");
+  assert.equal(travel("4x4", "bottom", 0, -200), "4x2");
+  assert.equal(travel("2x2", "bottom", 300, 0), "2x2", "a bottom drag never makes it wider");
+});
+
+test("the left side grows a widget as the finger goes left", () => {
+  assert.equal(travel("2x2", "left", -160, 0), "4x2");
+  assert.equal(travel("4x2", "left", 160, 0), "2x2");
+  assert.equal(travel("2x2", "left", 160, 0), "2x2", "nothing narrower than 2×2");
+});
+
+test("a side never picks a size the widget does not come in, nor one taller than the page", () => {
+  const bookmarks: PhoneTileSize[] = ["4x2", "4x4", "2x2"];
+  assert.equal(travel("4x2", "bottom", 0, -100, bookmarks), "4x2", "no strip (4×1) for bookmarks");
+  const greeting: PhoneTileSize[] = ["4x1", "4x2"];
+  for (const dx of [-300, -80, 80, 300]) assert.ok(greeting.includes(travel("4x1", "right", dx, 0, greeting)));
+  assert.equal(travel("4x1", "bottom", 0, 100, greeting), "4x2");
+  assert.equal(travel("4x2", "bottom", 0, 200, undefined, 3), "4x2", "4×4 does not fit three rows");
+  assert.equal(travel("2x2", "corner", 160, 150), "4x4", "the corner counts both directions alike");
+});
+
+test("a widget resized by its left side keeps its right edge; the others make room", () => {
+  const clock: SpanOf = (k) => (k === "w:clock" ? spanOf("4x2") : span(k));
+  const start: PhoneHomePages = [[{ key: "a:a", row: 0, col: 0 }, { key: "w:clock", row: 0, col: 2 }]];
+  assert.deepEqual(draw(resizeTile(start, "w:clock", clock, ROWS, spanOf("2x2")), clock), ["k###\n####\na..."]);
+  const wide: PhoneHomePages = [[{ key: "w:bookmarks", row: 0, col: 0 }, { key: "a:a", row: 2, col: 0 }]];
+  const narrower: SpanOf = (k) => (k === "w:bookmarks" ? spanOf("2x2") : span(k));
+  assert.deepEqual(draw(resizeTile(wide, "w:bookmarks", narrower, ROWS, spanOf("4x2")), narrower), ["..s#\n..##\na..."]);
+  // The right side keeps the left edge, as before.
+  assert.deepEqual(draw(resizeTile(wide, "w:bookmarks", narrower, ROWS), narrower), ["s#..\n##..\na..."]);
+});
+
 test("a phone never arranged (no saved layout, as on a box from before the phone's home) shows the widgets in the desktop's reading order, then every app, each in the first free place", () => {
   const pages = homePages(null, ["w:clock", "w:wide"], ["a:a", "a:b", "a:c", "a:d", "a:f"], span, ROWS);
   assert.deepEqual(draw(pages), ["k#ab\n##cd\ne###\nf..."]);
@@ -205,4 +261,82 @@ test("a failed app list leaves the apps unknown, so the saved app tiles stay and
   const appKeys = failed === null ? null : failed.map((a) => `a:${a.id}`);
   // What Edit home would save: the arrangement as it was, not pages without the apps.
   assert.deepEqual(draw(homePages(layout, [], appKeys, span, ROWS)), ["ba.."]);
+});
+
+// ── Swiping between pages ──────────────────────────────────────────────────────────────────────────
+// 390 px wide pages; a negative dx is the finger moving left (towards the next page).
+
+test("a swipe past a third of the width goes to the next page, less goes back", () => {
+  assert.equal(pageAfterSwipe(0, -0.4 * 390, 0, 390, 3), 1);
+  assert.equal(pageAfterSwipe(0, -0.1 * 390, 0, 390, 3), 0);
+  assert.equal(pageAfterSwipe(0, -130, 0, 390, 3), 0, "a third exactly is not past it");
+  assert.equal(pageAfterSwipe(0, -131, 0, 390, 3), 1);
+  assert.equal(pageAfterSwipe(1, 0.4 * 390, 0, 390, 3), 0, "rightwards goes back a page");
+  assert.equal(pageAfterSwipe(1, 0.2 * 390, 0, 390, 3), 1);
+  assert.equal(pageAfterSwipe(1, -300, 0, 390, 3), 2, "one page at a time");
+});
+
+test("a flick faster than 0.3 px/ms changes page however short it was", () => {
+  assert.equal(pageAfterSwipe(0, -20, -0.5, 390, 3), 1);
+  assert.equal(pageAfterSwipe(2, 20, 0.31, 390, 3), 1);
+  assert.equal(pageAfterSwipe(0, -20, -0.29, 390, 3), 0, "slower is not a flick");
+  // Swiped well over, then flicked back: it stays where it started.
+  assert.equal(pageAfterSwipe(0, -200, 0.6, 390, 3), 0);
+  assert.equal(pageAfterSwipe(1, 200, -0.6, 390, 3), 1);
+  // A second flick while the pages still glide to page 2: they stand at 280, so page 2 is the start and
+  // the pages are 50 px short of it, but the finger flicked on (60 px left): it goes on to page 3.
+  assert.equal(pageAfterSwipe(1, -60 + (390 - 280), -0.75, 390, 3, -60), 2);
+});
+
+test("a swipe that stopped before the finger lifted is no flick", () => {
+  // 60 px left quickly, then still for half a second, then up: the up counts as the last sample.
+  const samples = [{ t: 0, x: 300 }, { t: 40, x: 270 }, { t: 80, x: 240 }, { t: 580, x: 240 }];
+  assert.equal(swipeVelocity(samples), 0);
+  assert.equal(pageAfterSwipe(0, -60, swipeVelocity(samples), 390, 3), 0);
+});
+
+test("never past the first or last page", () => {
+  assert.equal(pageAfterSwipe(0, 300, 0.9, 390, 3), 0);
+  assert.equal(pageAfterSwipe(2, -300, -0.9, 390, 3), 2);
+  assert.equal(pageAfterSwipe(0, -300, -0.9, 390, 1), 0, "one page: nowhere to go");
+  assert.equal(pageAfterSwipe(5, -300, 0, 390, 3), 2, "a page that went away while swiping");
+});
+
+test("the pages follow the finger 1:1, and only a little past the ends", () => {
+  assert.deepEqual(swipePosition(390, -100, 390, 3), { left: 490, overscroll: 0 });
+  assert.deepEqual(swipePosition(390, 100, 390, 3), { left: 290, overscroll: 0 });
+  const first = swipePosition(0, 100, 390, 3);
+  assert.equal(first.left, 0);
+  assert.equal(first.overscroll, 30, "pulled right past the first page, at 0.3 of the finger");
+  const last = swipePosition(780, -100, 390, 3);
+  assert.equal(last.left, 780);
+  assert.equal(last.overscroll, -30);
+  assert.equal(swipePosition(0, 1000, 390, 3).overscroll, 78, "at most a fifth of the width");
+});
+
+test("a move is a swipe once past the slop and more sideways than up or down", () => {
+  assert.equal(swipeStarts(5, 3), null);
+  assert.equal(swipeStarts(9, 2), true);
+  assert.equal(swipeStarts(-9, 2), true);
+  assert.equal(swipeStarts(4, -12), false, "up or down is not a swipe of the pages");
+});
+
+test("the flick's speed is the finger's over its last 100 ms", () => {
+  assert.equal(swipeVelocity([{ t: 0, x: 300 }]), 0);
+  assert.equal(swipeVelocity([{ t: 0, x: 300 }, { t: 50, x: 280 }, { t: 100, x: 250 }]), -0.5);
+  // An old, slow start does not count.
+  assert.equal(swipeVelocity([{ t: 0, x: 300 }, { t: 400, x: 299 }, { t: 450, x: 279 }, { t: 500, x: 249 }]), -0.5);
+  assert.equal(swipeVelocity([{ t: 0, x: 300 }, { t: 0, x: 200 }]), 0, "no time, no speed");
+});
+
+// ── The page dots ──────────────────────────────────────────────────────────────────────────────────
+
+test("the dots' marker follows the pages' scroll offset as they move", async () => {
+  const { dotOffset, PHONE_DOT_STEP } = await import("../src/lib/phone-home");
+  assert.equal(dotOffset(0, 390, 3), 0);
+  assert.equal(dotOffset(390, 390, 3), PHONE_DOT_STEP);
+  assert.equal(dotOffset(97.5, 390, 3), PHONE_DOT_STEP / 4, "a quarter of the way to page 2: a quarter of a step");
+  assert.equal(dotOffset(2 * 390 + 60, 390, 3), 2 * PHONE_DOT_STEP, "never past the last dot");
+  assert.equal(dotOffset(-30, 390, 3), 0, "never before the first");
+  assert.equal(dotOffset(120, 390, 1), 0, "one page has no marker to move");
 });

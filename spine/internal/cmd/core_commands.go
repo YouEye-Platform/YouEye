@@ -338,6 +338,8 @@ func coreUpdateNeedsRecovery(m systemupdate.CoreManager, request string) bool {
 // coreSucceededPatience is how long a step whose child left "succeeded" is
 // looked at again while every look fails, before it is given up.
 var (
+	// coreNow is the clock the bounded waits are measured on (tests step it look by look).
+	coreNow               = time.Now
 	coreUncertainPause    = 5 * time.Second
 	coreLingeringPatience = 10 * time.Minute
 	coreSucceededPatience = 30 * time.Minute
@@ -415,17 +417,17 @@ func (c coreContinuation) coreUncertainStep(ctx context.Context, j systemupdate.
 			return false
 		}
 		if waits.succeeded.IsZero() {
-			waits.succeeded = time.Now()
+			waits.succeeded = coreNow()
 		}
-		return time.Since(waits.succeeded) < coreSucceededPatience
+		return coreNow().Sub(waits.succeeded) < coreSucceededPatience
 	case systemupdate.CoreChildLingering:
 		if c.lingeringWaited {
 			return false
 		}
 		if waits.lingering.IsZero() {
-			waits.lingering = time.Now()
+			waits.lingering = coreNow()
 		}
-		return time.Since(waits.lingering) < coreLingeringPatience
+		return coreNow().Sub(waits.lingering) < coreLingeringPatience
 	}
 	return true
 }

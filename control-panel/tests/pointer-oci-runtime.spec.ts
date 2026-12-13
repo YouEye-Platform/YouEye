@@ -187,9 +187,26 @@ test('a cut update held with the masked NIC gets its whole eth0 back', async () 
   assert.ok(!Object.keys(box.get(POINTER_CONTAINER)!.config).some((key) => key.startsWith('user.youeye.held')));
 });
 
-test('an update refuses to start over an unsettled one', async () => {
+test('an update refuses to start over an unsettled one, or with no container, saying so by its code', async () => {
   const box: Box = new Map([[POINTER_CONTAINER, running('new')], [POINTER_PREVIOUS, running('old')]]);
-  await assert.rejects(replacePointerRuntime(async () => {}, async () => {}, { incus: fakeIncus(box, []) }), /not settled/);
+  await assert.rejects(replacePointerRuntime(async () => {}, async () => {}, { incus: fakeIncus(box, []) }),
+    { message: /not settled/, code: 'pointer-update-refused' });
+  await assert.rejects(replacePointerRuntime(async () => {}, async () => {}, { incus: fakeIncus(new Map(), []) }),
+    { message: /no container to update/, code: 'pointer-update-refused' });
+  assert.equal(box.get(POINTER_CONTAINER)!.state, 'Running', 'nothing was touched');
+});
+
+test('a failed update whose old container cannot be put back says so by its code; one put back throws the failure', async () => {
+  const box: Box = new Map([[POINTER_CONTAINER, running('old')]]);
+  const incus = fakeIncus(box, []);
+  await assert.rejects(replacePointerRuntime(async () => { throw new Error('the image did not start'); }, async () => {}, { incus }),
+    (error: Error & { code?: string }) => error.message === 'the image did not start' && error.code === undefined);
+  assert.equal(box.get(POINTER_CONTAINER)!.config['volatile.uuid'], 'old');
+  const stuck = fakeIncus(box, []);
+  const rename = stuck.rename;
+  stuck.rename = async (from, to) => { if (to === POINTER_CONTAINER) throw new Error('rename refused'); return rename(from, to); };
+  await assert.rejects(replacePointerRuntime(async () => { throw new Error('not ready'); }, async () => {}, { incus: stuck }),
+    { message: /^not ready; the previous YouEye AI could not be put back: rename refused$/, code: 'pointer-not-put-back' });
 });
 
 test('a cut update keeps the new container only when the installed record names it', async () => {

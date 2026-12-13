@@ -34,3 +34,20 @@ export function bundleProblems(detail: unknown): BundleProblem[] {
   }
   return problems;
 }
+
+/** The members this bundle install installed (the final event's `detail`), in order; empty when it parses to none. */
+export function bundleInstalledMembers(detail: unknown): string[] {
+  let result: unknown = detail;
+  if (typeof detail === "string") {
+    try {
+      result = JSON.parse(detail);
+    } catch {
+      return [];
+    }
+  }
+  if (!result || typeof result !== "object") return [];
+  const { members } = result as { members?: unknown };
+  return (Array.isArray(members) ? members : [])
+    .filter((member) => member?.status === "installed" && typeof member.appId === "string" && member.appId)
+    .map((member) => member.appId as string);
+}

@@ -23,7 +23,6 @@ import { getAllServicesHealth, type ServiceHealth, type ServiceStatus } from './
 import { sendNotificationToUI } from './notification-bridge';
 import { spineClient } from '@/lib/spine/client';
 import { readFileSync } from 'fs';
-import { fullestDiskUsage } from './disk-usage';
 import { observeIssue, resolveIssue, recordTimelineEvent } from './issues';
 import { createMemoryThrottle, memInfoKB } from './memory-throttle';
 import { isAppHeld } from '@/lib/market/update-admission';
@@ -44,9 +43,6 @@ interface ServiceState {
 
 /** Last known state per service slug */
 const serviceStates = new Map<string, ServiceState>();
-
-/** Last known disk usage percentage */
-let lastDiskAlertLevel: 'none' | 'warning' | 'error' | 'critical' = 'none';
 
 /** Last known cert expiry alert level */
 let lastCertAlertLevel: 'none' | 'info' | 'warning' | 'critical' | 'expired' = 'none';
@@ -480,71 +476,8 @@ export async function runWatchdogPassNow(): Promise<void> {
 
 async function checkDiskSpace(): Promise<void> {
   try {
-    // The fullest of youeye-control's root and the data disk, read with statfs (the image has no shell or df).
-    const usage = fullestDiskUsage();
-    if (usage === null) return;
-
-    let newLevel: typeof lastDiskAlertLevel = 'none';
-    if (usage >= 95) newLevel = 'critical';
-    else if (usage >= 90) newLevel = 'error';
-    else if (usage >= 75) newLevel = 'warning';
-
-    if (newLevel !== lastDiskAlertLevel) {
-      if (newLevel === 'critical') {
-        await observeIssue({
-          id: 'host.disk.root',
-          severity: 'critical',
-          source: 'disk-watcher',
-          title: 'Disk usage is critical',
-          body: `Root disk usage is at ${usage}%. Risky operations are blocked until this clears.`,
-          fixable: false,
-          debounce: 1,
-        });
-        await notify(
-          'Critical: Disk space at 95%+',
-          `Disk usage is at ${usage}%. Immediate action required — consider cleaning up old backups or expanding storage.`,
-          'error'
-        );
-      } else if (newLevel === 'error') {
-        await observeIssue({
-          id: 'host.disk.root',
-          severity: 'error',
-          source: 'disk-watcher',
-          title: 'Disk usage is high',
-          body: `Root disk usage is at ${usage}%.`,
-          fixable: false,
-          debounce: 1,
-        });
-        await notify(
-          'Disk space at 90%+',
-          `Disk usage is at ${usage}%. Consider freeing up space soon.`,
-          'error'
-        );
-      } else if (newLevel === 'warning') {
-        await observeIssue({
-          id: 'host.disk.root',
-          severity: 'warning',
-          source: 'disk-watcher',
-          title: 'Disk usage warning',
-          body: `Root disk usage is at ${usage}%.`,
-          fixable: false,
-          debounce: 2,
-        });
-        await notify(
-          'Disk space warning',
-          `Disk usage is at ${usage}%. Monitor and plan for cleanup.`,
-          'warning'
-        );
-      } else if (newLevel === 'none' && lastDiskAlertLevel !== 'none') {
-        await resolveIssue('host.disk.root');
-        await notify(
-          'Disk space recovered',
-          `Disk usage has dropped below 75%. No action needed.`,
-          'info'
-        );
-      }
-      lastDiskAlertLevel = newLevel;
-    }
+    // State and Data as Spine reads them on the host (Data from inside this container with an older Spine).
+    await (await import('./host-space')).syncHostSpace();
   } catch (err) {
     // Disk check is best-effort
     console.error('[health-monitor] Disk check failed:', err);

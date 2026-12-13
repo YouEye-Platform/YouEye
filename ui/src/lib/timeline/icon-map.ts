@@ -113,8 +113,14 @@ export const LUCIDE_ICON_MAP: Record<string, LucideIcon> = {
   Trash2,
 };
 
-/** Resolve a lucide icon by PascalCase name. Returns Package as fallback. */
+/**
+ * Resolve a lucide icon by name: PascalCase as manifests write it ("StickyNote"), or kebab-case as the Market and the
+ * apps table keep it ("sticky-note"). Returns Package as fallback.
+ */
 export function resolveLucideIcon(name: string | null | undefined): LucideIcon {
   if (!name) return Package;
-  return LUCIDE_ICON_MAP[name] ?? Package;
+  const pascal = name.includes("-") || /^[a-z]/.test(name)
+    ? name.split("-").map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join("")
+    : name;
+  return LUCIDE_ICON_MAP[name] ?? LUCIDE_ICON_MAP[pascal] ?? Package;
 }

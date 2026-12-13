@@ -1,5 +1,5 @@
 /**
- * The automatic app updates on the box: the job's real dependencies (`job.ts`) and its timer, started by
+ * The automatic updates at night on the box: the job's real dependencies (`job.ts`) and its timer, started by
  * `instrumentation.ts` once update operations are reconciled.
  */
 
@@ -7,8 +7,8 @@ import type { InstalledApp } from '../installed-apps';
 import type { AppManifest } from '../types';
 import { classifyAutomaticUpdate } from './classify';
 import {
-  appStanding, needsPerson, offeredVersion, tick, type AppAutoUpdateStanding, type AutoUpdateDeps, type AutomaticUpdateResult,
-  type CandidateInfo,
+  appStanding, needsPerson, offeredVersion, partStanding, tick, type AppAutoUpdateStanding, type AutoUpdateDeps, type AutomaticUpdateResult,
+  type CandidateInfo, type SystemPartUpdate,
 } from './job';
 import { loadAutoUpdateState, saveAutoUpdateState, type AppAutoUpdateEntry } from './state';
 
@@ -48,9 +48,10 @@ function codeOf(error: unknown): string | null {
     ? (error as { code: string }).code : null;
 }
 
-/** One automatic update through the ordinary transaction, as a background caller (it waits its turn). */
+/** One automatic update through the ordinary transaction, as a background job of the app queue (it waits its turn). */
 export async function runAutomaticUpdate(appId: string, version: string): Promise<AutomaticUpdateResult> {
-  const { updateMarketApp } = await import('../updater');
+  const { runQueuedUpdate } = await import('../update-http');
+  type UpdateMarketApp = typeof import('../updater').updateMarketApp;
   const { getAppUpdateOperation } = await import('../update-operations');
   const { appUpdateJournalStore } = await import('../update-admission');
   const { isLifecycleBusy } = await import('@/lib/http/lifecycle-busy');
@@ -62,11 +63,11 @@ export async function runAutomaticUpdate(appId: string, version: string): Promis
     locked = true;
     try { before = getAppUpdateOperation(appId)?.id ?? null; } catch { before = null; }
   };
-  let result: Awaited<ReturnType<typeof updateMarketApp>> | null = null;
+  let result: Awaited<ReturnType<UpdateMarketApp>> | null = null;
   let thrown: unknown;
   let threw = false;
   try {
-    result = await updateMarketApp({ appId, expectVersion: version, onLocked }, () => {});
+    result = await runQueuedUpdate({ appId, expectVersion: version }, 'background', { onLocked });
   } catch (error) {
     thrown = error;
     threw = true;
@@ -101,9 +102,10 @@ async function notify(notice: Parameters<AutoUpdateDeps['notify']>[0]): Promise<
   const title = notice.kind === 'held'
     ? `${notice.name} ${notice.version} waits for you`
     : `${notice.name} could not be updated to ${notice.version}`;
+  // A part of the System is updated from its row in Settings → Apps; it is no app of the notice center's.
   const sent = await sendNotificationToUI({
-    title, message: notice.message, type: notice.kind === 'held' ? 'info' : 'warning', source: 'app', userId: null,
-    actionUrl: '/settings/updates', appId: notice.appId,
+    title, message: notice.message, type: notice.kind === 'held' ? 'info' : 'warning', source: notice.part ? 'system' : 'app', userId: null,
+    actionUrl: notice.part ? '/settings/apps#updates' : '/settings/updates', ...(notice.part ? {} : { appId: notice.appId }),
   });
   if (!sent.success && sent.created === 0) throw new Error(sent.errors.join('; ') || 'no notice created');
 }
@@ -122,6 +124,8 @@ export function serverDeps(): AutoUpdateDeps {
       return !!record?.held && record.held.code === 'busy' && Date.parse(record.held.at) >= start.getTime();
     },
     backupOrRestoreRunning: () => backupRunningImpl?.() ?? true,
+    systemParts: async () => (await import('./system-parts')).readSystemParts(),
+    updateSystemPart: async (id, version) => (await import('./system-parts')).runSystemPartUpdate(id, version),
     refreshChecks: async () => { await (await import('../version-checker')).refreshVersionCheck(); },
     listApps: async () => (await import('../installed-apps')).getAllInstalledApps(),
     readMetadata: async (appId) => (await import('../metadata')).readInstallMetadata(appId),
@@ -142,6 +146,7 @@ export function serverDeps(): AutoUpdateDeps {
         id: `app-auto:${entry.appId}:${entry.to}:${entry.at}`, kind: 'app', appId: entry.appId, name: entry.name,
         from: entry.from || null, to: entry.to, at: entry.at, result: entry.result, automatic: true,
         ...(entry.notes ? { notes: entry.notes } : {}), ...(entry.reason ? { reason: entry.reason } : {}),
+        ...(entry.addedSharedFolders?.length ? { addedSharedFolders: entry.addedSharedFolders } : {}),
       });
     },
     log: (message) => console.log(message),
@@ -212,7 +217,11 @@ export function startAppAutoUpdates(): void {
 }
 
 export interface AppAutoUpdateView {
+  /** The app's id; a part of the System by its app id (`pihole`, `caddy`, `postgres`, `pointer`). */
   appId: string;
+  /** A part of the System (`SystemPartUpdate`): it follows the System's switch, and with it off it installs only when
+   * someone updates it (standing `box-off`). */
+  part?: true;
   name: string;
   from: string;
   version: string | null;
@@ -225,8 +234,11 @@ export interface AppAutoUpdateView {
   at?: string;
 }
 
-/** Where every installed app with an update stands, for Settings → Updates, Settings → Apps and the health monitor. */
-export async function appAutoUpdateViews(): Promise<{ apps: boolean; window: { start: string; end: string }; timezone: string;
+/**
+ * Where every installed app and part of the System with an update stands, for Settings → Updates, Settings → Apps and
+ * the health monitor. `apps` and `system` are the two switches.
+ */
+export async function appAutoUpdateViews(): Promise<{ apps: boolean; system: boolean; window: { start: string; end: string }; timezone: string;
   tonight: { start: string; end: string }; items: AppAutoUpdateView[] }> {
   await loadSyncParts();
   const settings = await (await import('@/lib/updates/auto-settings')).readAutoUpdateSettings();
@@ -237,10 +249,10 @@ export async function appAutoUpdateViews(): Promise<{ apps: boolean; window: { s
   const items: AppAutoUpdateView[] = [];
   for (const app of await getAllInstalledApps()) {
     const meta = await readInstallMetadata(app.appId).catch(() => null);
-    const { standing, entry } = appStanding({ app, meta, state, boxOn: settings.apps, pending: updatePendingImpl!(app.appId), by: window.end });
+    const { standing, entry } = appStanding({ app, meta, state, boxOn: settings.apps, pending: updatePendingImpl!(app.appId) });
     if (standing === 'none') continue;
     // An update the catalog says needs a person is held as soon as its night comes: shown so already.
-    const manual = standing === 'due' || standing === 'waiting' || standing === 'skipped' ? await manualUpdateOf(app) : null;
+    const manual = standing === 'due' || standing === 'skipped' ? await manualUpdateOf(app) : null;
     const name = entry?.name || await installedName(app.appId);
     if (manual) {
       items.push({ ...view(app, name, 'held', null), code: 'manual-update', message: manual.reason });
@@ -248,9 +260,27 @@ export async function appAutoUpdateViews(): Promise<{ apps: boolean; window: { s
     }
     items.push(view(app, name, standing, entry));
   }
-  return { apps: settings.apps, window: settings.window, timezone: settings.timezone,
+  // The night whose failures stand (the one open now, else none: a failure of an earlier night is tried again).
+  const night = window.inside ? window.start.toISOString() : null;
+  for (const part of await systemParts()) {
+    const { standing, entry } = partStanding({ part, state, boxOn: settings.system, night });
+    items.push({ appId: part.id, part: true, name: part.name, from: part.from, version: part.version, standing,
+      ...(part.id === 'pointer' ? { releaseNumbering: true as const } : {}),
+      ...(entry ? { code: entry.code, message: entry.message, at: entry.at } : {}) });
+  }
+  return { apps: settings.apps, system: settings.system, window: settings.window, timezone: settings.timezone,
     tonight: { start: window.start.toISOString(), end: window.end.toISOString() },
     items: items.sort((a, b) => a.appId.localeCompare(b.appId)) };
+}
+
+/** The parts with an update; none when they can't be read (the apps are still listed). */
+async function systemParts(): Promise<SystemPartUpdate[]> {
+  try {
+    return await (await import('./system-parts')).readSystemParts();
+  } catch (error) {
+    console.warn('[auto-update] The System\'s parts could not be read:', error);
+    return [];
+  }
 }
 
 const manualUpdates = new Map<string, { version: string; manual: CandidateInfo['manualUpdate'] | null }>();
@@ -301,6 +331,6 @@ function view(app: InstalledApp, name: string, standing: AppAutoUpdateStanding, 
  */
 export async function appsUpdatingThemselves(): Promise<Set<string>> {
   const { items } = await appAutoUpdateViews();
-  const covered: AppAutoUpdateStanding[] = ['due', 'waiting', 'skipped', 'held', 'failed'];
+  const covered: AppAutoUpdateStanding[] = ['due', 'skipped', 'held', 'failed'];
   return new Set(items.filter(item => covered.includes(item.standing)).map(item => item.appId));
 }

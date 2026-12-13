@@ -1,12 +1,12 @@
-/**
- * /embed/launcher.
- *
- * The UI-served app launcher (UI origin). Platform hosts mount this as a
- * fullscreen transparent iframe; this route owns the panel chrome, sizing,
- * scroll, animation, and outside-click close behavior.
- */
-
 "use client";
+
+/**
+ * /embed/launcher: All apps, served by the dashboard.
+ *
+ * Hosts (the dashboard, the Control Panel, native apps) mount it as a full-screen transparent frame; the page draws
+ * its own translucent layer over the whole window and asks the host to close it. `?surface=sheet` draws it without
+ * that layer, for a host that shows it inside a sheet of its own. `?mode=light|dark` follows the host's theme.
+ */
 
 import { Suspense, useEffect } from "react";
 import { useSearchParams } from "next/navigation";
@@ -32,7 +32,7 @@ function LauncherEmbedInner() {
   }
 
   return (
-    <EmbedOverlayShell panelClassName="absolute inset-x-3 bottom-3 top-[60px] overflow-hidden rounded-3xl border border-border/40 bg-popover/80 shadow-2xl backdrop-blur-2xl animate-in fade-in-0 zoom-in-95 duration-150 sm:inset-x-7 sm:bottom-5 sm:top-[68px]">
+    <EmbedOverlayShell panelClassName="absolute inset-0">
       <Launcher embedded onClose={postOverlayClose} />
     </EmbedOverlayShell>
   );

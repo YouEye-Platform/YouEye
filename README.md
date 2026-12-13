@@ -233,11 +233,11 @@ The mutable Debian/Ubuntu host installer and Debian-cloud Proxmox VM/LXC
 providers are retired; they did not implement the appliance layout, Recovery,
 A/B updates, or sealed-image guarantees.
 
-Create provisions a new Q35/OVMF VM with persistent EFI variables, serial console, one stably identified installation drive, installer ISO, and non-secret answer media. Reinstall accepts only a stopped compatible layout-3 appliance VM, displays its drive identity and discovered GPT contents, and requires the generated phrase naming that target before reuse. The helper never writes guest partitions: the ISO verifies the same bundle again and owns all disk mutation, A/B/Recovery installation, first boot, and setup readiness.
+Create provisions a new Q35/OVMF VM with persistent EFI variables, serial console, one stably identified installation drive, installer ISO, and non-secret answer media. Reinstall accepts only a stopped compatible appliance VM (disk layout version 1), displays its drive identity and discovered GPT contents, and requires the generated phrase naming that target before reuse. The helper never writes guest partitions: the ISO verifies the same bundle again and owns all disk mutation, A/B/Recovery installation, first boot, and setup readiness.
 
 Recovery boots from its own read-only image and can inspect the offline appliance, select either System slot once, verify and repair digest-bound boot assets, and export support evidence. Its interactive session remains on the local tty1 display and is mirrored read-only to the serial console for remote observation and acceptance. For support export, prepare a FAT32, ext4, or exFAT filesystem labelled `YOUEYE-SUP`; Recovery mounts it with restrictive options, writes one timestamped evidence file, syncs it, and unmounts it. The earlier `YOUEYE-SUPPORT` ext4 label remains accepted for development compatibility.
 
-System updates install one complete System release from the channel the box follows (`youeye channel get|set`; it never downgrades). Its host part is the exact `youeye.system-update.v1` manifest listed in `core-release.json`; artifacts are cached on `YE-DATA`, only the inactive 8 GiB System slot is written and read back, and a three-attempt systemd-boot trial is armed. Operationally healthy trials are explicitly blessed; failed trials automatically return to the prior known-good slot while State, Recovery, and `YE-DATA` remain unchanged. Settings shows the current release of the box's channel; download/preparation and restart always require an administrator action. The CLI equivalent is `youeye update core check`, `stage`, and `activate`.
+System updates install one complete System release from the channel the box follows (`youeye channel get|set`; it never downgrades). Its host part is the exact `youeye.system-update.v1` manifest listed in `core-release.json`; artifacts are cached on `YE-DATA`, only the inactive 6 GiB System slot is written and read back, and a three-attempt systemd-boot trial is armed. Operationally healthy trials are explicitly blessed; failed trials automatically return to the prior known-good slot while State, Recovery, and `YE-DATA` remain unchanged. Settings shows the current release of the box's channel; download/preparation and restart always require an administrator action. The CLI equivalent is `youeye update core check`, `stage`, and `activate`.
 
 Appliance builds also seal one exact official Market commit into the
 System root. First deployment seeds that immutable catalog identity before
@@ -276,8 +276,8 @@ for `https://<box>/reset-owner`.
 The supported minimum is 2 vCPU, 4 GiB RAM, and one 32 GiB installation drive;
 128 GiB is recommended. Below 64 GiB the Installer shows a strong capacity
 warning. The ISO always creates one GPT containing a 1 GiB ESP, 4 GiB Recovery,
-equal 8 GiB System A/B roots, 4 GiB State, and `YE-DATA` across the remaining
-capacity (about 7 GiB at the minimum size).
+equal 6 GiB System A/B roots, 4 GiB State, and `YE-DATA` across the remaining
+capacity (about 11 GiB at the minimum size).
 
 ## Platform Management
 
@@ -308,7 +308,7 @@ cd control-panel && pnpm install && pnpm dev
 cd ui && pnpm install && pnpm dev
 ```
 
-Use Node 24.24.0 and pnpm 10.34.9 for these projects. Install from the repository root with `pnpm install --frozen-lockfile`; the root `pnpm-lock.yaml` is authoritative for both workspaces. See [Web runtime and dependency policy](docs/web-runtime.md).
+Use Node 26.15.0 and pnpm 12.29.0 for these projects. Install from the repository root with `pnpm install --frozen-lockfile`; the root `pnpm-lock.yaml` is authoritative for both workspaces. See [Web runtime and dependency policy](docs/web-runtime.md).
 
 ## Contributing
 

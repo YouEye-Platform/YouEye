@@ -65,13 +65,13 @@ async function startIfStopped(containerName: string): Promise<void> {
 /**
  * Writes `zone` to Pi-hole and restarts it, as a System update does. It holds the platform lifecycle (a core update
  * and Spine's Control Panel restart wait for it) and Pi-hole itself (system-container-lock.ts: a System update of
- * Pi-hole and a backup's read of its config wait for it); while a System update of Pi-hole runs it does nothing and
+ * Pi-hole and a core backup or restore wait for it); while a System update of Pi-hole runs it does nothing and
  * throws, and the next night tries again. 'restarted': it runs on the zone and answers; 'stopped': it was stopped and
  * reads the zone at its next start (Spine starts it); 'held': it held the zone once it had Pi-hole, so nothing was done. Throws what went wrong; a running Pi-hole is never left stopped,
  * and a restart that never happened stays owed (the mark) for the next night.
  */
 export async function movePiholeToTimezone(zone: string, containerName = PIHOLE): Promise<'restarted' | 'stopped' | 'held'> {
-  if (systemContainerBusy(containerName)) throw new Error('Pi-hole is busy (a System update of it, or a backup reading it)');
+  if (systemContainerBusy(containerName)) throw new Error('Pi-hole is busy (a System update of it, or a backup or restore of the platform)');
   return withPlatformLifecycle(() => withSystemContainerLock(containerName, async () => {
     // An update that took Pi-hole meanwhile (and was waited for) may have written the zone already: no restart then.
     if (await piholeHoldsTimezone(zone, containerName)) return 'held';

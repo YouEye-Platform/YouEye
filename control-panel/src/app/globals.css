@@ -1,6 +1,8 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "./settings-workspace.css";
+/* The shared account menu lives outside this folder, so Tailwind is told to read its classes. */
+@source "../../../packages/account";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -664,3 +666,31 @@ html { -webkit-tap-highlight-color: transparent; }
 .first-run-page .first-run-primary { background: var(--first-run-brand); color: var(--first-run-on-brand); }
 .first-run-page .first-run-primary:hover:not(:disabled) { background: var(--first-run-brand); filter: brightness(1.08); }
 .first-run-page .first-run-progress-fill { background: var(--first-run-brand-bright); }
+
+/* The installed phone app never rubber-bands as a whole; lists and sheets inside still scroll. */
+@media (display-mode: standalone) and (max-width: 640px) {
+  html,
+  body {
+    overscroll-behavior: none;
+  }
+}
+
+/* Going between the dashboard and Settings (and between the dashboard's own places) cross-fades: the
+   feel's tab fade, a little shorter with reduced motion, and no slide. Browsers without view transitions
+   switch at once. */
+@view-transition {
+  navigation: auto;
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 160ms;
+  animation-timing-function: ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation-duration: 150ms;
+  }
+}

@@ -90,6 +90,10 @@ export const FIELDS_SINCE: readonly FieldSince[] = [
   // a file the box downloads and loads (`image_file`).
   { document: 'app', field: 'platform', since: '0.8.0' },
   { document: 'app', field: 'image_file', since: '0.8.0' },
+  // Apps that sign in with YouEye only: the paths the gate lets through on the app's own API key.
+  { document: 'app', field: 'gate_bypass', since: '0.9.0' },
+  // A sidecar mounts a household shared folder itself (main's `shared:` is in the first format).
+  { document: 'app', field: 'sidecars[].shared', since: '0.9.0' },
 ];
 
 /**
@@ -108,6 +112,7 @@ export const VARIABLES_SINCE: readonly { variable: string; since: string }[] = [
   { variable: 'peer.page.title', since: '0.6.24' },
   { variable: 'peer.page.icon', since: '0.6.24' },
   { variable: 'peer.page.audience', since: '0.6.24' },
+  { variable: 'access.youeye_sign_in', since: '0.9.0' },
 ];
 
 export interface FieldUse extends FieldSince {

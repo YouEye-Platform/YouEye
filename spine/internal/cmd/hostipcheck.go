@@ -601,6 +601,40 @@ func runHostIPMigrationWithLifecycle(opts hostIPMigrationOptions, lifecycle syst
 	return result, nil
 }
 
+// startPiholeForCoreHealth is this check's own start of Pi-hole (its DNS proxy on the current address, then the
+// start), for a System update's health step after a restart of the box: the update holds the platform until it
+// ends, so the boot's check waits, while the update's health needs DNS (Pi-hole is kept running through an update
+// with no host part). The rest of the check (the Control Panel's address, a changed address's migration) runs when
+// the update has ended.
+func startPiholeForCoreHealth(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	unlock, err := acquireHostIPMigrationLock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if running, _ := isContainerRunning("youeye-pihole"); running {
+		return nil
+	}
+	current := util.GetPrimaryIP()
+	if current == "" || current == "<your-ip>" {
+		return fmt.Errorf("could not detect primary host IP (got %q)", current)
+	}
+	if !piholeProxyDevicesMatch(current) {
+		if err := migratePiholeProxyDevice(current); err != nil {
+			return fmt.Errorf("pihole proxy device update failed: %v", err)
+		}
+		hostIPLog("✓ pihole proxy device → %s (System update health)", current)
+	}
+	if err := ensureContainerRunning("youeye-pihole", 60*time.Second); err != nil {
+		return err
+	}
+	hostIPLog("✓ youeye-pihole running (System update health)")
+	return nil
+}
+
 func acquireHostIPMigrationLock() (func(), error) {
 	if err := os.MkdirAll("/var/run/youeye", 0755); err != nil {
 		return nil, fmt.Errorf("create lock directory: %v", err)

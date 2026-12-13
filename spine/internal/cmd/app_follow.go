@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -27,7 +28,7 @@ const lostProgressNotice = "Lost the live progress; following the update..."
 // The Control Panel's own words for an update's outcome (lib/market/update-http.ts), for an update whose returned
 // result the Control Panel no longer has (it restarted): the CLI reports the operation record as the stream would.
 const (
-	updateCompleteText   = "Update complete"
+	updateCompleteText   = "Update complete; the app's data was kept."
 	updateRolledBackText = "The update failed and was rolled back: the app runs its previous version. The cause is in the " +
 		"Control Panel log."
 	updateRecoveryRequiredText = "The update failed and the app could not be brought back: it stays in maintenance and its " +
@@ -101,11 +102,19 @@ func readAppUpdateStatus(appID string) (*appUpdateStatus, error) {
 }
 
 // updateStreamWatch prints a streamed update's events and remembers its terminal stage: completed, failed or pending
-// (the update returned with its operation unfinished).
-type updateStreamWatch struct{ terminal, operationID string }
+// (the update returned with its operation unfinished). Progress is printed once per change: the place in the queue,
+// then each stage the update reaches with its percent ("Stopping the app (30%)"), and the updater's own fixed words
+// (a download's steps, a database move's) when their words change, not each time only the number does.
+type updateStreamWatch struct {
+	terminal, operationID string
+	// lastStage is the last stage printed; lastText the words (without numbers) of the last other progress line.
+	lastStage, lastText string
+}
+
+// updateStreamNumbers matches the numbers in a progress text, which change without the step changing.
+var updateStreamNumbers = regexp.MustCompile(`[0-9]+(\.[0-9]+)?`)
 
 func (w *updateStreamWatch) handle(event controlapi.SSEEvent) {
-	terminalSSE(event)
 	if event.OperationID != "" && w.operationID == "" {
 		w.operationID = event.OperationID
 	}
@@ -121,6 +130,27 @@ func (w *updateStreamWatch) handle(event controlapi.SSEEvent) {
 	case "pending":
 		w.terminal = "pending"
 	}
+	if w.terminal != "" {
+		terminalSSE(event)
+		return
+	}
+	if event.UpdateStage != "" && !event.Shown {
+		if event.UpdateStage == w.lastStage {
+			return
+		}
+		w.lastStage = event.UpdateStage
+		if event.Progress > 0 {
+			event.Message = fmt.Sprintf("%s (%d%%)", event.Message, event.Progress)
+		}
+		terminalSSE(event)
+		return
+	}
+	text := updateStreamNumbers.ReplaceAllString(event.Message, "#")
+	if text == w.lastText {
+		return
+	}
+	w.lastText = text
+	terminalSSE(event)
 }
 
 // runAppUpdate updates one app over the Control Panel's progress stream. When the stream of a Market app's update

@@ -115,7 +115,9 @@ export async function getUserGroups(username: string): Promise<string[]> {
 }
 
 /**
- * Check if user has admin privileges (root or in admin groups)
+ * Check if user has admin privileges (root or in admin groups). `youeye-admins` is the group Spine's console access
+ * puts every unlocked YouEye admin's host account in (it has sudo; spine/internal/consoleaccess): the accounts a
+ * password sign-in on the recovery path uses.
  */
 export async function isAdmin(username: string, groups?: string[]): Promise<boolean> {
   if (username === 'root') {
@@ -125,7 +127,7 @@ export async function isAdmin(username: string, groups?: string[]): Promise<bool
   // If groups provided (from login), use those
   if (groups && groups.length > 0) {
     return groups.some(g => 
-      ['incus-admin', 'sudo', 'wheel', 'root'].includes(g)
+      ['youeye-admins', 'incus-admin', 'sudo', 'wheel', 'root'].includes(g)
     );
   }
 

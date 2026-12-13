@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import zlib from 'node:zlib';
 import { join } from 'node:path';
 import ts from 'typescript';
+import * as updateStages from '../../src/lib/market/update-stages';
 
 const SRC = join(import.meta.dirname, '../../src');
 
@@ -12,7 +13,9 @@ export function loadSource(file: string, require: (name: string) => unknown, glo
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   const exports: any = {};
-  new Function('require', 'exports', ...Object.keys(globals), output)(require, exports, ...Object.values(globals));
+  // The update stages' names and texts are plain data: every loaded module gets the real ones.
+  const resolve = (name: string) => /(^|\/)update-stages$/.test(name) ? updateStages : require(name);
+  new Function('require', 'exports', ...Object.keys(globals), output)(resolve, exports, ...Object.values(globals));
   return exports;
 }
 

@@ -18,7 +18,7 @@ test('production HTTP routes deny invalid machine authority even with an adminis
     process.env.DATABASE_URL = databaseUrl;
     const { db, ensureSchema } = await import('../src/db');
     t.after(() => db.$client.end());
-    const { apps, users, userSettings, appServiceCredentials } = await import('../src/db/schema');
+    const { apps, users, userSettings, appServiceCredentials, systemSettings } = await import('../src/db/schema');
     const { eq, sql } = await import('drizzle-orm');
     const { registerApp } = await import('../src/lib/db/queries/app-management');
     const { publishAppServiceCredential, markAppCredentialReady } =
@@ -180,10 +180,20 @@ test('production HTTP routes deny invalid machine authority even with an adminis
     }, 401);
     await call('/api/v1/timeline', service, 403, { entry_type: 'fixture', title: 'Permission denied' });
     await grantPermission(userId, appId, 'timeline:write');
+    // Collection off: an authorized event is acknowledged and dropped before its body is read.
+    assert.deepEqual(await call('/api/v1/timeline', service, 200, { entry_type: 'fixture', title: 'Collection off' }),
+      { collected: false, reason: 'collection_off' });
+    // Consent recorded while the person's key is missing (written directly: turning collection on needs a key).
+    const consentAt = new Date().toISOString();
+    await db.insert(systemSettings).values({ key: `timeline_collection:${userId}`, value: {
+      schema: 'youeye.timeline-collection/1', enabled: true, revision: randomUUID(), requestId: randomUUID(),
+      enabledAt: consentAt, updatedAt: consentAt, completed: true,
+    } });
     await call('/api/v1/timeline', service, 400,
       { app_id: 'system', entry_type: 'fixture', title: 'Cannot impersonate system' });
     // Without the user's timeline key the event is refused, never queued as plaintext.
-    await call('/api/v1/timeline', service, 409, { entry_type: 'fixture', title: 'Scoped event' });
+    assert.equal((await call('/api/v1/timeline', service, 409, { entry_type: 'fixture', title: 'Scoped event' })).code,
+      'key_required');
     await db.update(apps).set({ enabled: false }).where(eq(apps.id, appId));
     await call(settingsPath, { ...service, ...browser }, 401);
     await db.update(apps).set({ enabled: true }).where(eq(apps.id, appId));

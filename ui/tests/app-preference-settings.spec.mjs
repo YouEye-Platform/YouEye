@@ -10,9 +10,12 @@ function read(path) {
 }
 
 test('both dashboard routes use the one settings-panel check', () => {
+  // Both answer through one mapping, which uses the shared check.
+  const mapping = read('src/lib/apps/drawer-json.ts');
+  assert.match(mapping, /import \{ hasSettingsPanel \} from "@\/lib\/surfaces\/normalize"/);
   for (const file of ['src/app/api/v1/apps/drawer/route.ts', 'src/app/api/ui-bridge/settings/[...path]/route.ts']) {
     const source = read(file);
-    assert.match(source, /import \{ hasSettingsPanel \} from "@\/lib\/surfaces\/normalize"/, file);
+    assert.match(source, /from "@\/lib\/apps\/drawer-json"/, file);
     assert.doesNotMatch(source, /function hasSettingsPanel/, file);
   }
 });

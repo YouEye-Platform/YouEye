@@ -46,6 +46,19 @@ export interface AppUpdateInventory {
   sharedFolders: string[];
   /** Databases in the shared platform PostgreSQL (logical checkpoint). An app's own database is its volumes. */
   databases: Array<{ engine: string; name: string; ownerRole: string; mode: 'shared' }>;
+  /**
+   * Shared folders the new release mounts in a container that did not mount them (`shared:` added on main or a
+   * sidecar): the update attaches them (journaled, undone with the container) and records them when it publishes.
+   */
+  addedSharedFolders: AddedSharedFolder[];
+}
+
+/** A shared folder an update adds to one container. */
+export interface AddedSharedFolder {
+  /** The manifest's container name (`main`, a sidecar's). */
+  container: string;
+  group: string;
+  containerPath: string;
 }
 
 export class AppUpdatePreflightError extends Error {
@@ -65,6 +78,55 @@ function resolved(value: string | undefined, appId: string): string {
     reject('unknown-resource-identity', 'Update resource identity is missing or unresolved.');
   }
   return result;
+}
+
+/** One path is the other, or inside it (`/data` and `/data/media`). */
+function pathsOverlap(a: string, b: string): boolean {
+  const clean = (path: string) => path.replace(/\/+$/, '') || '/';
+  const [x, y] = [clean(a), clean(b)];
+  return x === y || x.startsWith(`${y === '/' ? '' : y}/`) || y.startsWith(`${x === '/' ? '' : x}/`);
+}
+
+/**
+ * The storage an update may change: none, except shared folders a container did not mount before (an app that starts
+ * using the household's media folder). Every other volume of every container stays exactly as it was (app-owned
+ * data, aliases, caches and shared folders already mounted): a change, a removal or a moved shared folder is refused.
+ * An added folder's path must not be, contain or lie inside another mount of its container.
+ */
+export function addedSharedFolders(oldManifest: AppManifest, targetManifest: AppManifest): AddedSharedFolder[] {
+  const changed: () => never = () => reject('unsupported-storage-topology-change',
+    'This update changes storage attachments. Only adding a shared folder is allowed; anything else needs a compatible scoped recovery declaration.');
+  const added: AddedSharedFolder[] = [];
+  for (const target of [...targetManifest.containers].sort((a, b) => a.name.localeCompare(b.name))) {
+    const old = oldManifest.containers.find(c => c.name === target.name);
+    if (!old) changed();
+    const oldGroups = new Set(old.volumes.map(v => v.storageGroup).filter(Boolean));
+    const isAdded = (volume: AppManifest['containers'][number]['volumes'][number]) =>
+      !!volume.storageGroup && !volume.sourceVolume && !oldGroups.has(volume.storageGroup);
+    if (JSON.stringify(target.volumes.filter(v => !isAdded(v))) !== JSON.stringify(old.volumes)) {
+      // A group named like one of the container's own folders renames that folder (the compiler names shared folders
+      // first): say so, rather than only that the storage changed.
+      const named = target.volumes.filter(isAdded).find(v => old.volumes.some(o => !o.storageGroup && o.name === v.storageGroup));
+      if (named) {
+        reject('unsupported-storage-topology-change', `This update adds the shared folder ${named.storageGroup} to ${target.name}, `
+          + `which keeps a folder of its own named ${named.storageGroup}; a release cannot add a shared folder named like one of `
+          + 'the app\'s own folders.');
+      }
+      changed();
+    }
+    for (const volume of target.volumes.filter(isAdded)) {
+      // Exactly what `shared:` compiles to: a writable media volume named after its group.
+      if (volume.name !== volume.storageGroup || volume.type !== 'media' || volume.read_only || volume.sourcePath
+        || volume.sourceContainer) changed();
+      const clash = target.volumes.find(other => other !== volume && pathsOverlap(other.container, volume.container));
+      if (clash) {
+        reject('shared-folder-path-in-use', `This update mounts the shared folder ${volume.storageGroup} at ${volume.container} `
+          + `in ${target.name}, where it already mounts ${clash.container}.`);
+      }
+      added.push({ container: target.name, group: volume.storageGroup!, containerPath: volume.container });
+    }
+  }
+  return added;
 }
 
 function volumeIdentity(volume: Pick<StorageVolumeMeta, 'pool' | 'name'>): string {
@@ -92,6 +154,7 @@ function databaseDeclaration(manifest: AppManifest, metadata: InstallMetadata) {
  * All mutable resources must belong to this app, with every observed writer in its container closure. Shared folders
  * (`shared:` groups, e.g. the media library) are never rolled back, like YunoHost's big data, Cloudron volumes or Home
  * Assistant's /share: they are not checkpointed, restored, reserved or budgeted, and their definition must not change.
+ * An update may add one (`addedSharedFolders`): nothing of it is checkpointed either; its mount goes with the container.
  */
 export function planAppUpdateInventory(
   metadata: InstallMetadata,
@@ -126,14 +189,8 @@ export function planAppUpdateInventory(
         'This update changes the app container topology. A compatible recovery declaration is required.');
     }
   }
-  // Containers are matched by name; their deploy order is not storage topology.
-  const byName = (manifest: AppManifest) => [...manifest.containers].sort((a, b) => a.name.localeCompare(b.name));
-  const storageDefinition = (manifest: AppManifest) => JSON.stringify(byName(manifest).map(c =>
-    ({ name: c.name, volumes: c.volumes })));
-  if (storageDefinition(oldManifest) !== storageDefinition(targetManifest)) {
-    reject('unsupported-storage-topology-change',
-      'This update changes storage attachments. A compatible scoped recovery declaration is required.');
-  }
+  // Containers are matched by name; their deploy order is not storage topology. Only shared folders may be added.
+  const added = addedSharedFolders(oldManifest, targetManifest);
   const resources: UpdateResource[] = [
     { kind: 'app', scope: 'market', name: appId, ownerAppId: appId, mutable: false },
     // One scoped checkpoint contains install/provenance/manifest/route references
@@ -228,7 +285,8 @@ export function planAppUpdateInventory(
       reject('foreign-volume', 'Incus ownership does not match the recorded storage volume.');
     }
     if (sharedGroup) {
-      // Its definition can't change: the storage-topology check above compares every volume, shared ones included.
+      // Its definition can't change: the storage-topology check above compares every volume it already had, shared
+      // ones included.
       sharedFolders.add(sharedGroup);
       volumes.delete(volumeIdentity(volume));
       continue;
@@ -301,5 +359,6 @@ export function planAppUpdateInventory(
   // No reservation is shared with another app's update (capacity, shared folders): a stuck update of one app must
   // never block another's. Free space is re-checked when the recovery plan is initialized.
   return { resources: resources.sort((a, b) => updateResourceKey(a).localeCompare(updateResourceKey(b))),
-    originalRunning, volumes: [...volumes.values()], sharedFolders: [...sharedFolders].sort(), databases };
+    originalRunning, volumes: [...volumes.values()], sharedFolders: [...sharedFolders].sort(), databases,
+    addedSharedFolders: added };
 }
