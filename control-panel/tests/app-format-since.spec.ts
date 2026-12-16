@@ -81,6 +81,7 @@ const EXAMPLES: Record<string, { manifest: Record<string, unknown>; setups?: Rec
   'app:connects[].many': { manifest: appDocument({ connects: [{ type: 'pvr', name: 'Video managers', many: true }] }) },
   'app:provides[].page': { manifest: appDocument({ provides: [{ type: 'page', page: { title: 'Demo', icon: 'mdi:zigbee' } }] }) },
   'app:provides[].type=page': { manifest: appDocument({ provides: [{ type: 'page' }] }) },
+  'app:provides[].type=ai-models': { manifest: appDocument({ provides: [{ type: 'ai-models', port: 11434 }] }) },
   'setup:for=connect-type:*': {
     manifest: appDocument({ connects: [{ type: 'pvr', name: 'Video managers', setup: 'setup/connect-pvr.yaml' }] }),
     setups: { 'setup/connect-pvr.yaml': { schema: 'youeye.setup.v1', for: 'connect-type:pvr', steps: [{ exec: { run: ['register', '${peer.id}'] } }] } },
@@ -93,8 +94,16 @@ const EXAMPLES: Record<string, { manifest: Record<string, unknown>; setups?: Rec
     manifest: appDocument({ gate_bypass: [{ paths: ['/api/*'], methods: ['GET'], why: 'The app checks its own API key.' }],
       env: { AUTH_OFF: '${access.youeye_sign_in}' } }),
   },
+  'app:gate_bypass[].paths[]=*{int}*': {
+    manifest: appDocument({ gate_bypass: [{ paths: ['/api/v1/*', '/{int}/api'], methods: ['GET'], why: 'The app checks its own API key.' }],
+      env: { AUTH_OFF: '${access.youeye_sign_in}' } }),
+  },
   'app:sidecars[].shared': {
     manifest: appDocument({ sidecars: [{ name: 'kavita', image: `ghcr.io/example/kavita${PIN}`, shared: { media: '/books' } }] }),
+  },
+  'app:remote_access': {
+    manifest: appDocument({ port: undefined, health: { command: ['tailscale', 'status'] }, internet: true,
+      remote_access: { network: 'Tailscale', routes: 'advertised' } }),
   },
   'app:source.package': {
     manifest: appDocument({ image: undefined, source: { node: '24', package: {
@@ -123,7 +132,8 @@ function renamed(example: (typeof EXAMPLES)[string], document: 'app' | 'setup', 
     const [head, ...tail] = rest;
     const record = node as Record<string, unknown>;
     if (tail.length === 0) {
-      if (Object.hasOwn(record, head)) { record.zz_not_a_field = record[head]; delete record[head]; }
+      const last = head.endsWith('[]') ? head.slice(0, -2) : head;
+      if (Object.hasOwn(record, last)) { record.zz_not_a_field = record[last]; delete record[last]; }
       return;
     }
     const key = head.endsWith('[]') ? head.slice(0, -2) : head;
@@ -197,6 +207,14 @@ test('the walker reads only keys of objects, through lists', () => {
   assert.equal(hasField({ 'x-steps': [{ http: { form: {} } }] }, 'steps[].http.form'), false);
 });
 
+test('an app that serves AI models must require the YouEye that reads ai-models', () => {
+  const app = (requires?: string) => parseAppSource({ manifest: yaml({ ...appDocument({ provides: [{ type: 'mqtt', port: 1883 }, { type: 'ai-models', port: 11434 }] }),
+    ...(requires ? { requires: { youeye: requires } } : {}) }), setups: {} });
+  assert.match(requiresProblems(app()).join('\n'), /provides\[\]\.type: ai-models needs YouEye 0\.10\.0, but requires\.youeye is missing/);
+  assert.match(requiresProblems(app('>=0.9.0')).join('\n'), /needs YouEye 0\.10\.0/);
+  assert.deepEqual(requiresProblems(app('>=0.10.0')), []);
+});
+
 test('a value row counts only that value of a field older boxes read', () => {
   assert.equal(hasField({ provides: [{ type: 'mqtt' }, { type: 'page' }] }, 'provides[].type', 'page'), true);
   assert.equal(hasField({ provides: [{ type: 'mqtt' }, { type: 'pages' }] }, 'provides[].type', 'page'), false);
@@ -217,6 +235,13 @@ test('a value row counts only that value of a field older boxes read', () => {
     'setup/connect-pvr.yaml: for: connect-type:* needs YouEye 0.6.24, but requires.youeye is missing (write requires: { youeye: ">=0.6.24" })',
   ]);
   assert.deepEqual(requiresProblems(parse(EXAMPLES['setup:for=connect-type:*'], '>=0.6.24'), OLDEST_MARKET_READER), []);
+  // A bypass path with {int} needs 0.10.0 (an older box refuses the path); a list without one needs only gate_bypass's.
+  assert.equal(hasField({ gate_bypass: [{ paths: ['/api/*', '/{int}/download'] }] }, 'gate_bypass[].paths[]', '*{int}*'), true);
+  assert.equal(hasField({ gate_bypass: [{ paths: ['/api/*', '/1/download'] }] }, 'gate_bypass[].paths[]', '*{int}*'), false);
+  assert.deepEqual(requiresProblems(parse(EXAMPLES['app:gate_bypass'], '>=0.9.0'), OLDEST_MARKET_READER), []);
+  assert.deepEqual(requiresProblems(parse(EXAMPLES['app:gate_bypass[].paths[]=*{int}*'], '>=0.9.0'), OLDEST_MARKET_READER), [
+    'youeye-app.yaml: gate_bypass[].paths[]: *{int}* needs YouEye 0.10.0, but requires.youeye is ">=0.9.0" (write requires: { youeye: ">=0.10.0" })',
+  ]);
 });
 
 test('a variable newer than the first format needs its YouEye version, like a field', async () => {
@@ -234,6 +259,10 @@ test('a variable newer than the first format needs its YouEye version, like a fi
     { variable: 'peer.page.icon', since: '0.6.24' },
     { variable: 'peer.page.audience', since: '0.6.24' },
     { variable: 'access.youeye_sign_in', since: '0.9.0' },
+    { variable: 'platform.lan_address', since: '0.10.0' },
+    { variable: 'platform.lan_cidr', since: '0.10.0' },
+    { variable: 'remote_access.routes', since: '0.10.0' },
+    { variable: 'remote_access.exit_node', since: '0.10.0' },
   ]);
   for (const row of VARIABLES_SINCE) assert.ok(findVariable(row.variable), row.variable);
   const example = { manifest: appDocument({ env: { ND_REVERSEPROXYWHITELIST: '${app.network_cidr}' } }) };

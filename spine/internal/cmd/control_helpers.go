@@ -1,10 +1,16 @@
 package cmd
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"strconv"
 	"strings"
+	"time"
 
+	"github.com/youeye-platform/YouEye/spine/internal/api"
 	"github.com/youeye-platform/YouEye/spine/internal/controlapi"
 	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 	"github.com/youeye-platform/YouEye/spine/internal/output"
@@ -154,7 +160,10 @@ func requireCP() error {
 	if controlClient == nil {
 		controlClient = controlapi.NewClient()
 	}
-	if !controlClient.Available() {
+	// A Control Panel that restarts (Spine restarts it once app work has ended) or starts (after a boot) is waited
+	// for, here and by every request of the command, instead of failing the command.
+	controlClient.SetRestartWait(cliRestartWait())
+	if !controlClient.Available() && !controlClient.AwaitRestart() {
 		output.Error("Control Panel is unreachable.")
 		fmt.Println("  Check that YouEye is deployed and running: youeye status")
 		return &ExitError{Code: 1}
@@ -253,4 +262,52 @@ func capitalize(s string) string {
 		return s
 	}
 	return string(s[0]-32) + s[1:]
+}
+
+// How the CLI waits for a Control Panel that restarts or starts (variables so tests can shorten them).
+var (
+	cpRestartWaitLimit = 3 * time.Minute
+	cpRestartPoll      = 2 * time.Second
+	cpComing           = controlPanelComing
+)
+
+func cliRestartWait() *controlapi.RestartWait {
+	return &controlapi.RestartWait{
+		Limit:  cpRestartWaitLimit,
+		Poll:   cpRestartPoll,
+		Coming: func() bool { return cpComing() },
+		Say:    func() { output.Info(controlapi.RestartWaitLine) },
+	}
+}
+
+// controlPanelComing reports that the Control Panel is restarting or starting, so a moment without an answer is not
+// a failure: a restart is asked for and not made yet, the box started less than ten minutes ago, Incus does not
+// answer yet, or the Control Panel's container is running, starting or stopping. A container that is stopped or
+// missing is not coming back by itself.
+func controlPanelComing() bool {
+	if api.ControlRestartAsked(GetConfig().API.SocketPath) {
+		return true
+	}
+	if data, err := os.ReadFile("/proc/uptime"); err == nil {
+		if fields := strings.Fields(string(data)); len(fields) > 0 {
+			if seconds, err := strconv.ParseFloat(fields[0], 64); err == nil && seconds < 600 {
+				return true
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "incus", "list", "^"+corepart.Control+"$", "--format", "csv", "-c", "s").Output()
+	if errors.Is(err, exec.ErrNotFound) {
+		return false
+	}
+	if err != nil {
+		// Incus itself is starting (after a boot or its own update).
+		return true
+	}
+	switch strings.TrimSpace(string(out)) {
+	case "RUNNING", "STARTING", "STOPPING", "RESTARTING":
+		return true
+	}
+	return false
 }

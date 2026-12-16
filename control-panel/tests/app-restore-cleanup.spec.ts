@@ -25,6 +25,8 @@ function loadModule(file: string, mocks: Record<string, unknown>, globals: Recor
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
   }).outputText, { exports, console, ...globals, require(name: string) {
     if (name in mocks) return mocks[name];
+    // The UI registrations cache keeps nothing between loads here: every pass reads afresh.
+    if (name === './ui-registrations-cache') return { forgetUIRegistrations() {} };
     if (name.startsWith('node:') || ['path', 'crypto'].includes(name)) return require(name);
     return new Proxy({}, { get: (_target, property) => {
       if (property === '__esModule') return true;
@@ -141,6 +143,7 @@ for (const currentMode of ['none', 'own', 'shared']) test(`historical restore re
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
     '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
     '@/lib/market/app-reach': { restoredReachOf: () => undefined },
+    '@/lib/market/remote-access': { keptRemoteAccessOf: () => null },
     '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
     './app-connections': noConnections,
     // The backed-up registration's frozen source is compiled; the fixture supplies the model.
@@ -176,6 +179,7 @@ for (const variant of ['no-manifest', 'digest-mismatch']) test(`restore refuses 
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
     '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
     '@/lib/market/app-reach': { restoredReachOf: () => undefined },
+    '@/lib/market/remote-access': { keptRemoteAccessOf: () => null },
     '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
     './app-connections': noConnections,
     '@/lib/market/frozen-manifest': { appFromFrozenRegistration: () =>
@@ -237,6 +241,7 @@ for (const installRecordLeft of [false, true]) test(`a restore whose reinstall f
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
     '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
     '@/lib/market/app-reach': { restoredReachOf: () => undefined },
+    '@/lib/market/remote-access': { keptRemoteAccessOf: () => null },
     '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
     './app-connections': noConnections,
     '@/lib/market/frozen-manifest': { appFromFrozenRegistration: (registration: Record<string, unknown>) =>
@@ -332,6 +337,7 @@ function sharedArchiveRestore({ prepared, live = [{ pool: 'default' }], archiveP
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
     '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
     '@/lib/market/app-reach': { restoredReachOf: () => undefined },
+    '@/lib/market/remote-access': { keptRemoteAccessOf: () => null },
     '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
     './app-connections': noConnections,
     '@/lib/market/frozen-manifest': { appFromFrozenRegistration: () =>

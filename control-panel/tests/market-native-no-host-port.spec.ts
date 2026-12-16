@@ -8,6 +8,7 @@ import test from 'node:test';
 import * as autostartOrder from '../src/lib/apps/autostart-order';
 import vm from 'node:vm';
 import ts from 'typescript';
+import { withRealOperations } from './fixtures/update-provider-harness';
 
 const root = process.env.CONTROL_PANEL_ROOT || process.cwd();
 const read = (file: string) => readFileSync(path.join(root, file), 'utf8');
@@ -21,7 +22,7 @@ function load(file: string, mocks: Record<string, unknown>, extra = ''): Record<
   const code = ts.transpileModule(read(file) + extra, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  vm.runInNewContext(code, { exports, console, encodeURIComponent, require: (id: string) => mocks[id] ?? {} });
+  vm.runInNewContext(code, { exports, console, encodeURIComponent, require: withRealOperations((id: string) => mocks[id] ?? {}) });
   return exports;
 }
 

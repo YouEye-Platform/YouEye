@@ -148,6 +148,8 @@ export async function POST(request: NextRequest) {
         signInNotCounted(attempt);
         return NextResponse.json({ error: 'The owner account could not be claimed. Reload to see the current state.' }, { status: 409 });
       }
+      // The owner is a person apps that serve AI models may let in (Only me is the owner).
+      void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile()).catch(() => undefined);
     } else {
       if (!status.claimed) {
         signInNotCounted(attempt);

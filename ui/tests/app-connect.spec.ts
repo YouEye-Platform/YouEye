@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appConnect, connectPageUrl, opensConnectPage } from '../src/lib/apps/connect';
+import { appConnect, connectPageUrl, dashboardAddress, opensConnectPage, safeHttpsLink } from '../src/lib/apps/connect';
 
 // Apps with no page for people (a voice server, a smart-home broker, a game server) open a "How to connect" page on
 // the dashboard: the addresses people type into their program, and where the sign-in comes from.
@@ -34,6 +34,7 @@ test('the connect data: open ports by number, the box address, the name and the 
       { name: 'voice', protocol: 'both', port: 64738, description: 'Voice chat' },
     ],
     howToConnect: 'Install a voice client and add a server.',
+    remoteAccess: null,
   });
   assert.equal(opensConnectPage(voice), true);
 });
@@ -105,4 +106,38 @@ test('the page\'s words are in every language', () => {
   for (const language of ['de', 'es', 'fr', 'ru']) {
     assert.deepEqual(Object.keys(JSON.parse(read(`messages/${language}.json`)).connect).sort(), english, language);
   }
+});
+
+test('an away-from-home app: its network, whether it is connected, the home-network switch and a safe link to the app', () => {
+  const tailscale = {
+    noWebAddress: true,
+    connect: { boxAddress: '192.0.2.10', hostname: null, ports: [],
+      remoteAccess: { network: 'Tailscale', routes: 'advertised', connected: false, homeNetwork: true, getApp: 'https://tailscale.com/download' } },
+  };
+  assert.deepEqual(appConnect(tailscale)?.remoteAccess, {
+    network: 'Tailscale', connected: false, homeNetwork: true, getApp: 'https://tailscale.com/download',
+  });
+  assert.equal(opensConnectPage(tailscale), true);
+  // Not read yet, an unsafe link, no network name.
+  const odd = { noWebAddress: true, connect: { ports: [], remoteAccess: { network: 'NetBird', connected: 'yes', getApp: 'javascript:alert(1)' } } };
+  assert.deepEqual(appConnect(odd)?.remoteAccess, { network: 'NetBird', connected: null, homeNetwork: false, getApp: null });
+  assert.equal(appConnect({ noWebAddress: true, connect: { ports: [], remoteAccess: { network: '' } } })?.remoteAccess, null);
+  assert.equal(safeHttpsLink('https://user:pw@example.test/'), null);
+  assert.equal(safeHttpsLink('http://example.test/'), null);
+});
+
+test('the dashboard address people open away from home comes from the request, checked', () => {
+  assert.equal(dashboardAddress('home.example.test'), 'https://home.example.test');
+  assert.equal(dashboardAddress('Home.Example.Test:443'), 'https://home.example.test');
+  assert.equal(dashboardAddress('home.example.test:8443, other.test'), 'https://home.example.test:8443');
+  assert.equal(dashboardAddress('192.0.2.10'), 'https://192.0.2.10');
+  assert.equal(dashboardAddress('evil.test/<script>'), null);
+  assert.equal(dashboardAddress(null), null);
+});
+
+test('the connect page shows the away-from-home steps for such an app, and asks people without the right to set it up', () => {
+  const page = read('src/app/connect/[appId]/page.tsx');
+  assert.match(page, /connect\.remoteAccess \? \(\s*<AwayFromHome/);
+  assert.match(page, /t\("away\.ask"/);
+  assert.match(page, /#away-from-home/);
 });

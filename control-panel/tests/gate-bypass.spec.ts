@@ -13,7 +13,7 @@ import {
   defaultAccessMode, defaultOnlyUsers, gateApp, gateBypassMethodsLabel, gateOnlyMessageKey, gateOnlyReason,
   installAccessFields, installSwitchLocked, installYouEyeSignIn, recordedGateBypass, youeyeSignInOn,
 } from '../src/lib/market/public-access';
-import { installWantsPublicAccess } from '../src/lib/market/engine';
+import { installWantsPublicAccess, publicDefaultNotTaken } from '../src/lib/market/engine';
 import { installAccessMode } from '../src/lib/market/app-reach';
 import { OFFICIAL_MARKET_SOURCE_ID } from '../src/lib/market/source';
 import { FIELDS_SINCE, VARIABLES_SINCE } from '../src/lib/market/app-format/since';
@@ -102,6 +102,26 @@ test('gate_bypass paths: absolute, plain, * only as the whole last segment, neve
   }
 });
 
+test('gate_bypass paths: {int} is one whole segment of digits, once, with a fixed segment after it', () => {
+  for (const ok of ['/{int}/api', '/{int}/download', '/api/v1/indexer/{int}/newznab', '/{int}/api/*']) {
+    assert.ok(isGateBypassPattern(ok), ok);
+    assert.ok(bypassing({ gate_bypass: [{ ...API, paths: [ok] }] }), ok);
+  }
+  for (const refused of ['/{int}', '/{int}/*', '/api/{int}', '/x{int}/api', '/{int}x/api', '/{int}/{int}/api',
+    '/{int}/api/{int}/x', '/{INT}/api', '/{id}/api', '/{int/api', '/int}/api', '/{}/api']) {
+    assert.equal(isGateBypassPattern(refused), false, refused);
+    rejects(() => bypassing({ gate_bypass: [{ ...API, paths: [refused] }] }),
+      /may hold "\{int\}" \(one segment of digits\) once, as a whole segment, with a fixed segment after it/);
+  }
+  // Prowlarr's list: its API and its per-indexer feeds and grabs.
+  const prowlarr = bypassing({ gate_bypass: [
+    { paths: ['/api/v1/*'], methods: ['GET', 'POST', 'PUT', 'DELETE'], why: 'Prowlarr checks its API key on every /api request' },
+    { paths: ['/{int}/api', '/{int}/download'], methods: ['GET'], why: 'Prowlarr checks its API key on its indexer feeds' },
+  ] });
+  assert.deepEqual(prowlarr.gateBypass?.[1].paths, ['/{int}/api', '/{int}/download']);
+  assert.ok(isGateBypassList(prowlarr.gateBypass));
+});
+
 test('the install record\'s list: well formed or refused', () => {
   assert.ok(isGateBypassList([API]));
   assert.ok(isGateBypassList([]));
@@ -138,6 +158,24 @@ test('a bypass matches whole segments, case-sensitive, its methods only', () => 
   assert.equal(passes('GET', '/API/v3'), false, 'case-sensitive');
   assert.equal(passes('GET', '/initialize.js'), false);
   assert.equal(passes('GET', '/'), false);
+});
+
+test('{int} matches one segment of 1 to 18 digits, nothing else', () => {
+  const feeds = gateBypassRules([{ paths: ['/{int}/api', '/{int}/download', '/x/{int}/y/*'], methods: ['GET'], why: 'x' }]);
+  assert.deepEqual(feeds[0], { path: '/{int}/api', prefix: false, methods: ['GET'] });
+  const feed = (method: string, raw: string) => {
+    const plain = bypassablePath(raw, new URL(raw, 'https://admission.invalid').pathname);
+    return plain !== null && matchGateBypass(feeds, method, plain);
+  };
+  for (const raw of ['/1/api', '/42/api', '/007/download', `/${'9'.repeat(18)}/api`, '/x/5/y', '/x/5/y/z/w']) {
+    assert.ok(feed('GET', raw), raw);
+  }
+  for (const raw of ['/api/api', '/1a/api', '/-1/api', '/+1/api', '/1.0/api', '/1/api/x', '/1/api/', '/1', '/', '/api',
+    `/${'9'.repeat(19)}/api`, '/%31/api', '/{int}/api', '/%7Bint%7D/api', '//api', '/1//api', '/1/API', '/1/apis',
+    '/1/download/x', '/x/a/y', '/x/5', '/1/../1/api', '/1/./api']) {
+    assert.equal(feed('GET', raw), false, raw);
+  }
+  assert.equal(feed('POST', '/1/api'), false, 'a method the entry does not list');
 });
 
 test('a path that means another path once resolved or decoded keeps the gate', () => {
@@ -193,6 +231,21 @@ test('forward auth passes the listed API paths without a session or identity hea
   }
   assert.deepEqual(await forward(box, '/initialize.js', { sessionToken: 'valid' }), { kind: 'allow', headers: { 'X-YouEye-Uid': userId } });
   assert.deepEqual(await forward(box, '/api/v3/series', { method: 'PATCH' }), { kind: 'login' });
+});
+
+test('forward auth passes Prowlarr\'s numbered feeds and grabs; the app\'s pages stay behind sign-in', async () => {
+  const box = deps(policy(), gateBypassRules([
+    { paths: ['/api/v1/*'], methods: ['GET', 'POST'], why: 'x' },
+    { paths: ['/{int}/api', '/{int}/download'], methods: ['GET'], why: 'y' },
+  ]));
+  assert.deepEqual(await forward(box, '/3/download?apikey=abc&link=xyz&file=Some.Release'), { kind: 'pass' });
+  assert.deepEqual(await forward(box, '/12/api?t=caps&apikey=abc'), { kind: 'pass' });
+  assert.deepEqual(await forward(box, '/api/v1/indexer?apikey=abc'), { kind: 'pass' });
+  for (const raw of ['/3', '/', '/3/api/x', '/x/api', '/3/download/', '/login', '/3/../initialize.js']) {
+    assert.deepEqual(await forward(box, raw), { kind: 'login' }, raw);
+  }
+  assert.deepEqual(await forward(box, '/3/api', { method: 'POST' }), { kind: 'login' });
+  assert.deepEqual(box.sessions, []);
 });
 
 test('forward auth: no bypass without the raw path, for an app not ready, or with no list', async () => {
@@ -318,4 +371,22 @@ test('${access.youeye_sign_in} and ${app.network_cidr} render: the app\'s login 
   const env = readFileSync(path.join(root, 'src/lib/market/platform-env.ts'), 'utf8');
   assert.match(env, /if \(manifest\.gateBypass\?\.length\) \{\n    let on = config\.youeyeSignIn;/);
   assert.match(env, /on = youeyeSignInOn\(await readInstallMetadata\(config\.appId\)\)/);
+});
+
+test('an app added by URL or from a file that a market would open says why it stays closed', () => {
+  const open = appFixture(ownLogin);
+  for (const sourceId of ['direct:https://apps.example.test/a/youeye-app.yaml', 'file:sha256-abc']) {
+    assert.equal(installWantsPublicAccess(open, { sourceId }), false, sourceId);
+    assert.equal(publicDefaultNotTaken(open, { sourceId }), true, sourceId);
+    // A choice was made: nothing to explain.
+    assert.equal(publicDefaultNotTaken(open, { sourceId, publicAccess: false }), false);
+    assert.equal(publicDefaultNotTaken(open, { sourceId, publicAccess: true }), false);
+  }
+  // From a market the default applies; an app without public_access, or one the gate must keep, has no default to miss.
+  assert.equal(publicDefaultNotTaken(open, { sourceId: OFFICIAL_MARKET_SOURCE_ID }), false);
+  assert.equal(publicDefaultNotTaken(open, { sourceId: 'custom-1' }), false);
+  assert.equal(publicDefaultNotTaken(appFixture({ ...ownLogin, public_access: false }), { sourceId: 'file:x' }), false);
+  assert.equal(publicDefaultNotTaken(appFixture({ ...ownLogin, env: { ND_EXTAUTH_USERHEADER: 'X-YouEye-Username' } }), { sourceId: 'file:x' }), false);
+  const engine = readFileSync(path.join(root, 'src/lib/market/engine.ts'), 'utf8');
+  assert.match(engine, /Public access is off: an app added by URL or from a file doesn\\'t take/);
 });

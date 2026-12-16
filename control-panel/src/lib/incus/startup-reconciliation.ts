@@ -31,6 +31,8 @@ export interface StartupReconciliationDependencies {
   apps: () => Promise<{ unresolved: string[]; skipped?: string[] }>;
   /** The start priorities of containers created before they were written (apps/autostart-order.ts). */
   autostartOrder: () => Promise<unknown>;
+  /** `boot.autorestart` on system containers made before it was written (incus/platform-autorestart.ts). */
+  autorestart: () => Promise<unknown>;
   routes: () => Promise<void>;
   /**
    * The watchdog's first pass, once Incus's autostart is done (`waitForAutostartSettled`), so an app container that
@@ -71,6 +73,7 @@ export function runStartupReconciliation(
     bootstrap: async () => (await import('./app-network')).ensureAppNetworkBootstrapConfig(),
     apps: async () => (await import('@/lib/market/reconciler')).reconcileApps(),
     autostartOrder: async () => (await import('@/lib/apps/autostart-order')).reconcileAutostartOrder(),
+    autorestart: async () => (await import('./platform-autorestart')).reconcilePlatformAutorestart(),
     routes: async () => {
       // Every CP start (updates included) keeps Caddy's admin API on its static address only.
       await withCaddyMutation(async () => (await import('@/lib/caddy/client')).ensureAdminListenerPinned());
@@ -114,6 +117,10 @@ export function runStartupReconciliation(
     for (let attempt = 0; attempt < (options.attempts ?? 5); attempt++) {
       try {
         await dependencies.ready();
+        // A few config writes; a failure holds nothing up (the next start tries again).
+        await dependencies.autorestart().catch((error: unknown) => {
+          console.warn('[instrumentation] automatic restart of system containers:', error instanceof Error ? error.message : String(error));
+        });
         let appFailure: unknown;
         let busy: string[] = [];
         try {

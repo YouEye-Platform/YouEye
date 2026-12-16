@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth/session';
-import { allowedPointerManagementPath, pointerManagementFetch } from '@/lib/pointer/client';
+import { allowedPointerManagementPath, isPointerAccountRequired, pointerManagementFetch } from '@/lib/pointer/client';
 import { PointerRequestTooLarge, readPointerRequestBody } from '@/lib/pointer/request-body';
 import { currentPointerUIManifest } from '@/lib/pointer/ui-manifest-server';
 
@@ -50,7 +50,11 @@ async function proxy(request: NextRequest, segments: string[]) {
         'x-accel-buffering': 'no',
       },
     });
-  } catch {
+  } catch (error) {
+    // Not a YouEye account (the box CLI, a console sign-in) or an inactive one: say so, it is not Pointer being down.
+    if (isPointerAccountRequired(error)) {
+      return NextResponse.json({ error: error.message, code: 'youeye_account_required' }, { status: 403 });
+    }
     return NextResponse.json({
       error: 'AI service is unavailable',
       code: 'pointer_unavailable',

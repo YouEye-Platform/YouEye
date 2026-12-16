@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/youeye-platform/YouEye/spine/internal/jsonkeep"
 )
 
 func fixture(t *testing.T) (*Manager, *[]string, *[]int) {
@@ -178,6 +180,60 @@ func TestRecordKeepsNewerFields(t *testing.T) {
 	kept := read(t, m.RecordPath)
 	if !strings.Contains(kept, `"passkeys": true`) || !strings.Contains(kept, `"password_hash": "$y$`) || !strings.Contains(kept, `"shell": "zsh"`) {
 		t.Fatalf("record lost a newer key: %s", kept)
+	}
+}
+
+// The screen setting: absent is 10, 0 is never, a value this Spine doesn't
+// allow is kept as written and read as 10; unknown keys survive beside it.
+func TestScreenOffAfterSetting(t *testing.T) {
+	m, _, _ := fixture(t)
+	if err := os.MkdirAll(filepath.Dir(m.RecordPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.RecordPath, []byte(`{"schema":"youeye.console-access.v1","password_ssh":false,"passkeys":true,"accounts":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	status, err := m.Status()
+	if err != nil || status.ScreenOffAfterMinutes != 10 {
+		t.Fatalf("absent: %d %v", status.ScreenOffAfterMinutes, err)
+	}
+	if err := m.Change(func(r *Record, _ map[string]bool) error { return r.SetScreenOffAfter(0) }); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ = m.Status(); status.ScreenOffAfterMinutes != 0 {
+		t.Fatalf("never: %d", status.ScreenOffAfterMinutes)
+	}
+	kept := read(t, m.RecordPath)
+	if !strings.Contains(kept, `"screen_off_after_minutes": 0`) || !strings.Contains(kept, `"passkeys": true`) {
+		t.Fatalf("saved record: %s", kept)
+	}
+	for _, bad := range []int{7, -1, 2} {
+		if err := m.Change(func(r *Record, _ map[string]bool) error { return r.SetScreenOffAfter(bad) }); err == nil {
+			t.Fatalf("%d was accepted", bad)
+		}
+	}
+	// A newer Spine's value: read as the default, kept through another change.
+	if err := os.WriteFile(m.RecordPath, []byte(`{"schema":"youeye.console-access.v1","password_ssh":false,"screen_off_after_minutes":15,"accounts":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ = m.Status(); status.ScreenOffAfterMinutes != 10 {
+		t.Fatalf("unknown value: %d", status.ScreenOffAfterMinutes)
+	}
+	if err := m.Change(func(r *Record, _ map[string]bool) error { r.PasswordSSH = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if kept = read(t, m.RecordPath); !strings.Contains(kept, `"screen_off_after_minutes": 15`) {
+		t.Fatalf("a newer value was lost: %s", kept)
+	}
+	// An older Spine (no such field) keeps it too: jsonkeep with a type that lacks it.
+	type olderRecord struct {
+		Schema      string    `json:"schema"`
+		PasswordSSH bool      `json:"password_ssh"`
+		Accounts    []Account `json:"accounts"`
+	}
+	raw, err := jsonkeep.Marshal(olderRecord{Schema: Schema, Accounts: []Account{}}, []byte(kept))
+	if err != nil || !strings.Contains(string(raw), `"screen_off_after_minutes": 15`) {
+		t.Fatalf("an older Spine would drop the setting: %s %v", raw, err)
 	}
 }
 

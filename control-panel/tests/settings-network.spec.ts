@@ -20,10 +20,10 @@ test('Switch primitive exists, dependency-free, shadcn-compatible API', () => {
   assert.doesNotMatch(sw, /from ["']@radix-ui\/react-switch["']/);
 });
 
-test('Network page has three tabs, the address first: Address & HTTPS / DNS & ad blocking / Routes', () => {
+test('Network page has four tabs, the address first: Address & HTTPS / DNS & ad blocking / Away from home / Routes', () => {
   const c = read('src/components/settings-shell/network-client.tsx');
-  assert.match(read('src/components/settings-shell/network-tabs.ts'), /"address"\s*\|\s*"dns"\s*\|\s*"routes"/);
-  assert.match(c, /\{ id: "address", label: t\("tabs\.address"\) \},\s*\{ id: "dns", label: t\("tabs\.dns"\) \},\s*\{ id: "routes"/);
+  assert.match(read('src/components/settings-shell/network-tabs.ts'), /"address"\s*\|\s*"dns"\s*\|\s*"remote"\s*\|\s*"routes"/);
+  assert.match(c, /\{ id: "address", label: t\("tabs\.address"\) \},\s*\{ id: "dns", label: t\("tabs\.dns"\) \},\s*\{ id: "remote", label: t\("tabs\.remote"\) \},\s*\{ id: "routes"/);
   // tab initial state derived synchronously (no flash)
   assert.match(c, /useState<NetworkTab>\(\(\)\s*=>/);
 });

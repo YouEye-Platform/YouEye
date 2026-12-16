@@ -106,6 +106,9 @@ async function lifecycleFetch<T>(
   return response.json() as Promise<T>;
 }
 
+/** A request on Pointer's platform API as `actor` (app providers use the same boundary). */
+export { lifecycleFetch as lifecycleRequest };
+
 export async function listPointerActorGroups(actor: PointerLifecycleActor) {
   const response = await lifecycleFetch<{ items: PointerManagedGroup[] }>(
     actor,

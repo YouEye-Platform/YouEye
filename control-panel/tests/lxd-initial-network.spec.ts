@@ -6,18 +6,20 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import * as autostartOrder from '../src/lib/apps/autostart-order';
 import * as baseImage from '../src/lib/infrastructure/base-image';
+import * as connectionNic from '../src/lib/incus/connection-nic';
+import { withRealOperations } from './fixtures/update-provider-harness';
 
 const root = process.env.CONTROL_PANEL_ROOT || process.cwd();
-function load(file: string, mocks: Record<string, any>, extra = ''): any {
+function load(file: string, mocks: Record<string, any>, extra = '', log: Pick<Console, 'warn' | 'log' | 'error'> = console): any {
   const exports = {};
   const code = ts.transpileModule(readFileSync(path.join(root, file), 'utf8') + extra, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  vm.runInNewContext(code, { exports, console, encodeURIComponent, require: (id: string) => mocks[id] ?? {} });
+  vm.runInNewContext(code, { exports, console: log, encodeURIComponent, require: withRealOperations((id: string) => mocks[id] ?? {}) });
   return exports;
 }
 
-function fixture(mode = 'normal', spec?: any) {
+function fixture(mode = 'normal', spec?: any, options: { networkExit?: number; warnings?: string[] } = {}) {
   const name = spec?.containerName ?? 'app-example';
   const effects: string[] = [];
   let instance: any, watchdogStarts = 0, installed = false;
@@ -48,13 +50,18 @@ function fixture(mode = 'normal', spec?: any) {
     '../market/storage': { inspectAppStorage: async () => ({ available: true }) },
   });
   const mocks = {
-    '../incus/server': { incusRequest: request, execShell: async () => ({ stdout: 'ready', exitCode: 0 }) },
+    '../incus/server': { incusRequest: request, execShell: async (_: string, script: string) => (
+      script.includes(connectionNic.CONNECTION_NETWORKD_PATH)
+        ? { stdout: 'written\n', stderr: '', exitCode: options.networkExit ?? 0 }
+        : { stdout: 'ready', exitCode: 0 }) },
+    '../incus/connection-nic': connectionNic,
     './oci-deployer': { containerExists: async () => false },
     '../apps/autostart-order': autostartOrder,
     'fixture-install': { install: async () => { if (mode === 'install-error') throw Error('install rejected'); installed = true; return 'a'.repeat(64); } },
   };
   const api = load('src/lib/infrastructure/lxd-deployer.ts', mocks,
-    '\ninstallNodeAndApp = require("fixture-install").install;\nexports.deployLXDContainerInternal = deployLXDContainerInternal;');
+    '\ninstallNodeAndApp = require("fixture-install").install;\nexports.deployLXDContainerInternal = deployLXDContainerInternal;',
+    { ...console, warn: (...args: unknown[]) => { options.warnings?.push(args.join(' ')); } });
   const artifact = { containerName: name, tag: 'v1', version: '1.0.0', artifactSHA256: 'a'.repeat(64) };
   return { effects, get instance() { return instance; }, get watchdogStarts() { return watchdogStarts; },
     run: () => api.deployLXDContainerInternal(spec ?? { name: 'example', containerName: name, volumes: [
@@ -77,6 +84,17 @@ test('unknown network, rejected static/start/enable and failed installs cannot c
     assert.equal(f.watchdogStarts, 0);
     assert.equal(f.instance.config['boot.autostart'], 'false');
   }
+});
+
+test('a just-started native app whose networkd is not active yet installs with no warning; other failures still warn', async () => {
+  // The script writes the connection network file before it checks networkd, and networkd reads it when it starts.
+  const quiet: string[] = [];
+  await fixture('normal', undefined, { networkExit: connectionNic.NO_NETWORKD_EXIT, warnings: quiet }).run();
+  assert.equal(quiet.length, 0, quiet.join('\n'));
+  const loud: string[] = [];
+  await fixture('normal', undefined, { networkExit: 5, warnings: loud }).run();
+  assert.equal(loud.length, 1);
+  assert.match(loud[0], /connection network file not set up \(exit 5\)/);
 });
 
 test('native apps are created from the local pinned base image', async () => {

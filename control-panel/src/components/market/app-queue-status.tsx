@@ -18,7 +18,7 @@ export type { AppJobView } from '@/lib/market/app-queue';
 
 interface QueueSnapshot {
   jobs: AppJobView[];
-  blockedBy: 'backup' | 'system' | null;
+  blockedBy: 'backup' | 'system' | 'starting' | null;
   /** The first answer came (an empty queue is then really empty). */
   loaded: boolean;
 }
@@ -57,7 +57,7 @@ async function load(): Promise<void> {
       // Refused: nothing of a session before is shown any more.
       if (res.status === 401 || res.status === 403) { refused = true; publish({ ...EMPTY, loaded: true }); return; }
       if (!res.ok) return;
-      const data = await res.json() as { jobs?: AppJobView[]; blockedBy?: 'backup' | 'system' | null };
+      const data = await res.json() as { jobs?: AppJobView[]; blockedBy?: 'backup' | 'system' | 'starting' | null };
       publish({ jobs: Array.isArray(data.jobs) ? data.jobs : [], blockedBy: data.blockedBy ?? null, loaded: true });
     } catch { /* the next look */ } finally {
       inFlight = null;
@@ -119,6 +119,7 @@ export function useWaitingText() {
     if (job.after) return t('waitingAfter', { app: job.after.name });
     if (job.blockedBy === 'backup') return t('waitingBackup');
     if (job.blockedBy === 'system') return t('waitingSystem');
+    if (job.blockedBy === 'starting') return t('waitingStarting');
     return t('waitingNext');
   }, [t]);
 }

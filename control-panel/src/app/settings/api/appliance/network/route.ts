@@ -1,1 +1,1 @@
-export { GET } from '@/app/api/appliance/network/route';
+export { GET, PUT } from '@/app/api/appliance/network/route';

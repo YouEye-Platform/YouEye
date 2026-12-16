@@ -77,11 +77,12 @@
       "id": "product-screenshots",
       "kind": "documentation-artwork",
       "paths": [
-        "legal/screenshot-inventory.json"
+        "legal/screenshot-inventory.json",
+        "docs/assets/screenshots/readme"
       ],
       "upstream": "YouEye product captures",
       "license": "LicenseRef-YouEye-Product",
-      "review": "removed-pending-reviewed-replacements"
+      "review": "old captures removed; README captures of 2026-12-13 reviewed and recorded in docs/assets/screenshots/README.md"
     },
     {
       "id": "node-web-runtime",

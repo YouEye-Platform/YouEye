@@ -1,6 +1,7 @@
 import type { Duplex } from 'node:stream';
 import { createDefaultRouteGuard, type GuardDeps } from './default-route-guard';
 import { instanceOfSource, watchLifecycleEvents, type LifecycleEvent } from './incus-events';
+import { noteIncusRestart } from './incus-restarts';
 
 const STARTED = new Set(['instance-started', 'instance-restarted']);
 const SWEEP_MS = 30_000;
@@ -47,7 +48,10 @@ export function runDefaultRouteWatch(
   const onEvent = (event: LifecycleEvent) => {
     if (!STARTED.has(event.action) || (event.project && event.project !== 'default')) return;
     const name = instanceOfSource(event.source);
-    if (name) void guard.schedule(name, event.action);
+    if (!name) return;
+    // Incus's own restart after a crash (no requestor): the watchdog counts it toward "keeps crashing".
+    if (event.action === 'instance-restarted' && !event.requested) noteIncusRestart(name);
+    void guard.schedule(name, event.action);
   };
   // Each opened stream gets a generation; its follow-up sweeps stop once it closed.
   let generation = 0;

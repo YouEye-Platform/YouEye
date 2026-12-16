@@ -31,7 +31,7 @@ test('moving an installed app to YouEye sign-in only: gate closed and audited, p
   const { applyIdentitySchema, identityCommand, identityRows } = await import('../src/lib/identity/store');
   const {
     ensureAppAdmission, updateAdmissionPolicy, applyInstallPublicAccess, getAdmissionPolicy, closeGateForYouEyeSignIn,
-    setGateBypass, listAdmissionHostRoutes, switchYouEyeSignInGate,
+    setGateBypass, listAdmissionHostRoutes, switchYouEyeSignInGate, unchosenEveryone, narrowYouEyeSignInOnce,
   } = await import('../src/lib/admission/store');
   const owner = '10000000-0000-4000-8000-000000000001';
   const member = '10000000-0000-4000-8000-000000000002';
@@ -132,6 +132,73 @@ test('moving an installed app to YouEye sign-in only: gate closed and audited, p
       ['youeye_sign_in_off', 'false', 2]]);
     assert.equal((await getAdmissionPolicy('radarr'))!.mode, 'all_users', 'who may enter stays');
     await assert.rejects(() => switchYouEyeSignInGate({ appId: 'nothing', actorId: owner, on: true }), /no access policy/);
+
+    // A reinstall with YouEye sign-in on (the install's call, as the update's): a kept "everyone" nobody chose ends
+    // "Only me", audited by the administrator who installs; people chosen stay; a fresh install is "Only me" already.
+    await ensureAppAdmission({ appId: 'prowlarr', actorId: owner, routes: [{ host: 'prowlarr.example.test' }] });
+    assert.equal(await unchosenEveryone('prowlarr'), true);
+    assert.deepEqual(await closeGateForYouEyeSignIn({ appId: 'prowlarr', actorId: owner, at: 'install', version: '2.3.0',
+      onlyMeUnlessChosen: true }), { closed: false, onlyMe: true });
+    assert.equal((await getAdmissionPolicy('prowlarr'))!.mode, 'owner');
+    assert.equal(await unchosenEveryone('prowlarr'), false);
+    const [reinstallAudit] = await identityRows<{ action: string; actor: string; at: string; mode: string }>(`
+      SELECT a.action, a.actor_id::text AS actor, a.details->>'at' AS at, a.details->>'mode' AS mode FROM admission_audit a
+      JOIN admission_policies p USING (installation_id) WHERE p.app_id = 'prowlarr' ORDER BY a.id DESC LIMIT 1`);
+    assert.deepEqual({ ...reinstallAudit }, { action: 'public_access_closed_youeye_sign_in', actor: owner, at: 'install', mode: 'owner' });
+    // An administrator opens it to everyone after that: a choice, which a later reinstall keeps.
+    const narrowed = (await getAdmissionPolicy('prowlarr'))!;
+    await updateAdmissionPolicy({ actorId: owner, expectedRevision: narrowed.revision, policy: { ...narrowed, mode: 'all_users' } });
+    assert.equal(await unchosenEveryone('prowlarr'), false);
+    assert.deepEqual(await closeGateForYouEyeSignIn({ appId: 'prowlarr', actorId: owner, at: 'install', onlyMeUnlessChosen: true }),
+      { closed: false, onlyMe: false });
+    assert.equal((await getAdmissionPolicy('prowlarr'))!.mode, 'all_users');
+    // A fresh install that asked for everyone (the dialog's choice): no "Only me" (the engine passes false then); its
+    // baseline says so, so a later reinstall (which passes true) keeps it too.
+    await ensureAppAdmission({ appId: 'jackett', actorId: owner, mode: 'all_users', chosen: true, routes: [{ host: 'jackett.example.test' }] });
+    assert.deepEqual(await closeGateForYouEyeSignIn({ appId: 'jackett', actorId: owner, at: 'install', onlyMeUnlessChosen: false }),
+      { closed: false, onlyMe: false });
+    assert.equal(await unchosenEveryone('jackett'), false);
+    assert.deepEqual(await closeGateForYouEyeSignIn({ appId: 'jackett', actorId: owner, at: 'install', onlyMeUnlessChosen: true }),
+      { closed: false, onlyMe: false });
+    assert.equal((await getAdmissionPolicy('jackett'))!.mode, 'all_users');
+    await ensureAppAdmission({ appId: 'sabnzbd', actorId: owner, mode: 'owner', routes: [{ host: 'sabnzbd.example.test' }] });
+    assert.deepEqual(await closeGateForYouEyeSignIn({ appId: 'sabnzbd', actorId: owner, at: 'install', onlyMeUnlessChosen: true }),
+      { closed: false, onlyMe: false });
+
+    // Once per box at a start: the apps given (those with YouEye sign-in on) that a reinstall kept at an "everyone"
+    // nobody chose become "Only me", audited with the release; chosen ones stay, and so does one never reinstalled
+    // (a first install with YouEye sign-in that chose everyone before the baseline recorded it); the second start
+    // does nothing.
+    await ensureAppAdmission({ appId: 'nzbget', actorId: owner, routes: [{ host: 'nzbget.example.test' }] });
+    await identityCommand(`INSERT INTO admission_audit (installation_id, actor_id, action, revision, details)
+      SELECT installation_id, owner_id, 'empty_data_reinstalled', revision, '{}'::jsonb FROM admission_policies
+      WHERE app_id = 'nzbget'`);
+    await ensureAppAdmission({ appId: 'mylar', actorId: owner, routes: [{ host: 'mylar.example.test' }] });
+    await ensureAppAdmission({ appId: 'qbittorrent', actorId: owner, routes: [{ host: 'qbittorrent.example.test' }] });
+    assert.deepEqual(await narrowYouEyeSignInOnce({ appIds: ['nzbget', 'mylar', 'sonarr', 'whisparr'], release: '0.10.0' }), ['nzbget']);
+    const modes = async (...ids: string[]) => Promise.all(ids.map(async id => (await getAdmissionPolicy(id))!.mode));
+    assert.deepEqual(await modes('nzbget', 'mylar', 'sonarr', 'whisparr', 'qbittorrent'), ['owner', 'all_users', 'users', 'all_users', 'all_users'],
+      'never reinstalled, or not given (YouEye sign-in off): left alone');
+    const [startAudit] = await identityRows<{ at: string; version: string; actor: string }>(`
+      SELECT a.details->>'at' AS at, a.details->>'version' AS version, a.actor_id::text AS actor FROM admission_audit a
+      JOIN admission_policies p USING (installation_id) WHERE p.app_id = 'nzbget' ORDER BY a.id DESC LIMIT 1`);
+    assert.deepEqual({ ...startAudit }, { at: 'start', version: '0.10.0', actor: owner });
+    assert.equal(await narrowYouEyeSignInOnce({ appIds: ['qbittorrent'], release: '0.10.0' }), null, 'once per box');
+    assert.equal((await getAdmissionPolicy('qbittorrent'))!.mode, 'all_users');
+    await assert.rejects(() => narrowYouEyeSignInOnce({ appIds: ['Bad App'], release: '0.10.0' }), /Invalid app/);
+
+    // A numbered segment ({int}) travels to forward auth as written.
+    await setGateBypass(narrowed.installationId, 'prowlarr.example.test', [
+      { paths: ['/api/v1/*'], methods: ['GET'] as never, why: 'API' },
+      { paths: ['/{int}/api', '/{int}/download'], methods: ['GET'] as never, why: 'Feeds' }]);
+    assert.deepEqual([...(await listAdmissionHostRoutes('prowlarr.example.test'))[0].gateBypass!]
+      .sort((a, b) => (a.path < b.path ? -1 : 1)), [
+      { path: '/api/v1', prefix: true, methods: ['GET'] },
+      { path: '/{int}/api', prefix: false, methods: ['GET'] },
+      { path: '/{int}/download', prefix: false, methods: ['GET'] },
+    ]);
+    await assert.rejects(() => setGateBypass(narrowed.installationId, 'prowlarr.example.test',
+      [{ paths: ['/{int}'], methods: ['GET'] as never, why: 'x' }]), /Invalid gate bypass list/);
 
     // The binding hands the record's list to forward auth: the host's routes carry it.
     await setGateBypass(closed.installationId, host, [api, { paths: ['/feed', '/api'], methods: ['GET'] as never, why: 'Feeds' }]);

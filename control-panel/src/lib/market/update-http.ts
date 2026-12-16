@@ -454,6 +454,7 @@ export async function runQueuedUpdate(request: UpdateJobRequest, origin: 'user' 
 function waitingMessage(job: AppJobView): string {
   if (job.blockedBy === 'backup') return 'Waiting: a backup or a restore runs';
   if (job.blockedBy === 'system') return 'Waiting: a System update runs first';
+  if (job.blockedBy === 'starting') return 'Waiting: the box is still starting (Pi-hole does not answer yet)';
   if (!job.after) return 'Waiting its turn';
   return `Waiting, after ${job.after.name}`;
 }

@@ -18,7 +18,8 @@ type fakeConsoleAccess struct {
 }
 
 func (f *fakeConsoleAccess) Status() (consoleaccess.Status, error) {
-	status := consoleaccess.Status{Accounts: []consoleaccess.AccountStatus{}, RootPasswordSet: f.record.RootPasswordHash != "", PasswordSSH: f.record.PasswordSSH}
+	status := consoleaccess.Status{Accounts: []consoleaccess.AccountStatus{}, RootPasswordSet: f.record.RootPasswordHash != "", PasswordSSH: f.record.PasswordSSH,
+		ScreenOffAfterMinutes: f.record.ScreenOffAfter()}
 	for _, a := range f.record.Accounts {
 		status.Accounts = append(status.Accounts, consoleaccess.AccountStatus{UserID: a.UserID, Username: a.Username, Admin: a.Admin, Locked: a.Locked, HasPassword: a.PasswordHash != ""})
 	}
@@ -69,6 +70,26 @@ func TestConsoleAccessAPI(t *testing.T) {
 	}
 	if code, status := call("PUT", "/api/console/settings", `{"root_password":""}`); code != http.StatusOK || status.RootPasswordSet || !status.PasswordSSH {
 		t.Fatalf("clear root: %d %+v", code, status)
+	}
+	if code, status := call("GET", "/api/console", ``); code != http.StatusOK || status.ScreenOffAfterMinutes != 10 {
+		t.Fatalf("screen default: %d %+v", code, status)
+	}
+	// In this order: the last one (30) is the value the refused ones below must leave alone.
+	for _, step := range []struct {
+		body string
+		want int
+	}{{`{"screen_off_after_minutes":0}`, 0}, {`{"screen_off_after_minutes":30}`, 30}} {
+		if code, status := call("PUT", "/api/console/settings", step.body); code != http.StatusOK || status.ScreenOffAfterMinutes != step.want || status.RootPasswordSet || !status.PasswordSSH {
+			t.Fatalf("screen %s: %d %+v", step.body, code, status)
+		}
+	}
+	for _, body := range []string{`{"screen_off_after_minutes":7}`, `{"screen_off_after_minutes":-1}`, `{"screen_off_after_minutes":"10"}`, `{"screen_off_after_minutes":1.5}`} {
+		if code, status := call("PUT", "/api/console/settings", body); code != http.StatusBadRequest {
+			t.Fatalf("screen %s: %d %+v", body, code, status)
+		}
+	}
+	if code, status := call("GET", "/api/console", ``); code != http.StatusOK || status.ScreenOffAfterMinutes != 30 {
+		t.Fatalf("a refused value changed the setting: %d %+v", code, status)
 	}
 	if code, _ := call("POST", "/api/console/owner-reset", `{"code":"WRONG"}`); code != http.StatusForbidden {
 		t.Fatalf("wrong code: %d", code)

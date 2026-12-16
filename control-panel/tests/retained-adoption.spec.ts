@@ -25,11 +25,13 @@ const cli = { authMethod: 'cli', isAdmin: true } as unknown as SessionPayload;
 const signedIn = (identityId: string) => ({ authMethod: 'sso', identityId, isAdmin: true }) as unknown as SessionPayload;
 
 /** As `admissionAdministrator` resolves it: the signed-in identity, or the appliance owner for a CLI or PAM session. */
-function deps(over: Partial<RetainedAnswerDeps> & { principals?: AdmissionPrincipal[]; record?: InstallMetadata | null } = {}): RetainedAnswerDeps {
+function deps(over: Partial<RetainedAnswerDeps> & { principals?: AdmissionPrincipal[]; record?: InstallMetadata | null; policy?: AdmissionPolicy } = {}): RetainedAnswerDeps {
   return {
     retained: async () => (over.record === undefined ? retained : over.record),
-    snapshot: async () => ({ policy, principals: over.principals ?? [principal(OWNER), principal(OTHER)] }),
+    snapshot: async () => ({ policy: over.policy ?? policy, principals: over.principals ?? [principal(OWNER), principal(OTHER)] }),
     administrator: async (session) => session.identityId || (session.authMethod === 'cli' || session.authMethod === 'pam' ? OWNER : null),
+    unchosen: async () => false,
+    names: async () => ({ users: [{ id: OWNER, label: 'Ann' }, { id: OTHER, label: 'Bob' }], groups: [{ id: 'g-kids', label: 'Kids' }] }),
     ...over,
   };
 }
@@ -74,4 +76,21 @@ test('the route and the install use one rule for the owner', () => {
   assert.equal(isActiveRetainedOwner(policy, principals, null), false);
   assert.equal(isActiveRetainedOwner(null, principals, OWNER), false);
   assert.equal(isActiveRetainedOwner(policy, [], OWNER), false);
+});
+
+test('the reinstall dialog learns what the kept policy becomes: "everyone" nobody chose is "Only me" with YouEye sign-in; chosen people by name', async () => {
+  const kept = async (changes: Partial<AdmissionPolicy>, unchosen = false) => (await retainedDataAnswer('homeassistant', cli,
+    deps({ record: null, policy: { ...policy, state: 'ready', ...changes } as AdmissionPolicy, unchosen: async () => unchosen }))).existingAccess;
+  assert.deepEqual(await kept({ mode: 'all_users' }, true), { publicAccess: false, mode: 'all_users', onlyMeAtInstall: true });
+  assert.deepEqual(await kept({ mode: 'all_users', publicAccess: true }), { publicAccess: true, mode: 'all_users', onlyMeAtInstall: false });
+  // An id no longer known is left out.
+  assert.deepEqual(await kept({ mode: 'users', userIds: [OTHER, '10000000-0000-4000-8000-0000000000ff'] }),
+    { publicAccess: false, mode: 'users', people: ['Bob'] });
+  assert.deepEqual(await kept({ mode: 'groups', groupIds: ['g-kids'] }), { publicAccess: false, mode: 'groups', people: ['Kids'] });
+  // A deactivated person cannot sign in: not listed as keeping access.
+  const inactive = await retainedDataAnswer('homeassistant', cli, deps({ record: null,
+    policy: { ...policy, state: 'ready', mode: 'users', userIds: [OWNER, OTHER] } as AdmissionPolicy,
+    names: async () => ({ users: [{ id: OWNER, label: 'Ann', active: true }, { id: OTHER, label: 'Bob', active: false }], groups: [] }) }));
+  assert.deepEqual(inactive.existingAccess, { publicAccess: false, mode: 'users', people: ['Ann'] });
+  assert.deepEqual(await kept({ mode: 'owner' }), { publicAccess: false, mode: 'owner' });
 });

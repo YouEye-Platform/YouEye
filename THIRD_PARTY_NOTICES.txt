@@ -17182,10 +17182,10 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 product-screenshots
 Kind: documentation-artwork
-Paths: legal/screenshot-inventory.json
+Paths: legal/screenshot-inventory.json, docs/assets/screenshots/readme
 Upstream: YouEye product captures
 License: LicenseRef-YouEye-Product
-Review status: removed-pending-reviewed-replacements
+Review status: old captures removed; README captures of 2026-12-13 reviewed and recorded in docs/assets/screenshots/README.md
 
 ---
 

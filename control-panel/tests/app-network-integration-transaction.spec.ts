@@ -43,8 +43,8 @@ test('explicit integration lifecycle is locked, sensitivity-safe, and read-back 
   assert.match(network, /testNetworkSnapshotRequest = fetchIncusNetworks\(\)/);
   assert.match(network, /Read app bridge .* before activation/);
   assert.match(network, /const state = await readIpamState\(\{ config, allowInitialize: false \}\)/);
-  assert.match(network, /Create app bridge .*?, 300\)/);
-  assert.match(network, /Create app ACL .*?, 180\)/);
+  assert.match(network, /waitForIncusOperation\(\w+, 300, `Create app bridge /);
+  assert.match(network, /waitForIncusOperation\(\w+, 180, `Create app ACL /);
   assert.match(network, /Integration ACL .* still exists after revocation/);
 });
 

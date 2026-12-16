@@ -75,7 +75,7 @@ Installer flags for unattended runs (`installer/internal/installer/options.go`):
 | `--vmid <id>`, `--hostname <name>` | VM ID and name |
 | `--cpu <n>`, `--memory <MiB>`, `--target-disk-gb <GiB>` | resources (minimums: 2, 4096, 32) |
 | `--target-storage <id>`, `--iso-storage <id>`, `--bridge <name>` | Proxmox storages and bridge |
-| `--network-mode dhcp\|static`, `--address <cidr>`, `--gateway <ip>`, `--dns <ip>` | guest IPv4 |
+| `--network-mode dhcp\|static`, `--address <cidr>`, `--gateway <ip>`, `--dns <ip>` | guest IPv4 (changeable after the install, below) |
 | `--import-host-ssh-keys` (default on), `--ssh-keys-file <file>` | root SSH public keys for the box |
 
 Example unattended test install:
@@ -144,13 +144,14 @@ the drive. Run the installer instead; it lists the VM first:
    printf '%s  youeye-appliance-amd64.iso\n' "$expected" | sha256sum -c -
    ```
 
-   Each release also has a `SHA256SUMS` file for people; nothing reads it.
+   There is no separate checksum file: `core-release.json` lists the SHA-256 and size of every file the installer and
+   the box use.
 3. Write the ISO to a USB drive, boot it in UEFI mode. The GRUB menu has **Install YouEye** (default) and
    **Install YouEye (text mode)**.
    - **Graphical installer** (default, when the machine has a working graphics driver): the launcher
      (`/usr/local/libexec/youeye-live-installer`, `appliance/live/`) starts `youeye-installer serve` on
      `127.0.0.1:8090` and the cog browser in the cage kiosk compositor on the machine's own screen (WPE WebKit, Mesa,
-     and the Intel, AMD, misc and NVIDIA GPU firmware are on the ISO; without a GPU render node wlroots renders in
+     and the Intel, AMD, misc and NVIDIA GPU firmware are on the installer ISO, while the installed system leaves out NVIDIA's; without a GPU render node wlroots renders in
      software). The page reports when it has painted (`/api/ui-ready`); if it doesn't within 45 s the text installer
      takes over. cog's own DRM platform (no compositor) segfaulted on a GPU-less VM, so cage is used. The page never leaves `127.0.0.1`. Keyboard first
      (Tab, arrows, Enter, Esc), mouse and touch also work. The serial console shows plain progress text.
@@ -164,6 +165,11 @@ the drive. Run the installer instead; it lists the VM first:
    serial, and what is on it in words: "Empty drive", or "On this drive:" followed by, for example, "a YouEye
    installation", "Windows (NTFS)", "a Linux file system (ext4)", a file system's label, and "3 partitions"
    (`describeDiskContents` in `appliance_discovery.go`; the blank-drive checks use the raw signatures).
+   Networking is wired Ethernet only, by DHCP or a static IPv4 address. You pick the Ethernet adapter, and the
+   installed system binds its network settings to that adapter's MAC address, so a renamed interface keeps them
+   (`adapter_mac` in the network profile written by `appliance_commands.go`; the boot network script
+   `spine/internal/boot/scripts/network.sh` writes the same `MACAddress=` match). Without an adapter's MAC address
+   the settings match any wired interface (`en*`, `eth*`).
    The installer reads the chosen channel's index, downloads the current release's `core-release.json` over HTTPS
    and refuses to continue unless the ISO's image manifest is that document's `appliance` member (by SHA-256). When
    it is another build, the message names the ISO's build and the channel's release and says to choose the channel
@@ -234,6 +240,14 @@ chosen follows that one list:
 - **SSH keys:** public keys from the installer (and, in Proxmox mode, the Proxmox root keys unless turned off).
   Add more later on the console with `youeye appliance ssh-key add --key-file <file.pub>` (or `-` for standard
   input); list them with `youeye appliance ssh-key list`.
+- **Network setting after the install:** Settings → System → This machine → Host network → **Change**, or on the box
+  `youeye network set dhcp` / `youeye network set static --address 192.168.1.50/24 --gateway 192.168.1.1 --dns
+  192.168.1.1` (`youeye network show` shows the setting in use). The box checks the new setting (its gateway, DNS
+  and the internet), moves its services to the new address, and keeps it only when you press **Keep** (or run
+  `youeye network keep`) within 5 minutes; otherwise, when a check fails, or when the box restarts before Keep, the
+  previous setting comes back by itself. A fixed address another device already uses is refused (address conflict
+  detection). While a change waits for Keep no System update starts, and no change starts while an update is
+  staged or running. See [troubleshooting.md](troubleshooting.md#the-box-went-back-to-its-old-network-setting).
 - **Network repair** on the box: `sudo youeye-installer network` on Ctrl+Alt+F2 (TTY1 offers it directly when a root
   password is set).
 - **Forgotten owner password:** boot YouEye Recovery from the UEFI boot menu and choose **Reset owner password**.
@@ -284,6 +298,10 @@ From the first seconds of the first boot, `http://<box IP>`, `https://<box IP>` 
 
 ### The console (tty1)
 
+At the top, the YouEye logo from the YouEye logo kit, drawn in text (`installer/internal/installer/youeye-wordmark.txt`,
+a copy of the kit's 48-column mono text wordmark; the layout drops it, then spacing, on a screen too small for
+everything).
+
 While installing: "Installing YouEye…", the current step, `Watch at http://youeye.local or http://<box IP>` and a QR
 code of `http://<box IP>` (the IP always works on phones). Once ready and not yet claimed: `Set up at …` with the same
 QR code. After the claim it shows `Setup https://<box IP>` as before. The `.local` name is the one the box actually
@@ -291,9 +309,20 @@ publishes (`youeye mdns name`): a second unclaimed box on the same LAN becomes `
 
 The System line shows the installed release's version and the booted slot, `YouEye 0.6.13 · slot A`: the committed
 receipt's version, or before first deployment records one the version being installed, `YouEye 0.6.13
-(installing)`. On dev it is the dev name (`0.6.13-dev.5`). It never shows the image's build name
-(`appliance/scripts/youeye-console-status` in the image, from the 0.6.12 image on, and the installer's console in
-`installer/internal/installer/appliance_console.go`).
+(installing)`. On dev it is the dev name (`0.6.13-dev.5`). It never shows the image's build name (the console is
+the installer's, `installer/internal/installer/appliance_console.go`).
+
+**The screen turns off when nobody looks.** Once the box is set up and claimed, the screen of a box with a monitor
+turns off after 10 minutes without a key (a VESA power-down, so a monitor sleeps), and at once on **S**. Any key turns
+it back on; that key does nothing else. The screen stays on while the box installs, needs attention, shows an owner
+reset code or waits for a network change to be kept, while a network repair runs from the console, and while
+another console (Ctrl+Alt+F2) is shown; a switch to another console, a new reset code or something needing attention
+turns it back on. The minutes are a setting: Settings → System → Machine → **Screen** (never, 1, 5, 10, 30 or 60
+minutes), or `youeye console screen --off-after never|1|5|10|30|60` (`youeye console screen` shows it). `sudo
+youeye-installer console --screen-state` prints `on` or `off`. A serial console never turns anything off.
+
+A network change waiting for Keep adds a line with the time left (`Network change: keep it in Settings or with
+youeye network keep within 4:12`).
 
 The installers do not show the image's build name either (since 0.6.13). Installing always erases the drive (since
 0.6.23): neither the graphical nor the text installer offers to keep an existing YouEye. Both list a drive that holds

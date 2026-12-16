@@ -1,4 +1,5 @@
 import { incusRequest } from '../incus/server';
+import { waitForIncusOperation } from '../incus/operations';
 import { installedProductProjection, parseProductRelease, verifyInstalledProductReceipt, type InstalledProductReceipt } from './product-release';
 
 /**
@@ -47,9 +48,10 @@ export async function publishProductProjection(container: string, receipt: Insta
   const text = projectionText(receipt, runtimeUUID);
   const result = await incusRequest('PATCH',`/1.0/instances/${encodeURIComponent(container)}`,{config:{[PROJECTION_KEY]:text}});
   if (result.type === 'error') throw new Error('Installed product projection did not converge');
-  if (result.type === 'async' && result.operation) {
-    const settled = await incusRequest<{status?:string}>('GET',`${result.operation}/wait?timeout=30`,undefined,{timeout:45_000});
-    if (settled.type === 'error' || settled.metadata?.status !== 'Success') throw new Error('Installed product projection did not converge');
+  try {
+    await waitForIncusOperation(result, 30, 'Installed product projection');
+  } catch {
+    throw new Error('Installed product projection did not converge');
   }
   const after = await readInstance(container);
   if (runtimeUUIDOf(after) !== runtimeUUID) throw new Error('Product runtime changed during projection publication');

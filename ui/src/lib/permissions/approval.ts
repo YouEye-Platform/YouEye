@@ -1,4 +1,5 @@
 import type { NextRequest } from "next/server";
+import { safeActionUrl } from "@/lib/notifications/action-url";
 import { describePermission, type PermissionTranslator } from "./descriptors";
 
 export function normalizePermissionAppId(appId: string): string {
@@ -23,6 +24,8 @@ export function sanitizePermissionReturnTo(returnTo?: unknown): string | undefin
   if (typeof returnTo !== "string") return undefined;
   const trimmed = returnTo.trim();
   if (!trimmed) return undefined;
+  // The same rule as every link an app gives (no "/\\host", tabs or newlines a browser would drop).
+  if (!safeActionUrl(trimmed)) return undefined;
 
   if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed;
 

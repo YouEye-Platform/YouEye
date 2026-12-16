@@ -505,6 +505,9 @@ func (r CoreSystemdRunner) RetainedEvidence(j CoreJournal, s CoreStep) string {
 }
 
 func coreNativeFailureCode(err error) string {
+	// No host address keeps its step's code: a new code would be refused by
+	// the runner's result check (and by an older Spine after a slot rollback);
+	// the evidence's words carry it (NoHostAddressMinutes).
 	switch {
 	case errors.Is(err, errCoreRecoveryServices):
 		return "recovery_services_unavailable"

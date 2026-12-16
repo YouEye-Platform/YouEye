@@ -11,6 +11,9 @@ const VAR_PATTERN = () => /\$\{([^}]+)\}/g;
 /** Why a registry variable that the context left out is unknown at this render. */
 const UNAVAILABLE: Record<string, string> = {
   'app.network_cidr': 'the app network lease was not found (or the app has no app network)',
+  'platform.lan_address': "the box's address on the home network is not known",
+  'platform.lan_cidr': 'the home network is not known (its size comes from a newer Spine)',
+  'remote_access.routes': 'the box\'s address or home network is not known',
 };
 
 /**

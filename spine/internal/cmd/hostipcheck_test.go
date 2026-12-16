@@ -274,7 +274,7 @@ func readHostIPCheckSource(t *testing.T) string {
 func TestUnchangedPathVerifiesControlHostIP(t *testing.T) {
 	source := readHostIPCheckSource(t)
 
-	verify := strings.Index(source, "if err := verifyControlHostIPEnv(current); err != nil")
+	verify := strings.Index(source, "if err := verifyControlHostIPEnv(current, askControlRestart); err != nil")
 	if verify < 0 {
 		t.Fatalf("unchanged-IP path must call verifyControlHostIPEnv")
 	}

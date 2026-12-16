@@ -79,6 +79,13 @@ export async function register() {
     const { startPortAddressKeeper } = await import("@/lib/market/app-ports");
     startPortAddressKeeper();
 
+    // Away-from-home apps (Tailscale, NetBird, Pangolin): the box's address and home network they offer follow a
+    // change, and admins hear when one needs a sign-in again.
+    const { startHomeNetworkKeeper } = await import("@/lib/market/remote-access");
+    startHomeNetworkKeeper();
+    const { startRemoteAccessWatch } = await import("@/lib/market/remote-access-watch");
+    startRemoteAccessWatch();
+
     // Console access: Spine's admin accounts follow YouEye ID's admins. Every
     // identity change syncs; this startup and periodic pass repairs a missed one.
     const { startConsoleAccessSync } = await import('@/lib/console-access');
@@ -183,6 +190,13 @@ export async function register() {
       if (dropped > 0) console.log(`[instrumentation] dropped ${dropped} connection suggestion(s) their apps no longer ask for`);
     })().catch((error) => console.error("[instrumentation] connection suggestions could not be checked:", error));
 
+    // Once per box: an app that signs in with YouEye only and kept an "everyone" nobody chose at an earlier reinstall
+    // becomes "Only me", as a reinstall now does. In the background, tried again while YouEye ID is not up yet.
+    {
+      const { startYouEyeSignInPass } = await import("@/lib/market/youeye-sign-in-start");
+      startYouEyeSignInPass();
+    }
+
     const { startDnsProviderMaintenanceLoop } = await import("@/lib/dns-providers/maintenance");
     startDnsProviderMaintenanceLoop();
     const { startNamesMaintenanceLoop } = await import("@/lib/youeye-names/maintenance");
@@ -215,6 +229,9 @@ export async function register() {
     void import("@/lib/bridges/link-manager")
       .then(({ requestLinkReconcile }) => requestLinkReconcile())
       .catch((error) => console.error("[instrumentation] links could not be checked:", error));
+    // Apps that serve AI models: their providers in YouEye AI brought up to date now and hourly.
+    const { startAppProviderSync } = await import("@/lib/pointer/app-providers");
+    startAppProviderSync();
     const { startBackupScheduler } = await import("@/lib/backup/scheduler");
     startBackupScheduler();
     // App images no container uses any more: after app updates and removals, 15 minutes from now and daily.

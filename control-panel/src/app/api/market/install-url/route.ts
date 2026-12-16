@@ -15,6 +15,7 @@
  */
 
 import { installPortRefusal, keptPortsOf } from '@/lib/market/app-ports';
+import { homeNetworkInstallRefusal } from '@/lib/market/remote-access';
 import { NextRequest } from 'next/server';
 import { fetchUrlApp, UrlAppError, validateAppUrl } from '@/lib/market/url-app';
 import { logOperationFailure } from '@/lib/market/install-tracker';
@@ -151,6 +152,10 @@ async function checkedUrlInstall(request: NextRequest, session: SessionPayload):
     return Response.json({ error: refusal.message, code: refusal.code, ...(refusal.setups ? { setups: refusal.setups } : {}) },
       { status: 400 });
   }
+
+  // An app that renders the box's home network needs to know it, as for a Market install.
+  const homeRefusal = await homeNetworkInstallRefusal(manifest);
+  if (homeRefusal) return Response.json(homeRefusal.body, { status: homeRefusal.status });
 
   // The ports the app opens on the box, as for a Market install.
   const portRefusal = await installPortRefusal(manifest, body.ports, undefined,

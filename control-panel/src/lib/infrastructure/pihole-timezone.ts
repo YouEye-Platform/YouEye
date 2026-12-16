@@ -12,6 +12,7 @@
  */
 
 import { incusRequest } from '@/lib/incus/server';
+import { waitForIncusOperation } from '@/lib/incus/operations';
 import { containerState, restartContainer, startContainer, waitForRunning } from '@/lib/incus/snapshot';
 import { ENV_RESTART_PENDING, clearEnvRestartPending, writeContainerEnvironment } from '@/lib/market/propagation';
 import { withPlatformLifecycle } from '@/lib/market/update-admission';
@@ -32,7 +33,7 @@ export async function setPiholeTimezoneBeforeStart(containerName = PIHOLE): Prom
   // An empty value unsets the key.
   const patched = await incusRequest('PATCH', `/1.0/instances/${encodeURIComponent(containerName)}`,
     { config: { [TZ_KEY]: zone, [ENV_RESTART_PENDING]: '' } });
-  if (patched.type === 'error') throw new Error(`${containerName}: ${patched.error || patched.status}`);
+  await waitForIncusOperation(patched, 60, `${containerName} time zone`);
   return zone;
 }
 

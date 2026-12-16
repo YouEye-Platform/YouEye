@@ -1,6 +1,6 @@
 import { incusRequest } from '@/lib/incus/server';
 import { endConnectionDhcpClients, letAppFinish } from '@/lib/incus/snapshot';
-import { waitForIncusOperation } from '@/lib/infrastructure/oci-deployer';
+import { waitForIncusOperation } from '@/lib/incus/operations';
 import { isAppId, isUuid } from '../../../../shared/admission';
 
 export type RetainedRuntimeBinding = {

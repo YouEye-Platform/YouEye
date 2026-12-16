@@ -4,12 +4,14 @@
  */
 
 import { incusRequest } from '../incus/server';
+import { waitForIncusOperation } from '../incus/operations';
 import { restartContainer, stopTimeoutSec } from '../incus/snapshot';
 import { applyStaticIP } from '../incus/static-ips';
 import type { OCIManifest } from './types';
 import { ownershipConfig, type InstanceOwner } from '../market/instance-ownership';
 import { retryImageFetch } from './image-fetch-retry';
 import { AUTOSTART_PRIORITY_KEY, autostartPriorityConfig, platformAutostartPriority } from '../apps/autostart-order';
+import { autorestartConfig } from '../incus/platform-autorestart';
 
 /**
  * Parse an OCI image reference into server URL and alias.
@@ -49,14 +51,17 @@ export async function removePlatformInstance(name: string, attempts = 3): Promis
     try {
       // Forced: the instance is deleted right after.
       const stop = await incusRequest('PUT', `/1.0/instances/${name}/state`, { action: 'stop', force: true, timeout: 30 });
-      if (stop.type === 'async' && stop.operation) await incusRequest('GET', `${stop.operation}/wait?timeout=40`);
+      if (stop.type === 'async' && stop.operation) await waitForIncusOperation(stop.operation, 40, `Stopping ${name}`);
     } catch { /* may already be stopped */ }
     const deleted = await incusRequest('DELETE', `/1.0/instances/${name}`);
     if (deleted.error && !deleted.error.includes('not found')) {
       lastError = deleted.error;
     } else if (deleted.type === 'async' && deleted.operation) {
-      const done = await incusRequest('GET', `${deleted.operation}/wait?timeout=60`);
-      if (done.error) lastError = done.error;
+      try {
+        await waitForIncusOperation(deleted.operation, 60, `Deleting ${name}`);
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : String(error);
+      }
     }
     for (let i = 0; i < 30; i++) {
       if (!(await containerExists(name))) return;
@@ -92,53 +97,6 @@ async function readRuntimeExtensionDevices(
 
 /** Get IPv4 address of a container. Uses static IPs for system containers. */
 export { getContainerIP } from '../incus/container-ip';
-
-export function classifyIncusOperationStatus(
-  metadata: Record<string, unknown> | undefined,
-): 'success' | 'failure' | 'pending' {
-  const status = typeof metadata?.status === 'string' ? metadata.status.toLowerCase() : '';
-  if (status === 'success') return 'success';
-  if (status === 'failure' || status === 'cancelled' || status === 'canceled') return 'failure';
-  return 'pending';
-}
-
-/**
- * Wait for an async Incus operation to reach a terminal state.
- *
- * Incus returns a successful HTTP response with `status: Running` when a
- * server-side `/wait?timeout=` interval expires. Treating that response as
- * completion can make a slow OCI import enter rollback while Incus is still
- * creating the instance. Poll in bounded chunks and accept only an explicit
- * terminal operation status.
- */
-export async function waitForIncusOperation(operationPath: string, timeoutSeconds = 1800): Promise<void> {
-  const deadline = Date.now() + timeoutSeconds * 1000;
-
-  while (Date.now() < deadline) {
-    const remainingSeconds = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
-    const waitSeconds = Math.min(30, remainingSeconds);
-    const resp = await incusRequest<Record<string, unknown>>(
-      'GET',
-      `${operationPath}/wait?timeout=${waitSeconds}`,
-      undefined,
-      { timeout: (waitSeconds + 10) * 1000 },
-    );
-
-    if (resp.type === 'error') {
-      throw new Error(`Operation wait failed: ${resp.error || resp.status || 'unknown error'}`);
-    }
-
-    const meta = resp.metadata as Record<string, unknown> | undefined;
-    const outcome = classifyIncusOperationStatus(meta);
-    if (outcome === 'success') return;
-    if (outcome === 'failure') {
-      const errMsg = (meta?.err as string) || 'unknown error';
-      throw new Error(`Operation failed: ${errMsg}`);
-    }
-  }
-
-  throw new Error(`Operation did not complete within ${timeoutSeconds} seconds`);
-}
 
 export async function waitForContainerRunning(containerName: string, timeoutSeconds = 60): Promise<void> {
   for (let i = 0; i < timeoutSeconds; i++) {
@@ -176,9 +134,7 @@ export async function startOCIContainer(containerName: string, timeoutSeconds = 
   );
   if (startResult.type === 'error') throw new Error(`Container ${containerName} could not start: ${startResult.error || startResult.status}`);
 
-  if (startResult.type === 'async' && startResult.operation) {
-    await waitForIncusOperation(startResult.operation, timeoutSeconds);
-  }
+  await waitForIncusOperation(startResult, timeoutSeconds, `Starting ${containerName}`);
 
   await waitForContainerRunning(containerName, timeoutSeconds);
   await repairRouteAfterStart(containerName, reason);
@@ -235,6 +191,8 @@ export async function deployOCIContainer(
   } },
 ): Promise<void> {
   let runtimeExtensionDevices: Record<string, Record<string, string>> = {};
+  // Refused before anything is removed: only the platform's own containers restart by themselves.
+  const autorestart = autorestartConfig(manifest.containerName, manifest.autorestart);
 
   // An app's create waits out what still runs in Incus on its name first: an earlier install cut by a Control Panel
   // restart goes on creating it, and a second create would fail "Instance is busy running a "create" operation".
@@ -267,6 +225,8 @@ export async function deployOCIContainer(
   const config: Record<string, string> = {
     'boot.autostart': manifest.autostart === false ? 'false' : 'true',
     ...autostartPriorityConfig(manifest.autostartPriority ?? platformAutostartPriority(manifest.containerName)),
+    // Incus restarts a crashed system container itself; the watchdog acts only once Incus gave up.
+    ...autorestart,
     ...(options?.owner ? ownershipConfig(options.owner) : {}),
     ...(options?.config ?? {}),
   };
@@ -362,7 +322,7 @@ export async function deployOCIContainer(
         { config: { 'boot.autostart': config['boot.autostart'],
           ...(config[AUTOSTART_PRIORITY_KEY] ? { [AUTOSTART_PRIORITY_KEY]: config[AUTOSTART_PRIORITY_KEY] } : {}) } });
       if (boot.type === 'error') throw new Error('Adopted runtime boot policy failed');
-      if (boot.type === 'async' && boot.operation) await waitForIncusOperation(boot.operation);
+      await waitForIncusOperation(boot, 60, 'Adopted runtime boot policy');
       const applied = await incusRequest<{ config: Record<string, string> }>('GET', `/1.0/instances/${manifest.containerName}`);
       if (applied.type === 'error' || applied.metadata?.config?.['boot.autostart'] !== config['boot.autostart']) {
         throw new Error('Adopted runtime boot policy did not read back');
@@ -405,10 +365,8 @@ export async function deployOCIContainer(
       throw new Error(`Incus API error: ${result.error}`);
     }
 
-    // Wait for async operation (image download + container creation)
-    if (result.type === 'async' && result.operation) {
-      await waitForIncusOperation(result.operation, 1800);
-    }
+    // Wait for async operation (image download + container creation): up to 30 minutes for a large image.
+    await waitForIncusOperation(result, 1800, 'Operation');
   }, {
     signal: options?.signal,
     label: `Image fetch for ${manifest.containerName}`,

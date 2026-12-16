@@ -56,3 +56,22 @@ test("overlay shells use a platform command namespace, not app-surface actions",
   assert.match(shell, /command: "open-launcher"/);
   assert.doesNotMatch(shell, /type: "youeye:action", action: "open-launcher"/);
 });
+
+test("All apps is a floating box: the dashboard's launcher frame neither blurs nor covers the home", () => {
+  const frame = read("src/components/layout/platform-overlay-frame.tsx");
+  const launcher = read("src/components/layout/launcher.tsx");
+  const styles = read("src/components/layout/all-apps/styles.ts");
+
+  // The page around the box stays as it is: no blur over the whole page, and its live wallpaper keeps drawing.
+  assert.doesNotMatch(frame, /backdropFilter/);
+  assert.doesNotMatch(frame, /coverHome/);
+  assert.doesNotMatch(frame, /home-cover/);
+  // The page draws the box and the dim; the whole-window layer is gone.
+  assert.match(launcher, /data-all-apps-box=""/);
+  assert.match(launcher, /data-all-apps-dim=""[^>]*onClick=\{onDim\}/);
+  assert.match(launcher, /const onDim = \(\) => \{\s*if \(openFolderRef\.current\) closeFolder\(\);\s*else close\(\);/);
+  // Nothing pauses the live wallpaper for All apps any more (the home shows around the box).
+  assert.doesNotMatch(read("src/components/backgrounds/governor.ts"), /covered/);
+  assert.doesNotMatch(styles, /export const LAYER\b/);
+  assert.doesNotMatch(launcher, /\bLAYER\b/);
+});

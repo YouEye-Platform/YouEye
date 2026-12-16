@@ -230,6 +230,10 @@ export function UnifiedEmbed({
             height: fill ? "100%" : height,
             border: "none",
             background: "transparent",
+            // An app's embed page declares no color-scheme. A frame whose scheme differs from its page's (the dark
+            // dashboard's "dark" against the page's "normal") gets an opaque light backdrop: a white box behind the
+            // widget, the card or the notification. "normal" matches the page, so the backdrop stays transparent.
+            colorScheme: "normal",
             display: "block",
             opacity: ready ? 1 : 0,
             transition: "opacity .2s ease",

@@ -39,6 +39,10 @@ func (p NativeCoreCheckpoint) prepareDNSBinding(ctx context.Context, j CoreJourn
 		return actual, nil
 	}
 	address, err := p.DNSHostAddress(ctx)
+	if IsNoHostAddress(err) {
+		// Said in words: the update is undone for it, and tried again.
+		return actual, fmt.Errorf("%w (assigned DNS host address unavailable)", err)
+	}
 	ip := net.ParseIP(address)
 	if err != nil || ip == nil || ip.To4() == nil || !ip.IsGlobalUnicast() {
 		return actual, fmt.Errorf("assigned DNS host address unavailable")

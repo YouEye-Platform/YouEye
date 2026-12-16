@@ -7,6 +7,7 @@ import test from 'node:test';
 import ts from 'typescript';
 import { isLocalSetupHost, isPasswordSignInHost } from '../src/lib/auth/mode';
 import * as setupHostPaths from '../src/lib/auth/setup-host-paths';
+import * as oauthTransaction from '../../shared/oauth-transaction';
 
 const require = createRequire(import.meta.url);
 const { NextRequest, NextResponse } = require('next/server');
@@ -72,6 +73,7 @@ test('IP setup admits its protected branding read while keeping the general brid
     '@/lib/settings-public-path': { isSettingsPath: () => false },
     '@/lib/auth/cli-token': { isValidCLIToken: (token: string) => token === 'valid-cli-token' },
     '@/lib/identity/same-origin': { isSameOriginRequest: () => true },
+    '../../shared/oauth-transaction': oauthTransaction,
   }, {
     URL, TextEncoder, AbortController, setTimeout, clearTimeout, console,
     process: { env: { JWT_SECRET: 'test-only-secret-with-at-least-32-characters' } },

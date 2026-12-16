@@ -64,6 +64,8 @@ async function quarantineAdmissionDataUnderLifecycleHere(input: {
         jsonb_build_object('principalId',${sql(input.principalId)}) FROM changed
     )`, 'SELECT installation_id::text FROM changed');
   if (!result.length) throw new Error('Disposition conflict or no unresolved resources');
+  // A quarantined app lets nobody in, so its AI models go to nobody either.
+  void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile(input.appId)).catch(() => undefined);
 }
 
 /** What keeps a user from being deleted (`assertIdentityDisposition`), by app. */

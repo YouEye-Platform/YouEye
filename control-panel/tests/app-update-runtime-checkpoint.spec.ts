@@ -7,6 +7,7 @@ import { containerOrder } from './fixtures/update-provider-harness';
 import { generatedSecretNames } from '../src/lib/market/manifest-secrets';
 import { setInputNames } from '../src/lib/market/app-inputs';
 import { loadSource } from './fixtures/update-provider-harness';
+import { withRealOperations } from './fixtures/update-provider-harness';
 
 function fixture() {
   const id = '12345678-1234-4234-8234-123456789abc';
@@ -50,7 +51,7 @@ function fixture() {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   const exports: any = {};
-  new Function('require', 'exports', output)((name: string) => {
+  new Function('require', 'exports', output)(withRealOperations((name: string): any => {
     if (name === '@/lib/incus/server') return { incusRequest: async (method: string, url: string, body?: any) => {
       const key = decodeURIComponent(url.split('/').at(-1)!);
       if (method === 'GET') return instances.has(key)
@@ -96,7 +97,7 @@ function fixture() {
     if (name === './installed-apps') return { restoreInstalledAppUpdateState: async () => {} };
     if (name === './ui-manifest-sync') return { syncAppManifestObjectToUI: async () => {} };
     return {};
-  }, exports);
+  }), exports);
   const provider = new exports.IncusAppUpdateProvider();
   provider.load = () => ({ instances: [original], metadata, installed: {}, manifest: {} });
   provider.ingress = provider.bootFence = async () => {};

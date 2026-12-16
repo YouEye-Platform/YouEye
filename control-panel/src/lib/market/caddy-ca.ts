@@ -50,7 +50,7 @@ export function buildTrustBundle(systemBundle: string, caddyRoot: string): strin
 /** This process's system roots and Caddy's local root, as one bundle (`buildTrustBundle`). */
 export async function caddyTrustBundle(): Promise<string> {
   const [{ stdout: certPem }, systemBundle] = await Promise.all([
-    execShell('youeye-caddy', 'cat /data/caddy/pki/authorities/local/root.crt', { timeout: 5_000 }),
+    execShell('youeye-caddy', 'cat /data/caddy/pki/authorities/local/root.crt', { timeout: 5_000, wholeStdout: true }),
     readFile('/etc/ssl/certs/ca-certificates.crt', 'utf8'),
   ]);
   return buildTrustBundle(systemBundle, certPem || '');

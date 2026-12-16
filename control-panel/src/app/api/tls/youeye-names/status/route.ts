@@ -117,7 +117,9 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ ok: true, termsVersion: terms.version });
     }
     if (body.action === 'check-now') {
-      await runNamesMaintenance();
+      if (await runNamesMaintenance() === 'postponed') {
+        return NextResponse.json({ error: 'A System update is running; check again when it has finished.', code: 'system_update_running' }, { status: 409 });
+      }
       return NextResponse.json({ ok: true });
     }
     if (body.action === 'check-dns') {

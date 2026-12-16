@@ -13,6 +13,7 @@ export type VariableAvailability =
   | 'ai'          // only when `ai:` is set
   | 'exec'        // only when `exec:` is set
   | 'gate_bypass' // only when `gate_bypass:` is set (the manifest only)
+  | 'remote_access' // only when `remote_access:` is set (the manifest only)
   | 'gpu'         // only in the `gpu` setup file of an app with `gpu:` (on the app or a sidecar)
   | 'input'       // only for an input the app declares (`inputs:`)
   | 'routes'      // only for a route the app declares (`routes:`)
@@ -41,6 +42,8 @@ export const APP_VARIABLES: readonly VariableDefinition[] = [
   define('platform.locale', 'the box language (e.g. en)', 'always'),
   define('platform.timezone', 'the box time zone (e.g. Europe/Prague)', 'always'),
   define('platform.site_name', "the box's display name", 'always'),
+  define('platform.lan_address', "the box's address on the home network (e.g. 192.168.1.20)", 'always'),
+  define('platform.lan_cidr', 'the home network in CIDR form (e.g. 192.168.1.0/24)', 'always'),
   define('app.id', 'the app id', 'always'),
   define('app.name', 'the app name', 'always'),
   define('app.subdomain', 'the chosen subdomain', 'always'),
@@ -91,6 +94,9 @@ export const APP_VARIABLES: readonly VariableDefinition[] = [
   define('gpu.render', "the GPU's render node in the container (/dev/dri/renderD128)", 'gpu'),
   define('gpu.on', 'true while the app uses the GPU, else false', 'gpu'),
   define('access.youeye_sign_in', 'true while the app signs in with YouEye only (its own login off), else false', 'gate_bypass'),
+  define('remote_access.routes', "what the app advertises: <lan_address>/32, or <lan_cidr> while \"Your whole home network\" is on",
+    'remote_access'),
+  define('remote_access.exit_node', 'true while "Use as exit node" is on, else false (needs remote_access.exit_node: true)', 'remote_access'),
   define('youeye.gateway_url', 'the YouEye app gateway', 'always'),
   define('youeye.app_token', "the app's gateway token", 'always'),
   define('vars.<name>…', 'a value saved by an earlier step', 'setup', new RegExp(`^vars\\.${SEGMENT}(\\.${SEGMENT})*$`)),
@@ -134,6 +140,8 @@ export interface VariableScope {
   exec: boolean;
   /** The app lists `gate_bypass:`. */
   gateBypass?: boolean;
+  /** The app says `remote_access:`; `exitNode` when it says `exit_node: true`. */
+  remoteAccess?: { exitNode: boolean };
   /** The app or a sidecar says `gpu:`. */
   gpu?: boolean;
   /** The names under `inputs:`. */
@@ -157,9 +165,10 @@ export const NOT_IN_LINK = /^(peer|self)\.(host|url|api_key)$/;
 /**
  * Names no setup file gets: re-runs (url-change, the sign-in toggle) have no gateway token and no Pointer key, the
  * Docker API stand-in answers the app's main container only, never a setup step, and the YouEye sign-in switch
- * renders env, command and files again but runs no setup file.
+ * renders env, command and files again but runs no setup file. The box's home-network values and the away-from-home
+ * switches change after install and are rendered again the same way, so no setup file reads them either.
  */
-const NOT_IN_SETUP = /^(youeye\.app_token|ai\.|exec\.|access\.)/;
+const NOT_IN_SETUP = /^(youeye\.app_token|ai\.|exec\.|access\.|remote_access\.|platform\.lan_)/;
 /**
  * Besides vars, item, peer and self, a connect:<app> file gets only the consumer's own identity and secrets (never an
  * input: the owner's values stay with the app they were given to).
@@ -197,6 +206,12 @@ export function checkVariable(name: string, scope: VariableScope): string | null
       return scope[definition.available] ? null : `\${${name}} needs \`${definition.available}:\` in the manifest`;
     case 'gate_bypass':
       return scope.gateBypass ? null : `\${${name}} needs \`gate_bypass:\` in the manifest`;
+    case 'remote_access':
+      if (!scope.remoteAccess) return `\${${name}} needs \`remote_access:\` in the manifest`;
+      if (name === 'remote_access.exit_node' && !scope.remoteAccess.exitNode) {
+        return `\${${name}} needs \`exit_node: true\` under remote_access:`;
+      }
+      return null;
     case 'gpu':
       if (scope.setupFor !== 'gpu') return `\${${name}} is only available in the gpu setup file (setup/gpu.yaml)`;
       return scope.gpu ? null : `\${${name}} needs \`gpu:\` in the manifest`;

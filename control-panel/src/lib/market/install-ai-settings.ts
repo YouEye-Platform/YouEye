@@ -38,3 +38,29 @@ export function resolveInstallAISettings(
     },
   };
 }
+
+/** A YouEye AI model group as the install dialog lists it (`GET /api/market/ai/groups`). */
+export interface InstallAIGroup {
+  id: string;
+  isDefault: boolean;
+  enabledModelCount: number;
+  status: 'empty' | 'degraded' | 'available';
+}
+
+/** Whether a group can serve an app: the same check the install makes (`preflightManagedAISelection`). */
+export function installAIGroupUsable(group: InstallAIGroup | undefined): boolean {
+  return !!group && group.status !== 'empty' && group.enabledModelCount > 0;
+}
+
+/**
+ * The install dialog's AI choice: the group it starts on (the default one when it has a model, else the first that
+ * has one, else the default) and whether YouEye AI has no model yet, so the dialog says so before Install and offers
+ * "Install with AI off" or Settings → AI instead of an install that would be refused.
+ */
+export function installAIChoice(groups: InstallAIGroup[], defaultGroupId: string | null):
+  { groupId: string; noModel: boolean } {
+  const usable = groups.filter(installAIGroupUsable);
+  const preferred = groups.find((group) => group.id === defaultGroupId);
+  const groupId = installAIGroupUsable(preferred) ? preferred!.id : usable[0]?.id ?? defaultGroupId ?? groups[0]?.id ?? '';
+  return { groupId, noModel: usable.length === 0 };
+}

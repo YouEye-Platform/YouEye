@@ -45,6 +45,7 @@ const ROUTES = [
   ["/api/ui-bridge/branding/upload", "bridge"],
   ["/api/ui-bridge/core-component", "bridge"],
   ["/api/ui-bridge/language", "bridge"],
+  ["/api/ui-bridge/notifications/withdraw", "bridge"],
   ["/api/ui-bridge/settings/[...path]", "bridge"],
   ["/api/ui-bridge/timezone", "bridge"],
   ["/api/ui-bridge/user-avatar", "bridge"],

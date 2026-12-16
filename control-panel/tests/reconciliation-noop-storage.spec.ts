@@ -171,6 +171,12 @@ function connections(initial: FixtureBridge[], options: {
     },
     '../market/connection-port': { connectionPort },
     '../incus/container-ip': { getContainerIP: async (name: string) => ips[name] },
+    // Caddy's root, as root-ca.ts gives it: null when it can't be read.
+    '../caddy/root-ca': {
+      readCaddyRootCertificate: async () => {
+        try { return (await (options.download ?? (async () => Buffer.from('fixture-ca')))()).toString('utf8'); } catch { return null; }
+      },
+    },
     '../incus/server': {
       incusDownloadFile: options.download ?? (async () => Buffer.from('fixture-ca')),
       incusRequest: async (_method: string, route: string) => {
@@ -336,14 +342,14 @@ test('(6) an inner failure keeps the public message and carries the real cause',
   const f = connections([searchToSearxng], { download: async () => { throw new Error('caddy root.crt unreadable'); } });
   const error: any = await f.api.pushConnectionsToUI('search', { required: true }).catch((e: unknown) => e);
   assert.equal(error.message, 'Current UI connection projection could not be verified');
-  assert.equal(error.cause.message, 'caddy root.crt unreadable');
+  assert.equal(error.cause.message, 'Caddy\'s root certificate could not be read');
   // A hostname mismatch names the connection and its target.
   const g = connections([{ ...searchToSearxng, url: 'https://elsewhere.home.test' }]);
   const mismatch: any = await g.api.pushConnectionsToUI('search', { required: true }).catch((e: unknown) => e);
   assert.match(mismatch.cause.message, /search-to-searxng .*searxng/);
   // The non-fatal path logs the cause instead of dropping it.
   await f.api.pushConnectionsToUI('search');
-  assert.match(f.warnings.join('\n'), /Failed to push connections to UI for search: caddy root\.crt unreadable/);
+  assert.match(f.warnings.join('\n'), /Failed to push connections to UI for search: Caddy's root certificate could not be read/);
 });
 
 test('deactivation keeps a grant another connection uses', async () => {

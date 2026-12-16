@@ -151,6 +151,8 @@ type Status struct {
 	// factory reset clears it).
 	Claimed      bool `json:"claimed"`
 	ResetPending bool `json:"owner_reset_pending"`
+	// ScreenOffAfterMinutes is the box's screen setting in force (0 = never).
+	ScreenOffAfterMinutes int `json:"screen_off_after_minutes"`
 }
 
 type AccountStatus struct {
@@ -169,7 +171,8 @@ func (m *Manager) Status() (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	status := Status{Accounts: []AccountStatus{}, RootPasswordSet: ValidHash(record.RootPasswordHash), PasswordSSH: record.PasswordSSH, Claimed: record.Claimed}
+	status := Status{Accounts: []AccountStatus{}, RootPasswordSet: ValidHash(record.RootPasswordHash), PasswordSSH: record.PasswordSSH, Claimed: record.Claimed,
+		ScreenOffAfterMinutes: record.ScreenOffAfter()}
 	if record.PasswordSSH {
 		status.SSHScope = m.Subnet()
 	}

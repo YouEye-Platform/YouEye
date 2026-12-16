@@ -1,8 +1,9 @@
 "use client";
 
 /**
- * An open folder: it grows out of its tile over the blurred grid, shows its name (click to rename), its apps
- * (drag to reorder, or out to take one out), Pin folder to drawer and close; closing shrinks it back into the tile.
+ * An open folder: it grows out of its tile over the blurred grid (the window, or All apps' box), shows its name
+ * (click to rename), its apps (drag to reorder, or out to take one out), Pin folder to drawer and close; closing
+ * shrinks it back into the tile.
  */
 
 import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
@@ -65,6 +66,8 @@ export function FolderPanel(props: {
   renaming: boolean;
   pinned: boolean;
   phone: boolean;
+  /** Inside All apps' box (an overlay): the scrim and the panel cover the box only, not the window. */
+  contained?: boolean;
   labels: { close: string; rename: string; folderName: string; pin: string; inDrawer: string };
   layerRef: RefObject<HTMLDivElement | null>;
   panelRef: RefObject<HTMLDivElement | null>;
@@ -75,7 +78,7 @@ export function FolderPanel(props: {
   onClose: () => void;
   children: ReactNode;
 }) {
-  const { folderId, name, subtitle, renaming, pinned, phone, labels, layerRef, panelRef } = props;
+  const { folderId, name, subtitle, renaming, pinned, phone, contained, labels, layerRef, panelRef } = props;
   const inputRef = useRef<HTMLInputElement | null>(null);
   const done = useRef(false);
 
@@ -122,7 +125,7 @@ export function FolderPanel(props: {
   };
 
   return (
-    <div ref={layerRef} className="fixed inset-0 z-40 flex items-center justify-center p-4">
+    <div ref={layerRef} className={`${contained ? "absolute" : "fixed"} inset-0 z-40 flex items-center justify-center p-4`}>
       <div data-folder-scrim="" aria-hidden="true" className="absolute inset-0 bg-[color-mix(in_srgb,var(--background)_22%,transparent)] backdrop-blur-[14px]" onClick={props.onClose} />
       <div
         ref={panelRef}
@@ -130,7 +133,7 @@ export function FolderPanel(props: {
         role="dialog"
         aria-modal="true"
         aria-label={name}
-        className={`relative max-h-[calc(100vh-120px)] w-[min(600px,100%)] overflow-auto text-foreground ${phone ? "rounded-[30px] px-2.5 pb-3 pt-[18px]" : "rounded-[32px] px-[22px] pb-4 pt-[22px]"} ${MATERIAL} ${FLOAT_SHADOW}`}
+        className={`relative ${contained ? "max-h-full" : "max-h-[calc(100vh-120px)]"} w-[min(600px,100%)] overflow-auto text-foreground ${phone ? "rounded-[30px] px-2.5 pb-3 pt-[18px]" : "rounded-[32px] px-[22px] pb-4 pt-[22px]"} ${MATERIAL} ${FLOAT_SHADOW}`}
       >
         <div data-folder-content="">
           <div className="mx-10 mb-2.5 flex justify-center">

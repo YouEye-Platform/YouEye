@@ -39,6 +39,7 @@ import { cn } from "@/lib/utils";
 import type { PointerSection, PointerSectionIcon } from "@/lib/pointer/ui-manifest";
 import { aiMenu, isAISectionActive } from "./ai-navigation";
 import { ReleaseNotesDot, useReleaseNotesUnread } from "./release-notes";
+import { NetworkKeepLine } from "./network-keep-line";
 
 // You: what only affects the person signed in. This server: what affects everyone (admins).
 const USER_SECTIONS = [
@@ -251,6 +252,8 @@ export function SettingsShell({ children, isAdmin, username, hasUserContext = tr
             {backSection ? navigation(backSection.id) : navigation("back")}
           </Link>
         )}
+        {/* While a change of the box's network address waits for Keep: one line that opens it, on every page. */}
+        <NetworkKeepLine isAdmin={isAdmin} pathname={pathname} />
         {children}
       </main>
     </div>

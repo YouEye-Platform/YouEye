@@ -11,6 +11,8 @@ import * as nicIpv6 from '../src/lib/incus/nic-ipv6';
 import * as configEquality from '../src/lib/incus/config-equality';
 import { connectionInterface } from '../src/lib/incus/connection-nic';
 import * as ipam from '../src/lib/incus/app-network-ipam';
+import * as targetStopped from '../src/lib/bridges/target-stopped';
+import { withRealOperations } from './fixtures/update-provider-harness';
 const require = createRequire(import.meta.url);
 
 // Load app-network.ts with a fake Incus: instances, ACLs and leases in memory.
@@ -154,9 +156,9 @@ function fixture(options: {
   const source = ts.transpileModule(readFileSync('src/lib/incus/app-network.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText;
   const load = () => {
     const loaded: Record<string, any> = {};
-    vm.runInContext(`(function (exports, require) {\n${source}\n})`, context)(loaded, (name: string) => {
+    vm.runInContext(`(function (exports, require) {\n${source}\n})`, context)(loaded, withRealOperations((name: string) => {
       if (name in mocks) return mocks[name]; if (['crypto', 'path', 'node:async_hooks'].includes(name)) return require(name); return {};
-    });
+    }));
     return loaded;
   };
   const exports = load();
@@ -561,7 +563,7 @@ test('the refresh pass checks a running native consumer\'s connection file once,
  * restore or `youeye app connect` runs it. The wire runner fails while sonarr is stopped, as the real one does (the
  * connect file needs both apps' addresses).
  */
-function managerOver(f: ReturnType<typeof fixture>, options: { restartBringsNicUp?: boolean } = {}) {
+function managerOver(f: ReturnType<typeof fixture>, options: { restartBringsNicUp?: boolean; manifests?: Record<string, any>; consumers?: string[] } = {}) {
   let bridges: any[] = [];
   const wired: string[] = [];
   // Restarts (`restartContainer`): Incus's own DHCP client brings every NIC up at an OCI container's start.
@@ -570,6 +572,8 @@ function managerOver(f: ReturnType<typeof fixture>, options: { restartBringsNicU
   const installed: Record<string, any> = {
     sonarr: { appId: 'sonarr', subdomain: 'sonarr', domain: 'home.test', containers: [{ containerName: 'app-sonarr', port: 8989 }] },
     prowlarr: { appId: 'prowlarr', subdomain: 'prowlarr', domain: 'home.test', containers: [{ containerName: 'app-prowlarr', port: 9696 }] },
+    ...Object.fromEntries((options.consumers ?? []).map((appId) => [appId,
+      { appId, subdomain: appId, domain: 'home.test', containers: [{ containerName: `app-${appId}`, port: 8000 }] }])),
   };
   const passthrough = async (_key: string, work: () => Promise<unknown>) => work();
   const mocks: Record<string, unknown> = {
@@ -585,7 +589,11 @@ function managerOver(f: ReturnType<typeof fixture>, options: { restartBringsNicU
     },
     './internet-store': { listInternetGrants: async () => [] },
     '../market/metadata': { readInstallMetadata: async (appId: string) => installed[appId] ?? null, listInstalledApps: async () => Object.values(installed) },
-    '../market/frozen-manifest': { readInstalledAppManifest: async () => { throw new Error('no manifest in this fixture'); } },
+    '../market/frozen-manifest': { readInstalledAppManifest: async (appId: string) => {
+      if (options.manifests?.[appId]) return options.manifests[appId];
+      throw new Error('no manifest in this fixture');
+    } },
+    './target-stopped': targetStopped,
     '../market/connection-port': { connectionPort },
     '../incus/container-ip': { getContainerIP: async () => '10.10.0.2' },
     '../incus/server': {
@@ -622,7 +630,7 @@ function managerOver(f: ReturnType<typeof fixture>, options: { restartBringsNicU
   const source = ts.transpileModule(readFileSync('src/lib/bridges/manager.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText;
   vm.runInNewContext(source, {
     exports, process: { env: {} }, setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, Buffer, structuredClone, AbortController,
-    require: (name: string) => mocks[name] ?? (['crypto', 'path', 'node:crypto'].includes(name) ? require(name) : {}),
+    require: withRealOperations((name: string) => mocks[name] ?? (['crypto', 'path', 'node:crypto'].includes(name) ? require(name) : {})),
     fetch: async () => ({ ok: true }), console: { log() {}, warn() {}, error() {} },
   });
   return { api: exports, wired, restarts, files, bridges: () => bridges };
@@ -819,4 +827,123 @@ test('Caddy\'s app NIC that gets no lease (exit 6 or 7) is tried once more 3 s l
   await k.exports.addCaddyToAppNetwork('prowlarr');
   assert.equal(k.execs.length, 1);
   assert.ok(!k.clock.slept.includes(3000));
+});
+
+test('a connection to a stopped target whose lease has run out is made; its ACL lets nothing through until the target starts', async () => {
+  const f = fixture({ sourceExists: true, stopped: ['app-prowlarr'] });
+  (f.target as { address: string | null }).address = null;
+  assert.equal(await f.exports.grantBridgeAccess('app-sonarr', 'prowlarr', 'app-prowlarr'), 'active');
+  const acl = f.acls['ye-grant-app-sonarr-to-prowlarr'];
+  assert.ok(acl, 'the ACL is made');
+  assert.deepEqual([acl.egress, acl.ingress], [[], []], 'with no rule: the NIC\'s default rejects everything');
+  assert.equal(f.instances['app-sonarr'].devices['net-prowlarr']['security.acls'], 'ye-grant-app-sonarr-to-prowlarr');
+  // A pass while the target is still stopped changes nothing and does not wait.
+  const slept = f.clock.slept.length;
+  assert.equal((await f.exports.refreshBridgeAccess('app-sonarr', 'prowlarr', 'app-prowlarr')).aclChanged, false);
+  assert.equal(f.clock.slept.length, slept, 'no wait for a stopped target');
+  // The target starts; its lease comes a moment later: the refresh after the start waits for it.
+  f.stopped.delete('app-prowlarr');
+  let looks = 0;
+  Object.defineProperty(f.target, 'address', { enumerable: true, get: () => (++looks <= 3 ? null : '10.76.0.7') });
+  assert.equal((await f.exports.refreshBridgeAccess('app-sonarr', 'prowlarr', 'app-prowlarr')).aclChanged, true);
+  const after = f.acls['ye-grant-app-sonarr-to-prowlarr'];
+  assert.deepEqual(after.egress.map((rule: any) => [rule.action, rule.state, rule.destination]), [['allow', 'enabled', '10.76.0.7/32']]);
+  assert.deepEqual(after.ingress.map((rule: any) => rule.source), ['10.76.0.7/32']);
+});
+
+test('a started target that gets no address keeps the connection waiting, within the wait\'s bound', async () => {
+  const f = fixture({ sourceExists: true, stopped: ['app-prowlarr'] });
+  (f.target as { address: string | null }).address = null;
+  await f.exports.grantBridgeAccess('app-sonarr', 'prowlarr', 'app-prowlarr');
+  f.stopped.delete('app-prowlarr');
+  const started = f.clock.now;
+  assert.equal((await f.exports.refreshBridgeAccess('app-sonarr', 'prowlarr', 'app-prowlarr')).aclChanged, false);
+  const waited = f.clock.now - started;
+  assert.ok(waited >= f.exports.STARTED_TARGET_ADDRESS_WAIT.limitMs && waited <= f.exports.STARTED_TARGET_ADDRESS_WAIT.limitMs + 2000, `waited ${waited} ms`);
+  assert.deepEqual(f.acls['ye-grant-app-sonarr-to-prowlarr'].egress, []);
+});
+
+test('several connections waiting for one started target that gets no address wait for it once in a pass', async () => {
+  const f = fixture({ sourceExists: true, stopped: ['app-prowlarr'], consumers: ['app-radarr', 'app-lidarr'] });
+  (f.target as { address: string | null }).address = null;
+  for (const consumer of ['app-sonarr', 'app-radarr', 'app-lidarr']) {
+    assert.equal(await f.exports.grantBridgeAccess(consumer, 'prowlarr', 'app-prowlarr'), 'active');
+  }
+  f.stopped.delete('app-prowlarr');
+  const limit = f.exports.STARTED_TARGET_ADDRESS_WAIT.limitMs;
+  // One pass (refreshConnectionGrants shares the map): the first connection waits the bound, the others not again.
+  const pass = new Map();
+  let started = f.clock.now;
+  for (const consumer of ['app-sonarr', 'app-radarr', 'app-lidarr']) {
+    assert.equal((await f.exports.refreshBridgeAccess(consumer, 'prowlarr', 'app-prowlarr', pass)).aclChanged, false);
+  }
+  let waited = f.clock.now - started;
+  assert.ok(waited >= limit && waited <= limit + 2000, `one pass waited ${waited} ms, not ${limit} ms once`);
+  // The next pass waits once more (the lease may have come meanwhile), again only once.
+  started = f.clock.now;
+  const next = new Map();
+  for (const consumer of ['app-sonarr', 'app-radarr', 'app-lidarr']) {
+    await f.exports.refreshBridgeAccess(consumer, 'prowlarr', 'app-prowlarr', next);
+  }
+  waited = f.clock.now - started;
+  assert.ok(waited >= limit && waited <= limit + 2000, `the next pass waited ${waited} ms`);
+  // Once the lease comes, every waiting connection is pointed at it in one pass, with one wait at most.
+  f.target.address = '10.76.0.9';
+  const last = new Map();
+  for (const consumer of ['app-sonarr', 'app-radarr', 'app-lidarr']) {
+    assert.equal((await f.exports.refreshBridgeAccess(consumer, 'prowlarr', 'app-prowlarr', last)).aclChanged, true);
+    assert.deepEqual(f.acls[`ye-grant-${consumer}-to-prowlarr`].egress.map((rule: any) => rule.destination), ['10.76.0.9/32']);
+  }
+});
+
+test('the start of a target that gets no address holds its connection refresh once, not once per waiting connection', async () => {
+  const f = fixture({ sourceExists: true, stopped: ['app-prowlarr'], consumers: ['app-radarr', 'app-lidarr'] });
+  (f.target as { address: string | null }).address = null;
+  const m = managerOver(f, { consumers: ['radarr', 'lidarr'] });
+  for (const consumer of ['sonarr', 'radarr', 'lidarr']) await m.api.connectApps(consumer, 'prowlarr', 'settings');
+  assert.equal(m.bridges().filter((bridge: any) => bridge.active).length, 3);
+  // Prowlarr starts (apps/lifecycle.ts refreshes its connections) and its DHCP never answers.
+  f.stopped.delete('app-prowlarr');
+  const limit = f.exports.STARTED_TARGET_ADDRESS_WAIT.limitMs;
+  const started = f.clock.now;
+  assert.equal((await m.api.refreshConnectionGrants('prowlarr')).length, 0);
+  const waited = f.clock.now - started;
+  assert.ok(waited >= limit && waited <= limit + 2000, `the start waited ${waited} ms, not ${limit} ms once`);
+});
+
+test('youeye app connect sonarr prowlarr with prowlarr stopped and no lease: connected, wired once prowlarr starts, no error', async () => {
+  const f = fixture({ sourceExists: true, stopped: ['app-prowlarr'] });
+  (f.target as { address: string | null }).address = null;
+  const m = managerOver(f);
+  const result = await m.api.connectApps('sonarr', 'prowlarr', 'settings');
+  const [stored] = m.bridges();
+  assert.equal(stored.active, true);
+  assert.equal(stored.accessMode, 'network');
+  assert.ok(f.instances['app-sonarr'].devices['net-prowlarr'], 'the NIC is in place');
+  assert.equal(result.setupFailed, undefined);
+  // Prowlarr starts (apps/lifecycle.ts refreshes its connections): the ACL now lets Sonarr reach it.
+  f.stopped.delete('app-prowlarr');
+  f.target.address = '10.76.0.8';
+  assert.equal((await m.api.refreshConnectionGrants('prowlarr')).length, 0);
+  assert.deepEqual(f.acls['ye-grant-app-sonarr-to-prowlarr'].egress.map((rule: any) => rule.destination), ['10.76.0.8/32']);
+});
+
+test('a scoped connection to a stopped app is refused with "Start … first, then connect", a 409, and leaves nothing behind', async () => {
+  const f = fixture({ sourceExists: true, stopped: ['app-prowlarr'] });
+  const m = managerOver(f, { manifests: {
+    sonarr: { metadata: { name: 'Sonarr' }, wants: [{ appId: 'prowlarr', proxy: { paths: ['/api/v1/indexer'] } }] },
+    prowlarr: { metadata: { name: 'Prowlarr' } },
+  } });
+  m.files['app-sonarr:/etc/app-sonarr.env'] = 'YOUEYE_APP_TOKEN=fixture\n';
+  await assert.rejects(m.api.connectApps('sonarr', 'prowlarr', 'settings'), (error: any) => {
+    assert.equal(targetStopped.isConnectionTargetStopped(error), true, String(error?.stack ?? error));
+    assert.equal(error.message, 'Start Prowlarr first, then connect');
+    return true;
+  });
+  assert.equal(m.bridges()[0].active, false);
+  assert.equal(f.instances['app-sonarr'].devices['net-prowlarr'], undefined);
+  const { lifecycleBusyResponse } = await import('../src/lib/http/lifecycle-busy');
+  const response = lifecycleBusyResponse(new targetStopped.ConnectionTargetStoppedError('Prowlarr'));
+  assert.equal(response?.status, 409);
+  assert.deepEqual(await response?.json(), { error: 'Start Prowlarr first, then connect', code: 'connection-target-stopped' });
 });

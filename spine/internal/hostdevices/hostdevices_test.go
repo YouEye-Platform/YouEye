@@ -96,7 +96,9 @@ func TestUSBWithoutAUSBBusIsAnEmptyList(t *testing.T) {
 func lanReader(sys string, route string) *Reader {
 	return &Reader{SysRoot: sys, Route: func(context.Context) ([]byte, error) { return []byte(route), nil },
 		Addresses: func(context.Context) ([]byte, error) {
-			return []byte(`[{"ifname":"enp1s0","addr_info":[{"family":"inet","local":"192.0.2.10","scope":"global"}]}]`), nil
+			return []byte(`[{"ifname":"lo","addr_info":[{"family":"inet","local":"127.0.0.1","prefixlen":8,"scope":"host"}]},` +
+				`{"ifname":"enp1s0","addr_info":[{"family":"inet","local":"192.0.2.10","prefixlen":24,"scope":"global"}]},` +
+				`{"ifname":"wlp2s0","addr_info":[{"family":"inet","local":"198.51.100.7","prefixlen":22,"scope":"global"}]}]`), nil
 		}}
 }
 
@@ -104,14 +106,59 @@ func TestLANNamesTheWiredInterfaceOfTheDefaultRoute(t *testing.T) {
 	sys, _ := scratch(t)
 	write(t, filepath.Join(sys, "class", "net", "enp1s0", "type"), "1")
 	got := lanReader(sys, `[{"dst":"1.1.1.1","gateway":"192.0.2.1","dev":"enp1s0","prefsrc":"192.0.2.10"}]`).LAN()
-	want := LANParent{Schema: LANSchema, Kind: "wired", Interface: "enp1s0", Address: "192.0.2.10", Gateway: "192.0.2.1"}
+	want := LANParent{Schema: LANSchema, Kind: "wired", Interface: "enp1s0", Address: "192.0.2.10", Gateway: "192.0.2.1", Prefix: 24}
 	if got != want {
 		t.Fatalf("LAN() = %+v, want %+v", got, want)
 	}
-	// Without prefsrc the interface's own address is used.
+	// Without prefsrc the interface's own address is used, with its prefix.
 	got = lanReader(sys, `[{"dst":"1.1.1.1","gateway":"192.0.2.1","dev":"enp1s0"}]`).LAN()
-	if got.Address != "192.0.2.10" || got.Kind != "wired" {
+	if got.Address != "192.0.2.10" || got.Kind != "wired" || got.Prefix != 24 {
 		t.Fatalf("LAN() without prefsrc = %+v", got)
+	}
+}
+
+func TestLANPrefixIsTheOneOfTheRoutesAddress(t *testing.T) {
+	sys, _ := scratch(t)
+	write(t, filepath.Join(sys, "class", "net", "enp1s0", "type"), "1")
+	write(t, filepath.Join(sys, "class", "net", "wlp2s0", "wireless", "x"), "")
+	reader := func(route, addresses string, err error) *Reader {
+		return &Reader{SysRoot: sys, Route: func(context.Context) ([]byte, error) { return []byte(route), nil },
+			Addresses: func(context.Context) ([]byte, error) { return []byte(addresses), err }}
+	}
+	// A box with two addresses on its card: the prefix of the address the route uses, not of the first one.
+	two := `[{"ifname":"enp1s0","addr_info":[{"family":"inet6","local":"2001:db8::1","prefixlen":64,"scope":"global"},` +
+		`{"family":"inet","local":"169.254.3.4","prefixlen":16,"scope":"link"},` +
+		`{"family":"inet","local":"10.1.0.5","prefixlen":16,"scope":"global"},` +
+		`{"family":"inet","local":"192.168.77.40","prefixlen":24,"scope":"global"}]}]`
+	got := reader(`[{"gateway":"192.168.77.1","dev":"enp1s0","prefsrc":"192.168.77.40"}]`, two, nil).LAN()
+	if got.Address != "192.168.77.40" || got.Prefix != 24 {
+		t.Fatalf("LAN() with two addresses = %+v, want 192.168.77.40/24", got)
+	}
+	// Without prefsrc: the first global IPv4 address and its prefix.
+	got = reader(`[{"gateway":"10.1.0.1","dev":"enp1s0"}]`, two, nil).LAN()
+	if got.Address != "10.1.0.5" || got.Prefix != 16 {
+		t.Fatalf("LAN() without prefsrc = %+v, want 10.1.0.5/16", got)
+	}
+	// Wi-Fi boxes have a home network too.
+	got = lanReader(sys, `[{"gateway":"198.51.100.1","dev":"wlp2s0","prefsrc":"198.51.100.7"}]`).LAN()
+	if got.Kind != "wireless" || got.Prefix != 22 {
+		t.Fatalf("LAN() on Wi-Fi = %+v, want prefix 22", got)
+	}
+	// The address list unreadable, or a prefix out of range: the address from the route, no prefix (unknown).
+	for _, c := range []struct {
+		addresses string
+		err       error
+	}{
+		{"", context.DeadlineExceeded},
+		{"not json", nil},
+		{`[{"ifname":"enp1s0","addr_info":[{"family":"inet","local":"192.168.77.40","prefixlen":33,"scope":"global"}]}]`, nil},
+		{`[{"ifname":"enp1s0","addr_info":[{"family":"inet","local":"192.168.77.41","prefixlen":24,"scope":"global"}]}]`, nil},
+		{`[{"ifname":"eth9","addr_info":[{"family":"inet","local":"192.168.77.40","prefixlen":24,"scope":"global"}]}]`, nil},
+	} {
+		got = reader(`[{"gateway":"192.168.77.1","dev":"enp1s0","prefsrc":"192.168.77.40"}]`, c.addresses, c.err).LAN()
+		if got.Address != "192.168.77.40" || got.Prefix != 0 || got.Kind != "wired" {
+			t.Fatalf("LAN() with addresses %q = %+v, want the route's address and no prefix", c.addresses, got)
+		}
 	}
 }
 

@@ -82,13 +82,8 @@ const defaultIO: AutostartOrderIO = {
     const patched = await incusRequest('PATCH', `/1.0/instances/${encodeURIComponent(name)}`,
       { config: { [AUTOSTART_PRIORITY_KEY]: priority } });
     if (patched.type === 'error') throw new Error(patched.error || 'Incus refused the change');
-    if (patched.type === 'async' && patched.operation) {
-      const settled = await incusRequest<{ status?: string; err?: string }>('GET', `${patched.operation}/wait?timeout=60`,
-        undefined, { timeout: 90_000 });
-      if (settled.type === 'error' || settled.metadata?.status !== 'Success') {
-        throw new Error(settled.error || settled.metadata?.err || 'Incus did not finish the change');
-      }
-    }
+    const { waitForIncusOperation } = await import('@/lib/incus/operations');
+    await waitForIncusOperation(patched, 60, `Start priority of ${name}`);
   },
   log: line => console.log(`[autostart-order] ${line}`),
 };

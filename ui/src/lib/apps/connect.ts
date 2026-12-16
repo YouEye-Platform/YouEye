@@ -25,6 +25,44 @@ export interface AppConnect {
   ports: AppConnectPort[];
   /** The app's own words on which program to use and what to type. */
   howToConnect: string | null;
+  /** An away-from-home app (Tailscale, NetBird, Pangolin): the network it joins the box to; null for any other app. */
+  remoteAccess: AppRemoteAccess | null;
+}
+
+export interface AppRemoteAccess {
+  network: string;
+  /** Whether the Control Panel last read it as connected; null before its first read. */
+  connected: boolean | null;
+  /** Devices on the whole home network are reachable too, not only the box. */
+  homeNetwork: boolean;
+  /** Where people get the network's app for their phones and laptops (https only). */
+  getApp: string | null;
+}
+
+/** An https:// address that is safe to show as a link; null otherwise. */
+export function safeHttpsLink(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 2000) return null;
+  try {
+    const url = new URL(value.trim());
+    if (url.protocol !== "https:" || url.username || url.password || !url.hostname) return null;
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+function remoteAccessOf(raw: Record<string, unknown> | null): AppRemoteAccess | null {
+  const value = raw?.remoteAccess;
+  if (!value || typeof value !== "object") return null;
+  const r = value as Record<string, unknown>;
+  const network = text(r.network, 64);
+  if (!network) return null;
+  return {
+    network,
+    connected: typeof r.connected === "boolean" ? r.connected : null,
+    homeNetwork: r.homeNetwork === true,
+    getApp: safeHttpsLink(r.getApp),
+  };
 }
 
 const HOSTNAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/i;
@@ -63,6 +101,7 @@ export function appConnect(manifest: unknown): AppConnect | null {
     boxAddress: boxAddress && IPV4.test(boxAddress) ? boxAddress : null,
     ports: ports.sort((a, b) => a.port - b.port),
     howToConnect: text(m.howToConnect, 2000),
+    remoteAccess: remoteAccessOf(raw),
   };
 }
 
@@ -77,4 +116,13 @@ export function connectPageUrl(appId: string, dashboardOrigin = ""): string {
 /** Whether an app tile opens the "How to connect" page instead of the app's own address. */
 export function opensConnectPage(manifest: unknown): boolean {
   return appConnect(manifest)?.noWebPage === true;
+}
+
+/** The dashboard's own https address from the request's host (a name, with an optional port); null when unusable. */
+export function dashboardAddress(host: string | null | undefined): string | null {
+  const value = (host ?? "").split(",")[0].trim().toLowerCase();
+  const match = /^([a-z0-9.-]+)(?::(\d{1,5}))?$/.exec(value);
+  if (!match || !(HOSTNAME.test(match[1]) || IPV4.test(match[1]))) return null;
+  const port = match[2] && match[2] !== "443" ? `:${match[2]}` : "";
+  return `https://${match[1]}${port}`;
 }

@@ -38,8 +38,6 @@ const ALLOWED: Record<string, string> = {
     'the first start of a native app container a restore just made, before any connection NIC is added',
   'lib/backup/full-restore.ts#startContainerAfterRestore':
     "the platform's own services after a server restore: no app operation holds them",
-  'lib/language/service.ts#updateAppLanguage':
-    "a language change outside any app operation: the route guard's own repair after the start event runs at once",
   'lib/apps/pihole-api.ts#resyncPiholePassword': 'Pi-hole, a platform service: no app operation holds it',
   'app/api/apps/pihole/control/route.ts#containerAction': 'Pi-hole, a platform service: no app operation holds it',
 };

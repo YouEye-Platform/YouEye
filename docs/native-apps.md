@@ -14,7 +14,7 @@ The six below are YouEye's reference apps. Container apps from the Market are de
 | Search | `YE-App-Search` | Web search through a connected search engine app (SearXNG or any `search-engine`) |
 | Translate | `YE-App-Translate` | Translation (MyMemory) |
 | Weather | `YE-App-Weather` | Forecasts for saved places (Open-Meteo) |
-| Cinema | `YE-App-Cinema` | Movies and TV from TMDB, watchlists, reviews; can connect to Jellyfin |
+| Cinema | `YE-App-Cinema` | Movies and TV from TMDB, watchlists, reviews |
 
 The template for new ones is **YouEye-Canvas**. A market lists a native app as an app folder like any other
 (`apps/<id>/youeye-app.yaml`, index entry `kind: native`); its manifest pins the app's package, the `standalone.tar`
@@ -196,6 +196,11 @@ The same token also works on these UI routes under `/api/v1/` (Canvas derives th
 `permissions/check`, `permissions/request`, `my-connections`, `apps/surfaces`, `apps/<id>/launch-requirements`.
 Canvas wraps them in `src/lib/api/index.ts` and `src/lib/connections/`.
 
+`PUT apps/<id>/user-settings` replaces the app's own settings object (the person's settings under the app's id) and
+nothing else; two saves at once, by the app and by the dashboard, both hold. An app whose id is one of the
+dashboard's own keys there (`background`, `language`, `themeMode`, `drawerPrefs`, `phoneHome`, `notifications`,
+`wordartOverride`) gets `400`.
+
 **Which UI routes an app reaches.** App containers reach the UI directly on port 3000. The UI's proxy
 (`ui/src/proxy.ts`) lets a request with `X-YouEye-App` and `X-YouEye-User` through without a session only to the
 gateway routes and the `/api/v1/` routes above (`APP_SERVICE_ROUTES`), each of which checks the app's token itself;
@@ -225,6 +230,13 @@ notification, 400 for an `action.url` of any other kind (`javascript:`, `data:`,
 `system` or `youeye`, which name YouEye's own notices), 429 past the rate limit.
 Canvas's `sendNotification()` (`src/lib/api/index.ts`) makes the call. An app cannot read the inbox (it is the
 dashboard's, browser sessions only).
+
+Every other link an app gives the dashboard follows the same rule (`safeActionUrl` in
+`ui/src/lib/notifications/action-url.ts`): a timeline entry's `data.url` and `data.actionUrl`, the way back from the
+permission page (`return_to`), and a bookmark in the bookmarks widget are links only when they are an `https:` or
+`http:` address or a dashboard path; anything else shows as text, or not at all, and opens nothing. The manifest's
+`sso.entry_url` is used only when it is a path on the app's own address (`/login`); otherwise the app opens at its
+address.
 
 **Permissions** are asked per person, never granted by the install. A surface names the ones it needs in its
 `permissions:` (app-manifest.md); `profile:read` is asked for every native app. The person is asked on YouEye ID's
@@ -350,7 +362,10 @@ A native app is a YouEye ID OAuth client like any Market app (client `youeye-app
   `GET /api/v1/apps/surfaces`.
 - **Framing.** Every surface is an iframe of `https://<subdomain>.<domain><embed>`, rendered by
   `ui/src/components/embeds/unified-embed.tsx` (sandbox `allow-scripts allow-same-origin allow-forms`, 5 s load
-  timeout).
+  timeout). The frame's `color-scheme` is `normal`: an embed page that declares none then stays transparent on a dark
+  dashboard (a frame whose scheme differs from its page's gets an opaque light backdrop, a white box). So an embed
+  page declares no `color-scheme` of its own (no `color-scheme: dark` and no `<meta name="color-scheme">`); it
+  follows the dashboard's mode with its own colors.
 - **Protocol.** The embed page posts to its parent: `{type: "youeye:ready"}` once it paints,
   `{type: "youeye:resize", height}` when its height changes, `{type: "youeye:action", action, data?}`, and
   `{type: "youeye:open", url}` for a link. The UI accepts messages only from that iframe and from the app's own
@@ -362,6 +377,12 @@ A native app is a YouEye ID OAuth client like any Market app (client `youeye-app
   `src/lib/embed/` and working examples of all five kinds under `src/app/embed/`.
 - Embed routes must stay public in the app's proxy (Canvas: `publicRoutes: ["/embed/"]`), because the
   dashboard frames them.
+- **No header in an embed.** The dashboard shows several embeds on one page, and the header loads frames of its own
+  (the drawer, All apps, the bell's list, the account menu). So the root layout (`src/app/layout.tsx`) keeps only
+  the page itself (`<html>`, the theme, the providers), and the header, the phone's bar and the app's `<main>` are in
+  the layout of a route group, `src/app/(app)/layout.tsx`, which holds every page of the app but the embeds and the
+  API (the group adds nothing to the URL). `tests/embed-without-header` checks it: in the layouts, and, given a
+  build, in the HTML the server sends for each embed the manifest names.
 
 ## The header: the dashboard's menus in frames
 
@@ -413,6 +434,14 @@ The rules are in `ui/src/lib/account-embed.ts`. An app takes a message only when
 and from the menu's own frame (`event.source` is that frame's window), so another page or another of the dashboard's
 frames can neither sign it out nor change its look; the apps' side is `readAccountMessage` in `youeye-links.ts`. The
 header config's `user_menu` fields stay for apps from before.
+
+**Each shell hears only its own frames.** A page holds the header's frames (the drawer and All apps, the bell's list,
+the account menu) and the phone's (YouEye's sheet, the app list's sheet) together, and the dashboard sends the same
+messages from each. So every listener checks `event.source` against its own frame: the drawer's "All apps" opens the
+header's All apps and never the phone's sheet as well (`readSheetMessage` in `youeye-links.ts` takes the sheet's
+messages only from the sheet's frame and only while it is open). The header's frames load ahead of a click only where
+its buttons show: not at a phone's width or in the installed app (`PHONE_SHELL_MEDIA`, the same query the stylesheet
+uses to hide them; `header-shown.ts`). The Control Panel's header does the same.
 
 ## Building and releasing
 

@@ -97,7 +97,7 @@ export async function readFrozenUpdateManifest(appId: string, installedVersion?:
   const result = await execCommand('youeye-postgres', [
     'psql', '-U', 'youeye', '-d', 'youeye_ui', '-At', '-v', 'ON_ERROR_STOP=1', '-c',
     `SELECT manifest::text FROM apps WHERE id='${appId}'`,
-  ], { timeout: 10_000 });
+  ], { timeout: 10_000, wholeStdout: true });
   if (result.exitCode !== 0) {
     throw new AppUpdatePreflightError('frozen-manifest-unavailable',
       'The installed app manifest could not be read.');

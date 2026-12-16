@@ -264,3 +264,23 @@ test('HTTPS requests reuse TLS connections and honor inactivity and explicit abs
     assert.equal((await transport.request<{ metadata: string }>('GET', '/')).metadata, 'ok');
   } finally { transport.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(root, { recursive: true }); }
 });
+
+test('a read can carry its ETag, and a write sends If-Match; other answers stay as Incus sent them', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'incus-etag-'));
+  const seen: Array<string | undefined> = [];
+  const server = createServer((req, res) => {
+    req.resume();
+    seen.push(req.headers['if-match']);
+    res.writeHead(200, { ETag: '"abc"', 'Content-Type': 'application/json' });
+    res.end('{"type":"sync","metadata":{}}');
+  });
+  const socketPath = path.join(root, 'incus.sock');
+  await new Promise<void>(resolve => server.listen(socketPath, resolve));
+  const transport = createIncusTransport(() => ({ tls: false, socketPath }));
+  try {
+    assert.deepEqual(await transport.request('GET', '/1.0/instances/a', undefined, { etag: true }), { type: 'sync', metadata: {}, etag: '"abc"' });
+    assert.deepEqual(await transport.request('GET', '/1.0/instances/a'), { type: 'sync', metadata: {} });
+    await transport.request('PUT', '/1.0/instances/a', { devices: {} }, { ifMatch: '"abc"' });
+    assert.deepEqual(seen, [undefined, undefined, '"abc"']);
+  } finally { transport.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(root, { recursive: true }); }
+});

@@ -8,6 +8,7 @@ import { pushAppRuntimeStatusToUI } from '@/lib/ui/app-status';
 import { randomUUID } from 'crypto';
 import { withAppLifecycle } from '@/lib/market/update-admission';
 import { appReconciler } from './app-reconciler';
+import { waitForIncusOperation } from '../incus/operations';
 
 export type AppPowerAction = 'start' | 'stop' | 'restart' | 'status';
 export type AppRuntimeStatus = 'running' | 'stopped' | 'partial' | 'not-installed' | 'unknown';
@@ -45,20 +46,6 @@ function assertIncusOK(resp: { type?: string; error?: string; error_code?: numbe
   }
 }
 
-async function waitForOperation(operation: string, timeoutSeconds = 90): Promise<void> {
-  const resp = await incusRequest<Record<string, unknown>>(
-    'GET',
-    `${operation}/wait?timeout=${timeoutSeconds}`,
-    undefined,
-    { timeout: (timeoutSeconds + 30) * 1000 },
-  );
-  assertIncusOK(resp, 'Incus operation wait failed');
-  const meta = resp.metadata as Record<string, unknown> | undefined;
-  if (meta?.status === 'Failure') {
-    throw new Error(`Incus operation failed: ${String(meta.err || 'unknown error')}`);
-  }
-}
-
 async function getContainerStatus(name: string): Promise<string> {
   const resp = await incusRequest<Record<string, unknown>>('GET', `/1.0/instances/${encodeURIComponent(name)}/state`);
   if (resp.status_code === 404 || resp.error_code === 404) return 'not-found';
@@ -77,7 +64,7 @@ async function setBootAutostart(name: string, enabled: boolean): Promise<void> {
     throw new Error(`Container ${name} does not exist`);
   }
   assertIncusOK(resp, `Failed to set ${name} boot.autostart`);
-  if (resp.type === 'async' && resp.operation) await waitForOperation(resp.operation);
+  await waitForIncusOperation(resp, 90, `Setting ${name} boot.autostart`);
 }
 
 /** true: the action was taken; false: the container already was where the action leads. */
@@ -102,7 +89,7 @@ async function changeContainerState(
     { timeout: 90_000 },
   );
   assertIncusOK(resp, `Failed to ${action} ${name}`);
-  if (resp.type === 'async' && resp.operation) await waitForOperation(resp.operation);
+  await waitForIncusOperation(resp, 90, `${action[0].toUpperCase()}${action.slice(1)} of ${name}`);
   // The owner's start or restart holds the app: the default route is repaired here, as `lib/incus/snapshot.ts` does
   // after its own starts, before the pending URL change setup and any health wait.
   if (action !== 'stop') await repairRouteAfterStart(name, reason);
@@ -353,6 +340,8 @@ async function controlInstalledAppLocked(
     }
 
     uiStatusSynced = await pushAppRuntimeStatusToUI(meta.appId, 'stopped');
+    // An app that serves AI models: its provider in YouEye AI says it is stopped.
+    void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile(meta.appId)).catch(() => undefined);
     return buildResult(meta, action, containers, uiStatusSynced);
   }
 
@@ -410,6 +399,9 @@ async function controlInstalledAppLocked(
       const { reconcileAdmissionProjections } = await import('@/lib/admission/projection');
       await reconcileAdmissionProjections().catch(() => undefined);
     }
+    // An app that serves AI models: its provider in YouEye AI runs again, at the app's address now (a recreated app
+    // has a new one).
+    void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile(meta.appId)).catch(() => undefined);
     uiStatusSynced = await pushAppRuntimeStatusToUI(meta.appId, result.status === 'running' ? 'healthy' : 'unhealthy');
     return { ...result, uiStatusSynced };
   }

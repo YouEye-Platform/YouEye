@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
+import { withRealOperations } from './fixtures/update-provider-harness';
 
 const root = process.cwd();
 
@@ -50,10 +51,10 @@ function load(options: { exitCode?: number; loadAfter?: number | null; initial?:
   let now = 0;
   const clock = { now: () => now };
   runInNewContext(source, {
-    exports, fetch, console: { log() {}, warn() {}, error() {} },
+    exports, fetch, AbortSignal, console: { log() {}, warn() {}, error() {} },
     Date: { now: () => clock.now() }, JSON, Promise, Set,
     setTimeout: (fn: () => void, ms: number) => { now += ms; fn(); },
-    require: (id: string) => { if (!(id in modules)) throw new Error(`unexpected module ${id}`); return modules[id]; },
+    require: withRealOperations((id: string) => { if (!(id in modules)) throw new Error(`unexpected module ${id}`); return modules[id]; }),
   });
   return { api: exports as Record<string, (...args: string[]) => Promise<void>>, state };
 }

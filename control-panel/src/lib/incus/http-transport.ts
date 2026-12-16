@@ -11,6 +11,15 @@ export type IncusEndpoint =
  * request still queued for one of the pool's sockets emits no error of its own
  * until a socket frees, which may be long after its deadline. Its admission slot
  * is kept until the request is really gone, so stuck sockets still bound the queue. */
+export interface IncusRequestOptions {
+  timeout?: number;
+  deadlineMs?: number;
+  /** Add the answer's ETag header to it as `etag` (a GET before a conditional write). */
+  etag?: boolean;
+  /** Send `If-Match`: Incus refuses the write with error_code 412 when the object changed since that ETag. */
+  ifMatch?: string;
+}
+
 export function createIncusTransport(endpoint: () => IncusEndpoint) {
   // Keep the bounded burst pool across 30-second audits; active requests still
   // retain their independent inactivity/absolute deadlines below.
@@ -19,7 +28,7 @@ export function createIncusTransport(endpoint: () => IncusEndpoint) {
   const httpsAgent = new HttpsAgent(options);
   let pending = 0;
 
-  function request<T>(method: string, path: string, body?: unknown, options?: { timeout?: number; deadlineMs?: number }): Promise<T> {
+  function request<T>(method: string, path: string, body?: unknown, options?: IncusRequestOptions): Promise<T> {
     if (pending >= 256) return Promise.reject(new Error('Incus request queue is full'));
     const ep = endpoint();
     const payload = body === undefined ? '' : JSON.stringify(body);
@@ -52,7 +61,13 @@ export function createIncusTransport(endpoint: () => IncusEndpoint) {
         response.on('data', chunk => chunks.push(Buffer.from(chunk)));
         response.on('error', () => finish(new Error('Incus response interrupted')));
         response.on('end', () => {
-          try { finish(undefined, JSON.parse(Buffer.concat(chunks).toString('utf8')) as T); }
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            // The answer's ETag, for a write with If-Match (only when asked: every other answer stays as Incus sent it).
+            const etag = response.headers.etag;
+            finish(undefined, (options?.etag && typeof etag === 'string' && parsed && typeof parsed === 'object'
+              ? { ...parsed, etag } : parsed) as T);
+          }
           catch { finish(new Error('Failed to parse Incus response')); }
         });
       };
@@ -61,7 +76,8 @@ export function createIncusTransport(endpoint: () => IncusEndpoint) {
           let responseStarted = false;
           const common = {
             method, path,
-            headers: { Host: 'localhost', 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+            headers: { Host: 'localhost', 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload),
+              ...(options?.ifMatch ? { 'If-Match': options.ifMatch } : {}) },
           };
           const req = ep.tls
             // Preserve the existing local Incus client-certificate trust contract.

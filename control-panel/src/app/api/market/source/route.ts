@@ -34,7 +34,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin, requireAdminCsrf } from '@/lib/auth/rbac';
 import { clearCatalogCache } from '@/lib/market/catalog';
-import { marketSourceView, previewMarket, refreshMarketForReader, removeMarketStoresExcept } from '@/lib/market/market-store';
+import { MARKET_READER_WAIT_MS, marketSourceView, previewMarket, refreshMarketForReader, removeMarketStoresExcept } from '@/lib/market/market-store';
 import {
   OFFICIAL_MARKET_AS_CUSTOM, addMarketSource, checkedMarketAddress, dismissRemovedMarketSources, getConfiguredMarketSources,
   getRemovedMarketSources, isOfficialMarketLane, isOfficialMarketSource, setOfficialMarketLane, updateMarketSourceList, type MarketSource,
@@ -87,18 +87,22 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'homeNetworkAddress must be true or false' }, { status: 400 });
   }
   const homeNetwork = body.homeNetworkAddress === true;
+  // One wait for the whole answer: the preview and the first read share it, so a slow market is answered within
+  // `MARKET_READER_WAIT_MS` (it is read on in the background), not twice that.
+  const deadline = Date.now() + MARKET_READER_WAIT_MS;
+  const left = () => Math.max(0, deadline - Date.now());
   try {
     const address = checkedMarketAddress(body.url, { homeNetwork });
     // The official Market is always a source; either of its lanes as a custom market would list every app twice.
     if (isOfficialMarketLane(address)) return NextResponse.json({ error: OFFICIAL_MARKET_AS_CUSTOM }, { status: 400 });
     // Read the market before anything is written: a typing mistake or a page that is not a market adds nothing.
-    const preview = await previewMarket(address, undefined, { scope: { homeNetwork } });
+    const preview = await previewMarket(address, undefined, { scope: { homeNetwork }, readerWaitMs: left() });
     // Without a name from the owner the source is called by its host. What the market calls itself is in
     // `market.name`: its own words, shown as such, never as the box's name for it.
     const source = await addMarketSource({ url: preview.address, name: body.name, id: body.id, homeNetworkAddress: homeNetwork });
     // The first copy of the market, so its apps are listed at once. A failure here leaves the source with its error;
     // a market that takes longer than a reader waits is read on in the background.
-    await refreshMarketForReader(source).catch(() => undefined);
+    await refreshMarketForReader(source, { answerWithinMs: left() }).catch(() => undefined);
     console.log(`[Market] Source ${source.id} (${safeUrl(source.url)})${homeNetwork ? ' on the home network' : ''} added and accepted by ${who(auth.session.username)}`);
     return NextResponse.json({ status: 'ok', source: await marketSourceView(source), ...await listing(await getConfiguredMarketSources()) });
   } catch (error) {

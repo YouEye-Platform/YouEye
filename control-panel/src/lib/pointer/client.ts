@@ -10,12 +10,29 @@ export const POINTER_INFERENCE_PORT = 4002;
 import { allowedPointerManagementPath } from './management-path';
 export { allowedPointerManagementPath } from './management-path';
 
+/**
+ * The session cannot manage AI settings: it is not a YouEye account (the box CLI, a console sign-in), or its account
+ * is gone or inactive. The AI route answers 403 `youeye_account_required` with its message, not "AI unavailable".
+ */
+export class PointerAccountRequiredError extends Error {
+  readonly code = 'youeye_account_required';
+  constructor(message: string) {
+    super(message);
+    this.name = 'PointerAccountRequiredError';
+  }
+}
+
+/** By its code, so an error from another bundle of this module is recognised too. */
+export function isPointerAccountRequired(error: unknown): error is PointerAccountRequiredError {
+  return error instanceof Error && (error as { code?: unknown }).code === 'youeye_account_required';
+}
+
 export async function pointerAssertionForSession(session: SessionPayload) {
   if (session.authMethod === 'pam' || session.authMethod === 'cli') {
-    throw new Error('AI settings require a YouEye user account');
+    throw new PointerAccountRequiredError('AI settings require a YouEye user account');
   }
   const user = await getUserById(session.identityId ?? "");
-  if (!user?.is_active || user.id !== session.identityId) throw new Error('Active YouEye identity account was not found');
+  if (!user?.is_active || user.id !== session.identityId) throw new PointerAccountRequiredError('Active YouEye identity account was not found');
   return createPointerManagementAssertion(user);
 }
 

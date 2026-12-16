@@ -1,4 +1,5 @@
 import { incusRequest } from '@/lib/incus/server';
+import { waitForIncusOperation } from '@/lib/incus/operations';
 import { isUuid } from '../../../../shared/admission';
 
 type RuntimeIdentity = { appId: string; installationId: string; ownerId: string; name: string };
@@ -37,12 +38,7 @@ export async function bindRuntimeOwnership(binding: RuntimeIdentity) {
   const result = await incusRequest('PATCH', `/1.0/instances/${encodeURIComponent(binding.name)}`,
     { config: expected });
   if (result.type === 'error') throw new Error('Runtime ownership write failed');
-  if (result.type === 'async' && result.operation) {
-    const waited = await incusRequest<{ status: string }>('GET', `${result.operation}/wait?timeout=60`);
-    if (waited.type === 'error' || waited.metadata?.status === 'Failure') {
-      throw new Error('Runtime ownership operation failed');
-    }
-  }
+  await waitForIncusOperation(result, 60, 'Runtime ownership operation');
   await verifyRuntimeOwnership(binding);
 }
 /**

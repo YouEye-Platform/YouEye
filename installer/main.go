@@ -26,7 +26,7 @@ func main() {
 		os.Exit(2)
 	}
 	if mode == installer.InstallerModeConsole {
-		if opts.Silent {
+		if opts.Silent && !opts.ConsoleScreenState {
 			fmt.Fprintln(os.Stderr, "the local appliance console is interactive")
 			os.Exit(2)
 		}

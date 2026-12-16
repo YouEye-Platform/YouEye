@@ -54,6 +54,10 @@ function fakeIncus(options: {
       }
       throw new Error(`unexpected ${method} ${path}`);
     },
+    async wait(answer) {
+      if (answer.type === 'error') throw new Error(answer.error ?? 'Incus refused');
+      return answer.metadata;
+    },
     async start(name) { events.push(`start:${name}`); instances.get(name)!.running = true; },
     async waitExec() { return { shell: !options.noShell }; },
     async exec(name, argv, opts) {

@@ -50,6 +50,8 @@ function fixture() {
       incusRequest: async () => ({ metadata: metadata.flatMap(m => m.containers.map(name => ({ name }))) }),
       execCommand: async () => ({ exitCode: 0, stdout: JSON.stringify([...registrations].map(([id, connections]) => ({ id, connections }))) }),
     },
+    // Each pass reads the registrations itself: the cache across passes is ui-registrations-cache.spec.ts's.
+    './ui-registrations-cache': { uiRegistrationsFor: async (_key: string, read: () => Promise<unknown>) => ({ list: await read(), fresh: true }), forgetUIRegistrations() {} },
     '../bridges/manager': { UIProjectionDriftError, refreshConnectionGrants: async () => [], startRewirePass: async () => [], pushConnectionsToUI: async (id: string, options: any) => {
       if (auditFailure && id === 'example0' && options.auditOnly) throw auditFailure;
       if (drift && id === 'example0') {

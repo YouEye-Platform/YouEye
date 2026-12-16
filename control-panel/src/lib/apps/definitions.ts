@@ -167,6 +167,11 @@ export function getAppDefinition(id: string): AppDefinition | undefined {
   return APP_DEFINITIONS.find((a) => a.id === id);
 }
 
+/** The system container whose pinned image is `systemImageId` (`postgresql`, `caddy`, `pihole`). */
+export function getAppBySystemImage(systemImageId: string): AppDefinition | undefined {
+  return APP_DEFINITIONS.find((a) => a.systemImageId === systemImageId);
+}
+
 /** Look up an app definition by container name */
 export function getAppByContainer(containerName: string): AppDefinition | undefined {
   return APP_DEFINITIONS.find((a) =>

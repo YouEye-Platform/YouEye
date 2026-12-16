@@ -15,6 +15,7 @@
  */
 
 import { incusRequest } from '../incus/server';
+import { IncusOperationError, waitForIncusOperation } from '../incus/operations';
 import type { InstallMetadata } from './types';
 
 export const APP_TAG = 'user.youeye.app_id';
@@ -113,31 +114,22 @@ export const INSTANCE_DELETE_LIMITS = { attempts: 3, waits: 3, retryMs: 2_000, s
 
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-type OperationRead = InstanceRead & { metadata?: { status?: string; err?: string } & InstanceRead['metadata'] };
-
 /**
- * Wait for an Incus operation's real outcome: the `operation/wait` answer is an ordinary envelope whether the operation
- * succeeded, failed or is still running, so its `metadata.status` decides. Only `Success` passes; `Failure` or
- * `Cancelled` throws with Incus's error; still running after every wait throws as unconfirmed.
+ * Wait for an Incus operation's real outcome (`waitForIncusOperation`): only `Success` passes; `Failure` or `Cancelled`
+ * throws with Incus's error; still running after every wait throws as unconfirmed (InstanceOperationRunningError,
+ * deleteOwnedInstance): a running delete is not sent again within one call; the next attempt or reconcile pass may
+ * send it again, which is harmless.
  */
 async function waitFor(response: { type?: string; operation?: string; error?: string }, what: string): Promise<void> {
-  if (response.type === 'error') throw new InstanceOwnershipError(`${what} failed${response.error ? `: ${response.error}` : ''}`);
-  if (response.type !== 'async' || !response.operation) return;
-  for (let wait = 0; wait < INSTANCE_DELETE_LIMITS.waits; wait++) {
-    let waited = await incusRequest('GET', `${response.operation}/wait?timeout=60`, undefined, { timeout: 70_000 }) as OperationRead;
-    // A wait that timed out may come back as an error reply while the operation still runs: read the operation itself
-    // before calling it failed. An operation still running after every wait ends the attempts too
-    // (InstanceOperationRunningError, deleteOwnedInstance): a running delete is not sent again within one call; the
-    // next attempt or reconcile pass may send it again, which is harmless.
-    if (waited.type === 'error') waited = await incusRequest('GET', response.operation) as OperationRead;
-    if (waited.type === 'error') throw new InstanceOwnershipError(`${what} failed${waited.error ? `: ${waited.error}` : ''}`);
-    const status = waited.metadata?.status;
-    if (status === 'Success') return;
-    if (status === 'Failure' || status === 'Cancelled' || status === 'Canceled') {
-      throw new InstanceOwnershipError(`${what} failed${waited.metadata?.err ? `: ${waited.metadata.err}` : ''}`);
+  try {
+    await waitForIncusOperation(response, INSTANCE_DELETE_LIMITS.waits * 60, what);
+  } catch (error) {
+    if (error instanceof IncusOperationError && error.outcome === 'timeout') {
+      throw new InstanceOperationRunningError(`${what} did not finish in time`);
     }
+    const reason = error instanceof IncusOperationError ? error.reason : error instanceof Error ? error.message : String(error);
+    throw new InstanceOwnershipError(`${what} failed${reason ? `: ${reason}` : ''}`);
   }
-  throw new InstanceOperationRunningError(`${what} did not finish in time`);
 }
 
 /** Read the instance until it is gone (a finished delete can take a moment to read back absent). */

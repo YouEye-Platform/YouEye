@@ -456,8 +456,11 @@ test('websocket frames: lengths, fragments, masks and control replies', () => {
   assert.equal(rest.length, 3);
   const pong = parseFrames(clientFrame(0xa, Buffer.from('ping!'))).frames[0];
   assert.deepEqual([pong.opcode, pong.payload.toString()], [0xa, 'ping!']);
-  assert.deepEqual(lifecycleEventOf('{"type":"lifecycle","project":"default","metadata":{"action":"instance-started","source":"/1.0/instances/app-sonarr"}}'),
-    { action: 'instance-started', source: '/1.0/instances/app-sonarr', project: 'default' });
+  assert.deepEqual(lifecycleEventOf('{"type":"lifecycle","project":"default","metadata":{"action":"instance-started","source":"/1.0/instances/app-sonarr","requestor":{"username":"root","protocol":"unix"}}}'),
+    { action: 'instance-started', source: '/1.0/instances/app-sonarr', project: 'default', requested: true });
+  // Incus's own restart after a crash (boot.autorestart) names no requestor (Incus 7.0.2).
+  assert.deepEqual(lifecycleEventOf('{"type":"lifecycle","project":"default","metadata":{"action":"instance-restarted","source":"/1.0/instances/youeye-caddy","requestor":null}}'),
+    { action: 'instance-restarted', source: '/1.0/instances/youeye-caddy', project: 'default', requested: false });
   assert.equal(lifecycleEventOf('{"type":"logging","metadata":{}}'), undefined);
   assert.equal(lifecycleEventOf('not json'), undefined);
   assert.equal(instanceOfSource('/1.0/instances/app-sonarr?project=default'), 'app-sonarr');

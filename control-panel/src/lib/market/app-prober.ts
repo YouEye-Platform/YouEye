@@ -36,6 +36,14 @@ const BACKOFF_INITIAL_MS = 10_000;
 const BACKOFF_CAP_MS = 300_000;
 const HEALTHY_RESET_MS = 10 * 60_000;
 
+/**
+ * A service asked with `systemctl is-active` in its container (an exec) while its answer was "active": not asked again
+ * for 5 minutes while the container keeps the same start. A failure, a new start, or a probe whose HTTP check failed
+ * asks at once. A container with a declared port is asked over TCP instead, and never by an exec.
+ */
+export const SERVICE_CHECK_STEADY_MS = 5 * 60_000;
+const serviceChecks = new Map<string, { at: number; started: string }>();
+
 const states = new Map<string, ProbeState>();
 const results = new Map<string, AppProbeResult>();
 
@@ -157,7 +165,8 @@ async function probeOne(appId: string, meta: InstallMetadata | null, persistedSt
   const healthcheck = primary.healthCheck || metaAny.healthcheck || metaAny.healthCheck;
   if (!states.has(appId) && persistedState) states.set(appId, { ...persistedState });
 
-  const l1 = await isRunning(containerName);
+  const instance = await instanceStatus(containerName);
+  const l1 = instance.running;
   if (!l1) {
     return await handleFailure(appId, containerName, 'L1', `${containerName} is not RUNNING`, meta, healthcheck);
   }
@@ -172,9 +181,10 @@ async function probeOne(appId: string, meta: InstallMetadata | null, persistedSt
         : await probeHTTP(containerName, healthcheck, primary.port);
   const service = primary.service || primary.systemdService || metaAny.serviceName || inferServiceName(primary, containerName);
   if (service && !l3?.ok) {
-    const active = await isServiceActive(containerName, service);
-    if (!active) {
-      return await handleFailure(appId, containerName, 'L2', `${service} is not active`, meta, healthcheck);
+    // A failed HTTP or TCP check is a failure: the service is asked at once, not from an earlier answer.
+    const check = await serviceRuns(containerName, service, primary.port, instance.started, l3 !== null);
+    if (!check.active) {
+      return await handleFailure(appId, containerName, 'L2', check.detail, meta, healthcheck);
     }
   }
 
@@ -216,6 +226,7 @@ async function handleFailure(
   healthcheck: any,
 ): Promise<AppProbeResult> {
   if (takenMeanwhile(appId, containerNames(meta))) return busy(appId);
+  forgetServiceChecks(containerNames(meta));
   const now = Date.now();
   const current = states.get(appId) ?? initialProbeState();
   const threshold = Number(healthcheck?.retries ?? DEFAULT_FAILURES);
@@ -288,7 +299,8 @@ async function checkDependencyFailure(
   primaryContainerName: string,
 ): Promise<{ level: 'L1' | 'L2'; detail: string } | null> {
   for (const dependency of dependencyContainers(containers, primaryContainerName)) {
-    if (!(await isRunning(dependency.containerName))) {
+    const instance = await instanceStatus(dependency.containerName);
+    if (!instance.running) {
       return {
         level: 'L1',
         detail: `waiting on ${dependency.name}: ${dependency.containerName} is not RUNNING`,
@@ -299,11 +311,11 @@ async function checkDependencyFailure(
       || dependency.systemdService
       || inferServiceName(dependency, dependency.containerName);
     if (service) {
-      const active = await isServiceActive(dependency.containerName, service);
-      if (!active) {
+      const check = await serviceRuns(dependency.containerName, service, dependency.port, instance.started, false);
+      if (!check.active) {
         return {
           level: 'L2',
-          detail: `waiting on ${dependency.name}: ${service} is not active`,
+          detail: `waiting on ${dependency.name}: ${check.detail}`,
         };
       }
     }
@@ -316,19 +328,52 @@ async function checkDependencyFailure(
  * The instance record carries the status. `/state` would also make Incus measure disk usage (a `zfs get` per call),
  * which the prober never reads. A missing instance or an unreachable Incus reads as not running, as before.
  */
-async function isRunning(name: string): Promise<boolean> {
+async function instanceStatus(name: string): Promise<{ running: boolean; started: string }> {
   try {
-    const resp = await incusRequest<{ status?: unknown }>('GET', `/1.0/instances/${encodeURIComponent(name)}`);
-    if (resp.type === 'error') return false;
-    return resp.metadata?.status === 'Running';
+    const resp = await incusRequest<{ status?: unknown; last_used_at?: unknown }>('GET', `/1.0/instances/${encodeURIComponent(name)}`);
+    if (resp.type === 'error') return { running: false, started: '' };
+    const started = typeof resp.metadata?.last_used_at === 'string' ? resp.metadata.last_used_at : '';
+    return { running: resp.metadata?.status === 'Running', started };
   } catch {
-    return false;
+    return { running: false, started: '' };
   }
 }
 
-async function isServiceActive(containerName: string, service: string): Promise<boolean> {
+/**
+ * Whether a container's service runs. With a declared port: whether the port accepts a connection (no exec). Without
+ * one: `systemctl is-active` in the container, or its last "active" answer when it was given in the same start less
+ * than SERVICE_CHECK_STEADY_MS ago and `now` is not asked for.
+ */
+async function serviceRuns(
+  containerName: string,
+  service: string,
+  port: unknown,
+  started: string,
+  now: boolean,
+): Promise<{ active: boolean; detail: string }> {
+  const declared = Number(port);
+  if (Number.isInteger(declared) && declared > 0 && declared < 65536) {
+    const tcp = await probeTCP(containerName, { port: declared, timeout: 5_000 });
+    return { active: tcp.ok, detail: `${service} does not accept connections on port ${declared}` };
+  }
+  const key = `${containerName}\u0000${service}`;
+  const kept = serviceChecks.get(key);
+  const at = Date.now();
+  if (!now && kept && started && kept.started === started && at - kept.at >= 0 && at - kept.at < SERVICE_CHECK_STEADY_MS) {
+    return { active: true, detail: `${service} is active` };
+  }
   const res = await execShell(containerName, `systemctl is-active ${shellQuote(service)}`, { timeout: 10_000 });
-  return res.exitCode === 0 && res.stdout.trim() === 'active';
+  const active = res.exitCode === 0 && res.stdout.trim() === 'active';
+  if (active) serviceChecks.set(key, { at, started });
+  else serviceChecks.delete(key);
+  return { active, detail: `${service} is not active` };
+}
+
+/** The kept service answers of an app's containers go: its next probe asks them again. */
+function forgetServiceChecks(containers: string[]): void {
+  for (const key of [...serviceChecks.keys()]) {
+    if (containers.some((name) => key.startsWith(`${name}\u0000`))) serviceChecks.delete(key);
+  }
 }
 
 async function probeHTTP(containerName: string, healthcheck: any, fallbackPort?: number): Promise<{ ok: boolean; detail: string }> {

@@ -141,6 +141,7 @@ test('Access and installs: the shared refusal answers 503 for YouEye ID, 409 for
     '@/lib/incus/app-network-ipam': { AppNetworkLockBusyError },
     '@/lib/identity/unavailable': unavailable,
     '@/lib/market/app-queue': { laneHolderText: () => null },
+    '@/lib/bridges/target-stopped': { isConnectionTargetStopped: () => false },
   });
   const down = new IdentityUnavailableError();
   assert.equal(busy.lifecycleBusyResponse(down).status, 503);

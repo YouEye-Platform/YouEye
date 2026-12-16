@@ -9,7 +9,7 @@ import (
 
 var networkCmd = &cobra.Command{
 	Use:   "network",
-	Short: "Manage host-network dependent platform configuration",
+	Short: "The box's network setting, and the configuration that depends on its address",
 }
 
 var networkRefreshCmd = &cobra.Command{

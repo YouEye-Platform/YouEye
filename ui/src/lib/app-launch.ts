@@ -134,13 +134,14 @@ function watchRestore() {
 
 /**
  * An app is being opened from `from` (the tapped tile, row or icon): leaves the note for the way back and grows the
- * overlay from its icon. Call it in the tap's handler and let the open go ahead at the same moment.
+ * overlay from its icon. Call it in the tap's handler and let the open go ahead at the same moment. Says whether the
+ * overlay grows (it covers the screen until the app is there).
  */
-export function launchFromIcon(appId: string, from: Element | null | undefined, page = -1): void {
-  if (typeof window === "undefined" || !appId) return;
+export function launchFromIcon(appId: string, from: Element | null | undefined, page = -1): boolean {
+  if (typeof window === "undefined" || !appId) return false;
   // Only where apps grow: a drawer embedded elsewhere (or a wide screen) leaves no note, so the home never plays a
   // way back from an app it did not open. With Reduce Motion the note is still left (the way back fades).
-  if (!growsHere()) return;
+  if (!growsHere()) return false;
   const time = Date.now();
   try {
     window.sessionStorage.setItem(LAUNCH_KEY, JSON.stringify({ app: appId, page, time } satisfies LaunchNote));
@@ -155,6 +156,7 @@ export function launchFromIcon(appId: string, from: Element | null | undefined, 
     } catch { /* no storage */ }
     if (layer) finished(fade(layer, 1, 0, { fill: "forwards" }), () => layer.remove());
   }, STUCK_MS);
+  return layer !== null;
 }
 
 /** Grows the opening overlay from the tapped element's icon; null when nothing grows (Reduce Motion, no icon). */

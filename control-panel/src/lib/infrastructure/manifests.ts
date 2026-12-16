@@ -19,6 +19,8 @@ export function caddyManifest(adminAddress: string): OCIManifest {
     // Both /data (TLS certs) and /config (autosave) are persisted on the host
     // so configuration survives container recreation (incus rebuild / redeploy).
     command: 'caddy run --config /etc/caddy/Caddyfile --adapter caddyfile --resume',
+    // Incus restarts it after a crash.
+    autorestart: true,
     ports: [
       { host: 80, container: 80, protocol: 'tcp' },
       { host: 443, container: 443, protocol: 'tcp' },
@@ -81,6 +83,8 @@ export function piholeManifest(hostIP: string, timezone: string): OCIManifest {
     // autostart for pihole and let Spine's host-IP-check goroutine start
     // it after verifying/fixing the proxy device on a stopped container.
     autostart: false,
+    // Incus restarts it after a crash (its stop is clean: FTL exits 0). Spine still starts it at boot.
+    autorestart: true,
   };
 }
 
@@ -104,6 +108,9 @@ export function postgresManifest(password: string, image: string = SYSTEM_IMAGES
     volumes: [
       { kind: 'bind', host: '/var/lib/youeye/postgres/data', container: '/var/lib/postgresql/data' },
     ],
+    // Incus restarts it after a crash. Its stop through Incus (what an update uses for a container with the key) is a
+    // clean shutdown: a shutdown checkpoint, and no recovery at the next start.
+    autorestart: true,
   };
 }
 

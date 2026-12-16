@@ -96,7 +96,7 @@ test('startupReconciliationSettled follows the start-up pass', async () => {
   const routes = new Promise<void>((resolve) => { finish = resolve; });
   const pass = runStartupReconciliation({
     ready: async () => undefined, bootstrap: async () => undefined, apps: async () => ({ unresolved: [] }),
-    autostartOrder: async () => undefined, routes: () => routes, watchdog: async () => undefined,
+    autostartOrder: async () => undefined, autorestart: async () => undefined, routes: () => routes, watchdog: async () => undefined,
   }, { attempts: 1 });
   assert.equal(startupReconciliationSettled(), false);
   finish();

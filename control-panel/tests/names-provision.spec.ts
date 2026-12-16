@@ -333,3 +333,84 @@ test('nothing is followed when the start failed before any claim', async () => {
   assert.equal(broker.count('poll'), 0);
   assert.equal(await state.readNamesLifecycleState(), null);
 });
+
+async function realAdmission() {
+  const admission = await import('../src/lib/market/update-admission');
+  const { AppUpdateJournalStore } = await import('../src/lib/market/update-journal');
+  const { AppUpdateExecutorLock } = await import('../src/lib/market/update-executor-lock');
+  const { writeFileSync } = await import('node:fs');
+  const directory = process.env.YOUEYE_APP_UPDATE_JOURNAL_DIR!;
+  new AppUpdateJournalStore(directory);
+  const reservation = path.join(directory, 'core-reservation.json');
+  return {
+    admission,
+    exclusive: admission.withIndependentCopyExclusion,
+    /** Spine's update: both locks exclusively, without waiting (it would fail while the job holds them). */
+    updateCanTakeThePlatform() {
+      const gate = AppUpdateExecutorLock.acquire(path.join(directory, 'core-admission.flock'), 'exclusive');
+      try { AppUpdateExecutorLock.acquire(path.join(directory, 'core-lifecycle.flock'), 'exclusive').release(); }
+      finally { gate.release(); }
+      return true;
+    },
+    reserve() {
+      writeFileSync(reservation, JSON.stringify({ schema: 'youeye.core-lifecycle.v1', request_id: 'update-1', manifest_sha256: 'c'.repeat(64) }), { mode: 0o600 });
+    },
+    release() { rmSync(reservation, { force: true }); },
+  };
+}
+
+test('the certificate wait holds nothing: a System update can take the platform meanwhile, and the job still installs', async () => {
+  const platform = await realAdmission();
+  await state.writeNamesLifecycleState(provisioningState('certificate_waiting', true));
+  const broker = fakeBroker({ readyAfterPolls: 2 });
+  broker.io.exclusive = platform.exclusive;
+  let tookDuringWait = false;
+  broker.io.delay = async () => { tookDuringWait = platform.updateCanTakeThePlatform(); };
+  await provision.followNamesJob(broker.io);
+  assert.equal(tookDuringWait, true);
+  const saved = await state.readNamesLifecycleState();
+  assert.equal(saved?.status, 'healthy');
+  assert.equal(broker.count('caddy'), 1);
+});
+
+test('a System update that reserves the platform during the wait postpones the job: no failure recorded, resumed later', async () => {
+  const platform = await realAdmission();
+  await state.writeNamesLifecycleState(provisioningState('certificate_waiting', true));
+  const broker = fakeBroker({ readyAfterPolls: 2 });
+  broker.io.exclusive = platform.exclusive;
+  broker.io.delay = async () => { platform.reserve(); };
+  try {
+    const refused = await provision.followNamesJob(broker.io).then(() => null, (error: unknown) => error);
+    assert.equal(platform.admission.isPlatformUpdateRefusal(refused), true);
+    const saved = await state.readNamesLifecycleState();
+    assert.equal(saved?.status, 'provisioning');
+    assert.equal(saved?.lastError, null);
+    assert.equal(broker.count('caddy'), 0);
+  } finally { platform.release(); }
+  // After the update the next run (maintenance or start) finishes it.
+  broker.io.delay = async () => undefined;
+  await provision.followNamesJob(broker.io);
+  assert.equal((await state.readNamesLifecycleState())?.status, 'healthy');
+});
+
+test('no broker call of the job runs under a hold: a System update can take the platform during each one', async () => {
+  // A broker that hangs makes three tries of 20 s each: under one hold that would pass Spine's 60 s admission wait.
+  const platform = await realAdmission();
+  await state.writeNamesLifecycleState(provisioningState('lease_claimed', false));
+  const broker = fakeBroker({ readyAfterPolls: 1 });
+  broker.io.exclusive = platform.exclusive;
+  const during: string[] = [];
+  const free = (what: string) => { if (platform.updateCanTakeThePlatform()) during.push(what); };
+  const { service: discover, requestCertificate, currentCertificate, heartbeat, currentIp } = broker.io;
+  broker.io.service = async () => { free('service'); return discover(); };
+  broker.io.requestCertificate = async (name, csr, terms) => { free('request'); return requestCertificate(name, csr, terms); };
+  broker.io.currentCertificate = async (name) => { free('poll'); return currentCertificate(name); };
+  broker.io.currentIp = async () => { free('ip'); return currentIp(); };
+  broker.io.heartbeat = async (name, input) => { free('heartbeat'); return heartbeat(name, input); };
+  await provision.followNamesJob(broker.io);
+  assert.deepEqual(during, ['service', 'request', 'poll', 'poll', 'ip', 'heartbeat']);
+  const saved = await state.readNamesLifecycleState();
+  assert.equal(saved?.status, 'healthy');
+  assert.notEqual(saved?.lastHeartbeatAt, null);
+  assert.equal(broker.count('caddy'), 1);
+});

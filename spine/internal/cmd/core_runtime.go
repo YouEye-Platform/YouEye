@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
 	"github.com/youeye-platform/YouEye/spine/internal/config"
@@ -69,21 +70,9 @@ func installedCoreRuntime() (systemupdate.NativeCoreRuntime, error) {
 		IngressPorts: []uint16{80, 443, uint16(cfg.Deployment.ControlPanel.Port), 3001},
 		StartKeptDNS: startPiholeForCoreHealth,
 		DNSHostAddress: func(ctx context.Context) (string, error) {
-			ip := util.GetPrimaryIP()
-			parsed := net.ParseIP(ip)
-			if ctx.Err() != nil || parsed == nil || parsed.To4() == nil || !parsed.IsGlobalUnicast() {
-				return "", fmt.Errorf("current host address unavailable")
-			}
-			addresses, err := net.InterfaceAddrs()
-			if err != nil {
-				return "", err
-			}
-			for _, a := range addresses {
-				if n, ok := a.(*net.IPNet); ok && n.IP.Equal(parsed) {
-					return ip, nil
-				}
-			}
-			return "", fmt.Errorf("host address is not assigned")
+			// A router may answer DHCP minutes after the update's restart (or give a new
+			// address): wait for it within the patience before judging.
+			return systemupdate.HostAddressWait{Look: assignedHostAddress, BootedAt: bootedAt()}.Wait(ctx)
 		}}
 	cache := systemupdate.NewRuntimeCoreArtifactCache(filepath.Join(checkpoint.DataRoot, "cache", "core-update"))
 	services := systemupdate.NativeCoreServices{Checkpoint: checkpoint, Cache: cache, CPPort: cfg.Deployment.ControlPanel.Port}
@@ -186,4 +175,42 @@ func runningSpineDigests() []string {
 		}
 	}
 	return digests
+}
+
+// assignedHostAddress is the box's primary IPv4 address when it is assigned to
+// one of its interfaces.
+func assignedHostAddress() (string, error) {
+	ip := util.PrimaryIPOnce()
+	parsed := net.ParseIP(ip)
+	if parsed == nil || parsed.To4() == nil || !parsed.IsGlobalUnicast() {
+		return "", fmt.Errorf("current host address unavailable")
+	}
+	addresses, err := net.InterfaceAddrs()
+	if err != nil {
+		return "", err
+	}
+	for _, a := range addresses {
+		if n, ok := a.(*net.IPNet); ok && n.IP.Equal(parsed) {
+			return ip, nil
+		}
+	}
+	return "", fmt.Errorf("host address is not assigned")
+}
+
+// bootedAt is when the box last booted (zero when /proc/uptime is unreadable:
+// the wait is then its shortest).
+func bootedAt() time.Time {
+	raw, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return time.Time{}
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		return time.Time{}
+	}
+	seconds, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.Now().Add(-time.Duration(seconds * float64(time.Second)))
 }

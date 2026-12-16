@@ -11,6 +11,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fakeIncusExec } from './fixtures/fake-incus-exec';
 
 type Image = 'path-without-bin' | 'nix' | 'no-shell';
 const STANDARD = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
@@ -30,6 +31,7 @@ async function withFakeIncus(image: Image, run: (execs: Array<{ command: string[
   const server = http.createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    if (exec.handle(request, response)) return;
     response.setHeader('content-type', 'application/json');
     if (request.method === 'GET' && request.url!.startsWith('/1.0/images/')) {
       // The rebuild asks the store for its image first.
@@ -58,9 +60,10 @@ async function withFakeIncus(image: Image, run: (execs: Array<{ command: string[
     const result = shellMissing ? { status: 127, stdout: '', stderr: '' }
       : spawnSync(command[0], command.slice(1), { env, encoding: 'utf8' });
     const exitCode = 'error' in result && result.error ? 127 : result.status;
-    response.end(JSON.stringify({ type: 'sync', status_code: 200,
-      metadata: { metadata: { return: exitCode, output: { 1: result.stdout ?? '', 2: result.stderr ?? '' } } } }));
+    response.end(JSON.stringify(exec.start({ exitCode: exitCode ?? 1, stdout: result.stdout ?? '', stderr: result.stderr ?? '',
+      notFound: exitCode === 127 })));
   });
+  const exec = fakeIncusExec(server);
   await new Promise<void>((resolve) => server.listen(socket, resolve));
   const oldSocket = process.env.INCUS_SOCKET;
   const oldHttps = process.env.INCUS_HTTPS_URL;

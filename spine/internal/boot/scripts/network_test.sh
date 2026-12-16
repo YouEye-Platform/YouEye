@@ -128,4 +128,36 @@ if run_network; then
 fi
 jq -e '.error_code == "invalid_profile"' "$temp/state/network-status.json" >/dev/null
 
+# A fixed address: gateway and DNS in [Network], the address in its own
+# [Address] section with conflict detection, so an address another device
+# already uses is never taken.
+cat > "$temp/state/network-profile.json" <<'EOF'
+{"schema":"youeye.network-profile.v1","id":"primary","kind":"ethernet","adapter_mac":"02:00:00:00:00:19","ipv4":{"mode":"static","address":"192.0.2.11/24","gateway":"192.0.2.1","dns":["192.0.2.53"]}}
+EOF
+run_network
+cat > "$temp/expected.network" <<'EOF'
+[Match]
+MACAddress=02:00:00:00:00:19
+
+[Network]
+Gateway=192.0.2.1
+DNS=192.0.2.53
+IPv6AcceptRA=no
+LinkLocalAddressing=no
+
+# Address conflict detection (RFC 5227): a fixed address another device
+# already uses is not configured, so the check fails with address_unavailable
+# instead of the box taking the other device's address.
+[Address]
+Address=192.0.2.11/24
+DuplicateAddressDetection=ipv4
+EOF
+cmp "$temp/expected.network" "$temp/network/20-youeye.network" || {
+    echo 'static network file differs' >&2
+    diff -u "$temp/expected.network" "$temp/network/20-youeye.network" >&2 || true
+    exit 1
+}
+cmp -s "$temp/network/20-youeye.network" "$temp/state/network-last-good.network"
+jq -e '.phase == "ready"' "$temp/state/network-status.json" >/dev/null
+
 echo 'youeye-bootstrap-network tests passed'

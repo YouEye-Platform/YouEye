@@ -22,13 +22,36 @@ export interface RetainedAnswerDeps {
   retained(appId: string): Promise<InstallMetadata | null>;
   snapshot(appId: string): Promise<{ policy: AdmissionPolicy; principals: AdmissionPrincipal[] } | null>;
   administrator(session: SessionPayload): Promise<string | null>;
+  /** Whether the kept policy is an "everyone" nobody chose (`unchosenEveryone`). */
+  unchosen(appId: string): Promise<boolean>;
+  /** The names of people and groups, as Access settings show them. */
+  names(appId: string): Promise<{ users: Array<{ id: string; label: string; active?: boolean }>; groups: Array<{ id: string; label: string }> }>;
 }
 
 async function serverDeps(): Promise<RetainedAnswerDeps> {
-  const [{ readRetainedInstallMetadata }, { getAdmissionSnapshot }, { admissionAdministrator }] = await Promise.all([
+  const [{ readRetainedInstallMetadata }, { getAdmissionSnapshot, unchosenEveryone }, { admissionAdministrator, admissionManagementData }] = await Promise.all([
     import('@/lib/market/metadata'), import('./store'), import('./management'),
   ]);
-  return { retained: readRetainedInstallMetadata, snapshot: getAdmissionSnapshot, administrator: admissionAdministrator };
+  return { retained: readRetainedInstallMetadata, snapshot: getAdmissionSnapshot, administrator: admissionAdministrator,
+    unchosen: unchosenEveryone, names: admissionManagementData };
+}
+
+/**
+ * What the reinstall dialog says about a kept policy: its mode, whether an install with YouEye sign-in makes it
+ * "Only me" (an "everyone" nobody chose), and the people or groups it names, by name (an id no longer known is left
+ * out).
+ */
+async function keptAccess(appId: string, policy: AdmissionPolicy | null, use: RetainedAnswerDeps) {
+  if (!policy) return null;
+  const base = { publicAccess: policy.publicAccess === true, mode: policy.mode };
+  if (policy.mode === 'all_users') return { ...base, onlyMeAtInstall: await use.unchosen(appId) };
+  if (policy.mode !== 'users' && policy.mode !== 'groups') return base;
+  const known = await use.names(appId);
+  // A deactivated person cannot sign in, so is not listed as keeping access.
+  const list: Array<{ id: string; label: string }> = policy.mode === 'users'
+    ? known.users.filter((user) => user.active !== false) : known.groups;
+  const ids = policy.mode === 'users' ? policy.userIds : policy.groupIds;
+  return { ...base, people: ids.flatMap((id) => list.filter((entry) => entry.id === id).map((entry) => entry.label)) };
 }
 
 /** The retained route's answer for an administrator's session. */
@@ -40,7 +63,7 @@ export async function retainedDataAnswer(appId: string, session: SessionPayload,
   // A reinstall keeps the policy an earlier install left (retained data or not): the install dialog's
   // "Only <site> users" switch starts from it, so leaving the switch alone keeps it.
   // Its mode lets the dialog say who keeps access; the dialog's household choice is hidden then.
-  const existingAccess = policy ? { publicAccess: policy.publicAccess === true, mode: policy.mode } : null;
+  const existingAccess = await keptAccess(appId, policy, use);
   if (!retained) return { retained: false as const, existingAccess };
   const actorId = await use.administrator(session);
   // The ports the kept record had open: the dialog starts from them, as the reinstall does where nothing is chosen.

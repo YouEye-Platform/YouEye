@@ -14,6 +14,7 @@ import { stringify } from 'yaml';
 import * as urlApp from '../src/lib/market/url-app';
 import * as compile from '../src/lib/market/app-format/compile';
 import { OFFICIAL_MARKET_ADDRESSES } from '../src/lib/market/source';
+import * as oauthTransaction from '../../shared/oauth-transaction';
 import { safeOAuthReturn, oauthTransactionValue, readOAuthTransaction } from '../../shared/oauth-transaction';
 import * as settingsPublicPath from '../src/lib/settings-public-path';
 import * as homeNetwork from '../src/lib/market/home-network';
@@ -124,9 +125,11 @@ function fixture(directory: string, homepage?: string): Fixture {
 
 const preview = (f: Fixture, query: string) => f.route.POST(new Request(`https://control.example.test/api/market/add/preview?${query}`, { method: 'POST' }));
 
-/** The real sign-in location module (with its one import). */
+/** The real sign-in location module (with its two imports). */
 function signInLocation() {
-  return load('src/components/market/sign-in-location.ts', { '@/lib/settings-public-path': settingsPublicPath });
+  return load('src/components/market/sign-in-location.ts', {
+    '@/lib/settings-public-path': settingsPublicPath, '../../../../shared/oauth-transaction': oauthTransaction,
+  });
 }
 const q = (name: string, value: string) => `${name}=${encodeURIComponent(value)}`;
 

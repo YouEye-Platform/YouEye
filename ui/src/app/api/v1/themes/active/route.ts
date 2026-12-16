@@ -17,11 +17,8 @@ import {
   setUserActiveTheme,
   getDefaultTheme,
 } from "@/lib/db/queries/themes";
-import { getUserSettings } from "@/lib/db/queries/settings";
+import { getUserSettings, setUserSetting } from "@/lib/db/queries/settings";
 import { generateCSSVariables } from "@/lib/themes/css-generator";
-import { db, ensureSchema } from "@/db";
-import { userSettings } from "@/db/schema";
-import { eq } from "drizzle-orm";
 
 async function resolveUserId(request: NextRequest): Promise<string | null> {
   const session = await getSession();
@@ -102,28 +99,8 @@ export async function PUT(request: NextRequest) {
         );
       }
 
-      // Save mode to user settings
-      await ensureSchema();
-      const existing = await getUserSettings(userId);
-      const merged = { ...existing, themeMode: mode };
-
-      const rows = await db
-        .select()
-        .from(userSettings)
-        .where(eq(userSettings.userId, userId))
-        .limit(1);
-
-      if (rows.length === 0) {
-        await db.insert(userSettings).values({
-          userId,
-          settings: merged,
-        });
-      } else {
-        await db
-          .update(userSettings)
-          .set({ settings: merged, updatedAt: new Date() })
-          .where(eq(userSettings.userId, userId));
-      }
+      // Save the mode only (every other preference is kept)
+      await setUserSetting(userId, ["themeMode"], mode);
 
       return NextResponse.json({ ok: true, mode });
     }

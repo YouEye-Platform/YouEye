@@ -94,7 +94,35 @@ test("Search opens the dashboard's app list with its search field focused; All a
 test("the sheet's notification list is as tall as the dashboard's frame says, and only that frame is heard", () => {
   const src = readFileSync(new URL("../src/components/control-surface/youeye-button.tsx", import.meta.url), "utf8");
   assert.match(src, /event\.data\?\.type === "youeye:resize"/);
-  assert.match(src, /event\.source === listFrame\.current\.contentWindow/);
+  assert.match(src, /event\.source !== listFrame\.current\.contentWindow\) return;/);
   assert.match(src, /height: listHeight \?\? 340/);
   assert.doesNotMatch(src, /h-\[340px\]/);
+});
+
+// One All apps: the header's frames (the drawer and All apps, the bell's list) and the phone's (YouEye's sheet, the
+// app list's sheet) are on the same page and the dashboard sends the same messages from each. Each shell acts only
+// on its own frame's: the drawer's All apps opens the header's All apps, never the phone's sheet too.
+test("each shell hears only its own frames, and the header's frames load only where its buttons show", () => {
+  const read = (file: string) => readFileSync(new URL(`../src/components/control-surface/${file}`, import.meta.url), "utf8");
+  const header = read("control-header.tsx");
+  assert.match(header, /\[drawerFrame\.current, launcherFrame\.current, notificationsFrame\.current\]/);
+  assert.match(header, /event\.source === frame\.contentWindow/);
+  for (const [kind, ref] of [["drawer", "drawerFrame"], ["launcher", "launcherFrame"], ["notifications", "notificationsFrame"]]) {
+    assert.match(header, new RegExp(`kind="${kind}"[\\s\\S]{0,200}?frameRef=\\{${ref}\\}`), `${kind} frame passes its ref`);
+  }
+  assert.match(header, /export const PHONE_SHELL_MEDIA = "\(max-width: 640px\), \(display-mode: standalone\)";/);
+  assert.match(header, /if \(!uiBaseUrl \|\| !headerShown\) return;/);
+  assert.match(header, /if \(!hasUserContext \|\| !uiBaseUrl \|\| !headerShown\) return;/);
+  // Where the header's frames are not loaded (a phone), the YouEye button's dot still follows the count: the header
+  // asks for it every 30 s while the page is seen.
+  assert.match(header, /if \(!hasUserContext \|\| !uiBaseUrl \|\| headerShown\) return;[\s\S]{0,200}?fetch\(bridgeApi\("notifications"\)/);
+  assert.match(header, /setInterval\(refresh, 30_000\)/);
+  const css = readFileSync(new URL("../src/app/globals.css", import.meta.url), "utf8");
+  assert.ok(css.includes("@media (max-width: 640px), (display-mode: standalone)"), "the same query hides the header's buttons");
+
+  const sheet = read("apps-sheet.tsx");
+  assert.match(sheet, /event\.source !== frame\.current\.contentWindow\) return;/);
+  assert.match(sheet, /<iframe\s+ref=\{frame\}/);
+  const button = read("youeye-button.tsx");
+  assert.match(button, /if \(!listFrame\.current \|\| event\.source !== listFrame\.current\.contentWindow\) return;\n\s+if \(event\.data\?\.type === "youeye:notifications"/);
 });

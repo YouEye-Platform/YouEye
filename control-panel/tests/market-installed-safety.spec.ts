@@ -2,6 +2,7 @@
  * Installed-app records, ownership tags and the Market security fixes.
  */
 import assert from 'node:assert/strict';
+import * as platformAutorestart from '../src/lib/incus/platform-autorestart';
 import { mkdir, mkdtemp, rm, stat, writeFile, chmod, readdir } from 'node:fs/promises';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -38,6 +39,10 @@ function loadModule(file: string, mocks: Record<string, unknown>, globals: Recor
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
   }).outputText, { exports, module: mod, console, URL, Buffer, setTimeout, ...globals, require(name: string) {
     if (name in mocks) return mocks[name];
+    // The UI registrations cache keeps nothing between loads here: every pass reads afresh.
+    if (name === './ui-registrations-cache') return { forgetUIRegistrations() {} };
+    // The deployer's platform check is the real one: an app never gets Incus's automatic restart.
+    if (name === '../incus/platform-autorestart') return platformAutorestart;
     if (name.startsWith('node:') || ['path', 'crypto'].includes(name)) return require(name);
     return new Proxy({}, { get: (_target, property) => {
       if (property === '__esModule') return true;
@@ -284,6 +289,7 @@ function uninstallFixture(options: {
         return bridges.map((bridge) => bridge.id);
       },
     },
+    '../apps/pihole-ready': { waitForPiholeWeb: async () => undefined },
     '../apps/pihole-api': { getCNAMERecords: async () => [], getDNSRecords: async () => [] },
     '../incus/container-ip': { getContainerIP: async () => '192.0.2.1' },
     '@/lib/identity/store': { getClient: async () => null },
@@ -722,6 +728,8 @@ function routeModule(file: string, setups: Array<{ name: string; for: string }>,
     '@/lib/market/app-inputs': { installInputsRefusal: options.inputs ? installInputsRefusal : async () => null },
     // Port clashes have their own spec (app-ports); these apps open none.
     '@/lib/market/app-ports': { installPortRefusal: async () => null, keptPortsOf: async () => undefined },
+    // Away-from-home apps have their own spec (remote-access).
+    '@/lib/market/remote-access': { homeNetworkInstallRefusal: async () => null },
     '@/lib/market/app-queue': queue,
     '@/lib/identity/unavailable': { identityUnavailableResponse: () => null },
     '@/lib/events/emitter': { emitEvent() {} },

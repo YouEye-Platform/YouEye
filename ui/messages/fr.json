@@ -660,7 +660,8 @@
   "bookmarksWidget": {
     "empty": "Aucun favori pour le moment",
     "emptyHint": "Ouvrez les paramètres pour en ajouter",
-    "emptyPage": "Aucun favori sur cette page"
+    "emptyPage": "Aucun favori sur cette page",
+    "addressRefused": "Ce n’est pas une adresse web. Saisissez-en une comme github.com ou https://example.com."
   },
   "shell": {
     "navLabel": "Principale",
@@ -724,7 +725,25 @@
     "copy": "Copier",
     "copied": "Copié",
     "copyFailed": "Sélectionnez et copiez",
-    "copyLabel": "Copier {what}"
+    "copyLabel": "Copier {what}",
+    "away": {
+      "pageTitle": "Joindre {box} hors de la maison",
+      "intro": "Avec {network} sur votre téléphone ou ordinateur, vous ouvrez les apps de {box} hors de la maison comme à la maison : les mêmes adresses et la même connexion.",
+      "notConnected": "{network} n'est pas encore connecté sur {box}, cela ne fonctionne donc pas pour l'instant.",
+      "setUp": "Configurer {app} dans les réglages",
+      "ask": "Demandez à la personne qui s'occupe de {box} de le configurer.",
+      "getTitle": "1. Obtenir {network}",
+      "get": "Installez {network} sur chaque téléphone et ordinateur que vous emportez hors de la maison.",
+      "getLink": "Obtenir {network}",
+      "signInTitle": "2. Se connecter à {network}",
+      "signIn": "Connectez-vous avec le compte {network} de votre foyer, celui avec lequel {box} est connecté.",
+      "signInAsk": "Pas encore de compte ? Demandez à la personne qui s'occupe de {box} de vous ajouter à {network}.",
+      "openTitle": "3. Ouvrir vos apps",
+      "open": "Tant que {network} est actif, ouvrez les apps de {box} aux adresses que vous utilisez à la maison, à commencer par ce tableau de bord.",
+      "dashboard": "Adresse du tableau de bord",
+      "homeNetwork": "Les autres appareils de votre réseau domestique sont aussi joignables.",
+      "settings": "Réglages de {app}"
+    }
   },
   "allApps": {
     "title": "Toutes les apps",

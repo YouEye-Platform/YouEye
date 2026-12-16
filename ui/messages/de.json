@@ -660,7 +660,8 @@
   "bookmarksWidget": {
     "empty": "Noch keine Lesezeichen",
     "emptyHint": "Öffne die Einstellungen, um welche hinzuzufügen",
-    "emptyPage": "Keine Lesezeichen auf dieser Seite"
+    "emptyPage": "Keine Lesezeichen auf dieser Seite",
+    "addressRefused": "Das ist keine Webadresse. Gib eine wie github.com oder https://example.com ein."
   },
   "shell": {
     "navLabel": "Hauptnavigation",
@@ -724,7 +725,25 @@
     "copy": "Kopieren",
     "copied": "Kopiert",
     "copyFailed": "Markieren und kopieren",
-    "copyLabel": "{what} kopieren"
+    "copyLabel": "{what} kopieren",
+    "away": {
+      "pageTitle": "{box} von unterwegs erreichen",
+      "intro": "Mit {network} auf deinem Handy oder Laptop öffnest du die Apps von {box} unterwegs wie zu Hause: mit denselben Adressen und derselben Anmeldung.",
+      "notConnected": "{network} ist auf {box} noch nicht verbunden, daher klappt das gerade nicht.",
+      "setUp": "{app} in den Einstellungen einrichten",
+      "ask": "Bitte die Person, die {box} betreut, es einzurichten.",
+      "getTitle": "1. {network} holen",
+      "get": "Installiere {network} auf jedem Handy und Laptop, das du mit nach draußen nimmst.",
+      "getLink": "{network} holen",
+      "signInTitle": "2. Bei {network} anmelden",
+      "signIn": "Melde dich mit dem {network}-Konto deines Haushalts an, mit dem auch {box} angemeldet ist.",
+      "signInAsk": "Noch kein Konto? Bitte die Person, die {box} betreut, dich zu {network} hinzuzufügen.",
+      "openTitle": "3. Deine Apps öffnen",
+      "open": "Solange {network} an ist, öffnest du die Apps von {box} unter den Adressen, die du zu Hause nutzt, angefangen mit diesem Dashboard.",
+      "dashboard": "Adresse des Dashboards",
+      "homeNetwork": "Auch andere Geräte in deinem Heimnetz sind erreichbar.",
+      "settings": "Einstellungen von {app}"
+    }
   },
   "allApps": {
     "title": "Alle Apps",

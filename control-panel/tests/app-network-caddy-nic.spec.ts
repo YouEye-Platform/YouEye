@@ -352,13 +352,14 @@ test('the other clean stops and restarts end the clients before they ask Incus',
     "await restartContainer(containerName, { timeoutSec: 30, clean: true, reason: 'connection restart' })", "'GET'");
   before(await read('src/lib/incus/snapshot.ts'), 'export async function stopContainer(',
     'await endConnectionDhcpClients(name)', "action: 'stop'");
-  // The UI language reaching an app's environment.
-  before(await read('src/lib/language/service.ts'), 'Restart the container so the new env var takes effect',
-    'await endConnectionDhcpClients(containerName)', "action: 'restart'");
+  // The UI language reaching an app's environment: the settings propagation's restart, whose clean stops end them first.
+  before(await read('src/lib/language/service.ts'), 'async function defaultLanguageAppDeps', 'writeAppEnvironment', 'write: writeAppEnvironment');
+  before(await read('src/lib/market/propagation.ts'), 'export async function writeAppEnvironment',
+    'await stopContainerOrForce(name', 'await startContainer(name)');
   // Caddy's restart from Health and its repair (both through updateInstanceState): a clean stop or restart only.
   const server = await read('src/lib/incus/server.ts');
   before(server, 'export async function updateInstanceState',
-    "if (!force && (action === 'stop' || action === 'restart'))", "return incusRequest('PUT'");
+    "if (!force && (action === 'stop' || action === 'restart'))", "await incusRequest('PUT'");
   before(server, 'export async function updateInstanceState',
-    'await stopConnectionDhcpClients(name, { incusRequest, execShell })', "return incusRequest('PUT'");
+    'await stopConnectionDhcpClients(name, { incusRequest, execShell })', "await incusRequest('PUT'");
 });

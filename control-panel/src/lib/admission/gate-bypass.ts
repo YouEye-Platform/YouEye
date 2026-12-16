@@ -15,7 +15,10 @@ const MAX_PATH_LENGTH = 200;
 
 /** One entry of the manifest's list, as the install records it. */
 export interface GateBypassEntry {
-  /** Absolute paths; a `*` only as the whole last segment (`/api/*`). */
+  /**
+   * Absolute paths; a `*` only as the whole last segment (`/api/*`); `{int}` once, as a whole segment of digits that is
+   * neither the last segment nor right before `*` (`/{int}/api`, Prowlarr's per-indexer feeds).
+   */
   paths: string[];
   methods: GateBypassMethod[];
   /** Why the app checks these itself (shown, read-only, in the app's Access settings). */
@@ -24,7 +27,7 @@ export interface GateBypassEntry {
 
 /** One path of the list as forward auth matches it. */
 export interface GateBypassRule {
-  /** The path without a trailing `/*`. */
+  /** The path without a trailing `/*`; a `{int}` segment in it matches one segment of digits. */
   path: string;
   /** `/api/*`: the path and everything under it, by whole segments (as admission routes match). */
   prefix: boolean;
@@ -35,16 +38,40 @@ export interface GateBypassRule {
 // servers read as a separator), `%` (no encoded characters in a pattern) and `*`.
 const SEGMENT = /^[A-Za-z0-9._~!$&'()+,=:@-]+$/;
 
+/** The one pattern segment: a whole segment of 1 to 18 digits (an id), `{int}`. */
+export const GATE_BYPASS_INT = '{int}';
+const DIGITS = /^[0-9]{1,18}$/;
+
+export const GATE_BYPASS_PATH_RULE = 'a gate_bypass path is absolute, of plain characters, without "." or "..", '
+  + 'a "*" only as the whole last segment, and not "/" or "/*"';
+export const GATE_BYPASS_INT_RULE = 'a gate_bypass path may hold "{int}" (one segment of digits) once, as a whole '
+  + 'segment, with a fixed segment after it: never as the last segment or right before "*" (/{int}/api)';
+
 /**
- * Whether `value` is a bypass path a manifest may list: absolute, segments of plain characters, no `.` or `..`
- * segment, no empty segment, a `*` only as the whole last segment, and never the whole app (`/` or `/*`).
+ * Why `value` is not a bypass path a manifest may list, or null when it is one: absolute, segments of plain
+ * characters, no `.` or `..` segment, no empty segment, a `*` only as the whole last segment, never the whole app
+ * (`/` or `/*`), and at most one `{int}`, a whole segment followed by a fixed one (`/{int}/api`; never `/{int}`,
+ * `/{int}/*` or `/x{int}/api`).
  */
-export function isGateBypassPattern(value: string): boolean {
-  if (typeof value !== 'string' || !value.startsWith('/') || value.length > MAX_PATH_LENGTH) return false;
+export function gateBypassPatternProblem(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.startsWith('/') || value.length > MAX_PATH_LENGTH) return GATE_BYPASS_PATH_RULE;
   const segments = value.slice(1).split('/');
   if (segments.at(-1) === '*') segments.pop();
-  if (segments.length === 0) return false;
-  return segments.every((segment) => SEGMENT.test(segment) && segment !== '.' && segment !== '..');
+  if (segments.length === 0) return GATE_BYPASS_PATH_RULE;
+  const ints = segments.filter((segment) => segment === GATE_BYPASS_INT).length;
+  if (value.includes('{') || value.includes('}')) {
+    // `{int}` alone in its segment, once, with a fixed segment (not `*`) after it.
+    if (ints !== 1 || segments.some((segment) => segment !== GATE_BYPASS_INT && /[{}]/.test(segment))) return GATE_BYPASS_INT_RULE;
+    if (segments.indexOf(GATE_BYPASS_INT) === segments.length - 1) return GATE_BYPASS_INT_RULE;
+  }
+  const plain = segments.every((segment) => segment === GATE_BYPASS_INT
+    || (SEGMENT.test(segment) && segment !== '.' && segment !== '..'));
+  return plain ? null : GATE_BYPASS_PATH_RULE;
+}
+
+/** Whether `value` is a bypass path a manifest may list (`gateBypassPatternProblem`). */
+export function isGateBypassPattern(value: string): boolean {
+  return gateBypassPatternProblem(value) === null;
 }
 
 /** The list's paths as forward auth matches them (the record's entries, in order). */
@@ -79,10 +106,18 @@ export function bypassablePath(raw: string, normalized: string): string | null {
   return raw;
 }
 
+/** Whether `path` is the rule's path (or under it, for a prefix): whole segments, `{int}` one segment of digits. */
+function pathMatches(rule: GateBypassRule, path: string): boolean {
+  if (!rule.path.includes(GATE_BYPASS_INT)) return path === rule.path || (rule.prefix && path.startsWith(`${rule.path}/`));
+  const want = rule.path.split('/');
+  const got = path.split('/');
+  if (rule.prefix ? got.length < want.length : got.length !== want.length) return false;
+  return want.every((segment, index) => segment === GATE_BYPASS_INT ? DIGITS.test(got[index]) : segment === got[index]);
+}
+
 /** Whether a request (method and a path from `bypassablePath`) is on the list. Case-sensitive, whole segments. */
 export function matchGateBypass(rules: readonly GateBypassRule[], method: string, path: string): boolean {
-  return rules.some((rule) => rule.methods.includes(method)
-    && (path === rule.path || (rule.prefix && path.startsWith(`${rule.path}/`))));
+  return rules.some((rule) => rule.methods.includes(method) && pathMatches(rule, path));
 }
 
 /** Whether `value` is a well-formed list (the install record's, or the internal API's argument). */

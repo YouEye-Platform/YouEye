@@ -17,7 +17,8 @@ export interface MessageState {
 
 const SHOW_MS = 7000;
 
-export function Message({ message, onDone }: { message: MessageState | null; onDone: () => void }) {
+/** `contained`: at the bottom of All apps' box (an overlay) rather than the window's. */
+export function Message({ message, onDone, contained = false }: { message: MessageState | null; onDone: () => void; contained?: boolean }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const hovered = useRef(false);
 
@@ -36,7 +37,7 @@ export function Message({ message, onDone }: { message: MessageState | null; onD
   }, [message, onDone]);
 
   return (
-    <div className="pointer-events-none fixed inset-x-3 bottom-6 z-[55] flex justify-center" role="status" aria-live="polite">
+    <div className={`pointer-events-none ${contained ? "absolute" : "fixed"} inset-x-3 bottom-6 z-[55] flex justify-center`} role="status" aria-live="polite">
       {message && (
         <div
           ref={ref}

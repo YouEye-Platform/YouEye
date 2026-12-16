@@ -30,6 +30,7 @@ import { installApp } from '@/lib/market/engine';
 import { getContainerName } from '@/lib/market/engine-helpers';
 import type { AppManifest, InstallConfig } from '@/lib/market/types';
 import { restoredReachOf } from '@/lib/market/app-reach';
+import { keptRemoteAccessOf } from '@/lib/market/remote-access';
 import type {
   AppRestoreConfig,
   BackupEvent,
@@ -203,6 +204,8 @@ export async function restoreApp(
   void import('@/lib/bridges/link-manager')
     .then(({ requestLinkReconcile }) => requestLinkReconcile(config.appId))
     .catch((error) => console.warn(`[links] Links could not be brought up to date: ${error instanceof Error ? error.message : String(error)}`));
+  // Apps that serve AI models: their provider in YouEye AI follows (in the background; never waits for Pointer).
+  void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile(config.appId)).catch(() => undefined);
 }
 
 async function restoreAppOnce(
@@ -509,6 +512,8 @@ async function restoreAppOnce(
       // The internet and home network choices come back as the record held them; a record from before they were
       // kept stays without them (the app keeps reaching what it reached).
       restoredReach: restoredReachOf(backedUpInstallMeta),
+      // An away-from-home app's switches come back as they were.
+      ...(keptRemoteAccessOf(backedUpInstallMeta) ? { restoredRemoteAccess: keptRemoteAccessOf(backedUpInstallMeta)! } : {}),
       // The app's own login comes back as the owner chose it (YouEye sign-in only stays the default).
       ...(backedUpInstallMeta?.youeyeSignIn === false ? { youeyeSignIn: false } : {}),
       // An app the owner kept out of automatic updates stays out.

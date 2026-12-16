@@ -1,6 +1,7 @@
 import { incusRequest } from '../incus/server';
 import type { AppManifest, InstallConfig, StorageVolumeMeta } from './types';
 import { withAppLifecycle } from './update-admission';
+import { waitForIncusOperation } from '../incus/operations';
 
 const SAFE_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const DEFAULT_POOL = 'default';
@@ -52,22 +53,8 @@ function assertName(value: string, label: string): void {
   if (!SAFE_NAME.test(value)) throw new Error(`${label} is invalid`);
 }
 
-async function waitForOperation(operation: string, seconds = 60): Promise<void> {
-  const result = await incusRequest<Record<string, unknown>>(
-    'GET',
-    `${operation}/wait?timeout=${seconds}`,
-    undefined,
-    { timeout: (seconds + 10) * 1000 },
-  );
-  const metadata = result.metadata as Record<string, unknown> | undefined;
-  if (result.type === 'error' || metadata?.status === 'Failure') {
-    throw new Error('Incus storage operation failed');
-  }
-}
-
 async function complete(result: Awaited<ReturnType<typeof incusRequest>>): Promise<void> {
-  if (result.type === 'error') throw new Error('Incus storage operation failed');
-  if (result.type === 'async' && result.operation) await waitForOperation(result.operation);
+  await waitForIncusOperation(result, 60, 'Incus storage operation');
 }
 
 export function appVolumeName(appId: string, containerName: string, volumeName: string): string {

@@ -1,9 +1,10 @@
 "use client";
 
 /**
- * All apps: every app and folder of the person in one grid, in their own order, on a translucent layer over the
- * whole window. Served at `/embed/launcher` (the dashboard, the Control Panel and native apps host it in a frame;
- * `?surface=sheet` draws it without its own layer, inside a host's sheet). Data from the dashboard's drawer API.
+ * All apps: every app and folder of the person in one grid, in their own order, in a floating box over the page (a
+ * light dim around it; a click there closes it). Served at `/embed/launcher` (the dashboard, the Control Panel and
+ * native apps host it in a full-window transparent frame; `?surface=sheet` draws it without the box, inside a host's
+ * sheet). Data from the dashboard's drawer API.
  *
  * Arranging: drag an app and the others move aside; rest it on another app and a folder forms (named after their
  * shared Market category); rest it on a folder and it goes in, longer and the folder opens; drag it out of an open
@@ -19,7 +20,7 @@ import {
   ArrowDownWideNarrow, ChevronLeft, Clock, ExternalLink, Folder as FolderIcon, FolderMinus, FolderOutput, FolderPlus,
   LayoutGrid, Pencil, Pin, PinOff, Search, Settings, X,
 } from "lucide-react";
-import { animate } from "@youeye/motion";
+import { animate, fade, finished } from "@youeye/motion";
 import { usePrefersReducedMotion } from "@youeye/motion/react";
 import { focusWithPointer } from "./focus-with-pointer";
 import { appState } from "./app-state";
@@ -39,7 +40,7 @@ import { Message, type MessageState } from "./all-apps/message";
 import { FolderPanel, closeFolderLayer } from "./all-apps/folder-panel";
 import { useGridFlip } from "./all-apps/use-grid-flip";
 import { useTileDrag, type CommitOptions, type DragHost, type DragZone, type Hover } from "./all-apps/use-tile-drag";
-import { FILL, FOCUS, LAYER, PILL, PILL_PRIMARY, ROUND } from "./all-apps/styles";
+import { BOX_MATERIAL, BOX_SHADOW, DIM, FILL, FOCUS, PILL, PILL_PRIMARY, ROUND } from "./all-apps/styles";
 
 /** Market categories with a name of their own in every language. */
 const CATEGORIES = new Set(["productivity", "media", "search", "social", "home", "utilities", "downloaders", "ai"]);
@@ -68,6 +69,12 @@ interface MenuState {
 
 interface Grabbed { key: string; zone: DragZone; snapshot: Arrangement }
 
+/**
+ * The box going away: its movements (held at their end), `asked` once the host was asked to close (or hid the page
+ * first, so it is not asked any more), and the timer that brings the box back unseen.
+ */
+interface Shutting { motions: (Animation | null)[]; asked: boolean; timer: ReturnType<typeof setTimeout> | null }
+
 export function Launcher({ embedded = false, onClose, surface, onDrawerSearch }: {
   embedded?: boolean;
   onClose?: () => void;
@@ -81,6 +88,8 @@ export function Launcher({ embedded = false, onClose, surface, onDrawerSearch }:
   const phone = useMedia("(max-width: 640px)");
   const finePointer = useMedia("(hover: hover) and (pointer: fine)");
   const iconSize = phone ? PHONE_ICON : GRID_ICON;
+  /** In a host's full-window frame, drawn as the floating box; "sheet" and the page on its own have no box. */
+  const overlay = surface ? surface === "overlay" : Boolean(onClose);
 
   const [apps, setAppsState] = useState<Apps>({});
   const [arr, setArrState] = useState<Arrangement>(EMPTY);
@@ -115,6 +124,8 @@ export function Launcher({ embedded = false, onClose, surface, onDrawerSearch }:
   const panelRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const tidyButtonRef = useRef<HTMLButtonElement | null>(null);
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const dimRef = useRef<HTMLDivElement | null>(null);
 
   // The drag and the timers read the page as it is now, not as it was when they started.
   const arrRef = useRef(arr);
@@ -217,6 +228,9 @@ export function Launcher({ embedded = false, onClose, surface, onDrawerSearch }:
   ), []);
 
   // ── Opening things ──
+  /** close() is defined further down (it needs the page's state); opening an app reaches it through this. */
+  const closeRef = useRef<() => void>(() => {});
+
   const go = useCallback((href: string) => {
     if (embedded && typeof window !== "undefined" && window.top) window.top.location.href = href;
     else window.location.href = href;
@@ -226,10 +240,12 @@ export function Launcher({ embedded = false, onClose, surface, onDrawerSearch }:
     if (!app.url) return;
     if (!appState(app.status).openable) { say(t("message.stopped", { name: app.name })); return; }
     recordAppOpen(app.id);
-    launchFromIcon(app.id, from);
+    const grows = launchFromIcon(app.id, from);
     if (app.new) setApps({ ...appsRef.current, [app.id]: { ...app, new: false } });
     go(app.url);
-  }, [go, say, setApps, t]);
+    // The box closes while the app loads, unless the app grows from its icon over everything.
+    if (overlay && !grows) closeRef.current();
+  }, [go, overlay, say, setApps, t]);
 
   /** A folder made a moment ago opens after its movement; anything else the person does first cancels that. */
   const cancelOpenSoon = useCallback(() => {
@@ -483,8 +499,45 @@ export function Launcher({ embedded = false, onClose, surface, onDrawerSearch }:
     if (app) openApp(app, document.querySelector(`[data-key="${CSS.escape(key)}"][data-zone="${zone}"] [data-plate-wrap]`));
   }, [arrange, grabbed, openApp, openFolder]);
 
-  // ── The page as a whole: Escape, Ctrl+K, Ctrl+Z, and the host showing or hiding it ──
-  const close = useCallback(() => { onClose?.(); }, [onClose]);
+  // ── The page as a whole: the box opening and closing, Escape, Ctrl+K, Ctrl+Z, and the host showing or hiding it ──
+  const shutting = useRef<Shutting | null>(null);
+  const unshut = useCallback(() => {
+    const now = shutting.current;
+    shutting.current = null;
+    if (!now) return;
+    if (now.timer) clearTimeout(now.timer);
+    for (const motion of now.motions) motion?.cancel();
+  }, []);
+  useEffect(() => unshut, [unshut]);
+
+  /** The box opens from 96 % and transparent while the dim fades in; it ends with no transform left on the box. */
+  const playOpen = useCallback(() => {
+    unshut();
+    animate(boxRef.current, [{ opacity: 0, transform: "scale(.96)" }, { opacity: 1, transform: "none" }], "sheet");
+    fade(dimRef.current, 0, 1);
+  }, [unshut]);
+
+  /** Once the host hides its frame, the box comes back unseen for the next open (also for a host that never says). */
+  const bringBackLater = useCallback((state: Shutting) => {
+    state.asked = true;
+    state.timer = setTimeout(() => { if (shutting.current === state) unshut(); }, 400);
+  }, [unshut]);
+
+  /** Closing plays the opening back, then asks the host to close (a page without the box asks at once). */
+  const close = useCallback(() => {
+    if (!onClose) return;
+    const box = boxRef.current;
+    if (!box) { onClose(); return; }
+    if (shutting.current) return;
+    const motion = animate(box, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "scale(.96)" }], "sheet", { fill: "forwards" });
+    const state: Shutting = { motions: [motion, fade(dimRef.current, 1, 0, { fill: "forwards" })], asked: false, timer: null };
+    shutting.current = state;
+    finished(motion, () => {
+      if (shutting.current !== state || state.asked) return; // opened again, or hidden by the host, meanwhile
+      onClose();
+      bringBackLater(state);
+    });
+  }, [bringBackLater, onClose]);
 
   const resetView = useCallback(() => {
     cancelOpenSoon();
@@ -496,6 +549,8 @@ export function Launcher({ embedded = false, onClose, surface, onDrawerSearch }:
     setMenu(null);
     setMessage(null);
   }, [cancelOpenSoon, setArrange, setOpenFolder, settleGrab]);
+
+  useLayoutEffect(() => { closeRef.current = close; }, [close]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -528,18 +583,22 @@ export function Launcher({ embedded = false, onClose, surface, onDrawerSearch }:
       if (event.data?.type !== "youeye:overlay-visibility" || event.data?.kind !== "launcher") return;
       if (event.data.open === true) {
         void load({ flip: true });
-        animate(scrollerRef.current, [{ opacity: 0, transform: "scale(1.04)" }, { opacity: 1, transform: "none" }], "sheet");
+        if (boxRef.current) playOpen();
+        else animate(scrollerRef.current, [{ opacity: 0, transform: "scale(1.04)" }, { opacity: 1, transform: "none" }], "sheet");
         // Opened by the person: the search takes focus (with a mouse or trackpad only).
         requestAnimationFrame(() => {
           if (window.matchMedia("(pointer: fine)").matches) searchRef.current?.focus({ preventScroll: true });
         });
         return;
       }
+      // Hidden by the host before the box asked (it shows something else now): the box does not ask any more, as a
+      // late close would shut what the host shows instead.
+      if (shutting.current && !shutting.current.asked) bringBackLater(shutting.current);
       resetView();
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [embedded, load, resetView]);
+  }, [bringBackLater, embedded, load, playOpen, resetView]);
 
   const setSearchRef = useCallback((el: HTMLInputElement | null) => {
     searchRef.current = el;
@@ -690,7 +749,6 @@ export function Launcher({ embedded = false, onClose, surface, onDrawerSearch }:
   };
 
   // ── Layout ──
-  const overlay = surface ? surface === "overlay" : Boolean(onClose);
   const ready = loadState === "ready";
   const loading = loadState === "loading";
   const retry = () => { setLoadState("loading"); void load(); };
@@ -736,23 +794,34 @@ export function Launcher({ embedded = false, onClose, surface, onDrawerSearch }:
     </label>
   );
 
-  return (
-    <div
-      ref={rootRef}
-      data-all-apps=""
-      className={`${overlay ? `fixed inset-0 ${LAYER}` : "relative h-full w-full"} flex flex-col overflow-hidden font-sans text-foreground`}
-    >
-      <header inert={blocked} className={`mx-auto w-full max-w-[1176px] ${phone ? "grid grid-cols-[auto_1fr_auto] items-center gap-1.5 px-3.5 pb-1.5 pt-[calc(env(safe-area-inset-top)+14px)]" : "flex items-center gap-2.5 px-7 pb-2 pt-5"}`}>
+  /** A click outside the box closes an open folder first (as Escape does), else All apps. */
+  const onDim = () => {
+    if (openFolderRef.current) closeFolder();
+    else close();
+  };
+
+  const closeButton = (
+    <button type="button" data-close="" aria-label={t("close")} title={t("close")} onClick={close} className={ROUND}>
+      <X className="h-[17px] w-[17px]" />
+    </button>
+  );
+
+  const page = (
+    <>
+      <header inert={blocked} className={`mx-auto w-full max-w-[1176px] ${phone ? `grid grid-cols-[auto_1fr_auto] items-center gap-1.5 px-3.5 pb-1.5 ${overlay ? "pt-3.5" : "pt-[calc(env(safe-area-inset-top)+14px)]"}` : "flex items-center gap-2.5 px-7 pb-2 pt-5"}`}>
         {phone ? (
           <>
-            {onClose ? (
+            {onClose && !overlay ? (
               <button type="button" data-back="" onClick={close} className={`inline-flex h-10 items-center gap-0.5 rounded-lg pr-1.5 text-[16px] text-primary ${FOCUS}`}>
                 <ChevronLeft className="h-[22px] w-[22px]" aria-hidden="true" />
                 {t("back")}
               </button>
             ) : <span />}
             <span />
-            <span className="justify-self-end">{tidyOrDone}</span>
+            <span className="flex items-center gap-2 justify-self-end">
+              {tidyOrDone}
+              {onClose && overlay && closeButton}
+            </span>
             <h1 tabIndex={-1} className="col-span-3 outline-none px-1 pt-0.5 text-[26px] font-semibold tracking-[-0.01em]">{t("title")}</h1>
             <div className="col-span-3">{searchField}</div>
           </>
@@ -767,17 +836,14 @@ export function Launcher({ embedded = false, onClose, surface, onDrawerSearch }:
                 <ChevronLeft className="h-4 w-4" aria-hidden="true" />
                 {t("back")}
               </button>
-            ) : (
-              <button type="button" data-close="" aria-label={t("close")} title={t("close")} onClick={close} className={ROUND}>
-                <X className="h-[17px] w-[17px]" />
-              </button>
-            ))}
+            ) : closeButton)}
           </>
         )}
       </header>
 
       <div
         ref={scrollerRef}
+        data-all-apps-scroller=""
         inert={blocked}
         className={`min-h-0 flex-1 overflow-y-auto overscroll-contain ${phone ? "px-2 pb-10 pt-1" : "px-7 pb-[120px]"}`}
         onClick={(event) => {
@@ -830,6 +896,7 @@ export function Launcher({ embedded = false, onClose, surface, onDrawerSearch }:
           renaming={renaming}
           pinned={isPinned("folder", openFolderState.id)}
           phone={phone}
+          contained={overlay}
           labels={{ close: t("folder.close"), rename: t("folder.rename", { name: openFolderState.name }), folderName: t("folder.name"), pin: t("menu.pinFolder"), inDrawer: t("folder.inDrawer") }}
           layerRef={folderLayerRef}
           panelRef={panelRef}
@@ -844,17 +911,49 @@ export function Launcher({ embedded = false, onClose, surface, onDrawerSearch }:
         </FolderPanel>
       )}
 
-      {menu && (
-        <Menu
-          key={`${menu.kind}:${menu.key ?? ""}`}
-          entries={menuEntries(menu)}
-          anchor={menu.anchor}
-          label={menu.kind === "tidy" ? t("tidyUp") : t("tile.more", { name: menuName(menu.key ?? "") })}
-          onClose={closeMenu}
-        />
-      )}
+      <Message message={message} onDone={clearMessage} contained={overlay} />
+    </>
+  );
 
-      <Message message={message} onDone={clearMessage} />
+  const menuLayer = menu && (
+    <Menu
+      key={`${menu.kind}:${menu.key ?? ""}`}
+      entries={menuEntries(menu)}
+      anchor={menu.anchor}
+      label={menu.kind === "tidy" ? t("tidyUp") : t("tile.more", { name: menuName(menu.key ?? "") })}
+      onClose={closeMenu}
+    />
+  );
+
+  if (!overlay) {
+    return (
+      <div ref={rootRef} data-all-apps="" className="relative flex h-full w-full flex-col overflow-hidden font-sans text-foreground">
+        {page}
+        {menuLayer}
+
+        <div className="sr-only" aria-live="assertive">{announcement}</div>
+      </div>
+    );
+  }
+
+  // The floating box over the host's page. Where it sits: a computer (over 1024 px) 68 px from the top (below every
+  // host's header), 28 px from the sides and 20 px from the bottom, at most 1176 px wide; a tablet 64 px from the top
+  // and 20 px from the other edges; a phone 8 px from the sides and the safe areas (over the phone bar). Its material
+  // is a layer behind the content, and the box keeps no transform once open, so fixed menus and a lifted icon are
+  // placed against the window.
+  return (
+    <div ref={rootRef} data-all-apps="" className="fixed inset-0 font-sans text-foreground">
+      <div ref={dimRef} data-all-apps-dim="" aria-hidden="true" className={`absolute inset-0 ${DIM}`} onClick={onDim} />
+      <div
+        ref={boxRef}
+        data-all-apps-box=""
+        className={`absolute isolate flex flex-col overflow-hidden ${BOX_SHADOW} inset-x-2 bottom-[calc(env(safe-area-inset-bottom)+8px)] top-[calc(env(safe-area-inset-top)+8px)] origin-bottom rounded-[22px] min-[641px]:inset-x-5 min-[641px]:bottom-5 min-[641px]:top-16 min-[641px]:origin-top min-[641px]:rounded-[28px] min-[1025px]:inset-x-7 min-[1025px]:top-[68px] min-[1025px]:mx-auto min-[1025px]:max-w-[1176px]`}
+      >
+        <div aria-hidden="true" className={`pointer-events-none absolute inset-0 -z-10 rounded-[inherit] ${BOX_MATERIAL}`} />
+        {page}
+      </div>
+      {menuLayer}
+
       <div className="sr-only" aria-live="assertive">{announcement}</div>
     </div>
   );

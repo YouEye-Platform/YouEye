@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -190,6 +191,10 @@ func (s *Server) handleCoreUpdateStatus(w http.ResponseWriter, r *http.Request) 
 				stopped := map[string]string{"name": step.Name, "state": step.State}
 				if evidence := coreStatusEvidence(runner, j, step, true); evidence != "" {
 					stopped["evidence"] = evidence
+					// The box had no network address after its restart: said in words, and tried again.
+					if minutes, ok := systemupdate.NoHostAddressMinutes(evidence); ok {
+						stopped["code"], stopped["minutes"] = "no_host_address", strconv.Itoa(minutes)
+					}
 				}
 				out["transaction"].(map[string]any)["stopped_step"] = stopped
 				break

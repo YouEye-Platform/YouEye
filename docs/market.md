@@ -86,6 +86,10 @@ The box keeps an accepted copy of each market in `/var/lib/youeye/markets/<sourc
   in the future (made while the box's clock was ahead, since corrected) counts as never made: the market is
   asked at the next read. Market
   pages, `/api/apps/unified` and `/api/ui-bridge/apps` read the store.
+- **One hiccup.** A name lookup that fails, a connection that is reset and a TLS handshake that breaks off are tried
+  again after 1 s, then 3 s, within the refresh's own deadline (`market-fetch.ts`; since 0.10.0; before, one hiccup
+  failed the refresh until it was asked again). A certificate that does not match or is not trusted, a timeout, an
+  HTTP answer and a file that fails its check are never tried again.
 - **Offline or broken.** A market that cannot be reached, is not valid, is too slow, or offers a lower or
   future-dated `sequence` keeps its accepted state: the Market keeps listing it, and the failure is recorded in
   `refresh.json`, shown on the sources page ("Last refreshed …" and the error) and by `youeye market list`. A store
@@ -208,7 +212,7 @@ take updates again, add the market's address (if its publisher has one), which g
 | Call | Does |
 |---|---|
 | `GET /api/market/source` | `{ sources, removed_sources }`. Each source: `id, name, kind, url, enabled, priority, accepted_at`, `lane` (the official Market only: `main` or `dev`; absent means `main`), `address` (where its copy was read from; the official Market's lane), `market` (`{address, name, publisher, homepage?, commit?, sequence, sequence_date, apps, apps_with_setup, native, bundles}`, null while the box has no copy or cannot read it), `accepted_market_at`, `refreshed_at`, `checked_at`, `refresh_error`. `apps` counts every app; `native` counts those of kind `native`, in any market; `sequence_date` is an empty string when `sequence` is no time |
-| `POST /api/market/source` | `{ url, name?, id?, acceptRisk: true }` reads the market first (20 s at most; an address that is not a market adds nothing, 400), then adds it, accepted, and waits up to 20 s for its first copy; a larger or slower market is read on in the background, so the new source may answer with `market: null`. Without `acceptRisk: true` the answer is 400 `source-not-accepted` |
+| `POST /api/market/source` | `{ url, name?, id?, acceptRisk: true }` reads the market first (an address that is not a market adds nothing, 400), then adds it, accepted, and waits for its first copy. Both share one 20 s wait (`MARKET_READER_WAIT_MS`), so the answer comes within 20 s (since 0.10.0; before, up to 20 s each, about 40 s): a larger or slower market is read on in the background, so the new source may answer with `market: null` and "still being read". Without `acceptRisk: true` the answer is 400 `source-not-accepted` |
 | `PATCH /api/market/source` | `{ active_sources: [{id, name?, url?, enabled?, priority?}] }` turns markets on or off, renames, reorders, re-points and removes them; it cannot add one or set `accepted_at`, and a changed `url` clears it. `{ dismiss_removed_sources: true }` clears the note about removed git sources; `{ official_lane: "main" | "dev" }` sets the official Market's lane (`youeye market official-lane`) and answers after the new lane's first read (20 s at most; a failed read leaves the lane set, with the reason in `refresh_error`) |
 | `POST /api/market/source/accept` | `{ id }` accepts an existing custom market (404 when there is none) |
 | `POST /api/market/source/refresh` | `{ id? }` asks that market (or every enabled one) now and waits up to 20 s: `{ results: [{id, ok, sequence?, commit?, error?}], sources, removed_sources }`. A market not done by then is `ok: false` with "The market is still being read; …", and the box reads on in the background |
@@ -373,6 +377,9 @@ serves only what the owner already chose to read:
   it does not hold yet cannot fill its memory. A request beyond that waits for a place, 20 s at most and with at
   most 200 waiting; then it is answered 503 with `Retry-After: 5`. That is not a failure of the picture and is not
   remembered.
+- A stored picture is read (and checked against its hash) a few at a time too, in a pool of its own so it never
+  waits behind a slow market: 8 at once, a 5 s wait for a place, then 503 with `Retry-After: 5` (since 0.10.0;
+  before, every request read its picture at once).
 - The type comes from the file extension (PNG, JPEG, WebP, GIF or SVG). The path names the content, so the answer is
   `Cache-Control: public, max-age=31536000, immutable`.
 - Every answer carries `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox` and
@@ -405,7 +412,8 @@ to 30 s for the lifecycle lock and then failed with `operation_in_progress`.
   lifecycle only while it runs, never while it waits, and the next one starts 2 s after the last ended, so a System
   update or a Control Panel restart (which only tries the locks, once a second) gets in between two jobs. While a backup or a restore runs, the queue waits for it.
 - **Seeing it.** `GET /api/market/queue` (admins) lists every job that waits or runs, and those that ended in the
-  last hour, with each waiting job's place (`position`, `after`), `blockedBy` (`backup`, `system`) and a running
+  last hour, with each waiting job's place (`position`, `after`), `blockedBy` (`backup`, `system`, or
+  `starting`: the next install waits for Pi-hole right after a boot) and a running
   job's progress. Settings → Apps, the Market's app page and cards and the dashboard's Apps panel read it, so a page
   opened later shows the same: "Waiting, after Immich" with Cancel, or "Updating Immich… 40%". A dropped stream does
   not stop the job.
@@ -535,7 +543,19 @@ default account the manifest declares (`credentials:`).
 user installs). The installer picks one of their Pointer model groups; the CP creates a managed Pointer
 installation and key for the app (`${ai.*}`). Stopping the app disables that key, starting it enables it again,
 and uninstall archives the Pointer installation and revokes the key (`src/lib/apps/lifecycle.ts`,
-`uninstaller.ts`). With AI Settings off, every `${ai.*}` is empty and the app is configured by hand.
+`uninstaller.ts`). With AI Settings off, every `${ai.*}` is empty and the app is configured by hand. YouEye AI must
+have a model for the app: the install route asks before it queues the job, the job again at its turn, and the
+install once more before it creates anything. With no model yet (no provider, or none of the group's models turned
+on) the answer is 409 `ai-no-model`, "YouEye AI has no model yet: add a provider in Settings → AI, or install with
+AI off"; a group picked in the dialog that is gone is `ai-group-unavailable`. The install screen asks the same when
+the switch is on: it starts on a group that has a model, and when none has one it says so before Install, with
+**Install with AI off** and a link to Settings → AI; a picked group with no model keeps Install off and asks for
+another. Since 0.10.0; before, such an install was accepted and failed
+with the generic "Installation failed" line, the reason only in the log. YouEye AI that does not answer (still
+starting after a reboot) holds the request at most 5 s (`INSTALL_AI_CHECK`); the install is then queued and its own
+check decides. Restoring an app backup with AI Settings asks the same before it changes anything, in a restore's
+words: the backup's model group is gone, or has no model turned on (turn one on in Settings → AI, then restore again);
+the app is left as it was.
 
 The install then works in this order (step 1 in the route, the rest in `installApp` in `engine.ts`). From step 5
 on, a failure rolls the install back (`rollbackInstall`).
@@ -631,6 +651,16 @@ as before: their settings say so, and the switch turns it off. An app that joine
 "Join your home network") shows "On your home network" instead. How the egress ACL does it:
 [architecture.md](architecture.md#networks).
 
+### Away-from-home apps
+
+An app with `remote_access:` (Tailscale, NetBird, Pangolin; the Market category "Away from home") connects the box to
+a VPN service so the household reaches it from outside home ([away-from-home.md](away-from-home.md)). Its install
+dialog says so in one line and has neither of the two switches above: it always reaches the internet (its service),
+and its home network is its own "Your whole home network" switch in Settings → Apps → the app → Away from home
+(`PUT /api/apps/<id>/remote-access`), off at install; "Home network and devices" and
+`youeye app network <id> --lan` refuse it (409 `away-from-home`). An update, a reinstall from kept data and a restore
+keep both of its switches (install.json `remoteAccess`).
+
 ## Sign-in (YouEye ID) and admins
 
 An app signs in with YouEye ID in one of three ways:
@@ -651,7 +681,8 @@ An app signs in with YouEye ID in one of three ways:
   key; its credentials are not shown. Off is the app's own login, public as its manifest says on install; switched off
   afterwards, the gate stays closed until an administrator opens it with "Only users". An app added by URL
   keeps its own login. An update that brings the list moves the app there (the gate closes first, chosen people
-  stay). See [app-admission.md](app-admission.md).
+  stay). A reinstall and a CLI install apply the same rule as the update, and so does the first start of 0.10.0 for apps
+  reinstalled earlier: an "everyone" no administrator chose becomes "Only me". See [app-admission.md](app-admission.md).
 
 Admins: YouEye ID admins are in group `admin`. The ID token and userinfo carry `groups` and `is_admin`, and
 `${sso.admin_group}` (default `admin`) tells the app which group marks its admins. An app that needs its own claim
@@ -756,9 +787,14 @@ sign-in runs ([youeye-id.md](youeye-id.md#endpoints)).
   container address the platform sends to or opens an ACL for (setup steps, connection ACLs, events, back-channel
   logout, Caddy routes) comes from the host, never from the container: the NIC's DHCP lease on its bridge, matched
   by MAC (`security.ipv4_filtering` lets the NIC use only that address), and it must be a host address on that app's
-  network, not its gateway. A connection to a stopped peer uses the peer's reserved address. Incus keeps that
-  address while the peer's NIC exists; when the peer is recreated, its connections are pointed at the new address
-  when it starts and on every reconcile pass (and when the connection is activated again).
+  network, not its gateway. A connection to a stopped peer uses the peer's address while its DHCP lease is still
+  known. A peer stopped long enough for its lease to lapse has no address: the connection is made all the same,
+  with an ACL that lets nothing through yet ("waits for its address" in its description), and the peer's start
+  points it at the new address (the start waits up to 30 s for the lease), as every reconcile pass does. Since
+  0.10.0; before, connecting to such an app answered 500 ("no IP address"). A `proxy:` connection's scoped grant
+  needs the peer's address now: to a stopped peer it is refused with 409 "Start <app> first, then connect" and
+  nothing is left (`youeye app connect` prints that). When the peer is recreated, its connections are pointed at the
+  new address when it starts and on every reconcile pass (and when the connection is activated again).
 - **A connection NIC added to a running consumer** (`grantBridgeAccess` in `lib/incus/app-network.ts`). Incus runs
   its DHCP client for an OCI container only for the NICs present at its start, so a NIC hot-plugged into a running
   consumer is brought up by YouEye: busybox `udhcpc` with an address-only hook (`app-network-caddy-nic.ts`, as for
@@ -1326,6 +1362,37 @@ app switch (`apps:`) does not matter for them; the System switch does.
 - **Settings → Apps → updates** shows "Tonight" on each such row while the System switch is on; with it off, the row
   says it installs only when the owner updates it.
 
+## Apps that serve AI models
+
+An app whose manifest has `provides: - { type: ai-models, port: N }` (Ollama, LiteLLM, LocalAI;
+[app-manifest.md](app-manifest.md#apps-that-serve-ai-models-provides---type-ai-models)) serves an OpenAI-compatible
+API. Once it is installed, its models are a provider in YouEye AI (Settings → AI → Providers, "From the <app> app")
+for **everyone the app lets in**: the people its access admits ("Who can use it"; Only me is the owner alone). Nobody
+types its address or key.
+
+- **What the Control Panel sends** (`src/lib/pointer/app-providers.ts`): one record per app on Pointer's platform API,
+  `PUT /api/platform/v1/app-providers/market:<appId>` as the lifecycle actor, with the app's name and icon as its
+  dashboard registration holds them (the name given in the install dialog, else the manifest's; a person's own
+  rename in Settings → Apps is theirs alone and stays out of YouEye AI, whose list is the box's; a failed read of the
+  registration keeps what YouEye AI already has), `provider: { api: openai-chat, base_url: http://<the main container's address>:<port>/v1,
+  key }` (the key is the app's `api_key:` secret, none without one), `state: running | stopped`, and `people`: every
+  active YouEye ID person the app's access policy admits, each as the YouEye ID subject their management assertion
+  carries. An app no longer installed, or whose release dropped the entry, is `DELETE`d. The install record keeps
+  nothing: Pointer's table is the record. Pointer reaches the app at its address on the app's own network
+  ([pointer-runtime.md](pointer-runtime.md)).
+- **When:** after an install commits (and after its rollback), an update, an uninstall, a restore, an app start or
+  stop (a recreated app's new address reaches Pointer), an access change, and a person added, removed, disabled,
+  restored or moved between groups; at Control Panel start, and hourly. Passes run one at a time. A pass that cannot
+  read every fact (YouEye ID or YouEye AI not answering, as at boot) changes nothing in YouEye AI, is logged once, and
+  is tried again at the next of these or after 1, 5 and then every 15 minutes, until one succeeds. An app whose own facts can't be read (its key secret missing, no address) is left as
+  YouEye AI has it, with one log line. An app being installed or removed is left until that ends. A YouEye AI
+  release without app providers (no `appProviders` in its capabilities) is skipped with one log line.
+- **A stopped app** keeps its people; YouEye AI says "The app is stopped" and offers none of its models until it
+  runs again.
+- **What a person can do:** pause and resume it. They can't edit or remove it: it goes when the app is removed in
+  the Market. Its models are read from the app every few minutes, so models pulled later (Ollama) appear on their
+  own. A person who had no working provider gets one of its models picked for them.
+
 ## The GPU
 
 An app whose manifest says `gpu:` uses the box's AMD or Intel GPU ([app-manifest.md](app-manifest.md#the-gpu-gpu)).
@@ -1538,8 +1605,11 @@ records `revoked`.
 - The full error chain is logged once to the CP's log (`youeye logs control -n N`, its console output) as
   `[Market] Install of <id> failed: …`, with credentials, bearer tokens, app tokens and URL queries redacted.
 - The user sees only a fixed message: the image download failed (network), the image is not available, another
-  operation is running, cancelled, an app-network preflight message, or a generic "Installation failed" pointing to
-  Health. Progress events are redacted the same way before they are streamed or stored.
+  operation is running, cancelled, an app-network preflight message, "The box is still starting; try again in a
+  minute" (Pi-hole, which the install asks for its DNS records, did not answer within 90 s of a boot; the install
+  waits that long first, before it takes the app inventory; an app restore waits inside its own holds), "The network shield (Pi-hole) is
+  stopped …" (stopped while the box runs: no wait) or "… does not answer …" (running for over 2 minutes and not
+  answering for 15 s), or a generic "Installation failed" pointing to Health. Progress events are redacted the same way before they are streamed or stored.
 - A failed install also sends a dashboard notification. The final error says whether the rollback was clean or left
   resources marked `cleanup_pending`.
 - **Image fetch retries.** Creating or rebuilding an OCI container retries a failed image fetch up to five times

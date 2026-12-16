@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin, requireAdminCsrf } from '@/lib/auth/rbac';
 import { planSystemUpdates, updateSystemContainer } from '@/lib/infrastructure/system-updater';
 import { assertNoCriticalIssues } from '@/lib/health/issues';
+import { getAppBySystemImage } from '@/lib/apps/definitions';
+import { systemUpdateIgnoredIssues } from '@/lib/apps/system-container-update';
 import { withPlatformLifecycle, withUserOperationLockWait } from '@/lib/market/update-admission';
 import type { DeploymentEvent } from '@/lib/infrastructure/types';
 
@@ -58,8 +60,9 @@ export async function POST(request: NextRequest) {
 
   if (!body.dryRun) {
     try {
-      // A nearly full State does not hold them: the containers live on Data (lib/health/host-space.ts).
-      await assertNoCriticalIssues('Pool/system operation', undefined, ['host.disk.state']);
+      // As the Settings → Apps update: the container's own issues (which the update may repair) and a nearly full
+      // State (the containers live on Data) do not hold it; another system's issue does.
+      await assertNoCriticalIssues('Pool/system operation', undefined, systemUpdateIgnoredIssues(getAppBySystemImage(body.systemId)));
     } catch (err) {
       return NextResponse.json(
         { error: err instanceof Error ? err.message : String(err) },

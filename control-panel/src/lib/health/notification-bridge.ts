@@ -55,7 +55,11 @@ interface UINotificationResult {
   success: boolean;
   created: number;
   errors: string[];
+  /** The notices made, each with its person: what `withdrawNotificationsInUI` takes. */
+  notices: SentNotice[];
 }
+
+export interface SentNotice { userId: string; id: string }
 
 /**
  * Send a notification to YE-UI.
@@ -69,6 +73,7 @@ export async function sendNotificationToUI(
   const token = await getBridgeToken();
   const baseUrl = await getUIBaseUrl();
   const errors: string[] = [];
+  const notices: SentNotice[] = [];
   let created = 0;
 
   // Build the action object if actionUrl is provided
@@ -79,7 +84,7 @@ export async function sendNotificationToUI(
   if (payload.userId) {
     // Single user notification
     try {
-      await createNotificationInUI(baseUrl, token, {
+      const id = await createNotificationInUI(baseUrl, token, {
         user_id: payload.userId,
         title: payload.title,
         message: payload.message,
@@ -87,6 +92,7 @@ export async function sendNotificationToUI(
         app_id: payload.appId ?? (payload.source === 'system' ? 'system' : undefined),
         action,
       });
+      if (id) notices.push({ userId: payload.userId, id });
       created++;
     } catch (err) {
       errors.push(`User ${payload.userId}: ${err}`);
@@ -100,7 +106,7 @@ export async function sendNotificationToUI(
 
     for (const adminId of adminIds) {
       try {
-        await createNotificationInUI(baseUrl, token, {
+        const id = await createNotificationInUI(baseUrl, token, {
           user_id: adminId,
           title: payload.title,
           message: payload.message,
@@ -108,6 +114,7 @@ export async function sendNotificationToUI(
           app_id: payload.appId ?? (payload.source === 'system' ? 'system' : undefined),
           action,
         });
+        if (id) notices.push({ userId: adminId, id });
         created++;
       } catch (err) {
         errors.push(`Admin ${adminId}: ${err}`);
@@ -115,7 +122,21 @@ export async function sendNotificationToUI(
     }
   }
 
-  return { success: errors.length === 0, created, errors };
+  return { success: errors.length === 0, created, errors, notices };
+}
+
+/** Take notices back from their people's lists (the dashboard's bridge; an older dashboard keeps them). */
+export async function withdrawNotificationsInUI(notices: SentNotice[]): Promise<void> {
+  if (!notices.length) return;
+  const token = await getBridgeToken();
+  const baseUrl = await getUIBaseUrl();
+  const res = await fetch(`${baseUrl}/api/ui-bridge/notifications/withdraw`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-UI-Bridge-Token': token },
+    body: JSON.stringify({ items: notices.map((notice) => ({ user_id: notice.userId, id: notice.id })) }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
 }
 
 /**
@@ -132,7 +153,7 @@ async function createNotificationInUI(
     app_id?: string;
     action?: Record<string, unknown>;
   }
-): Promise<void> {
+): Promise<string | null> {
   const res = await fetch(`${baseUrl}/api/v1/notifications`, {
     method: 'POST',
     headers: {
@@ -147,6 +168,8 @@ async function createNotificationInUI(
     const body = await res.text().catch(() => '');
     throw new Error(`HTTP ${res.status}: ${body}`);
   }
+  const made = await res.json().catch(() => null) as { id?: unknown } | null;
+  return typeof made?.id === 'string' ? made.id : null;
 }
 
 export interface AdminUser { id: string; timezone?: string | null; createdAt?: string | null }

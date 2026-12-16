@@ -2,8 +2,7 @@
  * The frame governor: the one place that decides when a live wallpaper draws and what pointer it sees.
  *
  * - At most 30 frames a second on a touch screen (`pointer: coarse`), canvas pixel ratio at most 1.5.
- * - Nothing while the page is hidden or something covers the home (home-cover.ts); it picks up again
- *   where it stopped.
+ * - Nothing while the page is hidden; it picks up again where it stopped.
  * - A gallery tile (preview) draws 20 frames a second at pixel ratio 1, only while it is on screen,
  *   and never sees the pointer.
  * - Reduced motion (the system's or the wallpaper's own Turn off animation) draws one still frame.
@@ -14,7 +13,6 @@
  * to a canvas, requestAnimationFrame and the page's observers.
  */
 
-import { isHomeCovered, subscribeHomeCover } from "@/lib/home-cover";
 import { NO_POINTER, hexRgb, type Painter, type PainterEnv, type PainterFactory, type WeatherKind } from "./painter";
 import type { WallpaperCustomization } from "./background-config";
 
@@ -31,7 +29,6 @@ export interface GateOptions {
 
 export interface GateFlags {
   hidden: boolean;
-  covered: boolean;
   offscreen: boolean;
   reduced: boolean;
 }
@@ -47,7 +44,7 @@ export const pixelRatio = (devicePixelRatio: number, preview: boolean) =>
 export class FrameGate {
   readonly interval: number;
   private readonly preview: boolean;
-  private flags: GateFlags = { hidden: false, covered: false, offscreen: false, reduced: false };
+  private flags: GateFlags = { hidden: false, offscreen: false, reduced: false };
   private last: number | null = null;
   /** Seconds the wallpaper has been drawn: stands still while nothing is drawn. */
   private elapsed = 0;
@@ -66,7 +63,7 @@ export class FrameGate {
   /** Whether frames are drawn at all (else the governor asks for none). */
   get running(): boolean {
     const f = this.flags;
-    return !f.hidden && !f.covered && !f.reduced && !(this.preview && f.offscreen);
+    return !f.hidden && !f.reduced && !(this.preview && f.offscreen);
   }
 
   /** Whether a still frame should be drawn (reduced motion, but the wallpaper can be seen). */
@@ -262,7 +259,7 @@ export function mountWallpaper(container: HTMLElement, first: WallpaperSpec, opt
   };
 
   applySpec();
-  gate.set({ hidden: document.hidden, covered: isHomeCovered(), reduced: spec.still, offscreen: preview });
+  gate.set({ hidden: document.hidden, reduced: spec.still, offscreen: preview });
   start(spec.painter);
   wake();
 
@@ -289,11 +286,6 @@ export function mountWallpaper(container: HTMLElement, first: WallpaperSpec, opt
     wake();
   };
   document.addEventListener("visibilitychange", onVisibility);
-
-  const offCover = subscribeHomeCover((covered) => {
-    gate.set({ covered });
-    wake();
-  });
 
   // The pointer: only the home's own wallpaper, never a gallery tile.
   const local = (e: PointerEvent) => {
@@ -345,7 +337,6 @@ export function mountWallpaper(container: HTMLElement, first: WallpaperSpec, opt
       if (raf) cancelAnimationFrame(raf);
       ro.disconnect();
       io?.disconnect();
-      offCover();
       document.removeEventListener("visibilitychange", onVisibility);
       if (!preview) {
         window.removeEventListener("pointermove", onMove);

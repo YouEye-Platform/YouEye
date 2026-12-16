@@ -75,6 +75,8 @@ export async function PUT(request: NextRequest, context: Context) {
         .catch(error => logOperationFailure(`Access record of ${appId}`, error));
     }
     await reconcileAdmissionProjections().catch(error => logOperationFailure(`Access projection after a change to ${appId}`, error));
+    // An app that serves AI models: its provider in YouEye AI goes to the people the app lets in now.
+    void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile(appId)).catch(() => undefined);
     const reconciliation = await admissionReconciliationState(appId);
     return NextResponse.json({ policy: await getAdmissionPolicy(appId), reconciliation,
       ...await installedAccessFacts(appId),

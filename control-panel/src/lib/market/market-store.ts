@@ -106,6 +106,12 @@ export const PICTURE_FETCH_LIMITS = { all: 4, perSource: 3 } as const;
 const PICTURE_QUEUE_WAIT_MS = 20 * 1000;
 const PICTURE_QUEUE_LENGTH = 200;
 const PICTURE_BUSY_RETRY_SECONDS = 5;
+/**
+ * Stored pictures read (up to 5 MiB each, then hashed) at the same time, apart from the fetches so a read never waits
+ * behind a slow market. A read waits this long for a place; beyond it, or with the queue full, the answer is "busy".
+ */
+export const PICTURE_READ_LIMIT = 8;
+const PICTURE_READ_WAIT_MS = 5 * 1000;
 const TEMPORARY_FILE_AGE_MS = 10 * 60 * 1000;
 const ATTEMPT_DIRECTORY = /^attempt-\d+-[0-9a-f]+$/;
 const STILL_READING = 'The market is still being read; this box keeps reading it in the background';
@@ -178,8 +184,8 @@ export function isOfficialMarketRefusal(error: unknown): error is MarketRefreshE
  */
 export class MarketBusyError extends Error {
   readonly retryAfterSeconds = PICTURE_BUSY_RETRY_SECONDS;
-  constructor() {
-    super('Too many pictures are being fetched from markets right now; try again in a moment');
+  constructor(message = 'Too many pictures are being fetched from markets right now; try again in a moment') {
+    super(message);
     this.name = 'MarketBusyError';
   }
 }
@@ -201,6 +207,15 @@ export interface MarketStoreOptions {
   refreshDeadlineMs?: number;
   readerWaitMs?: number;
   pictureWaitMs?: number;
+  /** Tests: the wait for a place to read a stored picture (`PICTURE_READ_LIMIT`), and the read itself. */
+  pictureReadWaitMs?: number;
+  readStoredPicture?: (file: string, maximum: number) => Promise<Buffer | null>;
+  /**
+   * `refreshMarketForReader`: what is left of a request's own `MARKET_READER_WAIT_MS` after its earlier steps (adding
+   * a market previews it first). Only this reader waits less; the store's bookkeeping (a refresh "slower than a
+   * reader waits") keeps the full wait.
+   */
+  answerWithinMs?: number;
 }
 
 // ─── Shared state of this process ─────────────────────────
@@ -251,6 +266,8 @@ interface Shared {
   pictureFailures: Map<string, { until: number; message: string }>;
   /** Pictures being fetched from markets now: in all, and per source; and the requests waiting for a place. */
   pictureFetches: { all: number; bySource: Map<string, number>; waiting: PictureWaiter[] };
+  /** Stored pictures being read now (`PICTURE_READ_LIMIT`), and the reads waiting for a place. */
+  pictureReads: { open: number; waiting: Array<() => void> };
   /** `requestMarketRefresh` was called at this time, for every source or for one: a source asked before it is asked again. */
   requestedAt: number;
   requestedFor: Map<string, number>;
@@ -262,8 +279,11 @@ const holder = globalThis as typeof globalThis & { [SHARED]?: Shared };
 const shared: Shared = holder[SHARED] ??= {
   refreshing: new Map(), schedule: new Map(), accepted: new Map(), locks: new Map(), attempts: new Set(),
   pictures: new Map(), pictureFailures: new Map(), pictureFetches: { all: 0, bySource: new Map(), waiting: [] },
+  pictureReads: { open: 0, waiting: [] },
   requestedAt: 0, requestedFor: new Map(), oldFilesRemoved: false,
 };
+// A process whose store memory was made by an older module (a reload) has no read pool yet.
+shared.pictureReads ??= { open: 0, waiting: [] };
 
 /** Forget everything kept in memory (tests). Files stay; a refresh that is still running ends without committing. */
 export function resetMarketStoreMemory(): void {
@@ -275,6 +295,7 @@ export function resetMarketStoreMemory(): void {
   shared.pictures.clear();
   shared.pictureFailures.clear();
   shared.pictureFetches = { all: 0, bySource: new Map(), waiting: [] };
+  shared.pictureReads = { open: 0, waiting: [] };
   shared.requestedAt = 0;
   shared.requestedFor.clear();
   shared.oldFilesRemoved = false;
@@ -835,7 +856,7 @@ async function forReader(source: MarketSource, refresh: Promise<AcceptedMarket>,
  * `MARKET_READER_WAIT_MS`, else a `MarketRefreshError` saying the market is still being read (the refresh goes on).
  */
 export function refreshMarketForReader(source: MarketSource, options: MarketStoreOptions = {}): Promise<AcceptedMarket> {
-  return forReader(source, refreshMarket(source, options), options.readerWaitMs ?? MARKET_READER_WAIT_MS);
+  return forReader(source, refreshMarket(source, options), options.answerWithinMs ?? options.readerWaitMs ?? MARKET_READER_WAIT_MS);
 }
 
 /**
@@ -1128,6 +1149,36 @@ function pictureFetchPlace(sourceKey: string, waitMs: number): Promise<() => voi
   });
 }
 
+/**
+ * A place among the stored pictures being read (`PICTURE_READ_LIMIT`). Resolves to the function that gives it back.
+ * A read that finds none waits `waitMs` at most, in order; then, or when too many wait already, `MarketBusyError`.
+ */
+function pictureReadPlace(waitMs: number): Promise<() => void> {
+  const pool = shared.pictureReads;
+  const take = () => {
+    pool.open += 1;
+    let returned = false;
+    return () => {
+      if (returned) return;
+      returned = true;
+      pool.open -= 1;
+      pool.waiting.shift()?.();
+    };
+  };
+  const busy = () => new MarketBusyError('Too many pictures are being read right now; try again in a moment');
+  if (pool.open < PICTURE_READ_LIMIT && pool.waiting.length === 0) return Promise.resolve(take());
+  if (pool.waiting.length >= PICTURE_QUEUE_LENGTH || !(waitMs > 0)) return Promise.reject(busy());
+  return new Promise((resolve, reject) => {
+    const grant = () => { clearTimeout(timer); resolve(take()); };
+    const timer = setTimeout(() => {
+      const position = pool.waiting.indexOf(grant);
+      if (position >= 0) pool.waiting.splice(position, 1);
+      reject(busy());
+    }, waitMs);
+    pool.waiting.push(grant);
+  });
+}
+
 async function pictureBytesStored(directory: string): Promise<number> {
   const names = await readdir(path.join(directory, 'h', 'files')).catch(() => [] as string[]);
   let total = 0;
@@ -1153,8 +1204,15 @@ export async function readMarketPicture(
   if (!accepted || !accepted.pictures.has(file)) return null;
   const directory = marketStoreDirectory(source.id);
   const target = path.join(directory, file);
-  const stored = await readOptional(target, MARKET_LIMITS.file);
-  if (stored && sha256Hex(stored) === named.sha256) return { bytes: stored, contentType: named.contentType };
+  // The stored copy is read and hashed in a place of its own pool: a burst of picture requests never reads more than
+  // `PICTURE_READ_LIMIT` files at once, and never waits behind a slow market's fetches.
+  const giveBackRead = await pictureReadPlace(options.pictureReadWaitMs ?? PICTURE_READ_WAIT_MS);
+  try {
+    const stored = await (options.readStoredPicture ?? readOptional)(target, MARKET_LIMITS.file);
+    if (stored && sha256Hex(stored) === named.sha256) return { bytes: stored, contentType: named.contentType };
+  } finally {
+    giveBackRead();
+  }
 
   const now = (options.now ?? Date.now)();
   const key = `${scope(source.id)}${file}`;

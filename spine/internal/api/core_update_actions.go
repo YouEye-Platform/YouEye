@@ -12,6 +12,7 @@ import (
 	"github.com/youeye-platform/YouEye/releasecache"
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
 	"github.com/youeye-platform/YouEye/spine/internal/logging"
+	"github.com/youeye-platform/YouEye/spine/internal/networkchange"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 )
 
@@ -118,6 +119,10 @@ func (s *Server) handleCoreUpdateAction(action string) http.HandlerFunc {
 			case <-time.After(coreActionPrunePoll):
 				result, err = s.coreUpdateOperations.Submit(r.Context(), action, request)
 			}
+		}
+		if errors.Is(err, networkchange.ErrPending) {
+			jsonStatusResponse(w, map[string]string{"error": networkchange.ErrPending.Error(), "code": "network_change_pending"}, http.StatusConflict)
+			return
 		}
 		if err != nil {
 			// The answer names no cause (it may carry paths and identities); the journal does, or a refusal

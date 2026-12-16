@@ -3,13 +3,15 @@ package systemupdate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestCoreHealthDNSAddressRepair(t *testing.T) {
-	for _, mode := range []string{"forward", "recovery", "reboot", "reboot-address", "reboot-after-repair", "reboot-unknown", "settled-repair", "unknown-forward", "unknown-recovery", "observe", "lost-binding-ack", "lost-start-ack", "lost-start-before", "foreign-owner", "changed-uuid", "custom-proxy", "originally-stopped", "provider-busy", "same-address-unknown"} {
+	for _, mode := range []string{"forward", "recovery", "reboot", "reboot-address", "reboot-after-repair", "reboot-unknown", "settled-repair", "unknown-forward", "unknown-recovery", "observe", "lost-binding-ack", "lost-start-ack", "lost-start-before", "foreign-owner", "changed-uuid", "custom-proxy", "originally-stopped", "provider-busy", "same-address-unknown", "late-address", "no-address"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			m, _, target := coreJournalFixture(t)
@@ -42,6 +44,20 @@ func TestCoreHealthDNSAddressRepair(t *testing.T) {
 			}
 			address := "192.0.2.11"
 			p := NativeCoreCheckpoint{Root: m.Root, DataRoot: t.TempDir(), MachineObservation: func() (CoreMachineIdentity, error) { return j.Previous.Machine, nil }, DNSHostAddress: func(context.Context) (string, error) { return address, nil }, allowDNSRepairStart: mode == "reboot-address" || mode == "reboot-after-repair" || mode == "settled-repair" || mode == "lost-start-ack" || mode == "lost-start-before" || mode == "same-address-unknown"}
+			if mode == "late-address" || mode == "no-address" {
+				// The router answers DHCP 110 s after the restart (late-address), or never.
+				booted := time.Date(2026, 12, 13, 3, 0, 0, 0, time.UTC)
+				clock := booted.Add(20 * time.Second)
+				p.DNSHostAddress = HostAddressWait{Look: func() (string, error) {
+					if mode == "late-address" && !clock.Before(booted.Add(110*time.Second)) {
+						return address, nil
+					}
+					return "", fmt.Errorf("host address is not assigned")
+				}, BootedAt: booted, Now: func() time.Time { return clock }, Sleep: func(_ context.Context, d time.Duration) error {
+					clock = clock.Add(d)
+					return nil
+				}}.Wait
+			}
 			if err := (CoreLifecycleBarrier{Root: filepath.Join(p.DataRoot, "state", "app-updates")}).Begin(j); err != nil {
 				t.Fatal(err)
 			}
@@ -122,7 +138,17 @@ func TestCoreHealthDNSAddressRepair(t *testing.T) {
 				p.recoveryCurrentBoot = "22222222-2222-2222-2222-222222222222"
 			}
 			err := p.PrepareHealth(ctx, j.RequestID, recovery, mode == "observe")
-			success := mode == "reboot-address" || mode == "reboot-after-repair" || mode == "reboot-unknown" || mode == "reboot" || mode == "forward" || mode == "recovery" || mode == "settled-repair" || mode == "lost-binding-ack" || mode == "lost-start-ack" || mode == "originally-stopped"
+			if mode == "no-address" {
+				// The step keeps a code the runner's result check (and an older
+				// Spine) accepts; the words travel in its evidence.
+				code := coreNativeFailureCode(errors.Join(errCoreRecoveryPower, err))
+				result := CoreActionObservation{State: "failed", Stage: "execute", EffectState: "started", Code: code, Evidence: err.Error()}
+				minutes, said := NoHostAddressMinutes(err.Error())
+				if !IsNoHostAddress(err) || code != "recovery_power_unavailable" || validateNativeResult(result) != nil || !said || minutes != 5 {
+					t.Fatal("no address is not said in words:", code, err)
+				}
+			}
+			success := mode == "late-address" || mode == "reboot-address" || mode == "reboot-after-repair" || mode == "reboot-unknown" || mode == "reboot" || mode == "forward" || mode == "recovery" || mode == "settled-repair" || mode == "lost-binding-ack" || mode == "lost-start-ack" || mode == "originally-stopped"
 			if (err == nil) != success {
 				t.Fatal(mode, err)
 			}

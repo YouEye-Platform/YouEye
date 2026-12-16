@@ -12,6 +12,7 @@ import { MarketFetchError, openMarketSession } from '../src/lib/market/market-fe
 import {
   MARKET_REFRESH_INTERVAL_MS, MarketRefreshError, currentMarket, marketRefreshWait, marketStoreDirectory, previewMarket,
   readAcceptedMarket, readMarketPicture, readMarketRefreshStatus, refreshMarket, requestMarketRefresh, resetMarketStoreMemory,
+  MarketBusyError, PICTURE_READ_LIMIT,
 } from '../src/lib/market/market-store';
 import {
   OFFICIAL_MARKET_ADDRESSES, customMarketSource, getConfiguredMarketSources, officialMarketAddress, officialMarketSource, setOfficialMarketLane,
@@ -415,6 +416,50 @@ test('a picture is fetched once, checked against its hash, kept, and only when t
   await assert.rejects(readMarketPicture(custom, large.picturePaths.alpha['screenshots/big.png'], { deps: site.deps }), refused(/larger than the 5242880 bytes/));
   // The picture the new market no longer names was removed with the accept; the icon it still names stayed.
   assert.deepEqual(hashedFiles(directory, 'files'), [icon.slice('h/files/'.length)]);
+}));
+
+test('stored pictures are read a few at a time: 20 at once never have more than 8 open; a read that waits too long is busy', withStore(async () => {
+  const built = buildFixtureMarket(one());
+  const hosts = fakeMarketHosts({ [ADDRESS]: built.files });
+  await refreshMarket(custom, { deps: hosts.deps });
+  const icon = built.picturePaths.alpha['icon.svg'];
+  assert.ok((await readMarketPicture(custom, icon, { deps: hosts.deps }))!.bytes.equals(ICON), 'fetched once and stored');
+  hosts.take();
+  assert.equal(PICTURE_READ_LIMIT, 8);
+
+  let open = 0;
+  let most = 0;
+  const releases: Array<() => void> = [];
+  const held = async (file: string, maximum: number) => {
+    open++;
+    most = Math.max(most, open);
+    await new Promise<void>((resolve) => releases.push(resolve));
+    open--;
+    return (await import('node:fs/promises')).readFile(file).then((bytes) => (bytes.length <= maximum ? bytes : null));
+  };
+  let settled = 0;
+  const reads = Array.from({ length: 20 }, () => readMarketPicture(custom, icon, { deps: hosts.deps, readStoredPicture: held, pictureReadWaitMs: 60_000 })
+    .finally(() => { settled++; }));
+  const until = async (what: string, done: () => boolean) => {
+    for (let waited = 0; !done() && waited < 5_000; waited += 5) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.ok(done(), what);
+  };
+  await until('eight reads open', () => open === 8);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(open, 8, 'eight reads open, the others wait');
+  // One read that may not wait as long as the others: busy, with the route's retry hint.
+  await assert.rejects(readMarketPicture(custom, icon, { deps: hosts.deps, readStoredPicture: held, pictureReadWaitMs: 30 }),
+    (error: unknown) => error instanceof MarketBusyError && error.retryAfterSeconds > 0 && /being read/.test(error.message));
+  await until('every read ends', () => {
+    releases.splice(0).forEach((release) => release());
+    return settled === 20;
+  });
+  const answers = await Promise.all(reads);
+  assert.equal(most, 8);
+  assert.ok(answers.every((answer) => answer!.bytes.equals(ICON)));
+  assert.equal(hosts.requests.length, 0, 'all from the store');
+  // The pool is free again.
+  assert.ok((await readMarketPicture(custom, icon, { deps: hosts.deps, pictureReadWaitMs: 0 }))!.bytes.equals(ICON));
 }));
 
 // ─── When a market is asked ───────────────────────────────

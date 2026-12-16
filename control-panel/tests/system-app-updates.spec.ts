@@ -46,7 +46,7 @@ test('both update routes send systemImageId apps to updateSystemContainer throug
   assert.match(canonical, /appDef\.systemImageId\) \{/);
   assert.match(canonical, /updateSystemContainerApp\(appDef, body,/);
   assert.match(action, /import \{ updateSystemContainer, /);
-  assert.match(action, /assertNoCriticalIssues\('Pool\/system operation', undefined, \[/);
+  assert.match(action, /assertNoCriticalIssues\('Pool\/system operation', undefined, systemUpdateIgnoredIssues\(appDef\)\)/);
   assert.match(action, /withUserOperationLockWait\(\(\) => updateSystemContainerUnderChecks\(appDef, body, onEvent\)\)/);
   assert.match(action, /return withPlatformLifecycle\(\(\) => updateSystemContainer\(/);
   // The night's update takes the same checks and locks, with the acknowledgements given by the switch, and does not

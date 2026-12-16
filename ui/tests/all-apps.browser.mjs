@@ -2,7 +2,9 @@
 // real routes do. Dragging (the others make room, arrange mode), a folder forming on another app (named after the
 // shared category, opening with its name ready), rename, dragging out of an open folder, into a folder and the
 // spring-open, Tidy up with Undo, a new bundle's folder at the start, More by pointer and keyboard, keyboard
-// arranging, opening an app, the host's messages, light and dark, a phone, a touch hold and Reduce Motion.
+// arranging, opening an app, the host's messages, light and dark, a phone, a touch hold and Reduce Motion; the floating
+// box over the host's page (where it sits on a computer, a tablet and a phone, the dim that closes it, a folder and the
+// message inside it, scrolling while a drag rests at its edge).
 // Screenshots go to /tmp/ye538-allapps-shots.
 // YOUEYE_BROWSER_TEST=1 node --test tests/all-apps.browser.mjs   (skips without it)
 import test from "node:test";
@@ -29,7 +31,8 @@ const source = `
       window.__show = (open) => frame.current.contentWindow.postMessage({ type: "youeye:overlay-visibility", kind: "launcher", open }, window.location.origin);
       return () => window.removeEventListener("message", onMessage);
     }, []);
-    return <iframe ref={frame} title="All apps" src="/?frame=1" style={{ position: "fixed", inset: 0, width: "100vw", height: "100vh", border: 0, background: "transparent" }} />;
+    const dark = new URLSearchParams(window.location.search).get("dark") ? "&dark=1" : "";
+    return <iframe ref={frame} title="All apps" src={"/?frame=1" + dark} style={{ position: "fixed", inset: 0, width: "100vw", height: "100vh", border: 0, background: "transparent" }} />;
   }
 
   function Wallpaper() {
@@ -224,8 +227,9 @@ async function gap(page, leftKey, rightKey) {
 test("All apps", { skip, timeout: 420_000 }, async (t) => {
   mkdirSync(SHOTS, { recursive: true });
   await withSurface({ source, api }, async ({ browser, origin, calls }) => {
-    const fresh = async (options = {}) => {
+    const fresh = async ({ more = 0, ...options } = {}) => {
       reset();
+      for (let i = 0; i < more; i++) box.apps.push(app(`extra${i}`, `Extra ${i}`, 20 + i, { icon: logo("#64748b", disc) }));
       calls.length = 0;
       const opened = await openPage(browser, origin, options);
       await ready(opened.page);
@@ -657,16 +661,181 @@ test("All apps", { skip, timeout: 420_000 }, async (t) => {
       await frame.locator("input[type=search]").fill("");
       await frame.locator(`${tileSel("a:jellyfin")} [data-tile-button]`).focus();
       await page.keyboard.press("Escape");
-      await settle(page, 200);
+      await settle(page, 700); // the box closes first, then asks the host
       assert.deepEqual(await page.evaluate(() => window.__host.at(-1)), { type: "youeye:close" });
+      await page.evaluate(() => window.__show(true));
+      await settle(page, 600);
       await frame.locator(`${tileSel("f:f-media")} [data-tile-button]`).click();
       await settle(page, 600);
       await frame.locator("[data-tidy]").count();
       await page.evaluate(() => window.__show(false));
       await settle(page, 600);
       await gone(frame, "[data-folder-panel]"); // hidden: the open folder closes
+      await page.evaluate(() => window.__show(true));
+      await settle(page, 600);
+      await page.evaluate(() => { window.__host.length = 0; });
       await frame.locator("[data-close]").click();
-      assert.deepEqual(await page.evaluate(() => window.__host.at(-1)), { type: "youeye:close" });
+      await page.waitForFunction(() => window.__host.some((each) => each.type === "youeye:close"), null, { timeout: 3000 });
+      await done(opened);
+    });
+
+    // ── The floating box ──
+    /** All apps in its host's frame on the wallpaper, shown; returns the frame too. */
+    const framed = async (options = {}) => {
+      reset();
+      calls.length = 0;
+      const opened = await openPage(browser, origin, { ...options, path: `/?host=1${options.dark ? "&dark=1" : ""}` });
+      const frame = opened.page.frames().find((each) => each.url().includes("frame=1"));
+      await frame.waitForSelector('[data-zone-list="grid"] > [data-flip-key]');
+      await settle(opened.page, 300);
+      await opened.page.evaluate(() => window.__show(true));
+      await settle(opened.page, 700);
+      return { ...opened, frame };
+    };
+    const rectOf = (where, selector) => where.evaluate((s) => {
+      const r = document.querySelector(s)?.getBoundingClientRect();
+      return r && { left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right), bottom: Math.round(r.bottom) };
+    }, selector);
+    const closes = (page) => page.evaluate(() => window.__host.filter((each) => each.type === "youeye:close").length);
+
+    await t.test("the box sits below the host's header on a computer and a tablet, over the phone bar on a phone, with the page around it", async () => {
+      const sizes = [
+        { name: "computer", width: 1440, height: 900, box: { left: 132, top: 68, right: 1308, bottom: 880 }, radius: "28px" },
+        { name: "tablet", width: 1024, height: 768, box: { left: 20, top: 64, right: 1004, bottom: 748 }, radius: "28px" },
+        { name: "phone", width: 390, height: 844, mobile: true, box: { left: 8, top: 8, right: 382, bottom: 836 }, radius: "22px" },
+      ];
+      for (const size of sizes) {
+        for (const dark of [false, true]) {
+          const opened = await framed({ width: size.width, height: size.height, mobile: size.mobile, dark });
+          const { page, frame } = opened;
+          assert.deepEqual(await rectOf(frame, "[data-all-apps-box]"), size.box, `${size.name}: where the box sits`);
+          const look = await frame.evaluate(() => {
+            const root = document.querySelector("[data-all-apps]");
+            const box = document.querySelector("[data-all-apps-box]");
+            const material = box.querySelector(":scope > [aria-hidden]");
+            return {
+              root: [getComputedStyle(root).backgroundColor, getComputedStyle(root).backdropFilter],
+              dim: getComputedStyle(document.querySelector("[data-all-apps-dim]")).backgroundColor,
+              radius: getComputedStyle(box).borderTopLeftRadius,
+              transform: getComputedStyle(box).transform,
+              filter: getComputedStyle(box).backdropFilter,
+              moving: box.getAnimations().length,
+              material: [getComputedStyle(material).backgroundColor, getComputedStyle(material).backdropFilter],
+              dark: document.documentElement.classList.contains("dark"),
+            };
+          });
+          assert.deepEqual(look.root, ["rgba(0, 0, 0, 0)", "none"], "nothing covers the host's page but the dim");
+          assert.match(look.dim, dark ? /^(rgba\(0, 0, 0, 0\.36\)|oklab\(0 0 0 \/ 0\.36\))$/ : /^(rgba\(0, 0, 0, 0\.16\)|oklab\(0 0 0 \/ 0\.16\))$/, "a light dim");
+          assert.equal(look.radius, size.radius);
+          assert.equal(look.transform, "none", "the open ends with no transform on the box");
+          assert.equal(look.filter, "none", "no blur on the box itself (menus are placed against the window)");
+          assert.equal(look.moving, 0);
+          assert.match(look.material[1], /blur\(30px\)/, "the drawer's material");
+          assert.equal(look.dark, dark);
+          await shot(page, `30-box-${size.name}-${dark ? "dark" : "light"}`);
+          await done(opened);
+        }
+      }
+    });
+
+    await t.test("the box opens from 96 %, a click on the dim closes it after its movement, a click in the box does not, Escape closes", async () => {
+      reset();
+      calls.length = 0;
+      const opened = await openPage(browser, origin, { path: "/?host=1" });
+      const { page } = opened;
+      const frame = page.frames().find((each) => each.url().includes("frame=1"));
+      await frame.waitForSelector('[data-zone-list="grid"] > [data-flip-key]');
+      await settle(page, 300);
+      await page.evaluate(() => window.__show(true));
+      const opening = await frame.evaluate(() => document.querySelector("[data-all-apps-box]").getAnimations().map((a) => a.effect.getKeyframes().map((k) => `${Number(k.opacity)} ${k.transform}`)));
+      assert.equal(opening.length, 1);
+      assert.match(opening[0].join(" → "), /^0 scale\(0?\.96\) → 1 none$/, "from 96 % and transparent");
+      assert.equal(await frame.evaluate(() => document.querySelector("[data-all-apps-dim]").getAnimations().length), 1, "the dim fades in");
+      await settle(page, 700);
+      const box = await rectOf(frame, "[data-all-apps-box]");
+      await page.mouse.click(box.left + 300, box.top + 30); // the header, between the title and the search
+      await page.mouse.click(box.left + 300, box.bottom - 30); // the grid's empty end
+      await settle(page, 700);
+      assert.equal(await closes(page), 0, "a click in the box does not close it");
+      await page.mouse.click(40, 450); // the dim
+      await settle(page, 60);
+      assert.equal(await closes(page), 0, "the box plays its movement first");
+      assert.ok(await frame.evaluate(() => document.querySelector("[data-all-apps-box]").getAnimations().length === 1), "the box is closing");
+      await page.waitForFunction(() => window.__host.some((each) => each.type === "youeye:close"), null, { timeout: 3000 });
+      assert.equal(await closes(page), 1);
+      await page.evaluate(() => window.__show(false));
+      await settle(page, 600);
+      assert.equal(await frame.evaluate(() => document.querySelector("[data-all-apps-box]").getAnimations().length), 0, "the box is back (unseen) for the next open");
+      await page.evaluate(() => window.__show(true));
+      await settle(page, 700);
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => window.__host.filter((each) => each.type === "youeye:close").length === 2, null, { timeout: 3000 });
+      // A host that never says it hides the page: the box comes back by itself.
+      await settle(page, 600);
+      assert.equal(await frame.evaluate(() => document.querySelector("[data-all-apps-box]").getAnimations().length), 0);
+      // An open folder: a click outside the box closes the folder only.
+      await page.evaluate(() => window.__show(true));
+      await settle(page, 700);
+      await frame.locator(`${tileSel("f:f-media")} [data-tile-button]`).click();
+      await settle(page, 700);
+      await page.mouse.click(40, 450);
+      await gone(frame, "[data-folder-panel]");
+      await settle(page, 700);
+      assert.equal(await closes(page), 2, "the dim closes the folder first");
+      // The host hides the page while the box is closing (it shows something else): no late close for it.
+      await page.keyboard.press("Escape");
+      await settle(page, 60);
+      await page.evaluate(() => window.__show(false));
+      await settle(page, 1000);
+      assert.equal(await closes(page), 2, "no close after the host hid the page");
+      assert.equal(await frame.evaluate(() => document.querySelector("[data-all-apps-box]").getAnimations().length), 0, "the box is back for the next open");
+      await done(opened);
+    });
+
+    await t.test("an open folder and the message with Undo stay inside the box; menus are placed against the window", async () => {
+      const opened = await fresh();
+      const { page } = opened;
+      const box = await rectOf(page, "[data-all-apps-box]");
+      await page.locator(`${tileSel("f:f-media")} [data-tile-button]`).click();
+      await settle(page, 700);
+      assert.deepEqual(await rectOf(page, "[data-folder-scrim]"), box, "the folder's scrim covers the box only");
+      const panel = await rectOf(page, "[data-folder-panel]");
+      assert.ok(panel.left >= box.left && panel.right <= box.right && panel.top >= box.top && panel.bottom <= box.bottom, "the folder lies in the box");
+      assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector("[data-all-apps-box]")).overflow), "hidden", "with the box's corners");
+      await shot(page, "31-box-folder");
+      await page.keyboard.press("Escape");
+      await gone(page, "[data-folder-panel]");
+      await page.locator("[data-tidy]").click();
+      await page.locator('[data-menu-item="az"]').click();
+      await page.waitForSelector("[data-message-action]");
+      await settle(page, 500);
+      const message = await rectOf(page, "[role=status] > div");
+      assert.ok(message.left >= box.left && message.right <= box.right && message.top >= box.top, "the message lies in the box");
+      assert.ok(Math.abs(message.bottom - (box.bottom - 24)) <= 1, `at the box's bottom (${message.bottom} vs ${box.bottom - 24})`);
+      await shot(page, "32-box-undo");
+      await page.locator("[data-message-action]").click();
+      await settle(page, 600);
+      const at = await centre(plate(page, "a:notes"));
+      await page.mouse.click(at.x, at.y, { button: "right" });
+      await page.waitForSelector("[role=menu]");
+      const menu = await page.locator("[role=menu]").boundingBox();
+      assert.ok(Math.abs(menu.x - at.x) <= 1 || Math.abs(menu.x + menu.width - at.x) <= 1, `the menu at the pointer (${menu.x} vs ${at.x})`);
+      assert.ok(Math.abs(menu.y - at.y) <= 12 || Math.abs(menu.y + menu.height - at.y) <= 12, `the menu at the pointer (${menu.y} vs ${at.y})`);
+      await page.keyboard.press("Escape");
+      await done(opened);
+    });
+
+    await t.test("a drag resting near the box's bottom edge scrolls the grid", async () => {
+      const opened = await fresh({ more: 40, width: 1280, height: 720 });
+      const { page } = opened;
+      const box = await rectOf(page, "[data-all-apps-box]");
+      assert.equal(await page.evaluate(() => document.querySelector("[data-all-apps-scroller]").scrollTop), 0);
+      const from = await centre(plate(page, "a:jellyfin"));
+      await dragTo(page, from, { x: from.x + 40, y: box.bottom - 10 }, { release: false, rest: 900 });
+      const scrolled = await page.evaluate(() => document.querySelector("[data-all-apps-scroller]").scrollTop);
+      assert.ok(scrolled > 60, `the grid scrolls (${scrolled})`);
+      await page.mouse.up();
+      await settle(page, 700);
       await done(opened);
     });
 
@@ -685,14 +854,18 @@ test("All apps", { skip, timeout: 420_000 }, async (t) => {
       await done(opened);
     });
 
-    await t.test("phone: full screen, four columns, Back, search under the title, a touch hold opens More", async () => {
+    await t.test("phone: the box, four columns, the close button beside Tidy up, search under the title, a touch hold opens More", async () => {
       for (const dark of [false, true]) {
         const opened = await fresh({ width: 390, height: 844, mobile: true, path: dark ? "/?dark=1" : "/" });
         const { page } = opened;
         const tops = await page.evaluate(() => [...document.querySelectorAll('[data-zone-list="grid"] > [data-flip-key]')].map((el) => el.offsetTop));
         assert.equal(tops.filter((top) => top === tops[0]).length, 4, "four columns");
-        assert.equal(await page.locator("[data-back]").isVisible(), true);
+        assert.equal(await page.locator("[data-back]").count(), 0, "no Back in the box");
+        const close = await page.locator("[data-close]").boundingBox();
+        const tidyUp = await page.locator("[data-tidy]").boundingBox();
         const title = await page.getByRole("heading", { name: "All apps" }).boundingBox();
+        assert.ok(close.x > tidyUp.x + tidyUp.width - 1 && close.x + close.width > 390 - 8 - 30, "the close button at the top right, beside Tidy up");
+        assert.ok(Math.abs((close.y + close.height / 2) - (tidyUp.y + tidyUp.height / 2)) < 2 && title.y > close.y + close.height - 2, "the title under them");
         const search = await page.getByRole("searchbox").boundingBox();
         assert.ok(search.y > title.y + title.height - 2, "search under the title");
         assert.equal(await page.evaluate(() => document.activeElement?.type), undefined, "no keyboard pops up by itself");
@@ -749,6 +922,19 @@ test("All apps", { skip, timeout: 420_000 }, async (t) => {
       assert.equal(await page.locator("[data-folder-name-input]").inputValue(), "Media");
       await shot(page, "26-reduced-motion");
       await done(opened);
+      // The box fades in and out over 150 ms, without moving.
+      const boxed = await framed({ reducedMotion: true });
+      await boxed.page.evaluate(() => window.__show(false));
+      await settle(boxed.page, 200);
+      await boxed.page.evaluate(() => window.__show(true));
+      const motion = await boxed.frame.evaluate(() => document.querySelector("[data-all-apps-box]").getAnimations().map((a) => ({
+        duration: a.effect.getTiming().duration, moves: a.effect.getKeyframes().some((k) => k.transform),
+      })));
+      assert.deepEqual(motion, [{ duration: 150, moves: false }], "a 150 ms fade");
+      await settle(boxed.page, 400);
+      await boxed.frame.locator("[data-close]").click();
+      await boxed.page.waitForFunction(() => window.__host.some((each) => each.type === "youeye:close"), null, { timeout: 1000 });
+      await done(boxed);
     });
   });
 });

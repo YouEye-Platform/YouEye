@@ -534,7 +534,8 @@ test('setup persists resumable key/CSR state but never a verification proof', ()
   // The job saves the key and CSR before requesting, and resumes with them (names-provision.spec.ts).
   assert.match(job, /privateKeyPem: generated\.keyPem,[\s\S]*csrPem: generated\.csrPem,[\s\S]*io\.requestCertificate/);
   assert.match(job, /10 \* 60_000/);
-  assert.match(maintenance, /state\.status === 'provisioning'\) \{[^}]*await io\.followJob\(\);/);
+  // Maintenance hands a provisioning lease to setup's job (it takes its own holds).
+  assert.match(maintenance, /if \(state\.status === 'provisioning'\) return 'provisioning' as const;[\s\S]*if \(inspected === 'provisioning'\) \{\s*await io\.followJob\(\);/);
   assert.match(maintenance, /followJob: \(\) => followNamesJob\(\)/);
   assert.doesNotMatch(job, /humanVerificationProof:|verifiedSetupSession:/);
   assert.doesNotMatch(state, /humanVerificationProof|yen_human_verification_proof/);

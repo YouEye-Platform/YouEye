@@ -171,7 +171,6 @@ export async function runIssueRepair(id: string): Promise<{ ok: boolean; message
       const before = await getInstanceState(container);
       const wasRunning = (before.metadata as { status?: string } | undefined)?.status === 'Running';
       await updateInstanceState(container, wasRunning ? 'restart' : 'start');
-      await new Promise((resolve) => setTimeout(resolve, 3000));
       const after = await getInstanceState(container);
       const running = (after.metadata as { status?: string } | undefined)?.status === 'Running';
       if (running) {

@@ -58,6 +58,7 @@ type Server struct {
 	remoteAccess            remoteAccessService
 	consoleAccess           consoleAccessService
 	networkStatus           networkStatusService
+	networkChange           networkChangeService
 	hostDevices             hostDevicesService
 	leftoverClearer         leftoverClearer
 	containerRebaser        containerRebaser
@@ -108,6 +109,7 @@ func NewServer(version string, cfg *config.Config) *Server {
 		dnsCheck:         NewBoxDNSCheck(),
 	}
 	s.controlRestart = newControlRestarter(cfg.Deployment.Container.Name)
+	setProcessRestarter(s.controlRestart)
 	s.appExecManager = appexec.NewManager(appexec.CLIRuntime{}, appexec.DefaultStatePath)
 	s.appExec = s.appExecManager
 	s.sharedAccess = sharedaccess.NewManager(sharedaccess.DefaultHost())
@@ -211,6 +213,7 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api/console", s.handleConsoleAccess)
 	s.mux.HandleFunc("/api/console/", s.handleConsoleAccess)
 	s.mux.HandleFunc("/api/appliance/network", s.handleNetworkStatus)
+	s.mux.HandleFunc("/api/appliance/network/", s.handleNetworkStatus)
 	s.mux.HandleFunc("/api/appliance/usb", s.handleHostUSB)
 	s.mux.HandleFunc("/api/appliance/lan", s.handleHostLAN)
 	s.mux.HandleFunc("/api/appliance/dns-check", s.handleDNSCheck)

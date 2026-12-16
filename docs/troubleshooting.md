@@ -469,6 +469,7 @@ contain "automatic System update"
 | "failed" with not enough space | the checkpoint found too little free space for the recovery point; nothing ran. It tries again the next night and says so once: free space (old app backups, unused apps) |
 | "failed", "tries again the next night" | the release could not be downloaded or checked (no connection, a bad download, the update stopped while staging); nothing changed. The job cancels it and tries again the next night, and says so once |
 | `check-failed`, `start-failed` | the channel could not be read or the update could not start; it tries again later. See [Waiting for the channel to catch up](#waiting-for-the-channel-to-catch-up) |
+| "the box had no network address for N minutes after its restart; it will try again" | the update restarted the box and the box got no IPv4 address (DHCP) within 5 minutes, so the update was undone (see [An update was undone because the box had no network address](#an-update-was-undone-because-the-box-had-no-network-address)); the release is tried again the next night |
 | `failed-before`, "not tried again" | that release failed or rolled back here before, by itself or when someone installed it by hand (or someone cancelled it); the job waits for a newer one. Install it by hand in Settings → System if you want to try again |
 
 A failed or rolled-back automatic update also sends one notice to admins and opens a Health issue, which closes once
@@ -579,6 +580,37 @@ add kinds) before normal services start; a kind it doesn't know is recorded as `
   containers are not recreated (`appliance/scripts/youeye-recovery-apply`, `spine/internal/cmd/appliance_cleanup.go`).
   A real rebuild that keeps app data is open work.
 
+## An update was undone because the box had no network address
+
+Settings → System and `youeye update system status` say "The update was undone because the box had no network address for N
+minutes after its restart". After the restart a System update needs, its health checks wait up to 5 minutes after the
+boot for the box's IPv4 address (a router that answers DHCP late, or gives a new address, is fine: the update goes on
+with the address it got). When none comes, the update is undone and the previous release comes back; it does not
+mean the release is broken. The nightly job tries it again the next night (Settings → Updates); with automatic
+System updates off, install it again in Settings → System.
+
+What to check: the box's network cable and the router's DHCP (a full address pool, a router that restarts at night).
+A box with a fixed address (`youeye network show`) does not wait for DHCP. The journal has the step's line (`journalctl
+-u 'youeye-core-*'`), and `youeye update core status` shows `no network address` in the stopped step's evidence.
+
+## The box went back to its old network setting
+
+A change of the network setting (Settings → System → This machine → Host network → **Change**, or `youeye network set`) is kept
+only when someone presses **Keep** (or runs `youeye network keep`) within 5 minutes. `youeye network show` says what
+happened to the last change:
+
+| It says | Meaning and what to do |
+|---|---|
+| undone: Nobody pressed Keep within 5 minutes | the new address may not be reachable from where you were: open Settings at the new address (the change shows it) and press Keep there, or use `youeye network keep` on the box |
+| failed: … gateway / DNS / internet | the new setting failed a check (a wrong gateway, a DNS server that doesn't answer); the previous setting is back. Check the values and try again |
+| failed: … already used by another device | the fixed address is taken (the box checks for an address conflict before it uses it): pick a free address outside the router's DHCP range |
+| undone: The box restarted (or the change stopped) before the change was kept | a power cut or restart during the change: the previous setting came back at the next start |
+| undone: The box's services could not move to the new address | the move of Pi-hole, the Control Panel and the names failed; the previous setting is back. `youeye logs` shows why ("network change") |
+
+The record is `/var/lib/youeye-state/bootstrap/network-change.json`; the previous files are kept beside it in
+`network-change/` until the next change. While a change waits, a System update is refused with "A network change is
+waiting to be kept or undone"; keep or undo it first (`youeye network keep` / `youeye network undo`).
+
 ## Pi-hole or DNS after an IP change
 
 Pi-hole's port-53 listener is bound to the host's LAN IP, and Pi-hole has autostart off. Each start of the Spine
@@ -593,6 +625,18 @@ answer. `private-answer-dropped` means the router drops answers that point at pr
 protection); the command prints what to change on the router, or make the box the network's DNS server
 ([youeye-names.md](youeye-names.md#routers-that-block-private-answers)). `ok` while one device still fails: that
 device uses another DNS server (a VPN, private DNS, a setting of its own).
+
+Away from home through an away-from-home app (Tailscale, NetBird, Pangolin), the network the phone is on may drop the
+private answer the same way: let the VPN answer the box's names from the box
+([away-from-home.md](away-from-home.md#names-on-networks-that-drop-private-answers)).
+
+## Away from home: the app is connected but the box doesn't answer
+
+Settings → Apps → the app → Away from home says what is missing: a sign-in, a route to approve (Tailscale), or a
+network or private resource to add in the service's dashboard (NetBird, Pangolin), with the values to enter. Then
+check the device: signed in to the same account, routes accepted (Linux: `tailscale set --accept-routes`), and names
+resolving ([away-from-home.md](away-from-home.md#names-on-networks-that-drop-private-answers)). After "Your whole
+home network" was turned on or off, approve or change the route to match.
 
 ## The YouEye Names certificate isn't renewing
 
@@ -631,6 +675,33 @@ is really down (above); apps with sign-in then also answer after 10 s, because t
 ID in the same container. A box whose Caddy routes to the Control Panel lack `"try_duration": "10s"` (`curl -s
 http://10.x.x.13:2019/config/ | grep -c try_duration`, Caddy's admin address in `docs/architecture.md`) gets them
 at the next Control Panel start.
+
+## A system container restarted by itself
+
+Caddy, Pi-hole, YouEye AI, PostgreSQL, the dashboard and YouEye ID carry `boot.autorestart`: when one of them exits
+by itself, Incus starts it again a few seconds later (up to 10 times a minute) and the Control Panel's watchdog only
+counts it ("`<name>` was restarted automatically", a timeline entry; three in 5 minutes raise "`<name>` keeps
+crashing"). To see Incus's restarts: `incus info --show-log youeye-caddy` (the container's last start and why it
+stopped), and `incus monitor --type=lifecycle` while it happens: an `instance-restarted` with no `requestor` is
+Incus's own restart; one someone asked for names its client. `incus config get youeye-caddy boot.autorestart` shows
+the key (`true`). A container Incus gave up on stays Stopped; the watchdog starts it at its second tick that finds
+it Stopped (about two minutes), except Pi-hole, which Spine starts. A stop through Incus's API (`incus stop`, an
+update) is never undone by Incus.
+
+## An app install right after a reboot says "The box is still starting"
+
+An install waits up to 90 s for Pi-hole, which Spine starts a little after boot (after its host-address check). It
+waits only while the box is starting Pi-hole: the container not started yet since the boot (Incus's
+`volatile.last_state.power` still `RUNNING` on a stopped container), or started less than 2 minutes ago and not
+answering yet. The wait comes before the install takes the app inventory, so a System update is not held up by it
+(an app restore, which holds it from its start, waits inside it). If Pi-hole has not answered by then, the install stops before it changes anything with "The box
+is still starting; try again in a minute". Try again; if it repeats, `youeye doctor platform` and `incus info
+youeye-pihole` show whether Pi-hole runs.
+
+A Pi-hole stopped while the box runs fails an install at once with "The network shield (Pi-hole) is stopped, and an
+install needs it …": start it in Settings → System → Services, or wait for Spine's check (every 5 minutes) to start
+it. One that has run for over 2 minutes and still does not answer after 15 s of asking fails with "… does not
+answer …": restart it there.
 
 ### "app-update journals could not be inspected" in the Control Panel log
 
@@ -710,6 +781,42 @@ and the queue is kept across a Control Panel restart (a System update, `youeye r
 `GET /api/market/queue` (admins) lists how each job ended, with its reason, for an hour after it ended.
 A job that waits for a backup or the System update says so ("Waiting for a backup or restore to finish"); that is
 not a failure, it starts once that ends.
+
+## An install right after a boot failed, or the CLI said "Control Panel is unreachable"
+
+Before 0.10.0, on a box that had just started (or just finished setup), an install asked in its first minute often
+failed ("control panel operation failed", "Control Panel restarted before the operation reached a terminal state"),
+and `youeye app install` run while the Control Panel restarted itself, about 30 s after an earlier install, failed
+with "Control Panel is unreachable". Running it again once the Control Panel answered worked. Since 0.10.0 an install
+waits instead:
+
+- **For a Control Panel restart.** The restarts Spine makes (the one setup asks for, a host address change, a
+  deploy that writes the Control Panel's folder) wait until no app install, update or other app work runs, so they
+  never cut one off (`journalctl -u youeye | grep control-restart`); a System update or recovery still restarts it
+  at once, as it holds the platform. `youeye deploy` prints "Restarting the Control Panel to read its folder (after
+  app work that runs now)..." and waits up to an hour; it asks Spine's service for the restart, so the restart is
+  still made when the work ends if the command stops waiting first. A new host address found by the boot or
+  5-minute check asks for the restart and goes on keeping Pi-hole and the containers in order meanwhile.
+- **For Pi-hole**, which holds the apps' DNS records and starts about 20 s after a boot, later than the Control
+  Panel. An install waits up to 3 minutes for it before it holds the platform, once per install; meanwhile the queue
+  shows "Waiting for the box to finish starting" (the CLI: "Waiting: the box is still starting (Pi-hole does not
+  answer yet)"), and the installs and updates asked after it wait behind it. The Control Panel log (`youeye logs
+  control`) says "Pi-hole does not answer yet (the box may have just started); the install waits for it", then
+  "Pi-hole answers; the install goes on".
+- **In the CLI.** Every command that talks to the Control Panel waits up to 3 minutes for one that is restarting or
+  still starting, and prints "The Control Panel is restarting; waiting up to 3 minutes..." once. A read, an install
+  and any request the Control Panel never received (the connection was refused or closed before it went out) are
+  then sent again (twice at most). A request that changes something and whose connection broke off may have been
+  done before the restart, so it is not sent twice: the command says "the connection to the Control Panel broke off
+  while it took this request (it may have restarted), so it may or may not have been done" and you check and run it
+  again if needed. An install sent again that had reached the queue is answered that it is already queued, and the
+  command follows that install (an install already queued from elsewhere is refused as before). The CLI waits only while the Control
+  Panel's container runs or starts, a restart is asked and not given up, or the box started less than 10 minutes
+  ago; otherwise "Control Panel is unreachable" comes at once, as before. An install whose progress stream breaks
+  off follows its job in the queue (`GET /api/market/queue`) and prints how it ended.
+
+If an install still fails right after a boot, its reason is in the Control Panel log; the queue keeps how it ended
+for an hour ([above](#an-install-or-update-that-waited-failed-after-a-restart)).
 
 ## An app update fails at once with "fetch failed"
 
@@ -1072,8 +1179,11 @@ cert"` (Control Panel API requests per minute), `ls /var/lib/incus/containers/yo
 Since 0.6.16 the app prober reads a container's status from its instance record instead of `/state` (each `/state`
 call makes Incus run `zfs get` for the disk usage) and execs `systemctl is-active` into a native app only when its
 HTTP check fails or it has none. To count: `timeout 60 incus monitor --type=logging --pretty --loglevel=debug | grep -c
-GetInstanceUsage`. Incus's `Failed to unmount instance … In use` warnings come from every `incus exec` that records
-its output (the Control Panel's execs); they are harmless.
+GetInstanceUsage`. Incus's `Failed to unmount instance … In use` warnings came from every `incus exec` that recorded
+its output; the Control Panel no longer records any (its commands run over websockets), and its health checks and
+minute pass run none at rest. A box at rest with a few apps sees a lifecycle event or two a minute: `timeout 60 incus
+monitor --type=lifecycle | grep -c '^location'`, and `journalctl -u incus --since -1h | grep -c "Failed to unmount
+instance"` is 0.
 
 ## Health: "YouEye's own storage is filling up" or "Disk space is running low"
 

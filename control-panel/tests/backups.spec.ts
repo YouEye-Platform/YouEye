@@ -265,7 +265,7 @@ test('PostgreSQL readiness uses structured arguments and the command exit status
   assert.doesNotMatch(health, /execShell\(containerName/);
   assert.doesNotMatch(health, /accepting connections/);
   assert.match(incus, /if \(response\.type === 'error'\)/);
-  assert.match(incus, /if \(opResponse\.type === 'error'\)/);
+  assert.match(incus, /reported no exit code/);
   assert.doesNotMatch(incus, /Unexpected exec response format/);
 });
 

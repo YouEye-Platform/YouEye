@@ -1,4 +1,5 @@
-import { startContainer, waitForRunning, waitForOperation } from '@/lib/incus/snapshot';
+import { startContainer, waitForRunning } from '@/lib/incus/snapshot';
+import { waitForIncusOperation } from '@/lib/incus/operations';
 import { lstat, readdir } from 'node:fs/promises';
 import { incusRequest } from '@/lib/incus/server';
 import { beginContainerMaintenance } from '@/lib/maintenance/container-maintenance';
@@ -35,7 +36,7 @@ export async function withPairedPointerBackup<T>(work: () => Promise<T>): Promis
     stop: async () => {
       // Graceful shutdown drains Pointer's SQL writes before engine capture.
       const response = await incusRequest('PUT', '/1.0/instances/youeye-pointer/state', { action: 'stop', force: false, timeout: 60 });
-      if (response.type === 'async' && response.operation) await waitForOperation(response.operation, 90);
+      if (response.type === 'async' && response.operation) await waitForIncusOperation(response.operation, 90);
     },
     start: () => startContainer('youeye-pointer'),
     waitRunning: async () => {

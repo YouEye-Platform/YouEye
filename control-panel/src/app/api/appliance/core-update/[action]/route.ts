@@ -30,6 +30,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   } catch { return NextResponse.json({ error: 'Exact update, delivery and release identities required' }, { status: 400 }); }
   try { return NextResponse.json(await spineClient.submitCoreUpdate(action as CoreUpdateAction, body)); }
   catch (error) {
+    // A network change waiting for Keep refuses the stage before anything is recorded: nothing to reconcile.
+    if (error instanceof SpineAPIError && error.code === 'network_change_pending') {
+      return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
+    }
     return NextResponse.json({ error: 'The action needs reconciliation. Keep the same update and delivery IDs.' }, { status: error instanceof SpineAPIError ? error.statusCode : 503 });
   }
 }

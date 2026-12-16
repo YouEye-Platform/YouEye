@@ -142,6 +142,8 @@ export function pointerManifest(image: Pick<StagedPointerImage, 'reference' | 'f
       { kind: 'bind', host: POINTER_ETC, container: POINTER_ETC_MOUNT, readOnly: true },
     ],
     autostart: false,
+    // Incus restarts it after a crash; its stop drains usage writes on SIGTERM.
+    autorestart: true,
   };
 }
 
@@ -236,12 +238,12 @@ export interface PointerIncus {
 }
 
 async function defaultIncus(): Promise<PointerIncus> {
-  const [{ incusRequest }, { removePlatformInstance, startOCIContainer, waitForIncusOperation }, { containerState, stopContainerOrForce }] = await Promise.all([
-    import('../incus/server'), import('../infrastructure/oci-deployer'), import('../incus/snapshot'),
+  const [{ incusRequest }, { removePlatformInstance, startOCIContainer }, { containerState, stopContainerOrForce }, { waitForIncusOperation }] = await Promise.all([
+    import('../incus/server'), import('../infrastructure/oci-deployer'), import('../incus/snapshot'), import('../incus/operations'),
   ]);
   const settle = async (result: { type?: string; error?: string; operation?: string }, what: string) => {
     if (result.type === 'error' || result.error) throw new Error(`${what}: ${result.error || 'Incus refused'}`);
-    if (result.type === 'async' && result.operation) await waitForIncusOperation(result.operation, 120);
+    await waitForIncusOperation(result, 120, what);
   };
   return {
     read: async (name) => {

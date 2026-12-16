@@ -28,6 +28,7 @@
  * fails the update or removal; what is left is tried again next time.
  */
 import { incusRequest } from './server';
+import { IncusOperationError, waitForIncusOperation } from './operations';
 import { loadedImageDigest, ociReference, storedOCIReference } from './snapshot';
 import { setImagePruneRunner } from './image-prune-trigger';
 import { LEGACY_SYSTEM_BASE_IMAGE_ALIAS, SYSTEM_BASE_IMAGE_ALIAS } from '../infrastructure/base-image';
@@ -45,7 +46,7 @@ const AFTER_START_MS = 15 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BUSY_RETRY_MS = 5 * 60 * 1000;
 const BUSY_RETRIES = 6;
-const DELETE_WAIT_ROUNDS = 5;
+const DELETE_WAIT_SECONDS = 600;
 
 interface IncusImage {
   fingerprint?: string;
@@ -116,15 +117,14 @@ export function appOperationRunning(): string | null {
  * under way then is reported, never counted as done.
  */
 async function waitForDeletion(operation: string): Promise<void> {
-  for (let round = 0; round < DELETE_WAIT_ROUNDS; round++) {
-    const answer = await incusRequest<{ status?: string; err?: string }>('GET', `${operation}/wait?timeout=120`,
-      undefined, { timeout: 150_000 });
-    if (answer.type === 'error') throw new Error(answer.error || 'Incus did not say how the deletion ended');
-    const status = answer.metadata?.status;
-    if (status === 'Success') return;
-    if (status === 'Failure' || status === 'Cancelled') throw new Error(answer.metadata?.err || `deletion ${status?.toLowerCase()}`);
+  try {
+    await waitForIncusOperation(operation, DELETE_WAIT_SECONDS, 'deletion');
+  } catch (error) {
+    if (error instanceof IncusOperationError && error.outcome === 'timeout' && !error.reason) {
+      throw new Error('still being deleted after ten minutes');
+    }
+    throw new Error(error instanceof IncusOperationError && error.reason ? error.reason : String(error));
   }
-  throw new Error('still being deleted after ten minutes');
 }
 
 /** The job images the installed apps' records name, in the form the store's images are matched by. */

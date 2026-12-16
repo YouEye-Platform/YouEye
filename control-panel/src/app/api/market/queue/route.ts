@@ -2,7 +2,7 @@
  * The app queue (`app-queue.ts`), for the screens: what runs, what waits and in which order, and what ended in the last
  * hour (so a page opened later shows how its job ended).
  *
- * GET /api/market/queue → { jobs: [...], blockedBy: 'backup' | 'system' | null }. Administrators only. No request a
+ * GET /api/market/queue → { jobs: [...], blockedBy: 'backup' | 'system' | 'starting' | null }. Administrators only. No request a
  * job keeps (the values typed for an install) is ever part of it.
  */
 import { NextResponse } from 'next/server';

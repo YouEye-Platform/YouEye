@@ -26,6 +26,8 @@ export interface OCIManifest {
   autostart?: boolean;
   /** boot.autostart.priority of an app container, by its role (apps/autostart-order.ts); the platform's by name. */
   autostartPriority?: number;
+  /** Incus restarts the container after a crash (`boot.autorestart`): platform system containers only (incus/platform-autorestart.ts). */
+  autorestart?: boolean;
 }
 
 /** Port mapping between host and container */

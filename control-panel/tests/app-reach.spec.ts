@@ -89,7 +89,7 @@ function deps(meta: Partial<InstallMetadata> | null, nat: boolean | null, fields
 test('an old install shows the home network on while its bridge NATs, and says it is from before the switch', async () => {
   const { call } = deps({}, true);
   assert.deepEqual(await appLanAccessStatus('files', call), {
-    appId: 'files', lanAccess: true, recorded: false, asks: false, reason: null, joined: false, internet: true,
+    appId: 'files', lanAccess: true, recorded: false, asks: false, reason: null, joined: false, internet: true, awayFromHome: false,
   });
   const isolated = deps({}, false);
   assert.equal((await appLanAccessStatus('files', isolated.call)).lanAccess, false);
@@ -100,7 +100,7 @@ test('turning it off records the old install\'s internet first, then rewrites th
   const status = await changeAppLanAccess('files', { lanAccess: false }, call);
   assert.deepEqual(saved.map((meta) => [meta.lanAccess, meta.internet]), [[false, true]]);
   assert.deepEqual(applied, [{ lanAccess: false, internet: true }]);
-  assert.deepEqual(status, { appId: 'files', lanAccess: false, recorded: true, asks: true, reason: 'Reads your NAS', joined: false, internet: true });
+  assert.deepEqual(status, { appId: 'files', lanAccess: false, recorded: true, asks: true, reason: 'Reads your NAS', joined: false, internet: true, awayFromHome: false });
   // And on again.
   const again = await changeAppLanAccess('files', { lanAccess: true }, call);
   assert.equal(again.lanAccess, true);

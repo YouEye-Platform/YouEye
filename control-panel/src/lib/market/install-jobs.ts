@@ -17,7 +17,8 @@ import {
 } from '@/lib/market/app-queue';
 import { isMarketAppUnavailable, resolveCatalogApp } from '@/lib/market/catalog';
 import { directAppRefusal, isMarketSourceConsentError, OFFICIAL_MARKET_SOURCE_ID } from '@/lib/market/source';
-import { connectInstalledApp, installApp } from '@/lib/market/engine';
+import { assertManagedAISelectable, connectInstalledApp, installApp } from '@/lib/market/engine';
+import { isManagedAIRefusal } from '@/lib/market/managed-ai-refusal';
 import { readInstallConnections } from '@/lib/market/install-connection-pairs';
 import {
   cancelInstall, finishTracking, installErrorCode, logOperationFailure, sanitiseInstallEvent, sensitivitySafeInstallError,
@@ -36,6 +37,7 @@ import { updateInstalledAppSource } from '@/lib/market/installed-apps';
 import { readInputValues } from '@/lib/market/app-format/inputs';
 import { installInputsRefusal } from '@/lib/market/app-inputs';
 import { installPortRefusal, keptPortsOf } from '@/lib/market/app-ports';
+import { homeNetworkInstallRefusal } from '@/lib/market/remote-access';
 import { fetchBundle } from '@/lib/market/catalog';
 import { installBundle, type BundleInstallOptions } from '@/lib/market/bundle-installer';
 
@@ -97,8 +99,11 @@ export async function readInstallRequest(body: unknown, session: SessionPayload)
   }
   if (config.youeyeSignIn !== undefined && typeof config.youeyeSignIn !== 'boolean') return refusal('Invalid sign-in choice', 400);
   delete config.youeyeSignInClosedGate;
+  delete config.youeyeSignInOnlyMe;
   // The home network and USB picks; what a restore carries over is never taken from a request.
   delete config.restoredReach;
+  delete config.restoredRemoteAccess;
+  delete config.remoteAccess;
   delete config.autoUpdate;
   delete config.restoredLanHwaddr;
   delete config.restoredUsbDevices;
@@ -161,6 +166,9 @@ export async function installAIUser(session: SessionPayload): Promise<InstallAIU
   const user = await getUserByUsername(session.username);
   return user ? { id: user.id, username: user.username, ...(user.name ? { name: user.name } : {}) } : null;
 }
+
+/** How long an install request waits for YouEye AI's answer to the check above before it goes on without it. */
+export const INSTALL_AI_CHECK = { waitMs: 5_000 };
 
 export interface PrepareOptions {
   /** The installing person's YouEye ID account, or null (the CLI). */
@@ -232,6 +240,10 @@ export async function prepareInstall(config: InstallConfig, options: PrepareOpti
   delete config.acceptUnverifiedPublisher;
   delete config.allowSetup;
 
+  // An app that renders the box's home network needs to know it (an older Spine does not say the network's size).
+  const homeRefusal = await homeNetworkInstallRefusal(manifest);
+  if (homeRefusal) return { refusal: homeRefusal };
+
   // The ports the app opens on the box: a number another app holds, or one kept for the box, is refused here with the
   // holder's name, before anything is created (the install decides again, under the port registry). On a reinstall
   // from kept data the kept ports stand in for the defaults; one taken meanwhile stays closed, with a warning.
@@ -247,6 +259,25 @@ export async function prepareInstall(config: InstallConfig, options: PrepareOpti
     const decision = resolveInstallAISettings(config.aiSettings, options.aiUser);
     if ('error' in decision) return refusal(decision.error, 400);
     config.aiSettings = decision.aiSettings;
+    // YouEye AI must have a model for the app before the install is queued (and again at its turn): the owner learns
+    // why now, not from a failed install. YouEye AI not answering (an error, or no answer within
+    // `INSTALL_AI_CHECK.waitMs`) is not decided here: the install goes on and the install's own check decides.
+    if (config.aiSettings.enabled) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const answered = await Promise.race([
+          assertManagedAISelectable(manifest, config.aiSettings).then(() => true),
+          new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), INSTALL_AI_CHECK.waitMs); }),
+        ]);
+        if (!answered) logOperationFailure(`Checking YouEye AI for the install of ${config.appId}`,
+          new Error(`YouEye AI did not answer within ${INSTALL_AI_CHECK.waitMs / 1000} s; the install checks again`));
+      } catch (error) {
+        if (isManagedAIRefusal(error)) return refusal(error.message, 409, { code: error.code });
+        logOperationFailure(`Checking YouEye AI for the install of ${config.appId}`, error);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
   } else {
     delete config.aiSettings;
   }
@@ -493,22 +524,47 @@ export function installedBeforeRestartMessage(appName: string): string {
     + 'a connection it did not make waits in Settings → Apps → Connections.';
 }
 
+/** The jobs that already waited for Pi-hole: a job whose hold is refused runs `beforeHold` again, and waits once. */
+const piholeWaited = new Set<string>();
+
+/** The queue words of an install that waits for Pi-hole (the log and, through `blockedBy: 'starting'`, the job). */
+export const PIHOLE_WAIT_REASON = 'the box is still starting: Pi-hole, which holds the apps\' names, does not answer yet (up to 90 seconds)';
+
+/**
+ * Right after a boot an install waits for Pi-hole, which holds the app's DNS records: once per job, before it takes
+ * the platform, and the queue says why while it waits. The wait is the install's own (lib/apps/pihole-ready.ts): it
+ * covers only the start after a boot; a Pi-hole stopped while the box runs is not waited for, and the install then
+ * fails at once with the reason (installApp asks again).
+ */
+export async function waitForPiholeOnce(jobId: string, waits: (why: string) => void,
+  wait: (options: { onWaiting: () => void }) => Promise<unknown> = async (options) =>
+    (await import('@/lib/apps/pihole-ready')).waitForPiholeWeb(undefined, undefined, options.onWaiting)): Promise<void> {
+  if (piholeWaited.has(jobId)) return;
+  piholeWaited.add(jobId);
+  // The set only grows with jobs a person asked for; keep it small all the same.
+  if (piholeWaited.size > 200) piholeWaited.delete(piholeWaited.values().next().value as string);
+  await wait({ onWaiting: () => waits(PIHOLE_WAIT_REASON) }).catch(() => undefined);
+}
+
 let registered = false;
 /** The queue runs installs and bundles with these (instrumentation, before the queue starts). */
 export function registerInstallJobs(): void {
   if (registered) return;
   registered = true;
   registerAppJobExecutor('install', {
-    // The leftovers of an install a Control Panel restart cut go first (their removal needs the platform lifecycle).
-    beforeHold: async (job) => {
+    // The leftovers of an install a Control Panel restart cut go first (their removal needs the platform lifecycle);
+    // right after a boot the install also waits for Pi-hole, which holds the app's DNS records.
+    beforeHold: async (job, waits) => {
       await (await import('@/lib/market/reconciler')).waitForInterruptedInstallCleanup(job.appId).catch(() => undefined);
+      await waitForPiholeOnce(job.id, waits);
     },
     run: runInstallJob,
     interrupted: 'The Control Panel restarted during the install; what it had made is removed, so install it again.',
   });
   registerAppJobExecutor('bundle', {
-    beforeHold: async () => {
+    beforeHold: async (job, waits) => {
       await (await import('@/lib/market/reconciler')).waitForInterruptedInstallCleanup().catch(() => undefined);
+      await waitForPiholeOnce(job.id, waits);
     },
     run: runBundleJob,
     interrupted: 'The Control Panel restarted during the bundle\'s install; the app it was installing is removed, the ones '
@@ -533,6 +589,7 @@ export function queueBundle(bundle: { id: string; name: string; apps: string[] }
 export function waitingText(job: AppJobView): string {
   if (job.blockedBy === 'backup') return 'Waiting: a backup or a restore runs';
   if (job.blockedBy === 'system') return 'Waiting: a System update runs first';
+  if (job.blockedBy === 'starting') return 'Waiting: the box is still starting (Pi-hole does not answer yet)';
   return job.after ? `Waiting, after ${job.after.name}` : 'Waiting its turn';
 }
 
@@ -581,7 +638,8 @@ export function followInstallJob(jobId: string): Response {
     },
     cancel() { stop?.(); },
   });
+  // X-App-Job names the job, so a client whose stream a restart cuts can follow it (GET /api/market/queue).
   return new Response(stream, {
-    headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' },
+    headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-App-Job': jobId },
   });
 }

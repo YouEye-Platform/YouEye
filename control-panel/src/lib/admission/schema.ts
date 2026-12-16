@@ -91,6 +91,14 @@ CREATE TABLE IF NOT EXISTS admission_gate_bypass (
   why text NOT NULL,
   PRIMARY KEY (installation_id, host, path, prefix)
 );
+-- One-time passes over every installation that a release runs once per box (lib/admission/store.ts,
+-- narrowYouEyeSignInOnce): the pass's name and the release that ran it. Kept with the policies it changed, so a
+-- database put back by an update's rollback runs the pass again.
+CREATE TABLE IF NOT EXISTS admission_passes (
+  name text PRIMARY KEY,
+  release text NOT NULL,
+  done_at timestamptz NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS admission_resources (
   installation_id uuid NOT NULL REFERENCES admission_policies(installation_id) ON DELETE RESTRICT,
   resource_id text NOT NULL,

@@ -57,7 +57,9 @@ type LANParent struct {
 	Interface string `json:"interface,omitempty"`
 	Address   string `json:"address,omitempty"`
 	Gateway   string `json:"gateway,omitempty"`
-	Detail    string `json:"detail,omitempty"`
+	// Prefix is the prefix length of Address on Interface (24 for a 192.168.1.0/24 home network); absent when unknown.
+	Prefix int    `json:"prefix,omitempty"`
+	Detail string `json:"detail,omitempty"`
 }
 
 // Reader reads the host. Roots are "/" in production and a scratch tree in tests.
@@ -195,9 +197,10 @@ type route struct {
 type address struct {
 	Name     string `json:"ifname"`
 	AddrInfo []struct {
-		Family string `json:"family"`
-		Local  string `json:"local"`
-		Scope  string `json:"scope"`
+		Family    string `json:"family"`
+		Local     string `json:"local"`
+		PrefixLen int    `json:"prefixlen"`
+		Scope     string `json:"scope"`
 	} `json:"addr_info"`
 }
 
@@ -238,13 +241,25 @@ func (reader *Reader) LAN() LANParent {
 	}
 	if ip := net.ParseIP(r.Source); ip != nil && ip.To4() != nil {
 		result.Address = ip.String()
-	} else if raw, err := reader.Addresses(ctx); err == nil {
+	}
+	// The address list gives the prefix (the home network), and the address when the route names none.
+	if raw, err := reader.Addresses(ctx); err == nil {
 		var addresses []address
 		if json.Unmarshal(raw, &addresses) == nil {
 			for _, a := range addresses {
+				if a.Name != r.Device {
+					continue
+				}
 				for _, info := range a.AddrInfo {
-					if a.Name == r.Device && info.Family == "inet" && info.Scope == "global" && result.Address == "" {
-						result.Address = info.Local
+					ip := net.ParseIP(info.Local)
+					if info.Family != "inet" || info.Scope != "global" || ip == nil || ip.To4() == nil {
+						continue
+					}
+					if result.Address == "" {
+						result.Address = ip.String()
+					}
+					if ip.String() == result.Address && result.Prefix == 0 && info.PrefixLen >= 1 && info.PrefixLen <= 32 {
+						result.Prefix = info.PrefixLen
 					}
 				}
 			}

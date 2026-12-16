@@ -33,6 +33,8 @@ import type { FullRestoreConfig, FullRestoreProgress } from '../src/lib/backup/t
 import * as appRoutes from '../src/lib/market/app-routes';
 import * as caddySerial from '../src/lib/caddy/serial';
 import * as systemContainerLock from '../src/lib/infrastructure/system-container-lock';
+import * as managedAIRefusal from '../src/lib/market/managed-ai-refusal';
+import { withRealOperations } from './fixtures/update-provider-harness';
 
 const require = createRequire(import.meta.url);
 const DATABASES = ['youeye', 'youeye_ui', 'pointer'];
@@ -79,13 +81,13 @@ function load(file: string, dependencies: Record<string, unknown>, fetch: unknow
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true }, fileName: filename,
   }).outputText;
   const exports: Record<string, any> = {};
-  new Function('require', 'exports', 'setTimeout', 'fetch', output)((name: string) => {
+  new Function('require', 'exports', 'setTimeout', 'fetch', output)(withRealOperations((name: string): any => {
     if (name in dependencies) return dependencies[name];
     // The app's web addresses are the real module's.
     if (name === '@/lib/market/app-routes') return appRoutes;
     if (name.startsWith('node:') || ['fs', 'fs/promises', 'path', 'crypto', 'yaml'].includes(name)) return require(name);
     throw new Error(`Unexpected dependency ${name} in ${file}`);
-  }, exports, (work: () => void) => setImmediate(work), fetch);
+  }), exports, (work: () => void) => setImmediate(work), fetch);
   return exports;
 }
 
@@ -581,7 +583,7 @@ async function fixture(t: test.TestContext) {
           constructor(_operation: string, readonly issue: unknown, message: string) { super(message); }
         },
       },
-      '@/lib/market/engine': {}, '@/lib/market/platform-env': {},
+      '@/lib/market/engine': {}, '@/lib/market/platform-env': {}, '@/lib/market/managed-ai-refusal': managedAIRefusal,
     }),
   });
 

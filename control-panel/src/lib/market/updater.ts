@@ -239,7 +239,7 @@ async function updateLXDContainer(
   // Verify the on-disk unit rather than querying a running service manager.
   if (!/^\/(?:opt|srv)\/[A-Za-z0-9_./-]+$/.test(appDir)
     || appDir.split('/').some(p => p === '..' || p === '.')) throw new Error('Native app directory is unsupported');
-  const unit = await execShell(containerName, `cat '/etc/systemd/system/${serviceName}.service'`, { timeout: 10_000 });
+  const unit = await execShell(containerName, `cat '/etc/systemd/system/${serviceName}.service'`, { timeout: 10_000, wholeStdout: true });
   const workingDirs = unit.stdout.split('\n').filter(line => line.startsWith('WorkingDirectory='));
   if (unit.exitCode !== 0 || workingDirs.length !== 1 || workingDirs[0].slice(17) !== appDir) {
     throw new Error('Native service directory does not match the frozen application declaration');
@@ -513,6 +513,15 @@ async function updateMarketAppLocked(
     const message = manifest.noWebAddress
       ? `The new version of ${appId} has no web page any more; remove ${appId} (keeping its data) and install it again to take it`
       : `The new version of ${appId} gains a web page; remove ${appId} (keeping its data) and install it again to take it`;
+    emit(onEvent, 1, 1, 'error', message);
+    return { success: false, previousVersion: installedVersion, newVersion: targetVersion, migrationsRun: 0, error: message, errorCode: 'web-page-changed' };
+  }
+  // So does one that becomes, or stops being, an away-from-home app: what it may reach on the home network follows
+  // its switches (remote_access:), which only an install sets.
+  if (Boolean(manifest.capabilities?.remote_access) !== Boolean(installMeta.remoteAccess)) {
+    const message = manifest.capabilities?.remote_access
+      ? `The new version of ${appId} reaches the box from away from home; remove ${appId} (keeping its data) and install it again to take it`
+      : `The new version of ${appId} no longer reaches the box from away from home; remove ${appId} (keeping its data) and install it again to take it`;
     emit(onEvent, 1, 1, 'error', message);
     return { success: false, previousVersion: installedVersion, newVersion: targetVersion, migrationsRun: 0, error: message, errorCode: 'web-page-changed' };
   }
@@ -1181,6 +1190,8 @@ async function updateMarketAppLocked(
       void import('@/lib/bridges/link-manager')
         .then(({ requestLinkReconcile }) => requestLinkReconcile(appId))
         .catch((error) => console.warn(`[links] Links could not be brought up to date: ${error instanceof Error ? error.message : String(error)}`));
+      // Apps that serve AI models: their provider in YouEye AI follows (in the background; never waits for Pointer).
+      void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile(appId)).catch(() => undefined);
     }
     // The shared folders the release added get their household access pass, as after an install (in the background;
     // a folder already marked done is left as it is, one its owner took access off keeps it off).

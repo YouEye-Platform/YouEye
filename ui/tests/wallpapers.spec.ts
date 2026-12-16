@@ -7,7 +7,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { FrameGate, PointerFeed, PREVIEW_FPS, TOUCH_FPS, frameInterval, pixelRatio } from "../src/components/backgrounds/governor";
-import { coverHome, isHomeCovered, subscribeHomeCover } from "../src/lib/home-cover";
 import { ANIMATED_BACKGROUNDS } from "../src/components/backgrounds/index";
 import { ANIMATED_STYLES, COLOR_PRESET_IDS, DEFAULT_BACKGROUND, WALLPAPER_DEFAULT_PRESETS, backgroundSaveProblem, normalizeBackground, savedBackground } from "../src/components/backgrounds/background-config";
 import { COLOR_PRESETS, DEFAULT_CUSTOMIZATION } from "../src/components/backgrounds/shared";
@@ -48,8 +47,8 @@ test("canvas pixel ratio at most 1.5, and 1 for a gallery tile", () => {
   assert.equal(pixelRatio(0, false), 1);
 });
 
-test("no frames while hidden, covered or (a tile) scrolled away; it picks up where it stopped", () => {
-  for (const flag of ["hidden", "covered"] as const) {
+test("no frames while hidden or (a tile) scrolled away; it picks up where it stopped", () => {
+  for (const flag of ["hidden"] as const) {
     const gate = new FrameGate({ preview: false, coarse: true });
     framesInASecond(gate, 0);
     const before = gate.tick(1000)!.t;
@@ -83,22 +82,6 @@ test("reduced motion draws one still frame and no moving ones", () => {
   assert.equal(framesInASecond(gate), 0);
   gate.set({ hidden: true });
   assert.equal(gate.still, false);
-});
-
-test("covering the home tells every wallpaper, and only the last release uncovers it", () => {
-  const seen: boolean[] = [];
-  const off = subscribeHomeCover((covered) => seen.push(covered));
-  const a = coverHome();
-  const b = coverHome();
-  assert.equal(isHomeCovered(), true);
-  a();
-  a(); // a second release changes nothing
-  assert.equal(isHomeCovered(), true);
-  b();
-  assert.equal(isHomeCovered(), false);
-  off();
-  coverHome()();
-  assert.deepEqual(seen, [true, false]);
 });
 
 test("the pointer feed: moves and taps reach the wallpaper, none with React to mouse off or in a tile", () => {

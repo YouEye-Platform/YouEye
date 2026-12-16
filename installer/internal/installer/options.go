@@ -71,6 +71,7 @@ type CLIOptions struct {
 	ApplianceISOSHA256        string
 	ApplianceRepository       string
 	ConsoleKind               string
+	ConsoleScreenState        bool
 	Listen                    string
 }
 
@@ -129,6 +130,7 @@ func ParseOptions(args []string, _ io.Reader, stderr io.Writer) (CLIOptions, err
 	fs.StringVar(&opts.ApplianceISOSHA256, "iso-sha256", "", "optional ISO SHA-256 for exact selection")
 	fs.StringVar(&opts.ApplianceRepository, "repository", opts.ApplianceRepository, "HTTPS repository URL (default: the official public repository)")
 	fs.StringVar(&opts.ConsoleKind, "console-kind", "physical", "local status console kind: physical or serial")
+	fs.BoolVar(&opts.ConsoleScreenState, "screen-state", false, "console: print whether the box's screen is on or off, and exit")
 	fs.StringVar(&opts.Listen, "listen", defaultServeListen, "serve: loopback address of the graphical installer")
 
 	if err := fs.Parse(args); err != nil {

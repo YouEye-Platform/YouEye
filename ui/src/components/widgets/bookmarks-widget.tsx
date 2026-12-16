@@ -11,6 +11,7 @@ import { useMemo, useState } from "react";
 import { Globe } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useTranslations } from "next-intl";
+import { bookmarkHref } from "./bookmark-address";
 
 export interface BookmarkItem {
   id: string;
@@ -97,27 +98,43 @@ export function BookmarksWidget({ settings }: BookmarksWidgetProps) {
             {t("emptyPage")}
           </div>
         ) : (
-          activePage.bookmarks.map((bookmark) => (
-            <a
-              key={bookmark.id}
-              href={bookmark.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex items-center gap-3 px-2.5 py-1.5 rounded-lg hover:bg-white/5 transition-colors group"
-            >
-              <FaviconWithFallback icon={bookmark.icon} title={bookmark.title} />
-              <div className="flex-1 min-w-0">
-                {showLabels && (
-                  <span className="text-sm text-foreground/90 truncate block leading-tight">
-                    {bookmark.title}
+          activePage.bookmarks.map((bookmark) => {
+            const row = (
+              <>
+                <FaviconWithFallback icon={bookmark.icon} title={bookmark.title} />
+                <div className="flex-1 min-w-0">
+                  {showLabels && (
+                    <span className="text-sm text-foreground/90 truncate block leading-tight">
+                      {bookmark.title}
+                    </span>
+                  )}
+                  <span className="text-[11px] text-muted-foreground truncate block leading-tight">
+                    {getDomain(String(bookmark.url ?? ""))}
                   </span>
-                )}
-                <span className="text-[11px] text-muted-foreground truncate block leading-tight">
-                  {getDomain(bookmark.url)}
-                </span>
-              </div>
-            </a>
-          ))
+                </div>
+              </>
+            );
+            const href = bookmarkHref(bookmark.url);
+            // Not a web address (saved before addresses were checked): the bookmark shows, as text, and opens nothing.
+            if (!href) {
+              return (
+                <div key={bookmark.id} className="flex items-center gap-3 px-2.5 py-1.5 rounded-lg" data-bookmark-unlinked="">
+                  {row}
+                </div>
+              );
+            }
+            return (
+              <a
+                key={bookmark.id}
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-3 px-2.5 py-1.5 rounded-lg hover:bg-white/5 transition-colors group"
+              >
+                {row}
+              </a>
+            );
+          })
         )}
       </div>
     </div>

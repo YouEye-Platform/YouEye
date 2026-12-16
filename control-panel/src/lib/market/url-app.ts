@@ -61,7 +61,7 @@ export type { ResolvedHost };
 
 export type Resolver = (hostname: string) => Promise<string[]>;
 
-const systemResolver: Resolver = async (hostname) =>
+export const systemResolver: Resolver = async (hostname) =>
   (await dnsLookup(hostname, { all: true, verbatim: true })).map((entry) => entry.address);
 
 /**
@@ -156,8 +156,9 @@ export function resolveAppManifestUrl(input: string, scope: AddressScope = {}): 
 }
 
 export class UrlAppError extends Error {
-  constructor(message: string, readonly details: string[] = []) {
-    super(message);
+  /** `cause`: the transport's own error, kept for callers that tell a network hiccup from a refusal (market-fetch.ts). */
+  constructor(message: string, readonly details: string[] = [], options?: { cause?: unknown }) {
+    super(message, options);
     this.name = 'UrlAppError';
   }
 }
@@ -246,7 +247,7 @@ export function pinnedHttpsRequest(url: URL, pinned: ResolvedHost, options: Pinn
     });
     request.setTimeout(options.timeoutMs, () => request.destroy(new UrlAppError(options.messages.timeout)));
     if (options.deadlineMs) deadline = setTimeout(() => request.destroy(new UrlAppError(options.messages.timeout)), options.deadlineMs);
-    request.on('error', (error) => finish(error instanceof UrlAppError ? error : new UrlAppError(options.messages.failed)));
+    request.on('error', (error) => finish(error instanceof UrlAppError ? error : new UrlAppError(options.messages.failed, [], { cause: error })));
     request.end();
   });
 }

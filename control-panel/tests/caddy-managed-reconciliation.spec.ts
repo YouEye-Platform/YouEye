@@ -345,6 +345,7 @@ test('startup waits for readiness, retries recovery, and coalesces duplicate cal
   let probes = 0;
   const dependencies = {
     ready: async () => { calls.push('ready'); if (++probes === 1) throw new Error('ECONNREFUSED'); },
+    autorestart: async () => { calls.push('autorestart'); },
     bootstrap: async () => { calls.push('bootstrap'); },
     apps: async () => { calls.push('apps'); return { unresolved: [] }; },
     autostartOrder: async () => { calls.push('autostart-order'); },
@@ -355,27 +356,29 @@ test('startup waits for readiness, retries recovery, and coalesces duplicate cal
   const second = runStartupReconciliation(dependencies, { attempts: 2, retryMs: 1 });
   assert.equal(first, second);
   await first;
-  // The start priorities after the apps, and the watchdog's first pass right after the whole reconciliation.
-  assert.deepEqual(calls, ['ready', 'ready', 'bootstrap', 'apps', 'autostart-order', 'routes', 'watchdog']);
+  // Incus's automatic restarts first, the start priorities after the apps, and the watchdog's first pass right after
+  // the whole reconciliation.
+  assert.deepEqual(calls, ['ready', 'ready', 'autorestart', 'bootstrap', 'apps', 'autostart-order', 'routes', 'watchdog']);
 });
 
-test('startup: start priorities and the first watchdog pass fail nothing', async () => {
+test('startup: automatic restarts, start priorities and the first watchdog pass fail nothing', async () => {
   const calls: string[] = [];
   await runStartupReconciliation({
     ready: async () => {}, bootstrap: async () => {},
+    autorestart: async () => { calls.push('autorestart'); throw new Error('Incus refused'); },
     apps: async () => ({ unresolved: [] }),
     autostartOrder: async () => { calls.push('autostart-order'); throw new Error('Incus refused'); },
     routes: async () => { calls.push('routes'); },
     watchdog: async () => { calls.push('watchdog'); throw new Error('Incus busy'); },
   }, { attempts: 2, retryMs: 1 });
-  assert.deepEqual(calls, ['autostart-order', 'routes', 'watchdog']);
+  assert.deepEqual(calls, ['autorestart', 'autostart-order', 'routes', 'watchdog']);
 });
 
 test('startup: the reconciliation (and a repair from System Health) does not wait for the first watchdog pass', async () => {
   let finish: () => void = () => {};
   let passDone = false;
   await runStartupReconciliation({
-    ready: async () => {}, bootstrap: async () => {},
+    ready: async () => {}, bootstrap: async () => {}, autorestart: async () => {},
     apps: async () => ({ unresolved: [] }), autostartOrder: async () => {}, routes: async () => {},
     // The pass waits for Incus's autostart first: that can take minutes on a box with many apps.
     watchdog: () => new Promise<void>((resolve) => { finish = () => { passDone = true; resolve(); }; }),
@@ -388,7 +391,7 @@ test('apps busy at startup get the app pass again until none is busy, and only f
   const answers = [['paperless-ngx'], ['paperless-ngx'], []];
   let passes = 0;
   await runStartupReconciliation({
-    ready: async () => {}, bootstrap: async () => {}, routes: async () => {},
+    ready: async () => {}, bootstrap: async () => {}, autorestart: async () => {}, routes: async () => {},
     apps: async () => ({ unresolved: [], skipped: answers[Math.min(passes++, answers.length - 1)] }),
   }, { attempts: 1, retryMs: 1, busyRetryMs: 5, busyForMs: 1_000 });
   assert.equal(passes, 1, 'the start-up itself does not wait for busy apps');
@@ -398,7 +401,7 @@ test('apps busy at startup get the app pass again until none is busy, and only f
 
   let stuck = 0;
   await runStartupReconciliation({
-    ready: async () => {}, bootstrap: async () => {}, routes: async () => {},
+    ready: async () => {}, bootstrap: async () => {}, autorestart: async () => {}, routes: async () => {},
     apps: async () => { stuck++; return { unresolved: [], skipped: ['busy-app'] }; },
   }, { attempts: 1, retryMs: 1, busyRetryMs: 5, busyForMs: 22 });
   await new Promise((resolve) => setTimeout(resolve, 80));
@@ -406,7 +409,7 @@ test('apps busy at startup get the app pass again until none is busy, and only f
 
   let quiet = 0;
   await runStartupReconciliation({
-    ready: async () => {}, bootstrap: async () => {}, routes: async () => {},
+    ready: async () => {}, bootstrap: async () => {}, autorestart: async () => {}, routes: async () => {},
     apps: async () => { quiet++; return { unresolved: [] }; },
   }, { attempts: 1, retryMs: 1, busyRetryMs: 5, busyForMs: 1_000 });
   await new Promise((resolve) => setTimeout(resolve, 30));
@@ -417,7 +420,7 @@ test('startup exhaustion is actionable and app failure does not prevent route re
   let routeRepairs = 0;
   let watchdogPasses = 0;
   await assert.rejects(runStartupReconciliation({
-    ready: async () => {}, bootstrap: async () => {},
+    ready: async () => {}, bootstrap: async () => {}, autorestart: async () => {},
     apps: async () => { throw new Error('app divergence'); },
     autostartOrder: async () => {},
     routes: async () => { routeRepairs++; },
@@ -431,7 +434,7 @@ test('startup exhaustion is actionable and app failure does not prevent route re
 test('returned app divergences remain failures even when routes are repaired', async () => {
   let attempts = 0;
   await assert.rejects(runStartupReconciliation({
-    ready: async () => {}, bootstrap: async () => {},
+    ready: async () => {}, bootstrap: async () => {}, autorestart: async () => {},
     apps: async () => ({ unresolved: ['retained-owner-app-divergence'] }),
     autostartOrder: async () => {},
     routes: async () => { attempts++; },

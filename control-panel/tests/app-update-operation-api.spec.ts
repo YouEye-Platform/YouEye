@@ -561,6 +561,7 @@ function uiFixture(op: ReturnType<typeof operation> | null, updateAvailable = fa
     },
     '@/components/market/app-management': {},
     '@/components/market/app-devices': { AppDevices: () => null },
+    '@/components/market/app-remote-access': { AppRemoteAccess: () => null },
     '@/components/market/app-inputs': {
       AppInputs: () => null, InputFields: stub, inputProblem: () => null, missingInputs: () => [], typedInputs: (values: unknown) => values,
     },

@@ -660,7 +660,8 @@
   "bookmarksWidget": {
     "empty": "No bookmarks yet",
     "emptyHint": "Open settings to add some",
-    "emptyPage": "No bookmarks on this page"
+    "emptyPage": "No bookmarks on this page",
+    "addressRefused": "That is not a web address. Type one like github.com or https://example.com."
   },
   "shell": {
     "navLabel": "Main",
@@ -724,7 +725,25 @@
     "copy": "Copy",
     "copied": "Copied",
     "copyFailed": "Select and copy",
-    "copyLabel": "Copy {what}"
+    "copyLabel": "Copy {what}",
+    "away": {
+      "pageTitle": "Reach {box} from away from home",
+      "intro": "With {network} on your phone or laptop, you open {box}'s apps away from home just as at home: the same addresses and the same sign-in.",
+      "notConnected": "{network} is not connected on {box} yet, so this does not work for now.",
+      "setUp": "Set up {app} in Settings",
+      "ask": "Ask whoever looks after {box} to set it up.",
+      "getTitle": "1. Get {network}",
+      "get": "Install {network} on each phone and laptop you take out of the house.",
+      "getLink": "Get {network}",
+      "signInTitle": "2. Sign in to {network}",
+      "signIn": "Sign in with your household's {network} account, the one {box} is signed in with.",
+      "signInAsk": "No account yet? Ask whoever looks after {box} to add you to {network}.",
+      "openTitle": "3. Open your apps",
+      "open": "While {network} is on, open {box}'s apps at the addresses you use at home, starting with this dashboard.",
+      "dashboard": "Dashboard address",
+      "homeNetwork": "Other devices on your home network can be reached too.",
+      "settings": "{app} settings"
+    }
   },
   "allApps": {
     "title": "All apps",

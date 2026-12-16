@@ -82,7 +82,10 @@ the start of its sha256. `youeye channel get` prints only the repository and cha
 Other commands people use on a box: `youeye status`, `youeye doctor`, `youeye logs [control|id|ui|<app>]`,
 `youeye support report` (the diagnostics report, [diagnostics.md](diagnostics.md)),
 `youeye updates …` (automatic updates, [below](#automatic-updates)), `youeye network refresh|dns-check` (`dns-check`: does the home network's DNS answer the box's name,
-[youeye-names.md](youeye-names.md#routers-that-block-private-answers)), `youeye tls status|fallback on|off` (the
+[youeye-names.md](youeye-names.md#routers-that-block-private-answers)), `youeye network show [--json]|set dhcp|set
+static --address <a.b.c.d/nn> --gateway <ip> --dns <ip> [--keep]|keep|undo` (the box's network setting, [Network
+changes](#network-changes)), `youeye console screen [--off-after never|1|5|10|30|60]` (when the box's own screen
+turns off, [install.md](install.md#the-console-tty1)), `youeye tls status|fallback on|off` (the
 certificate, and where a YouEye Names name stands; the box certificate for it,
 [youeye-names.md](youeye-names.md#the-box-certificate)), `youeye channel get|set`, `youeye update core …` (see [core-release-contract.md](core-release-contract.md)),
 `youeye appliance health|ssh-key`, `youeye app …` (for example `app install <id> [--source <id>]`,
@@ -125,14 +128,15 @@ groups are:
 | `/api/postgres/credentials`, `/api/pihole/credentials`, `/api/control/sso`, `/api/ui/sso` | credentials the Control Panel needs (`/api/ui/sso`: POST writes the dashboard's sign-in settings and starts it with its start at boot on; DELETE removes its YouEye ID client settings and restarts it on the rest: `youeye-ui` keeps running, because a System update checks, replaces and health-checks it) |
 | `/api/releases/index`, `/api/releases/channel`, `/api/releases/notes` | the box's channel index (for native apps and Pointer), its release notes ([release-notes.md](release-notes.md)) and its channel (the official Market's lane is not taken from it: every box reads `main`, and `dev` only by the owner's choice, `youeye market official-lane dev`; [market.md](market.md)) |
 | `/api/appliance/core-update/{status,check,stage,activate,resume,recover,cancel}` | System updates |
-| `/api/appliance/remote-access/keys`, `/api/console…` (console access), `/api/appliance/network` | host access and network |
+| `/api/appliance/remote-access/keys`, `/api/console…` (console access) | host access |
+| `/api/appliance/network` (GET; PUT `{ipv4, keep?}`), `/api/appliance/network/keep`, `/api/appliance/network/undo` (POST) | the box's network setting and its changes ([Network changes](#network-changes)) |
 | `/api/appliance/dns-check` (GET) | whether the home network's DNS servers answer the box's name, compared with a public answer ([youeye-names.md](youeye-names.md#routers-that-block-private-answers)) |
 | `/api/appliance/incus/leftover-instance-path` (POST `{pool, name}`; sealed appliances only, elsewhere 409 `appliance_required`) | an app update's rollback clears what a failed rebuild left mounted at `/var/lib/incus/storage-pools/<pool>/containers/<name>` once Incus has no instance of that name: every mount there of a dataset of that pool's own ZFS pool is unmounted (plain unmounts), then the empty directory is removed (`{state: "absent" \| "removed", path, unmounted}`). Another file system or a mount inside is refused before anything is unmounted, and files left after the unmounts are left as they are: 409 `leftover_refused` with the reason (which says what was done) ([app-update-transactions.md](app-update-transactions.md#how-the-provider-runs-an-update)) |
 | `/api/appliance/incus/rebase` (POST `{name}`; sealed appliances only, elsewhere 409 `appliance_required`) | an app update moves a stopped native app container onto the pinned base image (`youeye-debian`): its root is rebuilt from the image with the app's files carried over, and its devices and volumes stay (`{state: "current" \| "rebased", name, from, to, release}`; `current`: it already runs on it). Refused before any change with 409 `rebase_refused` and the reason: YouEye's own containers (`youeye-*`: the core ones run from OCI images and are never rebased) and an update's copies (`ye-*`), a running container, one not made from a Debian image or not on ZFS, too little space (running out of it before the swap included), a regular user the new root would lose. Any other failure is 500 after the old root was put back, or is put back by the next call ([native-apps.md](native-apps.md#on-the-box), [troubleshooting.md](troubleshooting.md#the-base-image-of-the-system-containers)) |
 | `/api/appliance/images/load` (POST `{path, expect}`; sealed appliances only) | load an OCI image file below `/var/lib/youeye` into Incus ([Images from files](#images-from-files)): `{digest, fingerprint, reused}`; refusals `{code, error}`: 400 `invalid_request` (also a path outside `/var/lib/youeye`, links included), 409 `digest_mismatch`, 422 `invalid_archive`, 507 `no_space` |
 | `/api/core/ui` (POST `{start, restart}`) | make `youeye-ui` from the installed release's dashboard image, or start or restart the one there (its folder changed: the bridge token, the env file the Control Panel or the sign-in settings wrote); `start: false` leaves a new one stopped (a fresh install's dashboard waits for its database) ([Core containers](#core-containers)) |
 | `/api/core/identity/restart` (POST) | restart `youeye-id` and answer once YouEye ID serves its signing keys again (after the box's address changed) |
-| `/api/appliance/usb`, `/api/appliance/lan` (GET) | the host's USB devices and serial ports; the wired interface apps join the home network on |
+| `/api/appliance/usb`, `/api/appliance/lan` (GET) | the host's USB devices and serial ports; the wired interface apps join the home network on, with the box's address and its `prefix` (the home network's prefix length, from 0.10.0) |
 | `/api/appliance/disk` (GET) | the pool's and the disks' health ([Disk care](#disk-care-api-service)); 503 `not_read_yet` before the first read, no such route (404) on a Spine older than it |
 | `/api/appliance/space` (GET) | the room left on State, the running System image and Data ([Disk space](#disk-space)); no such route (404) on a Spine older than it |
 | `/api/appliance/free-space?path=` (GET) | `{path, free_bytes}`: the space staging may use at a path under `/var/lib/youeye`, without the system reserve ([The system reserve](#the-system-reserve)); 400 for any other path, 404 on a Spine older than it |
@@ -300,6 +304,14 @@ It never restarts under two things:
   The Control Panel's health monitor reads that every 5 minutes and shows the owner the issue "A backup or restore
   has not finished" (a warning, `control-panel.restart.held-by-backup`, `lib/health/control-restart-held.ts`)
   until the restart is made or the lock is free.
+  The same answer also carries `"restarting": true` while the restart is being made, and `"failed": "<reason>"` once
+  a restart was given up after its tries (until the next request). A Spine command that needs the Control Panel
+  restarted (`youeye deploy`, `youeye network refresh`) asks `api serve` for it through this endpoint and polls it, so
+  the restart outlives the command; an ask that failed (a slow or refused answer) is sent again before any status is
+  trusted. Only when Spine's service is not there (no socket, or nothing listens on it, for a minute while the
+  command waits) does the command make it itself. A given-up restart, or one whose ask failed, counts as still owed
+  for the host check: its next pass asks for it again, also when the env file already holds the right HOST_IP
+  (since 0.10.0).
 
 A restart of Spine starts the 6 hours again.
 
@@ -442,9 +454,11 @@ made from (`user.youeye.core.image`). The System update and `youeye appliance he
 - **ZFS ARC ceiling:** `zfs_arc_max` = 10 % of RAM, at least 512 MiB, at most 16 GiB (Proxmox VE's rule plus a floor).
   Without it the ARC grows toward all RAM (about 6.9 GiB of 8 GB) and starves containers. Set only while the value
   is ZFS's default 0, so an administrator's own `zfs_arc_max` is kept.
-- **Exec output sweep:** deletes `incus exec` output files older than a day (longer than any exec) under
+- **Exec output sweep:** deletes `incus exec` output files older than a day under
   `/var/lib/incus/containers/*/exec-output/` (running containers; a stopped one's dataset is unmounted). Incus keeps
-  them for ever; the Control Panel deletes what it reads since 0.6.9, the sweep removes what older versions left.
+  them for ever. The Control Panel records no exec output any more (its commands run over websockets,
+  [control-panel.md](control-panel.md#container)), so the sweep only clears files that older
+  releases left.
 - **Incus cached-image refresh and expiry off:** `images.auto_update_interval` and `images.remote_cache_expiry` are
   `0`. Every app and core image is pinned by digest, so Incus's periodic refresh of cached images (by default every 6
   hours) only costs registry requests. Incus would also delete a cached image (an app's image pulled at its install)
@@ -649,13 +663,54 @@ what a newer one wrote. So every record on State and Data follows one rule (`int
   incompatibly, and images declare the range they accept. Add fields instead of bumping when old readers can
   ignore them.
 
+## Network changes
+
+The box's IPv4 setting (automatic DHCP, or a fixed address with its gateway and one DNS server) changes after the
+install through `PUT /api/appliance/network` (Settings) or `youeye network set` (`internal/networkchange`):
+
+1. **Refusals, before anything changes:** a bad field is 400 `{error, field}` (`mode`, `address`, `gateway`, `dns`:
+   the address needs its prefix 8–30 and may not be the network's or its broadcast address; the gateway must be in
+   that subnet and not the box's own address); 409 `{code, error}` with `not_ready` (setup not finished),
+   `pending` (a change is unfinished), `busy` (a System update, a recovery or a copy holds the box right now),
+   `update_pending` (a System update is staged and waits to be installed or cancelled; it never clears by itself),
+   `app_work` (apps are being installed or updated, or a backup runs: the move restarts the Control Panel, which waits
+   for that work), or `unchanged`.
+2. **Apply:** the four files a change replaces (the saved profile `bootstrap/network-profile.json`, the network file
+   `/etc/systemd/network/20-youeye.network`, and the boot network step's two last-good files) are copied to
+   `bootstrap/network-change/`, the new setting is saved, and the change runs in the transient unit
+   `youeye-network-change` (`youeye network change-run <id>`): the Control Panel restarts while the box's services
+   move. The answer is 202 `{change}`.
+3. **Check:** `youeye boot network` applies it and checks link, address, gateway, DNS and the release source. A fixed
+   address is written with `DuplicateAddressDetection=ipv4`, so an address another device uses is never taken
+   (`address_unavailable`). A failed check puts the four files back and applies them again: phase `failed`, with the
+   step's `error_code` and a plain `detail`.
+4. **Move:** the host-IP migration (`youeye network refresh`) moves Pi-hole's binding, the Control Panel's
+   `HOST_IP`, the DNS rewrites and the YouEye Names address. A failed move undoes the change (`move_failed`). The
+   move waits up to 20 minutes for a host-IP move that was already running (a repair, the boot pass), and the Control
+   Panel's restart up to an hour for app work started after the refusal check; the unit's own limit is an hour above
+   both, so a wait that runs out ends as `move_failed`, never as a killed unit. Spine's steady-state
+   guard leaves the box's address alone while a change is unfinished.
+5. **Keep:** the change waits 5 minutes (`keep_by`) for `POST /api/appliance/network/keep` or `youeye network keep`
+   (`keep: true` in the request, or `--keep`, keeps it at once). No Keep (`not_kept`), `POST …/undo`
+   (`undo_requested`) or a restart before Keep (`interrupted`: Spine checks at start and every 5 minutes for a
+   change whose unit is gone) puts the four files back, applies them and moves the services back: phase `undone`.
+
+The record is `bootstrap/network-change.json` (`youeye.network-change.v1`: `id`, `phase` `applying|checking|moving|
+waiting_keep|kept|undoing|undone|failed`, `requested`, `previous`, `previous_address`, `new_address`, `keep_by`,
+`error_code`, `detail`, `requested_by`, `started_at`, `updated_at`); `GET /api/appliance/network` shows it as
+`change`, with the live `ipv4_prefix`, `ipv4_gateway`, `ipv4_dns` and the `saved_ipv4` setting. While a change is
+unfinished a System update is not staged: 409 `{code: "network_change_pending"}` (checked again under the change's
+lock when the update's journal is written). The box's console shows the time left to keep it.
+
 ## Console access
 
 Admins get host accounts so a dead Control Panel never locks the owner out (`internal/consoleaccess`):
 
 - **Record:** `bootstrap/console-access.json` (`youeye.console-access.v1`): one account per YouEye ID admin
   (`user_id`, host `username`, `uid`, own yescrypt `password_hash`, `admin`, `locked`), an optional
-  `root_password_hash` (advanced) and `password_ssh`. Spine stores only hashes.
+  `root_password_hash` (advanced), `password_ssh` and `screen_off_after_minutes` (after how many minutes without a
+  key the box's own screen turns off: 0 never, 1, 5, 10, 30 or 60; absent means 10, and an older Spine keeps the
+  field when it saves). Spine stores only hashes.
 - **Host files:** `youeye console apply` (boot unit `youeye-console-access.service`, and after every change) builds
   `passwd`, `shadow`, `group` and `gshadow` from the image's pristine copies in `/usr/lib/youeye/etc-base` plus the
   admins, writes them to `/run/youeye/console/` and binds them over `/etc`. A newer image's system users therefore
@@ -667,7 +722,9 @@ Admins get host accounts so a dead Control Panel never locks the owner out (`int
 - **The Control Panel keeps it current** over the socket: `POST /api/console/accounts/sync` with the full admin set
   after every identity change and at start (a new admin gets a locked account; an admin missing from the set is
   locked at once and its sessions end), `PUT /api/console/accounts/password` when an admin sets a password (sent
-  once), `PUT /api/console/settings` (root password, password SSH), `GET /api/console`.
+  once), `PUT /api/console/settings` (root password, password SSH, `screen_off_after_minutes`; any other number is
+  400), `GET /api/console` (with `screen_off_after_minutes`, the value in force). On the box: `youeye console screen
+  --off-after never|1|5|10|30|60`.
 - **Owner reset:** Recovery's "Reset owner password" queues a request; at the next boot `youeye console owner-reset`
   shows a one-time code on the console (valid 24 hours, once; after every 10 wrong tries it pauses 15 minutes; State keeps only its
   digest). The Control Panel's `/settings/reset-owner` page consumes it with `POST /api/console/owner-reset` and sets a new

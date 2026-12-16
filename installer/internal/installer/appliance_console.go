@@ -1,6 +1,7 @@
 package installer
 
 import (
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,6 +53,16 @@ type applianceConsoleSnapshot struct {
 	// CAFingerprint is the box CA root's SHA-256, to compare with what the
 	// setup page offers for download.
 	CAFingerprint string
+	// ScreenOffAfter is the console-access record's screen setting in minutes
+	// (0 never, 10 when the record has none).
+	ScreenOffAfter int
+	// NetworkChangeKeepBy is set while a network change waits to be kept.
+	NetworkChangeKeepBy time.Time
+}
+
+// NetworkChangeWaiting says a network change waits for the person to keep it.
+func (snapshot applianceConsoleSnapshot) NetworkChangeWaiting() bool {
+	return !snapshot.NetworkChangeKeepBy.IsZero()
 }
 
 type applianceConsoleModel struct {
@@ -60,10 +71,30 @@ type applianceConsoleModel struct {
 	err      string
 	// width and height are the console's size, once the terminal told it.
 	width, height int
+
+	// The box's own screen (physical console only; nil elsewhere and in tests
+	// that don't set one): whether this console turned it off, when the off
+	// timer last started, the VT shown and this console's own VT.
+	screen          consoleScreen
+	blanked         bool
+	blanks          int
+	idleSince       time.Time
+	activeVT, ownVT int
+	// running: a console command (network setup) has the terminal.
+	running bool
+	now     func() time.Time
 }
 
-func newApplianceConsoleModel(kind string) applianceConsoleModel {
-	return applianceConsoleModel{kind: kind, snapshot: readApplianceConsoleSnapshot()}
+func newApplianceConsoleModel(kind string, screen consoleScreen, ownVT int) applianceConsoleModel {
+	model := applianceConsoleModel{kind: kind, snapshot: readApplianceConsoleSnapshot(), ownVT: ownVT, activeVT: ownVT}
+	if kind == "physical" && screen != nil {
+		model.screen = screen
+		// A console that stopped while the screen was off (a crash, a
+		// restart) must not leave it off: systemd restarts it in 2 s.
+		_ = screen.Unblank()
+	}
+	model.idleSince = model.clock()
+	return model
 }
 
 func (model applianceConsoleModel) Init() tea.Cmd { return applianceConsoleTick() }
@@ -78,28 +109,56 @@ func (model applianceConsoleModel) Update(message tea.Msg) (tea.Model, tea.Cmd) 
 		model.width, model.height = value.Width, value.Height
 		return model, nil
 	case consoleTick:
+		previous := model.snapshot
 		model.snapshot = readApplianceConsoleSnapshot()
-		return model, applianceConsoleTick()
+		model, command := model.screenCheck(previous)
+		return model, tea.Batch(applianceConsoleTick(), command)
+	case screenTick:
+		// Only while the screen is off: a switch to another VT shows that VT,
+		// not a black screen.
+		if !model.blanked || value.blank != model.blanks {
+			return model, nil
+		}
+		model, _ = model.screenCheck(model.snapshot)
+		if model.blanked {
+			return model, consoleScreenTick(model.blanks)
+		}
+		return model, nil
 	case consoleCommandFinished:
+		model.running = false
 		if value.err != nil {
 			model.err = safeConsoleText(value.err.Error(), 160)
 		} else {
 			model.err = ""
 		}
 		model.snapshot = readApplianceConsoleSnapshot()
+		model.idleSince = model.clock()
 		// The existing snapshot tick survives ExecProcess; scheduling another
 		// here would multiply the polling loops after each console command.
 		return model, nil
 	case tea.KeyMsg:
+		if model.blanked {
+			// The key that wakes the screen does nothing else: a wake on N
+			// never opens network setup.
+			return model.screenOn(), nil
+		}
+		model.idleSince = model.clock()
 		switch value.String() {
-		case "n":
+		case "n", "N":
+			var command tea.Cmd
 			switch {
 			case model.snapshot.ConsoleUnclaimed && !model.snapshot.ConsoleRootPassword:
 				// Before an admin exists, whoever is at the box could claim it
 				// anyway; a broken network must not force a reinstall.
-				return model, applianceConsoleDirectProcess("network")
+				command = applianceConsoleDirectProcess("network")
 			case model.snapshot.ConsoleRootPassword:
-				return model, applianceConsoleAuthenticatedProcess("network")
+				command = applianceConsoleAuthenticatedProcess("network")
+			}
+			model.running = command != nil
+			return model, command
+		case "s", "S":
+			if model.kind == "physical" {
+				return model.screenOff()
 			}
 			return model, nil
 		case "ctrl+c":
@@ -161,10 +220,60 @@ func applianceConsoleSUCommand(rootCommand string, uid, gid uint32) *exec.Cmd {
 // consoleQRGap is the space between the QR code and the text beside it.
 const consoleQRGap = "   "
 
+// consoleWordmark is the YouEye wordmark from the YouEye logo kit (its 48 px
+// terminal wordmark, byte for byte): half blocks the Linux console font has.
+//
+//go:embed youeye-wordmark.txt
+var consoleWordmark string
+
+func consoleWordmarkLines() []string {
+	return strings.Split(strings.TrimRight(consoleWordmark, "\n"), "\n")
+}
+
+// consoleLayout is one way to lay the console out; View takes the first that
+// fits the screen. logo: the wordmark (else the one-line "YouEye"); side: the
+// details beside the QR code; gaps: blank lines between the groups.
+type consoleLayout struct{ logo, side, gaps bool }
+
 func (model applianceConsoleModel) View() string {
+	var layouts []consoleLayout
+	if model.consoleQR() == "" {
+		layouts = []consoleLayout{{logo: true, gaps: true}, {gaps: true}, {}}
+	} else {
+		// The QR code takes the logo's place.
+		layouts = []consoleLayout{{gaps: true}, {side: true, gaps: true}, {side: true}}
+	}
+	view := ""
+	for _, layout := range layouts {
+		view = model.render(layout)
+		if model.height <= 0 || lipgloss.Height(view) <= model.height {
+			break
+		}
+	}
+	if model.width > 0 && model.height > 0 {
+		// One left-aligned column, centred as a block: Place alone centres each
+		// line on its own, which breaks the label column apart.
+		view = lipgloss.NewStyle().Width(lipgloss.Width(view)).Align(lipgloss.Left).Render(view)
+		return lipgloss.Place(model.width, model.height, lipgloss.Center, lipgloss.Center, view)
+	}
+	return view
+}
+
+// consoleQR is the QR code of the box's address while someone has to open it
+// (installing or not yet claimed), else "".
+func (model applianceConsoleModel) consoleQR() string {
+	snapshot := model.snapshot
+	if snapshot.IPv4Address != "" && (!snapshot.Complete || snapshot.ConsoleUnclaimed) {
+		// The IP always works on phones (.local often doesn't on Android).
+		return consoleQRCode("http://" + snapshot.IPv4Address)
+	}
+	return ""
+}
+
+func (model applianceConsoleModel) render(layout consoleLayout) string {
 	snapshot := model.snapshot
 	status, statusStyle := "Installing YouEye…", theme.Title
-	if snapshot.Stage == "needs_attention" || snapshot.NetworkPhase == "needs_attention" {
+	if consoleNeedsAttention(snapshot) {
 		status, statusStyle = "Needs attention", theme.Danger
 	} else if snapshot.Complete {
 		status, statusStyle = "Ready", theme.Done
@@ -191,22 +300,14 @@ func (model applianceConsoleModel) View() string {
 	if snapshot.CAFingerprint != "" && (!snapshot.Complete || snapshot.ConsoleUnclaimed) && len(snapshot.CAFingerprint) == 95 {
 		fingerprint = []string{snapshot.CAFingerprint[:47], snapshot.CAFingerprint[48:]}
 	}
-	code := ""
-	if snapshot.IPv4Address != "" && (!snapshot.Complete || snapshot.ConsoleUnclaimed) {
-		// The IP always works on phones (.local often doesn't on Android).
-		code = consoleQRCode("http://" + snapshot.IPv4Address)
-	}
+	code := model.consoleQR()
 
 	head := []string{}
-	if code == "" {
-		// The QR code takes the logo's place on small consoles.
-		head = append(head,
-			theme.Key.Render(" __   __          _____"),
-			theme.Key.Render(" \\ \\ / /__  _   _| ____|_   _  ___"),
-			theme.Key.Render("  \\ V / _ \\| | | |  _| | | | |/ _ \\"),
-			theme.Key.Render("   | | (_) | |_| | |___| |_| |  __/"),
-			theme.Key.Render("   |_|\\___/ \\__, |_____|\\__, |\\___|"),
-			theme.Key.Render("             |___/       |___/"), "")
+	if layout.logo && code == "" {
+		for _, line := range consoleWordmarkLines() {
+			head = append(head, theme.Key.Render(line))
+		}
+		head = append(head, "")
 	} else {
 		head = append(head, theme.Key.Render("YouEye"), "")
 	}
@@ -239,6 +340,14 @@ func (model applianceConsoleModel) View() string {
 	}
 
 	tail := []string{}
+	if snapshot.NetworkChangeWaiting() {
+		left := snapshot.NetworkChangeKeepBy.Sub(model.clock()).Round(time.Second)
+		if left < 0 {
+			left = 0
+		}
+		tail = append(tail, theme.Caution.Render(fmt.Sprintf("Network change: keep it in Settings or with youeye network keep within %d:%02d",
+			int(left.Minutes()), int(left.Seconds())%60)), "")
+	}
 	if snapshot.OwnerResetCode != "" {
 		// The reset page answers only on the box's own address (not its name).
 		box := snapshot.IPv4Address
@@ -254,45 +363,51 @@ func (model applianceConsoleModel) View() string {
 	} else {
 		tail = append(tail, "Net setup   on Ctrl+Alt+F2: sudo youeye-installer network")
 	}
+	if model.kind == "physical" && model.screen != nil {
+		tail = append(tail, theme.Key.Render("S")+"  Screen off (any key turns it back on)")
+	}
 	tail = append(tail, "", theme.Dim.Render("Recovery: choose YouEye Recovery from the UEFI boot menu"))
 	if model.err != "" {
 		tail = append(tail, "", theme.Danger.Render(strings.Join(wrapText(model.err, 72), "\n")))
 	}
 
-	// The full layout: everything in one column, the QR code under the
-	// addresses it opens.
-	rows := append([]string{}, head...)
-	if len(fingerprint) == 2 {
-		rows = append(rows,
-			theme.Dim.Render("Box CA      SHA-256")+" "+fingerprint[0],
-			"                    "+fingerprint[1])
-	}
-	if code != "" {
-		rows = append(rows, "", code, "")
-	} else {
+	var rows []string
+	if code == "" || !layout.side {
+		// The full layout: everything in one column, the QR code under the
+		// addresses it opens.
+		rows = append(rows, head...)
+		if len(fingerprint) == 2 {
+			rows = append(rows,
+				theme.Dim.Render("Box CA      SHA-256")+" "+fingerprint[0],
+				"                    "+fingerprint[1])
+		}
+		if code != "" {
+			rows = append(rows, "", code, "")
+		} else {
+			rows = append(rows, "")
+		}
+		rows = append(rows, info...)
 		rows = append(rows, "")
-	}
-	rows = append(rows, info...)
-	rows = append(rows, "")
-	rows = append(rows, tail...)
-	view := strings.Join(rows, "\n")
-
-	// A console too short for that (80×24) puts the fingerprint and the box's
-	// details beside the QR code instead.
-	if code != "" && model.height > 0 && lipgloss.Height(view) > model.height {
+		rows = append(rows, tail...)
+	} else {
+		// A console too short for that (80×24) puts the fingerprint and the
+		// box's details beside the QR code instead.
 		side := consoleQRSide(fingerprint, info, model.width-lipgloss.Width(code)-len(consoleQRGap)-2)
-		compact := append([]string{}, head...)
-		compact = append(compact, "", lipgloss.JoinHorizontal(lipgloss.Top, code, consoleQRGap, side), "")
-		compact = append(compact, tail...)
-		view = strings.Join(compact, "\n")
+		rows = append(rows, head...)
+		rows = append(rows, "", lipgloss.JoinHorizontal(lipgloss.Top, code, consoleQRGap, side), "")
+		rows = append(rows, tail...)
 	}
-	if model.width > 0 && model.height > 0 {
-		// One left-aligned column, centred as a block: Place alone centres each
-		// line on its own, which breaks the label column apart.
-		view = lipgloss.NewStyle().Width(lipgloss.Width(view)).Align(lipgloss.Left).Render(view)
-		return lipgloss.Place(model.width, model.height, lipgloss.Center, lipgloss.Center, view)
+	if !layout.gaps {
+		// The last resort on a short screen: no blank lines between groups.
+		kept := rows[:0]
+		for _, row := range rows {
+			if row != "" {
+				kept = append(kept, row)
+			}
+		}
+		rows = kept
 	}
-	return view
+	return strings.Join(rows, "\n")
 }
 
 // consoleQRSide is the column beside the QR code: the CA fingerprint in four
@@ -383,6 +498,7 @@ func readApplianceConsoleSnapshot() applianceConsoleSnapshot {
 	})
 	// Console access: only whether root has a password and password SSH is
 	// on. The record holds password hashes; they are never shown.
+	snapshot.ScreenOffAfter = consoleScreenOffDefault
 	readConsoleJSON(filepath.Join(root, "bootstrap/console-access.json"), func(raw []byte) {
 		var record struct {
 			Schema           string `json:"schema"`
@@ -393,8 +509,10 @@ func readApplianceConsoleSnapshot() applianceConsoleSnapshot {
 				Admin  bool `json:"admin"`
 				Locked bool `json:"locked"`
 			} `json:"accounts"`
+			ScreenOffAfter *int `json:"screen_off_after_minutes"`
 		}
 		if json.Unmarshal(raw, &record) == nil && record.Schema == "youeye.console-access.v1" {
+			snapshot.ScreenOffAfter = consoleScreenOffAfter(record.ScreenOffAfter)
 			// Spine treats a hash it can't use as no root password (root locked).
 			snapshot.ConsoleRootPassword = validYescryptHash(record.RootPasswordHash)
 			snapshot.ConsolePasswordSSH = record.PasswordSSH
@@ -405,6 +523,19 @@ func readApplianceConsoleSnapshot() applianceConsoleSnapshot {
 				if account.Admin && !account.Locked {
 					snapshot.ConsoleUnclaimed = false
 				}
+			}
+		}
+	})
+	// A network change waiting to be kept (Spine's network-change record).
+	readConsoleJSON(filepath.Join(root, "bootstrap/network-change.json"), func(raw []byte) {
+		var change struct {
+			Schema string `json:"schema"`
+			Phase  string `json:"phase"`
+			KeepBy string `json:"keep_by"`
+		}
+		if json.Unmarshal(raw, &change) == nil && change.Schema == "youeye.network-change.v1" && change.Phase == "waiting_keep" {
+			if keepBy, err := time.Parse(time.RFC3339, change.KeepBy); err == nil {
+				snapshot.NetworkChangeKeepBy = keepBy
 			}
 		}
 	})
@@ -533,7 +664,20 @@ func valueOr(value, fallback string) string {
 
 // RunApplianceConsole runs the always-available local bootstrap/status TUI.
 func RunApplianceConsole(opts CLIOptions) error {
-	program := tea.NewProgram(newApplianceConsoleModel(opts.ConsoleKind), tea.WithAltScreen(), tea.WithFPS(5))
+	if opts.ConsoleScreenState {
+		return PrintConsoleScreenState()
+	}
+	var screen consoleScreen
+	ownVT := 1
+	if opts.ConsoleKind == "physical" {
+		if vt, ok := stdinVT(); ok {
+			ownVT = vt
+			screen = vtScreen{fd: os.Stdin.Fd()}
+			// On exit too (the start turns it on as well).
+			defer screen.Unblank()
+		}
+	}
+	program := tea.NewProgram(newApplianceConsoleModel(opts.ConsoleKind, screen, ownVT), tea.WithAltScreen(), tea.WithFPS(5))
 	_, err := program.Run()
 	return err
 }

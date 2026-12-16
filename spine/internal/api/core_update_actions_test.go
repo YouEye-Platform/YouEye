@@ -13,6 +13,7 @@ import (
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
 	"github.com/youeye-platform/YouEye/spine/internal/config"
 	"github.com/youeye-platform/YouEye/spine/internal/logging"
+	"github.com/youeye-platform/YouEye/spine/internal/networkchange"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 )
 
@@ -20,6 +21,7 @@ type coreAPIFixture struct {
 	calls   int
 	request CoreUpdateRequest
 	fail    bool
+	err     error
 	// pruning: this many calls find the coordinator lock held by the pruning.
 	pruning int
 }
@@ -36,6 +38,9 @@ func (f *coreAPIFixture) Submit(_ context.Context, _ string, r CoreUpdateRequest
 	}
 	if f.fail {
 		return CoreUpdateActionResult{}, fmt.Errorf("private-secret")
+	}
+	if f.err != nil {
+		return CoreUpdateActionResult{}, f.err
 	}
 	return CoreUpdateActionResult{RequestID: r.RequestID, ManifestSHA256: r.ManifestSHA256, Phase: "prepared"}, nil
 }
@@ -113,5 +118,22 @@ func TestCoreAPIActionWaitsForAGapInThePruning(t *testing.T) {
 	s.handleCoreUpdateAction("stage")(w, httptest.NewRequest("POST", "/", strings.NewReader(valid)))
 	if w.Code != http.StatusConflict || f.calls != 1 {
 		t.Fatalf("status %d after %d calls, want one call for an error that is not the pruning", w.Code, f.calls)
+	}
+}
+
+// A stage refused because a network change waits says so, with a code the
+// Control Panel shows in its own words.
+func TestCoreAPIStageRefusedByNetworkChange(t *testing.T) {
+	s := NewServer("test", config.Default())
+	f := &coreAPIFixture{err: networkchange.ErrPending}
+	s.SetCoreUpdateOperations(f)
+	s.runtimeDetect = func() (appliance.RuntimeStatus, *appliance.Manifest, error) {
+		return appliance.RuntimeStatus{Kind: appliance.RuntimeApplianceImage, ManifestValid: true, Capabilities: appliance.Capabilities{ImageUpdate: true}}, &appliance.Manifest{}, nil
+	}
+	valid := `{"request_id":"update-1","command_id":"delivery-1","manifest_sha256":"` + strings.Repeat("a", 64) + `"}`
+	w := httptest.NewRecorder()
+	s.handleCoreUpdateAction("stage")(w, httptest.NewRequest("POST", "/", strings.NewReader(valid)))
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"network_change_pending"`) || !strings.Contains(w.Body.String(), "network change") {
+		t.Fatal(w.Code, w.Body.String())
 	}
 }

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import * as autostartOrder from '../src/lib/apps/autostart-order';
+import * as platformAutorestart from '../src/lib/incus/platform-autorestart';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -163,6 +164,7 @@ test('an app installed from a registry image gets the tmpfs device in the device
     if (module === '../incus/static-ips') return { applyStaticIP: async () => {} };
     if (module === '../market/instance-ownership') return { ownershipConfig: () => ({ 'user.youeye.app_id': 'fixture' }) };
     if (module === '../apps/autostart-order') return autostartOrder;
+    if (module === '../incus/platform-autorestart') return platformAutorestart;
     if (module === './image-fetch-retry') return { retryImageFetch: (fn: () => Promise<void>) => fn() };
     if (module === './oci-network-files') return { replaceSymlinkedNetworkFiles: async () => [] };
     if (module === '@/lib/incus/oci-image-volumes') return { ...imageVolumes,
@@ -300,6 +302,7 @@ test('an app restored from its backup\'s runtime image gets the tmpfs device, re
     if (module === '../incus/static-ips') return { applyStaticIP: async () => {} };
     if (module === '../market/instance-ownership') return { ownershipConfig: () => ({ 'user.youeye.app_id': 'fixture' }) };
     if (module === '../apps/autostart-order') return autostartOrder;
+    if (module === '../incus/platform-autorestart') return platformAutorestart;
     if (module === './image-fetch-retry') return { retryImageFetch: (fn: () => Promise<void>) => fn() };
     if (module === './oci-network-files') return { replaceSymlinkedNetworkFiles: async () => [] };
     if (module === '@/lib/incus/oci-image-volumes') return { ...imageVolumes,

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/youeye-platform/YouEye/releasecache"
+	"github.com/youeye-platform/YouEye/spine/internal/networkchange"
 )
 
 const CoreJournalSchema = "youeye.core-update.journal.v1"
@@ -514,6 +515,12 @@ func (m CoreManager) Prepare(ctx context.Context, requestID string, raw []byte, 
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return old, err
 	}
+	// A change of the box's network setting moves the address the update
+	// binds to: it is kept or undone first (checked again under its lock when
+	// the journal is written).
+	if err := networkchange.Pending(NetworkChangeRoot); err != nil {
+		return CoreJournal{}, err
+	}
 	previous, err := m.ReadReceipt()
 	if err != nil {
 		return CoreJournal{}, fmt.Errorf("installed core receipt required: %w", err)
@@ -575,8 +582,17 @@ func (m CoreManager) Prepare(ctx context.Context, requestID string, raw []byte, 
 			return j, err
 		}
 	}
+	release, err := networkchange.Hold(NetworkChangeRoot)
+	if err != nil {
+		return j, err
+	}
+	defer release()
 	return j, m.saveCore(&j)
 }
+
+// NetworkChangeRoot is where a change of the box's network setting keeps its
+// record (tests point it elsewhere).
+var NetworkChangeRoot = networkchange.DefaultRoot
 
 // Advance reconciles each uncertain effect before considering a retry. A
 // positively absent action may start; running or unknown actions remain pending.

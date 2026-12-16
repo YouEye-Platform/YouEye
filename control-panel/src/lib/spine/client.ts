@@ -127,6 +127,47 @@ export interface SpineConsoleStatus {
   password_ssh: boolean;
   ssh_scope?: string;
   owner_reset_pending: boolean;
+  /**
+   * After how many minutes without a key press the box's own screen turns off (the value in force: 10 when unset,
+   * 0 = never). An older Spine has no such setting and leaves it out.
+   */
+  screen_off_after_minutes?: number;
+}
+
+/** An IPv4 setting of the box's wired adapter: `address` is `a.b.c.d/nn`. */
+export interface SpineIpv4Setting {
+  mode: 'dhcp' | 'static';
+  address?: string;
+  gateway?: string;
+  dns?: string;
+}
+
+/** What `PUT /api/appliance/network` takes: DHCP, or a fixed address with its gateway and one DNS server. */
+export type SpineIpv4Request = { mode: 'dhcp' } | { mode: 'static'; address: string; gateway: string; dns: string };
+
+/**
+ * A change of the box's network setting. It is applied, checked and the box's services moved, then it waits for Keep
+ * (until `keep_by`); `kept`, `undone` and `failed` are final (`failed`: the new setting failed its checks and the
+ * previous one is back; `undone`: not kept in time, Undo pressed, the move failed or the box restarted before Keep).
+ */
+export interface SpineNetworkChange {
+  schema: 'youeye.network-change.v1';
+  id: string;
+  phase: 'applying' | 'checking' | 'moving' | 'waiting_keep' | 'kept' | 'undoing' | 'undone' | 'failed';
+  requested: SpineIpv4Setting;
+  previous: SpineIpv4Setting;
+  /** The box's IPv4 before the change. */
+  previous_address?: string;
+  /** The box's IPv4 once the new setting is applied (with DHCP known only after it is applied). */
+  new_address?: string;
+  /** RFC 3339, set while it waits for Keep. */
+  keep_by?: string;
+  error_code?: string;
+  /** Spine's plain English reason, shown when the Control Panel has no words of its own for `error_code`. */
+  detail?: string;
+  requested_by?: string;
+  started_at: string;
+  updated_at: string;
 }
 
 export interface SpineHostNetworkStatus {
@@ -141,6 +182,16 @@ export interface SpineHostNetworkStatus {
   updated_at?: string;
   wifi_supported: false;
   can_configure_locally: boolean;
+  /** Live prefix length of the box's address (24). The fields below are left out by a Spine that can't change it. */
+  ipv4_prefix?: number;
+  /** Live default gateway. */
+  ipv4_gateway?: string;
+  /** The live DNS server the box uses. */
+  ipv4_dns?: string;
+  /** The saved setting: present on a Spine that can change the box's address. */
+  saved_ipv4?: SpineIpv4Setting;
+  /** The last change (absent when none was ever made). */
+  change?: SpineNetworkChange;
 }
 
 /** A USB device plugged into the box (Spine `hostdevices.USBDevice`). */
@@ -315,6 +366,11 @@ export interface SpineLanParent {
   interface?: string;
   address?: string;
   gateway?: string;
+  /**
+   * The prefix length of `address` (24 for a /24 home network), from 0.10.0; absent from an older Spine or when the
+   * address list could not be read: the home network is unknown then.
+   */
+  prefix?: number;
   detail?: string;
 }
 
@@ -431,8 +487,10 @@ export interface CoreUpdateStatus {
      * `move-postgres` (what became of the system database: "moved …" or "kept PostgreSQL n: why"). */
     evidence?: string }[]; error?: string;
     /** Once recovery owns the request, `steps` is the recovery graph; this is the apply step that stopped the update
-     * (`failed`, or `started` with an uncertain outcome) and its reason, if Spine has one. */
-    stopped_step?: { name: string; state: string; evidence?: string } };
+     * (`failed`, or `started` with an uncertain outcome) and its reason, if Spine has one. `code` is
+     * `no_host_address` (with `minutes`, a whole number as text) when the box had no network address after the
+     * update's restart. */
+    stopped_step?: { name: string; state: string; evidence?: string; code?: string; minutes?: string } };
 }
 
 export interface CoreUpdateCandidate {
@@ -503,6 +561,8 @@ export interface SpineReleaseNotes {
 
 /** Console access calls run inside identity requests; never hold one for long. */
 const CONSOLE_TIMEOUT_MS = 15_000;
+/** Spine answers a network change, Keep or Undo at once and does the work in the background. */
+const NETWORK_CHANGE_TIMEOUT_MS = 30_000;
 const DNS_CHECK_TIMEOUT_MS = 25_000;
 
 /** Spine's household access pass over one shared folder. */
@@ -794,8 +854,11 @@ export class SpineClient {
     return this.request('/api/console/accounts/password', 'PUT', { user_id: userId, password }, CONSOLE_TIMEOUT_MS);
   }
 
-  /** root_password: "" removes it. password_ssh: password SSH from the local subnet. */
-  async updateConsoleSettings(settings: { root_password?: string; password_ssh?: boolean }): Promise<SpineConsoleStatus> {
+  /**
+   * root_password: "" removes it. password_ssh: password SSH from the local subnet. screen_off_after_minutes: one of
+   * 0, 1, 5, 10, 30, 60 (lib/screen-off.ts; 0 = never; Spine answers 400 for any other number).
+   */
+  async updateConsoleSettings(settings: { root_password?: string; password_ssh?: boolean; screen_off_after_minutes?: number }): Promise<SpineConsoleStatus> {
     return this.request('/api/console/settings', 'PUT', { ...settings }, CONSOLE_TIMEOUT_MS);
   }
 
@@ -806,6 +869,24 @@ export class SpineClient {
 
   async getHostNetworkStatus(): Promise<SpineHostNetworkStatus> {
     return this.request('/api/appliance/network');
+  }
+
+  /**
+   * Start a change of the box's IPv4 setting (202 with the change). 400 `{error, field}` for a bad field
+   * (mode, address, gateway, dns); 409 `{code: busy|update_pending|pending|unchanged|not_ready}`. An older Spine answers 404 or 405.
+   */
+  async changeHostNetwork(ipv4: SpineIpv4Request): Promise<{ change: SpineNetworkChange }> {
+    return this.request('/api/appliance/network', 'PUT', { ipv4 }, NETWORK_CHANGE_TIMEOUT_MS);
+  }
+
+  /** Keep the change that waits for it; 409 `nothing_pending` when none waits. */
+  async keepHostNetworkChange(): Promise<{ change: SpineNetworkChange }> {
+    return this.request('/api/appliance/network/keep', 'POST', {}, NETWORK_CHANGE_TIMEOUT_MS);
+  }
+
+  /** Go back to the previous setting now (202); 409 `nothing_pending` when nothing waits. */
+  async undoHostNetworkChange(): Promise<{ change: SpineNetworkChange }> {
+    return this.request('/api/appliance/network/undo', 'POST', {}, NETWORK_CHANGE_TIMEOUT_MS);
   }
 
   /**

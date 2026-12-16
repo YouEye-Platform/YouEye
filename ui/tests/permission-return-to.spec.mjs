@@ -21,7 +21,8 @@ test('permission approval carries a safe return_to back to the requesting app', 
   assert.match(route, /const safeGrantType/);
   assert.match(route, /buildPermissionApproval\(targetAppId, requested, safeGrantType, request, safeReturnTo, t\)/);
   assert.match(page, /return_to\?: string/);
-  assert.match(page, /returnTo=\{params\.return_to\}/);
+  // The page checks it too: a link to it can be made by hand, not only by the request route.
+  assert.match(page, /returnTo=\{safeActionUrl\(params\.return_to\) \?\? undefined\}/);
   assert.match(form, /window\.location\.assign\(returnTo\)/);
   assert.match(form, /return_to: returnTo/);
 });

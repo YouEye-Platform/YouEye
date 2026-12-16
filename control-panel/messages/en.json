@@ -2713,7 +2713,10 @@
     "m94ef44dffb13": "You don’t have access to this app",
     "m654d7d9ab20c": "This app isn’t shared with you, or your access to it was taken away. Ask the person who runs this box for access, then try again.",
     "connectionFailedAtInstallBusy": "Not connected when the app was installed: another operation was running on one of the apps. Approve it to try again.",
-    "connectionFailedAtInstallError": "Not connected when the app was installed: the connection could not be set up. Approve it to try again."
+    "connectionFailedAtInstallError": "Not connected when the app was installed: the connection could not be set up. Approve it to try again.",
+    "m7d93cc69dab1": "This link is too long",
+    "m7490390f4fd3": "This link is too long to keep through sign-in. Sign in, then open the link again.",
+    "m203243986eb0": "A System update is running; check again when it has finished."
   },
   "settingsNavigation": {
     "profile": "Profile",
@@ -2884,6 +2887,8 @@
       "onlyUsersOn": "Only you can open it. Choose who in {app} → Access.",
       "onlyUsersOnEveryone": "Everyone in your household can open it, nobody else. Choose who in {app} → Access.",
       "onlyUsersOnKept": "It keeps who could open it before. Change it in {app} → Access.",
+      "keptOnlyMe": "Everyone in your household could open it before. With YouEye sign-in each person let in is its admin, so it starts as “Only me” for its owner, as a new install does. Add people in {app} → Access.",
+      "keptPeople": "It keeps who could open it before: {people}. Change it in {app} → Access.",
       "accessLabel": "Who in the household can use it",
       "accessEveryone": "Everyone",
       "accessOnlyMe": "Only me",
@@ -2906,7 +2911,12 @@
       "connectTitle": "Connect to",
       "connectHint": "{app} is connected to these apps as part of the install. One you turn off waits for you in Settings → Apps → Connections.",
       "connectNoDescription": "{from} is set up to work with {to}.",
-      "connectDismissed": "You turned this one down before."
+      "connectDismissed": "You turned this one down before.",
+      "awayFromHome": "Lets your phones and laptops reach {site} through {network} when you are away from home. Nothing is opened to the internet.",
+      "aiNoModel": "YouEye AI has no model yet: add a provider in Settings → AI, or install with AI off.",
+      "aiOff": "Install with AI off",
+      "aiOpenSettings": "Open Settings → AI",
+      "aiGroupNoModel": "This model group has no model yet: pick another, or install with AI off."
     },
     "trending": "Trending",
     "trendingHint": "Popular apps and the ones gaining stars fastest, from their public numbers.",
@@ -3066,8 +3076,8 @@
     },
     "machine": {
       "title": "This machine",
-      "description": "Its disk, its network adapter and who may sign in at its own screen.",
-      "hint": "Disk, network adapter and console sign-in"
+      "description": "Its disk, its network adapter, who may sign in at its own screen and when that screen turns off.",
+      "hint": "Disk, network adapter, console sign-in and screen"
     },
     "health": {
       "hint": "Checks and one-click repairs"
@@ -3336,7 +3346,11 @@
     "update": {
       "installed": "Installed version",
       "upToDate": "You have the latest version on this channel.",
-      "reinstall": "YouEye {version} needs a reinstall: it can't be installed as an update from this version. Make a backup of the whole server, install {version} from its installer, then restore the backup."
+      "reinstall": "YouEye {version} needs a reinstall: it can't be installed as an update from this version. Make a backup of the whole server, install {version} from its installer, then restore the backup.",
+      "noAddress": "The update was undone because the box had no network address for {minutes, plural, one {# minute} other {# minutes}} after its restart.",
+      "noAddressRetry": "It will try again.",
+      "noAddressByHand": "Update again once the box has its address.",
+      "networkChangePending": "A change to the box's network setting is waiting to be kept or undone. Keep it or undo it in This machine, then update."
     },
     "channel": {
       "line": "Channel: {channel}",
@@ -3467,7 +3481,8 @@
       "description": "How this server is reached, name lookups and ad blocking",
       "tabs": {
         "address": "Address & HTTPS",
-        "dns": "DNS & ad blocking"
+        "dns": "DNS & ad blocking",
+        "remote": "Away from home"
       },
       "dns": {
         "adBlocking": "Ad blocking",
@@ -3816,6 +3831,7 @@
     "waitingNext": "Waiting to start",
     "waitingBackup": "Waiting for a backup or restore to finish",
     "waitingSystem": "Waiting for the System update to finish",
+    "waitingStarting": "Waiting for the box to finish starting",
     "automatic": "(automatic update)",
     "cancel": "Cancel",
     "cancelling": "Cancelling…",
@@ -3850,5 +3866,193 @@
     "dataBodyPercent": "{percent}% of the space for apps and their data is in use.",
     "dataAdvice": "Remove apps or files you no longer need, or plan for a larger disk.",
     "dataAdviceCritical": "App installs and restores, and updates of YouEye’s own services (the database, the web server, Pi-hole), wait until there is room again. Remove apps or files you no longer need, or move to a larger disk."
+  },
+  "awayFromHome": {
+    "title": "Away from home",
+    "intro": "{app} lets your phones and laptops reach {box} through {network} when you are away from home: the same addresses and sign-in as at home. Nothing on {box} is opened to the internet.",
+    "checkAgain": "Check again",
+    "loadFailed": "This app's state can't be read right now.",
+    "stepsLabel": "Steps to connect",
+    "steps": {
+      "signIn": "Sign in to {network}",
+      "approve": "Approve {box} in {network}",
+      "add": "Add {box} in your {network} dashboard",
+      "connected": "Connected"
+    },
+    "done": "Done",
+    "connected": "Connected",
+    "signInHint": "Sign in with the {network} account your phones and laptops use. {box} then joins that network as one of its devices.",
+    "signInButton": "Sign in to {network}",
+    "signInNoLink": "{app} has no sign-in link yet. Check again in a moment.",
+    "approveHint": "In the {network} admin console, approve the route this device offers, so your phones and laptops can use it. Turning off key expiry for {box} keeps it connected.",
+    "consoleButton": "Open the {network} admin console",
+    "addHint": "In your {network} dashboard, add {box} as a resource of this device (the routing peer or site), with its names, so your phones and laptops can reach it.",
+    "checkHint": "Your {network} dashboard needs {box} as a resource of this device, with these values. {app} can't always tell whether it is there: if phones and laptops can't reach {box}, check it in the dashboard.",
+    "dashboardButton": "Open your {network} dashboard",
+    "connectedAs": "Connected to {network} as {account}.",
+    "connectedHint": "Phones and laptops signed in to {network} reach {box} at its usual addresses.",
+    "appSays": "{app} says: {message}",
+    "state": {
+      "stopped": "{app} is stopped. Start it to connect.",
+      "starting": "{app} is starting. Check again in a moment.",
+      "error": "{network} is not connected.",
+      "unknown": "{app} has not said how it is connected yet. Check again in a moment."
+    },
+    "homeNetwork": "Your whole home network",
+    "homeNetworkOff": "Off: away from home, only {box} itself can be reached. Turn on to reach other devices at home too (a printer, a NAS); {app} can then reach them as well.",
+    "homeNetworkOn": "On: away from home, every device on your home network can be reached through {box}, and {app} can reach them too.",
+    "homeNetworkUnknown": "This server can't tell its home network's size yet, so the whole home network can't be offered. Check Settings → Network.",
+    "exitNode": "Use as exit node",
+    "exitNodeHint": "Phones and laptops away from home may send all their internet traffic through {box}, as if they were at home. Each device chooses it in {network}.",
+    "saving": "Saving and restarting {app}…",
+    "changedApprove": "Approve the change in the {network} admin console too.",
+    "changedDashboard": "Change the resource in your {network} dashboard to match.",
+    "details": "Details",
+    "values": {
+      "boxAddress": "Server address",
+      "homeNetwork": "Home network",
+      "offered": "Offered now",
+      "names": "Names",
+      "checked": "Checked",
+      "appSays": "{app} says",
+      "notKnown": "Not known"
+    },
+    "getAppHint": "On phones and laptops, install {network} and sign in with the same account.",
+    "getApp": "Get {network}",
+    "copy": "Copy",
+    "copied": "Copied",
+    "copyLabel": "Copy {what}",
+    "errors": {
+      "homeNetworkUnknown": "This server can't tell its home network yet, so nothing was changed. Check Settings → Network, then try again.",
+      "renderFailed": "The app's settings could not be written with this choice, so nothing was changed.",
+      "busy": "{app} is busy with another change. Try again in a moment.",
+      "installing": "{app} is still being installed.",
+      "failed": "The change could not be saved."
+    },
+    "network": {
+      "intro": "Apps that let your phones and laptops reach this server from outside home, through a network of your own devices. Nothing on the server is opened to the internet.",
+      "loading": "Reading the apps…",
+      "loadFailed": "The apps can't be read right now.",
+      "none": "No away-from-home app is installed yet.",
+      "getApp": "Get an app",
+      "another": "Get another app",
+      "state": {
+        "connected": "Connected",
+        "sign-in": "Needs a sign-in",
+        "waiting": "Waiting for approval",
+        "starting": "Starting",
+        "error": "Not connected",
+        "stopped": "Stopped",
+        "unknown": "Not known yet"
+      }
+    },
+    "notice": {
+      "signInTitle": "{network} on {box} needs you to sign in again",
+      "signInMessage": "Phones and laptops away from home can't reach {box} through {network} until it is signed in again. Open its settings to sign in.",
+      "errorTitle": "{network} on {box} is not connected",
+      "errorMessage": "Phones and laptops away from home can't reach {box} through {network} right now. Its settings say why.",
+      "approveTitle": "{network} on {box} needs approval",
+      "approveMessage": "Phones and laptops away from home can't reach {box} through {network} until it is approved in the {network} admin console: the device, or the route it offers now (after a new address, or a change of its settings). Its settings show what to approve.",
+      "resourceTitle": "{network} on {box} needs its resource updated",
+      "resourceMessage": "Phones and laptops away from home can't reach {box} through {network} until the resource in your {network} dashboard matches what it offers now (after a new address, or a change of its settings). Its settings show the values."
+    }
+  },
+  "screenOff": {
+    "title": "Screen",
+    "description": "The display connected to the box itself.",
+    "label": "Turn the box's screen off after",
+    "never": "Never",
+    "minutes": "{minutes, plural, one {# minute} other {# minutes}}",
+    "hint": "Any key on the box's keyboard turns it back on, and S at the box turns it off at once. It stays on while YouEye installs or needs attention.",
+    "saved": "The screen turns off after {minutes, plural, one {# minute} other {# minutes}} without a key press.",
+    "savedNever": "The screen stays on.",
+    "saveFailed": "The screen setting could not be saved."
+  },
+  "hostNetwork": {
+    "change": "Change",
+    "changeHint": "How the box gets its address",
+    "close": "Close",
+    "cancel": "Cancel",
+    "apply": "Apply",
+    "sheetTitle": "Change the box's address",
+    "sheetDescription": "The box checks the new setting and goes back to the current one if it doesn't work.",
+    "modeLabel": "How the box gets its address",
+    "modeDhcp": "Automatic (DHCP)",
+    "modeStatic": "Fixed address",
+    "address": "Address",
+    "subnet": "Subnet",
+    "gateway": "Gateway",
+    "dns": "DNS server",
+    "hintRange": "Pick an address outside your router's automatic range, or reserve it on the router.",
+    "hintDns": "If your router hands out this box as its DNS server, change that on the router too.",
+    "consequenceMoves": "The box moves to {address}. Open it at {url} (or your box's name) and press Keep within 5 minutes, or it goes back by itself.",
+    "consequenceStays": "The box stays at {address}. Press Keep within 5 minutes, or it goes back by itself.",
+    "consequenceDhcp": "Find the new address on the box's screen or your router. Open it there and press Keep within 5 minutes, or it goes back by itself.",
+    "consequenceFixedIncomplete": "Fill in the address, subnet, gateway and DNS server.",
+    "phase": {
+      "applying": "Applying",
+      "checking": "Checking the network",
+      "moving": "Moving the box's services",
+      "waiting_keep": "Waiting for you",
+      "undoing": "Going back"
+    },
+    "waitingTime": "Waiting for you: {time} left",
+    "waitingHint": "The new setting works. Keep it, or Undo to go back to the previous one.",
+    "keep": "Keep",
+    "undo": "Undo",
+    "openAt": "If this page stops answering, open <link>{url}</link> (or your box's name).",
+    "unreachable": "The Control Panel isn't answering at this address right now. It restarts while the box's services move.",
+    "lastKept": "Last change ({date}): kept.",
+    "lastWentBack": "Last change ({date}) went back: {reason}",
+    "reasons": {
+      "link_down": "The network cable lost its link.",
+      "address_unavailable": "The new address could not be used. Another device may have it.",
+      "route_unavailable": "The box could not reach its gateway with the new setting.",
+      "dns_unavailable": "The DNS server did not answer.",
+      "clock_unusable": "The box could not check its clock over the new setting.",
+      "source_unavailable": "The box could not reach the internet with the new setting.",
+      "source_invalid": "The box could not reach the internet with the new setting.",
+      "move_failed": "The box's services could not move to the new address.",
+      "not_kept": "Keep was not pressed within 5 minutes.",
+      "undo_requested": "Undo was pressed.",
+      "interrupted": "The box restarted before the change was kept.",
+      "invalid_profile": "The new setting could not be applied to the box's wired adapter.",
+      "no_adapter": "The new setting could not be applied to the box's wired adapter.",
+      "check_failed": "The box could not use the new setting.",
+      "unavailable": "The box could not use the new setting.",
+      "invalid_source": "The box's update source isn't a safe HTTPS address, so it could not check the new setting.",
+      "save_failed": "The new setting could not be saved on the box.",
+      "launch_failed": "The change could not be started on the box.",
+      "unknown": "The new setting did not work."
+    },
+    "refused": {
+      "busy": "A System update, a recovery or a copy of this box is running. Change the network once it has finished.",
+      "update_pending": "A System update is waiting to be installed. Install or cancel it first, then change the network.",
+      "pending": "Another network change waits for Keep or Undo.",
+      "unchanged": "That is the setting the box already has.",
+      "not_ready": "The box's network isn't ready for a change yet. Try again in a minute.",
+      "app_work": "Apps are being installed or updated, or a backup is running. Change the network once it has finished."
+    },
+    "applyFailed": "The change could not be started.",
+    "actionFailed": "That did not reach the box. Try again.",
+    "keepLine": "Keep the new network setting",
+    "keepLineTime": "Keep the new network setting ({time})",
+    "problems": {
+      "mode_invalid": "Choose Automatic (DHCP) or Fixed address.",
+      "required": "Fill this in.",
+      "address_invalid": "Enter an IPv4 address such as 192.168.1.50.",
+      "subnet_invalid": "Enter a prefix such as 24 or a mask such as 255.255.255.0.",
+      "subnet_mismatch": "This doesn't match the /nn typed after the address. Make them the same, or leave it off the address.",
+      "prefix_range": "Use a prefix from 8 to 30 (a mask from 255.0.0.0 to 255.255.255.252).",
+      "network_address": "This is the network's own address. Pick another one.",
+      "broadcast_address": "This is the network's broadcast address. Pick another one.",
+      "address_reserved": "This address can't be used for a device on your network.",
+      "gateway_invalid": "Enter your router's IPv4 address, such as 192.168.1.1.",
+      "gateway_outside": "The gateway must be inside the box's subnet.",
+      "gateway_is_address": "The gateway can't be the box's own address.",
+      "dns_invalid": "Enter one IPv4 address, such as 192.168.1.1.",
+      "dns_reserved": "This address can't be used as a DNS server."
+    },
+    "wiredOnly": "Wired Ethernet and IPv4 only. If the box can't be reached at all, change or recover its connection at the box itself."
   }
 }

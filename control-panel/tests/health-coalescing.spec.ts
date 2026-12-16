@@ -26,25 +26,22 @@ test('health route bundles share cold/warm observations and recover after expiry
       Date: class extends Date { static now() { return now; } },
       require(id: string) {
         if (id === '@/lib/incus/server') return {
-          async getInstanceState() {
+          // One read of each instance with its state; nothing is run or pulled inside a container.
+          async getInstanceWithState() {
             reads++;
             if (unavailable) throw new Error('provider disconnected');
-            return { metadata: { status: 'Running', cpu: { usage: now * 10 }, memory: { usage: 1024 } } };
-          },
-          async incusDownloadFile(_container: string, path: string) {
-            return Buffer.from(path === '/proc/uptime' ? '600 0' : 'CORE_VERSION=v6.0');
-          },
-          async execShell(container: string, command: string) {
-            if (container === 'youeye-pointer' || command.includes('readyz')) throw new Error(`no shell in ${container}`);
-            return { exitCode: 0, stdout: command.includes('pihole') ? 'FTL is listening'
-              : command.includes('readyz') ? '{"status":"ready"}' : '200' };
+            return { type: 'sync', metadata: { last_used_at: new Date(now - 600_000).toISOString(),
+              state: { status: 'Running', cpu: { usage: now * 10 }, memory: { usage: 1024 } } } };
           },
         };
+        if (id === '@/lib/incus/container-ip') return { async getContainerIP() { return '10.0.0.14'; } };
+        if (id === '@/lib/health/dns-probe') return { async dnsAnswers() { return true; } };
+        if (id === '@/lib/apps/pihole-api') return { async getPiholeVersion() { return '6.0'; } };
         if (id === '@/lib/spine/client') return { spineClient: {
           async health() { return { status: 'ok' }; }, async version() { return { version: 'test' }; },
         } };
         if (id === '@/lib/postgres/platform') return { async platformCommand() { return '17'; } };
-        if (id === '@/lib/caddy/client') return { async caddyAdminAddress() { return '10.0.0.13:2019'; } };
+        if (id === '@/lib/caddy/client') return { async adminAnswers() { return true; } };
         if (id === '@/lib/releases/installed-release') return { selectedRelease: () => null };
         if (id === '@/lib/pointer/client') return { POINTER_MANAGEMENT_BASE: 'http://youeye-pointer.youeye:4001' };
         if (id === '@/lib/pointer/release-metadata') return { async installedPointerVersion() { return null; } };

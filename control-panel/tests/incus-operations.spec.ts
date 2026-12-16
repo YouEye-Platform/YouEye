@@ -110,3 +110,85 @@ test('an Incus that cannot list its operations is an error, never "nothing runni
   const f = incus([], { listFails: true });
   await assert.rejects(f.operationsModule.waitOutInstanceOperations(['app-jellyfin']), /Incus operations could not be listed: Incus is not answering/);
 });
+
+// ─── waitForIncusOperation: the one wait every caller uses ───────────────────────────────────────────────────────────
+
+type Answer = { type: string; status_code?: number; error_code?: number; error?: string; metadata?: unknown };
+
+/** A fake Incus that answers each `/wait` with the next of `answers` (a thrown Error is a socket failure). */
+function waiter(answers: Array<Answer | Error>) {
+  const calls: string[] = [];
+  const incusRequest = async (method: string, path: string) => {
+    calls.push(`${method} ${path}`);
+    const next = answers.shift();
+    if (!next) throw new Error(`unexpected ${method} ${path}`);
+    if (next instanceof Error) throw next;
+    return next;
+  };
+  const operationsModule = loadSource('lib/incus/operations.ts', (name) => {
+    if (name === './server') return { incusRequest };
+    throw new Error(`unexpected require ${name}`);
+  });
+  return { wait: operationsModule.waitForIncusOperation, IncusOperationError: operationsModule.IncusOperationError, calls };
+}
+
+const running = { type: 'sync', metadata: { status: 'Running', status_code: 103 } };
+
+test('a successful operation returns its metadata (an exec\'s exit code)', async () => {
+  const f = waiter([{ type: 'sync', metadata: { status: 'Success', status_code: 200, metadata: { return: 3 } } }]);
+  assert.deepEqual(await f.wait('/1.0/operations/abc', 20), { return: 3 });
+  assert.deepEqual(f.calls, ['GET /1.0/operations/abc/wait?timeout=20']);
+  // An id alone is an operation path too.
+  const byId = waiter([{ type: 'sync', metadata: { status: 'Success', status_code: 200 } }]);
+  assert.deepEqual(await byId.wait('abc', 5), {});
+  assert.deepEqual(byId.calls, ['GET /1.0/operations/abc/wait?timeout=5']);
+});
+
+test('a failed operation throws with Incus\'s reason, and the label says which', async () => {
+  const f = waiter([{ type: 'sync', metadata: { status: 'Failure', status_code: 400, err: 'Failed to start device "eth0"' } }]);
+  await assert.rejects(f.wait('/1.0/operations/abc', 20, 'Starting app-memos'), (error: any) => {
+    assert.ok(error instanceof f.IncusOperationError);
+    assert.equal(error.outcome, 'failure');
+    assert.equal(error.message, 'Starting app-memos failed: Failed to start device "eth0"');
+    return true;
+  });
+});
+
+test('a cancelled operation throws as cancelled', async () => {
+  const f = waiter([{ type: 'sync', metadata: { status: 'Cancelled', status_code: 401, err: '' } }]);
+  await assert.rejects(f.wait('/1.0/operations/abc', 20), (error: any) => error.outcome === 'cancelled' && /was cancelled/.test(error.message));
+});
+
+test('an operation still running at the bound throws as timed out, after waits of at most 30 s each', async () => {
+  const f = waiter([running, running, running]);
+  await assert.rejects(f.wait('/1.0/operations/abc', 70, 'Restarting youeye-caddy'), (error: any) => {
+    assert.equal(error.outcome, 'timeout');
+    assert.equal(error.message, 'Restarting youeye-caddy did not finish within 70 s');
+    return true;
+  });
+  assert.deepEqual(f.calls, ['GET /1.0/operations/abc/wait?timeout=30', 'GET /1.0/operations/abc/wait?timeout=30', 'GET /1.0/operations/abc/wait?timeout=10']);
+});
+
+test('a socket failure on one wait is retried; three in a row end the wait', async () => {
+  const f = waiter([new Error('Socket error: reset'), { type: 'sync', metadata: { status: 'Success', status_code: 200 } }]);
+  assert.deepEqual(await f.wait('/1.0/operations/abc', 60), {});
+  const g = waiter([new Error('Socket error: a'), new Error('Socket error: b'), new Error('Socket error: c')]);
+  await assert.rejects(g.wait('/1.0/operations/abc', 600), /could not be followed: Socket error: c/);
+});
+
+test('a whole Incus answer: an error throws with its reason, a sync answer is done, an async one is waited for', async () => {
+  const refused = waiter([]);
+  await assert.rejects(refused.wait({ type: 'error', error: 'Instance is busy', status_code: 400 }, 30, 'Stopping app-x'),
+    (error: any) => error.outcome === 'request' && error.message === 'Stopping app-x failed: Instance is busy');
+  assert.deepEqual(refused.calls, []);
+  const sync = waiter([]);
+  assert.deepEqual(await sync.wait({ type: 'sync', metadata: { name: 'acl' } }, 30), { name: 'acl' });
+  const async = waiter([{ type: 'sync', metadata: { status: 'Success', status_code: 200 } }]);
+  assert.deepEqual(await async.wait({ type: 'async', operation: '/1.0/operations/xyz' }, 30), {});
+  assert.deepEqual(async.calls, ['GET /1.0/operations/xyz/wait?timeout=30']);
+});
+
+test('an operation Incus has already forgotten has ended with an outcome nobody can read: null', async () => {
+  const f = waiter([{ type: 'error', error: 'Operation not found', error_code: 404 }]);
+  assert.equal(await f.wait('/1.0/operations/abc', 20), null);
+});

@@ -1265,6 +1265,19 @@ export async function updateTLS(hosts: string[]): Promise<void> {
 /**
  * Check Caddy health
  */
+/**
+ * Whether Caddy's admin API answers its config read with a 200 within `timeoutMs`: one request to the static admin
+ * address, no retries and no log lines (the platform health check runs it every 30 s).
+ */
+export async function adminAnswers(timeoutMs = 5_000): Promise<boolean> {
+  try {
+    const response = await httpRequest('GET', `http://${await caddyAdminAddress()}/config/`, undefined, timeoutMs);
+    return response.status === 200;
+  } catch {
+    return false;
+  }
+}
+
 export async function checkHealth(): Promise<boolean> {
   try {
     await caddyRequest('GET', '/config/');

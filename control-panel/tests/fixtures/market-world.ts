@@ -31,6 +31,7 @@ import * as candidateSeen from '../../src/lib/market/auto-update/seen';
 import * as imageStoreUse from '../../src/lib/incus/image-store-use';
 import * as appRoutes from '../../src/lib/market/app-routes';
 import * as signsOut from '../../src/lib/market/signs-out';
+import * as managedAIRefusal from '../../src/lib/market/managed-ai-refusal';
 import * as installConnectionPairs from '../../src/lib/market/install-connection-pairs';
 
 export const root = process.env.CONTROL_PANEL_ROOT || path.join(import.meta.dirname, '..', '..');
@@ -46,6 +47,8 @@ const portsOnAFreeBox = {
   declaredPorts: (manifest: { containers: Array<{ name: string; ports?: object[] }> }) =>
     manifest.containers.flatMap((container) => (container.ports ?? []).map((port) => ({ ...port, container: container.name }))),
 };
+
+const homeNetworkKnown = { homeNetworkInstallRefusal: async () => null };
 
 /** lib/identity/internal-api as it is inside YouEye ID: an operation is its own body. */
 const identityHere = {
@@ -77,10 +80,14 @@ export function load(file: string, mocks: Record<string, unknown>): Record<strin
     if (/(^|\/)incus\/image-store-use$/.test(name)) return imageStoreUse;
     // Ports on the box have their own spec (app-ports): the routes here see a box where every port is free.
     if (name === '@/lib/market/app-ports') return portsOnAFreeBox;
+    // Away-from-home apps have their own spec (remote-access): the routes here see a box that knows its network.
+    if (name === '@/lib/market/remote-access') return homeNetworkKnown;
     // The app's web addresses (its own and its other ones) are the real module's.
     if (/(^|\/)market\/app-routes$/.test(name) || name === './app-routes') return appRoutes;
     // The install request's connections are checked by a pure reader.
     if (/(^|\/)market\/install-connection-pairs$/.test(name)) return installConnectionPairs;
+    // Why YouEye AI cannot serve an install: fixed words and codes, pure.
+    if (/(^|\/)market\/managed-ai-refusal$/.test(name) || name === './managed-ai-refusal') return managedAIRefusal;
     // Whether signing out reaches the app is read from its manifest: pure.
     if (/(^|\/)market\/signs-out$/.test(name) || name === './signs-out') return signsOut;
     // YouEye ID's internal API: here each operation runs where it is called, as in YouEye ID.
@@ -158,6 +165,8 @@ export function marketWorld(sites: Record<string, Map<string, Buffer>>, options:
   });
   const store = {
     ...realStore,
+    // A route that keeps its own reader wait (adding a market) reads it here: the world's shorter one when it has one.
+    MARKET_READER_WAIT_MS: options.store?.readerWaitMs ?? realStore.MARKET_READER_WAIT_MS,
     currentMarket: (source: sources.MarketSource, extra: realStore.MarketStoreOptions = {}) => realStore.currentMarket(source, { ...defaults(), ...extra }),
     refreshMarket: (source: sources.MarketSource, extra: realStore.MarketStoreOptions = {}) => realStore.refreshMarket(source, { ...defaults(), ...extra }),
     refreshMarketForReader: (source: sources.MarketSource, extra: realStore.MarketStoreOptions = {}) => realStore.refreshMarketForReader(source, { ...defaults(), ...extra }),

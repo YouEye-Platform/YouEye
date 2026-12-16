@@ -26,6 +26,7 @@ import { AppDevices } from "@/components/market/app-devices";
 import { AppInputs, InputFields, inputProblem, missingInputs, typedInputs, type InputValues } from "@/components/market/app-inputs";
 import type { InputPrompt } from "@/lib/market/app-format/inputs";
 import { AppPorts } from "@/components/market/app-ports";
+import { AppRemoteAccess } from "@/components/market/app-remote-access";
 import type { UpdateBlocked } from "@/lib/market/types";
 import { uiSettingsApi } from "./api-base";
 import { AppSection, groupClass, selectClass } from "./app-section";
@@ -1208,7 +1209,7 @@ function permissionDescription(permission: Permission) {
   async function revokeAppPermission(permission: string) {
     const isIdentityConsent = permission === "identity:youeye-id:sign-in";
     const res = isIdentityConsent
-      ? await fetch(identityConsentApi(appId), { method: "DELETE" })
+      ? await fetch(identityConsentApi(appId), { method: "DELETE", headers: { "X-CSRF-Token": await fetchCSRFToken(translateInterface) } })
       : await fetch(uiSettingsApi(`permissions/app/${encodeURIComponent(appId)}`), {
           method: "DELETE",
           headers: { "Content-Type": "application/json" },
@@ -1220,9 +1221,10 @@ function permissionDescription(permission: Permission) {
   }
 
   async function revokeAllPermissions() {
+    const csrfToken = await fetchCSRFToken(translateInterface);
     const [uiRes, identityRes] = await Promise.all([
       fetch(uiSettingsApi(`permissions/app/${encodeURIComponent(appId)}`), { method: "DELETE" }),
-      fetch(identityConsentApi(appId), { method: "DELETE" }),
+      fetch(identityConsentApi(appId), { method: "DELETE", headers: { "X-CSRF-Token": csrfToken } }),
     ]);
     if (uiRes.ok || identityRes.ok) setPermissions([]);
   }
@@ -1525,6 +1527,9 @@ function permissionDescription(permission: Permission) {
           <AppAccessSettings appId={appId} appName={title} />
         </AppSection>
       )}
+
+      {/* An away-from-home app (no web page): signing it in and what it offers come first. */}
+      {isAdmin && isUserApp && unifiedApp?.noWebAddress && <AppRemoteAccess appId={appId} appName={title} />}
 
       {isAdmin && isUserApp && <AppDefaultCredentials appId={appId} />}
 

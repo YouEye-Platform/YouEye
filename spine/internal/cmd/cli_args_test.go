@@ -134,9 +134,9 @@ func TestRequireCPFailsWithExitCode(t *testing.T) {
 	if _, err := os.Stat(controlapi.CLITokenPath); err == nil {
 		t.Skip("a real CLI token exists on this machine")
 	}
-	old := controlClient
-	controlClient = nil
-	t.Cleanup(func() { controlClient = old })
+	old, oldComing := controlClient, cpComing
+	controlClient, cpComing = nil, func() bool { return false }
+	t.Cleanup(func() { controlClient, cpComing = old, oldComing })
 	err := requireCP()
 	var exit *ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != 1 || exit.Error() != "" {

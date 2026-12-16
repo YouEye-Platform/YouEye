@@ -112,6 +112,49 @@ test('a core container update is not refused for that container being down; othe
   assert.deepEqual(state.updates, ['caddy']);
 });
 
+function systemUpdatesRoute(open) {
+  const issues = load('src/lib/health/issues.ts', {
+    '@/lib/health/issue-store': {
+      readHealthRegistry: async () => ({ issues: Object.fromEntries(open.map((entry) => [entry.id, entry])), debounce: {} }),
+    },
+  });
+  const updates = [];
+  const updater = { updateSystemContainer: async (options) => { updates.push(options.systemId); return { success: true, message: 'updated' }; } };
+  const admission = { withUserOperationLockWait: (work) => Promise.resolve().then(work), withPlatformLifecycle: (work) => Promise.resolve().then(work) };
+  const route = load('src/app/api/deploy/infrastructure/system-updates/route.ts', {
+    'next/server': { NextResponse: { json: (body, init) => Response.json(body, init) } },
+    '@/lib/auth/rbac': { requireAdmin: async () => ({}), requireAdminCsrf: async () => ({}) },
+    '@/lib/infrastructure/system-updater': updater,
+    '@/lib/health/issues': issues,
+    '@/lib/apps/definitions': load('src/lib/apps/definitions.ts', {}),
+    '@/lib/apps/system-container-update': load('src/lib/apps/system-container-update.ts', {
+      '@/lib/infrastructure/system-updater': updater, '@/lib/health/issues': issues, '@/lib/market/update-admission': admission,
+    }),
+    '@/lib/market/update-admission': admission,
+  });
+  const post = async (systemId) => {
+    const answer = await route.POST(new Request('https://cp.example.test/api/deploy/infrastructure/system-updates', {
+      method: 'POST', body: JSON.stringify({ systemId, hostIP: '192.0.2.10', confirmMaintenanceWindow: true }) }));
+    if (answer.status === 200) await answer.text();
+    return answer;
+  };
+  return { post, updates };
+}
+
+test('Settings → System: Caddy down admits Caddy\'s own update and still refuses Pi-hole\'s (423)', async () => {
+  const caddyDown = systemUpdatesRoute([issue('service.caddy.down', 'Caddy is down'), issue('container.youeye-caddy.crash-loop', 'Caddy keeps restarting')]);
+  const caddy = await caddyDown.post('caddy');
+  assert.equal(caddy.status, 200, 'the update that may repair Caddy runs');
+  assert.deepEqual(caddyDown.updates, ['caddy']);
+  const pihole = await caddyDown.post('pihole');
+  assert.equal(pihole.status, 423, 'another system\'s issue still holds the update');
+  assert.match((await pihole.json()).error, /Caddy is down|Caddy keeps restarting/);
+  assert.deepEqual(caddyDown.updates, ['caddy']);
+  // A nearly full State never holds them.
+  const state = systemUpdatesRoute([issue('host.disk.state', 'YouEye’s own storage is almost full: updates may fail')]);
+  assert.equal((await state.post('postgresql')).status, 200);
+});
+
 test('the System release parts and Incus have no app update: refused before any status is written', async () => {
   const route = updateRoute([]);
   for (const appId of ['spine', 'control-panel', 'incus', 'host-system']) {
@@ -128,12 +171,14 @@ test('the install gates ignore only YouEye AI being down and a nearly full State
   assert.match(route, /hasOpenCriticalIssue\([^;]*INSTALL_GATE_IGNORED_ISSUES\)/);
   const network = fs.readFileSync(path.join(root, 'src/lib/incus/app-network.ts'), 'utf8');
   assert.equal(network.match(/assertNoCriticalIssues\(`Install \$\{appId\}`, appId, INSTALL_GATE_IGNORED_ISSUES\)/g)?.length, 2);
-  // System and pool operations keep the full gate, but for a nearly full State (their containers live on Data).
+  // System and pool operations keep the full gate, but for the container's own issues and a nearly full State (their
+  // containers live on Data): one list, systemUpdateIgnoredIssues.
   for (const relative of ['src/lib/apps/system-container-update.ts', 'src/app/api/deploy/infrastructure/system-updates/route.ts']) {
     const source = fs.readFileSync(path.join(root, relative), 'utf8');
     assert.doesNotMatch(source, /INSTALL_GATE_IGNORED_ISSUES/, relative);
-    assert.match(source, /assertNoCriticalIssues\('Pool\/system operation'[^;]*'host\.disk\.state'/, relative);
+    assert.match(source, /assertNoCriticalIssues\('Pool\/system operation', undefined, systemUpdateIgnoredIssues\(/, relative);
   }
+  assert.match(fs.readFileSync(path.join(root, 'src/lib/apps/system-container-update.ts'), 'utf8'), /'host\.disk\.state',\n  \];/);
   const issues = fs.readFileSync(path.join(root, 'src/lib/health/issues.ts'), 'utf8');
   assert.match(issues, /export const INSTALL_GATE_IGNORED_ISSUES: readonly string\[\] = \['service\.pointer\.down', 'host\.disk\.state'\];/);
   // The AI preflight that refuses an AI-using install while Pointer is down runs before anything is created.

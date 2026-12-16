@@ -95,10 +95,10 @@ async function incusDevices(): Promise<InstanceDevices | null> {
 /** The whole local device map (Incus merges or replaces by device; the whole map is right either way). */
 async function setIncusDevices(devices: InstanceDevices): Promise<void> {
   const { incusRequest } = await import('@/lib/incus/server');
-  const { waitForIncusOperation } = await import('@/lib/infrastructure/oci-deployer');
+  const { waitForIncusOperation } = await import('@/lib/incus/operations');
   const response = await incusRequest('PATCH', `/1.0/instances/${CADDY_CONTAINER}`, { devices });
   if (response.type === 'error') throw new Error(`Caddy proxy devices not updated: ${response.error}`);
-  if (response.type === 'async' && response.operation) await waitForIncusOperation(response.operation, 60);
+  await waitForIncusOperation(response, 60, 'Caddy proxy devices update');
 }
 
 /**

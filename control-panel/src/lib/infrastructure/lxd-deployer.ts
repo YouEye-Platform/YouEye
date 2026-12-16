@@ -5,10 +5,11 @@
  */
 
 import { incusRequest, execShell, incusUploadLocalFile } from '../incus/server';
-import { nativeConnectionNetworkScript } from '../incus/connection-nic';
+import { NO_NETWORKD_EXIT, nativeConnectionNetworkScript } from '../incus/connection-nic';
 import type { LXDContainerSpec } from './types';
 import { appExecStart, verifyBundledNode } from './node-unit';
 import { containerExists, waitOutEarlierOperations } from './oci-deployer';
+import { waitForIncusOperation } from '../incus/operations';
 import { autostartPriorityConfig, platformAutostartPriority } from '../apps/autostart-order';
 import {
   verifyStagedMarketNativeArtifact,
@@ -132,9 +133,7 @@ async function deployLXDContainerInternal(
     throw new Error(`Failed to create LXD container: ${result.error}`);
   }
 
-  if (result.type === 'async' && result.operation) {
-    await waitForLXDOperation(result.operation, 300);
-  }
+  await waitForIncusOperation(result, 300, 'Operation');
 
   // Start the container
   const startResult = await incusRequest<Record<string, unknown>>(
@@ -145,9 +144,7 @@ async function deployLXDContainerInternal(
   if (startResult.type === 'error' || startResult.error) {
     throw new Error(`Failed to start ${spec.containerName}: ${startResult.error}`);
   }
-  if (startResult.type === 'async' && startResult.operation) {
-    await waitForLXDOperation(startResult.operation, 60);
-  }
+  await waitForIncusOperation(startResult, 60, 'Operation');
 
   // Wait for container to be running and network ready
   await waitForContainerReady(spec.containerName);
@@ -179,9 +176,11 @@ async function deployLXDContainerInternal(
 
   // Connection NICs (`eth-…`) take their address from networkd at every start, as eth0 does: the image configures
   // only eth0. Best effort: the connection refresh pass writes the file too, once the app has a connection.
+  // `NO_NETWORKD_EXIT` here is done, not a fault: the container has only just started, so networkd may not be active
+  // yet; the script wrote the file before that check, and networkd reads it when it starts.
   try {
     const written = await execShell(spec.containerName, nativeConnectionNetworkScript(), { timeout: 15_000 });
-    if (written.exitCode !== 0) console.warn(`[lxd-deployer] ${spec.containerName}: connection network file not set up (exit ${written.exitCode})`);
+    if (written.exitCode !== 0 && written.exitCode !== NO_NETWORKD_EXIT) console.warn(`[lxd-deployer] ${spec.containerName}: connection network file not set up (exit ${written.exitCode})`);
   } catch (error) {
     console.warn(`[lxd-deployer] ${spec.containerName}: connection network file not set up:`, error instanceof Error ? error.message : error);
   }
@@ -197,7 +196,7 @@ async function deployLXDContainerInternal(
   if (enabled.type === 'error' || enabled.error) {
     throw new Error(`Failed to enable ${spec.containerName}: ${enabled.error}`);
   }
-  if (enabled.type === 'async' && enabled.operation) await waitForLXDOperation(enabled.operation, 60);
+  await waitForIncusOperation(enabled, 60, 'Operation');
   return { ...release, artifactSHA256 };
 }
 
@@ -255,28 +254,15 @@ export async function adoptRestoredLXDContainer(
     },
   );
   if (update.type === 'error') throw new Error('Imported application runtime could not be reconciled');
-  if (update.type === 'async' && update.operation) await waitForLXDOperation(update.operation, 60);
+  await waitForIncusOperation(update, 60, 'Operation');
   const started = await incusRequest<Record<string, unknown>>(
     'PUT',
     `/1.0/instances/${encodeURIComponent(spec.containerName)}/state`,
     { action: 'start' },
   );
   if (started.type === 'error') throw new Error('Imported application runtime could not start');
-  if (started.type === 'async' && started.operation) await waitForLXDOperation(started.operation, 60);
+  await waitForIncusOperation(started, 60, 'Operation');
   await waitForContainerReady(spec.containerName);
-}
-
-/** Wait for an async Incus operation. */
-async function waitForLXDOperation(operationPath: string, timeoutSeconds = 300): Promise<void> {
-  const waitPath = `${operationPath}/wait?timeout=${timeoutSeconds}`;
-  const resp = await incusRequest<Record<string, unknown>>('GET', waitPath, undefined, {
-    timeout: (timeoutSeconds + 30) * 1000,
-  });
-
-  const meta = resp.metadata as Record<string, unknown> | undefined;
-  if (resp.type === 'error' || !meta || meta.status !== 'Success') {
-    throw new Error(`Operation failed: ${resp.error || (meta?.err as string) || 'terminal success not observed'}`);
-  }
 }
 
 /** Wait for container to be running and exec-ready. */
@@ -402,7 +388,7 @@ WantedBy=multi-user.target
   await execShell(cn, 'systemctl daemon-reload', { timeout: 10_000 });
   await execShell(cn, `systemctl enable --now ${serviceName}`, { timeout: 15_000 });
 
-  const digestResult = await execShell(cn, `cat ${shellQuote(digestPath)}`, { timeout: 10_000 });
+  const digestResult = await execShell(cn, `cat ${shellQuote(digestPath)}`, { timeout: 10_000, wholeStdout: true });
   const verifiedDigest = digestResult.stdout.trim().toLowerCase();
   if (digestResult.exitCode !== 0 || !/^[0-9a-f]{64}$/.test(verifiedDigest)) {
     throw new Error(`Verified artifact digest was not retained for ${cn}`);

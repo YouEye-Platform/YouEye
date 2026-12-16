@@ -99,8 +99,10 @@ test('the dialog takes the kept policy from the retained route and waits for it'
   // The route's answer is `retainedDataAnswer` (its behaviour in retained-adoption.spec.ts).
   assert.match(read('src/app/api/market/app/[appId]/retained/route.ts'), /NextResponse\.json\(await retainedDataAnswer\(appId, auth\.session\)\)/);
   const route = read('src/lib/admission/retained-answer.ts');
-  // Its mode too: the dialog says who keeps access and hides its household choice.
-  assert.match(route, /const existingAccess = policy \? \{ publicAccess: policy\.publicAccess === true, mode: policy\.mode \} : null;/);
+  // Its mode too: the dialog says who keeps access and hides its household choice (what it keeps, by name or as
+  // "Only me" with YouEye sign-in: retained-adoption.spec.ts).
+  assert.match(route, /const base = \{ publicAccess: policy\.publicAccess === true, mode: policy\.mode \};/);
+  assert.match(route, /const existingAccess = await keptAccess\(appId, policy, use\);/);
   assert.match(route, /return \{ retained: false as const, existingAccess \};/);
   assert.match(route, /retained: true as const, version: retained\.installedVersion, existingAccess,/);
   const dialog = read('src/components/market/install-dialog.tsx');

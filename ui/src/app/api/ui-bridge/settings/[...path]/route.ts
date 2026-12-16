@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { verifyBridgeToken } from "@/lib/admin/bridge-client";
 import { ensureBridgeUser, hasCompletedOnboarding, updateUserProfile } from "@/lib/db/queries/users";
 import { getTimelineCollection, setTimelineCollection, TimelineCollectionError } from "@/lib/db/queries/timeline-collection";
-import { getUserSettings, getSystemLanguage } from "@/lib/db/queries/settings";
+import { getUserSettings, getSystemLanguage, removeUserSetting, setUserSetting } from "@/lib/db/queries/settings";
 import { listThemes, createTheme, getUserActiveTheme, setUserActiveTheme, getDefaultTheme } from "@/lib/db/queries/themes";
 import { generateCSSVariables } from "@/lib/themes/css-generator";
 import { getUserAppsWithConfig, isPlatformApp, updateAppBranding, updateUserAppBranding } from "@/lib/db/queries/apps";
@@ -17,9 +17,6 @@ import { deleteNotification, getUnreadCount, getUserNotifications, markAllNotifi
 import { getAppPermissions, revokePermission } from "@/lib/db/queries/permissions";
 import { describePermission } from "@/lib/permissions/descriptors";
 import { hasPIN, hasActivePINSession, createPIN, changePIN, endPINSession } from "@/lib/crypto/pin-session";
-import { db, ensureSchema } from "@/db";
-import { userSettings } from "@/db/schema";
-import { eq } from "drizzle-orm";
 import { resolveTitle } from "@youeye/branding/appearance";
 
 import { locales as SUPPORTED_LOCALES, resolvePreferredLocale } from "@/i18n/config";
@@ -45,18 +42,9 @@ async function setUserLanguage(userId: string, language: string | null) {
     return NextResponse.json({ error: "Unsupported language" }, { status: 400 });
   }
 
-  await ensureSchema();
-  const existing = await getUserSettings(userId);
-  const merged = { ...existing };
-  if (language === null) delete merged.language;
-  else merged.language = language;
-
-  const rows = await db.select().from(userSettings).where(eq(userSettings.userId, userId)).limit(1);
-  if (rows.length === 0) {
-    await db.insert(userSettings).values({ userId, settings: merged });
-  } else {
-    await db.update(userSettings).set({ settings: merged, updatedAt: new Date() }).where(eq(userSettings.userId, userId));
-  }
+  // The language only (null removes the override); every other preference is kept.
+  if (language === null) await removeUserSetting(userId, ["language"]);
+  else await setUserSetting(userId, ["language"], language);
   return NextResponse.json({ language, status: "saved" });
 }
 
@@ -373,11 +361,7 @@ export async function PUT(request: NextRequest, context: RouteContext) {
   if (path === "themes/active") {
     if (body.mode && !body.themeId) {
       if (!["dark", "light", "system"].includes(body.mode)) return NextResponse.json({ error: "Invalid mode" }, { status: 400 });
-      const existing = await getUserSettings(user.id);
-      const merged = { ...existing, themeMode: body.mode };
-      const rows = await db.select().from(userSettings).where(eq(userSettings.userId, user.id)).limit(1);
-      if (rows.length === 0) await db.insert(userSettings).values({ userId: user.id, settings: merged });
-      else await db.update(userSettings).set({ settings: merged, updatedAt: new Date() }).where(eq(userSettings.userId, user.id));
+      await setUserSetting(user.id, ["themeMode"], body.mode);
       return NextResponse.json({ ok: true, mode: body.mode });
     }
     if (!body.themeId) return NextResponse.json({ error: "themeId or mode is required" }, { status: 400 });

@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import ts from 'typescript';
+import { withRealOperations } from './fixtures/update-provider-harness';
 
 // Model the actual Incus contract: snapshots inherit the parent description;
 // POST's description field is ignored. Execute the production provider methods.
@@ -17,7 +18,7 @@ function fixture() {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   const exports: any = {};
-  new Function('require', 'exports', output)((name: string) => {
+  new Function('require', 'exports', output)(withRealOperations((name: string): any => {
     if (name === '@/lib/incus/server') return {
       incusRequest: async (method: string, url: string, body?: any) => {
         if (method === 'GET') {
@@ -39,7 +40,7 @@ function fixture() {
       updateDigest: (data: string) => createHash('sha256').update(data).digest('hex'),
     };
     return {};
-  }, exports);
+  }), exports);
   const provider = new exports.IncusAppUpdateProvider();
   provider.load = () => ({ volumeDescriptions: [{ pool: 'default', name: 'fixture-data', description: 'owner description' }] });
   return { state, provider, record, resource };

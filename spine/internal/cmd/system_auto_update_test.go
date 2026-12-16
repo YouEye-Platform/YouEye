@@ -287,6 +287,80 @@ func TestSystemAutoNeverRetriesAFailedTargetButTriesANewerOne(t *testing.T) {
 	}
 }
 
+// An update undone because the box had no network address after its restart is tried again the next night: the
+// release is not at fault (a router that answered DHCP too late).
+func TestSystemAutoRetriesAnUpdateUndoneForNoAddress(t *testing.T) {
+	box := newFakeBox(t)
+	box.offer("0.6.21", false)
+	box.at("2026-12-11 03:00")
+	record := box.tick()
+	r := box.requests[record.Current.RequestID]
+	r.StoppedStep = "authenticated-health"
+	r.StoppedEvidence = "the box had no network address for 5 minutes after its restart (assigned DNS host address unavailable)"
+	box.finishCurrent("rolled-back")
+	box.at("2026-12-11 03:20")
+	record = box.tick()
+	if len(record.Attempts) != 1 || record.Attempts[0].Result != autoResultRolledBack || len(record.Failed) != 0 ||
+		record.Attempts[0].Reason != "the box had no network address for 5 minutes after its restart; it will try again" {
+		t.Fatalf("record %+v", record)
+	}
+	box.at("2026-12-11 03:40")
+	if box.tick(); len(box.actions) != 1 {
+		t.Fatalf("tried again the same night: %v", box.actions)
+	}
+	box.at("2026-12-12 03:00")
+	record = box.tick()
+	if len(box.actions) != 2 || record.Current == nil || record.Current.TargetVersion != "0.6.21" {
+		t.Fatalf("not tried again the next night: %v %+v", box.actions, record)
+	}
+}
+
+// A release undone for no address three nights in a row may itself lose the address: the job stops trying it.
+func TestSystemAutoStopsAfterThreeNightsWithoutAnAddress(t *testing.T) {
+	box := newFakeBox(t)
+	box.offer("0.6.21", false)
+	var record systemAutoRecord
+	for night, day := range []string{"2026-12-11", "2026-12-12", "2026-12-13"} {
+		box.at(day + " 03:00")
+		record = box.tick()
+		if record.Current == nil {
+			t.Fatalf("night %d not tried: %+v", night+1, record)
+		}
+		r := box.requests[record.Current.RequestID]
+		r.StoppedStep = "authenticated-health"
+		r.StoppedEvidence = "the box had no network address for 5 minutes after its restart (assigned DNS host address unavailable)"
+		box.finishCurrent("rolled-back")
+		box.at(day + " 03:20")
+		record = box.tick()
+	}
+	last := record.Attempts[len(record.Attempts)-1]
+	if len(record.Attempts) != 3 || len(record.Failed) != 1 ||
+		last.Reason != "the box had no network address for 5 minutes after its restart, 3 nights in a row; it is not tried again by itself" {
+		t.Fatalf("record %+v", record)
+	}
+	if record.Attempts[1].Reason != "the box had no network address for 5 minutes after its restart; it will try again" {
+		t.Fatalf("second night %+v", record.Attempts[1])
+	}
+	box.at("2026-12-14 03:00")
+	if record = box.tick(); record.Current != nil || len(box.actions) != 3 {
+		t.Fatalf("tried a fourth night: %v %+v", box.actions, record)
+	}
+}
+
+// The owner's own install undone for no address does not shut the release out either.
+func TestSystemAutoRetriesAnOwnerUpdateUndoneForNoAddress(t *testing.T) {
+	box := newFakeBox(t)
+	box.offer("0.6.21", false)
+	box.requests["update-owner"] = &systemAutoRequest{RequestID: "update-owner", ManifestSHA256: digest("0.6.21"), Phase: "rolled-back", Complete: true, TargetVersion: "0.6.21",
+		StoppedStep: "authenticated-health", StoppedEvidence: "the box had no network address for 7 minutes after its restart (assigned DNS host address unavailable)"}
+	box.current = "update-owner"
+	box.at("2026-12-11 03:00")
+	record := box.tick()
+	if len(record.Failed) != 0 || len(box.actions) != 1 {
+		t.Fatalf("actions %v record %+v", box.actions, record)
+	}
+}
+
 func TestSystemAutoLeavesAnOwnerRequestAlone(t *testing.T) {
 	box := newFakeBox(t)
 	box.offer("0.6.21", false)

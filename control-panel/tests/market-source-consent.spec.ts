@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import { stringify } from 'yaml';
 import * as queue from '../src/lib/market/app-queue';
 import * as format from '../src/lib/market/market-format';
@@ -364,6 +364,7 @@ const lifecycleBusy = load('src/lib/http/lifecycle-busy.ts', {
   'next/server': next,
   '@/lib/market/update-admission': { AppLifecycleBusyError: class extends Error {} },
   '@/lib/incus/app-network-ipam': { AppNetworkLockBusyError: class extends Error {} },
+  '@/lib/bridges/target-stopped': { isConnectionTargetStopped: () => false },
 });
 
 /** The switch route's lock modules; `lifecycle` stands in for the app lifecycle lock. */
@@ -973,3 +974,71 @@ test('the update API passes allowSetup and answers setup-changed with the setup 
   assert.deepEqual(asked(configs[1]), { appId: 'demo', allowSetup: false });
   assert.equal((await http.handleMarketUpdate(request({ appId: 'demo', allowSetup: 'yes' }))).status, 400);
 });
+
+// ─── One wait for adding a market ─────────────────────────────────────────
+
+test('adding a market answers within one 20-second wait: a preview that takes 15 s leaves the first read 5 s, and that read goes on',
+  withDirectory(async () => {
+    const sources = sourceModule();
+    let releasePreview!: () => void;
+    let releaseBundles!: () => void;
+    const previewHeld = new Promise<void>((done) => { releasePreview = done; });
+    const bundlesHeld = new Promise<void>((done) => { releaseBundles = done; });
+    let pointerReads = 0;
+    const world = marketWorld(marketSites(), { sources, hosts: { before: (url) => {
+      if (url === `${TRUSTED}market.json` && ++pointerReads === 1) return previewHeld;
+      if (url.startsWith(`${TRUSTED}h/apps/`)) return bundlesHeld;
+      return undefined;
+    } } });
+    const waits: Array<[string, number | undefined]> = [];
+    const store = {
+      ...world.store,
+      previewMarket: (address: string, deps: unknown, options: { readerWaitMs?: number }) => {
+        waits.push(['preview', options.readerWaitMs]);
+        return world.store.previewMarket(address, deps, options);
+      },
+      refreshMarketForReader: (source: realSources.MarketSource, options: { answerWithinMs?: number; readerWaitMs?: number }) => {
+        waits.push(['refresh', options.answerWithinMs]);
+        assert.equal(options.readerWaitMs, undefined, 'the store keeps its full reader wait for its own bookkeeping');
+        return world.store.refreshMarketForReader(source, options);
+      },
+    };
+    const route = load('src/app/api/market/source/route.ts', {
+      'next/server': next, '@/lib/auth/rbac': admin, '@/lib/market/source': sources,
+      '@/lib/market/market-store': store, '@/lib/market/catalog': { clearCatalogCache() {} },
+    });
+    const turn = () => new Promise((resolve) => setImmediate(resolve));
+    const until = async (what: string, done: () => boolean) => {
+      for (let i = 0; i < 5000 && !done(); i++) await turn();
+      assert.ok(done(), what);
+    };
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_795_000_000_000 });
+    try {
+      const startedAt = Date.now();
+      let answered: Response | undefined;
+      const answering = route.POST(request({ url: TRUSTED, id: 'friend', acceptRisk: true })).then((response: Response) => { answered = response; });
+      await until('the preview asks for market.json', () => pointerReads === 1);
+      // The market takes 15 s to answer the preview.
+      mock.timers.tick(15_000);
+      releasePreview();
+      await until('the first read reaches the bundles', () => world.hosts.requests.some((r) => r.url.startsWith(`${TRUSTED}h/apps/`)));
+      assert.equal(answered, undefined, 'the first read is waited for while time is left');
+      mock.timers.tick(4_999);
+      for (let i = 0; i < 50; i++) await turn();
+      assert.equal(answered, undefined);
+      mock.timers.tick(1);
+      await answering;
+      assert.ok(Date.now() - startedAt < 21_000, `answered after ${Date.now() - startedAt} ms`);
+      assert.deepEqual(waits, [['preview', 20_000], ['refresh', 5_000]]);
+      assert.equal(answered!.status, 200);
+      const body = await answered!.json();
+      assert.equal(body.source.id, 'friend', 'the source is added');
+      assert.ok((await sources.getConfiguredMarketSources()).some((source: { id: string }) => source.id === 'friend'));
+      // The read goes on and is accepted once the market answers.
+      releaseBundles();
+      const accepted = await world.store.currentMarket((await sources.getConfiguredMarketSources()).find((source: { id: string }) => source.id === 'friend'));
+      assert.equal(accepted.pointer.sequence, 1795000000);
+    } finally {
+      mock.timers.reset();
+    }
+  }));

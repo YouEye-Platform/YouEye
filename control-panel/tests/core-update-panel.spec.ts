@@ -230,3 +230,19 @@ test("the offer says the system database moves only when the update installs som
   assert.equal(postgresMoveOffer({ ...status, postgres_move: undefined }, { ...candidate, postgres_move: true }), null);
   assert.equal(postgresMoveOffer(status, null), null);
 });
+
+test("an update undone for no network address says so in words, never an uncertain outcome", () => {
+  const recovery = ["recovery-fence", "recovery-paired-restore", "recovery-health"].map(name => ({ name, state: "succeeded" }));
+  const evidence = "recovery power: the box had no network address for 5 minutes after its restart (assigned DNS host address unavailable)";
+  for (const [locale, words] of [
+    ["en", "The update was undone because the box had no network address for 5 minutes after its restart."],
+    ["de", "5 Minuten lang keine Netzwerkadresse"], ["es", "durante 5 minutos"], ["fr", "pendant 5 minutes"], ["ru", "5 минут не было сетевого адреса"],
+  ]) {
+    const html = panel(recovery, { phase: "rolled-back", complete: true,
+      stopped_step: { name: "authenticated-health", state: "started", evidence, code: "no_host_address", minutes: "5" } }, locale);
+    assert.ok(html.includes(words), `${locale}: ${html}`);
+    assert.doesNotMatch(html, /uncertain|Reason:|This step failed|DNS host address/);
+  }
+  const one = panel(recovery, { phase: "rolled-back", complete: true, stopped_step: { name: "authenticated-health", state: "started", evidence, code: "no_host_address", minutes: "1" } });
+  assert.match(one, /no network address for 1 minute after/);
+});

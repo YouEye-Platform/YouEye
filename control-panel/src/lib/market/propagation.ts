@@ -115,49 +115,57 @@ async function holdsEnvironment(containerNames: string[], config: ContainerConfi
  * (Frozen, or their state can't be read) restarts nothing: they take it at their own next start.
  */
 async function applyToApp(app: InstallMetadata, config: ContainerConfig, result: PropagationResult): Promise<void> {
-  const containers = app.containers ?? [];
-  if (containers.length === 0) return;
-  let changed = false;
   try {
-    if (await holdsEnvironment(containers.map(container => container.containerName), config)) return;
-    await withAppLifecycle(app.appId, async () => {
-      const owed = new Set<string>();
-      for (const { containerName } of containers) {
-        if (await writeContainerEnvironment(containerName, configOf(config, containerName))) changed = true;
-        if ((await instanceConfig(containerName))[ENV_RESTART_PENDING] === '1') owed.add(containerName);
-      }
-      // Another operation wrote the same values, and restarted, before this one got the app.
-      if (owed.size === 0) return;
-      // Only a container that runs or is stopped can take its restart. One that is Frozen, or whose state can't be
-      // read, keeps its mark, and restarting the app's other containers for it at every propagation would not help.
-      let settled = false;
-      for (const name of owed) {
-        if (['Running', 'Stopped'].includes(await containerState(name))) settled = true;
-      }
-      if (!settled) return;
-      changed = true;
-      const restarted: string[] = [];
-      for (const { name, role } of orderContainers(containerTargets(containers), 'stop')) {
-        const state = await containerState(name);
-        if (state === 'Running') {
-          await stopContainerOrForce(name, { timeoutSec: stopTimeoutSec(role) });
-          restarted.push(name);
-        } else if (state !== 'Stopped') {
-          // Frozen, or its state could not be read: it keeps the mark for the next propagation.
-          continue;
-        }
-        if (owed.has(name)) await restartDone(app.appId, name);
-      }
-      for (const name of restarted.reverse()) {
-        await startContainer(name);
-        await waitForRunning(name, 60);
-      }
-    });
-    if (changed) result.appsUpdated.push(app.appId);
+    if (await writeAppEnvironment(app, config)) result.appsUpdated.push(app.appId);
   } catch (err) {
     result.appsFailed.push(app.appId);
     result.errors.push(`${app.appId}: ${err instanceof Error ? err.message : String(err)}`);
   }
+}
+
+/**
+ * `applyToApp` for one app, throwing what went wrong (a busy app lock too: a background caller fails at once on it).
+ * true: values were written or a restart was owed and done; false: the app held them all already.
+ */
+export async function writeAppEnvironment(app: InstallMetadata, config: ContainerConfig): Promise<boolean> {
+  const containers = app.containers ?? [];
+  if (containers.length === 0) return false;
+  let changed = false;
+  if (await holdsEnvironment(containers.map(container => container.containerName), config)) return false;
+  await withAppLifecycle(app.appId, async () => {
+    const owed = new Set<string>();
+    for (const { containerName } of containers) {
+      if (await writeContainerEnvironment(containerName, configOf(config, containerName))) changed = true;
+      if ((await instanceConfig(containerName))[ENV_RESTART_PENDING] === '1') owed.add(containerName);
+    }
+    // Another operation wrote the same values, and restarted, before this one got the app.
+    if (owed.size === 0) return;
+    // Only a container that runs or is stopped can take its restart. One that is Frozen, or whose state can't be
+    // read, keeps its mark, and restarting the app's other containers for it at every propagation would not help.
+    let settled = false;
+    for (const name of owed) {
+      if (['Running', 'Stopped'].includes(await containerState(name))) settled = true;
+    }
+    if (!settled) return;
+    changed = true;
+    const restarted: string[] = [];
+    for (const { name, role } of orderContainers(containerTargets(containers), 'stop')) {
+      const state = await containerState(name);
+      if (state === 'Running') {
+        await stopContainerOrForce(name, { timeoutSec: stopTimeoutSec(role) });
+        restarted.push(name);
+      } else if (state !== 'Stopped') {
+        // Frozen, or its state could not be read: it keeps the mark for the next propagation.
+        continue;
+      }
+      if (owed.has(name)) await restartDone(app.appId, name);
+    }
+    for (const name of restarted.reverse()) {
+      await startContainer(name);
+      await waitForRunning(name, 60);
+    }
+  });
+  return changed;
 }
 
 /** The platform keys every app container gets: site name, timezone, locale and platform version, as they are now. */

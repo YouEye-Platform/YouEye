@@ -923,6 +923,17 @@ test('an app without port provides only with a port: connections never guess one
   parseApp(appYAML({ provides: [{ type: 'indexer' }] }));
 });
 
+test('an app provides ai-models once, on the port of its OpenAI-compatible API', () => {
+  const ollama = appFixture({ provides: [{ type: 'ai-models', port: 11434 }], requires: { youeye: '>=0.10.0' } });
+  assert.deepEqual(ollama.provides, [{ type: 'ai-models', description: undefined, port: 11434, scope: 'user' }]);
+  rejects(() => parseApp(appYAML({ provides: [{ type: 'ai-models', port: 11434 }, { type: 'ai-models', port: 4000 }], requires: { youeye: '>=0.10.0' } })),
+    /provides\.1\.type.*an app provides ai-models once/);
+  rejects(() => parseApp(appYAML({ provides: [{ type: 'ai-models' }], requires: { youeye: '>=0.10.0' } })),
+    /provides\.0\.port.*type: ai-models needs port/);
+  // Beside other things it provides.
+  parseApp(appYAML({ provides: [{ type: 'indexer' }, { type: 'ai-models', port: 8080 }], requires: { youeye: '>=0.10.0' } }));
+});
+
 test('an app with neither port nor ports is refused', () => {
   rejects(() => parseApp(appYAML({ port: undefined, health: undefined })), /port is required: the app's web page, or ports:/);
 });
@@ -967,6 +978,81 @@ test('without port: no sign-in, gate, public access, surfaces, API or proxy; web
     /health\.tcp is for an app without port/);
   rejects(() => parseApp(appYAML(mumbleLike({ image: undefined, source: { node: '24' }, health: undefined }))), /an app with source: has a web page/);
   rejects(() => parseApp(appYAML(mumbleLike({ listing: { description: 'x', how_to_connect: 'x'.repeat(1001) } }))), /how_to_connect/);
+});
+
+// ─── Away from home (`remote_access:`) ─────────────────────
+
+const tailscaleLike = (remote: Record<string, unknown> = {}, changes: Record<string, unknown> = {}) => ({
+  port: undefined, internet: true, health: { command: ['tailscale', 'status', '--json', '--peers=false'] },
+  remote_access: { network: 'Tailscale', routes: 'advertised', console: 'https://login.tailscale.com/admin/machines',
+    status: ['/usr/local/bin/status'], exit_node: true, get_app: 'https://tailscale.com/download', ...remote },
+  env: { TS_ROUTES: '${remote_access.routes}', TS_EXTRA_ARGS: '--advertise-exit-node=${remote_access.exit_node}' },
+  requires: { youeye: '>=0.10.0' }, ...changes,
+});
+
+test('remote_access: an app with no port and no ports parses and compiles with it; its main container has no port', () => {
+  const manifest = appFixture(tailscaleLike());
+  assert.deepEqual(manifest.capabilities?.remote_access, {
+    network: 'Tailscale', routes: 'advertised', console: 'https://login.tailscale.com/admin/machines',
+    status: ['/usr/local/bin/status'], exitNode: true, getApp: 'https://tailscale.com/download',
+  });
+  assert.equal(manifest.noWebAddress, true);
+  const [main] = manifest.containers;
+  assert.equal(main.port, undefined);
+  assert.equal(main.ports, undefined);
+  assert.equal(main.network, 'internet');
+  assert.equal(main.healthCheck?.type, 'command');
+  // Only network and routes are required; dashboard apps need no exit node.
+  const minimal = appFixture(tailscaleLike({ console: undefined, status: undefined, exit_node: undefined, get_app: undefined },
+    { env: undefined, health: undefined }));
+  assert.deepEqual(minimal.capabilities?.remote_access, { network: 'Tailscale', routes: 'advertised' });
+  assert.equal(minimal.containers[0].healthCheck, undefined);
+  // An app without it compiles as before.
+  assert.equal(Object.hasOwn(appFixture().capabilities ?? {}, 'remote_access'), false);
+});
+
+test('remote_access: needs internet, never lan:, lan_access:, a web page or public access; its fields are checked', () => {
+  rejects(() => parseApp(appYAML(tailscaleLike({}, { internet: undefined }))), /internet.*needs internet: true/);
+  rejects(() => parseApp(appYAML(tailscaleLike({}, { internet: false }))), /needs internet: true/);
+  rejects(() => parseApp(appYAML(tailscaleLike({}, { lan: { reason: 'x' } }))), /lan.*never joins the home network/);
+  rejects(() => parseApp(appYAML(tailscaleLike({}, { public_access: true }))), /public_access/);
+  rejects(() => parseApp(appYAML(tailscaleLike({}, { port: 8080, health: '/health' }))), /port: an app with remote_access: has no web page/);
+  rejects(() => parseApp(appYAML(tailscaleLike({}, { lan_access: { reason: 'x' } }))), /lan_access: .*"Your whole home network" switch/);
+  rejects(() => parseApp(appYAML(tailscaleLike({}, { sso }))), /sso needs a web page/);
+  rejects(() => parseApp(appYAML(tailscaleLike({}, { health: '/health' }))), /an app without port has no web page to check/);
+  rejects(() => parseApp(appYAML(tailscaleLike({ routes: 'everything' }))), /remote_access\.routes/);
+  rejects(() => parseApp(appYAML(tailscaleLike({ routes: undefined }))), /remote_access\.routes/);
+  rejects(() => parseApp(appYAML(tailscaleLike({ network: '' }))), /remote_access\.network/);
+  rejects(() => parseApp(appYAML(tailscaleLike({ console: 'http://login.example.test' }))), /remote_access\.console/);
+  rejects(() => parseApp(appYAML(tailscaleLike({ get_app: 'javascript:alert(1)' }))), /remote_access\.get_app/);
+  rejects(() => parseApp(appYAML(tailscaleLike({ exit_node: false }))), /remote_access\.exit_node/);
+  rejects(() => parseApp(appYAML(tailscaleLike({ status: [] }))), /remote_access\.status/);
+  rejects(() => parseApp(appYAML(tailscaleLike({ extra: 1 }))), /remote_access/);
+  rejects(() => parseApp(appYAML(tailscaleLike({ status: ['/bin/sh', '-c', 'echo ${app.id}'] }))),
+    /remote_access\.status\[2\]: remote_access: is read as written, with no variables/);
+  rejects(() => parseApp(appYAML(mumbleLike({ image: undefined, source: { node: '24' }, health: undefined, ports: undefined, port: 3000,
+    internet: true, remote_access: { network: 'X', routes: 'dashboard' } }))), /remote_access: is for container apps/);
+});
+
+test('the away-from-home variables: platform.lan_* for any app, remote_access.* only with it, all only where a change renders again', () => {
+  const lan = appFixture({ env: { LAN: '${platform.lan_address}', NET: '${platform.lan_cidr}' } });
+  assert.equal(lan.env_mapping.LAN, '${platform.lan_address}');
+  rejects(() => parseApp(appYAML({ env: { R: '${remote_access.routes}' } })), /needs `remote_access:` in the manifest/);
+  rejects(() => parseApp(appYAML(tailscaleLike({ exit_node: undefined }))),
+    /\$\{remote_access\.exit_node\} needs `exit_node: true` under remote_access:/);
+  parseApp(appYAML(tailscaleLike({ exit_node: undefined }, { env: { TS_ROUTES: '${remote_access.routes}' } })));
+  // Not in a job, a setup file or anywhere a change does not render again.
+  rejects(() => parseApp(appYAML({ health: { command: ['check', '${platform.lan_address}'] } })),
+    /health\.command\[1\]: \$\{platform\.lan_address\} works only in env, command and files\[\]\.template/);
+  rejects(() => parseApp(appYAML({ data: ['/data'], jobs: [{ name: 'prep', image: `ghcr.io/example/prep${PIN}`, env: { A: '${platform.lan_cidr}' } }] })),
+    /jobs\[0\]\.env\.A: .* not a job's/);
+  assert.match(checkVariable('platform.lan_address', { sidecars: new Map(), database: false, sso: false, smtp: false, ai: false, exec: false,
+    setupFor: 'install' }) ?? '', /not available in setup files/);
+  assert.match(checkVariable('remote_access.routes', { sidecars: new Map(), database: false, sso: false, smtp: false, ai: false, exec: false,
+    remoteAccess: { exitNode: false }, setupFor: 'install' }) ?? '', /not available in setup files/);
+  // Files and sidecars may use them.
+  parseApp(appYAML(tailscaleLike({}, { files: [{ path: '/etc/ts/routes', template: '${remote_access.routes}' }],
+    sidecars: [{ name: 'side', image: `ghcr.io/example/side${PIN}`, env: { R: '${remote_access.routes}' } }] })));
 });
 
 // ─── The GPU ─────────────────────────────────────

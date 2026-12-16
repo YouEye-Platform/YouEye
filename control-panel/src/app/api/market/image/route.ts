@@ -54,7 +54,8 @@ export async function GET(request: Request): Promise<Response> {
   }
   if (!picture) return refused(404);
 
-  return new Response(new Uint8Array(picture.bytes), {
+  // A view over the picture's own memory, not a copy of it.
+  return new Response(new Uint8Array(picture.bytes.buffer as ArrayBuffer, picture.bytes.byteOffset, picture.bytes.byteLength), {
     headers: {
       ...SECURITY_HEADERS,
       'Content-Type': picture.contentType,

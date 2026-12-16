@@ -99,14 +99,20 @@ it.
   choice as the installing administrator once the app is healthy, audited as
   `public_access_at_install`. The manifest default never overrides an
   administrator's earlier policy change for the same installation, on a
-  reinstall from any source too. Apps added by URL, and bundle members, start
-  on.
+  reinstall from any source too. Apps added by URL or from a file, and bundle
+  members, start on; when such an install leaves the gate closed although the
+  manifest says `public_access: true`, it ends with a warning that says so and
+  points to the app's Access settings or `--public-access`.
 - **Reinstall (0.6.20).** A policy outlives an uninstall. On a reinstall
   the dialog's switch starts from that kept policy (`existingAccess` from
   `GET /api/market/app/<id>/retained`), so leaving it alone keeps it, open or
   not; turning it on closes it, turning it off opens it. A reinstall by URL
   changes the policy only when the request carries `publicAccess`
-  (`--public-access` on the CLI).
+  (`--public-access` on the CLI). For an app that signs in with YouEye only,
+  the kept policy is read as the install reads it (below): an "everyone" no
+  administrator chose shows and becomes "Only me", and chosen people or groups
+  are listed by name with the line that each gets full admin rights in the
+  app.
 - **Locked on.** An app that has no sign-in of its own, or that trusts the
   gate's login header, cannot be opened: the switch is disabled with the
   reason, the install ignores a public choice (with a warning), and
@@ -139,13 +145,23 @@ keeps its own login and gets no bypass.
   the app renders `${access.youeye_sign_in}` as `true` and turns its own login
   off, and forward auth passes exactly the listed paths and methods with no
   session: the raw path and its normalised form must both match, whole
-  segments, case-sensitive (`lib/admission/gate-bypass.ts`). A passed request
+  segments, case-sensitive (`lib/admission/gate-bypass.ts`). Since 0.10.0 a
+  path may hold `{int}` once, as a whole segment that matches digits only
+  (one to 18), with a fixed segment after it and never right before `*`:
+  `/{int}/api` passes `/1/api`, never `/x/api` or `/1/2/api` (Prowlarr's
+  per-indexer feeds). A passed request
   carries no identity: Caddy deletes every `X-YouEye-*` header the client sent,
   and the app checks its own key. Everything else (the web UI, its scripts)
   needs a YouEye session and admission. The install starts "Only me", as
   everyone let in is the app's admin; "Who may enter" can add others, with a
   line saying they get full admin rights in this app. The app's credentials
-  are not shown.
+  are not shown. A reinstall, and an install by the CLI or YouEye AI, does
+  the same: a kept "everyone" no administrator chose becomes "Only me"
+  (audited as `public_access_closed_youeye_sign_in`, `at: "install"`), while
+  chosen people stay and an install that asks for everyone (`accessMode:
+  "all_users"`) keeps it; since 0.10.0 that choice is kept in the policy's
+  `install_baseline` audit row (`chosen: true`), so a later reinstall keeps it
+  too. The install's last message says who may open the app.
 - **Off.** The app installs the old way: its own login, public where the
   manifest says `public_access: true`, no bypass.
 - **Switch afterwards.** The same switch is in the app's Access settings
@@ -162,7 +178,18 @@ keeps its own login and gets no bypass.
   closes before the update's transaction, audited as
   `public_access_closed_youeye_sign_in` with the release; the people chosen
   stay. An "everyone" no administrator ever chose people for becomes "Only me"
-  (turning "Only users" on or off is not choosing people).
+  (turning "Only users" on or off is not choosing people; choosing everyone
+  again after such a narrowing is).
+- **First start of 0.10.0.** Apps reinstalled with YouEye sign-in before
+  0.10.0 get the same rule once: the Control Panel's first start on 0.10.0 or
+  later narrows an unchosen "everyone" that a reinstall kept (an audit row
+  `retained_data_adopted` or `empty_data_reinstalled`) to "Only me" (audited
+  with `at: "start"`); an app never reinstalled is left alone, as an earlier
+  install's "everyone" may have been chosen and an update into YouEye sign-in
+  already narrowed the rest. The pass is recorded in YouEye ID's
+  `admission_passes` (`youeye-sign-in-only-me`), so it never runs again; a
+  database rollback takes the record back with the policies. Until YouEye ID
+  answers the pass is retried every minute, up to 30 times.
 - **Data (v1).** The install record keeps `gateBypass` (the frozen list) and
   `youeyeSignIn` (absent means on); YouEye ID keeps the list per host in
   `admission_gate_bypass`, written by the binding. The manifest refuses

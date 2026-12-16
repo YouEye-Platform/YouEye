@@ -8,6 +8,7 @@ import { AppLifecycleBusyError } from '@/lib/market/update-admission';
 import { AppNetworkLockBusyError } from '@/lib/incus/app-network-ipam';
 import { identityUnavailableResponse } from '@/lib/identity/unavailable';
 import { isAppQueueStopped, laneHolderText } from '@/lib/market/app-queue';
+import { isConnectionTargetStopped } from '@/lib/bridges/target-stopped';
 
 /** The app queue's running job, named (`laneHolderText`); null when it runs none, or for another app than `appId`. */
 function laneHolder(appId?: string): string | null {
@@ -33,6 +34,8 @@ export function isLifecycleBusy(error: unknown): boolean {
 
 /** 409 while another operation holds the app; 503 while YouEye ID does not answer (both: try again in a moment). */
 export function lifecycleBusyResponse(error: unknown, appId?: string): NextResponse | null {
+  // A connection that needs its stopped target running now: the person starts it, then connects.
+  if (isConnectionTargetStopped(error)) return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
   if (!isLifecycleBusy(error)) return identityUnavailableResponse(error);
   return NextResponse.json({ error: busyText(appId), code: 'operation_in_progress' }, { status: 409 });
 }

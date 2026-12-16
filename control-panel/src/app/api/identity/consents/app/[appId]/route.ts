@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getIdentitySession } from '@/lib/identity/http';
-import { getSession } from '@/lib/auth/session';
+import { getSession, verifyCSRFToken } from '@/lib/auth/session';
 import { getAppConsent, getUserByUsername, revokeAppConsent, type IdentityUser } from '@/lib/identity/store';
 import { getIdentityProviderConfig } from '@/lib/identity/provider';
 import { identityUnavailableResponse } from '@/lib/identity/unavailable';
@@ -74,6 +74,10 @@ export async function DELETE(
     const user = await getConsentUser(request);
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+    // A change: the CSRF token, as sign-out-everywhere asks for it.
+    if (!await verifyCSRFToken(request.headers.get('X-CSRF-Token') || '')) {
+      return NextResponse.json({ error: 'Invalid CSRF token' }, { status: 403 });
     }
 
     const { appId } = await params;

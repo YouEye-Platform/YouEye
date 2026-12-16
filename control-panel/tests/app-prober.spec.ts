@@ -5,8 +5,9 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 
-// The prober reads the instance record (never `/state`, which makes Incus measure disk usage) and asks
-// a service by exec only when the app has no HTTP check or the check fails.
+// The prober reads the instance record (never `/state`, which makes Incus measure disk usage) and asks a service
+// only when the app has no HTTP check or the check fails: over TCP when its container declares a port, else by an
+// exec whose "active" is kept 5 minutes for the same container start (a failure or a new start asks at once).
 
 type Fixture = {
   status?: Record<string, string>;
@@ -16,10 +17,16 @@ type Fixture = {
   /** Install metadata's own `healthCheck: false` (the only value that turns the HTTP check off). */
   appHealthcheck?: false;
   containers?: unknown[];
+  /** Whether a declared port accepts a connection (default: as `serviceActive`). */
+  tcp?: boolean;
+  /** Each container's last start (`last_used_at`). */
+  started?: Record<string, string>;
+  clock?: { now: number };
 };
 
 function prober(fixture: Fixture = {}) {
-  const calls = { requests: [] as string[], execs: [] as string[], fetches: 0, cancelled: 0, statuses: [] as Array<{ state: string; level?: string }> };
+  const calls = { requests: [] as string[], execs: [] as string[], tcp: [] as string[], fetches: 0, cancelled: 0, statuses: [] as Array<{ state: string; level?: string }> };
+  const clock = fixture.clock ?? { now: Date.parse('2026-12-13T12:00:00Z') };
   const status = fixture.status ?? { 'app-notes': 'Running' };
   const source = readFileSync(path.join(process.env.CONTROL_PANEL_ROOT || process.cwd(), 'src/lib/market/app-prober.ts'), 'utf8');
   const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -33,7 +40,8 @@ function prober(fixture: Fixture = {}) {
     }],
   };
   runInNewContext(code, {
-    exports: api, console, Date, AbortSignal, encodeURIComponent,
+    exports: api, console, AbortSignal, encodeURIComponent,
+    Date: class extends Date { static now() { return clock.now; } },
     async fetch() {
       calls.fetches += 1;
       if (fixture.httpOk === false) throw new Error('connection refused');
@@ -62,7 +70,7 @@ function prober(fixture: Fixture = {}) {
           calls.requests.push(`${method} ${route}`);
           const name = decodeURIComponent(route.split('/')[3] ?? '');
           if (!(name in status)) return { type: 'error', error: 'Instance not found', metadata: null };
-          return { type: 'sync', status_code: 200, metadata: { name, status: status[name] } };
+          return { type: 'sync', status_code: 200, metadata: { name, status: status[name], last_used_at: fixture.started?.[name] ?? '2026-12-13T08:00:00Z' } };
         },
         async execShell(container: string, command: string) {
           calls.execs.push(`${container}: ${command}`);
@@ -71,14 +79,19 @@ function prober(fixture: Fixture = {}) {
       };
       if (id.endsWith('health/issues')) return { async observeIssue() {}, async resolveIssue() {} };
       // Apps with no web page are checked by a TCP connect (app-ports spec); these apps have an HTTP check.
-      if (id === './health') return { tcpAccepts: async () => assert.fail('an app with an HTTP check is not checked by TCP') };
+      if (id === './health') return {
+        tcpAccepts: async (ip: string, port: number) => {
+          calls.tcp.push(`${ip}:${port}`);
+          return fixture.tcp ?? fixture.serviceActive !== false;
+        },
+      };
       if (id.endsWith('container-maintenance')) return { isContainerMaintenanceActive: () => false };
       if (id.endsWith('storage')) return { inspectAppStorage: async () => ({ available: true }) };
       if (id.endsWith('intended-restarts')) return { isIntendedRestart: () => false };
       throw new Error(`Unexpected dependency ${id}`);
     },
   });
-  return { calls, probe: () => api.probeInstalledApp('notes') as Promise<{ state: string; failingLevel?: string; detail: string }> };
+  return { calls, clock, fixture, probe: () => api.probeInstalledApp('notes') as Promise<{ state: string; failingLevel?: string; detail: string }> };
 }
 
 test('a running container is read from its instance record, never from /state', async () => {
@@ -98,30 +111,93 @@ test('a healthy native app with an HTTP check makes no exec', async () => {
   assert.deepEqual(p.calls.execs, []);
 });
 
-test('failing HTTP and an inactive service report L2', async () => {
+test('failing HTTP and a declared port that refuses report L2, asked over TCP, not by an exec', async () => {
   const p = prober({ httpOk: false, serviceActive: false });
   const result = await p.probe();
   assert.equal(result.failingLevel, 'L2');
-  assert.match(result.detail, /app-notes\.service is not active/);
-  assert.deepEqual(p.calls.execs, ["app-notes: systemctl is-active 'app-notes.service'"]);
+  assert.match(result.detail, /app-notes\.service does not accept connections on port 3000/);
+  assert.deepEqual(p.calls.tcp, ['10.0.0.2:3000']);
+  assert.deepEqual(p.calls.execs, []);
 });
 
-test('failing HTTP and an active service report L3', async () => {
+test('failing HTTP and a port that accepts report L3', async () => {
   const p = prober({ httpOk: false, serviceActive: true });
   const result = await p.probe();
   assert.equal(result.failingLevel, 'L3');
   assert.match(result.detail, /connection refused/);
-  assert.equal(p.calls.execs.length, 1);
+  assert.deepEqual(p.calls.execs, []);
+  assert.equal(p.calls.tcp.length, 1);
 });
 
-test('an app without an HTTP check still asks its service, and reports L2 when it is inactive', async () => {
+test('an app without an HTTP check still asks its service (TCP on its port), and reports L2 when it is down', async () => {
   const healthy = prober({ appHealthcheck: false });
   assert.equal((await healthy.probe()).state, 'running');
   assert.equal(healthy.calls.fetches, 0);
-  assert.equal(healthy.calls.execs.length, 1);
+  assert.deepEqual(healthy.calls.tcp, ['10.0.0.2:3000']);
+  assert.deepEqual(healthy.calls.execs, []);
 
   const inactive = prober({ appHealthcheck: false, serviceActive: false });
   assert.equal((await inactive.probe()).failingLevel, 'L2');
+});
+
+/** A native app with no port and no HTTP check: its service can only be asked by an exec. */
+const portless = [{ name: 'main', containerName: 'app-notes', type: 'native', primary: true, healthCheck: false }];
+
+test('a service with no port is asked by exec once, then not again for 5 minutes while the container keeps its start', async () => {
+  const p = prober({ appHealthcheck: false, containers: portless, started: { 'app-notes': '2026-12-13T08:00:00Z' } });
+  assert.equal((await p.probe()).state, 'running');
+  assert.deepEqual(p.calls.execs, ["app-notes: systemctl is-active 'app-notes.service'"]);
+  for (let i = 0; i < 9; i++) {
+    p.clock.now += 30_000;
+    assert.equal((await p.probe()).state, 'running');
+  }
+  assert.equal(p.calls.execs.length, 1, 'a steady healthy app: no exec for 4.5 minutes');
+  p.clock.now += 30_000;
+  await p.probe();
+  assert.equal(p.calls.execs.length, 2, 'asked again after 5 minutes');
+  // The container started again (an Incus restart): asked at once.
+  p.fixture.started!['app-notes'] = '2026-12-13T12:05:10Z';
+  p.clock.now += 30_000;
+  await p.probe();
+  assert.equal(p.calls.execs.length, 3);
+  assert.deepEqual(p.calls.tcp, [], 'no port: never TCP');
+});
+
+test('after a failure the service is asked at once, on every probe until it is active again', async () => {
+  const p = prober({ appHealthcheck: false, containers: portless });
+  await p.probe();
+  assert.equal(p.calls.execs.length, 1);
+  p.fixture.serviceActive = false;
+  p.clock.now += 30_000;
+  await p.probe();
+  assert.equal(p.calls.execs.length, 1, 'still within the kept answer');
+  p.clock.now += 5 * 60_000;
+  assert.equal((await p.probe()).failingLevel, 'L2');
+  p.clock.now += 30_000;
+  await p.probe();
+  p.clock.now += 30_000;
+  p.fixture.serviceActive = true;
+  assert.equal((await p.probe()).state, 'running');
+  assert.equal(p.calls.execs.length, 4, 'each probe after the failure asked');
+  p.clock.now += 30_000;
+  await p.probe();
+  assert.equal(p.calls.execs.length, 4, 'active again: kept again');
+});
+
+test('a dependency with a declared port is asked over TCP; one without is asked by exec and kept', async () => {
+  const p = prober({
+    containers: [
+      { name: 'cache', containerName: 'app-notes-cache', type: 'native', port: 6379 },
+      { name: 'worker', containerName: 'app-notes-worker', type: 'native' },
+      { name: 'main', containerName: 'app-notes', type: 'native', primary: true, port: 3000, healthCheck: { type: 'http', retries: 1 } },
+    ],
+    status: { 'app-notes': 'Running', 'app-notes-cache': 'Running', 'app-notes-worker': 'Running' },
+  });
+  assert.equal((await p.probe()).state, 'running');
+  p.clock.now += 30_000;
+  assert.equal((await p.probe()).state, 'running');
+  assert.deepEqual(p.calls.tcp, ['10.0.0.2:6379', '10.0.0.2:6379']);
+  assert.deepEqual(p.calls.execs, ["app-notes-worker: systemctl is-active 'app-notes-worker.service'"]);
 });
 
 test('a stopped or missing container is L1 and asks nothing else', async () => {
@@ -145,7 +221,7 @@ test('an inactive primary service still wins over a waiting dependency, as befor
   });
   const result = await p.probe();
   assert.equal(result.failingLevel, 'L2');
-  assert.match(result.detail, /app-notes\.service is not active/);
+  assert.match(result.detail, /app-notes\.service does not accept connections on port 3000/);
 });
 
 test('a health command is never run at rest: a running container with one is running, with no exec and no fetch', async () => {
@@ -156,4 +232,23 @@ test('a health command is never run at rest: a running container with one is run
   assert.equal((await p.probe()).state, 'running');
   assert.equal(p.calls.fetches, 0);
   assert.deepEqual(p.calls.execs, []);
+});
+
+test('a failure of the app asks its dependencies again at once on the next probe', async () => {
+  const p = prober({
+    containers: [
+      { name: 'worker', containerName: 'app-notes-worker', type: 'native' },
+      { name: 'main', containerName: 'app-notes', type: 'native', primary: true, port: 3000, healthCheck: { type: 'http', retries: 3 } },
+    ],
+    status: { 'app-notes': 'Running', 'app-notes-worker': 'Running' },
+  });
+  assert.equal((await p.probe()).state, 'running');
+  assert.equal(p.calls.execs.length, 1);
+  p.fixture.httpOk = false;
+  p.clock.now += 30_000;
+  assert.equal((await p.probe()).failingLevel, 'L3');
+  assert.equal(p.calls.execs.length, 1, 'the kept answer served this probe');
+  p.clock.now += 30_000;
+  await p.probe();
+  assert.equal(p.calls.execs.length, 2, 'after the failure: asked at once');
 });

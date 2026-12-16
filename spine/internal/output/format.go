@@ -106,6 +106,10 @@ func SSEProgress(step, total int, status, message string) {
 	case "skipped":
 		icon = Yellow + "\u2192" + Reset
 		color = Yellow
+	case "warning", "warn":
+		// Something the owner should know (the install still finished): marked like Warn, not as progress.
+		icon = Yellow + "!" + Reset
+		color = Yellow
 	case "progress", "running":
 		icon = Blue + "\u23f3" + Reset
 		color = Blue

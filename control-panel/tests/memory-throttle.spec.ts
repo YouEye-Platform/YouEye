@@ -21,6 +21,7 @@ function fakeBox(instances: Instance[], options: { held?: string[]; refuseList?:
   const notices: string[] = [];
   let memory = meminfo(4000);
   const deps = {
+    wait: async () => undefined,
     incus: async (method: string, path: string, body?: { config: Record<string, string> }) => {
       if (method === 'GET' && path === '/1.0/instances?recursion=1') {
         if (options.refuseList?.()) return { type: 'error', error: 'Incus is starting' };

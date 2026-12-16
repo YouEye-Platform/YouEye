@@ -297,6 +297,34 @@ async function parseResponse<T>(
   return parsed.data;
 }
 
+/**
+ * A body read up to one chunk past MAX_RESPONSE_BYTES (a chunked answer declares no length): the rest is not read, and
+ * readJsonBody refuses what came as too large.
+ */
+async function readCapped(response: Response): Promise<ArrayBuffer> {
+  const reader = response.body?.getReader();
+  if (!reader) return new ArrayBuffer(0);
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    length += value.byteLength;
+    if (length > MAX_RESPONSE_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      break;
+    }
+  }
+  const joined = Buffer.concat(chunks, length);
+  return joined.buffer.slice(joined.byteOffset, joined.byteOffset + joined.byteLength) as ArrayBuffer;
+}
+
+/**
+ * One request to the service, its body included, within REQUEST_TIMEOUT_MS: a service that sends its headers and then
+ * stalls the body is cut at the same deadline (a broker try holds the platform's admission, client callers' hold).
+ * The answer comes back with its body already read.
+ */
 async function fetchWithDeadline(
   url: string,
   init: RequestInit,
@@ -304,7 +332,15 @@ async function fetchWithDeadline(
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    return await fetch(url, { ...init, redirect: 'error', signal: controller.signal });
+    const response = await fetch(url, { ...init, redirect: 'error', signal: controller.signal });
+    const declaredLength = Number(response.headers.get('content-length'));
+    // Too large to read: answered as it is, and readJsonBody refuses it without reading.
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) {
+      await response.body?.cancel().catch(() => undefined);
+      return new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
+    }
+    const noBody = [101, 204, 205, 304].includes(response.status);
+    return new Response(noBody ? null : await readCapped(response), { status: response.status, statusText: response.statusText, headers: response.headers });
   } catch {
     if (controller.signal.aborted) {
       throw new NamesBrokerError({ status: 504, code: 'broker_request_timeout' });

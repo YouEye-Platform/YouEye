@@ -44,6 +44,8 @@ export async function POST(request: NextRequest) {
     if (refusal) return NextResponse.json(refusal.body, { status: refusal.status });
     throw error;
   }
+  // A person added: apps that serve AI models and let them in give them their models.
+  void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile()).catch(() => undefined);
 
   const client = await ensureClient({
     clientId: body.clientId,

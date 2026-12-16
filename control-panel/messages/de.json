@@ -2713,7 +2713,10 @@
     "m94ef44dffb13": "Du hast keinen Zugriff auf diese App",
     "m654d7d9ab20c": "Diese App ist nicht für dich freigegeben, oder dein Zugriff wurde entfernt. Bitte die Person, die dieses Gerät verwaltet, um Zugriff und versuche es dann erneut.",
     "connectionFailedAtInstallBusy": "Bei der Installation nicht verbunden: Bei einer der Apps lief gerade ein anderer Vorgang. Genehmigen Sie die Verbindung, um es erneut zu versuchen.",
-    "connectionFailedAtInstallError": "Bei der Installation nicht verbunden: Die Verbindung konnte nicht eingerichtet werden. Genehmigen Sie die Verbindung, um es erneut zu versuchen."
+    "connectionFailedAtInstallError": "Bei der Installation nicht verbunden: Die Verbindung konnte nicht eingerichtet werden. Genehmigen Sie die Verbindung, um es erneut zu versuchen.",
+    "m7d93cc69dab1": "Dieser Link ist zu lang",
+    "m7490390f4fd3": "Dieser Link ist zu lang, um ihn über die Anmeldung hinweg zu behalten. Melde dich an und öffne den Link dann erneut.",
+    "m203243986eb0": "Ein Systemupdate läuft; prüfe es noch einmal, wenn es fertig ist."
   },
   "settingsNavigation": {
     "profile": "Profil",
@@ -2884,6 +2887,8 @@
       "onlyUsersOn": "Nur Sie können sie öffnen. Wer sonst, legen Sie unter {app} → Zugriff fest.",
       "onlyUsersOnEveryone": "Alle in Ihrem Haushalt können sie öffnen, sonst niemand. Wer genau, legen Sie unter {app} → Zugriff fest.",
       "onlyUsersOnKept": "Sie behält, wer sie bisher öffnen durfte. Ändern Sie das unter {app} → Zugriff.",
+      "keptOnlyMe": "Bisher konnten alle in Ihrem Haushalt sie öffnen. Mit der YouEye-Anmeldung ist jede zugelassene Person ihr Admin, daher beginnt sie mit „Nur ich“ für ihren Besitzer, wie eine neue Installation. Personen fügen Sie unter {app} → Zugriff hinzu.",
+      "keptPeople": "Sie behält, wer sie bisher öffnen durfte: {people}. Ändern Sie das unter {app} → Zugriff.",
       "accessLabel": "Wer im Haushalt sie nutzen darf",
       "accessEveryone": "Alle",
       "accessOnlyMe": "Nur ich",
@@ -2906,7 +2911,12 @@
       "connectTitle": "Verbinden mit",
       "connectHint": "{app} wird bei der Installation mit diesen Apps verbunden. Was Sie ausschalten, wartet unter Einstellungen → Apps → Verbindungen.",
       "connectNoDescription": "{from} wird für die Arbeit mit {to} eingerichtet.",
-      "connectDismissed": "Diese haben Sie früher abgelehnt."
+      "connectDismissed": "Diese haben Sie früher abgelehnt.",
+      "awayFromHome": "Mit {network} erreichen deine Handys und Laptops {site} von unterwegs. Nichts wird zum Internet hin geöffnet.",
+      "aiNoModel": "YouEye AI hat noch kein Modell: Füge unter Einstellungen → KI einen Anbieter hinzu oder installiere ohne KI.",
+      "aiOff": "Ohne KI installieren",
+      "aiOpenSettings": "Einstellungen → KI öffnen",
+      "aiGroupNoModel": "Diese Modellgruppe hat noch kein Modell: Wähle eine andere oder installiere ohne KI."
     },
     "trending": "Im Trend",
     "trendingHint": "Beliebte Apps und die, die gerade am schnellsten Sterne sammeln, nach ihren öffentlichen Zahlen.",
@@ -3066,8 +3076,8 @@
     },
     "machine": {
       "title": "Dieses Gerät",
-      "description": "Seine Festplatte, sein Netzwerkadapter und wer sich an seinem Bildschirm anmelden darf.",
-      "hint": "Festplatte, Netzwerkadapter und Konsolenanmeldung"
+      "description": "Seine Festplatte, sein Netzwerkadapter, wer sich an seinem Bildschirm anmelden darf und wann dieser Bildschirm ausgeht.",
+      "hint": "Festplatte, Netzwerkadapter, Konsolenanmeldung und Bildschirm"
     },
     "health": {
       "hint": "Prüfungen und Reparaturen mit einem Klick"
@@ -3336,7 +3346,11 @@
     "update": {
       "installed": "Installierte Version",
       "upToDate": "Sie haben die neueste Version dieses Kanals.",
-      "reinstall": "YouEye {version} erfordert eine Neuinstallation: Es lässt sich nicht als Update von dieser Version installieren. Sichern Sie den ganzen Server, installieren Sie {version} mit seinem Installationsprogramm und stellen Sie dann die Sicherung wieder her."
+      "reinstall": "YouEye {version} erfordert eine Neuinstallation: Es lässt sich nicht als Update von dieser Version installieren. Sichern Sie den ganzen Server, installieren Sie {version} mit seinem Installationsprogramm und stellen Sie dann die Sicherung wieder her.",
+      "noAddress": "Das Update wurde rückgängig gemacht, weil das Gerät nach seinem Neustart {minutes, plural, one {# Minute} other {# Minuten}} lang keine Netzwerkadresse hatte.",
+      "noAddressRetry": "Es versucht es erneut.",
+      "noAddressByHand": "Aktualisieren Sie erneut, sobald das Gerät seine Adresse hat.",
+      "networkChangePending": "Eine Änderung der Netzwerkeinstellung des Geräts wartet darauf, behalten oder rückgängig gemacht zu werden. Erledigen Sie das unter „Dieses Gerät“ und aktualisieren Sie dann."
     },
     "channel": {
       "line": "Kanal: {channel}",
@@ -3467,7 +3481,8 @@
       "description": "Wie dieser Server erreicht wird, Namensauflösung und Werbeblocker",
       "tabs": {
         "address": "Adresse & HTTPS",
-        "dns": "DNS & Werbeblocker"
+        "dns": "DNS & Werbeblocker",
+        "remote": "Unterwegs"
       },
       "dns": {
         "adBlocking": "Werbeblocker",
@@ -3816,6 +3831,7 @@
     "waitingNext": "Startet gleich",
     "waitingBackup": "Wartet, bis eine Sicherung oder Wiederherstellung fertig ist",
     "waitingSystem": "Wartet, bis das System-Update fertig ist",
+    "waitingStarting": "Wartet, bis der Server fertig gestartet ist",
     "automatic": "(automatisches Update)",
     "cancel": "Abbrechen",
     "cancelling": "Wird abgebrochen…",
@@ -3850,5 +3866,193 @@
     "dataBodyPercent": "{percent} % des Platzes für Apps und ihre Daten sind belegt.",
     "dataAdvice": "Entferne Apps oder Dateien, die du nicht mehr brauchst, oder plane eine größere Festplatte ein.",
     "dataAdviceCritical": "App-Installationen und -Wiederherstellungen sowie Updates der eigenen Dienste von YouEye (Datenbank, Webserver, Pi-hole) warten, bis wieder Platz frei ist. Entferne Apps oder Dateien, die du nicht mehr brauchst, oder wechsle auf eine größere Festplatte."
+  },
+  "awayFromHome": {
+    "title": "Unterwegs",
+    "intro": "Mit {app} erreichen deine Handys und Laptops {box} über {network}, wenn du unterwegs bist: mit denselben Adressen und derselben Anmeldung wie zu Hause. Nichts auf {box} wird zum Internet hin geöffnet.",
+    "checkAgain": "Erneut prüfen",
+    "loadFailed": "Der Zustand dieser App kann gerade nicht gelesen werden.",
+    "stepsLabel": "Schritte zum Verbinden",
+    "steps": {
+      "signIn": "Bei {network} anmelden",
+      "approve": "{box} in {network} freigeben",
+      "add": "{box} in deinem {network}-Dashboard hinzufügen",
+      "connected": "Verbunden"
+    },
+    "done": "Erledigt",
+    "connected": "Verbunden",
+    "signInHint": "Melde dich mit dem {network}-Konto an, das deine Handys und Laptops nutzen. {box} wird dann eines der Geräte in diesem Netz.",
+    "signInButton": "Bei {network} anmelden",
+    "signInNoLink": "{app} hat noch keinen Anmeldelink. Prüfe gleich noch einmal.",
+    "approveHint": "Gib in der {network}-Verwaltung die Route frei, die dieses Gerät anbietet, damit deine Handys und Laptops sie nutzen können. Schalte für {box} den Schlüsselablauf aus, damit es verbunden bleibt.",
+    "consoleButton": "{network}-Verwaltung öffnen",
+    "addHint": "Füge {box} in deinem {network}-Dashboard als Ressource dieses Geräts (Routing-Peer oder Site) mit seinen Namen hinzu, damit deine Handys und Laptops es erreichen.",
+    "checkHint": "Dein {network}-Dashboard braucht {box} als Ressource dieses Geräts, mit diesen Werten. {app} kann nicht immer erkennen, ob sie dort ist: Wenn Handys und Laptops {box} nicht erreichen, prüfe es im Dashboard.",
+    "dashboardButton": "{network}-Dashboard öffnen",
+    "connectedAs": "Mit {network} verbunden als {account}.",
+    "connectedHint": "Handys und Laptops, die bei {network} angemeldet sind, erreichen {box} unter den gewohnten Adressen.",
+    "appSays": "{app} meldet: {message}",
+    "state": {
+      "stopped": "{app} ist gestoppt. Starte die App, um zu verbinden.",
+      "starting": "{app} startet. Prüfe gleich noch einmal.",
+      "error": "{network} ist nicht verbunden.",
+      "unknown": "{app} hat noch nicht gemeldet, wie es verbunden ist. Prüfe gleich noch einmal."
+    },
+    "homeNetwork": "Dein ganzes Heimnetz",
+    "homeNetworkOff": "Aus: Unterwegs ist nur {box} selbst erreichbar. Schalte es ein, um auch andere Geräte zu Hause zu erreichen (einen Drucker, ein NAS); {app} kann sie dann ebenfalls erreichen.",
+    "homeNetworkOn": "An: Unterwegs ist jedes Gerät in deinem Heimnetz über {box} erreichbar, und {app} kann sie ebenfalls erreichen.",
+    "homeNetworkUnknown": "Dieser Server kennt die Größe ihres Heimnetzes noch nicht, daher kann das ganze Heimnetz nicht angeboten werden. Sieh unter Einstellungen → Netzwerk nach.",
+    "exitNode": "Als Exit-Node nutzen",
+    "exitNodeHint": "Handys und Laptops unterwegs dürfen ihren gesamten Internetverkehr über {box} senden, als wären sie zu Hause. Jedes Gerät wählt das in {network}.",
+    "saving": "Wird gespeichert, {app} startet neu…",
+    "changedApprove": "Gib die Änderung auch in der {network}-Verwaltung frei.",
+    "changedDashboard": "Passe die Ressource in deinem {network}-Dashboard entsprechend an.",
+    "details": "Details",
+    "values": {
+      "boxAddress": "Adresse des Servers",
+      "homeNetwork": "Heimnetz",
+      "offered": "Jetzt angeboten",
+      "names": "Namen",
+      "checked": "Geprüft",
+      "appSays": "{app} meldet",
+      "notKnown": "Nicht bekannt"
+    },
+    "getAppHint": "Installiere {network} auf Handys und Laptops und melde dich mit demselben Konto an.",
+    "getApp": "{network} holen",
+    "copy": "Kopieren",
+    "copied": "Kopiert",
+    "copyLabel": "{what} kopieren",
+    "errors": {
+      "homeNetworkUnknown": "Dieser Server kennt ihr Heimnetz noch nicht, daher wurde nichts geändert. Sieh unter Einstellungen → Netzwerk nach und versuche es dann erneut.",
+      "renderFailed": "Die Einstellungen der App konnten mit dieser Wahl nicht geschrieben werden, daher wurde nichts geändert.",
+      "busy": "{app} ist mit einer anderen Änderung beschäftigt. Versuche es gleich noch einmal.",
+      "installing": "{app} wird noch installiert.",
+      "failed": "Die Änderung konnte nicht gespeichert werden."
+    },
+    "network": {
+      "intro": "Apps, mit denen deine Handys und Laptops diesen Server von unterwegs erreichen, über ein Netz deiner eigenen Geräte. Nichts auf dem Server wird zum Internet hin geöffnet.",
+      "loading": "Apps werden gelesen…",
+      "loadFailed": "Die Apps können gerade nicht gelesen werden.",
+      "none": "Noch keine App für unterwegs installiert.",
+      "getApp": "App holen",
+      "another": "Weitere App holen",
+      "state": {
+        "connected": "Verbunden",
+        "sign-in": "Anmeldung nötig",
+        "waiting": "Wartet auf Freigabe",
+        "starting": "Startet",
+        "error": "Nicht verbunden",
+        "stopped": "Gestoppt",
+        "unknown": "Noch nicht bekannt"
+      }
+    },
+    "notice": {
+      "signInTitle": "{network} auf {box} muss neu angemeldet werden",
+      "signInMessage": "Handys und Laptops unterwegs erreichen {box} über {network} erst wieder nach einer neuen Anmeldung. Öffne die Einstellungen der App, um dich anzumelden.",
+      "errorTitle": "{network} auf {box} ist nicht verbunden",
+      "errorMessage": "Handys und Laptops unterwegs erreichen {box} über {network} gerade nicht. Die Einstellungen der App sagen, warum.",
+      "approveTitle": "{network} auf {box} muss bestätigt werden",
+      "approveMessage": "Handys und Laptops unterwegs erreichen {box} über {network} erst, wenn es in der {network}-Adminkonsole bestätigt ist: das Gerät oder die Route, die es jetzt anbietet (nach einer neuen Adresse oder einer Änderung der Einstellungen). Die Einstellungen der App zeigen, was zu bestätigen ist.",
+      "resourceTitle": "{network} auf {box}: die Ressource muss angepasst werden",
+      "resourceMessage": "Handys und Laptops unterwegs erreichen {box} über {network} erst, wenn die Ressource in deinem {network}-Dashboard wieder zu dem passt, was es jetzt anbietet (nach einer neuen Adresse oder einer Änderung der Einstellungen). Die Einstellungen der App zeigen die Werte."
+    }
+  },
+  "screenOff": {
+    "title": "Bildschirm",
+    "description": "Der Bildschirm, der am Gerät selbst angeschlossen ist.",
+    "label": "Bildschirm des Geräts ausschalten nach",
+    "never": "Nie",
+    "minutes": "{minutes, plural, one {# Minute} other {# Minuten}}",
+    "hint": "Jede Taste auf der Tastatur des Geräts schaltet ihn wieder ein, die Taste S am Gerät schaltet ihn sofort aus. Während YouEye installiert wird oder Aufmerksamkeit braucht, bleibt er an.",
+    "saved": "Der Bildschirm geht nach {minutes, plural, one {# Minute} other {# Minuten}} ohne Tastendruck aus.",
+    "savedNever": "Der Bildschirm bleibt an.",
+    "saveFailed": "Die Bildschirmeinstellung konnte nicht gespeichert werden."
+  },
+  "hostNetwork": {
+    "change": "Ändern",
+    "changeHint": "Wie das Gerät seine Adresse bekommt",
+    "close": "Schließen",
+    "cancel": "Abbrechen",
+    "apply": "Übernehmen",
+    "sheetTitle": "Adresse des Geräts ändern",
+    "sheetDescription": "Das Gerät prüft die neue Einstellung und kehrt zur jetzigen zurück, wenn sie nicht funktioniert.",
+    "modeLabel": "Wie das Gerät seine Adresse bekommt",
+    "modeDhcp": "Automatisch (DHCP)",
+    "modeStatic": "Feste Adresse",
+    "address": "Adresse",
+    "subnet": "Subnetz",
+    "gateway": "Gateway",
+    "dns": "DNS-Server",
+    "hintRange": "Wähle eine Adresse außerhalb des automatischen Bereichs deines Routers oder reserviere sie im Router.",
+    "hintDns": "Wenn dein Router dieses Gerät als DNS-Server verteilt, ändere das auch im Router.",
+    "consequenceMoves": "Das Gerät zieht auf {address} um. Öffne es unter {url} (oder über den Namen deines Geräts) und tippe innerhalb von 5 Minuten auf Behalten, sonst kehrt es von selbst zurück.",
+    "consequenceStays": "Das Gerät bleibt auf {address}. Tippe innerhalb von 5 Minuten auf Behalten, sonst kehrt es von selbst zurück.",
+    "consequenceDhcp": "Die neue Adresse steht auf dem Bildschirm des Geräts oder in deinem Router. Öffne es dort und tippe innerhalb von 5 Minuten auf Behalten, sonst kehrt es von selbst zurück.",
+    "consequenceFixedIncomplete": "Fülle Adresse, Subnetz, Gateway und DNS-Server aus.",
+    "phase": {
+      "applying": "Wird übernommen",
+      "checking": "Netzwerk wird geprüft",
+      "moving": "Dienste des Geräts ziehen um",
+      "waiting_keep": "Wartet auf dich",
+      "undoing": "Kehrt zurück"
+    },
+    "waitingTime": "Wartet auf dich: noch {time}",
+    "waitingHint": "Die neue Einstellung funktioniert. Behalte sie oder tippe auf Rückgängig, um zur vorherigen zurückzukehren.",
+    "keep": "Behalten",
+    "undo": "Rückgängig",
+    "openAt": "Wenn diese Seite nicht mehr antwortet, öffne <link>{url}</link> (oder den Namen deines Geräts).",
+    "unreachable": "Die Systemsteuerung antwortet unter dieser Adresse gerade nicht. Sie startet neu, während die Dienste des Geräts umziehen.",
+    "lastKept": "Letzte Änderung ({date}): behalten.",
+    "lastWentBack": "Letzte Änderung ({date}) zurückgenommen: {reason}",
+    "reasons": {
+      "link_down": "Das Netzwerkkabel hat die Verbindung verloren.",
+      "address_unavailable": "Die neue Adresse ließ sich nicht verwenden. Vielleicht hat sie ein anderes Gerät.",
+      "route_unavailable": "Mit der neuen Einstellung erreichte das Gerät sein Gateway nicht.",
+      "dns_unavailable": "Der DNS-Server hat nicht geantwortet.",
+      "clock_unusable": "Das Gerät konnte seine Uhr mit der neuen Einstellung nicht prüfen.",
+      "source_unavailable": "Mit der neuen Einstellung erreichte das Gerät das Internet nicht.",
+      "source_invalid": "Mit der neuen Einstellung erreichte das Gerät das Internet nicht.",
+      "move_failed": "Die Dienste des Geräts konnten nicht auf die neue Adresse umziehen.",
+      "not_kept": "„Behalten“ wurde nicht innerhalb von 5 Minuten gedrückt.",
+      "undo_requested": "Rückgängig wurde getippt.",
+      "interrupted": "Das Gerät hat neu gestartet, bevor die Änderung behalten wurde.",
+      "invalid_profile": "Die neue Einstellung ließ sich nicht auf den kabelgebundenen Adapter des Geräts anwenden.",
+      "no_adapter": "Die neue Einstellung ließ sich nicht auf den kabelgebundenen Adapter des Geräts anwenden.",
+      "check_failed": "Das Gerät konnte die neue Einstellung nicht verwenden.",
+      "unavailable": "Das Gerät konnte die neue Einstellung nicht verwenden.",
+      "invalid_source": "Die Updatequelle des Geräts ist keine sichere HTTPS-Adresse, daher ließ sich die neue Einstellung nicht prüfen.",
+      "save_failed": "Die neue Einstellung ließ sich auf dem Gerät nicht speichern.",
+      "launch_failed": "Die Änderung ließ sich auf dem Gerät nicht starten.",
+      "unknown": "Die neue Einstellung hat nicht funktioniert."
+    },
+    "refused": {
+      "busy": "Ein Systemupdate, eine Wiederherstellung oder eine Kopie des Geräts läuft. Ändere das Netzwerk, wenn sie fertig ist.",
+      "update_pending": "Ein Systemupdate wartet auf die Installation. Installiere oder verwirf es zuerst, dann ändere das Netzwerk.",
+      "pending": "Eine andere Netzwerkänderung wartet auf Behalten oder Rückgängig.",
+      "unchanged": "Das ist bereits die Einstellung des Geräts.",
+      "not_ready": "Das Netzwerk des Geräts ist noch nicht bereit für eine Änderung. Versuche es in einer Minute erneut.",
+      "app_work": "Apps werden gerade installiert oder aktualisiert, oder eine Sicherung läuft. Ändere das Netzwerk, wenn das fertig ist."
+    },
+    "applyFailed": "Die Änderung konnte nicht gestartet werden.",
+    "actionFailed": "Das hat das Gerät nicht erreicht. Versuche es erneut.",
+    "keepLine": "Neue Netzwerkeinstellung behalten",
+    "keepLineTime": "Neue Netzwerkeinstellung behalten ({time})",
+    "problems": {
+      "mode_invalid": "Wähle Automatisch (DHCP) oder Feste Adresse.",
+      "required": "Bitte ausfüllen.",
+      "address_invalid": "Gib eine IPv4-Adresse ein, z. B. 192.168.1.50.",
+      "subnet_invalid": "Gib ein Präfix wie 24 oder eine Maske wie 255.255.255.0 ein.",
+      "subnet_mismatch": "Das passt nicht zum /nn hinter der Adresse. Gleiche beide an oder lass es bei der Adresse weg.",
+      "prefix_range": "Verwende ein Präfix von 8 bis 30 (eine Maske von 255.0.0.0 bis 255.255.255.252).",
+      "network_address": "Das ist die Adresse des Netzwerks selbst. Wähle eine andere.",
+      "broadcast_address": "Das ist die Broadcast-Adresse des Netzwerks. Wähle eine andere.",
+      "address_reserved": "Diese Adresse kann kein Gerät in deinem Netzwerk haben.",
+      "gateway_invalid": "Gib die IPv4-Adresse deines Routers ein, z. B. 192.168.1.1.",
+      "gateway_outside": "Das Gateway muss im Subnetz des Geräts liegen.",
+      "gateway_is_address": "Das Gateway kann nicht die eigene Adresse des Geräts sein.",
+      "dns_invalid": "Gib eine einzelne IPv4-Adresse ein, z. B. 192.168.1.1.",
+      "dns_reserved": "Diese Adresse kann nicht als DNS-Server dienen."
+    },
+    "wiredOnly": "Nur kabelgebundenes Ethernet und IPv4. Ist das Gerät gar nicht erreichbar, ändern oder reparieren Sie die Verbindung direkt am Gerät."
   }
 }

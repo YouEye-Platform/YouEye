@@ -66,13 +66,12 @@ export function YouEyeButton({
     if (!uiBaseOrigin) return;
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== uiBaseOrigin) return;
+      // Only the sheet's own list: the header's frames on the same page send the same messages.
+      if (!listFrame.current || event.source !== listFrame.current.contentWindow) return;
       if (event.data?.type === "youeye:notifications" && typeof event.data.unread_count === "number") {
         setTold({ from: unreadCount, count: event.data.unread_count });
       }
-      if (
-        event.data?.type === "youeye:resize" && typeof event.data.height === "number" && Number.isFinite(event.data.height) &&
-        listFrame.current && event.source === listFrame.current.contentWindow
-      ) {
+      if (event.data?.type === "youeye:resize" && typeof event.data.height === "number" && Number.isFinite(event.data.height)) {
         setListHeight(Math.max(0, Math.ceil(event.data.height)));
       }
     };

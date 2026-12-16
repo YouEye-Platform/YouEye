@@ -10,7 +10,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { tlsStorage, type StoredCert } from '@/lib/acme/storage';
 import { withCaddyMutation } from '@/lib/caddy/serial';
-import { withIndependentCopyExclusion } from '@/lib/market/update-admission';
+import { isPlatformUpdateRefusal, withIndependentCopyExclusion } from '@/lib/market/update-admission';
 import { spineClient } from '@/lib/spine/client';
 import {
   applyBundleIdentity,
@@ -206,18 +206,27 @@ export async function namesJobStatus(): Promise<NamesJobStatus> {
 }
 
 /** Generate (or reuse) the key and CSR, then request the certificate. */
-async function requestWithCsr(state: NamesLifecycleState, io: NamesJobIO): Promise<NamesLifecycleState> {
+/**
+ * The certificate request with the job's key and CSR (made and saved first when there are none). `write` runs each
+ * write of the job's state: the background job takes a short hold for each (`io.exclusive`), never one across the
+ * broker call.
+ */
+async function requestWithCsr(
+  state: NamesLifecycleState,
+  io: NamesJobIO,
+  write: <T>(work: () => Promise<T>) => Promise<T> = (work) => work(),
+): Promise<NamesLifecycleState> {
   if (!state.termsVersion) throw new Error('youeye_names_provisioning_material_missing');
   let current = state;
   if (!current.provisioning?.privateKeyPem || !current.provisioning.csrPem) {
     const generated = await io.generateCsr(state.fqdn);
-    current = await advance(state.name, 'certificate_requested', {
+    current = await write(() => advance(state.name, 'certificate_requested', {
       privateKeyPem: generated.keyPem,
       csrPem: generated.csrPem,
-    });
+    }));
   }
   await io.requestCertificate(current.name, current.provisioning!.csrPem!, state.termsVersion);
-  return advance(current.name, 'certificate_waiting');
+  return write(() => advance(current.name, 'certificate_waiting'));
 }
 
 /**
@@ -329,11 +338,30 @@ async function waitForCertificate(state: NamesLifecycleState, io: NamesJobIO): P
 /**
  * From any stored stage to `healthy`: the same key and CSR, the request when
  * no certificate exists yet (idempotent at the broker), the wait, validation,
- * Caddy and storage.
+ * Caddy and storage. The job holds the platform's admission (`io.exclusive`)
+ * only to read and write its own state and to install the certificate, never
+ * during a broker call (each try takes its own short hold, client.ts) or the
+ * up-to-10-minute wait, so a System update never waits behind a slow broker
+ * (Spine waits at most 60 s for the platform).
  */
 async function completeNamesProvisioning(io: NamesJobIO): Promise<void> {
-  let state = await readNamesLifecycleState();
-  if (!state || state.status !== 'provisioning' || !state.provisioning) return;
+  const job = await io.exclusive(async () => {
+    const state = await readNamesLifecycleState();
+    return state && state.status === 'provisioning' && state.provisioning ? state : null;
+  });
+  if (!job) return;
+  const requested = await requestNamesCertificate(job, io);
+  const issued = requested.issued ?? await waitForCertificate(requested.state, io);
+  const installed = await io.exclusive(() => installNamesCertificate(requested.state, issued, io));
+  if (installed) await firstHeartbeat(installed, io);
+}
+
+/** Outside any hold: the certificate if the broker has it already, else the request. */
+async function requestNamesCertificate(
+  job: NamesLifecycleState,
+  io: NamesJobIO,
+): Promise<{ state: NamesLifecycleState; issued: CurrentCertificate | null }> {
+  let state = job;
   if (!state.termsVersion) throw new Error('youeye_names_provisioning_material_missing');
   const service = await io.service();
   if (
@@ -345,14 +373,28 @@ async function completeNamesProvisioning(io: NamesJobIO): Promise<void> {
   // Once issued, a new request would be a renewal outside its window, so ask
   // for the certificate first. Otherwise repeat the request with the saved
   // CSR: the broker answers it with the same (pending or failed) job.
-  let issued = state.provisioning.privateKeyPem && state.provisioning.csrPem
+  const issued = state.provisioning?.privateKeyPem && state.provisioning.csrPem
     ? await io.currentCertificate(state.name)
     : null;
-  if (!issued) {
-    state = await requestWithCsr(state, io);
-    issued = await waitForCertificate(state, io);
+  if (!issued) state = await requestWithCsr(state, io, (work) => io.exclusive(work));
+  return { state, issued };
+}
+
+/**
+ * Under the hold again: install the certificate, if the job is still this name's (it may have been released).
+ * Returns what the first heartbeat sends, or null when the name was released during the install.
+ */
+async function installNamesCertificate(
+  requested: NamesLifecycleState,
+  issued: CurrentCertificate,
+  io: NamesJobIO,
+): Promise<{ name: string; validated: ValidatedCertificate } | null> {
+  const state = await readNamesLifecycleState();
+  if (!state || state.status !== 'provisioning' || state.name !== requested.name || state.fqdn !== requested.fqdn
+    || !state.provisioning?.privateKeyPem) {
+    throw new NamesJobError('names_job_cancelled', 'The YouEye Names address was released.');
   }
-  const keyPem = state.provisioning!.privateKeyPem!;
+  const keyPem = state.provisioning.privateKeyPem;
   await advance(state.name, 'certificate_received');
   const validated = io.validate({ certificateChain: issued.certificateChain, privateKeyPem: keyPem, fqdn: state.fqdn });
   if (
@@ -390,17 +432,24 @@ async function completeNamesProvisioning(io: NamesJobIO): Promise<void> {
       lastError: null,
     };
   });
-  if (cancelled) return;
+  if (cancelled) return null;
   console.log(`[youeye-names] certificate for ${state.fqdn} issued in ${Math.round((Date.parse(completedAt) - Date.parse(state.provisioning!.startedAt)) / 1000)} s (lease claimed ${state.provisioning!.startedAt}, active ${completedAt})`);
+  return { name: state.name, validated };
+}
+
+/** Outside the hold: the first heartbeat after the install; a failure is retried by maintenance. */
+async function firstHeartbeat(installed: { name: string; validated: ValidatedCertificate }, io: NamesJobIO): Promise<void> {
+  const { name, validated } = installed;
   try {
     const ip = (await io.currentIp()).trim();
-    await io.heartbeat(state.name, {
+    await io.heartbeat(name, {
       currentIp: ip,
       certificateFingerprint: validated.brokerFingerprint,
       certificateExpiresAt: validated.expiresAt,
       caddyStatus: 'healthy',
     });
-    await updateNamesLifecycleState((current) => ({ ...current, lastHeartbeatAt: new Date().toISOString() }));
+    await io.exclusive(() => updateNamesLifecycleState((current) => (current.name === name
+      ? { ...current, lastHeartbeatAt: new Date().toISOString() } : current)));
   } catch (error) {
     console.warn('[youeye-names] first heartbeat will retry automatically:', error instanceof Error ? error.message : 'unknown error');
   }
@@ -412,7 +461,12 @@ async function completeNamesProvisioning(io: NamesJobIO): Promise<void> {
  */
 export function followNamesJob(io: NamesJobIO = defaultNamesJobIO): Promise<void> {
   if (job.follow) return job.follow;
-  const run = io.exclusive(() => completeNamesProvisioning(io)).catch(async (error) => {
+  const run = completeNamesProvisioning(io).catch(async (error) => {
+    // A System update owns the platform: postponed, not failed (maintenance or the next start resumes the job).
+    if (isPlatformUpdateRefusal(error)) {
+      console.log('[youeye-names] a System update is running; the certificate job resumes after it');
+      throw error;
+    }
     if (!(error instanceof NamesJobError && error.code === 'names_job_cancelled')) {
       await markNamesFailure(error).catch(() => undefined);
       throw error;

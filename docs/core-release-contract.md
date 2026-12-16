@@ -678,8 +678,8 @@ when it has none), a PostgreSQL postmaster with a CHECKPOINT and SIGINT, up to 6
 left (the CHECKPOINT is bounded: 5 s to connect, 30 s to run; the command gets a minute beyond the stop's own
 time). The image's stop signal and entry point come from the OCI config in the image's metadata
 (`/var/lib/incus/images/<fingerprint>`); a container with its own init, one whose entry point can't be read, and one
-with `boot.autorestart` (the core parts: Incus would start it again when its app exits by itself) go straight to
-Incus's stop. So does, after its try, one without `sh` and `sleep` (the stop runs as a small shell script; YouEye AI's
+with `boot.autorestart` (the core parts, and Caddy, Pi-hole, YouEye AI and PostgreSQL: Incus would start it again
+when its app exits by itself; each of them stops cleanly on Incus's stop) go straight to Incus's stop. So does, after its try, one without `sh` and `sleep` (the stop runs as a small shell script; YouEye AI's
 image has no shell) and one that still runs two seconds after its app's process exited (an app whose child outlives
 it, such as Immich's machine learning server). Before the update's own restarts of the host (`activate-host`, a restart owed after it, the
 recovery's restart into the previous slot) every running container gets the same stop first (`youeye-postgres` up
