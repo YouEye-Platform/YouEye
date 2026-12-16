@@ -26,6 +26,8 @@ const ERROR_COPY: Record<string, ErrorCopy> = {
   invalid_request: { title: 'm6e3f811c2d28', message: 'm5e1275548954' },
   // You don’t have access to this app / This app isn’t shared with you, or your access to it was taken away…
   app_access_denied: { title: 'm94ef44dffb13', message: 'm654d7d9ab20c' },
+  // This link is too long / This link is too long to keep through sign-in. Sign in, then open the link again.
+  link_too_long: { title: 'm7d93cc69dab1', message: 'm7490390f4fd3' },
   // Something needs attention / Something went wrong completing this request…
   default: { title: 'm709b8bec79cb', message: 'm32b7d7959cc2' },
 };

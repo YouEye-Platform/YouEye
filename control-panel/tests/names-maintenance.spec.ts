@@ -369,3 +369,216 @@ test('a check puts the box certificate back when something loaded the Names cert
   assert.equal(await run(box), null);
   assert.equal(box.serves(), 'box-ca');
 });
+
+/** The real platform admission (update-admission.ts) around the box: what Spine's System update gives way to. */
+async function realAdmission() {
+  const admission = await import('../src/lib/market/update-admission');
+  const { AppUpdateJournalStore } = await import('../src/lib/market/update-journal');
+  const { AppUpdateExecutorLock } = await import('../src/lib/market/update-executor-lock');
+  const directory = process.env.YOUEYE_APP_UPDATE_JOURNAL_DIR!;
+  new AppUpdateJournalStore(directory);
+  const reservation = path.join(directory, 'core-reservation.json');
+  const { writeFileSync } = await import('node:fs');
+  return {
+    exclusive: admission.withIndependentCopyExclusion,
+    /** Spine's update: both locks exclusively, without waiting (it would fail while Names work holds them). */
+    updateCanTakeThePlatform() {
+      const gate = AppUpdateExecutorLock.acquire(path.join(directory, 'core-admission.flock'), 'exclusive');
+      try { AppUpdateExecutorLock.acquire(path.join(directory, 'core-lifecycle.flock'), 'exclusive').release(); }
+      finally { gate.release(); }
+      return true;
+    },
+    reserve() {
+      writeFileSync(reservation, JSON.stringify({ schema: 'youeye.core-lifecycle.v1', request_id: 'update-1', manifest_sha256: 'c'.repeat(64) }), { mode: 0o600 });
+    },
+    release() { rmSync(reservation, { force: true }); },
+  };
+}
+
+test('the certificate wait holds nothing: a System update can take the platform meanwhile, and the renewal completes', async () => {
+  const platform = await realAdmission();
+  const box = fakeBox(await healthyName(20 * DAY));
+  box.io.exclusive = platform.exclusive;
+  const issue = box.io.currentCertificate;
+  let polls = 0;
+  let tookDuringWait = false;
+  // Each broker poll takes its own short hold, as client.ts does.
+  box.io.currentCertificate = (name) => platform.exclusive(async () => (++polls === 1 ? null : issue(name)));
+  box.io.delay = async () => { tookDuringWait = platform.updateCanTakeThePlatform(); };
+  assert.equal(await run(box), null);
+  assert.equal(tookDuringWait, true);
+  assert.equal(polls, 2);
+  assert.deepEqual(box.calls.store, [[NEW_KEY]]);
+  const saved = await state.readNamesLifecycleState();
+  assert.equal(saved?.status, 'healthy');
+  assert.equal(saved?.certificate?.fingerprint, 'n'.repeat(64));
+});
+
+test('a System update refusing the work postpones it: no failure, no attention, and the next run renews', async () => {
+  const platform = await realAdmission();
+  try {
+    // Refused at the start: nothing is sent.
+    const box = fakeBox(await healthyName(20 * DAY));
+    box.io.exclusive = platform.exclusive;
+    platform.reserve();
+    assert.equal(await maintenance.runNamesMaintenance(box.io), 'postponed');
+    assert.equal(box.count('heartbeat'), 0);
+    let saved = await state.readNamesLifecycleState();
+    assert.equal(saved?.status, 'healthy');
+    assert.equal(saved?.lastError, null);
+
+    // Refused during the wait (the update reserved the platform after the request): nothing installed, no attention.
+    platform.release();
+    const issue = box.io.currentCertificate;
+    box.io.currentCertificate = (name) => platform.exclusive(() => issue(name));
+    box.io.delay = async () => undefined;
+    const requestCertificate = box.io.requestCertificate;
+    box.io.requestCertificate = async (name, csr, terms) => { await requestCertificate(name, csr, terms); platform.reserve(); };
+    assert.equal(await maintenance.runNamesMaintenance(box.io), 'postponed');
+    assert.equal(box.count('request'), 1);
+    assert.equal(box.count('store'), 0);
+    saved = await state.readNamesLifecycleState();
+    assert.notEqual(saved?.status, 'attention');
+    assert.equal(saved?.lastError, null);
+    // Still due: the loop's next tick runs it again.
+    assert.equal(await maintenance.namesMaintenanceDue(box.now()), true);
+
+    // The next run takes up the renewal already requested: no second request, and the first request's key goes in.
+    platform.release();
+    box.io.requestCertificate = requestCertificate;
+    const generateCsr = box.io.generateCsr;
+    box.io.generateCsr = async () => ({ keyPem: 'a second key that must not be used', csrPem: 'csr-2' });
+    assert.equal(await maintenance.runNamesMaintenance(box.io), 'checked');
+    assert.equal(box.count('request'), 1);
+    assert.deepEqual(box.calls.store, [[NEW_KEY]]);
+    saved = await state.readNamesLifecycleState();
+    assert.equal(saved?.status, 'healthy');
+
+    // Taken up once only: a later renewal is a new request.
+    box.io.generateCsr = generateCsr;
+    const heartbeat = box.io.heartbeat;
+    box.io.heartbeat = async (name, input) => ({ ...(await heartbeat(name, input)), csrRequired: true });
+    await state.updateNamesLifecycleState((current) => ({ ...current, status: 'renewing', nextCheckAt: null }));
+    assert.equal(await maintenance.runNamesMaintenance(box.io), 'checked');
+    assert.equal(box.count('request'), 2);
+  } finally { platform.release(); }
+});
+
+test('no broker call runs under a hold: a System update can take the platform during each one (a hanging broker)', async () => {
+  // Spine's update waits at most 60 s for the platform; three tries of 20 s at a broker that hangs would pass it.
+  const platform = await realAdmission();
+  const box = fakeBox(await healthyName(20 * DAY), { csrRequired: true });
+  box.io.exclusive = platform.exclusive;
+  const during: string[] = [];
+  const free = (what: string) => { if (platform.updateCanTakeThePlatform()) during.push(what); };
+  const { heartbeat, terms, requestCertificate, currentCertificate } = box.io;
+  box.io.heartbeat = async (name, input) => { free('heartbeat'); return heartbeat(name, input); };
+  box.io.terms = async () => { free('terms'); return terms(); };
+  box.io.requestCertificate = async (name, csr, version) => { free('request'); return requestCertificate(name, csr, version); };
+  box.io.currentCertificate = async (name) => { free('poll'); return currentCertificate(name); };
+  box.io.caddyHealthy = async () => { free('caddy'); return true; };
+  box.io.currentIp = async () => { free('ip'); return '192.168.1.50'; };
+  assert.equal(await run(box), null);
+  assert.deepEqual(during, ['caddy', 'ip', 'heartbeat', 'terms', 'request', 'poll']);
+  assert.deepEqual(box.calls.store, [[NEW_KEY]]);
+  assert.equal((await state.readNamesLifecycleState())?.status, 'healthy');
+});
+
+test('a name released during the heartbeat is not set renewing and nothing is requested', async () => {
+  const box = fakeBox(await healthyName(20 * DAY));
+  const heartbeat = box.io.heartbeat;
+  box.io.heartbeat = async (name, input) => {
+    const result = await heartbeat(name, input);
+    await state.updateNamesLifecycleState((current) => ({ ...current, status: 'released' }));
+    return result;
+  };
+  assert.equal(await run(box), null);
+  assert.equal(box.count('request'), 0);
+  assert.equal((await state.readNamesLifecycleState())?.status, 'released');
+});
+
+test('a check asked for during another one joins it, also from another bundle: one request, one certificate', async () => {
+  const box = fakeBox(await healthyName(20 * DAY));
+  // The route's bundle has its own copy of the module; the check in flight is shared through a global.
+  const other: typeof import('../src/lib/youeye-names/maintenance') = await import('../src/lib/youeye-names/maintenance.ts?route-bundle' as string);
+  assert.notEqual(other, maintenance);
+  let second: Promise<unknown> | undefined;
+  const currentCertificate = box.io.currentCertificate;
+  let polls = 0;
+  box.io.currentCertificate = async (name) => {
+    if (++polls === 1) { second = other.runNamesMaintenance(box.io); return null; }
+    return currentCertificate(name);
+  };
+  assert.equal(await maintenance.runNamesMaintenance(box.io), 'checked');
+  assert.equal(await second, 'checked');
+  assert.equal(box.count('request'), 1);
+  assert.equal(box.count('heartbeat'), 1);
+  assert.deepEqual(box.calls.store, [[NEW_KEY]]);
+});
+
+test('a postponed check is due at the next tick even when it was asked for before nextCheckAt', async () => {
+  const platform = await realAdmission();
+  try {
+    const box = fakeBox(await healthyName(60 * DAY));
+    await state.updateNamesLifecycleState((current) => ({ ...current, nextCheckAt: new Date(NOW + 5 * HOUR).toISOString() }));
+    assert.equal(await maintenance.namesMaintenanceDue(box.now()), false);
+    box.io.exclusive = platform.exclusive;
+    platform.reserve();
+    assert.equal(await maintenance.runNamesMaintenance(box.io), 'postponed');
+    platform.release();
+    box.advance(maintenance.LOOP_TICK_MS);
+    assert.equal(await maintenance.namesMaintenanceDue(box.now()), true);
+    assert.equal(await maintenance.runDueNamesMaintenance(box.io), true);
+    assert.equal(box.count('heartbeat'), 1);
+    // Checked: due again only at nextCheckAt.
+    assert.equal(await maintenance.namesMaintenanceDue(box.now()), false);
+  } finally { platform.release(); }
+});
+
+test('a request cut off by a System update between its tries is sent again with the same key, not a new one', async () => {
+  // Try 1 may have reached the broker (a timeout); the update reserves the platform before try 2, which is refused.
+  const platform = await realAdmission();
+  try {
+    const box = fakeBox(await healthyName(20 * DAY));
+    box.io.exclusive = platform.exclusive;
+    const sent: string[] = [];
+    const requestCertificate = box.io.requestCertificate;
+    box.io.requestCertificate = async (name, csr, terms) => {
+      sent.push(csr);
+      if (sent.length === 1) {
+        platform.reserve();
+        await platform.exclusive(async () => undefined);
+      }
+      return requestCertificate(name, csr, terms);
+    };
+    assert.equal(await maintenance.runNamesMaintenance(box.io), 'postponed');
+    assert.equal(box.count('store'), 0);
+    assert.notEqual((await state.readNamesLifecycleState())?.status, 'attention');
+
+    platform.release();
+    box.io.generateCsr = async () => ({ keyPem: 'a second key that must not be used', csrPem: 'csr-2' });
+    assert.equal(await maintenance.runNamesMaintenance(box.io), 'checked');
+    // The same CSR again (the broker answers a repeat with the same job), and the first key goes in.
+    assert.deepEqual(sent, ['csr', 'csr']);
+    assert.deepEqual(box.calls.store, [[NEW_KEY]]);
+    assert.equal((await state.readNamesLifecycleState())?.status, 'healthy');
+  } finally { platform.release(); }
+});
+
+test('a check that fails after the name was replaced, or set up again, leaves the new setup as it is', async () => {
+  for (const next of [{ name: 'new-name', fqdn: 'new-name.ui.bingo' }, {}]) {
+    const box = fakeBox(await healthyName(20 * DAY), { broker: () => unreachable() });
+    box.io.terms = async () => {
+      // Released and a name (another, or the same again) in setup while the check ran; then the broker fails it.
+      await state.updateNamesLifecycleState((current) => ({ ...current, ...next, status: 'provisioning', lastError: null, nextCheckAt: null }));
+      throw unreachable();
+    };
+    const error = await run(box);
+    assert.ok(error instanceof TypeError);
+    const saved = await state.readNamesLifecycleState();
+    assert.equal(saved?.name, 'name' in next ? 'new-name' : NAME);
+    assert.equal(saved?.status, 'provisioning');
+    assert.equal(saved?.lastError, null);
+    assert.equal(saved?.nextCheckAt, null);
+  }
+});

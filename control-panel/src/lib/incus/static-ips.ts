@@ -10,6 +10,7 @@
  */
 
 import { incusRequest } from './server';
+import { IncusOperationError, waitForIncusOperation } from './operations';
 import { isUsableIPv4 } from './ipv4';
 import { isOciInstance, nicIpv6Gate, withNicIpv6, NIC_IPV6_KEY } from './nic-ipv6';
 
@@ -77,11 +78,11 @@ async function applyVerifiedPatch(route: string, body: unknown): Promise<void> {
   }
   if (response.type === 'async') {
     if (!response.operation) throw new Error('Static network configuration has no operation receipt');
-    const settled = await incusRequest<{ status?: string; err?: string }>(
-      'GET', `${response.operation}/wait?timeout=60`, undefined, { timeout: 90_000 },
-    );
-    if (settled.type === 'error' || settled.metadata?.status !== 'Success') {
-      throw new Error(`Static network configuration rejected: ${settled.error || settled.metadata?.err || 'terminal success not observed'}`);
+    try {
+      await waitForIncusOperation(response, 60, 'Static network configuration');
+    } catch (error) {
+      const reason = error instanceof IncusOperationError ? error.reason || error.message : String(error);
+      throw new Error(`Static network configuration rejected: ${reason}`);
     }
   }
 }

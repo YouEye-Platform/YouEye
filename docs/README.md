@@ -37,6 +37,7 @@ wording about YouEye must match it; a change that adds or limits a fact updates 
 | [Control Panel](control-panel.md) | The CP container, deploy job, settings, updates, backups and restore, the dashboard |
 | [YouEye ID](youeye-id.md) | The OIDC provider, clients, claims and admin group, sessions and logout, who may open an app |
 | [YouEye Names](youeye-names.md) | The Names setup flow, maintenance, saved Names and the recovery bundle |
+| [Away from home](away-from-home.md) | Reaching the box from outside home with Tailscale, NetBird or Pangolin: setup, the switches, names on other networks |
 
 **Releases and updates**
 

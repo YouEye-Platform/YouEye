@@ -21,6 +21,8 @@ const REDIRECTS: [string, string][] = [
   ['app-management', '/settings/apps'],
   ['accounts', '/settings'],
   ['market', '/market'],
+  // the old console-access alias: Away from home lives in Settings → Network now (console access: System → SSH)
+  ['remote-access', '/settings/network?tab=remote'],
 ];
 
 for (const [from, to] of REDIRECTS) {
@@ -33,8 +35,8 @@ for (const [from, to] of REDIRECTS) {
   });
 }
 
-test('/settings/network?tab=dns opens the DNS tab', () => {
-  assert.match(read('src/components/settings-shell/network-tabs.ts'), /if \(tab === "dns" \|\| tab === "routes"\) return tab;/);
+test('/settings/network?tab=dns opens the DNS tab, ?tab=remote Away from home', () => {
+  assert.match(read('src/components/settings-shell/network-tabs.ts'), /if \(tab === "dns" \|\| tab === "remote" \|\| tab === "routes"\) return tab;/);
   assert.match(page('network'), /<NetworkClient initialTab=\{networkTabFromParam\(tab\)\} \/>/);
 });
 

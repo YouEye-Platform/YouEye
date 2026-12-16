@@ -147,6 +147,8 @@ import { probeNativeAppCredential, quiesceAppCredentialRuntime } from '../apps/s
 import { containerRole, containerTargets, orderContainers } from '../apps/container-order';
 import { appAutostartPriority } from '../apps/autostart-order';
 import { assertPrivateCredentialMapping, assertPrivateCredentialConfig } from '../apps/service-credential-runtime';
+import { ManagedAIRefusalError } from './managed-ai-refusal';
+import { forgetUIRegistrations } from './ui-registrations-cache';
 
 // ─── Install Rollback ─────────────────────────────────────
 
@@ -473,6 +475,8 @@ async function rollbackInstall(
   void import('@/lib/bridges/link-manager')
     .then(({ requestLinkReconcile }) => requestLinkReconcile())
     .catch((error) => console.warn(`[links] Links could not be brought up to date: ${error instanceof Error ? error.message : String(error)}`));
+  // Apps that serve AI models: their provider in YouEye AI follows (in the background; never waits for Pointer).
+  void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile()).catch(() => undefined);
 
   if (clean) {
     const { resolveIssue } = await import('@/lib/health/issues');
@@ -555,13 +559,13 @@ async function preflightManagedAISelection(
   if (!usesManagedAI(manifest, config)) return;
   const actor = await managedAIActor(config);
   const groups = await listPointerActorGroups(actor);
-  const selected = config.aiSettings?.modelGroupId
-    ? groups.find((group) => group.id === config.aiSettings?.modelGroupId)
+  const picked = config.aiSettings?.modelGroupId;
+  const selected = picked
+    ? groups.find((group) => group.id === picked)
     : groups.find((group) => group.isDefault);
-  if (!selected) throw new Error('The selected AI model group is unavailable');
-  if (selected.status === 'empty' || selected.enabledModelCount === 0) {
-    throw new Error('The selected AI model group has no enabled models');
-  }
+  // A picked group that is gone; no default group yet, or a group with no model turned on, is "no model yet".
+  if (!selected) throw new ManagedAIRefusalError(picked ? 'ai-group-unavailable' : 'ai-no-model');
+  if (selected.status === 'empty' || selected.enabledModelCount === 0) throw new ManagedAIRefusalError('ai-no-model');
   config.aiSettings = {
     ...config.aiSettings!,
     modelGroupId: selected.id,
@@ -763,6 +767,19 @@ export function installWantsPublicAccess(
   // stays for users only.
   if (gateOnlyReason(manifest, market, config.youeyeSignIn === true)) return false;
   return explicitInstallPublicAccess(config) ?? (manifest.publicAccess === true && market);
+}
+
+/**
+ * Whether an install leaves public access off only because the app was added by URL or from a file: its manifest
+ * says `public_access: true` and it could be opened (from a market it would be), but such a source never takes the
+ * default and the request made no choice. The install then says so, so a scripted install is not silently closed.
+ */
+export function publicDefaultNotTaken(
+  manifest: Pick<AppManifest, 'publicAccess' | 'sso' | 'credentials' | 'env_mapping' | 'containers'>,
+  config: Pick<InstallConfig, 'publicAccess' | 'forwardAuthGate' | 'sourceId'>,
+): boolean {
+  return manifest.publicAccess === true && !sourceTakesPublicAccess(config.sourceId)
+    && explicitInstallPublicAccess(config) === undefined && gateOnlyReason(manifest, true) === null;
 }
 
 /**
@@ -1018,6 +1035,7 @@ async function preflightInstallResources(
     throw error;
   }
 
+  // Pi-hole answered before the install took its locks (installApp, waitForPiholeWeb).
   const { getCNAMERecords, getDNSRecords } = await import('../apps/pihole-api');
   const [cnames, dnsRecords] = await Promise.all([getCNAMERecords(), getDNSRecords()]);
   const recorded = hostnames.find((host) => cnames.some((record) => record.domain === host)
@@ -1143,7 +1161,7 @@ async function registerAppWithUI(
       ...(bridgeToken ? { 'X-UI-Bridge-Token': bridgeToken } : {}),
     },
     body: JSON.stringify(payload),
-  });
+  }).finally(forgetUIRegistrations);
 
   if (!res.ok) {
     throw new Error(`UI registration failed with HTTP ${res.status}`);
@@ -1158,7 +1176,7 @@ async function unregisterAppWithUI(appId: string, keepData = false): Promise<voi
   const response = await fetch(`http://${uiIP}:3000/api/v1/apps/${encodeURIComponent(appId)}/unregister`, {
     method: 'DELETE',
     headers: { 'X-UI-Bridge-Token': bridgeToken, 'X-YouEye-Keep-Data': keepData ? 'true' : 'false' },
-  });
+  }).finally(forgetUIRegistrations);
   if (!response.ok && response.status !== 404) {
     throw new Error(`UI unregister failed with HTTP ${response.status}`);
   }
@@ -1458,6 +1476,12 @@ export async function installApp(
     preserveData: !!restoreOptions,
   };
 
+  // In the first minute after a boot Spine may not have started Pi-hole yet: wait for its web (up to 90 s) before the
+  // install takes the app inventory and the platform's shared hold, so a System update is not kept waiting behind it.
+  // A Pi-hole stopped while the box runs fails here at once, one running for minutes without answering after 15 s
+  // more; both are named.
+  await (await import('../apps/pihole-ready')).waitForPiholeWeb();
+
   await withAppInventory(() => withAppLifecycle(appId, () => withPortReservation(appId, () => withAppNetworkOperationLock(appId, 'install', async () => {
     // An app that needs a newer YouEye is refused before anything is created.
     await assertYouEyeRequirement(manifest);
@@ -1468,6 +1492,28 @@ export async function installApp(
       rollbackCtx.preserveData = Boolean(restoreOptions);
     } else if (config.adoptRetainedData) {
       throw new Error('Retained adoption cannot be combined with backup restore');
+    }
+    // An away-from-home app's switches: a restore's, else kept data's, else both off (applyRemoteAccessInstallChoices).
+    // The box must know the values the app's templates need.
+    if (manifest.capabilities?.remote_access) {
+      const { applyRemoteAccessInstallChoices, keptRemoteAccessOf } = await import('./remote-access');
+      let kept = config.restoredRemoteAccess ?? null;
+      if (!kept && restoreOptions?.retainedRuntimes) {
+        const { readRetainedInstallMetadata } = await import('./metadata');
+        kept = keptRemoteAccessOf(await readRetainedInstallMetadata(appId).catch(() => null));
+      }
+      applyRemoteAccessInstallChoices(config, manifest.capabilities.remote_access, kept);
+    } else {
+      delete config.remoteAccess;
+    }
+    {
+      const homeNetwork = await import('./remote-access');
+      if (homeNetwork.homeNetworkNeeds(manifest).any || config.remoteAccess) {
+        const home = await homeNetwork.readHomeNetwork();
+        const problem = homeNetwork.homeNetworkProblem(manifest, home)
+          ?? (config.remoteAccess?.homeNetwork && !home.cidr ? homeNetwork.UNKNOWN_HOME_NETWORK : null);
+        if (problem) throw new Error(problem);
+      }
     }
     // The values the owner types (`inputs:`): unknown names and bad values are refused, and every required input has
     // a value (given now, or kept by a restore or kept data) before anything is created.
@@ -1520,18 +1566,23 @@ export async function installApp(
     const admission = await ensureAppAdmission({ appId, actorId: config.admissionActorId,
       // Only when the policy is created: a reinstall keeps the policy it had.
       mode: installAccessMode(manifest, config),
+      // "Everyone" with YouEye sign-in is a choice (its default is "Only me"); a later reinstall keeps it.
+      chosen: config.youeyeSignIn === true && config.accessMode === 'all_users',
       restoredIdentity: restoreOptions?.restoredIdentity,
       adoptRetainedData: Boolean(restoreOptions?.retainedRuntimes), routes: [
       { host: `${config.subdomain}.${config.domain}` },
       // Every other web address of the app is behind the same rules.
       ...(rollbackCtx.routeHosts ?? []).map((host) => ({ host })),
     ] });
-    // Its own login off (YouEye sign-in only): a kept open policy closes before anything of the app runs.
+    // Its own login off (YouEye sign-in only): a kept open policy closes before anything of the app runs, and a kept
+    // "everyone" nobody chose becomes "Only me", as the update that moves an app there does (everyone let in is the
+    // app's administrator). An install that asks for everyone keeps it.
     if (!manifest.noWebAddress && config.youeyeSignIn === true) {
       const { closeGateForYouEyeSignIn } = await import('@/lib/admission/store');
-      const { closed } = await closeGateForYouEyeSignIn({ appId, actorId: config.admissionActorId, at: 'install',
-        version: manifest.version });
+      const { closed, onlyMe } = await closeGateForYouEyeSignIn({ appId, actorId: config.admissionActorId, at: 'install',
+        version: manifest.version, onlyMeUnlessChosen: config.accessMode !== 'all_users' });
       if (closed) config.youeyeSignInClosedGate = true;
+      if (onlyMe) config.youeyeSignInOnlyMe = true;
     }
     config.admissionInstallationId = admission.installationId;
     rollbackCtx.installationId = admission.installationId;
@@ -2493,6 +2544,7 @@ async function installAppLocked(
     ...(devicePlan.lanRecord ? { lan: devicePlan.lanRecord } : {}),
     ...reach.record,
     ...(devicePlan.usb.length ? { usbDevices: devicePlan.usb } : {}),
+    ...(config.remoteAccess ? { remoteAccess: { ...config.remoteAccess } } : {}),
     ...(gpuRecord ? { gpu: { ...gpuRecord, ...(gpuSetupFailed ? { setupPending: true as const } : {}) } } : {}),
     ...(portPlan.ports.length ? { ports: portPlan.ports } : {}),
     ...(manifest.noWebAddress ? { noWebAddress: true as const } : {}),
@@ -2602,6 +2654,10 @@ async function installAppLocked(
     );
     const { isAppRegisteredWithUI } = await import('./reconciler');
     if (!await isAppRegisteredWithUI(appId)) throw new Error('Dashboard registration did not read back after commit');
+    // An away-from-home app: its first state (sign in, connected) is read a minute from now.
+    if (manifest.capabilities?.remote_access) {
+      void import('./remote-access-watch').then((watch) => watch.nudgeRemoteAccessWatch()).catch(() => undefined);
+    }
     // The app is installed again: a restore that had left it removed is over (`app.<id>.restore-failed`).
     await import('@/lib/health/issues').then(({ resolveIssue }) => resolveIssue(`app.${appId}.restore-failed`))
       .catch((error) => logOperationFailure(`Resolving the failed restore of ${appId}`, error));
@@ -2628,6 +2684,13 @@ async function installAppLocked(
     if (!restoreOptions?.restoredIdentity && config.admissionActorId && accessChoice === true && !wantsPublicAccess) {
       emit(onEvent, step, totalSteps, 'warning',
         `${manifest.metadata.name} has no sign-in of its own (or trusts the YouEye sign-in), so it stays for users only`);
+    }
+    if (!restoreOptions?.restoredIdentity && !manifest.noWebAddress && publicDefaultNotTaken(manifest, config)) {
+      const { getAdmissionPolicy } = await import('@/lib/admission/store');
+      if ((await getAdmissionPolicy(appId).catch(() => null))?.publicAccess !== true) {
+        emit(onEvent, step, totalSteps, 'warning', 'Public access is off: an app added by URL or from a file doesn\'t take '
+          + 'its manifest\'s default. Turn it on in the app\'s Access settings, or install with --public-access');
+      }
     }
     if (!restoreOptions?.restoredIdentity && config.admissionActorId && (wantsPublicAccess || accessChoice === false)) {
       // After the route exists and the app is healthy. A failure leaves the app household-only (the safe side).
@@ -2658,11 +2721,15 @@ async function installAppLocked(
     // (already before its containers were made; again here for a kept policy adopted since).
     if (!manifest.noWebAddress && config.youeyeSignIn === true) {
       const { closeGateForYouEyeSignIn } = await import('@/lib/admission/store');
-      const { closed } = await closeGateForYouEyeSignIn({ appId, actorId: config.admissionActorId, at: 'install',
-        version: finalMetadata.installedVersion });
-      if (closed || config.youeyeSignInClosedGate) {
+      const { closed, onlyMe } = await closeGateForYouEyeSignIn({ appId, actorId: config.admissionActorId, at: 'install',
+        version: finalMetadata.installedVersion, onlyMeUnlessChosen: config.accessMode !== 'all_users' });
+      if (onlyMe || config.youeyeSignInOnlyMe) {
         emit(onEvent, step, totalSteps, 'success', `${manifest.metadata.name} signs in with YouEye only, so its address `
-          + 'is for your users only again. Who may open it stays as it was.');
+          + 'is for your users only. Only its owner may open it for now; Access settings add others (each gets full '
+          + 'admin rights in the app).');
+      } else if (closed || config.youeyeSignInClosedGate) {
+        emit(onEvent, step, totalSteps, 'success', `${manifest.metadata.name} signs in with YouEye only, so its address `
+          + 'is for your users only again. Who may open it stays as it was; each person let in gets full admin rights in the app.');
       }
       if (finalMetadata.forwardAuthEnabled !== true || finalMetadata.protectWithAccountLogin !== true) {
         finalMetadata.forwardAuthEnabled = true;
@@ -2723,6 +2790,8 @@ async function installAppLocked(
     void import('@/lib/bridges/link-manager')
       .then(({ requestLinkReconcile }) => requestLinkReconcile(appId))
       .catch((error) => console.warn(`[links] Links could not be brought up to date: ${error instanceof Error ? error.message : String(error)}`));
+    // Apps that serve AI models: their provider in YouEye AI follows (in the background; never waits for Pointer).
+    void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile(appId)).catch(() => undefined);
   }
 }
 

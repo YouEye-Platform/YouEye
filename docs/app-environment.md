@@ -15,6 +15,8 @@ The validator refuses an unknown name, and a name the file cannot get (for examp
 | `${platform.locale}` | the box language setting (default `en`) | always |
 | `${platform.timezone}` | the box's time zone (youeye.yaml `timezone`, an IANA name, set at setup and in Settings → Updates); on a box without one the CP's `/etc/timezone`, else `UTC`. A value an OCI container gets from it (`TZ: ${platform.timezone}`) follows a later change of the zone, with one restart of the app | always |
 | `${platform.site_name}` | the box's display name (default `YouEye`) | always |
+| `${platform.lan_address}` | the box's address on the home network (e.g. `192.168.1.20`); from YouEye 0.10.0. A change of the address renders the app again and restarts it. `env:`, `command:` and `files[].template` only | always; manifest only |
+| `${platform.lan_cidr}` | the home network in CIDR form (e.g. `192.168.1.0/24`); from YouEye 0.10.0. A box that cannot tell it (an older Spine) refuses to install an app that uses it. Same places as `lan_address` | always; manifest only |
 | `${app.id}` | the app id | always |
 | `${app.name}` | the app name | always |
 | `${app.subdomain}` | the chosen subdomain (default: the manifest's `subdomain:`, else the id) | always |
@@ -49,6 +51,8 @@ The validator refuses an unknown name, and a name the file cannot get (for examp
 | `${gpu.render}` | the GPU's render node in the container, always `/dev/dri/renderD128` (whatever its name on the host) | `gpu:` set; `setup/gpu.yaml` only |
 | `${gpu.on}` | `true` while the app uses the GPU, else `false` | `gpu:` set; `setup/gpu.yaml` only |
 | `${access.youeye_sign_in}` | `true` while the app signs in with YouEye only (its own login off; the switch "Sign in with YouEye"), else `false`; from YouEye 0.9.0. `env:`, `command:` and `files[].template` only, and a manifest with `gate_bypass:` must use it ([app-manifest.md](app-manifest.md)) | `gate_bypass:` set; manifest only |
+| `${remote_access.routes}` | what an away-from-home app advertises to its VPN: `<lan_address>/32`, or `<lan_cidr>` while "Your whole home network" is on; from YouEye 0.10.0. `env:`, `command:` and `files[].template` only | `remote_access:` set; manifest only |
+| `${remote_access.exit_node}` | `true` while "Use as exit node" is on, else `false`; from YouEye 0.10.0. Same places as `routes` | `remote_access.exit_node: true`; manifest only |
 | `${youeye.gateway_url}` | the UI gateway, `http://<gateway>:3001/api/apps/v1` (native apps) | always |
 | `${youeye.app_token}` | the app's gateway token | manifest only |
 

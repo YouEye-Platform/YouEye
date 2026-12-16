@@ -17,7 +17,7 @@
 import { Agent } from 'node:https';
 import { MARKET_LIMITS, MARKET_POINTER_FILE, marketFileURL, normalizeMarketAddress } from './market-format';
 import {
-  addressPolicy, pinnedHttpsRequest, resolveAllowedHost, validateAppUrl,
+  addressPolicy, pinnedHttpsRequest, resolveAllowedHost, systemResolver, validateAppUrl,
   type AddressScope, type BoxNetworksReader, type ResolvedHost, type Resolver,
 } from './url-app';
 
@@ -30,6 +30,33 @@ const IDLE_TIMEOUT_MS = 10_000;
  */
 const DEADLINE_MS: Record<MarketFileKind, number> = { pointer: 20_000, index: 60_000, bundle: 30_000, file: 90_000 };
 const USER_AGENT = 'YouEye-Market/1.0';
+/**
+ * The waits before the second and the third try of a name lookup or a file whose connection failed on the way: a DNS
+ * failure, a reset connection or a TLS handshake that broke off. A market host can hiccup between good answers; one
+ * hiccup should not fail a whole refresh. The reader's deadline still bounds it all: a closed session tries no more.
+ */
+export const MARKET_RETRY_DELAYS_MS = [1_000, 3_000] as const;
+
+/** Connection failures worth another try. A certificate that does not match or is not trusted is never one. */
+const TRANSIENT_CONNECTION_CODES = new Set(['ECONNRESET', 'ECONNABORTED', 'EPIPE']);
+
+function errorCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' ? code : '';
+}
+
+/**
+ * Whether a failed GET broke off on the way (reset, or a TLS handshake that failed: `ERR_SSL_…`, such as an
+ * "unrecognized name" alert) and may answer on another try. Certificate checks (`ERR_TLS_CERT_…`, `CERT_…`,
+ * `UNABLE_TO_VERIFY_…`, self-signed), timeouts, size limits and HTTP answers are final.
+ */
+export function transientConnectionError(error: unknown): boolean {
+  for (let current = error, depth = 0; current && depth < 3; current = (current as { cause?: unknown }).cause, depth++) {
+    const code = errorCode(current);
+    if (TRANSIENT_CONNECTION_CODES.has(code) || code.startsWith('ERR_SSL_')) return true;
+  }
+  return false;
+}
 
 /** A market file could not be fetched (address refused, network, HTTP status, size). The message is safe to show. */
 export class MarketFetchError extends Error {
@@ -61,7 +88,11 @@ export interface MarketFetchDeps {
   get?: MarketGet;
   /** The box's own networks, read for a home-network market (`lib/incus/box-networks.ts` when omitted). */
   boxNetworks?: BoxNetworksReader;
+  /** Tests: the wait between tries (`MARKET_RETRY_DELAYS_MS`). */
+  sleep?: (ms: number) => Promise<void>;
 }
+
+const realSleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms).unref?.(); });
 
 const pinnedMarketGet: MarketGet = (url, pinned, request) => pinnedHttpsRequest(url, pinned, {
   headers: request.headers,
@@ -123,8 +154,22 @@ export async function openMarketSession(address: string, deps: MarketFetchDeps =
   const problem = marketAddressProblem(normalised, scope);
   if (problem) throw new MarketFetchError(problem);
   const host = new URL(normalised).hostname;
+  const sleep = deps.sleep ?? realSleep;
+  // A lookup that fails or finds nothing is tried again; an address the policy refuses is not (it is checked after).
+  const lookup = deps.resolve ?? systemResolver;
+  const resolve = async (name: string): Promise<string[]> => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const addresses = await lookup(name);
+        if (addresses.length > 0 || attempt >= MARKET_RETRY_DELAYS_MS.length) return addresses;
+      } catch (error) {
+        if (attempt >= MARKET_RETRY_DELAYS_MS.length) throw error;
+      }
+      await sleep(MARKET_RETRY_DELAYS_MS[attempt]);
+    }
+  };
   let pinned: ResolvedHost;
-  try { pinned = await resolveAllowedHost(host, await addressPolicy(scope, deps.boxNetworks), deps.resolve); }
+  try { pinned = await resolveAllowedHost(host, await addressPolicy(scope, deps.boxNetworks), resolve); }
   catch (error) {
     throw new MarketFetchError((error instanceof Error ? error.message : `Could not resolve ${host}`)
       .replace(/^URL must point to a public server/, 'A market must be on a public server')
@@ -133,6 +178,7 @@ export async function openMarketSession(address: string, deps: MarketFetchDeps =
   const get = deps.get ?? pinnedMarketGet;
   // The pool belongs to this one checked address; it is never shared with another resolution.
   const agent = deps.get ? undefined : new Agent({ keepAlive: true, maxSockets: 4, maxFreeSockets: 4 });
+  let closed = false;
 
   return {
     address: normalised,
@@ -143,17 +189,24 @@ export async function openMarketSession(address: string, deps: MarketFetchDeps =
       const what = path === MARKET_POINTER_FILE ? MARKET_POINTER_FILE : path;
       const maxBytes = Math.min(MARKET_LIMITS[kind], request.maxBytes ?? MARKET_LIMITS[kind]);
       let response: MarketGetResponse;
-      try {
-        response = await get(url, pinned, {
-          headers: {
-            Accept: kind === 'file' ? 'image/*, */*' : 'application/json, */*',
-            'User-Agent': USER_AGENT,
-            ...(request.etag ? { 'If-None-Match': request.etag } : {}),
-          },
-          maxBytes, what, kind, agent,
-        });
-      } catch (error) {
-        throw new MarketFetchError(error instanceof Error && error.name === 'UrlAppError' ? error.message : `${what} could not be fetched`);
+      for (let attempt = 0; ; attempt++) {
+        try {
+          response = await get(url, pinned, {
+            headers: {
+              Accept: kind === 'file' ? 'image/*, */*' : 'application/json, */*',
+              'User-Agent': USER_AGENT,
+              ...(request.etag ? { 'If-None-Match': request.etag } : {}),
+            },
+            maxBytes, what, kind, agent,
+          });
+          break;
+        } catch (error) {
+          if (!closed && attempt < MARKET_RETRY_DELAYS_MS.length && transientConnectionError(error)) {
+            await sleep(MARKET_RETRY_DELAYS_MS[attempt]);
+            if (!closed) continue;
+          }
+          throw new MarketFetchError(error instanceof Error && error.name === 'UrlAppError' ? error.message : `${what} could not be fetched`);
+        }
       }
       if (response.status === 304 && request.etag) return { status: 'not-modified' };
       if (response.status >= 300 && response.status < 400) {
@@ -169,6 +222,6 @@ export async function openMarketSession(address: string, deps: MarketFetchDeps =
       const etag = header(response.headers, 'etag');
       return { status: 'ok', bytes: response.body, ...(etag && etag.length <= 256 ? { etag } : {}) };
     },
-    close() { agent?.destroy(); },
+    close() { closed = true; agent?.destroy(); },
   };
 }

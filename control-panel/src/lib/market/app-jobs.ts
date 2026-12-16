@@ -116,6 +116,8 @@ export interface AppJobDeps {
   deploy: (manifest: OCIManifest, hostIP: string, nic: Record<string, Record<string, string>>,
     options: { start: false; owner: InstanceOwner; signal?: AbortSignal; config: Record<string, string> }) => Promise<void>;
   request: <T>(method: string, path: string, body?: unknown) => Promise<IncusAnswer<T>>;
+  /** Waits for a change `request` started (lib/incus/operations waitForIncusOperation); throws when it failed. */
+  wait: (answer: IncusAnswer<unknown>, seconds: number, label: string) => Promise<unknown>;
   start: (name: string) => Promise<void>;
   waitExec: (name: string) => Promise<{ shell: boolean }>;
   exec: (name: string, command: string[], options: { timeout: number; user?: number; group?: number; workingDir?: string })
@@ -126,12 +128,14 @@ export interface AppJobDeps {
 }
 
 async function defaultDeps(): Promise<AppJobDeps> {
-  const [{ deployOCIContainer, startOCIContainer }, server, { waitForContainerExec }, ownership] = await Promise.all([
+  const [{ deployOCIContainer, startOCIContainer }, server, { waitForContainerExec }, ownership, operations] = await Promise.all([
     import('../infrastructure/oci-deployer'), import('../incus/server'), import('../incus/snapshot'), import('./instance-ownership'),
+    import('../incus/operations'),
   ]);
   return {
     deploy: deployOCIContainer,
     request: (method, path, body) => server.incusRequest(method, path, body),
+    wait: (answer, seconds, label) => operations.waitForIncusOperation(answer, seconds, label),
     start: (name) => startOCIContainer(name),
     waitExec: (name) => waitForContainerExec(name),
     exec: (name, command, options) => server.execInImagePath(name, command, options),
@@ -200,7 +204,12 @@ export async function runAppJob(run: AppJobRun, deps?: AppJobDeps): Promise<AppJ
       if (argv.length === 0) throw new AppJobError(`The image of the job ${job.name} names no command: give the job a command`, '');
     }
     const patched = await use.request('PATCH', `/1.0/instances/${encodeURIComponent(name)}`, { config: { 'oci.entrypoint': IDLE_ENTRYPOINT } });
-    if (patched.type === 'error') throw new AppJobError(`The job container ${name} could not be prepared: ${patched.error ?? 'Incus refused'}`, '');
+    try {
+      await use.wait(patched, 60, `Preparing the job container ${name}`);
+    } catch (error) {
+      throw new AppJobError(`The job container ${name} could not be prepared: ${(error as { reason?: string }).reason
+        ?? (error instanceof Error ? error.message : 'Incus refused')}`, '');
+    }
     try {
       await use.start(name);
       const ready = await use.waitExec(name);

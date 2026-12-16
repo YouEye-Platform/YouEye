@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -14,11 +15,13 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/youeye-platform/YouEye/spine/internal/api"
 	"github.com/youeye-platform/YouEye/spine/internal/boxca"
 	"github.com/youeye-platform/YouEye/spine/internal/container"
 	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 	"github.com/youeye-platform/YouEye/spine/internal/logging"
 	hoststorage "github.com/youeye-platform/YouEye/spine/internal/storage"
+	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 	"github.com/youeye-platform/YouEye/spine/internal/util"
 )
 
@@ -363,18 +366,52 @@ func coreFolderFile(name, file string) string {
 	return filepath.Join(corepart.ControlEtc(), file)
 }
 
+// restartControlPanelForFolder restarts the Control Panel so it reads what was just written to its folder. A deploy
+// that resumes on a box in use runs beside app work: the restart waits for it the way every restart Spine asks for
+// does (the restarter), so an install or update that runs now is never cut off. A System update or recovery that owns
+// the platform restarts it at once: it has closed the Control Panel to app work, and the restarter waits for its end.
 func restartControlPanelForFolder(restart bool) error {
 	if !restart {
 		return nil
 	}
-	fmt.Println("  Restarting the Control Panel to read its folder...")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	port := GetConfig().Deployment.ControlPanel.Port
+	if folderRestartSystemOwns() {
+		fmt.Println("  Restarting the Control Panel to read its folder...")
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := folderRestartNow(ctx, port); err != nil {
+			return fmt.Errorf("restart Control Panel: %w", err)
+		}
+		return nil
+	}
+	fmt.Println("  Restarting the Control Panel to read its folder (after app work that runs now)...")
+	ctx, cancel := context.WithTimeout(context.Background(), folderRestartWait)
 	defer cancel()
-	if err := container.RestartControlPanel(ctx, GetConfig().Deployment.ControlPanel.Port); err != nil {
+	if err := folderRestartWhenIdle(ctx); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("restart Control Panel: app work still runs after %s; the restart is made when it ends, then run this again", folderRestartWait)
+		}
+		return fmt.Errorf("restart Control Panel: %w", err)
+	}
+	if err := folderWaitForControlPanel(port, time.Minute); err != nil {
 		return fmt.Errorf("restart Control Panel: %w", err)
 	}
 	return nil
 }
+
+// The parts of restartControlPanelForFolder (tests replace them).
+var (
+	folderRestartWait     = time.Hour
+	folderRestartWhenIdle = func(ctx context.Context) error {
+		return api.RestartControlPanelWhenIdle(ctx, GetConfig().API.SocketPath)
+	}
+	folderRestartNow          = container.RestartControlPanel
+	folderWaitForControlPanel = container.WaitForControlPanel
+	folderRestartSystemOwns   = func() bool {
+		_, err := (systemupdate.CoreLifecycleBarrier{Root: systemupdate.CoreAppLifecycleRoot}).Read()
+		return err == nil
+	}
+)
 
 // enableSpineService creates and enables the Spine systemd service
 func enableSpineService() error {

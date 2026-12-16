@@ -7,7 +7,7 @@
  * (`&focus=search`). Opening an app or a place from the list closes it (`youeye:close`).
  */
 
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useTranslations } from "next-intl";
 import { BottomSheet } from "./bottom-sheet";
 
@@ -42,11 +42,14 @@ export function AppsSheet({
   isAdmin: boolean;
 }) {
   const t = useTranslations("shell");
+  const frame = useRef<HTMLIFrameElement | null>(null);
 
+  // Only the list's own frame: the header's drawer on the same page sends the same messages.
   useEffect(() => {
     if (!open || !uiBaseOrigin) return;
     const onMessage = (event: MessageEvent) => {
-      if (event.origin === uiBaseOrigin && event.data?.type === "youeye:close") onClose();
+      if (event.origin !== uiBaseOrigin || !frame.current || event.source !== frame.current.contentWindow) return;
+      if (event.data?.type === "youeye:close") onClose();
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
@@ -58,6 +61,7 @@ export function AppsSheet({
     <BottomSheet open={open !== null} onClose={onClose} title={t("apps")} closeLabel={t("close")} tall flush>
       {src ? (
         <iframe
+          ref={frame}
           key={src}
           title={t("appList")}
           src={src}

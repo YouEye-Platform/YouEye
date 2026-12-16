@@ -11,6 +11,7 @@ import * as nicIpv6 from '../src/lib/incus/nic-ipv6';
 import * as connectionNic from '../src/lib/incus/connection-nic';
 import * as appExec from '../src/lib/market/app-exec';
 import { spineClient } from '../src/lib/spine/client';
+import { withRealOperations } from './fixtures/update-provider-harness';
 const require = createRequire(import.meta.url);
 
 function fixture(count = 1, options: { stopped?: boolean; exec?: boolean; reach?: { lanAccess?: boolean; internet?: boolean }; nat?: string } = {}) {
@@ -89,7 +90,7 @@ function fixture(count = 1, options: { stopped?: boolean; exec?: boolean; reach?
   const exports: Record<string, any> = {};
   vm.runInNewContext(ts.transpileModule(readFileSync('src/lib/incus/app-network.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText, {
     exports, structuredClone, process: { env: { HOST_IP: '198.51.100.20' } }, console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout,
-    require(name: string) { if (name in mocks) return mocks[name]; if (['crypto', 'path', 'node:async_hooks'].includes(name)) return require(name); return {}; },
+    require: withRealOperations((name: string) => { if (name in mocks) return mocks[name]; if (['crypto', 'path', 'node:async_hooks'].includes(name)) return require(name); return {}; }),
   });
   return { reconcile: exports.reconcileAppNetworks, issues, instances, writes, reads, networks, get acl() { return acls['ye-app-example-egress']; }, disconnect() { failNextAclRead = true; }, race() { advanceAtAudit = true; networkReads = 0; acls['ye-app-example-egress'].description = 'racing drift'; }, raced: () => raced, inventories: () => inventories, admitted: () => admitted, deny() { deny = true; }, advance() { advance = true; } };
 }

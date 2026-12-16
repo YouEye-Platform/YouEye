@@ -98,16 +98,23 @@ function* strings(value: unknown, path: string): Generator<[string, string]> {
  */
 const INPUT_PLACES = /^(?:(?:sso|ai|smtp)\.)?env\.[^.[]+$|^(?:(?:sidecars|jobs)\[\d+\]\.)?(?:env\.[^.[]+|command\[\d+\])$|^files\[\d+\]\.template$/;
 
+/** Names a change in Settings (or of the box's address) renders again: only in INPUT_PLACES. */
+const RENDERED_AGAIN = /^(input|access|remote_access)\.|^platform\.lan_/;
+
 function checkVariables(value: unknown, scope: VariableScope): string[] {
   const issues: string[] = [];
   for (const [path, text] of strings(value, '')) {
     for (const name of variableReferences(text)) {
-      if (scope.setupFor === undefined && /^(input|access)\./.test(name) && !INPUT_PLACES.test(path)) {
+      if (scope.setupFor === undefined && /^remote_access\./.test(path)) {
+        issues.push(`${path}: remote_access: is read as written, with no variables`);
+        continue;
+      }
+      if (scope.setupFor === undefined && RENDERED_AGAIN.test(name) && !INPUT_PLACES.test(path)) {
         issues.push(`${path || '<root>'}: \${${name}} works only in env, command and files[].template`);
         continue;
       }
       // A job runs on its own schedule with what it was given: the sign-in switch renders the app and its sidecars.
-      if (scope.setupFor === undefined && /^access\./.test(name) && /^jobs\[/.test(path)) {
+      if (scope.setupFor === undefined && /^(access|remote_access)\.|^platform\.lan_/.test(name) && /^jobs\[/.test(path)) {
         issues.push(`${path}: \${${name}} works only in the app's and its sidecars' env, command and files[].template, not a job's`);
         continue;
       }
@@ -140,6 +147,7 @@ export function variableScope(app: AppDocument, setupFor?: string, name?: string
     ai: Boolean(app.ai),
     exec: Boolean(app.exec?.length),
     gateBypass: Boolean(app.gate_bypass?.length),
+    ...(app.remote_access ? { remoteAccess: { exitNode: app.remote_access.exit_node === true } } : {}),
     gpu: appAsksGpu(app),
     inputs: new Set(Object.keys(app.inputs ?? {})),
     routes: new Set((app.routes ?? []).map((route) => route.name)),

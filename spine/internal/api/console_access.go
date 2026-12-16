@@ -25,9 +25,11 @@ type consolePasswordRequest struct {
 }
 
 // RootPassword: absent = unchanged, "" = remove (root locked), else set.
+// ScreenOffAfterMinutes: absent = unchanged, else 0 (never), 1, 5, 10, 30 or 60.
 type consoleSettingsRequest struct {
-	RootPassword *string `json:"root_password"`
-	PasswordSSH  *bool   `json:"password_ssh"`
+	RootPassword          *string `json:"root_password"`
+	PasswordSSH           *bool   `json:"password_ssh"`
+	ScreenOffAfterMinutes *int    `json:"screen_off_after_minutes"`
 }
 
 type consoleResetRequest struct {
@@ -41,7 +43,7 @@ type consoleResetRequest struct {
 //	GET  /api/console                      status (never a hash)
 //	POST /api/console/accounts/sync        {admins:[{user_id,username}]}: exactly these are admins
 //	PUT  /api/console/accounts/password    {user_id,password} ("" clears it and locks the account)
-//	PUT  /api/console/settings             {root_password?, password_ssh?}
+//	PUT  /api/console/settings             {root_password?, password_ssh?, screen_off_after_minutes?}
 //	POST /api/console/owner-reset          {code}: consume the code the console shows
 func (s *Server) handleConsoleAccess(w http.ResponseWriter, r *http.Request) {
 	if !s.requireSealedAppliance(w) {
@@ -85,6 +87,10 @@ func (s *Server) handleConsoleAccess(w http.ResponseWriter, r *http.Request) {
 		if !decode(&request) {
 			return
 		}
+		if request.ScreenOffAfterMinutes != nil && !consoleaccess.ValidScreenOffAfter(*request.ScreenOffAfterMinutes) {
+			errorResponse(w, "screen_off_after_minutes must be 0 (never), 1, 5, 10, 30 or 60", http.StatusBadRequest)
+			return
+		}
 		err = s.consoleAccess.Change(func(record *consoleaccess.Record, _ map[string]bool) error {
 			if request.RootPassword != nil {
 				record.RootPasswordHash = ""
@@ -98,6 +104,9 @@ func (s *Server) handleConsoleAccess(w http.ResponseWriter, r *http.Request) {
 			}
 			if request.PasswordSSH != nil {
 				record.PasswordSSH = *request.PasswordSSH
+			}
+			if request.ScreenOffAfterMinutes != nil {
+				return record.SetScreenOffAfter(*request.ScreenOffAfterMinutes)
 			}
 			return nil
 		})

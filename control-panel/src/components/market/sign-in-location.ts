@@ -6,9 +6,10 @@
  * the password sign-in is `/settings/login`. The return path is checked again by the sign-in route (`safeOAuthReturn`).
  */
 import { withSettingsBase } from '@/lib/settings-public-path';
+import { MAX_OAUTH_RETURN_LENGTH } from '../../../../shared/oauth-transaction';
 
 /** The longest return path the sign-in route keeps (`safeOAuthReturn` in shared/oauth-transaction.ts). */
-export const MAX_SIGN_IN_RETURN_PATH = 2048;
+export const MAX_SIGN_IN_RETURN_PATH = MAX_OAUTH_RETURN_LENGTH;
 
 /** A sign-in attempt for the same page newer than this means the attempt came back without a session. */
 export const SIGN_IN_RETRY_WINDOW_MS = 2 * 60 * 1000;

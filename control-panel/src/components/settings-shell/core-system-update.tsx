@@ -32,6 +32,23 @@ export function postgresMoveOffer(status: CoreUpdateStatusWithPostgres, candidat
   return status.postgres_move && candidate?.postgres_move && !candidate.behind ? status.postgres_move.from : null;
 }
 
+/** An update undone because the box had no network address after its restart: said in words, with what happens next
+ * (automatic System updates try it again; without them the owner updates again). */
+function NoAddressUndone({ minutes }: { minutes: number }) {
+  const t = useInterfaceTranslations("settingsSystem");
+  const [automatic, setAutomatic] = useState<boolean | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetch("/settings/api/settings/updates", { cache: "no-store", signal: controller.signal })
+      .then(async (response) => { const body = await response.json(); if (response.ok && body?.settings) setAutomatic(!!body.settings.system); })
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
+  return <p className="text-sm text-muted-foreground" role="status">
+    {t("update.noAddress", { minutes })}{automatic === null ? "" : " " + (automatic ? t("update.noAddressRetry") : t("update.noAddressByHand"))}
+  </p>;
+}
+
 export function CoreSystemUpdate({ initial }: { initial: CoreUpdateStatusWithPostgres }) {
   const translateInterface = useInterfaceTranslations("interface");
   const t = useInterfaceTranslations("settingsSystem");
@@ -121,7 +138,12 @@ async function headers() {
     try {
       sessionStorage.setItem(retainedAction, JSON.stringify(delivery));
       const response = await fetch(`/settings/api/appliance/core-update/${action}`, { method: "POST", headers: await headers(), body: JSON.stringify(request) });
-      const body = await response.json(); if (!response.ok) throw new Error(body.error ?? translateInterface("m095dc2213e36"));
+      const body = await response.json();
+      if (!response.ok && body?.code === "network_change_pending") {
+        // Refused before anything was recorded: no delivery to keep, and the reason in words.
+        sessionStorage.removeItem(retainedAction); setPending(null); setError(t("update.networkChangePending")); return;
+      }
+      if (!response.ok) throw new Error(body.error ?? translateInterface("m095dc2213e36"));
       sessionStorage.removeItem(retainedAction); setPending(null);
       setNotice(body.control?.state === "unknown" ? translateInterface("m22506e6629e8") : translateInterface("m826e8c195fad"));
       await refresh();
@@ -183,7 +205,7 @@ async function headers() {
     {connection && <Alert><AlertDescription>{connection}</AlertDescription></Alert>}
     {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
     {notice && <p className="text-sm text-muted-foreground" role="status">{notice}</p>}
-    {stoppedNotice && <div className="space-y-1">
+    {stoppedStep?.code === "no_host_address" && transaction?.phase === "rolled-back" ? <NoAddressUndone minutes={Number("minutes" in stoppedStep ? stoppedStep.minutes : undefined) || 5} /> : stoppedNotice && <div className="space-y-1">
       <p className="text-sm text-muted-foreground">{stoppedNotice}</p>
       {stoppedStep && <p className="text-sm text-destructive">{translateInterface("mc505099f7d0c", {step: stepLabels[stoppedStep.name] ?? translateInterface("m89f42c216c85")})}</p>}
       {stoppedStep?.evidence && <p className="break-words text-sm text-muted-foreground">{translateInterface("mae08e67fc5e9", {reason: stoppedStep.evidence})}</p>}

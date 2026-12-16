@@ -503,10 +503,12 @@ async function clearRestoredAppRegistration(app: RestoredAppInventory): Promise<
 async function startContainerAfterRestore(container: string): Promise<void> {
   for (let attempt = 1; attempt <= RESTORE_CONTAINER_START_ATTEMPTS; attempt++) {
     try {
-      await incusRequest('PUT', `/1.0/instances/${encodeURIComponent(container)}/state`, {
+      const started = await incusRequest('PUT', `/1.0/instances/${encodeURIComponent(container)}/state`, {
         action: 'start',
         timeout: 60,
       });
+      const { waitForIncusOperation } = await import('@/lib/incus/operations');
+      await waitForIncusOperation(started, 90, `Starting ${container}`);
     } catch {
       // Incus can reject a start briefly while the old monitor cgroup drains.
     }

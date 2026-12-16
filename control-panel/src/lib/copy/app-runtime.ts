@@ -10,7 +10,7 @@ import {readFrozenUpdateManifest} from '../market/frozen-manifest';
 import {getClient} from '../identity/store';
 import {completedCopyBinding,installationOwners} from '../admission/lookups';
 import {incusRequest,incusDownloadFile,incusUploadFile} from '../incus/server';
-import {waitForOperation} from '../incus/snapshot';
+import {waitForIncusOperation} from '../incus/operations';
 import {quiesceAppCredentialRuntime} from '../apps/service-credential-probe';
 import {appServiceCredentials} from '../apps/service-credential-store';
 import {operateAppCredential} from '../apps/service-credential-operations';
@@ -90,7 +90,7 @@ async function rebindResource(path:string,appId:string,binding:CopyAdmissionBind
   const volume=path.startsWith('/1.0/storage-pools/');
   const write=await incusRequest(volume?'PUT':'PATCH',path,{...(volume?{description:read.metadata?.description??''}:{}),config:{...(volume?config:{}),'user.youeye.installation_id':binding.destination_installation_id}});
   if(write.type==='error')throw Error('Copied resource rebind failed');
-  if(write.type==='async'&&write.operation)await waitForOperation(write.operation,60);
+  if(write.type==='async'&&write.operation)await waitForIncusOperation(write.operation,60);
  }
  const after=await incusRequest<{config:Record<string,string>}>('GET',path);
  if(after.type==='error'||after.metadata?.config?.['user.youeye.installation_id']!==binding.destination_installation_id||after.metadata?.config?.['user.youeye.data_owner_id']!==ownerId)throw Error('Copied resource ownership did not read back');

@@ -2713,7 +2713,10 @@
     "m94ef44dffb13": "No tienes acceso a esta aplicación",
     "m654d7d9ab20c": "Esta aplicación no está compartida contigo, o te quitaron el acceso. Pide acceso a quien administra este equipo y vuelve a intentarlo.",
     "connectionFailedAtInstallBusy": "No se conectó al instalar la app: había otra operación en curso en una de las apps. Apruébala para intentarlo de nuevo.",
-    "connectionFailedAtInstallError": "No se conectó al instalar la app: no se pudo configurar la conexión. Apruébala para intentarlo de nuevo."
+    "connectionFailedAtInstallError": "No se conectó al instalar la app: no se pudo configurar la conexión. Apruébala para intentarlo de nuevo.",
+    "m7d93cc69dab1": "Este enlace es demasiado largo",
+    "m7490390f4fd3": "Este enlace es demasiado largo para conservarlo durante el inicio de sesión. Inicia sesión y luego vuelve a abrir el enlace.",
+    "m203243986eb0": "Se está ejecutando una actualización del sistema; vuelve a comprobarlo cuando haya terminado."
   },
   "settingsNavigation": {
     "profile": "Perfil",
@@ -2884,6 +2887,8 @@
       "onlyUsersOn": "Solo tú puedes abrirla. Elige quién en {app} → Acceso.",
       "onlyUsersOnEveryone": "Todos en tu hogar pueden abrirla, nadie más. Elige quién en {app} → Acceso.",
       "onlyUsersOnKept": "Conserva quién podía abrirla antes. Cámbialo en {app} → Acceso.",
+      "keptOnlyMe": "Antes podían abrirla todos en tu hogar. Con el inicio de sesión de YouEye cada persona que entra es su administradora, así que empieza como «Solo yo» para su propietario, como una instalación nueva. Añade personas en {app} → Acceso.",
+      "keptPeople": "Conserva quién podía abrirla antes: {people}. Cámbialo en {app} → Acceso.",
       "accessLabel": "Quién del hogar puede usarla",
       "accessEveryone": "Todos",
       "accessOnlyMe": "Solo yo",
@@ -2906,7 +2911,12 @@
       "connectTitle": "Conectar con",
       "connectHint": "{app} se conecta con estas apps durante la instalación. Las que desactives te esperan en Ajustes → Apps → Conexiones.",
       "connectNoDescription": "{from} se configura para funcionar con {to}.",
-      "connectDismissed": "Antes rechazaste esta."
+      "connectDismissed": "Antes rechazaste esta.",
+      "awayFromHome": "Permite que tus móviles y portátiles lleguen a {site} a través de {network} cuando estás fuera de casa. Nada se abre a internet.",
+      "aiNoModel": "YouEye AI aún no tiene ningún modelo: añade un proveedor en Ajustes → IA o instala con la IA desactivada.",
+      "aiOff": "Instalar sin IA",
+      "aiOpenSettings": "Abrir Ajustes → IA",
+      "aiGroupNoModel": "Este grupo de modelos aún no tiene ningún modelo: elige otro o instala con la IA desactivada."
     },
     "trending": "Tendencias",
     "trendingHint": "Apps populares y las que más rápido ganan estrellas, según sus cifras públicas.",
@@ -3066,8 +3076,8 @@
     },
     "machine": {
       "title": "Este equipo",
-      "description": "Su disco, su adaptador de red y quién puede iniciar sesión en su propia pantalla.",
-      "hint": "Disco, adaptador de red e inicio de sesión en consola"
+      "description": "Su disco, su adaptador de red, quién puede iniciar sesión en su propia pantalla y cuándo se apaga esa pantalla.",
+      "hint": "Disco, adaptador de red, inicio de sesión en consola y pantalla"
     },
     "health": {
       "hint": "Comprobaciones y reparaciones con un clic"
@@ -3336,7 +3346,11 @@
     "update": {
       "installed": "Versión instalada",
       "upToDate": "Tienes la última versión de este canal.",
-      "reinstall": "YouEye {version} necesita una reinstalación: no se puede instalar como actualización desde esta versión. Haz una copia de seguridad de todo el servidor, instala {version} con su instalador y luego restaura la copia."
+      "reinstall": "YouEye {version} necesita una reinstalación: no se puede instalar como actualización desde esta versión. Haz una copia de seguridad de todo el servidor, instala {version} con su instalador y luego restaura la copia.",
+      "noAddress": "La actualización se deshizo porque el dispositivo no tuvo dirección de red durante {minutes, plural, one {# minuto} other {# minutos}} tras reiniciarse.",
+      "noAddressRetry": "Lo intentará de nuevo.",
+      "noAddressByHand": "Actualice de nuevo cuando el dispositivo tenga su dirección.",
+      "networkChangePending": "Un cambio en el ajuste de red del dispositivo espera a que lo conserve o lo deshaga. Hágalo en Este equipo y luego actualice."
     },
     "channel": {
       "line": "Canal: {channel}",
@@ -3467,7 +3481,8 @@
       "description": "Cómo se llega a este servidor, resolución de nombres y bloqueo de anuncios",
       "tabs": {
         "address": "Dirección y HTTPS",
-        "dns": "DNS y bloqueo de anuncios"
+        "dns": "DNS y bloqueo de anuncios",
+        "remote": "Fuera de casa"
       },
       "dns": {
         "adBlocking": "Bloqueo de anuncios",
@@ -3816,6 +3831,7 @@
     "waitingNext": "A punto de empezar",
     "waitingBackup": "Esperando a que termine una copia de seguridad o una restauración",
     "waitingSystem": "Esperando a que termine la actualización del sistema",
+    "waitingStarting": "Esperando a que el servidor termine de iniciarse",
     "automatic": "(actualización automática)",
     "cancel": "Cancelar",
     "cancelling": "Cancelando…",
@@ -3850,5 +3866,193 @@
     "dataBodyPercent": "El {percent}% del espacio para las apps y sus datos está en uso.",
     "dataAdvice": "Elimina las apps o archivos que ya no necesites, o planea un disco más grande.",
     "dataAdviceCritical": "Las instalaciones y restauraciones de apps, y las actualizaciones de los servicios propios de YouEye (la base de datos, el servidor web, Pi-hole), esperan hasta que haya espacio de nuevo. Elimina las apps o archivos que ya no necesites, o pasa a un disco más grande."
+  },
+  "awayFromHome": {
+    "title": "Fuera de casa",
+    "intro": "{app} permite que tus móviles y portátiles lleguen a {box} a través de {network} cuando estás fuera de casa: las mismas direcciones e inicio de sesión que en casa. Nada de {box} se abre a internet.",
+    "checkAgain": "Comprobar de nuevo",
+    "loadFailed": "El estado de esta app no se puede leer ahora mismo.",
+    "stepsLabel": "Pasos para conectar",
+    "steps": {
+      "signIn": "Inicia sesión en {network}",
+      "approve": "Aprueba {box} en {network}",
+      "add": "Añade {box} en tu panel de {network}",
+      "connected": "Conectado"
+    },
+    "done": "Hecho",
+    "connected": "Conectado",
+    "signInHint": "Inicia sesión con la cuenta de {network} que usan tus móviles y portátiles. {box} se une entonces a esa red como uno de sus dispositivos.",
+    "signInButton": "Iniciar sesión en {network}",
+    "signInNoLink": "{app} aún no tiene enlace de inicio de sesión. Vuelve a comprobarlo en un momento.",
+    "approveHint": "En la consola de administración de {network}, aprueba la ruta que ofrece este dispositivo para que tus móviles y portátiles puedan usarla. Desactivar la caducidad de la clave para {box} lo mantiene conectado.",
+    "consoleButton": "Abrir la consola de administración de {network}",
+    "addHint": "En tu panel de {network}, añade {box} como recurso de este dispositivo (el peer de enrutamiento o el sitio), con sus nombres, para que tus móviles y portátiles lleguen a él.",
+    "checkHint": "Tu panel de {network} necesita {box} como recurso de este dispositivo, con estos valores. {app} no siempre sabe si está ahí: si los móviles y portátiles no llegan a {box}, compruébalo en el panel.",
+    "dashboardButton": "Abrir tu panel de {network}",
+    "connectedAs": "Conectado a {network} como {account}.",
+    "connectedHint": "Los móviles y portátiles con sesión en {network} llegan a {box} en sus direcciones de siempre.",
+    "appSays": "{app} dice: {message}",
+    "state": {
+      "stopped": "{app} está detenida. Iníciala para conectar.",
+      "starting": "{app} se está iniciando. Vuelve a comprobarlo en un momento.",
+      "error": "{network} no está conectado.",
+      "unknown": "{app} aún no ha dicho cómo está conectada. Vuelve a comprobarlo en un momento."
+    },
+    "homeNetwork": "Toda tu red de casa",
+    "homeNetworkOff": "Desactivado: fuera de casa solo se llega a {box}. Actívalo para llegar también a otros dispositivos de casa (una impresora, un NAS); {app} también podrá llegar a ellos.",
+    "homeNetworkOn": "Activado: fuera de casa se llega a todos los dispositivos de tu red de casa a través de {box}, y {app} también puede llegar a ellos.",
+    "homeNetworkUnknown": "Este servidor aún no conoce el tamaño de su red de casa, así que no puede ofrecerla entera. Revisa Ajustes → Red.",
+    "exitNode": "Usar como nodo de salida",
+    "exitNodeHint": "Los móviles y portátiles fuera de casa pueden enviar todo su tráfico de internet a través de {box}, como si estuvieran en casa. Cada dispositivo lo elige en {network}.",
+    "saving": "Guardando y reiniciando {app}…",
+    "changedApprove": "Aprueba también el cambio en la consola de administración de {network}.",
+    "changedDashboard": "Cambia el recurso en tu panel de {network} para que coincida.",
+    "details": "Detalles",
+    "values": {
+      "boxAddress": "Dirección del servidor",
+      "homeNetwork": "Red de casa",
+      "offered": "Ofrecido ahora",
+      "names": "Nombres",
+      "checked": "Comprobado",
+      "appSays": "{app} dice",
+      "notKnown": "No se sabe"
+    },
+    "getAppHint": "En móviles y portátiles, instala {network} e inicia sesión con la misma cuenta.",
+    "getApp": "Obtener {network}",
+    "copy": "Copiar",
+    "copied": "Copiado",
+    "copyLabel": "Copiar {what}",
+    "errors": {
+      "homeNetworkUnknown": "Este servidor aún no conoce su red de casa, así que no se ha cambiado nada. Revisa Ajustes → Red e inténtalo de nuevo.",
+      "renderFailed": "Los ajustes de la app no se han podido escribir con esta opción, así que no se ha cambiado nada.",
+      "busy": "{app} está ocupada con otro cambio. Inténtalo de nuevo en un momento.",
+      "installing": "{app} aún se está instalando.",
+      "failed": "No se ha podido guardar el cambio."
+    },
+    "network": {
+      "intro": "Apps que permiten que tus móviles y portátiles lleguen a este servidor desde fuera de casa, a través de una red de tus propios dispositivos. Nada del servidor se abre a internet.",
+      "loading": "Leyendo las apps…",
+      "loadFailed": "Las apps no se pueden leer ahora mismo.",
+      "none": "Aún no hay ninguna app para fuera de casa instalada.",
+      "getApp": "Obtener una app",
+      "another": "Obtener otra app",
+      "state": {
+        "connected": "Conectado",
+        "sign-in": "Necesita iniciar sesión",
+        "waiting": "Esperando aprobación",
+        "starting": "Iniciando",
+        "error": "No conectado",
+        "stopped": "Detenida",
+        "unknown": "Aún no se sabe"
+      }
+    },
+    "notice": {
+      "signInTitle": "{network} en {box} necesita que vuelvas a iniciar sesión",
+      "signInMessage": "Los móviles y portátiles fuera de casa no pueden llegar a {box} a través de {network} hasta que se vuelva a iniciar sesión. Abre sus ajustes para iniciarla.",
+      "errorTitle": "{network} en {box} no está conectado",
+      "errorMessage": "Los móviles y portátiles fuera de casa no pueden llegar a {box} a través de {network} ahora mismo. Sus ajustes dicen por qué.",
+      "approveTitle": "{network} en {box} necesita una aprobación",
+      "approveMessage": "Los móviles y portátiles fuera de casa no pueden llegar a {box} a través de {network} hasta que se apruebe en la consola de administración de {network}: el dispositivo o la ruta que ofrece ahora (tras una dirección nueva o un cambio en sus ajustes). Sus ajustes muestran qué aprobar.",
+      "resourceTitle": "{network} en {box} necesita que actualices su recurso",
+      "resourceMessage": "Los móviles y portátiles fuera de casa no pueden llegar a {box} a través de {network} hasta que el recurso de tu panel de {network} coincida con lo que ofrece ahora (tras una dirección nueva o un cambio en sus ajustes). Sus ajustes muestran los valores."
+    }
+  },
+  "screenOff": {
+    "title": "Pantalla",
+    "description": "La pantalla conectada al propio dispositivo.",
+    "label": "Apagar la pantalla del dispositivo tras",
+    "never": "Nunca",
+    "minutes": "{minutes, plural, one {# minuto} other {# minutos}}",
+    "hint": "Cualquier tecla del teclado del dispositivo la vuelve a encender, y la tecla S en el dispositivo la apaga al instante. Sigue encendida mientras YouEye se instala o necesita atención.",
+    "saved": "La pantalla se apagará tras {minutes, plural, one {# minuto} other {# minutos}} sin pulsar ninguna tecla.",
+    "savedNever": "La pantalla se queda encendida.",
+    "saveFailed": "No se pudo guardar el ajuste de la pantalla."
+  },
+  "hostNetwork": {
+    "change": "Cambiar",
+    "changeHint": "Cómo obtiene el dispositivo su dirección",
+    "close": "Cerrar",
+    "cancel": "Cancelar",
+    "apply": "Aplicar",
+    "sheetTitle": "Cambiar la dirección del dispositivo",
+    "sheetDescription": "El dispositivo comprueba el nuevo ajuste y vuelve al actual si no funciona.",
+    "modeLabel": "Cómo obtiene el dispositivo su dirección",
+    "modeDhcp": "Automático (DHCP)",
+    "modeStatic": "Dirección fija",
+    "address": "Dirección",
+    "subnet": "Subred",
+    "gateway": "Puerta de enlace",
+    "dns": "Servidor DNS",
+    "hintRange": "Elige una dirección fuera del rango automático de tu router, o resérvala en el router.",
+    "hintDns": "Si tu router ofrece este dispositivo como servidor DNS, cámbialo también en el router.",
+    "consequenceMoves": "El dispositivo pasa a {address}. Ábrelo en {url} (o con el nombre de tu dispositivo) y pulsa Conservar en 5 minutos, o volverá atrás por sí solo.",
+    "consequenceStays": "El dispositivo sigue en {address}. Pulsa Conservar en 5 minutos, o volverá atrás por sí solo.",
+    "consequenceDhcp": "Busca la nueva dirección en la pantalla del dispositivo o en tu router. Ábrela allí y pulsa Conservar en 5 minutos, o volverá atrás por sí solo.",
+    "consequenceFixedIncomplete": "Rellena la dirección, la subred, la puerta de enlace y el servidor DNS.",
+    "phase": {
+      "applying": "Aplicando",
+      "checking": "Comprobando la red",
+      "moving": "Moviendo los servicios del dispositivo",
+      "waiting_keep": "Esperando tu respuesta",
+      "undoing": "Volviendo atrás"
+    },
+    "waitingTime": "Esperando tu respuesta: quedan {time}",
+    "waitingHint": "El nuevo ajuste funciona. Consérvalo, o pulsa Deshacer para volver al anterior.",
+    "keep": "Conservar",
+    "undo": "Deshacer",
+    "openAt": "Si esta página deja de responder, abre <link>{url}</link> (o el nombre de tu dispositivo).",
+    "unreachable": "El panel de control no responde ahora en esta dirección. Se reinicia mientras se mueven los servicios del dispositivo.",
+    "lastKept": "Último cambio ({date}): conservado.",
+    "lastWentBack": "Último cambio ({date}) deshecho: {reason}",
+    "reasons": {
+      "link_down": "El cable de red perdió la conexión.",
+      "address_unavailable": "No se pudo usar la nueva dirección. Puede que otro dispositivo la tenga.",
+      "route_unavailable": "Con el nuevo ajuste, el dispositivo no pudo llegar a su puerta de enlace.",
+      "dns_unavailable": "El servidor DNS no respondió.",
+      "clock_unusable": "El dispositivo no pudo comprobar su reloj con el nuevo ajuste.",
+      "source_unavailable": "Con el nuevo ajuste, el dispositivo no pudo llegar a internet.",
+      "source_invalid": "Con el nuevo ajuste, el dispositivo no pudo llegar a internet.",
+      "move_failed": "Los servicios del dispositivo no pudieron pasar a la nueva dirección.",
+      "not_kept": "No se pulsó Conservar en 5 minutos.",
+      "undo_requested": "Se pulsó Deshacer.",
+      "interrupted": "El dispositivo se reinició antes de conservar el cambio.",
+      "invalid_profile": "El nuevo ajuste no se pudo aplicar al adaptador de red cableado del dispositivo.",
+      "no_adapter": "El nuevo ajuste no se pudo aplicar al adaptador de red cableado del dispositivo.",
+      "check_failed": "El dispositivo no pudo usar el nuevo ajuste.",
+      "unavailable": "El dispositivo no pudo usar el nuevo ajuste.",
+      "invalid_source": "La fuente de actualizaciones del dispositivo no es una dirección HTTPS segura, así que no pudo comprobar el nuevo ajuste.",
+      "save_failed": "El nuevo ajuste no se pudo guardar en el dispositivo.",
+      "launch_failed": "El cambio no se pudo iniciar en el dispositivo.",
+      "unknown": "El nuevo ajuste no funcionó."
+    },
+    "refused": {
+      "busy": "Hay en marcha una actualización del sistema, una recuperación o una copia del dispositivo. Cambia la red cuando termine.",
+      "update_pending": "Una actualización del sistema está esperando a instalarse. Instálala o cancélala primero y luego cambia la red.",
+      "pending": "Otro cambio de red espera Conservar o Deshacer.",
+      "unchanged": "Ese es el ajuste que el dispositivo ya tiene.",
+      "not_ready": "La red del dispositivo aún no está lista para un cambio. Inténtalo de nuevo en un minuto.",
+      "app_work": "Se están instalando o actualizando apps, o hay una copia de seguridad en marcha. Cambia la red cuando termine."
+    },
+    "applyFailed": "No se pudo iniciar el cambio.",
+    "actionFailed": "No llegó al dispositivo. Inténtalo de nuevo.",
+    "keepLine": "Conserva el nuevo ajuste de red",
+    "keepLineTime": "Conserva el nuevo ajuste de red ({time})",
+    "problems": {
+      "mode_invalid": "Elige Automático (DHCP) o Dirección fija.",
+      "required": "Rellena este campo.",
+      "address_invalid": "Escribe una dirección IPv4, como 192.168.1.50.",
+      "subnet_invalid": "Escribe un prefijo, como 24, o una máscara, como 255.255.255.0.",
+      "subnet_mismatch": "No coincide con el /nn escrito tras la dirección. Haz que sean iguales o quítalo de la dirección.",
+      "prefix_range": "Usa un prefijo de 8 a 30 (una máscara de 255.0.0.0 a 255.255.255.252).",
+      "network_address": "Es la dirección de la propia red. Elige otra.",
+      "broadcast_address": "Es la dirección de difusión de la red. Elige otra.",
+      "address_reserved": "Esta dirección no se puede usar para un dispositivo de tu red.",
+      "gateway_invalid": "Escribe la dirección IPv4 de tu router, como 192.168.1.1.",
+      "gateway_outside": "La puerta de enlace debe estar dentro de la subred del dispositivo.",
+      "gateway_is_address": "La puerta de enlace no puede ser la dirección del propio dispositivo.",
+      "dns_invalid": "Escribe una sola dirección IPv4, como 192.168.1.1.",
+      "dns_reserved": "Esta dirección no se puede usar como servidor DNS."
+    },
+    "wiredOnly": "Solo Ethernet por cable e IPv4. Si no se puede llegar al dispositivo, cambie o recupere su conexión en el propio dispositivo."
   }
 }

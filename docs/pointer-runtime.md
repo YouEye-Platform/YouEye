@@ -148,6 +148,9 @@ The AI pages in Settings mount Pointer's own React UI; the CP does not copy its 
   anything above them, whatever a manifest says. With no `api` the list is the CP's own: `/api/providers`,
   `/provider-accounts`, `/catalog`, `/groups`, `/instances`, `/keys`, `/stats`, `/test-model`, `/connections`,
   `/sources`, `/codex-auth` and `/admin`. Encoded separators, dot segments, fragments and backslashes are refused.
+  A session that is not a YouEye account (the box CLI, a console sign-in), or whose account is gone or inactive,
+  gets 403 with the reason and `code: "youeye_account_required"`; only Pointer not answering is 503
+  `pointer_unavailable`.
   Query values may contain `/` (model ids). The session, CSRF and per-user assertion are the same for every prefix.
 - The CP calls `http://youeye-pointer.youeye:4001` with a management assertion signed with YouEye ID's key for the
   acting user (`client.ts`, `createPointerManagementAssertion`). Sessions from PAM or the CLI have no YouEye ID user and are refused.
@@ -168,8 +171,17 @@ owned by the installing YouEye ID user and bound to one of their model groups, a
 `${ai.api_key}` (`src/lib/market/managed-ai.ts`, `src/lib/pointer/managed-apps.ts`). The model names
 `${ai.default_model}` and `${ai.utility_model}` are the aliases `default` and `utility`; Pointer maps them to the
 first and third chat model of the group (`apps/server/src/services/model-aliases.ts`), so changing the group needs no
-app change. Stopping the app disables the installation, starting enables it, and uninstall archives it and
-revokes its key.
+app change. A group with fewer chat models than slots answers an empty `secondary` or `utility` slot with the
+`default` model, so an app that asks for `utility` works with a one-model group (an Ollama with one model pulled).
+Stopping the app disables the installation, starting enables it, and uninstall archives it and revokes its key.
+
+**Apps that serve models.** An app with `provides: - type: ai-models` is a provider in the YouEye AI of everyone it
+lets in ([market.md](market.md#apps-that-serve-ai-models)). Pointer calls it at its **routed address**: the app's
+main container address on its own app network (`http://<address>:<port>/v1`), which the youeye-pointer container
+reaches through the host's routing between bridges, as it reaches the box's other apps. No NIC is added to either
+container and no Incus proxy device opens the app's port: both would be one more device per app to create, keep
+across restarts and recreates, and remove, and a proxy device would also open the port to anything else that reaches
+it. A recreated app gets a new address; its start sends it to Pointer (the Control Panel's app-provider pass).
 
 **Model kinds.** Each model has a kind: `chat`, `image`, `speech` (transcription), `video` or `tts` (text to
 speech: listed, but no route serves it yet), kept in the model's `raw_metadata` (no schema change). `/v1/models` lists it per model; Settings → AI shows it on the Models

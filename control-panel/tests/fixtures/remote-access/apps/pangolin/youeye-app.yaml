@@ -1,0 +1,62 @@
+schema: youeye.app.v1
+id: pangolin
+version: 1.22.2
+name: Pangolin
+requires: { youeye: ">=0.10.0" }
+listing:
+  tagline: Reach this server and its apps from anywhere through Pangolin
+  description: Away from home with Pangolin
+  long_description: |
+    Connects this server to Pangolin as a site (with Pangolin's Newt). Your phones and laptops with the Pangolin
+    client then reach the server and its apps from anywhere, at the same addresses as at home.
+
+    Add a site of the Newt kind in Pangolin's dashboard and enter its ID and secret here. Then add a private
+    resource for this server's address on that site. Never make it a public resource: that would put the server on
+    the internet. Your own Pangolin server works too: enter its address as the endpoint.
+  category: away-from-home
+  tags: [vpn, remote-access, pangolin, wireguard]
+  icon: globe-lock
+  website: https://pangolin.net
+  developer: Fossorial
+  license: AGPL-3.0
+  source_code: https://github.com/fosrl/newt
+  support: https://github.com/fosrl/newt/issues
+  docs: https://docs.pangolin.net
+# Newt 1.22.2, multi-arch index; userspace WireGuard: no device and no capabilities
+image: docker.io/fosrl/newt@sha256:811c1b8c383f344b60e9a264bcc4b087496de9b4a56637e7fc78e3b43c587f34
+internet: true
+health: { command: [sh, -c, pidof newt] }
+remote_access:
+  network: Pangolin
+  routes: dashboard
+  console: https://app.pangolin.net
+  get_app: https://pangolin.net/downloads
+  # Newt writes its health file once the tunnel is up (it is removed at each start). That is all it tells: it can't see
+  # whether the site has a private resource for the box (the app's settings keep those values on show once connected),
+  # and a refused site ID or secret, a revoked site or an unreachable endpoint all look like "starting", so the watch
+  # never sends a notice for Pangolin.
+  status:
+    - sh
+    - -c
+    - |
+      if [ -f /tmp/healthy ]; then echo '{"state":"connected"}'
+      else echo '{"state":"starting","message":"Not connected to Pangolin yet: check the site ID, secret and endpoint."}'; fi
+inputs:
+  newt_id:
+    label: Site ID
+    help: The ID Pangolin shows when you add a site of the Newt kind.
+    required: true
+  newt_secret:
+    label: Site secret
+    help: The secret Pangolin shows with the site ID.
+    secret: true
+    required: true
+  endpoint:
+    label: Endpoint
+    help: Leave as it is for Pangolin Cloud; enter your Pangolin server's address to use your own.
+    default: https://app.pangolin.net
+env:
+  NEWT_ID: ${input.newt_id}
+  NEWT_SECRET: ${input.newt_secret}
+  PANGOLIN_ENDPOINT: ${input.endpoint}
+  HEALTH_FILE: /tmp/healthy

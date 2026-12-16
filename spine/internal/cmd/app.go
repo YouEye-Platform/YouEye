@@ -161,17 +161,13 @@ var appInstallCmd = &cobra.Command{
 				return fmt.Errorf("an app from a URL is not reviewed by YouEye; add --i-trust-this-publisher to install it")
 			}
 			output.Info("Installing from URL: " + appInstallURL)
-			// Not followed when the stream drops: the app's id is in the manifest the Control Panel reads, so the
-			// CLI can't name the install to poll for.
+			// A stream that drops is followed by its job in the app queue (the app's id is in the manifest the
+			// Control Panel reads, so the CLI can't name the app itself).
 			body := withInputs(installAccessFields(cmd, urlInstallRequest(appInstallURL, appInstallAllowSet, appInstallHomeNetwork)), inputs)
 			if ports != nil {
 				body["ports"] = ports
 			}
-			err := controlClient.PostSSE("/api/market/install-url", body, terminalSSE)
-			if refusal := inputRefusal(err); refusal != nil {
-				return refusal
-			}
-			return installRefusal(err)
+			return runInstallStream("/api/market/install-url", "", body)
 		}
 
 		output.Info("Installing " + args[0] + "...")

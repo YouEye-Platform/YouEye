@@ -16,6 +16,7 @@
  */
 
 import { getContainerIP } from '@/lib/incus/container-ip';
+import { waitForIncusOperation } from '@/lib/incus/operations';
 import { getPiholePassword } from '@/lib/apps/secrets';
 import { PIHOLE_MANIFEST } from '@/lib/apps/manifest';
 
@@ -57,6 +58,7 @@ async function authenticate(retried = false): Promise<PiholeSession> {
   const password = await getPiholePassword();
 
   const response = await fetch(`http://${ip}:80/api/auth`, {
+    signal: AbortSignal.timeout(10_000),
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -124,33 +126,31 @@ async function resyncPiholePassword(ip: string, password: string): Promise<void>
   const hasEnvOverride = !!cfg['environment.FTLCONF_webserver_api_password'];
   if (hasEnvOverride) {
     console.log('[PiHole] Removing FTLCONF_webserver_api_password env var override (blocks pihole setpassword)');
-    await incReq('PATCH', `/1.0/instances/${CONTAINER_NAME}`, {
+    const patched = await incReq('PATCH', `/1.0/instances/${CONTAINER_NAME}`, {
       config: { 'environment.FTLCONF_webserver_api_password': '' },
     });
-    // Restart so FTL stops reading the env var
-    await incReq('PUT', `/1.0/instances/${CONTAINER_NAME}/state`, {
+    await waitForIncusOperation(patched, 60, 'Removing the Pi-hole password override');
+    // Restart so FTL stops reading the env var; done once Incus has started it again.
+    const restarted = await incReq('PUT', `/1.0/instances/${CONTAINER_NAME}/state`, {
       action: 'restart', timeout: 30, force: false,
     });
-    // Wait for Pi-Hole to come back up
-    await new Promise((r) => setTimeout(r, 5000));
+    await waitForIncusOperation(restarted, 90, 'Restarting Pi-hole');
   }
 
-  const execResponse = await incReq<{
-    return: number;
-    output?: string;
-  }>(
-    'POST',
-    `/1.0/instances/${CONTAINER_NAME}/exec`,
-    {
-      command: ['pihole', 'setpassword', password],
-      'record-output': false, // the result is not read; recorded output is never deleted by Incus
-      'wait-for-websocket': false,
-    }
-  );
-
-  if (execResponse.operation) {
-    const opId = execResponse.operation.split('/').pop();
-    await incReq('GET', `/1.0/operations/${opId}/wait?timeout=15`);
+  // The password goes in the environment, never in the command line (which any process in the container can read).
+  // Pi-hole may still be starting right after its restart: a refusal is tried again twice.
+  const { execShell } = await import('@/lib/incus/server');
+  let result = { exitCode: -1, stdout: '', stderr: '' };
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    result = await execShell(CONTAINER_NAME, 'pihole setpassword "$YOUEYE_PIHOLE_PASSWORD"', {
+      environment: { YOUEYE_PIHOLE_PASSWORD: password },
+      timeout: 30_000,
+    });
+    if (result.exitCode === 0) break;
+    if (attempt < 3) await new Promise((r) => setTimeout(r, 2000));
+  }
+  if (result.exitCode !== 0) {
+    throw new Error(`pihole setpassword failed (exit ${result.exitCode}): ${result.stderr.trim().slice(-300)}`);
   }
 
   // After `pihole setpassword` finishes, FTL has a brief window (~400-500ms
@@ -254,6 +254,16 @@ export async function piholeRequest<T = unknown>(
   }
 
   return response.json();
+}
+
+/**
+ * Pi-hole's core version from its API (`/api/info/version`), within `timeoutMs`: also the health check's proof that
+ * the API answers a signed-in request. Throws when it does not.
+ */
+export async function getPiholeVersion(timeoutMs = 5_000): Promise<string> {
+  const answer = await piholeRequest<{ version?: { core?: { local?: { version?: string } } } }>(
+    '/api/info/version', { signal: AbortSignal.timeout(timeoutMs) });
+  return (answer.version?.core?.local?.version ?? '').replace(/^v/, '');
 }
 
 /**

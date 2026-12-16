@@ -7,10 +7,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
-import { getSystemLanguage, getUserSettings } from "@/lib/db/queries/settings";
-import { eq } from "drizzle-orm";
-import { db, ensureSchema } from "@/db";
-import { userSettings } from "@/db/schema";
+import { getSystemLanguage, getUserSettings, removeUserSetting, setUserSetting } from "@/lib/db/queries/settings";
 
 import { locales as SUPPORTED_LOCALES, resolvePreferredLocale } from "@/i18n/config";
 
@@ -59,37 +56,9 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unsupported language" }, { status: 400 });
     }
 
-    await ensureSchema();
-
-    // Get existing settings to merge
-    const existing = await getUserSettings(session.userId);
-    const merged = { ...existing };
-
-    if (newLang === null) {
-      // Remove the language override
-      delete merged.language;
-    } else {
-      merged.language = newLang;
-    }
-
-    // Upsert user settings
-    const rows = await db
-      .select()
-      .from(userSettings)
-      .where(eq(userSettings.userId, session.userId))
-      .limit(1);
-
-    if (rows.length === 0) {
-      await db.insert(userSettings).values({
-        userId: session.userId,
-        settings: merged,
-      });
-    } else {
-      await db
-        .update(userSettings)
-        .set({ settings: merged, updatedAt: new Date() })
-        .where(eq(userSettings.userId, session.userId));
-    }
+    // The language only (null removes the override); every other preference is kept.
+    if (newLang === null) await removeUserSetting(session.userId, ["language"]);
+    else await setUserSetting(session.userId, ["language"], newLang);
 
     return NextResponse.json({ language: newLang, status: "saved" });
   } catch (err) {

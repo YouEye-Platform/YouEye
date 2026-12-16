@@ -280,7 +280,7 @@ async function backupCoreHoldingParts(config: CoreBackupConfig, onEvent: BackupE
       const piholeResult = await execShell(
         'youeye-pihole',
         'cat /etc/pihole/pihole.toml',
-        { timeout: 10000 }
+        { timeout: 10000, wholeStdout: true }
       );
       if (piholeResult.exitCode === 0) {
         await mkdir(path.join(stagingDir, 'pihole'), { recursive: true });

@@ -6,7 +6,7 @@ import { validateStudioStyle } from "@/lib/studio-style";
  * and system-wide settings. Stored as JSONB in user_settings / system_settings tables.
  */
 
-import { eq, sql } from "drizzle-orm";
+import { eq, sql, type SQL } from "drizzle-orm";
 import { db, ensureSchema } from "@/db";
 import { userSettings, systemSettings } from "@/db/schema";
 import type { SiteNameStyle } from "@/lib/db/queries/branding";
@@ -33,6 +33,99 @@ export async function getUserSettings(
   return (rows[0]?.settings as Record<string, unknown>) ?? {};
 }
 
+// ============================================
+// Writing one key at a time
+// ============================================
+
+// Every writer of a person's settings changes only its own key (`jsonb_set`, `#-`), never the whole object: two saves
+// at the same moment (the wallpaper on one device, the language on another) both hold. A change that must read the
+// old value first runs in a transaction under the row's lock (`lockUserSettings`) and still writes only its own key.
+
+/** The dashboard's own keys in a person's settings; an app's settings sit beside them under the app's id. */
+export const DASHBOARD_SETTINGS_KEYS: ReadonlySet<string> = new Set([
+  "background", "wordartOverride", "language", "themeMode", "drawerPrefs", "phoneHome", "notifications",
+]);
+
+/** A path into a person's settings: one or more keys, each a plain non-empty string. */
+export type SettingsPath = readonly [string, ...string[]];
+
+function checkPath(path: readonly string[]): void {
+  if (path.length === 0 || path.length > 8 || path.some((key) => typeof key !== "string" || key.length === 0 || key.length > 200)) {
+    throw new Error("A settings path is one to eight non-empty keys");
+  }
+}
+
+/** The path as a Postgres text[], each key its own bound parameter. */
+function pathArray(path: readonly string[]): SQL {
+  return sql`ARRAY[${sql.join(path.map((key) => sql`${key}`), sql`, `)}]::text[]`;
+}
+
+/**
+ * The statements that set one key: the row (made empty when the person has none), each parent object that is
+ * missing (or not an object), then the key itself. Run in one transaction; the first UPDATE takes the row's lock.
+ */
+export function setUserSettingStatements(userId: string, path: SettingsPath, value: unknown): SQL[] {
+  checkPath(path);
+  if (value === undefined) throw new Error("A setting's value may not be undefined (remove it instead)");
+  const statements: SQL[] = [
+    sql`INSERT INTO user_settings (user_id, settings) VALUES (${userId}, '{}'::jsonb) ON CONFLICT (user_id) DO NOTHING`,
+  ];
+  for (let depth = 1; depth < path.length; depth++) {
+    const parent = pathArray(path.slice(0, depth));
+    statements.push(sql`UPDATE user_settings SET settings = jsonb_set(COALESCE(settings, '{}'::jsonb), ${parent}, '{}'::jsonb, true)
+      WHERE user_id = ${userId} AND jsonb_typeof(COALESCE(settings, '{}'::jsonb) #> ${parent}) IS DISTINCT FROM 'object'`);
+  }
+  statements.push(sql`UPDATE user_settings
+    SET settings = jsonb_set(COALESCE(settings, '{}'::jsonb), ${pathArray(path)}, ${JSON.stringify(value)}::jsonb, true), updated_at = NOW()
+    WHERE user_id = ${userId}`);
+  return statements;
+}
+
+/** The statement that removes one key (and what is under it); nothing else changes. */
+export function removeUserSettingStatement(userId: string, path: SettingsPath): SQL {
+  checkPath(path);
+  return sql`UPDATE user_settings SET settings = COALESCE(settings, '{}'::jsonb) #- ${pathArray(path)}, updated_at = NOW()
+    WHERE user_id = ${userId}`;
+}
+
+type SettingsTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+type SettingsExecutor = Pick<typeof db, "execute">;
+
+/** Sets one key of a person's settings to `value` (any JSON), making missing parent objects; the rest is kept. */
+export async function setUserSetting(userId: string, path: SettingsPath, value: unknown, tx?: SettingsTransaction): Promise<void> {
+  const statements = setUserSettingStatements(userId, path, value);
+  if (tx) {
+    for (const statement of statements) await tx.execute(statement);
+    return;
+  }
+  await ensureSchema();
+  await db.transaction(async (inner) => {
+    for (const statement of statements) await inner.execute(statement);
+  });
+}
+
+/** Removes one key of a person's settings; the rest is kept. */
+export async function removeUserSetting(userId: string, path: SettingsPath, executor?: SettingsExecutor): Promise<void> {
+  const statement = removeUserSettingStatement(userId, path);
+  if (executor) {
+    await executor.execute(statement);
+    return;
+  }
+  await ensureSchema();
+  await db.execute(statement);
+}
+
+/**
+ * Reads a person's settings under the row's lock, for a change that builds on the old value: run it inside
+ * `db.transaction` and write with `setUserSetting(…, tx)`. Two such changes at once take turns.
+ */
+export async function lockUserSettings(tx: SettingsTransaction, userId: string): Promise<Record<string, unknown>> {
+  await tx.execute(sql`INSERT INTO user_settings (user_id, settings) VALUES (${userId}, '{}'::jsonb) ON CONFLICT (user_id) DO NOTHING`);
+  const rows = await tx.execute(sql`SELECT settings FROM user_settings WHERE user_id = ${userId} FOR UPDATE`);
+  const settings = (rows[0] as { settings?: unknown } | undefined)?.settings;
+  return settings && typeof settings === "object" && !Array.isArray(settings) ? settings as Record<string, unknown> : {};
+}
+
 /**
  * Get only the background portion of user settings: the saved wallpaper as this release reads it
  * (an unknown type, live wallpaper or colour preset reads as the default; background-config.ts).
@@ -42,38 +135,13 @@ export async function getUserBackground(userId: string): Promise<BackgroundConfi
   return settings.background === undefined ? normalizeBackground(DEFAULT_BACKGROUND) : normalizeBackground(settings.background);
 }
 
-/**
- * Save background settings for a user.
- * Merges into the existing settings JSONB — won't overwrite other prefs.
- */
+/** Save a person's wallpaper (`background` only; every other preference is kept). */
 export async function saveUserBackground(
   userId: string,
   type: string,
   bgSettings: Record<string, unknown>
 ) {
-  await ensureSchema();
-
-  const existing = await getUserSettings(userId);
-  const merged = { ...existing, background: { type, settings: bgSettings } };
-
-  const rows = await db
-    .select()
-    .from(userSettings)
-    .where(eq(userSettings.userId, userId))
-    .limit(1);
-
-  if (rows.length === 0) {
-    await db.insert(userSettings).values({
-      userId,
-      settings: merged,
-    });
-  } else {
-    await db
-      .update(userSettings)
-      .set({ settings: merged, updatedAt: new Date() })
-      .where(eq(userSettings.userId, userId));
-  }
-
+  await setUserSetting(userId, ["background"], { type, settings: bgSettings });
   return { type, settings: bgSettings };
 }
 
@@ -88,43 +156,11 @@ export async function saveUserWordartOverride(
   userId: string,
   style: SiteNameStyle
 ) {
-  await ensureSchema();
-  const existing = await getUserSettings(userId);
-  const merged = { ...existing, wordartOverride: validateStudioStyle(style) };
-
-  const rows = await db
-    .select()
-    .from(userSettings)
-    .where(eq(userSettings.userId, userId))
-    .limit(1);
-
-  if (rows.length === 0) {
-    await db.insert(userSettings).values({ userId, settings: merged });
-  } else {
-    await db
-      .update(userSettings)
-      .set({ settings: merged, updatedAt: new Date() })
-      .where(eq(userSettings.userId, userId));
-  }
+  await setUserSetting(userId, ["wordartOverride"], validateStudioStyle(style));
 }
 
 export async function deleteUserWordartOverride(userId: string) {
-  await ensureSchema();
-  const existing = await getUserSettings(userId);
-  const { wordartOverride: _, ...rest } = existing;
-
-  const rows = await db
-    .select()
-    .from(userSettings)
-    .where(eq(userSettings.userId, userId))
-    .limit(1);
-
-  if (rows.length > 0) {
-    await db
-      .update(userSettings)
-      .set({ settings: rest, updatedAt: new Date() })
-      .where(eq(userSettings.userId, userId));
-  }
+  await removeUserSetting(userId, ["wordartOverride"]);
 }
 
 // ============================================
@@ -251,24 +287,12 @@ export async function saveDrawerPrefs(
   prefs: Partial<DrawerPrefs>
 ) {
   await ensureSchema();
-  const existing = await getUserSettings(userId);
-  const current = (existing.drawerPrefs as Partial<DrawerPrefs>) ?? {};
-  const merged = { ...existing, drawerPrefs: mergeDrawerPrefs(current, prefs) };
-
-  const rows = await db
-    .select()
-    .from(userSettings)
-    .where(eq(userSettings.userId, userId))
-    .limit(1);
-
-  if (rows.length === 0) {
-    await db.insert(userSettings).values({ userId, settings: merged });
-  } else {
-    await db
-      .update(userSettings)
-      .set({ settings: merged, updatedAt: new Date() })
-      .where(eq(userSettings.userId, userId));
-  }
+  // Builds on the saved prefs (a field the change leaves out keeps its value): under the row's lock.
+  await db.transaction(async (tx) => {
+    const existing = await lockUserSettings(tx, userId);
+    const current = (existing.drawerPrefs as Partial<DrawerPrefs>) ?? {};
+    await setUserSetting(userId, ["drawerPrefs"], mergeDrawerPrefs(current, prefs), tx);
+  });
 }
 
 // ============================================
@@ -283,25 +307,8 @@ export async function getPhoneHome(userId: string): Promise<PhoneHomeLayout | nu
 
 /** Save (or, with null, forget) the phone's home layout; other preferences are kept. */
 export async function savePhoneHome(userId: string, layout: PhoneHomeLayout | null) {
-  await ensureSchema();
-  const existing = await getUserSettings(userId);
-  const { phoneHome: _old, ...rest } = existing;
-  const merged = layout ? { ...rest, phoneHome: layout } : rest;
-
-  const rows = await db
-    .select()
-    .from(userSettings)
-    .where(eq(userSettings.userId, userId))
-    .limit(1);
-
-  if (rows.length === 0) {
-    await db.insert(userSettings).values({ userId, settings: merged });
-  } else {
-    await db
-      .update(userSettings)
-      .set({ settings: merged, updatedAt: new Date() })
-      .where(eq(userSettings.userId, userId));
-  }
+  if (layout) await setUserSetting(userId, ["phoneHome"], layout);
+  else await removeUserSetting(userId, ["phoneHome"]);
 }
 
 // ============================================
@@ -313,29 +320,9 @@ export async function getNotificationsOff(userId: string): Promise<string[]> {
   return parseNotificationsOff(await getUserSettings(userId));
 }
 
-type SettingsExecutor = Pick<typeof db, "execute">;
-
-/** Writes `notifications.off` only: every other preference, and any other field under `notifications`, is kept. */
-async function writeNotificationsOff(executor: SettingsExecutor, userId: string, off: string[]): Promise<void> {
-  const value = JSON.stringify(off);
-  await executor.execute(sql`
-    INSERT INTO user_settings (user_id, settings, updated_at)
-    VALUES (${userId}, jsonb_build_object('notifications', jsonb_build_object('off', ${value}::jsonb)), NOW())
-    ON CONFLICT (user_id) DO UPDATE SET
-      settings = jsonb_set(
-        COALESCE(user_settings.settings, '{}'::jsonb),
-        '{notifications}',
-        CASE WHEN jsonb_typeof(user_settings.settings -> 'notifications') = 'object'
-          THEN user_settings.settings -> 'notifications' ELSE '{}'::jsonb END
-          || jsonb_build_object('off', ${value}::jsonb)
-      ),
-      updated_at = NOW()`);
-}
-
-/** Replace the whole list of turned-off groups. */
+/** Replace the whole list of turned-off groups (`notifications.off` only; anything else under `notifications` is kept). */
 export async function saveNotificationsOff(userId: string, off: string[]): Promise<void> {
-  await ensureSchema();
-  await writeNotificationsOff(db, userId, off);
+  await setUserSetting(userId, ["notifications", "off"], off);
 }
 
 /**
@@ -345,11 +332,9 @@ export async function saveNotificationsOff(userId: string, off: string[]): Promi
 export async function setNotificationGroupOff(userId: string, group: string, turnedOff: boolean): Promise<string[]> {
   await ensureSchema();
   return db.transaction(async (tx) => {
-    await tx.execute(sql`INSERT INTO user_settings (user_id, settings) VALUES (${userId}, '{}'::jsonb) ON CONFLICT (user_id) DO NOTHING`);
-    const rows = await tx.execute(sql`SELECT settings FROM user_settings WHERE user_id = ${userId} FOR UPDATE`);
-    const current = parseNotificationsOff((rows[0] as { settings?: Record<string, unknown> } | undefined)?.settings);
+    const current = parseNotificationsOff(await lockUserSettings(tx, userId));
     const next = withGroupOff(current, group, turnedOff);
-    await writeNotificationsOff(tx, userId, next);
+    await setUserSetting(userId, ["notifications", "off"], next, tx);
     return next;
   });
 }

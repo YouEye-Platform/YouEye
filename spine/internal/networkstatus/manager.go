@@ -10,7 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+
+	"github.com/youeye-platform/YouEye/spine/internal/dnscheck"
+	"github.com/youeye-platform/YouEye/spine/internal/networkchange"
 )
 
 const (
@@ -55,14 +59,27 @@ type Status struct {
 	UpdatedAt         string `json:"updated_at,omitempty"`
 	WiFiSupported     bool   `json:"wifi_supported"`
 	CanConfigureLocal bool   `json:"can_configure_locally"`
+	// The live prefix, default gateway and first DNS server of the box's
+	// address, the saved setting, and the last network change (absent when
+	// none was made). A Spine that can't change the address leaves them out.
+	IPv4Prefix  int                   `json:"ipv4_prefix,omitempty"`
+	IPv4Gateway string                `json:"ipv4_gateway,omitempty"`
+	IPv4DNS     string                `json:"ipv4_dns,omitempty"`
+	SavedIPv4   *networkchange.IPv4   `json:"saved_ipv4,omitempty"`
+	Change      *networkchange.Record `json:"change,omitempty"`
 }
 
 type Manager struct {
 	Root      string
 	Addresses func(string) ([]net.Addr, error)
+	// RouteFile is /proc/net/route; ResolvFile is systemd-resolved's uplinks.
+	RouteFile  string
+	ResolvFile string
 }
 
-func NewDefault() *Manager { return &Manager{Root: DefaultRoot, Addresses: interfaceAddresses} }
+func NewDefault() *Manager {
+	return &Manager{Root: DefaultRoot, Addresses: interfaceAddresses, RouteFile: "/proc/net/route", ResolvFile: dnscheck.ResolvedUplinks}
+}
 
 func interfaceAddresses(name string) ([]net.Addr, error) {
 	device, err := net.InterfaceByName(name)
@@ -88,6 +105,18 @@ func (manager *Manager) Status() (Status, error) {
 	result := Status{
 		Schema: StatusSchema, Phase: "starting", Kind: "ethernet", IPv4Mode: desired.IPv4.Mode,
 		WiFiSupported: false, CanConfigureLocal: true,
+	}
+	saved := networkchange.IPv4{Mode: desired.IPv4.Mode}
+	if saved.Mode == "static" {
+		saved.Address, saved.Gateway = desired.IPv4.Address, desired.IPv4.Gateway
+		if len(desired.IPv4.DNS) > 0 {
+			saved.DNS = desired.IPv4.DNS[0]
+		}
+	}
+	result.SavedIPv4 = &saved
+	if change, changeErr := networkchange.ReadRecord(root); changeErr == nil {
+		view := change.View()
+		result.Change = &view
 	}
 	statusRaw, err := os.ReadFile(filepath.Join(root, "network-status.json"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -116,12 +145,51 @@ func (manager *Manager) Status() (Status, error) {
 				ip, _, parseErr := net.ParseCIDR(value.String())
 				if parseErr == nil && ip.To4() != nil && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
 					result.IPv4Address = ip.String()
+					if _, subnet, err := net.ParseCIDR(value.String()); err == nil {
+						result.IPv4Prefix, _ = subnet.Mask.Size()
+					}
+					break
+				}
+			}
+		}
+		result.IPv4Gateway = defaultGateway(manager.RouteFile, applied.Interface)
+	}
+	if manager.ResolvFile != "" {
+		if servers, err := dnscheck.ReadResolvers(manager.ResolvFile); err == nil {
+			for _, server := range servers {
+				if ip := net.ParseIP(server).To4(); ip != nil {
+					result.IPv4DNS = ip.String()
 					break
 				}
 			}
 		}
 	}
 	return result, nil
+}
+
+// defaultGateway reads the IPv4 default route's gateway of the adapter from
+// /proc/net/route ("" when there is none).
+func defaultGateway(routeFile, adapter string) string {
+	if routeFile == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(routeFile)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(raw), "\n")[1:] {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || fields[0] != adapter || fields[1] != "00000000" {
+			continue
+		}
+		value, err := strconv.ParseUint(fields[2], 16, 32)
+		if err != nil || value == 0 {
+			continue
+		}
+		// The kernel prints the address in host (little-endian) order.
+		return net.IPv4(byte(value), byte(value>>8), byte(value>>16), byte(value>>24)).String()
+	}
+	return ""
 }
 
 func validAppliedStatus(status appliedStatus) bool {

@@ -23,10 +23,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
 import { resolveServiceAuth } from "@/lib/auth/service";
 import { permissionAppMatches } from "@/lib/permissions/approval";
-import { getUserSettings } from "@/lib/db/queries/settings";
-import { db, ensureSchema } from "@/db";
-import { userSettings } from "@/db/schema";
-import { eq } from "drizzle-orm";
+import { DASHBOARD_SETTINGS_KEYS, getUserSettings, setUserSetting } from "@/lib/db/queries/settings";
 
 interface RouteContext {
   params: Promise<{ appId: string }>;
@@ -95,30 +92,13 @@ export async function PUT(request: NextRequest, context: RouteContext) {
     );
   }
 
-  await ensureSchema();
-
-  // Read existing settings, merge the app namespace
-  const existing = await getUserSettings(user.userId);
-  const merged = { ...existing, [settingsAppId]: newAppSettings };
-
-  // Upsert
-  const rows = await db
-    .select()
-    .from(userSettings)
-    .where(eq(userSettings.userId, user.userId))
-    .limit(1);
-
-  if (rows.length === 0) {
-    await db.insert(userSettings).values({
-      userId: user.userId,
-      settings: merged,
-    });
-  } else {
-    await db
-      .update(userSettings)
-      .set({ settings: merged, updatedAt: new Date() })
-      .where(eq(userSettings.userId, user.userId));
+  // The app's own key is the app's id, beside the dashboard's own preferences: an id that is one of those is refused.
+  if (DASHBOARD_SETTINGS_KEYS.has(settingsAppId)) {
+    return NextResponse.json({ error: "This app's id is a name the dashboard uses for its own settings" }, { status: 400 });
   }
+
+  // That app's key only; every other preference (and every other app's) is kept.
+  await setUserSetting(user.userId, [settingsAppId], newAppSettings);
 
   return NextResponse.json({ ok: true, settings: newAppSettings });
 }

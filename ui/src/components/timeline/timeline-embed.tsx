@@ -18,6 +18,7 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 import { ExternalLink, Package } from "lucide-react";
 import { UnifiedEmbed } from "@/components/embeds/unified-embed";
 import { resolveLucideIcon } from "@/lib/timeline/icon-map";
+import { safeActionUrl } from "@/lib/notifications/action-url";
 
 // ─── App Meta (passed down from timeline feed) ─────────────────────
 
@@ -71,7 +72,8 @@ function StandardCard({
   const color = meta?.accent_color ?? null;
   const description = entry.data.description as string | undefined;
   const thumbnailUrl = entry.data.thumbnail_url as string | undefined;
-  const url = entry.data.url as string | undefined;
+  // The app's link: only a web address or a dashboard path is a link (`javascript:` and the like give none).
+  const url = safeActionUrl(entry.data.url);
 
   const appSlug = entry.app_id.replace(/^ye-/, "");
   const actionLabel = entry.entry_type

@@ -1,4 +1,5 @@
 import { incusRequest } from '@/lib/incus/server';
+import { IncusOperationError, waitForIncusOperation } from '@/lib/incus/operations';
 import { getSystemStaticIP } from '@/lib/incus/static-ips';
 import { APP_TAG } from '@/lib/market/instance-ownership';
 
@@ -17,7 +18,8 @@ export async function repairControlPanelProxy(): Promise<void> {
     listen: 'tcp:127.0.0.1:3000',
     connect: 'tcp:127.0.0.1:3000',
   };
-  await incusRequest('PATCH', '/1.0/instances/youeye-control', { devices });
+  await waitForIncusOperation(await incusRequest('PATCH', '/1.0/instances/youeye-control', { devices }), 60,
+    'Control Panel port3000 proxy');
 
   const verify = await incusRequest<InstanceMetadata>('GET', '/1.0/instances/youeye-control');
   const device = verify.metadata.devices?.port3000;
@@ -73,15 +75,17 @@ export async function repairUIEgressAcl(): Promise<void> {
     config: {},
   };
 
-  try {
-    await incusRequest('POST', '/1.0/network-acls', body);
-  } catch {
-    await incusRequest('PUT', `/1.0/network-acls/${UI_EGRESS_ACL}`, {
+  // Network ACLs are synchronous in Incus. A create of an ACL that already exists is refused (an error answer, not a
+  // throw): the existing one is replaced with today's rules.
+  const created = await incusRequest('POST', '/1.0/network-acls', body);
+  if (created.type === 'error') {
+    const replaced = await incusRequest('PUT', `/1.0/network-acls/${UI_EGRESS_ACL}`, {
       description: body.description,
       ingress: body.ingress,
       egress: body.egress,
       config: {},
     });
+    if (replaced.type === 'error') throw new Error(`UI egress ACL could not be written: ${replaced.error ?? created.error ?? 'Incus refused'}`);
   }
 
   const res = await incusRequest<InstanceMetadata>('GET', '/1.0/instances/youeye-ui');
@@ -92,7 +96,7 @@ export async function repairUIEgressAcl(): Promise<void> {
     'security.acls.default.ingress.action': 'allow',
     'security.acls.default.egress.action': 'allow',
   };
-  await incusRequest('PATCH', '/1.0/instances/youeye-ui', { devices });
+  await waitForIncusOperation(await incusRequest('PATCH', '/1.0/instances/youeye-ui', { devices }), 60, 'youeye-ui egress ACL');
 
   const verify = await incusRequest<InstanceMetadata>('GET', '/1.0/instances/youeye-ui');
   const eth0 = verify.metadata.devices?.eth0;
@@ -202,38 +206,50 @@ export async function removeAppHostPorts(
 }
 
 async function removeHostPortsOf(instanceName: string, appId: string, recorded: Map<string, string>): Promise<string[]> {
-  const path = `/1.0/instances/${encodeURIComponent(instanceName)}`;
-  const current = await incusRequest<AppInstance & Record<string, unknown>>('GET', path);
-  if (current.type === 'error' || current.metadata?.name !== instanceName) return [];
-  const owner = current.metadata.config?.[APP_TAG] || recorded.get(instanceName);
-  if (owner !== appId) return [];
-  return removeDevices(instanceName, current.metadata, isOpenAppHostPort);
+  return removeDevices(instanceName, isOpenAppHostPort,
+    (instance) => (instance.config?.[APP_TAG] || recorded.get(instanceName)) === appId);
 }
 
+/** Tries of the conditional PUT: a write between the read and the PUT (Spine's port3000 repair) makes Incus refuse it. */
+const DEVICE_PUT_TRIES = 3;
+
 /**
- * Remove the devices `match` picks from an instance read just before: a full PUT (Incus merges a PATCH's devices into
- * the instance's, so a device left out stays), wait for it, and read back that they are gone and every other device
- * is as it was. Proxy devices are hot-unplugged: the instance keeps running. Returns `<instance>/<device>` per device.
+ * Remove the devices `match` picks from an instance `owned` accepts: read it with its ETag, a full PUT (Incus merges a
+ * PATCH's devices into the instance's, so a device left out stays) with If-Match, so a change made after the read
+ * (Spine repairing `port3000`) is never written back stale: Incus refuses it (412) and it is read again, up to
+ * DEVICE_PUT_TRIES times. Then wait for it, and read back that they are gone and every other device is as it was.
+ * Proxy devices are hot-unplugged: the instance keeps running. Returns `<instance>/<device>` per device.
  */
 async function removeDevices(
   instanceName: string,
-  current: AppInstance & Record<string, unknown>,
   match: (name: string, device: Record<string, string> | undefined) => boolean,
+  owned: (instance: AppInstance) => boolean,
 ): Promise<string[]> {
   const path = `/1.0/instances/${encodeURIComponent(instanceName)}`;
-  const before = current.devices ?? {};
-  const devices = { ...before };
-  const bad = Object.keys(devices).filter((device) => match(device, devices[device]));
-  if (bad.length === 0) return [];
-  for (const device of bad) delete devices[device];
-  const put = await incusRequest('PUT', path, { ...current, devices });
-  if (put.type === 'error') throw new Error(`Host port of ${instanceName} could not be removed: ${put.error}`);
-  if (put.type === 'async' && put.operation) {
-    const waited = await incusRequest<{ status?: string; err?: string }>(
-      'GET', `${put.operation}/wait?timeout=60`, undefined, { timeout: 70_000 });
-    if (waited.type === 'error' || waited.metadata?.status === 'Failure') {
-      throw new Error(`Host port of ${instanceName} could not be removed: ${waited.metadata?.err || waited.error || 'operation failed'}`);
+  let before: Record<string, Record<string, string>> = {};
+  let devices: Record<string, Record<string, string>> = {};
+  let bad: string[] = [];
+  for (let attempt = 1; ; attempt++) {
+    const current = await incusRequest<AppInstance & Record<string, unknown>>('GET', path, undefined, { etag: true });
+    if (current.type === 'error' || current.metadata?.name !== instanceName || !owned(current.metadata)) return [];
+    before = current.metadata.devices ?? {};
+    devices = { ...before };
+    bad = Object.keys(devices).filter((device) => match(device, devices[device]));
+    if (bad.length === 0) return [];
+    for (const device of bad) delete devices[device];
+    const put = await incusRequest('PUT', path, { ...current.metadata, devices }, { ifMatch: current.etag });
+    if (put.type === 'error' && (put.error_code === 412 || put.status_code === 412) && attempt < DEVICE_PUT_TRIES) {
+      console.warn(`[security-posture] ${instanceName} changed while its host port was being removed; reading it again`);
+      continue;
     }
+    if (put.type === 'error') throw new Error(`Host port of ${instanceName} could not be removed: ${put.error}`);
+    try {
+      await waitForIncusOperation(put, 60, `Host port removal on ${instanceName}`);
+    } catch (error) {
+      const reason = error instanceof IncusOperationError ? error.reason || error.message : String(error);
+      throw new Error(`Host port of ${instanceName} could not be removed: ${reason}`);
+    }
+    break;
   }
   const readBack = await incusRequest<AppInstance>('GET', path);
   if (readBack.type === 'error') throw new Error(`Host port of ${instanceName} could not be read back: ${readBack.error}`);
@@ -267,9 +283,8 @@ export async function removePlatformLanPorts(): Promise<string[]> {
   for (const instance of candidates) {
     const name = instance.name!;
     try {
-      const current = await incusRequest<AppInstance & Record<string, unknown>>('GET', `/1.0/instances/${encodeURIComponent(name)}`);
-      if (current.type === 'error' || current.metadata?.name !== name) continue; // gone since the list
-      removed.push(...await removeDevices(name, current.metadata, isLeftoverLanPort));
+      // Gone since the list: nothing to remove.
+      removed.push(...await removeDevices(name, isLeftoverLanPort, () => true));
     } catch (error) {
       failed.push(`${name}: ${error instanceof Error ? error.message : String(error)}`);
     }

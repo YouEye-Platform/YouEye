@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Shared by YouEye and YouEye Canvas (scripts/build-oci-image.py in each, the same file): change both together.
 """build-oci-image.py: a standalone folder as a standard OCI image archive.
 
     build-oci-image.py --standalone DIR --out image.tar [options]
@@ -69,6 +70,7 @@ import struct
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -85,6 +87,12 @@ MT_LAYER_GZIP = "application/vnd.oci.image.layer.v1.tar+gzip"
 MT_DOCKER_LIST = "application/vnd.docker.distribution.manifest.list.v2+json"
 MT_DOCKER_MANIFEST = "application/vnd.docker.distribution.manifest.v2+json"
 
+DOWNLOAD_ATTEMPTS = 3
+# Seconds, times the attempt; YOUEYE_OCI_DOWNLOAD_PAUSE changes it (the tests set 0).
+try:
+    DOWNLOAD_PAUSE = max(0.0, float(os.environ.get("YOUEYE_OCI_DOWNLOAD_PAUSE", "5")))
+except ValueError:
+    DOWNLOAD_PAUSE = 5.0
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 REPO_RE = re.compile(r"^([a-z0-9.-]+(?::[0-9]+)?)/([a-z0-9._/-]+)$")
 MERGED_USR = ("bin", "sbin", "lib", "lib32", "lib64", "libx32")
@@ -171,7 +179,8 @@ class Registry:
             try:
                 return urllib.request.urlopen(request, timeout=60)
             except urllib.error.HTTPError as error:
-                if error.code != 401 or attempt or self.token:
+                # Asked to sign in, or the token ran out (a later download): one new token, then a refusal stands.
+                if error.code != 401 or attempt:
                     raise
                 self.token = self._token(error.headers.get("WWW-Authenticate", ""))
         raise RuntimeError("unreachable")
@@ -194,12 +203,20 @@ class Registry:
             return response.read(4 << 20), response.headers.get("Content-Type", "").split(";")[0]
 
     def blob(self, digest, destination):
-        with self._open(f"{self.base}/blobs/{digest}") as response, open(destination, "wb") as out:
-            while True:
-                chunk = response.read(1 << 20)
-                if not chunk:
-                    break
-                out.write(chunk)
+        with self._open(f"{self.base}/blobs/{digest}") as response:
+            try:
+                out = open(destination, "wb")
+            except OSError as error:
+                raise LocalWriteError(error) from error
+            with out:
+                while True:
+                    chunk = response.read(1 << 20)
+                    if not chunk:
+                        break
+                    try:
+                        out.write(chunk)
+                    except OSError as error:
+                        raise LocalWriteError(error) from error
 
 
 def check_file(path, descriptor):
@@ -216,6 +233,21 @@ def check_file(path, descriptor):
     return "sha256:" + digest.hexdigest() == descriptor["digest"]
 
 
+class LocalWriteError(Exception):
+    """Writing a download into the cache failed here (a full disk, a folder that may not be written): not the network."""
+
+
+def transient(error):
+    """A passing network or DNS failure, worth another try: not a refusal by the server (4xx), and not a local error
+    such as a full disk or a folder that may not be written. What goes wrong while reading from the registry (a reset,
+    a TLS record cut off, a network that went away) is the network's, whatever its type."""
+    if isinstance(error, LocalWriteError):
+        return False
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code >= 500
+    return isinstance(error, (urllib.error.URLError, http.client.HTTPException, OSError))
+
+
 def cached_blob(registry, cache, descriptor):
     """The path of a pinned blob in the cache, downloaded when missing. Any byte off the pin is refused."""
     path = os.path.join(cache, descriptor["digest"].replace(":", "-"))
@@ -225,10 +257,24 @@ def cached_blob(registry, cache, descriptor):
         os.unlink(path)
     os.makedirs(cache, exist_ok=True)
     partial = path + ".partial"
-    try:
-        registry.blob(descriptor["digest"], partial)
-    except (OSError, urllib.error.URLError) as error:
-        fail(f"download {descriptor['digest']} from {registry.base}: {error}")
+    # A passing network or DNS failure is retried; a refusal by the registry (4xx) or a local error is not.
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            registry.blob(descriptor["digest"], partial)
+            break
+        except (OSError, urllib.error.URLError, http.client.HTTPException, LocalWriteError) as error:
+            if isinstance(error, LocalWriteError):
+                # What was written is let go at once (a full disk gets its space back).
+                try:
+                    os.unlink(partial)
+                except OSError:
+                    pass
+                fail(f"download {descriptor['digest']} into {cache}: {error}")
+            if not transient(error) or attempt == DOWNLOAD_ATTEMPTS:
+                fail(f"download {descriptor['digest']} from {registry.base}: {error} "
+                     f"(the base image is downloaded once into the cache; check the network and run again)")
+            print(f"build-oci-image: download {descriptor['digest']} failed ({error}); trying again", file=sys.stderr)
+            time.sleep(DOWNLOAD_PAUSE * attempt)
     if not check_file(partial, descriptor):
         os.unlink(partial)
         fail(f"{descriptor['digest']} from {registry.base} does not match the pin (size {descriptor['size']})")
@@ -321,10 +367,17 @@ def deb_members(path):
 
 
 def deb_tar(members, prefix, path):
+    """The members of a package's control or data archive as [(TarInfo, bytes of a file or None)], read in full."""
     names = [name for name in members if name in (prefix + ".tar", prefix + ".tar.gz", prefix + ".tar.xz")]
     if len(names) != 1:
         fail(f"{path}: no {prefix}.tar, .tar.gz or .tar.xz")
-    return tarfile.open(fileobj=io.BytesIO(members[names[0]]), mode="r:*")
+    try:
+        with tarfile.open(fileobj=io.BytesIO(members[names[0]]), mode="r:*") as tar:
+            return [(member, tar.extractfile(member).read() if member.isfile() else None)
+                    for member in tar.getmembers()]
+    except Exception as error:  # a damaged archive, or a python3 built without gzip or xz (lzma) support
+        fail(f"{path}: cannot read its {names[0]} ({type(error).__name__}: {error}); "
+             "python3 needs its gzip and xz (lzma) support")
 
 
 class Hashing(io.RawIOBase):
@@ -350,13 +403,12 @@ def write_package_layer(path, package, out):
         fail(f"{path}: not a version 2.0 Debian package")
     control = md5sums = None
     control_mtime = 0
-    with deb_tar(members, "control", path) as tar:
-        for member in tar.getmembers():
-            name = member.name.removeprefix("./")
-            if name == "control" and member.isfile():
-                control, control_mtime = tar.extractfile(member).read(), member.mtime
-            elif name == "md5sums" and member.isfile():
-                md5sums = tar.extractfile(member).read()
+    for member, data in deb_tar(members, "control", path):
+        name = member.name.removeprefix("./")
+        if name == "control" and member.isfile():
+            control, control_mtime = data, member.mtime
+        elif name == "md5sums" and member.isfile():
+            md5sums = data
     if control is None:
         fail(f"{path}: no control file")
     fields = {}
@@ -380,24 +432,23 @@ def write_package_layer(path, package, out):
             info.size = len(data)
         entries[name] = (info, data)
 
-    with deb_tar(members, "data", path) as tar:
-        for member in tar.getmembers():
-            name = member.name.removeprefix("./").rstrip("/")
-            if name in ("", "."):
-                continue
-            if name.startswith("/") or ".." in name.split("/"):
-                fail(f"{path}: {member.name} is outside the image")
-            if name.split("/")[0] in MERGED_USR:
-                # The base is merged-/usr: /lib, /bin, … are links into /usr, which a folder here would replace.
-                fail(f"{path}: {member.name} is outside /usr, and the base links /{name.split('/')[0]} into /usr")
-            if member.isdir():
-                entry(name, tarfile.DIRTYPE, member.mode & 0o7777, member.mtime)
-            elif member.issym():
-                entry(name, tarfile.SYMTYPE, 0o777, member.mtime, linkname=member.linkname)
-            elif member.isfile():
-                entry(name, tarfile.REGTYPE, member.mode & 0o7777, member.mtime, tar.extractfile(member).read())
-            else:
-                fail(f"{path}: {member.name} is not a file, folder or link")
+    for member, data in deb_tar(members, "data", path):
+        name = member.name.removeprefix("./").rstrip("/")
+        if name in ("", "."):
+            continue
+        if name.startswith("/") or ".." in name.split("/"):
+            fail(f"{path}: {member.name} is outside the image")
+        if name.split("/")[0] in MERGED_USR:
+            # The base is merged-/usr: /lib, /bin, … are links into /usr, which a folder here would replace.
+            fail(f"{path}: {member.name} is outside /usr, and the base links /{name.split('/')[0]} into /usr")
+        if member.isdir():
+            entry(name, tarfile.DIRTYPE, member.mode & 0o7777, member.mtime)
+        elif member.issym():
+            entry(name, tarfile.SYMTYPE, 0o777, member.mtime, linkname=member.linkname)
+        elif member.isfile():
+            entry(name, tarfile.REGTYPE, member.mode & 0o7777, member.mtime, data)
+        else:
+            fail(f"{path}: {member.name} is not a file, folder or link")
     status = "var/lib/dpkg/status.d"
     parts = status.split("/")
     for depth in range(1, len(parts) + 1):

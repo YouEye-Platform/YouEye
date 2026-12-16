@@ -27,7 +27,10 @@ function load(file: string, mocks: Record<string, unknown>): Cleanup {
   const code = ts.transpileModule(read(file), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  vm.runInNewContext(code, { exports, console: { ...console, log: () => {} }, encodeURIComponent, require: (id: string) => mocks[id] ?? {} });
+  // The one Incus operation wait is the real one, over the fixture's Incus.
+  const require = (id: string) => mocks[id]
+    ?? (id === '@/lib/incus/operations' ? load('src/lib/incus/operations.ts', { './server': mocks['@/lib/incus/server'] }) : {});
+  vm.runInNewContext(code, { exports, console: { ...console, log: () => {}, warn: () => {} }, encodeURIComponent, require });
   return exports as Cleanup;
 }
 
@@ -46,7 +49,11 @@ const keep = {
   port8443: { type: 'proxy', bind: 'host', listen: 'tcp:0.0.0.0:8443', connect: 'tcp:127.0.0.1:443' },
 };
 
-function fixture(instances: Record<string, Instance>, options: { putError?: string; busy?: string } = {}) {
+function fixture(instances: Record<string, Instance>, options: {
+  putError?: string; busy?: string;
+  /** After each read of one instance with its ETag (Spine's port3000 repair, say): may change it before the PUT. */
+  afterRead?: (name: string, instance: Instance, reads: number) => void;
+} = {}) {
   const writes: Array<{ method: string; route: string; body?: Body; lockedBy?: string }> = [];
   const locked: string[] = [];
   let holder: string | undefined;
@@ -57,17 +64,29 @@ function fixture(instances: Record<string, Instance>, options: { putError?: stri
     holder = appId;
     try { return await work(); } finally { holder = undefined; }
   };
-  const request = async (method: string, route: string, body?: Body): Promise<object> => {
+  // Incus's ETag: a hash of what a PUT can change; a PUT with an If-Match that no longer matches is refused (412).
+  const etag = (instance: Instance) => `"${JSON.stringify([instance.config, instance.devices, instance.profiles])}"`;
+  const reads = new Map<string, number>();
+  const request = async (method: string, route: string, body?: Body, requestOptions?: { etag?: boolean; ifMatch?: string }): Promise<object> => {
     if (method === 'GET' && route === '/1.0/instances?recursion=1') {
       return { type: 'sync', metadata: Object.values(instances).map((i) => structuredClone(i)) };
     }
     const name = decodeURIComponent(route.split('/').pop()!);
     if (method === 'GET') {
-      return instances[name] ? { type: 'sync', metadata: structuredClone(instances[name]) } : { type: 'error', error_code: 404 };
+      if (!instances[name]) return { type: 'error', error_code: 404 };
+      const answer = { type: 'sync', metadata: structuredClone(instances[name]), ...(requestOptions?.etag ? { etag: etag(instances[name]) } : {}) };
+      if (requestOptions?.etag) {
+        reads.set(name, (reads.get(name) ?? 0) + 1);
+        options.afterRead?.(name, instances[name], reads.get(name)!);
+      }
+      return answer;
     }
     writes.push({ method, route, body, lockedBy: holder });
     if (method === 'PUT') {
       if (options.putError === name) return { type: 'error', error: 'refused' };
+      if (requestOptions?.ifMatch && requestOptions.ifMatch !== etag(instances[name])) {
+        return { type: 'error', error_code: 412, error: 'ETag doesn\'t match' };
+      }
       instances[name] = { ...instances[name], ...body };
       return { type: 'sync' };
     }
@@ -225,6 +244,29 @@ test('youeye-control loses its lan-web, and port3000 and its other devices stay 
   // A second run is a no-op.
   assert.deepEqual([...await f.control()], []);
   assert.equal(f.writes.length, 1);
+});
+
+test('a port3000 repair between the read and the PUT is kept: the stale PUT is refused, the instance read again', async () => {
+  const stale = { ...controlPort, listen: 'tcp:0.0.0.0:3000' };
+  const f = fixture({ 'youeye-control': control({ eth0: keep.eth0, port3000: stale, 'lan-web': lanWeb(18300, 3000) }) }, {
+    // Spine repairs port3000 right after the first read, as RepairControlPanelPortProxy can.
+    afterRead: (_name, instance, reads) => {
+      if (reads === 1) instance.devices = { ...instance.devices, port3000: controlPort };
+    },
+  });
+  assert.deepEqual([...await f.control()], ['youeye-control/lan-web']);
+  assert.deepEqual(plain(f.instances['youeye-control'].devices), { eth0: keep.eth0, port3000: controlPort });
+  // The first PUT (from the stale read) was refused; the second wrote the repaired port3000 back as it was.
+  assert.deepEqual(f.writes.map((w) => w.method), ['PUT', 'PUT']);
+});
+
+test('an instance that keeps changing is left after three tries, with why', async () => {
+  const f = fixture({ 'youeye-control': control({ eth0: keep.eth0, port3000: controlPort, 'lan-web': lanWeb(18300, 3000) }) }, {
+    afterRead: (_name, instance, reads) => { instance.config = { ...instance.config, 'user.counter': String(reads) }; },
+  });
+  await assert.rejects(f.control(), /Host port of youeye-control could not be removed: ETag doesn't match/);
+  assert.equal(f.writes.length, 3);
+  assert.ok(f.instances['youeye-control'].devices['lan-web']);
 });
 
 test('the infrastructure containers lose a lan-web too, Caddy\'s own listeners and instances of no app stay', async () => {

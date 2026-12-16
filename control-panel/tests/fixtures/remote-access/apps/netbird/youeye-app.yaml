@@ -1,0 +1,99 @@
+schema: youeye.app.v1
+id: netbird
+version: 0.85.1
+name: NetBird
+requires: { youeye: ">=0.10.0" }
+listing:
+  tagline: Reach this server and its apps from anywhere through your NetBird network
+  description: Away from home with NetBird
+  long_description: |
+    Connects this server to your NetBird network. Your phones and laptops with the NetBird app then reach the server
+    and its apps from anywhere, at the same addresses as at home. Nothing is opened to the internet.
+
+    Make a setup key in the NetBird dashboard and enter it here. After installing, add a network in the dashboard
+    with this server's address as its resource and this server as its routing peer. Your own NetBird server works
+    too: enter its address as the management server.
+  category: away-from-home
+  tags: [vpn, remote-access, netbird, wireguard]
+  icon: globe-lock
+  website: https://netbird.io
+  developer: NetBird GmbH
+  license: BSD-3-Clause
+  source_code: https://github.com/netbirdio/netbird
+  support: https://github.com/netbirdio/netbird/issues
+  docs: https://docs.netbird.io/how-to/routing-peers-and-kubernetes
+# 0.85.1, multi-arch index; userspace networking (netstack): no device and no capabilities
+image: docker.io/netbirdio/netbird@sha256:bcdc996fb0435aecc41f9cd25862424e899ede8842b9d71ea85b89e35796a74c
+internet: true
+data:
+  - /var/lib/netbird
+# The image's entrypoint stops the app when `netbird up` fails (a setup key NetBird refuses), and a restart fails the
+# same way. This keeps the daemon running and tries again every 5 minutes, so the app's page can say what is wrong.
+command:
+  - sh
+  - -c
+  - |
+    netbird service run &
+    daemon=$!
+    trap 'kill -TERM $daemon; wait $daemon; exit 0' TERM INT
+    until netbird status --check live >/dev/null 2>&1; do sleep 1; done
+    until netbird up; do sleep 300 & wait $!; done
+    wait $daemon
+health: { command: [netbird, status] }
+remote_access:
+  network: NetBird
+  routes: dashboard
+  console: https://app.netbird.io/networks
+  get_app: https://netbird.io/download
+  # `netbird status` prints "Name: value" lines and exits 0 in every state: the daemon's state when it is not
+  # connected, the management server, and the networks this peer routes.
+  status:
+    - sh
+    - -c
+    - |
+      out=$(netbird status 2>&1) || { echo '{"state":"starting","message":"NetBird is starting."}'; exit 0; }
+      line() { printf '%s\n' "$out" | sed -n "s/^$1: //p" | head -n 1 | tr -d '[:cntrl:]"\\' | cut -c1-200; }
+      case "$(line 'Daemon status')" in
+        NeedsLogin|SessionExpired|LoginFailed)
+          echo '{"state":"error","message":"NetBird did not accept this server: make a new setup key in the NetBird dashboard and enter it in this app'"'"'s settings."}'
+          exit 0 ;;
+      esac
+      management=$(line Management)
+      case "$management" in
+        Connected) ;;
+        '') echo '{"state":"starting","message":"NetBird is starting."}'; exit 0 ;;
+        *) printf '{"state":"error","message":"NetBird cannot reach its management server: %s"}\n' "$management"; exit 0 ;;
+      esac
+      networks=$(line Networks)
+      missing=""
+      for r in $(printf '%s' "$YOUEYE_ROUTES" | tr ',' ' '); do
+        case ", $networks," in *", $r,"*) ;; *) missing="$missing $r" ;; esac
+      done
+      if [ -n "$missing" ]; then
+        printf '{"state":"waiting","message":"In the NetBird dashboard, add a network with the resource%s and this server as its routing peer."}\n' "$missing"
+      else
+        echo '{"state":"connected"}'
+      fi
+inputs:
+  setup_key:
+    label: Setup key
+    help: A reusable setup key from the NetBird dashboard (Setup Keys). It adds this server to your NetBird network.
+    link: https://app.netbird.io/setup-keys
+    secret: true
+    required: true
+  management_url:
+    label: Management server
+    help: Leave as it is for NetBird's own service; enter your NetBird server's address to use your own.
+    default: https://api.netbird.io
+env:
+  NB_SETUP_KEY: ${input.setup_key}
+  NB_MANAGEMENT_URL: ${input.management_url}
+  NB_HOSTNAME: ${platform.domain}
+  NB_USE_NETSTACK_MODE: "true"
+  NB_ENABLE_NETSTACK_LOCAL_FORWARDING: "true"
+  NB_NETSTACK_SKIP_PROXY: "true"
+  NB_DISABLE_DNS: "true"
+  NB_STATE_DIR: /var/lib/netbird
+  NB_LOG_FILE: console
+  # What the status line checks: the address (or home network) to add as the network's resource.
+  YOUEYE_ROUTES: ${remote_access.routes}

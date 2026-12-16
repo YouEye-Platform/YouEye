@@ -1,6 +1,6 @@
 // Run: node --import tsx --test tests/setup-probes-gated.spec.ts
 // the setup probes (check-dns, profile) run an Incus read each; only the setup surface (check-dns
-// before setup completes) or an admin session may call them. The CA certificate is read once a minute at most.
+// before setup completes) or an admin session may call them. The CA certificate is read once per start of Caddy.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -90,26 +90,47 @@ test('both routes ask the gate before any Incus read; the proxy keeps check-dns 
   assert.match(afterRead, /'\/api\/setup\/profile'/);
 });
 
-test('the CA certificate is read once a minute at most, shared by concurrent callers; a failed read is not kept', async () => {
-  const execs: string[] = [];
-  let answer = { exitCode: 0, stdout: '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n' };
+test('the CA certificate is read once per start of Caddy, shared by concurrent callers; a failed read is not kept', async () => {
+  const pulls: string[] = [];
+  let started: string | null = '2026-12-13T08:00:00Z';
+  let file: Buffer | Error = Buffer.from('-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n');
   const globals = {} as Record<PropertyKey, unknown>;
   const rootCa = load('src/lib/caddy/root-ca.ts', {
     'node:crypto': { X509Certificate: class {} },
-    '@/lib/incus/server': { execShell: async (container: string, command: string) => { execs.push(`${container}: ${command}`); return answer; } },
+    '@/lib/incus/server': {
+      instanceLastStart: async (name: string) => { assert.equal(name, 'youeye-caddy'); if (started === 'fail') throw new Error('incus'); return started; },
+      incusDownloadFile: async (container: string, file_: string) => {
+        pulls.push(`${container}:${file_}`);
+        if (file instanceof Error) throw file;
+        return file;
+      },
+      execShell: async () => { throw new Error('no command runs in Caddy'); },
+    },
   }, { globalThis: globals });
-  const at = 1_000_000;
-  const [a, b] = await Promise.all([rootCa.readCaddyRootCertificate(at), rootCa.readCaddyRootCertificate(at + 5)]);
+  const [a, b] = await Promise.all([rootCa.readCaddyRootCertificate(), rootCa.readCaddyRootCertificate()]);
   assert.equal(a, b);
-  assert.equal(execs.length, 1);
-  await rootCa.readCaddyRootCertificate(at + 59_000);
-  assert.equal(execs.length, 1, 'within the minute: no new exec');
-  await rootCa.readCaddyRootCertificate(at + 60_000);
-  assert.equal(execs.length, 2, 'after it: read again');
-  answer = { exitCode: 1, stdout: '' };
-  assert.equal(await rootCa.readCaddyRootCertificate(at + 200_000), null);
-  answer = { exitCode: 0, stdout: 'PEM' };
-  assert.equal(await rootCa.readCaddyRootCertificate(at + 200_001), 'PEM', 'a missing certificate is asked for again');
-  assert.equal(execs.length, 4);
+  assert.match(a, /BEGIN CERTIFICATE/);
+  assert.deepEqual(pulls, ['youeye-caddy:/data/caddy/pki/authorities/local/root.crt']);
+  await rootCa.readCaddyRootCertificate();
+  assert.equal(pulls.length, 1, 'same start of Caddy: kept');
+  started = '2026-12-13T09:00:00Z';
+  await rootCa.readCaddyRootCertificate();
+  assert.equal(pulls.length, 2, 'Caddy started again: read again');
+  started = 'fail';
+  await rootCa.readCaddyRootCertificate();
+  await rootCa.readCaddyRootCertificate();
+  assert.equal(pulls.length, 4, 'Incus can\'t say when Caddy started: read, not kept');
+  started = '2026-12-13T10:00:00Z';
+  file = new Error('404');
+  assert.equal(await rootCa.readCaddyRootCertificate(), null);
+  file = Buffer.from('not a certificate');
+  assert.equal(await rootCa.readCaddyRootCertificate(), null, 'a missing certificate is asked for again');
+  file = Buffer.from('-----BEGIN CERTIFICATE-----\nB\n-----END CERTIFICATE-----\n');
+  assert.match(await rootCa.readCaddyRootCertificate(), /B\n/);
+  assert.equal(pulls.length, 7);
   assert.match(read('src/app/api/setup/ca-cert/route.ts'), /readCaddyRootCertificate\(\)/);
+  // App proxy connections take it from here too, not a pull of their own on every pass.
+  const manager = read('src/lib/bridges/manager.ts');
+  assert.match(manager, /readCaddyRootCertificate\(\)/);
+  assert.doesNotMatch(manager, /incusDownloadFile\('youeye-caddy'/);
 });

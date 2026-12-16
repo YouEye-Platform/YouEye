@@ -156,7 +156,8 @@ default_access: owner            # optional (YouEye 0.6.22+): a new install is "
                                  # chooses everyone (an agent that acts for one person)
 gate_bypass:                     # optional (YouEye 0.9.0+): an app with one admin account that can sign in with
                                  # YouEye only ("Sign in with YouEye (the app's own login off)", see below)
-  - paths: [/api/*, /feed]       # exact paths, or a whole-segment prefix ending /*; never / or /*
+  - paths: [/api/*, /feed]       # exact paths, or a whole-segment prefix ending /*; never / or /*; /{int}/api
+                                 # (YouEye 0.10.0+) matches one segment of digits
     methods: [GET, POST, PUT, DELETE]  # required: of GET HEAD POST PUT PATCH DELETE OPTIONS
     why: The app checks its own API key on these paths.   # shown read-only in the app's Access settings
 lan_access:                      # the app needs devices on the home network (YouEye 0.6.22+; see "The home
@@ -166,6 +167,14 @@ lan:                             # the app asks to join the home network (YouEye
                                  # and USB devices" below). Container apps with a sign-in of their own only
   reason: Finds your smart-home devices and talks to them directly.   # shown next to the switch
   discovery: [mdns, ssdp]        # optional: mdns | ssdp | broadcast (shown to the owner)
+remote_access:                   # an away-from-home app: a VPN app that lets the household reach the box from
+                                 # outside home (YouEye 0.10.0+; see "Away from home apps" below)
+  network: Tailscale             # the VPN service's name, shown to people
+  routes: advertised             # advertised (the app advertises ${remote_access.routes}) | dashboard
+  console: https://login.tailscale.com/admin/machines   # optional https: the service's admin page
+  status: [sh, -c, "…"]          # optional: run in main, prints the state (the status contract below)
+  exit_node: true                # optional: offers "Use as exit node"
+  get_app: https://tailscale.com/download               # optional https: where people get the phone app
 usb:                             # USB devices the owner may give the app (YouEye 0.6.21+); 1–4
   - name: zigbee                 # [a-z][a-z0-9-], ≤ 24 chars, unique in the app
     kind: serial                 # serial: a serial port at `path` | raw: the device itself under /dev/bus/usb
@@ -211,6 +220,8 @@ provides:                        # what other apps can connect to
   - { type: indexer, description: Indexer manager, port: 9696, scope: service }
   - type: page                   # its web page can be shown inside another app (YouEye 0.6.24+; needs `port`)
     page: { title: Devices, icon: "mdi:zigbee", audience: admins }   # all optional (see "Connections by type, …")
+  - { type: ai-models, port: 11434 }   # an OpenAI-compatible API at http://<app>:11434/v1: its models are a
+                                 # provider in YouEye AI (YouEye 0.10.0+; see "Apps that serve AI models")
 connects:                        # connections this app can make (approved by the user at install or later, or a bundle)
   - app: prowlarr                # or `type: indexer`
     name: Prowlarr
@@ -573,6 +584,45 @@ After the box's domain changes, every connect file that uses it (a link's or a n
 with the new address, once every app's address has changed; a stopped consumer's runs at its start. Files that do
 not use it are not run again.
 
+## Apps that serve AI models (`provides: - type: ai-models`)
+
+An app that serves AI models through an OpenAI-compatible API (Ollama, LiteLLM, LocalAI, vLLM) says so with one
+`provides:` entry. Once it is installed, its models are a provider in YouEye AI for everyone the app lets in
+([market.md](market.md#apps-that-serve-ai-models)); nobody types its address or key.
+
+```yaml
+# Ollama: no key; models are pulled in the app and show up in YouEye AI within minutes.
+requires: { youeye: ">=0.10.0" }
+port: 11434
+provides:
+  - { type: ai-models, port: 11434 }      # http://<app>:11434/v1
+```
+
+```yaml
+# LiteLLM: a proxy with its own key; YouEye AI uses the app's api_key.
+requires: { youeye: ">=0.10.0" }
+port: 4000
+env:
+  LITELLM_MASTER_KEY: ${secret.master_key}
+secrets:
+  master_key: { length: 40 }
+api_key: { secret: master_key }
+provides:
+  - { type: ai-models, port: 4000, description: Models through LiteLLM }
+```
+
+- **`port`** (required) is where the API answers in the app's main container; YouEye AI calls
+  `http://<the app's address>:<port>/v1` (the OpenAI chat completions API and `/v1/models` for the list). It may be
+  the app's web page port or another one.
+- **The key** is the app's `api_key:` secret when it declares one, sent as `Authorization: Bearer <secret>`; without
+  `api_key:` no key is sent. It is the secret's value exactly as stored (`api_key` names a secret, never a template),
+  so the app must take that value as its key.
+- **Once per app.** A second `ai-models` entry is refused when the app is read: an app's models are one provider.
+- **`requires: { youeye: ">=0.10.0" }`**: the market generator refuses an app that uses `ai-models` without it, and
+  an older box shows "Needs YouEye 0.10.0 or newer" (see "Fields newer than the format").
+- The app needs no `ai:` block for this (that is for an app that *uses* YouEye AI), and no `connects:` entry: it is
+  not a connection between apps.
+
 ## Values the owner types (`inputs:`)
 
 Some apps need something only the owner has: an API key for a music service, the client ID and secret of an
@@ -874,6 +924,75 @@ listing:
   name and by address with a copy button, `how_to_connect`, and its sign-in (admins get a link to the app's default
   sign-in in Settings; others are told to ask whoever looks after the box).
 
+## Away from home apps (`remote_access:`)
+
+An away-from-home app (YouEye 0.10.0) connects the box to a VPN service so that the household's phones and laptops
+reach the box and its apps from anywhere, as at home, with nothing opened to the internet
+([away-from-home.md](away-from-home.md)). It says `remote_access:`:
+
+```yaml
+image: docker.io/tailscale/tailscale@sha256:…   # a userspace client: no device, no capabilities
+internet: true                   # required: it connects to its service over the internet
+data: [/var/lib/tailscale]       # its sign-in, kept by updates, backups and restores
+health: { command: [tailscale, status, --json, --peers=false] }   # must pass before a sign-in too
+remote_access:
+  network: Tailscale
+  routes: advertised
+  console: https://login.tailscale.com/admin/machines
+  get_app: https://tailscale.com/download
+  exit_node: true
+  status: [sh, -c, "…"]
+env:
+  TS_ROUTES: ${remote_access.routes}
+  TS_EXTRA_ARGS: --advertise-exit-node=${remote_access.exit_node}
+```
+
+- **Fields.** `network` (required): the service's name in every screen and notice. `routes` (required):
+  `advertised` when the app advertises the route itself from `${remote_access.routes}`; `dashboard` when the owner
+  enters the box's address in the service's own dashboard (the app's settings show the values to enter, and the
+  status should say when the route is missing). `console` and `get_app`: `https` links to the service's admin page and
+  to its phone and computer apps. `exit_node: true` offers the "Use as exit node" switch and allows
+  `${remote_access.exit_node}`. Nothing under `remote_access:` holds variables.
+- **No web page.** `port` is refused (the app's page is the box's own: Settings → Apps → the app); `ports:` is
+  optional. The app has no address of its own and is checked by its `health:`. It needs `internet: true`; `lan:`,
+  `lan_access:` (the "Your whole home network" switch takes its place) and `public_access` are refused, and so is
+  `source:` (container apps only).
+- **The two switches** (Settings → Apps → the app → Away from home): "Your whole home network" sets
+  `${remote_access.routes}` to `<lan_address>/32` (off, the default) or `<lan_cidr>` (on), and the app's egress with it:
+  off, it reaches only the box's own address on the home network; on, the whole home network (it records
+  `lanAccess` like "Can reach devices on your home network", whose own switch these apps don't show). "Use as exit node"
+  sets `${remote_access.exit_node}` to `true` or `false`. A change writes again only the `env:`, `command:` and
+  `files[].template` values that use `${remote_access.*}` or `${platform.lan_*}`, restarts main, and puts the old
+  values back if that fails. These variables are refused in jobs and setup files.
+- **The box's address.** `${platform.lan_address}` and `${platform.lan_cidr}` (any app may use them) follow the box: at
+  each Control Panel start (Spine restarts it with the new address) every app whose running values differ is written
+  again and restarted. An install that needs `lan_cidr` while the box cannot tell its network size (an older Spine)
+  is refused (409 `home-network-unknown`) and creates nothing.
+- **The record.** install.json `remoteAccess: { homeNetwork, exitNode }`, kept by updates, rollbacks, reinstalls from
+  kept data, backups and restores. An update that adds or drops `remote_access:` is held, like one that gains or drops
+  a web page: the owner removes the app (keeping its data) and installs it again.
+
+**The status contract.** `status` is an argv run in main (as `exec:` runs commands: at most 10 s, the first 4 KB of
+its output, control characters removed). The Control Panel runs it when an admin opens the app's settings, 2 minutes
+after it starts, every 10 minutes, and a minute after an install or a switch change. The output is one of:
+
+- **One JSON object on a line:** `{"state": "connected" | "sign-in" | "waiting" | "starting" | "error", "message"?,
+  "url"?, "account"?}`. `sign-in` shows `url` (only `https://`) as the main button; `waiting` shows `message` (what to
+  approve or add) with the `console` link; `connected` shows `account` (the account or network it is signed in to).
+  `message` is shown as the app's own words, at most 500 characters, under Details. Output that starts with `{` but
+  is not such an object (a cut or broken line, an unknown state) is "not known yet", whatever the exit code.
+- **Anything else:** exit 0 is connected (the text under Details); any other exit is not connected, and the first
+  `https://` link in the text becomes the sign-in link (then `sign-in`, else `error`).
+- **No `status`:** running is "starting", else stopped. A timeout or a failed run is "not known yet", and so is every read while a
+  run that hung is still going (one run per app at a time).
+
+`error` in two reads in a row sends administrators one notification and opens the Health issue
+`app.<id>.away-from-home`; so do `sign-in` and `waiting` once the app has been `connected` (before that they are the
+setup its settings lead through); `connected` withdraws both. Say `waiting` whenever the client shows the box's route or
+resource missing, so a route nobody approved after an address change reaches the administrators. The dashboard's How to connect page learns whether the app is
+connected. Print JSON with values quoted safely (drop `"`, `\` and control characters from text you didn't write,
+`tr -d '[:cntrl:]"\\'`): a broken line is "not known yet", and the box's state goes unseen.
+
 ## Commands in the app's own sidecars (`exec:`)
 
 Some apps run work in a container of their own: Nod (n8n-io/nod) runs an agent's shell commands in a workspace
@@ -1041,6 +1160,12 @@ can leave its sign-in to YouEye. `gate_bypass:` lists the paths its API, feeds a
 `/api/v3/series`, not `/apix`); `/` and `/*` are refused, matching is case-sensitive, and a request whose path holds
 dot segments, `//` or encoded slashes never matches. Each entry lists its `methods:` and a `why:` for the owner.
 
+Since YouEye 0.10.0 a path may hold `{int}` once, as a whole segment: it matches one to 18 digits and nothing else, for
+APIs numbered per item (Prowlarr's per-indexer feeds `/{int}/api` and `/{int}/download`). A fixed segment must follow
+it: `{int}` as the last segment, right before `*`, twice in one path or inside a segment (`/v{int}`) is refused. A
+manifest that uses it needs `requires.youeye: ">=0.10.0"`; the market build refuses it otherwise, as older boxes would
+drop the whole list.
+
 The manifest must use `${access.youeye_sign_in}` (`true` or `false`) in `env:`, `command:` or a `files[].template` of
 the app or a sidecar to turn the app's own login off and on, else it is refused: the switch would change nothing. Jobs
 and setup files cannot use it. The app must apply the value before it serves (its env, or a script that runs before
@@ -1074,7 +1199,9 @@ session and without identity headers, everything else needs YouEye sign-in, the 
 `credentials:` are not shown; off, the app runs with its own login as it would without the list (`public_access:` and
 `credentials:` apply). The Access settings have the same switch; turned off there, the app gets its own login back and
 the gate stays closed until an administrator opens it with "Only users". An app added by URL or file keeps its own
-login. The list covers the app's main address, not `routes:`. Refused together with `sso:` (it has one admin account),
+login, and its install says so when the manifest asks for `public_access: true` (the address stays for your users
+until an administrator opens it). A reinstall reads the kept access the same way as a new install: an "everyone" no
+administrator chose becomes "Only me". The list covers the app's main address, not `routes:`. Refused together with `sso:` (it has one admin account),
 `forward_auth: false`, `lan:`, no web port, or a `ports:` entry for the web port (the box's address, where the gate
 does not reach). See [app-admission.md](app-admission.md).
 
@@ -1122,6 +1249,9 @@ that reads it:
 | `youeye-app.yaml` | `image_file` | 0.8.0 |
 | `youeye-app.yaml` | `gate_bypass` (and `${access.youeye_sign_in}`) | 0.9.0 |
 | `youeye-app.yaml` | `sidecars[].shared` | 0.9.0 |
+| `youeye-app.yaml` | `gate_bypass[].paths[]` holding `{int}` | 0.10.0 |
+| `youeye-app.yaml` | `provides[].type` of `ai-models` | 0.10.0 |
+| `youeye-app.yaml` | `remote_access` (and `${remote_access.*}`, `${platform.lan_address}`, `${platform.lan_cidr}`) | 0.10.0 |
 
 (`public_access` is 0.6.4: stable 0.6.3 is build 0.6.3-dev.20, made before the field.)
 
@@ -1144,8 +1274,8 @@ Variables work the same way (`VARIABLES_SINCE`): an older box refuses an unknown
 - **Whoever adds a field to `schema.ts`** adds its row in the same change, with the version of the release that
   first ships it (`tests/app-format-since.spec.ts` checks every row against the schema), and ships that YouEye
   release before any market uses the field.
-- **The features apps can adopt** (sign-in with YouEye ID, mail, AI, the sign-in gate, pages inside other apps) are
-  listed with their fields and first version in `app-format/integration-points.ts`;
+- **The features apps can adopt** (sign-in with YouEye ID, mail, AI, the sign-in gate, pages inside other apps,
+  models in YouEye AI) are listed with their fields and first version in `app-format/integration-points.ts`;
   `node --import tsx control-panel/scripts/integration-points.ts` prints them as JSON (`YOUEYE_ROOT` names the
   checkout whose `VERSION` it adds), for market tooling that looks for apps that could adopt one. A plan that adds
   such a feature adds its item (`tests/integration-points.spec.ts` checks each against the schema and this table).

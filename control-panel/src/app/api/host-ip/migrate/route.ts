@@ -21,6 +21,7 @@
  * Response includes per-system success flags plus `*Required` flags.
  */
 
+import { isPlatformUpdateRefusal } from '@/lib/market/update-admission';
 import { access } from 'node:fs/promises';
 import { NextRequest } from 'next/server';
 import { secretEquals } from '@/lib/auth/secret-equals';
@@ -200,10 +201,22 @@ export async function POST(request: NextRequest) {
         console.log('[host-ip/migrate] skipping YouEye Names DNS sync — domain is not backed by a YouEye Names certificate');
       }
     } catch (err) {
-      youeyeNamesError = err instanceof Error ? err.message : String(err);
-      console.error('[host-ip/migrate] YouEye Names DNS sync failed:', err);
+      if (isPlatformUpdateRefusal(err)) {
+        // Not stored as done: Spine keeps its old address and its host-IP check sends the new one again (every 5
+        // minutes while the box runs, and at the next start), after the update.
+        youeyeNamesError = 'A System update is running; the new address goes to YouEye Names when it has finished';
+        console.log('[host-ip/migrate] YouEye Names DNS sync waits for the System update; the host-IP check tries again');
+      } else {
+        youeyeNamesError = err instanceof Error ? err.message : String(err);
+        console.error('[host-ip/migrate] YouEye Names DNS sync failed:', err);
+      }
     }
   }
+
+  // Apps that render the box's home network (away-from-home routes) follow the move; a network change that keeps the
+  // address but changes the network size arrives here too (force) and restarts nothing else. In the background: the
+  // pass may restart those apps, and Spine waits for this answer.
+  void import('@/lib/market/remote-access').then(({ runHomeNetworkPass }) => runHomeNetworkPass()).catch(() => undefined);
 
   return new Response(
     JSON.stringify({

@@ -13,6 +13,7 @@ import { getAuthModeForRequest, isLocalSetupHost, isPasswordSignInRequest } from
 import { isSettingsPath } from '@/lib/settings-public-path';
 import { isPasswordSignInPath, requestIsPlainHttp, setupHostAllows } from '@/lib/auth/setup-host-paths';
 import { isSameOriginRequest } from '@/lib/identity/same-origin';
+import { MAX_OAUTH_RETURN_LENGTH } from '../../shared/oauth-transaction';
 
 // Public routes that don't require authentication
 const PUBLIC_ROUTES = [
@@ -138,6 +139,22 @@ function loginRedirectFor(request: NextRequest, pathname: string): URL {
   }
 
   return new URL(settingsPath ? '/settings/login' : '/login', request.url);
+}
+
+/**
+ * A signed-out page request: to sign-in, keeping the page as the return path. A path and query longer than sign-in
+ * keeps (`MAX_OAUTH_RETURN_LENGTH`) would come back to the home page instead, so it answers 414 with a short page
+ * that says so. Only YouEye ID sign-in keeps the return path; the password form never does, whatever its length.
+ */
+async function signInResponse(request: NextRequest, pathname: string): Promise<NextResponse> {
+  const target = loginRedirectFor(request, pathname);
+  const returnTo = target.searchParams.get('redirect');
+  if (returnTo !== null && returnTo.length > MAX_OAUTH_RETURN_LENGTH) {
+    const { renderIdentityErrorPage } = await import('@/lib/identity/error-page');
+    // "Try again" signs in without the link; the owner opens it again once signed in.
+    return renderIdentityErrorPage({ code: 'link_too_long', status: 414, homeUrl: '/', retryUrl: target.pathname });
+  }
+  return NextResponse.redirect(target);
 }
 
 /** Cache for setup_completed status (avoid hitting Spine on every request) */
@@ -450,7 +467,7 @@ export async function proxy(request: NextRequest) {
         { status: 401 }
       );
     }
-    return NextResponse.redirect(loginRedirectFor(request, pathname));
+    return signInResponse(request, pathname);
   }
 
   // Verify JWT
@@ -471,7 +488,7 @@ export async function proxy(request: NextRequest) {
 
     const response = pathname.startsWith('/api/')
       ? NextResponse.json({ error: 'Session expired' }, { status: 401 })
-      : NextResponse.redirect(loginRedirectFor(request, pathname));
+      : await signInResponse(request, pathname);
 
     response.cookies.delete('ye-session');
     response.cookies.delete('ye-csrf');

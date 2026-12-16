@@ -579,6 +579,7 @@ export class PostgresSystemMove {
 export async function defaultPostgresMoveDeps(): Promise<PostgresMoveDeps> {
   const { incusRequest, execShell } = await import('@/lib/incus/server');
   const snapshot = await import('@/lib/incus/snapshot');
+  const { waitForIncusOperation } = await import('@/lib/incus/operations');
   const { readOCIImageConfig } = await import('@/lib/market/update-oci');
   const { applyImageVolumeDevices } = await import('@/lib/incus/oci-image-volumes');
   const { replaceSymlinkedNetworkFiles } = await import('./oci-network-files');
@@ -595,7 +596,7 @@ export async function defaultPostgresMoveDeps(): Promise<PostgresMoveDeps> {
     delete clean.expanded_config;
     const response = await incusRequest<Record<string, unknown>>('PUT', `/1.0/instances/${name}`, clean, { timeout: 120_000 });
     if (response.type === 'error' || response.error) throw new Error(`${name} could not be changed: ${response.error}`);
-    if (response.type === 'async' && response.operation) await snapshot.waitForOperation(response.operation, 120);
+    await waitForIncusOperation(response, 120, `Changing ${name}`);
   };
   return {
     root: POSTGRES_ROOT,

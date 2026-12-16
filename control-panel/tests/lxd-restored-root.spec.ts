@@ -5,6 +5,7 @@ import test from 'node:test';
 import * as autostartOrder from '../src/lib/apps/autostart-order';
 import vm from 'node:vm';
 import ts from 'typescript';
+import { withRealOperations } from './fixtures/update-provider-harness';
 
 const INSTALLATION = '20000000-0000-4000-8000-000000000001';
 const ownership = {
@@ -38,7 +39,7 @@ function fixture(roots: Record<string, Record<string, string>>, config: Record<s
     'src/lib/infrastructure/lxd-deployer.ts'), 'utf8');
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
-  } }).outputText, { exports, require: (name: string) => mocks[name] ?? {} });
+  } }).outputText, { exports, require: withRealOperations((name: string) => mocks[name] ?? {}) });
   const spec = { name: 'fixture', displayName: 'Fixture', containerName: 'app-fixture', appDir: '/opt/app',
     port: 3000, volumes: [
       { kind: 'custom', pool: 'data-pool', source: 'retained-data', container: '/data' },

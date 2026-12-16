@@ -100,6 +100,24 @@ back) counts as due. A check:
   Renewal needs the current certificate terms version to have been accepted;
 - then asks whether the home network's DNS answers the name ([below](#routers-that-block-private-answers)).
 
+**A System update goes first.** Names work (a check, a renewal, the setup-time certificate job, the address change
+of `POST /api/host-ip/migrate`) enters the platform like other background work: it never waits for an update that
+is starting, and while an update owns the platform it is refused. A refusal is a postponement, not a failure: one
+log line, no `attention` state, and the next 15-minute wake tries again, also for a check asked for before it was
+due (the setup-time job resumes at the next check or Control Panel start; Spine's host-address check retries an
+address change every 5 minutes). Names work never holds the platform during a call to the Names service: each try of
+each call (the heartbeat, the terms, the request, each poll) takes its own short hold, at most one request timeout
+(20 s), and the box's own reads and writes of its Names state take theirs, so a slow or hanging service never keeps
+an update waiting past Spine's 60 s. The wait for a new certificate (up to 10 minutes) holds nothing; the install
+after it takes one short hold and first checks that the name is still the one it asked for (a name released or
+changed during a check is not set renewing either). A renewal postponed after its request is taken up by the next
+check (the same key, no second request) while the Control Panel keeps running; after a Control Panel restart the
+next check requests it again. One check runs at a time: Check now during the loop's check (or its certificate wait)
+joins it instead of requesting a second certificate.
+Check now (`POST /api/tls/youeye-names/status`, `check-now`) answers 409 "A System update is running; check again
+when it has finished." (code `system_update_running`), and Settings → Network shows that sentence instead of a failed
+check.
+
 `youeye tls status` shows the name, the certificate's expiry and days left, the last contact with the service, the
 next check, the last error with its reference, and whether the box certificate is in use.
 
@@ -188,6 +206,9 @@ What the owner does (the same recipes in the CLI and on the pages):
   sees them.
 
 There is no way around it without the router: a name for a box on the LAN must point at its private address.
+
+Away from home, a phone on another network (a hotel, a friend's FRITZ!Box) meets the same filter. With an
+away-from-home app the VPN can answer the box's names instead: [away-from-home.md](away-from-home.md#names-on-networks-that-drop-private-answers).
 
 ## Saved state
 

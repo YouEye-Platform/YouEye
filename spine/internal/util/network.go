@@ -50,6 +50,9 @@ type primaryIPRoute struct {
 	Source          string `json:"src"`
 }
 
+// PrimaryIPOnce is GetPrimaryIP's single look: "" when there is no address now.
+func PrimaryIPOnce() string { return detectPrimaryIPOnce() }
+
 // This is a kernel lookup, not a connection to the lookup destination. Use
 // argv and bounded commands: boot-time observation must not hang the updater.
 func detectPrimaryIPOnce() string {

@@ -146,7 +146,7 @@ export async function assertYouEyeRequirement(manifest: Pick<AppManifest, 'requi
 
 export async function buildCanonicalContext(
   manifest: AppManifest,
-  config: Pick<InstallConfig, 'appId' | 'subdomain' | 'domain' | 'aiSettings'> & Partial<Pick<InstallConfig, 'youeyeSignIn'>>,
+  config: Pick<InstallConfig, 'appId' | 'subdomain' | 'domain' | 'aiSettings'> & Partial<Pick<InstallConfig, 'youeyeSignIn' | 'remoteAccess'>>,
   ssoResult?: { clientId: string; clientSecret: string; slug: string },
   dbPassword?: string,
   appToken?: string,
@@ -270,6 +270,23 @@ export async function buildCanonicalContext(
       on = youeyeSignInOn(await readInstallMetadata(config.appId));
     }
     ctx.access = { youeye_sign_in: on ? 'true' : 'false' };
+  }
+
+  // The box's home network (`${platform.lan_*}`) and an away-from-home app's switches (`${remote_access.*}`): absent
+  // values stay unset, so a template that uses one fails to render (an install refuses earlier, remote-access.ts).
+  const remoteAccess = manifest.capabilities?.remote_access;
+  if (remoteAccess || /\$\{\s*(?:platform\.lan_|remote_access\.)/.test(JSON.stringify([manifest.env_mapping, manifest.containers, manifest.configFiles]))) {
+    const homeNetwork = await import('./remote-access');
+    const home = await homeNetwork.readHomeNetwork();
+    Object.assign(ctx.platform!, homeNetwork.homeNetworkPlatform(home));
+    if (remoteAccess) {
+      let record = config.remoteAccess;
+      if (!record) {
+        const { readInstallMetadata } = await import('./metadata');
+        record = homeNetwork.remoteAccessRecordOf(await readInstallMetadata(config.appId));
+      }
+      ctx.remote_access = homeNetwork.remoteAccessVariables(remoteAccess, record, home);
+    }
   }
 
   // Database: the shared YouEye PostgreSQL, or the app's own database sidecar.

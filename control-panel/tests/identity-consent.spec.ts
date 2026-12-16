@@ -126,3 +126,43 @@ test('App settings can list and revoke YouEye ID first-launch consent', () => {
   assert.match(appSettings, /permissionDescription/);
   assert.match(appSettings, /risk/);
 });
+
+test('withdrawing a consent asks for the CSRF token: 403 without it (nothing withdrawn), 200 with it', async () => {
+  const ts = (await import('typescript')).default;
+  const nextServer = await import('next/server');
+  const output = ts.transpileModule(read('src/app/api/identity/consents/app/[appId]/route.ts'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+  }).outputText;
+  const revoked: string[] = [];
+  const route: Record<string, (request: unknown, context: unknown) => Promise<Response>> = {};
+  new Function('require', 'exports', output)((name: string) => {
+    if (name === 'next/server') return nextServer;
+    if (name === '@/lib/identity/http') return { getIdentitySession: async () => null };
+    if (name === '@/lib/auth/session') return {
+      getSession: async () => ({ username: 'sam', authMethod: 'sso', identityId: 'u1' }),
+      verifyCSRFToken: async (token: string) => token === 'csrf-fixture',
+    };
+    if (name === '@/lib/identity/store') return {
+      getUserByUsername: async () => ({ id: 'u1', username: 'sam' }),
+      revokeAppConsent: async (userId: string, clientId: string) => { revoked.push(`${userId}:${clientId}`); },
+      getAppConsent: async () => null,
+    };
+    if (name === '@/lib/identity/provider') return { getIdentityProviderConfig: async () => ({ name: 'YouEye ID' }) };
+    if (name === '@/lib/identity/unavailable') return { identityUnavailableResponse: () => null };
+    throw new Error(`Unexpected test dependency: ${name}`);
+  }, route);
+  const withdraw = (headers: Record<string, string>) => route.DELETE(
+    new nextServer.NextRequest('https://control.example.test/api/identity/consents/app/memos', { method: 'DELETE', headers }),
+    { params: Promise.resolve({ appId: 'memos' }) });
+
+  const refused = await withdraw({});
+  assert.equal(refused.status, 403);
+  assert.equal((await withdraw({ 'X-CSRF-Token': 'wrong' })).status, 403);
+  assert.deepEqual(revoked, []);
+  const done = await withdraw({ 'X-CSRF-Token': 'csrf-fixture' });
+  assert.equal(done.status, 200);
+  assert.deepEqual(revoked, ['u1:youeye-app-memos']);
+  // Settings → Apps sends it on both withdrawals.
+  const appSettings = read('src/components/settings-shell/apps-client.tsx');
+  assert.equal(appSettings.match(/fetch\(identityConsentApi\(appId\), \{ method: "DELETE", headers: \{ "X-CSRF-Token": /g)?.length, 2);
+});

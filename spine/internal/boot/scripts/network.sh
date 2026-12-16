@@ -101,11 +101,17 @@ if [ "$mode" = static ]; then
 $network_match
 
 [Network]
-Address=$address
 Gateway=$gateway
 DNS=$dns
 IPv6AcceptRA=no
 LinkLocalAddressing=no
+
+# Address conflict detection (RFC 5227): a fixed address another device
+# already uses is not configured, so the check fails with address_unavailable
+# instead of the box taking the other device's address.
+[Address]
+Address=$address
+DuplicateAddressDetection=ipv4
 EOF
 else
     cat > "$candidate" <<EOF

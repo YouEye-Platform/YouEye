@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
+# Shared by YouEye and YouEye Canvas (scripts/build-oci-image_test.py in each, the same file): change both together.
 """Tests for build-oci-image.py. Offline: the base is a small fake image in a filled cache.
 
     python3 -I scripts/build-oci-image_test.py
+
+The builder and these tests are the same files in YouEye and YouEye Canvas. scripts/build-oci-image.sha256 records
+their SHA-256 as last synced, and a test fails when either file differs from it: make the same change in the
+other repository, then refresh the record in both, from the repository root:
+
+    sha256sum scripts/build-oci-image.py scripts/build-oci-image_test.py > scripts/build-oci-image.sha256
 """
 
 import gzip
@@ -21,6 +28,11 @@ import unittest
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build-oci-image.py")
 SOURCE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SYNC_RECORD = os.path.join(SOURCE_DIR, "scripts", "build-oci-image.sha256")
+SHARED_FILES = ("scripts/build-oci-image.py", "scripts/build-oci-image_test.py")
+# Spine's sources are only in YouEye: there the other copy is YouEye Canvas's, and the other way round.
+CORE_RUN_DIR_SOURCE = os.path.join(SOURCE_DIR, "spine", "internal", "corepart", "parts.go")
+IN_YOUEYE = os.path.isfile(CORE_RUN_DIR_SOURCE)
 
 
 def digest(data):
@@ -59,7 +71,7 @@ class BuildOciImage(unittest.TestCase):
         self.pin = os.path.join(self.work, "oci-base.json")
         with open(self.pin, "w") as handle:
             json.dump({
-                "schema": "youeye.oci-base.v1", "image": "registry.example.test/base", "tag": "latest",
+                "schema": "youeye.oci-base.v1", "image": "127.0.0.1:9/base", "tag": "latest",
                 "platform": "linux/amd64",
                 "manifest": {"digest": digest(b"manifest"), "size": 8},
                 "config": {"digest": digest(config), "size": len(config)},
@@ -85,7 +97,7 @@ class BuildOciImage(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, "-I", SCRIPT, "--standalone", self.folder, "--out", out, "--epoch", epoch,
              "--base-pin", self.pin, "--base-cache", self.cache, *extra],
-            capture_output=True, text=True)
+            capture_output=True, text=True, env={**os.environ, "YOUEYE_OCI_DOWNLOAD_PAUSE": "0"})
         if check and result.returncode != 0:
             self.fail(f"build failed: {result.stderr}")
         return result
@@ -192,10 +204,11 @@ class BuildOciImage(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, bad)
             self.assertIn("--dir", result.stderr)
 
+    @unittest.skipUnless(IN_YOUEYE, "the Control Panel's build is in YouEye")
     def test_control_panel_image_carries_the_core_run_folder(self):
         # youeye-control and youeye-id (both from the Control Panel's image) mount a tmpfs at Spine's corepart
         # RunDir; Incus hides it on a first start unless the image carries the folder.
-        with open(os.path.join(SOURCE_DIR, "spine", "internal", "corepart", "parts.go")) as handle:
+        with open(CORE_RUN_DIR_SOURCE) as handle:
             run_dir = re.search(r'RunDir = "([^"]+)"', handle.read()).group(1)
         with open(os.path.join(SOURCE_DIR, ".youeye", "build", "control-panel")) as handle:
             script = handle.read()
@@ -222,7 +235,7 @@ class BuildOciImage(unittest.TestCase):
 
     def test_base_off_the_pin_refused(self):
         # A cached layer that does not match the pin is dropped and fetched again: the
-        # registry here does not exist, so the build fails instead of using the wrong bytes.
+        # registry here refuses at once, so the build fails instead of using the wrong bytes.
         path = os.path.join(self.cache, digest(self.layer).replace(":", "-"))
         with open(path, "ab") as handle:
             handle.write(b"x")
@@ -232,7 +245,7 @@ class BuildOciImage(unittest.TestCase):
         self.assertFalse(os.path.exists(path))
         self.assertFalse(os.path.exists(out))
 
-    def add_package(self, name="libfake1", version="1.2-3", files=None, control_version=None):
+    def add_package(self, name="libfake1", version="1.2-3", files=None, control_version=None, damaged_data=False):
         """A small Debian package in the cache, pinned in the base pin; returns its digest."""
         files = files or {"usr/lib/x86_64-linux-gnu/libfake.so.1.0.0": b"\x7fELF fake"}
 
@@ -270,6 +283,8 @@ class BuildOciImage(unittest.TestCase):
         control_tar = tar_of([("./", "dir", None), ("./control", "file", control),
                               ("./md5sums", "file", b"0123  usr/lib/x86_64-linux-gnu/libfake.so.1.0.0\n")], "gz")
         data_tar = tar_of(data_entries, "xz")
+        if damaged_data:
+            data_tar = data_tar[:len(data_tar) // 2]
 
         def ar_member(member_name, data):
             header = f"{member_name:<16}{0:<12}{0:<6}{0:<6}{'100644':<8}{len(data):<10}`\n".encode()
@@ -281,8 +296,9 @@ class BuildOciImage(unittest.TestCase):
             handle.write(deb)
         with open(self.pin) as handle:
             pin = json.load(handle)
+        # Nothing listens on port 9 here: a fetch fails at once, with no name lookup.
         pin.setdefault("packages", []).append({
-            "name": name, "version": version, # Nothing listens on port 9 here: a fetch fails at once, with no name lookup.
+            "name": name, "version": version,
             "urls": [f"https://127.0.0.1:9/{name}_{version}_amd64.deb"],
             "digest": digest(deb), "size": len(deb)})
         with open(self.pin, "w") as handle:
@@ -371,6 +387,15 @@ class BuildOciImage(unittest.TestCase):
         self.assertIn("the base links /lib64 into /usr", result.stderr)
         self.assertFalse(os.path.exists(out))
 
+    def test_damaged_package_refused_plainly(self):
+        # A package archive python3 cannot read (damaged, or no xz support in this python3) stops the build with
+        # a plain message, not a traceback.
+        self.add_package(damaged_data=True)
+        result = self.build(os.path.join(self.work, "image.tar"), check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot read its data.tar.xz", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_unreadable_elf_refused_plainly(self):
         self.write(".youeye-runtime/node", b"\x7fELF\x02\x01" + b"\0" * 20, 0o755)
         result = self.build(os.path.join(self.work, "image.tar"), check=False)
@@ -410,6 +435,209 @@ class BuildOciImage(unittest.TestCase):
         result = self.build(os.path.join(self.work, "image.tar"), check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("platform must be linux/amd64", result.stderr)
+
+
+class Downloads(unittest.TestCase):
+    """Which download failures are tried again: passing network and DNS failures only."""
+
+    def setUp(self):
+        sys.dont_write_bytecode = True  # no __pycache__ beside the script
+        spec = importlib.util.spec_from_file_location("build_oci_image_downloads", SCRIPT)
+        self.tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.tool)
+        self.tool.DOWNLOAD_PAUSE = 0
+        self.work = tempfile.mkdtemp(prefix="build-oci-image-download-")
+        self.addCleanup(shutil.rmtree, self.work)
+        self.data = b"layer bytes"
+        self.descriptor = {"digest": digest(self.data), "size": len(self.data)}
+
+    def http_error(self, code):
+        import email.message
+        return self.tool.urllib.error.HTTPError("https://registry.test/v2/x", code, "status", email.message.Message(), None)
+
+    def test_what_counts_as_passing(self):
+        import http.client
+        import socket
+        import urllib.error
+        import ssl
+        passing = [urllib.error.URLError(socket.gaierror(-3, "Temporary failure in name resolution")),
+                   self.http_error(503), http.client.IncompleteRead(b"part", 10), http.client.RemoteDisconnected("closed"),
+                   ConnectionResetError(104, "reset"), TimeoutError("timed out"),
+                   ssl.SSLEOFError(8, "EOF occurred in violation of protocol"), OSError(113, "No route to host")]
+        lasting = [self.http_error(404), self.http_error(401),
+                   self.tool.LocalWriteError(OSError(28, "No space left on device")),
+                   self.tool.LocalWriteError(PermissionError(13, "Permission denied"))]
+        for error in passing:
+            self.assertTrue(self.tool.transient(error), repr(error))
+        for error in lasting:
+            self.assertFalse(self.tool.transient(error), repr(error))
+
+    def registry(self, failures):
+        """A registry whose blob download raises each of `failures` in turn, then writes the bytes."""
+        test = self
+
+        class FakeRegistry:
+            base = "https://registry.test/v2/x"
+            calls = 0
+
+            def blob(self, _digest, destination):
+                FakeRegistry.calls += 1
+                if failures:
+                    raise failures.pop(0)
+                with open(destination, "wb") as handle:
+                    handle.write(test.data)
+        return FakeRegistry()
+
+    def test_a_dropped_connection_is_tried_again(self):
+        import http.client
+        registry = self.registry([http.client.IncompleteRead(b"part", 10)])
+        path = self.tool.cached_blob(registry, self.work, self.descriptor)
+        self.assertEqual(registry.calls, 2)
+        with open(path, "rb") as handle:
+            self.assertEqual(handle.read(), self.data)
+
+    def test_a_full_disk_or_a_refusal_is_not(self):
+        for error in (self.tool.LocalWriteError(OSError(28, "No space left on device")), self.http_error(404)):
+            registry = self.registry([error])
+            with self.assertRaises(SystemExit):
+                self.tool.cached_blob(registry, self.work, self.descriptor)
+            self.assertEqual(registry.calls, 1, repr(error))
+
+    def test_reading_and_writing_are_told_apart(self):
+        # The real download: a TLS record cut off while reading is the network's (tried again); a write that fails is
+        # the cache's (not tried again, and what was written is let go).
+        import ssl
+
+        class Body:
+            def __init__(self, steps):
+                self.steps = list(steps)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self, _size):
+                step = self.steps.pop(0)
+                if isinstance(step, Exception):
+                    raise step
+                return step
+
+        registry = self.tool.Registry("registry.test/x")
+        bodies = [Body([b"layer ", ssl.SSLEOFError(8, "EOF occurred in violation of protocol")]), Body([self.data, b""])]
+        registry._open = lambda _url: bodies.pop(0)
+        path = self.tool.cached_blob(registry, self.work, self.descriptor)
+        with open(path, "rb") as handle:
+            self.assertEqual(handle.read(), self.data)
+
+        full = os.path.join(self.work, "full")
+        os.makedirs(full)
+        registry._open = lambda _url: Body([self.data, b""])
+        real_open = open
+
+        class FullFile:
+            def __init__(self, path):
+                self.handle = real_open(path, "wb")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                self.handle.close()
+                return False
+
+            def write(self, _chunk):
+                raise OSError(28, "No space left on device")
+
+        self.tool.open = lambda path, mode="r", *a, **k: FullFile(path) if mode == "wb" else real_open(path, mode, *a, **k)
+        self.addCleanup(lambda: delattr(self.tool, "open"))
+        with self.assertRaises(SystemExit):
+            self.tool.cached_blob(registry, full, self.descriptor)
+        self.assertEqual(os.listdir(full), [])
+
+    def test_a_token_that_ran_out_is_renewed_once(self):
+        registry = self.tool.Registry("registry.test/x")
+        registry.token = "old"
+        answers = [self.http_error(401), "body"]
+        sent = []
+
+        def urlopen(request, timeout=None):
+            sent.append(request.unredirected_hdrs.get("Authorization"))
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        original = self.tool.urllib.request.urlopen
+        self.tool.urllib.request.urlopen = urlopen
+        self.addCleanup(setattr, self.tool.urllib.request, "urlopen", original)
+        registry._token = lambda challenge: "new"
+        self.assertEqual(registry._open("https://registry.test/v2/x/blobs/sha256:00"), "body")
+        self.assertEqual(sent, ["Bearer old", "Bearer new"])
+        # Refused again with the new token: that stands.
+        answers[:] = [self.http_error(401), self.http_error(401)]
+        with self.assertRaises(self.tool.urllib.error.HTTPError):
+            registry._open("https://registry.test/v2/x/blobs/sha256:00")
+
+
+class SharedCopies(unittest.TestCase):
+    def test_same_as_the_other_repository(self):
+        # YouEye and YouEye Canvas each carry these two files, and they must stay the same: the record holds their
+        # SHA-256 as last synced, the same in both repositories, so a change made in one copy only fails here.
+        other = "YouEye Canvas" if IN_YOUEYE else "YouEye"
+        refresh = "sha256sum " + " ".join(SHARED_FILES) + " > scripts/build-oci-image.sha256"
+        recorded = {}
+        if os.path.isfile(SYNC_RECORD):
+            with open(SYNC_RECORD) as handle:
+                for line in handle:
+                    if line.strip():
+                        value, name = line.split(None, 1)
+                        recorded[name.strip().lstrip("*")] = value.lower()
+        changed = []
+        for name in SHARED_FILES:
+            with open(os.path.join(SOURCE_DIR, name), "rb") as handle:
+                if recorded.get(name) != hashlib.sha256(handle.read()).hexdigest():
+                    changed.append(name)
+        if changed or set(recorded) != set(SHARED_FILES):
+            self.fail(f"{', '.join(changed) or 'scripts/build-oci-image.sha256'} differs from the last sync with "
+                      f"{other}. The builder and its tests are the same files in YouEye and YouEye Canvas: make the "
+                      f"same change in {other} ({' and '.join(SHARED_FILES)} there), then in both repositories run, "
+                      f"from the repository root: {refresh}")
+
+
+    def test_same_as_the_other_checkout(self):
+        # The record catches a change made in one copy only, until someone refreshes it there alone. Where the other
+        # repository is checked out beside this one (or YOUEYE_OCI_OTHER_COPY names its root), the files themselves
+        # are compared, so that case fails too.
+        other = "YouEye Canvas" if IN_YOUEYE else "YouEye"
+        # A checkout beside this one counts only when it is on the same work branch: two shared clones on dev (or a
+        # change merged in one repository before the other) may differ for a while without anything being wrong.
+        named = os.environ.get("YOUEYE_OCI_OTHER_COPY")
+        root = named or os.path.join(os.path.dirname(SOURCE_DIR), "YouEye-Canvas" if IN_YOUEYE else "YouEye")
+        if not all(os.path.isfile(os.path.join(root, name)) for name in SHARED_FILES):
+            self.skipTest(f"no {other} checkout at {root} (YOUEYE_OCI_OTHER_COPY names one)")
+        if not named:
+            mine, theirs = branch_of(SOURCE_DIR), branch_of(root)
+            if not mine or mine != theirs or mine in ("HEAD", "dev", "main"):
+                self.skipTest(f"{other} at {root} is on {theirs or 'no branch'}, this checkout on {mine or 'no branch'}: "
+                              f"set YOUEYE_OCI_OTHER_COPY={root} to compare anyway")
+        differ = []
+        for name in SHARED_FILES:
+            with open(os.path.join(SOURCE_DIR, name), "rb") as mine, open(os.path.join(root, name), "rb") as theirs:
+                if mine.read() != theirs.read():
+                    differ.append(name)
+        self.assertEqual(differ, [], f"{', '.join(differ)} differ from {other}'s copy at {root}: make the same change "
+                                     f"in both repositories")
+
+
+def branch_of(root):
+    """The branch checked out at root, or "" when it is not a git checkout."""
+    try:
+        return subprocess.run(["git", "-C", root, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True,
+                              timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
 
 
 if __name__ == "__main__":

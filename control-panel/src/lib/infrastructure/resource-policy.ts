@@ -33,11 +33,13 @@ export async function applyResourcePolicy(
   const p = PRIORITY_MAP[priority];
 
   // Set CPU priority via Incus config (works on all container types)
-  await incusRequest('PATCH', `/1.0/instances/${containerName}`, {
+  const patched = await incusRequest('PATCH', `/1.0/instances/${encodeURIComponent(containerName)}`, {
     config: {
       'limits.cpu.priority': p.cpuPriority,
     },
   });
+  const { waitForIncusOperation } = await import('../incus/operations');
+  await waitForIncusOperation(patched, 60, `CPU priority of ${containerName}`);
 
   // 0 is every process's default: nothing to write (and the core parts' images have no shell to write it with).
   if (p.oomScore === '0') return;

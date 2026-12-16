@@ -10,6 +10,7 @@ import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import ts from 'typescript';
 import * as systemContainerLock from '../src/lib/infrastructure/system-container-lock';
+import * as managedAIRefusal from '../src/lib/market/managed-ai-refusal';
 const require = createRequire(import.meta.url);
 
 // Caddy, Pi-hole and PostgreSQL, which a restore holds (system-container-lock.ts).
@@ -71,6 +72,8 @@ interface Script {
   /** The backup has a managed AI connection; Pointer answers unless `pointerDown`. */
   managedAI?: boolean;
   pointerDown?: boolean;
+  /** YouEye AI answers, but the backup's model group is gone. */
+  aiGroupGone?: boolean;
   /** The app was stopped when it was backed up: it comes back stopped. */
   stopped?: boolean;
   /** Opening an archive fails from this call on (1 = the restore's own, 2 = the first rollback attempt's). */
@@ -111,7 +114,9 @@ function box(script: Script, openIssues: Issue[] = []) {
         if (!aiSettings) return;
         effects.push('ai-check');
         if (script.pointerDown) throw new Error('Pointer is not answering');
+        if (script.aiGroupGone) throw new managedAIRefusal.ManagedAIRefusalError('ai-group-unavailable');
       } },
+    '@/lib/market/managed-ai-refusal': managedAIRefusal,
     '@/lib/market/platform-env': { assertYouEyeRequirement: async () => { effects.push('youeye-check'); } },
     'fs/promises': { readFile: async () => JSON.stringify({ schema: 'youeye.backup.incus.v1', runtimes: [], volumes: [] }) },
     fs: { existsSync: exists },
@@ -223,6 +228,7 @@ function box(script: Script, openIssues: Issue[] = []) {
     '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => script.managedAI
       ? { modelGroupId: 'group-1', ownerUserId: 'owner-1', externalInstallationId: `market:${APP}:fixture` } : undefined },
     '@/lib/market/app-reach': { restoredReachOf: () => undefined },
+    '@/lib/market/remote-access': { keptRemoteAccessOf: () => null },
     '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
     './app-connections': { approvedConnectionsOf: async () => [], readBackupConnections: () => [],
       mergeConnections: (...lists: unknown[][]) => lists.flat(), restoreAppConnections: async () => [] },
@@ -386,6 +392,17 @@ test('an app with managed AI is refused before it is removed when Pointer does n
   const ok = box({ installs: ['ok'], healthy: always, ownDump: false, managedAI: true });
   await ok.restore();
   assert.ok(ok.effects.indexOf('ai-check') < ok.effects.indexOf('uninstall'), 'asked before the removal');
+});
+
+test('a restore whose AI model group is gone says so in a restore\'s words, before it removes anything', async () => {
+  const f = box({ installs: [], healthy: always, ownDump: false, managedAI: true, aiGroupGone: true });
+  await assert.rejects(f.restore(), (error: Error) => {
+    assert.equal(error.message, managedAIRefusal.MANAGED_AI_RESTORE_REFUSALS['ai-group-unavailable']);
+    assert.doesNotMatch(error.message, /pick another|install with AI off/);
+    return true;
+  });
+  for (const effect of ['rollback-point', 'uninstall', 'install']) assert.ok(!f.effects.includes(effect), `no ${effect}`);
+  assert.ok(f.installed(), 'the app is still installed');
 });
 
 test('an app restored stopped runs sso.yaml after its dump, before its credential check stops it', async () => {

@@ -7,6 +7,43 @@ import * as updateStages from '../../src/lib/market/update-stages';
 
 const SRC = join(import.meta.dirname, '../../src');
 
+const SERVER_NAMES = ['./server', '../incus/server', '@/lib/incus/server', '../../incus/server', '../../lib/incus/server'];
+
+/** lib/incus/operations.ts as `file` requires it (never operations.ts itself). */
+const isOperations = (file: string, name: string) => !file.endsWith('incus/operations.ts')
+  && (/(^|\/)incus\/operations$/.test(name) || (name === './operations' && file.startsWith('lib/incus/')));
+
+/**
+ * The one Incus operation wait (`waitForIncusOperation`) is the real one, over the spec's own fake Incus (the first
+ * server module its `require` gives): a sync answer is done, an error answer throws, an async one is followed on the
+ * fake. What the spec gives for the module itself wins.
+ */
+function operationsFor(require: (name: string) => unknown, name: string): unknown {
+  const attempt = (candidate: string) => { try { return require(candidate) as Record<string, unknown> | undefined; } catch { return undefined; } };
+  const given = attempt(name);
+  if (given && typeof given.waitForIncusOperation === 'function') return given;
+  const server = SERVER_NAMES.map(attempt).find((module) => typeof module?.incusRequest === 'function')
+    ?? { incusRequest: async (method: string, url: string) => { throw new Error(`fake Incus: no server module for ${method} ${url}`); } };
+  return { ...realOperations(server as { incusRequest: (...args: any[]) => Promise<any> }), ...given };
+}
+
+/**
+ * A `require` for loaders of their own: the operations module is the real one over the fake Incus `require` gives
+ * (unless it gives one with the wait), everything else as `require` says.
+ */
+export function withRealOperations<R extends (name: string) => unknown>(require: R): R {
+  return ((name: string) => name === './operations' || /(^|\/)incus\/operations$/.test(name)
+    ? operationsFor(require, name) : require(name)) as R;
+}
+
+/** lib/incus/operations.ts over a spec's fake Incus (`incusRequest`), for loaders of their own. */
+export function realOperations(server: { incusRequest: (...args: any[]) => Promise<any> }): Record<string, any> {
+  return loadSource('lib/incus/operations.ts', (wanted) => {
+    if (wanted === './server') return server;
+    throw new Error(`unexpected require ${wanted}`);
+  });
+}
+
 /** Transpile one source file and run it with the given `require`. */
 export function loadSource(file: string, require: (name: string) => unknown, globals: Record<string, unknown> = {}): any {
   const output = ts.transpileModule(readFileSync(join(SRC, file), 'utf8'), {
@@ -14,7 +51,8 @@ export function loadSource(file: string, require: (name: string) => unknown, glo
   }).outputText;
   const exports: any = {};
   // The update stages' names and texts are plain data: every loaded module gets the real ones.
-  const resolve = (name: string) => /(^|\/)update-stages$/.test(name) ? updateStages : require(name);
+  const resolve = (name: string) => /(^|\/)update-stages$/.test(name) ? updateStages
+    : isOperations(file, name) ? operationsFor(require, name) : require(name);
   new Function('require', 'exports', ...Object.keys(globals), output)(resolve, exports, ...Object.values(globals));
   return exports;
 }
@@ -261,7 +299,8 @@ export function loadSnapshot(incus: ReturnType<typeof fakeIncus>,
   const ociImageVolumes = loadSource('lib/incus/oci-image-volumes.ts', (name) => name === 'node:zlib' ? zlib : {});
   const caddyNic = loadSource('lib/incus/app-network-caddy-nic.ts', (name) => name === 'node:crypto' ? crypto : {});
   // Incus's lifecycle events: the real parsing helpers, a fake stream fed by `incus.events`.
-  const realEvents = loadSource('lib/incus/incus-events.ts', (name) => name === 'node:crypto' ? crypto : {});
+  const websocket = loadSource('lib/incus/websocket.ts', (name) => name === 'node:crypto' ? crypto : {});
+  const realEvents = loadSource('lib/incus/incus-events.ts', (name) => name === './websocket' ? websocket : {});
   const incusEvents = { ...realEvents, watchLifecycleEvents: (_open: unknown,
     onEvent: (event: { action: string; source: string }) => void, onOpen: () => void) => {
     if (incus.events.down) return { close: () => undefined, closed: Promise.reject(new Error('Incus events are down')) };

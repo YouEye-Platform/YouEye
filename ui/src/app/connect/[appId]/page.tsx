@@ -4,6 +4,7 @@
  */
 
 import { getSession } from "@/lib/auth";
+import { headers } from "next/headers";
 import { notFound, redirect } from "next/navigation";
 import { getBranding } from "@/lib/db/queries/branding";
 import { getUserWordartOverride } from "@/lib/db/queries/settings";
@@ -11,7 +12,7 @@ import { getUserAppsWithConfig } from "@/lib/db/queries/apps";
 import { Navbar } from "@/components/layout/navbar";
 import { FontPreloadLink } from "@/components/layout/font-preload";
 import { CopyAddress } from "@/components/apps/copy-address";
-import { appConnect, type ConnectProtocol } from "@/lib/apps/connect";
+import { appConnect, dashboardAddress, type AppConnect, type ConnectProtocol } from "@/lib/apps/connect";
 import { getTranslations } from "next-intl/server";
 import { resolveTitle } from "@youeye/branding/appearance";
 
@@ -33,6 +34,8 @@ export default async function ConnectPage({ params }: { params: Promise<{ appId:
 
   const title = resolveTitle(branding, wordartOverride);
   const name = app.customName ?? app.name;
+  const requestHeaders = connect.remoteAccess ? await headers() : null;
+  const home = requestHeaders ? dashboardAddress(requestHeaders.get("x-forwarded-host") ?? requestHeaders.get("host")) : null;
   const protocolText = (protocol: ConnectProtocol) =>
     protocol === "tcp" ? t("tcp") : protocol === "udp" ? t("udp") : t("both");
 
@@ -48,6 +51,17 @@ export default async function ConnectPage({ params }: { params: Promise<{ appId:
         logoUrl={branding.logo_url}
         showLogo={branding.site_name_style?.showHeaderLogo === true}
       />
+      {connect.remoteAccess ? (
+        <AwayFromHome
+          remote={connect.remoteAccess}
+          howToConnect={connect.howToConnect}
+          app={{ id: app.id, name }}
+          box={title.name}
+          home={home}
+          isAdmin={session.isAdmin}
+          t={t}
+        />
+      ) : (
       <main className="mx-auto max-w-2xl px-4 py-8">
         <h1 className="text-2xl font-bold">{t("pageTitle", { app: name })}</h1>
         <p className="mt-2 text-sm text-muted-foreground">{t("intro", { app: name })}</p>
@@ -106,6 +120,71 @@ export default async function ConnectPage({ params }: { params: Promise<{ appId:
           )}
         </section>
       </main>
+      )}
     </div>
+  );
+}
+
+type Translate = Awaited<ReturnType<typeof getTranslations<"connect">>>;
+
+/**
+ * An away-from-home app (Tailscale, NetBird, Pangolin): how a phone or laptop away from home reaches the box. People
+ * get the network's app, sign in with the household's account, then open the box's apps at their usual addresses.
+ */
+function AwayFromHome({ remote, howToConnect, app, box, home, isAdmin, t }: {
+  remote: NonNullable<AppConnect["remoteAccess"]>;
+  howToConnect: string | null;
+  app: { id: string; name: string };
+  box: string;
+  home: string | null;
+  isAdmin: boolean;
+  t: Translate;
+}) {
+  const network = remote.network;
+  const settings = `/settings/apps/${encodeURIComponent(app.id)}#away-from-home`;
+  const link = "inline-flex text-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm";
+  return (
+    <main className="mx-auto max-w-2xl px-4 py-8">
+      <h1 className="text-2xl font-bold">{t("away.pageTitle", { box })}</h1>
+      <p className="mt-2 text-sm text-muted-foreground">{t("away.intro", { box, network })}</p>
+
+      {remote.connected === false && (
+        <div role="status" className="mt-6 rounded-xl border bg-card p-4 text-sm">
+          <p className="font-medium">{t("away.notConnected", { network, box })}</p>
+          {isAdmin
+            ? <a href={settings} className={`mt-2 ${link}`}>{t("away.setUp", { app: app.name })}</a>
+            : <p className="mt-1 text-muted-foreground">{t("away.ask", { box })}</p>}
+        </div>
+      )}
+
+      <ol className="mt-8 space-y-8">
+        <li>
+          <h2 className="text-[15px] font-semibold">{t("away.getTitle", { network })}</h2>
+          <p className="mt-2 text-sm text-muted-foreground">{t("away.get", { network })}</p>
+          {remote.getApp && (
+            <a href={remote.getApp} target="_blank" rel="noopener noreferrer" className={`mt-3 ${link}`}>{t("away.getLink", { network })}</a>
+          )}
+        </li>
+        <li>
+          <h2 className="text-[15px] font-semibold">{t("away.signInTitle", { network })}</h2>
+          {howToConnect
+            ? <p className="mt-2 whitespace-pre-line text-sm leading-relaxed">{howToConnect}</p>
+            : <p className="mt-2 text-sm text-muted-foreground">{t("away.signIn", { network, box })}</p>}
+          {!isAdmin && <p className="mt-2 text-sm text-muted-foreground">{t("away.signInAsk", { box, network })}</p>}
+        </li>
+        <li>
+          <h2 className="text-[15px] font-semibold">{t("away.openTitle")}</h2>
+          <p className="mt-2 text-sm text-muted-foreground">{t("away.open", { box, network })}</p>
+          {home && <div className="mt-3"><CopyAddress value={home} label={t("away.dashboard")} /></div>}
+          {remote.homeNetwork && <p className="mt-3 text-sm text-muted-foreground">{t("away.homeNetwork", { box })}</p>}
+        </li>
+      </ol>
+
+      {isAdmin && remote.connected !== false && (
+        <p className="mt-10 border-t pt-6 text-sm text-muted-foreground">
+          <a href={settings} className={link}>{t("away.settings", { app: app.name })}</a>
+        </p>
+      )}
+    </main>
   );
 }

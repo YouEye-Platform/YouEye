@@ -10,25 +10,21 @@ import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { PIHOLE_MANIFEST } from '@/lib/apps/manifest';
 import { setBlocking } from '@/lib/apps/pihole-api';
 import { incusRequest } from '@/lib/incus/server';
+import { waitForIncusOperation } from '@/lib/incus/operations';
 import { who } from "@/lib/log";
 
 const CONTAINER_NAME = PIHOLE_MANIFEST.containerName;
 
 /**
- * Manage container state (start/stop/restart)
+ * Manage container state (start/stop/restart): done once Incus has done it.
  */
 async function containerAction(action: 'start' | 'stop' | 'restart'): Promise<void> {
-  const stateAction = action === 'restart' ? 'restart' : action;
-
   const response = await incusRequest('PUT', `/1.0/instances/${CONTAINER_NAME}/state`, {
-    action: stateAction,
+    action,
     timeout: 30,
     force: false,
   });
-
-  if (response.type === 'error') {
-    throw new Error(response.error || `Failed to ${action} container`);
-  }
+  await waitForIncusOperation(response, action === 'start' ? 60 : 120, `Pi-hole ${action}`);
 }
 
 /**

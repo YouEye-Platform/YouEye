@@ -10,6 +10,7 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
+import { withRealOperations } from './fixtures/update-provider-harness';
 
 const root = process.env.CONTROL_PANEL_ROOT || path.join(import.meta.dirname, '..');
 const INSTALLATION = '20000000-0000-4000-8000-000000000001';
@@ -72,10 +73,10 @@ function ownership(incusRequest: unknown) {
   }).outputText, {
     exports, module: { exports }, setTimeout: (run: () => void) => setImmediate(run), Date,
     console: { ...console, warn: (line: string) => warnings.push(line) },
-    require: (name: string) => {
+    require: withRealOperations((name: string) => {
       if (name === '../incus/server') return { incusRequest };
       return {};
-    },
+    }),
   });
   return { api: exports, warnings };
 }
@@ -130,11 +131,11 @@ test('the uninstall and the forced cleanup delete data and secrets only once eve
   assert.ok(reconciler.indexOf('await deleteAllAppSecrets(appId);') > reconciler.indexOf('if (own.length) await deleteAppStorage(own);'));
 });
 
-test('a wait that answers with an error while the delete still runs reads the operation, never deletes twice', async () => {
+test('a wait that answers with an error while the delete still runs is asked again, never deletes twice', async () => {
   const fake = incus([{ status: 'Success' }], 1);
   const { api } = ownership(fake.incusRequest);
   assert.equal(await api.deleteOwnedInstance('app-sonarr', owner), 'deleted');
-  assert.deepEqual(fake.log, ['stop', 'delete Success', 'wait error', 'read operation', 'wait Success']);
+  assert.deepEqual(fake.log, ['stop', 'delete Success', 'wait error', 'wait Success']);
 });
 
 test('a delete still running after every wait is not sent again: the attempt ends unconfirmed, the instance kept', async () => {
@@ -148,6 +149,7 @@ test('a delete still running after every wait is not sent again: the attempt end
   Object.assign(api.INSTANCE_DELETE_LIMITS, { retryMs: 0 });
   await assert.rejects(api.deleteOwnedInstance('app-sonarr', owner), /Deleting app-sonarr did not finish in time/);
   assert.equal(fake.log.filter((line) => line.startsWith('delete')).length, 1, 'one DELETE only');
-  assert.equal(fake.log.filter((line) => line === 'wait Running').length, 3, 'the bounded waits');
+  // Three minutes, in waits of at most 30 s (lib/incus/operations.ts).
+  assert.equal(fake.log.filter((line) => line === 'wait Running').length, 6, 'the bounded waits');
   assert.equal(fake.present(), true);
 });

@@ -45,8 +45,14 @@ test('/embed/drawer: Escape closes an open folder, then leaves editing, before i
 
 test('/embed/launcher answers ?surface=sheet and the overlay as before', () => {
   const page = read('src/app/embed/launcher/page.tsx');
+  const launcher = read('src/components/layout/launcher.tsx');
   assert.match(page, /surface === "sheet"[\s\S]*<Launcher embedded \/>/);
   assert.match(page, /<EmbedOverlayShell[\s\S]*<Launcher embedded onClose=\{postOverlayClose\} \/>/);
+  // The overlay draws its floating box; the sheet and the page on its own keep filling their place, without a box.
+  assert.match(launcher, /const overlay = surface \? surface === "overlay" : Boolean\(onClose\);/);
+  assert.match(launcher, /if \(!overlay\) \{\s*return \(\s*<div ref=\{rootRef\} data-all-apps="" className="relative flex h-full w-full flex-col overflow-hidden/);
+  // The host still hears youeye:close (after the box's closing movement).
+  assert.match(launcher, /finished\(motion, \(\) => \{[\s\S]*onClose\(\);/);
 });
 
 test('the drawer popover keeps the saved drawer preferences and folders; only the phone sheet sets its own grid', () => {

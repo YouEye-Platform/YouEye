@@ -42,6 +42,7 @@ const allowed = new Set([
   'apps-client.tsx: {translateInterface("m0b7c0ace70d0", {group: group.name, count: group.enabledModelCount})}{group.isDefault ? translateInterface("m2a7e0b7b2062") : ""}',
   'backup-client.tsx: {translateInterface("mb0e3669b18e7", {size: formatSize(backup.sizeBytes), count: backup.appCount})}{backup.reason === "scheduled" ? translateInterface("m336659c84a0f") : ""}',
   'backup-client.tsx: {translateInterface("me06956e5d7e6")}{stepState(driveStep)}',
+  'core-system-update.tsx: {t("update.noAddress", { minutes })}{automatic === null ? "" : " " + (automatic ? t("update.noAddressRetry") : t("update.noAddressByHand"))}',
   'backup-client.tsx: {translateInterface("m69b9692f78a4")}{stepState(keyStep)}',
   'backup-client.tsx: {translateInterface("m6b4fc314ae7d")}{stepState(appsStep)}',
   'network-client.tsx: {translateInterface("m1da897576823", {count: list.number ?? 0})}{list.enabled ? "" : translateInterface("m62a5b50f644f")}',

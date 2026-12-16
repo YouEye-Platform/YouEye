@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { installedRelease } from '@/lib/releases/installed-release';
-import { withIndependentCopyExclusion } from '@/lib/market/update-admission';
+import { isPlatformUpdateRefusal, withIndependentCopyExclusion } from '@/lib/market/update-admission';
 import { tlsStorage, type StoredCert } from '@/lib/acme/storage';
 import * as caddy from '@/lib/caddy/client';
 import { withCaddyMutation } from '@/lib/caddy/serial';
@@ -101,7 +101,24 @@ export const defaultNamesMaintenanceIO: NamesMaintenanceIO = {
 };
 
 let loopStarted = false;
-let checkInFlight: Promise<void> | null = null;
+/** `postponed`: a System update owned the platform, and the check waits for the next tick. */
+export type NamesCheckOutcome = 'checked' | 'postponed';
+
+/**
+ * The check running in this process, and when a postponed check is tried again. Kept on a global: the loop runs in
+ * the instrumentation bundle and `check-now` in the route's, and a second check during the first one's certificate
+ * wait would request a second certificate (one wait would then take the other's and fail its key check).
+ */
+interface NamesCheckRun {
+  inFlight: Promise<NamesCheckOutcome> | null;
+  /** Set when a System update postponed the last check: the loop's next tick runs it again. */
+  postponedRetryAt: number | null;
+}
+const CHECK_RUN = Symbol.for('youeye.names-check-run');
+function checkRun(): NamesCheckRun {
+  const holder = globalThis as unknown as Record<symbol, NamesCheckRun | undefined>;
+  return holder[CHECK_RUN] ??= { inFlight: null, postponedRetryAt: null };
+}
 
 async function waitForCertificate(name: string, io: NamesMaintenanceIO) {
   const deadline = io.now() + CERTIFICATE_WAIT_MS;
@@ -211,7 +228,37 @@ async function activateRenewed(
   if (fallback?.warning) await recordNamesFallbackWarning(null);
 }
 
-async function maintainHealthyName(state: NamesLifecycleState, io: NamesMaintenanceIO): Promise<void> {
+/** A renewal requested under the hold, waited for outside it, and installed under it again. */
+interface PendingRenewal {
+  state: NamesLifecycleState;
+  generated: { keyPem: string; csrPem: string };
+  heartbeatError: unknown;
+  /** The broker answered the request. False while it is being sent: a System update may cut it off after the broker
+   * got it, so a renewal taken up again sends the same CSR again (the broker answers a repeat with the same job). */
+  requested: boolean;
+}
+
+/**
+ * A renewal requested (or being sent) when a System update postponed the check: the next check of this process sends
+ * the same request again if it may not have arrived, then waits for and installs that certificate (its key is only
+ * here) instead of requesting another. Shared by the route bundles and the loop; a Control Panel restart forgets it,
+ * and the next check then requests again.
+ */
+const KEPT_RENEWAL = Symbol.for('youeye.names-kept-renewal');
+function keptRenewal(): { value: PendingRenewal | null } {
+  const holder = globalThis as unknown as Record<symbol, { value: PendingRenewal | null } | undefined>;
+  return holder[KEPT_RENEWAL] ??= { value: null };
+}
+
+/** What a check found under its first hold: the state it began with and the certificate it serves. */
+interface InspectedCheck {
+  state: NamesLifecycleState;
+  activeCertificate: ValidatedCertificate;
+  renewalNeeded: boolean;
+}
+
+/** Under the hold: the stored certificate is the one the state records. */
+async function inspectHealthyCheck(state: NamesLifecycleState, io: NamesMaintenanceIO): Promise<InspectedCheck> {
   if (!state.certificate) throw new Error('youeye_names_certificate_state_missing');
   const stored = await io.storedCertificate();
   if (!stored || !stored.domains.includes(state.fqdn)) {
@@ -229,8 +276,27 @@ async function maintainHealthyName(state: NamesLifecycleState, io: NamesMaintena
   ) {
     throw new Error('youeye_names_active_certificate_state_mismatch');
   }
-  const renewalNeeded = Date.parse(stored.expiresAt) - io.now() <= RENEW_BEFORE_MS;
+  return { state, activeCertificate, renewalNeeded: Date.parse(stored.expiresAt) - io.now() <= RENEW_BEFORE_MS };
+}
 
+/** The name a check began with is still the box's, and not released or in setup. */
+function stillThisName(current: NamesLifecycleState | null, state: NamesLifecycleState): current is NamesLifecycleState {
+  return !!current && current.name === state.name && current.fqdn === state.fqdn
+    && current.status !== 'released' && current.status !== 'provisioning';
+}
+
+/**
+ * Outside any hold: send the heartbeat, and when a renewal is due request it (status `renewing`), or take up the one a
+ * System update postponed. Each broker call takes its own short hold for each try (client.ts), and each state write
+ * its own, so a slow or hanging broker never keeps a System update waiting (Spine waits at most 60 s for the
+ * platform). Returns the pending renewal, or null when the check is complete.
+ */
+async function beginHealthyCheck(
+  inspected: InspectedCheck,
+  io: NamesMaintenanceIO,
+  track: (pending: PendingRenewal) => void,
+): Promise<PendingRenewal | null> {
+  const { state, activeCertificate, renewalNeeded } = inspected;
   // A failed heartbeat is recorded, but a due renewal is still tried.
   let heartbeatError: unknown = null;
   let csrRequired = false;
@@ -239,19 +305,21 @@ async function maintainHealthyName(state: NamesLifecycleState, io: NamesMaintena
     const result = await io.heartbeat(state.name, {
       currentIp: await io.currentIp(),
       certificateFingerprint: activeCertificate.brokerFingerprint,
-      certificateExpiresAt: state.certificate.expiresAt,
+      certificateExpiresAt: state.certificate!.expiresAt,
       youeyeVersion: await io.version(),
       caddyStatus: caddyHealthy ? 'healthy' : 'unavailable',
       renewalNeeded,
     });
     csrRequired = result.csrRequired;
     const contactedAt = iso(io.now());
-    await updateNamesLifecycleState((current) => ({
+    await io.exclusive(() => updateNamesLifecycleState((current) => (stillThisName(current, state) ? {
       ...current,
       lastBrokerContactAt: contactedAt,
       lastHeartbeatAt: contactedAt,
-    }));
+    } : current)));
   } catch (error) {
+    // A System update refused the heartbeat: the whole check waits for it.
+    if (isPlatformUpdateRefusal(error)) throw error;
     heartbeatError = error;
     console.warn('[youeye-names/maintenance] heartbeat failed:', error instanceof Error ? error.message : 'unknown');
   }
@@ -261,49 +329,97 @@ async function maintainHealthyName(state: NamesLifecycleState, io: NamesMaintena
     if (!state.termsVersion || state.termsVersion !== terms.version) {
       throw new NamesBrokerError({ status: 409, code: 'certificate_terms_version_required' });
     }
-    await updateNamesLifecycleState((current) => ({ ...current, status: 'renewing' }));
-    const generated = await io.generateCsr(state.fqdn);
-    await io.requestCertificate(state.name, generated.csrPem, terms.version);
-    const issued = await waitForCertificate(state.name, io);
-    const validated = io.validate({
-      certificateChain: issued.certificateChain,
-      privateKeyPem: generated.keyPem,
-      fqdn: state.fqdn,
-    });
-    if (
-      validated.brokerFingerprint !== issued.fingerprint ||
-      !sameCertificateInstant(validated.expiresAt, issued.expiresAt)
-    ) {
-      throw new Error('youeye_names_certificate_metadata_mismatch');
+    const kept = keptRenewal().value;
+    keptRenewal().value = null;
+    if (kept && state.status === 'renewing' && kept.state.name === state.name && kept.state.fqdn === state.fqdn) {
+      const pending: PendingRenewal = { state, generated: kept.generated, heartbeatError, requested: kept.requested };
+      track(pending);
+      if (!pending.requested) {
+        console.log(`[youeye-names/maintenance] the renewal of ${state.fqdn} cut off by the System update is sent again with the same key`);
+        await io.requestCertificate(state.name, pending.generated.csrPem, terms.version);
+        pending.requested = true;
+      } else {
+        console.log(`[youeye-names/maintenance] the renewal of ${state.fqdn} requested before the System update goes on; no new request`);
+      }
+      return pending;
     }
-    await activateRenewed(
-      state.fqdn,
-      { certPem: validated.certificateChain, keyPem: generated.keyPem, domains: [...validated.domains] },
-      stored,
-      {
-        mode: 'manual',
-        certPem: validated.certificateChain,
-        keyPem: generated.keyPem,
-        issuer: 'YouEye Names',
-        domains: [...validated.domains],
-        expiresAt: validated.expiresAt,
-        issuedAt: validated.issuedAt,
-      },
-      io,
-    );
-    await updateNamesLifecycleState((current) => ({
-      ...current,
-      status: 'healthy',
-      certificate: {
-        fingerprint: validated.fingerprint,
-        provider: issued.provider,
-        issuedAt: validated.issuedAt,
-        expiresAt: validated.expiresAt,
-      },
-      lastBrokerContactAt: iso(io.now()),
-    }));
+    const renewing = await io.exclusive(async () => {
+      if (!stillThisName(await readNamesLifecycleState(), state)) return false;
+      await updateNamesLifecycleState((current) => ({ ...current, status: 'renewing' }));
+      return true;
+    });
+    if (!renewing) {
+      console.warn(`[youeye-names/maintenance] the renewal of ${state.fqdn} is no longer wanted (the name changed during the check); nothing requested`);
+      return null;
+    }
+    const pending: PendingRenewal = { state, generated: await io.generateCsr(state.fqdn), heartbeatError, requested: false };
+    // Tracked before it is sent: a System update refusing a retry keeps this key for the next check.
+    track(pending);
+    await io.requestCertificate(state.name, pending.generated.csrPem, terms.version);
+    pending.requested = true;
+    return pending;
   }
+  await io.exclusive(() => endCheck(heartbeatError, io));
+  return null;
+}
 
+/**
+ * Under the hold again, after the wait: install the issued certificate, if the name is still the one being renewed
+ * (it may have been released or changed meanwhile: then nothing is installed).
+ */
+async function finishRenewal(pending: PendingRenewal, issued: CurrentCertificate, io: NamesMaintenanceIO): Promise<void> {
+  const { state, generated } = pending;
+  const current = await readNamesLifecycleState();
+  if (!current || current.name !== state.name || current.fqdn !== state.fqdn || current.status !== 'renewing') {
+    console.warn(`[youeye-names/maintenance] the renewal of ${state.fqdn} is no longer wanted (the name changed during the wait); nothing installed`);
+    return;
+  }
+  const stored = await io.storedCertificate();
+  if (!stored || !stored.domains.includes(state.fqdn)) {
+    throw new Error('youeye_names_active_certificate_missing');
+  }
+  const validated = io.validate({
+    certificateChain: issued.certificateChain,
+    privateKeyPem: generated.keyPem,
+    fqdn: state.fqdn,
+  });
+  if (
+    validated.brokerFingerprint !== issued.fingerprint ||
+    !sameCertificateInstant(validated.expiresAt, issued.expiresAt)
+  ) {
+    throw new Error('youeye_names_certificate_metadata_mismatch');
+  }
+  await activateRenewed(
+    state.fqdn,
+    { certPem: validated.certificateChain, keyPem: generated.keyPem, domains: [...validated.domains] },
+    stored,
+    {
+      mode: 'manual',
+      certPem: validated.certificateChain,
+      keyPem: generated.keyPem,
+      issuer: 'YouEye Names',
+      domains: [...validated.domains],
+      expiresAt: validated.expiresAt,
+      issuedAt: validated.issuedAt,
+    },
+    io,
+  );
+  await updateNamesLifecycleState((latest) => ({
+    ...latest,
+    status: 'healthy',
+    certificate: {
+      fingerprint: validated.fingerprint,
+      provider: issued.provider,
+      issuedAt: validated.issuedAt,
+      expiresAt: validated.expiresAt,
+    },
+    lastBrokerContactAt: iso(io.now()),
+  }));
+  await endCheck(pending.heartbeatError, io);
+}
+
+/** The end of a check: a failed heartbeat fails it; otherwise the next check in 6 hours. */
+async function endCheck(heartbeatError: unknown, io: NamesMaintenanceIO): Promise<void> {
   if (heartbeatError) throw heartbeatError;
   await updateNamesLifecycleState((current) => ({
     ...current,
@@ -313,49 +429,97 @@ async function maintainHealthyName(state: NamesLifecycleState, io: NamesMaintena
   }));
 }
 
-/** Run one lease heartbeat and, when due, an atomic certificate replacement. */
-export async function runNamesMaintenance(io: NamesMaintenanceIO = defaultNamesMaintenanceIO): Promise<void> {
-  if (checkInFlight) return checkInFlight;
-  checkInFlight = io.exclusive(async () => {
-    const state = await readNamesLifecycleState();
-    if (!state || state.status === 'released') return;
-    if (state.status === 'provisioning') {
-      // Setup's job records its own failures (and retries sooner).
-      await io.followJob();
-      return;
-    }
-    // The file is the truth for Caddy (a restart or an older release's renewal may have loaded the Names certificate).
-    await applyNamesFallback(io.caddy).catch((error) => {
-      console.error('[youeye-names/maintenance] applying the box certificate choice failed:', error instanceof Error ? error.message : 'unknown');
-    });
+/**
+ * Run one lease heartbeat and, when due, an atomic certificate replacement. The work gives way to a System update:
+ * it holds the platform's admission (`io.exclusive`) only for its own reads and writes of the box's state and for the
+ * install, never during a broker call (each try takes its own short hold, client.ts) or the up-to-10-minute wait for
+ * the certificate. A refusal because an update owns the platform postpones the check: no failure is recorded, and the
+ * loop's next tick (within 15 minutes) tries again, also when the check was asked for before it was due. Returns `postponed`
+ * then. One check runs at a time in the Control Panel: a second caller joins it.
+ */
+export async function runNamesMaintenance(io: NamesMaintenanceIO = defaultNamesMaintenanceIO): Promise<NamesCheckOutcome> {
+  const run = checkRun();
+  if (run.inFlight) return run.inFlight;
+  run.postponedRetryAt = null;
+  const current = (async (): Promise<NamesCheckOutcome> => {
+    let checked: NamesLifecycleState | null = null;
+    let pending: PendingRenewal | null = null;
     try {
-      await maintainHealthyName(state, io);
+      const inspected = await io.exclusive(async () => {
+        const state = await readNamesLifecycleState();
+        if (!state || state.status === 'released') return null;
+        // Setup's job records its own failures (and retries sooner); it takes its own holds.
+        if (state.status === 'provisioning') return 'provisioning' as const;
+        // The file is the truth for Caddy (a restart or an older release's renewal may have loaded the Names certificate).
+        await applyNamesFallback(io.caddy).catch((error) => {
+          console.error('[youeye-names/maintenance] applying the box certificate choice failed:', error instanceof Error ? error.message : 'unknown');
+        });
+        checked = state;
+        return await inspectHealthyCheck(state, io);
+      });
+      if (inspected === 'provisioning') {
+        await io.followJob();
+        return 'checked';
+      }
+      if (!inspected) return 'checked';
+      const begun = await beginHealthyCheck(inspected, io, (tracked) => { pending = tracked; });
+      if (!begun) return 'checked';
+      const issued = await waitForCertificate(begun.state.name, io);
+      await io.exclusive(() => finishRenewal(begun, issued, io));
+      return 'checked';
     } catch (error) {
-      await markNamesFailure(error, { now: io.now(), retryMs: failureRetryMs(error) });
-      // A renewal may have succeeded before the failure (a failed heartbeat): judge by the certificate now stored.
-      const latest = (await readNamesLifecycleState().catch(() => null)) ?? state;
-      await afterFailure(latest, io).catch((fallbackError) => {
-        console.error('[youeye-names/maintenance] the box certificate could not be switched on:', fallbackError instanceof Error ? fallbackError.message : 'unknown');
+      if (isPlatformUpdateRefusal(error)) {
+        // A renewal already requested (or cut off while sent) is taken up again with its key, not requested anew
+        // (one more issuance each time).
+        if (pending) keptRenewal().value = pending;
+        run.postponedRetryAt = io.now();
+        console.log('[youeye-names/maintenance] a System update is running; the check is postponed to the next tick (within 15 minutes)');
+        return 'postponed';
+      }
+      if (!checked) throw error;
+      const state: NamesLifecycleState = checked;
+      await io.exclusive(async () => {
+        // A name released and replaced (or set up again) during the check is not this check's to mark: setup records
+        // its own failures. A check never begins on a name in setup.
+        const onFile = await readNamesLifecycleState().catch(() => null);
+        if (onFile && (onFile.name !== state.name || onFile.fqdn !== state.fqdn || onFile.status === 'provisioning')) {
+          console.warn(`[youeye-names/maintenance] the check of ${state.fqdn} failed after the name changed; the new name is left as it is`);
+          return;
+        }
+        await markNamesFailure(error, { now: io.now(), retryMs: failureRetryMs(error) });
+        // A renewal may have succeeded before the failure (a failed heartbeat): judge by the certificate now stored.
+        const latest = (await readNamesLifecycleState().catch(() => null)) ?? state;
+        await afterFailure(latest, io).catch((fallbackError) => {
+          console.error('[youeye-names/maintenance] the box certificate could not be switched on:', fallbackError instanceof Error ? fallbackError.message : 'unknown');
+        });
+      }).catch((recordError) => {
+        if (!isPlatformUpdateRefusal(recordError)) throw recordError;
+        run.postponedRetryAt = io.now();
+        console.log('[youeye-names/maintenance] a System update is running; the failure is recorded at the next check');
       });
       throw error;
     }
-  });
+  })();
+  run.inFlight = current;
   try {
-    await checkInFlight;
+    return await current;
   } finally {
-    checkInFlight = null;
+    if (run.inFlight === current) run.inFlight = null;
     await io.afterCheck().catch(() => undefined);
   }
 }
 
 /**
- * Is a check due? Once `nextCheckAt` has passed, or it is missing, or it is
+ * Is a check due? Once a postponed check's retry time or `nextCheckAt` has passed, or it is missing, or it is
  * further away than any wait this code writes (a clock that jumped back): a
  * healthy interval, or the broker's Retry-After when the last error has one.
  */
 export async function namesMaintenanceDue(now: number): Promise<boolean> {
   const state = await readNamesLifecycleState();
   if (!state || state.status === 'released') return false;
+  // A check a System update postponed is tried again at the next tick, even one asked for before it was due.
+  const postponed = checkRun().postponedRetryAt;
+  if (postponed !== null && postponed <= now) return true;
   const next = state.nextCheckAt ? Date.parse(state.nextCheckAt) : Number.NaN;
   if (!Number.isFinite(next)) return true;
   const longestWait = Math.max(CHECK_INTERVAL_MS, retryAfterMs(state.lastError?.retryAfterSeconds));

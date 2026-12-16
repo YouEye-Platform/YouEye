@@ -197,7 +197,7 @@ type ImageVolumeDeps = {
 
 async function serverDeps(): Promise<ImageVolumeDeps> {
   const { incusRequest } = await import('@/lib/incus/server');
-  const { waitForOperation } = await import('@/lib/incus/snapshot');
+  const { waitForIncusOperation } = await import('@/lib/incus/operations');
   const url = (name: string) => `/1.0/instances/${encodeURIComponent(name)}`;
   return {
     get: async name => {
@@ -208,7 +208,7 @@ async function serverDeps(): Promise<ImageVolumeDeps> {
     put: async (name, body) => {
       const result = await incusRequest('PUT', url(name), body);
       if (result.type === 'error') throw new Error(`The image volumes of ${name} could not be set: ${result.error || 'Incus refused'}`);
-      if (result.type === 'async' && result.operation) await waitForOperation(result.operation);
+      if (result.type === 'async' && result.operation) await waitForIncusOperation(result.operation, 300);
     },
   };
 }

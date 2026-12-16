@@ -8,6 +8,7 @@ import { existsSync } from 'fs';
 import path from 'path';
 import { CriticalIssueBlockedError, hasOpenCriticalIssue, INSTALL_GATE_IGNORED_ISSUES } from '@/lib/health/issues';
 import { assertManagedAISelectable, preflightManifestStorage } from '@/lib/market/engine';
+import { isManagedAIRefusal, ManagedAIRefusalError } from '@/lib/market/managed-ai-refusal';
 import { assertYouEyeRequirement } from '@/lib/market/platform-env';
 import type { AppManifest, InstallConfig } from '@/lib/market/types';
 
@@ -70,5 +71,11 @@ export async function archivedNativeRuntimes(stagingDir: string): Promise<Record
 export async function assertManifestRestorable(manifest: AppManifest, aiSettings?: InstallConfig['aiSettings']): Promise<void> {
   await assertYouEyeRequirement(manifest);
   preflightManifestStorage(manifest);
-  await assertManagedAISelectable(manifest, aiSettings);
+  try {
+    await assertManagedAISelectable(manifest, aiSettings);
+  } catch (error) {
+    // The install's words ask to pick another group or install with AI off; a restore can do neither.
+    if (isManagedAIRefusal(error)) throw new ManagedAIRefusalError(error.code, 'restore');
+    throw error;
+  }
 }

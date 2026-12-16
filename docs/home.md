@@ -80,7 +80,8 @@ phone** each widget shows at its real size, with its sizes (Small, Medium, Large
 One frame governor (`ui/src/components/backgrounds/governor.ts`) runs every live wallpaper:
 
 - at most 30 frames a second on a touch screen, with the canvas at most 1.5 times the screen's pixel size;
-- nothing while the page is hidden or All apps covers the home, picking up where it stopped;
+- nothing while the page is hidden, picking up where it stopped (All apps is a box over the home, so the wallpaper
+  keeps drawing around it);
 - a gallery tile at 20 frames a second, only while it is on screen, and never following the pointer;
 - reduced motion (the system's setting or Turn off animation) draws one still frame.
 
@@ -90,7 +91,7 @@ Nothing turns a wallpaper off by itself apart from those two settings.
 
 | What | Where |
 |---|---|
-| The saved wallpaper | `background` in the person's `user_settings` (`{type, settings}`). `GET`/`PUT /api/v1/settings/background`; an unknown type is refused (`400`). Readers accept everything earlier releases saved (`normalizeBackground` in `ui/src/components/backgrounds/background-config.ts`). |
+| The saved wallpaper | `background` in the person's `user_settings` (`{type, settings}`; every writer there changes only its own key, `setUserSetting` and `removeUserSetting` in `ui/src/lib/db/queries/settings.ts`). `GET`/`PUT /api/v1/settings/background`; an unknown type is refused (`400`). Readers accept everything earlier releases saved (`normalizeBackground` in `ui/src/components/backgrounds/background-config.ts`). |
 | Saved fields | `type` `animated` with `animatedStyle` (the ids above, `weather`), `animatedPreset` (a colour set), `timeOfDay: true` for Time of day colours (stored with the wallpaper's own colour set, so a release from before reads the row after a rollback; `savedBackground`), `customization` (`speed`, `scale`, `intensity`, `reactivity`, and `reactsToPointer: false` when React to mouse is off; missing means on), `disableAnimations`; `solid` with `solidColor`; `image` with `imageUrl`. |
 | A wallpaper | a painter (`painter.ts`): `frame(t, dt)`, `resize()`, `click(x, y)`; it never listens to events or schedules frames. Register it in `index.ts` and `background-config.ts`, and give it a name and description in every language (`wallpapers.<id>` in `ui/messages/`). |
 | Your own photo | `POST /api/v1/user-assets/upload` with `type=wallpaper` (`ui/src/lib/wallpaper-upload.ts`), served from `/user-assets/<person>/wallpaper-…` to its owner only. |

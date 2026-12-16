@@ -16,7 +16,8 @@ import { readAppSecret } from '../infrastructure/secrets';
 import { withAppNetworkOperationLock } from '../incus/app-network';
 import { beginContainerMaintenance, type ContainerMaintenanceLease } from '../maintenance/container-maintenance';
 import { incusDownloadFile, incusUploadFile, incusRequest } from '../incus/server';
-import { startContainer, waitForRunning, waitForOperation } from '../incus/snapshot';
+import { startContainer, waitForRunning } from '../incus/snapshot';
+import { waitForIncusOperation } from '../incus/operations';
 
 /**
  * Deliberate authenticated lifecycle action; no browser-visible secret values.
@@ -132,7 +133,7 @@ export async function operateAppCredential(
               const config = Object.fromEntries(Object.entries(replacements).map(([key, value]) => [`environment.${key}`, value]));
               const changed = await incusRequest('PATCH', `/1.0/instances/${name}`, { config });
               if (changed.type === 'error') throw new Error('Runtime configuration requires repair');
-              if (changed.type === 'async' && changed.operation) await waitForOperation(changed.operation, 60);
+              if (changed.type === 'async' && changed.operation) await waitForIncusOperation(changed.operation, 60);
               const readback = await incusRequest<{ config: Record<string, string> }>('GET', `/1.0/instances/${name}`);
               if (readback.type === 'error' || Object.entries(config)
                 .some(([key, value]) => readback.metadata?.config?.[key] !== value)) {

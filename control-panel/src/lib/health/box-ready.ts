@@ -19,6 +19,7 @@
  * uses.
  */
 import { identityAnswersWithin } from '@/lib/identity/ping';
+import { stoppedAnswer, type StoppedCheckInstance } from '@/lib/incus/stopped-answer';
 
 /** `names` is waited for only by a change that applies a YouEye Name (its certificate step calls the service). */
 export type BoxPart = 'pointer' | 'identity' | 'caddy' | 'pihole' | 'control' | 'names';
@@ -148,22 +149,7 @@ export const defaultBoxProbes: BoxProbes = {
   control: async () => (await import('@/lib/incus/startup-reconciliation')).startupReconciliationSettled(),
 };
 
-/** An instance as Incus describes it (GET /1.0/instances/<name>). */
-export interface StoppedCheckInstance {
-  status?: string;
-  config?: Record<string, string> | null;
-}
-
-/**
- * `stopped` or `not-started` for a stopped container, null for any other. Incus keeps `volatile.last_state.power` at
- * RUNNING for a container that ran when the box went down (a shutdown or a power cut), until it is started again, and
- * sets STOPPED when it is stopped while the box runs. So RUNNING on a stopped container is one not started yet since
- * the boot (Spine starts Pi-hole then: its `boot.autostart` is false), anything else one that was stopped.
- */
-export function stoppedAnswer(instance: StoppedCheckInstance): 'stopped' | 'not-started' | null {
-  if (instance.status !== 'Stopped') return null;
-  return instance.config?.['volatile.last_state.power'] === 'RUNNING' ? 'not-started' : 'stopped';
-}
+export { stoppedAnswer, type StoppedCheckInstance } from '@/lib/incus/stopped-answer';
 
 /** `stoppedAnswer` for a container on this box; null when Incus does not say. */
 async function containerStopped(name: string): Promise<'stopped' | 'not-started' | null> {

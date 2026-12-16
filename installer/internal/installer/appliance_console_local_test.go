@@ -46,7 +46,8 @@ func TestConsoleShowsSetupAddressesAndQR(t *testing.T) {
 	}
 	model.snapshot.ConsoleUnclaimed = false
 	view = model.View()
-	if !strings.Contains(view, "Setup       https://192.168.1.24") || strings.Contains(view, "█") || strings.Contains(view, ".local") || strings.Contains(view, "SHA-256") {
+	qrRow := strings.Split(consoleQRCode("http://192.168.1.24"), "\n")[1]
+	if !strings.Contains(view, "Setup       https://192.168.1.24") || strings.Contains(view, qrRow) || strings.Contains(view, ".local") || strings.Contains(view, "SHA-256") {
 		t.Errorf("claimed view: %s", view)
 	}
 	model.snapshot.IPv4Address = ""

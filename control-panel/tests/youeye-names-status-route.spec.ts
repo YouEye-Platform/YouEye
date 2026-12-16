@@ -60,16 +60,17 @@ function fixture(options: {
   termsFailure?: boolean;
   certificateDomains?: string[];
   fallback?: { on: boolean; reason: 'expiring' | 'owner' | null; since: string | null };
+  maintenance?: 'checked' | 'postponed';
 } = {}) {
   const state = options.state === undefined ? lifecycle() : options.state;
   const session = options.session === undefined ? { isAdmin: true } : options.session;
   const calls = { state: 0, certificate: 0, readiness: 0, terms: 0, dnsCheck: 0 };
-  const api: { GET?: () => Promise<Response> } = {};
+  const api: { GET?: () => Promise<Response>; POST?: (request: unknown) => Promise<Response> } = {};
   runInNewContext(code, {
     exports: api,
     require(id: string) {
       if (id === 'next/server') return { NextResponse: { json: Response.json } };
-      if (id === '@/lib/auth') return { getSession: async () => session };
+      if (id === '@/lib/auth') return { getSession: async () => session, verifyCSRFToken: async (token: string) => token === 'csrf' };
       if (id === '@/lib/acme/storage') return { tlsStorage: { getCert: async () => {
         calls.certificate++;
         return { domains: options.certificateDomains ?? ['quiet-forest.example.test'], keyPem: privateKeySentinel };
@@ -86,7 +87,7 @@ function fixture(options: {
           return terms;
         },
       };
-      if (id === '@/lib/youeye-names/maintenance') return {};
+      if (id === '@/lib/youeye-names/maintenance') return { runNamesMaintenance: async () => options.maintenance ?? 'checked' };
       if (id === '@/lib/youeye-names/fallback') return { namesFallbackFor: async () => ({
         fqdn: 'quiet-forest.example.test',
         state: { schemaVersion: 1, fqdn: 'quiet-forest.example.test', warning: null, ...(options.fallback ?? { on: false, reason: null, since: null }) },
@@ -100,7 +101,8 @@ function fixture(options: {
       throw new Error(`Unexpected status dependency: ${id}`);
     },
   });
-  return { get: () => api.GET!(), calls, state };
+  const post = (body: unknown) => api.POST!({ headers: new Headers({ 'X-CSRF-Token': 'csrf' }), json: async () => body });
+  return { get: () => api.GET!(), post, calls, state };
 }
 
 test('Names status excludes provisioning credentials', async () => {
@@ -206,4 +208,22 @@ test('Names status says whether the box certificate is in use', async () => {
   const released = lifecycle();
   released.status = 'released';
   assert.equal((await (await fixture({ state: released, fallback: { on: true, reason: 'owner', since } }).get()).json()).fallback, null);
+});
+
+test('Check now during a System update answers that it waits, not that the name failed', async () => {
+  const postponed = await fixture({ maintenance: 'postponed' }).post({ action: 'check-now' });
+  assert.equal(postponed.status, 409);
+  const answer = await postponed.json();
+  assert.match(answer.error, /System update is running; check again when it has finished/);
+  assert.equal(answer.code, 'system_update_running');
+  // Settings → Network shows that sentence in the owner's language as a neutral word, not "YouEye Names check failed".
+  const page = readFileSync(new URL('../src/components/settings-shell/network-client.tsx', import.meta.url), 'utf8');
+  const shown = page.match(/data\.code === "system_update_running"\) \{ setNotice\(translateInterface\("(m[0-9a-f]{12})"\)\); return; \}/);
+  assert.ok(shown, 'the postponed answer is shown, not replaced by the failure message');
+  assert.match(page, /\{notice && <p role="status" className="mt-3 text-sm text-muted-foreground">\{notice\}<\/p>\}/);
+  const en = JSON.parse(readFileSync(new URL('../messages/en.json', import.meta.url), 'utf8'));
+  assert.equal(en.interface[shown![1]], 'A System update is running; check again when it has finished.');
+  const checked = await fixture().post({ action: 'check-now' });
+  assert.equal(checked.status, 200);
+  assert.deepEqual(await checked.json(), { ok: true });
 });

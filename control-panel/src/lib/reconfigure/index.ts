@@ -406,7 +406,7 @@ export async function updateContainerEnvFile(
   const envPath = `/etc/${containerName}.env`;
   let content = '';
   try {
-    const read = await execShell(containerName, `cat ${envPath}`, { timeout: 10_000 });
+    const read = await execShell(containerName, `cat ${envPath}`, { timeout: 10_000, wholeStdout: true });
     if (read.exitCode !== 0) return false;
     content = read.stdout;
   } catch {
@@ -448,7 +448,9 @@ async function updateContainerEnvConfig(
   // In the same write: the container waits for its restart until the URL change (or, when that is interrupted, the
   // next settings propagation) has restarted it.
   const { ENV_RESTART_PENDING } = await import('@/lib/market/propagation');
-  await incusRequest('PATCH', `/1.0/instances/${containerName}`, { config: { ...updates, [ENV_RESTART_PENDING]: '1' } });
+  const patched = await incusRequest('PATCH', `/1.0/instances/${encodeURIComponent(containerName)}`,
+    { config: { ...updates, [ENV_RESTART_PENDING]: '1' } });
+  if (patched.type === 'error') throw new Error(`Platform URLs of ${containerName} could not be written: ${patched.error || 'Incus refused'}`);
   return true;
 }
 
@@ -1847,9 +1849,10 @@ async function propagateLanguageToApp(
     const [envVar] = localeEntry;
     const main = manifest.containers.find((c) => c.primary) ?? manifest.containers[0];
     const containerName = getContainerName(app.appId, main.name, manifest.containers.length);
-    await incusRequest('PATCH', `/1.0/instances/${containerName}`, {
+    const patched = await incusRequest('PATCH', `/1.0/instances/${encodeURIComponent(containerName)}`, {
       config: { [`environment.${envVar}`]: systemLang },
     });
+    if (patched.type === 'error') throw new Error(patched.error || 'Incus refused');
   } catch {
     // Best-effort — app may not be running or manifest may not be available
   }

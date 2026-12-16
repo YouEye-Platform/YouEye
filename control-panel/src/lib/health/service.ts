@@ -6,11 +6,14 @@
  * Pi-Hole, Caddy, PostgreSQL, and Spine.
  */
 
-import { getInstanceState, execShell, incusDownloadFile } from '@/lib/incus/server';
+import { getInstanceWithState } from '@/lib/incus/server';
 import { spineClient } from '@/lib/spine/client';
 import { selectedRelease } from '@/lib/releases/installed-release';
 import { platformCommand } from '@/lib/postgres/platform';
-import { caddyAdminAddress } from '@/lib/caddy/client';
+import { adminAnswers } from '@/lib/caddy/client';
+import { getContainerIP } from '@/lib/incus/container-ip';
+import { getPiholeVersion } from '@/lib/apps/pihole-api';
+import { dnsAnswers } from '@/lib/health/dns-probe';
 
 export type ServiceStatus = 'running' | 'stopped' | 'error' | 'degraded' | 'unknown';
 
@@ -41,6 +44,8 @@ interface CpuReading {
 const healthKey = Symbol.for('youeye.service-health');
 interface HealthState {
   readings: Map<string, CpuReading>;
+  /** Pi-hole's version, kept for the container start (`last_used_at`) it was read in. */
+  piholeVersion?: { started: string; version: string };
   cache?: { value: ServiceHealth[]; at: number };
   pending?: Promise<ServiceHealth[]>;
 }
@@ -68,6 +73,11 @@ function computeCpuPercent(container: string, currentNs: number): number {
   const wallDeltaNs = wallDeltaMs * 1_000_000;
   const pct = (cpuDeltaNs / wallDeltaNs) * 100;
   return Math.round(pct * 10) / 10; // one decimal place
+}
+
+interface IncusInstanceWithState {
+  last_used_at?: string;
+  state?: IncusContainerState;
 }
 
 interface IncusContainerState {
@@ -109,12 +119,17 @@ async function getContainerHealth(container: string): Promise<{
   cpuPercent: number;
   memory: number;
   uptime: string;
+  /** When Incus last started the container (`last_used_at`), '' when unknown. */
+  started: string;
 }> {
   try {
-    const stateRes = await getInstanceState(container);
-    const state = stateRes.metadata as IncusContainerState | undefined;
+    // One read gives the state and the start time: nothing is pulled from inside the container.
+    const answer = await getInstanceWithState(container);
+    if (answer.type === 'error') throw new Error(answer.error);
+    const instance = answer.metadata as IncusInstanceWithState | undefined;
+    const state = instance?.state;
     if (!state || state.status !== 'Running') {
-      return { status: 'stopped', cpu: 0, cpuPercent: -1, memory: 0, uptime: '—' };
+      return { status: 'stopped', cpu: 0, cpuPercent: -1, memory: 0, uptime: '—', started: '' };
     }
 
     // CPU usage from Incus is cumulative nanoseconds — delta-sample for real %
@@ -124,15 +139,12 @@ async function getContainerHealth(container: string): Promise<{
     const memoryBytes = state.memory?.usage ?? 0;
     const memoryMB = Math.round(memoryBytes / 1024 / 1024);
 
-    // Get uptime from /proc/uptime inside the container
-    let uptime = '—';
-    try {
-      const uptimeText = (await incusDownloadFile(container, '/proc/uptime')).toString('utf8');
-      const uptimeSec = Number(uptimeText.trim().split(/\s+/)[0]);
-      if (Number.isFinite(uptimeSec)) uptime = formatUptime(Math.floor(uptimeSec));
-    } catch {
-      // Uptime not available
-    }
+    // Uptime since Incus last started it (an Incus autorestart included).
+    const started = instance?.last_used_at ?? '';
+    const startedAt = Date.parse(started);
+    const uptime = Number.isFinite(startedAt) && startedAt > 0
+      ? formatUptime(Math.floor((Date.now() - startedAt) / 1000))
+      : '—';
 
     return {
       status: 'running',
@@ -140,62 +152,43 @@ async function getContainerHealth(container: string): Promise<{
       cpuPercent,
       memory: memoryMB,
       uptime,
+      started,
     };
   } catch {
-    return { status: 'unknown', cpu: 0, cpuPercent: -1, memory: 0, uptime: '—' };
+    return { status: 'unknown', cpu: 0, cpuPercent: -1, memory: 0, uptime: '—', started: '' };
   }
 }
 
-async function checkPiholeHealth(container: string): Promise<{ status: ServiceStatus; version: string }> {
+/** The name Pi-hole answers itself, without asking an upstream server. */
+const PIHOLE_SELF_NAME = 'pi.hole';
+
+/**
+ * Pi-hole from the outside: a DNS query to its address on port 53 (what every device on the network depends on) and
+ * a signed-in API read (`/api/info/version`, which also gives the version). Both answering: running; either one
+ * silent: degraded. The version is kept for the container start it was read in, so it still shows while the API is
+ * down.
+ */
+async function checkPiholeHealth(container: string, started: string): Promise<{ status: ServiceStatus; version: string }> {
   try {
-    // Pi-Hole v6 requires authentication for all API endpoints (returns 401).
-    // Use 'pihole status' inside the container instead.
-    const result = await execShell(container, 'pihole status 2>&1', { timeout: 5000 });
-    if (result.exitCode === 0 && result.stdout.includes('FTL is listening')) {
-      // Read the installed version without starting another process.
-      let version = '';
-      try {
-        const versions = (await incusDownloadFile(container, '/etc/pihole/versions')).toString('utf8');
-        version = versions.match(/^CORE_VERSION=v?([^\s]+)$/m)?.[1] || '';
-      } catch {
-        // Version not critical
-      }
-      return { status: 'running', version };
-    }
-    return { status: 'degraded', version: '' };
+    const address = await getContainerIP(container);
+    if (!address) return { status: 'degraded', version: '' };
+    const [dns, version] = await Promise.all([
+      dnsAnswers(address, PIHOLE_SELF_NAME, 3_000),
+      getPiholeVersion(5_000).then((value) => value, () => null),
+    ]);
+    if (version !== null && started) healthState.piholeVersion = { started, version };
+    const kept = healthState.piholeVersion?.started === started ? healthState.piholeVersion.version : '';
+    return { status: dns && version !== null ? 'running' : 'degraded', version: version || kept };
   } catch {
     return { status: 'degraded', version: '' };
   }
 }
 
-async function checkCaddyHealth(container: string): Promise<ServiceStatus> {
-  // FIX-3: Switch from IP-based fetch to exec-based check.
-  // Fetching from outside the container via IP was unreliable when CP's
-  // fetch() couldn't reach the Caddy admin API from inside youeye-control.
-  // Using execShell to run curl inside the Caddy container is always reliable,
-  // consistent with how Pi-Hole and PostgreSQL health checks work.
-  // The admin API listens only on Caddy's static incusbr0 address, not localhost.
-  let adminAddress: string;
-  try {
-    adminAddress = await caddyAdminAddress();
-  } catch {
-    return 'degraded';
-  }
+/** Caddy's admin API, asked from here over HTTP (two tries a second apart): nothing runs inside Caddy. */
+async function checkCaddyHealth(): Promise<ServiceStatus> {
   for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const result = await execShell(
-        container,
-        `curl -s -o /dev/null -w "%{http_code}" http://${adminAddress}/config/`,
-        { timeout: 5000 }
-      );
-      const code = result.stdout?.trim().replace(/'/g, '');
-      if (code === '200') return 'running';
-    } catch {
-      // exec failed — try again
-    }
-    if (attempt === 0) {
-      await new Promise(r => setTimeout(r, 1000));
-    }
+    if (await adminAnswers(5_000)) return 'running';
+    if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 1000));
   }
   return 'degraded';
 }
@@ -319,14 +312,11 @@ async function collectServicesHealth(): Promise<ServiceHealth[]> {
       if (containerHealth.status === 'running') {
         switch (svc.slug) {
           case 'caddy': {
-            // FIX-3: Exec-based check inside the Caddy container (no IP fetch needed)
-            appStatus = await checkCaddyHealth(svc.container);
+            appStatus = await checkCaddyHealth();
             break;
           }
           case 'pihole': {
-            // BUG-019: Pi-Hole v6 requires auth for all API endpoints.
-            // Use exec-based 'pihole status' inside container instead.
-            const ph = await checkPiholeHealth(svc.container);
+            const ph = await checkPiholeHealth(svc.container, containerHealth.started);
             appStatus = ph.status;
             version = ph.version;
             break;

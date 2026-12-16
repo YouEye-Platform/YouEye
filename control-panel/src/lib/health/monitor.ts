@@ -33,6 +33,7 @@ import { listReadableInstalledApps } from '@/lib/market/metadata';
 import { inspectAppStorage } from '@/lib/market/storage';
 import { syncControlRestartHeldIssue } from './control-restart-held';
 import { syncStartupReconciliationIssue } from '@/lib/incus/startup-reconciliation';
+import { retainIncusRestarts, takeIncusRestarts } from '@/lib/incus/incus-restarts';
 
 // ─── State Tracking ───────────────────────────────────────────
 
@@ -222,6 +223,59 @@ export async function checkServiceHealth(): Promise<void> {
 
 // ─── Container Watchdog ──────────────────────────────────────
 
+/** Incus reads a boolean key as true for these. */
+function isTrue(value: string | undefined): boolean {
+  return ['true', '1', 'yes', 'on'].includes((value ?? '').toLowerCase());
+}
+
+/**
+ * Count one restart of a platform container (the watchdog's, or Incus's own for a container with
+ * `boot.autorestart`) and open the crash-loop issue at 3 in 5 minutes; below that, a timeline entry and a
+ * notification. A container already in a crash loop only has the restart counted (the issue is open).
+ */
+async function countRestart(name: string, state: ContainerWatchState, now: number, isInfra: boolean, by: 'watchdog' | 'incus'): Promise<void> {
+  state.restarts = [...state.restarts, now].filter(t => now - t < CRASH_LOOP_WINDOW_MS);
+  if (state.crashLoopDetected) return;
+  const restarter = by === 'incus' ? 'Incus' : 'the watchdog';
+  if (state.restarts.length >= CRASH_LOOP_THRESHOLD) {
+    state.crashLoopDetected = true;
+    console.error(`[watchdog] ${name} — crash loop detected (${state.restarts.length} restarts in 5 min)`);
+    const paused = by === 'incus'
+      ? 'If it stays stopped, one more start 10 minutes after the last restart.'
+      : 'Automatic restarts are paused; one more try 10 minutes after the last restart.';
+    await observeIssue({
+      id: `container.${name}.crash-loop`,
+      severity: 'error',
+      source: 'watchdog',
+      title: `${name} keeps crashing`,
+      body: `${name} restarted ${state.restarts.length} times in the last 5 minutes. ${paused}`,
+      fixable: false,
+      debounce: 1,
+    });
+    await notify(
+      `${name} keeps crashing`,
+      `${name} has restarted ${state.restarts.length} times in the last 5 minutes. ${paused} Your server may not have enough resources for all installed apps.`,
+      'error',
+      '/settings/system/health'
+    );
+    return;
+  }
+  await recordTimelineEvent({
+    id: `container.${name}.self-healed.${now}`,
+    source: 'watchdog',
+    title: `${name} self-healed`,
+    body: `${name} stopped unexpectedly and was restarted by ${restarter}.`,
+  });
+  const notifType = isInfra ? 'warning' as const : 'info' as const;
+  const suffix = isInfra ? ' — monitor the Health Dashboard' : '';
+  await notify(
+    `${name} was restarted automatically`,
+    `${name} stopped unexpectedly and was restarted by ${restarter}${suffix}.`,
+    notifType,
+    '/settings/system/health'
+  );
+}
+
 async function checkContainerWatchdog(): Promise<void> {
   try {
     const { incusRequest } = await import('@/lib/incus/server');
@@ -297,6 +351,21 @@ async function checkContainerWatchdog(): Promise<void> {
         continue;
       }
 
+      // Incus restarts a container with `boot.autorestart` by itself within seconds (the platform's system containers,
+      // the core parts), up to 10 times a minute: the watchdog counts those restarts (Incus's lifecycle events,
+      // incus/incus-restarts.ts) for the crash-loop rule, never restarts it after a stop, and starts it only once it
+      // was Stopped on two ticks in a row (Incus gave up, or never started it).
+      const incusRestarts = isTrue(((instance.config ?? {}) as Record<string, string>)['boot.autorestart']);
+      if (incusRestarts) {
+        const restarts = takeIncusRestarts(name, now);
+        if (restarts.length > 0) {
+          const seen = watchStates.get(name) ?? { previousStatus: status, restarts: [], crashLoopDetected: false };
+          watchStates.set(name, seen);
+          console.log(`[watchdog] ${name} was restarted by Incus ${restarts.length === 1 ? 'once' : `${restarts.length} times`} since the last check`);
+          for (const at of restarts) await countRestart(name, seen, at, isInfra, 'incus');
+        }
+      }
+
       // The platform's own containers (and an app container no install record owns) are started here.
       // Desired-state reconcile: start a container that SHOULD be running but is
       // Stopped — even one we never observed Running (e.g. it crashed at boot,
@@ -308,7 +377,8 @@ async function checkContainerWatchdog(): Promise<void> {
         const cfg = (instance.config ?? {}) as Record<string, string>;
         const shouldRun = (cfg['boot.autostart'] ?? 'true') !== 'false';
         const ws = watchStates.get(name);
-        if (shouldRun && status === 'Stopped' && !ws?.crashLoopDetected) {
+        const stoppedTwice = !incusRestarts || (!!ws && !watchdogFirstTick && ws.previousStatus === 'Stopped');
+        if (shouldRun && status === 'Stopped' && !ws?.crashLoopDetected && stoppedTwice) {
           const recent = (ws?.restarts ?? []).filter((t) => now - t < CRASH_LOOP_WINDOW_MS);
           if (recent.length < CRASH_LOOP_THRESHOLD) {
             console.log(`[watchdog] ${name} should be running but is Stopped — starting`);
@@ -387,6 +457,13 @@ async function checkContainerWatchdog(): Promise<void> {
           continue;
         }
 
+        if (incusRestarts) {
+          // Incus starts it again itself; if it does not, the next tick finds it Stopped twice and starts it.
+          console.log(`[watchdog] ${name} stopped; Incus restarts it`);
+          state.previousStatus = status;
+          continue;
+        }
+
         // Restart the container
         console.log(`[watchdog] ${name} stopped unexpectedly — restarting`);
         try {
@@ -396,47 +473,7 @@ async function checkContainerWatchdog(): Promise<void> {
           const priority = isInfra ? 'critical' as const : 'normal' as const;
           await applyResourcePolicy(name, priority);
 
-          // Track restart
-          state.restarts.push(now);
-          // Prune old restart timestamps
-          state.restarts = state.restarts.filter(t => now - t < CRASH_LOOP_WINDOW_MS);
-
-          // Check for crash loop
-          if (state.restarts.length >= CRASH_LOOP_THRESHOLD) {
-            state.crashLoopDetected = true;
-            console.error(`[watchdog] ${name} — crash loop detected (${state.restarts.length} restarts in 5 min)`);
-            await observeIssue({
-              id: `container.${name}.crash-loop`,
-              severity: 'error',
-              source: 'watchdog',
-              title: `${name} keeps crashing`,
-              body: `${name} restarted ${state.restarts.length} times in the last 5 minutes. Automatic restarts are paused; one more try 10 minutes after the last restart.`,
-              fixable: false,
-              debounce: 1,
-            });
-            await notify(
-              `${name} keeps crashing`,
-              `${name} has restarted ${state.restarts.length} times in the last 5 minutes. Automatic restarts are paused; one more try 10 minutes after the last restart. Your server may not have enough resources for all installed apps.`,
-              'error',
-              '/settings/system/health'
-            );
-          } else {
-            await recordTimelineEvent({
-              id: `container.${name}.self-healed.${now}`,
-              source: 'watchdog',
-              title: `${name} self-healed`,
-              body: `${name} stopped unexpectedly and was restarted by the watchdog.`,
-            });
-            // Notify about the restart
-            const notifType = isInfra ? 'warning' as const : 'info' as const;
-            const suffix = isInfra ? ' — monitor the Health Dashboard' : '';
-            await notify(
-              `${name} was restarted automatically`,
-              `${name} stopped unexpectedly and was restarted by the watchdog${suffix}.`,
-              notifType,
-              '/settings/system/health'
-            );
-          }
+          await countRestart(name, state, now, isInfra, 'watchdog');
         } catch (err) {
           console.error(`[watchdog] Failed to restart ${name}:`, err);
         }
@@ -446,10 +483,11 @@ async function checkContainerWatchdog(): Promise<void> {
     }
 
     // Clean up watch states for containers that no longer exist
-    const currentNames = new Set(resp.metadata.map((i: any) => i.name));
+    const currentNames = new Set<string>(resp.metadata.map((i: any) => i.name));
     for (const name of watchStates.keys()) {
       if (!currentNames.has(name)) watchStates.delete(name);
     }
+    retainIncusRestarts(currentNames);
 
     watchdogFirstTick = false;
   } catch (err) {
@@ -549,6 +587,10 @@ function serverMemoryThrottle(): ReturnType<typeof createMemoryThrottle> {
       const { incusRequest } = await import('@/lib/incus/server');
       return incusRequest(method as never, path, body) as never;
     },
+    wait: async (answer, label) => {
+      const { waitForIncusOperation } = await import('@/lib/incus/operations');
+      return waitForIncusOperation(answer, 60, label);
+    },
     // The host's /proc/meminfo, bind-mounted by Spine when it deploys the Control Panel: the container's own shows
     // cgroup-limited values whatever the host's state.
     meminfo: () => {
@@ -569,18 +611,16 @@ function serverMemoryThrottle(): ReturnType<typeof createMemoryThrottle> {
 
 async function checkCertExpiry(): Promise<void> {
   try {
-    const { execShell } = await import('@/lib/incus/server');
-    // Check TLS cert expiry from Caddy's auto-renewed cert
-    const result = await execShell(
-      'youeye-caddy',
-      'echo | openssl s_client -connect localhost:443 -servername localhost 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null',
-      { timeout: 10_000 }
-    );
-
-    if (result.exitCode !== 0 || !result.stdout.includes('notAfter=')) return;
-
-    const dateStr = result.stdout.replace('notAfter=', '').trim();
-    const expiryDate = new Date(dateStr);
+    // The certificate Caddy serves for the box's domain, read over a TLS connect from here: nothing runs inside
+    // Caddy (its image has no tool that could read it there).
+    const { getConfiguredDomain } = await import('@/lib/caddy/client');
+    const { getContainerIP } = await import('@/lib/incus/container-ip');
+    const { certificateExpiry } = await import('@/lib/health/tls-expiry');
+    const domain = await getConfiguredDomain();
+    const address = domain ? await getContainerIP('youeye-caddy') : null;
+    if (!domain || !address) return;
+    const expiryDate = await certificateExpiry(address, domain, 10_000);
+    if (!expiryDate) return;
     const now = new Date();
     const daysUntilExpiry = Math.floor((expiryDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
 

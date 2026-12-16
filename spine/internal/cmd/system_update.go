@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 
 	"github.com/spf13/cobra"
+	"github.com/youeye-platform/YouEye/spine/internal/api"
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
+	"github.com/youeye-platform/YouEye/spine/internal/autoupdate"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 )
 
@@ -127,7 +129,32 @@ func runSystemUpdateStatus(asJSON bool) error {
 	if err != nil {
 		return err
 	}
-	return printSystemUpdateStatus(result, asJSON)
+	if err := printSystemUpdateStatus(result, asJSON); err != nil || asJSON {
+		return err
+	}
+	if reason := coreUndoneReason(systemupdate.CoreStatePath); reason != "" {
+		fmt.Printf("  Last update: %s\n", reason)
+	}
+	return nil
+}
+
+// coreUndoneReason is the plain reason the last System update was undone, when Spine knows one in words.
+func coreUndoneReason(root string) string {
+	m := systemupdate.CoreManager{Root: root}
+	j, err := m.Read()
+	if err != nil || j.Phase != "rolled-back" {
+		return ""
+	}
+	_, evidence := api.CoreStoppedStep(root, j)
+	minutes, ok := systemupdate.NoHostAddressMinutes(evidence)
+	if !ok {
+		return ""
+	}
+	if settings, _, err := autoupdate.Read(autoupdate.ConfigPath); err == nil && !settings.System {
+		// Nothing tries it again by itself: automatic System updates are off.
+		return fmt.Sprintf("The update was undone because the box had no network address for %d minutes after its restart; install it again once the box has its address", minutes)
+	}
+	return fmt.Sprintf("The update was undone because the box had no network address for %d minutes after its restart; it will try again", minutes)
 }
 
 func printSystemUpdateStatus(status systemupdate.Status, asJSON bool) error {

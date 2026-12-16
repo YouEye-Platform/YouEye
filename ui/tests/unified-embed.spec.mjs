@@ -31,3 +31,11 @@ test("UnifiedEmbed delivers theme tokens and rejects the retired message names",
   assert.match(src, /searchParams\.set\("mode"/);
   assert.doesNotMatch(src, /youeye-embed-resize|youeye-card-ready|youeye-app-settings-resize|LEGACY_/);
 });
+
+test("every UnifiedEmbed frame takes color-scheme normal, so a dark dashboard paints no light box behind an app's page", () => {
+  const src = read("src/components/embeds/unified-embed.tsx");
+  const frame = src.slice(src.indexOf("<iframe"), src.indexOf("/>", src.indexOf("<iframe")));
+  assert.match(frame, /colorScheme: "normal"/);
+  // The notification card's own fix went with it; the in-page check is tests/unified-embed-color-scheme.browser.mjs.
+  assert.doesNotMatch(read("src/components/notifications/notification-surface-embed.tsx"), /color-scheme:normal/);
+});

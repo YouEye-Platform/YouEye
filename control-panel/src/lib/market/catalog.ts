@@ -407,6 +407,7 @@ export function manifestToMarketApp(manifest: AppManifest, source?: MarketSource
         ...(port.description ? { description: port.description } : {}) }))) } : {}),
     ...(manifest.noWebAddress ? { noWebAddress: true as const } : {}),
     ...(manifest.howToConnect ? { howToConnect: manifest.howToConnect } : {}),
+    ...(manifest.capabilities?.remote_access ? { remoteAccess: { network: manifest.capabilities.remote_access.network } } : {}),
     capabilities,
     surfaces: manifest.surfaces,
     // What it connects to and provides: an app's page lists the apps it works with from these (app-peers.ts).

@@ -378,7 +378,7 @@ export function createAppUpdatePostgresProvider(scopeInput: AppUpdatePostgresSco
   }
 
   // At most two fixed work slots, including nested SQL during restore.
-  // Payloads and diagnostics never enter Incus record-output.
+  // Payloads and diagnostics never go through an exec's output.
   async function workspace<T>(body: (dir: string) => Promise<T>): Promise<T> {
     await initStaging();
     if (workspaceDepth >= 2) fail('staging-depth-exceeded');

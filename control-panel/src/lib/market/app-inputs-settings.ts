@@ -199,7 +199,7 @@ export async function changeAppInputs(
 
 // ─── The box ──────────────────────────────────────────────
 
-async function installedEnvironments(meta: InstallMetadata, manifest: AppManifest): Promise<Record<string, Record<string, string>>> {
+export async function installedEnvironments(meta: InstallMetadata, manifest: AppManifest): Promise<Record<string, Record<string, string>>> {
   const { incusRequest, incusDownloadFile } = await import('@/lib/incus/server');
   const environments: Record<string, Record<string, string>> = {};
   for (const spec of manifest.containers) {

@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/youeye-platform/YouEye/spine/internal/api"
 	"github.com/youeye-platform/YouEye/spine/internal/config"
 	"github.com/youeye-platform/YouEye/spine/internal/container"
 	"github.com/youeye-platform/YouEye/spine/internal/corepart"
@@ -143,6 +144,9 @@ func runHostIPCheck(_ *config.Config) {
 	time.Sleep(500 * time.Millisecond)
 	hostIPOp.Store(logging.NewOpID("boot"))
 	waitForFirstDeploy(firstDeployRunsHere(), systemupdate.FirstDeployCompletePath, 5*time.Second)
+	// A network change the box restarted in (or whose unit died) puts the
+	// previous setting back before the address is checked.
+	recoverNetworkChange()
 
 	for attempt := 1; ; attempt++ {
 		reason := "startup"
@@ -252,6 +256,12 @@ func runSteadyStateGuard() {
 	hostIPLog("steady-state guard active (checks every %s)", steadyStateInterval)
 	for {
 		time.Sleep(steadyStateInterval)
+		recoverNetworkChange()
+		if networkChangeOpen() {
+			// A change in progress moves the box's services itself; a repair now could take the host-IP lock
+			// first and make the change's own move fail and undo a setting that works.
+			continue
+		}
 		issues := checkSteadyState()
 		if len(issues) == 0 {
 			continue
@@ -259,6 +269,10 @@ func runSteadyStateGuard() {
 		hostIPOp.Store(logging.NewOpID("repair"))
 		hostIPLog("steady-state: detected %s; confirming in %s", strings.Join(issues, "; "), steadyStateConfirmDelay)
 		time.Sleep(steadyStateConfirmDelay)
+		if networkChangeOpen() {
+			hostIPLog("steady-state: a network change started; leaving it to the change")
+			continue
+		}
 		issues = checkSteadyState()
 		if len(issues) == 0 {
 			hostIPLog("steady-state: cleared on re-check; no action")
@@ -335,11 +349,11 @@ func runHostIPMigrationWithLifecycle(opts hostIPMigrationOptions, lifecycle syst
 	// Keep boot and steady-state repair out of the coordinator's held writer
 	// set. Hold shared admission through every container/network mutation so a
 	// checkpoint cannot begin halfway through an already-admitted refresh.
-	release, err := lifecycle.AdmitOrdinary()
-	if err != nil {
+	admission := &convergenceAdmission{barrier: lifecycle}
+	if err := admission.admit(); err != nil {
 		return hostIPMigrationResult{}, err
 	}
-	defer release()
+	defer admission.letGo()
 
 	if opts.Reason == "" {
 		opts.Reason = "manual refresh"
@@ -351,11 +365,9 @@ func runHostIPMigrationWithLifecycle(opts hostIPMigrationOptions, lifecycle syst
 	}
 	defer unlock()
 
-	copyLease, err := (systemupdate.CoreLifecycleBarrier{Root: systemupdate.CoreAppLifecycleRoot}).AdmitOutsideCopy()
-	if err != nil {
+	if err := admission.admitOutsideCopy(); err != nil {
 		return hostIPMigrationResult{}, err
 	}
-	defer copyLease()
 
 	result := hostIPMigrationResult{}
 
@@ -491,9 +503,11 @@ func runHostIPMigrationWithLifecycle(opts hostIPMigrationOptions, lifecycle syst
 
 	// ─── Step 2d — Verify the Control Panel's HOST_IP (unchanged path too) ─
 	// A stale HOST_IP can never be repaired by the IP-change path once .host_ip matches the live IP, so verify the
-	// env file on every boot and steady-state pass. The changed path re-syncs it in Step 4 anyway.
+	// env file on every boot and steady-state pass. The changed path re-syncs it in Step 4 anyway. The restart that
+	// makes the Control Panel read it is asked for, not waited for: it waits for app work (and this pass), and the
+	// pass goes on to keep Pi-hole and the containers in order meanwhile. A forced refresh waits for it in Step 4.
 	if !result.Changed {
-		if err := verifyControlHostIPEnv(current); err != nil {
+		if err := verifyControlHostIPEnv(current, askControlRestart); err != nil {
 			hostIPLog("WARNING: the Control Panel's HOST_IP verification failed: %v", err)
 			bootIssues = append(bootIssues, fmt.Sprintf("the Control Panel's HOST_IP verification failed: %v", err))
 		}
@@ -538,9 +552,9 @@ func runHostIPMigrationWithLifecycle(opts hostIPMigrationOptions, lifecycle syst
 		hostIPLog("ERROR (strict): youeye-control container is not running: %v; aborting migration", err)
 		return result, fmt.Errorf("youeye-control container is not running: %v", err)
 	}
-	if err := migrateControlHostIPEnv(stored, current); err != nil {
+	if err := setControlHostIP(current, admission.restartControlWhenIdle); err != nil {
 		hostIPLog("ERROR (strict): the Control Panel's HOST_IP update failed: %v; aborting migration", err)
-		return result, fmt.Errorf("the Control Panel's HOST_IP update failed: %v", err)
+		return result, fmt.Errorf("the Control Panel's HOST_IP update failed: %w", err)
 	}
 	hostIPLog("✓ the Control Panel's HOST_IP → %s", current)
 
@@ -635,6 +649,9 @@ func startPiholeForCoreHealth(ctx context.Context) error {
 	return nil
 }
 
+// errHostIPMigrationRunning is acquireHostIPMigrationLock's answer while another move holds the lock.
+var errHostIPMigrationRunning = errors.New("host-IP migration already running")
+
 func acquireHostIPMigrationLock() (func(), error) {
 	if err := os.MkdirAll("/var/run/youeye", 0755); err != nil {
 		return nil, fmt.Errorf("create lock directory: %v", err)
@@ -646,7 +663,7 @@ func acquireHostIPMigrationLock() (func(), error) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
 		if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
-			return nil, fmt.Errorf("host-IP migration already running")
+			return nil, errHostIPMigrationRunning
 		}
 		return nil, fmt.Errorf("lock migration: %v", err)
 	}
@@ -1152,36 +1169,143 @@ func firstIPv4Token(output string) string {
 
 // migrateControlHostIPEnv writes HOST_IP into the Control Panel's env file (in its folder on the host) and, when
 // it changed, restarts youeye-control to read it. YouEye ID and the dashboard carry no HOST_IP.
+// migrateControlHostIPEnv gives the Control Panel its new HOST_IP and restarts it at once: for an independent copy,
+// which owns the platform (no app work runs under it).
 func migrateControlHostIPEnv(oldIP, newIP string) error {
+	_ = oldIP
+	return setControlHostIP(newIP, restartControlNow)
+}
+
+// restartControlNow restarts youeye-control without waiting for anything.
+func restartControlNow() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	return corepart.Native().Restart(ctx, corepart.Control)
+}
+
+// setControlHostIP writes HOST_IP into the Control Panel's env file and, when it moved, restarts the Control Panel
+// with restart so that it reads it. An env file that already has it while a restart is still asked for (an earlier
+// pass wrote it and its wait ended first, or Step 2d asked for it) waits for that restart too: the Control Panel has
+// not read it yet.
+func setControlHostIP(newIP string, restart func() error) error {
 	changed, err := container.SetControlHostIP(newIP)
 	if err != nil {
-		return fmt.Errorf("youeye-control: %v", err)
+		return fmt.Errorf("youeye-control: %w", err)
 	}
-	if !changed {
+	if !changed && !controlRestartAsked() {
 		hostIPLog("the Control Panel already has HOST_IP=%s (no change)", newIP)
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	if err := corepart.Native().Restart(ctx, corepart.Control); err != nil {
-		return fmt.Errorf("restart youeye-control: %v", err)
+	if err := restart(); err != nil {
+		return fmt.Errorf("restart youeye-control: %w", err)
 	}
-	_ = oldIP
 	return nil
 }
 
+// askControlRestart asks for a Control Panel restart without waiting for it; controlRestartAsked reports one asked
+// for and not made yet, given up ones included (variables so tests can stand in for them).
+var (
+	askControlRestart = func() error {
+		return api.AskControlPanelRestart(GetConfig().API.SocketPath)
+	}
+	controlRestartAsked = func() bool {
+		return api.ControlRestartOwed(GetConfig().API.SocketPath)
+	}
+)
+
 // verifyControlHostIPEnv repairs a Control Panel env file whose HOST_IP does not match the current host IP. Runs on
-// the unchanged-IP boot path and via steady-state repair.
-func verifyControlHostIPEnv(current string) error {
+// the unchanged-IP boot path and via steady-state repair. An env file already right while a restart is still owed (an
+// earlier pass wrote it, and its ask failed or the restart was given up) asks for that restart again: the Control
+// Panel has not read the file yet.
+func verifyControlHostIPEnv(current string, restart func() error) error {
 	ip, err := container.ControlHostIP()
 	if err != nil {
 		return err
 	}
 	if ip == current {
+		if !controlRestartAsked() {
+			return nil
+		}
+		hostIPLog("the Control Panel has HOST_IP=%s but has not restarted to read it yet; asking again", current)
+		if err := restart(); err != nil {
+			return fmt.Errorf("restart youeye-control: %w", err)
+		}
 		return nil
 	}
 	hostIPLog("repairing stale HOST_IP of the Control Panel → %s", current)
-	return migrateControlHostIPEnv(ip, current)
+	return setControlHostIP(current, restart)
+}
+
+// convergenceAdmission is what the host check holds while it changes containers and networks: the platform's
+// ordinary admission (so a System update's checkpoint never begins halfway through it) and the lease that keeps it
+// out of an independent copy. Both hold the platform lifecycle lock shared, so they are let go for a Control Panel
+// restart, which waits for that lock to be free (restartControlWhenIdle), and taken again after it.
+type convergenceAdmission struct {
+	barrier   systemupdate.CoreLifecycleBarrier
+	ordinary  func()
+	copyLease func()
+}
+
+func (a *convergenceAdmission) admit() error {
+	release, err := a.barrier.AdmitOrdinary()
+	if err != nil {
+		return err
+	}
+	a.ordinary = release
+	return nil
+}
+
+func (a *convergenceAdmission) admitOutsideCopy() error {
+	release, err := (systemupdate.CoreLifecycleBarrier{Root: a.barrier.Root}).AdmitOutsideCopy()
+	if err != nil {
+		return err
+	}
+	a.copyLease = release
+	return nil
+}
+
+// letGo releases what is held (safe to call more than once).
+func (a *convergenceAdmission) letGo() {
+	if a.copyLease != nil {
+		a.copyLease()
+		a.copyLease = nil
+	}
+	if a.ordinary != nil {
+		a.ordinary()
+		a.ordinary = nil
+	}
+}
+
+// controlRestartWait bounds how long the host check waits for a Control Panel restart that waits for app or platform
+// work. An install or an app update ends well within it; when it runs out the restart stays asked for (Spine's
+// restarter makes it once the work has ended) and the check tries again later.
+var controlRestartWait = time.Hour
+
+// restartWhenIdle is the restart itself (a variable so tests can stand in for it).
+var restartWhenIdle = func(ctx context.Context) error {
+	return api.RestartControlPanelWhenIdle(ctx, GetConfig().API.SocketPath)
+}
+
+// restartControlWhenIdle restarts the Control Panel through Spine's restarter, which waits until no app install,
+// update or other platform work runs, so the restart never cuts one off (a clone's new address used to restart the
+// Control Panel about 25 s after boot, under the installs started then). The admission is let go meanwhile and taken
+// again after the restart; a System update or copy that took the platform in between ends this pass (the check
+// tries again). Only Step 4 calls it, and it ends the pass on any error, so nothing runs on without the admission.
+func (a *convergenceAdmission) restartControlWhenIdle() error {
+	a.letGo()
+	hostIPLog("restarting the Control Panel to read its new address; it waits for app work that runs now")
+	ctx, cancel := context.WithTimeout(context.Background(), controlRestartWait)
+	defer cancel()
+	if err := restartWhenIdle(ctx); err != nil {
+		return err
+	}
+	if err := a.admit(); err != nil {
+		return fmt.Errorf("after the restart: %w", err)
+	}
+	if err := a.admitOutsideCopy(); err != nil {
+		return fmt.Errorf("after the restart: %w", err)
+	}
+	return nil
 }
 
 // waitForCPHealthy polls the CP /api/setup/config endpoint on its localhost port until it returns success or the

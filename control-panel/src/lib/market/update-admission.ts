@@ -50,6 +50,27 @@ export class AppLifecycleAdmissionError extends Error {
   }
 }
 
+/**
+ * Background work refused because a System update owns the platform (or is about to): the work is postponed, not
+ * failed (`isPlatformUpdateRefusal`). Next may bundle this module more than once, so it is recognised by its code.
+ */
+export class PlatformUpdateRefusalError extends AppLifecycleAdmissionError {
+  readonly refusal = 'platform_update';
+  constructor(message = 'A System update owns the platform lifecycle; this work waits until it has finished', readonly cause?: unknown) {
+    super(message);
+    this.name = 'PlatformUpdateRefusalError';
+  }
+}
+
+/** Whether `error` (or one of its causes) is a refusal because a System update owns the platform. */
+export function isPlatformUpdateRefusal(error: unknown): boolean {
+  for (let current = error, depth = 0; current && depth < 5; depth++) {
+    if ((current as { refusal?: unknown }).refusal === 'platform_update') return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 /** User-initiated operations wait this long for a lifecycle lock held by someone else. */
 export const USER_OPERATION_LOCK_WAIT_MS = 30_000;
 
@@ -237,15 +258,44 @@ export function outsideOperation<T>(work: () => T): T {
   return waitContext.exit(() => coreContext.exit(() => context.exit(() => copyContext.exit(work))));
 }
 
-/** Background/native integrations settle before the source is frozen. Only
- * the exact destination coordinator may use them while a copy owns admission. */
+const exclusionContextKey = Symbol.for('youeye.background-platform-admission');
+const exclusionGlobal = globalThis as typeof globalThis & { [exclusionContextKey]?: AsyncLocalStorage<string> };
+const exclusionContext = exclusionGlobal[exclusionContextKey] ??= new AsyncLocalStorage<string>();
+
+/** A lock taken at once, or a refusal because a System update holds it (or waits for it). */
+function acquireOrRefuse(file: string, why: string): AppUpdateExecutorLock {
+  try {
+    return AppUpdateExecutorLock.acquire(file, 'shared');
+  } catch (error) {
+    if (isAppUpdateExecutorLockBusy(error)) throw new PlatformUpdateRefusalError(why, error);
+    throw error;
+  }
+}
+
+/**
+ * Background integrations (YouEye Names) enter like other background work and give way to a System update: the
+ * admission gate shared, failing at once while an update waits for the platform; the lifecycle lock shared; then a
+ * refusal while an update's reservation exists. A refusal is a `PlatformUpdateRefusalError`: the caller postpones.
+ * Nested calls (a broker request inside a hold) reuse the hold, and so does work already inside a platform
+ * lifecycle admission. Only the exact destination coordinator may use them while an independent copy owns
+ * admission.
+ */
 export async function withIndependentCopyExclusion<T>(work:()=>Promise<T>):Promise<T>{
  const directory=appUpdateJournalStore().directory;
- const lock=AppUpdateExecutorLock.acquire(path.join(directory,'core-lifecycle.flock'),'shared');
- try{
+ const key=path.resolve(directory);
+ const copyCheck=()=>{
   const reservation=readIndependentCopyReservation(directory);
   if(reservation&&(reservation.role!=='destination'||reservation.binding!==copyContext.getStore()))throw new AppLifecycleAdmissionError('An independent copy owns this integration');
-  return await work();
+ };
+ if(exclusionContext.getStore()===key||coreContext.getStore()?.get(key)?.active){copyCheck();return await work();}
+ const gate=acquireOrRefuse(path.join(directory,'core-admission.flock'),'A System update is starting; this work waits until it has finished');
+ let lock:AppUpdateExecutorLock;
+ try{lock=acquireOrRefuse(path.join(directory,'core-lifecycle.flock'),'A System update owns the platform lifecycle; this work waits until it has finished');}
+ finally{gate.release();}
+ try{
+  copyCheck();
+  if(readCoreReservation(directory))throw new PlatformUpdateRefusalError();
+  return await exclusionContext.run(key,work);
  }finally{lock.release();}
 }
 
@@ -285,28 +335,37 @@ async function withCoreLifecycle<T>(directory: string, work: () => T | Promise<T
   try {
     const copy=readIndependentCopyReservation(directory);
     if(copy&&(copy.role!=='destination'||copy.binding!==copyContext.getStore()))throw new AppLifecycleAdmissionError('An independent copy owns the platform lifecycle');
-    let fd: number;
-    try { fd = openSync(path.join(directory, 'core-reservation.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return await admittedWork();
-      throw new AppLifecycleAdmissionError('System lifecycle reservation is unreadable; recovery must remain blocked');
-    }
-    try {
-      const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.uid !== process.geteuid?.() || (stat.mode & 0o777) !== 0o600 || stat.size > 4096) {
-        throw new AppLifecycleAdmissionError('System lifecycle reservation is insecure; recovery must remain blocked');
-      }
-      let record: Record<string, unknown>;
-      try { record = JSON.parse(readFileSync(fd, 'utf8')) as Record<string, unknown>; }
-      catch { throw new AppLifecycleAdmissionError('System lifecycle reservation is invalid; recovery must remain blocked'); }
-      if (record.schema !== 'youeye.core-lifecycle.v1' || typeof record.request_id !== 'string'
-        || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(record.request_id)
-        || typeof record.manifest_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(record.manifest_sha256)) {
-        throw new AppLifecycleAdmissionError('System lifecycle reservation is invalid; recovery must remain blocked');
-      }
-      throw new AppLifecycleAdmissionError('A System update owns the platform lifecycle; complete its update or recovery first');
-    } finally { closeSync(fd); }
+    if (!readCoreReservation(directory)) return await admittedWork();
+    throw new AppLifecycleAdmissionError('A System update owns the platform lifecycle; complete its update or recovery first');
   } finally { entry.active = false; lock.release(); }
+}
+
+/**
+ * The System update's reservation of the platform (`core-reservation.json`, Spine's), or null when there is none.
+ * One that cannot be read, or is insecure or invalid, throws: recovery must remain blocked.
+ */
+function readCoreReservation(directory: string): { request_id: string; manifest_sha256: string } | null {
+  let fd: number;
+  try { fd = openSync(path.join(directory, 'core-reservation.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw new AppLifecycleAdmissionError('System lifecycle reservation is unreadable; recovery must remain blocked');
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.uid !== process.geteuid?.() || (stat.mode & 0o777) !== 0o600 || stat.size > 4096) {
+      throw new AppLifecycleAdmissionError('System lifecycle reservation is insecure; recovery must remain blocked');
+    }
+    let record: Record<string, unknown>;
+    try { record = JSON.parse(readFileSync(fd, 'utf8')) as Record<string, unknown>; }
+    catch { throw new AppLifecycleAdmissionError('System lifecycle reservation is invalid; recovery must remain blocked'); }
+    if (record.schema !== 'youeye.core-lifecycle.v1' || typeof record.request_id !== 'string'
+      || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(record.request_id)
+      || typeof record.manifest_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(record.manifest_sha256)) {
+      throw new AppLifecycleAdmissionError('System lifecycle reservation is invalid; recovery must remain blocked');
+    }
+    return { request_id: record.request_id, manifest_sha256: record.manifest_sha256 };
+  } finally { closeSync(fd); }
 }
 
 /** Shared with native System activation; retain through the complete operation. */

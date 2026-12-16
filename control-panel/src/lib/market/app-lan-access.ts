@@ -27,6 +27,11 @@ export interface AppLanAccessStatus {
   joined: boolean;
   /** Whether it may reach the internet (null: the app has no network bridge). */
   internet: boolean | null;
+  /**
+   * An away-from-home app (`remote_access:`): its "Your whole home network" switch (remote-access.ts) sets this, so
+   * the settings page shows that switch instead of this one.
+   */
+  awayFromHome: boolean;
 }
 
 export interface LanAccessDeps {
@@ -66,7 +71,7 @@ async function serverDeps(): Promise<LanAccessDeps> {
 }
 
 export class LanAccessError extends Error {
-  constructor(readonly status: number, message: string, readonly code?: 'joined' | 'installing' | 'not-found') {
+  constructor(readonly status: number, message: string, readonly code?: 'joined' | 'installing' | 'not-found' | 'away-from-home') {
     super(message);
     this.name = 'LanAccessError';
   }
@@ -84,6 +89,7 @@ function statusOf(meta: InstallMetadata, manifest: AppManifest | null, nat: bool
     reason: manifest?.lanAccess?.reason ?? manifest?.lan?.reason ?? null,
     joined,
     internet: nat === null ? null : internet,
+    awayFromHome: Boolean(manifest?.capabilities?.remote_access),
   };
 }
 
@@ -116,6 +122,10 @@ export async function changeAppLanAccess(appId: string, change: { lanAccess?: un
   if (recordJoinsHomeNetwork(meta)) {
     throw new LanAccessError(409, 'The app is on your home network with its own address: turn "Join your home network" off first', 'joined');
   }
+  const manifest = await readManifestOrNull(call, appId);
+  if (manifest?.capabilities?.remote_access) {
+    throw new LanAccessError(409, 'Change it with "Your whole home network" under Away from home in the app\'s settings', 'away-from-home');
+  }
   const nat = await call.readNat(appId);
   if (nat === null) throw new LanAccessError(409, 'The app has no network of its own');
   if (typeof meta.internet !== 'boolean') meta.internet = nat;
@@ -123,5 +133,5 @@ export async function changeAppLanAccess(appId: string, change: { lanAccess?: un
   // The record first: if the policy can't be written now, the reconciler writes it from the record.
   await call.saveMetadata(meta);
   await call.applyReach(meta);
-  return statusOf(meta, await readManifestOrNull(call, appId), await call.readNat(appId));
+  return statusOf(meta, manifest, await call.readNat(appId));
 }

@@ -1,0 +1,90 @@
+schema: youeye.app.v1
+id: tailscale
+version: 1.106.5
+name: Tailscale
+requires: { youeye: ">=0.10.0" }
+listing:
+  tagline: Reach this server and its apps from anywhere through your tailnet
+  description: Away from home with Tailscale
+  long_description: |
+    Connects this server to your Tailscale network (your tailnet). Your phones and laptops with the Tailscale app
+    then reach the server and its apps from anywhere, at the same addresses as at home. Nothing is opened to the
+    internet.
+
+    After installing, sign in to Tailscale from the app's page in Settings, then approve the route in the Tailscale
+    admin console. Your own Headscale server works too: enter its address as the control server.
+  category: away-from-home
+  tags: [vpn, remote-access, tailscale, wireguard]
+  icon: globe-lock
+  website: https://tailscale.com
+  developer: Tailscale Inc.
+  license: BSD-3-Clause
+  source_code: https://github.com/tailscale/tailscale
+  support: https://github.com/tailscale/tailscale/issues
+  docs: https://tailscale.com/kb/1282/docker
+# v1.106.5, multi-arch index; userspace networking: no device and no capabilities
+image: docker.io/tailscale/tailscale@sha256:9119cc18a8d35d208f30dab95072c4311516c05f2419bc58b6f380008d10b387
+internet: true
+data:
+  - /var/lib/tailscale
+health: { command: [tailscale, status, --json, --peers=false] }
+remote_access:
+  network: Tailscale
+  routes: advertised
+  console: https://login.tailscale.com/admin/machines
+  get_app: https://tailscale.com/download
+  exit_node: true
+  # One JSON line: sign-in (with Tailscale's link), waiting (a route to approve), connected (with the tailnet's
+  # name) or starting. `tailscale status --json` prints one field per line, so sed reads it without jq.
+  status:
+    - sh
+    - -c
+    - |
+      s=$(tailscale status --json --peers=false 2>/dev/null) || { echo '{"state":"starting","message":"Tailscale is starting."}'; exit 0; }
+      top() { printf '%s\n' "$s" | sed -n "s/^  \"$1\": \"\(.*\)\",\{0,1\}\$/\1/p" | head -n 1; }
+      clean() { printf '%s' "$1" | tr -d '[:cntrl:]"\\' | cut -c1-200; }
+      state=$(top BackendState)
+      url=$(top AuthURL)
+      account=$(clean "$(printf '%s\n' "$s" | sed -n '/^  "CurrentTailnet": {/,/^  }/s/^    "Name": "\(.*\)",\{0,1\}$/\1/p' | head -n 1)")
+      routes=$(printf '%s\n' "$s" | sed -n '/^    "PrimaryRoutes": \[/,/^    \]/p')
+      case "$state" in
+        NeedsLogin)
+          if [ -n "$url" ]; then printf '{"state":"sign-in","url":"%s"}\n' "$(clean "$url")"
+          else echo '{"state":"starting","message":"Waiting for a sign-in link from Tailscale."}'; fi ;;
+        NeedsMachineAuth)
+          echo '{"state":"waiting","message":"Approve this server in the Tailscale admin console."}' ;;
+        Running)
+          missing=""
+          for r in $(printf '%s' "$TS_ROUTES" | tr ',' ' '); do
+            printf '%s' "$routes" | grep -q "\"$r\"" || missing="$missing $r"
+          done
+          if [ -n "$missing" ]; then
+            printf '{"state":"waiting","message":"Approve the route%s in the Tailscale admin console.","account":"%s"}\n' "$missing" "$account"
+          else
+            printf '{"state":"connected","account":"%s"}\n' "$account"
+          fi ;;
+        *) echo '{"state":"starting","message":"Tailscale is starting."}' ;;
+      esac
+inputs:
+  auth_key:
+    label: Auth key (optional)
+    help: >-
+      An auth key from the Tailscale admin console (Settings, Keys) signs this server in without a link. Leave it
+      empty to sign in from this page after the install.
+    link: https://login.tailscale.com/admin/settings/keys
+    secret: true
+  login_server:
+    label: Control server
+    help: Leave as it is for Tailscale's own service; enter your Headscale server's address to use your own.
+    default: https://controlplane.tailscale.com
+env:
+  TS_USERSPACE: "true"
+  TS_STATE_DIR: /var/lib/tailscale
+  # Every start runs `tailscale up` with every flag, so a change of a switch or of the control server applies.
+  TS_AUTH_ONCE: "false"
+  # Wait for a sign-in as long as it takes (the default gives up, and stops the app, after a minute).
+  TS_BOOT_TIMEOUT: 8760h
+  TS_AUTHKEY: ${input.auth_key}
+  TS_HOSTNAME: ${platform.domain}
+  TS_ROUTES: ${remote_access.routes}
+  TS_EXTRA_ARGS: --login-server=${input.login_server} --advertise-exit-node=${remote_access.exit_node}

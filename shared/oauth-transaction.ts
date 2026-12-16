@@ -7,8 +7,11 @@ export function oauthTransactionName(client: OAuthClient, state: string | null):
   return state && statePattern.test(state) ? `ye-${client}-oauth-${state}` : null;
 }
 
+/** The longest return path a sign-in keeps (path and query); the proxy answers 414 for a longer page link. */
+export const MAX_OAUTH_RETURN_LENGTH = 2048;
+
 export function safeOAuthReturn(value: string | null | undefined, fallback = '/'): string {
-  if (!value || value.length > 2048 || !value.startsWith('/') || value.startsWith('//') || /[\\\x00-\x20\x7f]/.test(value)) return fallback;
+  if (!value || value.length > MAX_OAUTH_RETURN_LENGTH || !value.startsWith('/') || value.startsWith('//') || /[\\\x00-\x20\x7f]/.test(value)) return fallback;
   try {
     const decoded = decodeURIComponent(value.split(/[?#]/, 1)[0]);
     if (decoded.startsWith('//') || /[\\\x00-\x20\x7f]/.test(decoded)) return fallback;

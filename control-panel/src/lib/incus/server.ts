@@ -10,7 +10,9 @@ import { connect as tlsConnect, type TLSSocket } from 'tls';
 import { createReadStream, readFileSync } from 'fs';
 import { stat } from 'fs/promises';
 import { posix } from 'path';
-import { createIncusTransport } from './http-transport';
+import type { Duplex } from 'stream';
+import { createIncusTransport, type IncusRequestOptions } from './http-transport';
+import { connectWebSocket, type WebSocketStream } from './websocket';
 import { stopConnectionDhcpClients } from './app-network-caddy-nic';
 
 // ─── Incus transport ────────────────────────────────────────
@@ -64,6 +66,8 @@ interface IncusResponse<T = unknown> {
   error_code: number;
   error: string;
   metadata: T;
+  /** The answer's ETag, when the request asked for it (`etag: true`). */
+  etag?: string;
 }
 
 /**
@@ -242,10 +246,6 @@ async function incusRawGetBuffer(path: string): Promise<Buffer> {
   return (await incusRawRequest('GET', path)).body;
 }
 
-async function incusRawGet(path: string): Promise<string> {
-  return (await incusRawGetBuffer(path)).toString('utf8');
-}
-
 async function incusDownloadRawFile(path: string, errorMessage: string): Promise<Buffer> {
   const body = await incusRawGetBuffer(path);
   const text = body.toString('utf8');
@@ -367,7 +367,7 @@ export async function incusRequest<T = unknown>(
   method: string,
   path: string,
   body?: unknown,
-  options?: { timeout?: number; deadlineMs?: number }
+  options?: IncusRequestOptions
 ): Promise<IncusResponse<T>> {
   const changed = instanceChangedBy(method, path, body);
   if (changed === undefined) return transport.request<IncusResponse<T>>(method, path, body, options);
@@ -563,67 +563,127 @@ export async function getInstanceState(name: string) {
 }
 
 /**
- * Update instance state (start, stop, restart). Before a clean stop or restart, the DHCP clients of the instance's
- * hot-plugged NICs are ended (Caddy's app NICs): they would hold the stop up (`stopConnectionDhcpClients`).
+ * An instance with its state, in one read: its config, its state (`state`) and when Incus last started it
+ * (`last_used_at`, which changes on every start, an Incus autorestart included).
+ */
+export async function getInstanceWithState(name: string) {
+  return incusRequest('GET', `/1.0/instances/${encodeURIComponent(name)}?recursion=1`);
+}
+
+/** When Incus last started `name` (its `last_used_at`); null when Incus does not say. Throws when Incus can't be read. */
+export async function instanceLastStart(name: string): Promise<string | null> {
+  const answer = await incusRequest<{ last_used_at?: string }>('GET', `/1.0/instances/${encodeURIComponent(name)}`);
+  if (answer.type === 'error') throw new Error(`Incus could not read ${name}: ${answer.error || answer.status_code}`);
+  const started = answer.metadata?.last_used_at;
+  return typeof started === 'string' && started && !started.startsWith('0001-') ? started : null;
+}
+
+/**
+ * Change an instance's state (start, stop, restart, freeze, unfreeze) and wait until Incus has done it: a failure
+ * throws with Incus's reason. Before a clean stop or restart, the DHCP clients of the instance's hot-plugged NICs are
+ * ended (Caddy's app NICs): they would hold the stop up (`stopConnectionDhcpClients`).
  */
 export async function updateInstanceState(
   name: string,
   action: 'start' | 'stop' | 'restart' | 'freeze' | 'unfreeze',
   force = false
-) {
+): Promise<void> {
   if (!force && (action === 'stop' || action === 'restart')) {
     await stopConnectionDhcpClients(name, { incusRequest, execShell });
   }
-  return incusRequest('PUT', `/1.0/instances/${encodeURIComponent(name)}/state`, {
+  const { waitForIncusOperation } = await import('./operations');
+  const response = await incusRequest('PUT', `/1.0/instances/${encodeURIComponent(name)}/state`, {
     action,
     force,
     timeout: 30,
   });
+  // A clean stop may take Incus's whole 30 s, and a restart starts again after it.
+  await waitForIncusOperation(response, action === 'stop' || action === 'restart' ? 120 : 60,
+    `${action[0].toUpperCase()}${action.slice(1)} of ${name}`);
 }
 
-/**
- * Create a new instance
- */
-export async function createInstance(
-  name: string,
-  image: string,
-  config?: Record<string, string>,
-  devices?: Record<string, Record<string, string>>
-) {
-  return incusRequest('POST', '/1.0/instances', {
-    name,
-    source: {
-      type: 'image',
-      alias: image,
-    },
-    config,
-    devices,
-  });
+/** An exec whose command never ran: its streams did not connect. Nothing ran, so a caller may try again. */
+export class ExecNotStartedError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'ExecNotStartedError';
+  }
 }
 
-/**
- * Delete an instance
- */
-export async function deleteInstance(name: string) {
-  return incusRequest('DELETE', `/1.0/instances/${encodeURIComponent(name)}`);
-}
-
-/** Delete recorded exec output files (best effort: a failure is logged and the daily Spine sweep removes them). */
-export async function deleteExecOutput(paths: Array<string | undefined>): Promise<void> {
-  for (const path of paths) {
-    if (!path || !/^\/1\.0\/instances\/[^/]+\/logs\/exec-output\/[A-Za-z0-9_.-]+$/.test(path)) continue;
-    try {
-      const result = await incusRequest('DELETE', path);
-      if (result.type === 'error') console.warn(`[incus] Exec output ${path} was not deleted: ${result.error ?? 'error'}`);
-    } catch (error) {
-      console.warn(`[incus] Exec output ${path} was not deleted: ${error instanceof Error ? error.message : String(error)}`);
-    }
+/** An exec that ran past its timeout: Incus was told to cancel it, which kills the command. */
+export class ExecTimeoutError extends Error {
+  constructor(message = 'Exec operation timed out; the command was stopped') {
+    super(message);
+    this.name = 'ExecTimeoutError';
   }
 }
 
 /**
- * Execute a command inside a container
- * Uses the exec endpoint with record-output for synchronous execution
+ * Of each of stdout and stderr, the last this many bytes are kept (what a log or an error message needs). A caller that
+ * reads stdout as data (a dump, rows, a document) asks for all of it with `wholeStdout`.
+ */
+export const EXEC_OUTPUT_CAP = 1 << 20;
+/** Incus waits this long for an exec's websockets; the command starts only once all of them are connected. */
+const EXEC_CONNECT_MS = 10_000;
+/** After the operation ended, the output still on its way is read for at most this long. */
+const EXEC_OUTPUT_DRAIN_MS = 5_000;
+/** After a cancel, Incus is given this long to end the operation. */
+const EXEC_CANCEL_WAIT_S = 10;
+
+/** The last `cap` bytes of a stream; what was dropped before them is said on the first line. */
+class OutputTail {
+  private chunks: Buffer[] = [];
+  private length = 0;
+  private dropped = 0;
+  constructor(private readonly cap: number) {}
+  push(chunk: Buffer): void {
+    this.chunks.push(chunk);
+    this.length += chunk.length;
+    while (this.length > this.cap) {
+      const over = this.length - this.cap;
+      const first = this.chunks[0];
+      if (first.length <= over) {
+        this.chunks.shift();
+        this.length -= first.length;
+        this.dropped += first.length;
+      } else {
+        this.chunks[0] = first.subarray(over);
+        this.length -= over;
+        this.dropped += over;
+      }
+    }
+  }
+  text(): string {
+    const body = Buffer.concat(this.chunks).toString('utf8');
+    return this.dropped > 0 ? `[output truncated: the first ${this.dropped} bytes were dropped]\n${body}` : body;
+  }
+}
+
+/** Resolves when `promise` does, or after `ms` (false then). */
+function within(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    promise.then(() => { clearTimeout(timer); resolve(true); }, () => { clearTimeout(timer); resolve(true); });
+  });
+}
+
+/** What execCommand needs of Incus (tests give a fake). */
+export interface ExecTransport {
+  request: <T>(method: string, path: string, body?: unknown, options?: IncusRequestOptions) => Promise<IncusResponse<T>>;
+  open: (onReady: () => void) => Duplex;
+}
+
+const defaultExecTransport: ExecTransport = { request: incusRequest, open: (onReady) => openIncus(onReady) };
+
+/**
+ * Execute a command inside a container and return its exit code and output.
+ *
+ * The exec runs over Incus's websockets (`wait-for-websocket`, not interactive): stdin is closed at once, stdout and
+ * stderr are read as they come (the last EXEC_OUTPUT_CAP bytes of each kept, all of stdout with `wholeStdout`), and the
+ * exit code is the operation's.
+ * Nothing is recorded on the host. A command still running at `timeout` (ms, default 30 s) is cancelled, which kills
+ * it, and the call throws ExecTimeoutError. Streams that cannot connect (Incus gives them 10 s) throw
+ * ExecNotStartedError: the command never ran.
  */
 export async function execCommand(
   containerName: string,
@@ -635,114 +695,112 @@ export async function execCommand(
     /** The uid and gid the command runs as (default 0, root), e.g. an image's `User`. */
     user?: number;
     group?: number;
-  }
+    /** stdout is data: keep all of it, never only its last EXEC_OUTPUT_CAP bytes (which would change it). */
+    wholeStdout?: boolean;
+  },
+  transport: ExecTransport = defaultExecTransport,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-  // Create the exec request with record-output for synchronous mode
-  const execRequest = {
-    command,
-    environment: options?.environment || {},
-    'wait-for-websocket': false,
-    interactive: false,
-    'record-output': true,
-    'cwd': options?.workingDir || '/',
-    ...(options?.user !== undefined ? { user: options.user } : {}),
-    ...(options?.group !== undefined ? { group: options.group } : {}),
-  };
-  
-  interface ExecOperationMeta {
-    status: string;
-    status_code: number;
-    metadata?: {
-      return?: number;
-      output?: {
-        '1'?: string;
-        '2'?: string;
-      };
-    };
-  }
-  
-  const response = await incusRequest<ExecOperationMeta>(
-    'POST', 
-    `/1.0/instances/${encodeURIComponent(containerName)}/exec`, 
-    execRequest
+  const timeoutMs = options?.timeout || 30_000;
+  const started = Date.now();
+  const response = await transport.request<{ metadata?: { fds?: Record<string, string> } }>(
+    'POST',
+    `/1.0/instances/${encodeURIComponent(containerName)}/exec`,
+    {
+      command,
+      environment: options?.environment || {},
+      'wait-for-websocket': true,
+      interactive: false,
+      cwd: options?.workingDir || '/',
+      ...(options?.user !== undefined ? { user: options.user } : {}),
+      ...(options?.group !== undefined ? { group: options.group } : {}),
+    },
   );
-
   if (response.type === 'error') {
     const reason = response.error?.trim() || response.status?.trim() || 'Incus rejected the exec request';
     throw new Error(`Incus exec request failed for ${containerName}: ${reason}`);
   }
-  
-  // If async operation, wait for it to complete
-  if (response.type === 'async' && response.operation) {
-    const timeout = options?.timeout || 30000;
-    const startTime = Date.now();
-    
-    while (Date.now() - startTime < timeout) {
-      // Use Incus server-side wait with 30s chunks to avoid socket timeouts
-      const remainingMs = timeout - (Date.now() - startTime);
-      const waitSec = Math.min(30, Math.ceil(remainingMs / 1000));
-      
-      let opResponse;
-      try {
-        opResponse = await incusRequest<ExecOperationMeta>(
-          'GET', 
-          `${response.operation}/wait?timeout=${waitSec}`,
-          undefined,
-          { timeout: (waitSec + 10) * 1000 }
-        );
-      } catch {
-        // Socket timeout or network error — retry if we still have time
-        if (Date.now() - startTime >= timeout) break;
-        await new Promise(resolve => setTimeout(resolve, 500));
-        continue;
-      }
+  const operation = response.operation;
+  const fds = response.metadata?.metadata?.fds;
+  if (!operation || !fds?.['0'] || !fds['1'] || !fds['2'] || !fds.control) {
+    throw new Error(`Incus exec response for ${containerName} did not contain operation metadata`);
+  }
 
-      if (opResponse.type === 'error') {
-        const reason = opResponse.error?.trim() || opResponse.status?.trim() || 'Incus rejected the exec wait request';
-        throw new Error(`Incus exec wait failed for ${containerName}: ${reason}`);
+  const { waitForIncusOperation, IncusOperationError } = await import('./operations');
+  const follow = (method: string, path: string, body?: undefined, requestOptions?: { timeout?: number }) =>
+    transport.request<unknown>(method, path, body, requestOptions);
+  const stdout = new OutputTail(options?.wholeStdout ? Infinity : EXEC_OUTPUT_CAP);
+  const stderr = new OutputTail(EXEC_OUTPUT_CAP);
+  const stream = (fd: string, onData: (payload: Buffer) => void) => connectWebSocket(transport.open,
+    `${operation}/websocket?secret=${encodeURIComponent(fds[fd])}`, onData,
+    { label: `Incus exec ${fd === 'control' ? 'control' : `fd ${fd}`} in ${containerName}`, maxFrame: 4 * EXEC_OUTPUT_CAP });
+  const ignore = () => undefined;
+  // The control stream first: Incus starts the command as soon as stdin, stdout and stderr are connected, and refuses
+  // a connection to an operation that has ended, so a control stream opened alongside them can come too late for a
+  // quick command (which then ran, but would read as never started). Cancelling kills the command through it.
+  const control = stream('control', ignore);
+  const all: WebSocketStream[] = [control];
+  const cancel = async (wait: boolean) => {
+    try {
+      const cancelled = await transport.request('DELETE', operation);
+      if (wait && cancelled.type !== 'error') {
+        await waitForIncusOperation(operation, EXEC_CANCEL_WAIT_S, `Exec in ${containerName}`, { request: follow });
       }
-      
-      if (opResponse.metadata) {
-        const meta = opResponse.metadata;
-        if (meta.status === 'Success' || meta.status === 'Failure') {
-          // The output fields hold paths of the recorded output files, not content. Read them, then delete them:
-          // Incus keeps them for ever otherwise (about 1.2 GB a day on a 36-app box, across reboots), and they can
-          // hold secrets. A result that can't be read is an error, never an empty success.
-          const stdoutPath = meta.metadata?.output?.['1'];
-          const stderrPath = meta.metadata?.output?.['2'];
-          try {
-            const stdout = stdoutPath ? await incusRawGet(stdoutPath) : '';
-            const stderr = stderrPath ? await incusRawGet(stderrPath) : '';
-            const exitCode = meta.metadata?.return;
-            if (typeof exitCode !== 'number') throw new Error(`Incus exec in ${containerName} reported no exit code`);
-            return { exitCode, stdout, stderr };
-          } catch (error) {
-            if (error instanceof Error && error.message.startsWith('Incus exec in')) throw error;
-            throw new Error(`Incus exec output could not be read for ${containerName}`, { cause: error });
-          } finally {
-            await deleteExecOutput([stdoutPath, stderrPath]);
-          }
-        }
-      }
-      
-      await new Promise(resolve => setTimeout(resolve, 100));
+    } catch {
+      // Cancelled, gone already, or Incus did not answer: the command is not ours to wait for any longer.
     }
-    
-    throw new Error('Exec operation timed out');
-  }
-  
-  // Synchronous response
-  if (response.metadata) {
-    const exitCode = response.metadata.metadata?.return;
-    if (typeof exitCode !== 'number') throw new Error(`Incus exec in ${containerName} reported no exit code`);
-    return {
-      exitCode,
-      stdout: response.metadata.metadata?.output?.['1'] || '',
-      stderr: response.metadata.metadata?.output?.['2'] || '',
+  };
+  try {
+    const deadline = Date.now() + EXEC_CONNECT_MS;
+    let connectError: unknown;
+    const connect = async (opening: WebSocketStream[]) => {
+      if (connectError) return;
+      const ready = await within(Promise.all(opening.map((each) => each.opened)).catch((error) => { connectError = error; throw error; }),
+        Math.max(1, deadline - Date.now()));
+      if (!ready) connectError ??= new Error('its streams did not connect within 10 s');
     };
+    await connect([control]);
+    const streams = connectError ? undefined : {
+      stdin: stream('0', ignore),
+      stdout: stream('1', (data) => stdout.push(data)),
+      stderr: stream('2', (data) => stderr.push(data)),
+    };
+    if (streams) {
+      all.push(streams.stdin, streams.stdout, streams.stderr);
+      await connect([streams.stdin, streams.stdout, streams.stderr]);
+    }
+    if (!streams || connectError) {
+      await cancel(false);
+      const reason = connectError instanceof Error ? connectError.message : 'its streams did not connect within 10 s';
+      throw new ExecNotStartedError(`Incus exec in ${containerName} did not start: ${reason}`, { cause: connectError });
+    }
+    // Nothing is written to the command: its stdin ends now.
+    streams.stdin.close();
+
+    let result: Record<string, unknown> | null;
+    try {
+      const left = Math.max(1, Math.ceil((timeoutMs - (Date.now() - started)) / 1000));
+      result = await waitForIncusOperation(operation, left, `Exec in ${containerName}`, { request: follow });
+    } catch (error) {
+      if (error instanceof IncusOperationError && error.outcome === 'timeout') {
+        await cancel(true);
+        throw new ExecTimeoutError();
+      }
+      // A command that could not be run (not found: 127, not executable: 126) ends the operation as a failure that
+      // still carries its exit code: that is the command's result, as a shell would give it.
+      if (error instanceof IncusOperationError && error.outcome === 'failure' && typeof error.metadata?.return === 'number') {
+        result = error.metadata;
+      } else throw new Error(`Incus exec in ${containerName} failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+    // The output Incus sent before the operation ended may still be on its way.
+    await within(Promise.all([streams.stdout.ended, streams.stderr.ended]), EXEC_OUTPUT_DRAIN_MS);
+    const exitCode = result?.return;
+    if (typeof exitCode !== 'number') throw new Error(`Incus exec in ${containerName} reported no exit code`);
+    return { exitCode, stdout: stdout.text(), stderr: stderr.text() };
+  } finally {
+    // The control stream last, and only now: closing it while the command runs makes Incus kill the command.
+    for (const each of [...all].reverse()) each.close();
+    setTimeout(() => { for (const each of all) each.destroy(); }, 1_000).unref?.();
   }
-  
-  throw new Error(`Incus exec response for ${containerName} did not contain operation metadata`);
 }
 
 /** The directories a POSIX image keeps its tools in, searched after the image's own PATH. */
@@ -831,7 +889,7 @@ export async function imageExecPath(containerName: string, now: () => number = D
 export async function execInImagePath(
   containerName: string,
   command: string[],
-  options?: { environment?: Record<string, string>; timeout?: number; workingDir?: string; user?: number; group?: number }
+  options?: { environment?: Record<string, string>; timeout?: number; workingDir?: string; user?: number; group?: number; wholeStdout?: boolean }
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const environment = options?.environment?.PATH
     ? options.environment
@@ -852,6 +910,8 @@ export async function execShell(
     environment?: Record<string, string>;
     timeout?: number;
     workingDir?: string;
+    /** stdout is data: keep all of it (see execCommand). */
+    wholeStdout?: boolean;
   }
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return execInImagePath(containerName, ['sh', '-c', shellCommand], options);

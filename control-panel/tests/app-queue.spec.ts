@@ -568,3 +568,45 @@ test('a started queue is not stopped by a late stop', () =>
     const job = queue.enqueueAppJob({ kind: 'update', appId: 'memos', name: 'Memos', origin: 'user', request: { appId: 'memos' } }).job;
     assert.equal((await queue.waitForAppJob(job.id)).state, 'done');
   }));
+
+test('a Control Panel restart asked while an install runs comes after it, never under it', () =>
+  world(async ({ journal, ran }) => {
+    // Spine's restarter (a new address after a boot, a new token in the Control Panel's folder) tries the gate and
+    // the lifecycle exclusively every poll; the install holds the lifecycle from its start to its end.
+    const installing = deferred();
+    let ended = false;
+    queue.registerAppJobExecutor('install', {
+      interrupted: 'interrupted',
+      async run(job) {
+        ran.push(job.appId);
+        await installing.promise;
+        ended = true;
+        return { state: 'done' };
+      },
+    });
+    await queue.startAppQueue();
+    queue.enqueueAppJob({ kind: 'install', appId: 'memos', name: 'Memos', origin: 'user', request: {} });
+    await until(() => ran.length === 1, 'the install runs');
+    let restartedWhileInstalling = false;
+    let restarted = false;
+    const restarter = (async () => {
+      for (let tries = 0; tries < 300 && !restarted; tries++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        let gate: AppUpdateExecutorLock | null = null;
+        try { gate = systemTakesGate(journal); } catch { continue; }
+        const lifecycle = systemTriesLifecycle(journal);
+        if (lifecycle) {
+          restarted = true;
+          restartedWhileInstalling = !ended;
+          lifecycle.release();
+        }
+        gate.release();
+      }
+    })();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(restarted, false, 'the restart waited while the install ran');
+    installing.resolve();
+    await restarter;
+    assert.equal(restarted, true, 'the restart came once the install had ended');
+    assert.equal(restartedWhileInstalling, false);
+  }));

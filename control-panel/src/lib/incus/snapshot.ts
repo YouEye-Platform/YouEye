@@ -6,22 +6,11 @@
  */
 
 import { incusRequest, execShell, forgetExecPath, incusImageMetadataFile, openIncusConnection } from './server';
+import { waitForIncusOperation } from './operations';
 import { stopConnectionDhcpClients } from './app-network-caddy-nic';
 import { retryImageFetch } from '../infrastructure/image-fetch-retry';
 
 // ─── Operation Helpers ───────────────────────────────────────────────────────
-
-export async function waitForOperation(operationPath: string, timeoutSeconds = 300): Promise<void> {
-  const waitPath = `${operationPath}/wait?timeout=${timeoutSeconds}`;
-  const resp = await incusRequest<Record<string, unknown>>('GET', waitPath, undefined, {
-    timeout: (timeoutSeconds + 30) * 1000,
-  });
-  const meta = resp.metadata as Record<string, unknown> | undefined;
-  if (!meta) return;
-  if ((meta.status as string) === 'Failure') {
-    throw new Error(`Operation failed: ${(meta.err as string) || 'unknown'}`);
-  }
-}
 
 // ─── Container State ─────────────────────────────────────────────────────────
 
@@ -71,7 +60,7 @@ export async function stopContainer(name: string, options: { timeoutSec?: number
         { timeout: (seconds + 30) * 1000 },
       );
       if (resp.type === 'error') throw new Error(`Container ${name} could not be stopped: ${resp.error || resp.status || 'Incus refused the stop'}`);
-      if (resp.type === 'async' && resp.operation) await waitForOperation(resp.operation, seconds + 30);
+      await waitForIncusOperation(resp, seconds + 30);
       return undefined;
     } catch (error) {
       // Incus fails the operation when the timeout passes; the state read below decides.
@@ -102,6 +91,11 @@ export async function stopContainer(name: string, options: { timeoutSec?: number
 
 // ─── An OCI app's own stop ──────────────────────────────────────────────────────────────────────────────────────
 
+/** Incus reads a boolean key as true for these. */
+function incusConfigTrue(value: string | undefined): boolean {
+  return ['true', '1', 'yes', 'on'].includes((value ?? '').toLowerCase());
+}
+
 /** Entry points Incus runs as PID 1 themselves (Incus driver_lxc.go); any other runs under LXC's init. */
 const OWN_INITS = ['/init', '/sbin/init', '/s6-init', '/usr/bin/init'];
 const stopFactsByImage = new Map<string, Promise<{ stopSignal: string; entrypoint: string | null }>>();
@@ -110,13 +104,18 @@ const stopFactsByImage = new Map<string, Promise<{ stopSignal: string; entrypoin
  * The signal that stops `name`'s app cleanly, when Incus's own stop does not: an OCI container whose entry point runs
  * under LXC's init. That init answers Incus's stop by sending SIGTERM to every process and SIGKILL one second after
  * the last one exits (LXC initutils.c), whatever time the stop allows, so a database is cut off in its shutdown
- * checkpoint. Null for any other container (a system container, an image with its own init): its stop is Incus's.
+ * checkpoint. Null for any other container (a system container, an image with its own init, a container Incus
+ * restarts by itself): its stop is Incus's.
  */
 export async function appStopSignal(name: string): Promise<string | null> {
   const response = await incusRequest<{ config?: Record<string, string>; expanded_config?: Record<string, string> }>(
     'GET', `/1.0/instances/${encodeURIComponent(name)}`);
   const config = response.metadata?.expanded_config ?? response.metadata?.config ?? {};
   if (config['volatile.container.oci'] !== 'true' && config['image.type'] !== 'oci') return null;
+  // Incus starts a container with `boot.autorestart` again when its app exits by itself (the platform's system
+  // containers carry it): only Incus's stop, an API stop, keeps it stopped, so the app's own stop would only start
+  // it again. Incus's stop follows, as in Spine's update checkpoint (core_checkpoint_appstop.go).
+  if (incusConfigTrue(config['boot.autorestart'])) return null;
   const fingerprint = config['volatile.base_image'] ?? '';
   let facts: { stopSignal: string; entrypoint: string | null } = { stopSignal: 'TERM', entrypoint: null };
   if (/^[a-f0-9]{12,64}$/.test(fingerprint)) {
@@ -295,7 +294,13 @@ export async function forceStopContainer(name: string): Promise<void> {
     'PUT', `/1.0/instances/${name}/state`,
     { action: 'stop', force: true, timeout: 30 }
   );
-  if (resp.type === 'async' && resp.operation) await waitForOperation(resp.operation, 60);
+  try {
+    await waitForIncusOperation(resp, 60, `Forced stop of ${name}`);
+  } catch (error) {
+    // Stopped meanwhile (by Incus, or another stop): that is what was asked.
+    if ((await containerState(name)) !== 'Running') return;
+    throw error;
+  }
 }
 
 /**
@@ -328,7 +333,7 @@ export async function restartContainer(
   else await stopContainerOrForce(name, { timeoutSec: options.timeoutSec });
   const resp = await incusRequest<Record<string, unknown>>('PUT', `/1.0/instances/${name}/state`, { action: 'start' });
   if (resp.type === 'error') throw new Error(`Container ${name} could not start after its stop: ${resp.error || resp.status}`);
-  if (resp.type === 'async' && resp.operation) await waitForOperation(resp.operation, 60);
+  await waitForIncusOperation(resp, 60);
   await repairRouteAfterStart(name, options.reason ?? 'restart');
 }
 
@@ -339,7 +344,7 @@ export async function startContainer(name: string, options: { reason?: string } 
     { action: 'start' }
   );
   if (resp.type === 'error') throw new Error(`Container ${name} could not start: ${resp.error || resp.status}`);
-  if (resp.type === 'async' && resp.operation) await waitForOperation(resp.operation, 60);
+  await waitForIncusOperation(resp, 60);
   await repairRouteAfterStart(name, options.reason ?? 'start');
 }
 
@@ -395,19 +400,19 @@ export async function waitForContainerExec(name: string, maxWait = 30): Promise<
 // ─── Snapshot Operations ─────────────────────────────────────────────────────
 
 export async function createSnapshot(name: string, snapshotName: string): Promise<void> {
-  // Delete existing snapshot with the same name (ignore errors)
+  // A snapshot of the same name goes first, waited for; one that does not exist is fine.
   try {
-    await incusRequest('DELETE', `/1.0/instances/${name}/snapshots/${snapshotName}`);
-    await new Promise((r) => setTimeout(r, 1000));
+    const deleted = await incusRequest('DELETE', `/1.0/instances/${name}/snapshots/${snapshotName}`);
+    if (deleted.type !== 'error') await waitForIncusOperation(deleted, 60, `Deleting snapshot ${snapshotName} of ${name}`);
   } catch {
-    // fine — snapshot didn't exist
+    // The create below says what is wrong, if anything.
   }
 
   const resp = await incusRequest<Record<string, unknown>>(
     'POST', `/1.0/instances/${name}/snapshots`,
     { name: snapshotName, stateful: false }
   );
-  if (resp.type === 'async' && resp.operation) await waitForOperation(resp.operation, 120);
+  await waitForIncusOperation(resp, 120);
 }
 
 export async function restoreSnapshot(name: string, snapshotName: string): Promise<void> {
@@ -415,7 +420,7 @@ export async function restoreSnapshot(name: string, snapshotName: string): Promi
     'PUT', `/1.0/instances/${name}`,
     { restore: snapshotName }
   );
-  if (resp.type === 'async' && resp.operation) await waitForOperation(resp.operation, 300);
+  await waitForIncusOperation(resp, 300);
 }
 
 export async function deleteSnapshot(name: string, snapshotName: string): Promise<void> {
@@ -423,7 +428,7 @@ export async function deleteSnapshot(name: string, snapshotName: string): Promis
     const resp = await incusRequest<Record<string, unknown>>(
       'DELETE', `/1.0/instances/${name}/snapshots/${snapshotName}`
     );
-    if (resp.type === 'async' && resp.operation) await waitForOperation(resp.operation, 60);
+    await waitForIncusOperation(resp, 60);
   } catch {
     // non-critical
   }
@@ -638,7 +643,7 @@ async function rebuildFrom(name: string, from: LocalImage): Promise<void> {
   if (resp.type === 'error' || resp.status_code >= 400 || (resp.error && resp.error !== '')) {
     throw new Error(`Rebuild failed: ${resp.error || resp.status || resp.status_code}`);
   }
-  if (resp.type === 'async' && resp.operation) await waitForOperation(resp.operation, 600);
+  await waitForIncusOperation(resp, 600);
 }
 
 /**
@@ -708,7 +713,7 @@ export async function deleteInstance(name: string): Promise<void> {
     { timeout: 330_000 },
   );
   assertInstanceOperation(response, `Delete instance ${name}`);
-  if (response.type === 'async' && response.operation) await waitForOperation(response.operation, 300);
+  await waitForIncusOperation(response, 300);
   if (await instanceExistsStrict(name)) {
     throw new Error(`Instance ${name} remains after deletion`);
   }
@@ -753,27 +758,3 @@ export async function upgradeContainerOS(containerName: string): Promise<void> {
   );
 }
 
-/**
- * Health check via curl inside a container.
- * Accepts 200, 401 (auth-gated but running), 302 (redirect, app running).
- */
-export async function healthCheckViaExec(
-  containerName: string,
-  port: number,
-  endpoint: string,
-  maxAttempts: number
-): Promise<void> {
-  for (let i = 0; i < maxAttempts; i++) {
-    await new Promise((r) => setTimeout(r, 2000));
-    try {
-      const result = await execShell(
-        containerName,
-        `curl -s -o /dev/null -w '%{http_code}' http://localhost:${port}${endpoint}`,
-        { timeout: 10_000 }
-      );
-      const code = result.stdout.trim().replace(/'/g, '');
-      if (code === '200' || code === '401' || code === '302') return;
-    } catch { /* not ready yet */ }
-  }
-  throw new Error(`Health check failed after ${maxAttempts} attempts on port ${port}${endpoint}`);
-}

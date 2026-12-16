@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -310,16 +311,114 @@ func reportAppUpdateOperation(shown string, operation *appUpdateOperation) error
 // install before it answers (lib/market/install-tracker.ts), so a stream that breaks off is followed through
 // /api/market/install-status until the install is done.
 func runAppInstall(appID string, body map[string]interface{}) error {
-	err := controlClient.PostSSE("/api/market/install", body, terminalSSE)
+	return runInstallStream("/api/market/install", appID, body)
+}
+
+// runInstallStream installs over the stream of path (appID "" for an install from a URL, whose app id is in the
+// manifest the Control Panel reads). A stream that breaks off (a Control Panel restart) is followed by its job in the
+// app queue (the stream names it), or else by the app's tracked install.
+func runInstallStream(path, appID string, body map[string]interface{}) error {
+	jobID := ""
+	headerJob, err := controlClient.PostSSEJob(path, body, func(event controlapi.SSEEvent) {
+		if event.JobID != "" {
+			jobID = event.JobID
+		}
+		terminalSSE(event)
+	})
+	if jobID == "" {
+		jobID = headerJob
+	}
 	var lost *controlapi.StreamLostError
 	if !errors.As(err, &lost) {
+		// The install was sent again after a Control Panel restart and an install of the app already waits or runs:
+		// the one this command sent first (it reached the queue before the connection dropped). Follow it. On a first
+		// send the same answer is another install with its own choices: refused as before.
+		var answer *controlapi.HTTPError
+		if errors.As(err, &answer) && answer.Resent && answer.StatusCode == http.StatusConflict &&
+			answer.Field("code") == "install-queued" && answer.Field("jobId") != "" {
+			output.Info("An install of this app is already queued; following it...")
+			return followInstallJob(appID, answer.Field("jobId"))
+		}
 		if refusal := inputRefusal(err); refusal != nil {
 			return refusal
 		}
 		return installRefusal(err)
 	}
 	output.Warn("Lost the live progress; following the install...")
+	if jobID != "" {
+		return followInstallJob(appID, jobID)
+	}
+	if appID == "" {
+		return fmt.Errorf("%s; the install may still be running: check it with: youeye app list", cleanServerError(err).Error())
+	}
 	return followAppInstall(appID)
+}
+
+// followInstallJob polls the app queue (GET /api/market/queue) until the install's job has ended and reports its
+// outcome. The job outlives a Control Panel restart: one that waited is run by the next Control Panel, one that ran
+// ends with the restart's reason. A job the queue no longer shows is followed through the app's tracked install.
+func followInstallJob(appID, jobID string) error {
+	started := time.Now()
+	seen := false
+	for {
+		raw, err := controlClient.Get("/api/market/queue")
+		if err == nil {
+			job := queueJob(raw, jobID)
+			if job == nil && (seen || time.Since(started) >= followStartLimit) {
+				if appID != "" {
+					return followAppInstall(appID)
+				}
+				return fmt.Errorf("the Control Panel no longer shows this install; check it with: youeye app list")
+			}
+			if job != nil {
+				seen = true
+				name := terminalText(str(job, "name"), false)
+				if name == "" {
+					name = terminalText(appID, false)
+				}
+				result, _ := job["result"].(map[string]interface{})
+				success := result == nil || result["success"] != false
+				switch str(job, "state") {
+				case "done":
+					if success {
+						output.Success(name + " installed successfully!")
+						return nil
+					}
+					fallthrough
+				case "failed", "cancelled":
+					message := terminalText(str(job, "reason"), true)
+					if message == "" && result != nil {
+						message = terminalText(str(result, "message"), true)
+					}
+					if message == "" {
+						message = "The install of " + name + " did not finish"
+					}
+					output.Error(message)
+					return &ExitError{Code: 1}
+				}
+			}
+		}
+		if time.Since(started) >= followLimit {
+			shown := terminalText(appID, false)
+			if shown == "" {
+				return fmt.Errorf("the install is still running after %s; check it later with: youeye app list", followLimit)
+			}
+			return fmt.Errorf("the install of %s is still running after %s; check it later with: youeye app info %s",
+				shown, followLimit, shown)
+		}
+		followSleep(followPollInterval)
+	}
+}
+
+// queueJob is the job with this id in a GET /api/market/queue answer, or nil.
+func queueJob(raw map[string]interface{}, id string) map[string]interface{} {
+	jobs, _ := raw["jobs"].([]interface{})
+	for _, item := range jobs {
+		if job, ok := item.(map[string]interface{}); ok && str(job, "id") == id {
+			return job
+		}
+	}
+	return nil
 }
 
 // followAppInstall polls the app's tracked install until it is done and reports its outcome.

@@ -259,7 +259,8 @@ func (j systemAutoJob) tick(ctx context.Context) {
 		hold(autoHeldBusy, err.Error())
 		return
 	}
-	if current := core.Current; current != nil && current.Complete && current.Phase == "rolled-back" && !strings.HasPrefix(current.RequestID, systemAutoRequestTag) {
+	if current := core.Current; current != nil && current.Complete && current.Phase == "rolled-back" && !strings.HasPrefix(current.RequestID, systemAutoRequestTag) &&
+		!rolledBackForNoAddress(*current) {
 		// The owner's own install of it rolled back: the job does not try that release again.
 		j.notAgain(&record, current.ManifestSHA256, current.TargetVersion, autoResultRolledBack, stamp)
 	}
@@ -374,6 +375,19 @@ func (j systemAutoJob) follow(ctx context.Context, record *systemAutoRecord, now
 			// A stepping stone may lead on: look again at once.
 			record.LastCheck = nil
 			return true
+		case request.Phase == "rolled-back" && rolledBackForNoAddress(request):
+			// The box had no network address after the restart (a router that answered DHCP too late): the release
+			// itself is not at fault, so it is tried again the next night.
+			// After systemAutoNoAddressNights such nights in a row the release itself may be what loses the address:
+			// it is not tried again by itself.
+			record.DeferredNight = attemptNight
+			minutes, _ := systemupdate.NoHostAddressMinutes(request.StoppedEvidence)
+			reason := systemupdate.NoHostAddressError{Minutes: minutes}.Error()
+			if noAddressNights(*record, current.ManifestSHA256)+1 >= systemAutoNoAddressNights {
+				j.finish(record, stamp, autoResultRolledBack, fmt.Sprintf("%s, %d nights in a row; it is not tried again by itself", reason, systemAutoNoAddressNights), true)
+			} else {
+				j.finish(record, stamp, autoResultRolledBack, reason+"; it will try again", false)
+			}
 		case request.Phase == "rolled-back":
 			j.finish(record, stamp, autoResultRolledBack, firstNonEmpty(request.StoppedEvidence, request.Evidence, request.Error), true)
 		case current.Cancelling == autoResultDeferred:
@@ -635,6 +649,33 @@ func liveSystemAutoDeps() systemAutoDeps {
 		path: systemAutoRecordPath,
 		logf: logf,
 	}
+}
+
+// systemAutoNoAddressNights is how many nights in a row a release is undone for no network address before the job
+// stops trying it by itself.
+const systemAutoNoAddressNights = 3
+
+// noAddressNights counts the job's latest finished attempts of manifest that were undone for no network address, in
+// a row (another release or another outcome ends the run).
+func noAddressNights(record systemAutoRecord, manifest string) int {
+	count := 0
+	for i := len(record.Attempts) - 1; i >= 0; i-- {
+		a := record.Attempts[i]
+		if a.ManifestSHA256 != manifest || a.Result != autoResultRolledBack {
+			break
+		}
+		if _, ok := systemupdate.NoHostAddressMinutes(a.Reason); !ok {
+			break
+		}
+		count++
+	}
+	return count
+}
+
+// rolledBackForNoAddress: the update was undone because the box had no network address after its restart.
+func rolledBackForNoAddress(request systemAutoRequest) bool {
+	_, ok := systemupdate.NoHostAddressMinutes(request.StoppedEvidence)
+	return ok
 }
 
 // systemAutoView reads what the job needs from a journal, as the status API reports it to the Control Panel.

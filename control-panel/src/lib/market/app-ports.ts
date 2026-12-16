@@ -14,7 +14,8 @@
 
 import { isReservedHostPort, reservedHostPortReason } from './app-format/reserved-ports';
 import { PortName } from './app-format/schema';
-import type { AppManifest, AppPortRecord, ContainerSpec, InstallConfig, InstallMetadata, PortSpec } from './types';
+import type { AppManifest, AppPortRecord, ContainerSpec, InstallConfig, InstallMetadata, PortSpec, RemoteAccessSpec } from './types';
+import { remoteAccessConnected } from './remote-access-state';
 
 const sentence = (reason: string) => reason.charAt(0).toUpperCase() + reason.slice(1);
 
@@ -416,11 +417,11 @@ export interface PortDeviceDeps {
 
 async function serverDeviceDeps(): Promise<PortDeviceDeps> {
   const { incusRequest } = await import('@/lib/incus/server');
-  const { waitForIncusOperation } = await import('@/lib/infrastructure/oci-deployer');
+  const { waitForIncusOperation } = await import('@/lib/incus/operations');
   const { hostSideNICAddress } = await import('@/lib/incus/container-ip');
   return {
     incus: (method, path, body) => incusRequest(method, path, body) as never,
-    wait: (operation) => waitForIncusOperation(operation, 120),
+    wait: async (operation) => { await waitForIncusOperation(operation, 120); },
     nicAddress: async (containerName) => (await hostSideNICAddress(containerName, 'eth0', { allowStopped: true }))?.address ?? null,
     boxAddress: () => boxAddress(),
   };
@@ -850,7 +851,7 @@ export function startPortAddressKeeper(): void {
  */
 export function withConnect(
   manifest: Record<string, unknown>,
-  meta: Pick<InstallMetadata, 'ports' | 'subdomain' | 'domain'> | null | undefined,
+  meta: (Pick<InstallMetadata, 'ports' | 'subdomain' | 'domain'> & Partial<Pick<InstallMetadata, 'appId' | 'remoteAccess'>>) | null | undefined,
   ports: unknown = meta?.ports,
 ): Record<string, unknown> {
   const open = parsePortRecords(ports);
@@ -858,6 +859,8 @@ export function withConnect(
   const declared = new Map((Array.isArray(manifest.containers) ? manifest.containers : [])
     .flatMap((container: { ports?: Array<{ name: string; description?: string }> }) => container.ports ?? [])
     .map((port) => [port.name, port.description] as const));
+  const remote = (manifest.capabilities as { remote_access?: RemoteAccessSpec } | undefined)?.remote_access;
+  const connected = remote && meta?.appId ? remoteAccessConnected(meta.appId) : undefined;
   return {
     ...manifest,
     connect: {
@@ -865,6 +868,15 @@ export function withConnect(
       hostname: meta?.subdomain && meta.domain ? `${meta.subdomain}.${meta.domain}` : null,
       ports: open.map((record) => ({ name: record.name, protocol: record.protocol, port: record.host,
         ...(declared.get(record.name) ? { description: declared.get(record.name) } : {}) })),
+      // An away-from-home app: the dashboard says how to reach the box with it, and whether it is connected now
+      // (null before the Control Panel's first read).
+      ...(remote ? { remoteAccess: {
+        network: remote.network,
+        routes: remote.routes,
+        connected: connected ?? null,
+        homeNetwork: meta?.remoteAccess?.homeNetwork === true,
+        ...(remote.getApp ? { getApp: remote.getApp } : {}),
+      } } : {}),
     },
   };
 }

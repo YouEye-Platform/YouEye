@@ -256,6 +256,24 @@ test('Incus\'s own stop alone: a system container, an image with its own init, a
   assert.deepEqual(incus.warnings, []);
 });
 
+test('a container Incus restarts by itself (boot.autorestart) is stopped through Incus, never signalled', async () => {
+  // Its app's own exit would only have Incus start it again within seconds (a platform system container: Caddy,
+  // PostgreSQL, Pointer), so a stop, a restart and the stop before a rebuild or a rename are Incus's.
+  const incus = fakeIncus();
+  incus.imageMetadata.set(PG_IMAGE, ociImageMetadata('SIGINT'));
+  incus.addInstance('youeye-postgres', 'Running', { config: { ...ociApp(PG_IMAGE), 'boot.autorestart': 'true' } });
+  incus.addInstance('youeye-caddy', 'Running', { config: { ...ociApp(APP_IMAGE, 'caddy run'), 'boot.autorestart': 'TRUE' } });
+  incus.addInstance('app-immich-postgres', 'Running', { config: { ...ociApp(PG_IMAGE), 'boot.autorestart': 'false' } });
+  const snapshot = loadSnapshot(incus);
+  assert.equal(await snapshot.appStopSignal('youeye-postgres'), null);
+  await snapshot.stopContainer('youeye-postgres', { timeoutSec: snapshot.stopTimeoutSec('database') });
+  await snapshot.restartContainer('youeye-caddy');
+  await snapshot.stopContainer('app-immich-postgres', { timeoutSec: 120 });
+  assert.deepEqual(incus.log, ['stop:youeye-postgres:120', 'stop:youeye-caddy:60', 'start:youeye-caddy',
+    'app-stop:app-immich-postgres:INT:120'], 'a key set false is no key');
+  assert.equal(incus.instances.get('youeye-postgres')!.status, 'Stopped');
+});
+
 test('an image whose metadata is gone stops with SIGTERM; the stop signal is read once per image', async () => {
   const incus = fakeIncus();
   incus.addInstance('app-pruned', 'Running', { config: ociApp('c3'.repeat(32), 'node server.js') });

@@ -3,9 +3,10 @@
 /**
  * /embed/launcher: All apps, served by the dashboard.
  *
- * Hosts (the dashboard, the Control Panel, native apps) mount it as a full-screen transparent frame; the page draws
- * its own translucent layer over the whole window and asks the host to close it. `?surface=sheet` draws it without
- * that layer, for a host that shows it inside a sheet of its own. `?mode=light|dark` follows the host's theme.
+ * Hosts (the dashboard, the Control Panel, native apps) mount it as a full-window transparent frame; the page draws
+ * All apps as a floating box with a light dim around it, and asks the host to close it (a click on the dim, Escape,
+ * the close button). `?surface=sheet` draws it without the box, for a host that shows it inside a sheet of its own.
+ * `?mode=light|dark` follows the host's theme.
  */
 
 import { Suspense, useEffect } from "react";

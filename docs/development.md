@@ -82,6 +82,19 @@ the base's layers from its registry by digest into `YOUEYE_OCI_BASE_CACHE` (defa
 every byte against the pin; `scripts/build-oci-image_test.py` tests it offline. The pin is outside
 `appliance/`, so moving it does not make a new System image.
 
+The builder and its tests are shared with YouEye Canvas, which builds an app file's image with them: its
+`scripts/build-oci-image.py` and `scripts/build-oci-image_test.py` are the same files, and both copies change together.
+`scripts/build-oci-image.sha256` (the same in both repositories) records their SHA-256 as last synced, and a test in
+`scripts/build-oci-image_test.py` fails, naming the other repository, when either file differs from it. Make the same
+change in both repositories, then refresh the record in both, from the repository root:
+`sha256sum scripts/build-oci-image.py scripts/build-oci-image_test.py > scripts/build-oci-image.sha256`.
+The record alone misses a change whose record was refreshed in one repository only, so a second test compares the
+files themselves with YouEye Canvas checked out beside this repository (`../YouEye-Canvas`) when both are on the same
+work branch, or with the folder `YOUEYE_OCI_OTHER_COPY` names; otherwise (no checkout, or two clones on `dev` while a
+change is merged in one repository and not yet in the other) it is skipped, saying so. A download is tried again only
+after a passing network failure (a dropped connection, a cut TLS record, DNS, a registry 5xx); a refusal (4xx) or a
+failure to write into the cache (a full disk) stops at once.
+
 The image bakes no repository, branch, channel or Market source: the installer records the repository and channel
 in protected State, so one image is promoted unchanged through every channel. Pass the Spine you already built as
 `YOUEYE_SPINE_FILE`; its SHA-256 must match the inputs.

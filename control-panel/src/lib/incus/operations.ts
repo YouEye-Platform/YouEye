@@ -1,4 +1,7 @@
 /**
+ * Incus operations: the one wait every caller uses (`waitForIncusOperation`), and the operations still running on an
+ * app's instances.
+ *
  * Incus operations still running on an app's instances. Incus keeps an operation going after the request that started
  * it is gone: an install's create, cut by a Control Panel restart, goes on creating the instance, and a second create
  * of the same name meanwhile fails with "Instance is busy running a "create" operation". Before an install creates an
@@ -62,13 +65,142 @@ export async function unfinishedInstanceOperations(names: string[]): Promise<Inc
   return [...found.values()];
 }
 
+/** How an operation ended when it did not succeed. `request`: Incus refused the request that would start it. */
+export type IncusOperationOutcome = 'failure' | 'cancelled' | 'timeout' | 'request';
+
+/** An Incus operation that failed, was cancelled, was refused, or did not end in time; `message` names it and why. */
+export class IncusOperationError extends Error {
+  constructor(
+    message: string,
+    readonly outcome: IncusOperationOutcome,
+    readonly reason?: string,
+    /** The failed operation's own metadata (an exec's `return` code, for one). */
+    readonly metadata?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = 'IncusOperationError';
+  }
+}
+
+/** What an Incus request answers: an async answer names its operation. */
+export interface IncusAnswer {
+  type?: string;
+  status?: string;
+  status_code?: number;
+  error_code?: number;
+  error?: string;
+  operation?: string;
+  metadata?: unknown;
+}
+
+/** The longest single server-side wait: shorter than any socket timeout on the way. */
+const WAIT_CHUNK_SECONDS = 30;
+
+/** How a wait asks Incus (`incusRequest` unless a caller has its own, such as execCommand's transport). */
+export type OperationRequest = (method: string, path: string, body?: undefined, options?: { timeout?: number }) => Promise<IncusAnswer>;
+/** Failed wait requests in a row (a socket error, Incus restarting) before the wait gives up. */
+const WAIT_REQUEST_FAILURES = 3;
+
+const pauseMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function operationPath(operation: string): string {
+  return operation.startsWith('/') ? operation : `/1.0/operations/${encodeURIComponent(operation)}`;
+}
+
+function isNotFound(answer: IncusAnswer): boolean {
+  return answer.status_code === 404 || answer.error_code === 404;
+}
+
+/**
+ * Wait for an Incus operation to end, at most `seconds`, and return its metadata (an exec's `return`, a create's
+ * fingerprint…). `operation` is an operation path or id, or a whole Incus answer: an error answer throws with
+ * Incus's reason, a sync answer returns its metadata at once, and an async answer is waited for.
+ *
+ * The wait is Incus's own (`/wait?timeout=`), in chunks of at most 30 s so no socket times out first. `Failure` and
+ * `Cancelled` throw with Incus's `err`; an operation still running at the bound throws (outcome `timeout`), and so do
+ * three failed wait requests in a row. An operation Incus no longer knows (it forgets one a few seconds after it
+ * ended) has ended with an outcome nobody can read any more: `null`.
+ */
+export async function waitForIncusOperation(
+  operation: string | IncusAnswer,
+  seconds: number,
+  label = 'Incus operation',
+  options: { request?: OperationRequest } = {},
+): Promise<Record<string, unknown> | null> {
+  const request = options.request ?? incusRequest;
+  let path: string;
+  if (typeof operation === 'string') {
+    path = operationPath(operation);
+  } else {
+    if (operation.type === 'error') {
+      const reason = operation.error?.trim() || operation.status?.trim() || 'refused';
+      throw new IncusOperationError(`${label} failed: ${reason}`, 'request', reason);
+    }
+    if (operation.type !== 'async' || !operation.operation) {
+      const metadata = operation.metadata;
+      return metadata && typeof metadata === 'object' ? metadata as Record<string, unknown> : null;
+    }
+    path = operationPath(operation.operation);
+  }
+  const bound = Math.max(1, Math.ceil(seconds));
+  const deadline = Date.now() + bound * 1000;
+  // Both the clock and the seconds asked of Incus bound the wait: Incus answers a wait early only when the operation
+  // ended, so the two agree, and an answer that comes back early anyway can never make the loop spin.
+  let asked = 0;
+  let failures = 0;
+  let lastFailure = '';
+  for (;;) {
+    const left = Math.min(Math.ceil((deadline - Date.now()) / 1000), bound - asked);
+    if (left < 1) break;
+    const chunk = Math.min(WAIT_CHUNK_SECONDS, left);
+    asked += chunk;
+    let waited: IncusAnswer;
+    try {
+      waited = await request('GET', `${path}/wait?timeout=${chunk}`, undefined, { timeout: (chunk + 10) * 1000 });
+    } catch (error) {
+      lastFailure = error instanceof Error ? error.message : String(error);
+      if (++failures >= WAIT_REQUEST_FAILURES) break;
+      await pauseMs(500);
+      continue;
+    }
+    if (waited.type === 'error') {
+      if (isNotFound(waited)) return null;
+      lastFailure = waited.error?.trim() || waited.status?.trim() || 'error';
+      if (++failures >= WAIT_REQUEST_FAILURES) break;
+      await pauseMs(500);
+      continue;
+    }
+    failures = 0;
+    const op = (waited.metadata ?? {}) as { status?: string; status_code?: number; err?: string; metadata?: unknown };
+    const status = (op.status ?? '').toLowerCase();
+    const code = op.status_code ?? 0;
+    if (status === 'success' || code === 200) {
+      return op.metadata && typeof op.metadata === 'object' ? op.metadata as Record<string, unknown> : {};
+    }
+    if (status === 'failure' || code === 400) {
+      const reason = op.err?.trim() || 'no reason given';
+      const metadata = op.metadata && typeof op.metadata === 'object' ? op.metadata as Record<string, unknown> : undefined;
+      throw new IncusOperationError(`${label} failed: ${reason}`, 'failure', reason, metadata);
+    }
+    if (status === 'cancelled' || status === 'canceled' || code === 401) {
+      const reason = op.err?.trim() || 'cancelled';
+      throw new IncusOperationError(`${label} was cancelled: ${reason}`, 'cancelled', reason);
+    }
+  }
+  if (failures >= WAIT_REQUEST_FAILURES) {
+    throw new IncusOperationError(`${label} could not be followed: ${lastFailure}`, 'timeout', lastFailure);
+  }
+  throw new IncusOperationError(`${label} did not finish within ${bound} s`, 'timeout');
+}
+
 /** Wait for one operation up to `seconds`; true when it ended (whatever its outcome). */
 async function waitFor(id: string, seconds: number): Promise<boolean> {
-  const waited = await incusRequest<IncusOperation>('GET', `/1.0/operations/${encodeURIComponent(id)}/wait?timeout=${Math.max(1, Math.ceil(seconds))}`,
-    undefined, { timeout: (Math.ceil(seconds) + 30) * 1000 });
-  // An operation Incus no longer knows has ended.
-  if (waited.type === 'error') return waited.status_code === 404 || waited.error_code === 404;
-  return !UNFINISHED.has(waited.metadata?.status_code ?? 0);
+  try {
+    await waitForIncusOperation(id, seconds);
+    return true;
+  } catch (error) {
+    return !(error instanceof IncusOperationError) || error.outcome !== 'timeout';
+  }
 }
 
 /**

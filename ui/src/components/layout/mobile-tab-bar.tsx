@@ -5,7 +5,7 @@
  *
  * Home's own places, icons only: Home, Search, All apps and Timeline, then YouEye's one button (your
  * picture). Search opens the app drawer as a full-height sheet with its field ready to type in; All apps opens
- * the All apps page full screen (the same `/embed/launcher` the computer shows). Native apps put their own places
+ * as a floating box over the page (the same `/embed/launcher` the computer shows). Native apps put their own places
  * in the same bar; see each app's header.
  */
 

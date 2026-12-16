@@ -40,6 +40,7 @@ import { forgetAppLifecycleLock, withAppInventory, withAppLifecycle } from './up
 import { revokeAppCredential } from '../apps/service-credential-bridge';
 import { quiesceAppCredentialRuntime } from '../apps/service-credential-probe';
 import { requestImagePrune } from '../incus/image-prune-trigger';
+import { forgetUIRegistrations } from './ui-registrations-cache';
 
 const POSTGRES_CONTAINER = 'youeye-postgres';
 
@@ -555,6 +556,8 @@ async function uninstallAppSteps(
   void import('@/lib/bridges/link-manager')
     .then(({ requestLinkReconcile }) => requestLinkReconcile())
     .catch((error) => console.warn(`[links] Links could not be brought up to date: ${error instanceof Error ? error.message : String(error)}`));
+  // Apps that serve AI models: their provider in YouEye AI follows (in the background; never waits for Pointer).
+  void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile(appId)).catch(() => undefined);
 
   // 10. Post-uninstall verification
   const verification = await verifyUninstall(
@@ -627,7 +630,7 @@ export async function deregisterAppFromUI(appId: string, keepData = false): Prom
   const response = await fetch(`http://${uiIP}:3000/api/v1/apps/${appId}/unregister`, {
     method: 'DELETE',
     headers: { 'X-UI-Bridge-Token': bridgeToken, 'X-YouEye-Keep-Data': keepData ? 'true' : 'false' },
-  });
+  }).finally(forgetUIRegistrations);
   if (!response.ok && response.status !== 404) {
     throw new Error(`YE-UI unregister failed with HTTP ${response.status}`);
   }

@@ -32,6 +32,7 @@ function restoreModule(override?: Exec) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
   }).outputText, { exports, require(name: string) {
     if (name === '@/lib/incus/server') return { execCommand, incusUploadFile: async () => undefined };
+    if (name === '@/lib/market/ui-registrations-cache') return { forgetUIRegistrations() {} };
     if (name === './postgres-owner-policy') return { restoredAppOwnerSessionPolicy: () => '' };
     if (name.startsWith('node:')) return require(name);
     return {};

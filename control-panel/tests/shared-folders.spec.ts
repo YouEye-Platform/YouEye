@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
 import ts from 'typescript';
+import { withRealOperations } from './fixtures/update-provider-harness';
 
 // A shared folder belongs to the household: it is listed with what uses it and deleted only when nothing does (no
 // installed app, no kept data of a removed app, no install running, no unfinished update), with its files, read
@@ -19,11 +20,11 @@ function load(file: string, mocks: Record<string, unknown>): Record<string, any>
     fileName: file,
   }).outputText;
   const exports = {};
-  new Function('require', 'exports', output)((name: string) => {
+  new Function('require', 'exports', output)(withRealOperations((name: string): any => {
     if (name in mocks) return mocks[name];
     if (name.startsWith('node:')) return nodeRequire(name);
     throw new Error(`Unexpected import: ${name}`);
-  }, exports);
+  }), exports);
   return exports;
 }
 

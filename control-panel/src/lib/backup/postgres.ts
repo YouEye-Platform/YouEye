@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { execCommand, incusUploadFile, getInstanceState, updateInstanceState } from '@/lib/incus/server';
-import { waitForOperation } from '@/lib/incus/snapshot';
 import { beginContainerMaintenance } from '@/lib/maintenance/container-maintenance';
 import { runOwnedPostgresBackup } from './owned-postgres-operation';
 import { restoredAppOwnerSessionPolicy } from './postgres-owner-policy';
+import { forgetUIRegistrations } from '@/lib/market/ui-registrations-cache';
 
 export const PLATFORM_POSTGRES_CONTAINER = 'youeye-postgres';
 export const PLATFORM_POSTGRES_ADMIN = 'youeye';
@@ -85,7 +85,8 @@ async function checkedExec(
   timeout: number,
   operation: string,
 ) {
-  const result = await execCommand(container, command, { timeout });
+  // A dump is data: all of it, never only its last megabyte.
+  const result = await execCommand(container, command, { timeout, wholeStdout: true });
   if (result.exitCode !== 0) {
     const reason = postgresFailureReason(result.stderr);
     throw new Error(reason ? `${operation} failed: ${reason}` : `${operation} failed`);
@@ -161,9 +162,11 @@ export async function dumpAppOwnedPostgresDatabase(options: {
   const database = checkedIdentifier(options.database, 'Database name');
   const user = checkedIdentifier(options.user, 'Database user');
   const change = async (action: 'start' | 'stop') => {
-    const response = await updateInstanceState(options.container, action, false);
-    if (response.type === 'error') throw new Error('Application database backup state transition failed');
-    if (response.type === 'async' && response.operation) await waitForOperation(response.operation, 90);
+    try {
+      await updateInstanceState(options.container, action, false);
+    } catch (error) {
+      throw new Error('Application database backup state transition failed', { cause: error });
+    }
   };
   return runOwnedPostgresBackup(async () => ({
     dump: await dumpPostgresDatabase({ ...options, database, user }),
@@ -224,12 +227,17 @@ export async function replacePlatformDatabase(databaseInput: string, dump: Buffe
   await checkedExec(PLATFORM_POSTGRES_CONTAINER, [
     ...maintenance, '--command', `CREATE DATABASE ${databaseIdentifier} OWNER ${adminIdentifier}`,
   ], 10_000, `Create PostgreSQL database ${database}`);
-  await applyPostgresDump({
-    container: PLATFORM_POSTGRES_CONTAINER,
-    database,
-    user: PLATFORM_POSTGRES_ADMIN,
-    dump,
-  });
+  try {
+    await applyPostgresDump({
+      container: PLATFORM_POSTGRES_CONTAINER,
+      database,
+      user: PLATFORM_POSTGRES_ADMIN,
+      dump,
+    });
+  } finally {
+    // The dashboard's registrations came back with its database: the reconciler reads them again.
+    if (database === 'youeye_ui') forgetUIRegistrations();
+  }
 }
 
 /**

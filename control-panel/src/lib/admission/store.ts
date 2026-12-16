@@ -115,6 +115,9 @@ async function ensureAppAdmissionHere(input: {
   appId: string; actorId?: string; clientId?: string; installed?: boolean;
   adoptRetainedData?: boolean;
   mode?: InstallAccessMode;
+  /** The installing administrator chose "everyone" for an app with YouEye sign-in on (where "Only me" is the
+   * default): recorded in the baseline, so a later reinstall keeps it. */
+  chosen?: boolean;
   /** Internal backup recovery; validated immutable bindings, never request input. */
   restoredIdentity?: { installationId: string; ownerId: string };
   routes: Array<{ host: string; pathPrefix?: string }>;
@@ -134,7 +137,7 @@ async function ensureAppAdmissionHere(input: {
       : '(SELECT owner_user_id FROM identity_appliance_claim WHERE singleton)'}
     ON CONFLICT (app_id) DO NOTHING RETURNING installation_id, owner_id, revision)
     INSERT INTO admission_audit (installation_id, actor_id, action, revision, details)
-    SELECT installation_id, owner_id, 'install_baseline', revision, ${json({ mode })} FROM inserted;
+    SELECT installation_id, owner_id, 'install_baseline', revision, ${json({ mode, ...(input.chosen === true ? { chosen: true } : {}) })} FROM inserted;
     COMMIT;`);
   const policy = await getAdmissionPolicy(input.appId);
   if (!isAdmissionPolicy(policy)) throw new Error('Application needs owner resolution');
@@ -320,35 +323,67 @@ async function applyInstallPublicAccessHere(input: {
 }
 
 /**
+ * SQL over the policy `p`: an "everyone" no administrator ever chose people for (closeGateForYouEyeSignIn's rule).
+ * An install with YouEye sign-in that chose "everyone" (since 0.10.0 its baseline says `chosen`) counts as a choice.
+ */
+const UNCHOSEN_EVERYONE = `(p.mode = 'all_users' AND p.user_ids = '[]'::jsonb
+        AND p.group_ids = '[]'::jsonb AND NOT EXISTS (SELECT 1 FROM admission_audit i
+          WHERE i.installation_id = p.installation_id AND i.action = 'install_baseline' AND i.details->>'chosen' = 'true')
+        AND NOT EXISTS (SELECT 1 FROM admission_audit a
+          WHERE a.installation_id = p.installation_id AND a.action = 'policy_changed'
+            AND (COALESCE(a.details->>'mode', 'all_users') <> 'all_users'
+              OR COALESCE(a.details->'userIds', '[]'::jsonb) NOT IN ('[]'::jsonb, 'null'::jsonb)
+              OR COALESCE(a.details->'groupIds', '[]'::jsonb) NOT IN ('[]'::jsonb, 'null'::jsonb)
+              OR NOT EXISTS (SELECT 1 FROM admission_audit b WHERE b.installation_id = p.installation_id
+                AND b.action = 'install_baseline' AND b.details->>'mode' = 'all_users')
+              OR EXISTS (SELECT 1 FROM admission_audit c WHERE c.installation_id = p.installation_id
+                AND c.action = 'public_access_closed_youeye_sign_in' AND c.revision < a.revision
+                AND COALESCE(c.details->>'mode', 'all_users') <> 'all_users'))))`;
+
+/**
+ * Whether the app's policy is an "everyone" nobody chose: an install or reinstall with YouEye sign-in on makes it
+ * "Only me" (the reinstall dialog says so before it starts).
+ */
+/** SQL over the policy `p`: an install has reopened it since it was made (a reinstall over a kept policy). */
+const REINSTALLED = `EXISTS (SELECT 1 FROM admission_audit r WHERE r.installation_id = p.installation_id
+        AND r.action IN ('retained_data_adopted', 'empty_data_reinstalled'))`;
+
+async function unchosenEveryoneHere(appId: string): Promise<boolean> {
+  if (!isAppId(appId)) throw new Error('Invalid app');
+  await ensureIdentitySchema();
+  return (await rows(`SELECT 1 FROM admission_policies p WHERE p.app_id = ${sql(appId)} AND ${UNCHOSEN_EVERYONE}`)).length > 0;
+}
+
+/**
  * Closes an app's gate (public access off) because the app now signs in with YouEye only: its own login is off behind
  * YouEye's proxy (manifest `gate_bypass:`, the owner's choice), so an open address would let anyone in. Called by the
- * update that moves an installed app there (before the new release runs) and by an install that kept an open policy.
- * Who may enter stays as it is, except with `onlyMeUnlessChosen` (the update that moves an app there): "everyone" that
- * no administrator ever chose people for becomes "Only me", because everyone let in is the app's administrator. Only a
- * `policy_changed` row that set people counts as a choice ("Only me", users or groups), or any change of a policy that
- * did not start as "everyone" (made "Only me" at install or by a recovery path: its "everyone" was chosen); one that
- * only turned "Only users" on or off, or changed the owner, of an install that started as "everyone" does not. Audited as `public_access_closed_youeye_sign_in` by the
- * administrator who acts, or by the app's owner for an unattended update.
+ * update that moves an installed app there (before the new release runs), by every install or reinstall with YouEye
+ * sign-in on, and once by the Control Panel's start after the release that added the reinstall's rule.
+ * Who may enter stays as it is, except with `onlyMeUnlessChosen` (the update that moves an app there, an install or
+ * reinstall that did not ask for everyone, that start): "everyone" that no administrator ever chose people for becomes
+ * "Only me", because everyone let in is the app's administrator. Only a `policy_changed` row that set people counts as
+ * a choice ("Only me", users or groups), or any change of a policy that did not start as "everyone" (made "Only me" at
+ * install or by a recovery path: its "everyone" was chosen), or one made after YouEye sign-in left the policy on fewer
+ * people than everyone (an administrator who opened it to everyone again chose it); one that only turned "Only users"
+ * on or off, or changed the owner, of an install that started as "everyone" does not. Audited as
+ * `public_access_closed_youeye_sign_in` (with `at` and the release) by the administrator who acts, or by the app's
+ * owner for an unattended update or the start.
  */
 async function closeGateForYouEyeSignInHere(input: {
-  appId: string; actorId?: string; at: 'install' | 'update'; version?: string; onlyMeUnlessChosen?: boolean;
+  appId: string; actorId?: string; at: 'install' | 'update' | 'start'; version?: string; onlyMeUnlessChosen?: boolean;
+  /** Narrow only a policy a reinstall kept (the start pass: a first install on 0.9 that chose "everyone" left no
+   * mark, and an update into YouEye sign-in already narrowed the rest). */
+  reinstalledOnly?: boolean;
 }): Promise<{ closed: boolean; onlyMe: boolean }> {
   if (!isAppId(input.appId) || (input.actorId !== undefined && !isUuid(input.actorId))) throw new Error('Invalid app');
   await ensureIdentitySchema();
   const details = json({ publicAccess: false, at: input.at, ...(input.version ? { version: String(input.version).slice(0, 128) } : {}) });
   const actor = input.actorId
     ? `(SELECT id FROM admission_principals WHERE id = ${sql(input.actorId)}::uuid)` : 'NULL::uuid';
-  const onlyMe = input.onlyMeUnlessChosen === true ? 'true' : 'false';
+  const onlyMe = input.onlyMeUnlessChosen !== true ? 'false' : input.reinstalledOnly === true ? REINSTALLED : 'true';
   const changed = await statementRows<{ installation_id: string; was_public: boolean; only_me: boolean }>(`
     eligible AS (
-      SELECT p.installation_id, p.public_access, ${onlyMe} AND p.mode = 'all_users' AND p.user_ids = '[]'::jsonb
-        AND p.group_ids = '[]'::jsonb AND NOT EXISTS (SELECT 1 FROM admission_audit a
-          WHERE a.installation_id = p.installation_id AND a.action = 'policy_changed'
-            AND (COALESCE(a.details->>'mode', 'all_users') <> 'all_users'
-              OR COALESCE(a.details->'userIds', '[]'::jsonb) NOT IN ('[]'::jsonb, 'null'::jsonb)
-              OR COALESCE(a.details->'groupIds', '[]'::jsonb) NOT IN ('[]'::jsonb, 'null'::jsonb)
-              OR NOT EXISTS (SELECT 1 FROM admission_audit b WHERE b.installation_id = p.installation_id
-                AND b.action = 'install_baseline' AND b.details->>'mode' = 'all_users'))) AS unchosen
+      SELECT p.installation_id, p.public_access, ${onlyMe} AND ${UNCHOSEN_EVERYONE} AS unchosen
       FROM admission_policies p WHERE p.app_id = ${sql(input.appId)} AND p.state IN ('ready','pending','quarantined')
       FOR UPDATE OF p
     ), changed AS (
@@ -364,6 +399,35 @@ async function closeGateForYouEyeSignInHere(input: {
     )`, 'SELECT installation_id::text, was_public, only_me FROM changed');
   clearForwardAuthCaches();
   return { closed: changed.some(row => row.was_public === true), onlyMe: changed.some(row => row.only_me === true) };
+}
+
+/** The pass `narrowYouEyeSignInOnce` records when it has run. */
+export const YOUEYE_SIGN_IN_ONLY_ME_PASS = 'youeye-sign-in-only-me';
+
+/**
+ * Once per box, at the first Control Panel start of the release that made a reinstall with YouEye sign-in start at
+ * "Only me": the same rule (`closeGateForYouEyeSignIn` with `onlyMeUnlessChosen`) for each app given (the installed
+ * apps that sign in with YouEye only), so a policy an earlier reinstall kept as "everyone" nobody chose is "Only me"
+ * too. Only reinstalled policies: a first install on 0.9 that chose "everyone" left no mark of the choice. Audited
+ * with `at: 'start'` and the release; a policy anyone chose, or one already closed and narrower, is left as it is (an
+ * open gate, which YouEye sign-in never leaves, is closed). Recorded as done only when every app was checked; an error leaves it to the next start. Returns the apps
+ * made "Only me", or null when the pass had already run.
+ */
+async function narrowYouEyeSignInOnceHere(input: { appIds: string[]; release: string }): Promise<string[] | null> {
+  if (!Array.isArray(input.appIds) || !input.appIds.every(isAppId)) throw new Error('Invalid app');
+  const release = String(input.release ?? '').slice(0, 128);
+  if (!release) throw new Error('Invalid release');
+  await ensureIdentitySchema();
+  if ((await rows(`SELECT 1 FROM admission_passes WHERE name = ${sql(YOUEYE_SIGN_IN_ONLY_ME_PASS)}`)).length) return null;
+  const narrowed: string[] = [];
+  for (const appId of input.appIds) {
+    const { onlyMe } = await closeGateForYouEyeSignInHere({ appId, at: 'start', version: release, onlyMeUnlessChosen: true,
+      reinstalledOnly: true });
+    if (onlyMe) narrowed.push(appId);
+  }
+  await command(`INSERT INTO admission_passes (name, release) VALUES (${sql(YOUEYE_SIGN_IN_ONLY_ME_PASS)}, ${sql(release)})
+    ON CONFLICT (name) DO NOTHING`);
+  return narrowed;
 }
 
 /**
@@ -499,6 +563,8 @@ export const resolveAdmissionRoute = identityOperation('admission.resolveAdmissi
 export const listAdmissionHostRoutes = identityOperation('admission.listAdmissionHostRoutes', listAdmissionHostRoutesHere);
 export const applyInstallPublicAccess = identityOperation('admission.applyInstallPublicAccess', applyInstallPublicAccessHere);
 export const closeGateForYouEyeSignIn = identityOperation('admission.closeGateForYouEyeSignIn', closeGateForYouEyeSignInHere);
+export const unchosenEveryone = identityOperation('admission.unchosenEveryone', unchosenEveryoneHere);
+export const narrowYouEyeSignInOnce = identityOperation('admission.narrowYouEyeSignInOnce', narrowYouEyeSignInOnceHere);
 export const switchYouEyeSignInGate = identityOperation('admission.switchYouEyeSignInGate', switchYouEyeSignInGateHere);
 export const setGateBypass = identityOperation('admission.setGateBypass', setGateBypassHere);
 export const saveResourceOwnership = identityOperation('admission.saveResourceOwnership', saveResourceOwnershipHere);

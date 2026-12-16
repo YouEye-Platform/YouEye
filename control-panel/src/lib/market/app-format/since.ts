@@ -32,7 +32,7 @@ export interface FieldSince {
   since: string;
   /**
    * A value row: only this value of a field older boxes read (`page` of `provides[].type`). A trailing `*` matches
-   * by prefix (`connect-type:*`).
+   * by prefix (`connect-type:*`); a `*` at both ends, a value that holds the text between (`*{int}*`).
    */
   value?: string;
 }
@@ -94,6 +94,12 @@ export const FIELDS_SINCE: readonly FieldSince[] = [
   { document: 'app', field: 'gate_bypass', since: '0.9.0' },
   // A sidecar mounts a household shared folder itself (main's `shared:` is in the first format).
   { document: 'app', field: 'sidecars[].shared', since: '0.9.0' },
+  // A bypass path with a segment of digits (`/{int}/api`, Prowlarr's per-indexer feeds): an older box refuses the path.
+  { document: 'app', field: 'gate_bypass[].paths[]', value: '*{int}*', since: '0.10.0' },
+  // An app that serves AI models (an OpenAI-compatible API at `http://<app>:<port>/v1`) becomes a YouEye AI provider.
+  { document: 'app', field: 'provides[].type', value: 'ai-models', since: '0.10.0' },
+  // Away-from-home apps (Tailscale, NetBird, Pangolin): no web page, a status command, the box's own address.
+  { document: 'app', field: 'remote_access', since: '0.10.0' },
 ];
 
 /**
@@ -113,6 +119,10 @@ export const VARIABLES_SINCE: readonly { variable: string; since: string }[] = [
   { variable: 'peer.page.icon', since: '0.6.24' },
   { variable: 'peer.page.audience', since: '0.6.24' },
   { variable: 'access.youeye_sign_in', since: '0.9.0' },
+  { variable: 'platform.lan_address', since: '0.10.0' },
+  { variable: 'platform.lan_cidr', since: '0.10.0' },
+  { variable: 'remote_access.routes', since: '0.10.0' },
+  { variable: 'remote_access.exit_node', since: '0.10.0' },
 ];
 
 export interface FieldUse extends FieldSince {
@@ -120,15 +130,16 @@ export interface FieldUse extends FieldSince {
   file: string;
 }
 
-/** Whether a field's value is `expected` (a trailing `*` matches by prefix). */
+/** Whether a field's value is `expected` (a trailing `*` matches by prefix, `*text*` a value that holds the text). */
 function valueMatches(node: unknown, expected: string): boolean {
   if (typeof node !== 'string') return false;
+  if (expected.length > 2 && expected.startsWith('*') && expected.endsWith('*')) return node.includes(expected.slice(1, -1));
   return expected.endsWith('*') ? node.startsWith(expected.slice(0, -1)) : node === expected;
 }
 
 /**
  * True when `field` (see FieldSince.field) is present anywhere in the raw document `value`; with `expected`, only
- * where it holds that value (a trailing `*` matches by prefix).
+ * where it holds that value (`valueMatches`).
  */
 export function hasField(value: unknown, field: string, expected?: string): boolean {
   const walk = (node: unknown, parts: string[]): boolean => {

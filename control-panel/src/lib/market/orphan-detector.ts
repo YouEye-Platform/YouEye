@@ -233,10 +233,8 @@ export async function cleanupOrphan(orphan: OrphanResource): Promise<{ success: 
         if ((current.metadata?.used_by?.length ?? 0) > 0) throw new Error('Storage is still attached to an instance');
         const deleted = await incReq('DELETE', `/1.0/storage-pools/${encodeURIComponent(pool)}/volumes/custom/${encodeURIComponent(volume)}`);
         if (deleted.type === 'error') throw new Error('Incus refused to delete app storage');
-        if (deleted.type === 'async' && deleted.operation) {
-          const waited = await incReq('GET', `${deleted.operation}/wait?timeout=60`, undefined, { timeout: 70_000 });
-          if (waited.type === 'error') throw new Error('App storage deletion failed');
-        }
+        const { waitForIncusOperation } = await import('../incus/operations');
+        await waitForIncusOperation(deleted, 60, 'App storage deletion');
         return { success: true };
       }
 

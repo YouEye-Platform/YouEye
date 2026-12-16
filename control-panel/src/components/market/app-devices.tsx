@@ -161,7 +161,7 @@ export function AppDevices({ appId, appName }: { appId: string; appName: string 
   const homeNetworkError = useHomeNetworkError();
   const lanAccessHint = useLanAccessHint();
   const [status, setStatus] = useState<AppDeviceStatus | null>(null);
-  const [network, setNetwork] = useState<AppLanAccessStatus | null>(null);
+  const [networkStatus, setNetwork] = useState<AppLanAccessStatus | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const gpu = useAppGpu(appId);
@@ -216,6 +216,8 @@ export function AppDevices({ appId, appName }: { appId: string; appName: string 
     }
   };
 
+  // An away-from-home app has its own "Your whole home network" switch (app-remote-access.tsx).
+  const network = networkStatus?.awayFromHome ? null : networkStatus;
   if (!network && !wantsDevices) return null;
   const lan = status?.lan ?? null;
   return (

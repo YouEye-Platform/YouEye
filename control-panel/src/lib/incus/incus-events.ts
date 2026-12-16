@@ -1,69 +1,35 @@
-import { createHash, randomBytes } from 'node:crypto';
 import type { Duplex } from 'node:stream';
+import { clientFrame, parseFrames, readUpgrade, upgradeRequest } from './websocket';
 
 /**
- * Incus lifecycle events (`GET /1.0/events?type=lifecycle`), which Incus serves only over a WebSocket. This is the
- * small client side of RFC 6455 the Control Panel needs: one handshake, unmasked server frames (text, continuation,
- * ping, close) and masked pong and close replies.
+ * Incus lifecycle events (`GET /1.0/events?type=lifecycle`), which Incus serves only over a WebSocket (the client
+ * side of RFC 6455 is in ./websocket): unmasked server frames (text, continuation, ping, close) and masked pong and
+ * close replies.
  */
 
-export interface LifecycleEvent { action: string; source: string; project?: string }
+export interface LifecycleEvent {
+  action: string;
+  source: string;
+  project?: string;
+  /**
+   * Whether a client asked for it (the event names a requestor). Incus's own actions name none: a `boot.autorestart`
+   * restart after a crash is `instance-restarted` with no requestor, an API or CLI restart names its client.
+   */
+  requested: boolean;
+}
 
-const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 1 << 20;
 
-export interface WsFrame { fin: boolean; opcode: number; payload: Buffer }
-
-/** Split complete frames off the front of `buffer`; returns them and the incomplete rest. */
-export function parseFrames(buffer: Buffer): { frames: WsFrame[]; rest: Buffer } {
-  const frames: WsFrame[] = [];
-  let offset = 0;
-  while (buffer.length - offset >= 2) {
-    const first = buffer[offset];
-    const second = buffer[offset + 1];
-    let length = second & 0x7f;
-    let header = 2;
-    if (length === 126) {
-      if (buffer.length - offset < 4) break;
-      length = buffer.readUInt16BE(offset + 2);
-      header = 4;
-    } else if (length === 127) {
-      if (buffer.length - offset < 10) break;
-      const big = buffer.readBigUInt64BE(offset + 2);
-      if (big > BigInt(MAX_MESSAGE)) throw new Error('Incus event frame is too large');
-      length = Number(big);
-      header = 10;
-    }
-    const masked = (second & 0x80) !== 0;
-    const maskLength = masked ? 4 : 0;
-    if (length > MAX_MESSAGE) throw new Error('Incus event frame is too large');
-    if (buffer.length - offset < header + maskLength + length) break;
-    const payload = Buffer.from(buffer.subarray(offset + header + maskLength, offset + header + maskLength + length));
-    if (masked) {
-      const mask = buffer.subarray(offset + header, offset + header + 4);
-      for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
-    }
-    frames.push({ fin: (first & 0x80) !== 0, opcode: first & 0x0f, payload });
-    offset += header + maskLength + length;
-  }
-  return { frames, rest: buffer.subarray(offset) };
-}
-
-/** A masked client frame (RFC 6455 requires clients to mask). Control payloads are short. */
-export function clientFrame(opcode: number, payload: Buffer = Buffer.alloc(0)): Buffer {
-  if (payload.length > 125) throw new Error('client frames here carry at most 125 bytes');
-  const mask = randomBytes(4);
-  const masked = Buffer.from(payload);
-  for (let i = 0; i < masked.length; i++) masked[i] ^= mask[i % 4];
-  return Buffer.concat([Buffer.from([0x80 | opcode, 0x80 | payload.length]), mask, masked]);
-}
+export { clientFrame, parseFrames, type WsFrame } from './websocket';
 
 /** The lifecycle event in one Incus event message, or undefined for anything else. */
 export function lifecycleEventOf(message: string): LifecycleEvent | undefined {
   try {
-    const event = JSON.parse(message) as { type?: string; project?: string; metadata?: { action?: unknown; source?: unknown } };
+    const event = JSON.parse(message) as { type?: string; project?: string; metadata?: { action?: unknown; source?: unknown; requestor?: unknown } };
     if (event.type !== 'lifecycle' || typeof event.metadata?.action !== 'string' || typeof event.metadata.source !== 'string') return undefined;
-    return { action: event.metadata.action, source: event.metadata.source, project: event.project };
+    const requestor = event.metadata.requestor;
+    return { action: event.metadata.action, source: event.metadata.source, project: event.project,
+      requested: !!requestor && typeof requestor === 'object' && Object.keys(requestor).length > 0 };
   } catch {
     return undefined;
   }
@@ -86,8 +52,7 @@ export function watchLifecycleEvents(
   onOpen: () => void,
   idle: { pingAfterMs: number; answerWithinMs: number } = { pingAfterMs: 300_000, answerWithinMs: 60_000 },
 ): { close(): void; closed: Promise<void> } {
-  const key = randomBytes(16).toString('base64');
-  const expectedAccept = createHash('sha1').update(key + WS_GUID).digest('base64');
+  const { request, expectedAccept } = upgradeRequest('/1.0/events?type=lifecycle');
   let socket: Duplex;
   let opened = false;
   let buffer = Buffer.alloc(0);
@@ -117,16 +82,7 @@ export function watchLifecycleEvents(
       if (opened) resolve(); else reject(error);
     };
     socket = open(() => {
-      socket.write([
-        'GET /1.0/events?type=lifecycle HTTP/1.1',
-        'Host: localhost',
-        'Upgrade: websocket',
-        'Connection: Upgrade',
-        `Sec-WebSocket-Key: ${key}`,
-        'Sec-WebSocket-Version: 13',
-        '',
-        '',
-      ].join('\r\n'));
+      socket.write(request);
     });
     const keepAlive = (socket as Duplex & { setKeepAlive?: (on: boolean, delay: number) => void }).setKeepAlive;
     keepAlive?.call(socket, true, 30_000);
@@ -135,17 +91,10 @@ export function watchLifecycleEvents(
       if (opened) armIdle();
       try {
         if (!opened) {
-          const end = buffer.indexOf('\r\n\r\n');
-          if (end < 0) {
-            if (buffer.length > 16_384) throw new Error('Incus event handshake is too long');
-            return;
-          }
-          const lines = buffer.subarray(0, end).toString('latin1').split('\r\n');
-          const status = Number(lines[0]?.split(' ')[1]);
-          const accept = lines.find((line) => /^sec-websocket-accept:/i.test(line))?.split(':')[1]?.trim();
-          if (status !== 101 || accept !== expectedAccept) throw new Error(`Incus events answered ${lines[0] ?? 'nothing'}`);
+          const rest = readUpgrade(buffer, expectedAccept, 'Incus events');
+          if (rest === null) return;
           opened = true;
-          buffer = buffer.subarray(end + 4);
+          buffer = Buffer.from(rest);
           armIdle();
           onOpen();
         }

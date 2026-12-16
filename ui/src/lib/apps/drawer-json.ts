@@ -8,11 +8,17 @@
 import type { AppWithConfig, UserApps } from "@/lib/db/queries/apps";
 import { hasSettingsPanel } from "@/lib/surfaces/normalize";
 import { appConnect, connectPageUrl, opensConnectPage } from "@/lib/apps/connect";
+import { safeActionUrl } from "@/lib/notifications/action-url";
 
 export interface DrawerJsonOptions {
   /** The public host the request came to (for apps on their own subdomain) */
   host: string;
   proto?: string;
+}
+
+/** A path on the app's own address: one leading slash, then nothing a browser would read as another host. */
+export function isAppPath(path: string): boolean {
+  return path.startsWith("/") && safeActionUrl(path) === path;
 }
 
 export function appUrl(app: AppWithConfig, { host, proto = "https" }: DrawerJsonOptions): string {
@@ -21,7 +27,9 @@ export function appUrl(app: AppWithConfig, { host, proto = "https" }: DrawerJson
   if (opensConnectPage(app.manifest)) return connectPageUrl(app.id, `${proto}://${baseDomain}`);
   if (!app.subdomain) return app.containerUrl ?? `/app/${app.id}`;
   const baseUrl = `${proto}://${app.subdomain}.${baseDomain}`;
-  return app.ssoEntryUrl ? `${baseUrl}${app.ssoEntryUrl}` : baseUrl;
+  // The sign-in entry comes from the app's manifest: only a path on the app's own address ("/login"), never one that
+  // would change the host ("@other.example", "//other.example") or leave the web.
+  return app.ssoEntryUrl && isAppPath(app.ssoEntryUrl) ? `${baseUrl}${app.ssoEntryUrl}` : baseUrl;
 }
 
 export function drawerAppJson(app: AppWithConfig, options: DrawerJsonOptions) {

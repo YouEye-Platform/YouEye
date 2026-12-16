@@ -13,7 +13,7 @@ import {
 } from './store';
 import {
   appContainerAddress,
-  grantBridgeAccess, refreshBridgeAccess, revokeBridgeAccess, waitForConnectionAddress,
+  grantBridgeAccess, refreshBridgeAccess, revokeBridgeAccess, waitForConnectionAddress, type TargetAddressWaits,
   SYSTEM_APP_IDS,
   withAppNetworkOperationLock,
 } from '../incus/app-network';
@@ -24,8 +24,10 @@ import { restartContainer } from '../incus/snapshot';
 import { CONTAINER_DOMAIN } from '../market/constants';
 import { readInstallMetadata, listInstalledApps } from '../market/metadata';
 import { readInstalledAppManifest } from '../market/frozen-manifest';
+import { ConnectionTargetStoppedError, isConnectionTargetStopped } from './target-stopped';
 import { connectionPort } from '../market/connection-port';
 import { injectCaddyRootCA } from '../market/caddy-ca';
+import { readCaddyRootCertificate } from '../caddy/root-ca';
 import { readFile } from 'fs/promises';
 import { listInternetGrants } from './internet-store';
 import { addScopedAppGrantRoute, removeScopedAppGrantRoute } from '../caddy/client';
@@ -37,6 +39,7 @@ import { runConnectionWiring, type WiringResult } from '../market/wire-runner';
 import { networkConnectEntry, usesPublicUrl } from '../market/connect-peer';
 import { scheduleAppDnsRepair } from './dns-repair';
 import { isIntendedRestart } from '../apps/intended-restarts';
+import { forgetUIRegistrations } from '../market/ui-registrations-cache';
 
 // ─── UI Connection Push ──────────────────────────────────────
 // Push bridge/connection state to YE-UI whenever bridges change.
@@ -303,12 +306,14 @@ export async function pushConnectionsToUI(appId: string, options: { required?: b
           if (!hostname || b.url !== `https://${hostname}`) {
             throw new Error(`Scoped proxy hostname of connection ${b.id} differs from the installed target ${targetId}`);
           }
+          // Caddy's root, read once per start of Caddy (not on each 30-second pass).
           const [address, ca] = await Promise.all([
             getIncusContainerIP('youeye-caddy'),
-            incusDownloadFile('youeye-caddy', '/data/caddy/pki/authorities/local/root.crt'),
+            readCaddyRootCertificate(),
           ]);
+          if (!ca) throw new Error('Caddy\'s root certificate could not be read');
           transport = managedProxyTransport({ schema: 'youeye.managed-proxy.v1',
-            address, hostname, ca: ca.toString('utf8') }, b.url);
+            address, hostname, ca }, b.url);
         }
         return {
           appId: targetId,
@@ -345,9 +350,9 @@ export async function pushConnectionsToUI(appId: string, options: { required?: b
       available,
     };
 
-    // Only reconciliation supplies a freshly read pass-local database snapshot.
-    // Missing/changed projections still use the authenticated write below; no
-    // cross-pass remembered success can hide a UI restart or external change.
+    // Only reconciliation supplies `observed`: its read of the dashboard's registrations, kept until a write here or
+    // a registration, a start of the dashboard or its database, or 10 minutes (ui-registrations-cache.ts). Missing or
+    // changed projections still use the authenticated write below.
     if (sameConnectionProjection(options.observed, { bridges: resolved, internet: payload.internet, available })) return;
 
     if (options.auditOnly) throw new UIProjectionDriftError(appId);
@@ -359,7 +364,7 @@ export async function pushConnectionsToUI(appId: string, options: { required?: b
         'X-UI-Bridge-Token': _bridgeToken,
       },
       body: JSON.stringify(payload),
-    });
+    }).finally(forgetUIRegistrations);
     if (!response.ok) throw new Error('UI connection projection was not accepted');
   } catch (error) {
     if (error instanceof UIProjectionDriftError) throw error;
@@ -542,6 +547,11 @@ async function createScopedProxyGrant(bridge: Bridge): Promise<{ url: string; pa
 
   const targetPrimary = primaryContainer(targetMeta);
   const targetContainer = targetPrimary?.containerName || toContainer;
+  // The route goes to the app's address now: a stopped app has none to give (409, never a 500).
+  if ((await instanceRunning(targetContainer)) === false) {
+    throw new ConnectionTargetStoppedError(
+      await readInstalledAppManifest(bridge.to).then((m) => m.metadata.name || bridge.to, () => bridge.to));
+  }
   const targetIp = await appContainerAddress(targetContainer, bridge.to);
 
   // A scoped connection reaches the app's web page: an app without one has nothing to proxy.
@@ -1234,15 +1244,15 @@ async function rewireBridgeLocked(bridgeId: string): Promise<'wired' | 'failed' 
  * Point an active network connection's ACLs (both ways if it has two) at the peers' current addresses. A consumer whose
  * DNS rule this adds (it started before 0.6.21) is restarted once, in the background (`dns-repair.ts`).
  */
-async function refreshBridgeGrants(bridge: Bridge): Promise<void> {
+async function refreshBridgeGrants(bridge: Bridge, addressWaits?: TargetAddressWaits): Promise<void> {
   if (!bridge.active || !isNetworkConnection(bridge)) return;
   const fromContainer = await resolveContainerName(bridge.from);
   const toContainer = await resolveContainerName(bridge.to);
-  if ((await refreshBridgeAccess(fromContainer, bridge.to, toContainer)).dnsRuleAdded) {
+  if ((await refreshBridgeAccess(fromContainer, bridge.to, toContainer, addressWaits)).dnsRuleAdded) {
     scheduleAppDnsRepair(bridge.from, fromContainer, bridge.to);
   }
   if (bridge.direction === 'both-ways'
-    && (await refreshBridgeAccess(toContainer, bridge.from, fromContainer)).dnsRuleAdded) {
+    && (await refreshBridgeAccess(toContainer, bridge.from, fromContainer, addressWaits)).dnsRuleAdded) {
     scheduleAppDnsRepair(bridge.to, toContainer, bridge.from);
   }
 }
@@ -1257,6 +1267,8 @@ export async function refreshConnectionGrants(appId?: string): Promise<string[]>
   // The periodic pass skips connections with a stopped side: nothing flows, and starting an app refreshes its own
   // connections (apps/lifecycle.ts). One instance listing per pass; if it fails, every connection is checked.
   const running = appId ? null : await runningInstances();
+  // A started target with no lease yet is waited for once in this pass, however many connections wait for it.
+  const addressWaits: TargetAddressWaits = new Map();
   for (const bridge of await loadBridges()) {
     if (appId && bridge.from !== appId && bridge.to !== appId) continue;
     if (running && bridge.active && isNetworkConnection(bridge)) {
@@ -1264,7 +1276,7 @@ export async function refreshConnectionGrants(appId?: string): Promise<string[]>
       if (!running.has(from) || !running.has(to)) continue;
     }
     try {
-      await refreshBridgeGrants(bridge);
+      await refreshBridgeGrants(bridge, addressWaits);
     } catch (error) {
       failed.push(bridge.id);
       console.error(`[bridges] Refreshing connection ${bridge.id} failed: ${describeErrorChainForLog(error)}`);
@@ -1398,6 +1410,8 @@ async function activateBridgeLocked(bridgeId: string): Promise<{ bridge: Bridge 
       }
     }
     const suffix = rollbackErrors.length > 0 ? `; rollback failed: ${rollbackErrors.join(', ')}` : '';
+    // Nothing was made yet for a stopped target's scoped connection: the person's answer is to start it.
+    if (isConnectionTargetStopped(error) && rollbackErrors.length === 0) throw error;
     throw new Error(`Bridge activation ${bridgeId} failed${suffix}`);
   }
 }

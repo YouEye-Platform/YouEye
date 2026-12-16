@@ -2,6 +2,7 @@ package controlapi
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -54,6 +57,8 @@ type SSEEvent struct {
 	// download's percent, a database move's steps), which are printed as they are.
 	UpdateStage string `json:"updateStage,omitempty"`
 	Shown       bool   `json:"shown,omitempty"`
+	// JobID is the app queue's job the stream follows (an install's "queued" events).
+	JobID string `json:"jobId,omitempty"`
 }
 
 // RequestTimeout bounds an ordinary Control Panel request, which the Control Panel answers at once.
@@ -69,8 +74,132 @@ type Client struct {
 	baseURL    string
 	token      string
 	httpClient *http.Client
-	// longClient shares httpClient's transport, with LongRequestTimeout.
+	// longClient shares httpClient's transport, with LongRequestTimeout; pingClient, with a short bound.
 	longClient *http.Client
+	pingClient *http.Client
+
+	// restartWait: how a request that finds the Control Panel restarting waits for it (nil: it does not).
+	restartWait *RestartWait
+	mu          sync.Mutex
+	said        bool
+}
+
+// RestartWait is how the client waits for a Control Panel that does not answer because it is restarting or starting
+// (Spine restarts it once app work has ended, for a new address or new YouEye ID clients; after a boot it starts some
+// seconds after Spine). A request that gets no answer, or 502/503 from in front of it, waits up to Limit for it to
+// answer again and is sent again; Say is called once per client, the first time it waits.
+type RestartWait struct {
+	Limit time.Duration
+	Poll  time.Duration
+	// Coming reports that the Control Panel is restarting or starting (a restart waits or runs, its container is
+	// starting, the box has just started). When it says no, a Control Panel that does not answer fails as before.
+	Coming func() bool
+	Say    func()
+	Sleep  func(time.Duration)
+}
+
+// RestartWaitLine is what the CLI prints once when it waits for the Control Panel.
+const RestartWaitLine = "The Control Panel is restarting; waiting up to 3 minutes..."
+
+// SetRestartWait makes the client wait for a restarting Control Panel (nil: never).
+func (c *Client) SetRestartWait(w *RestartWait) { c.restartWait = w }
+
+// restartRetries bounds how often one request is sent again after a wait.
+const restartRetries = 2
+
+func (w *RestartWait) pause() {
+	poll := w.Poll
+	if poll <= 0 {
+		poll = 2 * time.Second
+	}
+	if w.Sleep != nil {
+		w.Sleep(poll)
+		return
+	}
+	time.Sleep(poll)
+}
+
+// AwaitRestart waits for a Control Panel that does not answer while it restarts or starts, and reports whether it
+// answers now. Without a RestartWait, or when nothing says it is coming, it does not wait.
+func (c *Client) AwaitRestart() bool { return c.awaitRestart(true) }
+
+// awaitRestart: upIsRetry says whether a Control Panel that answers at the first look is worth the request again (a
+// dropped connection: yes; its own 503: no, that was its answer).
+func (c *Client) awaitRestart(upIsRetry bool) bool {
+	w := c.restartWait
+	if w == nil {
+		return false
+	}
+	if c.ping() {
+		return upIsRetry
+	}
+	coming := w.Coming == nil || w.Coming()
+	if !coming {
+		// The moment between a restart's stop and its start: look once more.
+		w.pause()
+		if c.ping() {
+			return upIsRetry
+		}
+		if !w.Coming() {
+			return false
+		}
+	}
+	c.mu.Lock()
+	say := !c.said
+	c.said = true
+	c.mu.Unlock()
+	if say && w.Say != nil {
+		w.Say()
+	}
+	limit := w.Limit
+	if limit <= 0 {
+		limit = 3 * time.Minute
+	}
+	deadline := time.Now().Add(limit)
+	for time.Now().Before(deadline) {
+		w.pause()
+		if c.ping() {
+			return true
+		}
+	}
+	return false
+}
+
+// restartGap reports whether a request's failure looks like a Control Panel that is not there (a refused or dropped
+// connection before any answer), as opposed to a timeout or an answer of its own.
+func restartGap(err error) bool {
+	if err == nil {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return false
+	}
+	return notReached(err) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// notReached: the request never got to the Control Panel whole: the connection was refused, or closed before the
+// request was written (a broken pipe, or net/http's unexported "server closed idle connection", which it returns
+// only when the connection closed before the request went out).
+func notReached(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) ||
+		strings.Contains(err.Error(), "http: server closed idle connection")
+}
+
+// proxyGap reports whether a 502 or 503 came from in front of the Control Panel rather than from it: the Control
+// Panel answers its refusals as JSON with an error.
+func proxyGap(status int, body []byte) bool {
+	if status != http.StatusBadGateway && status != http.StatusServiceUnavailable {
+		return false
+	}
+	var answer map[string]interface{}
+	if json.Unmarshal(body, &answer) == nil {
+		if _, own := answer["error"]; own {
+			return false
+		}
+	}
+	return true
 }
 
 // HTTPError is a Control Panel answer that is not a success. Error keeps the raw form; Field reads a text field of
@@ -78,6 +207,8 @@ type Client struct {
 type HTTPError struct {
 	StatusCode int
 	Body       []byte
+	// Resent: the answer is to the request sent again after the Control Panel restarted (an install: see PostSSEJob).
+	Resent bool
 }
 
 func (e *HTTPError) Error() string {
@@ -110,13 +241,17 @@ func NewClientAt(baseURL, token string) *Client {
 		token:      token,
 		httpClient: &http.Client{Timeout: RequestTimeout, Transport: transport},
 		longClient: &http.Client{Timeout: LongRequestTimeout, Transport: transport},
+		pingClient: &http.Client{Timeout: 5 * time.Second, Transport: transport},
 	}
 }
 
-func (c *Client) Available() bool {
+// Available reports whether the Control Panel answers now (no wait).
+func (c *Client) Available() bool { return c.ping() }
+
+func (c *Client) ping() bool {
 	req, _ := http.NewRequest("GET", c.baseURL+"/api/ping", nil)
 	req.Header.Set("X-CLI-Token", c.token)
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.pingClient.Do(req)
 	if err != nil {
 		return false
 	}
@@ -128,29 +263,93 @@ func (c *Client) HasToken() bool {
 	return c.token != ""
 }
 
-func (c *Client) doRequest(method, path string, body io.Reader) (*http.Response, error) {
+func (c *Client) doRequest(method, path string, body []byte) (*http.Response, error) {
 	return c.doRequestWith(c.httpClient, method, path, body)
 }
 
-func (c *Client) doRequestWith(client *http.Client, method, path string, body io.Reader) (*http.Response, error) {
-	req, err := http.NewRequest(method, c.baseURL+path, body)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("X-CLI-Token", c.token)
-	// CSRF routes pre-check that the header EXISTS before the CLI-token bypass
-	// in verifyCSRFToken can apply — send a placeholder; the CLI token is the
-	// real credential.
-	req.Header.Set("X-CSRF-Token", "cli")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := client.Do(req)
-	var netErr net.Error
-	if err != nil && errors.As(err, &netErr) && netErr.Timeout() {
-		return nil, &TimeoutError{Limit: client.Timeout, Err: err}
-	}
+func (c *Client) doRequestWith(client *http.Client, method, path string, body []byte) (*http.Response, error) {
+	return c.do(client, method, path, body, nil, method == http.MethodGet || method == http.MethodHead)
+}
+
+// RestartedError: the connection broke off (the Control Panel may have restarted) while it took a request that is not sent twice (it changes something,
+// and a dropped connection does not say whether it was done). The Control Panel answers again.
+type RestartedError struct{ Err error }
+
+func (e *RestartedError) Error() string {
+	return "the connection to the Control Panel broke off while it took this request (it may have restarted), so it may or may not have been done: check, then run the command again if it was not"
+}
+func (e *RestartedError) Unwrap() error { return e.Err }
+
+// do sends a request with the CLI's headers. A Control Panel that is not there while it restarts is waited for. The
+// request is sent again (restartRetries times at most) when the connection was refused (nothing of it reached the
+// Control Panel), or when it is repeatable (a read, or an install, which the Control Panel's queue answers once: a
+// second one is told the job of the first). A request that changes something and whose connection was dropped, or
+// answered 502/503 from in front of the Control Panel, may have been done before the restart: it is not sent twice,
+// and the caller gets a RestartedError once the Control Panel answers again.
+func (c *Client) do(client *http.Client, method, path string, body []byte, header http.Header, repeatable bool) (*http.Response, error) {
+	resp, _, err := c.sendCounted(client, method, path, body, header, repeatable)
 	return resp, err
+}
+
+// sendCounted is do that also says whether the answer is to a request sent again after an earlier try that may have
+// reached the Control Panel (a refused connection never did: that answer is to the only request it got).
+func (c *Client) sendCounted(client *http.Client, method, path string, body []byte, header http.Header, repeatable bool) (*http.Response, bool, error) {
+	mayHaveReached := false
+	for attempt := 0; ; attempt++ {
+		var reader io.Reader
+		if body != nil {
+			reader = bytes.NewReader(body)
+		}
+		req, err := http.NewRequest(method, c.baseURL+path, reader)
+		if err != nil {
+			return nil, false, err
+		}
+		req.Header.Set("X-CLI-Token", c.token)
+		// CSRF routes pre-check that the header EXISTS before the CLI-token bypass
+		// in verifyCSRFToken can apply — send a placeholder; the CLI token is the
+		// real credential.
+		req.Header.Set("X-CSRF-Token", "cli")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for name, values := range header {
+			for _, value := range values {
+				req.Header.Set(name, value)
+			}
+		}
+		resp, err := client.Do(req)
+		retry := attempt < restartRetries && c.restartWait != nil
+		if err != nil {
+			if retry && restartGap(err) {
+				if repeatable || notReached(err) {
+					if c.awaitRestart(true) {
+						mayHaveReached = mayHaveReached || !notReached(err)
+						continue
+					}
+				} else if c.awaitRestart(true) {
+					return nil, false, &RestartedError{Err: err}
+				}
+			}
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				return nil, false, &TimeoutError{Limit: client.Timeout, Err: err}
+			}
+			return nil, false, err
+		}
+		if retry && (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable) {
+			data, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+			resp.Body.Close()
+			if readErr == nil && proxyGap(resp.StatusCode, data) && c.awaitRestart(false) {
+				if !repeatable {
+					return nil, false, &RestartedError{Err: fmt.Errorf("HTTP %d from in front of the Control Panel", resp.StatusCode)}
+				}
+				mayHaveReached = true
+				continue
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(data))
+		}
+		return resp, mayHaveReached, nil
+	}
 }
 
 // TimeoutError: the Control Panel took the request but did not answer within Limit. The work may still be running.
@@ -248,16 +447,11 @@ func (c *Client) PostLong(path string, payload interface{}) (map[string]interfac
 }
 
 func (c *Client) post(client *http.Client, path string, payload interface{}) (map[string]interface{}, error) {
-	var bodyReader io.Reader
-	if payload != nil {
-		data, err := json.Marshal(payload)
-		if err != nil {
-			return nil, err
-		}
-		bodyReader = strings.NewReader(string(data))
+	body, err := jsonBody(payload)
+	if err != nil {
+		return nil, err
 	}
-
-	resp, err := c.doRequestWith(client, "POST", path, bodyReader)
+	resp, err := c.doRequestWith(client, "POST", path, body)
 	if err != nil {
 		return nil, unreachable(err)
 	}
@@ -338,16 +532,11 @@ func (c *Client) send(method, path string, payload interface{}) (map[string]inte
 }
 
 func (c *Client) sendWith(client *http.Client, method, path string, payload interface{}) (map[string]interface{}, error) {
-	var bodyReader io.Reader
-	if payload != nil {
-		data, err := json.Marshal(payload)
-		if err != nil {
-			return nil, err
-		}
-		bodyReader = strings.NewReader(string(data))
+	body, err := jsonBody(payload)
+	if err != nil {
+		return nil, err
 	}
-
-	resp, err := c.doRequestWith(client, method, path, bodyReader)
+	resp, err := c.doRequestWith(client, method, path, body)
 	if err != nil {
 		return nil, unreachable(err)
 	}
@@ -399,43 +588,11 @@ func (c *Client) Delete(path string) (map[string]interface{}, error) {
 // change restarts every installed app and can legitimately run for many
 // minutes; only the response headers are deadline-bound.
 func (c *Client) PostSSEJSON(path string, payload interface{}, handler func(raw string)) error {
-	var bodyReader io.Reader
-	if payload != nil {
-		data, err := json.Marshal(payload)
-		if err != nil {
-			return err
-		}
-		bodyReader = strings.NewReader(string(data))
-	}
-
-	req, err := http.NewRequest("POST", c.baseURL+path, bodyReader)
+	resp, err := c.openStream(path, payload, false)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("X-CLI-Token", c.token)
-	req.Header.Set("X-CSRF-Token", "cli")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
-
-	streamClient := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
-			ResponseHeaderTimeout: 2 * time.Minute,
-		},
-	}
-	resp, err := streamClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("control panel unreachable: %w", err)
-	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode == 401 {
-		return fmt.Errorf("unauthorized -- CLI token missing or invalid")
-	}
-	if resp.StatusCode != 200 && resp.StatusCode != 201 {
-		body, _ := io.ReadAll(resp.Body)
-		return &HTTPError{StatusCode: resp.StatusCode, Body: body}
-	}
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -451,46 +608,70 @@ func (c *Client) PostSSEJSON(path string, payload interface{}, handler func(raw 
 
 // PostSSE sends a POST and streams SSE events, calling handler for each event.
 func (c *Client) PostSSE(path string, payload interface{}, handler func(event SSEEvent)) error {
-	var bodyReader io.Reader
-	if payload != nil {
-		data, err := json.Marshal(payload)
-		if err != nil {
-			return err
-		}
-		bodyReader = strings.NewReader(string(data))
-	}
-
-	req, err := http.NewRequest("POST", c.baseURL+path, bodyReader)
+	resp, err := c.openStream(path, payload, false)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("X-CLI-Token", c.token)
-	req.Header.Set("X-CSRF-Token", "cli")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
-	streamClient := &http.Client{Transport: &http.Transport{
-		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
-		ResponseHeaderTimeout: 2 * time.Minute,
-	}}
-	resp, err := streamClient.Do(req)
+	defer resp.Body.Close()
+	return streamEvents(resp, handler)
+}
+
+// PostSSEJob is PostSSE for an install: it also returns the app queue's job the stream follows (the X-App-Job header
+// of an install's stream; "" when there is none), so a caller whose stream breaks off can follow the job. An install
+// is sent again after a Control Panel restart: if the first one reached the queue, the second is answered 409
+// install-queued with that job.
+func (c *Client) PostSSEJob(path string, payload interface{}, handler func(event SSEEvent)) (string, error) {
+	resp, err := c.openStream(path, payload, true)
 	if err != nil {
-		return fmt.Errorf("control panel unreachable: %w", err)
+		return "", err
 	}
 	defer resp.Body.Close()
+	return resp.Header.Get("X-App-Job"), streamEvents(resp, handler)
+}
 
-	if resp.StatusCode == 401 {
-		return fmt.Errorf("unauthorized -- CLI token missing or invalid")
-	}
-	if resp.StatusCode != 200 && resp.StatusCode != 201 {
-		body, _ := io.ReadAll(resp.Body)
-		return &HTTPError{StatusCode: resp.StatusCode, Body: body}
-	}
-
-	err = scanSSEEvents(resp.Body, handler)
+// streamEvents reads an SSE answer; a stream that breaks off before its last event is a StreamLostError.
+func streamEvents(resp *http.Response, handler func(event SSEEvent)) error {
+	err := scanSSEEvents(resp.Body, handler)
 	if err != nil && !errors.Is(err, ErrSSETerminalFailure) {
 		return &StreamLostError{Err: err}
 	}
 	return err
+}
+
+// openStream sends a POST whose answer is a stream. It has NO overall timeout (a server URL change restarts every
+// installed app and can run for many minutes); only the response headers are deadline-bound. A refusal is an
+// HTTPError; the caller reads the stream. repeatable: see do.
+func (c *Client) openStream(path string, payload interface{}, repeatable bool) (*http.Response, error) {
+	body, err := jsonBody(payload)
+	if err != nil {
+		return nil, err
+	}
+	streamClient := &http.Client{Transport: &http.Transport{
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
+		ResponseHeaderTimeout: 2 * time.Minute,
+	}}
+	resp, resent, err := c.sendCounted(streamClient, "POST", path, body, http.Header{"Accept": {"text/event-stream"}}, repeatable)
+	if err != nil {
+		return nil, fmt.Errorf("control panel unreachable: %w", err)
+	}
+	if resp.StatusCode == 401 {
+		resp.Body.Close()
+		return nil, fmt.Errorf("unauthorized -- CLI token missing or invalid")
+	}
+	if resp.StatusCode != 200 && resp.StatusCode != 201 {
+		data, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return nil, &HTTPError{StatusCode: resp.StatusCode, Body: data, Resent: resent}
+	}
+	return resp, nil
+}
+
+// jsonBody is a request's JSON body (nil for none).
+func jsonBody(payload interface{}) ([]byte, error) {
+	if payload == nil {
+		return nil, nil
+	}
+	return json.Marshal(payload)
 }
 
 func scanSSEEvents(reader io.Reader, handler func(event SSEEvent)) error {

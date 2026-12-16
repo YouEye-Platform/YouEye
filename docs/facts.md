@@ -6,7 +6,7 @@ the Market site, READMEs, videos, posts) should match this page; if something we
 this page and the code disagree, the code wins: fix this page in the same change.
 
 **Status** is the first channel the fact is true on:
-- `stable`: in the current stable release (checked: 0.7.0), so anyone can rely on it.
+- `stable`: in the current stable release (0.9.0), so anyone can rely on it.
 - `dev`, `alpha` or `beta`: built but not on stable yet. Not marketed as available.
 - `not yet`: planned or wanted, not built.
 - `no`: YouEye doesn't do this and there's no plan to say it does.
@@ -15,7 +15,8 @@ this page and the code disagree, the code wins: fix this page in the same change
 row with status `dev`, or new limits. When a release reaches a channel, the rows it carries move to that channel.
 The slug (first column) never changes meaning; a withdrawn fact keeps its row with status `no` and a note.
 
-Checked against the code of 0.7.0 (stable since 2026-12-09) on 2026-12-10. Counts marked "Market" change whenever
+Statuses moved for 0.9.0 (stable since 2026-12-13) on 2026-12-13; the rows were last checked against the code of 0.7.0
+(stable 2026-12-09) on 2026-12-10. Counts marked "Market" change whenever
 the Market is published, without a release.
 
 ## Installing
@@ -24,7 +25,7 @@ the Market is published, without a release.
 |---|---|---|---|---|
 | `install.proxmox` | One command on a Proxmox host creates a YouEye VM and installs it. | stable | Defaults to the stable channel. | `installer/scripts/install.sh`, `installer/` |
 | `install.iso` | An ISO installs YouEye on a PC from a USB stick. | stable | **It erases the disk it installs on.** | `appliance/build/build-appliance.sh`, `installer/` |
-| `install.hardware` | Runs on x86-64 PCs and VMs with UEFI, at least 4 GiB RAM and a 32 GiB disk. | stable | No ARM or Raspberry Pi; wired Ethernet only, no Wi-Fi; one system disk; no NVIDIA GPU firmware. | `installer/internal/installer/appliance_plan.go`, `installer/internal/installer/proxmox_appliance_host.go` |
+| `install.hardware` | Runs on x86-64 PCs and VMs with UEFI, at least 4 GiB RAM and a 32 GiB disk. | stable | No ARM or Raspberry Pi; wired Ethernet only, no Wi-Fi; one system disk; no NVIDIA GPU firmware on the installed system (only the installer ISO has it, for its own screen). | `installer/internal/installer/appliance_plan.go`, `installer/internal/installer/proxmox_appliance_host.go` |
 | `install.no-default-password` | There is no default password: root login is locked, and SSH takes keys only unless you turn on password SSH at install (off by default). | stable | Until you claim the box in a browser, anyone on your network can claim it first: claim it right after install. | `appliance/build/build-appliance.sh`, `installer/internal/installer/appliance_commands.go`, `docs/install.md` |
 | `install.checksums` | Every release file is listed with its SHA-256 and size in `core-release.json`, and the box checks them. | stable | There is no separate `SHA256SUMS` file. Releases are not signed (`releases.signed`). | `docs/core-release-contract.md` |
 
@@ -44,7 +45,7 @@ the Market is published, without a release.
 | `names.padlock` | YouEye Names gives the box and each app a real `https://` address with a certificate every browser trusts, on your home network: no port forwarding, no certificate to install, no account. | stable | Works on the home network or a VPN, not from the internet. The address points to the box's private address in public DNS, and the name appears in public certificate logs. Renewals need the YouEye Names service. Some routers block DNS answers that point to a private address; the box detects this, and you then point your devices' DNS at the box or change the router setting. | `control-panel/src/lib/youeye-names/`, `docs/youeye-names.md` |
 | `names.key-on-box` | The certificate's private key is made on the box and never sent anywhere; only a signing request is. | stable | The key is also in your encrypted backups, and in the saved-Names export file, which is not encrypted. | `control-panel/src/lib/youeye-names/csr.ts` |
 | `names.other-options` | Instead of YouEye Names you can use your own domain with a Let's Encrypt certificate (automatic with Cloudflare DNS, or by adding DNS records yourself), an uploaded certificate, or a self-signed one. | stable | | `docs/youeye-names.md`, `control-panel/src/lib/acme/` |
-| `remote.access` | Reaching the box from outside the home with an easy VPN. | not yet | Today: set up your own VPN. | |
+| `remote.access` | Away from home: a VPN app from the Market (Tailscale, NetBird or Pangolin) lets your phones and laptops reach the box and its apps from anywhere, at the same addresses and with the same sign-in as at home, with nothing opened to the internet. | dev | Needs an account with the VPN service (or your own server for it, on a rented server, not on the box), its app on each phone and laptop, and a step in the service's own console or dashboard. On networks that block private DNS answers, the VPN's DNS setting is needed. Everyone away from home counts as one address in sign-in limits. The apps arrive in the Market separately. | `control-panel/src/lib/market/remote-access.ts`, `docs/away-from-home.md` |
 
 ## Updates and recovery
 
@@ -75,9 +76,9 @@ the Market is published, without a release.
 | `backups.local` | Encrypted backups (AES-256) of the system and each app, with a schedule, and restore during setup. | stable | To a local drive labelled `YOUEYE-BACKUP` only (no NAS or cloud target yet). Scheduling is off until you turn it on. Restoring onto different hardware is not yet proven. | `control-panel/src/lib/backup/`, `docs/setup-readiness.md` |
 | `title.studio` | Give the server a name and a look: dozens of fonts, effects and icons, used for its title, browser icon and sign-in page. | stable | | `docs/title-studio.md` |
 | `dashboard.pwa` | The dashboard installs as an app on phones and computers (PWA), with themes, widgets and light and dark modes. | stable | No native phone or desktop apps yet (`clients.native`). | `ui/` |
-| `dashboard.wallpaper` | Each person picks their home's wallpaper from a gallery: 19 live patterns, time of day colours, a Weather wallpaper, their own photo or a plain colour. | dev | Weather needs the Weather app with a saved place; without it, a clear sky through the day. A photo is a JPEG, PNG or WebP up to 20 MB, one per person. | `docs/home.md` |
-| `dashboard.home` | The desktop home has pages you turn with side arrows, keys or a trackpad swipe; moved or resized widgets snap to the page's centre and edges and to each other, with guide lines. On a phone, a widget is resized by dragging its sides. | dev | Phone widgets come in set sizes (small, medium, large, a few as a strip). | `ui/src/components/dashboard/desktop-home.tsx`, `ui/src/components/dashboard/phone-home.tsx` |
-| `dashboard.notifications` | Notifications are grouped by app in the bell's menu and on the phone; you can clear one, an app's or all with six seconds to undo, or turn an app's notifications off. Only an app's own notifications appear in its own style; YouEye's notices about an app look plain, in that app's group. | dev | Notifications from before this change show plain. Turning an app off hides its notifications for you, not for other people. | `docs/native-apps.md`, `ui/src/components/notifications/` |
+| `dashboard.wallpaper` | Each person picks their home's wallpaper from a gallery: 19 live patterns, time of day colours, a Weather wallpaper, their own photo or a plain colour. | stable | Weather needs the Weather app with a saved place; without it, a clear sky through the day. A photo is a JPEG, PNG or WebP up to 20 MB, one per person. | `docs/home.md` |
+| `dashboard.home` | The desktop home has pages you turn with side arrows, keys or a trackpad swipe; moved or resized widgets snap to the page's centre and edges and to each other, with guide lines. On a phone, a widget is resized by dragging its sides. | stable | Phone widgets come in set sizes (small, medium, large, a few as a strip). | `ui/src/components/dashboard/desktop-home.tsx`, `ui/src/components/dashboard/phone-home.tsx` |
+| `dashboard.notifications` | Notifications are grouped by app in the bell's menu and on the phone; you can clear one, an app's or all with six seconds to undo, or turn an app's notifications off. Only an app's own notifications appear in its own style; YouEye's notices about an app look plain, in that app's group. | stable | Notifications from before this change show plain. Turning an app off hides its notifications for you, not for other people. | `docs/native-apps.md`, `ui/src/components/notifications/` |
 | `clients.native` | Phone and desktop apps. | not yet | | |
 
 ## AI (YouEye AI)

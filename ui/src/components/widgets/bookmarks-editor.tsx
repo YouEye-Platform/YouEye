@@ -6,7 +6,7 @@
  */
 
 "use client";
-import { useTranslations as useInterfaceTranslations } from "next-intl";
+import { useTranslations as useInterfaceTranslations, useTranslations } from "next-intl";
 
 
 import { useState, useCallback } from "react";
@@ -17,6 +17,7 @@ import { Separator } from "@/components/ui/separator";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { cn } from "@/lib/utils";
 import type { BookmarkItem, BookmarkPage } from "./bookmarks-widget";
+import { bookmarkAddress } from "./bookmark-address";
 
 interface BookmarksEditorProps {
   pages: BookmarkPage[];
@@ -50,6 +51,9 @@ export function BookmarksEditor({ pages, onChange }: BookmarksEditorProps) {
   const [editingPageId, setEditingPageId] = useState<string | null>(null);
   const [editingPageName, setEditingPageName] = useState("");
   const [newUrl, setNewUrl] = useState("");
+  /** The address typed for a new bookmark is not a web address: said under the field until it changes. */
+  const [addressRefused, setAddressRefused] = useState(false);
+  const bookmarkWords = useTranslations("bookmarksWidget");
   const [newTitle, setNewTitle] = useState("");
 
   const activePage = pages.find((p) => p.id === activePageId) ?? pages[0];
@@ -106,8 +110,11 @@ export function BookmarksEditor({ pages, onChange }: BookmarksEditorProps) {
 
   const addBookmark = useCallback(() => {
     if (!newUrl.trim() || !activePage) return;
-    let url = newUrl.trim();
-    if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+    const url = bookmarkAddress(newUrl);
+    if (!url) {
+      setAddressRefused(true);
+      return;
+    }
 
     const bookmark: BookmarkItem = {
       id: generateId(),
@@ -124,6 +131,7 @@ export function BookmarksEditor({ pages, onChange }: BookmarksEditorProps) {
     );
     setNewUrl("");
     setNewTitle("");
+    setAddressRefused(false);
   }, [newUrl, newTitle, activePage, pages, onChange]);
 
   const removeBookmark = useCallback(
@@ -250,8 +258,10 @@ export function BookmarksEditor({ pages, onChange }: BookmarksEditorProps) {
             <div className="flex gap-2">
               <Input
                 value={newUrl}
-                onChange={(e) => setNewUrl(e.target.value)}
+                onChange={(e) => { setNewUrl(e.target.value); setAddressRefused(false); }}
                 placeholder={translateInterface("m98448dc4b8cb")}
+                aria-invalid={addressRefused || undefined}
+                aria-describedby={addressRefused ? "bookmark-address-refused" : undefined}
                 className="h-8 text-xs flex-1"
                 onKeyDown={(e) => { if (e.key === "Enter") addBookmark(); }}
               />
@@ -272,6 +282,11 @@ export function BookmarksEditor({ pages, onChange }: BookmarksEditorProps) {
                 <Plus className="h-3.5 w-3.5" />
               </Button>
             </div>
+            {addressRefused && (
+              <p id="bookmark-address-refused" role="alert" className="text-xs text-destructive">
+                {bookmarkWords("addressRefused")}
+              </p>
+            )}
           </div>
         </div>
       )}

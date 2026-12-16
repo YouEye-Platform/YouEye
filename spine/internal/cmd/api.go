@@ -104,6 +104,7 @@ func startAPIServer() error {
 	server := api.NewServer(Version, cfg)
 	server.SetSourceTree(SourceTree)
 	server.SetCoreUpdateOperations(coreAPIOperations{})
+	server.SetNetworkChange(newNetworkChangeManager())
 	server.SetSupportReport(func(ctx context.Context) (*supportreport.Report, error) { return buildSupportReport(ctx, "api") })
 	return server.ListenAndServe()
 }

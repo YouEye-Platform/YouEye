@@ -24,6 +24,8 @@ import {
 } from '@/components/ui/select';
 import { useTranslations } from 'next-intl';
 import type { MarketApp, InstallConfig } from '@/lib/market/types';
+import { installAIChoice, installAIGroupUsable } from '@/lib/market/install-ai-settings';
+import Link from 'next/link';
 import { defaultAccessMode, defaultOnlyUsers, gateApp, installAccessFields, installSwitchLocked, gateOnlyMessageKey } from '@/lib/market/public-access';
 import type { ConnectionsResponse } from '@/app/api/market/app/[appId]/connections/route';
 import { homeNetworkInstallChoice } from '@/lib/market/usb-choices';
@@ -103,7 +105,7 @@ function formatBytes(value: number | null): string {
   const t = useTranslations('market');
   const marketStore = useInterfaceTranslations('marketStore');
   const tc = useTranslations('common');
-  const [retainedData, setRetainedData] = useState<{ retained: boolean; canAdopt?: boolean; version?: string; existingAccess?: { publicAccess: boolean; mode?: string } | null; ports?: KeptPort[] }>();
+  const [retainedData, setRetainedData] = useState<{ retained: boolean; canAdopt?: boolean; version?: string; existingAccess?: { publicAccess: boolean; mode?: string; onlyMeAtInstall?: boolean; people?: string[] } | null; ports?: KeptPort[] }>();
   const [adoptRetainedData, setAdoptRetainedData] = useState(false);
   useEffect(() => {
     let cancelled = false;
@@ -244,7 +246,7 @@ function formatBytes(value: number | null): string {
       .then((payload) => {
         if (cancelled) return;
         setAIGroups(payload.groups);
-        setAIGroupId(payload.defaultGroupId || payload.groups[0]?.id || '');
+        setAIGroupId(installAIChoice(payload.groups, payload.defaultGroupId).groupId);
         setAIGroupsError('');
       })
       .catch((error) => {
@@ -287,12 +289,18 @@ function formatBytes(value: number | null): string {
   const keepsInputs = Boolean(retainedData?.retained && adoptRetainedData);
   const inputsMissing = !keepsInputs && missingInputs(app.inputs, inputValues).length > 0;
   const inputInvalid = inputProblem(inputValues);
+  // The same check the install makes: YouEye AI has a model for the picked group. Said before Install, with a way on:
+  // no group has one (aiNoModel: AI off, or Settings → AI), or the picked one has none while another has (pick it).
+  const aiChecked = supportsAI && useAISettings && !aiGroupsLoading && !aiGroupsError;
+  const aiNoModel = aiChecked && installAIChoice(aiGroups, null).noModel;
+  const aiGroupNoModel = aiChecked && !aiNoModel && Boolean(aiGroupId)
+    && !installAIGroupUsable(aiGroups.find((group) => group.id === aiGroupId));
   const installDisabled =
     inputsMissing || Boolean(inputInvalid) ||
     !displayName.trim() ||
     !subdomain.trim() ||
     !directConsent ||
-    (supportsAI && useAISettings && (aiGroupsLoading || !aiGroupId || Boolean(aiGroupsError))) ||
+    (supportsAI && useAISettings && (aiGroupsLoading || !aiGroupId || Boolean(aiGroupsError) || aiNoModel || aiGroupNoModel)) ||
     (appPorts.length > 0 && (boxPorts.loading || !installPortsReady(app, portChoices, boxPorts.box))) ||
     hostGpu.loading || gpuChoice.blocked ||
     storageLoading || !storagePool || Boolean(storageError);
@@ -373,8 +381,16 @@ function formatBytes(value: number | null): string {
   const youEyeSignIn = app.supportsSSO || (!!loginIntegration && protectWithAccountLogin);
   const accessApp = gateApp(app, youeyeSignInOnly);
   const onlyUsersLocked = installSwitchLocked(accessApp, existingAccess);
-  // The kept policy's mode on a reinstall (an older Control Panel's answer has none), else the choice below.
-  const whoMayUse = existingAccess ? existingAccess.mode : accessMode;
+  // The kept policy's mode on a reinstall (an older Control Panel's answer has none), else the choice below. With
+  // YouEye sign-in on, a kept "everyone" nobody chose starts "Only me" (the install's rule).
+  const keptOnlyMe = youeyeSignInOnly && existingAccess?.onlyMeAtInstall === true;
+  const whoMayUse = existingAccess ? (keptOnlyMe ? 'owner' : existingAccess.mode) : accessMode;
+  // Who keeps access on a reinstall with YouEye sign-in on (the locked switch's line says why it stays closed).
+  const keptWho = youeyeSignInOnly && existingAccess ? (keptOnlyMe ? marketStore('install.keptOnlyMe', { app: app.name })
+    : existingAccess.people?.length ? marketStore('install.keptPeople', { app: app.name, people: existingAccess.people.join(', ') })
+    : whoMayUse === 'all_users' ? marketStore('install.onlyUsersOnEveryone', { app: app.name })
+    : whoMayUse === 'owner' ? marketStore('install.onlyUsersOn', { app: app.name })
+    : marketStore('install.onlyUsersOnKept', { app: app.name })) : null;
   const onlyUsersHint = onlyUsersLocked
     ? marketStore(gateOnlyMessageKey(accessApp.gateOnly), { app: app.name, site: siteName })
     : onlyUsers
@@ -409,7 +425,9 @@ function formatBytes(value: number | null): string {
           <MarketIcon app={app} size={44} />
           <div className="min-w-0 flex-1">
             <h2 id="install-title" className="text-lg font-semibold leading-tight">{t('install')} {displayName || app.name}</h2>
-            <p className="mt-0.5 truncate text-[13px] text-muted-foreground">{app.noWebAddress
+            <p className={`mt-0.5 text-[13px] text-muted-foreground${app.remoteAccess ? '' : ' truncate'}`}>{app.remoteAccess
+              ? marketStore("install.awayFromHome", { network: app.remoteAccess.network, site: siteName })
+              : app.noWebAddress
               ? marketStore("ports.noWebPage", { app: app.name })
               : marketStore("install.opensAt", { address: fullUrl.replace(/^https:\/\//, '') })}</p>
           </div>
@@ -508,6 +526,7 @@ function formatBytes(value: number | null): string {
               {appHasOwnLogin && row('account', accountLoginLabel, accountLoginHint, protectWithAccountLogin, () => toggleAccountLogin(), !!accountLoginLocked)}
               {app.youeyeSignIn && row('youeye-sign-in', marketStore('install.youeyeSignIn', { site: siteName }),
                 [marketStore(youeyeSignInOnly ? 'install.youeyeSignInOn' : 'install.youeyeSignInOff', { app: app.name, site: siteName }),
+                  ...(keptWho ? [keptWho] : []),
                   ...(youeyeSignInOnly && whoMayUse !== 'owner' ? [marketStore('install.youeyeSignInAdmins', { app: app.name, site: siteName })] : []),
                 ].join(' '), youeyeSignInOnly, (on) => {
                   // The other choices follow, as the dialog would start with this one.
@@ -562,6 +581,26 @@ function formatBytes(value: number | null): string {
                         </SelectContent>
                       </Select>
                       {aiGroupsError && <Alert variant="destructive">{aiGroupsError}</Alert>}
+                      {aiNoModel && (
+                        <Alert role="status">
+                          <AlertDescription className="space-y-2">
+                            <p>{marketStore("install.aiNoModel")}</p>
+                            <div className="flex flex-wrap gap-2">
+                              <Button type="button" size="sm" variant="secondary" onClick={() => setUseAISettings(false)}>
+                                {marketStore("install.aiOff")}
+                              </Button>
+                              <Button asChild size="sm" variant="ghost">
+                                <Link href="/settings/ai">{marketStore("install.aiOpenSettings")}</Link>
+                              </Button>
+                            </div>
+                          </AlertDescription>
+                        </Alert>
+                      )}
+                      {aiGroupNoModel && (
+                        <Alert role="status">
+                          <AlertDescription>{marketStore("install.aiGroupNoModel")}</AlertDescription>
+                        </Alert>
+                      )}
                       {aiGroups.find((group) => group.id === aiGroupId)?.unavailableRouteCount ? (
                         <Alert variant="destructive">{translateInterface("m8b198f2376e2")}</Alert>
                       ) : null}
@@ -674,7 +713,8 @@ function formatBytes(value: number | null): string {
                 </div>
               )}
 
-              {(internetChoice || !app.lanAccess) && (
+              {/* An away-from-home app always reaches its VPN service; its home network is its own switch, later. */}
+              {!app.remoteAccess && (internetChoice || !app.lanAccess) && (
                 <ul className="settings-group">
                   {internetChoice && row('internet', marketStore('devices.internet'), marketStore('devices.internetHint', { app: app.name }),
                     allowInternet, setAllowInternet)}

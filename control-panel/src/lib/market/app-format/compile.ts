@@ -368,6 +368,14 @@ export function compileApp(parsed: ParsedApp): AppManifest {
     ...(app.inputs && Object.keys(app.inputs).length ? { inputs: inputs(app.inputs) } : {}),
     configFiles,
     capabilities: {
+      ...(app.remote_access ? { remote_access: {
+        network: app.remote_access.network,
+        routes: app.remote_access.routes,
+        ...(app.remote_access.console ? { console: app.remote_access.console } : {}),
+        ...(app.remote_access.status ? { status: [...app.remote_access.status] } : {}),
+        ...(app.remote_access.exit_node ? { exitNode: true as const } : {}),
+        ...(app.remote_access.get_app ? { getApp: app.remote_access.get_app } : {}),
+      } } : {}),
       widgets: app.capabilities?.widgets,
       settings_panel: app.capabilities?.settings_panel,
       notifications: app.capabilities?.notifications,

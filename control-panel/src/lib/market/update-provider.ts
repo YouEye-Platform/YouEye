@@ -4,9 +4,10 @@ import { incusRequest, execCommand, execShell, incusDownloadFile, incusUploadFil
 import {
   containerState, stopContainer, forceStopContainer, stopTimeoutSec, ContainerStopTimeoutError,
   startContainer, waitForRunning, waitForContainerExec,
-  deleteInstance, waitForOperation, rebuildContainer, type LocalImage,
+  deleteInstance, rebuildContainer, type LocalImage,
   buildRollbackCopyRequest,
 } from '@/lib/incus/snapshot';
+import { waitForIncusOperation } from '@/lib/incus/operations';
 import { containerTargets, orderContainers, type ContainerTarget } from '@/lib/apps/container-order';
 import { ownDatabaseEngine, readinessCheck } from '@/lib/apps/container-readiness';
 import { addRoute, getConfig, getRoutes, removeRoute, setConfig } from '@/lib/caddy/client';
@@ -142,7 +143,7 @@ async function effect(method: 'PUT' | 'POST' | 'DELETE', url: string, body?: unk
       if (result.type === 'error') {
         throw new Error(INSTANCE_BUSY.test(String(result.error ?? '')) ? String(result.error) : 'App update provider operation failed');
       }
-      if (result.type === 'async' && result.operation) await waitForOperation(result.operation, 600);
+      await waitForIncusOperation(result, 600, 'App update provider operation');
       return;
     } catch (error) {
       if (!(error instanceof Error) || !INSTANCE_BUSY.test(error.message) || Date.now() >= deadline) throw error;

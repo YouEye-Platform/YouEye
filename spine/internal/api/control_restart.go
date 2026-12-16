@@ -2,8 +2,11 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -98,6 +101,12 @@ type controlRestarter struct {
 
 	mu      sync.Mutex
 	waiting bool
+	// waiters are told how the restart that waits now ended (scheduleAndWait): nil once it has been made, the last
+	// error when it was given up.
+	waiters []chan error
+	// restarting: the restart is being made now; failed: why the last one was given up ("" once asked for again).
+	restarting bool
+	failed     string
 	// askedAt is when the restart that waits was asked for; heldSince is when its longest wait first ended under a
 	// backup or restore (zero: it has not, or that one has ended).
 	askedAt   time.Time
@@ -112,6 +121,10 @@ type controlRestartStatus struct {
 	// BackupHeldSince: the restart has waited its longest wait and a platform backup or restore still runs; since
 	// when that is known. A backup or restore that hangs shows here and nowhere else.
 	BackupHeldSince string `json:"backup_held_since,omitempty"`
+	// Restarting: the restart is being made now. Failed: the last restart failed every try and was given up until
+	// Spine's API service starts again (cleared by the next request).
+	Restarting bool   `json:"restarting"`
+	Failed     string `json:"failed,omitempty"`
 }
 
 func (r *controlRestarter) status() controlRestartStatus {
@@ -121,6 +134,7 @@ func (r *controlRestarter) status() controlRestartStatus {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	out.Restarting, out.Failed = r.restarting, r.failed
 	if !r.waiting {
 		return out
 	}
@@ -204,6 +218,229 @@ func newControlRestarter(containerName string) *controlRestarter {
 	}
 }
 
+// processRestarter is `api serve`'s restarter (NewServer). A command that runs beside it (deploy, network refresh)
+// asks it for the restart instead (RestartControlPanelWhenIdle), so the restart is still made when the command ends or
+// stops waiting; only when Spine's API service does not answer does the command make one itself (ownRestarter).
+var (
+	processRestarterMu sync.Mutex
+	processRestarter   *controlRestarter
+	ownRestarter       *controlRestarter
+)
+
+func setProcessRestarter(r *controlRestarter) {
+	processRestarterMu.Lock()
+	processRestarter = r
+	processRestarterMu.Unlock()
+}
+
+func serveRestarter() *controlRestarter {
+	processRestarterMu.Lock()
+	defer processRestarterMu.Unlock()
+	return processRestarter
+}
+
+func commandRestarter() *controlRestarter {
+	processRestarterMu.Lock()
+	defer processRestarterMu.Unlock()
+	if ownRestarter == nil {
+		ownRestarter = newCommandRestarter()
+	}
+	return ownRestarter
+}
+
+// newCommandRestarter makes a command's own restarter (a variable so tests can stand in for it).
+var newCommandRestarter = func() *controlRestarter { return newControlRestarter(corepart.Control) }
+
+// restartPendingFile is the restart's record on Data (a variable so tests can move it).
+var restartPendingFile = controlRestartPendingPath
+
+// serveRestartPoll is how often a command asks `api serve` whether the restart it asked for has been made.
+var serveRestartPoll = 2 * time.Second
+
+// RestartControlPanelWhenIdle restarts the Control Panel the way every restart Spine asks for is made (the
+// restarter: once no app or platform work runs, so an install or update is never cut off; a request already waiting
+// is shared) and returns when it has been started again, or with ctx's error when ctx ends first (the restart then
+// stays asked for, and `api serve` makes it). Inside `api serve` its own restarter makes it; a command asks `api
+// serve` through its socket (socketPath). The caller must hold no platform lifecycle admission of its own: the
+// restart waits for it.
+func RestartControlPanelWhenIdle(ctx context.Context, socketPath string) error {
+	if own := serveRestarter(); own != nil {
+		return own.scheduleAndWait(ctx, 0)
+	}
+	client := serveClient(socketPath)
+	ask := func() error { return askServe(ctx, client, http.MethodPost, "/api/control/restart?delay=1", nil) }
+	askErr := ask()
+	if serveAbsent(askErr) {
+		// Spine's API service does not run (a first deploy): the command makes the restart itself. Its record stays on
+		// Data if the command ends first, and the next `api serve` makes it.
+		return commandRestarter().scheduleAndWait(ctx, 0)
+	}
+	// Any other failure (a slow or refused answer) may or may not have reached the service, so no status is trusted
+	// until an ask has been taken: asking again is safe, the service shares a restart that is already waiting.
+	asked := askErr == nil
+	var absentSince time.Time
+	for first := true; ; first = false {
+		if !first {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(serveRestartPoll):
+			}
+			if !asked {
+				if askErr = ask(); askErr == nil {
+					asked = true
+				}
+			}
+		}
+		var status servedStatus
+		err := askErr
+		if asked {
+			status, err = serveStatus(ctx, client)
+		}
+		switch {
+		case err == nil:
+			absentSince = time.Time{}
+			if status.done() {
+				if status.Failed != "" {
+					return fmt.Errorf("%s; Spine's API service tries again when it starts again", status.Failed)
+				}
+				return nil
+			}
+		case serveAbsent(err):
+			// The service stopped (it restarts: its successor resumes the restart from its record). Stopped for good,
+			// the command makes the restart after a minute instead of waiting its whole bound.
+			if absentSince.IsZero() {
+				absentSince = time.Now()
+			} else if time.Since(absentSince) >= serveAbsentLimit {
+				return commandRestarter().scheduleAndWait(ctx, 0)
+			}
+		}
+	}
+}
+
+// serveAbsentLimit is how long a command waits for a stopped Spine API service to come back before it restarts the
+// Control Panel itself (a variable so tests can shorten it).
+var serveAbsentLimit = time.Minute
+
+// serveAbsent: the socket is not there or nothing listens on it (as opposed to a slow or refused answer).
+func serveAbsent(err error) bool {
+	var opErr *net.OpError
+	return err != nil && (errors.As(err, &opErr) && opErr.Op == "dial" || errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT))
+}
+
+// servedStatus is the restart status as a command reads it. Restarting is nil from an `api serve` older than the
+// field, which said waiting=false while it made the restart: then the record on Data, removed once the restart is
+// made, says whether it is done.
+type servedStatus struct {
+	Waiting    bool   `json:"waiting"`
+	Restarting *bool  `json:"restarting"`
+	Failed     string `json:"failed"`
+}
+
+func (s servedStatus) done() bool {
+	if s.Waiting {
+		return false
+	}
+	if s.Restarting == nil {
+		_, err := os.Stat(restartPendingFile)
+		return err != nil
+	}
+	return !*s.Restarting
+}
+
+// owed: a restart is asked for and not made: waiting, being made, or given up until the service starts again.
+func (s servedStatus) owed() bool {
+	return !s.done() || s.Failed != ""
+}
+
+func serveStatus(ctx context.Context, client *http.Client) (servedStatus, error) {
+	var status servedStatus
+	err := askServe(ctx, client, http.MethodGet, "/api/control/restart", &status)
+	return status, err
+}
+
+// AskControlPanelRestart asks for a Control Panel restart without waiting for it: `api serve`'s restarter makes it
+// once no app or platform work runs (the caller's own included). Inside `api serve` it is asked of its restarter, from
+// a command through the socket; when Spine's API service does not answer, its record is left on Data for the next
+// `api serve` to make.
+func AskControlPanelRestart(socketPath string) error {
+	if own := serveRestarter(); own != nil {
+		own.schedule(0)
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := askServe(ctx, serveClient(socketPath), http.MethodPost, "/api/control/restart?delay=1", nil)
+	if err == nil {
+		return nil
+	}
+	if !serveAbsent(err) {
+		// The service runs and did not answer in time: it may have taken the request. Its record (written when it
+		// takes one) is what the next `api serve` resumes; the caller says it as an issue and its next pass asks again.
+		return fmt.Errorf("asking Spine's API service for the Control Panel restart: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(restartPendingFile), 0700); err != nil {
+		return err
+	}
+	return os.WriteFile(restartPendingFile, []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0600)
+}
+
+// ControlRestartAsked reports that a Control Panel restart is coming: it waits for app work, or is being made (the
+// CLI waits for the Control Panel then). Asked of `api serve` (socketPath) when it answers, since a restart it gave
+// up on keeps its record on Data until Spine's API service starts again; the record alone when it does not.
+func ControlRestartAsked(socketPath string) bool {
+	return restartState(socketPath, servedStatus.coming)
+}
+
+// ControlRestartOwed reports that a Control Panel restart was asked for and has not been made: coming, or given up
+// until Spine's API service starts again (whoever needs the Control Panel restarted asks again).
+func ControlRestartOwed(socketPath string) bool {
+	return restartState(socketPath, servedStatus.owed)
+}
+
+func (s servedStatus) coming() bool { return !s.done() }
+
+func restartState(socketPath string, read func(servedStatus) bool) bool {
+	if own := serveRestarter(); own != nil {
+		status := own.status()
+		restarting := status.Restarting
+		return read(servedStatus{Waiting: status.Waiting, Restarting: &restarting, Failed: status.Failed})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if status, err := serveStatus(ctx, serveClient(socketPath)); err == nil {
+		return read(status)
+	}
+	_, err := os.Stat(restartPendingFile)
+	return err == nil
+}
+
+func serveClient(socketPath string) *http.Client {
+	return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
+	}}}
+}
+
+func askServe(ctx context.Context, client *http.Client, method, path string, into interface{}) error {
+	req, err := http.NewRequestWithContext(ctx, method, "http://youeye"+path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("Spine API answered %s", resp.Status)
+	}
+	if into == nil {
+		return nil
+	}
+	return json.NewDecoder(resp.Body).Decode(into)
+}
+
 // resume schedules the restart a previous `api serve` was waiting to make.
 func (r *controlRestarter) resume() {
 	if r == nil || r.pendingPath == "" {
@@ -218,12 +455,35 @@ func (r *controlRestarter) resume() {
 // schedule starts a restart after delay, unless one is already waiting (it is shared: it has not restarted yet, so
 // it includes whatever the caller changed). It never blocks.
 func (r *controlRestarter) schedule(delay time.Duration) {
+	r.scheduleWith(delay, nil)
+}
+
+// scheduleAndWait is schedule for a caller that needs the Control Panel restarted before it goes on (Spine's own
+// changes to its folder: a new host address, a new token). It returns once the restart that waits now (its own, or
+// one already waiting, which includes the caller's change) has been made, with the error when it was given up, or
+// ctx's error when ctx ends first: the restart then stays asked for, and is made as before.
+func (r *controlRestarter) scheduleAndWait(ctx context.Context, delay time.Duration) error {
+	done := make(chan error, 1)
+	r.scheduleWith(delay, done)
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *controlRestarter) scheduleWith(delay time.Duration, done chan error) {
 	r.mu.Lock()
+	if done != nil {
+		r.waiters = append(r.waiters, done)
+	}
 	if r.waiting {
 		r.mu.Unlock()
 		return
 	}
 	r.waiting = true
+	r.failed = ""
 	r.askedAt, r.heldSince = time.Now(), time.Time{}
 	r.mu.Unlock()
 	if r.pendingPath != "" {
@@ -314,7 +574,10 @@ func (r *controlRestarter) run(delay time.Duration) {
 			// A request from here on wants a restart after its own change, which this one may precede.
 			r.mu.Lock()
 			r.waiting = false
+			r.restarting = true
 			r.heldSince = time.Time{}
+			waiters := r.waiters
+			r.waiters = nil
 			r.mu.Unlock()
 			heldSince = time.Time{}
 			// Only a first try waited for work; a retry waited for its own pause and has said so.
@@ -323,14 +586,18 @@ func (r *controlRestarter) run(delay time.Duration) {
 			}
 			restartErr := r.restartNow()
 			release()
+			// restarting ends in the same step that says how: made, given up, or waiting again for its next try, so
+			// whoever asks the status in between never reads "not asked for".
 			if restartErr == nil {
 				// Only now: until the service runs again, the next `api serve` would have to make this restart.
 				// A request that arrived meanwhile has written the record again and waits itself.
 				r.mu.Lock()
+				r.restarting = false
 				if !r.waiting && r.pendingPath != "" {
 					_ = os.Remove(r.pendingPath)
 				}
 				r.mu.Unlock()
+				tell(waiters, nil)
 				return
 			}
 			failures++
@@ -338,6 +605,13 @@ func (r *controlRestarter) run(delay time.Duration) {
 			containerRuns = r.ready == nil
 			if r.restartAttempts > 0 && failures >= r.restartAttempts {
 				r.logf("the Control Panel restart failed %d times (%v); giving up until Spine's API service starts again", failures, restartErr)
+				r.mu.Lock()
+				r.restarting = false
+				if !r.waiting {
+					r.failed = restartErr.Error()
+				}
+				r.mu.Unlock()
+				tell(waiters, restartErr)
 				return
 			}
 			pause := r.retryWait << (failures - 1)
@@ -349,6 +623,9 @@ func (r *controlRestarter) run(delay time.Duration) {
 			}
 			r.logf("the Control Panel restart failed (%v); trying again in %s", restartErr, pause)
 			r.mu.Lock()
+			// Whoever waits for this restart waits for its next try (or for the newer request's restart).
+			r.waiters = append(r.waiters, waiters...)
+			r.restarting = false
 			if r.waiting {
 				// A newer request waits already: its restart is this one too.
 				r.mu.Unlock()
@@ -364,6 +641,13 @@ func (r *controlRestarter) run(delay time.Duration) {
 			lastReport = time.Now()
 		}
 		time.Sleep(r.poll)
+	}
+}
+
+// tell gives each waiter the outcome of the restart it waited for.
+func tell(waiters []chan error, err error) {
+	for _, waiter := range waiters {
+		waiter <- err
 	}
 }
 

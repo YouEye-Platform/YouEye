@@ -1,0 +1,8 @@
+# A test market with the three away-from-home apps (docs/away-from-home.md): built by
+# tests/remote-access-apps.spec.ts with scripts/market-build.ts and installed on test boxes.
+schema: youeye.catalog.v1
+categories:
+  - id: away-from-home
+    label: Away from home
+    icon: globe-lock
+    order: 1

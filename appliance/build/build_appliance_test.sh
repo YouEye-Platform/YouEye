@@ -34,7 +34,6 @@ bash -n \
     "$entrypoint" \
     "$root/spine/internal/boot/scripts/first-deploy.sh" \
     "$root/spine/internal/boot/scripts/network.sh" \
-    "$root/appliance/scripts/youeye-console-status" \
     "$root/appliance/scripts/youeye-incus-wait" \
     "$root/appliance/scripts/youeye-incus-wait_test.sh" \
     "$root/spine/internal/boot/scripts/bless.sh" \
@@ -488,7 +487,6 @@ if grep -Eq -- '--appliance-(root-payload|internal-recovery|uki|kernel|initrd)' 
 fi
 
 bash "$root/spine/internal/boot/scripts/bless_test.sh"
-bash "$root/appliance/scripts/youeye-console-status_test.sh"
 bash "$root/appliance/scripts/youeye-incus-wait_test.sh"
 bash "$root/appliance/scripts/youeye-apply-development-overlay_test.sh"
 bash "$root/spine/internal/boot/scripts/setup-gate_test.sh"

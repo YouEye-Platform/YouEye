@@ -27,6 +27,8 @@ import {
   errorChainText, isTransientImageFetchError, isUnavailableImageError,
 } from '../infrastructure/image-fetch-retry';
 import { newRequestId } from '../log';
+import { isManagedAIRefusal } from './managed-ai-refusal';
+import { PIHOLE_NOT_ANSWERING_MESSAGE, PIHOLE_STOPPED_MESSAGE } from '../apps/pihole-ready';
 
 interface TrackedInstall {
   schema: 'youeye.install-operation/1';
@@ -91,6 +93,9 @@ export const PUBLIC_INSTALL_ERRORS = {
   imageUnavailable: 'The app image is not available from its registry',
   busy: 'Another operation on this app is in progress; try again in a moment',
   cancelled: 'Installation was cancelled',
+  boxStarting: 'The box is still starting; try again in a minute',
+  piholeStopped: PIHOLE_STOPPED_MESSAGE,
+  piholeNotAnswering: PIHOLE_NOT_ANSWERING_MESSAGE,
 } as const;
 const KNOWN_PUBLIC_ERRORS = new Set<string>(Object.values(PUBLIC_INSTALL_ERRORS));
 
@@ -113,6 +118,9 @@ export function installErrorCode(error: unknown): string | undefined {
   // The owner's values (`inputs:`): a required one missing, or one this box cannot use.
   const input = errorChain(error).find((current) => ['InputRequiredError', 'InputValueError', 'BundleInputsError'].includes(current.name));
   if (input) return input.name === 'InputValueError' ? 'input-invalid' : 'input-required';
+  // YouEye AI cannot serve the app now (`managed-ai-refusal.ts`): its own code.
+  const ai = errorChain(error).find(isManagedAIRefusal);
+  if (ai) return (ai as { code: string }).code;
   const refusal = errorChain(error).find((current) => current.name === 'HomeNetworkUnavailableError');
   const code = (refusal as { code?: unknown } | undefined)?.code;
   return typeof code === 'string' && /^home-network-[a-z]+$/.test(code) ? code : undefined;
@@ -125,9 +133,16 @@ export function sensitivitySafeInstallError(error: unknown): string {
     if (current.name === 'HomeNetworkUnavailableError' && installErrorCode(current)) return current.message;
     // Fixed words with the inputs' names and labels, never a value.
     if (['InputRequiredError', 'InputValueError', 'BundleInputsError'].includes(current.name)) return current.message;
+    // Fixed words: YouEye AI has no model for the app, or its picked group is gone.
+    if (isManagedAIRefusal(current)) return current.message;
     if (['AppNetworkCapacityError', 'AppNetworkOperationConflictError', 'AppNetworkStateError'].includes(current.name)) {
       return sanitiseText(current.message) ?? 'App network preflight failed';
     }
+    // Fixed words: Pi-hole did not answer within the wait after a boot, was stopped while the box ran, or has not
+    // answered for minutes (pihole-ready.ts).
+    if (current.name === 'BoxStartingError') return PUBLIC_INSTALL_ERRORS.boxStarting;
+    if (current.name === 'PiholeStoppedError') return PUBLIC_INSTALL_ERRORS.piholeStopped;
+    if (current.name === 'PiholeNotAnsweringError') return PUBLIC_INSTALL_ERRORS.piholeNotAnswering;
     if (current.name === 'MarketNativeArtifactPolicyError') {
       return sanitiseText(current.message) ?? 'App package preflight failed';
     }

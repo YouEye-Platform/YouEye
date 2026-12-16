@@ -272,7 +272,27 @@ export interface LinkHandlerSpec {
   triggers: string[];
 }
 
+/**
+ * Manifest `remote_access:`: an "Away from home" app (docs/app-manifest.md). `routes`: `advertised` (the app advertises
+ * `${remote_access.routes}`) or `dashboard` (the owner enters the box's address in the service's dashboard).
+ */
+export interface RemoteAccessSpec {
+  network: string;
+  routes: 'advertised' | 'dashboard';
+  console?: string;
+  status?: string[];
+  exitNode?: true;
+  getApp?: string;
+}
+
+export interface RemoteAccessRecord {
+  homeNetwork: boolean;
+  exitNode: boolean;
+}
+
 export interface Capabilities {
+  /** Manifest `remote_access:`: an away-from-home app. */
+  remote_access?: RemoteAccessSpec;
   notifications?: boolean | 'push';
   smtp?: boolean;
   ai_api?: boolean;
@@ -538,6 +558,8 @@ export interface InstallConfig {
   /** Set by the engine after authoritative ownership resolution. */
   /** Internal: the install closed a kept open policy for YouEye sign-in before it made the containers. */
   youeyeSignInClosedGate?: boolean;
+  /** Internal: that close also made a kept "everyone" nobody chose "Only me". */
+  youeyeSignInOnlyMe?: boolean;
   admissionInstallationId?: string;
   admissionDataOwnerId?: string;
   admissionResourceOwners?: Record<string, string>;
@@ -606,6 +628,12 @@ export interface InstallConfig {
    * held it. When set, the install records exactly these (a record from before the switch stays without them).
    */
   restoredReach?: { lanAccess?: boolean; internet?: boolean };
+  /**
+   * Server-set only: an away-from-home app's switches. A restore sets the backed-up record's (`restoredRemoteAccess`);
+   * the install decides `remoteAccess` (kept data's, else both off), so the record and every render agree.
+   */
+  restoredRemoteAccess?: RemoteAccessRecord;
+  remoteAccess?: RemoteAccessRecord;
   /** Server-set only (restore): the backed-up record's `autoUpdate: false`, kept on the restored app. */
   autoUpdate?: false;
   /**
@@ -994,6 +1022,11 @@ export interface InstallMetadata {
   ports?: AppPortRecord[];
   /** The app has no web address (its manifest has no `port`): no route, no HTTP health. */
   noWebAddress?: true;
+  /**
+   * An away-from-home app's switches (manifest `remote_access:`): `homeNetwork` "Your whole home network" (it also
+   * sets `lanAccess`), `exitNode` "Use as exit node". Absent on other apps.
+   */
+  remoteAccess?: RemoteAccessRecord;
   /** The Market bundle that installed the app. Absent: installed on its own (or before bundles were recorded). */
   bundle?: InstallBundleRecord;
 }
@@ -1156,7 +1189,13 @@ export interface VariableContext {
     locale: string;
     timezone: string;
     site_name: string;
+    /** The box's address on the home network. Absent when unknown: a template that uses it fails to render. */
+    lan_address?: string;
+    /** The home network (CIDR). Absent when unknown (an older Spine): a template that uses it fails to render. */
+    lan_cidr?: string;
   };
+  /** The away-from-home switches (`remote_access:` only): what the app advertises and whether it is an exit node. */
+  remote_access?: { routes?: string; exit_node: 'true' | 'false' };
   app: {
     id: string;
     name: string;
@@ -1334,6 +1373,8 @@ export interface MarketApp {
   noWebAddress?: true;
   /** How people connect to it (manifest `listing.how_to_connect`). */
   howToConnect?: string;
+  /** An away-from-home app (manifest `remote_access:`): the network it joins the box to. */
+  remoteAccess?: { network: string };
   /** The app's source is a custom one the owner has not accepted: listed, but refused for install. */
   sourceNotAccepted?: true;
   /**

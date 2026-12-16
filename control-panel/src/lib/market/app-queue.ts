@@ -112,8 +112,11 @@ export interface AppJobContext {
 }
 
 export interface AppJobExecutor {
-  /** Before the runner takes the platform lifecycle for the job (an install waits for an interrupted one's cleanup). */
-  beforeHold?(job: AppJobRecord): Promise<void>;
+  /**
+   * Before the runner takes the platform lifecycle for the job (an install waits for an interrupted one's cleanup).
+   * `waits(why)` says what it waits for while it does (the job then shows `blockedBy: 'starting'`, the log says why).
+   */
+  beforeHold?(job: AppJobRecord, waits: (why: string) => void): Promise<void>;
   /** Runs the job: checks its request again, then does it. Throwing ends it `failed` with a generic reason. */
   run(job: AppJobRecord, context: AppJobContext): Promise<AppJobOutcome>;
   /** The reason a job of this kind that was running when the Control Panel stopped ends with. */
@@ -149,6 +152,9 @@ export type AppJobEvent =
   | { type: 'progress'; event: unknown; job: AppJobView }
   | { type: 'ended'; job: AppJobView; outcome: AppJobOutcome };
 
+/** What holds the lane's next job (`blockedBy`). */
+export type AppQueueBlock = 'backup' | 'system' | 'starting';
+
 export interface AppJobView {
   id: string;
   kind: AppJobKind;
@@ -164,8 +170,11 @@ export interface AppJobView {
   position?: number;
   /** The job right before a waiting one (the running one, or the waiting one ahead). */
   after?: { id: string; appId: string; name: string; kind: AppJobKind } | null;
-  /** A waiting job the runner can't start yet: a backup or restore runs, or a System update holds the box. */
-  blockedBy?: 'backup' | 'system';
+  /**
+   * A waiting job the runner can't start yet: a backup or restore runs, a System update holds the box, or the box is
+   * still starting (Pi-hole does not answer yet; an install waits for it).
+   */
+  blockedBy?: AppQueueBlock;
   progress?: AppJobProgress;
   reason?: string;
   result?: AppJobResult;
@@ -192,7 +201,9 @@ interface QueueState {
   again: boolean;
   wake: (() => void) | null;
   running: string | null;
-  blockedBy: 'backup' | 'system' | null;
+  /** The waiting job whose `beforeHold` runs now (an install waiting for Pi-hole). */
+  preparing?: string | null;
+  blockedBy: AppQueueBlock | null;
   listeners: Map<string, Set<Listener>>;
   waiters: Map<string, Array<(outcome: AppJobOutcome) => void>>;
   executors: Map<AppJobKind, AppJobExecutor>;
@@ -477,7 +488,7 @@ export function appJobsOf(appId: string, kind: AppJobKind): AppJobView[] {
 }
 
 /** Why the runner does not start the next job now, if it does not. */
-export function appQueueBlockedBy(): 'backup' | 'system' | null {
+export function appQueueBlockedBy(): AppQueueBlock | null {
   return state().blockedBy;
 }
 
@@ -587,7 +598,9 @@ export function enqueueAppJob(input: EnqueueAppJob): { job: AppJobView; joined: 
   if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(input.appId)) throw new Error('Invalid app id');
   // The box's own jobs (the night's updates, the GPU watch) never wait: with anything ahead of them, or the queue
   // paused, they are busy and their caller asks again later (in the night's window, at the watch's next look).
-  if (input.origin === 'background' && (current.running || waitingJobs().length || current.blockedBy || deps().backupRunning())) {
+  // A box that is still starting ('starting', a bounded wait for Pi-hole) does not refuse them by itself.
+  const paused = current.blockedBy !== null && current.blockedBy !== 'starting';
+  if (input.origin === 'background' && (current.running || waitingJobs().length || paused || deps().backupRunning())) {
     throw backgroundBusy(current.running ? 'another install or update runs' : waitingJobs().length
       ? 'installs or updates wait their turn' : 'the queue waits for a backup, a restore or the System update');
   }
@@ -765,6 +778,8 @@ function finish(job: AppJobRecord, outcome: AppJobOutcome): void {
   current.listeners.delete(job.id);
   for (const resolve of current.waiters.get(job.id) ?? []) resolve(outcome);
   current.waiters.delete(job.id);
+  // The job the box's start held up (`starting`) ended (cancelled while it waited): nothing holds the lane for it now.
+  if (current.preparing === job.id && current.blockedBy === 'starting') { current.blockedBy = null; current.lastBlock = ''; }
   notifyPositions();
   prune();
 }
@@ -805,10 +820,11 @@ function pause(ms: number): Promise<void> {
   });
 }
 
-function blocked(by: 'backup' | 'system', why: string): void {
+function blocked(by: AppQueueBlock, why: string): void {
   const current = state();
-  // A background job does not wait out a backup or the System update: it ends busy and is asked for again.
-  for (const job of waitingJobs()) {
+  // A background job does not wait out a backup or the System update: it ends busy and is asked for again. A box
+  // that is still starting is a short, bounded wait: it keeps its place.
+  for (const job of by === 'starting' ? [] : waitingJobs()) {
     if (job.origin !== 'background') continue;
     const message = `Not started: ${why}; the box asks for it again later.`;
     finish(job, { state: 'cancelled', reason: message, result: { success: false, errorCode: 'busy', message } });
@@ -851,7 +867,12 @@ async function drain(): Promise<void> {
       finish(job, { state: 'failed', reason: 'This Control Panel can\'t run this job.', result: { success: false, errorCode: 'no-runner', message: 'This Control Panel can\'t run this job.' } });
       continue;
     }
-    try { await executor.beforeHold?.(job); } catch { /* the job's own checks decide */ }
+    current.preparing = job.id;
+    try {
+      await executor.beforeHold?.(job, (why) => { if (job.state === 'waiting') blocked('starting', why); });
+    } catch { /* the job's own checks decide */ } finally { current.preparing = null; }
+    // Cancelled while it waited (for Pi-hole): the next job goes.
+    if (job.state !== 'waiting') continue;
     let hold: AppQueueHold;
     try {
       hold = await deps().hold();

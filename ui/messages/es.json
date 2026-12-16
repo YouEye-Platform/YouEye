@@ -660,7 +660,8 @@
   "bookmarksWidget": {
     "empty": "Todavía no hay marcadores",
     "emptyHint": "Abre los ajustes para añadirlos",
-    "emptyPage": "No hay marcadores en esta página"
+    "emptyPage": "No hay marcadores en esta página",
+    "addressRefused": "Eso no es una dirección web. Escribe una como github.com o https://example.com."
   },
   "shell": {
     "navLabel": "Principal",
@@ -724,7 +725,25 @@
     "copy": "Copiar",
     "copied": "Copiado",
     "copyFailed": "Selecciona y copia",
-    "copyLabel": "Copiar {what}"
+    "copyLabel": "Copiar {what}",
+    "away": {
+      "pageTitle": "Llega a {box} desde fuera de casa",
+      "intro": "Con {network} en tu móvil o portátil, abres las apps de {box} fuera de casa igual que en casa: las mismas direcciones y el mismo inicio de sesión.",
+      "notConnected": "{network} aún no está conectado en {box}, así que por ahora no funciona.",
+      "setUp": "Configurar {app} en Ajustes",
+      "ask": "Pide a quien se ocupa de {box} que lo configure.",
+      "getTitle": "1. Consigue {network}",
+      "get": "Instala {network} en cada móvil y portátil que te lleves fuera de casa.",
+      "getLink": "Obtener {network}",
+      "signInTitle": "2. Inicia sesión en {network}",
+      "signIn": "Inicia sesión con la cuenta de {network} de tu hogar, la misma con la que está conectado {box}.",
+      "signInAsk": "¿Aún no tienes cuenta? Pide a quien se ocupa de {box} que te añada a {network}.",
+      "openTitle": "3. Abre tus apps",
+      "open": "Mientras {network} esté activo, abre las apps de {box} en las direcciones que usas en casa, empezando por este panel.",
+      "dashboard": "Dirección del panel",
+      "homeNetwork": "También se llega a otros dispositivos de tu red de casa.",
+      "settings": "Ajustes de {app}"
+    }
   },
   "allApps": {
     "title": "Todas las apps",

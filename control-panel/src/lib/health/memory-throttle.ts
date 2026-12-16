@@ -22,11 +22,13 @@ export const THROTTLE_FLOOR_MIB = 256;
 export const THROTTLE_ENTER_KB = 1_048_576; // 1 GB
 export const THROTTLE_EXIT_KB = 2_097_152; // 2 GB
 
-type IncusAnswer<T> = { type?: string; error?: string; metadata?: T };
+type IncusAnswer<T> = { type?: string; error?: string; metadata?: T; operation?: string };
 type Instance = { name: string; status?: string; config?: Record<string, string> };
 
 export interface MemoryThrottleDeps {
   incus<T>(method: string, path: string, body?: unknown): Promise<IncusAnswer<T>>;
+  /** Wait until Incus has done a change `incus` answered (`waitForIncusOperation`); throws when it failed. */
+  wait(answer: IncusAnswer<unknown>, label: string): Promise<unknown>;
   /** The host's /proc/meminfo; null when it cannot be read. */
   meminfo(): string | null;
   /** An operation holds the app (install, update, restore). */
@@ -87,6 +89,7 @@ export function createMemoryThrottle(deps: MemoryThrottleDeps) {
       if (!marked && !(options.legacy && isAppContainer(instance.name) && legacyLimit(config))) continue;
       if (options.heldOnly && !heldApp(config)) continue;
       const answer = await deps.incus('PATCH', `/1.0/instances/${encodeURIComponent(instance.name)}`, { config: CLEARED })
+        .then(async (answer) => { await deps.wait(answer, `Lifting the memory limit of ${instance.name}`); return answer; })
         .catch((error: unknown) => ({ type: 'error', error: error instanceof Error ? error.message : String(error) }));
       if (answer.type === 'error') {
         failed.add(instance.name);
@@ -117,6 +120,7 @@ export function createMemoryThrottle(deps: MemoryThrottleDeps) {
           config: { 'limits.memory': limit, 'limits.memory.enforce': 'soft', [MEMORY_THROTTLE_MARK]: limit },
         });
         if (answer.type === 'error') throw new Error(answer.error || 'Incus refused');
+        await deps.wait(answer, `Limiting the memory of ${instance.name}`);
         // Its earlier limit is replaced by this one: the start's clearing no longer applies to it.
         startPending.delete(instance.name);
         limited++;

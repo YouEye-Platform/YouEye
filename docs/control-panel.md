@@ -35,6 +35,21 @@ checks the core parts over HTTP, and asks Spine for what it once did inside othe
 `POST /api/core/ui`; YouEye ID: `POST /api/core/identity/restart`). Commands it runs in other containers
 (`incus exec`) run their own tools.
 
+**Incus operations and commands.** Every change the CP asks of Incus (a start, stop, restart, config change, snapshot,
+delete, volume change) is an operation it waits for before it goes on: `waitForIncusOperation`
+(`lib/incus/operations.ts`) waits on Incus's side in steps of at most 30 s and throws with Incus's own reason when the
+operation fails or is cancelled. A source check (`tests/incus-operations-awaited.spec.ts`) keeps new Incus writes
+waited for. A command in a container (`execCommand`, `lib/incus/server.ts`) runs over Incus's exec websockets
+(`lib/incus/websocket.ts`, shared with the lifecycle events). Its control stream connects first (Incus starts the
+command once the other three are connected, and a quick command may end before a later control stream could join),
+its input is closed at once, the last 1 MiB of each of its outputs is kept (marked when cut) except where the output
+is data (`wholeStdout`: a database dump, rows, a file read with `cat`), which is kept whole, and its exit code comes
+from the operation. Nothing is written on the host. A
+command still running at its timeout is cancelled, which kills it, and the call fails with "Exec operation timed out;
+the command was stopped"; streams that do not connect within Incus's 10 s mean "the command did not start" (a caller
+may try again), not a failed command. The platform's health checks use no exec at all
+([below](#platform-health)).
+
 A CP update is a new container from the new image, made by the System update; no reboot
 ([core-release-contract.md](core-release-contract.md#core-parts-from-images)).
 
@@ -76,6 +91,17 @@ Background jobs start in `src/instrumentation.ts`, only in the CP process (none 
   ([app-admission.md](app-admission.md#revocation-and-synchronization));
 - startup reconciliation of Incus containers.
 
+## Platform health
+
+`/api/health/services` and the health monitor ask each system container over the network, never inside it
+(`lib/health/service.ts`). The start time is the instance's `last_used_at`, which Incus already returns with its
+state. Pi-hole is checked with a DNS query to its address on port 53 and a signed-in read of its API, which also gives
+its version (kept until the container starts again). Caddy's admin API is asked over HTTP from the Control Panel
+(`lib/caddy/client.ts`). The certificate expiry check (every 6 hours) is a TLS connect to Caddy's `:443`. Caddy's root
+certificate, which app proxy connections need, is read once per start of Caddy (`lib/caddy/root-ca.ts`). The app pass
+reads the dashboard's app registrations once per start of the dashboard or PostgreSQL, for at most 10 minutes, and
+every write to them (a registration, a connection, a restore of the dashboard's database) reads them again.
+
 ## App health and automatic restarts
 
 Three parts keep an app container that should run running, and none of them fights an update, a backup or the
@@ -88,14 +114,25 @@ owner (since 0.6.14):
   operation on this app". None of these counts as a failure. Then: storage reachable, the main container Running
   (L1, read from the instance record `GET /1.0/instances/<name>`, not `/state`, which would make Incus measure disk
   usage), its service active for a native app (L2), its other containers Running (else `starting`), and its HTTP
-  health check (L3; 2xx, 401 and 403 pass). Since 0.6.16 the service is asked (`systemctl is-active`, an exec) only
-  when the app has no HTTP check or the check fails; a passing HTTP check proves it runs. The outcome order is
+  health check (L3; 2xx, 401 and 403 pass). The service is asked only when the app has no HTTP check or the check
+  fails; a passing HTTP check proves it runs. A service with a declared port is asked over TCP; one without is asked
+  with `systemctl is-active` (an exec), whose answer is kept for 5 minutes while the container has not started again,
+  and asked afresh at once after a failure. The outcome order is
   unchanged: an inactive service is L2 before a waiting dependency, and a failing check with an active service is L3. A failure seen while the app was taken by an operation counts as busy.
   After `retries` failures in a row (default 3) and with auto-restart on, it asks the app's queue for a restart,
   with a backoff from 10 s doubling to 5 minutes; after two rounds at 5 minutes the app is `crash-looping` and an
   issue is raised. Ten healthy minutes reset the backoff.
 - **The watchdog** (in the health monitor) lists the Incus instances each tick. It starts the platform's own
   `youeye-*` containers itself (not `youeye-control` and `youeye-pihole`), with its own crash-loop rule (below).
+  **Incus restarts the system containers first.** Caddy, Pi-hole, YouEye AI and PostgreSQL carry `boot.autorestart`
+  (`lib/incus/platform-autorestart.ts`; Spine sets it on the dashboard and YouEye ID): Incus starts such a container
+  again a few seconds after it exits by itself, up to 10 times a minute, and never after a stop through its API (an
+  update, the owner's stop, a restart route). The deployer writes the key when it makes one of them, and the
+  Control Panel's start writes it once on containers made before (one that has the key either way is left alone;
+  apps never get it). For a container with the key the watchdog does not restart it after a stop; it counts Incus's
+  own restarts (lifecycle events with no requestor, `lib/incus/incus-restarts.ts`) for the crash-loop rule, and
+  starts it only when it was Stopped on two ticks in a row: the watchdog acts after Incus gives up, or never started
+  it.
   App containers it only observes: one that should run (the app not stopped by the owner, its storage reachable,
   `boot.autostart` not `false`, no container maintenance) and is Stopped is a start request for the app's queue.
   Its first pass runs after the start-up reconciliation (`runWatchdogPassNow`,
@@ -148,7 +185,10 @@ clear only when the prober finds the app healthy 10 minutes or more after that r
 gets healthy keeps its issue). They also clear when the owner starts or
 restarts the app, or at the next watchdog tick once no install record owns the container any more (the app was
 uninstalled). The platform's own containers follow the same numbers in the watchdog: 3 starts in 5 minutes, one
-more try 10 minutes after the last, cleared after 10 minutes without a restart.
+more try 10 minutes after the last, cleared after 10 minutes without a restart. For a container Incus restarts,
+Incus's own restarts are the ones counted: the third within 5 minutes raises `container.<name>.crash-loop` and a
+notification ("If it stays stopped, one more start 10 minutes after the last restart"); Incus goes on restarting it
+up to its own limit.
 
 **Timers** (`lib/health/jittered-timer.ts`): the prober and the health monitor each run first at a random point
 60–90 s after the Control Panel starts, then every period ±15 % (30 s and 60 s). Their ticks never line up for
@@ -687,7 +727,7 @@ check `session.isAdmin`; changes also need a CSRF token (`X-CSRF-Token`).
 
 **Old addresses keep working** (redirects in their old `page.tsx`, checked by `tests/settings-old-links.spec.ts`):
 `/settings/about` → `general`, `about/licenses` → `general/licenses`, `branding` → `general/title`, `containers` →
-`system`, `dns` → `network?tab=dns`, `apps-list` and `app-management` → `apps`, `accounts` → `/settings`, `market` →
+`system`, `dns` → `network?tab=dns`, `remote-access` → `network?tab=remote` (Away from home; console access is in System → SSH), `apps-list` and `app-management` → `apps`, `accounts` → `/settings`, `market` →
 `/market`. The old app tabs (`/settings/apps/<id>?tab=…`, as in a native app's `app_settings_url`) scroll to the
 section that replaced them: `app-settings` → App settings, `manage` → Who can use it, `branding` → Name and icon,
 `permissions`, `ai`, `network` → Connections, and `link-handling` → Diagnostics.
@@ -738,9 +778,9 @@ YouEye ID and the admission tables are in PostgreSQL (`youeye` database); the da
 | Spine, CP, dashboard, image (Incus and the host packages with it) | the System release, applied by Spine. Settings → System; `GET /api/appliance/core-update/check`, then `POST …/core-update/{stage,activate,resume,recover,cancel}` with exact request, command and manifest IDs. The CP only forwards; see [releases.md](releases.md) and [spine.md](spine.md). |
 | Release notes | `GET /settings/api/appliance/release-notes[?candidate=<version>]` (admins): Spine's `notes.json` lines for that update, the installed line, the history and whether this person has unread notes, in their language; `POST …/release-notes/seen` (CSRF) marks the installed version's notes seen for them. [release-notes.md](release-notes.md#what-the-box-shows). |
 | Release channel and repository | `GET`/`PUT /api/releases/channel` (admins; `{"channel"}` with `dev`, `alpha`, `beta`, `stable`, and optionally `"repository"`, which Spine checks first: [releases.md](releases.md#the-boxs-channel)). The form offers only the official repository; any other is typed. The official repository publishes `stable` and `beta` only: Spine refuses `alpha` and `dev` there (400), unless the box already follows that channel and nothing changes. The box never downgrades. |
-| PostgreSQL, Caddy, Pi-hole | Settings → System: `GET`/`POST /api/deploy/infrastructure/system-updates` compares each container with the image pinned in `system-images.ts` and rebuilds it on that image (`lib/infrastructure/system-updater.ts`). Settings → Apps and the `/embed/apps` page use `POST /settings/api/apps/{postgres,caddy,pihole}/update` with the same acknowledgements (`confirmMaintenanceWindow`, `confirmContainerName`, and `allowDatabaseUpdate` for PostgreSQL). `POST /api/apps/{postgres,caddy,pihole}/update` (the progress stream behind `youeye app update <id>`) runs the same action (`lib/apps/system-container-update.ts`) when the body carries those acknowledgements; without them, as from the CLI, which has no flags for them, its stream ends `failed` with "… is a system container … Update it in Settings → Apps" before anything is touched. The two JSON routes answer HTTP 423 naming the issue while a critical health issue is open. The `/settings/api/apps/<id>/update` route ignores that container's own issue (`service.<id>.down`, `container.<name>.crash-loop`), which the update may repair; `system-updates` makes no such exception. There is no moving-tag update path (`updateOCIApp`, which no built-in app could use, was deleted in 0.6.15). An update whose rebuild, start or health check fails is rebuilt on the previous image. A core backup holds the three containers (`system-container-lock.ts`) from its database dumps through Spine's volume copy, an app's backup holds PostgreSQL while it dumps the app's database, and a full restore (not its check) and an app's restore hold all three while they write them: one that starts during a rebuild waits for it (a backup set says "Waiting for the update of …"), and a rebuild clicked meanwhile waits for them; the night's update does not wait, it is busy and asks again on its next tick (after its window and backup checks). Pi-hole's query database (`/etc/pihole/pihole-FTL.db`, on its volume) is migrated by a newer FTL at its first start and refused by the older one ("Expected query database version 21 but found 22": no query log or statistics, DNS unaffected), so before the stop the updater copies it with SQLite's online backup to `pihole-FTL.db.before-update`; the way back puts the copy in place and restarts Pi-hole, and an update that holds removes it (`lib/infrastructure/pihole-query-db.ts`). A copy that fails is logged and never stops the update. **When:** with the automatic System updates on, a container whose image differs from its pin is updated the next night through the same action (`updateSystemContainerAtNight`, the acknowledgements implied; a PostgreSQL major move only with the System update); with them off, only when an admin updates it ([market.md](market.md#the-systems-parts-at-night)). |
+| PostgreSQL, Caddy, Pi-hole | Settings → System: `GET`/`POST /api/deploy/infrastructure/system-updates` compares each container with the image pinned in `system-images.ts` and rebuilds it on that image (`lib/infrastructure/system-updater.ts`). Settings → Apps and the `/embed/apps` page use `POST /settings/api/apps/{postgres,caddy,pihole}/update` with the same acknowledgements (`confirmMaintenanceWindow`, `confirmContainerName`, and `allowDatabaseUpdate` for PostgreSQL). `POST /api/apps/{postgres,caddy,pihole}/update` (the progress stream behind `youeye app update <id>`) runs the same action (`lib/apps/system-container-update.ts`) when the body carries those acknowledgements; without them, as from the CLI, which has no flags for them, its stream ends `failed` with "… is a system container … Update it in Settings → Apps" before anything is touched. The two JSON routes answer HTTP 423 naming the issue while a critical health issue is open. Every one of these update paths ignores that container's own issue (`service.<id>.down`, `container.<name>.crash-loop`), which the update may repair, and a nearly full State (`systemUpdateIgnoredIssues`); another system's issue still holds the update. There is no moving-tag update path (`updateOCIApp`, which no built-in app could use, was deleted in 0.6.15). An update whose rebuild, start or health check fails is rebuilt on the previous image. A core backup holds the three containers (`system-container-lock.ts`) from its database dumps through Spine's volume copy, an app's backup holds PostgreSQL while it dumps the app's database, and a full restore (not its check) and an app's restore hold all three while they write them: one that starts during a rebuild waits for it (a backup set says "Waiting for the update of …"), and a rebuild clicked meanwhile waits for them; the night's update does not wait, it is busy and asks again on its next tick (after its window and backup checks). Pi-hole's query database (`/etc/pihole/pihole-FTL.db`, on its volume) is migrated by a newer FTL at its first start and refused by the older one ("Expected query database version 21 but found 22": no query log or statistics, DNS unaffected), so before the stop the updater copies it with SQLite's online backup to `pihole-FTL.db.before-update`; the way back puts the copy in place and restarts Pi-hole, and an update that holds removes it (`lib/infrastructure/pihole-query-db.ts`). A copy that fails is logged and never stops the update. **When:** with the automatic System updates on, a container whose image differs from its pin is updated the next night through the same action (`updateSystemContainerAtNight`, the acknowledgements implied; a PostgreSQL major move only with the System update); with them off, only when an admin updates it ([market.md](market.md#the-systems-parts-at-night)). |
 | YouEye AI | Settings → Apps: `POST /settings/api/apps/pointer/update` loads the new release's image, replaces the container and puts the old one back when the new one fails (`lib/apps/lxd-updater.ts`, [pointer-runtime.md](pointer-runtime.md)). A release that needs a newer YouEye waits. **When:** with the automatic System updates on, the night after its channel offers it; with them off, only when an admin updates it. |
-| Incus, host packages | only with the image of a System release. There is no apt route: `/settings/api/apps/<id>/update` and `/api/apps/<id>/update` answer that Spine, the Control Panel, the UI and Incus have no app update (HTTP 404, nothing recorded). |
+| Incus, host packages | only with the image of a System release. There is no apt route. For Spine, the Control Panel, the UI and Incus, `/settings/api/apps/<id>/update` answers HTTP 404 ("No update handler for …", nothing recorded); `/api/apps/<id>/update` (the CLI's progress stream) answers 200 with a stream that ends `failed`: "… updates with the System release (Settings → System)". |
 | Market apps | `POST /api/market/update`; a journaled, recoverable transaction. Status and recovery: `GET /api/market/update/status?appId=…`, `POST /api/market/update/recovery`. See [app-update-transactions.md](app-update-transactions.md). |
 
 All update routes need an admin session; changes also need a CSRF token.
@@ -1122,7 +1162,10 @@ Each person arranges their apps twice, and the two never change each other:
   folders, in the order they put them (`user_drawer_pins`: kind `app` or `folder`, the id, a position). Pinning and
   unpinning happen in the drawer, in All apps and after an install; a pin of an app the person can no longer use, or
   of a folder that is gone, is not shown (it stays stored, so the app comes back pinned when the person may use it
-  again). Edit also sets the drawer's columns (2 to 6) and icon size (`PUT /api/v1/apps/drawer/prefs`). On a phone
+  again). Edit also sets the drawer's columns (2 to 6) and icon size (`PUT /api/v1/apps/drawer/prefs`). The panel
+  opens at that size: the frame reads the pins and these settings while it waits hidden, and is first drawn once both
+  are there (or after 1.5 s, with placeholder tiles), so the open never starts at the default size and snaps; a size
+  that changes while it is open (saved on another device) moves width and height together. On a phone
   the Control Panel and the native apps show the drawer in a sheet (`/embed/drawer?surface=sheet`), whose All apps
   opens in the same sheet with Back to the drawer. An empty drawer suggests up to four apps: the ones the
   household opens most (`user_app_opens`, one count per person and app, added by
@@ -1131,7 +1174,11 @@ Each person arranges their apps twice, and the two never change each other:
   Settings and the native apps.
 - **All apps** (`/embed/launcher`) is one grid of apps and folders the person orders by dragging; dropping one app
   onto another makes a folder of the two, named after their Market category when they share one
-  (`user_app_config` order and folder, `user_launcher_folders`).
+  (`user_app_config` order and folder, `user_launcher_folders`). Every host (the dashboard's header and phone bar,
+  Settings, the native apps) shows it in a full-window transparent frame, where the page draws it as a floating box
+  in the drawer's material with a light dim around it: below the host's header on a computer and a tablet, over the
+  phone bar on a phone. A click on the dim, Escape or the close button closes it; an open folder and the message
+  with Undo stay inside the box. In a phone's drawer sheet (`?surface=sheet`) it opens in the sheet instead.
 
 **New apps.** An app installed from the Market (not a restore or an update) is marked new once, when it is first
 registered (`apps.place_as_new`). The next time each person who may use it reads their apps, it lands at the start

@@ -37,6 +37,12 @@ const WIGGLE_CSS = `@keyframes ye-drawer-wiggle{0%{rotate:-1.4deg}50%{rotate:1.4
 
 const PHONE_QUERY = "(max-width: 639px)";
 
+/** A running animation of the panel's width or height (not the open's transform). */
+function isSizeAnimation(animation: Animation) {
+  const effect = animation.effect as KeyframeEffect | null;
+  return effect?.getKeyframes?.().some((frame) => frame.height != null || frame.width != null) ?? false;
+}
+
 function isPhoneWidth() {
   return typeof window !== "undefined" && window.matchMedia?.(PHONE_QUERY).matches === true;
 }
@@ -73,6 +79,8 @@ export function AppDrawer({
   const [loadState, setLoadState] = useState<"loading" | "ready" | "error">("loading");
   const [saveFailed, setSaveFailed] = useState(false);
   const [prefs, setPrefs] = useState<DrawerPrefs>(DEFAULT_PREFS);
+  /** The saved columns, icon size and height have been read (or could not be): the panel's size is known. */
+  const [prefsRead, setPrefsRead] = useState(false);
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState(false);
   const [folderId, setFolderId] = useState<string | null>(null);
@@ -171,7 +179,9 @@ export function AppDrawer({
       if (pendingPrefs.current) return; // the person changed them meanwhile: theirs stay
       prefsRef.current = saved;
       setPrefs(saved);
-    } catch { /* the defaults stay */ }
+    } catch { /* the defaults stay */ } finally {
+      setPrefsRead(true);
+    }
   }, []);
 
   const [saver] = useState(() => createPinSaver({
@@ -219,6 +229,24 @@ export function AppDrawer({
   }, [focusSearch]);
 
   // ── Opening ──
+  // The panel opens at the person's own size: it is first drawn once their pins and their saved columns, icon size and
+  // height are here (the frame reads them while it waits, hidden, for its first open), and the open plays from that
+  // size. Without an answer in a moment it shows what it has (the placeholder tiles) rather than nothing.
+  // Once drawn it stays drawn: a later load ("Try again") never hides the panel again.
+  const popover = embedded && !sheet;
+  const [drawnOnce, setDrawnOnce] = useState(false);
+  const drawn = !popover || drawnOnce || (prefsRead && loadState !== "loading");
+  if (drawn && !drawnOnce) setDrawnOnce(true);
+  const drawnRef = useRef(drawn);
+  useLayoutEffect(() => {
+    drawnRef.current = drawn;
+  });
+  useEffect(() => {
+    if (drawn) return;
+    const timer = setTimeout(() => setDrawnOnce(true), 1500);
+    return () => clearTimeout(timer);
+  }, [drawn]);
+
   const playOpen = useCallback(() => {
     const root = rootRef.current;
     if (!root || sheet) return;
@@ -228,10 +256,27 @@ export function AppDrawer({
     animate(root, frames, "sheet");
   }, [sheet]);
 
-  useEffect(() => {
-    if (!embedded || sheet) return;
+  /** An open asked for before the panel is drawn: it plays (and takes the cursor) once it is. */
+  const pendingOpen = useRef<{ focus: boolean } | null>(null);
+  const openNow = useCallback((focus: boolean) => {
     playOpen();
-  }, [embedded, sheet, playOpen]);
+    if (focus) putCursorInSearch();
+  }, [playOpen, putCursorInSearch]);
+  const requestOpen = useCallback((focus: boolean) => {
+    if (drawnRef.current) openNow(focus);
+    else pendingOpen.current = { focus };
+  }, [openNow]);
+  useLayoutEffect(() => {
+    const pending = pendingOpen.current;
+    if (!drawn || !pending) return;
+    pendingOpen.current = null;
+    openNow(pending.focus);
+  }, [drawn, openNow]);
+
+  useEffect(() => {
+    if (!popover) return;
+    requestOpen(false);
+  }, [popover, requestOpen]);
 
   const reset = useCallback(() => {
     setQuery("");
@@ -244,6 +289,15 @@ export function AppDrawer({
 
   // The host shows and hides the overlay; it stays loaded in between.
   const shown = useRef(true);
+  /** The panel's last laid-out size, where a size change starts from. */
+  const lastSize = useRef<{ width: number; height: number } | null>(null);
+  /** Ends a size change still moving and takes the size the panel has now. */
+  const settleSize = useCallback(() => {
+    const root = rootRef.current;
+    if (!root || sheet) return;
+    for (const each of root.getAnimations().filter(isSizeAnimation)) each.cancel();
+    lastSize.current = root.offsetWidth > 0 && root.offsetHeight > 0 ? { width: root.offsetWidth, height: root.offsetHeight } : null;
+  }, [sheet]);
   useEffect(() => {
     if (!embedded) return;
     const onMessage = (event: MessageEvent) => {
@@ -251,21 +305,24 @@ export function AppDrawer({
       if (event.data?.type !== "youeye:overlay-visibility" || event.data?.kind !== "drawer") return;
       shown.current = event.data.open === true;
       if (event.data.open !== true) {
+        // An open asked for before the panel was drawn is dropped with it: it would take the focus while hidden.
+        pendingOpen.current = null;
         sendPrefs(true);
         reset();
         // The keys still reach this hidden frame: nothing in it keeps the focus.
         (document.activeElement as HTMLElement | null)?.blur?.();
         return;
       }
+      // The open starts from the size the panel has now (it took any change while hidden at once); what the reads
+      // below change while it is open moves through the size animation.
+      settleSize();
+      requestOpen(event.data.focus === "search" || window.matchMedia?.("(pointer: fine)").matches === true);
       void load();
       void loadPrefs();
-      playOpen();
-      if (event.data.focus === "search") putCursorInSearch();
-      else if (window.matchMedia?.("(pointer: fine)").matches) putCursorInSearch();
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [embedded, load, loadPrefs, playOpen, putCursorInSearch, reset, sendPrefs]);
+  }, [embedded, load, loadPrefs, requestOpen, reset, sendPrefs, settleSize]);
 
   const go = useCallback((url: string) => {
     if (embedded && window.top) window.top.location.href = url;
@@ -421,23 +478,30 @@ export function AppDrawer({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [embedded, leaveEdit, putCursorInSearch, sheet, showFolder]);
 
-  // ── The height follows the content ──
-  const lastHeight = useRef<number | null>(null);
+  // ── The size follows the content: width and height move together, never a jump ──
+  const drawnBefore = useRef(drawn);
+  // Sizes are the panel's layout box (offsetWidth/offsetHeight), not its on-screen rectangle, which the open's scale
+  // shrinks for a moment. Hidden or not yet drawn, the panel takes a new size at once.
   useLayoutEffect(() => {
     const root = rootRef.current;
     if (!root || sheet) return;
-    const running = root.getAnimations().filter((each) => {
-      const effect = each.effect as KeyframeEffect | null;
-      return effect?.getKeyframes?.().some((frame) => frame.height != null) ?? false;
-    });
-    let from = lastHeight.current;
+    const running = root.getAnimations().filter(isSizeAnimation);
+    let from = lastSize.current;
     if (running.length) {
-      from = root.getBoundingClientRect().height;
+      from = { width: root.offsetWidth, height: root.offsetHeight };
       for (const each of running) each.cancel();
     }
-    const to = root.getBoundingClientRect().height;
-    lastHeight.current = to;
-    if (from !== null && Math.abs(from - to) > 2) animate(root, [{ height: `${from}px` }, { height: `${to}px` }], "sheet");
+    const to = { width: root.offsetWidth, height: root.offsetHeight };
+    lastSize.current = to.width > 0 && to.height > 0 ? to : null;
+    // The commit that first draws the panel shows it at its size: the open plays from there, nothing grows into it.
+    const wasDrawn = drawnBefore.current;
+    drawnBefore.current = drawn;
+    if (!from || !lastSize.current || !shown.current || !wasDrawn) return;
+    if (Math.abs(from.width - to.width) <= 2 && Math.abs(from.height - to.height) <= 2) return;
+    animate(root, [
+      { width: `${from.width}px`, height: `${from.height}px` },
+      { width: `${to.width}px`, height: `${to.height}px` },
+    ], "sheet");
   });
 
   // ── Sizes ──
@@ -598,7 +662,8 @@ export function AppDrawer({
       className={sheet
         ? "flex w-full flex-col text-foreground"
         : "flex max-h-[calc(100dvh-72px)] max-w-[calc(100vw-24px)] origin-top-right flex-col overflow-hidden rounded-[22px] border-[0.5px] border-foreground/12 bg-popover/[0.94] text-popover-foreground shadow-[0_24px_60px_-14px_rgba(16,32,44,0.28),0_2px_8px_rgba(16,32,44,0.08)] backdrop-blur-[30px] backdrop-saturate-[1.8] max-sm:max-h-[calc(100dvh-16px)] max-sm:w-full! max-sm:max-w-none max-sm:origin-bottom dark:shadow-[0_24px_60px_-14px_rgba(0,0,0,0.7),0_2px_8px_rgba(0,0,0,0.4)]"}
-      style={sheet ? undefined : { width: panelWidth }}
+      style={sheet ? undefined : { width: panelWidth, ...(drawn ? {} : { visibility: "hidden" as const }) }}
+      aria-busy={drawn ? undefined : true}
     >
       <style href="youeye-app-drawer" precedence="default">{WIGGLE_CSS}</style>
       <div className={sheet ? "sticky top-0 z-10 -mx-4 bg-background px-4 pb-2 pt-1" : "px-3.5 pb-1.5 pt-3.5"}>

@@ -2,6 +2,7 @@
 
 import { OpenPorts } from "@/components/market/app-ports";
 import { PageHeader } from "./page-header";
+import { AwayFromHomePanel } from "./away-from-home-panel";
 import { networkTabFromParam, type NetworkTab } from "./network-tabs";
 
 import { useLocale } from "next-intl";
@@ -150,10 +151,12 @@ export function NetworkClient({ initialTab }: { initialTab?: NetworkTab } = {}) 
     window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
   }
 
-  // In order of importance: how the server is reached, then name lookups, then the advanced view.
+  // In order of importance: how the server is reached, then name lookups, reaching it from away from home, then the
+  // advanced view.
   const tabs: { id: NetworkTab; label: string }[] = [
     { id: "address", label: t("tabs.address") },
     { id: "dns", label: t("tabs.dns") },
+    { id: "remote", label: t("tabs.remote") },
     { id: "routes", label: translateInterface("m2c5b669bcdeb") },
   ];
 
@@ -172,6 +175,7 @@ export function NetworkClient({ initialTab }: { initialTab?: NetworkTab } = {}) 
       <div role="tabpanel" id="network-tabpanel" aria-labelledby={`network-tab-${active}`}>
         {active === "address" && <DomainPanel />}
         {active === "dns" && <DnsPanel />}
+        {active === "remote" && <AwayFromHomePanel />}
         {active === "routes" && <RoutesPanel />}
       </div>
     </div>
@@ -551,6 +555,9 @@ function stepLabel(step: string): string {
   const [namesNoticeAccepted, setNamesNoticeAccepted] = useState(false);
   const [replacingToken, setReplacingToken] = useState(false);
   const [saved, setSaved] = useState("");
+  // A neutral word (a Names check postponed by a System update): neither done nor failed. Any later result replaces it.
+  const [notice, setNotice] = useState("");
+  useEffect(() => { if (saved || error) setNotice(""); }, [saved, error]);
   // Server URL change flow
   const [tlsChoice, setTlsChoice] = useState<"selfsigned" | "provider">("selfsigned");
   const [confirming, setConfirming] = useState(false);
@@ -807,7 +814,7 @@ function stepLabel(step: string): string {
   }
 
   async function namesAction(action: "check-now" | "accept-current-terms") {
-    setNamesBusy(action); setError(""); setSaved("");
+    setNamesBusy(action); setError(""); setSaved(""); setNotice("");
     try {
       const response = await fetch("/api/tls/youeye-names/status", {
         method: "POST",
@@ -815,6 +822,8 @@ function stepLabel(step: string): string {
         body: JSON.stringify({ action }),
       });
       const data = await response.json().catch(() => ({}));
+      // A System update postponed the check: not a failure, and it runs again after the update.
+      if (response.status === 409 && data.code === "system_update_running") { setNotice(translateInterface("m203243986eb0")); return; }
       if (!response.ok) throw new Error(data.error || translateInterface("m765d6fc9f925"));
       setSaved(action === "accept-current-terms" ? translateInterface("m5d36b97d8404") : translateInterface("mffe734c20ccb"));
       if (action === "accept-current-terms") setNamesNoticeAccepted(false);
@@ -1050,6 +1059,7 @@ function stepLabel(step: string): string {
           </div>
         )}
         {saved && <p role="status" className="mt-3 flex items-center gap-1.5 text-sm text-green-700 dark:text-green-500"><Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />{saved}</p>}
+        {notice && <p role="status" className="mt-3 text-sm text-muted-foreground">{notice}</p>}
       </section>
 
       {/* HTTPS / certificate */}

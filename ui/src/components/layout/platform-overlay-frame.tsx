@@ -4,7 +4,6 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { coverHome } from "@/lib/home-cover";
 
 export type PlatformOverlayKind = "drawer" | "launcher" | "notifications";
 
@@ -73,12 +72,6 @@ export function PlatformOverlayFrame({
     setLoaded(false);
   }, [src]);
 
-  // All apps covers the whole page: the live wallpaper underneath stops drawing until it closes.
-  useEffect(() => {
-    if (kind !== "launcher" || !active || !loaded) return;
-    return coverHome();
-  }, [active, kind, loaded]);
-
   useEffect(() => {
     if (mounted && loaded) postVisibility();
   }, [loaded, mounted, postVisibility]);
@@ -115,12 +108,8 @@ export function PlatformOverlayFrame({
       src={src}
       sandbox={OVERLAY_SANDBOX}
       className={`fixed inset-0 z-[90] h-screen w-screen border-0 bg-transparent transition-opacity duration-100 ${active && loaded ? "pointer-events-auto" : "pointer-events-none"}`}
-      style={{
-        colorScheme: mode ?? "normal",
-        opacity: active && loaded ? 1 : 0,
-        // All apps covers the page with a translucent layer; its own blur cannot reach the page behind the frame.
-        ...(kind === "launcher" && active ? { backdropFilter: "blur(36px) saturate(1.6)" } : {}),
-      }}
+      // All apps draws its own floating box and dim: the page around it stays as it is (its wallpaper keeps drawing).
+      style={{ colorScheme: mode ?? "normal", opacity: active && loaded ? 1 : 0 }}
       onLoad={() => requestAnimationFrame(() => {
         setLoaded(true);
         postVisibility();

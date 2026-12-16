@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -706,4 +708,370 @@ func TestControlRestartWaitsForTheContainerToRun(t *testing.T) {
 	mu.Unlock()
 	waitFor(t, "the restart once the container runs", func() bool { restarts, _, _ := recorder.counts(); return restarts == 1 })
 	waitFor(t, "the record to go", func() bool { _, err := os.Stat(restarter.pendingPath); return os.IsNotExist(err) })
+}
+
+// A caller that needs the Control Panel restarted before it goes on (a new host address, a new token in its folder)
+// waits with it for running app work: it returns only once the restart has been made, after the install.
+func TestControlRestartAndWaitWaitsForRunningLifecycleWork(t *testing.T) {
+	barrier := systemupdate.CoreLifecycleBarrier{Root: lifecycleRoot(t)}
+	install, err := barrier.AdmitOrdinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &restartRecorder{}
+	restarter := testRestarter(t, barrier, recorder, nil)
+
+	done := make(chan error, 2)
+	go func() { done <- restarter.scheduleAndWait(context.Background(), 0) }()
+	go func() { done <- restarter.scheduleAndWait(context.Background(), 0) }() // shares the waiting restart
+	select {
+	case err := <-done:
+		t.Fatalf("the caller went on while an install held the lifecycle (%v)", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if restarts, _, _ := recorder.counts(); restarts != 0 {
+		t.Fatal("the Control Panel was restarted while an install held the lifecycle")
+	}
+	install()
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("restart: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("the caller was not told that the restart was made")
+		}
+	}
+	if restarts, _, _ := recorder.counts(); restarts != 1 {
+		t.Fatalf("restarts %d, want one shared restart", restarts)
+	}
+}
+
+// A caller whose own bound ends first goes on with ctx's error; the restart stays asked for and is made later.
+func TestControlRestartAndWaitEndsWithItsContext(t *testing.T) {
+	barrier := systemupdate.CoreLifecycleBarrier{Root: lifecycleRoot(t)}
+	install, err := barrier.AdmitOrdinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &restartRecorder{}
+	restarter := testRestarter(t, barrier, recorder, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := restarter.scheduleAndWait(ctx, 0); err != context.DeadlineExceeded {
+		t.Fatalf("err %v, want the context's deadline", err)
+	}
+	install()
+	waitFor(t, "the restart", func() bool { restarts, _, _ := recorder.counts(); return restarts == 1 })
+}
+
+// A restart given up after its attempts tells the caller why.
+func TestControlRestartAndWaitSaysWhenTheRestartFailed(t *testing.T) {
+	barrier := systemupdate.CoreLifecycleBarrier{Root: lifecycleRoot(t)}
+	recorder := &restartRecorder{}
+	restarter := testRestarter(t, barrier, recorder, func(context.Context) error { return fmt.Errorf("incus busy") })
+	restarter.restartAttempts, restarter.retryWait = 2, 10*time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := restarter.scheduleAndWait(ctx, 0); err == nil || !strings.Contains(err.Error(), "incus busy") {
+		t.Fatalf("err %v, want the restart's own error", err)
+	}
+}
+
+// serveOnSocket stands in for `api serve`: its restarter behind /api/control/restart on a unix socket. The command
+// side runs with no restarter of its own in this process.
+func serveOnSocket(t *testing.T, restarter *controlRestarter) string {
+	t.Helper()
+	saved := serveRestarter()
+	setProcessRestarter(nil)
+	savedPending, savedPoll := restartPendingFile, serveRestartPoll
+	restartPendingFile, serveRestartPoll = filepath.Join(t.TempDir(), ".restart-pending"), 20*time.Millisecond
+	restarter.pendingPath = restartPendingFile
+	dir, err := os.MkdirTemp("", "spine-sock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(dir, "spine.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{controlRestart: restarter}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/control/restart", server.handleControlRestart)
+	httpServer := &http.Server{Handler: mux}
+	go func() { _ = httpServer.Serve(listener) }()
+	t.Cleanup(func() {
+		_ = httpServer.Close()
+		_ = os.RemoveAll(dir)
+		setProcessRestarter(saved)
+		restartPendingFile, serveRestartPoll = savedPending, savedPoll
+	})
+	return socket
+}
+
+// A command (a deploy, a network refresh) asks `api serve` for the restart: it waits with it for running app work,
+// and when the command stops waiting first, `api serve` still makes the restart (the command's own restarter would
+// end with the command).
+func TestCommandRestartIsMadeByServeAfterTheCommandStopsWaiting(t *testing.T) {
+	barrier := systemupdate.CoreLifecycleBarrier{Root: lifecycleRoot(t)}
+	install, err := barrier.AdmitOrdinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &restartRecorder{}
+	socket := serveOnSocket(t, testRestarter(t, barrier, recorder, nil))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if err := RestartControlPanelWhenIdle(ctx, socket); err != context.DeadlineExceeded {
+		t.Fatalf("err %v, want the command's deadline", err)
+	}
+	if restarts, _, _ := recorder.counts(); restarts != 0 {
+		t.Fatal("the Control Panel was restarted while an install held the lifecycle")
+	}
+	if !ControlRestartAsked(socket) {
+		t.Fatal("the restart is not asked for after the command stopped waiting")
+	}
+	if ownRestarter != nil {
+		t.Fatal("the command made a restarter of its own while `api serve` answered")
+	}
+	install()
+	waitFor(t, "`api serve` to make the restart", func() bool { restarts, _, _ := recorder.counts(); return restarts == 1 })
+	waitFor(t, "the restart to be made", func() bool { return !ControlRestartAsked(socket) })
+}
+
+// A command that waits returns once `api serve` has made the restart, after the install.
+func TestCommandRestartReturnsOnceServeMadeIt(t *testing.T) {
+	barrier := systemupdate.CoreLifecycleBarrier{Root: lifecycleRoot(t)}
+	install, err := barrier.AdmitOrdinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &restartRecorder{}
+	socket := serveOnSocket(t, testRestarter(t, barrier, recorder, nil))
+	go func() { time.Sleep(200 * time.Millisecond); install() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := RestartControlPanelWhenIdle(ctx, socket); err != nil {
+		t.Fatal(err)
+	}
+	if restarts, _, _ := recorder.counts(); restarts != 1 {
+		t.Fatalf("restarts %d when the command went on, want 1", restarts)
+	}
+}
+
+// A restart `api serve` gave up on is an error for the command, and its record on Data (kept for the next `api
+// serve`) does not keep the CLI waiting for a restart that nobody makes now.
+func TestCommandRestartSaysWhenServeGaveUp(t *testing.T) {
+	barrier := systemupdate.CoreLifecycleBarrier{Root: lifecycleRoot(t)}
+	restarter := testRestarter(t, barrier, &restartRecorder{}, func(context.Context) error { return fmt.Errorf("incus busy") })
+	restarter.restartAttempts, restarter.retryWait = 2, 10*time.Millisecond
+	socket := serveOnSocket(t, restarter)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := RestartControlPanelWhenIdle(ctx, socket); err == nil || !strings.Contains(err.Error(), "incus busy") {
+		t.Fatalf("err %v, want the restart's own error", err)
+	}
+	if _, err := os.Stat(restartPendingFile); err != nil {
+		t.Fatalf("the record for the next `api serve` is gone: %v", err)
+	}
+	if ControlRestartAsked(socket) {
+		t.Fatal("a given-up restart counts as coming: the CLI would wait for it")
+	}
+	if !ControlRestartOwed(socket) {
+		t.Fatal("a given-up restart is not owed: the host check would never ask for it again")
+	}
+}
+
+// Without `api serve` (a first deploy) the record alone says a restart is asked for; asking without waiting leaves it.
+func TestRestartAskedWithoutServe(t *testing.T) {
+	saved := serveRestarter()
+	setProcessRestarter(nil)
+	savedPending := restartPendingFile
+	restartPendingFile = filepath.Join(t.TempDir(), "control", ".restart-pending")
+	t.Cleanup(func() { setProcessRestarter(saved); restartPendingFile = savedPending })
+	socket := filepath.Join(t.TempDir(), "none.sock")
+	if ControlRestartAsked(socket) {
+		t.Fatal("asked for with no record")
+	}
+	if err := AskControlPanelRestart(socket); err != nil {
+		t.Fatal(err)
+	}
+	if !ControlRestartAsked(socket) {
+		t.Fatal("the asked restart left no record for the next `api serve`")
+	}
+}
+
+// serveStub is an `api serve` whose restart status is answered by status (POST is taken).
+func serveStub(t *testing.T, status func() string) (socket string, stop func()) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "spine-sock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket = filepath.Join(dir, "spine.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpServer := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			_, _ = w.Write([]byte(`{"status":"scheduled"}`))
+			return
+		}
+		_, _ = w.Write([]byte(status()))
+	})}
+	go func() { _ = httpServer.Serve(listener) }()
+	var once sync.Once
+	stop = func() { once.Do(func() { _ = httpServer.Close(); _ = os.RemoveAll(dir) }) }
+	t.Cleanup(stop)
+	return socket, stop
+}
+
+func commandSide(t *testing.T) *restartRecorder {
+	t.Helper()
+	saved, savedNew, savedOwn := serveRestarter(), newCommandRestarter, ownRestarter
+	savedPending, savedPoll, savedAbsent := restartPendingFile, serveRestartPoll, serveAbsentLimit
+	setProcessRestarter(nil)
+	restartPendingFile, serveRestartPoll, serveAbsentLimit = filepath.Join(t.TempDir(), ".restart-pending"), 10*time.Millisecond, 100*time.Millisecond
+	recorder := &restartRecorder{}
+	barrier := systemupdate.CoreLifecycleBarrier{Root: lifecycleRoot(t)}
+	ownRestarter = nil
+	newCommandRestarter = func() *controlRestarter { return testRestarter(t, barrier, recorder, nil) }
+	t.Cleanup(func() {
+		setProcessRestarter(saved)
+		newCommandRestarter, ownRestarter = savedNew, savedOwn
+		restartPendingFile, serveRestartPoll, serveAbsentLimit = savedPending, savedPoll, savedAbsent
+	})
+	return recorder
+}
+
+// An `api serve` older than the "restarting" field said waiting=false while it made the restart: the command goes
+// on only once the restart's record is gone (removed when it was made).
+func TestCommandRestartWithAnOlderServeWaitsForTheRecord(t *testing.T) {
+	commandSide(t)
+	if err := os.WriteFile(restartPendingFile, []byte("x\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	socket, _ := serveStub(t, func() string { return `{"waiting":false}` })
+	done := make(chan error, 1)
+	go func() { done <- RestartControlPanelWhenIdle(context.Background(), socket) }()
+	select {
+	case err := <-done:
+		t.Fatalf("the command went on (%v) while the older service still made the restart", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	_ = os.Remove(restartPendingFile)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the command did not go on once the restart was made")
+	}
+}
+
+// Spine's API service took the request and then stopped for good: after a minute (here 100 ms) the command makes the
+// restart itself instead of waiting its whole bound.
+func TestCommandRestartMadeByTheCommandWhenServeStops(t *testing.T) {
+	recorder := commandSide(t)
+	socket, stop := serveStub(t, func() string { return `{"waiting":true,"restarting":false}` })
+	go func() { time.Sleep(100 * time.Millisecond); stop() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := RestartControlPanelWhenIdle(ctx, socket); err != nil {
+		t.Fatal(err)
+	}
+	if restarts, _, _ := recorder.counts(); restarts != 1 {
+		t.Fatalf("restarts by the command %d, want 1", restarts)
+	}
+}
+
+// A slow answer is not a missing service: the command does not make a second restart of its own.
+func TestCommandRestartSlowServeIsNotAbsent(t *testing.T) {
+	if serveAbsent(context.DeadlineExceeded) || serveAbsent(fmt.Errorf("Spine API answered 500")) {
+		t.Fatal("a slow or failed answer counts as no service")
+	}
+	_, err := serveClient(filepath.Join(t.TempDir(), "none.sock")).Get("http://youeye/api/control/restart")
+	if !serveAbsent(err) {
+		t.Fatalf("a missing socket (%v) does not count as no service", err)
+	}
+}
+
+// A first try that fails and is tried again is never read as done in between: the command goes on after the try
+// that made the restart.
+func TestCommandRestartWaitsThroughAFailedTry(t *testing.T) {
+	barrier := systemupdate.CoreLifecycleBarrier{Root: lifecycleRoot(t)}
+	recorder := &restartRecorder{}
+	var tries int32
+	restarter := testRestarter(t, barrier, recorder, func(context.Context) error {
+		if atomic.AddInt32(&tries, 1) == 1 {
+			time.Sleep(50 * time.Millisecond)
+			return fmt.Errorf("incus busy")
+		}
+		return nil
+	})
+	restarter.restartAttempts, restarter.retryWait = 3, 200*time.Millisecond
+	socket := serveOnSocket(t, restarter)
+	serveRestartPoll = time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := RestartControlPanelWhenIdle(ctx, socket); err != nil {
+		t.Fatal(err)
+	}
+	if restarts, _, _ := recorder.counts(); restarts != 2 {
+		t.Fatalf("the command went on after %d tries, want after the second (the one that made it)", restarts)
+	}
+}
+
+// An ask the service refused (or answered too late) may not have reached it: the command asks again instead of
+// reading "nothing waiting" as a restart already made.
+func TestCommandRestartAsksAgainAfterAFailedAsk(t *testing.T) {
+	commandSide(t)
+	dir, err := os.MkdirTemp("", "spine-sock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(dir, "spine.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var posts, pollsAfter int32
+	httpServer := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			if atomic.AddInt32(&posts, 1) == 1 {
+				http.Error(w, "busy", http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"scheduled"}`))
+			return
+		}
+		if atomic.LoadInt32(&posts) < 2 {
+			_, _ = w.Write([]byte(`{"waiting":false,"restarting":false}`))
+			return
+		}
+		if atomic.AddInt32(&pollsAfter, 1) < 3 {
+			_, _ = w.Write([]byte(`{"waiting":true,"restarting":false}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"waiting":false,"restarting":false}`))
+	})}
+	go func() { _ = httpServer.Serve(listener) }()
+	t.Cleanup(func() { _ = httpServer.Close(); _ = os.RemoveAll(dir) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := RestartControlPanelWhenIdle(ctx, socket); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&posts); got != 2 {
+		t.Fatalf("asked %d times, want a second ask after the refused one", got)
+	}
+	if got := atomic.LoadInt32(&pollsAfter); got < 3 {
+		t.Fatalf("went on after %d polls of the second ask, before the restart was made", got)
+	}
 }

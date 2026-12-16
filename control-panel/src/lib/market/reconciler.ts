@@ -28,6 +28,7 @@ import { deleteAppStorage, findAppOwnedVolumes } from './storage';
 import { AppLifecycleAdmissionError, withAppInventory, withAppLifecycle } from './update-admission';
 import { pushConnectionsToUI, refreshConnectionGrants, startRewirePass, UIProjectionDriftError } from '../bridges/manager';
 import { uiRegistrationExtras } from './ui-registration';
+import { forgetUIRegistrations, uiRegistrationsFor } from './ui-registrations-cache';
 import { getIdentityProviderConfig, removeForwardAuth, removeOAuthClient } from '@/lib/identity/provider';
 import { appContainerAddress, hasActiveAppNetwork, listAppNetworks, reconcileAppNetworks } from '@/lib/incus/app-network';
 import {
@@ -147,10 +148,16 @@ export async function reconcileApps(): Promise<ReconcileResult> {
   );
   const installedById = new Map(installedApps.map((app) => [app.appId, app]));
   const appInstanceNames = new Set(instances.filter((name) => name.startsWith('app-') || name.startsWith('ye-app-')));
-  // A pass-local read hint only. Missing registrations are checked again under
-  // admission before creating anything; failed batch reads retain the existing
-  // per-app verification path. Never carry this snapshot across passes.
-  const uiRegistrations = metadata.length > 0 ? await listUIRegistrations().catch(() => null) : new Map<string, unknown>();
+  // A read hint only, kept between passes until the Control Panel changes a registration, the dashboard or its
+  // database starts again, or 10 minutes (ui-registrations-cache.ts). The audit below trusts it; the repair under
+  // admission trusts it only when it was read in this pass, and otherwise checks the registration again before
+  // creating anything. A failed read keeps the per-app verification path.
+  const startOf = (name: string) => instanceRecords.find((instance) => instance.name === name)?.lastStart ?? '';
+  const registrationsKey = `${startOf(UI_CONTAINER)}|${startOf(POSTGRES_CONTAINER)}`;
+  const registrations = metadata.length > 0
+    ? await uiRegistrationsFor(registrationsKey, listUIRegistrations).catch(() => null)
+    : { list: new Map<string, unknown>(), fresh: true };
+  const uiRegistrations = registrations?.list ?? null;
 
   for (let meta of metadata) {
     let containers = normalizeContainers(meta.containers, meta.appId);
@@ -281,7 +288,7 @@ export async function reconcileApps(): Promise<ReconcileResult> {
         }
 
         try {
-          const repairedUi = await reconcileUIRegistration(meta, uiRegistrations);
+          const repairedUi = await reconcileUIRegistration(meta, registrations?.fresh ? uiRegistrations : null);
           if (repairedUi) repaired.push(`ui-drawer:${meta.appId}`);
         } catch (error) {
           unresolved.push(failed(`ui-drawer:${meta.appId}`, error));
@@ -838,6 +845,8 @@ async function cleanupAppByScanUnderLifecycle(
       void import('@/lib/bridges/link-manager')
         .then(({ requestLinkReconcile }) => requestLinkReconcile())
         .catch((error) => console.warn(`[links] Links could not be brought up to date: ${error instanceof Error ? error.message : String(error)}`));
+      // Apps that serve AI models: their provider in YouEye AI follows (in the background; never waits for Pointer).
+      void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile(appId)).catch(() => undefined);
     } catch (error) {
       unresolved.push(failed(`metadata:${appId}`, error));
     }
@@ -1217,9 +1226,10 @@ async function listInstances(): Promise<string[]> {
   return (await listInstanceRecords()).map((instance) => instance.name);
 }
 
-async function listInstanceRecords(): Promise<Array<{ name: string; config: Record<string, string> }>> {
-  const resp = await incusRequest<Array<{ name?: unknown; config?: Record<string, string> | null }>>('GET', '/1.0/instances?recursion=1');
-  return (resp.metadata ?? []).map((instance) => ({ name: String(instance.name ?? ''), config: instance.config ?? {} }))
+async function listInstanceRecords(): Promise<Array<{ name: string; config: Record<string, string>; lastStart: string }>> {
+  const resp = await incusRequest<Array<{ name?: unknown; config?: Record<string, string> | null; last_used_at?: unknown }>>('GET', '/1.0/instances?recursion=1');
+  return (resp.metadata ?? []).map((instance) => ({ name: String(instance.name ?? ''), config: instance.config ?? {},
+    lastStart: typeof instance.last_used_at === 'string' ? instance.last_used_at : '' }))
     .filter((instance) => instance.name);
 }
 
@@ -1254,7 +1264,7 @@ async function listUIRegistrations(): Promise<Map<string, unknown>> {
     POSTGRES_CONTAINER,
     ['/usr/local/bin/psql', '-v', 'ON_ERROR_STOP=1', '-U', 'youeye', '-d', 'youeye_ui', '-tAc',
       "SELECT COALESCE(json_agg(json_build_object('id', id, 'connections', connections)), '[]'::json)::text FROM apps"],
-    { timeout: 10_000 },
+    { timeout: 10_000, wholeStdout: true },
   );
   if (result.exitCode !== 0) throw new Error('Failed to list YE-UI registrations');
   const rows: unknown = JSON.parse(result.stdout.trim());
@@ -1306,7 +1316,7 @@ async function registerAppWithUI(meta: InstallMetadata): Promise<void> {
       // The bundle that installed it; never `new_install`: registering again never places the app anew.
       ...uiRegistrationExtras(meta),
     }),
-  });
+  }).finally(forgetUIRegistrations);
 
   if (!response.ok) {
     throw new Error(`YE-UI register failed with HTTP ${response.status}`);
@@ -1324,7 +1334,7 @@ async function deregisterAppFromUI(appId: string, keepData = false): Promise<voi
     method: 'DELETE',
     // Keep-data keeps the app's dashboard data, as the uninstaller's deregistration does.
     headers: { 'X-UI-Bridge-Token': bridgeToken, 'X-YouEye-Keep-Data': keepData ? 'true' : 'false' },
-  });
+  }).finally(forgetUIRegistrations);
 
   if (!response.ok && response.status !== 404) {
     throw new Error(`YE-UI unregister failed with HTTP ${response.status}`);

@@ -18,10 +18,18 @@ export const MATERIAL =
   "border-[0.5px] border-[color-mix(in_srgb,var(--foreground)_12%,transparent)]";
 export const FLOAT_SHADOW = "shadow-[0_24px_60px_-14px_#10202c47,0_2px_8px_#10202c14] dark:shadow-[0_24px_60px_-14px_#000b,0_2px_8px_#0006]";
 
-/** The whole-window layer All apps sits on: the page behind shows through, blurred where the browser can. */
-export const LAYER =
-  "bg-[color-mix(in_srgb,#eef1f4_88%,transparent)] dark:bg-[color-mix(in_srgb,#0d1012_86%,transparent)] " +
-  "backdrop-blur-[36px] backdrop-saturate-[1.6]";
+/**
+ * The floating box All apps opens in (an overlay): the drawer panel's material, so the two read as one family. A
+ * host's page cannot show through a frame's blur, so it is near-opaque. BOX_MATERIAL is a layer behind the box's
+ * content (a blur on the box itself would make it the place fixed menus are measured from).
+ */
+export const BOX_MATERIAL =
+  "border-[0.5px] border-foreground/12 bg-popover/[0.94] backdrop-blur-[30px] backdrop-saturate-[1.8]";
+export const BOX_SHADOW =
+  "shadow-[0_24px_60px_-14px_rgba(16,32,44,0.28),0_2px_8px_rgba(16,32,44,0.08)] " +
+  "dark:shadow-[0_24px_60px_-14px_rgba(0,0,0,0.7),0_2px_8px_rgba(0,0,0,0.4)]";
+/** The light dim around the box, over the host's page. */
+export const DIM = "bg-black/16 dark:bg-black/36";
 
 export const PILL =
   `inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full px-[13px] text-[13.5px] font-medium text-foreground transition-colors ${FILL} ${HOVER_FILL} ${FOCUS}`;

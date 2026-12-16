@@ -164,8 +164,8 @@ export interface DeviceDeps {
 
 async function serverDeviceDeps(): Promise<DeviceDeps> {
   const { incusRequest } = await import('@/lib/incus/server');
-  const { waitForIncusOperation } = await import('@/lib/infrastructure/oci-deployer');
-  return { incus: (method, path, body) => incusRequest(method, path, body) as never, wait: (operation) => waitForIncusOperation(operation, 120) };
+  const { waitForIncusOperation } = await import('@/lib/incus/operations');
+  return { incus: (method, path, body) => incusRequest(method, path, body) as never, wait: async (operation) => { await waitForIncusOperation(operation, 120); } };
 }
 
 /**

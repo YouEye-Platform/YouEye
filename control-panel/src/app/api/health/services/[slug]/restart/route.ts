@@ -54,10 +54,7 @@ export async function POST(
       await updateInstanceState(container, 'restart');
     }
 
-    // Wait for it to come back
-    await new Promise(resolve => setTimeout(resolve, 3000));
-
-    // Verify it's running
+    // Incus has finished the start or restart: verify it's running
     const afterRes = await getInstanceState(container);
     const afterState = afterRes.metadata as { status: string } | undefined;
 

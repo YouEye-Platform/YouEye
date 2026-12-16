@@ -97,6 +97,8 @@ function restoredWithoutAi(username: string): string {
 
 async function afterChange(id: string): Promise<void> {
   await afterIdentityChange({ userId: id });
+  // A person removed or restored: the models of apps that serve them follow (in the background).
+  void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile()).catch(() => undefined);
   await reconcileAdmissionProjections().catch(() => undefined);
 }
 

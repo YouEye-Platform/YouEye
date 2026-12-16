@@ -103,7 +103,7 @@ export function bundledNodeCheckShell(appDir: string, sha256: string): string {
  */
 export async function verifyBundledNode(containerName: string, appDir: string): Promise<string> {
   const refused = (why: string) => new Error(`The Node.js runtime of ${containerName} is refused: ${why}`);
-  const manifest = await execShell(containerName, `cat ${shellQuote(`${appDir}/.youeye-runtime/manifest.json`)}`, { timeout: 10_000 });
+  const manifest = await execShell(containerName, `cat ${shellQuote(`${appDir}/.youeye-runtime/manifest.json`)}`, { timeout: 10_000, wholeStdout: true });
   if (manifest.exitCode !== 0) throw refused(NO_BUNDLED_NODE);
   let sha256: string;
   try {

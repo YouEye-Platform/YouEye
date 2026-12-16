@@ -307,6 +307,24 @@ func TestCoreStatusShowsWhyACancelledOrRolledBackRequestStopped(t *testing.T) {
 	}
 }
 
+// An update undone because the box had no network address after its restart
+// says so with a code and the minutes, which Settings shows in words.
+func TestCoreStatusSaysAnUpdateWasUndoneForNoAddress(t *testing.T) {
+	s, receipt, target, digest := coreStatusFixture(t)
+	coreStatusJournal(t, s, receipt, target, digest, "rolled-back", map[string][2]string{
+		"verify-members": {"succeeded", "verified"}, "checkpoint": {"succeeded", "paired checkpoint"},
+		"apply-cp": {"succeeded", "core-component/cp"}, "apply-ui": {"succeeded", "core-component/ui"},
+		"authenticated-health": {"failed", "the box had no network address for 6 minutes after its restart (assigned DNS host address unavailable)"},
+	}, map[string][2]string{"recovery-fence": {"succeeded", "fenced"}, "recovery-paired-restore": {"succeeded", "restored"}, "recovery-health": {"succeeded", "healthy"}})
+	status, body := readCoreStatusTransaction(t, s)
+	if status.StoppedStep["code"] != "no_host_address" || status.StoppedStep["minutes"] != "6" || status.StoppedStep["name"] != "authenticated-health" {
+		t.Fatal(body)
+	}
+	if strings.Contains(body, "outcome is uncertain") {
+		t.Fatal("an undone update for no address reads as uncertain", body)
+	}
+}
+
 // A strict payload refusal leaves the step started and the request in
 // needs-recovery. The answer carries the refusal its child recorded, as one
 // bounded line, only while recovery is needed.

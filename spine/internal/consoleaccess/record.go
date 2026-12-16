@@ -54,6 +54,11 @@ type Record struct {
 	// Factory reset clears it.
 	Claimed  bool      `json:"claimed,omitempty"`
 	Accounts []Account `json:"accounts"`
+	// ScreenOffAfterMinutes: the box's own screen turns off after this many
+	// minutes without a key, once set up (absent = ScreenOffDefault, 0 =
+	// never). A value this Spine doesn't allow is kept as written and read as
+	// the default.
+	ScreenOffAfterMinutes *int `json:"screen_off_after_minutes,omitempty"`
 	// skipped holds accounts this Spine can't use (a newer Spine may write
 	// another hash format or name rule): they are kept as written, never
 	// rendered, and their names and uids stay reserved.
@@ -70,6 +75,36 @@ var (
 // doesn't define them (yet).
 var reservedNames = map[string]bool{"root": true, AdminGroup: true, "admin": true, "sudo": true, "wheel": true,
 	"shadow": true, "youeye": true, "incus": true, "incus-admin": true, "nobody": true, "daemon": true}
+
+// ScreenOffDefault is the screen setting when the record has none (minutes).
+const ScreenOffDefault = 10
+
+// ValidScreenOffAfter says whether minutes is one of the screen setting's
+// choices: 0 (never), 1, 5, 10, 30 or 60.
+func ValidScreenOffAfter(minutes int) bool {
+	switch minutes {
+	case 0, 1, 5, 10, 30, 60:
+		return true
+	}
+	return false
+}
+
+// ScreenOffAfter is the screen setting in force, in minutes (0 = never).
+func (r Record) ScreenOffAfter() int {
+	if r.ScreenOffAfterMinutes == nil || !ValidScreenOffAfter(*r.ScreenOffAfterMinutes) {
+		return ScreenOffDefault
+	}
+	return *r.ScreenOffAfterMinutes
+}
+
+// SetScreenOffAfter sets the screen setting; minutes must be a valid choice.
+func (r *Record) SetScreenOffAfter(minutes int) error {
+	if !ValidScreenOffAfter(minutes) {
+		return fmt.Errorf("screen off after must be 0 (never), 1, 5, 10, 30 or 60 minutes")
+	}
+	r.ScreenOffAfterMinutes = &minutes
+	return nil
+}
 
 // ValidHash accepts the yescrypt hashes this package writes.
 func ValidHash(hash string) bool { return yescryptRE.MatchString(hash) }
@@ -136,6 +171,7 @@ func Load(path string) (Record, error) {
 		PasswordSSH      bool              `json:"password_ssh"`
 		Claimed          bool              `json:"claimed"`
 		Accounts         []json.RawMessage `json:"accounts"`
+		ScreenOffAfter   *int              `json:"screen_off_after_minutes"`
 	}
 	if err := json.Unmarshal(raw, &document); err != nil {
 		return Record{Schema: Schema}, fmt.Errorf("console access record is unreadable: %w", err)
@@ -144,6 +180,7 @@ func Load(path string) (Record, error) {
 		return Record{Schema: Schema}, fmt.Errorf("unsupported console access record %q", document.Schema)
 	}
 	record.RootPasswordHash, record.PasswordSSH, record.Claimed = document.RootPasswordHash, document.PasswordSSH, document.Claimed
+	record.ScreenOffAfterMinutes = document.ScreenOffAfter
 	for _, rawAccount := range document.Accounts {
 		var a Account
 		if json.Unmarshal(rawAccount, &a) != nil || record.accountValid(a) != nil {

@@ -81,9 +81,7 @@ export function NotificationSurfaceEmbed({
       mode={mode}
       title={surface.name ?? translateInterface("m7d31b8331399")}
       fallback={fallback}
-      // The app's page declares no color-scheme: an iframe whose own scheme differs (the dark dashboard's) gets an
-      // opaque light backdrop, which showed at the card's rounded corners.
-      className="overflow-hidden rounded-[10px] [color-scheme:normal]"
+      className="overflow-hidden rounded-[10px]"
     />
   );
 }

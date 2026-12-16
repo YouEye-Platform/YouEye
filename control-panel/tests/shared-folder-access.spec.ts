@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
 import ts from 'typescript';
+import { withRealOperations } from './fixtures/update-provider-harness';
 
 // Household access: every file in a shared folder can be changed by every app that uses it. Spine's pass gives the
 // household group access; the Control Panel asks for it after an install, after a shared folder restore, at its start
@@ -18,11 +19,11 @@ function load(file: string, mocks: Record<string, unknown>): Record<string, any>
     fileName: file,
   }).outputText;
   const exports = {};
-  new Function('require', 'exports', output)((name: string) => {
+  new Function('require', 'exports', output)(withRealOperations((name: string): any => {
     if (name in mocks) return mocks[name];
     if (name.startsWith('node:')) return nodeRequire(name);
     throw new Error(`Unexpected import: ${name}`);
-  }, exports);
+  }), exports);
   return exports;
 }
 

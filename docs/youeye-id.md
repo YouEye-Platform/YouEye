@@ -55,9 +55,10 @@ app installed before a change may keep showing the old name; the field's hint sa
 
 ## Its database
 
-- YouEye ID's data is its own database **`youeye_id`** in the system PostgreSQL (`youeye-postgres`): 31 tables,
+- YouEye ID's data is its own database **`youeye_id`** in the system PostgreSQL (`youeye-postgres`): its tables are
   `identity_*` (people, clients, sessions, codes, refresh tokens, consents, signing keys, …) and `admission_*` (who
-  may open which app). No key from another table points into them and every write to them stays among them. Schema:
+  may open which app; `admission_passes` records one-time passes over the policies, such as 0.10.0's "Only me" for
+  apps that sign in with YouEye only). No key from another table points into them and every write to them stays among them. Schema:
   `lib/identity/store.ts` and `lib/admission/schema.ts`; the database and logins: `lib/postgres/identity-database.ts`.
 - Two logins, neither a superuser and neither able to make roles or databases:
   - `youeye_id_app`: rows only (`SELECT`, `INSERT`, `UPDATE`, `DELETE` on the tables and their sequences), no
@@ -77,7 +78,8 @@ app installed before a change may keep showing the old name; the field's hint sa
     every System update's schema step and after the system database moves to a newer PostgreSQL.
 - **Tables from an older backup.** Boxes before 0.8.0 kept these tables in the platform database `youeye`. When a
   backup from such a box is restored, `youeye_id` is dropped and made again, and the schema step copies the tables
-  from the restored `youeye`: an allow-listed `pg_dump`/`pg_restore` of the 31 tables (anything else in the list
+  from the restored `youeye`: an allow-listed `pg_dump`/`pg_restore` of the 31 tables those boxes had (later tables
+  are made empty by the schema step) (anything else in the list
   refuses the copy), every table's row count compared, then this release's schema and the grants; a row in
   `identity_database_origin` records that it finished (a `youeye_id` without it is an unfinished attempt, dropped
   and made again). The tables in `youeye` stay as they were.
@@ -436,7 +438,8 @@ Every app route in Caddy first calls `/forward-auth/caddy` on YouEye ID (`lib/id
    So does a request on the app's `gate_bypass:` list (since 0.9.0, an app that signs in with YouEye only, while
    that switch is on): the method and the path as the client sent it, which must equal its normalised form, match a
    listed path by whole segments. It gets no identity headers; the app checks its own API key
-   ([app-admission.md](app-admission.md), "Sign in with YouEye only").
+   ([app-admission.md](app-admission.md), "Sign in with YouEye only"). Since 0.10.0 a listed path may hold one
+  `{int}` segment, which matches digits only.
 4. If public access is on and applied, the request passes.
 5. Otherwise the request needs a live `ye-id-session`. No session → redirect to `/identity/login`. Not admitted →
    `403` (`503` while the policy is pending).
@@ -469,7 +472,8 @@ A signed-in user reads or withdraws their own consent with `GET`/`DELETE /api/id
 
 ## Changing the domain or identity host
 
-`POST /api/identity/route` (admin, with the CSRF token or the CLI token; nothing in the UI or the CLI calls it) or
+`POST /api/setup/reconfigure` with `subdomains.identity` changed (admin, with the CSRF token or the CLI token; send
+the whole `subdomains` map, as it replaces the saved one) or
 the domain change in Settings runs the server rename (`lib/reconfigure`) as a user operation: it waits for a busy
 lifecycle lock and answers HTTP 409 when the lock stays busy. App
 clients and URLs are updated by the normal reconfigure steps. Pointer keeps a trust record of the issuer, so the

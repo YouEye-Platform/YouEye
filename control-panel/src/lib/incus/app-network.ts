@@ -18,6 +18,7 @@
 import { describeErrorChainForLog } from '@/lib/market/install-tracker';
 import type { InstallMetadata } from '@/lib/market/types';
 import { incusRequest as providerIncusRequest, execShell } from './server';
+import { waitForIncusOperation } from './operations';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { sameIncusFields, sameIncusAcl } from './config-equality';
 import { getContainerIP, hostSideNICAddress } from './container-ip';
@@ -179,7 +180,7 @@ async function applyInstanceDeviceMergePatch(
     profiles: metadata.profiles,
     stateful: metadata.stateful,
   });
-  await waitForIncusOperation(updated, operation);
+  await waitForIncusOperation(updated, 60, operation);
 }
 
 function assertIncusSuccess<T>(
@@ -208,24 +209,6 @@ function safeNetworkFailure(error: unknown): string {
   return 'Incus network operation or exact read-back failed';
 }
 
-async function waitForIncusOperation(
-  response: Awaited<ReturnType<typeof incusRequest>>,
-  operation: string,
-  timeoutSeconds = 60,
-): Promise<void> {
-  if (response.type === 'error' || response.status_code >= 400) {
-    throw new Error(`${operation} failed: ${response.error || response.status}`);
-  }
-  if (response.type === 'async' && response.operation) {
-    const waited = await incusRequest(
-      'GET',
-      `${response.operation}/wait?timeout=${timeoutSeconds}`,
-      undefined,
-      { timeout: (timeoutSeconds + 10) * 1000 },
-    );
-    assertIncusSuccess(waited, `${operation} wait`);
-  }
-}
 
 let testNetworkSnapshot: { expiresAt: number; networks: IncusNetwork[] } | null = null;
 let testNetworkSnapshotRequest: Promise<IncusNetwork[]> | null = null;
@@ -414,7 +397,7 @@ async function hostRouteCIDRs(): Promise<string[]> {
   if (!existing) {
     devices[HOST_ROUTE_DEVICE] = expectedDevice;
     const patched = await incusRequest('PATCH', '/1.0/instances/youeye-control', { devices });
-    await waitForIncusOperation(patched, 'Attach read-only host IPv4 route view');
+    await waitForIncusOperation(patched, 60, 'Attach read-only host IPv4 route view');
     const readBack = await incusRequest<{ devices?: Record<string, Record<string, string>> }>(
       'GET',
       '/1.0/instances/youeye-control',
@@ -809,7 +792,7 @@ async function updateAppBridgeDns(
     const patched = await incusRequest('PATCH', `/1.0/networks/${lease.bridgeName}`, {
       config: { 'raw.dnsmasq': next },
     }, { timeout: NETWORK_OBJECT_TIMEOUT_MS });
-    await waitForIncusOperation(patched, `${what} on ${lease.bridgeName}`);
+    await waitForIncusOperation(patched, 60, `${what} on ${lease.bridgeName}`);
     if (await read('Read back') !== next) {
       throw new AppNetworkStateError(`App bridge ${lease.bridgeName} DNS read-back mismatch (${what})`);
     }
@@ -996,7 +979,7 @@ export async function createAppNetwork(
         type: 'bridge',
         config,
       }, { timeout: 180_000 });
-      await waitForIncusOperation(created, `Create app bridge ${lease.bridgeName}`, 300);
+      await waitForIncusOperation(created, 300, `Create app bridge ${lease.bridgeName}`);
     }
     const readBack = await incusRequest<IncusNetwork>(
       'GET',
@@ -1354,7 +1337,7 @@ export async function deleteAppNetwork(appId: string): Promise<void> {
         undefined,
         { timeout: 180_000 },
       );
-      await waitForIncusOperation(deleted, `Delete app bridge ${lease.bridgeName}`, 300);
+      await waitForIncusOperation(deleted, 300, `Delete app bridge ${lease.bridgeName}`);
     }
     if (await bridgeExists(lease.bridgeName)) {
       throw new Error(`Incus bridge ${lease.bridgeName} still exists after delete completed`);
@@ -1432,7 +1415,7 @@ async function setProvedBridgeNat(bridgeName: string, enable: boolean): Promise<
   const updated = await incusRequest('PATCH', `/1.0/networks/${bridgeName}`, {
     config: { 'ipv4.nat': enable ? 'true' : 'false' },
   });
-  await waitForIncusOperation(updated, `Set NAT on ${bridgeName}`);
+  await waitForIncusOperation(updated, 60, `Set NAT on ${bridgeName}`);
   const readBack = await incusRequest<IncusNetwork>('GET', `/1.0/networks/${bridgeName}`);
   const network = assertIncusSuccess(readBack, `Read back NAT on ${bridgeName}`);
   if (network.config?.['ipv4.nat'] !== (enable ? 'true' : 'false')) {
@@ -1472,7 +1455,7 @@ async function addCaddyToProvedAppNetwork(appId: string, bridgeName: string): Pr
   if (!sameIncusFields(devices[deviceName], expected)) {
     devices[deviceName] = expected;
     const patched = await incusRequest('PATCH', '/1.0/instances/youeye-caddy', { devices });
-    await waitForIncusOperation(patched, `Attach Caddy to ${bridgeName}`);
+    await waitForIncusOperation(patched, 60, `Attach Caddy to ${bridgeName}`);
   }
   const readBack = await incusRequest<{ devices: Record<string, Record<string, string>> }>('GET', '/1.0/instances/youeye-caddy');
   const attached = assertIncusSuccess(readBack, 'Read back Caddy NICs').devices?.[deviceName];
@@ -1496,10 +1479,10 @@ async function prepareCaddyAppAcl(): Promise<void> {
     && JSON.stringify(canonicalAclRules(acl.ingress ?? [])) === JSON.stringify(canonicalAclRules(CADDY_APP_ACL_INGRESS));
   if (existing.type === 'error' && (existing.status_code === 404 || existing.error_code === 404)) {
     const created = await incusRequest('POST', '/1.0/network-acls', { name, ...body }, { timeout: 120_000 });
-    await waitForIncusOperation(created, `Create Caddy app ACL ${name}`, 180);
+    await waitForIncusOperation(created, 180, `Create Caddy app ACL ${name}`);
   } else if (!exact(assertIncusSuccess(existing, `Read Caddy app ACL ${name}`))) {
     const replaced = await incusRequest('PUT', `/1.0/network-acls/${name}`, body, { timeout: 120_000 });
-    await waitForIncusOperation(replaced, `Replace Caddy app ACL ${name}`, 180);
+    await waitForIncusOperation(replaced, 180, `Replace Caddy app ACL ${name}`);
   } else {
     return;
   }
@@ -1695,7 +1678,7 @@ export async function addProxyDevices(
   }
 
   const patched = await incusRequest('PATCH', `/1.0/instances/${containerName}`, { devices });
-  await waitForIncusOperation(patched, `Attach proxy devices to ${containerName}`);
+  await waitForIncusOperation(patched, 60, `Attach proxy devices to ${containerName}`);
   const readBack = await incusRequest<{ devices: Record<string, Record<string, string>> }>(
     'GET', `/1.0/instances/${containerName}`,
   );
@@ -1759,7 +1742,7 @@ async function addSystemProxiesToProvedGateway(appId: string, services: ProxySer
     if (Object.entries(newDevices).every(([name, expected]) => sameIncusFields(metadata.devices?.[name], expected))) continue;
     const devices = { ...metadata.devices, ...newDevices };
     const patched = await incusRequest('PATCH', `/1.0/instances/${instance}`, { devices });
-    await waitForIncusOperation(patched, `Attach system proxies for ${appId} to ${instance}`);
+    await waitForIncusOperation(patched, 60, `Attach system proxies for ${appId} to ${instance}`);
     const readBack = await incusRequest<{ devices: Record<string, Record<string, string>> }>('GET', `/1.0/instances/${instance}`);
     const observed = assertIncusSuccess(readBack, `Read back system proxies on ${instance}`).devices ?? {};
     for (const [name, expected] of Object.entries(newDevices)) {
@@ -2054,7 +2037,7 @@ export async function prepareAppEgressAcl(
   );
   if (existing.type === 'error' && (existing.status_code === 404 || existing.error_code === 404)) {
     const created = await incusRequest('POST', '/1.0/network-acls', body, { timeout: 120_000 });
-    await waitForIncusOperation(created, `Create app ACL ${name}`, 180);
+    await waitForIncusOperation(created, 180, `Create app ACL ${name}`);
   } else {
     const current = assertIncusSuccess(existing, `Read app ACL ${name}`) as Parameters<typeof sameIncusAcl>[0];
     if (sameIncusAcl(current, body)) return name;
@@ -2064,7 +2047,7 @@ export async function prepareAppEgressAcl(
       ingress: [],
       config: {},
     }, { timeout: 120_000 });
-    await waitForIncusOperation(replaced, `Replace app ACL ${name}`, 180);
+    await waitForIncusOperation(replaced, 180, `Replace app ACL ${name}`);
   }
   const readBack = await incusRequest<{ egress?: Array<Record<string, string>> }>(
     'GET',
@@ -2136,7 +2119,7 @@ async function applyEgressAclToProvedBridge(
       const changed = ['eth0', ...connectionNICs].filter(key => !sameIncusFields(metadata.devices[key], devices[key]));
       if (changed.length === 0) continue;
       const patched = await incusRequest('PATCH', `/1.0/instances/${cn}`, { devices });
-      await waitForIncusOperation(patched, `Apply primary app NIC policy to ${cn}`);
+      await waitForIncusOperation(patched, 60, `Apply primary app NIC policy to ${cn}`);
       const readBack = await incusRequest<{ devices: Record<string, Record<string, string>> }>('GET', `/1.0/instances/${cn}`);
       const observed = assertIncusSuccess(readBack, `Read back primary NIC policy on ${cn}`).devices;
       for (const [key, value] of Object.entries(devices.eth0)) {
@@ -2171,7 +2154,7 @@ export async function removeAppEgressAcl(appId: string): Promise<void> {
   if (existing.type === 'error' && (existing.error_code === 404 || existing.status_code === 404)) return;
   assertIncusSuccess(existing, `Read app ACL ${name}`);
   const deleted = await incusRequest('DELETE', `/1.0/network-acls/${name}`, undefined, { timeout: 120_000 });
-  await waitForIncusOperation(deleted, `Delete app ACL ${name}`, 180);
+  await waitForIncusOperation(deleted, 180, `Delete app ACL ${name}`);
   const readBack = await incusRequest(
     'GET',
     `/1.0/network-acls/${name}`,
@@ -2213,11 +2196,38 @@ export async function appContainerAddress(
   return checkAppAddress(nic.address, lease);
 }
 
+/**
+ * `appContainerAddress` of a container that may be stopped, or null when its NIC is in place on the app's network
+ * but has no address now: a stopped app whose DHCP lease has run out. Anything else wrong still throws.
+ */
+export async function appContainerAddressIfLeased(containerName: string, appId: string): Promise<string | null> {
+  const lease = await readRecordedAppNetworkLease(appId);
+  if (!lease) throw new AppNetworkStateError(`${appId} has no app network`);
+  const nic = await hostSideNICAddress(containerName, 'eth0', { allowStopped: true });
+  if (!nic) throw new AppNetworkStateError(`${containerName} has no eth0`);
+  if (nic.network !== lease.bridgeName) {
+    throw new AppNetworkStateError(`${containerName}'s eth0 is not on ${appId}'s network`);
+  }
+  return nic.address ? checkAppAddress(nic.address, lease) : null;
+}
+
 // ─── Cross-App NIC Permissions ──────────────────────────────
 
 export { integrationAclName };
 
-function integrationAclBody(containerName: string, targetAppId: string, targetAddress: string) {
+/**
+ * The rules of a connection's ACL. With no target address yet (a stopped target whose lease has run out) the ACL has
+ * no rules: its NIC's default rejects everything until the target starts and the refresh pass
+ * (`refreshIntegrationAcl`) writes its address in.
+ */
+function integrationAclBody(containerName: string, targetAppId: string, targetAddress: string | null) {
+  if (!targetAddress) {
+    return {
+      description: `Scoped secondary-NIC integration from ${containerName} to ${targetAppId} (waits for its address)`,
+      egress: [] as Array<Record<string, string>>,
+      ingress: [] as Array<Record<string, string>>,
+    };
+  }
   const peer = `${targetAddress}/32`;
   // Incus rejects a rule without an explicit state (see buildAppEgressRules).
   return {
@@ -2251,7 +2261,7 @@ function sameIntegrationAcl(
  * the target may call the consumer back on this NIC (Prowlarr → Sonarr); everything else on the
  * target's network is rejected both ways.
  */
-async function prepareIntegrationAcl(containerName: string, targetAppId: string, targetAddress: string): Promise<string> {
+async function prepareIntegrationAcl(containerName: string, targetAppId: string, targetAddress: string | null): Promise<string> {
   const lease = await getAppNetworkLease(targetAppId);
   if (!lease || lease.state !== 'active') {
     throw new AppNetworkStateError(`Target app ${targetAppId} has no active network lease`);
@@ -2261,11 +2271,11 @@ async function prepareIntegrationAcl(containerName: string, targetAppId: string,
   const existing = await incusRequest('GET', `/1.0/network-acls/${name}`);
   if (existing.type === 'error' && (existing.error_code === 404 || existing.status_code === 404)) {
     const created = await incusRequest('POST', '/1.0/network-acls', { name, description, egress, ingress });
-    await waitForIncusOperation(created, `Create integration ACL ${name}`);
+    await waitForIncusOperation(created, 60, `Create integration ACL ${name}`);
   } else {
     assertIncusSuccess(existing, `Read integration ACL ${name}`);
     const updated = await incusRequest('PUT', `/1.0/network-acls/${name}`, { description, egress, ingress, config: {} });
-    await waitForIncusOperation(updated, `Update integration ACL ${name}`);
+    await waitForIncusOperation(updated, 60, `Update integration ACL ${name}`);
   }
   const readBack = await incusRequest<{ egress?: Array<Record<string, string>>; ingress?: Array<Record<string, string>> }>(
     'GET', `/1.0/network-acls/${name}`);
@@ -2289,6 +2299,7 @@ export async function refreshBridgeAccess(
   containerName: string,
   targetAppId: string,
   targetContainerName: string,
+  addressWaits?: TargetAddressWaits,
 ): Promise<{ aclChanged: boolean; dnsRuleAdded: boolean }> {
   const name = integrationAclName(containerName, targetAppId);
   const instance = await incusRequest<{
@@ -2302,7 +2313,7 @@ export async function refreshBridgeAccess(
     return { aclChanged: false, dnsRuleAdded: false };
   }
   await refreshNativeConnectionNIC(containerName, instance.metadata, nic.name ?? connectionInterface(targetAppId));
-  const aclChanged = await refreshIntegrationAcl(containerName, targetAppId, targetContainerName);
+  const aclChanged = await refreshIntegrationAcl(containerName, targetAppId, targetContainerName, addressWaits);
   // Connections made before 0.6.21 get their DNS rule here, on the first pass after the update; the consumer's next
   // start then lists only its own network's DNS server. A rule only ever withholds DNS from a container that is not
   // the network's own, so a rule this adds while a revocation runs is harmless.
@@ -2350,10 +2361,18 @@ async function refreshNativeConnectionNIC(
   }
 }
 
+/**
+ * The waits for a started target's first address within one refresh pass (`refreshConnectionGrants`), by target
+ * container: every waiting connection to one target shares one wait, so a target whose lease never comes holds the
+ * pass (and its own start) once, not once per connection.
+ */
+export type TargetAddressWaits = Map<string, Promise<string | null>>;
+
 async function refreshIntegrationAcl(
   containerName: string,
   targetAppId: string,
   targetContainerName: string,
+  addressWaits?: TargetAddressWaits,
 ): Promise<boolean> {
   const name = integrationAclName(containerName, targetAppId);
   const acl = await incusRequest<{ egress?: Array<Record<string, string>>; ingress?: Array<Record<string, string>> }>(
@@ -2363,14 +2382,44 @@ async function refreshIntegrationAcl(
   try {
     targetAddress = await appContainerAddress(targetContainerName, targetAppId, 'eth0', { allowStopped: true });
   } catch {
-    return false;
+    // A connection made while its target was stopped with no address waits for it: right after the target starts
+    // (this runs then) its lease may be a moment away.
+    const waiting = (acl.metadata?.egress ?? []).length === 0 && (acl.metadata?.ingress ?? []).length === 0;
+    let address: string | null = null;
+    if (waiting) {
+      let wait = addressWaits?.get(targetContainerName);
+      if (!wait) {
+        const started = waitForStartedTargetAddress(targetContainerName, targetAppId);
+        wait = started;
+        addressWaits?.set(targetContainerName, started);
+        // A wait that failed (Incus did not answer) is not shared: the next connection looks for itself.
+        started.catch(() => { if (addressWaits?.get(targetContainerName) === started) addressWaits.delete(targetContainerName); });
+      }
+      address = await wait;
+    }
+    if (!address) return false;
+    targetAddress = address;
   }
   const expected = integrationAclBody(containerName, targetAppId, targetAddress);
   if (sameIntegrationAcl(assertIncusSuccess(acl, `Read integration ACL ${name}`), expected)) return false;
   const updated = await incusRequest('PUT', `/1.0/network-acls/${name}`, { ...expected, config: {} });
-  await waitForIncusOperation(updated, `Refresh integration ACL ${name}`);
+  await waitForIncusOperation(updated, 60, `Refresh integration ACL ${name}`);
   console.log(`[app-network] Connection ${containerName} → ${targetAppId} now targets ${targetAddress}`);
   return true;
+}
+
+/** How long the refresh waits for a started target's first address (`waitForStartedTargetAddress`). */
+export const STARTED_TARGET_ADDRESS_WAIT = { limitMs: 30_000, pollMs: 1000 };
+
+/** A running target's address once it has one, at most STARTED_TARGET_ADDRESS_WAIT; null at once for a stopped one. */
+async function waitForStartedTargetAddress(targetContainerName: string, targetAppId: string): Promise<string | null> {
+  const deadline = Date.now() + STARTED_TARGET_ADDRESS_WAIT.limitMs;
+  for (;;) {
+    if (await instanceStopped(targetContainerName)) return null;
+    const address = await appContainerAddressIfLeased(targetContainerName, targetAppId).catch(() => null);
+    if (address || Date.now() >= deadline) return address;
+    await new Promise((resolve) => setTimeout(resolve, STARTED_TARGET_ADDRESS_WAIT.pollMs));
+  }
 }
 
 /**
@@ -2419,8 +2468,14 @@ export async function grantBridgeAccess(
       `Target app ${targetAppId} has no free /${parseCIDR(lease.cidr).prefix} attachment address`,
     );
   }
-  // A stopped target keeps its reserved address; its lease names it until the lease expires.
-  const targetAddress = await appContainerAddress(targetContainerName, targetAppId, 'eth0', { allowStopped: true });
+  // A stopped target keeps its reserved address; its lease names it until the lease expires. One whose lease has run
+  // out has none now: the connection is made with an ACL that lets nothing through, and the refresh after the
+  // target's start (and every reconcile pass) points it at the target's new address.
+  const targetAddress = await appContainerAddressIfLeased(targetContainerName, targetAppId);
+  if (!targetAddress) {
+    console.log(`[app-network] ${targetContainerName} is stopped with no address: the connection from ${containerName} `
+      + 'is finished when it starts');
+  }
   const aclName = await prepareIntegrationAcl(containerName, targetAppId, targetAddress);
   // Before the NIC exists, so no DHCP request of the consumer on the target's network ever gets its DNS server.
   await setConnectionDns(containerName, targetAppId, true);
@@ -2446,7 +2501,7 @@ export async function grantBridgeAccess(
     // reconcile pass (applyEgressAclToProvedBridge).
     devices[deviceName] = withNicIpv6(expectedDevice, undefined, await nicIpv6Gate(), isOciInstance(metadata));
     const patched = await incusRequest('PATCH', `/1.0/instances/${containerName}`, { devices });
-    await waitForIncusOperation(patched, `Grant ${containerName} access to ${targetBridge}`);
+    await waitForIncusOperation(patched, 60, `Grant ${containerName} access to ${targetBridge}`);
   }
   const readBack = await incusRequest<{ devices: Record<string, Record<string, string>> }>('GET', `/1.0/instances/${containerName}`);
   const observed = assertIncusSuccess(readBack, `Read back integration NIC on ${containerName}`).devices?.[deviceName];
@@ -2609,7 +2664,7 @@ export async function revokeBridgeAccess(
         ...metadata,
         devices,
       });
-      await waitForIncusOperation(updated, `Revoke ${containerName} access to ${targetAppId}`);
+      await waitForIncusOperation(updated, 60, `Revoke ${containerName} access to ${targetAppId}`);
       removedFromRunning = metadata.status === 'Running';
     }
     const readBack = await incusRequest<{ devices: Record<string, Record<string, string>> }>('GET', `/1.0/instances/${containerName}`);
@@ -2622,7 +2677,7 @@ export async function revokeBridgeAccess(
   if (!(acl.type === 'error' && (acl.error_code === 404 || acl.status_code === 404))) {
     assertIncusSuccess(acl, `Read integration ACL ${aclName}`);
     const deleted = await incusRequest('DELETE', `/1.0/network-acls/${aclName}`);
-    await waitForIncusOperation(deleted, `Delete integration ACL ${aclName}`);
+    await waitForIncusOperation(deleted, 60, `Delete integration ACL ${aclName}`);
   }
   const aclReadBack = await incusRequest('GET', `/1.0/network-acls/${aclName}`);
   if (!(aclReadBack.type === 'error' && (aclReadBack.error_code === 404 || aclReadBack.status_code === 404))) {

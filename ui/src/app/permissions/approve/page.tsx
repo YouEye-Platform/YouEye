@@ -1,4 +1,5 @@
 import { getTranslations as getInterfaceTranslations } from "next-intl/server";
+import { safeActionUrl } from "@/lib/notifications/action-url";
 import { redirect } from "next/navigation";
 import { getSession } from "@/lib/auth";
 import { findUserById } from "@/lib/db/queries/users";
@@ -82,7 +83,7 @@ export default async function PermissionApprovalPage({ searchParams }: Permissio
           appId={appId}
           permissions={permissions}
           grantType={params.grant_type ?? "persistent"}
-          returnTo={params.return_to}
+          returnTo={safeActionUrl(params.return_to) ?? undefined}
         />
       </div>
     </main>

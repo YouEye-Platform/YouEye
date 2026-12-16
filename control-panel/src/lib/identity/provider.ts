@@ -337,7 +337,13 @@ export async function createUser(input: {
   });
   // Console access follows the committed identity; a generated password is never a console password.
   await afterIdentityChange({ userId: created.id, password: input.password || undefined });
+  peopleChanged();
   return toAdminUser(created);
+}
+
+/** The people changed: the models of apps that serve them go to everyone each app lets in now (in the background). */
+function peopleChanged(): void {
+  void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile()).catch(() => undefined);
 }
 
 export async function updateUser(id: string, input: {
@@ -382,6 +388,8 @@ export async function updateUser(id: string, input: {
   });
   // A role or active change can change the admin set: promote → console account, demote/disable → locked.
   await afterIdentityChange({ userId: id });
+  // Active or groups changed: who gets the models of apps that serve them may have too.
+  peopleChanged();
   return toAdminUser(updated);
 }
 
@@ -393,6 +401,7 @@ export async function deleteUser(id: string): Promise<void> {
     await setPointerManagedActorState(current.id, 'disabled');
   });
   await afterIdentityChange({ userId: id });
+  peopleChanged();
 }
 
 /** Every YouEye ID password change; an admin's new password also becomes their console password. */

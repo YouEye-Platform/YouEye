@@ -10,7 +10,7 @@ import { z } from 'zod/v4';
 import { RESERVED_ROLE_CLAIMS } from '@/lib/identity/reserved-claims';
 import { INPUT_HELP_VARIABLES, InputValueError, isInputName, MAX_INPUTS, checkInputValue } from './inputs';
 import { reservedHostPortReason } from './reserved-ports';
-import { GATE_BYPASS_METHODS, MAX_GATE_BYPASS_PATHS, isGateBypassPattern } from '@/lib/admission/gate-bypass';
+import { GATE_BYPASS_METHODS, MAX_GATE_BYPASS_PATHS, gateBypassPatternProblem } from '@/lib/admission/gate-bypass';
 
 // ─── Helpers ──────────────────────────────────────────────
 
@@ -409,6 +409,22 @@ const Connect = xobject({
   if (value.many && !value.type) issue(['many'], 'many is for a connection by type (type:)');
 });
 
+const HttpsLink = z.url({ protocol: /^https$/ }).max(2000);
+
+/**
+ * `remote_access:`: what YouEye needs to show the app's state and its switches. `routes: advertised`: the app
+ * advertises `${remote_access.routes}` itself; `dashboard`: the owner enters the box's address in the service's own
+ * dashboard. `status`: a command run in main whose output says the state (docs/app-manifest.md, the status contract).
+ */
+const RemoteAccess = xobject({
+  network: Text,
+  routes: z.enum(['advertised', 'dashboard']),
+  console: HttpsLink.optional(),
+  status: Argv.optional(),
+  exit_node: z.literal(true).optional(),
+  get_app: HttpsLink.optional(),
+});
+
 /** What a page provider's page is called and who sees it in the app that shows it. */
 const PageSpec = xobject({
   title: Text.optional(),
@@ -441,7 +457,7 @@ export const AppSchema = xobject({
   platform: z.literal('native').optional(),
   /** A native app in a system container: its Node.js runtime and, from a market, its package (`source.package`, required there). */
   source: xobject({ node: z.enum(['22', '24']), package: NativePackage.optional() }).optional(),
-  /** The app's web page (HTTP). Optional only for an app that declares `ports:` (it has no web page then). */
+  /** The app's web page (HTTP). Optional only for an app that declares `ports:` or `remote_access:` (it has no web page then). */
   port: Port.optional(),
   /** More names main answers to inside the app (it always answers to `main`). */
   aliases: Aliases.optional(),
@@ -454,6 +470,12 @@ export const AppSchema = xobject({
    * home network" starts on at install. The reason is shown next to the switch.
    */
   lan_access: xobject({ reason: Text }).optional(),
+  /**
+   * An "Away from home" app (Tailscale, NetBird, Pangolin): it connects the box to a VPN service, so the household's
+   * phones and laptops reach the box and its apps from anywhere as at home. It has no web page of its own (no `port`
+   * needed), needs the internet and never joins the home network. docs/app-manifest.md, "Away from home apps".
+   */
+  remote_access: RemoteAccess.optional(),
   usb: UsbList.optional(),
   ports: PortList.optional(),
   gpu: Gpu.optional(),
@@ -498,8 +520,10 @@ export const AppSchema = xobject({
    * `admission/gate-bypass.ts`.
    */
   gate_bypass: z.array(xobject({
-    paths: z.array(z.string().refine(isGateBypassPattern,
-      'a gate_bypass path is absolute, of plain characters, without "." or "..", a "*" only as the whole last segment, and not "/" or "/*"')).min(1),
+    paths: z.array(z.string().superRefine((path, ctx) => {
+      const problem = gateBypassPatternProblem(path);
+      if (problem) ctx.addIssue({ code: 'custom', message: problem });
+    })).min(1),
     methods: z.array(z.enum(GATE_BYPASS_METHODS)).min(1),
     why: z.string().trim().min(1).max(500),
   })).min(1).optional(),
@@ -646,8 +670,20 @@ export const AppSchema = xobject({
   portsOf(['ports'], 'main', app.ports);
   for (const [index, sidecar] of (app.sidecars ?? []).entries()) portsOf(['sidecars', index, 'ports'], sidecar.name, sidecar.ports);
   if (declaredPorts.length > MAX_APP_PORTS) issue(['ports'], `an app declares at most ${MAX_APP_PORTS} ports (sidecars included)`);
+  // An away-from-home app reaches the internet for its VPN service and serves the box to it: never on the home network.
+  if (app.remote_access) {
+    if (app.internet !== true) issue(['internet'], 'an app with remote_access: connects to its VPN service over the internet: it needs internet: true');
+    if (app.lan) issue(['lan'], 'an app with remote_access: never joins the home network (lan:): it reaches the box at the box\'s own address');
+    if (app.source) issue(['remote_access'], 'remote_access: is for container apps (image:)');
+    // Its page is the box's own (Settings → Apps → the app → Away from home), with the switches only an app without
+    // a web page gets; what it reaches at home is the "Your whole home network" switch, not lan_access:.
+    if (app.port !== undefined) issue(['port'], 'an app with remote_access: has no web page of its own: leave out port');
+    if (app.lan_access) issue(['lan_access'], 'an app with remote_access: reaches the home network by its "Your whole home network" switch: leave out lan_access:');
+  }
   if (app.port === undefined) {
-    if (declaredPorts.length === 0) issue(['port'], 'port is required: the app\'s web page, or ports: for an app with no web page');
+    if (declaredPorts.length === 0 && !app.remote_access) {
+      issue(['port'], 'port is required: the app\'s web page, or ports: or remote_access: for an app with no web page');
+    }
     if (app.source) issue(['port'], 'an app with source: has a web page: port is required');
     for (const field of ['sso', 'forward_auth', 'public_access', 'gate_bypass', 'surfaces', 'api', 'proxy', 'link_handlers'] as const) {
       if (app[field] !== undefined) issue([field], `${field} needs a web page: an app without port cannot have it`);
@@ -657,6 +693,12 @@ export const AppSchema = xobject({
     for (const [index, provided] of (app.provides ?? []).entries()) {
       if (provided.port === undefined) issue(['provides', index, 'port'], 'an app without port is reached on the port of what it provides: provides needs port');
     }
+  }
+  // An app's AI models are one YouEye AI provider, reached on the port of its OpenAI-compatible API.
+  const aiModels = (app.provides ?? []).flatMap((provided, index) => (provided.type === 'ai-models' ? [index] : []));
+  for (const index of aiModels.slice(1)) issue(['provides', index, 'type'], 'an app provides ai-models once: its models are one YouEye AI provider');
+  for (const index of aiModels) {
+    if (app.provides![index].port === undefined) issue(['provides', index, 'port'], 'type: ai-models needs port: the port of its OpenAI-compatible API (http://<app>:<port>/v1)');
   }
   // A page another app shows is the app's web page.
   for (const [index, provided] of (app.provides ?? []).entries()) {

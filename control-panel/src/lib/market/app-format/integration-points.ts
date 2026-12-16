@@ -31,4 +31,10 @@ export const INTEGRATION_POINTS: readonly IntegrationPoint[] = [
     fields: ['provides[].type=page', 'provides[].page', 'connects[].link'],
     since: '0.6.24',
   },
+  {
+    id: 'ai-models',
+    title: 'Its AI models in YouEye AI, for everyone the app lets in',
+    fields: ['provides[].type=ai-models'],
+    since: '0.10.0',
+  },
 ];

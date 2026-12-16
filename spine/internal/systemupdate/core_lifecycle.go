@@ -29,8 +29,10 @@ type CoreLifecycleBarrier struct{ Root string }
 // coreLifecycleSettleWait bounds how long a System action that follows admission waits for the lifecycle locks.
 // The reservation keeps ordinary work out, but every refused attempt still holds the admission gate and the
 // lifecycle lock in shared mode for the moment it takes to read the reservation (the Control Panel's app prober
-// does that for every installed app every 30 seconds), and Names requests hold the lifecycle lock through a
-// network call without reading the reservation at all. A single non-waiting attempt loses to any of them.
+// does that for every installed app every 30 seconds), and a YouEye Names call holds the lifecycle lock shared
+// through one try of one network call, at most its 20 s timeout (it gives way to a waiting update and to a
+// reservation, and holds nothing between tries or while it waits for a certificate). A single non-waiting attempt
+// loses to any of them.
 var coreLifecycleSettleWait = 60 * time.Second
 
 // errCoreLifecycleUnsettled: the bounded wait ended before the lifecycle locks could be taken and the

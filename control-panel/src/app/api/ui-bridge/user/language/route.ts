@@ -8,8 +8,8 @@
  *   1. Update youeye.yaml system language
  *   2. Update language env vars on all app containers
  *
- * The response returns immediately with the count of apps being updated.
- * App container restarts happen asynchronously in the background.
+ * The response comes within about five seconds, with the count of apps still being updated. Their restarts go on
+ * behind it, one app at a time under each app's lock; apps that could not be changed are logged.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -39,6 +39,12 @@ export async function PATCH(request: NextRequest) {
     // Start propagation (runs sequentially but we respond immediately
     // for the system identity parts, then apps continue in background)
     const resultPromise = propagateLanguageToAll(locale);
+    // Whether the answer below waits for it or not, what failed is logged once it is done.
+    void resultPromise.then((done) => {
+      if (done.appsFailed.length > 0 || done.errors.length > 0) {
+        console.warn(`[UI Bridge] Language ${locale}: not applied to ${done.appsFailed.join(', ') || 'no app'}: ${done.errors.join('; ')}`);
+      }
+    }, (error) => console.error('[UI Bridge] Language change failed:', error));
 
     // Wait briefly for the system update before app propagation continues.
     // Then respond while apps continue updating
