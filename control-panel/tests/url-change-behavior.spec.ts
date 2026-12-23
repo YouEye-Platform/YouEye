@@ -12,7 +12,22 @@ test('identity label and domain propagation is idempotent and retains managed au
   assert.equal(next, 'IDENTITY_URL=https://login.next.test\nISSUER=http://id.youeye:3002\nAPP_URL=https://notes.next.test\nSECRET=unchanged');
   assert.equal(replacePlatformUrls(next, 'first.test', 'next.test', origins), next);
   assert.equal(replacePlatformUrls('https://auth.first.test', 'first.test', 'new.first.test', ['https://auth.first.test', 'https://login.new.first.test']), 'https://login.new.first.test');
+  const nestedOrigins: [string, string] = ['https://auth.first.test', 'https://login.new.first.test'];
+  const nested = 'https://login.new.first.test https://notes.new.first.test';
+  assert.equal(replacePlatformUrls(nested, 'first.test', 'new.first.test', nestedOrigins), nested);
+  assert.equal(replacePlatformUrls('https://notes.first.test https://notes.new.first.test', 'first.test', 'new.first.test'),
+    'https://notes.new.first.test https://notes.new.first.test');
   assert.equal(replacePlatformUrls(old, 'first.test', 'first.test', ['https://auth.first.test', 'https://login.first.test']), old.replace('auth.first', 'login.first'));
+});
+
+test('a public issuer (sso.public_issuer) in an app\'s environment follows a rename; the internal one stays', () => {
+  const env = 'OIDC_ISSUER=https://auth.first.test/application/o/youeye-app-notes/\n'
+    + 'OIDC_DISCOVERY=https://auth.first.test/application/o/youeye-app-notes/.well-known/openid-configuration\n'
+    + 'OTHER_ISSUER=http://id.youeye:3002/application/o/youeye-app-wiki/';
+  const next = replacePlatformUrls(env, 'first.test', 'next.test', ['https://auth.first.test', 'https://login.next.test']);
+  assert.equal(next, 'OIDC_ISSUER=https://login.next.test/application/o/youeye-app-notes/\n'
+    + 'OIDC_DISCOVERY=https://login.next.test/application/o/youeye-app-notes/.well-known/openid-configuration\n'
+    + 'OTHER_ISSUER=http://id.youeye:3002/application/o/youeye-app-wiki/');
 });
 
 test('actual durable journal survives interruption, schedules once, and reconciles a new process', async () => {

@@ -94,3 +94,12 @@ test('the reinstall dialog learns what the kept policy becomes: "everyone" nobod
   assert.deepEqual(inactive.existingAccess, { publicAccess: false, mode: 'users', people: ['Ann'] });
   assert.deepEqual(await kept({ mode: 'owner' }), { publicAccess: false, mode: 'owner' });
 });
+
+test('an incomplete kept inventory never offers adoption, even to its active owner', async () => {
+  const record = { ...retained, missingData: { volumes: ['lost'] },
+    retainedRoots: { ...retained.retainedRoots!, state: 'incomplete' as const } };
+  const answer = await retainedDataAnswer('homeassistant', cli, deps({ record }));
+  assert.ok(answer.retained && !answer.canAdopt);
+  assert.match(answer.message, /volume lost/);
+  assert.match(answer.message, /earlier backup/);
+});

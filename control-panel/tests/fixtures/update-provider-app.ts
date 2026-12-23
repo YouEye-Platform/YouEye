@@ -12,7 +12,14 @@ export function ownDatabaseApp(options: { stubs?: (incus: ReturnType<typeof fake
   for (const name of CONTAINERS) incus.addInstance(name, 'Running');
   incus.addVolume('ye-fixture-main-data', ['app-fixture-main', 'app-fixture-worker'], 'photos-1');
   incus.addVolume('ye-fixture-postgres-data', ['app-fixture-postgres'], 'rows-1');
+  const installationId = '20000000-0000-4000-8000-000000000001';
+  const dataOwnerId = '20000000-0000-4000-8000-000000000002';
+  const tags = { 'user.youeye.installation_id': installationId, 'user.youeye.data_owner_id': dataOwnerId };
+  for (const instance of incus.instances.values()) Object.assign(instance.config, tags, { 'user.youeye.app_id': 'fixture' });
+  for (const volume of incus.volumes.values()) Object.assign(volume.config, tags,
+    { 'user.youeye.volume_type': 'data', 'user.youeye.logical_name': volume.name.includes('postgres') ? 'pgdata' : 'data' });
   const metadata = {
+    installationId,
     appId: 'fixture', installedVersion: '1.0.0', databaseMode: 'own',
     containers: [
       { name: 'main', containerName: 'app-fixture-main', type: 'oci', primary: true },
@@ -26,6 +33,8 @@ export function ownDatabaseApp(options: { stubs?: (incus: ReturnType<typeof fake
       { appId: 'fixture', containerName: 'app-fixture-postgres', pool: 'default', name: 'ye-fixture-postgres-data', logicalName: 'pgdata', containerPath: '/var/lib/postgresql/data', readOnly: false },
     ],
   };
+  for (const volume of metadata.storageVolumes) Object.assign(volume, { installationId, dataOwnerId,
+    type: 'data', backup: true, attachmentOnly: volume.containerName === 'app-fixture-worker' });
   const manifest = {
     metadata: { id: 'fixture' }, version: '1.0.0',
     database: { mode: 'own', container: 'postgres', name: 'fixture', user: 'fixture' },

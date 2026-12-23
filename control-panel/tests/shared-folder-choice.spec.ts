@@ -133,6 +133,7 @@ test('the schedule action and a scheduled run keep the choice', async t => {
     '@/lib/auth': { getSession: async () => ({ isAdmin: true }), verifyCSRFToken: async () => true },
     '@/lib/spine/client': { spineClient: { ...f.spineClient, storeBackupRecoveryKey: async () => ({}) } },
     '@/lib/backup/backup-config': f.config,
+    '@/lib/backup/drive-recovery-list': {},
   });
   const post = (body: unknown) => route.POST({ headers: new Headers(), json: async () => body });
   const saved = await post({ action: 'schedule', mediaId: 'drive-1', passphrase: 'a recovery key of length', appIds: ['memos'], appFrequencies: { memos: 'daily' }, frequency: 'weekly', time: '04:00' });

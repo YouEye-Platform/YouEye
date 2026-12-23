@@ -375,3 +375,35 @@ func TestCoreUpdateCheckReportsBehindAndRateLimit(t *testing.T) {
 		t.Fatal(w.Code, body)
 	}
 }
+
+// With no internet a read of the index waits on DNS lookups that are tried again; the Control Panel waits 60 s for
+// an answer. The read is cut at releaseIndexFetchLimit and answered as unavailable (an offline-installed box then
+// uses the release it brought), and the back-off answers the next request at once.
+func TestReleaseIndexAnswersInTimeWithNoInternet(t *testing.T) {
+	old := releaseIndexFetchLimit
+	releaseIndexFetchLimit = 50 * time.Millisecond
+	t.Cleanup(func() { releaseIndexFetchLimit = old })
+	calls := 0
+	oldFetch := fetchChannelIndex
+	fetchChannelIndex = func(r *http.Request, _, _ string) (releasecache.ChannelIndex, []byte, error) {
+		calls++
+		<-r.Context().Done()
+		return releasecache.ChannelIndex{}, nil, fmt.Errorf("lookup releases: %w", r.Context().Err())
+	}
+	t.Cleanup(func() { fetchChannelIndex = oldFetch })
+	s := releaseTestServer(t)
+	for range 2 {
+		started := time.Now()
+		w := httptest.NewRecorder()
+		s.handleReleaseIndex(w, httptest.NewRequest(http.MethodGet, "/api/releases/index", nil))
+		if w.Code != http.StatusBadGateway || decodeBody(t, w)["code"] != "unavailable" {
+			t.Fatalf("answer %d %s, want 502 unavailable", w.Code, w.Body.String())
+		}
+		if took := time.Since(started); took > 5*time.Second {
+			t.Fatalf("answered after %s", took)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("index read %d times, want once (the back-off answers the second)", calls)
+	}
+}

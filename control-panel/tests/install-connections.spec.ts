@@ -153,6 +153,18 @@ test('the request names pairs of app ids with the app being installed on one sid
   assert.match(route, /delete config\.bundleWiring;/, 'a bundle member\'s wiring is never taken from a request');
 });
 
+test('whose an install\'s connections are is the signed-in YouEye ID person, never a name in the request', () => {
+  const jobs = load('src/lib/market/install-jobs.ts', {});
+  assert.equal(jobs.connectionsPersonOf({ username: 'anna', authMethod: 'sso', identityId: 'anna-id' }), 'anna-id');
+  for (const session of [{ username: 'root', authMethod: 'pam' }, { username: 'cli', authMethod: 'cli', identityId: 'x' },
+    { username: 'owner', authMethod: 'setup', identityId: 'x' }, { username: 'old', authMethod: 'sso' }]) {
+    assert.equal(jobs.connectionsPersonOf(session), undefined, session.authMethod);
+  }
+  const route = source('src/lib/market/install-jobs.ts');
+  assert.match(route, /delete config\.connectionsPerson;\n\s*const person = connectionsPersonOf\(session\);\n\s*if \(person\) config\.connectionsPerson = person;/);
+  assert.match(source('src/app/api/market/bundles/[id]/install/route.ts'), /const person = connectionsPersonOf\(auth\.session\);/);
+});
+
 // ─── The install makes them ───
 
 function installConnections(options: {
@@ -229,6 +241,18 @@ test('a connect file that fails: connected, its setup failed, said so, and the i
     && e.message === 'Connected Sonarr → Prowlarr, but its setup failed: POST /api/v1/applications returned HTTP 400. Try again in Settings → Apps → Connections.'));
   assert.equal(world.events.at(-1)?.message, 'Connected 1 app; 1 connection made but not set up (try again in Settings → Apps → Connections)');
   assert.deepEqual(world.noted, [], 'a connection made with a failed setup is in Settings with its reason, not a suggestion');
+});
+
+test('a connect file that needs the person\'s key: connected, and the install says whose key it needs and why', async () => {
+  const { mod, world, emit } = installConnections({
+    approve: () => ({ state: 'setup-failed', reason: 'Radarr cannot make keys: add one you made in the app. Add your Radarr key in Settings → Keys and access', needsKey: 'radarr' }),
+  });
+  const results = await mod.finishInstallConnections('prowlarr', 'Prowlarr', [{ from: 'prowlarr', to: 'radarr' }], emit, { person: 'anna-id' });
+  assert.deepEqual(results, [{ from: 'prowlarr', to: 'radarr', state: 'setup-failed',
+    reason: 'Radarr cannot make keys: add one you made in the app. Add your Radarr key in Settings → Keys and access', needsKey: 'radarr' }]);
+  assert.ok(world.events.some((e) => e.status === 'warning'
+    && e.message === 'Connected Prowlarr → Radarr, but it needs a key for Radarr: Radarr cannot make keys: add one you made in the app. Add your Radarr key in Settings → Keys and access'),
+  JSON.stringify(world.events));
 });
 
 test('a pair the installed apps no longer declare is not made; a busy app says so; a stopped app sets it up at its start', async () => {
@@ -339,7 +363,7 @@ test('the engine: suggestions quietly at step 12, the ticked connections after t
   assert.doesNotMatch(install, /finishInstallConnections/, 'installApp itself makes none: its caller does, after the hold');
   const connect = engine.slice(engine.indexOf('export async function connectInstalledApp('));
   assert.match(connect, /withUserOperationLockWait\(\(\) => finishInstallConnections\(/);
-  assert.match(connect, /\{ bundle: config\.bundleWiring \}/);
+  assert.match(connect, /\{ bundle: config\.bundleWiring, \.\.\.\(config\.connectionsPerson \? \{ person: config\.connectionsPerson \} : \{\}\) \}/);
   // A catalog install and a URL install both run as the queue's install job (install-jobs.ts runInstallJob), whose
   // platform hold the runner lets go of on the job's word (app-queue.ts releaseHold).
   assert.match(source('src/lib/market/app-queue.ts'), /releaseHold: \(ifInterrupted\) => \{[^}]*persistQuietly\(job\);\s*\}\s*hold\.release\(\);/);
@@ -356,12 +380,12 @@ test('the engine: suggestions quietly at step 12, the ticked connections after t
   // A backup restore brings the app's connections back itself.
   assert.doesNotMatch(source('src/lib/backup/app-restore.ts'), /connectInstalledApp/);
   // The approval is Settings' own.
-  assert.match(source('src/app/api/suggestions/route.ts'), /approveConnection\(approved, !!connected\)/);
+  assert.match(source('src/app/api/suggestions/route.ts'), /approveConnection\(approved, !!connected, person \? \{ person \} : \{\}\)/);
 });
 
 // ─── The connections endpoint: only for an administrator ───
 
-function connectionsRoute(admin: boolean, sources: string[] = []) {
+function connectionsRoute(admin: boolean, sources: string[] = [], household: (source: string | null) => unknown = () => null) {
   return load('src/app/api/market/app/[appId]/connections/route.ts', {
     'next/server': { NextResponse: { json: (body: unknown, init?: { status?: number }) => ({ body, status: init?.status ?? 200 }) } },
     '@/lib/market/catalog': {
@@ -369,6 +393,8 @@ function connectionsRoute(admin: boolean, sources: string[] = []) {
       fetchManifestFromSource: async (_id: string, source: string) => { sources.push(source); return prowlarr; },
       fetchAvailableApps: async () => [],
     },
+    '@/lib/market/household-folders': { previewHouseholdFolders: async (_manifest: unknown, source: string | null) => household(source) },
+    '@/lib/market/source': { OFFICIAL_MARKET_SOURCE_ID: 'official' },
     '@/lib/market/frozen-manifest': { installedOrCatalogManifest: async (_id: string, fetch: () => Promise<AppManifest>) => fetch() },
     '@/lib/market/installed-apps': { getAllInstalledApps: async () => [] },
     '@/lib/auth/session': { getSession: async () => ({ isAdmin: admin }) },
@@ -386,6 +412,14 @@ test('the connections endpoint lists what can be connected now for an administra
   assert.equal(other.status, 200);
   assert.equal('connectNow' in other.body, false);
   assert.ok(other.body.internet, 'the rest of the answer is unchanged');
+  assert.equal('householdFolders' in other.body, false, 'an app without household folders says nothing of them');
+  // Its household folders, asked of the market it comes from; one that can't be read leaves the rest of the answer.
+  const view = { view: { folders: [], whole: [] }, problems: ['No app may change all of Personal'], refusals: [{ code: 'private-whole', space: { en: 'Personal' } }] };
+  const asked: Array<string | null> = [];
+  const refused = await connectionsRoute(true, [], (source) => { asked.push(source); return view; }).GET({}, params);
+  assert.deepEqual([refused.body.householdFolders, asked], [view, ['official']]);
+  const unread = await connectionsRoute(true, [], () => { throw new Error('no record'); }).GET({}, params);
+  assert.deepEqual([unread.status, 'householdFolders' in unread.body], [200, false]);
 });
 
 test('the connections endpoint reads the app from the Market the dialog installs from', async () => {

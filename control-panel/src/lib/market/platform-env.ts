@@ -15,6 +15,7 @@ import { APP_EXEC_PORT, CONTAINER_DOMAIN } from './constants';
 import { getContainerName } from './engine-helpers';
 import { routeVariables } from './app-routes';
 import type { AppManifest, InstallConfig, VariableContext } from './types';
+import type { SsoClient } from './setup-context';
 import { withAppLifecycle } from './update-admission';
 import { resolvePath } from './variables';
 import { youeyeRequirementProblem } from './app-format/requires';
@@ -147,7 +148,7 @@ export async function assertYouEyeRequirement(manifest: Pick<AppManifest, 'requi
 export async function buildCanonicalContext(
   manifest: AppManifest,
   config: Pick<InstallConfig, 'appId' | 'subdomain' | 'domain' | 'aiSettings'> & Partial<Pick<InstallConfig, 'youeyeSignIn' | 'remoteAccess'>>,
-  ssoResult?: { clientId: string; clientSecret: string; slug: string },
+  ssoResult?: SsoClient,
   dbPassword?: string,
   appToken?: string,
   /** If true, system services are at the app bridge gateway via proxy devices (per-app bridge model) */
@@ -191,6 +192,9 @@ export async function buildCanonicalContext(
     ? `http://${systemProxyHost}:3003`
     : '';
 
+  // The issuer kind of the app's client when it is known (an installed client keeps its kind until an update changes
+  // it, or, for an app whose sign-in is a setup file, until sign-in is turned off and on), else the manifest's.
+  const ssoIssuerBase = (ssoResult?.publicIssuer ?? manifest.sso?.public_issuer === true) ? identity.externalUrl : identityInternalUrl;
   const identityDisplayName = identity.name || `${platform.siteName || 'YouEye'} ID`;
   const ssoSlug = ssoResult?.slug || `youeye-app-${config.appId}`;
   const sharedDbHost = useProxyDevices ? systemProxyHost : `youeye-postgres.${CONTAINER_DOMAIN}`;
@@ -229,13 +233,15 @@ export async function buildCanonicalContext(
       // Split-channel OIDC. Back-channel (issuer/discovery) rides the app's INTERNAL
       // identity DNAT (http://<app-gw>:3002): domain-free, CA-free, isolation-proof.
       // Front-channel (authorize_url/logout_url) stays external for the browser.
-      issuer: ssoResult ? `${identityInternalUrl}/application/o/${ssoSlug}/` : '',
-      discovery_url: ssoResult ? `${identityInternalUrl}/application/o/${ssoSlug}/.well-known/openid-configuration` : '',
+      // A client with `public_issuer` (an OIDC client that refuses an http issuer) has the public https issuer
+      // (identity/issuer.ts), reached through the box's own address and trusted through the box's CA bundle.
+      issuer: ssoResult ? `${ssoIssuerBase}/application/o/${ssoSlug}/` : '',
+      discovery_url: ssoResult ? `${ssoIssuerBase}/application/o/${ssoSlug}/.well-known/openid-configuration` : '',
       authorize_url: ssoResult ? `${identity.externalUrl}/application/o/authorize` : '',
       client_id: ssoResult?.clientId || '',
       client_secret: ssoResult?.clientSecret || '',
       callback_url: manifest.sso
-        ? `${appUrl}${manifest.sso.callback_path.replace(/\$\{sso\.slug\}/g, ssoSlug)}`
+        ? ssoResult?.callbackUrl ?? `${appUrl}${manifest.sso.callback_path.replace(/\$\{sso\.slug\}/g, ssoSlug)}`
         : '',
       logout_url: ssoResult ? `${identity.externalUrl}/application/o/${ssoSlug}/end-session/` : '',
       admin_group: manifest.sso?.admin_group ?? 'admin',
@@ -260,6 +266,17 @@ export async function buildCanonicalContext(
   // No gateway (no app network): ${exec.docker_host} stays unset, so a template that uses it fails to render.
   if (manifest.exec?.length && systemProxyHost) {
     ctx.exec = { docker_host: `tcp://${systemProxyHost}:${APP_EXEC_PORT}` };
+  }
+
+  // An office app's server reaches Drive on the same gateway (port DRIVE_WOPI_PORT, lib/drive/container.ts). Office suites
+  // open documents only from hosts their own settings name.
+  if (manifest.opens?.wopi && systemProxyHost) ctx.opens = { wopi_host: systemProxyHost };
+
+  // The credentials entries' user names (`${credential.<id>.username}`): chosen by the owner (app-sign-in.ts), else the
+  // entry's. No file is read for an app whose entries have no id.
+  if (manifest.credentials?.some((entry) => entry.id)) {
+    const { readSignIn } = await import('./app-sign-in');
+    ctx.credential = await readSignIn(config.appId, manifest);
   }
 
   // YouEye sign-in only (`gate_bypass:`): the caller's choice (an install, an update, the switch), else the record's.

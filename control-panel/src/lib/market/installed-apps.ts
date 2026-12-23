@@ -30,6 +30,7 @@ import {
 } from './update-routing';
 import type { AppManifest } from './types';
 import { candidateSeenAfterCheck } from './auto-update/seen';
+import { isNewer } from '@/lib/version';
 
 const STORE_PATH = process.env.YOUEYE_INSTALLED_APPS_PATH ?? statePath('installed-apps.json');
 
@@ -103,7 +104,7 @@ export interface InstalledApp {
    */
   /** `not-in-market`: the app's market does not list it (a native app installed from the channel before 0.6.20, or an
    * app the market removed). */
-  updateBlocked?: { code: 'source-changed' | 'source-unavailable' | 'source-not-accepted' | 'requires-newer-youeye' | 'not-in-market'; message: string } | null;
+  updateBlocked?: { code: 'source-changed' | 'source-unavailable' | 'source-not-accepted' | 'requires-newer-youeye' | 'not-in-market' | 'draft-needs-request'; message: string } | null;
   migrationsRequired?: number;
   migrationGates?: Array<{
     fromVersion: string;
@@ -417,10 +418,10 @@ async function fetchUrlAppManifest(sourceId: string): Promise<AppManifest | null
   }
 }
 
-async function fileAppManifest(sourceId: string, appId: string): Promise<AppManifest | null> {
+async function fileAppEntry(sourceId: string, appId: string) {
   try {
     const { getFileMarketApp } = await import('./file-apps');
-    return (await getFileMarketApp(sourceId, appId))?.manifest ?? null;
+    return (await getFileMarketApp(sourceId, appId)) ?? null;
   } catch (err) {
     console.warn('[installed-apps] Failed to read the app file entry:', sourceId, err);
     return null;
@@ -482,7 +483,20 @@ export async function checkForUpdates(): Promise<InstalledApp[]> {
       catalogVersion = sourceManifest?.version ?? null;
     } else if (recordedSourceId?.startsWith('file:')) {
       // An app from a file: the newest file of it the owner added (none until one is: nothing is offered).
-      sourceManifest = await fileAppManifest(recordedSourceId, app.appId);
+      const fileEntry = await fileAppEntry(recordedSourceId, app.appId);
+      // A newer draft is never offered: it moves on only through its agent's request, allowed on the box.
+      if (fileEntry?.draft && fileEntry.manifest.version && app.installedVersion
+        && isNewer(fileEntry.manifest.version, app.installedVersion)) {
+        const { DRAFT_NEEDS_REQUEST } = await import('./file-apps');
+        Object.assign(app, {
+          catalogVersion: null, updateAvailable: false, switchPending: false, candidateVersion: null, candidateBranch: null,
+          candidateTag: null, updatePath: null, migrationsRequired: 0, migrationGates: [],
+          candidateSeenVersion: null, candidateSeenSequence: null, candidateSeenAt: null,
+          updateBlocked: { code: DRAFT_NEEDS_REQUEST.code, message: DRAFT_NEEDS_REQUEST.message },
+        } satisfies Partial<InstalledApp>);
+        return app;
+      }
+      sourceManifest = fileEntry?.manifest ?? null;
       catalogVersion = sourceManifest?.version ?? null;
     } else if (recordedSourceId || hasRecordedCatalogIdentity(app, installMeta ?? {}) || defaultEntry) {
       // Nothing is offered, and nothing stale stays on offer, when the app's source cannot be used; the reason is kept.
@@ -687,6 +701,13 @@ export async function updateHealthProbeState(
   appId: string,
   probeState: NonNullable<InstalledApp['healthProbeState']>,
 ): Promise<void> {
+  // A healthy app's state stays the same round after round: no write (and two fsyncs) per running app every 30 s.
+  const app = (await loadStore()).apps[appId];
+  if (!app) return;
+  const current = app.healthProbeState;
+  if (current && (Object.keys(probeState) as Array<keyof typeof probeState>)
+    .every(key => Object.is(current[key], probeState[key]))
+    && Object.keys(current).length === Object.keys(probeState).length) return;
   return mutateStore(s => {
     if (s.apps[appId]) {
       s.apps[appId].healthProbeState = { ...probeState };

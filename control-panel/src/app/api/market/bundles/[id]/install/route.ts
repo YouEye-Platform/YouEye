@@ -26,7 +26,7 @@ import { admissionAdministrator } from '@/lib/admission/management';
 import { identityUnavailableResponse } from '@/lib/identity/unavailable';
 import { activeAppJob } from '@/lib/market/app-queue';
 import { queueStoppedResponse } from '@/lib/http/lifecycle-busy';
-import { followInstallJob, queueBundle } from '@/lib/market/install-jobs';
+import { connectionsPersonOf, followInstallJob, queueBundle } from '@/lib/market/install-jobs';
 
 export const dynamic = 'force-dynamic';
 
@@ -71,6 +71,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     throw error;
   }
   if (!admissionActorId) return Response.json({ error: 'Active administrator required' }, { status: 403 });
+  // Whose the bundle's connections are (`Bridge.person`): one that carries a person's key uses theirs.
+  const person = connectionsPersonOf(auth.session);
 
   let bundle;
   try {
@@ -87,7 +89,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       code: 'install-queued', jobId: busy.id }, { status: 409 });
   }
   try {
-    const { job } = queueBundle({ id: bundle.id, name: bundle.name, apps: members }, sourceId, { admissionActorId, adoptRetainedData });
+    const { job } = queueBundle({ id: bundle.id, name: bundle.name, apps: members }, sourceId, { admissionActorId, adoptRetainedData, ...(person ? { person } : {}) });
     return followInstallJob(job.id);
   } catch (error) {
     const stopped = queueStoppedResponse(error);

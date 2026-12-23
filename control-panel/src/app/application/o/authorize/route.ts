@@ -19,7 +19,8 @@ import { submitOnceScript } from '@/lib/identity/submit-once';
 import { identityStandalone } from '@/lib/identity/standalone';
 import { spineClient } from '@/lib/spine/client';
 
-const FIRST_PARTY_CLIENTS = new Set(['youeye-control', 'youeye-ui']);
+// Drive's pages are the box's own, as the dashboard is: no consent screen.
+const FIRST_PARTY_CLIENTS = new Set(['youeye-control', 'youeye-ui', 'youeye-drive']);
 const DEFAULT_SCOPE = 'openid profile email';
 
 function escapeHtml(value: string): string {

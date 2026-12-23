@@ -89,6 +89,8 @@ export function useAutoUpdateStandingText(): (view: AutoUpdateView) => string | 
           case 'input-required':
           case 'input-invalid': return t('heldInput', { version });
           case 'setup-changed': return t('heldSetup', { version });
+          case 'folders-widened': return t('heldFolders', { version });
+          case 'folders-refused': return t('heldFoldersRefused', { version });
           case 'source-changed': return t('heldSource');
           case 'source-not-accepted': return t('heldSourceNotAccepted');
           case 'source-unavailable': return t('heldNoSource');

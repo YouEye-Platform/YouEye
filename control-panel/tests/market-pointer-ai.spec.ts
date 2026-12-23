@@ -52,7 +52,7 @@ test('app AI controls require an administrator, CSRF, explicit takeover, and ide
   assert.match(route, /z\.discriminatedUnion\('action'/);
   assert.match(settings, /Take over AI connection/);
   assert.match(settings, /fetchCSRFToken/);
-  assert.match(settings, /setAISupported\(Boolean\(aiPayload\?\.supported\)\)/);
+  assert.match(settings, /const said = typeof ai\?\.body\?\.supported === "boolean";[^]*if \(said && read\.counts\(\)\) setAISupported\(ai\.body\.supported\);/);
   assert.match(provider, /setPointerManagedActorState\(current\.id, 'disabled'\)/);
   assert.match(provider, /await deleteIdentityUser\(id, async current =>[\s\S]*setPointerManagedActorState\(current\.id, 'disabled'\)/);
   const deletion = identityStore.slice(identityStore.indexOf('export async function deleteIdentityUser('),

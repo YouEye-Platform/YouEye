@@ -12,6 +12,7 @@ const (
 	stageWriteSystemB       applianceWriteStage = "write-system-b"
 	stageWriteRecovery      applianceWriteStage = "write-recovery"
 	stageInitializeState    applianceWriteStage = "initialize-state"
+	stageCopyOfflineFiles   applianceWriteStage = "copy-offline-files"
 	stageInstallBootAssets  applianceWriteStage = "install-boot-assets"
 	stageActivateSystemBoot applianceWriteStage = "activate-system-boot"
 	stageVerifyInstall      applianceWriteStage = "verify-install"
@@ -34,6 +35,7 @@ var applianceInstallStageOrder = []applianceWriteStage{
 	stageWriteSystemB,
 	stageWriteRecovery,
 	stageInitializeState,
+	stageCopyOfflineFiles,
 	stageInstallBootAssets,
 	stageActivateSystemBoot,
 	stageVerifyInstall,
@@ -59,6 +61,7 @@ func applianceWriteOperations(plan applianceInstallPlan) []applianceWriteOperati
 		{Stage: stageWriteSystemB, Target: "YE-SYSTEM-B", Description: "write and verify the inactive root payload", Destructive: true},
 		{Stage: stageWriteRecovery, Target: "YE-RECOVERY", Description: "write and verify the internal recovery artifact", Destructive: true},
 		{Stage: stageInitializeState, Target: "YE-STATE", Description: "record layout, slot, and persistent identity metadata", Destructive: true},
+		{Stage: stageCopyOfflineFiles, Target: "YE-STATE", Description: "copy and verify the offline installer's release files for first deployment (offline installers only)", Destructive: true},
 		{Stage: stageInstallBootAssets, Target: "YE-ESP", Description: "install systemd-boot entries and UKIs", Destructive: true},
 		{Stage: stageActivateSystemBoot, Target: "firmware", Description: "make System A the boot candidate only after images and state are durable", Destructive: true},
 		{Stage: stageVerifyInstall, Description: "read back partition labels, payload hashes, state, and boot entries", Destructive: false},
@@ -83,6 +86,7 @@ var applianceStageTexts = map[applianceWriteStage]applianceStageText{
 	stageWriteSystemB:       {"Writing System B", "Copying the second system, which keeps updates safe"},
 	stageWriteRecovery:      {"Writing Recovery", "Copying the Recovery system, which can repair this machine"},
 	stageInitializeState:    {"Saving this machine's settings", "Recording your choices and which system starts first"},
+	stageCopyOfflineFiles:   {"Copying the offline files", "Copying the files YouEye sets itself up from without the internet"},
 	stageInstallBootAssets:  {"Installing the boot loader", "Setting up how this machine starts YouEye"},
 	stageActivateSystemBoot: {"Making YouEye start", "Telling the machine to start YouEye from this drive"},
 	stageVerifyInstall:      {"Checking the installation", "Reading back everything that was written"},

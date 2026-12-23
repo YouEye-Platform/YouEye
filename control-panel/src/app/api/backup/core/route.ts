@@ -4,9 +4,12 @@ import { createPlatformBackup } from '@/lib/backup/platform-backup';
 import { listInstalledApps } from '@/lib/market/metadata';
 import { readInstalledAppManifest } from '@/lib/market/frozen-manifest';
 import { spineClient } from '@/lib/spine/client';
+import { homeFolderChoiceCopy } from '@/lib/backup/backup-config';
 import { assessBackupCompatibility, readCurrentBackupSourceIdentity } from '@/lib/backup/compatibility';
 import { restorableSharedFolders } from '@/lib/backup/shared-restore';
+import { homeFolderNames, restorableHomeFolders } from '@/lib/backup/home-restore';
 import { listSharedFolderVolumes } from '@/lib/market/storage';
+import { readDriveRecoveryLists, unreadableDrives } from '@/lib/backup/drive-recovery-list';
 
 export const dynamic = 'force-dynamic';
 
@@ -34,40 +37,47 @@ export async function GET() {
   ]);
   // The shared folders the box has now: one a point holds and the box lacks is picked for a restore. Unknown when
   // Incus does not answer (nothing is picked then).
-  const liveGroups = await listSharedFolderVolumes()
+  const liveGroups = await listSharedFolderVolumes({ sizes: false })
     .then(folders => new Set(folders.map(folder => folder.group))).catch(() => undefined);
-  const external = (await Promise.all(mediaResult.media
-	.filter(item => item.state === 'available' || item.state === 'ready')
-	.map(async item => {
-	  const catalog = await spineClient.getExternalRecoveryPoints(item.id).catch(() => ({ recovery_points: [] }));
-	  return catalog.recovery_points.map(point => ({
-		id: point.backup_id,
-		createdAt: point.created_at,
-		completedAt: point.created_at,
-		status: 'completed' as const,
-		appCount: point.apps.length,
-		apps: point.apps,
-		mediaId: item.id,
-		sizeBytes: point.size_bytes,
-		// What a restore can give back besides apps: the point's shared folders, or for an older point the ones
-		// its apps use here.
-		sharedFolders: restorableSharedFolders(point, apps, liveGroups),
-		reason: point.reason,
-		verifiedAt: point.verified_at,
-		source: point.source,
-		compatibility: point.source && currentSource
-		  ? assessBackupCompatibility(point.source, currentSource)
-		  : { compatible: false, summary: 'This recovery point does not include compatibility evidence.' },
-	  }));
-	}))).flat();
+  // Whose Home each one is (a removed person's shows as such), and the Homes on the box now (one the box lacks is
+  // picked for a restore); read only when a point holds a Home.
+  const lists = await readDriveRecoveryLists(mediaResult.media);
+  const homes = lists.some(({ points }) => points.some(point => point.home_folders?.length))
+    ? await homeFolderNames() : { names: new Map<string, string>(), liveHomes: undefined };
+  const external = lists.flatMap(({ media: item, points }) => points.map(point => ({
+    id: point.backup_id,
+    createdAt: point.created_at,
+    completedAt: point.created_at,
+    status: 'completed' as const,
+    appCount: point.apps.length,
+    apps: point.apps,
+    mediaId: item.id,
+    sizeBytes: point.size_bytes,
+    // What a restore can give back besides apps: the point's shared folders, or for an older point the ones
+    // its apps use here.
+    sharedFolders: restorableSharedFolders(point, apps, liveGroups),
+    homeFolders: restorableHomeFolders(point, homes.names, homes.liveHomes),
+    reason: point.reason,
+    verifiedAt: point.verified_at,
+    // Read back from the drive after its list was lost or lacked it.
+    foundOnDrive: Boolean(point.rebuilt_at),
+    source: point.source,
+    compatibility: point.source && currentSource
+      ? assessBackupCompatibility(point.source, currentSource)
+      : { compatible: false, summary: 'This recovery point does not include compatibility evidence.' },
+  })));
   return NextResponse.json({
     backups: external.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    // Drives whose list was lost or damaged: Settings asks for the recovery key to read their points back.
+    unreadableDrives: unreadableDrives(lists),
     // People choose apps by name: the installed copy's (local, right for any market), never a market read, since the
     // page asks every few seconds. An app whose copy can't be read in time keeps its id.
     apps: await Promise.all(apps.map(async app => ({ id: app.appId, name: (await installedAppName(app.appId)) || app.appId }))),
     media: mediaResult.media,
     mediaError: 'error' in mediaResult ? mediaResult.error : undefined,
-    config: configResult,
+    // A config an older Spine wrote lost the Home folders choice: the switch shows the kept copy until it is put back.
+    config: 'homeFolders' in configResult && typeof configResult.homeFolders === 'boolean' ? configResult
+      : { ...configResult, homeFolders: (await homeFolderChoiceCopy()) ?? undefined },
   });
 }
 

@@ -99,6 +99,7 @@ test('the prune removes only ended sign-ins and keeps reuse detection', { skip: 
     assert.deepEqual(counts, {
       auth_codes: 2, sessions: 3, refresh_tokens: 4, refresh_families: 5, revoked_access_tokens: 1,
       logout_deliveries: 1, logout_outbox: 1,
+      agent_codes: 0, agent_refresh_tokens: 0, agent_activity: 0, agent_timeline: 0, agent_grants: 0, agent_clients: 0,
     });
     const left = async (table: string, column: string) =>
       (await rows<{ v: string }>(`SELECT ${column}::text AS v FROM ${table} ORDER BY 1`)).map(row => row.v);
@@ -143,7 +144,8 @@ test('the prune runs in YouEye ID\'s own container only: a minute after start, t
     const schedule = (run: () => void, ms: number) => scheduled.push({ run, ms });
     const outcomes: Array<'ok' | 'fail'> = ['fail', 'ok'];
     const zero = { auth_codes: 0, sessions: 1, refresh_tokens: 0, refresh_families: 0, revoked_access_tokens: 0,
-      logout_deliveries: 0, logout_outbox: 0 };
+      logout_deliveries: 0, logout_outbox: 0, agent_codes: 0, agent_refresh_tokens: 0, agent_activity: 0, agent_timeline: 0, agent_grants: 0,
+      agent_clients: 0 };
     const prune = async () => {
       if (outcomes.shift() === 'fail') throw new Error('database not answering');
       return zero;

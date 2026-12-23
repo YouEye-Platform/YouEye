@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# AI agents using apps as the person: their saved tests (cases.md). youeye-api's app tools, then the Control Panel specs
+# of the app tools format, the consent page's apps, Settings' apps and the catalog YouEye ID answers. From the
+# repository root:
+#   tests/saved/agent-app-tools/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+(cd "$top/api" && go test ./internal/apptools -count=1)
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+exec node --import tsx --test tests/app-tools-format.spec.ts tests/agent-consent-apps.spec.ts \
+  tests/agent-settings-apps.spec.ts tests/agent-app-catalog.spec.ts

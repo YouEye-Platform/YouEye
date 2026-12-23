@@ -230,12 +230,13 @@ func (p NativeCoreCheckpoint) verifyContainerIdentitiesWith(ctx context.Context,
 	}
 	// A core part's old container, kept by its replacement (corepart.Replace) until the update commits or the
 	// recovery fence gives it its name back, is not a writer of its own: the new container carries its identity.
-	// YouEye AI's, left stopped by an update of it the Control Panel has not settled, is not one either (Inspect).
+	// YouEye AI's, left stopped by an update of it the Control Panel has not settled, is not one either, nor is
+	// youeye-api's, left stopped by a replacement Spine has not settled (Inspect, keptPreviousOwner).
 	kept := actual[:0]
 	for _, c := range actual {
 		if corepart.IsPrevious(c.Name) {
 			base := strings.TrimSuffix(c.Name, corepart.PreviousSuffix)
-			if base != corepart.Control && base != corepart.Identity && base != corepart.UI && c.Name != pointerPrevious {
+			if base != corepart.Control && base != corepart.Identity && base != corepart.UI && keptPreviousOwner(c.Name) == "" {
 				return fmt.Errorf("native writer inventory changed")
 			}
 			if c.Status != "Stopped" {

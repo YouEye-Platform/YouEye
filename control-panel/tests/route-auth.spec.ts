@@ -45,6 +45,9 @@ const PUBLIC_HANDLERS: Record<string, string> = {
   'GET /api/deploy/infrastructure/jobs/[id]': 'Spine first deploy: X-Deploy-Secret',
   'POST /api/deploy/infrastructure/reconcile': 'Spine: X-Deploy-Secret',
   'POST /api/host-ip/migrate': 'Spine host IP change: X-Deploy-Secret',
+  'POST /api/internal/drive/key': 'Drive\'s door: only youeye-drive\'s address with its key, never through Caddy; then a person in Drive\'s config the app admits now (openDriveDoor, driveKey)',
+  'POST /api/internal/drive/key-refused': 'Drive\'s door: only youeye-drive\'s address with its key, never through Caddy; only the key the person has now (openDriveDoor, driveKeyRefused)',
+  'POST /api/internal/agent-admin/[action]': 'the agent door for an admin\'s AI agent: only youeye-api\'s address with its key, never through Caddy; the agent\'s credential is checked at YouEye ID, then admin, agent and box:manage (openAgentDoor)',
   'GET /api/internal/tls-permission': 'Caddy\'s certificate permission: says only whether a name is the box\'s own',
   'GET /api/market/image': 'pictures an enabled, accepted market names, from the box\'s copy of it; anything else is 404 without a fetch',
   'GET /api/ping': 'liveness',
@@ -55,6 +58,7 @@ const PUBLIC_HANDLERS: Record<string, string> = {
   'GET /api/setup/profile': 'device trust profiles with the box CA: the setup surface, else an admin session (setupProbeRefusal)',
   'GET /api/setup/server-address': 'the box address for setup (local setup host only)',
   'GET /application/o/[clientId]/.well-known/openid-configuration': 'OIDC discovery',
+  'OPTIONS /application/o/[clientId]/.well-known/openid-configuration': 'CORS preflight of OIDC discovery (the app\'s own origin only)',
   'POST /application/o/[clientId]/end-session': 'sign-out confirmation: a same-origin form that ends the caller\'s own session',
   'POST /application/o/revoke': 'OAuth revoke: client credentials',
   'POST /application/o/token': 'OAuth token: client credentials and auth code',
@@ -65,6 +69,11 @@ const PUBLIC_HANDLERS: Record<string, string> = {
   'GET /identity/login': 'YouEye ID sign-in page',
   'POST /identity/login': 'YouEye ID sign-in: rate-limited',
   'GET /oauth/jwks': 'public signing keys',
+  'GET /.well-known/oauth-authorization-server': 'AI agents\' authorization server metadata: public addresses and scope names',
+  'POST /oauth/register': 'AI agents\' client registration: grants nothing, loopback or app-scheme return addresses only, rate-limited',
+  'OPTIONS /oauth/register': 'CORS preflight of agent registration (no cookies)',
+  'POST /oauth/agent/token': 'AI agents\' token endpoint: a single-use code with its PKCE verifier, or a refresh token',
+  'OPTIONS /oauth/agent/token': 'CORS preflight of the agents\' token endpoint (no cookies)',
   'GET /embed/health': 'liveness of the embed surface',
   'GET /reset-owner': 'redirect to the owner reset page',
 };
@@ -72,6 +81,19 @@ const PUBLIC_HANDLERS: Record<string, string> = {
 // Handlers a standard user may call. Reads and the user's own account only: anything that changes the box, or shows
 // what other people do on it, is an admin's.
 const STANDARD_USER_HANDLERS: Record<string, string> = {
+  'GET /api/agents': 'the signed-in person\'s own AI agents and personal keys (agentPerson: their YouEye ID id)',
+  'PATCH /api/agents/[id]': 'changes one of the person\'s own agents or keys (agentPerson with CSRF; YouEye ID checks the owner)',
+  'DELETE /api/agents/[id]': 'removes one of the person\'s own agents or keys (agentPerson with CSRF; YouEye ID checks the owner)',
+  'PUT /api/agents/[id]/timeline': 'lets one of the person\'s own agents or keys read their timeline entries with their PIN (agentPerson with CSRF; YouEye ID checks the owner)',
+  'DELETE /api/agents/[id]/timeline': 'takes back one of the person\'s own agents\' or keys\' timeline entries (agentPerson with CSRF; YouEye ID checks the owner)',
+  'GET /api/agents/[id]/activity': 'what one of the person\'s own agents or keys did (YouEye ID checks the owner)',
+  'GET /api/agents/requests': 'what the signed-in person\'s own agents asked to do on the box (agentPerson: their YouEye ID id)',
+  'GET /api/agents/requests/[id]': 'one of the person\'s own agents\' requests; another person\'s is 404',
+  'POST /api/agents/requests/[id]': 'the person answers their own agent\'s request (agentPerson with CSRF); Allow refuses a non-admin and re-checks the grant',
+  'POST /api/agents/keys': 'a new personal key for the signed-in person (agentPerson with CSRF)',
+  'GET /api/drive/devices': 'the signed-in person\'s own Drive passwords (agentPerson: their YouEye ID id)',
+  'POST /api/drive/devices': 'a new Drive password for the signed-in person (agentPerson with CSRF)',
+  'DELETE /api/drive/devices/[id]': 'removes one of the person\'s own Drive passwords (agentPerson with CSRF; Drive looks it up under their id)',
   'GET /': 'redirects to the dashboard',
   'POST /internal/v1/[operation]': 'YouEye ID\'s internal API: only YouEye ID serves it (the Control Panel and Caddy answer 404); the service token and youeye-control\'s address (internalCallAllowed)',
   'GET /api/ai/[...path]': 'Pointer management: the call carries the user\'s identity assertion and Pointer checks the role',
@@ -103,11 +125,16 @@ const STANDARD_USER_HANDLERS: Record<string, string> = {
   'PUT /api/ui-settings/[...path]': 'proxies to the UI\'s settings API with the caller\'s role; the UI checks admin itself',
   'PATCH /api/ui-settings/[...path]': 'proxies to the UI\'s settings API with the caller\'s role; the UI checks admin itself',
   'DELETE /api/ui-settings/[...path]': 'proxies to the UI\'s settings API with the caller\'s role; the UI checks admin itself',
+  'GET /settings/api/apps/[appId]/icon': 'installed provider icon, only for a signed-in person with access to the app',
   'POST /api/user/avatar': 'the caller\'s own avatar',
   'DELETE /api/user/avatar': 'the caller\'s own avatar',
   'POST /api/user/password': 'the caller\'s own password',
   'GET /api/user/profile': 'the caller\'s own profile',
   'PATCH /api/user/profile': 'the caller\'s own profile',
+  'GET /api/vault/keys': 'the caller\'s own app key rows, never a key (keysPerson: a YouEye ID person only)',
+  'POST /api/vault/keys/[appId]': 'makes the caller\'s own key for an app (keysPerson, CSRF)',
+  'PUT /api/vault/keys/[appId]': 'adds the caller\'s own pasted key for an app (keysPerson, CSRF)',
+  'DELETE /api/vault/keys/[appId]': 'removes the caller\'s own key for an app (keysPerson, CSRF)',
 };
 
 function publicRoutes(): { prefix: string[]; exact: string[] } {
@@ -347,4 +374,18 @@ test('standard users read the Market; every Market change is an admin\'s', () =>
   const market = Object.keys(STANDARD_USER_HANDLERS).filter(key => / \/api\/(market|apps\/check-updates)\b/.test(key));
   // POST /api/market/validate is an admin's too: its image check makes the box reach any registry a manifest names.
   assert.deepEqual(market.filter(key => !key.startsWith('GET ')), []);
+});
+
+test('the apps picked during setup: every handler takes only the claimed owner\'s setup session', () => {
+  const setupOnly = /\brequireSetupSession\s*\(/;
+  const routes: Record<string, string[]> = {
+    '/api/setup/app-picks': ['GET', 'PUT'],
+    '/api/setup/app-picks/icon/[id]': ['GET'],
+    '/api/setup/app-picks/confirm': ['POST'],
+  };
+  for (const [url, handlers] of Object.entries(routes)) {
+    const file = path.join(root, 'app', ...url.split('/').filter(Boolean), 'route.ts');
+    assert.deepEqual(handlersOf(file).sort(), [...handlers].sort(), url);
+    for (const handler of handlers) assert.ok(checksAuth(file, handler, setupOnly), `${handler} ${url}`);
+  }
 });

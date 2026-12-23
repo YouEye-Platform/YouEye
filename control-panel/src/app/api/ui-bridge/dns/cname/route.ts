@@ -9,6 +9,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireEmbedAdmin } from '@/lib/ui-bridge/auth';
 import { getCNAMERecords, addCNAMERecord, removeCNAMERecord } from '@/lib/apps/pihole-api';
+import { normalizeDomainName, recordNameProblem } from '@/lib/domain-name';
 
 export async function GET(request: NextRequest) {
   const authError = await requireEmbedAdmin(request);
@@ -41,9 +42,17 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    await addCNAMERecord(domain, target);
+    // The same names as Settings → Network takes (lib/domain-name.ts), stored the same way.
+    const name = normalizeDomainName(String(domain));
+    const to = normalizeDomainName(String(target));
+    const problem = recordNameProblem(name);
+    if (problem) return NextResponse.json({ error: problem }, { status: 400 });
+    const targetProblem = recordNameProblem(to);
+    if (targetProblem) return NextResponse.json({ error: `Target: ${targetProblem}` }, { status: 400 });
 
-    console.log(`[UI Bridge] Added CNAME record: ${domain} -> ${target}`);
+    await addCNAMERecord(name, to);
+
+    console.log(`[UI Bridge] Added CNAME record: ${name} -> ${to}`);
     return NextResponse.json({ success: true });
   } catch (err) {
     console.error('[UI Bridge] DNS CNAME POST error:', err);

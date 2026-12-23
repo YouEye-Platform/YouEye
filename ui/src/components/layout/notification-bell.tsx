@@ -280,6 +280,7 @@ export function NotificationBell({
       <button
         className="relative inline-flex h-9 w-9 items-center justify-center rounded-md transition-colors hover:bg-accent"
         aria-label={unreadCount > 0 ? t("titleWithNew", { count: unreadCount }) : t("title")}
+        data-walkthrough="bell"
         onPointerEnter={warmOverlay}
         onFocus={warmOverlay}
         onClick={() => {

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { installWantsPublicAccess } from '../src/lib/market/engine';
 import { OFFICIAL_MARKET_SOURCE_ID, sourceTakesPublicAccess } from '../src/lib/market/source';
-import { explicitInstallPublicAccess, gateOnlyReason } from '../src/lib/market/public-access';
+import { accessAfterPowerChange, entryChoices, explicitInstallPublicAccess, gateOnlyReason } from '../src/lib/market/public-access';
 
 test('install public access: an explicit choice wins, else any market\'s default applies, never a URL app\'s', () => {
   const declares = { publicAccess: true as const };
@@ -52,4 +52,26 @@ test('a reinstall from any source never reopens what an administrator closed: th
   assert.equal(explicitInstallPublicAccess({ publicAccess: true }), true);
   assert.equal(explicitInstallPublicAccess({ forwardAuthGate: true }), false, 'the old gate flag is a closed choice');
   assert.equal(explicitInstallPublicAccess({ forwardAuthGate: false }), undefined);
+});
+
+test('the Access form after a stop or start: unsaved choices stay on the new revision, somebody else\'s change shows', () => {
+  const policy = (extra = {}) => ({ schemaVersion: 1 as const, appId: 'a', installationId: 'i', ownerId: 'u1', mode: 'owner' as const, userIds: [], groupIds: [],
+    revision: 1, state: 'ready' as const, publicAccess: false, createdAt: '', updatedAt: '', ...extra });
+  const data = { policy: policy() };
+  const stopped = { policy: policy({ revision: 2, state: 'pending' }) };
+  assert.deepEqual(accessAfterPowerChange({ data, draft: data.policy }, stopped), { data: stopped, draft: stopped.policy });
+  const chosen = policy({ mode: 'users', userIds: ['u2'] });
+  assert.deepEqual(accessAfterPowerChange({ data, draft: chosen }, stopped), { data: stopped, draft: { ...chosen, revision: 2, state: 'pending' } });
+  const others = { policy: policy({ revision: 3, ownerId: 'u2' }) };
+  assert.deepEqual(accessAfterPowerChange({ data, draft: chosen }, others), { data: others, draft: others.policy });
+  // The form's own save, found made after its answer was lost: what was chosen since stays.
+  assert.deepEqual(accessAfterPowerChange({ data, draft: chosen }, others, [entryChoices(others.policy)]), { data: others, draft: { ...chosen, revision: 3 } });
+  assert.deepEqual(accessAfterPowerChange({ data, draft: chosen }, others, [entryChoices(chosen)]), { data: others, draft: others.policy });
+  // (The box keeps people in an order of its own.)
+  const both = { policy: policy({ revision: 3, mode: 'users', userIds: ['u1', 'u2'] }) };
+  assert.equal(entryChoices(both.policy), entryChoices({ ...both.policy, userIds: ['u2', 'u1'] }));
+  assert.notEqual(entryChoices(both.policy), entryChoices({ ...both.policy, userIds: ['u2'] }));
+  // An answer older than what a save just brought, and a form whose first read failed.
+  assert.deepEqual(accessAfterPowerChange({ data: others, draft: others.policy }, stopped), { data: others, draft: others.policy });
+  assert.deepEqual(accessAfterPowerChange({ data: null, draft: null }, stopped), { data: stopped, draft: stopped.policy });
 });

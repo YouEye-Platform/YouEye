@@ -7,13 +7,15 @@ import { getContainerName } from '../engine-helpers';
 import { SYSTEM_BASE_IMAGE_ALIAS } from '../../infrastructure/base-image';
 import type {
   AppManifest, ConfigFileSpec, ContainerSpec, FrozenAppSource, HealthCheckSpec, InputSpec, JobSpec, PortSpec, SecretSpec, SetupFile,
-  SurfaceSpec, UsbDeviceSpec, GpuSpec, VolumeSpec,
+  SurfaceSpec, UsbDeviceSpec, GpuSpec, VolumeSpec, HouseholdFolderDeclaration,
 } from '../types';
 import { manifestDigest } from './digest';
 import { AppFormatError, parseAppSource, readAppSource, type AppSource, type ParseOptions, type ParsedApp } from './parse';
 import { DEFAULT_JOB_TIMEOUT_SECONDS, type AppDocument } from './schema';
 import { variableReferences } from './variables';
 import { quoteArgv } from './command';
+import { readDriveDeclaration } from './drive';
+import { MIN_PASSWORD_LENGTH } from './sign-in';
 
 export { quoteArgv };
 
@@ -73,7 +75,7 @@ function volumeName(mountPath: string, taken: Set<string>): string {
   return name;
 }
 
-function volumes(data: AppDocument['data'], shared?: AppDocument['shared']): VolumeSpec[] {
+function volumes(data: AppDocument['data'], shared?: AppDocument['shared'], folders?: AppDocument['folders']): VolumeSpec[] {
   const taken = new Set<string>();
   const result: VolumeSpec[] = [];
   for (const [group, mountPath] of Object.entries(shared ?? {})) {
@@ -82,16 +84,32 @@ function volumes(data: AppDocument['data'], shared?: AppDocument['shared']): Vol
   }
   for (const item of data ?? []) {
     const spec = typeof item === 'string' ? { path: item, kind: undefined } : item;
-    result.push({ name: volumeName(spec.path, taken), container: spec.path, type: spec.kind ?? 'data', read_only: false });
+    result.push({ name: volumeName(spec.path, taken), container: spec.path, type: spec.kind ?? 'data', read_only: false,
+      ...(spec.backup === false ? { backup: false } : {}) });
+  }
+  // Household folders mounted alone, last (so the names of the others never change): read-only unless they write.
+  // Their space and place come from the box's dictionary at install (household-folders.ts).
+  for (const declaration of householdFolders(folders)) {
+    if (declaration.path === undefined) continue;
+    result.push({ name: volumeName(`/${declaration.kind}`, taken), container: declaration.path, type: 'media',
+      read_only: !declaration.write, householdFolder: declaration.kind });
   }
   return result;
 }
 
+/** A container's `folders:` as declarations: a plain path is `{ path }`, read-only. */
+function householdFolders(folders: AppDocument['folders'] | undefined): HouseholdFolderDeclaration[] {
+  return Object.entries(folders ?? {}).map(([kind, value]) => typeof value === 'string'
+    ? { kind, path: value, write: false }
+    : { kind, ...(value.path !== undefined ? { path: value.path } : {}), write: value.write === true });
+}
+
 /** A sidecar's volumes: its shared folders and its own, plus aliases of main's data volumes (`from: main`). */
 function sidecarVolumes(sidecar: string, data: NonNullable<AppDocument['sidecars']>[number]['data'], main: VolumeSpec[],
-  shared?: NonNullable<AppDocument['sidecars']>[number]['shared']): VolumeSpec[] {
+  shared?: NonNullable<AppDocument['sidecars']>[number]['shared'],
+  folders?: NonNullable<AppDocument['sidecars']>[number]['folders']): VolumeSpec[] {
   const own = (data ?? []).filter((item) => typeof item === 'string' || !('from' in item)) as AppDocument['data'];
-  const result = volumes(own, shared);
+  const result = volumes(own, shared, folders);
   const taken = new Set(result.map((volume) => volume.name));
   for (const item of data ?? []) {
     if (typeof item === 'string' || !('from' in item)) continue;
@@ -103,6 +121,10 @@ function sidecarVolumes(sidecar: string, data: NonNullable<AppDocument['sidecars
     if (source.storageGroup) {
       throw new AppFormatError('youeye-app.yaml', [`${where}: ${mainPath} is main's shared folder ${source.storageGroup}; `
         + `a sidecar mounts a shared folder itself (shared: { ${source.storageGroup}: ${item.path} } on the sidecar), not from main`]);
+    }
+    if (source.householdFolder) {
+      throw new AppFormatError('youeye-app.yaml', [`${where}: ${mainPath} is main's household folder ${source.householdFolder}; `
+        + `a sidecar declares a household folder itself (folders: { ${source.householdFolder}: ${item.path} } on the sidecar), not from main`]);
     }
     result.push({ name: volumeName(item.path, taken), container: item.path, type: source.type, read_only: false,
       sourceVolume: source.name, sourceContainer: 'main' });
@@ -232,7 +254,7 @@ export function compileApp(parsed: ParsedApp): AppManifest {
     port: app.port,
     command: app.command ? quoteArgv(app.command) : undefined,
     environment: {},
-    volumes: volumes(app.data, app.shared),
+    volumes: volumes(app.data, app.shared, app.folders),
     healthCheck: mainHealth(app),
     source: app.source ? {
       node: app.source.node,
@@ -247,6 +269,7 @@ export function compileApp(parsed: ParsedApp): AppManifest {
     ...(app.ports ? { ports: ports(app.ports) } : {}),
     ...(app.gpu ? { gpu: gpu(app.gpu) } : {}),
     ...(app.aliases ? { aliases: [...app.aliases] } : {}),
+    ...(app.folders ? { folders: householdFolders(app.folders) } : {}),
   };
   // Sidecars (database, cache, workers) come first, in their declared order, and
   // `main` last: the engine creates, starts and health-checks containers in this
@@ -260,13 +283,14 @@ export function compileApp(parsed: ParsedApp): AppManifest {
     port: sidecar.port,
     command: sidecar.command ? quoteArgv(sidecar.command) : undefined,
     environment: env(sidecar.env),
-    volumes: sidecarVolumes(sidecar.name, sidecar.data, main.volumes, sidecar.shared),
+    volumes: sidecarVolumes(sidecar.name, sidecar.data, main.volumes, sidecar.shared, sidecar.folders),
     healthCheck: health(sidecar.health),
     network,
     ...(sidecar.usb ? { usb: usb(sidecar.usb) } : {}),
     ...(sidecar.ports ? { ports: ports(sidecar.ports) } : {}),
     ...(sidecar.gpu ? { gpu: gpu(sidecar.gpu) } : {}),
     ...(sidecar.aliases ? { aliases: [...sidecar.aliases] } : {}),
+    ...(sidecar.folders ? { folders: householdFolders(sidecar.folders) } : {}),
   })), main];
 
   // Jobs mount main's data volumes by path (`from: main`): only main's own data, never a cache or a shared folder.
@@ -277,7 +301,7 @@ export function compileApp(parsed: ParsedApp): AppManifest {
       const where = `jobs.${job.name}.data: ${item.path}`;
       if (!source) throw new AppFormatError('youeye-app.yaml', [`${where}: main has no data volume at ${mainPath}`]);
       if (source.type === 'cache') throw new AppFormatError('youeye-app.yaml', [`${where}: a kind: cache path is not a volume and cannot be shared`]);
-      if (source.storageGroup) throw new AppFormatError('youeye-app.yaml', [`${where}: ${mainPath} is a shared folder; only main's own data can be mounted from main`]);
+      if (source.storageGroup || source.householdFolder) throw new AppFormatError('youeye-app.yaml', [`${where}: ${mainPath} is a shared folder; only main's own data can be mounted from main`]);
       return { path: item.path, mainPath };
     });
     return {
@@ -364,6 +388,14 @@ export function compileApp(parsed: ParsedApp): AppManifest {
       label: credential.label,
       username: credential.username,
       passwordSecret: credential.password,
+      ...(credential.id ? { id: credential.id } : {}),
+      ...(credential.choose ? { choose: {
+        ...(credential.choose.username ? { username: credential.choose.username } : {}),
+        ...(credential.choose.password ? { password: true } : {}),
+        change: credential.choose.change ?? 'none',
+        ...(credential.choose.password_chars ? { passwordChars: credential.choose.password_chars } : {}),
+        minLength: credential.choose.min_length ?? MIN_PASSWORD_LENGTH,
+      } } : {}),
     })),
     ...(app.inputs && Object.keys(app.inputs).length ? { inputs: inputs(app.inputs) } : {}),
     configFiles,
@@ -404,6 +436,8 @@ export function compileApp(parsed: ParsedApp): AppManifest {
       setup: item.setup,
       ...(item.link ? { link: true as const } : {}),
       ...(item.many ? { many: true as const } : {}),
+      // Only `person` means something (a frozen copy is read leniently): anything else is a connection without it.
+      ...(item.key === 'person' ? { key: 'person' as const } : {}),
     })),
     apiKey: app.api_key ? { secret: app.api_key.secret } : undefined,
     ...(app.lan ? { lan: { reason: app.lan.reason, discovery: [...(app.lan.discovery ?? [])] } } : {}),
@@ -432,6 +466,7 @@ export function compileApp(parsed: ParsedApp): AppManifest {
       backchannel_logout_path: app.sso.backchannel_logout,
       admin_group: app.sso.admin_group ?? 'admin',
       role_claim: app.sso.role_claim ? { ...app.sso.role_claim } : undefined,
+      ...(app.sso.public_issuer ? { public_issuer: true } : {}),
     } : undefined,
     backup: database.mode === 'own' ? {
       ownPostgres: {
@@ -445,7 +480,9 @@ export function compileApp(parsed: ParsedApp): AppManifest {
       releaseNotes: listing.release_notes,
       screenshots: (listing.screenshots ?? []).map((item) => ({ path: item.path, caption: item.caption })),
     },
+    ...(app.opens && { opens: app.opens }),
     api: app.api ? { ...app.api } : undefined,
+    drive: readDriveDeclaration(app) ?? undefined,
     setups,
     frozen,
   };

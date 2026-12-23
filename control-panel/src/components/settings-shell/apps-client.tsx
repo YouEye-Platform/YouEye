@@ -3,8 +3,11 @@
 import { PageHeader } from "./page-header";
 
 import { useLocale, useTranslations as useInterfaceTranslations } from "next-intl";
+import { HouseholdFolderLines, useFolderRefusals } from "@/components/market/household-folder-lines";
+import type { FolderProblem } from "@/lib/market/household-dictionary";
+import { refusedPlaceValues, type HouseholdFolderView, type RefusedPlaceView } from "@/lib/market/household-lines";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ComponentType, CSSProperties } from "react";
+import type { ComponentType, CSSProperties, ReactNode } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import * as LucideIcons from "lucide-react";
@@ -32,9 +35,13 @@ import { uiSettingsApi } from "./api-base";
 import { AppSection, groupClass, selectClass } from "./app-section";
 import { AppConnections } from "./app-connections";
 import { SharedFoldersSection } from "./shared-folders-section";
-import { approvableCount, type ConnectionSuggestion } from "./app-connections-model";
+import { appTabFromLink, appTabs, hasAppSettingsPanel, SECTION_TAB, type AppTab } from "./app-tabs";
+import { AppOverview, AppTabBar } from "./app-tab-navigation";
+import { approvableCount, pendingSuggestionsFor, suggestionNames, type ConnectionSuggestion } from "./app-connections-model";
 import { connectionSuggestions } from "./connection-suggestions-store";
 import { displayRelease } from "@/lib/version";
+import { appOpenUrl } from "./app-open-url";
+import { changeAskedFor, notYet, UNREAD, useLostAnswer, useReads, useWhileWaiting } from "./section-reads";
 
 interface DrawerApp {
   id: string;
@@ -48,8 +55,12 @@ interface DrawerApp {
   subdomain?: string | null;
   containerUrl?: string | null;
   hasSettingsPanel?: boolean;
+  connect?: { noWebPage: boolean } | null;
   platform?: boolean;
 }
+
+/** The household folders the admin allowed an update, of the manifest they were shown for (another one is refused). */
+interface AllowedFolders { manifestDigest?: string }
 
 interface UnifiedApp {
   id: string;
@@ -64,6 +75,8 @@ interface UnifiedApp {
   releaseNumbering?: true;
   status: string;
   enabled?: boolean;
+  /** The installed app provides a settings panel even when turned off and absent from the drawer. */
+  hasSettingsPanel?: true;
   desiredState?: "running" | "stopped";
   serviceCredentialState?: "pending" | "ready" | "revoked";
   /** Its removal stopped after the credential was revoked: removing it again finishes it */
@@ -71,6 +84,11 @@ interface UnifiedApp {
   databaseMode?: "shared" | "own" | "none";
   /** The household shared folders the app mounts (Settings → Apps → Shared folders lists them all). */
   sharedFolders?: string[];
+  /** The household folders it sees or changes (they replace the plain shared-folder line for those spaces). */
+  householdFolders?: HouseholdFolderView;
+  reachesInternet?: boolean;
+  /** YouEye turned the app off: this household folder's place is a link or a file. */
+  refusedPlace?: RefusedPlaceView;
   /** No web page: devices connect to its ports (the Ports section); no sign-in or gate settings. */
   noWebAddress?: true;
   updateAvailable: boolean;
@@ -109,6 +127,8 @@ interface AppUpdateOperation {
   rolledBack: boolean;
   cleanupComplete: boolean;
   recoveryRequired: boolean;
+  recoveryFailed?: boolean;
+  removalPending?: boolean;
   pending: boolean;
   errorCode: string | null;
 }
@@ -130,8 +150,6 @@ interface Permission {
   scopes?: string[];
 }
 
-type AppTab = "app-settings" | "overview" | "manage" | "ai" | "branding" | "permissions" | "network" | "link-handling";
-const APP_TABS: AppTab[] = ["app-settings", "overview", "manage", "ai", "branding", "permissions", "network", "link-handling"];
 type BrandingScope = "user" | "server";
 
 function StatusDot({ status }: { status?: string | null }) {
@@ -139,8 +157,22 @@ function StatusDot({ status }: { status?: string | null }) {
   return <span className={`h-[5px] w-[5px] shrink-0 rounded-full ${color}`} />;
 }
 
+/** An app that was shown and is in none of so many answers in a row, over so long, is gone. */
+const ABSENCES = { answers: 3, ms: 8000 };
+
+/** Turned off by an admin (or by YouEye), as opposed to one that should run and is stopped at this moment. */
+function isTurnedOff(app?: UnifiedApp | null) {
+  return !!app && (app.enabled === false || app.desiredState === "stopped");
+}
+
 function isAppOff(app?: UnifiedApp | null) {
-  return !!app && (app.enabled === false || app.desiredState === "stopped" || app.status === "stopped");
+  return isTurnedOff(app) || app?.status === "stopped";
+}
+
+/** A JSON answer with whether it is one to use; `null` when it wasn't wanted or didn't come. */
+async function getJSON(wanted: boolean, url: string, init?: RequestInit) {
+  const res = wanted ? await fetch(url, init).catch(() => null) : null;
+  return res ? { ok: res.ok, status: res.status, body: await res.json().catch(() => null) } : null;
 }
 
 function appHealthLabel(app?: UnifiedApp | null) {
@@ -212,6 +244,9 @@ function AppIcon({ app, size = "md" }: { app: DrawerApp | UnifiedApp; size?: "md
     </div>
   );
 }
+
+/** The permission that is the person's consent to sign in to the app with YouEye ID; the others are the dashboard's. */
+const IDENTITY_CONSENT = "identity:youeye-id:sign-in";
 
 function identityConsentApi(appId: string): string {
   const path = `/identity/consents/app/${encodeURIComponent(appId)}`;
@@ -312,6 +347,8 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
   const translateInterface = useInterfaceTranslations("interface");
   const t = useInterfaceTranslations("settingsApps");
   const marketStoreText = useInterfaceTranslations("marketStore");
+  const householdText = useInterfaceTranslations("householdFolders");
+  const folderRefusals = useFolderRefusals();
   const autoText = useInterfaceTranslations("appAutoUpdates");
   const autoStandingText = useAutoUpdateStandingText();
   const queueText = useInterfaceTranslations("appQueue");
@@ -334,7 +371,11 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
   // An app added by URL whose new version changes its setup files: the update was refused and asks again.
   const [setupConsent, setSetupConsent] = useState<{ app: UnifiedApp; setups: { name: string; for: string }[] } | null>(null);
   // A new version that asks for values the app has none for (`inputs:`): the update was refused and asks for them.
-  const [inputRequest, setInputRequest] = useState<{ app: UnifiedApp; inputs: InputPrompt[]; allowSetup: boolean; values: InputValues } | null>(null);
+  const [inputRequest, setInputRequest] = useState<{ app: UnifiedApp; inputs: InputPrompt[]; allowSetup: boolean; allowFolders: AllowedFolders | null; values: InputValues } | null>(null);
+  // A new version that wants more of the household folders (a Personal folder, a folder it now changes, a whole space):
+  // the update was refused and asks the admin first.
+  const [folderConsent, setFolderConsent] = useState<{ app: UnifiedApp; view: HouseholdFolderView; manifestDigest?: string;
+    allowSetup: boolean; inputs?: InputValues } | null>(null);
   const [maintAck, setMaintAck] = useState(false);
   const [dbAck, setDbAck] = useState(false);
   const updates = apps.filter((app) => app.updateAvailable || operations.get(app.id)?.pending);
@@ -445,6 +486,7 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
     confirm?: { confirmMaintenanceWindow: boolean; confirmContainerName: string; allowDatabaseUpdate?: boolean },
     allowSetup = false,
     inputs?: InputValues,
+    allowFolders: AllowedFolders | null = null,
   ) {
     if (activeRequests.current.has(appId) || operations.get(appId)?.pending) return;
     const marketApp = apps.find((app) => app.id === appId)?.category === "user";
@@ -493,7 +535,8 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
         const res = await fetch("/api/market/update", {
           method: "POST",
           headers: { "X-CSRF-Token": csrfToken, "Content-Type": "application/json" },
-          body: JSON.stringify({ appId, ...(allowSetup ? { allowSetup: true } : {}), ...(inputs ? { inputs } : {}) }),
+          body: JSON.stringify({ appId, ...(allowSetup ? { allowSetup: true } : {}), ...(inputs ? { inputs } : {}),
+            ...(allowFolders ? { allowFolders: true, ...(allowFolders.manifestDigest ? { expectManifestDigest: allowFolders.manifestDigest } : {}) } : {}) }),
         });
         if (!res.ok || !res.body) throw new Error(translateInterface("m149776b4fc95"));
         void refreshAppQueue();
@@ -526,7 +569,9 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
               component,
               status: event.stage === "pending" ? "idle" : event.stage,
               // A stage the updater names is said in this screen's language.
-              message: event.stage === "rebuilding" ? stageText(event, event.message) : event.message,
+              message: event.stage === "rebuilding" ? stageText(event, event.message)
+                : event.code === "folders-refused" && Array.isArray(event.householdRefusals)
+                  ? folderRefusals(event.householdRefusals as FolderProblem[]) : event.message,
               progress: event.progress || 0,
             };
             if (["pending", "completed", "failed"].includes(event.stage) || event.code === "cancelled") {
@@ -539,7 +584,12 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
             }
             if (event.code === "input-required" && Array.isArray(event.inputs)) {
               const app = apps.find((candidate) => candidate.id === appId);
-              if (app) setInputRequest({ app, inputs: event.inputs as InputPrompt[], allowSetup, values: {} });
+              if (app) setInputRequest({ app, inputs: event.inputs as InputPrompt[], allowSetup, allowFolders, values: {} });
+            }
+            if (event.code === "folders-widened" && event.householdFolders) {
+              const app = apps.find((candidate) => candidate.id === appId);
+              if (app) setFolderConsent({ app, view: event.householdFolders as HouseholdFolderView, allowSetup, inputs,
+                ...(typeof event.manifestDigest === "string" ? { manifestDigest: event.manifestDigest } : {}) });
             }
             setStatuses((prev) => new Map(prev).set(component, nextStatus));
           }
@@ -650,14 +700,31 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
           confirmDisabled={missingInputs(inputRequest.inputs, inputRequest.values).length > 0 || Boolean(inputProblem(inputRequest.values))}
           onCancel={() => setInputRequest(null)}
           onConfirm={() => {
-            const { app, allowSetup, values } = inputRequest;
+            const { app, allowSetup, allowFolders, values } = inputRequest;
             setInputRequest(null);
-            updateApp(app.id, undefined, allowSetup, typedInputs(values));
+            updateApp(app.id, undefined, allowSetup, typedInputs(values), allowFolders);
           }}
         >
           <InputFields inputs={inputRequest.inputs} values={inputRequest.values} idPrefix={`update-input-${inputRequest.app.id}`}
             help={{ url: "", fqdn: "", subdomain: "", name: inputRequest.app.displayName, domain: "", siteName: "" }}
             onChange={(name, value) => setInputRequest((current) => current && { ...current, values: { ...current.values, [name]: value } })} />
+        </ConfirmDialog>
+      )}
+      {folderConsent && (
+        <ConfirmDialog
+          open
+          title={householdText("updateTitle", { app: folderConsent.app.displayName })}
+          description={householdText("updateHint", { app: folderConsent.app.displayName })}
+          confirmLabel={householdText("allow")}
+          onCancel={() => setFolderConsent(null)}
+          onConfirm={() => {
+            const { app, allowSetup, inputs, manifestDigest } = folderConsent;
+            setFolderConsent(null);
+            updateApp(app.id, undefined, allowSetup, inputs, { manifestDigest });
+          }}
+        >
+          <HouseholdFolderLines app={folderConsent.app.displayName} view={folderConsent.view} tense="install"
+            internet={Boolean(folderConsent.app.reachesInternet)} className="space-y-1 rounded-lg border bg-muted/30 p-3 text-[13px]" />
         </ConfirmDialog>
       )}
       {setupConsent && (
@@ -783,16 +850,19 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
                   {operation?.pending && (
                     <div className="mt-2 space-y-2" role="status" aria-live="polite">
                       <p className="text-xs text-muted-foreground">
-                        {operation.committed
+                        {operation.recoveryFailed ? t(operation.removalPending ? "uninstall.finishRemoval" : "uninstall.recoveryFailed")
+                          : operation.committed
                           ? translateInterface("m2e2ca18f1b0f")
                           : operation.recoveryRequired
                             ? translateInterface("md6644acf6789")
                             : translateInterface("m8810322335b4")}
                       </p>
-                      <Button variant="outline" size="sm" onClick={() => retryRecovery(app.id)} disabled={recovering.has(app.id) || activeRequests.current.has(app.id) || statusUnavailable}>
+                      {!operation.removalPending && <Button variant="outline" size="sm" onClick={() => retryRecovery(app.id)} disabled={recovering.has(app.id) || activeRequests.current.has(app.id) || statusUnavailable}>
                         {recovering.has(app.id) && <Loader2 className="h-4 w-4 animate-spin" />}
                         {recovering.has(app.id) ? translateInterface("md90064dbdb11") : translateInterface("mf37b055f32a8")}
-                      </Button>
+                      </Button>}
+                      {operation.recoveryFailed && !statusUnavailable && !recovering.has(app.id) &&
+                        <AppUninstall appId={app.id} appName={app.displayName} recovery onRemoved={() => void load()} />}
                     </div>
                   )}
                   {statusUnavailable && (
@@ -871,11 +941,30 @@ export function SystemComponents() {
   return <AdminAppSections part="components" onOpen={(id) => router.push(`/settings/apps/${encodeURIComponent(id)}?from=system`)} />;
 }
 
-function AppSettingsEmbed({ app }: { app: DrawerApp }) {
+/** How long an app's own settings may take to show before the page offers help, and how long after a start of the app. */
+const EMBED_WAIT_MS = 6000;
+const EMBED_START_WAIT_MS = 20000;
+
+/** `starts`: how often the app was started, stopped or restarted, here or by the box itself, since the page opened. */
+function AppSettingsEmbed({ app, shown, starts }: { app: DrawerApp; shown: boolean; starts: number }) {
   const translateInterface = useInterfaceTranslations("interface");
 
-  const [iframeHeight, setIframeHeight] = useState(420);
+  const t = useInterfaceTranslations("settingsApps");
+  // A round is one wait for the panel. After a start it asks a few times: the app answers a moment later than its box.
+  const [round, setRound] = useState(0);
+  const [attempt, setAttempt] = useState(0);
+  const [timedOut, setTimedOut] = useState(false);
+  const newRound = () => { setTimedOut(false); setRound((value) => value + 1); setAttempt(0); };
+  const frame = useRef<HTMLIFrameElement>(null);
+  const [iframeHeight, setIframeHeight] = useState(220);
   const [ready, setReady] = useState(false);
+  // Its tab is opened (again), or the app was restarted: one that never got ready is asked anew. One that is ready
+  // stays, with what was typed in it.
+  const [was, setWas] = useState({ shown, starts });
+  if (shown !== was.shown || starts !== was.starts) {
+    setWas({ shown, starts });
+    if (!ready && (starts !== was.starts || shown)) newRound();
+  }
   const settingsUrl = useMemo(() => {
     if (app.url) {
       try {
@@ -888,8 +977,26 @@ function AppSettingsEmbed({ app }: { app: DrawerApp }) {
     return "";
   }, [app.subdomain, app.url]);
 
+  // The first sign-in may need consent on a page that cannot open inside a frame.
+  useEffect(() => {
+    if (!settingsUrl || ready) return;
+    const timer = window.setTimeout(() => setTimedOut(true), starts ? EMBED_START_WAIT_MS : EMBED_WAIT_MS);
+    return () => window.clearTimeout(timer);
+  }, [round, starts, ready, settingsUrl]);
+
+  // Something came that is not the panel, such as "bad gateway" from an app that is still starting. Not asked again
+  // once the help shows: the person may be signing in to the app in another tab.
+  const [arrived, setArrived] = useState<string | null>(null);
+  const asked = `${round}.${attempt}`;
+  useEffect(() => {
+    if (!starts || ready || timedOut || arrived !== asked) return;
+    const timer = window.setTimeout(() => setAttempt((value) => value + 1), 2000 * 1.5 ** attempt);
+    return () => window.clearTimeout(timer);
+  }, [starts, ready, timedOut, arrived, asked, attempt]);
+
   useEffect(() => {
     function handleMessage(event: MessageEvent) {
+      if (event.source !== frame.current?.contentWindow) return;
       let expectedOrigin = "";
       try {
         expectedOrigin = settingsUrl ? new URL(settingsUrl).origin : "";
@@ -917,16 +1024,35 @@ function AppSettingsEmbed({ app }: { app: DrawerApp }) {
   }
 
   return (
-    <div className="overflow-hidden rounded-lg border">
-      {!ready && (
+    <div className={ready ? "-mx-4 overflow-x-auto" : "overflow-hidden rounded-lg border"}>
+      {!ready && (timedOut ? (
+        <div className="space-y-3 p-4">
+          <p role="status" className="text-sm [overflow-wrap:anywhere]">{t("tabs.embedHelp", { app: app.name })}</p>
+          <div className="flex flex-wrap gap-2">
+            <Button asChild variant="outline">
+              <a href={new URL(settingsUrl).origin} target="_blank" rel="noopener noreferrer">
+                <ExternalLink />{t("open")}
+              </a>
+            </Button>
+            <Button onClick={newRound}>
+              {translateInterface("md8b8392e2c54")}
+            </Button>
+          </div>
+        </div>
+      ) : (
         <div className="flex h-56 items-center justify-center gap-2 text-sm text-muted-foreground">
           <Loader2 className="h-4 w-4 animate-spin" />
           {translateInterface("mf8a9594de662")}</div>
-      )}
+      ))}
+      {/* Native panels supply their own padding and surface. Match the transparent
+          document's default color scheme so the browser leaves the canvas clear. */}
       <iframe
+        key={asked}
+        ref={frame}
+        onLoad={() => setArrived(asked)}
         src={settingsUrl}
-        className="w-full border-0"
-        style={{ height: ready ? iframeHeight : 0, minHeight: ready ? 220 : 0 }}
+        className="block w-full min-w-[22rem] border-0"
+        style={{ colorScheme: "normal", height: ready ? iframeHeight : 0 }}
         title={translateInterface("mb6eb9714407d", { value0: String(app.name) })}
         allow="clipboard-write"
       />
@@ -959,51 +1085,69 @@ type AppAIStatus = {
   }>;
 };
 
-function AppAISettings({ appId, title }: { appId: string; title: string }) {
+/** `again` changes when the app was started, stopped or restarted, or the tab was opened: read again then. */
+function AppAISettings({ appId, title, again = 0 }: { appId: string; title: string; again?: number }) {
   const translateInterface = useInterfaceTranslations("interface");
 
   const [status, setStatus] = useState<AppAIStatus | null>(null);
   const [groupId, setGroupId] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  // It could not be read, and what is shown is not known to be so any more.
+  const [unread, setUnread] = useState(false);
   const [notice, setNotice] = useState("");
+  const [lost, { error, unsure }] = useLostAnswer<AppAIStatus>();
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  // A read with something shown already (`quiet`) changes nothing when it fails, except after a change made here.
+  const reads = useReads();
+  const last = useRef<AppAIStatus | null>(null);
+  const load = useCallback(async (quiet = false) => {
+    const read = reads.begin();
+    if (!quiet) setLoading(true);
     try {
       const response = await fetch(`/api/market/app/${encodeURIComponent(appId)}/ai`, { cache: "no-store" });
-      const body = await response.json();
-      if (!response.ok) throw new Error(body.error || translateInterface("mbd74699a92af"));
-      const next = body as AppAIStatus;
+      const next = await response.json() as AppAIStatus;
+      if (!response.ok) throw new Error("unavailable");
+      setLoading(false);
+      if (!read.counts()) return;
+      const before = last.current;
+      last.current = next;
+      if (quiet && before?.enabled !== next.enabled) setNotice("");
       setStatus(next);
-      setGroupId((current) => current
-        || next.groups.find((group) => group.id === next.connection?.modelGroupId)?.id
+      setUnread(false);
+      lost.seen(next);
+      // The group it is connected with, when that is another one than before; else the one chosen here.
+      const theirs = next.groups.find((group) => group.id === next.connection?.modelGroupId)?.id;
+      const moved = theirs && theirs !== before?.connection?.modelGroupId;
+      setGroupId((current) => (moved ? theirs : current)
+        || theirs
         || next.groups.find((group) => group.isDefault)?.id
         || next.groups[0]?.id
         || "");
-      setError("");
-    } catch (reason) {
-      setError(translateInterface("mbd74699a92af"));
-    } finally {
+    } catch {
       setLoading(false);
+      if (read.failed() && !quiet) setUnread(true);
     }
-  }, [appId, translateInterface]);
+  }, [appId, reads, lost]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void load(last.current !== null); }, [load, again]);
+  useWhileWaiting((unread || unsure) && !busy, () => void load(true), { ...UNREAD, again });
 
   async function mutate(action: "enable" | "disable" | "change_group" | "takeover", selectedGroupId?: string) {
+    const key = action === "enable" || action === "disable" ? "switch" : action;
     setBusy(true);
-    setError("");
     setNotice("");
+    lost.begin(key);
+    let response: Response | null = null;
     try {
       const csrfToken = await fetchCSRFToken(translateInterface);
-      const response = await fetch(`/api/market/app/${encodeURIComponent(appId)}/ai`, {
+      response = await fetch(`/api/market/app/${encodeURIComponent(appId)}/ai`, {
         method: "PUT",
         headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
         body: JSON.stringify({ action, ...(selectedGroupId ? { groupId: selectedGroupId } : {}) }),
       });
       const body = await response.json();
+      reads.changed();
       if (!response.ok) throw new Error(body.error || translateInterface("mbc24ad19d9d2"));
       setNotice(
         action === "takeover"
@@ -1015,15 +1159,22 @@ function AppAISettings({ appId, title }: { appId: string; title: string }) {
               : translateInterface("md76852bf6bfb")
       );
       await load();
-    } catch (reason) {
-      setError(translateInterface("mbc24ad19d9d2"));
+    } catch {
+      // Another group was chosen and not taken: the picker shows the one it has.
+      const has = last.current?.connection?.modelGroupId;
+      if (action === "change_group" && has) setGroupId(has);
+      lost.failed({ key, error: translateInterface("mbc24ad19d9d2"), answer: response, made: (next) => action === "enable" ? next.enabled
+        : action === "disable" ? !next.enabled
+        : action === "change_group" ? next.connection?.modelGroupId === selectedGroupId
+        : next.installation?.routingOwner?.externalSubject === next.currentActorId });
+      await load(true);
     } finally {
       setBusy(false);
     }
   }
 
   if (loading) return <div className="flex justify-center py-10"><Loader2 className="size-5 animate-spin text-muted-foreground" /></div>;
-  if (!status) return <Alert variant="destructive">{error || translateInterface("mbd74699a92af")}</Alert>;
+  if (!status) return <Alert variant="destructive">{translateInterface("mbd74699a92af")}</Alert>;
   const ownerIsCurrent = !status.connection
     || status.installation?.routingOwner?.externalSubject === status.currentActorId;
   const needsAttention = status.connection?.state === "needs_attention"
@@ -1033,7 +1184,7 @@ function AppAISettings({ appId, title }: { appId: string; title: string }) {
 
   return (
     <div className="min-w-0 space-y-3">
-      {error && <Alert variant="destructive">{error}</Alert>}
+      {(error || unread) && <Alert variant="destructive">{error || translateInterface("mbd74699a92af")}</Alert>}
       {notice && <Alert>{notice}</Alert>}
       {needsAttention && (
         <Alert variant="destructive">
@@ -1104,149 +1255,433 @@ function AppAISettings({ appId, title }: { appId: string; title: string }) {
   );
 }
 
-/** Old `?tab=` links land on the section that took the tab's place. */
-const TAB_SECTIONS: Record<AppTab, string | null> = {
-  overview: null,
-  "app-settings": "settings",
-  manage: "access",
-  ai: "ai",
-  branding: "name-and-icon",
-  permissions: "permissions",
-  network: "connections",
-  "link-handling": "diagnostics",
-};
+/**
+ * A tab's sections: mounted when the tab is first opened, then only hidden, so running work, its answer and typed
+ * values are still there after a look at another tab.
+ */
+function TabSections({ shown, children }: { shown: boolean; children: ReactNode }) {
+  const [opened, setOpened] = useState(shown);
+  if (shown && !opened) setOpened(true);
+  if (!opened) return null;
+  return <div hidden={!shown} className="min-w-0 space-y-10 empty:hidden">{children}</div>;
+}
 
 function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin: boolean; hasUserContext: boolean }) {
+  const householdText = useInterfaceTranslations("householdFolders");
   const translateInterface = useInterfaceTranslations("interface");
   const t = useInterfaceTranslations("settingsApps");
   const locale = useLocale();
-function permissionDescription(permission: Permission) {
-  if (permission.descriptor?.description) return permission.descriptor.description;
-  return translateInterface("m40ff0a06c8a1");
-}
 
+  function permissionDescription(permission: Permission) {
+    if (permission.descriptor?.description) return permission.descriptor.description;
+    return translateInterface("m40ff0a06c8a1");
+  }
 
+  const agentAccess = useInterfaceTranslations("agentAccess");
   const searchParams = useSearchParams();
-  const requestedTab = searchParams.get("tab") as AppTab | null;
+  const requestedTab = searchParams.get("tab");
+  const [hash, setHash] = useState("");
+  const [suggestions, setSuggestions] = useState<ConnectionSuggestion[]>([]);
+  const [waiting, setWaiting] = useState(0);
   const [drawerApps, setDrawerApps] = useState<DrawerApp[]>([]);
   const [unifiedApps, setUnifiedApps] = useState<UnifiedApp[]>([]);
   const [permissions, setPermissions] = useState<Permission[]>([]);
+  // Which of the two lists were read at least once: until then "you haven't given any" is not known.
+  const [permissionsRead, setPermissionsRead] = useState({ identity: false, ui: false });
+  // The last question about them failed: only then they are said to be unread.
+  const [permissionsFailed, setPermissionsFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [powerPending, setPowerPending] = useState<"start" | "stop" | "restart" | null>(null);
-  const [powerError, setPowerError] = useState<string | null>(null);
+  // (With what was asked for: an app that got there after all, such as when only the answer was lost, has no error.)
+  // `fell`: after a restart that failed, the app was seen not running; when it runs again, the restart is done.
+  // `lost`: it was asked for and its answer never came; a restart is done then once the app is seen running after it.
+  const [powerFailure, setPowerFailure] = useState<{ text: string; asked: "start" | "stop" | "restart" | "reconcile"; fell?: boolean; lost?: boolean } | null>(null);
+  // Starts, stops and restarts made here, and how often each tab was opened: its sections read again after each (`again`).
+  const [powerChanges, setPowerChanges] = useState(0);
+  const [looks, setLooks] = useState<Partial<Record<AppTab, number>>>({});
+  // How often the app went into, or came out of, a state that ends by itself (`settling`, below).
+  const [settles, setSettles] = useState(0);
+  const again = (id: AppTab) => powerChanges + settles + (looks[id] ?? 0);
+  // Switches of who signs people in, made on Access: Default sign-in reads again.
+  const [signInChanges, setSignInChanges] = useState(0);
+  // Saves of the default look: the personal form shows the new default.
+  const [defaultLooks, setDefaultLooks] = useState(0);
   const [credentialPending, setCredentialPending] = useState(false);
   const [confirmStop, setConfirmStop] = useState(false);
   const [healthPolicyPending, setHealthPolicyPending] = useState(false);
-  const [healthPolicyError, setHealthPolicyError] = useState<string | null>(null);
   const [aiSupported, setAISupported] = useState(false);
   const [signIn, setSignIn] = useState<{ available: boolean; enabled: boolean } | null>(null);
   const [signInPending, setSignInPending] = useState<boolean | null>(null);
-  const [signInError, setSignInError] = useState<string | null>(null);
   // Diagnostics is folded until someone opens it (or an old Network / Link handling link does).
   const [diagnosticsOpen, setDiagnosticsOpen] = useState<boolean | null>(null);
   const drawerApp = drawerApps.find((app) => app.id === appId);
   const unifiedApp = unifiedApps.find((app) => app.id === appId);
   const title = drawerApp?.name || unifiedApp?.displayName || appId;
+  // A shared folder a household space is said by the folder lines; a plain one keeps its own line.
+  const householdSpaces = new Set([...(unifiedApp?.householdFolders?.folders ?? []).map((folder) => folder.space),
+    ...(unifiedApp?.householdFolders?.whole ?? []).map((space) => space.space)]);
+  const plainSharedFolders = (unifiedApp?.sharedFolders ?? []).filter((group) => !householdSpaces.has(group));
 
-  const load = useCallback(async () => {
-      const [drawerRes, unifiedRes, permissionRes, identityPermissionRes, aiRes, signInRes] = await Promise.all([
-        hasUserContext ? fetch(uiSettingsApi("apps/drawer")) : Promise.resolve(null),
-        fetch("/api/apps/unified"),
-        hasUserContext ? fetch(uiSettingsApi(`permissions/app/${encodeURIComponent(appId)}`)) : Promise.resolve(null),
-        hasUserContext ? fetch(identityConsentApi(appId)) : Promise.resolve(null),
-        isAdmin ? fetch(`/api/market/app/${encodeURIComponent(appId)}/ai`, { cache: "no-store" }) : Promise.resolve(null),
-        isAdmin ? fetch(`/api/market/app/${encodeURIComponent(appId)}/sign-in`, { cache: "no-store" }) : Promise.resolve(null),
+  // The page's own facts are read when it opens, when a tab is opened, after a change made here, and while the app is in
+  // a state that passes by itself. Each on its own: none waits for another's answer.
+  const pageReads = useReads();
+  const permissionReads = useReads();
+  const signInReads = useReads();
+  const aiReads = useReads();
+  // Questions about AI on their way.
+  const aiAsked = useRef(0);
+  const [lostSignIn, { error: signInError, unsure: signInUnsure }] = useLostAnswer<boolean>();
+  const [lostRecovery, { error: healthPolicyError, unsure: recoveryUnsure }] = useLostAnswer<UnifiedApp>();
+  const [lostRevoke, { error: revokeError, unsure: revokeUnsure }] = useLostAnswer<{ identity: Permission[] | null; ui: Permission[] | null }>();
+  // A start, stop or restart, or the app's removal, is under way here: the lists have instants then that mean nothing.
+  // (A removal that ended well stays so.)
+  const acting = useRef({ power: false, removal: false });
+  const [removing, setRemoving] = useState(false);
+  const [removed, setRemoved] = useState(false);
+  const [listsRead, setListsRead] = useState({ apps: false, drawer: !hasUserContext });
+  // The last answers didn't come: what is shown may be from before a change.
+  const [listsMissed, setListsMissed] = useState(false);
+  const [permissionsMissed, setPermissionsMissed] = useState(false);
+  const [signInMissed, setSignInMissed] = useState(false);
+  const [aiMissed, setAIMissed] = useState(false);
+  // An app shown here that the box's list leaves out: once may be an instant, several answers in a row mean it is gone.
+  const absences = useRef({ answers: 0, since: 0 });
+  const [absent, setAbsent] = useState(false);
+
+  const loadApps = useCallback(async () => {
+    if (acting.current.power || acting.current.removal) return;
+    const read = pageReads.begin();
+    const [drawer, unified] = await Promise.all([
+      getJSON(hasUserContext, uiSettingsApi("apps/drawer")),
+      getJSON(true, "/api/apps/unified"),
+    ]);
+    if (read.failed()) setListsMissed(!(unified?.ok && unified.body && (drawer?.ok || !hasUserContext)));
+    if (!(drawer?.ok || unified?.ok) || !read.counts()) return;
+    const listed: UnifiedApp[] | null = unified?.ok && unified.body ? unified.body.apps || [] : null;
+    const listedApp = listed?.find((app) => app.id === appId);
+    let gone = false;
+    if (listed) {
+      const { answers, since } = absences.current;
+      absences.current = listedApp ? { answers: 0, since: 0 } : { answers: answers + 1, since: answers ? since : Date.now() };
+      gone = absences.current.answers >= ABSENCES.answers && Date.now() - absences.current.since >= ABSENCES.ms;
+      setAbsent(!listedApp && !gone);
+      setListsRead((before) => ({ ...before, apps: true }));
+      if (listedApp) lostRecovery.seen(listedApp);
+      setUnifiedApps((shown) => listedApp || gone ? listed : [...listed, ...shown.filter((app) => app.id === appId)]);
+    }
+    if (drawer?.ok && drawer.body) {
+      setListsRead((before) => ({ ...before, drawer: true }));
+      const next: DrawerApp[] = drawer.body.apps || [];
+      // (The drawer leaves out an app that is turned off; one that is stopped for a moment keeps its place here.)
+      const left = isTurnedOff(listedApp) || gone;
+      setDrawerApps((shown) => left || next.some((app) => app.id === appId) ? next : [...next, ...shown.filter((app) => app.id === appId)]);
+    }
+  }, [appId, hasUserContext, pageReads, lostRecovery]);
+
+  // (A read that fails, such as while the app restarts, takes nothing away.)
+  const loadPermissions = useCallback(async () => {
+    if (!hasUserContext) return { consent: false };
+    const read = permissionReads.begin();
+    let consentRead = false;
+    const [ui, identity] = await Promise.all([
+      getJSON(true, uiSettingsApi(`permissions/app/${encodeURIComponent(appId)}`)),
+      getJSON(true, identityConsentApi(appId)),
+    ]);
+    if (read.failed()) {
+      setPermissionsMissed(notYet(ui) || notYet(identity));
+      setPermissionsFailed(!(ui?.ok && ui.body && identity?.ok && identity.body));
+    }
+    if ((ui?.ok || identity?.ok) && read.counts()) {
+      const identityRead: Permission[] | null = identity?.ok && identity.body ? identity.body.permissions || [] : null;
+      const uiRead: Permission[] | null = ui?.ok && ui.body ? ui.body.permissions || [] : null;
+      setPermissions((shown) => [
+        ...(identityRead ?? shown.filter((item) => item.permission === IDENTITY_CONSENT)),
+        ...(uiRead ?? shown.filter((item) => item.permission !== IDENTITY_CONSENT)),
       ]);
-      if (drawerRes?.ok) setDrawerApps((await drawerRes.json()).apps || []);
-      if (unifiedRes.ok) setUnifiedApps((await unifiedRes.json()).apps || []);
-      const uiPermissions = permissionRes?.ok ? ((await permissionRes.json()).permissions || []) : [];
-      const identityPermissions = identityPermissionRes?.ok ? ((await identityPermissionRes.json()).permissions || []) : [];
-      setPermissions([...identityPermissions, ...uiPermissions]);
-      const aiPayload = aiRes ? await aiRes.json().catch(() => null) : null;
-      setAISupported(Boolean(aiPayload?.supported));
-      const signInPayload = signInRes?.ok ? await signInRes.json().catch(() => null) : null;
-      setSignIn(signInPayload?.available ? { available: true, enabled: Boolean(signInPayload.enabled) } : null);
-      setLoading(false);
-  }, [appId, hasUserContext, isAdmin]);
+      lostRevoke.seen({ identity: identityRead, ui: uiRead });
+      setPermissionsRead((before) => ({ identity: before.identity || !!identityRead, ui: before.ui || !!uiRead }));
+      consentRead = !!identityRead?.length;
+    }
+    return { consent: consentRead };
+  }, [appId, hasUserContext, permissionReads, lostRevoke]);
 
+  const loadSignIn = useCallback(async () => {
+    if (!isAdmin) return;
+    const read = signInReads.begin();
+    const sso = await getJSON(true, `/api/market/app/${encodeURIComponent(appId)}/sign-in`, { cache: "no-store" });
+    if (read.failed()) setSignInMissed(notYet(sso));
+    if (sso?.ok && sso.body && read.counts()) {
+      setSignIn(sso.body.available ? { available: true, enabled: Boolean(sso.body.enabled) } : null);
+      lostSignIn.seen(Boolean(sso.body.enabled));
+    }
+  }, [appId, isAdmin, signInReads, lostSignIn]);
+
+  const loadAI = useCallback(async () => {
+    if (!isAdmin) return;
+    const read = aiReads.begin();
+    aiAsked.current += 1;
+    const ai = await getJSON(true, `/api/market/app/${encodeURIComponent(appId)}/ai`, { cache: "no-store" });
+    aiAsked.current -= 1;
+    // (Also said with a 503, while YouEye AI is away: then its section says that it could not be read.)
+    const said = typeof ai?.body?.supported === "boolean";
+    if (read.failed()) setAIMissed(!said && notYet(ai));
+    if (said && read.counts()) setAISupported(ai.body.supported);
+  }, [appId, isAdmin, aiReads]);
+
+  const loadFacts = useCallback(() => {
+    void loadPermissions();
+    void loadSignIn();
+    void loadAI();
+  }, [loadPermissions, loadSignIn, loadAI]);
+
+  // (The page doesn't wait for its facts: the one about AI waits for the app's update to end.)
+  const load = useCallback(async () => {
+    loadFacts();
+    await loadApps();
+    setLoading(false);
+  }, [loadApps, loadFacts]);
+
+  const opened = Object.values(looks).reduce((sum, count) => sum + count, 0);
+  useEffect(() => { void load(); }, [load, opened]);
+
+  const off = unifiedApp ? isAppOff(unifiedApp) : drawerApp?.status === "stopped";
+  const hasAppSettings = hasUserContext && hasAppSettingsPanel(off, drawerApp, unifiedApp?.hasSettingsPanel);
+  const healthState = unifiedApp?.appHealthState;
+  // It should run and is stopped: its restart or update is under way somewhere, or it fell over.
+  const stoppedForNow = off && !!unifiedApp && !isTurnedOff(unifiedApp);
+  const updating = healthState === "maintenance";
+  // States that end by themselves: asked about until they do, and what depends on the app running is read again then.
+  const settling = !removed && (healthState === "starting" || updating || stoppedForNow
+    || (!off && (healthState === "unhealthy" || healthState === "crash-looping" || unifiedApp?.status === "partial")));
+  const [wasSettling, setWasSettling] = useState(false);
+  if (settling !== wasSettling) {
+    setWasSettling(settling);
+    setSettles((count) => count + 1);
+  }
+  // What could not be read while the app was busy is read once it isn't.
   useEffect(() => {
-    load().catch(() => setLoading(false));
-  }, [load]);
+    if (settles && !settling) loadFacts();
+  }, [settles, settling, loadFacts]);
+  // An installation or a removal, here or elsewhere, that is not finished yet.
+  const unfinished = !removed && (unifiedApp?.serviceCredentialState === "pending" || unifiedApp?.removalUnfinished === true);
+  // Also the list of apps itself, when it could not be read or left out an app that the person's own list has.
+  const listMissing = !loading && (absent || listsMissed || !listsRead.apps || !listsRead.drawer || (isAdmin && !unifiedApp && !!drawerApp && !drawerApp.platform));
+  useWhileWaiting((settling || unfinished || listMissing || (recoveryUnsure && !healthPolicyPending)) && powerPending === null && !removing, loadApps,
+    { every: updating ? 10_000 : 5000, times: updating ? 180 : 36, again: powerChanges + opened });
+  const asksAgain = !removed && !removing && powerPending === null;
+  useWhileWaiting((permissionsMissed || revokeUnsure) && asksAgain, loadPermissions, { ...UNREAD, again: powerChanges + opened });
+  useWhileWaiting((signInMissed || (signInUnsure && signInPending === null)) && asksAgain, loadSignIn, { ...UNREAD, again: powerChanges + opened });
+  // (Each question waits up to half a minute for the app's update: no second one meanwhile.)
+  useWhileWaiting(aiMissed && asksAgain, () => { if (!aiAsked.current) void loadAI(); }, { ...UNREAD, again: powerChanges + opened });
+  if (powerFailure?.asked === "restart" && !powerFailure.fell && powerPending === null && unifiedApp && (off || settling)) {
+    setPowerFailure({ ...powerFailure, fell: true });
+  }
+  const runs = unifiedApp?.status === "running" && !off && !settling;
+  // (The list calls an app that was turned off "stopped", whatever its containers do.)
+  const stopped = isTurnedOff(unifiedApp) && !unifiedApp?.containers?.some((container) => container.status === "running");
+  const gotThere = { start: runs, stop: stopped, restart: (!!powerFailure?.fell || (!!powerFailure?.lost && !listsMissed && !absent)) && runs, reconcile: !!unifiedApp && unifiedApp.serviceCredentialState !== "pending" };
+  if (powerFailure && powerPending === null && !credentialPending && gotThere[powerFailure.asked]) setPowerFailure(null);
+  const powerError = powerFailure?.text;
+  // Its own settings, once shown, outlive a moment in which it is stopped.
+  const [ranHere, setRanHere] = useState(false);
+  if (unifiedApp && (off ? ranHere && !stoppedForNow : !ranHere)) setRanHere(!off);
+  const isUserApp = unifiedApp?.category === "user";
+  const tabbed = isAdmin && isUserApp;
+  const { tab: linked, section: target } = appTabFromLink(requestedTab, hash, { hasOwnSettings: hasAppSettings });
+  // An address without a tab means the first one, as it was when the page opened: a tab for the app's own settings that
+  // comes later doesn't take the reader away.
+  const unnamed = !requestedTab && !target;
+  const [landed, setLanded] = useState<AppTab | null>(null);
+  if (!loading && unnamed && !landed) setLanded(linked);
+  const tab = unnamed && landed && appTabs(hasAppSettings).includes(landed) ? landed : linked;
 
-  // Old tab links (?tab=permissions) and anchors (#permissions): go to the section and move focus to its heading.
+  const [lastTab, setLastTab] = useState<AppTab | null>(null);
+  if (!loading && tab !== lastTab) {
+    setLastTab(tab);
+    if (lastTab) setLooks((counts) => ({ ...counts, [tab]: (counts[tab] ?? 0) + 1 }));
+  }
+
+  // Next supplies the query string. Fragment changes can also happen on the same page.
+  useEffect(() => {
+    const sync = () => setHash(window.location.hash);
+    sync();
+    window.addEventListener("hashchange", sync);
+    window.addEventListener("popstate", sync);
+    return () => {
+      window.removeEventListener("hashchange", sync);
+      window.removeEventListener("popstate", sync);
+    };
+  }, [requestedTab]);
+
+  function selectTab(id: AppTab) {
+    const url = new URL(window.location.href);
+    url.hash = "";
+    if (id === appTabs(hasAppSettings)[0] && (!landed || landed === id)) url.searchParams.delete("tab");
+    else url.searchParams.set("tab", id);
+    window.history.replaceState(null, "", url.pathname + url.search);
+    setHash("");
+    const button = document.getElementById(`app-tab-${id}`);
+    button?.focus({ preventScroll: true });
+    button?.scrollIntoView({ inline: "nearest", block: "nearest" });
+  }
+
+  /** A section named by the page itself (Uninstall, after a removal that did not finish): its tab, then its heading. */
+  function openSection(id: keyof typeof SECTION_TAB) {
+    const url = new URL(window.location.href);
+    url.searchParams.delete("tab");
+    url.hash = id;
+    window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+    setHash(url.hash);
+    // Already the address: nothing changes, and the reader still wants to go there.
+    document.getElementById(id)?.scrollIntoView({ block: "start" });
+    document.getElementById(`${id}-heading`)?.focus({ preventScroll: true });
+  }
+
+  // What is left to say of a removed app: brought into view, whichever tab was open.
+  useEffect(() => {
+    if (!removed) return;
+    document.getElementById("uninstall")?.scrollIntoView({ block: "nearest" });
+    document.getElementById("uninstall-heading")?.focus({ preventScroll: true });
+  }, [removed]);
+
+  // The count is visible before Connections mounts. Keep following the store even when
+  // an approval finishes after the reader has switched to another tab.
+  useEffect(() => {
+    if (!tabbed) return;
+    const unsubscribe = connectionSuggestions.subscribe((all) => {
+      setSuggestions(all);
+      setWaiting(approvableCount(appId, all));
+    });
+    void connectionSuggestions.refresh();
+    return unsubscribe;
+  }, [appId, tabbed]);
+
   useEffect(() => {
     if (loading) return;
-    const target = (requestedTab && APP_TABS.includes(requestedTab) ? TAB_SECTIONS[requestedTab] : null)
-      || (() => { try { return decodeURIComponent(window.location.hash.slice(1)); } catch { return ""; } })()
-      || null;
+    if (tabbed) document.getElementById(`app-tab-${tab}`)?.scrollIntoView({ inline: "nearest", block: "nearest" });
     if (!target) return;
-    if (target === "diagnostics") setDiagnosticsOpen(true);
-    let stopped = false;
-    const go = (focus: boolean) => {
-      if (stopped) return;
+
+    // Ports, credentials and other optional sections can appear after the panel mounts.
+    // Focus once, then keep the anchor in place as earlier sections load, until the reader moves.
+    let focused = false;
+    const go = () => {
       const section = document.getElementById(target);
       if (!section) return;
       section.scrollIntoView({ block: "start" });
-      if (focus) document.getElementById(`${target}-heading`)?.focus({ preventScroll: true });
+      if (!focused) {
+        if (target === "diagnostics") setDiagnosticsOpen(true);
+        document.getElementById(`${target}-heading`)?.focus({ preventScroll: true });
+        focused = true;
+      }
     };
-    const frame = window.requestAnimationFrame(() => go(true));
-    // Sections above load their own data and push this one down: settle once more, unless the reader has moved on.
-    const timer = window.setTimeout(() => go(false), 700);
-    const stop = () => { stopped = true; };
-    window.addEventListener("wheel", stop, { passive: true, once: true });
-    window.addEventListener("touchstart", stop, { passive: true, once: true });
-    window.addEventListener("keydown", stop, { once: true });
-    return () => {
-      stopped = true;
+    const panel = document.getElementById("app-tabpanel");
+    const observer = new ResizeObserver(go);
+    if (panel) observer.observe(panel);
+    const frame = window.requestAnimationFrame(go);
+    const stop = () => {
+      observer.disconnect();
       window.cancelAnimationFrame(frame);
       window.clearTimeout(timer);
       window.removeEventListener("wheel", stop);
-      window.removeEventListener("touchstart", stop);
+      window.removeEventListener("pointerdown", stop);
       window.removeEventListener("keydown", stop);
     };
-  }, [loading, requestedTab]);
+    const timer = window.setTimeout(stop, 10000);
+    window.addEventListener("wheel", stop, { passive: true });
+    window.addEventListener("pointerdown", stop);
+    window.addEventListener("keydown", stop);
+    return stop;
+  }, [loading, tabbed, tab, target]);
+
+  /** A revoke that failed: its answer may only have been lost, so the box is asked. */
+  function revokeFailed(answer: { ok: boolean; status: number } | null, permission: string | null) {
+    const identity = permission === IDENTITY_CONSENT;
+    lostRevoke.failed({ key: permission ?? "all", error: agentAccess("revokeFailed"), answer, made: (now) => {
+      const has = identity ? now.identity : now.ui;
+      return has ? !has.some((item) => permission === null || item.permission === permission) : undefined;
+    } });
+    void loadPermissions();
+  }
+
+  async function revokeIdentityConsent() {
+    const csrfToken = await fetchCSRFToken(translateInterface).catch(() => null);
+    // (Never asked for: nothing to look for.)
+    if (csrfToken === null) return { ok: false, status: 0 };
+    return fetch(identityConsentApi(appId), { method: "DELETE", headers: { "X-CSRF-Token": csrfToken } }).catch(() => null);
+  }
 
   async function revokeAppPermission(permission: string) {
-    const isIdentityConsent = permission === "identity:youeye-id:sign-in";
+    lostRevoke.begin(permission);
+    const isIdentityConsent = permission === IDENTITY_CONSENT;
     const res = isIdentityConsent
-      ? await fetch(identityConsentApi(appId), { method: "DELETE", headers: { "X-CSRF-Token": await fetchCSRFToken(translateInterface) } })
+      ? await revokeIdentityConsent()
       : await fetch(uiSettingsApi(`permissions/app/${encodeURIComponent(appId)}`), {
           method: "DELETE",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ permission }),
-        });
-    if (res.ok) {
+        }).catch(() => null);
+    if (res?.ok) {
+      permissionReads.changed();
       setPermissions((items) => items.filter((item) => item.permission !== permission));
-    }
+      // (Also takes away what an earlier one said.)
+      void loadPermissions();
+    } else revokeFailed(res, permission);
   }
 
   async function revokeAllPermissions() {
-    const csrfToken = await fetchCSRFToken(translateInterface);
+    // Both, whatever the list says: one may have been given since it was read. That none could be revoked is only said
+    // when there is one, or may be.
+    const consent = !permissionsRead.identity || permissions.some((item) => item.permission === IDENTITY_CONSENT);
+    lostRevoke.begin("all");
+    lostRevoke.begin(IDENTITY_CONSENT);
     const [uiRes, identityRes] = await Promise.all([
-      fetch(uiSettingsApi(`permissions/app/${encodeURIComponent(appId)}`), { method: "DELETE" }),
-      fetch(identityConsentApi(appId), { method: "DELETE", headers: { "X-CSRF-Token": csrfToken } }),
+      fetch(uiSettingsApi(`permissions/app/${encodeURIComponent(appId)}`), { method: "DELETE" }).catch(() => null),
+      revokeIdentityConsent(),
     ]);
-    if (uiRes.ok || identityRes.ok) setPermissions([]);
+    permissionReads.changed();
+    setPermissions((items) => items.filter((item) => !(item.permission === IDENTITY_CONSENT ? identityRes?.ok : uiRes?.ok)));
+    if (!uiRes?.ok) revokeFailed(uiRes, null);
+    // (Read again either way: it also takes away what an earlier revoke said.)
+    if (!identityRes?.ok && consent) revokeFailed(identityRes, IDENTITY_CONSENT);
+    else void loadPermissions().then((read) => { if (!identityRes?.ok && read.consent) revokeFailed(identityRes, IDENTITY_CONSENT); });
   }
 
   async function controlPower(action: "start" | "stop" | "restart") {
     setPowerPending(action);
-    setPowerError(null);
+    setPowerFailure(null);
+    changeAskedFor();
+    // (A list asked for before may still see it as it was, or halfway.)
+    acting.current.power = true;
+    pageReads.changed();
+    let lost = false;
     try {
       const csrfToken = await fetchCSRFToken(translateInterface);
       const res = await fetch(`/api/apps/${encodeURIComponent(appId)}/control`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
         body: JSON.stringify({ action }),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({ error: translateInterface("m8624ee8df453") }));
-        throw new Error(body.error || translateInterface("m8624ee8df453"));
+      }).catch(() => null);
+      lost = !res || res.status === 502 || res.status === 504;
+      if (!res) throw new Error(translateInterface("m8624ee8df453"));
+      const body = await res.json().catch(() => ({}));
+      // (207, `success: false`: a part of it did not start or stop.)
+      if (!res.ok || body.success === false) {
+        throw new Error(body.code === "folder-place" && body.refusedPlace
+          ? householdText("placeRefused", refusedPlaceValues(title, body.refusedPlace, locale))
+          : body.error || translateInterface("m8624ee8df453"));
       }
-      await load();
     } catch (error) {
-      setPowerError(error instanceof Error ? error.message : translateInterface("m8624ee8df453"));
+      // (A TypeError is the browser's own word for "nothing came".)
+      const text = error instanceof Error && !(error instanceof TypeError) ? error.message : translateInterface("m8624ee8df453");
+      setPowerFailure({ text, asked: action, lost });
+      // What is shown is from before it, until the lists are read again.
+      if (lost) setListsMissed(true);
     } finally {
+      // Also after a failure: it may have stopped halfway, or only its answer was lost.
+      acting.current.power = false;
+      setPowerChanges((count) => count + 1);
+      loadFacts();
+      await loadApps();
       setPowerPending(null);
       setConfirmStop(false);
     }
@@ -1254,10 +1689,11 @@ function permissionDescription(permission: Permission) {
 
   async function setAutomaticRecovery(enabled: boolean) {
     setHealthPolicyPending(true);
-    setHealthPolicyError(null);
+    lostRecovery.begin();
+    let response: Response | null = null;
     try {
       const csrfToken = await fetchCSRFToken(translateInterface);
-      const response = await fetch(`/api/apps/${encodeURIComponent(appId)}/health-policy`, {
+      response = await fetch(`/api/apps/${encodeURIComponent(appId)}/health-policy`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
         body: JSON.stringify({ autoRestart: enabled }),
@@ -1266,7 +1702,9 @@ function permissionDescription(permission: Permission) {
       if (!response.ok) throw new Error(body.error || translateInterface("m53862be8135a"));
       await load();
     } catch (error) {
-      setHealthPolicyError(error instanceof Error ? error.message : translateInterface("m53862be8135a"));
+      lostRecovery.failed({ error: error instanceof Error ? error.message : translateInterface("m53862be8135a"), answer: response,
+        made: (now) => (now.autoRestart !== false) === enabled });
+      await loadApps();
     } finally {
       setHealthPolicyPending(false);
     }
@@ -1274,19 +1712,24 @@ function permissionDescription(permission: Permission) {
 
   async function setYouEyeSignIn(enabled: boolean) {
     setSignInPending(enabled);
-    setSignInError(null);
+    lostSignIn.begin();
+    let response: Response | null = null;
     try {
       const csrfToken = await fetchCSRFToken(translateInterface);
-      const response = await fetch(`/api/market/app/${encodeURIComponent(appId)}/sign-in`, {
+      response = await fetch(`/api/market/app/${encodeURIComponent(appId)}/sign-in`, {
         method: "PUT",
         headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
         body: JSON.stringify({ enabled }),
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || translateInterface("mcb476eaab560"));
+      signInReads.changed();
       setSignIn({ available: true, enabled: Boolean(body.enabled) });
+      setSignInChanges((count) => count + 1);
     } catch (error) {
-      setSignInError(error instanceof Error ? error.message : translateInterface("mcb476eaab560"));
+      lostSignIn.failed({ error: error instanceof Error ? error.message : translateInterface("mcb476eaab560"), answer: response,
+        made: (now) => now === enabled, turned: () => setSignInChanges((count) => count + 1) });
+      await loadSignIn();
     } finally {
       setSignInPending(null);
     }
@@ -1294,7 +1737,7 @@ function permissionDescription(permission: Permission) {
 
   async function reconcileCredentials() {
     setCredentialPending(true);
-    setPowerError(null);
+    setPowerFailure(null);
     try {
       const csrf = await fetchCSRFToken(translateInterface);
       const response = await fetch(`/api/market/credentials/${encodeURIComponent(appId)}`, {
@@ -1306,13 +1749,11 @@ function permissionDescription(permission: Permission) {
       if (!response.ok) throw new Error(body.error || translateInterface("m27e2a14350b2"));
       await load();
     } catch (error) {
-      setPowerError(error instanceof Error ? error.message : translateInterface("m27e2a14350b2"));
+      setPowerFailure({ text: error instanceof Error ? error.message : translateInterface("m27e2a14350b2"), asked: "reconcile" });
+      void load();
     } finally { setCredentialPending(false); }
   }
 
-  const hasAppSettings = hasUserContext && !!drawerApp?.hasSettingsPanel && (!!drawerApp.url || !!drawerApp.subdomain);
-  const off = unifiedApp ? isAppOff(unifiedApp) : drawerApp?.status === "stopped";
-  const isUserApp = unifiedApp?.category === "user";
   const controllable = isAdmin && isUserApp && (unifiedApp?.containers?.length ?? 0) > 0;
   const credentialState = unifiedApp?.serviceCredentialState;
   // A removal that stopped after the revocation: Reconcile can't bring the credential back; Remove finishes it.
@@ -1324,14 +1765,17 @@ function permissionDescription(permission: Permission) {
       : translateInterface("m54dd7b4ad1cb");
 
   // The one place the app's state is said, and only when it is not simply running.
-  const healthState = unifiedApp?.appHealthState;
   const status: { text: string; serious: boolean } | null =
-    removalUnfinished ? { text: translateInterface("m176648d8341c"), serious: true }
+    removed ? null
+    : isAdmin && !unifiedApp && !listsRead.apps ? { text: t("unread"), serious: false }
+    : removalUnfinished ? { text: translateInterface("m176648d8341c"), serious: true }
     : credentialState === "revoked" ? { text: translateInterface("m2a6af261ee1c"), serious: true }
     : credentialState === "pending" ? { text: translateInterface("m3727b0acb45f"), serious: false }
     : powerPending === "stop" ? { text: translateInterface("md54dbde107ff", { app: title }), serious: false }
     : powerPending === "start" ? { text: translateInterface("mc5e3c57a0200", { app: title }), serious: false }
     : powerPending === "restart" ? { text: translateInterface("m50b3619959e5", { app: title }), serious: false }
+    : stoppedForNow && updating ? { text: t("status.maintenance", { app: title }), serious: false }
+    : off && unifiedApp?.refusedPlace ? { text: householdText("placeOff", refusedPlaceValues(title, unifiedApp.refusedPlace, locale)), serious: true }
     : off ? { text: controllable ? translateInterface("mf649fdfe21ba", { value0: String(title) }) : t("status.off", { app: title }), serious: true }
     : healthState === "crash-looping" ? { text: t("status.crashLooping", { app: title }), serious: true }
     : healthState === "unhealthy" ? { text: t("status.unhealthy", { app: title }), serious: true }
@@ -1339,7 +1783,8 @@ function permissionDescription(permission: Permission) {
     : healthState === "maintenance" ? { text: t("status.maintenance", { app: title }), serious: false }
     : unifiedApp?.status === "partial" ? { text: t("status.partial", { app: title }), serious: false }
     : null;
-  const healthDetail = unifiedApp?.healthDetail && healthState && healthState !== "running" ? unifiedApp.healthDetail : null;
+  // (Of an app that is off, the check's last words are about when it ran, or only that it is off.)
+  const healthDetail = !off && unifiedApp?.healthDetail && healthState && healthState !== "running" ? unifiedApp.healthDetail : null;
 
   if (loading) return <div className="flex justify-center py-12"><Loader2 className="h-5 w-5 animate-spin text-muted-foreground" /></div>;
 
@@ -1347,30 +1792,38 @@ function permissionDescription(permission: Permission) {
     return (
       <div className="space-y-3">
         <h1 className="text-2xl font-semibold tracking-tight text-foreground [overflow-wrap:anywhere]">{appId}</h1>
-        <p className="text-sm text-muted-foreground">{t("notFound")}</p>
+        {/* (Not read is not "not installed".) */}
+        <p role="status" className="text-sm text-muted-foreground">{t(listsRead.apps && listsRead.drawer ? "notFound" : "unread")}</p>
         <Button variant="outline" asChild><Link href="/settings/apps">{t("backToApps")}</Link></Button>
       </div>
     );
   }
 
-  const canStart = controllable && off && credentialState !== "pending" && credentialState !== "revoked";
-  const canOpen = !!drawerApp?.url && !off;
+  const canStart = controllable && off && !(stoppedForNow && updating) && credentialState !== "pending" && credentialState !== "revoked";
+  const openUrl = appOpenUrl(drawerApp, off, unifiedApp?.noWebAddress);
   const canReconcile = isAdmin && credentialState === "pending" && !removalUnfinished;
-  const hasActions = canOpen || canStart || (controllable && !off) || canReconcile;
+  const hasActions = !removed && (openUrl || canStart || (controllable && !off) || canReconcile);
   const showPermissions = hasUserContext && (!!drawerApp || isUserApp || permissions.length > 0);
   const showLook = hasUserContext && (!!drawerApp || isUserApp);
   const showDiagnostics = isAdmin && !!unifiedApp;
   // A platform component's page is mostly its diagnostics: open them there.
   const diagnosticsShown = diagnosticsOpen ?? !isUserApp;
 
+  const nameOf = (id: string) => unifiedApps.find((app) => app.id === id)?.displayName || undefined;
+  const suggestion = pendingSuggestionsFor(appId, suggestions).find((item) => item.targetInstalled !== false);
+  const nav = {
+    title, t, hasOwnSettings: hasAppSettings, select: selectTab, waiting,
+    updateAvailable: !!unifiedApp?.updateAvailable,
+  };
+
   return (
-    <div className="min-w-0 space-y-10">
+    <div className={tabbed ? "min-w-0 space-y-6" : "min-w-0 space-y-10"}>
       <ConfirmDialog
         open={confirmStop}
         title={translateInterface("m49c04461d6d0", { value0: String(title) })}
         description={translateInterface("mcb981c5cd2d3", { value0: String(title) })}
         confirmLabel={powerPending === "stop" ? translateInterface("ma3334f511a54") : translateInterface("ma71f685036e7")}
-        confirmDisabled={powerPending !== null}
+        confirmDisabled={powerPending !== null || removing}
         onCancel={() => setConfirmStop(false)}
         onConfirm={() => controlPower("stop")}
       >
@@ -1384,9 +1837,11 @@ function permissionDescription(permission: Permission) {
             <h1 className="text-2xl font-semibold tracking-tight text-foreground [overflow-wrap:anywhere]">{title}</h1>
             {unifiedApp?.description && <p className="mt-1 text-sm leading-relaxed text-muted-foreground">{unifiedApp.description}</p>}
             {unifiedApp?.version && <p className="mt-1 text-[13px] text-muted-foreground tabular-nums">{t("version", { version: shownVersion(unifiedApp, unifiedApp.version) })}</p>}
-            {!!unifiedApp?.sharedFolders?.length && <p className="mt-1 text-[13px] text-muted-foreground [overflow-wrap:anywhere]">
-              {t("usesSharedFolders", { count: unifiedApp.sharedFolders.length,
-                folders: new Intl.ListFormat(locale, { type: "conjunction" }).format(unifiedApp.sharedFolders) })}
+            {unifiedApp?.householdFolders && <HouseholdFolderLines app={title} view={unifiedApp.householdFolders} tense="installed"
+              internet={unifiedApp.reachesInternet === true} className="mt-1 space-y-0.5 text-[13px] text-muted-foreground" />}
+            {!!plainSharedFolders.length && <p className="mt-1 text-[13px] text-muted-foreground [overflow-wrap:anywhere]">
+              {t("usesSharedFolders", { count: plainSharedFolders.length,
+                folders: new Intl.ListFormat(locale, { type: "conjunction" }).format(plainSharedFolders) })}
             </p>}
           </div>
         </div>
@@ -1396,7 +1851,13 @@ function permissionDescription(permission: Permission) {
             {status && (
               <p role="status" className="flex min-w-0 items-start gap-2 text-sm text-foreground">
                 <span className={`mt-[.45rem] h-2 w-2 shrink-0 rounded-full ${status.serious ? "bg-destructive" : "bg-amber-500"}`} aria-hidden />
-                <span className="min-w-0">{status.text}{healthDetail ? ` ${healthDetail}` : ""}</span>
+                <span className="min-w-0">
+                  {status.text}{healthDetail ? ` ${healthDetail}` : ""}
+                  {removalUnfinished && tabbed && <>
+                    {" "}
+                    <button type="button" className="font-medium text-primary underline underline-offset-4" onClick={() => openSection("uninstall")}>{t("tabs.goUninstall")}</button>
+                  </>}
+                </span>
               </p>
             )}
             {powerError && <p role="alert" className="text-sm text-destructive">{powerError}</p>}
@@ -1405,30 +1866,30 @@ function permissionDescription(permission: Permission) {
 
         {hasActions && (
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            {canOpen && (
+            {openUrl && (
               <Button asChild>
-                <a href={drawerApp!.url!}>
+                <a href={openUrl}>
                   <ExternalLink />
                   {t("open")}</a>
               </Button>
             )}
             {canStart && (
-              <Button onClick={() => controlPower("start")} disabled={powerPending !== null}>
+              <Button onClick={() => controlPower("start")} disabled={powerPending !== null || removing}>
                 {powerPending === "start" ? <Loader2 className="animate-spin" /> : <Power />}
                 {translateInterface("m2e4f3ea97036")}</Button>
             )}
             {canReconcile && (
-              <Button variant="outline" onClick={() => void reconcileCredentials()} disabled={credentialPending}>
+              <Button variant="outline" onClick={() => void reconcileCredentials()} disabled={credentialPending || removing}>
                 {credentialPending && <Loader2 className="animate-spin" />}
                 {credentialPending ? translateInterface("m393dc4a3ec89") : translateInterface("m3b6c613892eb")}
               </Button>
             )}
             {controllable && !off && (
               <>
-                <Button variant="ghost" onClick={() => controlPower("restart")} disabled={powerPending !== null}>
+                <Button variant="ghost" onClick={() => controlPower("restart")} disabled={powerPending !== null || removing}>
                   {powerPending === "restart" ? <Loader2 className="animate-spin" /> : <RotateCcw />}
                   {translateInterface("m6b983a81e5e8")}</Button>
-                <Button variant="ghost" onClick={() => setConfirmStop(true)} disabled={powerPending !== null}>
+                <Button variant="ghost" onClick={() => setConfirmStop(true)} disabled={powerPending !== null || removing}>
                   {powerPending === "stop" ? <Loader2 className="animate-spin" /> : <PowerOff />}
                   {t("turnOff")}</Button>
               </>
@@ -1437,219 +1898,315 @@ function permissionDescription(permission: Permission) {
         )}
       </header>
 
-      {drawerApp && hasAppSettings && (
-        <AppSection id="settings" title={t("appSettings")}>
-          <AppSettingsEmbed app={drawerApp} />
-        </AppSection>
-      )}
+      <div className="min-w-0">
+        {tabbed && !removed && <AppTabBar nav={nav} active={tab} />}
+        <div
+          id="app-tabpanel"
+          role={tabbed && !removed ? "tabpanel" : undefined}
+          aria-labelledby={tabbed && !removed ? `app-tab-${tab}` : undefined}
+          tabIndex={tabbed && !removed ? 0 : undefined}
+          className="flex min-w-0 flex-col gap-10"
+        >
+          {!removed && <TabSections shown={!tabbed || tab === "app-settings"}>
+            {hasAppSettings && (
+              <AppSection id="settings" title={t("appSettings")}>
+                {off && !(stoppedForNow && ranHere) ? (
+                  <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{stoppedForNow && updating ? t("status.maintenance", { app: title }) : t("tabs.embedOff", { app: title })}</p>
+                ) : drawerApp && (
+                  <AppSettingsEmbed key={drawerApp.url || drawerApp.subdomain} app={drawerApp} shown={!tabbed || tab === "app-settings"} starts={powerChanges + settles} />
+                )}
+              </AppSection>
+            )}
+          </TabSections>}
 
-      {showPermissions && (
-        <AppSection id="permissions" title={t("permissions.title")}>
-          {permissions.length === 0 ? (
-            <p className="text-sm text-muted-foreground">{t("permissions.none", { app: title })}</p>
-          ) : (
-            <>
-              <ul className="settings-group">
-                {permissions.map((permission) => {
-                  const facts = [
-                    permission.descriptor?.category,
-                    permission.descriptor?.risk ? `${permission.descriptor.risk} ${translateInterface("m2c6ef0f0d0e4")}` : null,
-                    permission.grantType,
-                  ].filter(Boolean).join(" · ");
-                  return (
-                    <li key={permission.id || permission.permission} className="flex min-w-0 flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-start sm:justify-between">
+          {tabbed && !removed && tab === "overview" && (
+            <AppOverview
+              nav={nav}
+              connection={suggestion && suggestionNames(suggestion, nameOf)}
+              version={unifiedApp?.version && shownVersion(unifiedApp, unifiedApp.version)}
+              updateInfo={unifiedApp?.updateInfo}
+              updateBlocked={!!unifiedApp?.updateBlocked}
+            />
+          )}
+
+          {!removed && <TabSections shown={!tabbed || tab === "access"}>
+            {isAdmin && isUserApp && !unifiedApp?.noWebAddress && (
+              <AppSection id="access" title={t("access.title")}>
+                {signIn?.available && (
+                  <div className={groupClass}>
+                    <div className="flex min-w-0 items-center justify-between gap-4 px-4 py-3.5">
                       <div className="min-w-0">
-                        <p className="text-sm font-medium text-foreground [overflow-wrap:anywhere]">{permissionTitle(permission)}</p>
-                        <p className="mt-0.5 text-[13px] leading-relaxed text-muted-foreground">{permissionDescription(permission)}</p>
-                        <p className="mt-1 text-[11px] text-muted-foreground/80 [overflow-wrap:anywhere]">
-                          {facts ? `${facts} · ` : ""}<span className="font-mono">{permission.permission}</span>
+                        <p className="text-sm font-medium text-foreground">{translateInterface("mfb7ed10de1ed")}</p>
+                        <p className="mt-0.5 text-[13px] leading-relaxed text-muted-foreground">
+                          {signInPending !== null
+                            ? <span className="inline-flex items-center gap-1.5"><Loader2 className="h-3.5 w-3.5 animate-spin" />{signInPending ? translateInterface("m8f71b12330db", { app: title }) : translateInterface("m709433447a43", { app: title })}</span>
+                            : signIn.enabled ? translateInterface("m3bf590b2bb82", { app: title }) : translateInterface("m2f5875924e6c", { app: title })}
                         </p>
+                        {signInError ? <p role="alert" className="mt-1 text-[13px] text-destructive">{signInError}</p> : null}
                       </div>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="shrink-0 self-start"
-                        onClick={() => revokeAppPermission(permission.permission)}
-                        aria-label={t("permissions.revokeNamed", { permission: permissionTitle(permission) })}
-                      >{translateInterface("m87e6d00bbf53")}</Button>
-                    </li>
-                  );
-                })}
-              </ul>
-              {permissions.length > 1 && (
-                <Button variant="ghost" size="sm" className="text-destructive hover:text-destructive" onClick={revokeAllPermissions}>{t("permissions.revokeAll")}</Button>
-              )}
-            </>
-          )}
-        </AppSection>
-      )}
-
-      {showLook && <AppLook appId={appId} appName={title} scope="user" onChanged={() => { load().catch(() => {}); }} />}
-
-      {isAdmin && aiSupported && (
-        <AppSection id="ai" title={translateInterface("m11fb682be0a0")}>
-          <AppAISettings appId={appId} title={title} />
-        </AppSection>
-      )}
-
-      {isAdmin && isUserApp && (
-        <AppConnections
-          appId={appId}
-          appName={title}
-          nameOf={(id) => unifiedApps.find((app) => app.id === id)?.displayName || undefined}
-        />
-      )}
-
-      {isAdmin && isUserApp && !unifiedApp?.noWebAddress && (
-        <AppSection id="access" title={t("access.title")}>
-          {signIn?.available && (
-            <div className={groupClass}>
-              <div className="flex min-w-0 items-center justify-between gap-4 px-4 py-3.5">
-                <div className="min-w-0">
-                  <p className="text-sm font-medium text-foreground">{translateInterface("mfb7ed10de1ed")}</p>
-                  <p className="mt-0.5 text-[13px] leading-relaxed text-muted-foreground">
-                    {signInPending !== null
-                      ? <span className="inline-flex items-center gap-1.5"><Loader2 className="h-3.5 w-3.5 animate-spin" />{signInPending ? translateInterface("m8f71b12330db", { app: title }) : translateInterface("m709433447a43", { app: title })}</span>
-                      : signIn.enabled ? translateInterface("m3bf590b2bb82", { app: title }) : translateInterface("m2f5875924e6c", { app: title })}
-                  </p>
-                  {signInError ? <p role="alert" className="mt-1 text-[13px] text-destructive">{signInError}</p> : null}
-                </div>
-                <Switch
-                  className="shrink-0"
-                  checked={signInPending ?? signIn.enabled}
-                  disabled={signInPending !== null}
-                  onCheckedChange={(enabled) => void setYouEyeSignIn(enabled)}
-                  aria-label={translateInterface("m70843fac04a3", { app: title })}
-                />
-              </div>
-            </div>
-          )}
-          <AppAccessSettings appId={appId} appName={title} />
-        </AppSection>
-      )}
-
-      {/* An away-from-home app (no web page): signing it in and what it offers come first. */}
-      {isAdmin && isUserApp && unifiedApp?.noWebAddress && <AppRemoteAccess appId={appId} appName={title} />}
-
-      {isAdmin && isUserApp && <AppDefaultCredentials appId={appId} />}
-
-      {isAdmin && isUserApp && <AppInputs appId={appId} appName={title} />}
-
-      {isAdmin && isUserApp && <AppDevices appId={appId} appName={title} />}
-
-      {isAdmin && isUserApp && <AppPorts appId={appId} appName={title} />}
-
-      {isAdmin && showLook && <AppLook appId={appId} appName={title} scope="server" />}
-
-      {isAdmin && isUserApp && (
-        <AppUpdateSource appId={appId} updateInfo={unifiedApp?.updateAvailable ? unifiedApp.updateInfo || "" : null} />
-      )}
-
-      {showDiagnostics && unifiedApp && (
-        <section id="diagnostics" className="min-w-0 scroll-mt-24">
-          <details
-            className="group"
-            open={diagnosticsShown}
-            onToggle={(event) => setDiagnosticsOpen(event.currentTarget.open)}
-          >
-            <summary
-              id="diagnostics-heading"
-              className="flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden"
-            >
-              <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90 motion-reduce:transition-none" aria-hidden />
-              <h2 className="text-base font-semibold text-foreground">{t("diagnostics.title")}</h2>
-            </summary>
-            <div className={`${groupClass} mt-3`}>
-              {controllable && (
-                <div className="flex min-w-0 items-center justify-between gap-4 px-4 py-3.5">
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-foreground">{translateInterface("md7b62393f565")}</p>
-                    <p className="mt-0.5 text-[13px] leading-relaxed text-muted-foreground">{translateInterface("mc2fbdcac2b30")}</p>
-                    {healthPolicyError ? <p role="alert" className="mt-1 text-[13px] text-destructive">{healthPolicyError}</p> : null}
-                  </div>
-                  <Switch
-                    className="shrink-0"
-                    checked={unifiedApp.autoRestart !== false}
-                    disabled={healthPolicyPending}
-                    onCheckedChange={setAutomaticRecovery}
-                    aria-label={translateInterface("m73999e808689", { value0: String(title) })}
-                  />
-                </div>
-              )}
-              <dl className="grid min-w-0 gap-x-6 gap-y-3 px-4 py-3.5 text-sm sm:grid-cols-2">
-                <div className="min-w-0">
-                  <dt className="text-[13px] text-muted-foreground">{translateInterface("mbaaddf70fb5d")}</dt>
-                  <dd className="font-medium [overflow-wrap:anywhere]">{unifiedApp.type || "app"}</dd>
-                </div>
-                {unifiedApp.failingLevel && (
-                  <div className="min-w-0">
-                    <dt className="text-[13px] text-muted-foreground">{t("diagnostics.failingCheck")}</dt>
-                    <dd className="font-medium">{unifiedApp.failingLevel}</dd>
+                      <Switch
+                        className="shrink-0"
+                        checked={signInPending ?? signIn.enabled}
+                        disabled={signInPending !== null}
+                        onCheckedChange={(enabled) => void setYouEyeSignIn(enabled)}
+                        aria-label={translateInterface("m70843fac04a3", { app: title })}
+                      />
+                    </div>
                   </div>
                 )}
-                {drawerApp?.url && (
-                  <div className="min-w-0 sm:col-span-2">
-                    <dt className="text-[13px] text-muted-foreground">{t("diagnostics.address")}</dt>
-                    <dd className="font-mono text-[13px] [overflow-wrap:anywhere]">{drawerApp.url}</dd>
-                  </div>
-                )}
-              </dl>
-              {unifiedApp.containers?.map((container) => (
-                <div key={container.name} className="flex min-w-0 items-center justify-between gap-4 px-4 py-3.5 text-sm">
-                  <div className="min-w-0">
-                    <p className="font-mono text-[13px] font-medium [overflow-wrap:anywhere]">{container.name}</p>
-                    <p className="text-xs text-muted-foreground tabular-nums">{container.ip || translateInterface("m737d8fa3e6b2")}</p>
-                  </div>
-                  <span className="shrink-0 text-[13px] text-muted-foreground">{container.status}</span>
-                </div>
-              ))}
-              <p className="px-4 py-3.5 text-[13px] leading-relaxed text-muted-foreground">{t("diagnostics.network")}</p>
-            </div>
-          </details>
-        </section>
-      )}
+                <AppAccessSettings appId={appId} appName={title} again={again("access") + signInChanges}
+                  onSignInChanged={() => { setSignInChanges((count) => count + 1); void loadSignIn(); }} />
+              </AppSection>
+            )}
 
-      {isAdmin && isUserApp && <AppUninstall appId={appId} appName={title} />}
+            {/* An away-from-home app (no web page): signing it in and what it offers come first. */}
+            {isAdmin && isUserApp && unifiedApp?.noWebAddress && <AppRemoteAccess appId={appId} appName={title} again={again("access")} />}
+
+            {isAdmin && isUserApp && <AppDefaultCredentials appId={appId} appName={title} again={again("access") + signInChanges} />}
+
+            {showPermissions && (
+              <AppSection id="permissions" title={t("permissions.title")}>
+                {!(permissionsRead.identity && permissionsRead.ui) && (permissionsFailed ? (
+                  <p role="status" className="text-sm text-muted-foreground">{t("permissions.unread", { app: title })}</p>
+                ) : <div className="flex justify-center py-10"><Loader2 className="size-5 animate-spin text-muted-foreground" /></div>)}
+                {revokeError && <p role="alert" className="text-sm text-destructive">{revokeError}</p>}
+                {permissions.length === 0 ? permissionsRead.identity && permissionsRead.ui && (
+                  <p className="text-sm text-muted-foreground">{t("permissions.none", { app: title })}</p>
+                ) : (
+                  <>
+                    <ul className="settings-group">
+                      {permissions.map((permission) => {
+                        const facts = [
+                          permission.descriptor?.category,
+                          permission.descriptor?.risk ? `${permission.descriptor.risk} ${translateInterface("m2c6ef0f0d0e4")}` : null,
+                          permission.grantType,
+                        ].filter(Boolean).join(" · ");
+                        return (
+                          <li key={permission.id || permission.permission} className="flex min-w-0 flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-start sm:justify-between">
+                            <div className="min-w-0">
+                              <p className="text-sm font-medium text-foreground [overflow-wrap:anywhere]">{permissionTitle(permission)}</p>
+                              <p className="mt-0.5 text-[13px] leading-relaxed text-muted-foreground">{permissionDescription(permission)}</p>
+                              <p className="mt-1 text-[11px] text-muted-foreground/80 [overflow-wrap:anywhere]">
+                                {facts ? `${facts} · ` : ""}<span className="font-mono">{permission.permission}</span>
+                              </p>
+                            </div>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="shrink-0 self-start"
+                              onClick={() => revokeAppPermission(permission.permission)}
+                              aria-label={t("permissions.revokeNamed", { permission: permissionTitle(permission) })}
+                            >{translateInterface("m87e6d00bbf53")}</Button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                    {permissions.length > 1 && (
+                      <Button variant="ghost" size="sm" className="text-destructive hover:text-destructive" onClick={revokeAllPermissions}>{t("permissions.revokeAll")}</Button>
+                    )}
+                  </>
+                )}
+              </AppSection>
+            )}
+          </TabSections>}
+
+          {!removed && <TabSections shown={!tabbed || tab === "overview"}>
+            {showLook && <AppLook appId={appId} appName={title} scope="user" again={again("overview")} defaultLooks={defaultLooks} onChanged={() => void load()} />}
+          </TabSections>}
+
+          {!removed && <TabSections shown={!tabbed || tab === "connections"}>
+            {isAdmin && aiSupported && (
+              <AppSection id="ai" title={translateInterface("m11fb682be0a0")}>
+                <AppAISettings appId={appId} title={title} again={again("connections")} />
+              </AppSection>
+            )}
+
+            {isAdmin && isUserApp && (
+              <AppConnections
+                appId={appId}
+                appName={title}
+                nameOf={nameOf}
+                onWaitingChange={setWaiting}
+                again={again("connections")}
+              />
+            )}
+
+            {isAdmin && isUserApp && <AppDevices appId={appId} appName={title} again={again("connections")} off={isTurnedOff(unifiedApp)} />}
+
+            {isAdmin && isUserApp && <AppPorts appId={appId} appName={title} again={again("connections")} />}
+          </TabSections>}
+
+          {!removed && <TabSections shown={tabbed && tab === "updates"}>
+            <AppUpdateSource appId={appId} updateInfo={unifiedApp?.updateAvailable ? unifiedApp.updateInfo || "" : null} again={again("updates")}
+              blocked={unifiedApp ? unifiedApp.updateBlocked?.code ?? null : undefined} />
+          </TabSections>}
+
+          <TabSections shown={!tabbed || removed || tab === "advanced"}>
+            {isAdmin && isUserApp && !removed && <AppInputs appId={appId} appName={title} again={again("advanced")} />}
+
+            {isAdmin && showLook && !removed && <AppLook appId={appId} appName={title} scope="server" again={again("advanced")} onChanged={() => setDefaultLooks((count) => count + 1)} />}
+
+            {showDiagnostics && unifiedApp && !removed && (
+              <section id="diagnostics" className="min-w-0 scroll-mt-24">
+                <details
+                  className="group"
+                  open={diagnosticsShown}
+                  onToggle={(event) => setDiagnosticsOpen(event.currentTarget.open)}
+                >
+                  <summary
+                    id="diagnostics-heading"
+                    className="flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden"
+                  >
+                    <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90 motion-reduce:transition-none" aria-hidden />
+                    <h2 className="text-base font-semibold text-foreground">{t("diagnostics.title")}</h2>
+                  </summary>
+                  <div className={`${groupClass} mt-3`}>
+                    {controllable && (
+                      <div className="flex min-w-0 items-center justify-between gap-4 px-4 py-3.5">
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium text-foreground">{translateInterface("md7b62393f565")}</p>
+                          <p className="mt-0.5 text-[13px] leading-relaxed text-muted-foreground">{translateInterface("mc2fbdcac2b30")}</p>
+                          {healthPolicyError ? <p role="alert" className="mt-1 text-[13px] text-destructive">{healthPolicyError}</p> : null}
+                        </div>
+                        <Switch
+                          className="shrink-0"
+                          checked={unifiedApp.autoRestart !== false}
+                          disabled={healthPolicyPending}
+                          onCheckedChange={setAutomaticRecovery}
+                          aria-label={translateInterface("m73999e808689", { value0: String(title) })}
+                        />
+                      </div>
+                    )}
+                    <dl className="grid min-w-0 gap-x-6 gap-y-3 px-4 py-3.5 text-sm sm:grid-cols-2">
+                      <div className="min-w-0">
+                        <dt className="text-[13px] text-muted-foreground">{translateInterface("mbaaddf70fb5d")}</dt>
+                        <dd className="font-medium [overflow-wrap:anywhere]">{unifiedApp.type || "app"}</dd>
+                      </div>
+                      {unifiedApp.failingLevel && (
+                        <div className="min-w-0">
+                          <dt className="text-[13px] text-muted-foreground">{t("diagnostics.failingCheck")}</dt>
+                          <dd className="font-medium">{unifiedApp.failingLevel}</dd>
+                        </div>
+                      )}
+                      {drawerApp?.url && (
+                        <div className="min-w-0 sm:col-span-2">
+                          <dt className="text-[13px] text-muted-foreground">{t("diagnostics.address")}</dt>
+                          <dd className="font-mono text-[13px] [overflow-wrap:anywhere]">{drawerApp.url}</dd>
+                        </div>
+                      )}
+                    </dl>
+                    {unifiedApp.containers?.map((container) => (
+                      <div key={container.name} className="flex min-w-0 items-center justify-between gap-4 px-4 py-3.5 text-sm">
+                        <div className="min-w-0">
+                          <p className="font-mono text-[13px] font-medium [overflow-wrap:anywhere]">{container.name}</p>
+                          <p className="text-xs text-muted-foreground tabular-nums">{container.ip || translateInterface("m737d8fa3e6b2")}</p>
+                        </div>
+                        <span className="shrink-0 text-[13px] text-muted-foreground">{container.status}</span>
+                      </div>
+                    ))}
+                    <p className="px-4 py-3.5 text-[13px] leading-relaxed text-muted-foreground">{t("diagnostics.network")}</p>
+                  </div>
+                </details>
+              </section>
+            )}
+
+            {isAdmin && isUserApp && <AppUninstall appId={appId} appName={title}
+              onRunning={(running) => { acting.current.removal = running; setRemoving(running); pageReads.changed(); if (!running) void load(); }}
+              onLeft={() => setRemoved(true)} />}
+          </TabSections>
+        </div>
+      </div>
     </div>
   );
 }
+
+/** What the form of a look is read from (`apps/branding`). */
+type Look = { headerDisplayMode?: string | null; customName?: string | null; customIconUrl?: string | null; originalName?: string | null };
 
 /**
  * How an app is shown: for you (`user`: your name for it, its icon, how it shows in the header) or the default for
  * everyone (`server`, admins). The title itself is drawn in the studio, on its own page.
  */
-function AppLook({ appId, appName, scope, onChanged }: { appId: string; appName: string; scope: BrandingScope; onChanged?: () => void }) {
+function AppLook({ appId, appName, scope, defaultLooks = 0, again = 0, onChanged }: {
+  appId: string; appName: string; scope: BrandingScope; defaultLooks?: number;
+  /** Changes when the tab is opened: read again while nothing is shown yet. */
+  again?: number;
+  onChanged?: () => void;
+}) {
   const translateInterface = useInterfaceTranslations("interface");
   const t = useInterfaceTranslations("settingsApps");
 
   const [headerDisplayMode, setHeaderDisplayMode] = useState("logo-text");
+  // Whether the person chose it here since it was read or saved. Only then is it saved as theirs; otherwise it follows
+  // the default, whose form is on another tab of the same page.
+  const headerChosen = useRef(false);
   const [customName, setCustomName] = useState("");
-  const [originalName, setOriginalName] = useState(appName);
+  // The app's own name; the name in use until it is read (a rename must not read the form again: typed values stay).
+  const [ownName, setOwnName] = useState<string | null>(null);
+  const originalName = ownName ?? appName;
   const [customIconUrl, setCustomIconUrl] = useState("");
   const [state, setState] = useState<"loading" | "ready" | "missing">("loading");
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState("");
+  // How often something was typed or chosen here: what is said of a save is about what was there when it was pressed.
+  const typed = useRef(0);
+  const typing = () => { typed.current += 1; setStatus(""); changes.quiet(); };
+  const [changes, { error, unsure }] = useLostAnswer<Look>();
   const isUser = scope === "user";
   const endpoint = uiSettingsApi(`apps/branding/${scope}/${encodeURIComponent(appId)}`);
   const sectionId = isUser ? "name-and-icon" : "default-look";
 
-  const load = useCallback(async () => {
-    const res = await fetch(endpoint);
-    if (!res.ok) { setState("missing"); return; }
-    const data = await res.json();
+  // Read until it is there; then what is typed here stays, and only Reset (`anew`) takes the box's values over it.
+  const there = useRef(false);
+  const [unread, setUnread] = useState(false);
+  const reads = useReads();
+  const load = useCallback(async (anew = false) => {
+    const read = reads.begin();
+    const res = await getJSON(true, endpoint);
+    if (!res?.ok || !res.body) {
+      if (read.failed() && !there.current) {
+        setState("missing");
+        setUnread(notYet(res));
+      }
+      return;
+    }
+    if (!read.counts()) return;
+    const data = res.body;
+    changes.seen(data);
+    if (there.current && !anew) return;
     setHeaderDisplayMode(data.headerDisplayMode ?? "logo-text");
-    setOriginalName(data.originalName ?? appName);
+    headerChosen.current = false;
+    setOwnName(data.originalName ?? null);
     setCustomName(data.customName ?? "");
     setCustomIconUrl(data.customIconUrl ?? "");
+    there.current = true;
+    setUnread(false);
     setState("ready");
-  }, [appName, endpoint]);
+  }, [endpoint, reads, changes]);
+  useWhileWaiting((unread || unsure) && !saving, () => void load(), { ...UNREAD, again });
 
-  useEffect(() => { load().catch(() => setState("missing")); }, [load]);
+  useEffect(() => {
+    if (!there.current) void load();
+  }, [load, again]);
+
+  useEffect(() => {
+    if (!defaultLooks || !there.current) return;
+    const read = reads.begin();
+    void getJSON(true, endpoint).then((res) => {
+      if (res?.ok && res.body && read.counts() && !headerChosen.current) setHeaderDisplayMode(res.body.headerDisplayMode ?? "logo-text");
+    });
+  }, [defaultLooks, endpoint, reads]);
 
   // Only what this form shows is sent; the title drawn in the studio is left as it is.
   async function save() {
     setSaving(true);
-    const payload: Record<string, unknown> = { headerDisplayMode };
+    setStatus("");
+    changes.begin();
+    const before = typed.current;
+    const payload: Record<string, unknown> = {};
+    const sendsHeader = !isUser || headerChosen.current;
+    if (sendsHeader) payload.headerDisplayMode = headerDisplayMode;
+    headerChosen.current = false;
     if (isUser) {
       const name = customName.trim();
       payload.customName = name && name !== originalName ? name : null;
@@ -1660,16 +2217,46 @@ function AppLook({ appId, appName, scope, onChanged }: { appId: string; appName:
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }).catch(() => null);
-    setStatus(res?.ok ? translateInterface("mb5c120b316c2") : translateInterface("m53ad6f999b1f"));
+    const saved = () => { if (typed.current === before) setStatus(translateInterface("mb5c120b316c2")); };
+    if (res?.ok) saved();
+    else {
+      if (sendsHeader) headerChosen.current = true;
+      changes.failed({ error: translateInterface("m53ad6f999b1f"), answer: res, made: (now) => (!sendsHeader || now.headerDisplayMode === headerDisplayMode)
+        && (!isUser || ((now.customName || null) === payload.customName && (now.customIconUrl || null) === payload.customIconUrl)),
+      turned: (made) => {
+        if (made) saved();
+        else setStatus("");
+        if (made && typed.current === before) headerChosen.current = false;
+        onChanged?.();
+      } });
+      void load();
+    }
     setSaving(false);
-    if (res?.ok) onChanged?.();
+    if (res?.ok) {
+      reads.changed();
+      onChanged?.();
+    }
   }
 
   async function reset() {
     setSaving(true);
+    setStatus("");
+    changes.begin();
+    const before = typed.current;
     const res = await fetch(endpoint, { method: "DELETE" }).catch(() => null);
-    setStatus(res?.ok ? t("look.resetDone") : translateInterface("m089cb45b70a0"));
-    await load().catch(() => {});
+    const emptied = () => {
+      setStatus(t("look.resetDone"));
+      setCustomName("");
+      setCustomIconUrl("");
+      headerChosen.current = false;
+    };
+    if (res?.ok) emptied();
+    else changes.failed({ error: translateInterface("m089cb45b70a0"), answer: res, made: (now) => !now.customName && !now.customIconUrl, turned: (made) => {
+      if (made && typed.current === before) emptied();
+      else setStatus("");
+      onChanged?.();
+    } });
+    await load(true);
     setSaving(false);
     if (res?.ok) onChanged?.();
   }
@@ -1694,17 +2281,17 @@ function AppLook({ appId, appName, scope, onChanged }: { appId: string; appName:
                 <>
                   <div className="min-w-0 space-y-1.5">
                     <Label htmlFor={`${fieldId}-name`}>{translateInterface("m2b7f6a84de91")}</Label>
-                    <Input id={`${fieldId}-name`} value={customName} placeholder={originalName} autoComplete="off" onChange={(event) => setCustomName(event.target.value)} />
+                    <Input id={`${fieldId}-name`} value={customName} placeholder={originalName} autoComplete="off" onChange={(event) => { typing(); setCustomName(event.target.value); }} />
                   </div>
                   <div className="min-w-0 space-y-1.5">
                     <Label htmlFor={`${fieldId}-icon`}>{t("look.iconUrl")}</Label>
-                    <Input id={`${fieldId}-icon`} type="url" inputMode="url" value={customIconUrl} placeholder="https://..." autoComplete="off" spellCheck={false} onChange={(event) => setCustomIconUrl(event.target.value)} />
+                    <Input id={`${fieldId}-icon`} type="url" inputMode="url" value={customIconUrl} placeholder="https://..." autoComplete="off" spellCheck={false} onChange={(event) => { typing(); setCustomIconUrl(event.target.value); }} />
                   </div>
                 </>
               )}
               <div className="min-w-0 space-y-1.5">
                 <Label htmlFor={`${fieldId}-header`}>{t("look.headerDisplay")}</Label>
-                <select id={`${fieldId}-header`} value={headerDisplayMode} onChange={(event) => setHeaderDisplayMode(event.target.value)} className={selectClass}>
+                <select id={`${fieldId}-header`} value={headerDisplayMode} onChange={(event) => { headerChosen.current = true; typing(); setHeaderDisplayMode(event.target.value); }} className={selectClass}>
                   <option value="logo-text">{translateInterface("m473c351183d5")}</option>
                   <option value="logo-only">{translateInterface("m7a0470083bd6")}</option>
                   <option value="text-only">{translateInterface("ma10f973bb176")}</option>
@@ -1718,7 +2305,7 @@ function AppLook({ appId, appName, scope, onChanged }: { appId: string; appName:
                   <RotateCcw className="h-4 w-4" />
                   {t("look.reset")}</Button>
               )}
-              {status && <span role="status" className="text-sm text-muted-foreground">{status}</span>}
+              {(error || status) && <span role="status" className="text-sm text-muted-foreground">{error || status}</span>}
             </div>
           </div>
           <Link
@@ -1746,7 +2333,7 @@ export function AppsClient({ isAdmin, hasUserContext = true, initialAppId }: { i
   const open = (id: string) => router.push(`/settings/apps/${encodeURIComponent(id)}`);
 
   // The way back (to Apps, or to System for its components) is the Settings shell's.
-  if (appId) return <AppDetail appId={appId} isAdmin={isAdmin} hasUserContext={hasUserContext} />;
+  if (appId) return <AppDetail key={appId} appId={appId} isAdmin={isAdmin} hasUserContext={hasUserContext} />;
 
   return (
     <div className="min-w-0 space-y-8">

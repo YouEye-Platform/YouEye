@@ -14,6 +14,20 @@ const copyDHCPNetwork = "[Match]\nName=en* eth*\n\n[Network]\nDHCP=ipv4\nIPv6Acc
 // network units and explicit client/DUID identities need a copy adapter; silently
 // retaining them could reuse the source address before any product probe.
 func InspectIndependentCopyNetwork(root string) error {
+	// Atomic writes may have left a private temporary file on a power cut.
+	for _, sub := range []string{"", "network-change"} {
+		dir := filepath.Join(root, "var/lib/youeye-state/bootstrap", sub)
+		entries, err := os.ReadDir(dir)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		for _, entry := range entries {
+			name := strings.TrimPrefix(entry.Name(), ".")
+			if name == "wifi.json" || strings.HasPrefix(name, "wifi.json.") {
+				return fmt.Errorf("switch to Ethernet DHCP and keep the change before making an independent copy")
+			}
+		}
+	}
 	directory := filepath.Join(root, "etc/systemd/network")
 	entries, err := os.ReadDir(directory)
 	if err != nil {

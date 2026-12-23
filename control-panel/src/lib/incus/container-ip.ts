@@ -14,8 +14,10 @@ import { getSystemStaticIP } from './static-ips';
 import { isUsableIPv4 } from './ipv4';
 import { safeIncusFailure } from './readiness';
 
-interface InstanceRecord {
+export interface InstanceRecord {
+  name?: string;
   status?: string;
+  last_used_at?: string;
   config?: Record<string, string>;
   expanded_devices?: Record<string, Record<string, string>>;
 }
@@ -58,15 +60,32 @@ export async function hostSideNICAddress(
   }
   const instance = response.metadata;
   if (!options.allowStopped && instance.status !== 'Running') return null;
+  const nic = nicOfInstance(instance, iface);
+  if (!nic) return null;
+  if (nic.address || !nic.hwaddr) return { network: nic.network, address: nic.address };
+  return { network: nic.network, address: await leasedAddress(containerName, nic.network, nic.hwaddr) };
+}
+
+/**
+ * The NIC `iface` of an instance record (`GET /1.0/instances/<name>`, or one entry of `?recursion=1`): its network, its
+ * fixed `ipv4.address` when it has one, else its MAC address to look its lease up by (`leasedAddress`).
+ */
+export function nicOfInstance(
+  instance: InstanceRecord,
+  iface = 'eth0',
+): { network: string; address: string | null; hwaddr: string } | null {
   const entry = Object.entries(instance.expanded_devices ?? {})
     .find(([key, device]) => device.type === 'nic' && (device.name || key) === iface);
   if (!entry) return null;
   const [deviceName, device] = entry;
   const network = device.network || device.parent;
   if (!network) return null;
-  if (device['ipv4.address']) return { network, address: device['ipv4.address'] };
   const hwaddr = (device.hwaddr || instance.config?.[`volatile.${deviceName}.hwaddr`] || '').toLowerCase();
-  if (!hwaddr) return { network, address: null };
+  return { network, address: device['ipv4.address'] || null, hwaddr };
+}
+
+/** The IPv4 address `network`'s DHCP lease gives the NIC with MAC `hwaddr` (`GET /1.0/networks/<bridge>/leases`). */
+export async function leasedAddress(containerName: string, network: string, hwaddr: string): Promise<string | null> {
   const leases = await incusRequest<NetworkLease[]>('GET', `/1.0/networks/${encodeURIComponent(network)}/leases`);
   if (leases.type === 'error' || !Array.isArray(leases.metadata)) {
     throw new Error(`Could not read the leases of ${network.replace(/[^a-zA-Z0-9_-]/g, '')}`);
@@ -77,7 +96,59 @@ export async function hostSideNICAddress(
   if (addresses.length > 1) {
     throw new Error(`${containerName.replace(/[^a-zA-Z0-9_-]/g, '')} has more than one IPv4 lease on ${network.replace(/[^a-zA-Z0-9_-]/g, '')}`);
   }
-  return { network, address: addresses[0] ?? null };
+  return addresses[0] ?? null;
+}
+
+/** Leased addresses read for a container's start: key name, start, network and MAC address. */
+const keptLeases = new Map<string, { key: string; address: string; at: number }>();
+/** A kept lease is read again after this long, whatever else changed: a lease that moved under a running container. */
+export const KEPT_LEASE_MS = 10 * 60_000;
+
+/**
+ * `getContainerIP` for a running container whose instance record is at hand (one entry of `GET
+ * /1.0/instances?recursion=1`), so no instance read: a system container's static address, the NIC's fixed address, else
+ * its lease. A lease read is kept while the container keeps the same start (`last_used_at`), network and MAC address,
+ * for at most KEPT_LEASE_MS: Incus reserves an app NIC's address for it (see `hostSideNICAddress`). `kept` says the address came from that memory;
+ * `fresh` reads the lease again (a check that failed on a kept address asks once more with it).
+ */
+export async function runningInstanceAddress(
+  instance: InstanceRecord & { name: string },
+  options: { fresh?: boolean } = {},
+): Promise<{ address: string | null; kept: boolean }> {
+  const name = instance.name;
+  try {
+    const staticIP = await getSystemStaticIP(name);
+    if (staticIP && isUsableIPv4(staticIP)) return { address: staticIP, kept: false };
+  } catch {
+    // As getContainerIP: the host-side address below.
+  }
+  if (instance.status !== 'Running') return { address: null, kept: false };
+  const nic = nicOfInstance(instance);
+  if (!nic) return { address: null, kept: false };
+  if (nic.address || !nic.hwaddr) {
+    return { address: nic.address && isUsableIPv4(nic.address) ? nic.address : null, kept: false };
+  }
+  const key = `${instance.last_used_at ?? ''}\u0000${nic.network}\u0000${nic.hwaddr}`;
+  const kept = keptLeases.get(name);
+  const now = Date.now();
+  if (!options.fresh && kept?.key === key && now - kept.at >= 0 && now - kept.at < KEPT_LEASE_MS) {
+    return { address: kept.address, kept: true };
+  }
+  keptLeases.delete(name);
+  let address: string | null = null;
+  try {
+    address = await leasedAddress(name, nic.network, nic.hwaddr);
+  } catch {
+    return { address: null, kept: false };
+  }
+  if (!address || !isUsableIPv4(address)) return { address: null, kept: false };
+  if (instance.last_used_at) keptLeases.set(name, { key, address, at: now });
+  return { address, kept: false };
+}
+
+/** Kept leases of containers no longer in `names` go (a removed app's). */
+export function forgetLeasesExcept(names: ReadonlySet<string>): void {
+  for (const name of keptLeases.keys()) if (!names.has(name)) keptLeases.delete(name);
 }
 
 /**

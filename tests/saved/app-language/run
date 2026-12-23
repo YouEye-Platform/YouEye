@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# The language change's saved tests: every case it holds (cases.md) and the specs of the parts it works on (the
+# language service, the address change's render it shares, the settings propagation and the start-up repair). From
+# the repository root:
+#   tests/saved/app-language/run
+# With MARKET_APPS (a Market checkout's apps folder), also the language change over every catalog app (catalog.mts).
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$(git -C "$here" rev-parse --show-toplevel)/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+node --import tsx --test "$here"/*.spec.ts \
+  tests/language-service.spec.ts tests/rename-render.spec.ts tests/settings-propagation.spec.ts \
+  tests/url-change.spec.ts tests/app-inputs-settings.spec.ts ../tests/saved/app-rename/rename.spec.ts
+if [ -n "${MARKET_APPS:-}" ]; then
+  HOST_IP=${HOST_IP:-192.0.2.10} node --import tsx "$here/catalog.mts" "$MARKET_APPS" 2>&1 | grep -v '^\['
+fi

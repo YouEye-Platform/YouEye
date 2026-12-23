@@ -1,10 +1,11 @@
 'use client';
 
+import { namesCsrfPath } from './csrf-path';
 import { exactKeys, parseVerifiedSetupResult, validVerifiedSetupChallenge, verifiedSetupProtocol, type VerifiedSetupChallenge } from './verified-setup-contract';
 
 export async function requestVerifiedSetupChallenge(name: string, sessionId: string, signal: AbortSignal): Promise<VerifiedSetupChallenge> {
   const deadline=AbortSignal.any([signal,AbortSignal.timeout(45000)]);
-  const csrf=await fetch('/api/auth/csrf',{cache:'no-store',redirect:'error',signal:deadline}).then(response=>response.json()) as {csrfToken?:string};
+  const csrf=await fetch(namesCsrfPath(),{cache:'no-store',redirect:'error',signal:deadline}).then(response=>response.json()) as {csrfToken?:string};
   if (!csrf.csrfToken) throw new Error('setup_auth_expired');
   const response=await fetch('/api/tls/youeye-names/enrollment',{
     method:'POST',headers:{'content-type':'application/json','x-csrf-token':csrf.csrfToken},

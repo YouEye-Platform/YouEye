@@ -18,6 +18,7 @@ import { reapplySavedUIConfiguration, reapplySavedUIBridgeToken, reconcileExisti
 import { spineClient } from '../spine/client';
 import { deployOCIContainer, containerExists, startOCIContainer } from './oci-deployer';
 import { turnOffPiholeUpdateCheck } from './pihole-update-check';
+import { prepareFirstGravity, prepareHourlyGravity } from './pihole-first-gravity';
 import { getSystemStaticIP } from '../incus/static-ips';
 import { activateBuiltPointerRelease, buildPointerRelease, installPointerRelease, promoteBuiltPointerRelease } from '../pointer/initial-install';
 import { builtPointerRelease, pointerRelease, readPointerReleaseState, savePointerReleaseState } from '../pointer/release-metadata';
@@ -235,12 +236,15 @@ async function deployPointerContainerFromConfiguredSource(replaceExisting = fals
 }
 
 /**
- * Pi-hole is created stopped, its own update check is turned off before its first start, then it starts. The edit
- * never fails the deploy (it keeps the original script when it cannot edit it safely).
+ * Pi-hole is created stopped, its own update check is turned off, its first blocklist run made to work with no
+ * internet and the hourly download of lists that wait for it added before its first start, then it starts. The edits never fail the deploy (each keeps the original script
+ * when it cannot edit it safely).
  */
 async function deployPihole(manifest: ReturnType<typeof piholeManifest>, hostIP: string): Promise<void> {
   await deployOCIContainer(manifest, hostIP, undefined, { start: false });
   await turnOffPiholeUpdateCheck(manifest.containerName);
+  await prepareFirstGravity(manifest.containerName);
+  await prepareHourlyGravity(manifest.containerName);
   await startOCIContainer(manifest.containerName);
 }
 

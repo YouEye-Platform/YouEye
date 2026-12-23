@@ -12,7 +12,8 @@ import {
   networkOf, parseStatusOutput, readRemoteAccessStatus, remoteAccessVariables, remoteAccessView, usesHomeNetwork,
   RemoteAccessError, STATUS_OUTPUT_LIMIT, type HomeNetwork, type KeepDeps, type RemoteAccessDeps, type RemoteAccessStatus,
 } from '../src/lib/market/remote-access';
-import { awayFromHomeTranslator, noticeWords, watchRemoteAccessApps, type WatchDeps, type WatchState } from '../src/lib/market/remote-access-watch';
+import { appTabFromLink } from '../src/components/settings-shell/app-tabs';
+import { awayFromHomeTranslator, noticeUrl, noticeWords, watchRemoteAccessApps, type WatchDeps, type WatchState } from '../src/lib/market/remote-access-watch';
 import { remoteAccessConnected } from '../src/lib/market/remote-access-state';
 import { changeAppLanAccess, LanAccessError, type LanAccessDeps } from '../src/lib/market/app-lan-access';
 import { withConnect } from '../src/lib/market/app-ports';
@@ -470,6 +471,16 @@ test('a notice nobody received (no administrator yet) is sent again at the next 
 test('the Control Panel side throws when no notice was created', () => {
   const source = readFileSync(path.join(process.env.CONTROL_PANEL_ROOT ?? path.resolve(__dirname, '..'), 'src/lib/market/remote-access-watch.ts'), 'utf8');
   assert.match(source, /if \(result\.created === 0\) throw/);
+});
+
+test('a notice opens the part of the app\'s settings that signs it in', () => {
+  const url = new URL(noticeUrl('tailscale'), 'https://box.example');
+  assert.equal(url.pathname + url.hash, '/settings/apps/tailscale#away-from-home');
+  for (const hasOwnSettings of [false, true]) {
+    assert.deepEqual(appTabFromLink(url.searchParams.get('tab'), url.hash, { hasOwnSettings }), { tab: 'access', section: 'away-from-home' });
+  }
+  const source = readFileSync(path.join(process.env.CONTROL_PANEL_ROOT ?? path.resolve(__dirname, '..'), 'src/lib/market/remote-access-watch.ts'), 'utf8');
+  assert.match(source, /actionUrl: noticeUrl\(appId\)/);
 });
 
 test('a notice that could not be withdrawn is kept and withdrawn at the next read', async () => {

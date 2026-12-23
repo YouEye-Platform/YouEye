@@ -2,7 +2,7 @@
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, type ReactNode } from 'react';
 import {
   ExternalLink, Download, Copy, Check, ChevronDown, ShieldCheck,
 } from 'lucide-react';
@@ -25,6 +25,8 @@ interface Props {
   onContinue?: () => void;
   continuing?: boolean;
   continueError?: string | null;
+  /** Shown first in the body: on /setup-complete, what installs next (SetupInstallNext). */
+  notice?: ReactNode;
 }
 
 type Platform = 'windows' | 'macos' | 'linux' | 'ios' | 'android';
@@ -384,6 +386,7 @@ export default function SetupDnsExplainer({
   onContinue,
   continuing = false,
   continueError = null,
+  notice,
 }: Props) {
   const translateInterface = useInterfaceTranslations("interface");
 
@@ -419,6 +422,7 @@ export default function SetupDnsExplainer({
       />
 
       <div className="first-run-body">
+        {notice}
         {/* Connection status */}
         <StatusIndicator reachable={reachable} checking={checking} domain={domain} t={t} />
 

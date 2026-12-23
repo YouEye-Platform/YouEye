@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+(cd spine && go test ./internal/mdns ./internal/wsd ./internal/api -run 'Announcements|HostRecord|WatchPublish|Label|Windows|LANAnnounce')
+(cd api && go test ./internal/drive -run 'TimeMachine|SizeWithinLimit|BackupDisks')
+(cd control-panel && node --import tsx --test tests/drive-keeper.spec.ts tests/drive-pages.spec.ts tests/storage-places.spec.ts tests/person-removal.spec.ts tests/app-ports.spec.ts)

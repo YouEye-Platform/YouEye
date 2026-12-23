@@ -50,6 +50,8 @@ export function namesBundleBeforeRestart(
       nextCheckAt: new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(),
       lastError: null,
     });
+    // A name got in Settings has moved in: its kept copy is now the box's own certificate.
+    await tlsStorage.dropKeptNamesCert();
     try { onInstalled(); } catch { /* progress only: the requester may be gone */ }
   };
 }

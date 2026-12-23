@@ -145,9 +145,25 @@ function world(options: { records?: Record[]; busy?: boolean } = {}) {
       events.push(`delete ${id}`);
     },
   };
+  /** People whose app keys went with them, and the vault prunes (people YouEye ID still has, each time). */
+  const forgotten: string[] = [];
+  /** People whose connections ran again after their keys went (`rewireAfterKey` for every app). */
+  const rewired: unknown[][] = [];
+  const prunes: string[][] = [];
+  /** People the vault has entries for. */
+  const vaultPeople: string[] = [];
+  /** Drive: what the removal and restore said about the person's Home. */
+  const homes: string[] = [];
+  const backups: string[] = [];
   const mod = load('src/lib/identity/removal.ts', {
     './provider': provider,
-    './store': store,
+    './store': { ...store, listIdentityUsers: async () => [...users.values()].map(user => ({ ...user })) },
+    '@/lib/vault/keys': { forgetPersonKeys: async (id: string, given?: { username: string }) => { forgotten.push(given ? `${id}:${given.username}` : id); return 0; } },
+    '@/lib/bridges/connection-keys': { rewireAfterKey: async (...args: unknown[]) => { rewired.push(args); return []; } },
+    '@/lib/vault/store': {
+      vaultStore: () => ({}),
+      vaultPeopleNotIn: async (_vault: unknown, known: Set<string>) => { prunes.push([...known].sort()); return vaultPeople.filter(id => !known.has(id)); },
+    },
     './backchannel-logout': { queueUserLogout: async (id: string) => { events.push(`logout ${id}`); return 1; } },
     './removal-sql': removalSql,
     '@/lib/admission/management': management,
@@ -167,9 +183,12 @@ function world(options: { records?: Record[]; busy?: boolean } = {}) {
       if (pointerDown === true || pointerDown === state) throw new Error('YouEye AI is not answering');
       pointer.set(id, state);
     } },
+    '@/lib/drive/service': { setHomeGoesWithPerson: async (id: string, goes: boolean) => { homes.push(`${id} goes=${goes}`); },
+      setBackupsGoWithPerson: async (id: string, goes: boolean) => { backups.push(`${id} goes=${goes}`); } },
+    '@/lib/drive/keeper': { requestDriveReconcile: () => { homes.push('drive reconcile'); } },
   });
   return {
-    mod, users, records, events, pointer, removalErrors, actors, heldNames,
+    mod, users, records, events, pointer, removalErrors, actors, heldNames, forgotten, rewired, prunes, vaultPeople, homes, backups,
     setClock: (date: Date) => { clock = date.getTime(); },
     /** `true`: YouEye AI answers nothing; `'active'`: it stops just before taking someone back. */
     setPointerDown: (value: boolean | 'active') => { pointerDown = value; },
@@ -180,7 +199,7 @@ function world(options: { records?: Record[]; busy?: boolean } = {}) {
 
 test('a removal disables the person, signs them out everywhere and keeps their data, restorable for 7 days', async () => {
   const box = world();
-  const removal = await box.mod.removePerson(TESTER, ADMIN, { retainData: true, now: T });
+  const removal = await box.mod.removePerson(TESTER, ADMIN, { retainData: true, now: T, onRemoved: () => box.events.push('removed') });
   assert.deepEqual(removal, { removedAt: T.toISOString(), restorableUntil: at(7 * DAY).toISOString(), retainedDataApps: ['notes'] });
   const tester = box.users.get(TESTER)!;
   assert.equal(tester.is_active, false);
@@ -190,7 +209,7 @@ test('a removal disables the person, signs them out everywhere and keeps their d
   assert.equal(box.pointer.get(TESTER), 'disabled');
   assert.deepEqual(box.events, [
     'retain notes',
-    `write ${TESTER} active=false removed=true held=true`,
+    `write ${TESTER} active=false removed=true held=true`, 'removed',
     `logout ${TESTER}`, `revoke ${TESTER}`, `console ${TESTER}`, 'projections',
   ], 'the data is kept, then one write marks and disables under the same locks, then the sessions end');
   assert.equal(box.mod.PERSON_REMOVAL_GRACE_MS, 7 * DAY);
@@ -211,7 +230,7 @@ test('a second removal is 409 with the date; the owner, and a person with data w
   assert.deepEqual(owner.events, []);
 
   const data = world();
-  await assert.rejects(data.mod.removePerson(TESTER, ADMIN, { now: T }), { name: 'IdentityDispositionError' });
+  await assert.rejects(data.mod.removePerson(TESTER, ADMIN, { now: T, onRemoved: () => assert.fail('it was refused') }), { name: 'IdentityDispositionError' });
   assert.equal(data.users.get(TESTER)!.removed_at, undefined);
   assert.equal(data.records[0].state, 'active');
 
@@ -348,7 +367,10 @@ test('restore before the date hands back only what this removal kept and enables
   ] });
   await box.mod.removePerson(TESTER, ADMIN, { retainData: true, now: T });
   box.records[1].policyRetained = true;
+  // The removal let Drive know at once too (the person's connections end; their Home stays).
+  assert.deepEqual(box.homes, ['drive reconcile']);
   box.events.length = 0;
+  box.homes.length = 0;
   const restored = await box.mod.restorePerson(TESTER, ADMIN, { now: at(7 * DAY - 60_000) });
   assert.deepEqual(restored, { restoredApps: ['notes', 'wiki'], lostApps: [] });
   assert.deepEqual(box.records.map(r => `${r.app}:${r.user === TESTER ? 'tester' : 'admin'}:${r.state}`), [
@@ -363,6 +385,9 @@ test('restore before the date hands back only what this removal kept and enables
     'locks identity,notes,wiki', 'restore data', `write ${TESTER} active=true removed=false held=true`,
     `console ${TESTER}`, 'projections',
   ], 'YouEye ID\'s and the apps\' locks, the data back, then enabled');
+  // Back again: their Drive Home is theirs again, no longer to be deleted with them, and Drive follows at once.
+  assert.deepEqual(box.homes, [`${TESTER} goes=false`, 'drive reconcile']);
+  assert.deepEqual(box.backups, [`${TESTER} goes=false`]);
 
   await assert.rejects(box.mod.restorePerson(TESTER, ADMIN, { now: at(DAY) }), isConflict('not_removed'));
 });
@@ -393,6 +418,7 @@ test('the removal becomes final 7 days later, keeping what an app registered for
   await box.mod.removePerson(TESTER, ADMIN, { retainData: true, now: T });
   assert.deepEqual(await box.mod.finishDueRemovals(at(7 * DAY - 60_000)), { finished: [], waiting: [] });
   assert.ok(box.users.has(TESTER), 'not final a minute before');
+  assert.deepEqual(box.forgotten, [], 'their app keys stay while they can be restored');
 
   // An app installed during the 7 days registered an active record for them: kept too, not a refusal.
   box.records.push({ app: 'cinema', user: TESTER, state: 'active' });
@@ -404,7 +430,27 @@ test('the removal becomes final 7 days later, keeping what an app registered for
   assert.deepEqual(box.events, ['retain cinema', 'hold tester tester@example.test', `delete ${TESTER}`, 'projections'],
     'the username and email are held before the account is deleted');
   assert.deepEqual(box.heldNames.get(TESTER), { username: 'tester', email: 'tester@example.test' });
+  assert.deepEqual(box.forgotten, [`${TESTER}:tester`], 'their app keys went with them, with what the apps need to find them');
+  // Their connections that carried their key run again, after the answer: each says it has no key any more.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(box.rewired, [[null, TESTER]]);
   await assert.rejects(box.mod.restorePerson(TESTER, ADMIN, { now: at(7 * DAY) }), isConflict('not_found'));
+});
+
+test('vault entries of people YouEye ID no longer has are pruned at most hourly, never against an empty list', async () => {
+  const box = world();
+  // The module keeps when it last pruned: an hour after any earlier pass in this file.
+  const late = at(400 * DAY);
+  box.vaultPeople.push(ADMIN, 'gone-person');
+  await box.mod.finishDueRemovals(late);
+  assert.deepEqual(box.prunes, [[ADMIN, OWNER, TESTER].sort()]);
+  // Through the key engine, so each app's remove: runs first; only the id is left of a person who is gone.
+  assert.deepEqual(box.forgotten, ['gone-person']);
+  await box.mod.finishDueRemovals(new Date(late.getTime() + 30 * 60_000));
+  assert.equal(box.prunes.length, 1, 'not again within the hour');
+  box.users.clear();
+  await box.mod.finishDueRemovals(new Date(late.getTime() + 2 * 60 * 60_000));
+  assert.equal(box.prunes.length, 1, 'an empty list of people is a fault: nothing is pruned');
 });
 
 test('a refused final step is recorded once, tried again an hour later, and done by the owner when the remover is gone', async () => {
@@ -449,6 +495,7 @@ test('Remove now makes a removal final at once; it is 409 for a person who is no
   await box.mod.removePerson(TESTER, ADMIN, { retainData: true, now: T });
   assert.deepEqual(await box.mod.finishRemoval(TESTER, ADMIN), { retainedDataApps: [] });
   assert.equal(box.users.has(TESTER), false);
+  assert.deepEqual(box.forgotten, [`${TESTER}:tester`]);
   assert.equal(box.records[0].state, 'quarantined', 'the data stays kept');
   assert.deepEqual(box.heldNames.get(TESTER), { username: 'tester', email: 'tester@example.test' }, 'and the names stay held');
 
@@ -648,10 +695,23 @@ function peopleRoutes(options: {
   remove?: () => Promise<unknown>; finish?: () => Promise<unknown>; restore?: () => Promise<unknown>;
   /** The real removal library (a `world().mod`) instead of the mocked one. */
   library?: Record<string, unknown>;
+  /** Drive can't note whether the Home goes with the person. */
+  homeFails?: boolean;
+  backupFails?: boolean;
+  /** The person reads as removed once the removal was asked for. */
+  removedAfter?: boolean;
+  /** The removal is written before `remove` answers (or fails). */
+  removedFirst?: boolean;
+  /** The Home's "delete with the person" mark before the request (null: no Home). */
+  homeMark?: boolean | null;
+  /** Drive can note the mark once, but not put it back. */
+  homeRestoreFails?: boolean;
 } = {}) {
   const calls: string[] = [];
+  const home = { backups: false, mark: options.homeMark === undefined ? false : options.homeMark };
   const store = {
-    getUserById: async () => options.user === null ? null : person(TESTER, 'tester', options.user ?? {}),
+    getUserById: async () => options.user === null ? null : person(TESTER, 'tester', options.removedAfter && calls.some(call => call.startsWith('remove '))
+      ? { is_active: false, removed_at: T.toISOString(), removal_due_at: at(7 * DAY).toISOString() } : options.user ?? {}),
     removalDate,
     isPersonRemoved,
     isIdentityConflictError: (error: unknown) => error instanceof Error && error.name === 'IdentityConflictError',
@@ -662,8 +722,9 @@ function peopleRoutes(options: {
     '@/lib/http/lifecycle-busy': { isLifecycleBusy: (error: unknown) => error instanceof Error && error.name === 'AppLifecycleBusyError' },
   });
   const removal = {
-    removePerson: async (_id: string, actor: string, opts: { retainData?: boolean }) => {
+    removePerson: async (_id: string, actor: string, opts: { retainData?: boolean; onRemoved?: () => void }) => {
       calls.push(`remove actor=${actor} retainData=${Boolean(opts.retainData)}`);
+      if (options.removedFirst) opts.onRemoved?.();
       return options.remove ? options.remove()
         : { removedAt: T.toISOString(), restorableUntil: at(7 * DAY).toISOString(), retainedDataApps: ['notes'] };
     },
@@ -688,6 +749,20 @@ function peopleRoutes(options: {
     '@/lib/identity/removal': options.library ?? removal,
     '@/lib/identity/refusals': refusals,
     '@/lib/identity/unavailable': { identityUnavailableResponse: () => null },
+    '@/lib/drive/service': { setHomeGoesWithPerson: async (id: string, goes: boolean) => {
+      if (options.homeFails || (options.homeRestoreFails && calls.some(call => call.startsWith('home ')))) {
+        throw new Error('Drive could not be reached');
+      }
+      calls.push(`home ${id} goes=${goes}`);
+      const before = home.mark;
+      if (home.mark !== null) home.mark = goes;
+      return before;
+    }, setBackupsGoWithPerson: async (_id: string, goes: boolean) => {
+      if (options.backupFails) throw new Error('Drive could not be reached');
+      const before = home.backups;
+      home.backups = goes;
+      return before;
+    } },
   };
   const route = load('src/app/api/people/[id]/route.ts', mocks);
   const restoreRoute = load('src/app/api/people/[id]/restore/route.ts', mocks);
@@ -698,6 +773,7 @@ function peopleRoutes(options: {
   const context = { params: Promise.resolve({ id: TESTER }) };
   return {
     calls,
+    home,
     remove: (query = '') => route.DELETE(request('DELETE', query), context) as Promise<Response>,
     restore: () => restoreRoute.POST(request('POST', '/restore'), context) as Promise<Response>,
     patch: (id: string, body: unknown) => {
@@ -714,13 +790,28 @@ test('DELETE /api/people/<id>: retainData and now reach the library; every refus
   const kept = await keep.remove('?retainData=true');
   assert.equal(kept.status, 200);
   assert.deepEqual(await kept.json(), { success: true, retainedDataApps: ['notes'], restorableUntil: at(7 * DAY).toISOString() });
-  assert.deepEqual(keep.calls, [`remove actor=${ADMIN} retainData=true`]);
+  // The removal dialog's "Delete their Home too": unticked keeps the Home (and is noted at every removal, first).
+  assert.deepEqual(keep.calls, [`home ${TESTER} goes=false`, `remove actor=${ADMIN} retainData=true`]);
+  const withHome = peopleRoutes();
+  assert.equal((await withHome.remove('?retainData=true&deleteHome=true')).status, 200);
+  assert.deepEqual(withHome.calls, [`home ${TESTER} goes=true`, `remove actor=${ADMIN} retainData=true`]);
+  // When it can't be noted, nothing is removed: an older "delete it" must not decide this removal.
+  const unnoted = peopleRoutes({ homeFails: true });
+  const notRemoved = await unnoted.remove('?retainData=true');
+  assert.equal(notRemoved.status, 503);
+  assert.equal((await notRemoved.json()).code, 'drive_home_unavailable');
+  assert.deepEqual(unnoted.calls, []);
+  assert.equal(unnoted.home.backups, false);
+  assert.equal(keep.home.backups, true, 'Time Machine backups go with them once the removal is final');
+  const halfNoted = peopleRoutes({ backupFails: true });
+  assert.equal((await halfNoted.remove('?deleteHome=true')).status, 503);
+  assert.equal(halfNoted.home.mark, false, 'the Home\'s mark goes back');
 
   const plain = peopleRoutes({ remove: async () => { throw dispositionError('Transfer application administration and explicitly retain/quarantine or dispose of private data before deleting this user'); } });
   const refused = await plain.remove();
   assert.equal(refused.status, 409);
   assert.equal((await refused.json()).code, 'disposition_required');
-  assert.deepEqual(plain.calls, [`remove actor=${ADMIN} retainData=false`]);
+  assert.deepEqual(plain.calls, [`home ${TESTER} goes=false`, `remove actor=${ADMIN} retainData=false`]);
 
   const twice = peopleRoutes({ remove: async () => { throw identityConflict('already_removed', 'tester is already removed', { restorableUntil: 'x' }); } });
   const again = await twice.remove('?retainData=true');
@@ -736,7 +827,7 @@ test('DELETE /api/people/<id>: retainData and now reach the library; every refus
   const now = peopleRoutes();
   const final = await now.remove('?retainData=true&now=true');
   assert.deepEqual(await final.json(), { success: true, final: true, restorableUntil: null, retainedDataApps: ['notes'] });
-  assert.deepEqual(now.calls, [`remove actor=${ADMIN} retainData=true`, 'finish']);
+  assert.deepEqual(now.calls, [`home ${TESTER} goes=false`, `remove actor=${ADMIN} retainData=true`, 'finish']);
   const removed = peopleRoutes({ user: { is_active: false, removed_at: T.toISOString(), removal_due_at: at(7 * DAY).toISOString() } });
   assert.equal((await removed.remove('?now=true')).status, 200);
   assert.deepEqual(removed.calls, ['finish']);
@@ -754,6 +845,51 @@ test('DELETE /api/people/<id>: retainData and now reach the library; every refus
   assert.deepEqual(noAdmin.calls, []);
   const broken = peopleRoutes({ remove: async () => { throw new Error('database is down'); } });
   assert.equal((await broken.remove('?retainData=true')).status, 500, 'a real failure is still one');
+});
+
+test('a refused removal leaves the Home\'s mark as it was: "Delete their Home" stands only for a removal that happened', async () => {
+  // YouEye AI not answering while the person is disabled: 409, nothing changed, the person stays.
+  const refused = peopleRoutes({ remove: async () => { throw identityConflict('removal_refused', 'YouEye AI is not answering. Try again in a minute'); } });
+  const answer = await refused.remove('?retainData=true&deleteHome=true');
+  assert.equal(answer.status, 409);
+  assert.equal(refused.home.backups, false);
+  assert.equal(refused.home.mark, false, 'a later keeper pass that no longer sees them (a restore from before) must keep their Home');
+  assert.deepEqual(refused.calls, [`home ${TESTER} goes=true`, `remove actor=${ADMIN} retainData=true`, `home ${TESTER} goes=false`]);
+  // A real failure (500) too.
+  const broken = peopleRoutes({ remove: async () => { throw new Error('database is down'); } });
+  assert.equal((await broken.remove('?retainData=true&deleteHome=true')).status, 500);
+  assert.equal(broken.home.mark, false);
+  // One that failed only after the person was removed keeps both marks: their removal goes on.
+  const late = peopleRoutes({ removedFirst: true, remove: async () => { throw new Error('the database went away'); } });
+  assert.equal((await late.remove('?retainData=true&deleteHome=true')).status, 500);
+  assert.deepEqual([late.home.mark, late.home.backups], [true, true]);
+  // A second removal of someone already removed with "Delete their Home" keeps the first removal's answer.
+  const twice = peopleRoutes({ homeMark: true, removedAfter: true,
+    remove: async () => { throw identityConflict('already_removed', 'tester is already removed', { restorableUntil: 'x' }); } });
+  assert.equal((await twice.remove('?retainData=true')).status, 409);
+  assert.deepEqual([twice.home.mark, twice.home.backups], [true, true]);
+  // So does one that asks to delete the Home a first removal kept, however it fails.
+  const removed = { is_active: false, removed_at: T.toISOString(), removal_due_at: at(7 * DAY).toISOString() };
+  const halfNoted = peopleRoutes({ user: removed, backupFails: true });
+  assert.equal((await halfNoted.remove('?deleteHome=true')).status, 503);
+  assert.equal(halfNoted.home.mark, false);
+  const overtaken = peopleRoutes({ removedAfter: true,
+    remove: async () => { throw Object.assign(new Error('busy'), { name: 'AppLifecycleBusyError' }); } });
+  assert.equal((await overtaken.remove('?deleteHome=true')).status, 409);
+  assert.deepEqual([overtaken.home.mark, overtaken.home.backups], [false, true]);
+  // Putting the mark back can fail too (best effort): the refusal is still the answer.
+  const shaky = peopleRoutes({ homeRestoreFails: true,
+    remove: async () => { throw identityConflict('removal_refused', 'YouEye AI is not answering'); } });
+  const shakyAnswer = await shaky.remove('?deleteHome=true');
+  assert.equal(shakyAnswer.status, 409);
+  assert.equal((await shakyAnswer.json()).code, 'removal_refused');
+  // A removal that happened keeps the mark for its final step; no person without a Home is marked.
+  const done = peopleRoutes();
+  assert.equal((await done.remove('?retainData=true&deleteHome=true')).status, 200);
+  assert.equal(done.home.mark, true);
+  const homeless = peopleRoutes({ homeMark: null, remove: async () => { throw identityConflict('removal_refused', 'no'); } });
+  assert.equal((await homeless.remove('?deleteHome=true')).status, 409);
+  assert.deepEqual(homeless.calls, [`home ${TESTER} goes=true`, `remove actor=${ADMIN} retainData=false`]);
 });
 
 test('POST /api/people/<id>/restore answers the apps restored and lost, or 409 when not removed', async () => {

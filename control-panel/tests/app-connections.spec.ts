@@ -1,3 +1,4 @@
+import { appTabFromLink } from '../src/components/settings-shell/app-tabs';
 // The redesigned app page had no place for connections, so a suggested connection (Nextcloud → ONLYOFFICE
 // Docs) could only be approved with `youeye app connect`. The page now has a Connections section (connections with
 // Disconnect, suggestions with Approve and Dismiss) and the app's row in the list counts what waits for approval.
@@ -67,18 +68,21 @@ test('the section approves, dismisses and disconnects through the existing APIs,
   assert.match(c, /\{installed && \(\s*<Button size="sm" onClick=\{\(\) => void approve\(s\)\}/);
   // A failure stays beside its row with the server's reason, and the lists are read again either way (the change
   // may have been made elsewhere, or half made).
-  assert.match(c, /if \(!res\.ok\) setRowError\(\{ id: target\.id, \.\.\.\(await failureReason\(res\)\) \}\);\s*else await done\?\.\(res\);\s*(\/\/[^\n]*\n\s*)*await load\(\);/);
+  assert.match(c, /if \(!res\.ok\) \{\s*lost\.failed\(\{ key: target\.id, error: await failureReason\(res\), answer: res, made \}\);\s*\} else await done\?\.\(res\);\s*(\/\/[^\n]*\n\s*)*await load\(\);/);
   // An approval that restarted an app to finish the connection says so under the new connection.
   assert.match(c, /if \(typeof answer\?\.bridgeId === "string" && apps\.length > 0\) setRestartNotice\(\{ id: answer\.bridgeId, apps \}\)/);
   assert.match(c, /\{restartedFor\(c\.id\)\}/);
   assert.match(c, /Connections could not be loaded\. Try again later\./);
   // Each button is described by its row's title (both apps' names).
-  assert.equal((c.match(/aria-describedby=\{titleId\(/g) ?? []).length, 9);
+  assert.equal((c.match(/aria-describedby=\{titleId\(/g) ?? []).length, 10);
+  // Add your key carries it too (the form's own request).
+  assert.match(c, /method: "PUT",\s*headers: \{ "Content-Type": "application\/json", "X-CSRF-Token": await csrfToken\(\) \}/);
 
   const page = read('src/components/settings-shell/apps-client.tsx');
   assert.match(page, /\{isAdmin && isUserApp && \(\s*<AppConnections/);
-  // The old Network tab (?tab=network) now scrolls to the section.
-  assert.match(page, /network: "connections",/);
+  assert.deepEqual(appTabFromLink('network', '', { hasOwnSettings: true }), { tab: 'connections', section: 'connections' });
+  assert.match(page, /onWaitingChange=\{setWaiting\}/);
+  assert.match(c, /onWaitingChange\?\.\(approvableCount\(appId, read.suggestions\)\)/);
   // The list row names the waiting count.
   assert.match(page, /approvableCount\(app\.id, suggestions\)/);
   // Only administrators decide suggestions; anyone else does not ask for them. The list reads them through the
@@ -422,6 +426,7 @@ function switchRoute(result: unknown) {
     },
     '@/lib/market/install-tracker': { logOperationFailure: () => {} },
     '@/lib/bridges/providers': { switchProvider: async () => result },
+    '@/lib/vault/http': { sessionPerson: async () => null },
   });
 }
 

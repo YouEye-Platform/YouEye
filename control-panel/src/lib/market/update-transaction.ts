@@ -78,28 +78,35 @@ export class AppUpdateTransaction {
     this.lease.finishCleanup();
   }
   async recover(): Promise<void> {
-    if (this.record().commit || this.record().rollbackVerifiedAt) {
-      await this.finish();
-      return;
-    }
+    if (this.record().removalRequestedAt) throw new Error('Removal has started. Finish removing this app.');
+    let cause: 'restore' | 'start' | 'cleanup' | 'fence' = 'cleanup';
     try {
+      if (this.record().commit || this.record().rollbackVerifiedAt) {
+        await this.finish();
+        return;
+      }
+      cause = 'restore';
       this.lease.transition('recovering');
       // Restore handles ambiguous outcomes rather than replaying non-idempotent apply.
       await this.provider.restore(this.record());
+      cause = 'start';
       await this.provider.verifyRestored(this.record());
       for (const step of this.record().steps.filter(s => s.state === 'intent')) this.lease.complete(step.id);
+      cause = 'cleanup';
       this.lease.rolledBack();
       await this.finish();
     } catch (error) {
-      if (!this.record().rollbackVerifiedAt) {
+      if (!this.record().commit && !this.record().rollbackVerifiedAt) {
         let errorCode = 'scoped-restore-unverified';
         try { await this.provider.fenceRecovery?.(this.record()); }
         catch (fenceError) {
+          cause = 'fence';
           errorCode = 'recovery-fence-unverified';
           logOperationFailure(`Recovery fence of the ${this.record().appId} update ${this.record().id}`, fenceError);
         }
         this.lease.recoveryRequired(errorCode);
       }
+      this.lease.failedRecovery(cause);
       throw error;
     }
   }

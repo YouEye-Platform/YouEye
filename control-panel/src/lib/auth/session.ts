@@ -14,6 +14,7 @@ import { isIdentityUnavailable } from '@/lib/identity/internal-api';
 import { hasAppServiceAuthHeaders } from '../../../../shared/app-service-credential';
 import { secureCookieFor } from './mode';
 import { isValidCLIToken } from './cli-token';
+import { agentActingSession } from './agent-session';
 
 // Configuration
 const SESSION_COOKIE = 'ye-session';
@@ -57,7 +58,8 @@ export interface SessionPayload extends JWTPayload {
   username: string;
   isAdmin: boolean;
   groups: string[];
-  authMethod?: 'pam' | 'sso' | 'cli' | 'setup';
+  /** `agent`: an admin's AI agent through the agent door (agent-session.ts); never a cookie. */
+  authMethod?: 'pam' | 'sso' | 'cli' | 'setup' | 'agent';
   identityId?: string;
   identitySessionId?: string;
   setupOwnerId?: string;
@@ -174,6 +176,9 @@ export async function verifySession(token: string): Promise<SessionPayload | nul
  * CLI token grants admin-level access without a browser session.
  */
 export async function getSession(): Promise<SessionPayload | null> {
+  // An admin's agent acting through the agent door: that admin, while its action runs.
+  const acting = agentActingSession();
+  if (acting) return acting;
   // Check CLI token first
   const headerStore = await headers();
   if (hasAppServiceAuthHeaders(headerStore)) return null;
@@ -273,6 +278,8 @@ export function generateCSRFToken(): string {
  * CLI token requests bypass CSRF (the token itself is the auth credential).
  */
 export async function verifyCSRFToken(requestToken: string): Promise<boolean> {
+  // The agent door checked its key, its peer and the agent's credential before the action began.
+  if (agentActingSession()) return true;
   // CLI token requests bypass CSRF — the CLI token IS the credential
   const headerStore = await headers();
   const cliToken = headerStore.get('x-cli-token');

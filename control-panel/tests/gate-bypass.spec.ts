@@ -353,7 +353,8 @@ test('Access settings and the install dialog say why, in every language', () => 
   assert.match(settings, /gateOnlyMessageKey\(data\.gateOnly\)/);
   assert.match(settings, /action: 'youeye_sign_in', on/);
   // A switch that failed half way shows what the box has now.
-  assert.match(settings, /setSignInError\([^)]*\)[^]*?await load\(\)\.then\(current => \{\s*setData\(current\)/);
+  assert.match(settings, /change\.failed\(\{ key: 'signIn'[^]*?\}\);\s*await readAgain\(\);/);
+  assert.match(settings, /const readAgain = \(\) => \{[^]*?load\(\)\.then\(current => \{\s*if \(!read\.counts\(\)\) return;[^]*?take\(current\)/);
 });
 
 test('${access.youeye_sign_in} and ${app.network_cidr} render: the app\'s login follows the switch, trusting YouEye\'s proxy', async () => {

@@ -26,6 +26,10 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod/v4';
 import { MarketPopularitySchema } from './popularity';
+import {
+  EMPTY_DICTIONARY, FOLDER_ID, ICON_NAME, folderNameProblem, folderPlaces, placeProblem, placesOverlap,
+  type DictionaryFolder, type DictionarySpace, type HouseholdDictionary,
+} from './household-dictionary';
 
 export const MARKET_SCHEMA = 'youeye.market.v1';
 export const MARKET_INDEX_SCHEMA = 'youeye.market-index.v1';
@@ -177,7 +181,76 @@ export const MarketIndexSchema = z.object({
   /** Each is the text of a `bundles/<id>/bundle.yaml`; the reader parses it with the bundle parser. */
   bundles: z.array(z.unknown()).optional(),
   apps: z.array(z.unknown()),
+  /**
+   * The household folders dictionary (catalog.yaml `spaces:` and `folders:`; docs/market-format.md "Household
+   * folders"), read entry by entry like `apps` (`readIndexDictionary`). Boxes before 0.11.0 ignore both keys.
+   */
+  spaces: z.record(z.string(), z.unknown()).optional(),
+  folders: z.record(z.string(), z.unknown()).optional(),
 });
+
+// The dictionary as the box reads it: lenient (unknown keys are a newer generator's and are ignored), every entry on
+// its own, with the same rules as catalog.yaml (household-dictionary.ts).
+const IndexFolderName = z.string().refine((name) => folderNameProblem(name) === null, 'not a folder name');
+const IndexFolderNames = z.object({ en: IndexFolderName, ru: IndexFolderName, es: IndexFolderName, de: IndexFolderName,
+  fr: IndexFolderName });
+const IndexPlace = z.string().refine((at) => placeProblem(at) === null, 'not a place in a space');
+const IndexSpace = z.object({
+  names: IndexFolderNames,
+  private: z.boolean().optional(),
+  whole: z.array(z.string().regex(APP_ID)).max(200).optional(),
+});
+const IndexFolder = z.object({
+  names: IndexFolderNames,
+  icon: z.string().regex(ICON_NAME).max(64),
+  space: z.string().regex(FOLDER_ID),
+  at: IndexPlace.optional(),
+  parts: z.record(z.string().regex(FOLDER_ID), z.object({ names: IndexFolderNames, at: IndexPlace })).optional(),
+  people: z.enum(['read', 'edit']).optional(),
+  working: z.boolean().optional(),
+}).refine((folder) => (folder.at === undefined) !== (folder.parts === undefined)
+  && (folder.parts === undefined || Object.keys(folder.parts).length > 0), 'a folder has a place (at) or parts');
+
+/**
+ * The household folders dictionary of an index. A space or a folder that does not parse, or a folder whose space is
+ * missing or whose place is the same as or inside an earlier one of its space, is skipped and named in `warnings`.
+ */
+export function readIndexDictionary(rawSpaces: Record<string, unknown> | undefined,
+  rawFolders: Record<string, unknown> | undefined, warnings: string[]): HouseholdDictionary {
+  if (!rawSpaces && !rawFolders) return { spaces: {}, folders: {} };
+  const spaces: Record<string, DictionarySpace> = {};
+  for (const [id, raw] of Object.entries(rawSpaces ?? {}).slice(0, 64)) {
+    const space = IndexSpace.safeParse(raw);
+    if (!FOLDER_ID.test(id)) { warnings.push(`space ${id.slice(0, 40)}: not a space id`); continue; }
+    if (!space.success) { warnings.push(`space ${id}: ${issues(space.error)}`); continue; }
+    spaces[id] = { names: space.data.names, ...(space.data.private ? { private: true } : {}),
+      ...(space.data.whole?.length && !space.data.private ? { whole: [...new Set(space.data.whole)] } : {}) };
+  }
+  const folders: Record<string, DictionaryFolder> = {};
+  const placed: Array<{ space: string; at: string }> = [];
+  for (const [id, raw] of Object.entries(rawFolders ?? {}).slice(0, 256)) {
+    const folder = IndexFolder.safeParse(raw);
+    if (!FOLDER_ID.test(id)) { warnings.push(`folder ${id.slice(0, 40)}: not a folder kind`); continue; }
+    if (!folder.success) { warnings.push(`folder ${id}: ${issues(folder.error)}`); continue; }
+    if (!spaces[folder.data.space]) { warnings.push(`folder ${id}: space ${folder.data.space} is not in the dictionary`); continue; }
+    const places = folderPlaces(folder.data).map((place) => place.at);
+    if (places.some((at, index) => places.some((other, j) => j !== index && placesOverlap(at, other))
+      || placed.some((other) => other.space === folder.data.space && placesOverlap(other.at, at)))) {
+      warnings.push(`folder ${id}: its place is the same as or inside another folder's`);
+      continue;
+    }
+    for (const at of places) placed.push({ space: folder.data.space, at });
+    folders[id] = {
+      names: folder.data.names, icon: folder.data.icon, space: folder.data.space,
+      ...(folder.data.at !== undefined ? { at: folder.data.at } : {}),
+      ...(folder.data.parts ? { parts: Object.fromEntries(Object.entries(folder.data.parts)
+        .map(([part, value]) => [part, { names: value.names, at: value.at }])) } : {}),
+      ...(folder.data.people ? { people: folder.data.people } : {}),
+      ...(folder.data.working ? { working: true } : {}),
+    };
+  }
+  return Object.keys(spaces).length || Object.keys(folders).length ? { spaces, folders } : EMPTY_DICTIONARY;
+}
 
 export const MarketIndexBundleSchema = z.object({
   id: z.string().regex(APP_ID),
@@ -189,6 +262,8 @@ export interface MarketIndex {
   curation?: z.infer<typeof Curation>;
   bundles: z.infer<typeof MarketIndexBundleSchema>[];
   apps: MarketIndexEntry[];
+  /** The household folders dictionary (empty when the market has none). */
+  dictionary: HouseholdDictionary;
   /** One line per entry that was skipped, for the log and the sources page. */
   warnings: string[];
 }
@@ -240,6 +315,7 @@ export function readMarketIndex(bytes: Uint8Array | string): MarketIndex {
     curation: parsed.data.curation,
     bundles,
     apps,
+    dictionary: readIndexDictionary(parsed.data.spaces, parsed.data.folders, warnings),
     warnings,
   };
 }

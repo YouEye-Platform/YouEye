@@ -36,6 +36,11 @@ import {
   YOUEYE_GROUP,
 } from "@/lib/notifications/surface";
 import { notificationAction, shownAction } from "@/lib/notifications/action-url";
+import { claimsDrive, driveCaller } from "@/lib/drive-pages";
+import { getDrivePages } from "@/lib/db/queries/drive-pages";
+import { db } from "@/db";
+import { users } from "@/db/schema";
+import { eq } from "drizzle-orm";
 
 async function resolveInboxUserId(): Promise<string | null> {
   const session = await getSession();
@@ -52,6 +57,16 @@ function reportUnknownSurface(appId: string, surfaceId: string) {
 }
 
 export async function GET(request: NextRequest) {
+  // Drive's own server (its key, a person on the Drive list) reads that person's unread count, nothing else.
+  if (claimsDrive(request.headers)) {
+    const caller = driveCaller(request.headers, await getDrivePages().catch(() => null));
+    const [user] = caller
+      ? await db.select({ id: users.id }).from(users).where(eq(users.identityId, caller.subject)).limit(1)
+      : [];
+    if (!user) return NextResponse.json({ error: "Drive's key and a person who may use Drive required" }, { status: 403 });
+    const unread = await getUnreadCount(user.id, await getNotificationsOff(user.id));
+    return NextResponse.json({ unread_count: unread }, { headers: { "Cache-Control": "private, no-store" } });
+  }
   const userId = await resolveInboxUserId();
   if (!userId) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

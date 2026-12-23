@@ -1,4 +1,45 @@
 {
+  "walkthrough": {
+    "welcome": "Te damos la bienvenida, {name}",
+    "intro": "Descubre dónde está todo en {count} pasos.",
+    "introPending": "Descubre dónde está todo.",
+    "show": "Empezar",
+    "later": "Ahora no",
+    "skip": "Saltar",
+    "back": "Atrás",
+    "next": "Siguiente",
+    "done": "Listo",
+    "progress": "Paso {n} de {count}",
+    "note": "¿Más tarde? Pulsa tu foto y luego «Mostrar el recorrido».",
+    "ok": "Vale",
+    "drawerTitle": "Tus aplicaciones",
+    "appsTitle": "Tus aplicaciones",
+    "drawerText": "Los nueve puntos abren tus aplicaciones. Escribe un nombre para buscar.",
+    "searchTitle": "Buscar",
+    "allTitle": "Todas las apps",
+    "searchText": "Busca una aplicación por su nombre.",
+    "allText": "Aquí ves todas tus aplicaciones.",
+    "appsText": "Busca por nombre o abre «Todas las apps» para verlas todas.",
+    "driveTitle": "Drive",
+    "driveText": "Tus archivos se guardan en tu servidor.",
+    "moreTitle": "Market y ajustes",
+    "moreText": "Consigue más aplicaciones en Market. Configura la IA en los ajustes.",
+    "marketTitle": "Market",
+    "marketText": "Consigue más aplicaciones en Market.",
+    "settingsTitle": "Ajustes",
+    "settingsText": "Tu nombre, foto y contraseña.",
+    "settingsPhoneText": "Tu nombre, foto y contraseña. Buscar abre este menú.",
+    "marketPhoneText": "Consigue más aplicaciones en Market. Buscar abre este menú.",
+    "morePhoneText": "Consigue más aplicaciones en Market. Configura la IA en los ajustes. Buscar abre este menú.",
+    "accountTitle": "Notificaciones y cuenta",
+    "bellTitle": "Notificaciones",
+    "bellText": "La campana muestra novedades de tus aplicaciones.",
+    "youTitle": "Tú",
+    "pictureTitle": "Tú",
+    "pictureText": "«Mostrar el recorrido» está bajo tu foto.",
+    "accountText": "La campana muestra novedades de tus aplicaciones. «Mostrar el recorrido» está bajo tu foto.",
+    "youText": "Notificaciones, ajustes y tu cuenta. Aquí también está «Mostrar el recorrido»."
+  },
   "common": {
     "save": "Guardar",
     "cancel": "Cancelar",
@@ -57,7 +98,14 @@
     "search": "Búsqueda",
     "timeline": "Vista previa",
     "app": "App",
-    "unknown": "Widget desconocido: {type}"
+    "unknown": "Widget desconocido: {type}",
+    "drive": {
+      "title": "Drive",
+      "open": "Abrir tus archivos",
+      "usedOf": "{used} de {limit} en uso",
+      "used": "{used} en uso",
+      "off": "Drive aún no está configurado en este servidor."
+    }
   },
   "settings": {
     "sections": {
@@ -322,7 +370,7 @@
     "saveFailed": "No se pudo guardar tu cajón. Muestra lo que está guardado ahora.",
     "emptyTitle": "Fija las apps que más usas",
     "emptyNote": "Tu cajón muestra solo lo que fijas. Todas las apps están siempre en Todas las apps.",
-    "suggestionsLabel": "Las más usadas en este hogar",
+    "suggestionsLabel": "Aplicaciones sugeridas",
     "noAppsInstalled": "Aún no hay apps",
     "noAppsAdmin": "Las apps que instales desde el Market aparecerán aquí.",
     "noAppsPerson": "Las apps aparecerán aquí cuando estén instaladas.",
@@ -1021,5 +1069,29 @@
       "large": "Grande",
       "strip": "Franja"
     }
+  },
+  "installRow": {
+    "title": "Tus apps",
+    "installing": "Instalando {name}.",
+    "then": "Después, {names}.",
+    "next": "A continuación: {names}.",
+    "count": "{ready} de {total} listas.",
+    "blocked": {
+      "backup": "Esperando a que termine la copia de seguridad.",
+      "system": "Esperando a que termine la actualización del sistema.",
+      "starting": "Esperando a que el servidor termine de arrancar.",
+      "address": "Esperando a que termine el cambio de dirección."
+    },
+    "state": {
+      "waiting": "En espera",
+      "running": "Instalando",
+      "open": "Abrir",
+      "ready": "Lista",
+      "failed": "No instalada"
+    },
+    "failed": "No se pudo instalar {name}: {reason}",
+    "failedNoReason": "No se pudo instalar {name}.",
+    "inMarket": "Verla en el Market",
+    "dismiss": "Descartar el mensaje sobre {name}"
   }
 }

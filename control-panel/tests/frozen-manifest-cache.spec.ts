@@ -40,6 +40,7 @@ test('a native app whose release changed under the same listing digest is read a
       ({ metadata: { id: 'notes' }, version, frozen: { digest: 'sha256:listing' } }) },
     './update-inventory': { AppUpdatePreflightError },
     './metadata': { readInstallMetadata: async () => record },
+    './household-folders': { hasUnresolvedFolders: () => false },
   });
 
   assert.equal((await frozen.readFrozenUpdateManifest('notes', '0.6.4')).version, '0.6.4');
@@ -68,6 +69,7 @@ test('a read without a version checks the cached copy against the install record
       ({ metadata: { id: 'wiki' }, version, frozen: { digest: 'sha256:listing' } }) },
     './update-inventory': { AppUpdatePreflightError },
     './metadata': { readInstallMetadata: async () => record },
+    './household-folders': { hasUnresolvedFolders: () => false },
   });
   assert.equal((await frozen.readFrozenUpdateManifest('wiki')).version, '0.6.4');
   assert.equal((await frozen.readFrozenUpdateManifest('wiki')).version, '0.6.4');

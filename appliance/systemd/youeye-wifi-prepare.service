@@ -1,0 +1,15 @@
+[Unit]
+Description=Prepare the saved YouEye network before DHCP
+DefaultDependencies=no
+Requires=youeye-appliance-state.service
+After=youeye-appliance-state.service systemd-udev-settle.service
+Before=systemd-networkd.service network-pre.target
+ConditionPathExists=/usr/lib/youeye/wifi
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/youeye network prepare
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

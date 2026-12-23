@@ -16,7 +16,8 @@
  *   `youeye market list` shows), apps_with_setup, native (how many of them are native apps: they join the dashboard),
  *   already_added: <source id> | null }
  * - app: { kind: 'app', url, host, id, name, version, images: [...], setups: [file names], inputs: [the values it asks for
- *   at install: name, label, secret, required], already_added: <source id> | null }
+ *   at install: name, label, secret, required], sign_in: [the sign-in the owner may choose at install: id, label, the
+ *   default user name, what may be chosen; never a value], already_added: <source id> | null }
  * - a bad link: 400 { error }; a market or app that cannot be read: 502 { error, details? }.
  */
 import { NextResponse } from 'next/server';
@@ -26,6 +27,7 @@ import { fetchUrlApp } from '@/lib/market/url-app';
 import { homeNetworkRefusal } from '@/lib/market/home-network';
 import { usbSlots } from '@/lib/market/usb-devices';
 import { declaredPorts } from '@/lib/market/app-ports';
+import { signInPrompt } from '@/lib/market/app-format/sign-in';
 import { addLinkParameter, type AddLinkParameter } from '../link-parameter';
 import { marketPreviewAnswer, previewFailure as failure } from '../market-preview-answer';
 
@@ -81,6 +83,8 @@ async function previewOf(parameter: AddLinkParameter): Promise<Response> {
     usb: usbSlots(manifest).map((slot) => ({ name: slot.name, label: slot.label, kind: slot.kind })),
     // The values the app will ask for at install (`inputs:`).
     inputs: (manifest.inputs ?? []).map((input) => ({ name: input.name, label: input.label, secret: input.secret, required: input.required })),
+    // The sign-in the owner may choose at install (`credentials[].choose`): label, default user name, rules; no value.
+    sign_in: (manifest.credentials ?? []).map(signInPrompt).filter((prompt) => prompt !== null),
     // The ports it opens on the box's address (devices in the home connect to them with the app's own login).
     ports: declaredPorts(manifest).map((port) => ({ name: port.name, protocol: port.protocol, host: port.host, description: port.description ?? null })),
     no_web_page: manifest.noWebAddress === true,

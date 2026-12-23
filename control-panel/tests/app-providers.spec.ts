@@ -9,11 +9,16 @@ import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import type { AdmissionPolicy, AdmissionPrincipal } from '../../shared/admission';
 import {
-  cut, desiredAppProvider, pointerAppProviders, reconcileAppProviders, requestAppProviderReconcile,
+  appProviderRegistration, cut, desiredAppProvider, pointerAppProviders, reconcileAppProviders, reconcileAppProvidersAfterLifecycle,
+  requestAppProviderReconcile,
   resetAppProviderStateForTest, type AppProviderBody, type AppProviderDeps,
 } from '../src/lib/pointer/app-providers';
+import { PointerLifecycleError } from '../src/lib/pointer/managed-apps';
 import type { AppManifest, InstallMetadata } from '../src/lib/market/types';
 import { appFixture } from './fixtures/app-format';
+import { load } from './fixtures/market-world';
+import { installedAppIconImage } from '../src/lib/market/installed-app-icon';
+import { evaluateAdmission } from '../../shared/admission';
 
 const OWNER = '00000000-0000-4000-8000-000000000001';
 const ANNA = '00000000-0000-4000-8000-000000000002';
@@ -74,6 +79,72 @@ test("a keyed app sends its api_key secret, and the dashboard's icon path", () =
   const registered = '/api/market/image?source=custom-1&file=h%2Ffiles%2F69eaed38.svg';
   assert.equal(desiredAppProvider(facts({ ...litellm, metadata: { ...litellm.metadata, iconUrl: 'icon.svg' } }, { icon: registered })).icon, registered);
   assert.equal(desiredAppProvider(facts({ ...litellm, metadata: { ...litellm.metadata, iconUrl: 'icon.svg' } })).icon, null);
+});
+
+test("the drawer's registered image becomes a same-origin URL in the provider record", () => {
+  const image = `data:image/svg+xml;base64,${Buffer.from('<svg/>').toString('base64')}`;
+  const registration = (icon: string | null) => appProviderRegistration('ollama', { icon, marketIcon: 'icon.svg', name: 'Local models' });
+  const icon = desiredAppProvider(facts(ollama, registration(image))).icon;
+  assert.match(icon ?? '', /^\/settings\/api\/apps\/ollama\/icon\?v=[a-f0-9]{64}$/);
+  const replacement = registration(`data:image/svg+xml;base64,${Buffer.from('<svg id="new"/>').toString('base64')}`).icon;
+  assert.match(replacement ?? '', /^\/settings\/api\/apps\/ollama\/icon\?v=[a-f0-9]{64}$/);
+  assert.notEqual(icon, replacement);
+  const named = desiredAppProvider(facts(ollama, registration('bot'))).icon;
+  assert.match(named ?? '', /^\/settings\/api\/apps\/ollama\/icon\?v=[a-f0-9]{64}$/);
+  assert.notEqual(named, icon);
+  assert.equal(desiredAppProvider(facts(ollama, registration('made-up-lucide-icon'))).icon, null);
+  const legacyIcon = '/api/market/image?source=official&file=h%2Ffiles%2Follama.svg';
+  assert.equal(appProviderRegistration('ollama', { icon: 'bot', marketIcon: legacyIcon, name: 'Local models' }).icon, named);
+  assert.equal(appProviderRegistration('ollama', { icon: null, marketIcon: legacyIcon, name: 'Local models' }).icon, legacyIcon);
+  assert.equal(appProviderRegistration('ollama', { icon: null, marketIcon: 'icon.svg', name: 'Local models' }).icon, undefined);
+  assert.throws(() => appProviderRegistration('ollama', null), /missing from the dashboard/);
+  assert.equal(desiredAppProvider(facts(ollama, registration('https://example.test/picture'))).icon, null);
+});
+
+test('the icon URL serves the same image to an admitted person, including when the app is stopped', async () => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"/>';
+  let identityId: string | null = OWNER;
+  let icon: string | null = `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`;
+  let reads = 0;
+  const route = load('src/app/settings/api/apps/[appId]/icon/route.ts', {
+    '@/lib/admission/store': {
+      evaluateAdmission,
+      getAdmissionSnapshot: async () => ({ policy: policy({ mode: 'owner', state: 'pending' }), principals }),
+    },
+    '@/lib/auth/session': { getSession: async () => identityId ? { identityId } : null },
+    '@/lib/market/installed-app-icon': { installedAppIconImage },
+    '@/lib/market/app-icon': {
+      readDashboardAppRegistration: async () => { reads++; return { icon }; },
+    },
+  });
+  const get = (appId = 'ollama'): Promise<Response> => route.GET(
+    new Request('https://example.test/settings/api/apps/ollama/icon'), { params: Promise.resolve({ appId }) },
+  );
+  const response = await get();
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), svg);
+  assert.equal(response.headers.get('content-type'), 'image/svg+xml');
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+  assert.match(response.headers.get('content-security-policy') ?? '', /sandbox/);
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  assert.equal((await get('../ollama')).status, 404);
+  identityId = ANNA;
+  assert.equal((await get()).status, 404);
+  identityId = null;
+  assert.equal((await get()).status, 404);
+  assert.equal(reads, 1);
+  identityId = OWNER;
+  for (const [name, className] of [['bot', 'lucide-bot'], ['home', 'lucide-house']]) {
+    icon = name;
+    const named = await get();
+    assert.equal(named.status, 200);
+    assert.equal(named.headers.get('content-type'), 'image/svg+xml');
+    assert.match(await named.text(), new RegExp(className));
+  }
+  icon = 'made-up-lucide-icon';
+  assert.equal((await get()).status, 404);
+  icon = null;
+  assert.equal((await get()).status, 404);
 });
 
 test("the name is the app's name on this box (the install dialog's), else the manifest's", () => {
@@ -157,7 +228,7 @@ async function fakePointer(options: { appProviders?: boolean } = {}) {
     if (!response.ok) throw new Error(`Pointer answered ${response.status}`);
     return response.json();
   });
-  return { calls, records, pointer, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
+  return { calls, records, pointer, enableAppProviders: () => { options.appProviders = true; }, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
 }
 
 function world(pointer: AppProviderDeps['pointer']) {
@@ -166,7 +237,7 @@ function world(pointer: AppProviderDeps['pointer']) {
   const manifests = new Map<string, AppManifest>();
   const policies = new Map<string, AdmissionPolicy>();
   let identityDown = false;
-  const icons = new Map<string, string | null | Error>([['litellm', '/api/market/image?source=official&file=h%2Ffiles%2Flitellm.svg']]);
+  const icons = new Map<string, string | null | undefined | Error>([['litellm', '/api/market/image?source=official&file=h%2Ffiles%2Flitellm.svg']]);
   const names = new Map<string, string | null>();
   const deps: AppProviderDeps = {
     async installed() { return { apps: [...installed.values()], damaged: [] }; },
@@ -174,7 +245,7 @@ function world(pointer: AppProviderDeps['pointer']) {
     async address() { return '10.20.0.5'; },
     async secret() { return 'fixture-master-key'; },
     async registration(appId) {
-      const icon = icons.get(appId) ?? null;
+      const icon = icons.has(appId) ? icons.get(appId) : null;
       if (icon instanceof Error) throw icon;
       return { icon, name: names.get(appId) ?? null };
     },
@@ -198,7 +269,7 @@ function world(pointer: AppProviderDeps['pointer']) {
     setPolicy(appId: string, changes: Partial<AdmissionPolicy>) { policies.set(appId, { ...policies.get(appId)!, ...changes }); },
     setMeta(appId: string, changes: Partial<InstallMetadata>) { installed.set(appId, { ...installed.get(appId)!, ...changes }); },
     identityDown(down: boolean) { identityDown = down; },
-    setIcon(appId: string, icon: string | null | Error) { icons.set(appId, icon); },
+    setIcon(appId: string, icon: string | null | undefined | Error) { icons.set(appId, icon); },
     setManifest(appId: string, manifest: AppManifest) { manifests.set(appId, manifest); },
     setName(appId: string, name: string | null) { names.set(appId, name); },
   };
@@ -237,17 +308,29 @@ test('install, Only me, stop, a sweep, uninstall: each one call to Pointer', asy
   assert.equal(fake.calls.at(-1)!.body!.icon, '/api/market/image?source=official&file=h%2Ffiles%2Flitellm.svg');
   await requestAppProviderReconcile(undefined, w.deps);
   assert.equal(fake.calls.length, 4);
-  // The picture stays when its read fails or the registration lost its address (a manifest sync): no call for that,
-  // and a change sent later still carries it; a new address replaces it.
+  // The picture stays when its read fails, including in a later update to access. A known missing icon clears it.
   w.setIcon('litellm', new Error('psql is not answering'));
-  await requestAppProviderReconcile(undefined, w.deps);
-  w.setIcon('litellm', null);
   await requestAppProviderReconcile(undefined, w.deps);
   assert.equal(fake.calls.length, 4);
   w.setPolicy('litellm', { mode: 'owner', revision: 2 });
   await requestAppProviderReconcile('litellm', w.deps);
   assert.equal(fake.calls.length, 5);
   assert.equal(fake.calls.at(-1)!.body!.icon, '/api/market/image?source=official&file=h%2Ffiles%2Flitellm.svg');
+  w.setIcon('litellm', undefined);
+  await requestAppProviderReconcile(undefined, w.deps);
+  assert.equal(fake.calls.length, 5);
+  w.setIcon('litellm', null);
+  await requestAppProviderReconcile(undefined, w.deps);
+  assert.equal(fake.calls.at(-1)!.body!.icon, null);
+  // A failed read also preserves a known absence, even when the manifest names a picture.
+  const cleared = fake.calls.length;
+  w.setManifest('litellm', { ...litellm, metadata: { ...litellm.metadata, iconUrl: '/api/market/image?source=official&app=litellm-old' } });
+  w.setIcon('litellm', new Error('psql is not answering'));
+  await requestAppProviderReconcile(undefined, w.deps);
+  assert.equal(fake.calls.length, cleared);
+  await requestAppProviderReconcile('litellm', w.deps);
+  assert.equal(fake.calls.length, cleared + 1);
+  assert.equal(fake.calls.at(-1)!.body!.icon, null);
   w.setIcon('litellm', '/api/market/image?source=official&file=h%2Ffiles%2Flitellm-2.svg');
   await requestAppProviderReconcile(undefined, w.deps);
   assert.equal(fake.calls.at(-1)!.body!.icon, '/api/market/image?source=official&file=h%2Ffiles%2Flitellm-2.svg');
@@ -270,7 +353,6 @@ test('install, Only me, stop, a sweep, uninstall: each one call to Pointer', asy
 
   // A manifest that names a picture by address too (frozen before an update): a failed read still keeps the
   // registration's picture Pointer has, not the manifest's.
-  w.setManifest('litellm', { ...litellm, metadata: { ...litellm.metadata, iconUrl: '/api/market/image?source=official&app=litellm-old' } });
   w.setIcon('litellm', new Error('psql is not answering'));
   w.setPolicy('litellm', { mode: 'owner', revision: 4 });
   await requestAppProviderReconcile('litellm', w.deps);
@@ -299,6 +381,85 @@ test('an older Pointer: no app provider call, and one log line however often it 
   assert.deepEqual(fake.calls, []);
   assert.equal(w.lines.length, 1);
   assert.match(w.lines[0]!, /older release/);
+});
+
+test('updating YouEye AI registers an existing app that the previous release did not support', async (t) => {
+  resetAppProviderStateForTest();
+  const fake = await fakePointer({ appProviders: false });
+  t.after(fake.close);
+  const w = world(fake.pointer);
+  w.install(ollama);
+  await requestAppProviderReconcile('ollama', w.deps);
+  assert.deepEqual(fake.calls, []);
+  fake.enableAppProviders();
+  await reconcileAppProvidersAfterLifecycle('pointer', w.deps);
+  assert.deepEqual(fake.calls.map((call) => call.path), ['market:ollama']);
+
+  // Restarting the model app asks for a fresh PUT even if its address and other public facts match.
+  await reconcileAppProvidersAfterLifecycle('ollama', w.deps);
+  assert.deepEqual(fake.calls.map((call) => call.path), ['market:ollama', 'market:ollama']);
+});
+
+test('Pointer refusals are logged once per code even across successful passes and different requests', async (t) => {
+  resetAppProviderStateForTest();
+  t.after(resetAppProviderStateForTest);
+  const fake = await fakePointer();
+  t.after(fake.close);
+  const w = world(fake.pointer);
+  let failure: PointerLifecycleError | undefined;
+  w.deps.pointer = {
+    ...fake.pointer,
+    supported: async () => {
+      if (failure) throw failure;
+      return true;
+    },
+  };
+  failure = new PointerLifecycleError(503, 'platform_auth_unavailable', 'first-request', 'Platform temporarily unavailable');
+  await requestAppProviderReconcile(undefined, w.deps);
+  failure = undefined;
+  await requestAppProviderReconcile(undefined, w.deps);
+  failure = new PointerLifecycleError(401, 'platform_auth_invalid', 'second-request', 'Platform authentication is invalid');
+  await requestAppProviderReconcile('ollama', w.deps);
+  failure = new PointerLifecycleError(503, 'platform_auth_unavailable', 'third-request', 'Temporary failure');
+  await requestAppProviderReconcile('ollama', w.deps);
+  assert.equal(w.lines.length, 2);
+  assert.match(w.lines[0]!, /platform_auth_unavailable.*first-request/);
+  assert.match(w.lines[1]!, /platform_auth_invalid.*second-request/);
+});
+
+test('each app refusal is logged once with the app and its first request', async (t) => {
+  resetAppProviderStateForTest();
+  t.after(resetAppProviderStateForTest);
+  const fake = await fakePointer();
+  t.after(fake.close);
+  const w = world(fake.pointer);
+  w.install(litellm);
+  w.install(ollama);
+  let globalFailure = true;
+  let putCount = 0;
+  w.deps.pointer = {
+    ...fake.pointer,
+    supported: async () => {
+      if (globalFailure) {
+        throw new PointerLifecycleError(503, 'platform_auth_unavailable', 'capabilities-request', 'Platform unavailable');
+      }
+      return true;
+    },
+    put: async () => {
+      throw new PointerLifecycleError(503, 'platform_auth_unavailable', `put-request-${++putCount}`, 'Platform unavailable');
+    },
+  };
+
+  await requestAppProviderReconcile(undefined, w.deps);
+  globalFailure = false;
+  await requestAppProviderReconcile(undefined, w.deps);
+  await requestAppProviderReconcile(undefined, w.deps);
+
+  assert.equal(putCount, 4);
+  assert.equal(w.lines.length, 3);
+  assert.match(w.lines[0]!, /platform_auth_unavailable.*capabilities-request/);
+  assert.match(w.lines[1]!, /litellm: .*platform_auth_unavailable.*put-request-1/);
+  assert.match(w.lines[2]!, /ollama: .*platform_auth_unavailable.*put-request-2/);
 });
 
 test('YouEye ID not answering: nothing changes in Pointer, logged once, and the next pass brings it up to date', async (t) => {
@@ -340,6 +501,24 @@ test('a failed pass (YouEye AI not up yet at boot) is tried again by itself a mi
   for (let turn = 0; turn < 500 && !fake.records.has('market:ollama'); turn++) await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(fake.calls.map((call) => `${call.method} ${call.path}`), ['PUT market:ollama']);
   resetAppProviderStateForTest();
+});
+
+test('retry after a failed restart pass still PUTs an app whose public record matches', async (t) => {
+  resetAppProviderStateForTest();
+  t.after(resetAppProviderStateForTest);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const fake = await fakePointer();
+  t.after(fake.close);
+  const w = world(fake.pointer);
+  w.install(ollama);
+  await requestAppProviderReconcile('ollama', w.deps);
+  w.identityDown(true);
+  await reconcileAppProvidersAfterLifecycle('ollama', w.deps);
+  w.identityDown(false);
+  t.mock.timers.tick(60_000);
+  for (let turn = 0; turn < 500 && fake.calls.length < 2; turn++) await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(fake.calls.map((call) => call.path), ['market:ollama', 'market:ollama']);
+  await requestAppProviderReconcile(undefined, w.deps);
 });
 
 test('an install under way or a removal pending neither adds nor removes; an app whose key is missing is left and said once', async (t) => {

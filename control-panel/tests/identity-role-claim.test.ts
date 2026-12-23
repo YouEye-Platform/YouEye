@@ -46,5 +46,5 @@ test('userinfo and discovery use the client\'s own role claim and scopes', () =>
   assert.match(discovery, /scopes_supported: client\.scopes/);
   assert.doesNotMatch(discovery, /immich_role/);
   // Fetched through the public identity host, the back-channel endpoints are the public ones.
-  assert.match(discovery, /viaPublicHost \? null : getAppInternalIdentityBase\(clientId\)/);
+  assert.match(discovery, /viaPublicHost \|\| !await usesInternalIssuer\(clientId, client\) \? null : getAppInternalIdentityBase\(clientId\)/);
 });

@@ -80,7 +80,7 @@ async function fixture(t: { after: (work: () => Promise<void>) => void }, machin
     './compatibility': {
       readCurrentBackupSourceIdentity: async () => ({}), assessBackupCompatibility: () => ({ compatible: true }),
     },
-    '@/lib/apps/pihole-api': {},
+    '@/lib/apps/pihole-api': {}, '@/lib/apps/box-names-dns': {},
     '@/lib/identity/config': {
       getIdentityConfig: async () => ({ issuer: 'https://id.example.test', containerName: 'youeye-identity', port: 8080 }),
     },
@@ -89,10 +89,14 @@ async function fixture(t: { after: (work: () => Promise<void>) => void }, machin
     '@/lib/infrastructure/system-images': { SYSTEM_IMAGES: { caddy: { containerName: 'youeye-caddy' } } },
     './pointer-folder': { keepBoxPointerFolder: async () => {} }, '@/lib/pointer/runtime': { POINTER_CONTAINER: 'youeye-pointer' },
     '@/lib/ui/timezone': { forgetDashboardTimezone: () => {} },
-    './retained-apps': { readRetainedAppInventory: async () => [], restoreRetainedApps: forbidden },
+    './retained-apps': { readRetainedAppInventory: async () => [], restoreRetainedApps: forbidden, assertRetainedStorageConnected: async () => {} },
+    './storage-connected': { assertStorageConnected: async () => {} }, '@/lib/storage-places': { STORAGE_PLACES_FILE: '/var/lib/youeye/config/storage-places.json' },
+    // A backup without app keys (no `vault`): the box's are left as they are (tests/vault-backup.spec.ts has the rest).
+    './vault-backup': { readVaultFromBackup: async () => null, restoreVault: forbidden },
     '@/lib/apps/service-credential-bridge': {}, '@/lib/apps/service-credential-operations': {},
     '@/lib/maintenance/container-maintenance': { holdContainersForOperation: () => () => {} },
     '@/lib/market/install-tracker': { logOperationFailure: () => {} }, '@/lib/apps/service-credential-store': {},
+    '@/lib/drive/keeper': { holdDrive: async () => () => {} },
   };
   const filename = path.join(import.meta.dirname, '../src/lib/backup/full-restore.ts');
   const output = ts.transpileModule(readFileSync(filename, 'utf8'), {

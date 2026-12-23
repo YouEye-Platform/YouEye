@@ -74,9 +74,10 @@ func stepCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// stepOutput runs a stepCommand made under ctx and returns its output (stdout and stderr, or stdout only). It
-// always returns: at the latest stepStopGrace + stepAbandonWait after ctx ends, even when the command could not
-// be killed. An error after ctx ended starts with the reason (stepEnded).
+// stepOutput runs a stepCommand made under ctx and returns its output (stdout and stderr, or stdout only; none when
+// the caller set cmd.Stdout and reads it there). It always returns: at the latest stepStopGrace + stepAbandonWait
+// after ctx ends, even when the command could not be killed. An error after ctx ended starts with the reason
+// (stepEnded).
 func stepOutput(ctx context.Context, cmd *exec.Cmd, stdoutOnly bool) ([]byte, error) {
 	type result struct {
 		output []byte
@@ -85,7 +86,10 @@ func stepOutput(ctx context.Context, cmd *exec.Cmd, stdoutOnly bool) ([]byte, er
 	done := make(chan result, 1)
 	go func() {
 		var r result
-		if stdoutOnly {
+		if cmd.Stdout != nil {
+			// The caller reads the output itself (a bounded writer).
+			r.err = cmd.Run()
+		} else if stdoutOnly {
 			r.output, r.err = cmd.Output()
 		} else {
 			r.output, r.err = cmd.CombinedOutput()

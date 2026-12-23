@@ -1,4 +1,4 @@
-import { setDomainDNS } from '@/lib/apps/pihole-api';
+import { writeBoxNamesDns } from '@/lib/apps/box-names-dns';
 import { CloudflareDnsProvider } from './cloudflare';
 import { getByoDnsProviderConfig, saveByoDnsProviderConfig } from './config';
 import { managedAddressNames, normalizeDomainInput } from './domain';
@@ -43,7 +43,7 @@ export async function syncByoDomainDns(reason: string, targetIp = process.env.HO
     }
 
     try {
-      await setDomainDNS(domain, targetIp);
+      await writeBoxNamesDns(domain, targetIp);
     } catch (error) {
       console.error(`[dns-provider] Pi-hole sync failed during ${reason}:`, error);
     }

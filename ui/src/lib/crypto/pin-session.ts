@@ -10,6 +10,7 @@ import { validTimelineSecret, TIMELINE_SECRET_HELP } from "../../../../shared/ti
 import { withTimelineUserLock, type TimelineTransaction } from "@/lib/db/timeline-lock";
 import { db, ensureSchema } from "@/db";
 import { userEncryptionKeys, pinSessions } from "@/db/schema";
+import { rekeyTimelineIndex } from "@/lib/db/queries/timeline-index";
 import { eq, and, gt } from "drizzle-orm";
 import { cookies } from "next/headers";
 import { secureCookieForCurrentRequest } from "@/lib/auth/secure-cookie";
@@ -310,6 +311,7 @@ export async function changePIN(userId: string, currentPin: string, newPin: stri
       const { ciphertext, nonce } = await encrypt(plaintext, newKey);
       await tx.update(timelineEntries).set({ encryptedBlob: ciphertext, nonce }).where(eq(timelineEntries.id, entry.id));
     }
+    await rekeyTimelineIndex(userId, currentKey, newKey, tx);
     const updateSet: Partial<typeof userEncryptionKeys.$inferInsert> = {
       salt: uint8ToBase64(newSalt), keyHash: newHash, iterations: 600000, updatedAt: new Date(),
     };
@@ -323,6 +325,41 @@ export async function changePIN(userId: string, currentPin: string, newPin: stri
     await tx.delete(pinSessions).where(eq(pinSessions.userId, userId));
     return true;
   });
+}
+
+/**
+ * The person's timeline key from their PIN, for an AI agent they let read their entries (YouEye ID asks: see
+ * app/api/agent-timeline). No PIN session starts and nothing is kept. `salt` names the PIN (its epoch).
+ */
+export async function timelineKeyForPIN(
+  userId: string,
+  pin: string
+): Promise<{ status: "ok"; key: CryptoKey; salt: string } | { status: "wrong-pin" | "no-pin" }> {
+  await ensureSchema();
+  const [keyRow] = await db.select().from(userEncryptionKeys).where(eq(userEncryptionKeys.userId, userId)).limit(1);
+  if (!keyRow) return { status: "no-pin" };
+  if (!validTimelineSecret(pin)) return { status: "wrong-pin" };
+  const key = await deriveKey(pin, base64ToUint8(keyRow.salt), keyRow.iterations);
+  if (await hashKey(key) !== keyRow.keyHash) return { status: "wrong-pin" };
+  await verifyKeyPair(keyRow, key);
+  return { status: "ok", key, salt: keyRow.salt };
+}
+
+/** The timeline key from its raw bytes, when it is still the person's (not from before a PIN change); else null. */
+export async function currentTimelineKey(userId: string, raw: Uint8Array): Promise<CryptoKey | null> {
+  if (raw.length !== 32) return null;
+  await ensureSchema();
+  const { importKey } = await import("./encryption");
+  const key = await importKey(raw);
+  const [current] = await db.select({ keyHash: userEncryptionKeys.keyHash }).from(userEncryptionKeys).where(eq(userEncryptionKeys.userId, userId));
+  return current && await hashKey(key) === current.keyHash ? key : null;
+}
+
+/** The salt of the person's PIN (null: no PIN yet): it changes with every new PIN. */
+export async function timelinePinSalt(userId: string): Promise<string | null> {
+  await ensureSchema();
+  const [row] = await db.select({ salt: userEncryptionKeys.salt }).from(userEncryptionKeys).where(eq(userEncryptionKeys.userId, userId)).limit(1);
+  return row?.salt ?? null;
 }
 
 export { validTimelineSecret };

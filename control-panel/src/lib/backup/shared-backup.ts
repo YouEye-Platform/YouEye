@@ -76,7 +76,15 @@ export function sharedFolderApps(group: string, installed: InstallMetadata[]): s
  */
 export async function backupSharedFolder(config: SharedFolderBackupConfig, onEvent: BackupEventCallback): Promise<BackupEncryption | undefined> {
   const apps = sharedFolderApps(config.folder.group, config.installed);
-  return runWithBackupAdmission(() => backupSharedFolderUnderApps(config, apps, onEvent), work => withAppLifecycles(apps, work));
+  // Drive mounts every shared folder and is frozen with the apps while it is snapshotted: its keeper must not replace
+  // it meanwhile.
+  const { holdDrive } = await import('@/lib/drive/keeper');
+  const release = await holdDrive();
+  try {
+    return await runWithBackupAdmission(() => backupSharedFolderUnderApps(config, apps, onEvent), work => withAppLifecycles(apps, work));
+  } finally {
+    release();
+  }
 }
 
 async function backupSharedFolderUnderApps(config: SharedFolderBackupConfig, apps: string[], onEvent: BackupEventCallback): Promise<BackupEncryption | undefined> {

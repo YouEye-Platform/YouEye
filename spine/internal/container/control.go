@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/youeye-platform/YouEye/releasecache"
+	"github.com/youeye-platform/YouEye/spine/internal/apihost"
 	"github.com/youeye-platform/YouEye/spine/internal/config"
 	"github.com/youeye-platform/YouEye/spine/internal/identityhost"
 	"github.com/youeye-platform/YouEye/spine/internal/releases"
@@ -186,6 +187,14 @@ func InstallIdentity(fresh bool) error {
 	util.LogSubStep("Starting YouEye ID in its own container...")
 	if err := identityhost.Native().Install(ctx, image); err != nil {
 		return fmt.Errorf("start YouEye ID in its own container: %w", err)
+	}
+	// The agent server (youeye-api) from the same image. Agents are no part of setting up the box: when it does not
+	// start now, Spine keeps trying (cmd/agent_server.go), and Settings → Keys and access says so meanwhile.
+	util.LogSubStep("Starting the agent server in its own container...")
+	outcome, err := apihost.Native().Ensure(ctx)
+	apihost.Record(outcome, err, false, time.Now())
+	if err != nil {
+		util.LogError("The agent server did not start yet; YouEye tries again: " + err.Error())
 	}
 	return nil
 }

@@ -1,4 +1,4 @@
-import { rm, readdir, lstat, readFile } from 'node:fs/promises';
+import { readdir, lstat, readFile } from 'node:fs/promises';
 import { stagingFreeBytes } from '@/lib/spine/free-space';
 import { incusRequest, execCommand, execShell, incusDownloadFile, incusUploadFile } from '@/lib/incus/server';
 import {
@@ -14,7 +14,7 @@ import { addRoute, getConfig, getRoutes, removeRoute, setConfig } from '@/lib/ca
 import { routeServers } from '@/lib/caddy/servers';
 import { withCaddyMutation } from '@/lib/caddy/serial';
 import { readInstallMetadata, saveInstallMetadata, listInstalledApps } from './metadata';
-import { ensureSharedFolderVolumes, sharedFolderPoolFor } from './storage';
+import { deleteAppStorage, inspectAppStorage, ensureSharedFolderVolumes, sharedFolderPoolFor } from './storage';
 import { removeGeneratedSecrets } from './manifest-secrets';
 import { removeSetInputs } from './app-inputs';
 import type { SsoBackchannelBefore } from './update-sso';
@@ -26,6 +26,9 @@ import { syncAppManifestObjectToUI } from './ui-manifest-sync';
 import { readFrozenUpdateManifest } from './frozen-manifest';
 import { describeErrorChainForLog } from './install-tracker';
 import { getBridgesForApp } from '../bridges/store';
+import {
+  activeConnectionEnvironment, ociEnvironmentForUpdate, primaryConnectionContainer, renderOCIConnectionEnvironment,
+} from '../bridges/environment';
 import { integrationAclName } from '../incus/app-network';
 import { isLanNic, isPrimaryContainer, LAN_DEVICE, LAN_NETWORK_KIND, recordJoinsHomeNetwork } from './home-network';
 export { readFrozenUpdateManifest } from './frozen-manifest';
@@ -35,6 +38,7 @@ import { envToString, platformVariables, withPlatformVariables } from './platfor
 import { CONTAINER_DOMAIN } from './constants';
 import { isManagedTrustMount } from './caddy-ca';
 import { updateConfigurationContext, updateEnvironment, resolveUpdateTemplate } from './update-configuration';
+import { restoreUpdateSignIn, SSO_CLIENT_STEP, withTrustVariables } from './update-sign-in';
 import { resolveCommand } from './app-format/command';
 import {
   planAppUpdateInventory, AppUpdatePreflightError, type AppUpdateInventory,
@@ -52,7 +56,7 @@ import {
 } from './update-postgres';
 import {
   DATABASE_MOVE_STAGING_DEVICE, DATABASE_MOVE_STAGING_KIND, DATABASE_MOVE_STAGING_PATH,
-  analyzeScript, contentScript, databaseMoveReserveBytes, databaseMoveStagingVolume, dropScript, dumpScript,
+  savedClustersScript, clusterIdentifierScript, analyzeScript, contentScript, databaseMoveReserveBytes, databaseMoveStagingVolume, dropScript, dumpScript,
   emptyDatabaseMoveState, emptyScript, firstError, imageScript, initializedScript, inspectScript, majorOf,
   missingExtensions, moveDifferences, moveIdentifier, movePath, parseContent, parseDump, parseImage, parseInitialized,
   onDatabaseVolume, parseInspection, readyScript, reserveDatabaseMove, restoreScript,
@@ -176,8 +180,9 @@ function stateOf(app: NonNullable<Awaited<ReturnType<typeof getInstalledApp>>>):
  * Fields the update itself writes (versions, manifest references, containers, release floors, updatedAt, and the
  * shown `credentials` since 0.6.20) are not here.
  */
-// `sharedFolders` and `storageVolumes` are update-owned since an update may add a shared folder (0.9.0): restore() puts
-// them back with the containers, whose devices it restores.
+// `sharedFolders` and `storageVolumes` are update-owned since an update may add a shared folder (0.9.0), and so is
+// `householdFolders` since an update may add or narrow a household folder (0.11.0): restore() puts them back with the
+// containers, whose devices it restores.
 const SECURITY_FIELDS = ['appId', 'installationId', 'admissionOwnerId', 'integration', 'enableSSO', 'hasSSO',
   'ssoClientId', 'ssoSlug', 'forwardAuthEnabled', 'forwardAuthSlug', 'protectWithAccountLogin', 'perUserData',
   'subdomain', 'domain', 'selectedIntegrations', 'usePerAppBridge', 'databaseMode', 'databaseName', 'databaseUser',
@@ -247,14 +252,63 @@ function postgresScope(metadata: InstallMetadata, manifest: AppManifest): AppUpd
     maxDumpBytes: 64 * 1024 * 1024,
   };
 }
-/** The container that runs an app's own database (`database.mode: own`), by its installed name. */
+/** Only removal may count a missing canonical instance as an excluded writer.
+ * Check both deterministic copy slots, including a rename left in flight. */
+async function removalWriter(record: AppUpdateRecord, plan: RecoveryPlan, name: string) {
+  const index = plan.instances.findIndex(instance => instance.name === name);
+  const original = plan.instances[index];
+  const installation = plan.metadata.installationId;
+  if (!original || !installation || !Object.hasOwn(record.originalRunning, name)) {
+    throw new Error('Unknown database writer');
+  }
+  const owned = (instance: Instance) => instance.config['user.youeye.app_id'] === record.appId
+    && instance.config['user.youeye.installation_id'] === installation
+    && instance.config['user.youeye.data_owner_id'] === original.config['user.youeye.data_owner_id'];
+  const canonical = await optionalInstance(name);
+  if (!owned(original) || !original.config['user.youeye.data_owner_id']
+    || (canonical && (canonical.name !== name || !owned(canonical) || await containerState(name) !== 'Stopped'))) {
+    throw new Error('Database writer ownership or state changed');
+  }
+  for (const slot of [index, index + plan.instances.length]) {
+    const reference = runtimeReference(record, slot);
+    const copy = await optionalInstance(reference);
+    if (!copy) continue;
+    if (copy.name !== reference || !owned(copy) || copy.config['user.youeye.update_operation'] !== record.id
+      || copy.config['user.youeye.update_source'] !== name
+      || copy.config['image.id'] !== original.config['image.id']
+      || copy.config['volatile.base_image'] !== original.config['volatile.base_image']
+      || Object.values(copy.expanded_devices).some(d => d.type === 'nic' || d.type === 'proxy')) {
+      throw new Error('Unsafe database writer copy');
+    }
+    // A process can die in the isolated verification start. Only our
+    // temporary probe may be stopped here, never an active checkpoint.
+    const state = await containerState(reference);
+    if (state === 'Running' && plan.databaseMove?.container === name && slot !== index
+      && copy.config['user.youeye.removal_probe'] === record.id
+      && record.steps.some(s => s.id === 'keep-own-postgres' && s.state === 'intent')) {
+      await stopContainer(reference, { timeoutSec: stopTimeoutSec('database') });
+      if (await containerState(reference) !== 'Stopped') throw new Error('Database probe is still running');
+    } else if (state !== 'Stopped') throw new Error('Unsafe database writer copy');
+  }
+  // Admission has also verified the retained root on a resumed removal.
+  if (!canonical && !record.steps.some(s => s.id === 'remove-checkpoints')
+    && !await optionalInstance(runtimeReference(record, index))) throw new Error('Missing writer checkpoint');
+}
+
 async function postgresProvider(
   scope: AppUpdatePostgresScope, metadata: InstallMetadata, ingressBlocked: boolean,
   persistStaging?: (receipt: AppUpdatePostgresStaging) => Promise<void>,
+  removal?: { record: AppUpdateRecord; plan: RecoveryPlan },
 ) {
   const io = incusAppUpdatePostgresIO(async () => {
     const current = await readInstallMetadata(metadata.appId);
     if (!current) throw new Error('App security metadata is unavailable');
+    if (removal && (current.installationId !== metadata.installationId
+      || current.databaseName !== scope.database || current.databaseUser !== scope.ownerRole
+      || current.containers.length !== removal.plan.instances.length
+      || removal.plan.instances.some(i => !current.containers.some(c => c.containerName === i.name)))) {
+      throw new Error('Removal writer inventory changed');
+    }
     const credentialUses = [];
     for (const app of await listInstalledApps()) {
       // Include the entire recorded credential closure of this database's role, even stopped workloads. Another
@@ -262,7 +316,10 @@ async function postgresProvider(
       // is refused at install), so it is skipped instead of failing the observation (and stranding this update).
       if (app.databaseMode === 'none') continue;
       if (app.appId !== metadata.appId && app.lifecycleState === 'installing') continue;
-      const manifest = await readFrozenUpdateManifest(app.appId, app.installedVersion);
+      // The dashboard row may already have gone in a previous attempt.
+      // This operation's digest-bound plan still names its original writers.
+      const manifest = removal && app.appId === metadata.appId ? removal.plan.manifest
+        : await readFrozenUpdateManifest(app.appId, app.installedVersion);
       const declared = postgresScope(app, manifest);
       if (!declared) continue;
       const { engine, ownerRole: role, database } = declared;
@@ -270,6 +327,14 @@ async function postgresProvider(
       if (app.appId !== metadata.appId && role !== scope.ownerRole) continue;
       for (const container of app.containers) {
         if (container.containerName === scope.engine) continue;
+        if (removal && app.appId === metadata.appId) {
+          await removalWriter(removal.record, removal.plan, container.containerName);
+          // The declared credential remains in the closure even when its
+          // runtime is gone. No client session can be attributed to it.
+          credentialUses.push({ engine, database, role, appId: app.appId, container: container.containerName,
+            state: 'Stopped' as const, clientAddresses: [] });
+          continue;
+        }
         const state = await read<{ status: 'Running' | 'Stopped'; network?: Record<string, { addresses: { family: string; address: string }[] }> }>(
           `/1.0/instances/${e(container.containerName)}/state`);
         credentialUses.push({ engine, database, role, appId: app.appId, container: container.containerName,
@@ -383,7 +448,7 @@ export async function observeUpdateInventory(metadata: InstallMetadata): Promise
     if (observations.volumes.some(x => x.pool === v.pool && x.name === v.name)) continue;
     const volume = await read<Volume>(volumeURL(v.pool, v.name));
     // Shared folders are never checkpointed: their pool needs no recovery space.
-    if (volume.config['user.youeye.kind'] !== 'shared') pools.add(v.pool);
+    if (volume.config['user.youeye.kind'] !== 'shared' && v.backup !== false) pools.add(v.pool);
     const users = volume.used_by.map(url => {
       const match = /^\/1.0\/instances\/([^/?]+)(?:\?project=default)?$/.exec(url);
       return match ? decodeURIComponent(match[1]) : 'unknown-attachment';
@@ -413,6 +478,7 @@ export async function observeUpdateInventory(metadata: InstallMetadata): Promise
     }
     let volumeBytes = 0;
     for (const v of observations.volumes.filter(v => v.pool === pool && !v.sharedGroup)) {
+      if (metadata.storageVolumes?.some(d => d.pool === pool && d.name === v.name && !d.attachmentOnly && d.backup === false)) continue;
       const resources = await read<{ usage: { used: number } }>(`${volumeURL(pool, v.name)}/state`);
       if (!Number.isSafeInteger(resources.usage?.used)) code('unknown-recovery-capacity', 'Volume checkpoint size could not be measured.');
       volumeBytes += resources.usage.used;
@@ -436,8 +502,8 @@ export async function observeUpdateInventory(metadata: InstallMetadata): Promise
 }
 
 export class IncusAppUpdateProvider implements AppUpdateProvider {
-  constructor(private readonly plan?: RecoveryPlan) {}
-  private workspace(record: AppUpdateRecord) { return new AppUpdateWorkspace(undefined, record.id); }
+  constructor(private readonly plan?: RecoveryPlan, private readonly directory?: string) {}
+  private workspace(record: AppUpdateRecord) { return new AppUpdateWorkspace(this.directory, record.id); }
   private load(record: AppUpdateRecord): RecoveryPlan {
     const data = this.workspace(record).get('plan');
     if (updateDigest(data) !== record.metadataBeforeSHA256) throw new Error('Recovery plan digest mismatch');
@@ -453,7 +519,7 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     if (!plan.postgres) return undefined;
     return postgresProvider({ ...plan.postgres, operationId: record.id }, plan.metadata, true, async receipt => {
       this.workspace(record).put('postgres-staging', Buffer.from(JSON.stringify(receipt)));
-    });
+    }, record.removalRequestedAt ? { record, plan } : undefined);
   }
   private fence(record: AppUpdateRecord): AppUpdatePostgresFence {
     return JSON.parse(this.workspace(record).get('postgres-fence').toString());
@@ -472,8 +538,7 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     for (const spec of plan.manifest.containers) {
       const name = plan.metadata.containers.find(c => c.name === spec.name)!.containerName;
       if (spec.type === 'oci') {
-        environments[spec.name] = Object.fromEntries(Object.entries(plan.instances.find(c => c.name === name)!.config)
-          .filter(([key]) => key.startsWith('environment.')).map(([key, value]) => [key.slice(12), value]));
+        environments[spec.name] = ociEnvironmentForUpdate(plan.instances.find(c => c.name === name)!.config);
       } else {
         environments[spec.name] = plan.systemEnvironments?.[name] ?? await readSystemEnvironment(name);
       }
@@ -484,9 +549,13 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     if (!this.plan) throw new Error('Preflight context is unavailable');
     return updateConfigurationContext(this.plan.manifest, await this.environments(this.plan), canonical);
   }
-  /** `imageEnvironments`: the `Env` of each rebuilt container's new image, by container name in the manifest. */
+  /**
+   * `imageEnvironments`: the `Env` of each rebuilt container's new image, by container name in the manifest.
+   * `trustBundle`: the in-container path of the box's CA bundle when this update gives the app sign-in
+   * (update-sign-in.ts): each OCI container's CA variables point at it, unless the manifest sets them.
+   */
   async applyConfiguration(record: AppUpdateRecord, target: AppManifest, context: Partial<VariableContext>,
-    imageEnvironments: Record<string, Record<string, string>> = {}): Promise<void> {
+    imageEnvironments: Record<string, Record<string, string>> = {}, options: { trustBundle?: string } = {}): Promise<void> {
     const plan = this.load(record);
     const environments = await this.environments(plan);
     const ownEngine = ownDatabaseEngine(plan.metadata, plan.manifest);
@@ -497,13 +566,14 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       // An app's own database keeps its exact runtime: image, environment and configuration. Unless the update moved
       // it to the new version's engine: then it runs the new version's declarations like every other container.
       if (metadata.containerName === ownEngine && !plan.databaseMove) continue;
-      await this.configureContainer(plan, environments, platform, target, spec.name, context, imageEnvironments[spec.name]);
+      await this.configureContainer(plan, environments, platform, target, spec.name, context, imageEnvironments[spec.name],
+        options.trustBundle);
     }
   }
   /** Write one stopped container's environment, entrypoint and configuration files as the target version declares. */
   private async configureContainer(plan: RecoveryPlan, environments: Record<string, Record<string, string>>,
     platform: Awaited<ReturnType<typeof platformVariables>>, target: AppManifest, name: string,
-    context: Partial<VariableContext>, imageEnv?: Record<string, string>): Promise<void> {
+    context: Partial<VariableContext>, imageEnv?: Record<string, string>, trustBundle?: string): Promise<void> {
     const spec = target.containers.find(c => c.name === name)!;
     const metadata = plan.metadata.containers.find(c => c.name === spec.name)!;
     const old = plan.manifest.containers.find(c => c.name === spec.name)!;
@@ -516,14 +586,16 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       const { withImageEnvironment } = await import('@/lib/incus/oci-image-volumes');
       env = withImageEnvironment(env, imageEnv, Object.keys(declared));
     }
+    if (trustBundle && spec.type === 'oci') env = withTrustVariables(env, Object.keys(declared), trustBundle);
     const current = await read<Instance>(`/1.0/instances/${e(metadata.containerName)}`);
     if (await containerState(metadata.containerName) !== 'Stopped') throw new Error('Configuration requires a stopped runtime');
     if (spec.type === 'oci') {
-      const config = { ...current.config };
-      for (const key of Object.keys(config).filter(k => k.startsWith('environment.'))) delete config[key];
-      for (const [key, value] of Object.entries(withPlatformVariables(env, platform, Object.keys(declared)))) {
-        config[`environment.${key}`] = value;
-      }
+      // Active connections override freshly rendered defaults only on the consumer's primary container.
+      const appId = plan.metadata.appId;
+      const overrides = primaryConnectionContainer(plan.metadata)?.name === spec.name
+        ? activeConnectionEnvironment(await getBridgesForApp(appId), appId) : new Map();
+      const config = renderOCIConnectionEnvironment(current.config,
+        withPlatformVariables(env, platform, Object.keys(declared)), overrides);
       if (spec.command) config['oci.entrypoint'] = resolveCommand(spec.command, (word) => resolveUpdateTemplate(word, context));
       else if (old.command) delete config['oci.entrypoint'];
       await effect('PUT', `/1.0/instances/${e(metadata.containerName)}`, { ...current, config });
@@ -602,10 +674,10 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     return this.withIdleRuntime(plan, name, run);
   }
   /** Start the container with an idle init instead of its own entrypoint, run `run`, stop it and put the entrypoint back. */
-  private async withIdleRuntime<T>(plan: RecoveryPlan, name: string, run: () => Promise<T>): Promise<T> {
+  private async withIdleRuntime<T>(plan: RecoveryPlan, name: string, run: () => Promise<T>, source = name): Promise<T> {
     if (await containerState(name) !== 'Stopped') await stopContainer(name, { timeoutSec: this.stopTimeout(plan, name) });
     const current = await read<Instance>(`/1.0/instances/${e(name)}`);
-    const oci = plan.metadata.containers.find(c => c.containerName === name)?.type === 'oci';
+    const oci = plan.metadata.containers.find(c => c.containerName === source)?.type === 'oci';
     const config = { ...current.config };
     if (oci) {
       config['oci.entrypoint'] = `/bin/sh -c '${IDLE_INIT}'`;
@@ -667,7 +739,8 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       await effect('POST', `/1.0/storage-pools/${e(move.pool)}/volumes/custom`, {
         name, type: 'custom', content_type: 'filesystem', description: `youeye-app-update:${record.id}`,
         config: { 'security.shifted': 'true', 'initial.mode': '0700', 'user.youeye.kind': DATABASE_MOVE_STAGING_KIND,
-          'user.youeye.app_id': record.appId, 'user.youeye.update_operation': record.id },
+          'user.youeye.app_id': record.appId, 'user.youeye.update_operation': record.id,
+          'user.youeye.installation_id': this.load(record).metadata.installationId },
       });
     } else if (existing.type === 'error' || existing.metadata?.config['user.youeye.update_operation'] !== record.id) {
       throw new Error('The database move\'s staging volume exists and belongs to something else');
@@ -686,17 +759,54 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     delete devices[DATABASE_MOVE_STAGING_DEVICE];
     await effect('PUT', `/1.0/instances/${e(move.container)}`, { ...current, devices });
   }
-  /** Delete this update's staging volume, proven by its labels (never another update's or an app's). */
-  private async removeMoveStaging(record: AppUpdateRecord, move: Pick<DatabaseMovePlan, 'pool' | 'volume'>): Promise<void> {
-    const url = volumeURL(move.pool, databaseMoveStagingVolume(move.volume, record.id));
-    const volume = await incusRequest<Volume>('GET', url);
-    if (volume.type === 'error' && (volume.error_code === 404 || volume.status_code === 404)) return;
-    if (volume.type === 'error' || volume.metadata?.config['user.youeye.kind'] !== DATABASE_MOVE_STAGING_KIND
-      || volume.metadata.config['user.youeye.update_operation'] !== record.id) {
+  private async moveStaging(record: AppUpdateRecord, plan: RecoveryPlan) {
+    const move = plan.databaseMove!;
+    const name = databaseMoveStagingVolume(move.volume, record.id);
+    const result = await incusRequest<Volume>('GET', volumeURL(move.pool, name));
+    if (result.type === 'error' && (result.error_code === 404 || result.status_code === 404)) {
+      await read(`/1.0/storage-pools/${e(move.pool)}/resources`);
+      return null;
+    }
+    const volume = result.metadata;
+    const config = volume?.config;
+    // Older v1 staging volumes predate the installation label. Their full
+    // operation id binds them to the installation in the encrypted plan.
+    if (result.type === 'error' || volume?.name !== name || volume.content_type !== 'filesystem'
+      || volume.description !== `youeye-app-update:${record.id}` || !Array.isArray(volume.used_by)
+      || config?.['user.youeye.kind'] !== DATABASE_MOVE_STAGING_KIND
+      || config['user.youeye.app_id'] !== record.appId || config['user.youeye.update_operation'] !== record.id
+      || (config['user.youeye.installation_id'] !== undefined
+        && config['user.youeye.installation_id'] !== plan.metadata.installationId)) {
       throw new Error('Cleanup staging volume ownership cannot be verified');
     }
-    await effect('DELETE', url);
+    return volume;
   }
+
+  /** A failed runtime swap can leave the dump mounted. Both sides must
+   * agree before detachment and again before disposal. */
+  private async reconcileMoveStaging(record: AppUpdateRecord, plan: RecoveryPlan, detach: boolean): Promise<Volume | null> {
+    const move = plan.databaseMove!;
+    const name = databaseMoveStagingVolume(move.volume, record.id);
+    const volume = await this.moveStaging(record, plan);
+    const instance = await optionalInstance(move.container);
+    const device = instance?.expanded_devices[DATABASE_MOVE_STAGING_DEVICE];
+    const local = instance?.devices[DATABASE_MOVE_STAGING_DEVICE];
+    const users = volume?.used_by ?? [];
+    const matches = (d: typeof device) => d?.type === 'disk' && d.source === name && d.pool === move.pool
+      && d.path === DATABASE_MOVE_STAGING_PATH;
+    if (instance && Object.entries(instance.expanded_devices).some(([key, d]) =>
+      key !== DATABASE_MOVE_STAGING_DEVICE && d.type === 'disk' && d.source === name && d.pool === move.pool)) {
+      throw new Error('Unexpected staging device');
+    }
+    if (!device && !local && !users.length) return volume;
+    const owner = '/1.0/instances/' + e(move.container);
+    if (!detach || !instance || !matches(device) || !matches(local) || users.length !== 1
+      || ![owner, owner + '?project=default'].includes(users[0])) throw new Error('Unexpected database dump attachment');
+    await removalWriter(record, plan, move.container);
+    await this.detachMoveStaging(move);
+    return this.reconcileMoveStaging(record, plan, false);
+  }
+
   /**
    * The new engine finished initialising an empty PGDATA: it answers on TCP (the entrypoint's temporary server
    * listens on the socket only). Up to 15 minutes: an image may run long init scripts.
@@ -1194,6 +1304,34 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     }
     throw new Error('Database checkpoint adapter is not available');
   }
+  /** A rollback can stop between deleting the old instance and renaming
+   * its replacement. Bind only the original, stopped checkpoint to that gap. */
+  async missingRemovalRoots(record: AppUpdateRecord, installationId: string): Promise<Map<string, string>> {
+    const roots = new Map<string, string>();
+    for (const point of record.checkpoints.filter(c => c.method === 'runtime-copy')) {
+      const resource = record.resources.find(r => updateResourceKey(r) === point.resource)!;
+      if (await optionalInstance(resource.name)) continue;
+      // A previous removal attempt may already have disposed of this copy.
+      if (record.steps.some(s => s.id === 'remove-checkpoints') && !await optionalInstance(point.reference)) continue;
+      const plan = this.load(record);
+      const index = plan.instances.findIndex(i => i.name === resource.name);
+      const original = plan.instances[index];
+      if (!original || plan.metadata.installationId !== installationId || point.reference !== runtimeReference(record, index)
+        || point.sha256 !== updateDigest(JSON.stringify([original.config['volatile.uuid'], resource.name, record.id]))) {
+        throw new Error('Runtime checkpoint does not match this installation');
+      }
+      const copy = await read<Instance>(`/1.0/instances/${e(point.reference)}`);
+      if (copy.config['user.youeye.update_operation'] !== record.id
+        || copy.config['user.youeye.update_source'] !== resource.name
+        || copy.config['user.youeye.installation_id'] !== installationId
+        || copy.config['user.youeye.app_id'] !== record.appId
+        || copy.config['image.id'] !== original.config['image.id']
+        || copy.config['volatile.base_image'] !== original.config['volatile.base_image']
+        || await containerState(point.reference) !== 'Stopped') throw new Error('Runtime checkpoint identity mismatch');
+      roots.set(resource.name, point.reference);
+    }
+    return roots;
+  }
   async validateCheckpoints(record: AppUpdateRecord): Promise<void> {
     this.load(record);
     for (const point of record.checkpoints) {
@@ -1207,10 +1345,7 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
           || copy.config['volatile.base_image'] !== original.config['volatile.base_image']
           || await containerState(point.reference) !== 'Stopped') throw new Error('Runtime checkpoint identity mismatch');
       } else if (point.method === 'volume-snapshot') {
-        await this.assertVolumeOwner(record, resource);
-        const snapshot = await read<Volume>(`${volumeURL(resource.scope, resource.name)}/snapshots/${e(point.reference)}`);
-        if (snapshot.description !== `youeye-app-update:${record.id}`
-          || updateDigest(JSON.stringify(snapshot)) !== point.sha256) throw new Error('Volume checkpoint identity mismatch');
+        await this.checkSnapshot(record, resource, point);
       } else if (point.method === 'scoped-metadata') {
         if (updateDigest(this.workspace(record).get(point.reference)) !== point.sha256) throw new Error('Metadata checkpoint mismatch');
       } else if (point.method === 'logical-postgres') {
@@ -1218,6 +1353,284 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       } else throw new Error('Database checkpoint validation unavailable');
     }
   }
+  private async restorePostgres(record: AppUpdateRecord, pg: Awaited<ReturnType<typeof postgresProvider>>) {
+    const point = record.checkpoints.find(c => c.method === 'logical-postgres');
+    const bytes = this.workspace(record).get('postgres-dump');
+    if (!point || point.reference !== 'postgres-dump' || updateDigest(bytes) !== point.sha256) {
+      throw new Error('Database checkpoint digest mismatch');
+    }
+    const header = JSON.parse(this.workspace(record).get('postgres-header').toString());
+    const checkpoint: AppUpdatePostgresCheckpoint = { ...header, bytes };
+    const workspace = this.workspace(record);
+    const optional = (name: string) => {
+      try { return workspace.get(name); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        return undefined;
+      }
+    };
+    // New captures use one atomic write. Existing v1 operations have two
+    // files. Neither half may be replaced from an empty database.
+    const bundle = optional('postgres-security-bundle');
+    const split = bundle?.indexOf(10) ?? -1;
+    if (bundle && split <= 0) throw new Error('Invalid saved database security');
+    const securityHeader = bundle ? bundle.subarray(0, split) : optional('postgres-security');
+    const securityBytes = bundle ? bundle.subarray(split + 1) : optional('postgres-security-bytes');
+    if (!!securityHeader !== !!securityBytes) throw new Error('Incomplete saved database security');
+    const retained: AppUpdatePostgresSecurity | undefined = securityHeader
+      ? { ...JSON.parse(securityHeader.toString()), bytes: securityBytes } : undefined;
+    await pg.restore(this.fence(record), checkpoint, {
+      security: retained,
+      persistSecurity: async security => {
+        const { bytes, ...header } = security;
+        workspace.put('postgres-security-bundle', Buffer.concat([Buffer.from(JSON.stringify(header) + '\n'), bytes]));
+      },
+    });
+  }
+
+  /** Reconcile only the database while removal holds the executor. A v1
+   * receipt without proof is ambiguous even if CREATE left an owned database. */
+  async prepareRemovalDatabase(record: AppUpdateRecord, keep: boolean, exists: boolean, role: boolean) {
+    // Initialization and a verified, already cleaned update have no
+    // remaining provider state to restore. cleanup verifies external absence.
+    const restoreRequired = this.mutated(record) || record.checkpoints.some(c => c.method === 'logical-postgres');
+    if (!restoreRequired && !record.steps.some(s => s.phase === 'quiescing' || s.phase === 'checkpointing')) return;
+    let pg;
+    try { pg = await this.postgres(record); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT' && (record.commit || record.rollbackVerifiedAt)
+        && record.steps.some(s => s.id === 'reopen-compatible-app' && s.state === 'completed')) return;
+      throw error;
+    }
+    if (!pg || !record.removalRequestedAt) throw new Error('Missing database recovery scope');
+    const fence = this.optionalFence(record);
+    const kept = record.steps.some(s => s.id === 'keep-postgres' && s.state === 'completed');
+    const verified = record.commit || record.rollbackVerifiedAt || kept;
+    const deleted = !exists && record.steps.some(s => (s.id === 'drop-owned-postgres' && s.state === 'intent')
+      || (!role && s.id === 'drop-postgres-role'));
+    if (!fence && restoreRequired) throw new Error('Missing database fence');
+    await pg.checkRemovalWriters(exists, !!fence && !kept);
+    if (keep && !deleted && !verified && restoreRequired) {
+      await this.restorePostgres(record, pg);
+      await pg.verify('closed', this.fence(record));
+      exists = true;
+    }
+    if (keep && exists && fence) {
+      if (!kept) await pg.unfence(fence, 'original');
+      await pg.verify('original', fence);
+    }
+    // A later keep can follow an acknowledged external cleanup. Its new
+    // staging files must go too, without repeating snapshot deletion.
+    await pg.cleanupStaging();
+  }
+
+  async finishMoveIngress(record: AppUpdateRecord) {
+    // Only remove the maintenance rule once the runtimes and routes are gone.
+    if (record.verifiedRemoval) await this.ingress(record, false);
+  }
+
+  finishRemovalPayload(record: AppUpdateRecord) {
+    if (!record.verifiedRemoval) throw new Error('Removal outcome is not durable');
+    this.workspace(record).remove();
+  }
+
+  private restoreReleaseMetadata(plan: RecoveryPlan, restored: InstallMetadata) {
+    const keys = ['installedVersion', 'catalogKey', 'itemKind', 'sourceId', 'sourceName', 'sourceRepoUrl',
+      'manifestSource', 'manifestPath', 'manifestRepo', 'manifestBranch', 'manifestDigest',
+      'nativeArtifacts', 'containers', 'credentials', 'lateSecrets',
+      'lan', 'usbDevices', 'gpu', 'execSidecars', 'ports',
+      'jobContainers', 'jobImages', 'routes', 'storageVolumes', 'sharedFolders', 'householdFolders'] as const;
+    for (const key of keys) {
+      if (Object.hasOwn(plan.metadata, key)) Object.assign(restored, { [key]: plan.metadata[key] });
+      else delete restored[key];
+    }
+  }
+
+  private async checkSnapshot(record: AppUpdateRecord, resource: UpdateResource, point: UpdateCheckpoint) {
+    await this.assertVolumeOwner(record, resource);
+    const snapshot = await read<Volume>(`${volumeURL(resource.scope, resource.name)}/snapshots/${e(point.reference)}`);
+    if (point.reference !== pointName(record) || snapshot.description !== `youeye-app-update:${record.id}`
+      || updateDigest(JSON.stringify(snapshot)) !== point.sha256) throw new Error('Volume checkpoint identity mismatch');
+  }
+
+  private async restoreSnapshot(record: AppUpdateRecord, resource: UpdateResource, point: UpdateCheckpoint) {
+    await this.assertVolumeOwner(record, resource);
+    await effect('PUT', volumeURL(resource.scope, resource.name), { restore: point.reference });
+    await this.restoreVolumeDescription(record, resource);
+  }
+
+  private moveVolume(plan: RecoveryPlan) {
+    const move = plan.databaseMove!;
+    const volume = plan.metadata.storageVolumes?.find(v => v.name === move.volume && v.pool === move.pool
+      && v.containerName === move.container && v.containerPath.replace(/\/+$/, '') === move.dataPath
+      && !v.readOnly && !v.attachmentOnly && !v.sharedGroup);
+    if (!volume?.dataOwnerId || !volume.installationId || volume.installationId !== plan.metadata.installationId
+      || volume.appId !== plan.metadata.appId) throw new Error('Unknown database volume owner');
+    return volume;
+  }
+
+  private async moveVolumeAbsent(plan: RecoveryPlan) {
+    const status = await inspectAppStorage([this.moveVolume(plan)], true);
+    if (status.available) return false;
+    if (status.unavailable[0]?.reason !== 'volume-missing') throw new Error('Database storage is unavailable');
+    return true;
+  }
+
+  /** Only start a disposable, isolated copy. The immutable engine checkpoint
+   * supplies the kept root even when rollback never replaced the new image. */
+  private async verifyMoveSnapshot(record: AppUpdateRecord, plan: RecoveryPlan, checkpoint: string) {
+    const move = plan.databaseMove!;
+    const index = plan.instances.findIndex(i => i.name === move.container);
+    const original = plan.instances[index];
+    const name = runtimeReference(record, index + plan.instances.length);
+    const disks = Object.entries(original.expanded_devices).filter(([, d]) => d.type === 'disk'
+      && d.path === move.dataPath && d.source === move.volume && d.pool === move.pool);
+    if (disks.length !== 1 || !original.config['volatile.base_image']) throw new Error('Unknown original database mount or image');
+    const resource = record.resources.find(r => r.kind === 'volume' && r.mutable && r.scope === move.pool && r.name === move.volume);
+    const point = resource && record.checkpoints.find(c => c.method === 'volume-snapshot' && c.resource === updateResourceKey(resource));
+    if (!resource || !point) throw new Error('Missing database snapshot');
+    await this.checkSnapshot(record, resource, point);
+    await this.restoreSnapshot(record, resource, point);
+    if (await this.moveVolumeAbsent(plan)) throw new Error('Database volume disappeared');
+    await removalWriter(record, plan, move.container);
+    if (await optionalInstance(name)) await deleteInstance(name); // verified stopped rollback slot
+    await this.copyRuntime(record, checkpoint, name, move.container);
+    const copy = await read<Instance>(`/1.0/instances/${e(name)}`);
+    const devices = Object.fromEntries(Object.entries(original.expanded_devices)
+      .filter(([key, d]) => key === disks[0][0] || d.type === 'disk' && (d.path === '/' || isImageVolumeTmpfs(key, d))));
+    await effect('PUT', `/1.0/instances/${e(name)}`, { ...copy, devices, profiles: [],
+      config: { ...copy.config, 'user.youeye.removal_probe': record.id } });
+    await removalWriter(record, plan, move.container);
+    const probe = await read<Instance>(`/1.0/instances/${e(name)}`);
+    const mount = probe.expanded_devices[disks[0][0]];
+    if (probe.config['user.youeye.removal_probe'] !== record.id || probe.config['boot.autostart'] !== 'false'
+      || mount?.type !== 'disk' || mount.pool !== move.pool || mount.source !== move.volume || mount.path !== move.dataPath
+      || Object.keys(probe.expanded_devices).some(key => !Object.hasOwn(devices, key))) throw new Error('Unsafe database probe');
+    const before = this.moveState(record);
+    const user = move.adminUser;
+    // An OCI entrypoint can initialise an empty directory. Inspect the
+    // stopped snapshot first, even if the old engine never finished inspect.
+    const saved = await this.withIdleRuntime(plan, name, () => this.moveExec(name,
+      savedClustersScript(move.dataPath), 30_000, 'Checking the saved database files'), move.container);
+    const clusters = saved.trim().split('\n').filter(line => /^\/[A-Za-z0-9_./-]+\|[1-9][0-9]+\|[0-9]+$/.test(line));
+    if (!clusters.length) throw new Error('Missing PostgreSQL cluster');
+    try {
+      await startContainer(name);
+      await waitForRunning(name);
+      await waitForContainerExec(name);
+      if (!await waitForPostgresHealth(name, user, 300_000)) throw new Error('Restored database did not start');
+      const current = parseInitialized(await this.moveExec(name, initializedScript(user), 120_000, 'Checking the restored database'));
+      const inspection = parseInspection(await this.moveExec(name, inspectScript(user), 120_000, 'Reading the restored database'));
+      const identifier = await this.moveExec(name, clusterIdentifierScript(user), 30_000, 'Checking the restored cluster');
+      if (!onDatabaseVolume(current.directory, move.dataPath) || current.version !== inspection.version
+        || !clusters.includes(`${current.directory}|${majorOf(current.version)}|${identifier.trim()}`)
+        || (before.fromVersion !== undefined && current.version !== before.fromVersion)) {
+        throw new Error('Restored PostgreSQL version or directory changed');
+      }
+      const content = await this.moveContent(name, user, inspection.databases);
+      if (before.rows && moveDifferences(before, { databases: inspection.databases, ...content }).length) {
+        throw new Error('Restored PostgreSQL data does not match the checkpoint');
+      }
+    } finally {
+      if (await containerState(name) !== 'Stopped') await stopContainer(name, { timeoutSec: this.stopTimeout(plan, move.container) });
+      if (await containerState(name) !== 'Stopped') throw new Error('Database probe did not stop');
+    }
+    await deleteInstance(name);
+  }
+
+  async prepareMoveRemoval(record: AppUpdateRecord, metadata: InstallMetadata, keep: boolean,
+    roots: Map<string, string>, complete: (step: string) => void) {
+    let plan: RecoveryPlan;
+    try { plan = this.load(record); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT' && (record.commit || record.rollbackVerifiedAt)
+        && record.steps.some(s => s.id === 'reopen-compatible-app' && s.state === 'completed')) return;
+      throw error;
+    }
+    const move = plan.databaseMove;
+    if (!record.removalRequestedAt || !move || metadata.installationId !== plan.metadata.installationId
+      || metadata.databaseMode !== 'own' || plan.manifest.database?.container !== move.spec
+      || !metadata.containers.some(c => c.name === move.spec && c.containerName === move.container)) {
+      throw new Error('Database move does not match the installation');
+    }
+    const volume = this.moveVolume(plan);
+    if (!metadata.storageVolumes?.some(v => v.name === volume.name && v.pool === volume.pool
+      && v.containerName === move.container && v.dataOwnerId === volume.dataOwnerId
+      && v.installationId === metadata.installationId && v.containerPath === volume.containerPath
+      && !v.sharedGroup && !v.attachmentOnly && !v.readOnly)) throw new Error('Database volume binding changed');
+    for (const name of Object.keys(record.originalRunning)) await removalWriter(record, plan, name);
+    await this.reconcileMoveStaging(record, plan, true);
+    complete('detach-move-staging');
+    if (record.commit || record.rollbackVerifiedAt) return;
+    if (record.steps.some(s => s.id === 'publish-install-metadata')) {
+      this.restoreReleaseMetadata(plan, metadata);
+      await saveInstallMetadata(metadata);
+    }
+    const absent = await this.moveVolumeAbsent(plan);
+    const deletion = record.steps.find(s => s.id === 'delete-own-postgres');
+    if (absent) {
+      if (!deletion) throw new Error('Missing database without a deletion request');
+      complete('delete-own-postgres');
+      return;
+    }
+    if (deletion?.state === 'completed') throw new Error('Deleted database volume reappeared');
+    const verified = record.steps.some(s => s.id === 'keep-own-postgres' && s.state === 'completed');
+    // remove-checkpoints is first written after retained roots have been
+    // verified and published. Beyond it the source copies may already be gone.
+    if (verified && record.steps.some(s => s.id === 'remove-checkpoints')) return;
+    // The current runtimes can be any mix of old and new images. Stage the
+    // original release's roots in both modes, including a later change to keep.
+    for (const [index, original] of plan.instances.entries()) {
+      const resource = record.resources.find(r => r.kind === 'container' && r.name === original.name);
+      const point = resource && record.checkpoints.find(c => c.method === 'runtime-copy' && c.resource === updateResourceKey(resource));
+      if (!point || point.reference !== runtimeReference(record, index)
+        || point.sha256 !== updateDigest(JSON.stringify([original.config['volatile.uuid'], original.name, record.id]))
+        || !await optionalInstance(point.reference)) throw new Error('Missing original runtime checkpoint');
+      roots.set(original.name, point.reference);
+    }
+    if (keep && !verified) {
+      // The new release may already have migrated files outside PGDATA.
+      // Pair the old roots with the same checkpoint boundary for those files.
+      for (const resource of record.resources.filter(r => r.kind === 'volume' && r.mutable)) {
+        if (resource.name === move.volume && resource.scope === move.pool) continue;
+        const point = record.checkpoints.find(c => c.method === 'volume-snapshot' && c.resource === updateResourceKey(resource));
+        if (!point) throw new Error('Missing app volume checkpoint');
+        await this.checkSnapshot(record, resource, point);
+        await this.restoreSnapshot(record, resource, point);
+      }
+      await this.verifyMoveSnapshot(record, plan, roots.get(move.container)!);
+    }
+    return move;
+  }
+
+  /** The installation and its isolated roots are still present. Detach
+   * PGDATA without touching its snapshot. A newer keep can still restore it
+   * until Incus accepts deletion of the volume and its snapshots together. */
+  async deleteMoveVolume(record: AppUpdateRecord, keep: () => Promise<boolean>, beforeDelete: () => void) {
+    const plan = this.load(record);
+    const move = plan.databaseMove!;
+    const volume = this.moveVolume(plan);
+    for (const name of Object.keys(record.originalRunning)) await removalWriter(record, plan, name);
+    await this.reconcileMoveStaging(record, plan, false);
+    for (const [i, original] of plan.instances.entries()) {
+      for (const name of [original.name, runtimeReference(record, i), runtimeReference(record, i + plan.instances.length)]) {
+        const instance = await optionalInstance(name);
+        if (!instance) continue;
+        const devices = { ...instance.devices };
+        let changed = false;
+        for (const [key, d] of Object.entries(instance.expanded_devices)) {
+          if (d.type !== 'disk' || d.pool !== move.pool || d.source?.split('/')[0] !== move.volume) continue;
+          if (devices[key]?.source !== d.source || devices[key]?.pool !== move.pool) throw new Error('Unknown database attachment');
+          delete devices[key];
+          changed = true;
+        }
+        if (changed) await effect('PUT', `/1.0/instances/${e(name)}`, { ...instance, devices });
+      }
+    }
+    if (await keep()) return false;
+    if (await this.moveVolumeAbsent(plan)) throw new Error('Database volume disappeared before deletion');
+    beforeDelete();
+    await deleteAppStorage([volume], { keep });
+    return this.moveVolumeAbsent(plan);
+  }
+
   async restore(record: AppUpdateRecord): Promise<void> {
     const initialized = record.steps.find(s => s.id === 'initialize-recovery-plan');
     if (!initialized || (initialized.state === 'intent' && record.phase === 'recovering'
@@ -1237,17 +1650,6 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     if (removedInputs.length) {
       console.log(`[app-update] ${record.appId} ${record.id}: removed the values given with this update: ${removedInputs.join(', ')}`);
     }
-    // The client's back-channel logout URI, when this update set it (update-sso.ts). Best effort, like the security
-    // check below: an unreadable identity database must not keep the app fenced. A URI left on the new release's path
-    // only makes the next sign-out's delivery to this app fail and be dropped.
-    const { restoreBackchannelLogout } = await import('./update-sso');
-    try {
-      if (await restoreBackchannelLogout(record, plan.ssoBackchannel)) {
-        console.log(`[app-update] ${record.appId} ${record.id}: restored the YouEye ID back-channel logout address`);
-      }
-    } catch (error) {
-      console.warn(`[app-update] ${record.appId} ${record.id}: could not restore the YouEye ID back-channel logout address: ${describeErrorChainForLog(error)}`);
-    }
     const securityChanged = await this.securityChanges(record);
     if (securityChanged.length) {
       console.warn(`[app-update] ${record.appId} ${record.id}: ${securityChanged.join(', ')} changed during the update; `
@@ -1261,6 +1663,20 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     if (mutated) {
       for (const { name } of this.targets(plan, 'stop')) await this.stopForRecovery(record, plan, name);
       await this.validateCheckpoints(record);
+      // Before the old runtime can start, restore its identity configuration or remove the sign-in this update added.
+      // An undo failure leaves the journal and checkpoints in recovery, where the same steps are safe to retry.
+      const signIn = await restoreUpdateSignIn(record, plan.ssoBackchannel, plan.metadata);
+      if (plan.ssoBackchannel) {
+        const { restoreBackchannelLogout } = await import('./update-sso');
+        try {
+          if (await restoreBackchannelLogout(record, plan.ssoBackchannel)) signIn.undone.push('the back-channel logout address');
+        } catch (error) {
+          signIn.failed.push('the back-channel logout address');
+          console.warn(`[app-update] ${record.appId} ${record.id}: could not restore the YouEye ID back-channel logout address: ${describeErrorChainForLog(error)}`);
+        }
+      }
+      if (signIn.undone.length) console.log(`[app-update] ${record.appId} ${record.id}: undid ${signIn.undone.join(', ')}`);
+      if (signIn.failed.length) throw new Error(`Could not undo ${signIn.failed.join(', ')}`);
       for (const point of record.checkpoints.filter(c => c.method === 'runtime-copy')) {
         const resource = record.resources.find(r => updateResourceKey(r) === point.resource)!;
         const original = plan.instances.find(i => i.name === resource.name)!;
@@ -1323,47 +1739,42 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       }
       for (const point of record.checkpoints.filter(c => c.method === 'volume-snapshot')) {
         const resource = record.resources.find(r => updateResourceKey(r) === point.resource)!;
-        await this.assertVolumeOwner(record, resource);
-        await effect('PUT', volumeURL(resource.scope, resource.name), { restore: point.reference });
-        await this.restoreVolumeDescription(record, resource);
+        await this.restoreSnapshot(record, resource, point);
       }
       const pg = await this.postgres(record);
       if (pg) {
-        const header = JSON.parse(this.workspace(record).get('postgres-header').toString());
-        const checkpoint: AppUpdatePostgresCheckpoint = { ...header, bytes: this.workspace(record).get('postgres-dump') };
-        let retained: AppUpdatePostgresSecurity | undefined;
-        try {
-          const value = JSON.parse(this.workspace(record).get('postgres-security').toString());
-          retained = { ...value, bytes: this.workspace(record).get('postgres-security-bytes') };
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-        }
-        await pg.restore(this.fence(record), checkpoint, {
-          security: retained,
-          persistSecurity: async security => {
-            const { bytes, ...header } = security;
-            this.workspace(record).put('postgres-security-bytes', bytes);
-            this.workspace(record).put('postgres-security', Buffer.from(JSON.stringify(header)));
-          },
-        });
+        await this.restorePostgres(record, pg);
       }
       // Current policy and credential metadata wins. Restore only update-owned fields: `credentials` (the sign-in
       // details shown for the app) and `lateSecrets` are ones since an update writes them, and so are the home
       // network NIC, USB devices and GPU (`lan`, `usbDevices`, `gpu`), whose devices the restore puts back with the
       // container, the host ports (`ports`), whose proxy devices come back the same way, and the storage record
-      // (`storageVolumes`, `sharedFolders`): a shared folder the update added is unmounted with the container's
+      // (`storageVolumes`, `sharedFolders`, `householdFolders`): a shared folder the update added is unmounted with the container's
       // devices, so no record names it.
       const current = await readInstallMetadata(record.appId);
       if (!current) throw new Error('App metadata disappeared during recovery');
       const restored = { ...current };
-      const keys = ['installedVersion', 'catalogKey', 'itemKind', 'sourceId', 'sourceName', 'sourceRepoUrl',
-        'manifestSource', 'manifestPath', 'manifestRepo', 'manifestBranch', 'manifestDigest',
-        'nativeArtifacts', 'containers', 'credentials', 'lateSecrets',
-        'lan', 'usbDevices', 'gpu', 'execSidecars', 'ports',
-        'jobContainers', 'jobImages', 'routes', 'storageVolumes', 'sharedFolders'] as const;
-      for (const key of keys) {
-        if (Object.hasOwn(plan.metadata, key)) Object.assign(restored, { [key]: plan.metadata[key] });
-        else delete restored[key];
+      this.restoreReleaseMetadata(plan, restored);
+      // An intent to publish is enough: the write could have landed before the journal acknowledged it.
+      const restoreSignIn = record.steps.some(s => s.id === SSO_CLIENT_STEP)
+        && record.steps.some(s => s.id === 'publish-install-metadata');
+      if (restoreSignIn) {
+        for (const key of ['enableSSO', 'hasSSO', 'ssoSlug', 'ssoClientId', 'ssoEntryUrl'] as const) {
+          if (Object.hasOwn(plan.metadata, key)) Object.assign(restored, { [key]: plan.metadata[key] });
+          else delete restored[key];
+        }
+        // Only the YouEye ID selection belonged to this update. Keep any other integration choices as they are now.
+        if (!plan.metadata.selectedIntegrations?.includes('youeye-id') && restored.selectedIntegrations?.includes('youeye-id')) {
+          const kept = restored.selectedIntegrations.filter(id => id !== 'youeye-id');
+          if (kept.length || plan.metadata.selectedIntegrations) restored.selectedIntegrations = kept;
+          else delete restored.selectedIntegrations;
+        }
+      }
+      if (record.steps.some(s => s.id === 'set-volume-backups')) {
+        const { setVolumeBackup } = await import('./storage');
+        for (const volume of restored.storageVolumes ?? []) {
+          if (!volume.attachmentOnly && !volume.sharedGroup) await setVolumeBackup(volume);
+        }
       }
       await saveInstallMetadata(restored);
       await restoreInstalledAppUpdateState(record.appId, plan.installed);
@@ -1486,7 +1897,8 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
         + 'yet; the app reconciler writes it:', error);
     }
   }
-  async cleanup(record: AppUpdateRecord): Promise<void> {
+  async cleanup(record: AppUpdateRecord,
+    remaining?: { roots: ReadonlyMap<string, string>; keep: () => Promise<boolean> }): Promise<void> {
     if (this.noProviderEffects(record)) {
       this.workspace(record).remove();
       return;
@@ -1497,8 +1909,8 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       // but before journal acknowledgement by proving every external point is
       // absent. Missing payload alone is never accepted as cleanup evidence.
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT'
-        || !record.steps.some(s => s.id === 'reopen-compatible-app' && s.state === 'completed')
-        || (!record.commit && !record.rollbackVerifiedAt)) throw error;
+        || (!record.removalRequestedAt && (!record.steps.some(s => s.id === 'reopen-compatible-app' && s.state === 'completed')
+          || (!record.commit && !record.rollbackVerifiedAt)))) throw error;
       for (let i = 0; i < Object.keys(record.originalRunning).length * 2; i++) {
         if (await optionalInstance(runtimeReference(record, i))) throw new Error('Cleanup plan missing with retained runtimes');
       }
@@ -1518,21 +1930,51 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       return;
     }
     const pg = await this.postgres(record);
+    if (record.removalRequestedAt) {
+      // The database was verified before retention, or remains closed for
+      // explicit deletion. Never reopen an absent database during cleanup.
+      if (pg && !record.steps.some(s => ['keep-postgres', 'delete-postgres'].includes(s.id) && s.state === 'completed')) {
+        throw new Error('Removal database has not been checked');
+      }
+      if (plan.databaseMove && !record.commit && !record.rollbackVerifiedAt && record.steps.some(s => s.id.startsWith('database-move-'))
+        && !record.steps.some(s => ['keep-own-postgres', 'delete-own-postgres'].includes(s.id) && s.state === 'completed')) {
+        throw new Error('The app database has no verified removal outcome');
+      }
+      // An interrupted update may have created a client before publishing it in the install record.
+      if (!record.commit && !record.rollbackVerifiedAt && record.steps.some(s => s.id === SSO_CLIENT_STEP)) {
+        const { failed } = await restoreUpdateSignIn(record, plan.ssoBackchannel, plan.metadata);
+        if (failed.length) throw new Error(`Could not undo ${failed.join(', ')}`);
+      }
+      if (!record.steps.some(s => s.id === 'detach-move-staging')) await this.ingress(record, false);
+    }
     if (pg) await pg.cleanupStaging();
-    // A database move's dump (its staging volume, detached by the move or by the rollback's runtime swap).
-    if (plan.databaseMove) await this.removeMoveStaging(record, plan.databaseMove);
+    if (plan.databaseMove) {
+      const staging = await this.reconcileMoveStaging(record, plan, false);
+      if (staging) {
+        if (remaining && await remaining.keep()) return;
+        await effect('DELETE', volumeURL(plan.databaseMove.pool, staging.name));
+        if (await this.moveStaging(record, plan)) throw new Error('Database dump cleanup did not finish');
+      }
+    }
     // Cleanup enumeration derives names from operation ownership, never a broad prefix.
     const names = Object.keys(record.originalRunning);
     for (let index = 0; index < names.length * 2; index++) {
       const reference = runtimeReference(record, index);
+      if (remaining && [...remaining.roots.values()].includes(reference)) continue;
       const copy = await incusRequest<Instance>('GET', `/1.0/instances/${e(reference)}`);
       if (copy.type === 'error' && copy.error_code === 404) continue;
       if (copy.type === 'error' || copy.metadata.config['user.youeye.update_operation'] !== record.id) {
         throw new Error('Cleanup runtime ownership cannot be verified');
       }
+      if (remaining && await remaining.keep()) return;
       await deleteInstance(reference);
     }
     for (const resource of record.resources.filter(r => r.kind === 'volume' && r.mutable)) {
+      if (plan.databaseMove?.volume === resource.name && plan.databaseMove.pool === resource.scope
+        && record.steps.some(s => s.id === 'delete-own-postgres' && s.state === 'completed')) {
+        if (!await this.moveVolumeAbsent(plan)) throw new Error('Deleted database volume reappeared');
+        continue;
+      }
       await this.assertVolumeOwner(record, resource);
       await this.restoreVolumeDescription(record, resource);
       const url = `${volumeURL(resource.scope, resource.name)}/snapshots/${e(pointName(record))}`;
@@ -1541,10 +1983,28 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       if (snapshot.type === 'error' || snapshot.metadata.description !== `youeye-app-update:${record.id}`) {
         throw new Error('Cleanup volume checkpoint ownership cannot be verified');
       }
+      if (remaining && await remaining.keep()) return;
       await effect('DELETE', url);
     }
     await clearRecoveryLabels(record.id, names);
-    this.workspace(record).remove();
+    // For a missing instance its checkpoint is the last root, so dispose of it
+    // like a container only after the other cleanup and a fresh keep check.
+    if (remaining) {
+      for (const [name, reference] of remaining.roots) {
+        const copy = await optionalInstance(reference);
+        if (!copy || copy.config['user.youeye.update_operation'] !== record.id
+          || copy.config['user.youeye.update_source'] !== name || await containerState(reference) !== 'Stopped') {
+          throw new Error('Last runtime copy changed during removal');
+        }
+        if (await remaining.keep()) return;
+        await deleteInstance(reference);
+      }
+    }
+    // External points may go before the containers. The encrypted dump and
+    // current security stay until the journal commits the removal outcome.
+    if (!record.removalRequestedAt || (!pg && !record.steps.some(s => s.id === 'detach-move-staging'))) {
+      this.workspace(record).remove();
+    }
   }
 }
 
@@ -1627,7 +2087,11 @@ export async function planDatabaseMove(metadata: InstallMetadata, target: AppMan
   }
   const volume = (metadata.storageVolumes ?? []).find(v => v.containerName === container && !v.readOnly
     && v.containerPath.replace(/\/+$/, '') === dataPath);
-  if (!volume) code('database-move-unsupported', `The app's own database does not keep PGDATA (${dataPath}) on a data volume of its own.`);
+  if (!volume || volume.sharedGroup || volume.attachmentOnly || volume.backup === false
+    || !volume.dataOwnerId || !volume.installationId || volume.installationId !== metadata.installationId
+    || volume.appId !== metadata.appId) {
+    code('database-move-unsupported', `The app's own database needs a private, backed-up data volume at ${dataPath}.`);
+  }
   const state = await read<{ usage?: { used: number } }>(`${volumeURL(volume.pool, volume.name)}/state`);
   if (!Number.isSafeInteger(state.usage?.used)) code('unknown-recovery-capacity', 'The database volume\'s size could not be measured.');
   return { container, spec, pool: volume.pool, volume: volume.name, dataPath, adminUser,

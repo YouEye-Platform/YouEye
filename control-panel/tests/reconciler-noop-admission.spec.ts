@@ -13,7 +13,7 @@ function fixture() {
   const damaged: string[] = []; const networkSkipped: string[] = []; let locked = false; let denied = false; let audited = true; let drift = false;
   class AdmissionError extends Error {}
   class UIProjectionDriftError extends Error {}
-  const warnings: string[] = []; let auditFailure: Error | null = null; const corrupt = new Set<string>();
+  const warnings: string[] = []; let auditFailure: Error | null = null; const auditRounds: unknown[] = []; const corrupt = new Set<string>();
   /** Installs a Control Panel restart cut whose own cleanup is still to run (install-tracker.ts). */
   const interrupted = new Set<string>();
   const mocks: Record<string, any> = {
@@ -46,6 +46,8 @@ function fixture() {
       listAppNetworks: async () => metadata.map(m => ({ appId: m.appId, state: 'active' })),
       hasActiveAppNetwork: async (id: string) => { assert.ok(locked); visible.push(id); return true; },
     },
+    // Pi-hole's host records for the box's names: in step, nothing to write.
+    '@/lib/apps/box-names-dns': { reconcileBoxHostRecords: async () => false },
     '@/lib/incus/server': {
       incusRequest: async () => ({ metadata: metadata.flatMap(m => m.containers.map(name => ({ name }))) }),
       execCommand: async () => ({ exitCode: 0, stdout: JSON.stringify([...registrations].map(([id, connections]) => ({ id, connections }))) }),
@@ -53,6 +55,7 @@ function fixture() {
     // Each pass reads the registrations itself: the cache across passes is ui-registrations-cache.spec.ts's.
     './ui-registrations-cache': { uiRegistrationsFor: async (_key: string, read: () => Promise<unknown>) => ({ list: await read(), fresh: true }), forgetUIRegistrations() {} },
     '../bridges/manager': { UIProjectionDriftError, refreshConnectionGrants: async () => [], startRewirePass: async () => [], pushConnectionsToUI: async (id: string, options: any) => {
+      if (options.auditOnly) auditRounds.push(options.round);
       if (auditFailure && id === 'example0' && options.auditOnly) throw auditFailure;
       if (drift && id === 'example0') {
         if (options.auditOnly) throw new UIProjectionDriftError('projection requires repair');
@@ -67,7 +70,7 @@ function fixture() {
   return {
     reconcile: exports.reconcileApps, damaged, resolved, admitted, writes, visible, operations, warnings,
     drift() { drift = true; }, deny() { denied = true; }, invalidate() { audited = false; },
-    failAudit(error: Error) { auditFailure = error; }, corrupt, networkSkipped, interrupted, metadata,
+    failAudit(error: Error) { auditFailure = error; }, auditRounds, corrupt, networkSkipped, interrupted, metadata,
   };
 }
 
@@ -150,4 +153,16 @@ test('an install a Control Panel restart cut is left to its own cleanup even wit
   assert.equal(result.unresolved.length, 0);
   assert.ok(f.admitted.includes('example0'), 'looked at under its lock');
   assert.deepEqual(f.writes, [], 'no installed-app entry, no projection for an installing record');
+});
+
+test('every audit of a pass gets the same address round, and the next pass a new one', async () => {
+  const f = fixture();
+  await f.reconcile();
+  assert.equal(f.auditRounds.length, f.metadata.length);
+  assert.ok(f.auditRounds[0] && typeof f.auditRounds[0] === 'object');
+  assert.ok(f.auditRounds.every((round: unknown) => round === f.auditRounds[0]));
+  const first = f.auditRounds[0];
+  f.auditRounds.length = 0;
+  await f.reconcile();
+  assert.notEqual(f.auditRounds[0], first);
 });

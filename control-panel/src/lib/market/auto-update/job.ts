@@ -36,7 +36,7 @@ import type { InstallMetadata } from '../types';
 
 /** Held: the update waits for the owner. */
 export const HELD_CODES = new Set(['input-required', 'input-invalid', 'setup-changed', 'source-changed', 'source-not-accepted', 'source-unavailable',
-  'web-page-changed']);
+  'web-page-changed', 'draft-needs-request', 'folders-widened', 'folders-refused']);
 /** Nights an update may be skipped before it is held. */
 export const SKIPPED_NIGHTS_BEFORE_HELD = 3;
 /** Parts of the System: never taken as apps (the system containers and YouEye AI are `SystemPartUpdate`s). */
@@ -217,12 +217,15 @@ const MESSAGES: Record<string, string> = {
   'input-required': 'This version needs a value from you. Update it yourself to give it.',
   'input-invalid': 'This version needs a value from you. Update it yourself to give it.',
   'setup-changed': 'This version runs new setup steps that need your approval. Update it yourself to approve them.',
+  'folders-widened': 'This version wants more of the household folders. Update it yourself to allow it.',
+  'folders-refused': 'This version uses household folders this box can\'t give it. Update it yourself to see why.',
   'source-changed': 'The app\'s Market source now points at another market. Choose its source on the app\'s page.',
   'source-not-accepted': 'The app\'s Market source is not accepted. Accept it or choose another source.',
   'source-unavailable': 'The app has no update source. Choose one on the app\'s page.',
   'skipped-nights-space': 'The update could not start three nights in a row: too little free space for its download and restore point. Free some space, then update it yourself.',
   'skipped-nights': 'The update could not start three nights in a row. Update it yourself to see why.',
   'web-page-changed': 'This version changes how the app is reached and needs you. Update it yourself.',
+  'draft-needs-request': 'A newer draft of this app is installed only when its AI agent asks to update it and you allow that on the box.',
   'rolled-back': 'The update failed and the app was put back as it was. It is not tried again automatically.',
   'recovery-required': 'The update failed and the app waits for recovery. Open the app in Settings → Apps.',
 };

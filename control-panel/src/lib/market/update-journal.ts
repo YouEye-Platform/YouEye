@@ -5,6 +5,8 @@
  * A receipt records intent, not proof that an external mutation completed.
  * An unfinished step must be reconciled/restored, never automatically replayed.
  */
+import { validMissingAppData, type MissingAppData } from './missing-data';
+import { isUuid } from '../../../../shared/admission';
 import {
   constants, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
   readFileSync, readSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
@@ -65,6 +67,10 @@ export interface AppUpdateRecord {
   errorCode?: string;
   commit?: { metadataAfterSHA256: string; verifiedAt: string };
   rollbackVerifiedAt?: string;
+  recoveryFailures?: { at: string; cause: 'restore' | 'start' | 'cleanup' | 'fence' }[];
+  removalRequestedAt?: string;
+  verifiedRemoval?: { installationId: string; keepData: boolean; droppedDb: boolean; missingData?: MissingAppData };
+  endedByRemovalAt?: string;
   cleanupComplete: boolean;
 }
 
@@ -117,6 +123,7 @@ function validate(value: unknown): AppUpdateRecord {
     'schema', 'id', 'appId', 'revision', 'phase', 'createdAt', 'updatedAt', 'source', 'target',
     'resources', 'originalRunning', 'metadataBeforeSHA256', 'checkpoints', 'steps',
     'recoveryPolicy', 'errorCode', 'commit', 'rollbackVerifiedAt', 'cleanupComplete', 'operationKind',
+    'recoveryFailures', 'removalRequestedAt', 'verifiedRemoval', 'endedByRemovalAt',
   ]);
   if (Object.keys(r).some(key => !allowed.has(key))
     || r.schema !== APP_UPDATE_SCHEMA || !operationId.test(r.id)
@@ -129,6 +136,11 @@ function validate(value: unknown): AppUpdateRecord {
     || r.recoveryPolicy !== 'restore-before-retry'
     || typeof r.cleanupComplete !== 'boolean'
     || (r.errorCode !== undefined && !/^[a-z][a-z0-9_-]{0,95}$/.test(r.errorCode))) fail();
+  if (r.recoveryFailures !== undefined && (!Array.isArray(r.recoveryFailures) || !r.recoveryFailures.length
+    || r.recoveryFailures.length > 32 || r.recoveryFailures.some(f => !f || !validTime(f.at)
+      || !['restore', 'start', 'cleanup', 'fence'].includes(f.cause) || Object.keys(f).length !== 2))) fail();
+  if (r.removalRequestedAt !== undefined && (!r.recoveryFailures || !validTime(r.removalRequestedAt))) fail();
+  if (r.endedByRemovalAt !== undefined && (!r.removalRequestedAt || !validTime(r.endedByRemovalAt) || r.phase !== 'cleanup')) fail();
   for (const identity of [r.source, r.target]) {
     if (!identity || Object.keys(identity).some(k => !['manifestSHA256', 'artifactSHA256'].includes(k))
       || !digest.test(identity.manifestSHA256) || !Array.isArray(identity.artifactSHA256)
@@ -176,6 +188,14 @@ function validate(value: unknown): AppUpdateRecord {
       || !['intent', 'completed'].includes(step.state)) fail();
   }
   if (new Set(r.steps.map(s => s.id)).size !== r.steps.length) fail();
+  if (r.verifiedRemoval !== undefined && (!r.removalRequestedAt || !r.verifiedRemoval
+    || Object.keys(r.verifiedRemoval).some(key => !['installationId', 'keepData', 'droppedDb', 'missingData'].includes(key))
+    || (r.verifiedRemoval.missingData !== undefined && (!r.verifiedRemoval.keepData || !validMissingAppData(r.verifiedRemoval.missingData)))
+    || !isUuid(r.verifiedRemoval.installationId)
+    || typeof r.verifiedRemoval.keepData !== 'boolean' || typeof r.verifiedRemoval.droppedDb !== 'boolean'
+    || (r.verifiedRemoval.keepData && r.verifiedRemoval.droppedDb)
+    || !r.steps.some(s => s.id === 'remove-checkpoints' && s.state === 'completed'))) fail();
+  if (r.endedByRemovalAt && !r.steps.some(s => s.id === 'remove-checkpoints' && s.state === 'completed')) fail();
   if (r.commit && (Object.keys(r.commit).some(k => !['metadataAfterSHA256', 'verifiedAt'].includes(k))
     || !digest.test(r.commit.metadataAfterSHA256) || !validTime(r.commit.verifiedAt))) fail();
   if (r.rollbackVerifiedAt !== undefined && !validTime(r.rollbackVerifiedAt)) fail();
@@ -184,11 +204,11 @@ function validate(value: unknown): AppUpdateRecord {
   if (r.commit && !['committed', 'cleanup'].includes(r.phase)) fail();
   if (r.phase === 'committed' && !r.commit) fail();
   if (r.phase === 'rolled_back' && !r.rollbackVerifiedAt) fail();
-  if (r.phase === 'cleanup' && !r.commit && !r.rollbackVerifiedAt) fail();
-  if ((['committed', 'rolled_back'].includes(r.phase) || r.cleanupComplete)
+  if (r.phase === 'cleanup' && !r.commit && !r.rollbackVerifiedAt && !r.endedByRemovalAt) fail();
+  if (!r.endedByRemovalAt && (['committed', 'rolled_back'].includes(r.phase) || r.cleanupComplete)
     && r.steps.some(s => s.state === 'intent')) fail();
-  if (r.phase === 'cleanup' && r.steps.some(s => s.state === 'intent' && s.phase !== 'cleanup')) fail();
-  if (r.cleanupComplete && (r.phase !== 'cleanup' || (!r.commit && !r.rollbackVerifiedAt))) fail();
+  if (!r.endedByRemovalAt && r.phase === 'cleanup' && r.steps.some(s => s.state === 'intent' && s.phase !== 'cleanup')) fail();
+  if (r.cleanupComplete && (r.phase !== 'cleanup' || (!r.commit && !r.rollbackVerifiedAt && !r.endedByRemovalAt))) fail();
   if ((['prepared', 'applying', 'verifying', 'committed'].includes(r.phase) || r.commit)
     && r.resources.some(resource => resource.mutable && resource.kind !== 'app'
       && !r.checkpoints.some(c => c.resource === updateResourceKey(resource)))) fail();
@@ -458,6 +478,8 @@ export class AppUpdateJournalLease {
     if (authority !== persistenceAuthority) fail();
   }
 
+  get directory() { return this.store.directory; }
+
   snapshot(): AppUpdateRecord { return structuredClone(this.record); }
 
   assertActive(): void { this.executor.assertHeld(); }
@@ -539,10 +561,39 @@ export class AppUpdateJournalLease {
     this.save({ phase: 'recovery_required', errorCode });
   }
 
+  failedRecovery(cause: NonNullable<AppUpdateRecord['recoveryFailures']>[number]['cause']): void {
+    this.save({ recoveryFailures: [...(this.record.recoveryFailures ?? []).slice(-31), { at: new Date().toISOString(), cause }] });
+  }
+
+  requestRemoval(): void {
+    if (!this.record.recoveryFailures?.length) throw new Error('Recover the app first');
+    if (['committed', 'rolled_back'].includes(this.record.phase)) this.transition('cleanup');
+    if (!this.record.removalRequestedAt) this.save({ removalRequestedAt: new Date().toISOString() });
+  }
+
+  verifyRemoval(verifiedRemoval: NonNullable<AppUpdateRecord['verifiedRemoval']>): void {
+    if (this.record.verifiedRemoval) throw new Error('Removal is already verified');
+    this.save({ verifiedRemoval });
+  }
+
+  finishRemoval(): void {
+    if (!this.record.removalRequestedAt) throw new Error('Removal was not requested');
+    if (!this.record.steps.some(s => s.id === 'remove-checkpoints' && s.state === 'completed')) {
+      throw new Error('Removal checkpoint cleanup is not verified');
+    }
+    if (!this.record.verifiedRemoval) throw new Error('Removal is not verified');
+    if (!this.record.endedByRemovalAt) {
+      // Superseded intents did not complete. Leave their evidence in the receipt.
+      this.save({ phase: 'cleanup', endedByRemovalAt: new Date().toISOString(),
+        errorCode: 'ended-by-removal' });
+    }
+    this.finishCleanup();
+  }
+
   finishCleanup(): void {
     if (this.record.cleanupComplete) return;
     this.assertActive();
-    if (this.record.phase !== 'cleanup' || this.record.steps.some(s => s.state === 'intent'
+    if (this.record.phase !== 'cleanup' || !this.record.endedByRemovalAt && this.record.steps.some(s => s.state === 'intent'
       && !/^release-[a-f0-9]{64}$/.test(s.id))) {
       throw new Error('App update cleanup is not verified');
     }

@@ -8,7 +8,7 @@ import path from "node:path";
 import { backByHistory, backChain, backTarget, edgeSwipeAllowed, stackMove } from "../src/components/settings-shell/settings-stack";
 
 const sections = ["/settings/profile", "/settings/appearance", "/settings/language", "/settings/privacy", "/settings/apps",
-  "/settings/ai", "/settings/general", "/settings/users", "/settings/network", "/settings/backup", "/settings/updates", "/settings/system"];
+  "/settings/ai", "/settings/keys", "/settings/general", "/settings/users", "/settings/drive", "/settings/network", "/settings/backup", "/settings/updates", "/settings/system"];
 const at = (pathname: string, search = "") => ({ pathname, search });
 
 test("Back goes where the Back link goes", () => {

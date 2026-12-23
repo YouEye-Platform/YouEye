@@ -28,10 +28,12 @@ import { popularityOf } from './popularity-view';
 import { currentMarket, requestMarketRefresh, type AcceptedMarket } from './market-store';
 import { nativePackageOf } from './native-artifact';
 import type { CatalogWarning } from './partial-catalog';
+import { EMPTY_DICTIONARY, mergedDictionary, type HouseholdDictionary } from './household-dictionary';
 import { gateOnlyReason, recordedGateBypass } from './public-access';
 import { usbSlots } from './usb-devices';
 import { appNeedsGpu, appUsesGpu, gpuHeldByMemory, gpuUses } from './gpu';
 import { inputPrompt } from './app-format/inputs';
+import { signInPrompt, type SignInPrompt } from './app-format/sign-in';
 import { signsOutWithAccount } from './signs-out';
 import type { AppManifest, Catalog, CatalogEntry, MarketApp, MarketBundle, MarketCategory, MarketCuration } from './types';
 import {
@@ -258,6 +260,33 @@ async function manifestOfApp(accepted: AcceptedMarket, source: MarketSource, app
   };
 }
 
+/**
+ * The box's accepted copy of the official Market for the setup's starter list (`lib/setup/starter-apps.ts`): its
+ * apps, its bundles' ids, and an app's manifest as an install reads it (refused when this box can't use it).
+ */
+export async function readOfficialMarketApps(): Promise<{
+  apps: MarketIndexEntry[]; bundles: string[]; manifest(appId: string): Promise<AppManifest>;
+}> {
+  const source = await officialSource();
+  const accepted = await currentMarket(source);
+  const version = await boxVersion();
+  return {
+    apps: accepted.index.apps,
+    bundles: accepted.index.bundles.map((bundle) => bundle.id),
+    async manifest(appId) {
+      const entry = accepted.index.apps.find((candidate) => candidate.id === appId);
+      if (!entry) throw new Error('the market does not list it');
+      return manifestOfEntry(accepted, source, entry, version).manifest;
+    },
+  };
+}
+
+/** The picture the official Market names for an app (`h/files/<sha256>.<ext>`), or null (the dashboard's install row). */
+export async function officialMarketIconFile(appId: string): Promise<string | null> {
+  const accepted = await currentMarket(await officialSource());
+  return accepted.index.apps.find((entry) => entry.id === appId)?.icon ?? null;
+}
+
 /** An app by id from the official Market (for display; installs and updates use `resolveCatalogApp`). */
 export async function fetchManifest(appId: string): Promise<AppManifest> {
   const source = await officialSource();
@@ -400,6 +429,8 @@ export function manifestToMarketApp(manifest: AppManifest, source?: MarketSource
       kind: slot.kind, label: slot.label, match: slot.match ?? [] })) } : {}),
     // The values the owner types (`inputs:`): the dialog asks for them; a value is never part of a listing.
     ...(manifest.inputs?.length ? { inputs: manifest.inputs.map(inputPrompt) } : {}),
+    // The sign-in the owner may choose (`credentials[].choose`): its label, default user name and rules, never a value.
+    ...(signInPrompts(manifest).length ? { signIn: signInPrompts(manifest) } : {}),
     // Host ports (the install dialog lists them and asks for another number when one is taken).
     ...(manifest.containers.some((container) => container.ports?.length) ? { ports: manifest.containers.flatMap((container) =>
       (container.ports ?? []).map((port) => ({ name: port.name, container: container.name, protocol: port.protocol,
@@ -528,6 +559,33 @@ async function enabledMarkets(sources?: MarketSource[]): Promise<Array<{ source:
   return results.flatMap((result, index) => (result.status === 'fulfilled' ? [{ source: list[index], accepted: result.value }] : []));
 }
 
+// ─── Household folders ────────────────────────────────────
+
+/** The official Market's dictionary from its accepted copy (empty when the box has none yet or it is turned off). */
+export async function officialDictionary(): Promise<HouseholdDictionary> {
+  try {
+    return (await currentMarket(await officialSource())).index.dictionary ?? EMPTY_DICTIONARY;
+  } catch {
+    return EMPTY_DICTIONARY;
+  }
+}
+
+/**
+ * The household folders dictionary an app's kinds resolve through (docs/market.md "Household folders"): the official
+ * Market's, plus the ids its own market adds; whole-space grants only from its own market. `sourceId` null is an app
+ * added by URL or from a file: the official dictionary, and no grant.
+ */
+export async function householdDictionaryFor(sourceId: string | null): Promise<HouseholdDictionary> {
+  const official = await officialDictionary();
+  if (sourceId === null) return mergedDictionary(official, null, { ownIsOfficial: false });
+  const source = (await getConfiguredMarketSources()).find((candidate) => candidate.id === sourceId);
+  if (!source) return mergedDictionary(official, null, { ownIsOfficial: false });
+  if (isOfficialMarketSource(source)) return mergedDictionary(official, null, { ownIsOfficial: true });
+  let own: HouseholdDictionary = EMPTY_DICTIONARY;
+  try { own = (await currentMarket(source)).index.dictionary ?? EMPTY_DICTIONARY; } catch { /* its copy is not there: official only */ }
+  return mergedDictionary(official, own, { ownIsOfficial: false });
+}
+
 /**
  * Market category metadata (pills, labels, icons, ordering, fallback tiles) of the enabled sources. Categories are
  * merged by id across sources in priority order (the first source to declare a category id wins) and returned
@@ -619,4 +677,9 @@ export async function fetchBundle(id: string, sourceId?: string | null): Promise
  */
 export function clearCatalogCache(sourceId?: string | null): void {
   requestMarketRefresh(sourceId);
+}
+
+/** The credentials entries whose sign-in the owner may choose at install, as the install dialog asks for them. */
+function signInPrompts(manifest: Pick<AppManifest, 'credentials'>): SignInPrompt[] {
+  return (manifest.credentials ?? []).map(signInPrompt).filter((prompt): prompt is SignInPrompt => prompt !== null);
 }

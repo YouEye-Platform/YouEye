@@ -375,3 +375,114 @@ html:has([data-youeye-overlay-embed]) body {
     animation-duration: 150ms;
   }
 }
+
+/* Home walkthrough. The modal's transparent top layer also keeps the drawer and its frame inert. */
+.ye-tour {
+  position: fixed;
+  inset: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  overflow: hidden;
+  background: transparent;
+  overscroll-behavior: contain;
+  touch-action: pinch-zoom;
+  animation: ye-tour-fade .2s ease-out;
+}
+.ye-tour::backdrop { background: transparent; }
+.ye-tour-light {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 0;
+  height: 0;
+  border-radius: 14px;
+  box-shadow: 0 0 0 200vmax #18202666;
+  transition-property: left, top, width, height;
+  transition-duration: .32s;
+  transition-timing-function: cubic-bezier(.22,.8,.24,1);
+}
+.dark .ye-tour-light { box-shadow: 0 0 0 200vmax #0000008c; }
+.ye-tour-light[style]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: 0 0 0 1.5px #ffffffb3;
+}
+.ye-tour-panel {
+  position: absolute;
+  width: 320px;
+  max-width: calc(100% - 24px);
+  border-radius: 12px;
+  color: var(--popover-foreground);
+  background: var(--popover);
+  border: 1px solid var(--border);
+  box-shadow: 0 12px 36px rgb(16 32 44 / .16), 0 2px 6px rgb(16 32 44 / .08);
+  animation: ye-tour-arrive .18s ease-out .18s backwards;
+}
+.ye-tour-panel[data-phone="true"] { width: 300px; }
+.ye-tour-panel[data-stop="welcome"] {
+  top: 50%;
+  left: 50%;
+  translate: -50% -50%;
+  animation-delay: 0s;
+}
+.ye-tour-content {
+  position: relative;
+  padding: 18px 18px 14px;
+  max-height: calc(100dvh - 26px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.ye-tour-panel h2 { font-size: 1rem; font-weight: 600; margin-bottom: 4px; }
+.ye-tour-panel[data-stop="welcome"] h2 { font-size: 1.1875rem; font-weight: 500; }
+.ye-tour-panel p { font-size: .90625rem; line-height: 1.5; text-wrap: pretty; }
+.ye-tour-panel button {
+  min-height: 36px;
+  padding: 0 10px;
+  cursor: pointer;
+  border-radius: 10px;
+  font-size: .875rem;
+  font-weight: 500;
+}
+.ye-tour-panel button:hover { background: var(--accent); }
+.ye-tour-panel button[data-primary] { padding: 0 14px; background: var(--primary); color: var(--primary-foreground); }
+.ye-tour-panel button[data-primary]:hover { opacity: .9; }
+.ye-tour-panel[data-phone="true"] button { min-height: 44px; }
+.ye-tour-panel button:focus { outline: 2px solid var(--ring); outline-offset: 2px; }
+.ye-tour-panel[data-quiet="true"] button:focus { outline: none; }
+.ye-tour-tip {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  background: inherit;
+  border: inherit;
+  border-bottom: none;
+  border-right: none;
+  translate: -50% -50%;
+}
+[data-side="below"] .ye-tour-tip { left: var(--tip); top: 0; rotate: 45deg; }
+[data-side="above"] .ye-tour-tip { left: var(--tip); top: 100%; rotate: 225deg; }
+[data-side="left"] .ye-tour-tip { left: 100%; top: var(--tip); rotate: 135deg; }
+[data-side="right"] .ye-tour-tip { left: 0; top: var(--tip); rotate: -45deg; }
+.ye-tour-note {
+  position: fixed;
+  z-index: 101;
+  width: 280px;
+  padding: 12px 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  animation: ye-tour-fade .2s ease-out;
+}
+@keyframes ye-tour-arrive { from { opacity: 0; transform: translateY(4px); } }
+@keyframes ye-tour-fade { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .ye-tour-light { transition: none; }
+  .ye-tour, .ye-tour-panel { animation: ye-tour-fade .1s linear; }
+}

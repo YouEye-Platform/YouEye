@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { appOpenUrl } from '../src/components/settings-shell/app-open-url';
 
 // Source-regression checks for the Settings Apps list (reconcile).
 // Run: CONTROL_PANEL_ROOT="$PWD" pnpm exec node --import tsx --test tests/settings-apps.spec.ts
@@ -34,4 +35,19 @@ test('no raw text inputs introduced on the list view', () => {
   const c = read('src/components/settings-shell/apps-client.tsx');
   // the confirm-dialog checkboxes are allowed; assert no text inputs were added to the list
   assert.doesNotMatch(c, /<input type="text"/);
+});
+
+test("Open goes to a running app's web page when it has one", () => {
+  const page = { url: 'https://editor.example.test' };
+  const instructions = { url: 'https://example.test/connect/ollama', connect: { noWebPage: true } };
+  assert.equal(appOpenUrl(instructions), null);
+  assert.equal(appOpenUrl(page, false, true), null);
+  assert.equal(appOpenUrl(page, true), null);
+  assert.equal(appOpenUrl({ url: null }), null);
+  assert.equal(appOpenUrl(page), page.url);
+  assert.equal(appOpenUrl({ ...page, connect: { noWebPage: false } }), page.url);
+
+  const component = read('src/components/settings-shell/apps-client.tsx');
+  assert.match(component, /appOpenUrl\(drawerApp, off, unifiedApp\?\.noWebAddress\)/);
+  assert.match(component, /\{openUrl && \(\s*<Button asChild>\s*<a href=\{openUrl\}>/);
 });

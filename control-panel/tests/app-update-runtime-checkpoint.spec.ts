@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import ts from 'typescript';
 import { containerOrder } from './fixtures/update-provider-harness';
 import { generatedSecretNames } from '../src/lib/market/manifest-secrets';
 import { setInputNames } from '../src/lib/market/app-inputs';
 import { loadSource } from './fixtures/update-provider-harness';
 import { withRealOperations } from './fixtures/update-provider-harness';
+import { AppUpdateJournalStore, updateResourceKey, type UpdateResource } from '../src/lib/market/update-journal';
+import { AppUpdateTransaction } from '../src/lib/market/update-transaction';
+import { updateDigest } from '../src/lib/market/update-workspace';
 
 function fixture() {
   const id = '12345678-1234-4234-8234-123456789abc';
@@ -34,7 +38,7 @@ function fixture() {
   const removedSecrets: string[] = [];
   const removedInputs: string[] = [];
   // The app's YouEye ID client as the identity store holds it; `restoredUris` records what a rollback wrote.
-  const clients = new Map<string, { backchannel_logout_uri: string | null }>([
+  const clients = new Map<string, { backchannel_logout_uri: string | null; public_issuer?: boolean }>([
     ['youeye-app-fixture', { backchannel_logout_uri: 'https://fixture.box.example/new-logout' }]]);
   const restoredUris: Array<[string, string | null]> = [];
   const updateSso = loadSource('lib/market/update-sso.ts', (name) => {
@@ -42,10 +46,43 @@ function fixture() {
     return {
       getClient: async (id: string) => clients.get(id) ?? null,
       setClientBackchannelLogoutUri: async (id: string, uri: string | null) => {
+        failOnce('logout');
         restoredUris.push([id, uri]);
         clients.get(id)!.backchannel_logout_uri = uri;
       },
     };
+  });
+  const bindings = new Set(clients.keys());
+  const signInState = { trust: false, doorway: false };
+  const failures = new Set<string>();
+  const failOnce = (part: string) => {
+    if (failures.delete(part)) throw new Error(`temporary ${part} failure`);
+  };
+  const signIn = loadSource('lib/market/update-sign-in.ts', (name) => {
+    if (name === '@/lib/identity/store') return {
+      getClient: async (id: string) => clients.get(id) ?? null,
+      setClientPublicIssuer: async (id: string, publicIssuer: boolean) => {
+        failOnce('issuer');
+        clients.get(id)!.public_issuer = publicIssuer;
+      },
+    };
+    if (name === '@/lib/identity/provider') return {
+      removeOAuthClient: async (id: string) => {
+        failOnce('client');
+        clients.delete(id);
+        bindings.delete(id);
+        failOnce('client-reply');
+      },
+    };
+    if (name === './caddy-ca') return {
+      removeCaddyTrustBundle: async () => { failOnce('trust'); signInState.trust = false; },
+    };
+    if (name === '@/lib/incus/app-network') return {
+      removeSystemProxyServiceDevices: async () => { signInState.doorway = false; },
+      appEgressOptionsOf: () => ({}),
+      prepareAppEgressAcl: async () => { failOnce('doorway'); },
+    };
+    return {};
   });
   const output = ts.transpileModule(readFileSync(join(import.meta.dirname, '../src/lib/market/update-provider.ts'), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -81,7 +118,10 @@ function fixture() {
     if (name === '@/lib/apps/container-order') return containerOrder();
     if (name === './update-journal') return { updateResourceKey: (r: any) => r.name };
     if (name === './metadata') return { readInstallMetadata: async () => current.value,
-      saveInstallMetadata: async (value: Record<string, any>) => { saved.push(structuredClone(value)); } };
+      saveInstallMetadata: async (value: Record<string, any>) => {
+        current.value = structuredClone(value);
+        saved.push(current.value);
+      } };
     if (name === './manifest-secrets') return { removeGeneratedSecrets: async (r: any) => {
       const names = generatedSecretNames(r);
       removedSecrets.push(...names.map((n) => `${r.appId}/${n}`));
@@ -93,6 +133,8 @@ function fixture() {
       return names;
     } };
     if (name === './update-sso') return updateSso;
+    if (name === './update-sign-in') return signIn;
+    if (name === './update-workspace') return { updateDigest };
     if (name === './install-tracker') return { describeErrorChainForLog: (error: Error) => error.message };
     if (name === './installed-apps') return { restoreInstalledAppUpdateState: async () => {} };
     if (name === './ui-manifest-sync') return { syncAppManifestObjectToUI: async () => {} };
@@ -103,7 +145,7 @@ function fixture() {
   provider.ingress = provider.bootFence = async () => {};
   provider.postgres = async () => undefined;
   return { id, original, instances, effects, provider, record, metadata, current, saved, removedSecrets, removedInputs,
-    clients, restoredUris };
+    clients, bindings, restoredUris, failures, signIn, signInState };
 }
 
 test('stopped runtime checkpoints disable local and profile NIC/proxy identities while preserving disks', async () => {
@@ -228,18 +270,214 @@ test('a rollback leaves the client alone when its update did not set the URI, or
   assert.deepEqual(f.restoredUris, []);
 });
 
-test('a rollback goes on when the identity database cannot be read: the back-channel URI is best effort', async (t) => {
+test('a late rollback retries the old logout URI even after it has restored the existing client’s issuer', async (t) => {
   const f = fixture();
-  f.instances.set('retained', { ...structuredClone(f.original), name: 'retained',
-    config: { ...f.original.config, 'user.youeye.update_operation': f.id, 'user.youeye.update_source': 'app-fixture' } });
+  const clientId = 'youeye-app-fixture';
+  const oldUri = 'https://fixture.box.example/old';
+  const client = f.clients.get(clientId)!;
+  client.public_issuer = true;
   const load = f.provider.load;
-  f.provider.load = () => ({ ...load(), ssoBackchannel: { clientId: 'youeye-app-fixture', uri: 'https://fixture.box.example/old' } });
-  f.record.steps.push({ id: 'set-sso-backchannel-logout', phase: 'applying', state: 'completed' } as any);
-  f.clients.get = () => { throw new Error('identity database unreachable'); };
-  const warnings: string[] = [];
-  t.mock.method(console, 'warn', (line: string) => { warnings.push(line); });
-  await f.provider.restore(f.record);
+  f.provider.load = () => ({ ...load(), ssoBackchannel: { clientId, uri: oldUri, publicIssuer: false } });
+  t.mock.method(console, 'warn', () => {});
+  f.failures.add('logout');
+  const recovery = lateUpdate(t, f, ['set-sso-issuer', 'set-sso-backchannel-logout']);
+
+  await assert.rejects(recovery.recover(), /Could not undo the back-channel logout address/);
+  assert.equal(recovery.store.read(recovery.id).rollbackVerifiedAt, undefined);
+  assert.equal(recovery.store.isReserved(recovery.app), true);
+  assert.deepEqual(recovery.completion, []);
+  assert.equal(client.public_issuer, false);
   assert.deepEqual(f.restoredUris, []);
-  assert.ok(warnings.some((line) => /could not restore the YouEye ID back-channel logout address/.test(line)), warnings.join('\n'));
-  assert.equal(f.saved.length > 0, true, 'the install record is restored all the same');
+
+  await recovery.recover();
+  assert.deepEqual(f.restoredUris, [[clientId, oldUri]]);
+  assert.equal(client.backchannel_logout_uri, oldUri);
+  assert.ok(recovery.store.read(recovery.id).rollbackVerifiedAt);
+  assert.equal(recovery.store.isReserved(recovery.app), false);
+  assert.deepEqual(recovery.completion, ['reopen', 'cleanup']);
+});
+
+/** Start recovery from a durable receipt, as after the updater process has exited. Incus and service effects use
+ * the fixture's adapters; the journal, reservation and the provider's restore/verify code are real. */
+function lateUpdate(t: TestContext, f: ReturnType<typeof fixture>, steps: string[], interruptedAt = 'publish-provenance') {
+  const directory = mkdtempSync(join(tmpdir(), 'app-sign-in-rollback-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const store = new AppUpdateJournalStore(directory);
+  const app: UpdateResource = { kind: 'app', scope: 'market', name: 'fixture', ownerAppId: 'fixture', mutable: false };
+  const metadata: UpdateResource = { ...app, kind: 'metadata', mutable: true };
+  const plan = Buffer.from(JSON.stringify(f.metadata));
+  const digest = updateDigest(plan);
+  const lease = store.create({ appId: 'fixture', resources: [app, metadata], originalRunning: {},
+    source: { manifestSHA256: 'a'.repeat(64), artifactSHA256: [] },
+    target: { manifestSHA256: 'b'.repeat(64), artifactSHA256: [] },
+    metadataBeforeSHA256: digest });
+  const { id } = lease.snapshot();
+  try {
+    lease.intent('initialize-recovery-plan');
+    lease.complete('initialize-recovery-plan');
+    lease.transition('quiescing');
+    lease.transition('checkpointing');
+    lease.checkpoint({ method: 'scoped-metadata', reference: 'plan', sha256: digest,
+      resource: updateResourceKey(metadata), verifiedAt: new Date().toISOString() });
+    lease.transition('prepared');
+    lease.transition('applying');
+    for (const step of steps) {
+      lease.intent(step);
+      lease.complete(step);
+    }
+    if (interruptedAt.startsWith('publish-')) lease.transition('verifying');
+    if (interruptedAt === 'publish-provenance') {
+      lease.intent('publish-install-metadata');
+      lease.complete('publish-install-metadata');
+    }
+    lease.intent(interruptedAt);
+  } finally {
+    lease.release();
+  }
+  f.provider.workspace = () => ({ get: () => plan });
+  const completion: string[] = [];
+  f.provider.reopen = async () => { completion.push('reopen'); };
+  f.provider.cleanup = async () => { completion.push('cleanup'); };
+  const recover = async () => {
+    const reopened = new AppUpdateJournalStore(directory);
+    await reopened.withExecutor(id, resumed => new AppUpdateTransaction(resumed, f.provider).recover());
+  };
+  return { store, app, id, completion, recover };
+}
+
+for (const published of [true, false]) {
+  test(`sign-in metadata is restored after a late update failure (publish acknowledged: ${published})`, async (t) => {
+    const f = fixture();
+    f.metadata.enableSSO = false;
+    f.metadata.selectedIntegrations = ['old-choice'];
+    f.current.value = { ...f.metadata, installedVersion: '2.0.0', enableSSO: true, hasSSO: true,
+      ssoSlug: 'youeye-app-fixture', ssoClientId: 'youeye-app-fixture', ssoEntryUrl: '/sign-in',
+      selectedIntegrations: ['current-choice', 'youeye-id'], publicAccess: true };
+    const target = { sso: { callback_path: '/callback' }, setups: [] };
+    assert.equal(f.signIn.updateAddsSignIn({}, target, f.current.value), false);
+    const recovery = lateUpdate(t, f, ['create-sso-client'], published ? 'publish-provenance' : 'publish-install-metadata');
+
+    await recovery.recover();
+
+    assert.equal(f.current.value.installedVersion, '1.0.0');
+    assert.equal(f.current.value.enableSSO, false);
+    for (const key of ['hasSSO', 'ssoSlug', 'ssoClientId', 'ssoEntryUrl']) {
+      assert.equal(Object.hasOwn(f.current.value, key), false, key);
+    }
+    assert.deepEqual(f.current.value.selectedIntegrations, ['current-choice']);
+    assert.equal(f.current.value.publicAccess, true);
+    assert.equal(f.clients.has('youeye-app-fixture'), false);
+    assert.equal(f.signIn.updateAddsSignIn({}, target, f.current.value), true, 'a new attempt can add sign-in');
+    assert.equal(recovery.store.isReserved(recovery.app), false);
+  });
+}
+
+test('recovery cleans up an unacknowledged client creation and can retry after a lost delete reply', async (t) => {
+  const f = fixture();
+  t.mock.method(console, 'warn', () => {});
+  const clientId = 'youeye-app-fixture';
+  // The newly created client and its binding landed, but creation was never acknowledged in the journal.
+  const recovery = lateUpdate(t, f, [], 'create-sso-client');
+  f.failures.add('client-reply');
+
+  await assert.rejects(recovery.recover(), /Could not undo the YouEye ID client/);
+  assert.equal(recovery.store.read(recovery.id).rollbackVerifiedAt, undefined);
+  assert.equal(f.clients.has(clientId), false);
+  assert.equal(f.bindings.has(clientId), false);
+
+  await recovery.recover();
+  assert.ok(recovery.store.read(recovery.id).rollbackVerifiedAt);
+  assert.equal(recovery.store.isReserved(recovery.app), false);
+});
+
+for (const part of ['issuer', 'client', 'trust', 'doorway']) {
+  test(`recovery keeps the journal and retries a failed sign-in undo (${part})`, async (t) => {
+    const f = fixture();
+    t.mock.method(console, 'warn', () => {});
+    const clientId = 'youeye-app-fixture';
+    const issuerChange = part === 'issuer';
+    const client = f.clients.get(clientId)!;
+    const load = f.provider.load;
+    f.provider.load = () => ({ ...load(), ssoBackchannel: { clientId, publicIssuer: false } });
+    client.public_issuer = true;
+    if (!issuerChange) Object.assign(f.signInState, { trust: true, doorway: true });
+    f.failures.add(part);
+    const recovery = lateUpdate(t, f, issuerChange
+      ? ['set-sso-issuer']
+      : ['create-sso-client', 'stage-identity-trust', 'open-identity-path']);
+
+    await assert.rejects(recovery.recover(), /Could not undo/);
+    const pending = recovery.store.read(recovery.id);
+    assert.equal(pending.phase, 'recovery_required');
+    assert.equal(pending.rollbackVerifiedAt, undefined);
+    assert.equal(pending.checkpoints.length, 1);
+    assert.equal(recovery.store.isReserved(recovery.app), true);
+    assert.deepEqual(recovery.completion, []);
+    if (issuerChange) assert.equal(client.public_issuer, true);
+    else {
+      assert.equal(f.clients.has(clientId), part === 'client');
+      assert.equal(f.signInState.trust, part === 'trust');
+      assert.equal(f.signInState.doorway, false);
+    }
+
+    await recovery.recover();
+
+    assert.ok(recovery.store.read(recovery.id).rollbackVerifiedAt);
+    assert.equal(recovery.store.isReserved(recovery.app), false);
+    assert.deepEqual(recovery.completion, ['reopen', 'cleanup']);
+    if (issuerChange) assert.equal(client.public_issuer, false);
+    else {
+      assert.equal(f.clients.has(clientId), false);
+      assert.deepEqual(f.signInState, { trust: false, doorway: false });
+    }
+  });
+}
+
+test('removal retries an unpublished sign-in client cleanup before discarding its recovery plan', async (t) => {
+  const f = fixture();
+  t.mock.method(console, 'warn', () => {});
+  const record = { ...f.record, originalRunning: {}, removalRequestedAt: new Date().toISOString(),
+    steps: [...f.record.steps, { id: 'create-sso-client', state: 'intent', phase: 'applying' }] };
+  let retired = false;
+  f.provider.workspace = () => ({ remove() { retired = true; } });
+  f.failures.add('client');
+
+  await assert.rejects(f.provider.cleanup(record), /Could not undo the YouEye ID client/);
+  assert.equal(retired, false);
+  assert.equal(f.clients.has('youeye-app-fixture'), true);
+
+  await f.provider.cleanup(record);
+  assert.equal(f.clients.has('youeye-app-fixture'), false);
+  assert.equal(f.bindings.has('youeye-app-fixture'), false);
+  assert.equal(retired, true);
+});
+
+test('removal uses only the matching rollback root and a keep during cleanup saves the last copy', async () => {
+  const f = fixture();
+  f.metadata.installationId = f.id;
+  const name = f.original.name;
+  const reference = 'ye-rollback-123456781234-0';
+  Object.assign(f.original.config, { 'user.youeye.app_id': 'fixture', 'user.youeye.installation_id': f.id });
+  f.instances.set(reference, { ...structuredClone(f.original), name: reference, config: { ...f.original.config,
+    'user.youeye.update_operation': f.id, 'user.youeye.update_source': name } });
+  f.instances.delete(name);
+  Object.assign(f.record.checkpoints[0], { reference, sha256: updateDigest(JSON.stringify([null, name, f.id])) });
+  await assert.rejects(f.provider.missingRemovalRoots(f.record, 'other'), /does not match/);
+  const copy = f.instances.get(reference);
+  copy.config['user.youeye.update_source'] = 'other';
+  await assert.rejects(f.provider.missingRemovalRoots(f.record, f.id), /identity mismatch/);
+  copy.config['user.youeye.update_source'] = name;
+  const roots = await f.provider.missingRemovalRoots(f.record, f.id);
+  assert.equal(roots.get(name), reference);
+  let retired = false;
+  f.provider.workspace = () => ({ remove() { retired = true; } });
+  f.provider.noProviderEffects = () => false;
+  await f.provider.cleanup(f.record, { roots, keep: async () => true });
+  assert.equal(retired, false);
+  assert.ok(f.instances.has(reference));
+  f.record.steps.push({ id: 'remove-checkpoints', state: 'intent' });
+  assert.equal((await f.provider.missingRemovalRoots(f.record, f.id)).get(name), reference);
+  await f.provider.cleanup(f.record, { roots, keep: async () => false });
+  assert.ok(!f.instances.has(reference));
+  assert.equal(retired, true);
 });

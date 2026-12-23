@@ -27,6 +27,8 @@ import { saveDirectMarketApp } from '@/lib/market/direct-apps';
 import { directAppRefusal } from '@/lib/market/source';
 import { readInputValues } from '@/lib/market/app-format/inputs';
 import { installInputsRefusal } from '@/lib/market/app-inputs';
+import { installSignInRefusal } from '@/lib/market/app-sign-in';
+import { readSignInRequest } from '@/lib/market/app-format/sign-in';
 import { identityUnavailableResponse } from '@/lib/identity/unavailable';
 import { activeAppJob } from '@/lib/market/app-queue';
 import { queueStoppedResponse } from '@/lib/http/lifecycle-busy';
@@ -57,7 +59,7 @@ export async function POST(request: NextRequest) {
  */
 async function checkedUrlInstall(request: NextRequest, session: SessionPayload): Promise<Response> {
   const auth = { session };
-  let body: { manifestUrl?: string; url?: string; subdomain?: string; domain?: string; acceptUnverifiedPublisher?: boolean; allowSetup?: boolean; adoptRetainedData?: boolean; publicAccess?: boolean; accessMode?: unknown; lanAccess?: unknown; inputs?: unknown; ports?: unknown; homeNetworkAddress?: unknown };
+  let body: { manifestUrl?: string; url?: string; subdomain?: string; domain?: string; acceptUnverifiedPublisher?: boolean; allowSetup?: boolean; adoptRetainedData?: boolean; publicAccess?: boolean; accessMode?: unknown; lanAccess?: unknown; inputs?: unknown; signIn?: unknown; ports?: unknown; homeNetworkAddress?: unknown };
   try {
     body = await request.json();
   } catch {
@@ -84,6 +86,13 @@ async function checkedUrlInstall(request: NextRequest, session: SessionPayload):
     inputs = body.inputs === undefined ? undefined : readInputValues(body.inputs) as Record<string, string>;
   } catch (error) {
     return Response.json({ error: error instanceof Error ? error.message : 'Invalid values', code: 'input-invalid' }, { status: 400 });
+  }
+  // The sign-in the owner chose (`credentials[].choose`): user names and passwords by entry id; checked below.
+  let signIn: InstallConfig['signIn'];
+  try {
+    signIn = body.signIn === undefined ? undefined : readSignInRequest(body.signIn);
+  } catch (error) {
+    return Response.json({ error: error instanceof Error ? error.message : 'Invalid sign-in', code: 'sign-in-invalid' }, { status: 400 });
   }
   const actorId = await admissionAdministrator(auth.session);
   if (!actorId) {
@@ -175,6 +184,8 @@ async function checkedUrlInstall(request: NextRequest, session: SessionPayload):
   // Every required input has a value before anything is saved (the engine checks again before it creates anything).
   const inputRefusal = await installInputsRefusal(manifest, { appId: manifest.metadata.id, inputs, adoptRetainedData: body.adoptRetainedData, subdomain, domain });
   if (inputRefusal) return inputRefusal;
+  const signInRefusal = installSignInRefusal(manifest, { signIn, adoptRetainedData: body.adoptRetainedData });
+  if (signInRefusal) return signInRefusal;
 
   // Audit log
   const sourceHost = (() => {
@@ -205,6 +216,7 @@ async function checkedUrlInstall(request: NextRequest, session: SessionPayload):
     // Whether it may reach devices on the home network; the engine defaults to what the manifest asks.
     ...(typeof body.lanAccess === 'boolean' ? { lanAccess: body.lanAccess } : {}),
     inputs,
+    ...(signIn && Object.keys(signIn).length ? { signIn } : {}),
     ...(body.ports !== undefined ? { ports: body.ports as InstallConfig['ports'] } : {}),
   };
 

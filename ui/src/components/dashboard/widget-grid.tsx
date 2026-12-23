@@ -40,6 +40,7 @@ import { WidgetSettingsDialog } from "./widget-settings-dialog";
 import { WidgetGallery, type WidgetPick } from "./add-widget-dialog";
 import { EDIT_HOME_IDLE, editHomeReducer, type EditHomeAction, type EditHomeState, type HomeGallery, WallpaperSaveTurn } from "./edit-toolbar-state";
 import { dropPlace, firstFreePlace, type PlacedBox } from "./widget-gallery-layout";
+import { InstallQueueRow } from "./install-queue-row";
 import { PhoneHome } from "./phone-home";
 import { BottomSheet } from "@/components/layout/bottom-sheet";
 import { EDIT_HOME_EVENT, HOME_EDITING_EVENT } from "@/components/layout/mobile-tab-bar";
@@ -69,6 +70,8 @@ interface WidgetGridProps {
   initialPhoneHome?: PhoneHomeLayout | null;
   /** The person's uploaded wallpaper photo, for the gallery's Your own section. */
   initialWallpaperPhoto?: string | null;
+  /** An admin's home shows the apps being installed ("Your apps", docs/home.md). */
+  isAdmin?: boolean;
 }
 
 /** A key that names a widget on the phone's home and survives the widgets being saved again (their ids
@@ -167,7 +170,7 @@ function SidePanel({ gallery, panelRef, children }: { gallery: HomeGallery | nul
   );
 }
 
-export function WidgetGrid({ widgets, username, initialBackground, initialPhoneHome = null, initialWallpaperPhoto = null }: WidgetGridProps) {
+export function WidgetGrid({ widgets, username, initialBackground, initialPhoneHome = null, initialWallpaperPhoto = null, isAdmin = false }: WidgetGridProps) {
   const phone = usePhoneLayout();
   const shell = useTranslations("shell");
   const { resolvedTheme } = useTheme();
@@ -611,7 +614,7 @@ export function WidgetGrid({ widgets, username, initialBackground, initialPhoneH
   // What the home shows: the wallpaper picked in the open gallery, else the saved one.
   const shownBackground = gallery ? gallery.draft : bgConfig;
   const builtInWidgets = WIDGET_CATALOG.filter((w) => w.category === "built-in");
-  const sampleSettings = { greeting: { name: username } };
+  const sampleSettings = { greeting: { name: username }, drive: { sample: true } };
 
   const wallpaperSections = gallery && (
     <WallpaperGallerySections state={gallery} onChange={changeGallery} isDark={isDark} ownImageUrl={ownPhoto} onOwnImage={setOwnPhoto} />
@@ -672,6 +675,7 @@ export function WidgetGrid({ widgets, username, initialBackground, initialPhoneH
           onOpenWallpaper={openPhoneWallpaper}
           wallpaperOpen={phoneWallpaperOpen}
           onOpenSettings={setSettingsWidget}
+          isAdmin={isAdmin}
         />
         <BottomSheet
           open={phoneWallpaperOpen && !!gallery}
@@ -714,6 +718,9 @@ export function WidgetGrid({ widgets, username, initialBackground, initialPhoneH
         account={username}
         leftReach={edit.gallery ? SIDE_PANEL_REACH(containerSize.width) : 0}
       />
+
+      {/* The apps being installed, in a corner over the widgets; gone while editing. */}
+      <InstallQueueRow isAdmin={isAdmin} variant="desktop" hidden={isEditMode} />
 
       {/* Edit mode controls — top-left under navbar */}
       <div className="absolute top-4 left-4 z-50">

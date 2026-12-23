@@ -397,6 +397,21 @@ async function waitUntilReady(appId: string, name: string, yieldNow: () => boole
 }
 
 /**
+ * Before an automatic start, as before the owner's: Incus would make a missing household folder closed to the
+ * household. A place that is a link or a file fails the start; Spine not answering does not.
+ */
+async function makePlacesOf(app: InstallMetadata): Promise<void> {
+  if (!app.householdFolders?.length) return;
+  const { makeHouseholdPlaces } = await import('../market/household-folders');
+  try {
+    await makeHouseholdPlaces(app.householdFolders, app.storageVolumes ?? []);
+  } catch (error) {
+    if (error instanceof Error && error.name === 'HouseholdPlaceRefusedError') throw error;
+    console.warn(`[app-reconciler] ${app.appId}: its household folders' places could not be made:`, error);
+  }
+}
+
+/**
  * Start one container that should run and is Stopped. An observation is only a hint: admission and every start
  * condition must hold at action time, and the lock covers the terminal Incus operation. Used by the queue for
  * app containers (inside its app lock) and by the watchdog for the platform's own containers.
@@ -414,6 +429,7 @@ export async function startWatchdogContainer(name: string): Promise<boolean> {
       'GET', `/1.0/instances/${encodeURIComponent(name)}`);
     if (current.type === 'error') throw new Error('Cannot verify watchdog start state');
     if (current.metadata?.status !== 'Stopped' || current.metadata?.config?.['boot.autostart'] === 'false') return false;
+    for (const app of owners) await makePlacesOf(app);
     try {
       await startContainer(name, { reason: 'automatic start' });
     } catch (error) {
@@ -494,9 +510,12 @@ export async function restartApp(
     if (!now.autostart) return { started };
     if (now.status === 'Running') {
       await withContainerLifecycle(primary.name,
-        () => restartContainer(primary.name, {
-          timeoutSec: Math.min(stopTimeoutSec(primary.role), AUTOMATIC_RESTART_STOP_SEC), reason: 'automatic restart',
-        }),
+        async () => {
+          await makePlacesOf(meta);
+          await restartContainer(primary.name, {
+            timeoutSec: Math.min(stopTimeoutSec(primary.role), AUTOMATIC_RESTART_STOP_SEC), reason: 'automatic restart',
+          });
+        },
         { automatic: true });
     } else if (!await startAppContainer(primary.name, appId, options.yieldNow)) {
       return { started };

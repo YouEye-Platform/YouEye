@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# The apps picked during setup and the home's "Your apps" row: their saved tests (cases.md). The Control Panel's specs
+# (the list, the kept picks, confirming, the hand-off, the snapshots sent), then the dashboard's row, and the phone home
+# with the row in a real browser where the pinned Playwright browser is installed. From the repository root:
+#   tests/saved/setup-app-picks/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+cd "$top/control-panel"
+CONTROL_PANEL_ROOT=$PWD node --import tsx --test tests/setup-starter-apps.test.ts tests/setup-app-picks.spec.ts \
+  tests/setup-app-picker.spec.ts tests/setup-install-next.spec.ts tests/setup-host-paths.spec.ts \
+  tests/setup-complete-handoff.spec.ts tests/ui-install-queue.spec.ts
+
+cd "$top/ui"
+node --import tsx --test tests/install-queue-row.spec.ts tests/phone-home-layout.spec.ts
+if node -e 'require("../node_modules/.pnpm/playwright@1.59.1/node_modules/playwright").chromium
+  .launch({ args: ["--no-sandbox"] }).then((browser) => browser.close(), () => process.exit(1))' 2>/dev/null; then
+  YOUEYE_BROWSER_TEST=1 node --test tests/install-row.browser.mjs
+else
+  echo "no Playwright browser here: tests/install-row.browser.mjs skipped"
+fi

@@ -74,6 +74,8 @@ export async function PUT(request: NextRequest, context: Context) {
       await recordOnlyUsers(appId, body.policy.publicAccess !== true)
         .catch(error => logOperationFailure(`Access record of ${appId}`, error));
     }
+    // Drive's config too: someone taken out loses the app there at once, also while the dashboard can't be told.
+    void import('@/lib/drive/keeper').then(({ requestDriveReconcile }) => requestDriveReconcile()).catch(() => undefined);
     await reconcileAdmissionProjections().catch(error => logOperationFailure(`Access projection after a change to ${appId}`, error));
     // An app that serves AI models: its provider in YouEye AI goes to the people the app lets in now.
     void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile(appId)).catch(() => undefined);

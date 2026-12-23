@@ -386,22 +386,23 @@ func AskControlPanelRestart(socketPath string) error {
 	return os.WriteFile(restartPendingFile, []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0600)
 }
 
-// ControlRestartAsked reports that a Control Panel restart is coming: it waits for app work, or is being made (the
-// CLI waits for the Control Panel then). Asked of `api serve` (socketPath) when it answers, since a restart it gave
-// up on keeps its record on Data until Spine's API service starts again; the record alone when it does not.
-func ControlRestartAsked(socketPath string) bool {
-	return restartState(socketPath, servedStatus.coming)
+// ControlRestartComing reports that a Control Panel restart is coming as `api serve` (socketPath) says it (it waits
+// for app work, or is being made): false when it does not answer, since then nothing makes the restart (its record
+// waits for the next `api serve`). The CLI waits for it before an address change and while the Control Panel does
+// not answer (control_helpers.go).
+func ControlRestartComing(socketPath string) bool {
+	return restartState(socketPath, servedStatus.coming, false)
 }
 
 // ControlRestartOwed reports that a Control Panel restart was asked for and has not been made: coming, or given up
 // until Spine's API service starts again (whoever needs the Control Panel restarted asks again).
 func ControlRestartOwed(socketPath string) bool {
-	return restartState(socketPath, servedStatus.owed)
+	return restartState(socketPath, servedStatus.owed, true)
 }
 
 func (s servedStatus) coming() bool { return !s.done() }
 
-func restartState(socketPath string, read func(servedStatus) bool) bool {
+func restartState(socketPath string, read func(servedStatus) bool, record bool) bool {
 	if own := serveRestarter(); own != nil {
 		status := own.status()
 		restarting := status.Restarting
@@ -411,6 +412,9 @@ func restartState(socketPath string, read func(servedStatus) bool) bool {
 	defer cancel()
 	if status, err := serveStatus(ctx, serveClient(socketPath)); err == nil {
 		return read(status)
+	}
+	if !record {
+		return false
 	}
 	_, err := os.Stat(restartPendingFile)
 	return err == nil

@@ -39,6 +39,7 @@ export interface UpdateEvent {
   progress?: number; // 0-100
   error?: string;
 }
+import { reconcileAppProvidersAfterLifecycle } from '@/lib/pointer/app-providers';
 import { configurePointerService, waitForPointer } from '@/lib/pointer/lifecycle';
 
 type EventEmitter = (event: UpdateEvent) => void;
@@ -111,6 +112,7 @@ async function updateLXDAppUnderLifecycle(appDef: AppDefinition, emit: EventEmit
   if (settled !== 'none') emit({ stage: 'starting', message: `An unfinished earlier update was settled (${settled})`, progress: 2 });
   if (await updateIdenticalPointerRelease(appUpdateJournalStore(), selected)) {
     markAppUpdated(appDef.id);
+    void reconcileAppProvidersAfterLifecycle(appDef.id);
     emit({ stage: 'completed', message: `${appDef.displayName} release label updated to ${displayRelease(selected.release.version)}`, progress: 100 });
     return;
   }
@@ -143,6 +145,7 @@ async function updateLXDAppUnderLifecycle(appDef: AppDefinition, emit: EventEmit
       },
     );
     markAppUpdated(appDef.id);
+    void reconcileAppProvidersAfterLifecycle(appDef.id);
     emit({ stage: 'completed', message: `${appDef.displayName} updated to ${displayRelease(selected.release.version)}`, progress: 100 });
   } catch (error) {
     const errMsg = error instanceof Error ? error.message : String(error);

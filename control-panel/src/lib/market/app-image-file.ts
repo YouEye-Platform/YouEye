@@ -135,7 +135,7 @@ export async function stageFileImage(file: FileImageSpec, options: {
  */
 export function imageConfigFromMetadata(configJSON: Buffer): OCIImageConfig {
   const config = JSON.parse(configJSON.toString('utf8')) as {
-    process?: { env?: unknown };
+    process?: { env?: unknown; user?: { uid?: number; gid?: number } };
     mounts?: Array<{ destination?: unknown; type?: unknown; source?: unknown }>;
   };
   const env: Record<string, string> = {};
@@ -150,7 +150,8 @@ export function imageConfigFromMetadata(configJSON: Buffer): OCIImageConfig {
     .map(mount => mount.destination as string)
     .filter(path => !/^\/(dev|proc|sys)(\/|$)/.test(path))
     .sort();
-  return { volumes, env, compressedBytes: 0 };
+  const user = config.process?.user;
+  return { ...(user?.uid ? { user: `${user.uid}:${user.gid ?? 0}` } : {}), volumes, env, compressedBytes: 0 };
 }
 
 /** `imageConfigFromMetadata` of the local image `fingerprint`. */

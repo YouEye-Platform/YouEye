@@ -1,4 +1,45 @@
 {
+  "walkthrough": {
+    "welcome": "Willkommen, {name}",
+    "intro": "In {count} Schritten sehen Sie, wo Sie alles finden.",
+    "introPending": "Sehen Sie auf einen Blick, wo Sie alles finden.",
+    "show": "Los geht’s",
+    "later": "Jetzt nicht",
+    "skip": "Überspringen",
+    "back": "Zurück",
+    "next": "Weiter",
+    "done": "Fertig",
+    "progress": "Schritt {n} von {count}",
+    "note": "Später ansehen? Klicken Sie auf Ihr Bild und dann auf „Rundgang starten“.",
+    "ok": "OK",
+    "drawerTitle": "Ihre Apps",
+    "appsTitle": "Ihre Apps",
+    "drawerText": "Die neun Punkte öffnen Ihre Apps. Geben Sie einen Namen ein, um eine zu finden.",
+    "searchTitle": "Suche",
+    "allTitle": "Alle Apps",
+    "searchText": "Die Suche findet eine App über ihren Namen.",
+    "allText": "Hier sehen Sie alle Ihre Apps.",
+    "appsText": "Suchen Sie nach dem Namen oder öffnen Sie die Liste über „Alle Apps“.",
+    "driveTitle": "Drive",
+    "driveText": "Ihre Dateien liegen auf Ihrem Server.",
+    "moreTitle": "Market und Einstellungen",
+    "moreText": "Im Market finden Sie weitere Apps. KI richten Sie in den Einstellungen ein.",
+    "marketTitle": "Market",
+    "marketText": "Im Market finden Sie weitere Apps.",
+    "settingsTitle": "Einstellungen",
+    "settingsText": "Ihr Name, Bild und Passwort.",
+    "settingsPhoneText": "Ihr Name, Bild und Passwort. Die Suche öffnet dieses Menü.",
+    "marketPhoneText": "Im Market finden Sie weitere Apps. Die Suche öffnet dieses Menü.",
+    "morePhoneText": "Im Market finden Sie weitere Apps. KI richten Sie in den Einstellungen ein. Die Suche öffnet dieses Menü.",
+    "accountTitle": "Benachrichtigungen und Konto",
+    "bellTitle": "Benachrichtigungen",
+    "bellText": "Die Glocke zeigt Neues aus Ihren Apps.",
+    "youTitle": "Sie",
+    "pictureTitle": "Sie",
+    "pictureText": "Unter Ihrem Bild finden Sie „Rundgang starten“.",
+    "accountText": "Die Glocke zeigt Neues aus Ihren Apps. Unter Ihrem Bild finden Sie „Rundgang starten“.",
+    "youText": "Benachrichtigungen, Einstellungen, Ihr Konto und „Rundgang starten“."
+  },
   "common": {
     "save": "Speichern",
     "cancel": "Abbrechen",
@@ -57,7 +98,14 @@
     "search": "Suche",
     "timeline": "Zeitachsen-Vorschau",
     "app": "App",
-    "unknown": "Unbekanntes Widget: {type}"
+    "unknown": "Unbekanntes Widget: {type}",
+    "drive": {
+      "title": "Drive",
+      "open": "Ihre Dateien öffnen",
+      "usedOf": "{used} von {limit} belegt",
+      "used": "{used} belegt",
+      "off": "Drive ist auf diesem Server noch nicht eingerichtet."
+    }
   },
   "settings": {
     "sections": {
@@ -322,7 +370,7 @@
     "saveFailed": "Deine Leiste konnte nicht gespeichert werden. Sie zeigt jetzt, was gespeichert ist.",
     "emptyTitle": "Hefte die Apps an, die du am meisten nutzt",
     "emptyNote": "Deine Leiste zeigt nur, was du anheftest. Jede App ist immer unter Alle Apps.",
-    "suggestionsLabel": "In diesem Haushalt am meisten genutzt",
+    "suggestionsLabel": "Vorgeschlagene Apps",
     "noAppsInstalled": "Noch keine Apps",
     "noAppsAdmin": "Apps, die du aus dem Market installierst, erscheinen hier.",
     "noAppsPerson": "Apps erscheinen hier, sobald sie installiert sind.",
@@ -1021,5 +1069,29 @@
       "large": "Groß",
       "strip": "Leiste"
     }
+  },
+  "installRow": {
+    "title": "Deine Apps",
+    "installing": "{name} wird installiert.",
+    "then": "Danach {names}.",
+    "next": "Als Nächstes: {names}.",
+    "count": "{ready} von {total} bereit.",
+    "blocked": {
+      "backup": "Wartet, bis die Sicherung fertig ist.",
+      "system": "Wartet, bis das Systemupdate fertig ist.",
+      "starting": "Wartet, bis der Server fertig gestartet ist.",
+      "address": "Wartet, bis die Adressänderung fertig ist."
+    },
+    "state": {
+      "waiting": "Wartet",
+      "running": "Wird installiert",
+      "open": "Öffnen",
+      "ready": "Bereit",
+      "failed": "Nicht installiert"
+    },
+    "failed": "{name} konnte nicht installiert werden: {reason}",
+    "failedNoReason": "{name} konnte nicht installiert werden.",
+    "inMarket": "Im Market ansehen",
+    "dismiss": "Meldung zu {name} ausblenden"
   }
 }

@@ -120,9 +120,19 @@ Spine's reader ignores; `appliance-manifest.json` is unchanged, because the
 installer reads it strictly. `image_fill_test.sh` checks the helper on small
 images.
 
+The installer ISO is a release file, and GitHub takes release files only under
+2 GiB. The build prints `Installer ISO: <n> bytes, limit <n>.` and refuses an ISO
+of 2 GiB less 32 MiB or more, so growth is caught while there is still room.
+What keeps it small: the System and Recovery images at Zstandard level 19, 1 MiB
+squashfs blocks for the installer's live system, no firmware for router and ARM
+board chips (dpkg `path-exclude`, in both systems) and no Bluetooth firmware in
+the installer's live system, which joins Wi-Fi only.
+
 ## Reproducibility
 
 Filesystem UUIDs, the ISO GPT GUID and all timestamps derive from the source
 commit and `SOURCE_DATE_EPOCH`. System and recovery images use Zstandard 1.5.7,
-level 10, one worker and a 27-bit long window. The source pins these parameters
-and rejects a different compressor version.
+level 19, four workers and a 27-bit long window; the two images compress one
+after the other, so compression holds about 1.3 GB at a time, not twice that. The
+output is the same for any number of workers. The source pins
+these parameters and rejects a different compressor version.

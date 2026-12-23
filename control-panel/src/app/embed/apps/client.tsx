@@ -123,8 +123,9 @@ const CATEGORY_LABELS: Record<string, string> = {
   const [statuses, setStatuses] = useState<Map<string, UpdateStatus>>(new Map());
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [setupChangedId, setSetupChangedId] = useState<string | null>(null);
-  // A new version that asks for values (`inputs:`): the owner gives them in Settings → Apps, where the update asks.
-  const [inputsNeededId, setInputsNeededId] = useState<string | null>(null);
+  // A new version that asks for values (`inputs:`) or more of the household folders: the owner gives them (or allows
+  // it) in Settings → Apps, where the update asks.
+  const [inputsNeeded, setInputsNeeded] = useState<{ appId: string; kind: "inputs" | "folders" } | null>(null);
   const [restartOverlay, setRestartOverlay] = useState<string | null>(null);
   const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
   // Market updates take turns in the app queue (the update answers with its job). The ones asked for here say at
@@ -203,7 +204,8 @@ const CATEGORY_LABELS: Record<string, string> = {
       ownJobs.current.delete(job.id);
       const code = job.result?.errorCode;
       if (code === "setup-changed") setSetupChangedId(appId);
-      else if (code === "input-required") setInputsNeededId(appId);
+      else if (code === "input-required") setInputsNeeded({ appId, kind: "inputs" });
+      else if (code === "folders-widened") setInputsNeeded({ appId, kind: "folders" });
       else if (job.state === "failed") {
         setFailedUpdates((prev) => new Map(prev).set(appId, job.result?.message || job.reason || translateInterface("me58282fd73fb")));
       }
@@ -262,7 +264,8 @@ const CATEGORY_LABELS: Record<string, string> = {
           const body = await res.json().catch(() => ({ error: "Update failed" }));
           // An app added by URL whose new version changes its setup files: nothing changed, ask the owner.
           if (body.code === "setup-changed") setSetupChangedId(appId);
-          if (body.code === "input-required") setInputsNeededId(appId);
+          if (body.code === "input-required") setInputsNeeded({ appId, kind: "inputs" });
+          if (body.code === "folders-widened") setInputsNeeded({ appId, kind: "folders" });
           console.error("Update failed:", body.error);
         }
         fetchStatuses();
@@ -316,7 +319,7 @@ const CATEGORY_LABELS: Record<string, string> = {
           <AppCard key={app.id} app={app} statuses={statuses} confirmId={confirmId}
             onUpdate={handleUpdate} onCancelConfirm={() => setConfirmId(null)}
             setupChanged={setupChangedId === app.id} onCancelSetup={() => setSetupChangedId(null)}
-            inputsNeeded={inputsNeededId === app.id} onCloseInputs={() => setInputsNeededId(null)}
+            inputsNeeded={inputsNeeded?.appId === app.id ? inputsNeeded.kind : null} onCloseInputs={() => setInputsNeeded(null)}
             failedUpdate={failedUpdates.get(app.id)} />
         ))}
       </div>
@@ -343,7 +346,7 @@ const CATEGORY_LABELS: Record<string, string> = {
                 <AppCard key={app.id} app={app} statuses={statuses} confirmId={confirmId}
                   onUpdate={handleUpdate} onCancelConfirm={() => setConfirmId(null)}
             setupChanged={setupChangedId === app.id} onCancelSetup={() => setSetupChangedId(null)}
-            inputsNeeded={inputsNeededId === app.id} onCloseInputs={() => setInputsNeededId(null)}
+            inputsNeeded={inputsNeeded?.appId === app.id ? inputsNeeded.kind : null} onCloseInputs={() => setInputsNeeded(null)}
             failedUpdate={failedUpdates.get(app.id)} />
               ))}
             </div>
@@ -382,7 +385,7 @@ const CATEGORY_LABELS: Record<string, string> = {
             <AppCard key={app.id} app={app} statuses={statuses} confirmId={confirmId}
               onUpdate={handleUpdate} onCancelConfirm={() => setConfirmId(null)}
             setupChanged={setupChangedId === app.id} onCancelSetup={() => setSetupChangedId(null)}
-            inputsNeeded={inputsNeededId === app.id} onCloseInputs={() => setInputsNeededId(null)}
+            inputsNeeded={inputsNeeded?.appId === app.id ? inputsNeeded.kind : null} onCloseInputs={() => setInputsNeeded(null)}
             failedUpdate={failedUpdates.get(app.id)} />
           ))}
         </div>
@@ -401,7 +404,7 @@ const CATEGORY_LABELS: Record<string, string> = {
               <AppCard key={app.id} app={app} statuses={statuses} confirmId={confirmId}
                 onUpdate={handleUpdate} onCancelConfirm={() => setConfirmId(null)}
             setupChanged={setupChangedId === app.id} onCancelSetup={() => setSetupChangedId(null)}
-            inputsNeeded={inputsNeededId === app.id} onCloseInputs={() => setInputsNeededId(null)}
+            inputsNeeded={inputsNeeded?.appId === app.id ? inputsNeeded.kind : null} onCloseInputs={() => setInputsNeeded(null)}
             failedUpdate={failedUpdates.get(app.id)} />
             ))}
           </div>
@@ -466,13 +469,15 @@ function AppCard({ app, statuses, confirmId, onUpdate, onCancelConfirm, setupCha
   onCancelConfirm: () => void;
   setupChanged: boolean;
   onCancelSetup: () => void;
-  inputsNeeded: boolean;
+  /** What the new version wants that only Settings → Apps asks for. */
+  inputsNeeded: "inputs" | "folders" | null;
   onCloseInputs: () => void;
   /** Why the last update asked for here failed. */
   failedUpdate?: string;
 }) {
   const translateInterface = useInterfaceTranslations("interface");
   const marketStoreText = useInterfaceTranslations("marketStore");
+  const householdText = useInterfaceTranslations("householdFolders");
   const queueText = useInterfaceTranslations("appQueue");
   const waitingText = useWaitingText();
   const cancelJob = useCancelAppJob();
@@ -650,15 +655,18 @@ const STATUS_LABELS: Record<string, string> = {
         </div>
       )}
 
-      {/* The new version asks for values the app has none for: given in Settings → Apps, where the update asks */}
+      {/* The new version asks for values the app has none for, or more of the household folders: given (or allowed)
+          in Settings → Apps, where the update asks and shows what it wants */}
       {inputsNeeded && (
         <div role="status" style={{
           marginTop: 8, padding: "8px 12px", borderRadius: 6, fontSize: 12,
           background: "color-mix(in srgb, var(--embed-warning) 10%, transparent)",
           border: "1px solid color-mix(in srgb, var(--embed-warning) 25%, transparent)",
         }}>
-          <div style={{ color: "var(--embed-warning)", fontWeight: 500, marginBottom: 4 }}>{marketStoreText("inputs.updateTitle", { app: app.displayName })}</div>
-          <div style={{ marginBottom: 6 }}>{marketStoreText("inputs.updateInSettings", { app: app.displayName })}</div>
+          <div style={{ color: "var(--embed-warning)", fontWeight: 500, marginBottom: 4 }}>{inputsNeeded === "folders"
+            ? householdText("updateTitle", { app: app.displayName }) : marketStoreText("inputs.updateTitle", { app: app.displayName })}</div>
+          <div style={{ marginBottom: 6 }}>{inputsNeeded === "folders"
+            ? householdText("updateInSettings", { app: app.displayName }) : marketStoreText("inputs.updateInSettings", { app: app.displayName })}</div>
           <button className="embed-btn" style={{ padding: "3px 10px", fontSize: 12 }} onClick={onCloseInputs}>{marketStoreText("close")}</button>
         </div>
       )}

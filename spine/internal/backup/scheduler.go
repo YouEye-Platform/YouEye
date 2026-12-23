@@ -17,8 +17,11 @@ type ScheduleConfig struct {
 	// SharedFolders is the owner's "Shared folders" choice: each backup set also holds one copy of every shared
 	// folder. Absent means not decided yet: it reads as off, and the Control Panel may still turn it on for a box
 	// whose earlier backups already held one; once written it is the owner's.
-	SharedFolders *bool           `yaml:"shared_folders,omitempty" json:"sharedFolders,omitempty"`
-	Schedule      ScheduleEntries `yaml:"schedule" json:"schedule"`
+	SharedFolders *bool `yaml:"shared_folders,omitempty" json:"sharedFolders,omitempty"`
+	// HomeFolders is the owner's "Home folders" choice: each backup set also holds one copy of every Home (a kept
+	// Home of someone removed too). Absent means not decided yet and reads as off; once written it is the owner's.
+	HomeFolders *bool           `yaml:"home_folders,omitempty" json:"homeFolders,omitempty"`
+	Schedule    ScheduleEntries `yaml:"schedule" json:"schedule"`
 }
 
 // ScheduleEntries holds the core schedule, default app schedule, and per-app overrides.

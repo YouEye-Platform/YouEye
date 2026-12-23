@@ -9,7 +9,7 @@ const keys = (items) => items.map((item) => item.key);
 const anna = { name: "Anna Lee", email: "anna@example.test", isAdmin: true, avatarUrl: null };
 
 test("the panel holds Timeline, Settings, Appearance and Sign out, in that order", () => {
-  assert.deepEqual(keys(account.accountItems()), ["timeline", "settings", "appearance", "sign-out"]);
+  assert.deepEqual(keys(account.accountItems()), ["timeline", "settings", "walkthrough", "appearance", "sign-out"]);
   const items = account.accountItems({ baseUrl: "https://box.example.test/" });
   assert.equal(items.find((item) => item.key === "timeline").href, "https://box.example.test/timeline");
   assert.equal(items.find((item) => item.key === "settings").href, "https://box.example.test/settings");
@@ -25,18 +25,18 @@ test("a sign-in without a dashboard person gets only Settings (its System page) 
 
 test("an app adds its own settings row after Settings", () => {
   const items = account.accountItems({ appSettings: { name: "Notes", href: "https://box.example.test/settings/apps/notes?tab=app-settings" } });
-  assert.deepEqual(keys(items), ["timeline", "settings", "app-settings", "appearance", "sign-out"]);
+  assert.deepEqual(keys(items), ["timeline", "settings", "app-settings", "walkthrough", "appearance", "sign-out"]);
   assert.equal(items[2].appName, "Notes");
   // Without a name or address there is no row.
-  assert.deepEqual(keys(account.accountItems({ appSettings: { name: "", href: "/x" } })), ["timeline", "settings", "appearance", "sign-out"]);
+  assert.deepEqual(keys(account.accountItems({ appSettings: { name: "", href: "/x" } })), ["timeline", "settings", "walkthrough", "appearance", "sign-out"]);
 });
 
 test("the sheet adds Home, Apps, notifications and Edit home where the host has them", () => {
   assert.deepEqual(
     keys(account.accountItems({ surface: "sheet", apps: true, notifications: true, editHome: true, appSettings: { name: "Wiki", href: "/w" } })),
-    ["home", "apps", "timeline", "settings", "app-settings", "notifications", "edit-home", "appearance", "sign-out"],
+    ["home", "apps", "timeline", "settings", "app-settings", "walkthrough", "notifications", "edit-home", "appearance", "sign-out"],
   );
-  assert.deepEqual(keys(account.accountItems({ surface: "sheet" })), ["home", "timeline", "settings", "appearance", "sign-out"]);
+  assert.deepEqual(keys(account.accountItems({ surface: "sheet" })), ["home", "timeline", "settings", "walkthrough", "appearance", "sign-out"]);
   assert.equal(account.accountItems({ surface: "sheet" })[0].href, "/");
 });
 
@@ -84,7 +84,7 @@ test("the panel is the home's: email, the 76 px picture, Hi, the rows and Sign o
   assert.match(html, />Hi, Anna</);
   assert.match(html, /aria-label="Administrator"/);
   const order = [...html.matchAll(/data-account-item="([\w-]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(order, ["timeline", "settings", "app-settings", "appearance", "sign-out"]);
+  assert.deepEqual(order, ["timeline", "settings", "app-settings", "walkthrough", "appearance", "sign-out"]);
   assert.match(html, /href="\/settings\/apps\/notes\?tab=app-settings" target="_top"/);
   assert.match(html, />Notes settings</);
   assert.doesNotMatch(html, /Manage your account/);
@@ -116,7 +116,7 @@ test("the sheet draws its places, the notifications slot and Edit home in order"
     notifications: h("div", { id: "the-list" }, "list"),
   }), "ru");
   const order = [...html.matchAll(/data-account-item="([\w-]+)"|id="the-list"/g)].map((m) => m[1] ?? "list");
-  assert.deepEqual(order, ["home", "apps", "timeline", "settings", "list", "edit-home", "appearance", "sign-out"]);
+  assert.deepEqual(order, ["home", "apps", "timeline", "settings", "walkthrough", "list", "edit-home", "appearance", "sign-out"]);
   assert.match(html, />Здравствуйте, Anna</);
   assert.match(html, />Выйти</);
   // The list sits straight on the sheet under its heading, never inside a bordered box.

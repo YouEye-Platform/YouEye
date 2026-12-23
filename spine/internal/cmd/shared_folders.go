@@ -127,6 +127,8 @@ type sharedFolderRow struct {
 	keptBy    []string
 	// access is the folder's householdAccess as the Control Panel lists it (nil from an older one).
 	access map[string]interface{}
+	// away: its storage isn't connected, so its size and access are not known.
+	away bool
 }
 
 // householdAccessText is a folder's household access in words.
@@ -164,6 +166,9 @@ func shortened(text string, limit int) string {
 }
 
 func (row sharedFolderRow) size() string {
+	if row.away {
+		return "not connected"
+	}
 	if !row.sizeKnown {
 		return "size unknown"
 	}
@@ -208,8 +213,9 @@ func listSharedFoldersFromCP() ([]sharedFolderRow, error) {
 		}
 		size, known := folder["sizeBytes"].(float64)
 		access, _ := folder["householdAccess"].(map[string]interface{})
+		available, told := folder["available"].(bool)
 		rows = append(rows, sharedFolderRow{name: firstOf(folder, "name"), sizeBytes: size, sizeKnown: known,
-			apps: stringsOf(folder["apps"]), keptBy: stringsOf(folder["keptBy"]), access: access})
+			away: told && !available, apps: stringsOf(folder["apps"]), keptBy: stringsOf(folder["keptBy"]), access: access})
 	}
 	return rows, nil
 }

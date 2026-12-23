@@ -27,11 +27,10 @@ export async function removalUnfinished(
 }
 
 /**
- * Names both CLI forms: `youeye app remove` deletes the data unless `--keep-data` is given, and the interrupted
- * removal may have been one that keeps it. Remove in Settings asks.
+ * Name both modes so the owner can finish the removal with the original choice.
  */
 export function unfinishedRemovalMessage(appId: string): string {
   return `The removal of ${appId} did not finish and its service access is already revoked: remove it again to finish: `
-    + `youeye app remove ${appId} --keep-data if you chose to keep its data, youeye app remove ${appId} to delete it `
+    + `youeye app remove ${appId} --keep-data if you chose to keep its data, youeye app remove ${appId} --delete-data to delete it `
     + '(or Remove in Settings, which asks)';
 }

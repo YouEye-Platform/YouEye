@@ -62,6 +62,8 @@ function harness(stage: string, options: { state?: string; lifecycleState?: stri
       withAppLifecycle: async (_app: string, fn: () => Promise<unknown>) => { hooks.beforeLifecycleWork?.(); return fn(); },
     },
     '@/lib/health/issues': { resolveIssue: async () => {}, observeIssue: async () => {} },
+    // The box's names on each bridge (box-names-dns.ts): none here.
+    '../apps/box-names-dns': { readBoxNameAddresses: async () => [] },
     '@/lib/market/install-tracker': { describeErrorChainForLog: (error: unknown) => String(error) },
     '../market/install-tracker': { getAllActiveInstalls: () => [], isInterruptedInstallCleanupPending: () => options.interrupted?.() ?? false },
     '../market/metadata': { readInstallMetadata: async (appId: string) => (options.lifecycleState === 'installing'
@@ -329,4 +331,15 @@ test('an install a Control Panel restart cut: its lease is left to its own clean
   await reserved.api.reconcileAppNetworks();
   assert.deepEqual(reserved.cleanups, [{ appId: 'sonarr', keepData: true }]);
   assert.equal(reserved.disk.leases[0].state, 'cleanup_pending');
+});
+
+test('a keep remains visible through verification after network release, only for this removal', async () => {
+  const h = activeHarness();
+  const since = Date.now();
+  await h.api.withRemovalRequest('sonarr', async () => {
+    h.disk.leases = [];
+    await h.api.withRemovalRequest('sonarr', () => h.api.recordRemovalMode('sonarr', true));
+    assert.equal(await h.api.keepAskedSince('sonarr', since), true);
+  });
+  assert.equal(await h.api.keepAskedSince('sonarr', since), false);
 });

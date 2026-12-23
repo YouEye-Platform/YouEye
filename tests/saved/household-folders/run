@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Household folders for apps: their saved tests (cases.md). The Control Panel specs of the dictionary, the box's record,
+# the lines people read, shared folders and their access, and the folders in an AI agent's install and update requests.
+# From the repository root:
+#   tests/saved/household-folders/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+exec node --import tsx --test tests/household-dictionary.spec.ts tests/household-folders.spec.ts \
+  tests/household-lines.spec.ts tests/shared-folders.spec.ts tests/shared-folder-access.spec.ts \
+  tests/agent-consent.spec.ts tests/agent-draft-updates.spec.ts tests/agent-requests.test.ts

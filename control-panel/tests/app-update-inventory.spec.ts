@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  AppUpdatePreflightError, planAppUpdateInventory, type UpdateInventoryObservations,
+  addedSharedFolders, AppUpdatePreflightError, householdMountChanges, planAppUpdateInventory, type UpdateInventoryObservations,
 } from '../src/lib/market/update-inventory';
 import { reserveDatabaseMove } from '../src/lib/market/update-database-move';
 import type { AppManifest, InstallMetadata } from '../src/lib/market/types';
@@ -421,4 +421,100 @@ test('a native app\'s system container may become its OCI container (platform: n
   const moved = native();
   moved.target.containers[0].volumes[0].container = '/elsewhere';
   rejected(moved, 'unsupported-storage-topology-change');
+});
+
+test('a download folder and its alias need neither snapshot nor reservation and can opt back in', () => {
+  const f = fixture();
+  f.metadata.storageVolumes!.forEach(v => { v.backup = false; });
+  f.old.containers[0].volumes[0].backup = false;
+  f.observations.volumes[0].snapshotSupported = false;
+  const plan = planAppUpdateInventory(f.metadata, f.old, f.target, f.observations);
+  assert.deepEqual(plan.volumes, []);
+  assert.equal(plan.resources.some(r => r.kind === 'volume'), false);
+  f.target.containers[0].volumes[0].type = 'cache';
+  rejected(f, 'unsupported-storage-topology-change');
+});
+
+test('adding generated files through a previously excluded mount or alias needs a checkpoint first', () => {
+  for (const path of ['/data/start.sh', '/config/start.sh']) {
+    const f = fixture();
+    f.metadata.storageVolumes![0].backup = false;
+    f.old.containers[0].volumes[0].backup = false;
+    f.target.configFiles = [{ container: 'main', path, template: 'exec v2', permission: '0755', directoryPermission: '0755' }];
+    rejected(f, 'unprotected-config');
+  }
+});
+
+test('expanded paths cannot move a generated script into a nested folder while turning its backups on', () => {
+  const f = fixture();
+  for (const manifest of [f.old, f.target]) {
+    manifest.containers[0].volumes[0].container = '/data/fixture';
+    manifest.containers[0].volumes[1].container = '/data';
+  }
+  f.metadata.storageVolumes![0].containerPath = '/data/fixture';
+  f.metadata.storageVolumes![1].containerPath = '/data';
+  f.metadata.storageVolumes![0].backup = false;
+  f.old.containers[0].volumes[0].backup = false;
+  // A separate, protected outer mount hides the nested destination until expansion.
+  const outer = f.metadata.storageVolumes![1];
+  Object.assign(outer, { name: 'ye-fixture-outer', attachmentOnly: false, sourcePath: undefined });
+  for (const manifest of [f.old, f.target]) {
+    const mount = manifest.containers[0].volumes[1];
+    delete mount.sourceVolume;
+    delete mount.sourcePath;
+  }
+  f.observations.containers[0].volumes[0].readOnly = true;
+  f.observations.containers[0].volumes.push({ name: outer.name, pool: outer.pool, readOnly: false });
+  f.observations.volumes.push({ ...f.observations.volumes[0], name: outer.name });
+  for (const path of ['/data/${app.id}/start.sh', '/data/${ input.folder }/start.sh']) {
+    f.target.configFiles = [{ container: 'main', path, template: 'exec v2', permission: '0755', directoryPermission: '0755' }];
+    rejected(f, 'unprotected-config');
+  }
+});
+
+// ── Household folders (docs/market.md "Household folders") ──
+
+function household() {
+  const f = fixture();
+  const whole = { name: 'media', type: 'media', container: '/data', read_only: false, storageGroup: 'media' };
+  const folder = (kind: string, container: string, readOnly = true, group = 'media') => ({ name: `folder-${kind}`, type: 'media', container,
+    read_only: readOnly, householdFolder: kind, storageGroup: group, sourcePath: `${group}/${kind}` });
+  const at = (manifest: AppManifest) => manifest.containers[0].volumes as unknown[];
+  return { ...f, whole, folder, at };
+}
+const mounts = (f: ReturnType<typeof household>) => householdMountChanges(f.old, f.target);
+
+test('a whole mount replaced by folders of that space inside its path: the whole one dropped, each folder added read-only', () => {
+  const f = household();
+  f.at(f.old).push(f.whole);
+  f.at(f.target).push(f.folder('movies', '/data/media/movies'), f.folder('tv', '/data/media/tv'));
+  assert.deepEqual(addedSharedFolders(f.old, f.target), []);
+  assert.deepEqual(mounts(f), [{ container: 'main', drop: [{ group: 'media', containerPath: '/data' }], add: [
+    { kind: 'movies', logicalName: 'folder-movies', group: 'media', sourcePath: 'media/movies', containerPath: '/data/media/movies', readOnly: true },
+    { kind: 'tv', logicalName: 'folder-tv', group: 'media', sourcePath: 'media/tv', containerPath: '/data/media/tv', readOnly: true },
+  ] }]);
+});
+
+test('a whole mount dropped for folders outside its path, or for another space, is still a storage change that is refused', () => {
+  for (const replacement of [['movies', '/films', 'media'], ['photos', '/data/photos', 'personal']] as const) {
+    const f = household();
+    f.at(f.old).push(f.whole);
+    f.at(f.target).push(f.folder(replacement[0], replacement[1], true, replacement[2]));
+    assert.throws(() => addedSharedFolders(f.old, f.target), (error: unknown) => error instanceof AppUpdatePreflightError
+      && error.code === 'unsupported-storage-topology-change', replacement.join());
+  }
+});
+
+test('folders added, dropped, or changed from read-only; an unchanged one is left; a moved place is refused', () => {
+  const f = household();
+  f.at(f.old).push(f.folder('movies', '/m'), f.folder('tv', '/t'), f.folder('music', '/music'));
+  f.at(f.target).push(f.folder('movies', '/m', false), f.folder('music', '/music'), f.folder('books', '/b'));
+  const [change] = mounts(f);
+  assert.deepEqual(change.add.map((mount) => [mount.kind, mount.readOnly]), [['movies', false], ['books', true]]);
+  assert.deepEqual(change.drop.map((mount) => mount.sourcePath), ['media/movies', 'media/tv']);
+  assert.deepEqual(addedSharedFolders(f.old, f.target), []);
+  const moved = household();
+  moved.at(moved.old).push(moved.folder('movies', '/m'));
+  moved.at(moved.target).push({ ...moved.folder('movies', '/m'), sourcePath: 'elsewhere' });
+  assert.throws(() => mounts(moved), /moves the folder movies to another place/);
 });

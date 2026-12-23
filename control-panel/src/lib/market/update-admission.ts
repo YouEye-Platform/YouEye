@@ -22,6 +22,12 @@ export interface AppLifecycleOptions {
   automatic?: boolean;
   /** The app's update: `isAppUpdateRunning` says so while the work runs. */
   update?: boolean;
+  /**
+   * Never wait, also inside a user operation (which otherwise waits for busy locks): the work runs outside the user
+   * operation's wait, so the platform gate, the app's lock and every lock the work takes (an app network's) fail at
+   * once when busy.
+   */
+  noWait?: boolean;
 }
 
 interface HeldApp {
@@ -479,6 +485,7 @@ export function assertRecoveryCopyAdmission(
  * Neither process death nor lock release removes durable receipts/reservations.
  */
 export async function withAppLifecycle<T>(appId: string, work: () => T | Promise<T>, options: AppLifecycleOptions = {}): Promise<T> {
+  if (options.noWait && waitContext.getStore()) return waitContext.exit(() => withAppLifecycle(appId, work, options));
   const store = options.store ?? appUpdateJournalStore();
   const run = options.update ? () => runAsAppUpdate(appId, work) : work;
   return withCoreLifecycle(store.directory, () => withAppLifecycleUnderCore(appId, run, { ...options, store }));

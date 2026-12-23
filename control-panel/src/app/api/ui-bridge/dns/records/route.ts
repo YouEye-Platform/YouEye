@@ -9,6 +9,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireEmbedAdmin } from '@/lib/ui-bridge/auth';
 import { getDNSRecords, addDNSRecord, removeDNSRecord } from '@/lib/apps/pihole-api';
+import { normalizeDomainName, recordNameProblem } from '@/lib/domain-name';
 
 export async function GET(request: NextRequest) {
   const authError = await requireEmbedAdmin(request);
@@ -41,9 +42,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    await addDNSRecord(ip, domain);
+    // The same names as Settings → Network takes (lib/domain-name.ts), stored the same way.
+    const name = normalizeDomainName(String(domain));
+    const problem = recordNameProblem(name);
+    if (problem) return NextResponse.json({ error: problem }, { status: 400 });
 
-    console.log(`[UI Bridge] Added DNS record: ${domain} -> ${ip}`);
+    await addDNSRecord(ip, name);
+
+    console.log(`[UI Bridge] Added DNS record: ${name} -> ${ip}`);
     return NextResponse.json({ success: true });
   } catch (err) {
     console.error('[UI Bridge] DNS records POST error:', err);

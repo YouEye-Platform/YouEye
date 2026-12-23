@@ -64,6 +64,16 @@ test("an empty drawer suggests the household's most opened apps, ties by name, t
   assert.deepEqual(suggestPins({ usable: usable.slice(0, 2), pinned: new Set(), opens: new Map() }), ["a", "b"]);
 });
 
+test("the empty drawer leads with Drive when available, then the usual suggestions", () => {
+  const opens = new Map([["photos", 7], ["open-webui", 2]]);
+  const suggest = (...ids: string[]) => suggestPins({ usable: ["notes", "music", "photos", ...ids].map(id => ({ id, name: id })), opens, pinned: new Set() });
+  // The Market's AI chat app is suggested like any other app, by how often the household opens it.
+  assert.deepEqual(suggest("open-webui", "platform-drive"), ["platform-drive", "photos", "open-webui", "notes"]);
+  assert.deepEqual(suggest("open-webui"), ["photos", "open-webui", "notes", "music"]);
+  assert.deepEqual(suggest("platform-drive"), ["platform-drive", "photos", "notes", "music"]);
+  assert.deepEqual(suggest(), ["photos", "notes", "music"]);
+});
+
 test("nothing pending leaves the arrangement alone", () => {
   assert.equal(placeNewApps([placed("a", 0), placed("b", 1)], [], nextId), null);
 });

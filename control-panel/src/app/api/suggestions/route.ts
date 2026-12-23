@@ -11,6 +11,7 @@ import { NextResponse } from 'next/server';
 import { listSuggestions, dismissSuggestion, removeSuggestion, suggestionForPair } from '@/lib/bridges/suggestions';
 import { loadBridges } from '@/lib/bridges/manager';
 import { approveConnection } from '@/lib/bridges/approve';
+import { sessionPerson } from '@/lib/vault/http';
 import { requireAdminCsrf, requireAdmin } from '@/lib/auth/rbac';
 import { withUserOperationLockWait } from '@/lib/market/update-admission';
 import { lifecycleBusyResponse } from '@/lib/http/lifecycle-busy';
@@ -88,8 +89,10 @@ export async function POST(request: Request) {
       // its setup failed (`setup-failed` with `step` and `reason`); `restarted`: the apps restarted to finish the
       // connection (`youeye app connect` and Settings say so). The same approval runs for the connections ticked in
       // the install dialog (lib/bridges/approve.ts).
+      // The person approving it: a connection that carries a person's key uses theirs.
+      const person = await sessionPerson(auth.session);
       return await withUserOperationLockWait(async () =>
-        NextResponse.json({ ok: true, ...await approveConnection(approved, !!connected) }));
+        NextResponse.json({ ok: true, ...await approveConnection(approved, !!connected, person ? { person } : {}) }));
     } catch (err) {
       logOperationFailure(`Approving connection ${suggestion.fromAppId} → ${suggestion.targetAppId}`, err);
       return lifecycleBusyResponse(err)

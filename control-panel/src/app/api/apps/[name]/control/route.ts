@@ -15,6 +15,7 @@ import { withUserOperationLockWait } from '@/lib/market/update-admission';
 import { logOperationFailure } from '@/lib/market/install-tracker';
 import type { AppControlRequest } from '@/types/apps';
 import { holdAppJobs } from '@/lib/market/app-queue';
+import type { HouseholdPlaceRefusedError } from '@/lib/market/household-folders';
 import { busyText, isLifecycleBusy } from '@/lib/http/lifecycle-busy';
 
 const ACTIONS = new Set<AppPowerAction>(['start', 'stop', 'restart', 'status']);
@@ -76,6 +77,13 @@ export async function POST(
 
     return NextResponse.json({ ...result, ...cancelled }, { status: result.success ? 200 : 207 });
   } catch (error) {
+    // A household folder's place is a link or a file: Settings says which, in the reader's language.
+    if (error instanceof Error && error.name === 'HouseholdPlaceRefusedError') {
+      const { emptyHouseholdRecord, readHouseholdRecord, refusedPlaceView } = await import('@/lib/market/household-folders');
+      const record = await readHouseholdRecord().catch(() => emptyHouseholdRecord());
+      return NextResponse.json({ error: error.message, code: 'folder-place',
+        refusedPlace: refusedPlaceView((error as HouseholdPlaceRefusedError).refused, record) }, { status: 409 });
+    }
     const busy = isLifecycleBusy(error);
     const name = await params.then((value) => value.name, () => undefined);
     const message = busy ? busyText(name) : error instanceof Error ? error.message : String(error);

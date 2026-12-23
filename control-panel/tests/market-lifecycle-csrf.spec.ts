@@ -19,9 +19,10 @@ function fixture(route: string, administrator = true) {
     '@/lib/admission/management': { admissionAdministrator: async () => '11111111-1111-4111-8111-111111111111' },
     '@/lib/health/issues': { assertNoCriticalIssues: async () => {}, hasOpenCriticalIssue: async () => null },
     '@/lib/market/uninstaller': { uninstallApp: async (...args: unknown[]) => {
-      effects.push(args); return { success: true }; } },
+      effects.push(args); return { success: true, errors: [] }; } },
     '@/lib/events/emitter': { emitEvent: () => {} },
     '@/lib/market/update-admission': freeLifecycle,
+    '@/lib/market/update-removal': { pendingRemovalUpdate: () => null },
     '@/lib/market/install-tracker': { logOperationFailure: () => {} },
     // An install first waits for the cleanup of one a Control Panel restart cut (none here).
     '@/lib/market/reconciler': { waitForInterruptedInstallCleanup: async () => {} },
@@ -35,7 +36,7 @@ function fixture(route: string, administrator = true) {
       if (name in mocks) return mocks[name];
       return new Proxy({}, { get: (_target, property) => {
         if (property === '__esModule') return true;
-        return () => { effects.push([name, String(property)]); throw Error('Unexpected effect'); };
+        return () => { effects.push([name, String(property)]); throw Error(`Unexpected effect: ${name}.${String(property)}`); };
       } });
     } });
     return into;

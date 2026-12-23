@@ -138,6 +138,18 @@ the app's page in Settings → Apps lists its shared folders.
 A box before 0.9.0 refuses such a release with `unsupported-storage-topology-change`, so a release that adds a shared
 folder requires YouEye 0.9.0 ([app-manifest.md](app-manifest.md#the-manifest), "Shared folders").
 
+### Household folders an update changes
+
+A release may also change which household folders each container mounts ([market.md](market.md#updates-and-household-folders)).
+Whether it may is decided before the restore point: a release that widens access without `allowFolders` ends as
+`folders-widened`, and one whose folders this box can't give as `folders-refused`, with nothing changed. Then, where the
+steps above make and mount added shared folders, the update records the new folders and makes their places (Spine's places route), and changes each
+container's disk devices to what the release declares: a folder added or dropped, read-only or not, a whole mount
+replaced by folders of the same space. A folder whose place would move is refused
+(`unsupported-storage-topology-change`). The install metadata step records the mounts and `householdFolders`; a rollback
+puts the devices and the install record back as they were, and takes the folders only this update recorded out of
+`household-folders.json`.
+
 ## The journal
 
 `AppUpdateJournalStore` keeps `youeye.app-update.v1` records in `/var/lib/youeye/state/app-updates`:
@@ -475,12 +487,26 @@ and the volume snapshots of the stopped app), with every other container stopped
   an update the pool can't hold is refused before anything stops (`insufficient-recovery-capacity`). The data
   volume's usage is an upper bound of `pg_database_size`, and it is known with the engine stopped.
 - **Failure and restarts.** Any failure, at any stage, rolls the whole update back: the runtime copy brings back
-  the old image, environment and devices (the staging volume's mount with them), the snapshot the old files. A
+  the old image, environment and devices without the staging mount. The snapshot restores the old files. A
   Control Panel restart during a move is a failure too: recovery rolls back, it never resumes a move. The cleanup of
-  the update, committed or rolled back, deletes the staging volume (proven by its labels).
+  the update, committed or rolled back, deletes the staging volume after verifying its labels and attachments.
+- **Removal after failed recovery.** A committed update or verified rollback keeps its established outcome.
+  Otherwise, keeping data restores the checkpointed volumes and pairs them with the pre-update roots.
+  With app writers stopped, a temporary copy of the old engine checks the files without a network. The running
+  PostgreSQL directory, major and system identifier must match a cluster found before the entrypoint ran.
+  The engine must read the databases and match the saved version, extensions and table counts when available.
+  The probe stops before the journal records success. Until then an error leaves the snapshot and dump in
+  place for a retry. The app stays offline.
+- **Changing a delete to a keep.** The Control Panel checks the staging disk against Incus expanded devices
+  and the volume's `used_by` list before detaching it from the stopped database container. Detaching preserves
+  the dump. After staging the old roots, the Control Panel checks for a newer keep request before deleting
+  the database volume with its snapshots. A restart reconciles the journal's delete intent with a fresh
+  storage read. If the volume survived, a keep still runs the database checks. Confirmed deletion allows
+  cleanup of the dump and leaves a later keep with an incomplete inventory. An unavailable pool or an
+  unknown attachment stops removal until the owner can retry.
 - **What the preflight checks** (`database-move-unsupported`): PGDATA (the container's `environment.PGDATA`, default
-  `/var/lib/postgresql/data`) is the mount point of a writable data volume of the database container's own; the new
-  version keeps the same `POSTGRES_USER` and, when it sets `PGDATA`, the same path.
+  `/var/lib/postgresql/data`) is the mount point of the database container's own writable volume with backups
+  enabled. The new version keeps the same `POSTGRES_USER` and, when it sets `PGDATA`, the same path.
 - The app's backups record the engine's major (`ownPostgresMajor` in `backup-meta.json`, since 0.6.22). A backup
   made with a newer major than the app's database runs is refused on restore: "This backup was made with PostgreSQL
   <n>; the app's database runs PostgreSQL <m>. Update the app first, then restore the backup." Older backups, and
@@ -582,7 +608,7 @@ it waited is not. How an update ended decides what happens next (`auto-update/cl
 | Ended | How it is told | Next |
 |---|---|---|
 | committed (also `committed-reopen-pending`) | **installed**: an update-history entry with the release notes | — |
-| the catalog's `manual_update` applies; `input-required`, `input-invalid`, `setup-changed`, `source-changed`, `source-not-accepted`, `source-unavailable`, `web-page-changed` (nothing changed) | **held**, one notice | waits for the owner or another version |
+| the catalog's `manual_update` applies; `input-required`, `input-invalid`, `setup-changed`, `folders-widened`, `folders-refused`, `source-changed`, `source-not-accepted`, `source-unavailable`, `web-page-changed` (nothing changed) | **held**, one notice | waits for the owner or another version |
 | no operation, or an operation rolled back before its apply phase (no `applying`/`verifying` step), `insufficient-recovery-capacity`, `image-download-failed`, `version-changed` and `manifest-unavailable` among them | **skipped** | the next night; held with a notice after three (`skipped-nights-space` when the restore point was the reason, else `skipped-nights`) |
 | rolled back after its apply phase (`rolled_back` with an apply step) | **failed**, one notice, a `rolled-back` history entry | that version is not tried again automatically |
 | `recovery_required`, or still pending | **failed**, one notice; the existing recovery issue stays | the owner recovers the app |

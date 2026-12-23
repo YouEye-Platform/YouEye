@@ -38,7 +38,8 @@ export function fakePostgres(incus: ReturnType<typeof fakeIncus>, options: {
   const rows: Record<string, number> = { 'public.assets': 20, 'public.albums': 1 };
   const scripts: EngineScript[] = [];
   const dropped: string[] = [];
-  const instance = () => incus.instances.get(container)!;
+  let active = container;
+  const instance = () => incus.instances.get(active)!;
   const files = () => incus.volumes.get(volume)!;
   const rebuilt = () => instance().config['image.id'].startsWith('rebuilt-');
   const serving = () => instance().status === 'Running' && !instance().config['oci.entrypoint']?.includes('sleep');
@@ -46,8 +47,21 @@ export function fakePostgres(incus: ReturnType<typeof fakeIncus>, options: {
   const result = (stdout: string, exitCode = 0, stderr = '') => ({ stdout, stderr, exitCode });
 
   async function execShell(name: string, script: string) {
-    if (name !== container) throw new Error(`fake postgres: exec in ${name}`);
+    active = name;
+    if (name !== container) {
+      if (instance().config['user.youeye.update_source'] !== container || instance().status !== 'Running'
+        || !Object.values(instance().expanded_devices).some(d => d.source === volume && d.pool === 'default')
+        || Object.values(instance().expanded_devices).some(d => d.type === 'nic' || d.type === 'proxy')
+        || [...incus.instances.values()].some(i => i !== instance() && i.status === 'Running')) throw Error('unsafe database probe');
+    }
+    if (script.includes('global/pg_control')) return files().data.startsWith('rows-')
+      ? result('/var/lib/postgresql/data|14|7532842719100000001\n') : result('', 1);
+    if (script.includes('pg_control_system()')) return result('7532842719100000001\n');
     const kind = kindOf(script);
+    if (script.includes('SELECT n FROM items') && serving()) {
+      if (rebuilt() !== files().data.startsWith('pg18:')) return result('', 1, 'incompatible cluster');
+      return result(files().data.split('items=')[1] ?? '');
+    }
     if (!kind) return result('ready\n');
     scripts.push(kind);
     if (instance().status !== 'Running') throw new Error(`Instance ${name} is not running`);
@@ -66,8 +80,13 @@ export function fakePostgres(incus: ReturnType<typeof fakeIncus>, options: {
       return result('');
     }
     const data = files().data;
-    const restored = data === 'pg18:rows-1';
-    const tables = data === 'rows-1' || restored;
+    const restored = data.startsWith('pg18:rows-');
+    const tables = data.startsWith('rows-') || restored;
+    const staging = () => {
+      const disk = Object.values(instance().expanded_devices).find(d =>
+        incus.volumes.get(d.source)?.config['user.youeye.kind'] === 'app-update-staging')!;
+      return incus.volumes.get(disk.source)!;
+    };
     switch (kind) {
       case 'inspect':
         return result(`version|${version()}\nsuperuser|${options.superuser === false ? 'f' : 't'}\nbytes|52428800\n`
@@ -79,7 +98,10 @@ export function fakePostgres(incus: ReturnType<typeof fakeIncus>, options: {
         return result(`extension|plpgsql\nextension|vchord\nextension|vector\n`
           + (tables ? Object.entries(counts).map(([table, n]) => `rows|${table}|${n}\n`).join('') : ''));
       }
-      case 'dump': return result(`bytes|123456\nsha256|${SHA}\n`);
+      case 'dump': {
+        staging().data = files().data;
+        return result(`bytes|123456\nsha256|${SHA}\n`);
+      }
       case 'initialized':
         return result(`directory|${options.directory ?? '/var/lib/postgresql/data'}\nversion|${version()}\n`
           + (options.imageExtensions ?? ['plpgsql', 'vector', 'vchord', 'hstore']).map(e => `available|${e}\n`).join('')
@@ -87,7 +109,7 @@ export function fakePostgres(incus: ReturnType<typeof fakeIncus>, options: {
       case 'drop': dropped.push(/DROP DATABASE "([^"]+)"/.exec(script)![1]); return result('');
       case 'restore':
         if (!script.includes(SHA) || data !== 'pg18:fresh') return result('', 13, 'ERROR:  restore into the wrong engine\n');
-        files().data = 'pg18:rows-1';
+        files().data = 'pg18:' + staging().data;
         return result('');
       case 'analyze': return result('');
     }

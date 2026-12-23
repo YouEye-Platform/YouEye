@@ -28,6 +28,7 @@ import {
 } from '../infrastructure/image-fetch-retry';
 import { newRequestId } from '../log';
 import { isManagedAIRefusal } from './managed-ai-refusal';
+import { SetupStepError } from './setup-output';
 import { PIHOLE_NOT_ANSWERING_MESSAGE, PIHOLE_STOPPED_MESSAGE } from '../apps/pihole-ready';
 
 interface TrackedInstall {
@@ -96,6 +97,7 @@ export const PUBLIC_INSTALL_ERRORS = {
   boxStarting: 'The box is still starting; try again in a minute',
   piholeStopped: PIHOLE_STOPPED_MESSAGE,
   piholeNotAnswering: PIHOLE_NOT_ANSWERING_MESSAGE,
+  piholeBusy: 'The network shield (Pi-hole) is busy. Wait a few minutes and try installing the app again.',
 } as const;
 const KNOWN_PUBLIC_ERRORS = new Set<string>(Object.values(PUBLIC_INSTALL_ERRORS));
 
@@ -118,6 +120,8 @@ export function installErrorCode(error: unknown): string | undefined {
   // The owner's values (`inputs:`): a required one missing, or one this box cannot use.
   const input = errorChain(error).find((current) => ['InputRequiredError', 'InputValueError', 'BundleInputsError'].includes(current.name));
   if (input) return input.name === 'InputValueError' ? 'input-invalid' : 'input-required';
+  // The sign-in the owner chose (`credentials[].choose`): a value this app cannot take.
+  if (errorChain(error).some((current) => current.name === 'SignInValueError')) return 'sign-in-invalid';
   // YouEye AI cannot serve the app now (`managed-ai-refusal.ts`): its own code.
   const ai = errorChain(error).find(isManagedAIRefusal);
   if (ai) return (ai as { code: string }).code;
@@ -129,18 +133,28 @@ export function installErrorCode(error: unknown): string | undefined {
 export function sensitivitySafeInstallError(error: unknown): string {
   const chain = errorChain(error);
   for (const current of chain) {
+    if (current instanceof SetupStepError && current.safeHttpMessage) {
+      return sanitiseText(current.safeHttpMessage) ?? GENERIC_INSTALL_ERROR;
+    }
     // The Control Panel's own fixed words (never Spine's); the screen shows its code in the owner's language.
     if (current.name === 'HomeNetworkUnavailableError' && installErrorCode(current)) return current.message;
     // Fixed words with the inputs' names and labels, never a value.
     if (['InputRequiredError', 'InputValueError', 'BundleInputsError'].includes(current.name)) return current.message;
+    // Fixed words with the sign-in entry's id and field, never a value.
+    if (current.name === 'SignInValueError') return current.message;
     // Fixed words: YouEye AI has no model for the app, or its picked group is gone.
     if (isManagedAIRefusal(current)) return current.message;
+    // Fixed sentences with the folders' names from the market's dictionary, or the place that is no folder
+    // (household-folders.ts).
+    if (['HouseholdFoldersRefusedError', 'BundleFoldersRefusedError', 'HouseholdPlaceRefusedError', 'NeedsNewerYouEyeError'].includes(current.name)) return sanitiseText(current.message) ?? GENERIC_INSTALL_ERROR;
     if (['AppNetworkCapacityError', 'AppNetworkOperationConflictError', 'AppNetworkStateError'].includes(current.name)) {
       return sanitiseText(current.message) ?? 'App network preflight failed';
     }
     // Fixed words: Pi-hole did not answer within the wait after a boot, was stopped while the box ran, or has not
     // answered for minutes (pihole-ready.ts).
+    if (current.name === 'ConfigAccessError') return current.message;
     if (current.name === 'BoxStartingError') return PUBLIC_INSTALL_ERRORS.boxStarting;
+    if (current.name === 'PiholeBusyError') return PUBLIC_INSTALL_ERRORS.piholeBusy;
     if (current.name === 'PiholeStoppedError') return PUBLIC_INSTALL_ERRORS.piholeStopped;
     if (current.name === 'PiholeNotAnsweringError') return PUBLIC_INSTALL_ERRORS.piholeNotAnswering;
     if (current.name === 'MarketNativeArtifactPolicyError') {
@@ -376,15 +390,13 @@ export function trackEvent(appId: string, event: InstallEvent): void {
   persist(install);
 }
 
-export function finishTracking(appId: string, error?: string): void {
+export function finishTracking(appId: string, error?: unknown): void {
   const install = load(appId);
   if (!install) throw new Error(`No durable install operation exists for ${appId}`);
   install.done = true;
-  install.error = error
-    ? (KNOWN_PUBLIC_ERRORS.has(error)
-      ? error
-      : 'Installation failed; use the supported Health and repair views for sensitivity-safe details.')
-    : undefined;
+  install.error = typeof error === 'string'
+    ? (KNOWN_PUBLIC_ERRORS.has(error) ? error : GENERIC_INSTALL_ERROR)
+    : error === undefined ? undefined : sensitivitySafeInstallError(error);
   install.updatedAt = Date.now();
   delete install.abortController;
   activeInstalls.set(appId, install);

@@ -1,0 +1,89 @@
+.file-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 12px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.file-grid li { position: relative; min-width: 0; padding: 6px; border-radius: var(--ye-radius-card); }
+.file-grid li:hover { background: var(--ye-surface-soft); }
+.file-grid li.sel { background: var(--ye-primary-soft); }
+.tile { display: block; width: 100%; padding: 0; border: none; cursor: pointer; background: none; text-align: start; }
+.tile-picture { display: grid; place-items: center; aspect-ratio: 4/3; overflow: hidden; border-radius: var(--ye-radius-utility); }
+.tile-picture img { display: block; width: 100%; height: 100%; object-fit: cover; min-height: 0; }
+.tile-text { display: grid; grid-template-columns: minmax(0, 1fr); align-content: center; min-height: 44px; margin-right: 40px; line-height: 1.4; }
+.tile-text > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.file-grid li > .ib { position: absolute; bottom: 6px; right: 2px; width: 44px; height: 44px; }
+.viewer {
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  border: 0; color: var(--ye-foreground); background: var(--ye-background);
+  width: 100%; height: 100dvh; max-width: none; max-height: none; overflow: hidden;
+}
+.viewer[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+body:has(.viewer[open]) { overflow: hidden; }
+.viewer-bar, .viewer-nav { display: flex; align-items: center; padding: 6px 12px; gap: 8px; }
+.viewer .ib[aria-disabled=true], .player .ib[aria-disabled=true] { color: var(--ye-muted-foreground); opacity: .5; cursor: default; }
+.viewer-bar .nm, .player .nm, .tile .nm { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.viewer-nav { justify-content: center; gap: 20px; }
+.viewer .ib, .player .ib { width: 44px; height: 44px; }
+.viewer-content, .photo { min-width: 0; min-height: 0; display: grid; place-items: center; overflow: hidden; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+.photo, .photo img, .viewer video { width: 100%; height: 100%; object-fit: contain; }
+.photo { touch-action: none; }
+.photo img { cursor: zoom-in; }
+.photo[data-zoomed=true] img { cursor: grab; }
+.photo[data-zoomed=true]:active img { cursor: grabbing; }
+.viewer video { background: black; }
+.reading { width: min(85ch, 100%); height: 100%; overflow: auto; padding: 0 18px; }
+.reading pre { font: 1rem/1.6 var(--ye-font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.preview-error { text-align: center; }
+.player { position: fixed; bottom: 0; left: 0; right: 0; z-index: 25; background: var(--ye-surface); border-top: 1px solid var(--ye-border);
+  display: grid; grid-template-columns: 44px minmax(80px, 1fr) minmax(300px, 2fr) 44px; align-items: center;
+  gap: 12px; padding: 10px 24px calc(10px + env(safe-area-inset-bottom)); }
+.cover { width: 44px; height: 44px; border-radius: var(--ye-radius-utility); object-fit: contain; }
+.playback, .transport, .seek { display: flex; align-items: center; justify-content: center; }
+.playback { gap: 16px; }
+.progress { display: contents; }
+main:focus { outline: none; }
+.seek { gap: 10px; flex: 1; min-width: 0; }
+.seek input { flex: 1; min-width: 0; height: 40px; accent-color: var(--ye-primary); cursor: pointer; }
+.now-playing { display: grid; gap: 18px; justify-items: center; width: min(460px, 100%); padding: 0 16px; }
+.now-playing .cover { width: min(45dvh, 80vw, 360px); height: min(45dvh, 80vw, 360px); }
+.now-playing svg.cover { width: 88px; color: var(--ye-muted-foreground); }
+.now-playing .playback { width: 100%; flex-direction: column; gap: 0; }
+.now-playing .seek { width: 100%; }
+body:has(.player) .toasts { bottom: calc(88px + env(safe-area-inset-bottom)); }
+body:has(.player) .dside { height: calc(100dvh - 122px); }
+/* With a file open in an app the player has a row of its own under it: over the app's frame it would hide its bottom. */
+#root:has(> .editor) { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
+#root > .editor { flex: 1; min-height: 0; height: auto; }
+@media (max-width: 640px) {
+  .file-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+  .file-grid li { padding: 4px; }
+  .file-grid li > .ib { bottom: 4px; right: 0; }
+  .tile-text { font-size: 14px; }
+}
+@media (max-width: 479px) { .file-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-height: 440px) { .now-playing .cover { display: none; } }
+
+/* The phone's shell (as in style.css): the player floats just above the bar, as wide as it, on two rows. */
+@media (max-width: 640px), (display-mode: standalone) {
+  .player { left: 14px; right: 14px; bottom: calc(84px + env(safe-area-inset-bottom)); max-width: 760px; margin: 0 auto;
+    grid-template-columns: 36px minmax(0, 1fr) auto 44px; gap: 0 4px; padding: 6px 6px 2px 12px;
+    border: 1px solid var(--ye-border); border-radius: var(--ye-radius-dock); box-shadow: var(--ye-shadow-panel); }
+  .player .cover { width: 32px; height: 32px; }
+  .player .playback { display: contents; }
+  .player .seek, .player .lnk { grid-row: 2; grid-column: 1/-1; padding-right: 6px; }
+  .player .lnk { padding: 10px 6px 10px 0; }
+  /* Room for the player and the bar at the end of the page. */
+  body:has(.player) { padding-bottom: calc(196px + env(safe-area-inset-bottom)); scroll-padding-bottom: calc(204px + env(safe-area-inset-bottom)); }
+  body:has(.player) .toasts { bottom: calc(196px + env(safe-area-inset-bottom)); }
+  /* (No bar there: the player is as wide as the screen, at its bottom.) */
+  body:has(#root > .editor) { padding-bottom: 0; scroll-padding-bottom: 0; }
+  body:has(#root > .editor):has(.player) .toasts { bottom: calc(112px + env(safe-area-inset-bottom)); }
+  #root:has(> .player) > .editor { padding-bottom: 0; }
+  #root > .editor ~ .player { width: 100%; max-width: none; margin: 0; border-width: 1px 0 0; border-radius: 0; box-shadow: none; box-sizing: border-box;
+    padding-bottom: calc(2px + env(safe-area-inset-bottom)); }
+}
+#root > .editor ~ .player { position: static; flex: none; }
+.file-grid li > .star { top: 10px; right: 10px; background: var(--ye-background); }

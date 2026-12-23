@@ -1,7 +1,7 @@
 /**
  * Static IP management for system containers on incusbr0.
  *
- * System containers get deterministic IPs in the .10–.19 range of whatever
+ * System containers get deterministic IPs in the .10–.29 range of whatever
  * /24 subnet Incus auto-assigns to incusbr0. This eliminates the failure
  * mode where proxy devices (baked at install time with a system container's
  * DHCP IP) break silently when the system container restarts with a new IP.
@@ -23,6 +23,8 @@ export const SYSTEM_IP_OFFSETS: Record<string, number> = {
   'youeye-control': 16,
   'youeye-pointer': 17,
   'youeye-id': 18,
+  'youeye-api': 19,
+  'youeye-drive': 20,
 };
 
 /** Cached subnet base to avoid repeated API calls. */

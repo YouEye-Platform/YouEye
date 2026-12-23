@@ -65,6 +65,8 @@ function failingDriver(error: unknown) {
 }
 
 test('an unreachable, refusing or paused database is unavailable; a refused command is not', async () => {
+  const broken = createPlatformDatabase(credentials, { driver: failingDriver(Object.assign(new Error(), { code: 'EPIPE' })) });
+  await assert.rejects(broken.command('SELECT 1'), isPlatformDatabaseUnavailable);
   const unreachable = createPlatformDatabase(credentials, { driver: failingDriver(Object.assign(new Error('connect ECONNREFUSED 10.0.0.1:5432'), { code: 'ECONNREFUSED' })) });
   await assert.rejects(unreachable.command('SELECT 1'), (error: Error) => isPlatformDatabaseUnavailable(error) && !/ECONNREFUSED|10\.0/.test(error.message));
   const login = createPlatformDatabase(credentials, { driver: failingDriver(Object.assign(new Error('password authentication failed'), { code: '28P01' })) });

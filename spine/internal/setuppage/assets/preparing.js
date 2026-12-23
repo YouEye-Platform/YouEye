@@ -80,6 +80,8 @@
       message = "Something went wrong; trying again (attempt " + (s.attempt + 1) + " of " + s.max_attempts + "). " + (s.detail || "");
     } else if (s.state === "restarting") {
       message = "The box is restarting to continue. This page comes back by itself.";
+    } else if (s.network && s.network.no_internet && s.state !== "complete") {
+      message = "No internet: YouEye sets itself up from the installer's files, and updates itself once the box is online.";
     }
     notice(message, isError);
     show("retry", s.state === "needs_attention");

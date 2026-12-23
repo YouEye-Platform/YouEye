@@ -32,7 +32,18 @@ export async function POST(
   }
 
   const { slug } = await params;
-  const container = SLUG_TO_CONTAINER[slug];
+  // Spine waits for installs, updates and backups to finish. Send the
+  // response before this process exits.
+  if (slug === 'control-panel') {
+    try {
+      const { spineClient } = await import('@/lib/spine/client');
+      await spineClient.restartControl(5);
+      return NextResponse.json({ success: true, status: 'scheduled' });
+    } catch {
+      return NextResponse.json({ error: 'Could not schedule the Control Panel restart. Check that Spine is running.' }, { status: 503 });
+    }
+  }
+  const container = Object.hasOwn(SLUG_TO_CONTAINER, slug) ? SLUG_TO_CONTAINER[slug] : undefined;
   if (!container) {
     return NextResponse.json(
       { error: slug === 'spine' ? 'Spine self-manages — cannot restart via UI' : 'Unknown service' },

@@ -9,6 +9,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { getCNAMERecords, addCNAMERecord, removeCNAMERecord } from '@/lib/apps/pihole-api';
 import { who } from "@/lib/log";
+import { normalizeDomainName, recordNameProblem } from '@/lib/domain-name';
 
 /**
  * GET - List CNAME records
@@ -49,24 +50,28 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invalid CSRF token' }, { status: 403 });
     }
 
-    const { domain, target } = await request.json();
+    const body = await request.json();
 
-    if (!domain || typeof domain !== 'string') {
+    if (!body.domain || typeof body.domain !== 'string') {
       return NextResponse.json({ error: 'Domain is required' }, { status: 400 });
     }
 
-    if (!target || typeof target !== 'string') {
+    if (!body.target || typeof body.target !== 'string') {
       return NextResponse.json({ error: 'Target hostname is required' }, { status: 400 });
     }
+    // Stored as the box's own names are (lower-cased, no trailing dot), so the exact compares that find it later match.
+    const domain = normalizeDomainName(body.domain);
+    const target = normalizeDomainName(body.target);
 
-    // Validate domain format
-    const domainRegex = /^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$/;
-    if (!domainRegex.test(domain)) {
-      return NextResponse.json({ error: 'Invalid domain format' }, { status: 400 });
+    // A record's name may be one label (a LAN host such as `nas`); otherwise the box domain rules (lib/domain-name.ts).
+    const domainProblem = recordNameProblem(domain);
+    if (domainProblem) {
+      return NextResponse.json({ error: domainProblem }, { status: 400 });
     }
 
-    if (!domainRegex.test(target)) {
-      return NextResponse.json({ error: 'Invalid target format' }, { status: 400 });
+    const targetProblem = recordNameProblem(target);
+    if (targetProblem) {
+      return NextResponse.json({ error: `Target: ${targetProblem}` }, { status: 400 });
     }
 
     await addCNAMERecord(domain, target);

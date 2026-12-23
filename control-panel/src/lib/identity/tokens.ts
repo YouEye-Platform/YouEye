@@ -175,17 +175,18 @@ function oauthClaims(user: IdentityUser, scope: string, roleClaim: IdentityRoleC
   return claims;
 }
 
+/** `lifetimeSeconds`: shorter than the hour (an AI agent's call to an app as the person, lib/identity/agents.ts). */
 async function createAccessTokenHere(user: IdentityUser, clientId: string, scope = '', sessionId?: string | null,
-  authorizedAt = Math.floor(Date.now() / 1000)): Promise<string> {
+  authorizedAt = Math.floor(Date.now() / 1000), lifetimeSeconds?: number): Promise<string> {
   const pem = await getOAuthPrivateKeyPem();
   const [privateKey, jwk] = await Promise.all([importPKCS8(pem, 'RS256'), publicJwkFromPem(pem)]);
   const claims = { scope, client_id: clientId, token_use: 'access', ...(sessionId ? { sid: sessionId } : {}) };
   // Per-client issuer: must equal what the per-client discovery doc advertises and
   // the authority the app is configured with, or strict clients (the Rust openidconnect
   // crate, Spring Security, go-oidc) reject the token. For app clients this is the
-  // clientId-derived INTERNAL authority (http://<app-gw>:3002/application/o/<clientId>/),
-  // so the token validates even under full network isolation; first-party clients
-  // (and resolution failures) get the external authority.
+  // clientId-derived INTERNAL authority (http://id.youeye:3002/application/o/<clientId>/),
+  // so the token validates even under full network isolation; first-party clients and
+  // app clients with `public_issuer` get the external authority (issuer.ts).
   return new SignJWT(claims)
     .setProtectedHeader({ alg: 'RS256', kid: String(jwk.kid), typ: 'at+jwt' })
     .setSubject(user.id)
@@ -193,7 +194,8 @@ async function createAccessTokenHere(user: IdentityUser, clientId: string, scope
     .setAudience('youeye-userinfo')
     .setJti(randomUUID())
     .setIssuedAt(authorizedAt)
-    .setExpirationTime('1h')
+    .setExpirationTime(lifetimeSeconds && lifetimeSeconds > 0 && lifetimeSeconds < 3600
+      ? Math.floor(Date.now() / 1000) + Math.floor(lifetimeSeconds) : '1h')
     .sign(privateKey);
 }
 
@@ -206,7 +208,7 @@ async function createIdTokenHere(user: IdentityUser, clientId: string, scope = '
   return new SignJWT(claims)
     .setProtectedHeader({ alg: 'RS256', kid: String(jwk.kid), typ: 'JWT' })
     .setSubject(user.id)
-    .setIssuer(await getClientIssuer(clientId))
+    .setIssuer(await getClientIssuer(clientId, client))
     .setAudience(clientId)
     .setIssuedAt(authorizedAt)
     .setExpirationTime('1h')
@@ -230,6 +232,79 @@ async function createLogoutTokenHere(clientId: string, userId: string, sessionId
     .setJti(randomUUID())
     .setIssuedAt(issuedAt)
     .setExpirationTime(issuedAt + 24 * 60 * 60)
+    .sign(privateKey);
+}
+
+/** An AI agent's access token (lib/identity/agents.ts): an hour, for one box's /mcp (`resource`), naming its grant. */
+export const AGENT_TOKEN_USE = 'agent';
+export interface AgentAccessClaims {
+  sub: string; clientId: string; grantId: string; familyId: string; scope: string; jti: string; exp: number;
+  /**
+   * The private half of the sign-in's seal key (`tsk`; shared/agent-timeline-seal.ts): only the agent's tokens carry it,
+   * so only its requests can open the timeline key the person wrapped for it. Null in a token made before it existed.
+   */
+  sealKey: string | null;
+}
+
+/** Signs one in YouEye ID (not an operation: only YouEye ID's own agent token route calls it). */
+export async function signAgentAccessToken(input: { userId: string; clientId: string; grantId: string; familyId: string; scope: string;
+  issuer: string; resource: string; lifetimeSeconds: number; sealKey?: string | null }): Promise<string> {
+  const pem = await getOAuthPrivateKeyPem();
+  const [privateKey, jwk] = await Promise.all([importPKCS8(pem, 'RS256'), publicJwkFromPem(pem)]);
+  return new SignJWT({ scope: input.scope, client_id: input.clientId, gid: input.grantId, fid: input.familyId, token_use: AGENT_TOKEN_USE,
+    ...(input.sealKey ? { tsk: input.sealKey } : {}) })
+    .setProtectedHeader({ alg: 'RS256', kid: String(jwk.kid), typ: 'at+jwt' })
+    .setSubject(input.userId)
+    .setIssuer(input.issuer)
+    .setAudience(input.resource)
+    .setJti(randomUUID())
+    .setIssuedAt()
+    .setExpirationTime(Math.floor(Date.now() / 1000) + input.lifetimeSeconds)
+    .sign(privateKey);
+}
+
+/**
+ * An agent access token's claims when its signature, issuer, audience (this box's /mcp only), type and lifetime hold;
+ * null otherwise. The grant behind it is checked by the caller: a removed agent's token is refused at once.
+ */
+export async function verifyAgentAccessToken(token: string, issuer: string, resource: string): Promise<AgentAccessClaims | null> {
+  try {
+    const key = await verificationKey(token);
+    const { payload, protectedHeader } = await jwtVerify(token, key, { audience: resource, issuer });
+    if (protectedHeader.typ !== 'at+jwt' || payload.token_use !== AGENT_TOKEN_USE) return null;
+    if (typeof payload.sub !== 'string' || typeof payload.client_id !== 'string' || typeof payload.gid !== 'string'
+      || typeof payload.fid !== 'string' || typeof payload.scope !== 'string' || typeof payload.jti !== 'string'
+      || typeof payload.exp !== 'number') return null;
+    // A token for another audience next to this one (a list) is not this box's alone.
+    if (Array.isArray(payload.aud) && payload.aud.length !== 1) return null;
+    return { sub: payload.sub, clientId: payload.client_id, grantId: payload.gid, familyId: payload.fid, scope: payload.scope, jti: payload.jti, exp: payload.exp,
+      sealKey: typeof payload.tsk === 'string' ? payload.tsk : null };
+  } catch {
+    return null;
+  }
+}
+
+/** The audience of YouEye ID's requests to the dashboard about agents' timeline keys (lib/identity/agent-timeline.ts). */
+export const DASHBOARD_TIMELINE_AUDIENCE = 'youeye-ui-agent-timeline';
+export const DASHBOARD_TIMELINE_TYPE = 'youeye-agent-timeline+jwt';
+
+/**
+ * YouEye ID's signature on one request to the dashboard's /api/agent-timeline/* (not an operation: only YouEye ID's own
+ * code asks it). The issuer is the dashboard's own client issuer, which it already trusts for sign-in, the audience is
+ * that door only, it lasts a minute, it names the request body's SHA-256 (`bh`) and the action it is for (`act`: wrap or
+ * status), so it cannot carry another body or be spent on the other action.
+ */
+export async function signDashboardTimelineRequest(subject: string, bodyHash: string, action: 'wrap' | 'status'): Promise<string> {
+  const pem = await getOAuthPrivateKeyPem();
+  const [privateKey, jwk, issuer] = await Promise.all([importPKCS8(pem, 'RS256'), publicJwkFromPem(pem), getClientIssuer('youeye-ui')]);
+  return new SignJWT({ bh: bodyHash, act: action })
+    .setProtectedHeader({ alg: 'RS256', kid: String(jwk.kid), typ: DASHBOARD_TIMELINE_TYPE })
+    .setIssuer(issuer)
+    .setAudience(DASHBOARD_TIMELINE_AUDIENCE)
+    .setSubject(subject)
+    .setJti(randomUUID())
+    .setIssuedAt()
+    .setExpirationTime('1m')
     .sign(privateKey);
 }
 

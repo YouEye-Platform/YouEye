@@ -64,12 +64,15 @@ type serveHarness struct {
 	started chan installConfig
 }
 
-func newServeHarness(t *testing.T) *serveHarness {
+func newServeHarness(t *testing.T, configure ...func(*installConfig)) *serveHarness {
 	t.Helper()
 	stubWizardAdapters(t)
 	bundle := writeTestApplianceBundle(t)
 	cfg := installConfig{}
 	bundle.apply(&cfg)
+	for _, change := range configure {
+		change(&cfg)
+	}
 	h := &serveHarness{t: t, engine: make(chan engineMsg, 10), started: make(chan installConfig, 1)}
 	h.server = newInstallerServer(cfg, &applianceExecutionRunner{}, io.Discard)
 	h.server.answerPath = filepath.Join(t.TempDir(), "answer.json")
@@ -373,6 +376,43 @@ func TestServeStateDescribesDrivesAndAdapters(t *testing.T) {
 	}
 	if _, err := os.Stat(h.server.answerPath); !os.IsNotExist(err) {
 		t.Fatalf("an unconfirmed install wrote an answer: %v", err)
+	}
+}
+
+// An offline installer's page names its release and installs it, whatever
+// channel the page sends.
+func TestServeOfflineInstallerOffersItsOwnRelease(t *testing.T) {
+	var dir string
+	h := newServeHarness(t, func(cfg *installConfig) {
+		media, err := verifyApplianceBundle(cfg.ApplianceManifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir = writeOfflineBundle(t, media, nil)
+		cfg.OfflineDir = dir
+	})
+	status, state := h.get("/api/state")
+	offline, _ := state["offline"].(map[string]any)
+	if status != http.StatusOK || offline == nil || offline["channel"] != "beta" || !strings.Contains(offline["text"].(string), "without the internet") || !strings.HasPrefix(offline["release"].(string), "YouEye ") {
+		t.Fatalf("state = %d %v", status, state)
+	}
+	if status, body := h.post("/api/install", serveInstallRequest{Choices: applianceChoices{Disk: "/dev/vda", AdapterMAC: "02:00:00:00:00:01", Network: "dhcp", Channel: "stable"}, EraseConfirmed: true}); status != http.StatusOK && status != http.StatusAccepted {
+		t.Fatalf("install = %d %v", status, body)
+	}
+	answer := readAnswerJSON(t, h.server.answerPath)
+	policy := answer["release_policy"].(map[string]any)
+	if policy["channel"] != "beta" || policy["repository"] != testForgeRepository || answer["core_release"] == nil {
+		t.Fatalf("answer = %v", answer)
+	}
+	if config := <-h.started; config.OfflineDir != dir {
+		t.Fatalf("the engine got offline folder %q", config.OfflineDir)
+	}
+}
+
+func TestServeOrdinaryInstallerHasNoOfflineRelease(t *testing.T) {
+	h := newServeHarness(t)
+	if _, state := h.get("/api/state"); state["offline"] != nil {
+		t.Fatalf("state = %v", state)
 	}
 }
 

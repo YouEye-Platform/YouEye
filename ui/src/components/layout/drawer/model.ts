@@ -5,6 +5,7 @@
  */
 
 import type { Pin } from "@/lib/apps/arrangement";
+import { DRIVE_APP_ID } from "@/lib/apps/drive-app";
 
 export type { Pin };
 
@@ -136,9 +137,9 @@ export function searchApps(apps: readonly DrawerApp[], query: string): DrawerApp
     });
 }
 
-/** How many apps All apps shows: the person's apps that open, without Market and Settings. */
+/** The apps All apps counts: every app that opens, Drive included, but not Market and Settings. */
 export function allAppsCount(apps: readonly DrawerApp[]): number {
-  return apps.filter((app) => app.url && !app.platform).length;
+  return apps.filter((app) => app.url && (!app.platform || app.id === DRIVE_APP_ID)).length;
 }
 
 export function isPinned(pins: readonly Pin[], pin: Pin): boolean {

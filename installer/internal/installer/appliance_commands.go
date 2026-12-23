@@ -40,9 +40,13 @@ type applianceImageAssets struct {
 	ManifestSHA256  string
 	ImageVersion    string
 	TransactionID   string
+	WiFiPath        string
 	Network         applianceAnswerNetwork
 	AnswerPath      string
 	AuthorizedKeys  []string
+	// OfflineDir: the offline installer's verified bundle, copied to State
+	// (empty for an ordinary installer).
+	OfflineDir string
 }
 
 const (
@@ -144,6 +148,14 @@ func applianceCommandPlan(plan applianceInstallPlan, assets applianceImageAssets
 		{Stage: stageInitializeState, Name: "sync", Args: []string{}},
 		{Stage: stageInitializeState, Name: "umount", Args: []string{systemMount}},
 		installJournalCommand(stageInitializeState, plan, assets),
+	}
+	if assets.OfflineDir != "" {
+		commands = append(commands,
+			applianceCommand{Stage: stageCopyOfflineFiles, Name: "sh", Args: offlineCopyArgs(assets.OfflineDir, offlineBootFiles(assets)...)},
+			installJournalCommand(stageCopyOfflineFiles, plan, assets),
+		)
+	}
+	commands = append(commands, []applianceCommand{
 		{Stage: stageInstallBootAssets, Name: "mkfs.vfat", Args: []string{"-F", "32", "-n", "YE-ESP", esp}},
 		{Stage: stageInstallBootAssets, Name: "mkdir", Args: []string{"-p", espMount}},
 		{Stage: stageInstallBootAssets, Name: "mount", Args: []string{"-t", "vfat", "-o", "rw,nodev,nosuid,noexec,umask=0077", esp, espMount}},
@@ -175,7 +187,7 @@ func applianceCommandPlan(plan applianceInstallPlan, assets applianceImageAssets
 		installJournalCommand(stageVerifyInstall, plan, assets),
 		{Stage: stageVerifyInstall, Name: "sync", Args: []string{}},
 		{Stage: stageVerifyInstall, Name: "umount", Args: []string{stateMount}},
-	}
+	}...)
 	return commands, nil
 }
 
@@ -235,6 +247,12 @@ sync -f "$state_root/installer"; sync -f "$state_root"`
 		{Stage: stageVerifyInputs, Name: "sh", Args: []string{"-c", verifyState, "youeye-preserve-state", state, stateMount, strconv.Itoa(manifest.StateSchemaMin), strconv.Itoa(manifest.DataSchemaMin), strconv.Itoa(manifest.DiskLayout.Version), manifest.RecoveryVersion}},
 		{Stage: stageInitializeJournal, Name: "mkdir", Args: []string{"-p", stateMount}},
 		{Stage: stageInitializeJournal, Name: "mount", Args: []string{state, stateMount}},
+	}
+	if assets.OfflineDir != "" {
+		// Before anything on the disk changes: the offline files must fit beside the settings this reinstall keeps.
+		commands = append(commands, applianceCommand{Stage: stageInitializeJournal, Name: "sh", Args: offlineSpaceCheckArgs(assets.OfflineDir, offlineBootFiles(assets)...)})
+	}
+	commands = append(commands, []applianceCommand{
 		retainCoreInstallSelectionCommand(assets),
 		installJournalCommand(stageInitializeJournal, plan, assets),
 		payloadWriteCommand(stageWriteSystemA, assets.RootPayload, systemA),
@@ -248,6 +266,15 @@ sync -f "$state_root/installer"; sync -f "$state_root"`
 		installJournalCommand(stageWriteRecovery, plan, assets),
 		{Stage: stageInitializeState, Name: "sh", Args: []string{"-c", updateState, "youeye-preserve-state-update", stateMount, assets.ManifestPath, assets.ImageVersion, manifest.RecoveryVersion}},
 		installJournalCommand(stageInitializeState, plan, assets),
+	}...)
+	if assets.OfflineDir != "" {
+		// The release this reinstall installs is the offline installer's: its files come along, as on a new box.
+		commands = append(commands,
+			applianceCommand{Stage: stageCopyOfflineFiles, Name: "sh", Args: offlineCopyArgs(assets.OfflineDir, offlineBootFiles(assets)...)},
+			installJournalCommand(stageCopyOfflineFiles, plan, assets),
+		)
+	}
+	commands = append(commands, []applianceCommand{
 		{Stage: stageInstallBootAssets, Name: "mkdir", Args: []string{"-p", espMount}},
 		{Stage: stageInstallBootAssets, Name: "mount", Args: []string{"-t", "vfat", "-o", "rw,nodev,nosuid,noexec,umask=0077", esp, espMount}},
 		{Stage: stageInstallBootAssets, Name: "bootctl", Args: []string{"--esp-path=" + espMount, "--no-variables", "install"}},
@@ -274,8 +301,13 @@ sync -f "$state_root/installer"; sync -f "$state_root"`
 		installJournalCommand(stageVerifyInstall, plan, assets),
 		{Stage: stageVerifyInstall, Name: "sync"},
 		{Stage: stageVerifyInstall, Name: "umount", Args: []string{stateMount}},
-	}
+	}...)
 	return commands, nil
+}
+
+// offlineBootFiles are the boot files the install writes to State after the offline copy (its backup of the three).
+func offlineBootFiles(assets applianceImageAssets) []string {
+	return []string{assets.SystemAUKIPath, assets.SystemBUKIPath, assets.RecoveryUKIPath}
 }
 
 func validateAppliancePayloadAsset(name string, asset appliancePayloadAsset) error {
@@ -343,8 +375,16 @@ dns="$7"
 adapter_mac="$8"
 answer="$9"
 shift 9
+wifi_path="$1"
+shift
 
 install -d -m 0700 "$state_root/installer" "$state_root/bootstrap" "$state_root/root/.ssh"
+if [ -n "$wifi_path" ]; then
+  test -e "$source_root/usr/lib/youeye/wifi"
+  install -m 0600 "$wifi_path" "$state_root/bootstrap/wifi.json.tmp"
+  cmp "$wifi_path" "$state_root/bootstrap/wifi.json.tmp"
+  mv -f "$state_root/bootstrap/wifi.json.tmp" "$state_root/bootstrap/wifi.json"
+fi
 install -d -m 0755 "$state_root/etc/ssh" "$state_root/etc/systemd/network"
 install -d -m 0755 "$state_root/var/lib/systemd" "$state_root/var/log"
 cp -a "$source_root/etc/ssh/." "$state_root/etc/ssh/"
@@ -458,7 +498,7 @@ fi`
 		assets.ManifestPath, mode,
 		assets.Network.Address, assets.Network.Gateway, assets.Network.DNS,
 		assets.Network.AdapterMAC,
-		assets.AnswerPath,
+		assets.AnswerPath, assets.WiFiPath,
 	}
 	return append(args, assets.AuthorizedKeys...)
 }

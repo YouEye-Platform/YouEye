@@ -1,3 +1,4 @@
+import { transient } from '../src/lib/market/startup-failure';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -11,6 +12,8 @@ import { tmpdir } from 'node:os';
 import * as inputRules from '../src/lib/market/app-format/inputs';
 import * as queue from '../src/lib/market/app-queue';
 import * as updateStages from '../src/lib/market/update-stages';
+import * as householdLines from '../src/lib/market/household-lines';
+import { appOpenUrl } from '../src/components/settings-shell/app-open-url';
 import { freeLifecycle } from './fixtures/free-lifecycle';
 
 const root = process.env.CONTROL_PANEL_ROOT || join(import.meta.dirname, '..');
@@ -101,6 +104,7 @@ function fixture() {
     '@/lib/version': load('src/lib/version.ts', {}),
     '@/lib/market/app-queue': queue,
     '@/lib/market/update-stages': updateStages,
+    '@/lib/market/household-lines': householdLines,
   };
   dependencies['@/lib/market/update-http'] = load('src/lib/market/update-http.ts', dependencies);
   dependencies['@/lib/market/update-http'].registerUpdateJobs();
@@ -250,6 +254,7 @@ test('completed recovery clears only verified current health evidence without pr
   const records = [record];
   const resolved: string[] = [];
   const operations = load('src/lib/market/update-operations.ts', {
+    './startup-failure': { transient },
     './install-tracker': { logOperationFailure: () => {} },
     './update-admission': { appUpdateJournalStore: () => ({ read: () => record, list: () => records }),
       withAppLifecycle: () => { throw new Error('Completed recovery must not acquire a provider executor'); } },
@@ -559,14 +564,18 @@ function uiFixture(op: ReturnType<typeof operation> | null, updateAvailable = fa
       useAutoUpdateOverview: () => ({ overview: null, reload: async () => {} }),
       useAutoUpdateStandingText: () => () => null,
     },
-    '@/components/market/app-management': {},
+    '@/components/market/app-management': { AppUninstall: () => React.createElement('button', null, 'Remove…') },
     '@/components/market/app-devices': { AppDevices: () => null },
     '@/components/market/app-remote-access': { AppRemoteAccess: () => null },
     '@/components/market/app-inputs': {
       AppInputs: () => null, InputFields: stub, inputProblem: () => null, missingInputs: () => [], typedInputs: (values: unknown) => values,
     },
     '@/components/market/app-ports': { AppPorts: () => null },
+    '@/lib/market/household-lines': householdLines,
+    '@/components/market/household-folder-lines': { HouseholdFolderLines: () => null, useFolderRefusals: () => () => '' },
     './app-section': { AppSection: ({ children }: any) => React.createElement('section', null, children), groupClass: '', selectClass: '' },
+    './app-tabs': {},
+    './app-tab-navigation': { AppTabBar: stub, AppOverview: stub },
     './app-connections': { AppConnections: stub },
     './shared-folders-section': { SharedFoldersSection: () => null },
     './app-connections-model': { approvableCount: () => 0 },
@@ -581,6 +590,8 @@ function uiFixture(op: ReturnType<typeof operation> | null, updateAvailable = fa
       useUpdateStageText: () => (progress: { message?: string } | undefined, fallback = '') => progress?.message || fallback,
     },
     './api-base': {},
+    './app-open-url': { appOpenUrl },
+    './section-reads': {},
     './page-header': { PageHeader: stub },
     './update-channels': {},
     '@/lib/version': load('src/lib/version.ts', {}),
@@ -609,6 +620,8 @@ function buttonLabel(button: any) {
 test('existing update UI renders pending and cleanup recovery even without an update badge', () => {
   const recovery = uiFixture(operation()).html();
   assert.match(recovery, /Wiki/);
+  assert.doesNotMatch(recovery, /Remove…/);
+  assert.match(uiFixture(operation({ recoveryFailed: true })).html(), /Remove…/);
   assert.match(recovery, /Retry recovery/);
   assert.match(recovery, /Recovery required/);
   assert.match(recovery, /disabled=""/);

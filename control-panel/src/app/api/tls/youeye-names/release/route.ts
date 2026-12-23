@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
+import { tlsStorage } from '@/lib/acme/storage';
 import {
   namesErrorMessage,
   getCurrentCertificate,
@@ -64,6 +65,8 @@ export async function POST(request: NextRequest) {
       lastBrokerContactAt: new Date().toISOString(),
       lastError: null,
     }));
+    // A certificate kept for a Move goes with the name.
+    await tlsStorage.dropKeptNamesCert();
     // Provisioning reruns every step for the next name (domain, routes, SSO).
     if (duringSetup) await spineClient.patchConfig({ setup_steps: {}, setup_step_errors: null, setup_step_times: null });
     return NextResponse.json({ ok: true });

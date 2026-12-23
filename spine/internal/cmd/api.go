@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -99,6 +100,7 @@ func startAPIServer() error {
 	go runHostIPCheck(cfg)
 	go recoverSharedFolderRestores()
 	go convergeSystemBaseImage()
+	go keepAgentServer()
 
 	// Start server with config
 	server := api.NewServer(Version, cfg)
@@ -106,6 +108,7 @@ func startAPIServer() error {
 	server.SetCoreUpdateOperations(coreAPIOperations{})
 	server.SetNetworkChange(newNetworkChangeManager())
 	server.SetSupportReport(func(ctx context.Context) (*supportreport.Report, error) { return buildSupportReport(ctx, "api") })
+	server.SetAppLogs(readAppLogsRedacted)
 	return server.ListenAndServe()
 }
 
@@ -149,12 +152,12 @@ func convergeSystemBaseImage() {
 	}
 }
 
-// recoverSharedFolderRestores puts right a shared folder restore that a stopped Spine left halfway (its files moved
-// aside, the apps without their device on it). Incus may still be starting: it tries again for a while.
+// recoverSharedFolderRestores puts right a shared folder or Home restore that a stopped Spine left halfway (its files
+// moved aside, the apps or Drive without their device on it). Incus may still be starting: it tries again for a while.
 func recoverSharedFolderRestores() {
 	for attempt := 0; attempt < 20; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-		err := backup.RecoverSharedFolderRestores(ctx)
+		err := errors.Join(backup.RecoverSharedFolderRestores(ctx), backup.RecoverHomeFolderRestores(ctx))
 		cancel()
 		if err == nil {
 			return

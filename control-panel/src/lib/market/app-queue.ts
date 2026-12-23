@@ -24,6 +24,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { addressChangeUnfinished } from '@/lib/reconfigure/journal';
 
 export type AppJobKind = 'install' | 'update' | 'bundle';
 export type AppJobOrigin = 'user' | 'background';
@@ -58,7 +59,7 @@ export interface AppJobRecord {
   queuedAt: string;
   startedAt?: string;
   endedAt?: string;
-  /** The request as its route checked it; removed once the job ends. */
+  /** The checked request, including any inputs and chosen sign-in, in the private 0600 file until the job ends. */
   request?: Record<string, unknown>;
   /** Why it failed or was cancelled, in plain words. */
   reason?: string;
@@ -135,6 +136,11 @@ export interface AppQueueDeps {
   hold(): Promise<AppQueueHold>;
   /** A backup set or a restore runs now: the runner waits. */
   backupRunning(): boolean;
+  /**
+   * The box's address changes now (lib/reconfigure), or a change is left unfinished on disk: the runner waits, since
+   * a job started then would read names the change then moves (an install its domain at its start) and finish on them.
+   */
+  addressChanging(): boolean;
   /** Runs `work` outside any operation's context (its locks, its wait budget). */
   outside<T>(work: () => T): T;
   /** How long the runner waits before it looks again while it is paused. */
@@ -153,7 +159,7 @@ export type AppJobEvent =
   | { type: 'ended'; job: AppJobView; outcome: AppJobOutcome };
 
 /** What holds the lane's next job (`blockedBy`). */
-export type AppQueueBlock = 'backup' | 'system' | 'starting';
+export type AppQueueBlock = 'backup' | 'system' | 'starting' | 'address';
 
 export interface AppJobView {
   id: string;
@@ -171,8 +177,8 @@ export interface AppJobView {
   /** The job right before a waiting one (the running one, or the waiting one ahead). */
   after?: { id: string; appId: string; name: string; kind: AppJobKind } | null;
   /**
-   * A waiting job the runner can't start yet: a backup or restore runs, a System update holds the box, or the box is
-   * still starting (Pi-hole does not answer yet; an install waits for it).
+   * A waiting job the runner can't start yet: a backup or restore runs, a System update holds the box, the box is
+   * still starting (Pi-hole does not answer yet; an install waits for it), or the box's address changes.
    */
   blockedBy?: AppQueueBlock;
   progress?: AppJobProgress;
@@ -222,6 +228,8 @@ interface QueueState {
   heldCounter: number;
   /** Why the queue never started (the Control Panel's start gave up): new jobs are refused with it. */
   stopped: string | null;
+  /** Hear any change of the lane: a job queued, started or ended, the next one held or let go (`onAppLaneChange`). */
+  laneListeners: Set<() => void>;
 }
 
 // Next bundles this module more than once in a process (instrumentation, each route): one queue for all of them.
@@ -232,6 +240,7 @@ function state(): QueueState {
     jobs: new Map(), loaded: false, started: false, runner: null, again: false, wake: null, running: null, blockedBy: null,
     listeners: new Map(), waiters: new Map(), executors: new Map(), cancels: new Map(), progress: new Map(), outcomes: new Map(),
     counter: 0, deps: null, configured: false, lastBlock: '', lastEndedAt: 0, held: new Map(), heldCounter: 0, stopped: null,
+    laneListeners: new Set(),
   };
 }
 
@@ -240,6 +249,7 @@ function defaultDeps(): AppQueueDeps {
     directory: process.env.YOUEYE_APP_QUEUE_DIR ?? DEFAULT_DIRECTORY,
     hold: async () => (await import('./update-admission')).holdPlatformLifecycle(),
     backupRunning: () => backupRunningNow(),
+    addressChanging: () => addressChangingNow(),
     outside: (work) => outsideNow(work),
     retryMs: 5_000,
     gapMs: 2_000,
@@ -250,6 +260,14 @@ function defaultDeps(): AppQueueDeps {
 let backupRunningImpl: (() => boolean) | null = null;
 let outsideImpl: (<T>(work: () => T) => T) | null = null;
 function backupRunningNow(): boolean { return backupRunningImpl?.() ?? false; }
+// The flag lib/reconfigure sets while an address change (or the restore or run of an unfinished one) runs; read here,
+// not imported, as the reconfigure engine imports this queue. Also a change left unfinished on disk (a power cut, a
+// crash): the box puts it back or runs it again only once it has finished starting, and the queue starts before that.
+// The runner looks again every `retryMs` while it waits, so a journal the box settles lets the next job go.
+function addressChangingNow(): boolean {
+  return Boolean((globalThis as typeof globalThis & { youeyeReconfigureRunning?: boolean }).youeyeReconfigureRunning)
+    || addressChangeUnfinished();
+}
 function outsideNow<T>(work: () => T): T { return outsideImpl ? outsideImpl(work) : work(); }
 
 function deps(): AppQueueDeps {
@@ -514,6 +532,24 @@ function notify(id: string, event: AppJobEvent): void {
   }
 }
 
+/**
+ * Hear every change of the lane (a job queued, started or ended; the next one held or let go; an app started, stopped
+ * or removed while its jobs were held), with no details: the listener reads what it needs (`listAppJobs`). The dashboard's install row follows it (`lib/ui/install-queue.ts`).
+ */
+export function onAppLaneChange(listener: () => void): () => void {
+  const listeners = state().laneListeners;
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+function laneChanged(): void {
+  for (const listener of [...state().laneListeners]) {
+    try { listener(); } catch (error) {
+      console.error(`[app-queue] A lane listener failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+}
+
 /** Every waiting job's place, after the lane moved. */
 function notifyPositions(): void {
   for (const job of waitingJobs()) {
@@ -600,9 +636,11 @@ export function enqueueAppJob(input: EnqueueAppJob): { job: AppJobView; joined: 
   // paused, they are busy and their caller asks again later (in the night's window, at the watch's next look).
   // A box that is still starting ('starting', a bounded wait for Pi-hole) does not refuse them by itself.
   const paused = current.blockedBy !== null && current.blockedBy !== 'starting';
-  if (input.origin === 'background' && (current.running || waitingJobs().length || paused || deps().backupRunning())) {
+  if (input.origin === 'background'
+    && (current.running || waitingJobs().length || paused || deps().backupRunning() || deps().addressChanging())) {
     throw backgroundBusy(current.running ? 'another install or update runs' : waitingJobs().length
-      ? 'installs or updates wait their turn' : 'the queue waits for a backup, a restore or the System update');
+      ? 'installs or updates wait their turn'
+      : 'the queue waits for a backup, a restore, the System update or the box\'s address change');
   }
   const same = waitingJobs().find((job) => job.kind === input.kind && job.appId === input.appId
     && job.origin === input.origin && stableJson(job.request) === stableJson(input.request));
@@ -628,6 +666,7 @@ export function enqueueAppJob(input: EnqueueAppJob): { job: AppJobView; joined: 
   persist(job);
   current.jobs.set(job.id, job);
   kick();
+  laneChanged();
   return { job: view(job), joined: false };
 }
 
@@ -654,11 +693,11 @@ export function cancelAppJob(id: string, reason = 'Cancelled before it started')
 
 /** The words a refused install or update shows while the queue is stopped (no paths, no internals). */
 export const APP_QUEUE_STOPPED_MESSAGE = 'App installs and updates are refused: the Control Panel could not check '
-  + 'unfinished app updates when it started. Health says what to fix; then restart the Control Panel.';
+  + 'unfinished app updates when it started. Check Health, then restart the Control Panel in Settings → System → Services.';
 
 /** The words when the queue's own start failed (the update check above it went through). */
 export const APP_QUEUE_START_FAILED_MESSAGE = 'App installs and updates are refused: the app queue could not start. '
-  + 'The cause is in the Control Panel log; restart the Control Panel.';
+  + 'Check the Control Panel log, then restart the Control Panel in Settings → System → Services.';
 
 /** Thrown for a job asked for while the queue is stopped; routes answer 503 with its message. */
 export class AppQueueStoppedError extends Error {
@@ -753,6 +792,8 @@ export function holdAppJobs(appId: string, options: { bundles?: boolean } = {}):
     cancel(reason) {
       if (!end()) return [];
       const cancelled = cancelWaitingJobsOf(appId, reason, options);
+      // The app may be gone now: the dashboard's install row leaves it out.
+      laneChanged();
       kick();
       return cancelled;
     },
@@ -766,7 +807,7 @@ function finish(job: AppJobRecord, outcome: AppJobOutcome): void {
   job.endedAt = new Date().toISOString();
   if (outcome.reason) job.reason = outcome.reason; else delete job.reason;
   if (outcome.result) job.result = outcome.result;
-  // The request (values the owner typed) goes with the job's end.
+  // Drop the private request, including app inputs and chosen sign-in, before persisting the terminal job.
   delete job.request;
   delete job.ifInterrupted;
   persistQuietly(job);
@@ -782,6 +823,9 @@ function finish(job: AppJobRecord, outcome: AppJobOutcome): void {
   if (current.preparing === job.id && current.blockedBy === 'starting') { current.blockedBy = null; current.lastBlock = ''; }
   notifyPositions();
   prune();
+  laneChanged();
+  // An install or update may bring a shared folder or change an app's icon: Drive follows at once, not at its next pass.
+  void import('@/lib/drive/keeper').then(({ requestDriveReconcile }) => requestDriveReconcile()).catch(() => undefined);
 }
 
 /** Ended jobs older than a day go, and the oldest past the limit. */
@@ -833,13 +877,13 @@ function blocked(by: AppQueueBlock, why: string): void {
   current.blockedBy = by;
   if (why !== current.lastBlock) console.log(`[app-queue] The next job waits: ${why}`);
   current.lastBlock = why;
-  if (changed) notifyPositions();
+  if (changed) { notifyPositions(); laneChanged(); }
 }
 
 function unblocked(): void {
   const current = state();
   current.lastBlock = '';
-  if (current.blockedBy) { current.blockedBy = null; notifyPositions(); }
+  if (current.blockedBy) { current.blockedBy = null; notifyPositions(); laneChanged(); }
 }
 
 async function drain(): Promise<void> {
@@ -859,6 +903,11 @@ async function drain(): Promise<void> {
     }
     if (deps().backupRunning()) {
       blocked('backup', 'a backup or a restore runs');
+      await pause(deps().retryMs);
+      continue;
+    }
+    if (deps().addressChanging()) {
+      blocked('address', 'the box\'s address changes');
       await pause(deps().retryMs);
       continue;
     }
@@ -886,8 +935,9 @@ async function drain(): Promise<void> {
       await pause(deps().retryMs);
       continue;
     }
-    // Cancelled while the hold was taken, or a backup started meanwhile: let go and look again.
-    if (job.state !== 'waiting' || isHeld(job) || deps().backupRunning()) {
+    // Cancelled while the hold was taken, or a backup or an address change started meanwhile: let go and look again.
+    // From here to `running` nothing awaits, so an address change that starts later sees this job running and refuses.
+    if (job.state !== 'waiting' || isHeld(job) || deps().backupRunning() || deps().addressChanging()) {
       hold.release();
       continue;
     }
@@ -898,6 +948,7 @@ async function drain(): Promise<void> {
     persistQuietly(job);
     notify(job.id, { type: 'started', job: view(job) });
     notifyPositions();
+    laneChanged();
     let outcome: AppJobOutcome;
     try {
       outcome = await hold.run(() => executor.run(job, {
@@ -932,6 +983,8 @@ async function drain(): Promise<void> {
  * a job a stopped Control Panel left running ends `failed` (`interrupted`; its recovery is today's), a person's waiting
  * jobs resume, background ones end `cancelled`.
  */
+export function appQueueStarted(): boolean { return state().started; }
+
 export async function startAppQueue(): Promise<void> {
   const current = state();
   if (current.started) return;

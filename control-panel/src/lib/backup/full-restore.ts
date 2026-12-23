@@ -53,7 +53,8 @@ import { assessBackupCompatibility, readCurrentBackupSourceIdentity } from './co
 import * as caddy from '@/lib/caddy/client';
 import { withCaddyMutation } from '@/lib/caddy/serial';
 import { loadCertificateIntoCaddy } from '@/lib/youeye-names/fallback';
-import { getDNSRecords, setDomainDNS, setIdentityHostDNS } from '@/lib/apps/pihole-api';
+import { getDNSRecords } from '@/lib/apps/pihole-api';
+import { writeBoxNamesDns } from '@/lib/apps/box-names-dns';
 import { getIdentityConfig } from '@/lib/identity/config';
 import {
   configureControlPanelIdentitySSO,
@@ -63,7 +64,8 @@ import { tlsStorage } from '@/lib/acme/storage';
 import { configurePointerForPlatform } from '@/lib/infrastructure/deployer';
 import { withSystemContainerLocks } from '@/lib/infrastructure/system-container-lock';
 import { SYSTEM_IMAGES } from '@/lib/infrastructure/system-images';
-import { readRetainedAppInventory, restoreRetainedApps } from './retained-apps';
+import { assertRetainedStorageConnected, readRetainedAppInventory, restoreRetainedApps } from './retained-apps';
+import { assertStorageConnected } from './storage-connected';
 import { fenceAbsentAppCredential, markCredentialReady, reconcileRetainedAppCredential } from '@/lib/apps/service-credential-bridge';
 import { operateAppCredential } from '@/lib/apps/service-credential-operations';
 import {
@@ -73,6 +75,7 @@ import { releaseAbsentAppNetwork } from '@/lib/incus/app-network';
 import { appServiceCredentials } from '@/lib/apps/service-credential-store';
 import { ROUTE_NAME_PATTERN, routeHosts } from '@/lib/market/app-routes';
 import { forgetDashboardTimezone } from '@/lib/ui/timezone';
+import { STORAGE_PLACES_FILE } from '@/lib/storage-places';
 
 const STAGING_BASE = path.join(BACKUP_STAGING_ROOT, 'restore');
 const RESTORE_CONTAINER_START_ATTEMPTS = 5;
@@ -97,12 +100,17 @@ const SETUP_PRESERVED_MACHINE_CONFIG = [
 const PRESERVED_IDENTITY_FILES = [
   { path: '/var/lib/youeye/config/identity-service-token', mode: 0o600 },
 ] as const;
+/** Where this box's Homes and shared folders are (lib/storage-places.ts): the box's own in every restore, never the
+ * backup's, which would say they are on the drives of another box, or of this one as it was then. */
+const PRESERVED_PLACES_FILE = { path: STORAGE_PLACES_FILE, mode: 0o600 } as const;
 /** A file of releases before 0.8.0 that nothing reads now: a backup's copy is removed after the volumes come back. */
 const EARLIER_RELEASE_FILES = ['/var/lib/youeye/config/identity-placement.json'] as const;
 const APP_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
 /** The core services a restore on a box in use stops while it replaces their data (setup leaves Caddy serving). */
-const IN_PLACE_CORE_SERVICES = ['youeye-caddy', 'youeye-pihole', 'youeye-ui', 'youeye-pointer'];
-const SETUP_CORE_SERVICES = ['youeye-pihole', 'youeye-pointer', 'youeye-ui'];
+// youeye-drive keeps its state in the config folder the restore replaces: it is stopped while it does (a running Drive
+// would go on with the folder that was there), and starts again with the restored one.
+const IN_PLACE_CORE_SERVICES = ['youeye-caddy', 'youeye-pihole', 'youeye-ui', 'youeye-pointer', 'youeye-drive'];
+const SETUP_CORE_SERVICES = ['youeye-pihole', 'youeye-pointer', 'youeye-ui', 'youeye-drive'];
 const KNOWN_CORE_VOLUMES = new Set([
   '/var/lib/youeye/caddy',
   '/var/lib/youeye/pihole',
@@ -149,6 +157,16 @@ async function captureIdentityFiles(): Promise<PreservedMachineConfig[]> {
       throw new Error("YouEye ID's token on this box could not be read before the restore", { cause: error });
     }
   }));
+}
+
+async function capturePlacesFile(): Promise<PreservedMachineConfig> {
+  try {
+    return { ...PRESERVED_PLACES_FILE, contents: await readFile(PRESERVED_PLACES_FILE.path) };
+  } catch (error) {
+    // None on this box: the backup's goes too, and the Control Panel writes one from the volumes it finds.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { ...PRESERVED_PLACES_FILE, contents: null };
+    throw new Error("The record of where this box's folders are stored could not be read before the restore", { cause: error });
+  }
 }
 
 async function captureSetupMachineConfig(): Promise<PreservedMachineConfig[]> {
@@ -370,7 +388,7 @@ function appClientIds(app: Pick<InstallMetadata, 'appId' | 'ssoClientId' | 'ssoS
  * reinstalled, so it still holds the client secret it was given last, in its environment or its own settings. When
  * the client was made again after the backup (an app-only restore, a reinstall that kept the installation, sign-in
  * turned off and on), the backup's row has an older secret and YouEye ID refuses the app's token requests: nobody
- * can sign in to it. So the whole row (secret, redirect addresses, scopes, role claim) is read before the databases
+ * can sign in to it. So the whole row (secret, redirect addresses, scopes, role claim, issuer kind) is read before the databases
  * are replaced and written back after. Nothing changes inside the app and no setup file runs.
  *
  * Sign-in through forward-auth has no client and no secret, so there is nothing to keep. A restored app is
@@ -393,6 +411,7 @@ async function writeKeptAppClients(clients: IdentityClient[], apps: InstallMetad
       clientId: client.client_id, clientSecret: client.client_secret, name: client.name,
       redirectUris: client.redirect_uris, postLogoutRedirectUris: client.post_logout_redirect_uris,
       backchannelLogoutUri: client.backchannel_logout_uri, scopes: client.scopes, roleClaim: client.role_claim,
+      publicIssuer: client.public_issuer === true,
     });
     if ((await getClient(client.client_id))?.client_secret !== client.client_secret) {
       throw new Error(`The YouEye ID client of a kept app did not come back: ${client.client_id}`);
@@ -589,8 +608,25 @@ function readSkippedApps(backupPath: string): string[] {
  * release is called. `fullRestore` holds them itself; the restore route holds them as well, so the hold has no
  * gap between a failed restore and its rollback.
  */
-export function holdRestoreServices(): () => void {
-  return holdContainersForOperation(IN_PLACE_CORE_SERVICES);
+export function holdRestoreServices(): Promise<() => void> {
+  return holdCoreServices(IN_PLACE_CORE_SERVICES);
+}
+
+/**
+ * Holds the core services from the watchdog; youeye-drive under Drive's lock (holdDrive), so a keeper pass or its
+ * container work that runs now finishes first and none starts while the restore replaces Drive's state.
+ */
+async function holdCoreServices(services: string[]): Promise<() => void> {
+  const releaseOthers = holdContainersForOperation(services.filter(name => name !== 'youeye-drive'));
+  if (!services.includes('youeye-drive')) return releaseOthers;
+  try {
+    const { holdDrive } = await import('@/lib/drive/keeper');
+    const releaseDrive = await holdDrive();
+    return () => { releaseDrive(); releaseOthers(); };
+  } catch (error) {
+    releaseOthers();
+    throw error;
+  }
 }
 
 const ROLLBACK_ATTEMPTS = 2;
@@ -893,6 +929,8 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
     // `marketFiles` or no `fileApps`: the target's files are then left as they are).
     const marketState = coreMeta.marketFiles === undefined ? null
       : await (await import('./market-state')).readMarketStateFromBackup(coreStagingDir, coreMeta.marketFiles, coreMeta.fileApps);
+    // Each person's app keys (a backup made before they were carried has no `vault`: the target's are left as they are).
+    const vaultEntries = await (await import('./vault-backup')).readVaultFromBackup(coreStagingDir, coreMeta.vault);
 
     // Once removal is durably complete, the historical database may already
     // have replaced the target inventory. Do not reinterpret that inventory as
@@ -926,11 +964,17 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
       const { assertServerRestoreGate } = await import('./app-restore-preflight');
       await assertServerRestoreGate(appArchives.map(({ appId }) => appId));
     }
+    // What it puts back must have its storage: an app or kept data on an unplugged drive is refused here, not after
+    // the app was removed (its own restore, and the rollback, would refuse then).
+    if (!checkpoint?.completed('remove-current-apps')) {
+      await assertRetainedStorageConnected(archivedRetainedApps);
+      for (const app of currentApps.filter(app => selectedApps.has(app.appId))) await assertStorageConnected(app.appId, app.storageVolumes);
+    }
     // Everything above only read the backup and the box.
     if (config.checkOnly) return;
     // From here to the end, whatever the outcome, the core services are this restore's to stop and start: the
     // watchdog must not start one while its data is being replaced (holdContainersForOperation).
-    releaseServices = holdContainersForOperation(coreServices);
+    releaseServices = await holdCoreServices(coreServices);
     await runStep('remove-current-apps', 'never', async () => {
       emit('remove-current-apps', 'Preparing applications for the selected server restore...');
       // Read while the databases are still the box's own; the rollback of this restore gets the same list.
@@ -972,6 +1016,7 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
       const machineConfig = [
         ...(config.setupMode ? await captureSetupMachineConfig() : []),
         ...await captureIdentityFiles(),
+        await capturePlacesFile(),
       ];
       if (config.setupMode) await prepareSetupRestoreVolumeMap(coreStagingDir, archivedRetainedApps);
       else await keepTargetAppNetworks(coreStagingDir);
@@ -1123,12 +1168,10 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
         if (reload.exitCode !== 0) throw new Error('Pi-hole DNS reload failed');
         if (config.setupMode && typeof spineConfig.domain === 'string') {
           const hostIP = (await spineClient.getMetrics()).primary_ip.trim();
-          await setDomainDNS(spineConfig.domain, hostIP);
-          await waitForRestoredPiholeAPI();
           const identity = await getIdentityConfig();
           const canonicalHost = new URL(identity.issuer).hostname;
           const configuredHost = `${String((spineConfig.subdomains as Record<string, string> | undefined)?.identity || 'id')}.${spineConfig.domain}`;
-          if (canonicalHost !== configuredHost) await setIdentityHostDNS(canonicalHost, hostIP);
+          await writeBoxNamesDns(spineConfig.domain, hostIP, { identityHost: canonicalHost !== configuredHost ? canonicalHost : null });
         }
         await waitForRestoredPiholeAPI();
       } catch (err) {
@@ -1212,6 +1255,13 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
         const { removeMarketStoresExcept, requestMarketRefresh } = await import('@/lib/market/market-store');
         await removeMarketStoresExcept((await getConfiguredMarketSources()).map(source => source.id));
         requestMarketRefresh();
+      });
+    }
+    if (vaultEntries) {
+      await runStep('restore-app-keys', 'replace', async () => {
+        emit('restore-app-keys', 'Restoring people\'s app keys...');
+        const { restoreVault } = await import('./vault-backup');
+        await restoreVault(vaultEntries, { restored: selectedApps, kept: retainedIds });
       });
     }
 

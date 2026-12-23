@@ -85,6 +85,7 @@ At most 4 MiB, schema `youeye.market-index.v1`. It holds everything a box needs 
 |---|---|
 | `categories` | `[{id, label, icon?, order?, tile?: {bg, fg}}]`, from `catalog.yaml` |
 | `curation` | `{spotlight?: {title?, apps}, collections?: [{id, label, apps}]}`, from `catalog.yaml` |
+| `spaces`, `folders` | the household folders, from `catalog.yaml` ([below](#household-folders)); a box before 0.11.0 ignores them. A space or folder a box can't read is left out alone |
 | `bundles` | `[{id, definition}]`: the text of each `bundles/<id>/bundle.yaml` (at most 64 KiB each); the box parses it with the bundle parser |
 | `apps` | one entry per app, container or native (below) |
 
@@ -209,7 +210,8 @@ node --import tsx scripts/market-build.ts <market-repo> --out <dir> [--commit <s
 - The catalog repository can build itself: `YOUEYE_ROOT=<YouEye checkout> npm run build` (writes `out/`).
 
 **What it reads.** `store.yaml` (`name` and `publisher`, 1–120 characters; optional `homepage`, an `https` URL),
-`catalog.yaml` (`youeye.catalog.v1`: `categories`, `curation`; a `native:` list is refused since 0.6.20), `apps/<id>/youeye-app.yaml` with
+`catalog.yaml` (`youeye.catalog.v1`: `categories`, `curation`, and `spaces` and `folders`, see
+[Household folders](#household-folders); a `native:` list is refused since 0.6.20), `apps/<id>/youeye-app.yaml` with
 `setup/*.yaml` and the pictures the listing names, `bundles/<id>/bundle.yaml`, an optional `asset-provenance.json`,
 an optional `popularity.json` (see [Popularity](#popularity)), and licence or notice files (names starting with `LICENSE`, `LICENCE`, `COPYING`, `NOTICE`, `NOTICES` or
 `ASSET-NOTICES`, see Notices below) at the root and in app folders. Dot files, `.git` and `node_modules` are
@@ -235,13 +237,17 @@ skipped; other folders (`drafts/`, `tests/`) are not published. A symbolic link 
   six types, is not empty and is at most 5 MiB.
 - Bundles: `id` equals the folder, every member is in the market, every connection joins two members. Curation
   rows name only apps in the market.
+- The household folders of `catalog.yaml` and every app's `folders:` and `shared:` against them
+  ([Household folders](#household-folders)).
 - **"Field, since version".** `since.ts` lists every manifest or setup field added after the first released format
   (YouEye 0.6.3), with the YouEye version that first reads it. The generator enforces only rows newer than 0.6.11
   (`OLDEST_MARKET_READER`, the oldest YouEye that reads this format): an app that uses such a field must say
   `requires: { youeye: ">=<that version>" }` or higher, and the error says what to write. Rows at or below 0.6.11
   (all of today's fields) are kept as a record. Variables newer than the format have the same table
-  (`VARIABLES_SINCE`; `${app.network_cidr}` needs `>=0.6.15`, `${exec.docker_host}` `>=0.6.21`, enforced; `${input.*}`
-  needs `inputs:`, which needs `>=0.6.21`). The tables and their rules are in
+  (`VARIABLES_SINCE`; `${app.network_cidr}` needs `>=0.6.15`, `${exec.docker_host}` `>=0.6.21`,
+  `${opens.wopi_host}` `>=0.11.0`, enforced; `${input.*}`
+  needs `inputs:`, which needs `>=0.6.21`; `${credential.<id>.username}` needs `credentials[].id`, which needs
+  `>=0.11.0`). The tables and their rules are in
   [app-manifest.md](app-manifest.md#fields-newer-than-the-format).
 - **Provenance**, when the repository has `asset-provenance.json` (the official Market does), and with
   `--require-provenance` also when it has none (then the build is refused): exactly one record per picture under
@@ -281,6 +287,54 @@ YouEye" button on an app page:
 | neither | no button |
 
 Native apps are listed like any other app, in their category, with their own text, version, requirement and button.
+
+## Household folders
+
+`catalog.yaml` may name the household's folders, so that apps by different people use the same ones. How a box uses
+them is in [market.md](market.md#household-folders).
+
+```yaml
+spaces:
+  media:                          # a shared folder group: ye-shared-media on the box
+    names: { en: Media, ru: Медиа, es: Multimedia, de: Medien, fr: Médias }
+    whole: [qbittorrent, radarr]  # the apps that may mount all of it (shared: { media: … })
+  personal:
+    names: { en: Personal, ru: Личное, es: Personal, de: Persönlich, fr: Personnel }
+    private: true                 # no app ever mounts it whole
+folders:
+  movies:
+    names: { en: Movies, ru: Фильмы, es: Películas, de: Filme, fr: Films }
+    icon: film
+    space: media
+    at: media/movies              # its place in the space
+  downloads:
+    names: { en: Downloads, ru: Загрузки, es: Descargas, de: Downloads, fr: Téléchargements }
+    icon: download
+    space: media
+    parts:                        # several places instead of one, each shown as a subfolder
+      torrents: { names: { en: Torrents, ru: Торренты, es: Torrents, de: Torrents, fr: Torrents }, at: torrents }
+      usenet: { names: { en: Usenet, ru: Usenet, es: Usenet, de: Usenet, fr: Usenet }, at: usenet }
+    people: read
+    working: true
+```
+
+| Field | Rule |
+|---|---|
+| `spaces.<id>` | a shared folder group's name |
+| `spaces.<id>.private` | `true`: no app mounts it whole, and an app that sees one of its folders and may reach the internet is said so |
+| `spaces.<id>.whole` | ids of apps in this market that may mount it whole; refused with `private` |
+| `folders.<id>` | `[a-z][a-z0-9-]{0,31}`: what an app's `folders:` names |
+| `names` | all of `en`, `ru`, `es`, `de`, `fr`; 1–40 printable characters, none of `/ \ : * ? " < > \|`, no dot or space at either end (a name becomes a folder's name on people's computers) |
+| `icon` | a [Lucide](https://lucide.dev) icon name |
+| `space` | one of `spaces` |
+| `at` or `parts` | exactly one: the folder's place, or `parts.<id>: { names, at }`. A place is relative, with no `.`, `..` or other dot-named part |
+| `people` | what people may do in it by default: `read` or `edit` (the default) |
+| `working` | `true`: files come and go (downloads) |
+
+The generator also refuses two places of one space that are the same or inside each other, a `whole` id that is not an
+app of the market, an app that mounts a named space whole without being in its `whole` list, and an app with a kind
+that is not in `folders`. **A place never changes on a box that has the folder**: change `at` and boxes with the folder
+keep the old place, while new ones take the new one. Names and icons may change at any time.
 
 ## Popularity
 

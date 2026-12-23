@@ -14,6 +14,8 @@ func tempBackupTree(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
 	previousData, previousBackups, previousStaging, previousSets, previousMount := backupDataRoot, backupRoot, backupStagingRoot, backupSetsRoot, backupMountRoot
+	previousRelease := releaseDriveVersions
+	releaseDriveVersions = func(context.Context, string, string) (func(), error) { return func() {}, nil }
 	backupDataRoot = root
 	backupRoot = filepath.Join(root, "backups")
 	backupStagingRoot = filepath.Join(backupRoot, ".staging")
@@ -21,6 +23,7 @@ func tempBackupTree(t *testing.T) string {
 	backupMountRoot = filepath.Join(backupRoot, "media")
 	t.Cleanup(func() {
 		backupDataRoot, backupRoot, backupStagingRoot, backupSetsRoot, backupMountRoot = previousData, previousBackups, previousStaging, previousSets, previousMount
+		releaseDriveVersions = previousRelease
 	})
 	for _, directory := range []string{backupStagingRoot, backupSetsRoot, backupMountRoot} {
 		if err := os.MkdirAll(directory, 0700); err != nil {
@@ -154,12 +157,22 @@ restore)
 esac
 `
 
-// readyDrive makes MountMedia find one drive that is already mounted, and returns its ID.
+// readyDrive makes MountMedia find one drive that is already mounted and holds a repository, and returns its ID.
 func readyDrive(t *testing.T) string {
+	t.Helper()
+	mediaID := attachedDrive(t)
+	writeTestFile(t, filepath.Join(mediaMountpoint(mediaID), ".youeye", "repository", "config"), "restic")
+	return mediaID
+}
+
+// attachedDrive makes MountMedia find one drive that is already mounted (an empty folder), and returns its ID.
+func attachedDrive(t *testing.T) string {
 	t.Helper()
 	mediaID := stableMediaID(blockDevice{Serial: "test-backup-drive"})
 	mountpoint := mediaMountpoint(mediaID)
-	writeTestFile(t, filepath.Join(mountpoint, ".youeye", "repository", "config"), "restic")
+	if err := os.MkdirAll(mountpoint, 0700); err != nil {
+		t.Fatal(err)
+	}
 	previous := runMediaCommand
 	t.Cleanup(func() { runMediaCommand = previous })
 	runMediaCommand = func(name string, args ...string) ([]byte, error) {

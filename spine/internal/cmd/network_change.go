@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
 	"os"
 	"os/exec"
 	"strings"
@@ -57,11 +58,14 @@ func migrateForNetworkChange(ctx context.Context, move func() error, wait, poll 
 // newNetworkChangeManager is the box's network change manager: the boot
 // network step, the host-IP migration, a transient unit per change.
 func newNetworkChangeManager() *networkchange.Manager {
-	return &networkchange.Manager{
+	m := &networkchange.Manager{
 		Root:        networkchange.DefaultRoot,
 		NetworkFile: networkchange.DefaultNetworkFile,
 		NetworkStep: runBootNetworkStep,
 		Migrate: func(ctx context.Context) error {
+			if !deployed() {
+				return nil
+			}
 			return migrateForNetworkChange(ctx, func() error {
 				_, err := runHostIPMigration(hostIPMigrationOptions{Force: true, Reason: "network change"})
 				return err
@@ -77,6 +81,10 @@ func newNetworkChangeManager() *networkchange.Manager {
 		},
 		Log: func(format string, args ...any) { hostIPLog(format, args...) },
 	}
+	if wifi.Supported() {
+		m.NewWiFi = wifi.New
+	}
+	return m
 }
 
 // cliNetworkChangeManager is the manager for a command a person runs: its own
@@ -99,13 +107,27 @@ func primaryAddress() string {
 func runBootNetworkStep(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, networkStepTimeout)
 	defer cancel()
-	step, err := boot.Command("network", nil)
+	run, err := networkChangeStepCommand(ctx)
 	if err != nil {
 		return err
 	}
-	run := exec.CommandContext(ctx, step.Path, step.Args[1:]...)
-	run.Stdout, run.Stderr = os.Stdout, os.Stderr
 	return run.Run()
+}
+
+// networkChangeStepCommand is the boot network step as a network change runs it
+// (to check the new setting, or the previous one it puts back):
+// YOUEYE_NETWORK_RUN=change tells the step, so the offline installer's files
+// excuse no internet only when the box does not reach the release source on
+// the setting in use just before it applies the change.
+func networkChangeStepCommand(ctx context.Context) (*exec.Cmd, error) {
+	step, err := boot.Command("network", nil)
+	if err != nil {
+		return nil, err
+	}
+	run := exec.CommandContext(ctx, step.Path, step.Args[1:]...)
+	run.Env = append(os.Environ(), "YOUEYE_NETWORK_RUN=change")
+	run.Stdout, run.Stderr = os.Stdout, os.Stderr
+	return run, nil
 }
 
 func launchNetworkChange(id string) error {
@@ -171,6 +193,9 @@ func networkChangeBusy() error {
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return &networkchange.ConflictError{Code: "busy", Message: "The System update record is unreadable: " + err.Error()}
+	}
+	if !deployed() {
+		return nil
 	}
 	return networkChangeAppWorkRefusal(networkChangePlatformIdle())
 }
@@ -240,12 +265,19 @@ var networkShowCmd = &cobra.Command{
 		} else if status.IPv4Prefix > 0 {
 			address = fmt.Sprintf("%s/%d", address, status.IPv4Prefix)
 		}
+		if status.Kind == "wifi" {
+			fmt.Fprintf(out, "Wi-Fi:    %s\n", status.SSID)
+		}
 		fmt.Fprintf(out, "Adapter:  %s (%s)\n", orNone(status.Adapter), status.Phase)
 		fmt.Fprintf(out, "Address:  %s\n", address)
 		fmt.Fprintf(out, "Gateway:  %s\n", orNone(status.IPv4Gateway))
 		fmt.Fprintf(out, "DNS:      %s\n", orNone(status.IPv4DNS))
 		if status.SavedIPv4 != nil {
-			fmt.Fprintf(out, "Setting:  %s\n", settingText(*status.SavedIPv4))
+			label := "Setting"
+			if status.Kind == "wifi" {
+				label = "Saved Ethernet"
+			}
+			fmt.Fprintf(out, "%s:  %s\n", label, settingText(*status.SavedIPv4))
 		}
 		if change := status.Change; change != nil {
 			fmt.Fprintf(out, "Last change: %s, %s\n", settingText(change.Requested), changeText(*change))
@@ -397,8 +429,38 @@ func askKeep(cmd *cobra.Command, record networkchange.Record) error {
 		fmt.Fprintf(out, "It goes back to the previous setting at %s unless you run youeye network keep (or press Keep in Settings).\n", localTime(record.KeepBy))
 		return nil
 	}
-	fmt.Fprintf(out, "Keep this setting? It goes back at %s unless kept. [y/N] ", localTime(record.KeepBy))
-	answer, readErr := bufio.NewReader(os.Stdin).ReadString('\n')
+	if record.WiFi && !record.BothSlots {
+		fmt.Fprintln(out, "An older System slot may need Ethernet. Keep the cable connected until both slots support Wi-Fi.")
+	}
+	deadline, err := time.Parse(time.RFC3339, record.KeepBy)
+	if err != nil {
+		return err
+	}
+	type response struct {
+		answer string
+		err    error
+	}
+	input := make(chan response, 1)
+	go func() { s, err := bufio.NewReader(os.Stdin).ReadString('\n'); input <- response{s, err} }()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var reply response
+wait:
+	for {
+		left := time.Until(deadline).Round(time.Second)
+		if left <= 0 {
+			return errors.New("Time expired. The previous connection will be restored.")
+		}
+		fmt.Fprintf(out, "\rKeep this setting? [y/N]  %d:%02d left ", int(left.Minutes()), int(left.Seconds())%60)
+		select {
+		case reply = <-input:
+			break wait
+		case <-cmd.Context().Done():
+			return cmd.Context().Err()
+		case <-ticker.C:
+		}
+	}
+	answer, readErr := reply.answer, reply.err
 	if readErr != nil {
 		// No answer (the SSH session closed as the address moved, or Ctrl-D):
 		// nothing is decided here; Keep from the new address, or it goes back.

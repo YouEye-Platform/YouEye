@@ -30,6 +30,7 @@ import { installApp } from '@/lib/market/engine';
 import { getContainerName } from '@/lib/market/engine-helpers';
 import type { AppManifest, InstallConfig } from '@/lib/market/types';
 import { restoredReachOf } from '@/lib/market/app-reach';
+import { assertHouseholdFoldersFit, keptHouseholdFolders, keptWholeSpaces } from '@/lib/market/household-folders';
 import { keptRemoteAccessOf } from '@/lib/market/remote-access';
 import type {
   AppRestoreConfig,
@@ -48,6 +49,7 @@ import { resolveOwnPostgres, resolveSharedDatabasePasswordFile } from './manifes
 import { finishTracking, startTracking, trackEvent } from '@/lib/market/install-tracker';
 import { beginContainerMaintenance } from '@/lib/maintenance/container-maintenance';
 import { deleteCreatedRecoveryStorage, listSharedFolderVolumes, listStorageLocations } from '@/lib/market/storage';
+import { assertStorageConnected } from './storage-connected';
 import { withAppInventory, withAppLifecycle } from '@/lib/market/update-admission';
 import { withSystemContainerLocks } from '@/lib/infrastructure/system-container-lock';
 import { SYSTEM_IMAGES } from '@/lib/infrastructure/system-images';
@@ -91,6 +93,12 @@ function restoredAISettings(backedUpAI: ReturnType<typeof readRestoredManagedAI>
 export interface AppRestoreRun {
   criticalIssuesChecked?: boolean;
   keepReinstalled?: boolean;
+  /**
+   * A rollback's restore: the box's own connections the failed restore noted before it removed the app. They only
+   * give their person to the pairs the rollback point has (its backup carries no person, and the box's records went
+   * with the app); they add no pair.
+   */
+  connections?: import('./app-connections').RecordedConnection[];
 }
 
 /** A rollback's restore reinstalled the app, then `failedStep` failed: the app is installed and stays. */
@@ -227,6 +235,8 @@ async function restoreAppOnce(
   const placed: Parameters<typeof discardRestoredAppData>[1] = { volumes: false, database: null };
   // What the restore was doing after the reinstall, for a rollback that keeps the app (`RestoredAppKeptError`).
   let stepAfterInstall = 'the restore';
+  // The connections noted before the app is removed, for a rollback (`AppRestoreRun.connections`).
+  let notedConnections: NonNullable<AppRestoreRun['connections']> = [];
 
   // Refused here, nothing has changed: the reinstall would be refused the same way after the app was removed.
   if (!run.criticalIssuesChecked) await assertRestoreGate(appId);
@@ -307,6 +317,17 @@ async function restoreAppOnce(
       throw new Error('Backup manifest does not match the backed-up install record');
     }
 
+    const omitted = Array.isArray(backedUpInstallMeta?.storageVolumes)
+      ? backedUpInstallMeta.storageVolumes.filter(v => v?.backup === false && !v.sharedGroup && !v.attachmentOnly) : [];
+    const emptyOnRestore = new Set(omitted.map(v => v.name));
+    if (emptyOnRestore.size || backupMeta.emptyOnRestore !== undefined) {
+      if (!Array.isArray(backupMeta.emptyOnRestore)) throw new Error('Invalid list of folders left out of the backup');
+      const listed = backupMeta.emptyOnRestore;
+      if (listed.length !== omitted.length || omitted.some(v => typeof v.name !== 'string'
+        || !listed.some(item => item?.name === v.name && item.pool === v.pool))) {
+        throw new Error('The folders left out of the backup do not match the install record');
+      }
+    }
     const ownDumpPath = path.join(stagingDir, 'databases', `${appId}-own.sql`);
     const ownPostgresRestore = existsSync(ownDumpPath) ? resolveOwnPostgresRestore(manifest, appId) : null;
     if (existsSync(ownDumpPath)) {
@@ -325,16 +346,32 @@ async function restoreAppOnce(
     // The connections to put back once the app is restored: the backup's, and the ones the box has now.
     const { approvedConnectionsOf, mergeConnections, readBackupConnections, restoreAppConnections } = await import('./app-connections');
     const connectionsPath = path.join(stagingDir, 'connections.json');
+    const onBox = await approvedConnectionsOf(appId);
+    // A rollback's notes only give a person to a pair its own list has: a pair only the failed restore's backup had
+    // (one the household removed since) never comes back with the rollback.
     const connections = mergeConnections(
       readBackupConnections(existsSync(connectionsPath) ? JSON.parse(await readFile(connectionsPath, 'utf8')) : undefined, appId),
-      await approvedConnectionsOf(appId),
-    );
+      onBox,
+    ).map((connection) => {
+      if (connection.person) return connection;
+      const noted = run.connections?.find((other) => other.from === connection.from && other.to === connection.to && other.person);
+      return noted ? { ...connection, person: noted.person } : connection;
+    });
+    // For a rollback: the box's own records as they were before the app is removed, never the backup's list.
+    notedConnections = onBox;
 
     // What the reinstall would refuse without needing the app gone is refused here, while the app is still installed.
     const availableStorage = new Set((await listStorageLocations()).map((location) => location.id));
     if (!availableStorage.has('default')) throw new Error('Internal app storage is unavailable for restore');
+    await assertStorageConnected(appId, backedUpInstallMeta?.storageVolumes);
     await assertManifestRestorable(manifest, restoredAISettings(backedUpAI));
     assertNativeRestorable(manifest, appId, await archivedNativeRuntimes(stagingDir));
+    // Its household folders, with what it had of them, as the reinstall asks (household-folders.ts).
+    await assertHouseholdFoldersFit(manifest,
+      typeof backedUpInstallMeta?.sourceId === 'string' ? backedUpInstallMeta.sourceId : undefined, {
+        folders: keptHouseholdFolders(backedUpInstallMeta?.householdFolders),
+        whole: keptWholeSpaces(backedUpInstallMeta?.storageVolumes),
+      });
 
     // ── Step 3: Uninstall current app if exists ────────────
     emit('uninstall', `Removing existing installation of ${appId}...`);
@@ -350,8 +387,9 @@ async function restoreAppOnce(
     if (currentMeta) {
       // The current installation owns the resources being removed (its install.json decides
       // which database and role delete-data drops).
+      // People's app keys stay: they are not in an app backup, and the app comes back (docs/control-panel.md).
       const removal = await uninstallApp(appId, { keepData: false,
-        preserveAdmission: true, preserveManagedAI: backedUpAI });
+        preserveAdmission: true, preserveManagedAI: backedUpAI, keepVault: true });
       if (!removal.success) {
         throw new Error(`Could not clear the current ${appId} installation before restore`);
       }
@@ -373,7 +411,7 @@ async function restoreAppOnce(
     // takes the other apps' files back in time. When the box has lost the folder, the app's copy is the only one, so
     // it comes back as it always did.
     const archiveShared = sharedVolumesOfArchive(backedUpInstallMeta);
-    const liveShared = archiveShared.length ? await listSharedFolderVolumes() : [];
+    const liveShared = archiveShared.length ? await listSharedFolderVolumes({ sizes: false }) : [];
     const excludeVolumes: Array<{ pool: string; name: string }> = [];
     for (const volume of archiveShared) {
       const live = liveShared.filter((folder) => folder.group === volume.group);
@@ -401,6 +439,10 @@ async function restoreAppOnce(
       throw new Error('Backup does not contain the required self-contained app runtime');
     }
     createdRecoveryStorage = incusRecovery.volumes.filter((volume) => volume.created);
+    // The normal installer creates missing volumes from the frozen manifest, with their original backup policy.
+    if (incusRecovery.volumes.some(v => emptyOnRestore.has(v.name))) {
+      throw new Error('The archive contains a folder marked for an empty restore');
+    }
     // Spine must not have imported what was left out: stop before any volume is applied (what it created is deleted
     // on the way out).
     if (incusRecovery.volumes.some((volume) => excludeVolumes.some((shared) => shared.name === volume.name))) {
@@ -561,6 +603,9 @@ async function restoreAppOnce(
           runtimeImages,
           // The backed-up images are the ones chosen for the GPU the app used then.
           keptImageGpu: { applied: backedUpGpu?.applied, held: backedUpGpu?.held },
+          // Household folders keep the places the backed-up box had, where this box has none of its own yet.
+          keptHouseholdFolders: keptHouseholdFolders(backedUpInstallMeta?.householdFolders),
+          keptWholeSpaces: keptWholeSpaces(backedUpInstallMeta?.storageVolumes),
           // A credential the backed-up box never set up (its secret came by an update) stays shown as not set up.
           lateSecrets: Array.isArray(backedUpInstallMeta?.lateSecrets)
             ? backedUpInstallMeta.lateSecrets.filter((name): name is string => typeof name === 'string' && isAppSecretName(name))
@@ -778,14 +823,14 @@ async function restoreAppOnce(
       onEvent({ step, totalSteps, status: 'progress', stage: 'rollback', message: `Restore failed; returning ${appId} to its previous state`, progress: Math.round((step / totalSteps) * 100) });
       const outcome = await rollBackAppRestore(appId, error, { archivePath: rollbackArchive, passphrase, encryption: rollbackEncryption },
         (message) => onEvent({ step, totalSteps, status: 'progress', stage: 'rollback', message,
-          progress: Math.round((step / totalSteps) * 100) }));
+          progress: Math.round((step / totalSteps) * 100) }), undefined, undefined, notedConnections);
       retainRollbackPoint = outcome.keepRollbackPoint;
       throw outcome.error;
     }
     // A rollback's restore keeps what it reinstalled: the app is back from its earlier state, only unchecked.
     if (installedDuringRestore && run.keepReinstalled) throw new RestoredAppKeptError(appId, stepAfterInstall, errorText(error));
     if (installedDuringRestore) {
-      await uninstallApp(appId, { keepData: false }).catch(() => undefined);
+      await uninstallApp(appId, { keepData: false, keepVault: true }).catch(() => undefined);
     }
     throw error;
   } finally {
@@ -819,12 +864,13 @@ async function rollBackAppRestore(
   restore: (config: AppRestoreConfig, run: AppRestoreRun) => Promise<void>
     = (config, run) => restoreAppOnce(config, () => undefined, false, run),
   isInstalled: (appId: string) => Promise<boolean> = async (id) => Boolean(await readInstallMetadata(id)),
+  connections: NonNullable<AppRestoreRun['connections']> = [],
 ): Promise<{ error: Error; keepRollbackPoint: boolean }> {
   const failed = errorText(failure);
   const attempts: string[] = [];
   for (let attempt = 1; attempt <= APP_ROLLBACK_ATTEMPTS; attempt++) {
     try {
-      await restore({ appId, ...point }, { criticalIssuesChecked: true, keepReinstalled: true });
+      await restore({ appId, ...point }, { criticalIssuesChecked: true, keepReinstalled: true, ...(connections.length ? { connections } : {}) });
       return { error: new Error(`Restore failed and ${appId} was returned to its previous state: ${failed}`), keepRollbackPoint: false };
     } catch (rollbackError) {
       if (rollbackError instanceof RestoredAppKeptError) {

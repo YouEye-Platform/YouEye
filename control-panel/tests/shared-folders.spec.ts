@@ -4,6 +4,11 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
 import ts from 'typescript';
+import * as storagePlaces from '../src/lib/storage-places';
+import * as householdFolders from '../src/lib/market/household-folders';
+import { buildDriveConfig, lostFolders } from '../src/lib/drive/config';
+import { withoutLibraryFolders } from '../src/lib/drive/service';
+import { emptyDriveSettings, type DriveSettings } from '../src/lib/drive/settings';
 import { withRealOperations } from './fixtures/update-provider-harness';
 
 // A shared folder belongs to the household: it is listed with what uses it and deleted only when nothing does (no
@@ -23,6 +28,8 @@ function load(file: string, mocks: Record<string, unknown>): Record<string, any>
   new Function('require', 'exports', output)(withRealOperations((name: string): any => {
     if (name in mocks) return mocks[name];
     if (name.startsWith('node:')) return nodeRequire(name);
+    // Where Homes and shared folders are; no record on this machine unless a test makes one.
+    if (/(^|\/)storage-places$/.test(name)) return storagePlaces;
     throw new Error(`Unexpected import: ${name}`);
   }), exports);
   return exports;
@@ -32,7 +39,11 @@ const app = (appId: string, groups: string[]) => ({ appId, containers: [{ name: 
   storageVolumes: groups.map(group => ({ pool: 'default', name: `ye-shared-${group}`, sharedGroup: group, containerName: `app-${appId}` })) });
 
 function world(options: { installed?: unknown[]; retained?: unknown[]; consumers?: Record<string, string[]>; installing?: string[];
-  reserved?: boolean; volumes?: Array<Record<string, unknown>>; backupRunning?: boolean; updating?: string[] } = {}) {
+  reserved?: boolean; volumes?: Array<Record<string, unknown>>; backupRunning?: boolean; updating?: string[]; driveBusy?: boolean; record?: householdFolders.HouseholdRecord;
+  limits?: DriveSettings['folders'] } = {}) {
+  const settings = { current: { ...emptyDriveSettings(), folders: options.limits ?? {} } };
+  const forgotten: string[] = [];
+  const record = { current: options.record ?? householdFolders.emptyHouseholdRecord() };
   const sql: string[] = [];
   const deleted: string[] = [];
   const locks: string[] = [];
@@ -67,21 +78,39 @@ function world(options: { installed?: unknown[]; retained?: unknown[]; consumers
       }),
     },
     './update-executor-lock': { isAppUpdateExecutorLockBusy: (error: unknown) => error instanceof Error && error.name === 'AppUpdateExecutorLockBusyError' },
+    './household-folders': { ...householdFolders,
+      readHouseholdRecord: async () => record.current,
+      updateHouseholdRecord: async (change: (current: unknown) => any) => { record.current = change(record.current) ?? record.current; return record.current; } },
+    '@/lib/drive/constants': { DRIVE_CONTAINER: 'youeye-drive' },
+    '@/lib/drive/folders': {
+      // Drive lets go of the folder (its share, its mount) before the volume is deleted.
+      withoutDriveSharedFolder: async (group: string, work: () => unknown) => {
+        if (options.driveBusy) throw Object.assign(new Error('Drive is being updated; try again in a few minutes'), { name: 'DriveBusyError' });
+        locks.push(`drive lets go of ${group}`);
+        return work();
+      },
+    },
+    '@/lib/drive/service': {
+      forgetLibraryFolders: async (ids: string[]) => {
+        settings.current = withoutLibraryFolders(settings.current, ids) ?? settings.current;
+        forgotten.push(`${ids.join(',')} while recorded: ${ids.every(id => id in record.current.folders)}`);
+      },
+    },
     '@/lib/admission/lookups': {
       // YouEye ID's read of the apps that count a share (an internal API operation).
       shareConsumers: async (group: string) => { sql.push(`shareConsumers ${group}`); return options.consumers?.[group] ?? []; },
     },
   });
-  return { folders, sql, deleted, locks };
+  return { folders, sql, deleted, locks, record, settings, forgotten };
 }
 
-test('each shared folder is listed with its apps, the kept data that counts it and foreign mounts', async () => {
+test('each shared folder is listed with its apps, the kept data that counts it and foreign mounts (Drive\'s is not one)', async () => {
   const { folders } = world({
     installed: [app('jellyfin', ['media']), app('qbittorrent', ['media'])],
     retained: [app('calibre', ['books'])],
     consumers: { media: ['jellyfin', 'qbittorrent'], books: ['readarr'] },
     volumes: [
-      { group: 'media', pool: 'default', name: 'ye-shared-media', usedBy: ['app-jellyfin', 'app-qbittorrent', 'app-stray'], sizeBytes: 1024 },
+      { group: 'media', pool: 'default', name: 'ye-shared-media', usedBy: ['app-jellyfin', 'app-qbittorrent', 'app-stray', 'youeye-drive'], sizeBytes: 1024 },
       { group: 'books', pool: 'default', name: 'ye-shared-books', usedBy: [], sizeBytes: null },
     ],
   });
@@ -89,6 +118,46 @@ test('each shared folder is listed with its apps, the kept data that counts it a
     { name: 'media', pool: 'default', volume: 'ye-shared-media', sizeBytes: 1024, apps: ['jellyfin', 'qbittorrent'], keptBy: [], mountedBy: ['app-stray'] },
     { name: 'books', pool: 'default', volume: 'ye-shared-books', sizeBytes: null, apps: [], keptBy: ['calibre', 'readarr'], mountedBy: [] },
   ]));
+});
+
+test('a space of the household folders is listed by its names with its folders, and its delete forgets them', async () => {
+  const names = (en: string) => ({ en, ru: `${en} (ru)`, es: en, de: en, fr: en });
+  const folder = (space: string, at: string, en: string) => ({ space, at, names: names(en), icon: 'folder', firstSeen: '', firstApp: 'jellyfin' });
+  const record = { ...householdFolders.emptyHouseholdRecord(),
+    spaces: { media: { names: names('Media'), firstSeen: '' }, personal: { names: names('Personal'), private: true as const, firstSeen: '' } },
+    folders: { movies: folder('media', 'media/movies', 'Movies'), tv: folder('media', 'media/tv', 'TV shows'), photos: folder('personal', 'photos', 'Photos') } };
+  const w = world({ record });
+  const listed = await w.folders.listSharedFolders();
+  assert.equal(JSON.stringify(listed[0].space), JSON.stringify({ names: names('Media'),
+    folders: [{ kind: 'movies', names: names('Movies') }, { kind: 'tv', names: names('TV shows') }] }));
+  assert.equal('space' in listed[1], false, 'books is a plain shared folder');
+  await w.folders.deleteUnusedSharedFolder('media');
+  assert.deepEqual(Object.keys(w.record.current.spaces), ['personal']);
+  assert.deepEqual(Object.keys(w.record.current.folders), ['photos']);
+});
+
+test('a deleted space takes who could see its folders along: the box\'s other shared folders stay everyone\'s', async () => {
+  const anna = '10000000-0000-4000-8000-000000000001', ben = '10000000-0000-4000-8000-000000000002';
+  const names = { en: 'Personal', ru: 'Personal', es: 'Personal', de: 'Personal', fr: 'Personal' };
+  const w = world({
+    record: { ...householdFolders.emptyHouseholdRecord(), spaces: { personal: { names, private: true, firstSeen: '' } },
+      folders: { photos: { space: 'personal', at: 'photos', names, icon: 'image', firstSeen: '', firstApp: 'immich' } } },
+    limits: { photos: { members: [anna] }, music: { level: 'view' } },
+    volumes: [{ group: 'media', pool: 'default', name: 'ye-shared-media', usedBy: [], sizeBytes: 0 },
+      { group: 'personal', pool: 'default', name: 'ye-shared-personal', usedBy: [], sizeBytes: 0 }],
+  });
+  await w.folders.deleteUnusedSharedFolder('personal');
+  assert.deepEqual(w.settings.current.folders, { music: { level: 'view' } }, 'only what was in the space');
+  // Before the record, so a stop in between never looks like a damaged one.
+  assert.deepEqual(w.forgotten, ['photos while recorded: true']);
+  // Media has no recorded folder: it is served to everyone all the same, once nothing set is without its record.
+  w.settings.current.folders = withoutLibraryFolders(w.settings.current, ['music'])!.folders;
+  assert.deepEqual(lostFolders(w.record.current, w.settings.current), []);
+  const person = (id: string, username: string) => ({ id, username, name: username, is_active: true, removed_at: null });
+  const config = buildDriveConfig({ people: [person(anna, 'anna'), person(ben, 'ben')],
+    homes: [{ person: anna, uid: 20000, pool: 'default' }, { person: ben, uid: 20001, pool: 'default' }], mountedHomes: new Set([anna, ben]),
+    mountedShared: ['media'], folders: [{ group: 'media', pool: 'default' }], settings: w.settings.current, apps: [], household: w.record.current });
+  assert.deepEqual(config.shared[0].members, [anna, ben]);
 });
 
 test('a folder in use is never deleted, and the refusal says why', async () => {
@@ -143,8 +212,15 @@ test('a delete waits for no backup or restore: while one runs (it may be copying
   // Otherwise it holds the backup operation lock, then the inventory, until the volume is gone.
   const idle = world();
   await idle.folders.deleteUnusedSharedFolder('media');
-  assert.deepEqual(idle.locks, ['operation', 'inventory', 'operation released']);
+  assert.deepEqual(idle.locks, ['operation', 'inventory', 'drive lets go of media', 'operation released']);
   assert.deepEqual(idle.deleted, ['default/media']);
+});
+
+test('while Drive\'s container is being made or replaced, a delete is refused at once with why, and nothing is deleted', async () => {
+  const { folders, deleted } = world({ driveBusy: true });
+  await assert.rejects(folders.deleteUnusedSharedFolder('media'), (error: Error) =>
+    error.name === 'SharedFolderRefusedError' && error.message === 'Drive is being updated; try again in a few minutes');
+  assert.deepEqual(deleted, []);
 });
 
 test('Incus\'s own delete refuses a mounted folder and reads that it is gone', async () => {
@@ -163,13 +239,15 @@ test('Incus\'s own delete refuses a mounted folder and reads that it is gone', a
       },
     },
     './update-admission': { withAppLifecycle: (_id: string, work: () => unknown) => work() },
+    // Drive's older versions of it are let go by Spine first (a mounted snapshot keeps it from being deleted).
+    '@/lib/drive/versions': { releaseDriveVersions: async (pool: string, volume: string) => { requests.push(`release ${pool}/${volume}`); return true; } },
   });
   usedBy = ['/1.0/instances/app-jellyfin'];
   await assert.rejects(storage.deleteSharedFolderVolume('default', 'media'), /still mounted by app-jellyfin/);
   assert.ok(!requests.some(request => request.startsWith('DELETE')));
   usedBy = [];
   await storage.deleteSharedFolderVolume('default', 'media');
-  assert.deepEqual(requests.slice(-3), ['GET /1.0/storage-pools/default/volumes/custom/ye-shared-media',
+  assert.deepEqual(requests.slice(-4), ['GET /1.0/storage-pools/default/volumes/custom/ye-shared-media', 'release default/ye-shared-media',
     'DELETE /1.0/storage-pools/default/volumes/custom/ye-shared-media', 'GET /1.0/storage-pools/default/volumes/custom/ye-shared-media']);
 });
 
@@ -203,6 +281,7 @@ test('after a delete, installing qBittorrent makes a new empty ye-shared-media b
   const storage = load('src/lib/market/storage.ts', {
     '../incus/server': { incusRequest, waitForOperation: async () => undefined },
     './update-admission': { withAppLifecycle: passThrough },
+    '@/lib/drive/versions': { releaseDriveVersions: async () => true },
   });
 
   await storage.deleteSharedFolderVolume('default', 'media');
@@ -319,7 +398,7 @@ function incusWorld(options: { pools?: string[]; unplugged?: string[]; volumes?:
       if (method === 'PUT') {
         assert.equal(body.expanded_devices, undefined, 'a PUT never sends expanded_devices back');
         const devices = structuredClone(body.devices);
-        if (options.readBackDrops) for (const name of Object.keys(devices)) if (name.startsWith('shared-')) delete devices[name];
+        if (options.readBackDrops) for (const name of Object.keys(devices)) if (/^(shared|folder)-/.test(name)) delete devices[name];
         current.devices = devices;
         return { type: 'sync', metadata: {} };
       }
@@ -434,6 +513,34 @@ test('an update mounts an added shared folder as shared-<group>, once, and refus
   await assert.rejects(storage.attachSharedFolders('app-gone', [media]), /could not be read/);
 });
 
+test('an update changes household mounts: drops exactly the ones named, adds each at its place, read-only unless it writes', async () => {
+  const media = { pool: 'default', name: 'ye-shared-media' };
+  const own = { type: 'disk', pool: 'default', source: 'ye-app-jellyfin-main-config', path: '/config' };
+  const { storage, instances, calls } = incusWorld({ instances: {
+    'app-jellyfin': { volume0: own, volume1: { type: 'disk', pool: 'default', source: 'ye-shared-media', path: '/data' } },
+  } });
+  const narrow = { drop: [{ ...media, containerPath: '/data' }], add: [
+    { ...media, logicalName: 'folder-movies', sourcePath: 'media/movies', containerPath: '/data/media/movies', readOnly: true },
+    { ...media, logicalName: 'folder-tv', sourcePath: 'media/tv', containerPath: '/data/media/tv', readOnly: false },
+  ] };
+  await storage.changeHouseholdMounts('app-jellyfin', narrow);
+  assert.deepEqual(instances.get('app-jellyfin')?.devices, {
+    volume0: own,
+    'folder-folder-movies': { type: 'disk', pool: 'default', source: 'ye-shared-media/media/movies', path: '/data/media/movies', readonly: 'true' },
+    'folder-folder-tv': { type: 'disk', pool: 'default', source: 'ye-shared-media/media/tv', path: '/data/media/tv' },
+  });
+  const puts = calls.filter(call => call.startsWith('PUT')).length;
+  await storage.changeHouseholdMounts('app-jellyfin', narrow);
+  assert.equal(calls.filter(call => call.startsWith('PUT')).length, puts, 'done already: nothing written');
+  // Read-only becomes writable: the old mount goes, the new one takes its device.
+  await storage.changeHouseholdMounts('app-jellyfin', { drop: [{ ...media, sourcePath: 'media/movies', containerPath: '/data/media/movies' }],
+    add: [{ ...narrow.add[0], readOnly: false }] });
+  assert.equal(instances.get('app-jellyfin')?.devices['folder-folder-movies'].readonly, undefined);
+  await assert.rejects(storage.changeHouseholdMounts('app-gone', narrow), /could not be read/);
+  const lost = incusWorld({ readBackDrops: true, instances: { 'app-jellyfin': {} } });
+  await assert.rejects(lost.storage.changeHouseholdMounts('app-jellyfin', { ...narrow, drop: [] }), /did not read back as set/);
+});
+
 test('a mount that does not read back as set fails the step', async () => {
   const { storage } = incusWorld({ readBackDrops: true, instances: { 'app-audiobookshelf': {} } });
   await assert.rejects(storage.attachSharedFolders('app-audiobookshelf',
@@ -460,7 +567,7 @@ test('the updater makes the added folders first, mounts each container\'s before
   const record = at(/installMeta\.sharedFolders = \[\.\.\.new Set/);
   assert.ok(record < at(/transaction\.mutate\('publish-install-metadata'/));
   const provider = readFileSync(path.join(root, 'src/lib/market/update-provider.ts'), 'utf8');
-  assert.match(provider, /'jobContainers', 'jobImages', 'routes', 'storageVolumes', 'sharedFolders'\] as const/);
+  assert.match(provider, /'jobContainers', 'jobImages', 'routes', 'storageVolumes', 'sharedFolders', 'householdFolders'\] as const/);
 });
 
 test('the app\'s page lists its shared folders from its install record, and an update history entry names the added ones', () => {

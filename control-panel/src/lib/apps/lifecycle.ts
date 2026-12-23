@@ -31,6 +31,8 @@ export interface AppLifecycleResult {
   intentPersisted: boolean;
   operationState: 'applying' | 'completed' | 'partial';
   observationErrors: string[];
+  /** Why it did not (fully) work, when `success` is false. */
+  error?: string;
   repairRequired: boolean;
   uiStatusSynced?: boolean;
   message: string;
@@ -184,9 +186,11 @@ async function buildResult(
     .filter((container) => container.error)
     .map((container) => `${container.name}: ${container.error}`);
   const operationState = meta.lifecycleOperation?.state ?? 'completed';
+  const error = [operationState === 'completed' ? undefined : meta.lifecycleOperation?.error, ...observationErrors].filter(Boolean).join('; ');
 
   return {
     success: operationState === 'completed' && observationErrors.length === 0,
+    ...(error ? { error } : {}),
     appId: meta.appId,
     action,
     enabled,
@@ -218,6 +222,7 @@ async function beginLifecycleOperation(
   action: Exclude<AppPowerAction, 'status'>,
   actor: string,
   containers: ContainerTarget[],
+  refusedPlace?: InstallMetadata['refusedPlace'],
 ): Promise<void> {
   const now = new Date().toISOString();
   const desiredState = desiredStateFor(action);
@@ -231,6 +236,8 @@ async function beginLifecycleOperation(
     delete meta.disabledAt;
     delete meta.disabledBy;
   }
+  if (refusedPlace) meta.refusedPlace = refusedPlace;
+  else delete meta.refusedPlace;
   meta.lifecycleOperation = {
     id: randomUUID(),
     action,
@@ -270,13 +277,14 @@ async function finishLifecycleOperation(meta: InstallMetadata, error?: unknown):
 
 /**
  * `options.automatic`: YouEye restarts the app on its own (a DNS repair), not the owner: the crash-loop count and the
- * connections' wiring back-off stay as they are.
+ * connections' wiring back-off stay as they are. `options.refusedPlace`: why YouEye stops it, for Settings (a household
+ * folder's place that is a link or a file).
  */
 export async function controlInstalledApp(
   appId: string,
   action: AppPowerAction,
   actor: string,
-  options: { force?: boolean; automatic?: boolean } = {},
+  options: { force?: boolean; automatic?: boolean; refusedPlace?: InstallMetadata['refusedPlace'] } = {},
 ): Promise<AppLifecycleResult> {
   if (action === 'status') return controlInstalledAppLocked(appId, action, actor, options);
   // The owner's start gives automatic starts a fresh count after a crash loop.
@@ -288,7 +296,7 @@ async function controlInstalledAppLocked(
   appId: string,
   action: AppPowerAction,
   actor: string,
-  options: { force?: boolean; automatic?: boolean },
+  options: { force?: boolean; automatic?: boolean; refusedPlace?: InstallMetadata['refusedPlace'] },
 ): Promise<AppLifecycleResult> {
   const meta = await resolveInstalledApp(appId);
   if (!meta) {
@@ -302,6 +310,12 @@ async function controlInstalledAppLocked(
 
   if (action === 'status') {
     return buildResult(meta, action, containers);
+  }
+  if ((action === 'start' || action === 'restart') && meta.householdFolders?.length) {
+    // Incus mounts a household folder's place only where it is a folder: made (or repaired) first, never through a
+    // link; a place the app mounts alone that became a link or a file refuses the start with its reason.
+    const { makeHouseholdPlaces } = await import('@/lib/market/household-folders');
+    await makeHouseholdPlaces(meta.householdFolders, meta.storageVolumes ?? []);
   }
   if ((action === 'start' || action === 'restart')
     && (meta.serviceCredentialState === 'pending' || meta.serviceCredentialState === 'revoked')) {
@@ -324,7 +338,7 @@ async function controlInstalledAppLocked(
       await setPointerManagedAppEnabled(meta.aiConnection.externalInstallationId, false);
       meta.aiConnection.state = 'disabled';
     }
-    await beginLifecycleOperation(meta, action, actor, ordered);
+    await beginLifecycleOperation(meta, action, actor, ordered, options.refusedPlace);
     try {
       for (const container of ordered) {
         await setBootAutostart(container.name, false);
@@ -401,7 +415,7 @@ async function controlInstalledAppLocked(
     }
     // An app that serves AI models: its provider in YouEye AI runs again, at the app's address now (a recreated app
     // has a new one).
-    void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile(meta.appId)).catch(() => undefined);
+    void import('@/lib/pointer/app-providers').then(({ reconcileAppProvidersAfterLifecycle }) => reconcileAppProvidersAfterLifecycle(meta.appId)).catch(() => undefined);
     uiStatusSynced = await pushAppRuntimeStatusToUI(meta.appId, result.status === 'running' ? 'healthy' : 'unhealthy');
     return { ...result, uiStatusSynced };
   }
@@ -435,6 +449,10 @@ async function controlInstalledAppLocked(
       .then(({ requestRewire }) => requestRewire(meta.appId, Date.now, { owner: !options.automatic }))
       .catch(() => undefined);
     const result = await buildResult(meta, action, containers);
+    if (result.success) {
+      void import('@/lib/pointer/app-providers')
+        .then(({ reconcileAppProvidersAfterLifecycle }) => reconcileAppProvidersAfterLifecycle(meta.appId)).catch(() => undefined);
+    }
     uiStatusSynced = await pushAppRuntimeStatusToUI(meta.appId, result.status === 'running' ? 'healthy' : 'unhealthy');
     return { ...result, uiStatusSynced };
   }

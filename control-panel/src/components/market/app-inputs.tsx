@@ -11,12 +11,13 @@
  */
 
 import { useTranslations } from 'next-intl';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ExternalLink, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { AppSection, groupClass } from '@/components/settings-shell/app-section';
+import { answerLost, notYet, UNREAD, useLostAnswer, useReads, useWhileWaiting } from '@/components/settings-shell/section-reads';
 import { authenticatedFetch } from '@/lib/api-client';
 import { checkInputValue, InputValueError, resolveInputHelp, type InputHelpContext, type InputPrompt } from '@/lib/market/app-format/inputs';
 import type { InputView } from '@/lib/market/app-inputs';
@@ -119,13 +120,15 @@ export function InputFields({ inputs, values, onChange, help, idPrefix, saved, d
   );
 }
 
-/** Settings → Apps → the app: its values. Nothing is shown for an app that asks for none. */
-export function AppInputs({ appId, appName }: { appId: string; appName: string }) {
+/**
+ * Settings → Apps → the app: its values. Nothing is shown for an app that asks for none. `again`: read again while
+ * nothing is shown yet; once it is, what was typed stays.
+ */
+export function AppInputs({ appId, appName, again = 0 }: { appId: string; appName: string; again?: number }) {
   const t = useTranslations('marketStore');
-  const [status, setStatus] = useState<{ inputs: InputView[]; help: InputHelpContext } | null>(null);
+  const [status, setStatus] = useState<{ inputs: InputView[]; help?: InputHelpContext } | null>(null);
   const [values, setValues] = useState<InputValues>({});
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const problemText = useInputProblemText();
 
@@ -133,20 +136,48 @@ export function AppInputs({ appId, appName }: { appId: string; appName: string }
     setValues(Object.fromEntries(inputs.map((input) => [input.name, input.secret ? '' : (input.set ? input.value ?? '' : '')])));
   }, []);
 
-  const load = useCallback(() => {
+  // What the box has now: fields not typed in follow it.
+  const has = useRef<InputView[]>([]);
+  const keep = useCallback((inputs: InputView[]) => {
+    const plain = (input: InputView | undefined) => input?.set ? input.value ?? '' : '';
+    const before = new Map(has.current.map((input) => [input.name, plain(input)]));
+    has.current = inputs;
+    setStatus((current) => current && { ...current, inputs });
+    setValues((typed) => Object.fromEntries(inputs.map((input) => [input.name,
+      !input.secret && (typed[input.name] ?? '').trim() === before.get(input.name) ? plain(input) : typed[input.name] ?? ''])));
+  }, []);
+
+  const there = useRef(false);
+  const [unread, setUnread] = useState(false);
+  const reads = useReads();
+  const [lost, { error, unsure }] = useLostAnswer<InputView[]>();
+  const load = useCallback((anew = false) => {
+    if (there.current && !anew) return;
+    const read = reads.begin();
     authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/inputs`)
       .then(async (response) => {
+        if (!there.current) setUnread(notYet(response));
         if (!response.ok) return;
         const payload = await response.json() as { inputs: InputView[]; help?: InputHelpContext };
-        if (!payload.inputs?.length) return;
-        setStatus({ inputs: payload.inputs, help: payload.help ?? { url: '', fqdn: '', subdomain: '', name: appName, domain: '', siteName: '' } });
+        if (!payload.inputs?.length || !read.counts()) return;
+        if (there.current) {
+          keep(payload.inputs);
+          lost.seen(payload.inputs);
+          return;
+        }
+        there.current = true;
+        has.current = payload.inputs;
+        setStatus({ inputs: payload.inputs, help: payload.help });
         show(payload.inputs);
       })
-      .catch(() => { /* nothing is shown */ });
-  }, [appId, appName, show]);
-  useEffect(load, [load]);
+      .catch(() => { if (!there.current) setUnread(true); });
+  }, [appId, show, keep, reads, lost]);
+  useEffect(() => load(), [load, again]);
+  useWhileWaiting(unsure && !pending, () => load(true), { ...UNREAD, again });
+  useWhileWaiting(unread && !status, () => load(), { ...UNREAD, again });
 
   if (!status) return null;
+  const help = status.help ?? { url: '', fqdn: '', subdomain: '', name: appName, domain: '', siteName: '' };
 
   // What changed: a typed secret replaces the saved one; a plain value that differs; an emptied optional one clears.
   const changes: Record<string, string | null> = {};
@@ -164,19 +195,37 @@ export function AppInputs({ appId, appName }: { appId: string; appName: string }
 
   const save = async (body: Record<string, string | null>) => {
     setPending(true);
-    setError('');
     setNotice('');
+    lost.begin();
+    let response: Response | null = null;
     try {
-      const response = await authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/inputs`, {
+      response = await authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/inputs`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ inputs: body }),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || response.statusText);
+      reads.changed();
+      has.current = payload.inputs as InputView[];
       setStatus((current) => current && { ...current, inputs: payload.inputs as InputView[] });
       show(payload.inputs as InputView[]);
       setNotice(payload.restarted ? t('inputs.savedRestarted', { app: appName }) : t('inputs.saved'));
     } catch (failure) {
-      setError(t('devices.saveFailed', { error: failure instanceof Error ? failure.message : String(failure) }));
+      // A new secret over a saved one can't be seen in what the box answers: only what was sent with it says that it was saved.
+      const seen = Object.entries(body).filter(([name, value]) => value === null || status.inputs.some((input) => input.name === name && !(input.secret && input.set)));
+      lost.failed({
+        error: answerLost(response) && !seen.length ? t('inputs.notKnown')
+          : t('devices.saveFailed', { error: failure instanceof Error ? failure.message : String(failure) }),
+        answer: response,
+        made: seen.length ? (now) => seen.every(([name, value]) => now.some((input) => input.name === name
+          && (value === null ? !input.set : input.set && (input.secret || input.value === value)))) : undefined,
+        turned: (made) => {
+          setNotice(made ? t('inputs.saved') : '');
+          // (What was typed since then stays.)
+          if (made) setValues((typed) => Object.fromEntries(Object.entries(typed).map(([name, value]) => [name,
+            value.trim() === body[name] && status.inputs.some((input) => input.name === name && input.secret) ? '' : value])));
+        },
+      });
+      load(true);
     } finally {
       setPending(false);
     }
@@ -185,7 +234,7 @@ export function AppInputs({ appId, appName }: { appId: string; appName: string }
   return (
     <AppSection id="inputs" title={t('inputs.settingsTitle')} description={t('inputs.settingsHint', { app: appName })}>
       <form className={`${groupClass} space-y-4 px-4 py-4`} onSubmit={(event) => { event.preventDefault(); if (changed && !problem && !clearsRequired) void save(changes); }}>
-        <InputFields inputs={status.inputs} values={values} help={status.help} idPrefix={`app-input-${appId}`} saved disabled={pending}
+        <InputFields inputs={status.inputs} values={values} help={help} idPrefix={`app-input-${appId}`} saved disabled={pending}
           onChange={(name, value) => { setValues((current) => ({ ...current, [name]: value })); setNotice(''); }} />
         {status.inputs.filter((input) => input.secret && input.set && !input.required).map((input) => (
           <Button key={input.name} type="button" variant="ghost" size="sm" className="h-auto px-0 text-muted-foreground" disabled={pending}

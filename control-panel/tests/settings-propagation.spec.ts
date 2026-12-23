@@ -8,11 +8,11 @@ import * as variables from '../src/lib/market/variables';
 const PENDING = 'user.youeye.env-restart-pending';
 
 const apps = [
-  { appId: 'memos', containers: [
+  { appId: 'memos', manifestDigest: 'sha256:memos', containers: [
     { name: 'main', containerName: 'app-memos', primary: true },
     { name: 'db', containerName: 'app-memos-db', role: 'database' },
   ] },
-  { appId: 'notes', containers: [{ name: 'main', containerName: 'app-notes', primary: true }] },
+  { appId: 'notes', manifestDigest: 'sha256:notes', containers: [{ name: 'main', containerName: 'app-notes', primary: true }] },
 ];
 
 function load(platform = { siteName: 'Home', timezone: 'UTC', locale: 'en', version: '0.6.13' },
@@ -25,6 +25,8 @@ function load(platform = { siteName: 'Home', timezone: 'UTC', locale: 'en', vers
   const interrupt = { on: false };
   /** Containers whose mark can't be cleared: Incus refuses the PATCH that unsets it. */
   const unclearable = new Set<string>();
+  /** Apps whose lock another operation holds. */
+  const busy = new Set<string>();
   const snapshot = loadSnapshot(incus);
   const stubs: Record<string, unknown> = {
     '@/lib/incus/server': { incusRequest: async (method: string, url: string, body?: { config?: Record<string, string> }) => {
@@ -40,19 +42,24 @@ function load(platform = { siteName: 'Home', timezone: 'UTC', locale: 'en', vers
         return snapshot.stopContainerOrForce(...args);
       } },
     '@/lib/apps/container-order': containerOrder(),
-    './metadata': { listInstalledApps: async () => apps },
+    './metadata': { listInstalledApps: async () => apps, listReadableInstalledApps: async () => apps },
     './platform-env': { platformVariables: async () => ({ YOUEYE_SITE_NAME: platform.siteName,
       YOUEYE_TIMEZONE: platform.timezone, YOUEYE_LOCALE: platform.locale, YOUEYE_PLATFORM_VERSION: platform.version }),
     platformRenderContext: async () => ({ domain: 'box.example', version: platform.version, locale: platform.locale,
       timezone: platform.timezone, site_name: platform.siteName }) },
     './variables': variables,
     './frozen-manifest': { readInstalledAppManifest: async (appId: string) => manifests[appId] ?? ({ capabilities: { smtp: appId === 'memos' } }) },
-    './update-admission': { withAppLifecycle: async (appId: string, work: () => unknown) => { locks.push(appId); return work(); } },
+    './update-admission': { withAppLifecycle: async (appId: string, work: () => unknown) => {
+      if (busy.has(appId)) throw Object.assign(new Error('App update executor lock is busy'), { name: 'AppUpdateExecutorLockBusyError' });
+      locks.push(appId);
+      return work();
+    } },
+    '@/lib/incus/readiness': { waitForIncusReady: async () => undefined },
     '@/lib/settings': { settingsService: { getAll: async () => ({ smtpHost: 'mail.example', smtpPort: 587, smtpFrom: 'box@example' }) } },
     '@/lib/smtp/secrets': { readSmtpPassword: async () => 'secret' },
   };
   const propagation = loadSource('lib/market/propagation.ts', name => stubs[name] ?? {});
-  return { incus, locks, platform, propagation, interrupt, unclearable };
+  return { incus, locks, platform, propagation, interrupt, unclearable, busy };
 }
 
 test('a platform variable the manifest declares for a container keeps the app value there; the other containers get it', async () => {
@@ -320,6 +327,19 @@ test('a URL change marks a container before it rewrites its env file; a mark tha
   assert.equal(files['app-notes'], 'APP_URL=https://notes.new.test\n');
 });
 
+test('an app with a chosen sign-in leaves its URL change retryable when the frozen manifest cannot be read', () => {
+  const source = readFileSync(join(import.meta.dirname, '../src/lib/reconfigure/index.ts'), 'utf8');
+  const locked = source.slice(source.indexOf('async function updateInstalledAppLocked('));
+  const refusal = locked.indexOf('if (!manifest && meta.credentials?.some(entry => entry.choose))');
+  assert.ok(refusal >= 0);
+  assert.ok(refusal < locked.indexOf('await updateContainerEnvFile('));
+  assert.ok(refusal < locked.indexOf('await updateContainerEnvConfig('));
+  assert.match(locked.slice(refusal, refusal + 220), /throw new Error/);
+  assert.match(source, /if \(failures.length\) throw new Error\(`App URL updates failed:[^\n]+Retry the same URL change/);
+});
+
+// The rename of an app's values, files and sign-in: rename-render.spec.ts.
+
 // ─── The box's time zone ──────────────────────────────────
 
 /** memos maps the zone into its app (`TZ`, `APP_TIMEZONE`) and its database sidecar; notes declares YOUEYE_TIMEZONE itself. */
@@ -414,4 +434,162 @@ test('the settings propagation carries the zone values too, so a later change ne
   assert.equal(f.incus.instances.get('app-memos')!.config['environment.YOUEYE_SITE_NAME'], 'Home');
   // ... and the zone propagation finds nothing left to do.
   assert.deepEqual((await f.propagation.propagateTimezoneToApps()).appsUpdated, []);
+});
+
+// ─── The box's language ───────────────────────────────────
+
+/** memos holds the language among other text (as FreshRSS does), alone, and in its database sidecar. */
+const localeManifests = () => ({
+  memos: {
+    env_mapping: { APP_USER: '--user _youeye --language ${platform.locale}', APP_LANG: '${platform.locale}',
+      LINK: '${app.url}/?lang=${platform.locale}', MEMOS_PORT: '5230' },
+    containers: [
+      { name: 'main', type: 'oci', primary: true, environment: {} },
+      { name: 'db', type: 'oci', environment: { DB_LOCALE: '${platform.locale}.UTF-8' } },
+    ],
+  },
+  notes: { env_mapping: { NOTES_PORT: '3000' }, containers: [{ name: 'main', type: 'oci', primary: true, environment: {} }] },
+});
+
+test('the settings propagation renders the values an app gives from the language whole; a mixed one keeps its value', async () => {
+  const f = load(undefined, localeManifests());
+  const main = () => f.incus.instances.get('app-memos')!.config;
+  main()['environment.LINK'] = 'https://memos.box.example/?lang=en';
+  f.platform.locale = 'de';
+  const result = await f.propagation.propagateSettingsToApps();
+  assert.deepEqual(result.appsFailed, []);
+  assert.equal(main()['environment.APP_USER'], '--user _youeye --language de');
+  assert.equal(main()['environment.APP_LANG'], 'de');
+  assert.equal(main()['environment.YOUEYE_LOCALE'], 'de');
+  assert.equal(main()['environment.LINK'], 'https://memos.box.example/?lang=en', 'the app address with it: kept');
+  assert.equal(f.incus.instances.get('app-memos-db')!.config['environment.DB_LOCALE'], 'de.UTF-8');
+  // What a language change writes is the same, for any language.
+  const values = await f.propagation.languageEnvironmentFor(apps[0],
+    { domain: 'box.example', version: '0.6.13', locale: 'fr', timezone: 'UTC', site_name: 'Home' });
+  assert.deepEqual(Object.fromEntries(values), {
+    'app-memos': { 'environment.APP_USER': '--user _youeye --language fr', 'environment.APP_LANG': 'fr' },
+    'app-memos-db': { 'environment.DB_LOCALE': 'fr.UTF-8' },
+  });
+  assert.equal((await f.propagation.languageEnvironmentFor(apps[1],
+    { domain: 'box.example', version: '0.6.13', locale: 'fr', timezone: 'UTC', site_name: 'Home' })).size, 0);
+});
+
+test('a value an older release cut down to the bare language is put right at start, its restart owed, not done', async () => {
+  const f = load(undefined, localeManifests());
+  const main = () => f.incus.instances.get('app-memos')!.config;
+  const db = () => f.incus.instances.get('app-memos-db')!.config;
+  // As an address change of an older release left it: the first value naming the locale holds only "en".
+  main()['environment.APP_USER'] = 'en';
+  main()['environment.APP_LANG'] = 'en';
+  main()['environment.LINK'] = 'en';
+  db()['environment.DB_LOCALE'] = 'en.UTF-8';
+  f.incus.log.length = 0;
+  let result = await f.propagation.repairLocaleValues();
+  assert.deepEqual(result, { repaired: ['app-memos'], failed: [] });
+  assert.equal(main()['environment.APP_USER'], '--user _youeye --language en');
+  assert.equal(main()['environment.APP_LANG'], 'en');
+  // A value with the app's own values can't be rendered here: its next update or address change renders it.
+  assert.equal(main()['environment.LINK'], 'en');
+  // No restart now; the restart is owed (the next propagation, the night's zone pass at the latest, does it), and the
+  // container that held its values is not marked.
+  assert.equal(main()[PENDING], '1');
+  assert.equal(db()[PENDING], undefined);
+  assert.deepEqual(f.incus.log.filter(entry => !entry.startsWith('patch:')), []);
+  assert.deepEqual(f.locks, ['memos'], 'under the app lock; an app with no such value is not taken');
+  const platform = { domain: 'box.example', version: '0.6.13', locale: 'en', timezone: 'UTC', site_name: 'Home' };
+  assert.equal(await f.propagation.appHoldsTimezone(apps[0], platform), false, 'the night pass restarts it');
+
+  // Nothing differs: the app is not even taken.
+  f.locks.length = 0;
+  assert.deepEqual(await f.propagation.repairLocaleValues(), { repaired: [], failed: [] });
+  assert.deepEqual(f.locks, []);
+  // A key the container never got is not added.
+  delete main()['environment.APP_LANG'];
+  result = await f.propagation.repairLocaleValues();
+  assert.deepEqual(result, { repaired: [], failed: [] });
+  assert.equal(main()['environment.APP_LANG'], undefined);
+
+  // An app another operation holds is left and named; a retry takes only it.
+  main()['environment.APP_USER'] = 'en';
+  f.busy.add('memos');
+  result = await f.propagation.repairLocaleValues();
+  assert.deepEqual(result, { repaired: [], failed: ['memos'] });
+  assert.equal(main()['environment.APP_USER'], 'en');
+  f.busy.clear();
+  result = await f.propagation.repairLocaleValues(undefined, ['memos']);
+  assert.deepEqual(result, { repaired: ['app-memos'], failed: [] });
+  assert.equal(main()['environment.APP_USER'], '--user _youeye --language en');
+});
+
+test('a stopped container the cut value stopped gets the whole value and owes no restart: its next start reads it', async () => {
+  const f = load(undefined, localeManifests());
+  const main = f.incus.instances.get('app-memos')!;
+  // FreshRSS stops at a start with the cut value ("user cannot be empty").
+  main.status = 'Stopped';
+  main.config['environment.APP_USER'] = 'en';
+  f.incus.log.length = 0;
+  assert.deepEqual(await f.propagation.repairLocaleValues(), { repaired: ['app-memos'], failed: [] });
+  assert.equal(main.config['environment.APP_USER'], '--user _youeye --language en');
+  // Written with the mark, as every write is, then cleared: no restart owed.
+  assert.equal(main.config[PENDING], '');
+  assert.deepEqual(f.incus.log, ['patch:app-memos', 'patch:app-memos'], 'the write, then the clear');
+  assert.equal(main.status, 'Stopped', 'not started here: the watchdog starts it once the lock is let go');
+});
+
+test('the repair reads the language under the app lock: a language change that wrote the app meanwhile stands', async () => {
+  const f = load(undefined, localeManifests());
+  const main = () => f.incus.instances.get('app-memos')!.config;
+  main()['environment.APP_USER'] = 'en';
+  // The owner picks "de" between the repair's first look and its lock; the language change writes the app first.
+  const deps = {
+    listApps: async () => apps, ready: async () => undefined,
+    platform: async () => ({ domain: 'box.example', version: '0.6.13', locale: f.platform.locale, timezone: 'UTC', site_name: 'Home' }),
+    values: (app: unknown, platform: unknown) => f.propagation.languageEnvironmentFor(app, platform),
+    config: async (name: string) => ({ ...f.incus.instances.get(name)!.config }),
+    write: async (name: string, config: Record<string, string>) => { Object.assign(f.incus.instances.get(name)!.config, config); },
+    lock: async (_appId: string, work: () => Promise<unknown>) => {
+      f.platform.locale = 'de';
+      main()['environment.APP_USER'] = '--user _youeye --language de';
+      main()['environment.APP_LANG'] = 'de';
+      f.incus.instances.get('app-memos-db')!.config['environment.DB_LOCALE'] = 'de.UTF-8';
+      return work();
+    },
+  };
+  const result = await f.propagation.repairLocaleValues(deps);
+  assert.deepEqual(result, { repaired: [], failed: [] });
+  assert.equal(main()['environment.APP_USER'], '--user _youeye --language de');
+});
+
+test('the start-up repair tries only the apps that failed again, a limited number of times, and outlives a failed run', async () => {
+  /** The apps each run looked at, in order (an app taken under its lock is looked at twice). */
+  const runs: string[][] = [];
+  let incusUp = false;
+  const deps = {
+    ready: async () => {
+      runs.push([]);
+      if (!incusUp) { incusUp = true; throw new Error('Incus is not up yet'); }
+    },
+    listApps: async () => [{ appId: 'a', containers: [] }, { appId: 'b', containers: [] }],
+    platform: async () => ({ domain: 'box.example', version: '0.6.13', locale: 'en', timezone: 'UTC', site_name: 'Home' }),
+    values: async (app: { appId: string }) => {
+      runs.at(-1)!.push(app.appId);
+      return new Map([[`app-${app.appId}`, { 'environment.L': 'en' }]]);
+    },
+    config: async () => ({ 'environment.L': 'xx' }),
+    write: async () => undefined,
+    lock: async (appId: string, work: () => Promise<unknown>) => {
+      if (appId === 'b') throw new Error('App update executor lock is busy');
+      return work();
+    },
+  };
+  load().propagation.startLocaleRepair(deps, 1, 4);
+  for (let i = 0; i < 100 && runs.length < 4; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  // 1: Incus not up; 2: both apps (a written, b busy); 3 and 4: b alone; then no more.
+  assert.deepEqual(runs, [[], ['a', 'a', 'b'], ['b'], ['b']]);
+});
+
+test('the repair runs at every Control Panel start, in the background', () => {
+  const source = readFileSync(join(import.meta.dirname, '../src/instrumentation.ts'), 'utf8');
+  assert.match(source, /const \{ startLocaleRepair \} = await import\("@\/lib\/market\/propagation"\);\s+startLocaleRepair\(\);/);
 });

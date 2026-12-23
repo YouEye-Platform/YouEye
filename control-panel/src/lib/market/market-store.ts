@@ -44,6 +44,7 @@ import {
   type MarketAppBundle, type MarketIndex, type MarketIndexEntry, type MarketPointer,
 } from './market-format';
 import { openMarketSession, type MarketFetchDeps, type MarketSession } from './market-fetch';
+import { openMarketSessionOrOffline } from './market-offline';
 import {
   OFFICIAL_MARKET_AS_CUSTOM, OFFICIAL_MARKET_SOURCE_ID, getConfiguredMarketSources, isOfficialMarketAddress, isOfficialMarketLane,
   isOfficialMarketSource, marketSourceRefusal, marketSourceScope, marketStateDir, officialMarketAddress,
@@ -665,7 +666,8 @@ async function accept(source: MarketSource, options: MarketStoreOptions, now: nu
   const prior = stored && sameAddress ? await loadAccepted(source.id, directory, stored) : null;
   const intact = !!prior && prior.damaged.length === 0;
 
-  const opening = openMarketSession(address, options.deps, marketSourceScope(source));
+  // A box set up from an offline installer reads the official Market from the installer's copy until it is online.
+  const opening = openMarketSessionOrOffline(address, options.deps, marketSourceScope(source), isOfficialMarketSource(source) && !stored);
   let session: MarketSession;
   try { session = await guarded(opening); }
   catch (error) {
@@ -791,6 +793,18 @@ export async function refreshMarket(source: MarketSource, options: MarketStoreOp
   return refreshAddress(source, await sourceAddress(source), options);
 }
 
+/** The box's household folders take their names, icons and defaults from the official Market as it is now. */
+async function followHouseholdNames(accepted: AcceptedMarket): Promise<void> {
+  const dictionary = accepted.index.dictionary;
+  if (!dictionary) return;
+  try {
+    const { refreshRecordedNames, updateHouseholdRecord } = await import('./household-folders');
+    await updateHouseholdRecord((record) => refreshRecordedNames(record, dictionary));
+  } catch (error) {
+    console.warn('[market] The household folders\' names could not be brought up to date:', error);
+  }
+}
+
 function refreshAddress(source: MarketSource, address: string, options: MarketStoreOptions): Promise<AcceptedMarket> {
   const key = refreshKey(source, address);
   const running = shared.refreshing.get(key);
@@ -819,6 +833,7 @@ function refreshAddress(source: MarketSource, address: string, options: MarketSt
         schedule.slow = false;
         schedule.nextDueAt = started + marketRefreshWait(options.random);
         await recordAttempt(source.id, started);
+        if (isOfficialMarketSource(source)) await followHouseholdNames(accepted);
       }
       void removeOldMarketFiles(source);
       return accepted;
@@ -1223,7 +1238,8 @@ export async function readMarketPicture(
     fetching = (async () => {
       const giveBack = await pictureFetchPlace(scope(source.id), options.pictureWaitMs ?? PICTURE_QUEUE_WAIT_MS);
       try {
-        const session = await openMarketSession(accepted.address, options.deps, marketSourceScope(source));
+        // Offline, the official Market's pictures come from the offline installer's copy (checked by their hash).
+        const session = await openMarketSessionOrOffline(accepted.address, options.deps, marketSourceScope(source), isOfficialMarketSource(source));
         try {
           const answer = await session.get(file, 'file');
           if (answer.status !== 'ok' || sha256Hex(answer.bytes) !== named.sha256) {

@@ -1,0 +1,21 @@
+{
+  "schema": "youeye.snapshot-use.v1",
+  "read_at": "2026-12-21T10:30:00Z",
+  "volumes": [
+    {
+      "pool": "default",
+      "volume": "ye-home-ada",
+      "snapshot_bytes": 1048576
+    },
+    {
+      "pool": "default",
+      "volume": "ye-shared-media",
+      "snapshot_bytes": 52428800
+    },
+    {
+      "pool": "usb",
+      "volume": "ye-shared-films",
+      "snapshot_bytes": 4096
+    }
+  ]
+}

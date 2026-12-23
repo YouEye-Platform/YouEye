@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname -- "$0")/../../../control-panel"
+exec node --import tsx --test tests/app-format.test.ts tests/app-format-since.spec.ts tests/market-app-http-health.spec.ts \
+  tests/app-prober.spec.ts tests/setup-runner.test.ts tests/install-tracker-durable.spec.ts

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Connections that carry a person's key: their saved tests (cases.md). The Control Panel specs of the wire runner's
+# person's key, the connections' person and key, the key routes and a person's final removal. From the repository
+# root:
+#   tests/saved/connection-keys/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+exec node --import tsx --test tests/connection-person-keys.spec.ts tests/connection-person-bridges.spec.ts \
+  tests/app-keys-page.spec.ts tests/person-removal.spec.ts

@@ -338,6 +338,40 @@ test('the runner waits while a backup or a restore runs', () =>
     assert.deepEqual(ran, ['immich']);
   }));
 
+test('no job starts while the box\'s address changes (it would read the old names); the box\'s own jobs are busy', () =>
+  world(async ({ journal, ran }) => {
+    const address = { changing: true };
+    queue.configureAppQueue({ addressChanging: () => address.changing });
+    queue.registerAppJobExecutor('install', {
+      interrupted: 'interrupted',
+      async run(job) { ran.push(job.appId); return { state: 'done' }; },
+    });
+    await queue.startAppQueue();
+    const job = queue.enqueueAppJob({ kind: 'install', appId: 'immich', name: 'Immich', origin: 'user', request: {} }).job;
+    await until(() => queue.getAppJob(job.id)?.blockedBy === 'address', 'the job waits for the address change');
+    assert.equal(queue.appQueueBlockedBy(), 'address');
+    assert.throws(() => queue.enqueueAppJob({ kind: 'install', appId: 'wiki', name: 'Wiki', origin: 'background', request: {} }), /busy/);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.deepEqual(ran, []);
+    address.changing = false;
+    assert.equal((await queue.waitForAppJob(job.id)).state, 'done');
+    // A change that starts while the runner takes the platform for the next job: the job lets go and waits it out.
+    let takes = 0;
+    queue.configureAppQueue({
+      hold: async () => {
+        const hold = await admission.holdPlatformLifecycle(journal);
+        if (++takes === 1) address.changing = true;
+        return hold;
+      },
+    });
+    const next = queue.enqueueAppJob({ kind: 'install', appId: 'notes', name: 'Notes', origin: 'user', request: {} }).job;
+    await until(() => queue.getAppJob(next.id)?.blockedBy === 'address', 'the next job waits for the change');
+    assert.equal(queue.getAppJob(next.id)?.state, 'waiting');
+    address.changing = false;
+    assert.equal((await queue.waitForAppJob(next.id)).state, 'done');
+    assert.deepEqual(ran, ['immich', 'notes']);
+  }));
+
 test('a listener hears queued, started, progress and the end; stopping it does not cancel the job', () =>
   world(async () => {
     const release = deferred();
@@ -609,4 +643,34 @@ test('a Control Panel restart asked while an install runs comes after it, never 
     await restarter;
     assert.equal(restarted, true, 'the restart came once the install had ended');
     assert.equal(restartedWhileInstalling, false);
+  }));
+
+test('a job submitted during startup retries runs once after the journal check', () =>
+  world(async ({ ran }) => {
+    const { startMarket } = await import('../src/lib/market/queue-startup');
+    const { PlatformDatabaseUnavailableError } = await import('../src/lib/postgres/platform-transport');
+    const sleeps: number[] = [];
+    let starts = 0;
+    const passed = await startMarket(async () => {
+      if (sleeps.length < 2) throw new PlatformDatabaseUnavailableError('starting');
+    }, async () => {
+      starts++;
+      queue.registerAppJobExecutor('install', { interrupted: 'interrupted', async run(job) {
+        ran.push(job.appId);
+        return { state: 'done', result: { success: true, message: 'installed' } };
+      } });
+      await queue.startAppQueue();
+    }, {
+      ready: async () => null, now: () => 0, stop: () => assert.fail(), report: async () => {},
+      sleep: async ms => {
+        if (!sleeps.length) queue.enqueueAppJob({ appId: 'demo', name: 'Demo', kind: 'install', origin: 'user', request: {} });
+        sleeps.push(ms);
+        assert.deepEqual(ran, []);
+      },
+    });
+    assert.ok(passed);
+    await queue.appQueueIdle();
+    assert.equal(starts, 1);
+    assert.deepEqual(ran, ['demo']);
+    assert.deepEqual(sleeps, [5000, 10000]);
   }));

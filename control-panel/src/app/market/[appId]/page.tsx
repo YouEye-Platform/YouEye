@@ -38,6 +38,7 @@ import { useHomeNetworkError } from '@/components/market/app-devices';
 import { AppTile, MarketIcon, MarketPicture, categoryLookup } from '@/components/market/market-parts';
 import { BundleAdoption, BundlePinToDrawer, BundleProblems, useBundleInstall } from '@/components/market/bundle-install';
 import { PinToDrawer } from '@/components/market/pin-to-drawer';
+import { ConnectionKeyRequests } from '@/components/connections/connection-key-form';
 import { authenticatedFetch } from '@/lib/api-client';
 import { QueuedNote, RunningJobNote, refreshAppQueue, useAppJob, type AppJobView } from '@/components/market/app-queue-status';
 import { byPopularity, popularityLine } from '@/lib/market/popularity-view';
@@ -91,6 +92,8 @@ export default function AppDetailPage() {
   const [worksWith, setWorksWith] = useState<MarketAppPeer[]>([]);
   const [packs, setPacks] = useState<MarketAppPack[]>([]);
   const [connecting, setConnecting] = useState<string | null>(null);
+  // Read again the connections that wait for the person's key after each change that may have made one.
+  const [keyRefresh, setKeyRefresh] = useState(0);
   const [connectFailed, setConnectFailed] = useState<{ appId: string; detail: string } | null>(null);
   // Apps an approval restarted to finish the connection (an app whose image has no DHCP client), said under the peer.
   const [connectRestarted, setConnectRestarted] = useState<{ appId: string; apps: string[] } | null>(null);
@@ -394,6 +397,7 @@ export default function AppDetailPage() {
     } finally {
       // Read again after a failure too: a connection may have been made before it.
       await fetchApp();
+      setKeyRefresh((n) => n + 1);
       setConnecting(null);
     }
   };
@@ -421,6 +425,7 @@ export default function AppDetailPage() {
       setConnectFailed({ appId: peer.appId, detail: '' });
     } finally {
       await fetchApp();
+      setKeyRefresh((n) => n + 1);
       setConnecting(null);
     }
   };
@@ -669,6 +674,14 @@ export default function AppDetailPage() {
             </div>
           )}
         </section>
+      )}
+
+      {/* A connection the install, Connect or Try again made whose file needs the person's own key: they paste it here. */}
+      {(isInstalled || (installDone && !installFailed)) && (
+        <ConnectionKeyRequests appId={app.id} nameOf={peerName} refresh={keyRefresh + (installDone ? 1 : 0)} onDone={async () => { await fetchApp(); }} className="mt-5"
+          send={(bridgeId, key) => authenticatedFetch(`/api/bridges/${encodeURIComponent(bridgeId)}/key`, {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }),
+          })} />
       )}
 
       {sourceNotAccepted && (

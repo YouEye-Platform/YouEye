@@ -35,6 +35,11 @@ export interface BackupSetRecord {
 	sharedFolders?: string[];
 	/** Shared folders left out of the set although the choice is on, with the reason (no room on Data). */
 	skippedSharedFolders?: Array<{ name: string; reason: string }>;
+	/** The people whose Home the set holds (`youeye/home/<person>/`), when the owner backs up Home folders; absent when
+	 * it holds none. */
+	homeFolders?: string[];
+	/** Homes left out of the set although the choice is on, with the reason (no room on Data). */
+	skippedHomeFolders?: Array<{ person: string; reason: string }>;
 	mediaId?: string;
 	reason?: 'manual' | 'scheduled' | 'pre-restore';
   sizeBytes?: number;
@@ -204,6 +209,8 @@ export function backupStoreRequest(record: BackupSetRecord, mediaId: string, pas
 		source: record.source,
 		// Always sent, so the catalog tells this set from one made before shared folders had their own entry.
 		shared_folders: record.sharedFolders ?? [],
+		// Only when the set holds a Home: a Spine from before Homes were backed up stores every other set as it did.
+		...(record.homeFolders?.length ? { home_folders: [...record.homeFolders] } : {}),
 	};
 }
 
@@ -218,8 +225,10 @@ type BackupStoreRequest = ReturnType<typeof backupStoreRequest>;
  * Panel, but after booting the other slot from the boot menu an older Spine
  * can run beside it, and it refuses fields it does not know with 400 "invalid
  * repository store request" (its strict decoder does not name the field). Then
- * the request is sent again with fewer fields: first without `shared_folders`
- * (a Spine before shared folders had their own entry), then also with only the
+ * the request is sent again with fewer fields: first without `home_folders`
+ * when it has them (a Spine before Homes were backed up: its catalog does not
+ * list the set's Homes), then also without `shared_folders` (a Spine before
+ * shared folders had their own entry), then also with only the
  * source fields a 0.6.11 Spine knows. The catalog of such a Spine says nothing
  * of shared folders, so the set reads as made before them.
  */
@@ -227,8 +236,12 @@ export async function storeBackupSet(request: BackupStoreRequest,
   store: (request: BackupStoreRequest) => Promise<unknown> = body => spineClient.storeBackupSet(body)): Promise<void> {
   const source = request.source as unknown as Record<string, unknown>;
   const olderSource = Object.fromEntries(OLD_SOURCE_FIELDS.filter(field => source[field] !== undefined).map(field => [field, source[field]]));
-  const { shared_folders: _sharedFolders, ...withoutShared } = request;
+  const withoutHomes = { ...request };
+  delete withoutHomes.home_folders;
+  const withoutShared: Partial<BackupStoreRequest> = { ...withoutHomes };
+  delete withoutShared.shared_folders;
   const attempts: BackupStoreRequest[] = [request];
+  if ('home_folders' in request) attempts.push(withoutHomes);
   if ('shared_folders' in request) attempts.push(withoutShared as BackupStoreRequest);
   if (Object.keys(source).some(field => !(OLD_SOURCE_FIELDS as readonly string[]).includes(field))) {
     attempts.push({ ...withoutShared, source: olderSource as unknown as BackupSourceIdentity } as BackupStoreRequest);
@@ -329,27 +342,44 @@ async function storedSetApps(id: string): Promise<readonly string[] | null> {
     return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? null : UNREADABLE_SET;
   }
   try {
-    const record = JSON.parse(raw) as { status?: unknown; apps?: unknown; sharedFolders?: unknown };
+    const record = JSON.parse(raw) as { status?: unknown; apps?: unknown; sharedFolders?: unknown; homeFolders?: unknown };
     if (record.status !== 'completed') return null;
     return setHoldings(record);
   } catch { return null; }
 }
 
-/** What a set holds besides the core: its apps, and its shared folders as `shared:<group>`. */
-function setHoldings(record: { apps?: unknown; sharedFolders?: unknown }): string[] {
+/** What a set holds besides the core: its apps, its shared folders as `shared:<group>` and its Homes as `home:<person>`. */
+function setHoldings(record: { apps?: unknown; sharedFolders?: unknown; homeFolders?: unknown }): string[] {
   const names = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
-  return [...names(record.apps), ...names(record.sharedFolders).map(sharedHolding)];
+  return [...names(record.apps), ...names(record.sharedFolders).map(sharedHolding), ...names(record.homeFolders).map(homeHolding)];
+}
+
+function homeHolding(person: string): string {
+  return `home:${person}`;
+}
+
+/** Why a folder on a drive that is away is left out of a set (the drive's earlier copies are kept). */
+const NOT_CONNECTED = "its storage isn't connected";
+
+/** The people with a Home on the box now, one on storage that isn't connected included; null when Incus can't say. */
+async function listHomePeople(): Promise<string[] | null> {
+  try {
+    const { listHomes } = await import('@/lib/drive/homes');
+    const homes = (await listHomes()).map(home => home.person);
+    return await (await import('@/lib/storage-places')).storagePlacesKnown() ? homes : null;
+  } catch { return null; }
 }
 
 function sharedHolding(group: string): string {
   return `shared:${group}`;
 }
 
-/** The shared folders on the box now; null when Incus can't say. */
+/** The shared folders on the box now, one on storage that isn't connected included; null when Incus can't say. */
 async function listSharedFolderGroups(): Promise<string[] | null> {
   try {
     const { listSharedFolderVolumes } = await import('@/lib/market/storage');
-    return (await listSharedFolderVolumes()).map(folder => folder.group);
+    const groups = (await listSharedFolderVolumes({ sizes: false })).map(folder => folder.group);
+    return await (await import('@/lib/storage-places')).storagePlacesKnown() ? groups : null;
   } catch { return null; }
 }
 
@@ -425,6 +455,7 @@ async function backupSharedFolders(
       if (!record.skippedSharedFolders?.some(entry => entry.name === folder.group)) skip(folder.group, 'it is on more than one storage location');
       continue;
     }
+    if (folder.available === false) { skip(folder.group, NOT_CONNECTED); continue; }
     const shortfall = await sharedFolderSpaceShortfall(folder);
     if (shortfall) { skip(folder.group, shortfall); continue; }
     emit({ step: 0, totalSteps: 1, status: 'progress', stage: `shared-${folder.group}`, message: `Backing up the shared folder ${folder.group}` });
@@ -436,6 +467,52 @@ async function backupSharedFolders(
     if (!sameEncryption(record.encryption, encryption)) throw new Error('Spine changed the backup encryption within one backup set.');
     record.sharedFolders.push(folder.group);
     await writeRecord(root, record);
+  }
+}
+
+/**
+ * After the shared folders: one copy of each Home on the box (kept Homes of removed people included), when the owner
+ * backs up Home folders (Settings → Backup → Home folders). A pre-restore backup never holds them. Drive is held from
+ * its keeper meanwhile, so no Home is unmounted or deleted under the copy. A Home Data has no room to copy is left
+ * out with its reason, and the set still completes.
+ */
+async function backupHomeFolders(
+  record: BackupSetRecord,
+  root: string,
+  keys: { passphrase?: string; useStoredPassphrase: boolean; source: BackupSourceIdentity },
+  emit: BackupEventCallback,
+): Promise<void> {
+  if (record.reason === 'pre-restore') return;
+  const config = await spineClient.getBackupConfig().catch(() => null);
+  // A config an older Spine wrote lost the choice: the Control Panel's copy puts it back (backup-config.ts).
+  const on = config?.homeFolders === true || (config !== null && typeof config.homeFolders !== 'boolean'
+    && await import('./backup-config').then(module => module.restoreHomeFolderChoice()).catch(() => false));
+  if (!on) return;
+  const { listHomes, homeUsage } = await import('@/lib/drive/homes');
+  const { backupHomeFolder, homeLabel } = await import('./home-backup');
+  const { sharedFolderSpaceShortfall } = await import('./shared-backup');
+  const { holdDrive } = await import('@/lib/drive/keeper');
+  const release = await holdDrive();
+  try {
+    record.homeFolders = [];
+    for (const home of await listHomes()) {
+      const label = homeLabel(home);
+      const shortfall = home.available === false ? NOT_CONNECTED
+        : await sharedFolderSpaceShortfall({ group: label, sizeBytes: await homeUsage(home) });
+      if (shortfall) {
+        (record.skippedHomeFolders ??= []).push({ person: home.person, reason: shortfall });
+        emit({ step: 0, totalSteps: 1, status: 'progress', stage: `home-${home.person}`, message: `Skipping ${label}: ${shortfall}` });
+        continue;
+      }
+      emit({ step: 0, totalSteps: 1, status: 'progress', stage: `home-${home.person}`, message: `Backing up ${label}` });
+      const encryption = await backupHomeFolder({ home, targetPath: root, passphrase: keys.passphrase,
+        useStoredPassphrase: keys.useStoredPassphrase, sourceIdentity: keys.source }, emit);
+      if (!sameEncryption(record.encryption, encryption)) throw new Error('Spine changed the backup encryption within one backup set.');
+      record.homeFolders.push(home.person);
+      await writeRecord(root, record);
+    }
+  } finally {
+    release();
   }
 }
 
@@ -452,14 +529,16 @@ function coversApps(apps: readonly string[], held: readonly string[]): boolean {
  * its apps. A set of fewer apps (a scheduled backup takes the apps that are due, a manual one a selection, and an
  * app with an unfinished update is skipped) deleted a kept full set and with it the only complete copy of the apps
  * it left out. An app that is not installed any more (`installed`) does not count: no later set can hold it, and
- * the set would stay on Data for ever. A shared folder the set holds counts like an app, while it is on the box.
+ * the set would stay on Data for ever. A shared folder or a Home the set holds counts like an app, while it is on
+ * the box.
  */
 async function removeSupersededStoringSets(newId: string, apps: readonly string[], installed: readonly string[],
-  sharedUnknown = false): Promise<void> {
+  sharedUnknown = false, homesUnknown = false): Promise<void> {
   let names: string[];
   try { names = await readdir(SETS_ROOT); } catch { return; }
-  // A shared folder counts while it is on the box (or when that can't be read: kept rather than lost).
-  const present = (item: string) => installed.includes(item) || (sharedUnknown && item.startsWith('shared:'));
+  // A shared folder or a Home counts while it is on the box (or when that can't be read: kept rather than lost).
+  const present = (item: string) => installed.includes(item) || (sharedUnknown && item.startsWith('shared:'))
+    || (homesUnknown && item.startsWith('home:'));
   for (const id of abandonedStoringSets(names)) {
     if (id === newId) continue;
     const held = await storedSetApps(id);
@@ -571,6 +650,7 @@ export async function createPlatformBackup(input: unknown | CreatePlatformBackup
 		}
 
 		await backupSharedFolders(record, root, installedApps, { passphrase, useStoredPassphrase, source }, emit, updates);
+		await backupHomeFolders(record, root, { passphrase, useStoredPassphrase, source }, emit);
 
 		record.status = 'completed';
 		record.completedAt = new Date().toISOString();
@@ -592,8 +672,10 @@ export async function createPlatformBackup(input: unknown | CreatePlatformBackup
 		}
 		// This set is safe now: what an earlier backup left half-stored is superseded, when this set holds it.
 		const currentFolders = await listSharedFolderGroups();
+		const currentHomes = await listHomePeople();
 		await removeSupersededStoringSets(id, setHoldings(record), [...installedApps.map(app => app.appId),
-			...(currentFolders ?? []).map(sharedHolding)], currentFolders === null); // never throws
+			...(currentFolders ?? []).map(sharedHolding), ...(currentHomes ?? []).map(homeHolding)],
+			currentFolders === null, currentHomes === null); // never throws
 		emit({ step: apps.length + 2, totalSteps: apps.length + 2, status: 'completed', stage: 'completed', message: 'Encrypted recovery point completed and verified', progress: 100 });
     return record;
   } catch (error) {

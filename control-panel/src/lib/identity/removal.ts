@@ -18,6 +18,7 @@ import {
   identityRows,
   identityStatementRows,
   isPersonRemoved,
+  listIdentityUsers,
   listRemovedIdentityUsers,
   releaseHeldNames,
   removalDate,
@@ -35,6 +36,8 @@ import { withAppLifecycles, withUserOperationLockWait } from '@/lib/market/updat
 import { isLifecycleBusy } from '@/lib/http/lifecycle-busy';
 import { errorText, who } from '@/lib/log';
 import { identityOperation } from './internal-api';
+import { forgetPersonKeys } from '@/lib/vault/keys';
+import { vaultPeopleNotIn, vaultStore } from '@/lib/vault/store';
 
 /** How long a removed person can be restored. */
 export const PERSON_REMOVAL_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -95,10 +98,28 @@ function restoredWithoutAi(username: string): string {
   return `${username} is restored, but YouEye AI did not answer, so they can't use it yet. Open Manage for them and save to try again`;
 }
 
+/** Back again: their Drive Home and Time Machine backups are no longer to be deleted with them (a later removal asks again). */
+async function keepHome(id: string): Promise<void> {
+  try {
+    const { setHomeGoesWithPerson } = await import('@/lib/drive/service');
+    await setHomeGoesWithPerson(id, false);
+  } catch (error) {
+    console.warn(`[people] the Home of a restored person could not be unmarked: ${errorText(error)}`);
+  }
+  try {
+    const { setBackupsGoWithPerson } = await import('@/lib/drive/service');
+    await setBackupsGoWithPerson(id, false);
+  } catch (error) {
+    console.warn(`[people] the Time Machine backups of a restored person could not be unmarked: ${errorText(error)}`);
+  }
+}
+
 async function afterChange(id: string): Promise<void> {
   await afterIdentityChange({ userId: id });
   // A person removed or restored: the models of apps that serve them follow (in the background).
   void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile()).catch(() => undefined);
+  // Drive: a removed person's connections end (their Home stays); a restored one's Home is theirs again.
+  void import('@/lib/drive/keeper').then(({ requestDriveReconcile }) => requestDriveReconcile()).catch(() => undefined);
   await reconcileAdmissionProjections().catch(() => undefined);
 }
 
@@ -145,7 +166,9 @@ async function handBackKeptDataHere(id: string, actorId: string, removedAt: stri
  * refused. The appliance owner, and a person already removed, are refused with nothing changed.
  */
 export async function removePerson(
-  id: string, actorId: string, options: { retainData?: boolean; now?: Date } = {},
+  id: string, actorId: string,
+  /** `onRemoved` is called once the removal is written: an error after it doesn't undo the removal. */
+  options: { retainData?: boolean; now?: Date; onRemoved?: () => void } = {},
 ): Promise<PersonRemoval> {
   let current = await getUserById(id);
   if (!current) throw notFound(id);
@@ -177,6 +200,7 @@ export async function removePerson(
       await pointerStep(id, 'disabled', username);
       return { isActive: false, removal: mark };
     });
+    options.onRemoved?.();
   };
   // The data is kept before the mark: a mark that fails (Pointer away, a refusal) hands it back under the same locks,
   // so the person keeps it, and a later removal keeps it again and its Restore finds it.
@@ -240,6 +264,7 @@ export async function restorePerson(id: string, actorId: string, options: { now?
     return handed;
   });
   retries.delete(id);
+  await keepHome(id);
   await afterChange(id);
   return result;
 }
@@ -267,6 +292,7 @@ async function completeReenabled(user: IdentityUser, actorId: string): Promise<P
     return handed;
   });
   retries.delete(user.id);
+  await keepHome(user.id);
   await afterChange(user.id);
   console.log(`[people] ${who(user.username)} was enabled again while removed; what the removal kept is theirs again`);
   return result;
@@ -302,8 +328,37 @@ export async function finishRemoval(id: string, actorId: string): Promise<{ reta
   const retainedDataApps = await withUserOperationLockWait(
     () => retainUserPrivateData(id, actorId, holdAndDelete, stillRemoved));
   retries.delete(id);
+  // Their app keys go with them (each app's api-user `remove:` first, where it has one, with the values the account
+  // had). Nobody can use them any more: an entry whose app was busy is tried again by the hourly prune below.
+  const person = { id, username: user.username, email: user.email, name: user.name };
+  await forgetPersonKeys(id, person)
+    .then(left => { if (left > 0) console.warn(`[people] ${left} app keys of ${who(user.username)} wait for their apps`); })
+    .catch(error => console.error(`[people] the app keys of ${who(user.username)} could not be removed yet: ${errorText(error)}`));
+  // Their connections that carried their key still hold it: each runs its file again, after the answer (a connect file
+  // can take minutes), and says in Settings → Apps → Connections that it needs someone's key, or to connect it again.
+  void import('@/lib/bridges/connection-keys')
+    .then(({ rewireAfterKey }) => rewireAfterKey(null, id))
+    .catch(error => console.warn(`[people] the connections of ${who(user.username)} were not set up again: ${errorText(error)}`));
   await reconcileAdmissionProjections().catch(() => undefined);
   return { retainedDataApps };
+}
+
+let lastVaultPrune = 0;
+
+/**
+ * At most hourly: the app keys of people YouEye ID no longer has are removed, each app's `remove:` first
+ * (`forgetPersonKeys`; only `${person.sub}` is known by then). Never with an empty list of people: a box always has
+ * its owner, so an empty answer is a fault, not a box without people.
+ */
+async function pruneVault(now: Date): Promise<void> {
+  if (now.getTime() - lastVaultPrune < PERSON_REMOVAL_RETRY_MS) return;
+  lastVaultPrune = now.getTime();
+  const people = await listIdentityUsers();
+  if (people.length === 0) return;
+  const gone = await vaultPeopleNotIn(vaultStore(), new Set(people.map(person => person.id)));
+  let left = 0;
+  for (const id of gone) left += await forgetPersonKeys(id);
+  if (gone.length > 0) console.log(`[people] removed the app keys of ${gone.length} people who no longer exist${left ? ` (${left} wait for their apps)` : ''}`);
 }
 
 /** Who makes a due removal final: the administrator who removed them while still one, else the appliance owner. */
@@ -365,6 +420,7 @@ export async function finishDueRemovals(now: Date = new Date()): Promise<{ finis
       }
     }
   }
+  await pruneVault(now).catch(error => console.warn(`[people] app keys of people who no longer exist could not be checked: ${errorText(error)}`));
   return { finished, waiting };
 }
 

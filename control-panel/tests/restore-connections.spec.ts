@@ -17,9 +17,9 @@ function connections(world: { bridges?: unknown[]; installed: string[]; failing?
   const mod = load('src/lib/backup/app-connections.ts', {
     '@/lib/bridges/manager': {
       loadBridges: async () => world.bridges ?? [],
-      connectApps: async (from: string, to: string, approvedBy: string) => {
+      connectApps: async (from: string, to: string, approvedBy: string, options: { person?: string } = {}) => {
         if (world.failing?.includes(`${from}-to-${to}`)) throw new Error('NIC grant failed');
-        connected.push(`${from}->${to}:${approvedBy}`);
+        connected.push(`${from}->${to}:${approvedBy}${options.person ? `:${options.person}` : ''}`);
         // A connection with a stopped app is approved, marked, and wired when that app starts.
         const waitingFor = [from, to].find((app) => world.stopped?.includes(app));
         if (waitingFor) return { bridge: bridge(from, to, approvedBy), activated: false, waitingFor };
@@ -131,4 +131,22 @@ test('a restored connection whose setup failed says so with the reason, not "wir
   const { mod } = connections({ installed: ['nextcloud', 'collabora'], setupFails: ['nextcloud-to-collabora'] });
   assert.deepEqual(await mod.restoreAppConnections('nextcloud', [{ from: 'nextcloud', to: 'collabora', approvedBy: 'owner' }]),
     [{ from: 'nextcloud', to: 'collabora', status: 'setup-failed', reason: 'HTTP 401' }]);
+});
+
+test("a connection's person comes back from the box's own record, never from a backup", async () => {
+  const anna = '5b1f0c1e-2d3a-4b5c-8d9e-0f1a2b3c4d5e';
+  const { mod, connected } = connections({ installed: ['immich', 'immichframe'], bridges: [
+    { ...bridge('immichframe', 'immich'), person: anna },
+  ] });
+  // The backup's file has no person, and one written there is not read.
+  assert.deepEqual((await mod.exportAppConnections('immich')).connections, [{ from: 'immichframe', to: 'immich', approvedBy: 'owner' }]);
+  const fromBackup = mod.readBackupConnections({ schema: 'youeye.backup.app-connections.v1', appId: 'immich',
+    connections: [{ from: 'immichframe', to: 'immich', approvedBy: 'owner', person: 'someone-else' }] }, 'immich');
+  assert.deepEqual(fromBackup, [{ from: 'immichframe', to: 'immich', approvedBy: 'owner' }]);
+  const merged = mod.mergeConnections(fromBackup, await mod.approvedConnectionsOf('immich'));
+  assert.deepEqual(merged, [{ from: 'immichframe', to: 'immich', approvedBy: 'owner', person: anna }]);
+  await mod.restoreAppConnections('immich', merged);
+  // Without the box's record (the app was removed before), it comes back with no person and asks for a key.
+  await mod.restoreAppConnections('immich', fromBackup);
+  assert.deepEqual(connected, [`immichframe->immich:owner:${anna}`, 'immichframe->immich:owner']);
 });

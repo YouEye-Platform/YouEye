@@ -68,6 +68,7 @@ function fakeBox(stored: StoredCert, options: {
   heartbeat?: () => Error | null;
   broker?: () => Error | null;
   csrRequired?: boolean;
+  awaitingMove?: boolean;
 } = {}) {
   let now = NOW;
   const calls: Record<string, unknown[][]> = {};
@@ -82,6 +83,7 @@ function fakeBox(stored: StoredCert, options: {
     now: () => now,
     storedCertificate: async () => current,
     store: async (cert) => { record('store', cert.keyPem); current = cert; },
+    awaitingMove: async () => options.awaitingMove ?? false,
     validate: (input) => {
       const renewed = input.privateKeyPem === NEW_KEY;
       return {
@@ -333,6 +335,18 @@ test('owner on, then a renewal: the box certificate stays, the new certificate i
   // Off serves the renewed certificate.
   await fallback.setNamesFallback(false, 'owner', async () => box.stored(), box.io.caddy);
   assert.equal(box.serves(), NEW_KEY);
+});
+
+test('a name that waits for its Move: the renewal replaces the kept certificate and Caddy keeps the box’s own', async () => {
+  const box = fakeBox(await healthyName(20 * DAY), { awaitingMove: true });
+  assert.equal(await run(box), null);
+  assert.equal(box.count('request'), 1);
+  assert.deepEqual(box.calls.store, [[NEW_KEY]]);
+  assert.equal(box.count('load'), 0, 'nothing loaded into Caddy');
+  assert.equal(box.serves(), OLD_KEY);
+  const saved = await state.readNamesLifecycleState();
+  assert.equal(saved?.status, 'healthy');
+  assert.equal(saved?.certificate?.fingerprint, 'n'.repeat(64));
 });
 
 test('a failed store after a renewal puts the previous certificate back', async () => {

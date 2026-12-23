@@ -12,6 +12,8 @@ test('before setup completes the setup surface serves claim and setup', () => {
     ['/api/setup/names/start', 'POST'], ['/api/tls/youeye-names/preview', 'POST'], ['/api/deploy/infrastructure', 'GET'],
     ['/api/auth/csrf', 'GET'], ['/api/auth/login', 'POST'], ['/api/ping', 'GET'], ['/settings/reset-owner', 'GET'],
     ['/api/dns-providers/cloudflare/validate', 'POST'], ['/api/setup/ca-fingerprint', 'GET'],
+    ['/api/setup/app-picks', 'GET'], ['/api/setup/app-picks', 'PUT'], ['/api/setup/app-picks/icon/immich', 'GET'],
+    ['/api/setup/app-picks/confirm', 'POST'],
   ]) assert.equal(setupHostAllows(path, method, false), true, `${method} ${path}`);
   for (const path of ['/settings', '/market', '/api/apps', '/identity/login', '/api/ui-settings/language', '/oauth/authorize']) {
     assert.equal(setupHostAllows(path, 'GET', false), false, path);
@@ -25,6 +27,9 @@ test('after setup completes only setup-complete and the owner reset remain', () 
     ['/api/setup/ca-fingerprint', 'GET'], ['/api/setup/profile', 'GET'], ['/api/setup/status', 'GET'], ['/api/setup/home-dns', 'GET'],
     ['/api/branding/favicon', 'GET'], ['/reset-owner', 'GET'], ['/settings/reset-owner', 'GET'],
     ['/settings/api/auth/reset-owner', 'POST'], ['/api/auth/reset-owner', 'POST'], ['/api/tls/upload', 'POST'],
+    // The picker stays once the server is ready; Continue passes the picks on.
+    ['/api/setup/app-picks', 'GET'], ['/api/setup/app-picks/icon/immich', 'GET'], ['/api/setup/app-picks', 'PUT'],
+    ['/api/setup/app-picks/confirm', 'POST'],
   ];
   for (const [path, method] of allowed) assert.equal(setupHostAllows(path, method, true), true, `${method} ${path}`);
   const refused: Array<[string, string]> = [
@@ -32,7 +37,7 @@ test('after setup completes only setup-complete and the owner reset remain', () 
     ['/api/appliance/claim', 'GET'], ['/api/appliance/claim', 'POST'], ['/api/setup/run', 'POST'], ['/api/setup/config', 'PATCH'],
     ['/api/setup/config', 'PUT'], ['/api/setup/names/start', 'POST'], ['/api/setup/restore', 'POST'], ['/api/deploy/infrastructure', 'GET'],
     ['/api/tls/acme', 'POST'], ['/api/tls/youeye-names/preview', 'POST'], ['/api/dns-providers/cloudflare/validate', 'POST'],
-    ['/settings', 'GET'], ['/api/apps', 'GET'],
+    ['/settings', 'GET'], ['/api/apps', 'GET'], ['/api/setup/app-picksx', 'GET'], ['/api/setup/app-picks-other', 'PUT'],
   ];
   for (const [path, method] of refused) assert.equal(setupHostAllows(path, method, true), false, `${method} ${path}`);
 });
@@ -45,7 +50,7 @@ test('the scheme comes from Caddy\'s X-Forwarded-Proto', () => {
   assert.equal(requestIsPlainHttp(null, 'https://192.168.1.50/'), false);
 });
 
-async function withMiddleware(setupCompleted: boolean, run: (call: (path: string, init?: { method?: string; host?: string; proto?: string }) => Promise<Response>) => Promise<void>) {
+async function withMiddleware(setupCompleted: boolean, run: (call: (path: string, init?: { method?: string; host?: string; proto?: string; cookie?: string }) => Promise<Response>) => Promise<void>) {
   const previousFetch = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input instanceof Request ? input.url : input);
@@ -58,6 +63,7 @@ async function withMiddleware(setupCompleted: boolean, run: (call: (path: string
     await run(async (path, init = {}) => {
       const headers = new Headers({ host: init.host ?? 'youeye.local' });
       if (init.proto) headers.set('x-forwarded-proto', init.proto);
+      if (init.cookie) headers.set('cookie', init.cookie);
       return proxy(new NextRequest(`http://${init.host ?? 'youeye.local'}${path}`, { method: init.method ?? 'GET', headers }));
     });
   } finally {
@@ -110,4 +116,28 @@ test('middleware: after setup the setup surface sends everything else to setup-c
     const settings = await call('/settings', { proto: 'http' });
     assert.equal(new URL(settings.headers.get('location')!).pathname, '/login');
   });
+});
+
+test('middleware: after setup the setup session alone reopens /setup (the ready picker); others go to setup-complete', async () => {
+  const { SignJWT } = await import('jose');
+  const previous = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = 'a-test-secret-that-is-long-enough-for-hs256';
+  const key = new TextEncoder().encode(process.env.JWT_SECRET);
+  const token = (authMethod: string) => new SignJWT({ authMethod, isAdmin: true, username: 'owner' })
+    .setProtectedHeader({ alg: 'HS256' }).setIssuedAt().setExpirationTime('1h').sign(key);
+  try {
+    await withMiddleware(true, async (call) => {
+      const setup = await call('/setup', { proto: 'http', cookie: `ye-session=${await token('setup')}` });
+      assert.equal(setup.headers.get('location'), null, 'the setup session reaches the ready picker');
+      assert.equal(setup.headers.get('x-middleware-next'), '1');
+      for (const cookie of [`ye-session=${await token('sso')}`, 'ye-session=not-a-token', '']) {
+        const other = await call('/setup', { proto: 'http', cookie });
+        assert.equal(new URL(other.headers.get('location')!).pathname, '/setup-complete', cookie || 'no session');
+      }
+      const write = await call('/setup', { method: 'POST', proto: 'http', cookie: `ye-session=${await token('setup')}` });
+      assert.notEqual(write.headers.get('x-middleware-next'), '1', 'only a read of the page');
+    });
+  } finally {
+    if (previous === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = previous;
+  }
 });

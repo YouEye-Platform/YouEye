@@ -12,6 +12,7 @@ import type { AppManifest, ConfigFileSpec, StorageVolumeMeta, VariableContext } 
 import {
   execInImagePath,
   incusCreateVolumeDirectory,
+  incusDeleteVolumeFile,
   incusDownloadFile,
   incusDownloadVolumeFile,
   incusInspectVolumeFile,
@@ -219,6 +220,7 @@ export function configVolumeTarget(
   );
   if (!match) throw new Error('App configuration does not resolve to durable app storage');
   if (!match.relativePath) throw new Error('App configuration must target a file inside durable app storage');
+  if (match.mount.backup === false) throw new Error('Generated files need a backed-up folder for restore and rollback.');
   const volumePath = [match.mount.sourcePath, match.relativePath].filter(Boolean).join('/');
   return {
     pool: match.mount.pool,
@@ -226,6 +228,41 @@ export function configVolumeTarget(
     path: `/${volumePath}`,
     readOnly: match.mount.readOnly,
   };
+}
+
+// The writer cannot change an existing file's mode and leaves an existing
+// mount root alone. Check both before opening an update.
+export async function checkStoredConfigFolders(
+  spec: ConfigFileSpec, ctx: Partial<VariableContext>, volumes: StorageVolumeMeta[],
+  check: (folder: string, mode: string, fileMode?: string) => void,
+) {
+  const target = configVolumeTarget(spec, volumes, ctx);
+  const parent = path.posix.dirname(target.path);
+  // Resolve for storage only. The path can contain a secret or owner input.
+  const shown = path.posix.dirname(spec.path);
+  let current = '/';
+  for (const part of ['', ...parent.split('/').filter(Boolean)]) {
+    if (part) current = path.posix.join(current, part);
+    const info = await incusInspectVolumeFile(target.pool, target.volume, current);
+    if (!info && current !== '/') break;
+    if (!info || info.type !== 'directory') throw new Error('App configuration folder is unavailable');
+    const levels = path.posix.relative(current, parent).split('/').filter(Boolean).length;
+    const folder = path.posix.resolve(shown, ...Array<string>(levels).fill('..'));
+    check(folder, info.mode);
+    if (current === parent) {
+      const file = await incusInspectVolumeFile(target.pool, target.volume, target.path);
+      if (file) {
+        if (file.type !== 'file') throw new Error('App configuration target is not a regular file');
+        check(folder, info.mode, file.mode);
+        if (file.mode !== permissionDigits(spec.permission)) {
+          throw new Error(`The app file in ${folder} has mode ${file.mode}; YouEye writes it with ${permissionDigits(spec.permission)}`);
+        }
+      }
+    }
+    if (current === parent && current !== '/' && info.mode !== permissionDigits(spec.directoryPermission)) {
+      throw new Error(`The app folder ${folder} has mode ${info.mode}; YouEye writes it with ${permissionDigits(spec.directoryPermission)}`);
+    }
+  }
 }
 
 async function ensureVolumeConfigParent(target: ConfigVolumeTarget, mode: string): Promise<void> {
@@ -301,6 +338,62 @@ export async function writeConfigFileToStorage(
   if (!file || file.type !== 'file' || file.mode !== filePermission) {
     throw new Error('App configuration file permissions do not match durable storage');
   }
+}
+
+/**
+ * Adoption keeps user edits. A generated start script with its read bits lost
+ * can prevent even the first start. Incus only applies a mode on file creation,
+ * so recreate it only when every byte matches the original manifest render.
+ * Leave missing, private, templated or user-edited files alone.
+ */
+export async function repairKeptScript(
+  containerName: string, spec: ConfigFileSpec, ctx: Partial<VariableContext>, volumes: StorageVolumeMeta[],
+  state = retainedRepairState,
+): Promise<void> {
+  const mode = parseInt(permissionDigits(spec.permission), 8);
+  if (!(mode & 0o111) || spec.template.includes('${')) return;
+  const target = configVolumeTarget(spec, volumes, ctx);
+  if (target.readOnly || !volumes.some(v => v.pool === target.pool && v.name === target.volume
+    && !v.attachmentOnly && !v.sharedGroup && !v.sourcePath)) return;
+  const file = await incusInspectVolumeFile(target.pool, target.volume, target.path);
+  const repair = await state(volumes[0].appId, target, spec);
+  const content = Buffer.from(spec.template, 'utf8');
+  if (file && (file.type !== 'file' || file.mode !== '0000' || file.size !== content.length)) {
+    if (repair.pending) await repair.save(false);
+    return;
+  }
+  if (!file && !repair.pending) return;
+  await ensureVolumeConfigParent(target, permissionDigits(spec.directoryPermission));
+  if (file) {
+    if (!content.equals(await incusDownloadVolumeFile(target.pool, target.volume, target.path))) {
+      if (repair.pending) await repair.save(false);
+      return;
+    }
+    await repair.save(true);
+    await incusDeleteVolumeFile(target.pool, target.volume, target.path);
+  }
+  await writeConfigFileToStorage(containerName, spec, ctx, volumes, content);
+  await repair.save(false);
+}
+
+async function retainedRepairState(appId: string, target: ConfigVolumeTarget, spec: ConfigFileSpec) {
+  const { readRetainedInstallMetadata, saveRetainedInstallMetadata } = await import('./metadata');
+  const metadata = await readRetainedInstallMetadata(appId);
+  const roots = metadata?.retainedRoots;
+  if (!metadata || roots?.state !== 'ready') throw new Error('Missing retained configuration record');
+  const { createHash } = await import('node:crypto');
+  const key = createHash('sha256').update(JSON.stringify([metadata.installationId, target, spec])).digest('hex');
+  return {
+    pending: roots.scriptRepairs?.includes(key) === true,
+    async save(pending: boolean) {
+      const repairs = new Set(roots.scriptRepairs);
+      if (pending) repairs.add(key);
+      else repairs.delete(key);
+      if (repairs.size) roots.scriptRepairs = [...repairs];
+      else delete roots.scriptRepairs;
+      await saveRetainedInstallMetadata(metadata);
+    },
+  };
 }
 
 export async function writeAllConfigFiles(

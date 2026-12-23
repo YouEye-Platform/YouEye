@@ -25,10 +25,14 @@ SELECT jsonb_build_object('schemaVersion', p.schema_version, 'appId', p.app_id,
   COALESCE(o.acknowledged_revision = p.revision, false) AS reconciled
 FROM admission_policies p LEFT JOIN admission_outbox o USING (installation_id)`;
 function principalSelect(appId?: string) {
+  return principalSelectFor(appId ? sql(appId) : null);
+}
+/** The people as one app sees them: `app` is an SQL expression of its id (a quoted literal, or an outer column). */
+function principalSelectFor(app: string | null) {
   return `
     SELECT a.id::text, (a.active AND COALESCE(u.is_active, false)
-      ${appId ? `AND NOT EXISTS (SELECT 1 FROM admission_resources r JOIN admission_policies p USING (installation_id)
-        WHERE p.app_id = ${sql(appId)} AND r.private_user_id = a.id AND r.state = 'quarantined')` : ''}) AS active,
+      ${app ? `AND NOT EXISTS (SELECT 1 FROM admission_resources r JOIN admission_policies p USING (installation_id)
+        WHERE p.app_id = ${app} AND r.private_user_id = a.id AND r.state = 'quarantined')` : ''}) AS active,
       a.deleted_at IS NOT NULL AS deleted, m.ui_user_id::text AS "uiUserId",
       COALESCE((SELECT jsonb_agg(g.id::text ORDER BY g.id) FROM admission_groups g
         WHERE g.deleted_at IS NULL AND u.groups ? g.group_key), '[]'::jsonb) AS "groupIds"
@@ -54,6 +58,17 @@ async function getAdmissionSnapshotHere(appId: string) {
     SELECT policy.*, COALESCE((SELECT jsonb_agg(principals) FROM principals), '[]'::jsonb) AS principals
     FROM policy`);
   return snapshot ?? null;
+}
+/**
+ * Every app's snapshot (as getAdmissionSnapshot gives one), in one statement: what the projection loop reads each round
+ * to see which apps changed, instead of one call per app.
+ */
+async function getAdmissionSnapshotsHere() {
+  await ensureIdentitySchema();
+  return rows<{ policy: AdmissionPolicy; reconciled: boolean; principals: AdmissionPrincipal[] }>(`
+    SELECT policy.policy, policy.reconciled, COALESCE((SELECT jsonb_agg(principals)
+      FROM (${principalSelectFor("policy.policy->>'appId'")}) principals), '[]'::jsonb) AS principals
+    FROM (${POLICY_SELECT}) policy ORDER BY policy.policy->>'appId'`);
 }
 async function evaluateAppAdmissionHere(appId: string, identityUserId: string): Promise<AdmissionDecision> {
   if (!isAppId(appId) || !isUuid(identityUserId)) return evaluateAdmission(null, null);
@@ -251,14 +266,15 @@ async function updateAdmissionPolicyUnderLifecycleHere(input: {
     ), valid_owner AS (
       SELECT id FROM identity_users WHERE id = ${sql(p.ownerId)}::uuid AND is_active FOR UPDATE
     ), eligible AS (
+      -- (Somebody chosen and then removed stays chosen: they get in nowhere, and again when they are restored.)
       SELECT * FROM admission_policies WHERE app_id = ${sql(p.appId)}
         AND installation_id = ${sql(p.installationId)}::uuid
         AND revision = ${sql(input.expectedRevision)} AND state IN ('ready','quarantined')
         AND EXISTS (SELECT 1 FROM actor) AND EXISTS (SELECT 1 FROM valid_owner)
         AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(${json(p.userIds)}) ids(id)
-          WHERE NOT EXISTS (SELECT 1 FROM identity_users u WHERE u.id::text = ids.id AND u.is_active))
+          WHERE NOT admission_policies.user_ids ? ids.id AND NOT EXISTS (SELECT 1 FROM identity_users u WHERE u.id::text = ids.id AND u.is_active))
         AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(${json(p.groupIds)}) ids(id)
-          WHERE NOT EXISTS (SELECT 1 FROM admission_groups g WHERE g.id::text = ids.id AND g.deleted_at IS NULL))
+          WHERE NOT admission_policies.group_ids ? ids.id AND NOT EXISTS (SELECT 1 FROM admission_groups g WHERE g.id::text = ids.id AND g.deleted_at IS NULL))
       FOR UPDATE
     ), changed AS (
       UPDATE admission_policies SET owner_id = ${sql(p.ownerId)}::uuid, mode = ${sql(p.mode)},
@@ -553,6 +569,7 @@ async function setAdmissionAppEnabledHere(appId: string, installationId: string,
 export const getAdmissionPolicy = identityOperation('admission.getAdmissionPolicy', getAdmissionPolicyHere);
 export const getAdmissionPrincipals = identityOperation('admission.getAdmissionPrincipals', getAdmissionPrincipalsHere);
 export const getAdmissionSnapshot = identityOperation('admission.getAdmissionSnapshot', getAdmissionSnapshotHere);
+export const getAdmissionSnapshots = identityOperation('admission.getAdmissionSnapshots', getAdmissionSnapshotsHere);
 export const evaluateAppAdmission = identityOperation('admission.evaluateAppAdmission', evaluateAppAdmissionHere);
 export const evaluateClientAdmission = identityOperation('admission.evaluateClientAdmission', evaluateClientAdmissionHere);
 export const clientTokenRevoked = identityOperation('admission.clientTokenRevoked', clientTokenRevokedHere);

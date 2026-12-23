@@ -387,3 +387,28 @@ test('shared folders the restore went on without are kept in the record and name
   await writeFile(file, JSON.stringify({ ...saved, sharedFoldersNotRestored: [{ group: 'media', reason: 'whatever' }] }), { mode: 0o600 });
   await assert.rejects(f.store.read(identity.operationId));
 });
+
+test('Homes the restore went on without are kept in the record and named in its status only when there are some', async t => {
+  const person = '0b6d3c1e-4a2f-4e8b-9c1d-2f3e4a5b6c7d';
+  const f = await fixture(t);
+  f.io.restore = async checkpoint => {
+    f.effects.restores++;
+    await checkpoint.step('home-folders', 'replace', async () => {
+      await assert.rejects(checkpoint.rememberHomeFoldersNotRestored!([{ person: '../core', reason: 'failed' }]), code('state-unavailable'));
+      await assert.rejects(checkpoint.rememberHomeFoldersNotRestored!([{ person, reason: 'uid-taken' as 'failed' }]), code('state-unavailable'));
+      await checkpoint.rememberHomeFoldersNotRestored!([{ person, reason: 'no-copy' }]);
+    });
+  };
+  const record = await runSetupRestore(identity, 'start', f.io);
+  assert.equal(record.phase, 'completed');
+  const status = (await f.store.readStatus(identity.operationId))!.status as Record<string, unknown>;
+  assert.deepEqual(status.homeFoldersNotRestored, [{ person, reason: 'no-copy' }]);
+  const file = path.join(f.directory, 'records', `${identity.operationId}.json`);
+  const saved = JSON.parse(await readFile(file, 'utf8'));
+  await writeFile(file, JSON.stringify({ ...saved, homeFoldersNotRestored: [{ person: 'Not A Person', reason: 'failed' }] }), { mode: 0o600 });
+  await assert.rejects(f.store.read(identity.operationId));
+  // A record without (all Homes back, or from before) names none, and its status has no such field at all.
+  const { homeFoldersNotRestored: _homes, ...without } = saved;
+  await writeFile(file, JSON.stringify(without), { mode: 0o600 });
+  assert.equal('homeFoldersNotRestored' in (await f.store.readStatus(identity.operationId))!.status, false);
+});

@@ -8,18 +8,27 @@ import { AppFormatError, parseAppSource } from '../src/lib/market/app-format/par
 import {
   FIELDS_SINCE, FIRST_FORMAT_VERSION, OLDEST_MARKET_READER, compareVersions, hasField, newerFieldsUsed, requiresProblems, youeyeVersionNeeded,
 } from '../src/lib/market/app-format/since';
-import { PIN, appDocument } from './fixtures/app-format';
+import { PIN, appDocument, appFixture } from './fixtures/app-format';
+import { paperlessAuth, paperlessDrive } from './fixtures/drive-apps';
 import * as appRoutes from '../src/lib/market/app-routes';
 
 const yaml = (value: unknown) => stringify(value, { aliasDuplicateObjects: false });
 const installSetup = (extra: Record<string, unknown>) => ({ schema: 'youeye.setup.v1', for: 'install', steps: [{ wait: { http: '/health' } }], ...extra });
 const formStep = { http: { method: 'POST', path: '/settings', form: { 'settings-general-enabled': 'true' } } };
+const timedHttp = { http: { method: 'POST', path: '/settings', timeout: 90 } };
 
 /** One example per row: a manifest (+ setup files) that uses the field. A new row needs a new example. */
 const EXAMPLES: Record<string, { manifest: Record<string, unknown>; setups?: Record<string, Record<string, unknown>> }> = {
+  'app:opens': { manifest: appDocument({ opens: { wopi: { discovery: '/hosting/discovery' } } }) },
+  'app:data[].backup': { manifest: appDocument({ data: [{ path: '/models', backup: false }] }) },
+  'app:sidecars[].data[].backup': { manifest: appDocument({
+    sidecars: [{ name: 'worker', image: `ghcr.io/example/worker${PIN}`, data: [{ path: '/models', backup: false }] }],
+  }) },
   'app:public_access': { manifest: appDocument({ public_access: true }) },
   'setup:steps[].http.form': { manifest: appDocument(), setups: { 'setup/install.yaml': installSetup({ steps: [formStep] }) } },
   'setup:remove[].http.form': { manifest: appDocument(), setups: { 'setup/install.yaml': installSetup({ remove: [formStep] }) } },
+  'setup:steps[].http.timeout': { manifest: appDocument(), setups: { 'setup/install.yaml': installSetup({ steps: [timedHttp] }) } },
+  'setup:remove[].http.timeout': { manifest: appDocument(), setups: { 'setup/install.yaml': installSetup({ remove: [timedHttp] }) } },
   'app:sidecars[].data[].from': {
     manifest: appDocument({
       data: ['/data'],
@@ -79,6 +88,11 @@ const EXAMPLES: Record<string, { manifest: Record<string, unknown>; setups?: Rec
   },
   'app:connects[].link': { manifest: appDocument({ connects: [{ type: 'page', name: 'Pages of other apps', link: true }] }) },
   'app:connects[].many': { manifest: appDocument({ connects: [{ type: 'pvr', name: 'Video managers', many: true }] }) },
+  'app:connects[].key': {
+    manifest: appDocument({ connects: [{ app: 'immich', name: 'Immich', key: 'person', setup: 'setup/connect-immich.yaml' }] }),
+    setups: { 'setup/connect-immich.yaml': { schema: 'youeye.setup.v1', for: 'connect:immich',
+      steps: [{ http: { target: 'peer', path: '/api/users/me', headers: { 'X-Api-Key': '${peer.api_key}' } } }] } },
+  },
   'app:provides[].page': { manifest: appDocument({ provides: [{ type: 'page', page: { title: 'Demo', icon: 'mdi:zigbee' } }] }) },
   'app:provides[].type=page': { manifest: appDocument({ provides: [{ type: 'page' }] }) },
   'app:provides[].type=ai-models': { manifest: appDocument({ provides: [{ type: 'ai-models', port: 11434 }] }) },
@@ -89,6 +103,9 @@ const EXAMPLES: Record<string, { manifest: Record<string, unknown>; setups?: Rec
   'app:platform': { manifest: appDocument({ platform: 'native' }) },
   'app:image_file': {
     manifest: appDocument({ image_file: { url: 'https://github.com/YouEye-Platform/Notes/releases/download/v0.8.0/image.tar', sha256: 'b'.repeat(64), size: 1000 } }),
+  },
+  'app:sso.public_issuer': {
+    manifest: appDocument({ sso: { callback: '/oidc/callback', public_issuer: true, env: { OIDC_ISSUER: '${sso.issuer}' } } }),
   },
   'app:gate_bypass': {
     manifest: appDocument({ gate_bypass: [{ paths: ['/api/*'], methods: ['GET'], why: 'The app checks its own API key.' }],
@@ -101,9 +118,52 @@ const EXAMPLES: Record<string, { manifest: Record<string, unknown>; setups?: Rec
   'app:sidecars[].shared': {
     manifest: appDocument({ sidecars: [{ name: 'kavita', image: `ghcr.io/example/kavita${PIN}`, shared: { media: '/books' } }] }),
   },
+  'app:folders': {
+    manifest: appDocument({ folders: { movies: '/movies', downloads: { path: '/downloads', write: true } } }),
+  },
+  'app:sidecars[].folders': {
+    manifest: appDocument({ sidecars: [{ name: 'reader', image: `ghcr.io/example/reader${PIN}`, folders: { books: '/books' } }] }),
+  },
   'app:remote_access': {
     manifest: appDocument({ port: undefined, health: { command: ['tailscale', 'status'] }, internet: true,
       remote_access: { network: 'Tailscale', routes: 'advertised' } }),
+  },
+  'app:credentials[].id': {
+    manifest: appDocument({ credentials: [{ label: 'Dashboard', username: 'admin', password: 'admin_password', id: 'signin' }],
+      env: { DASHBOARD_USER: '${credential.signin.username}' } }),
+  },
+  'app:credentials[].choose': {
+    manifest: appDocument({ credentials: [{ label: 'Dashboard', username: 'admin', password: 'admin_password', id: 'signin',
+      choose: { password: true, change: 'restart' } }], env: { DASHBOARD_PASSWORD: '${secret.admin_password}' } }),
+  },
+  'app:api.auth[].hint': { manifest: appDocument({ api: { auth: [{ id: 'own', principal: 'user', scheme: 'bearer', provision: 'manual',
+    hint: 'Open Account settings, then API keys.' }] } }) },
+  'app:api.auth[].check': { manifest: appDocument({ api: { auth: [{ id: 'own', principal: 'user', scheme: 'bearer', provision: 'manual',
+    check: '/api/users/me' }] } }) },
+  'app:api.tools': { manifest: appDocument({ api: { auth: [{ id: 'own', principal: 'user', scheme: 'token', provision: 'manual' }],
+    tools: [{ name: 'list_albums', description: 'The person\'s albums.', access: 'read', method: 'GET', path: '/api/albums' }] } }) },
+  'app:api.mcp': { manifest: appDocument({ api: { auth: [{ id: 'own', principal: 'user', scheme: 'bearer', provision: 'manual' }],
+    mcp: { path: '/mcp' } } }) },
+  'app:drive': { manifest: appDocument({ api: { auth: [{ ...paperlessAuth, provision: 'manual' }] },
+    drive: { ...paperlessDrive, tree: [paperlessDrive.tree[0]] } }) },
+  'setup:steps[].keep': {
+    manifest: appDocument({ secrets: { api_key: null } }),
+    setups: { 'setup/install.yaml': installSetup({ steps: [{ http: { method: 'POST', path: '/api/keys', save: { made: 'secret' } } },
+      { keep: { into: 'secret', name: 'api_key', value: '${vars.made}' } }] }) },
+  },
+  'setup:steps[].exec.save': {
+    manifest: appDocument(),
+    setups: { 'setup/install.yaml': installSetup({ steps: [{ exec: { run: ['make-key'], save: { made: '$' } } }] }) },
+  },
+  'setup:remove[].exec.save': {
+    manifest: appDocument(),
+    setups: { 'setup/install.yaml': installSetup({ remove: [{ exec: { run: ['list-keys'], save: { keys: 'items' } } }] }) },
+  },
+  'setup:for=api-user': {
+    manifest: appDocument({ api: { auth: [{ id: 'own', principal: 'user', scheme: 'header:X-Api-Key', provision: 'setup' }] } }),
+    setups: { 'setup/api-user.yaml': { schema: 'youeye.setup.v1', for: 'api-user',
+      steps: [{ http: { method: 'POST', path: '/api/keys', body: { user: '${person.email}' }, save: { made: 'secret' } } },
+        { keep: { into: 'vault', name: 'key', value: '${vars.made}' } }] } },
   },
   'app:source.package': {
     manifest: appDocument({ image: undefined, source: { node: '24', package: {
@@ -182,6 +242,22 @@ test('public_access is a row: stable 0.6.3 (build 0.6.3-dev.20) did not read it,
   const parsed = parse(EXAMPLES['app:public_access']);
   assert.deepEqual(youeyeVersionNeeded(parsed), { document: 'app', field: 'public_access', since: '0.6.4', file: 'youeye-app.yaml' });
   assert.match(requiresProblems(parsed).join('\n'), /youeye-app\.yaml: public_access needs YouEye 0\.6\.4, but requires\.youeye is missing/);
+});
+
+test('an HTTP timeout in setup or removal requires YouEye 0.11.0 in the Market', () => {
+  for (const steps of ['steps', 'remove']) {
+    const field = `${steps}[].http.timeout`;
+    const example = EXAMPLES[`setup:${field}`];
+    const needs = `setup/install.yaml: ${field} needs YouEye 0.11.0`;
+    const requirement = '(write requires: { youeye: ">=0.11.0" })';
+    assert.deepEqual(requiresProblems(parse(example), OLDEST_MARKET_READER), [
+      `${needs}, but requires.youeye is missing ${requirement}`,
+    ]);
+    assert.deepEqual(requiresProblems(parse(example, '>=0.10.0'), OLDEST_MARKET_READER), [
+      `${needs}, but requires.youeye is ">=0.10.0" ${requirement}`,
+    ]);
+    assert.deepEqual(requiresProblems(parse(example, '>=0.11.0'), OLDEST_MARKET_READER), []);
+  }
 });
 
 test('rows at or below the floor are not enforced: no box that old reads where the app is published', () => {
@@ -263,6 +339,11 @@ test('a variable newer than the first format needs its YouEye version, like a fi
     { variable: 'platform.lan_cidr', since: '0.10.0' },
     { variable: 'remote_access.routes', since: '0.10.0' },
     { variable: 'remote_access.exit_node', since: '0.10.0' },
+    { variable: 'person.sub', since: '0.11.0' },
+    { variable: 'person.username', since: '0.11.0' },
+    { variable: 'person.email', since: '0.11.0' },
+    { variable: 'person.name', since: '0.11.0' },
+    { variable: 'opens.wopi_host', since: '0.11.0' },
   ]);
   for (const row of VARIABLES_SINCE) assert.ok(findVariable(row.variable), row.variable);
   const example = { manifest: appDocument({ env: { ND_REVERSEPROXYWHITELIST: '${app.network_cidr}' } }) };
@@ -285,7 +366,7 @@ test('the app network variable is the lease of the app; without a lease a templa
   const variables = await import('../src/lib/market/variables');
   const nodeRequire = createRequire(import.meta.url);
   const load = (lease: { cidr: string } | null) => {
-    const exports: Record<string, any> = {};
+    const exports = {} as Pick<typeof import('../src/lib/market/platform-env'), 'buildCanonicalContext'>;
     const mocks: Record<string, unknown> = {
       '@/lib/settings': { settingsService: { getAll: async () => ({ domain: 'box.test' }) } },
       '@/lib/smtp/secrets': { readSmtpPassword: async () => '' },
@@ -310,7 +391,7 @@ test('the app network variable is the lease of the app; without a lease a templa
     } });
     return exports;
   };
-  const manifest = { metadata: { id: 'navidrome', name: 'Navidrome' }, containers: [{ name: 'main', primary: true, port: 4533 }] };
+  const manifest = appFixture({ id: 'navidrome', name: 'Navidrome', port: 4533 });
   const config = { appId: 'navidrome', subdomain: 'music', domain: 'box.test' };
   const leased = await load({ cidr: '10.76.0.32/27' }).buildCanonicalContext(manifest, config, undefined, undefined, undefined, true);
   assert.equal(variables.resolveVariables('${app.network_cidr}', leased), '10.76.0.32/27');
@@ -322,7 +403,9 @@ test('the app network variable is the lease of the app; without a lease a templa
     assert.throws(() => variables.resolveVariables('trusted: ${app.network_cidr}', ctx),
       /Unresolved variable: \$\{app\.network_cidr\}: the app network lease was not found/);
   }
+  // A rename renders through the same context as the install, with the app's own network (`renameRender`).
   const reconfigure = readFileSync('src/lib/reconfigure/index.ts', 'utf8');
-  assert.match(reconfigure, /getAppNetworkLease\(meta\.appId\)\)\.catch\(\(\) => null\);\n\s+const networkCidr = lease\?\.cidr \|\| undefined;/);
-  assert.match(reconfigure, /\.\.\.\(networkCidr \? \{ network_cidr: networkCidr \} : \{\}\)/);
+  assert.match(reconfigure, /await buildCanonicalContext\(manifest,[\s\S]{0,200}sso, dbPassword, appToken, meta\.usePerAppBridge === true\)/);
+  assert.match(readFileSync('src/lib/market/app-inputs-settings.ts', 'utf8'),
+    /buildCanonicalContext\(manifest, \{ appId: meta\.appId, subdomain: meta\.subdomain, domain: meta\.domain \},\s+sso, dbPassword, undefined, meta\.usePerAppBridge === true\)/);
 });

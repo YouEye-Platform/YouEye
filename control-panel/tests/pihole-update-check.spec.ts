@@ -12,7 +12,7 @@ import { withoutRemoteUpdateCheck } from '../src/lib/infrastructure/pihole-updat
 import { SYSTEM_IMAGES } from '../src/lib/infrastructure/system-images';
 
 const root = process.cwd();
-// `/opt/pihole/updatecheck.sh` of the pinned image (Pi-hole Core v6.6, sha256 cfd81abd…). Refresh it with the pin.
+// `/opt/pihole/updatecheck.sh` of the pinned image (Pi-hole Core v6.7, sha256 6070fdf2…). Refresh it with the pin.
 const fixture = path.join(root, 'tests/fixtures', `pihole-${SYSTEM_IMAGES.pihole.version}-updatecheck.sh`);
 
 /** `bash -n` on a script, here (the Control Panel's image has no shell; the edit keeps a script's structure). */
@@ -106,7 +106,7 @@ test('every Pi-hole deploy turns the check off before the first start, and the C
   const deployer = readFileSync(path.join(root, 'src/lib/infrastructure/deployer.ts'), 'utf8');
   assert.doesNotMatch(deployer, /piholeManifest\(hostIP, await readPlatformTimezone\(\)\);\s*\n\s*(?:remit\([^\n]*\n\s*)?await deployOCIContainer\(/);
   assert.equal(deployer.match(/await deployPihole\(manifest, hostIP\)/g)?.length, 3);
-  assert.match(deployer, /\{ start: false \}\);\n\s*await turnOffPiholeUpdateCheck\(manifest\.containerName\);\n\s*await startOCIContainer/);
+  assert.match(deployer, /\{ start: false \}\);\n\s*await turnOffPiholeUpdateCheck\(manifest\.containerName\);\n\s*await prepareFirstGravity\(manifest\.containerName\);\n\s*await prepareHourlyGravity\(manifest\.containerName\);\n\s*await startOCIContainer/);
   assert.match(readFileSync(path.join(root, 'src/instrumentation.ts'), 'utf8'), /turnOffPiholeUpdateCheck\(\)/);
   const updater = readFileSync(path.join(root, 'src/lib/infrastructure/system-updater.ts'), 'utf8');
   const afterRebuild = updater.slice(updater.indexOf('await rebuildContainer(plan.containerName, local);'));

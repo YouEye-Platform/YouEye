@@ -6,7 +6,8 @@
  * and its setup files.
  */
 
-import type { SetupStep } from './app-format/schema';
+import type { AppDocument, SetupStep } from './app-format/schema';
+import type { DriveDeclaration } from './app-format/drive';
 import type { GateOnlyReason } from './public-access';
 import type { GateBypassEntry } from '../admission/gate-bypass';
 
@@ -51,6 +52,7 @@ export type HealthCheckSpec =
   | (HealthCheckCommon & { type: 'command'; command: string[] });
 
 export interface VolumeSpec {
+  backup?: boolean;
   name: string;
   /** Mount path inside the container. */
   container: string;
@@ -63,6 +65,21 @@ export interface VolumeSpec {
   sourceVolume?: string;
   sourceContainer?: string;
   sourcePath?: string;
+  /**
+   * A household folder mounted alone (`folders: { <kind>: <path> }`): the kind. The install resolves it to its space
+   * (`storageGroup`) and its place there (`sourcePath`), household-folders.ts `resolveHouseholdFolders`; a part of a
+   * folder with parts also names its part.
+   */
+  householdFolder?: string;
+  householdPart?: string;
+}
+
+/** One `folders:` declaration of a container: the kind, its path when it is mounted alone, and whether it writes. */
+export interface HouseholdFolderDeclaration {
+  kind: string;
+  /** Mounted alone here; absent: the folder is a place inside a space the container mounts whole (`shared:`). */
+  path?: string;
+  write: boolean;
 }
 
 /** A native app's package (`source.package`): its `standalone.tar` by address, SHA-256 and size. */
@@ -109,6 +126,8 @@ export interface ContainerSpec {
   gpu?: GpuSpec;
   /** More names the app's other containers reach this one by (manifest `aliases:`; app-network.ts `appShortNameLines`). */
   aliases?: string[];
+  /** The household folders it uses (manifest `folders:`); the ones with a path are also in `volumes`. */
+  folders?: HouseholdFolderDeclaration[];
 }
 
 /** Manifest `routes:`: another web address of the app, `<subdomain>-<name>.<domain>` (`app-routes.ts`). */
@@ -223,6 +242,10 @@ export interface CredentialSpec {
   label: string;
   username: string;
   passwordSecret: string;
+  /** The entry's id (`${credential.<id>.username}`, the sign-in store's file name); required with `choose`. */
+  id?: string;
+  /** What the owner may choose (`credentials[].choose`, app-format/sign-in.ts). */
+  choose?: import('./app-format/sign-in').SignInChoice;
 }
 
 export interface DatabaseSpec {
@@ -263,6 +286,8 @@ export interface SSOConfig {
   admin_group: string;
   /** Admins are marked by a claim value; the claim is requested as an OAuth scope. */
   role_claim?: RoleClaim;
+  /** The client's issuer is the public https one (`https://id.<box>/application/o/<slug>/`), not the internal one. */
+  public_issuer?: boolean;
 }
 
 export interface LinkHandlerSpec {
@@ -361,6 +386,11 @@ export interface WantSpec {
   link?: true;
   /** A type entry that takes every installed provider of its type, one approval each. */
   many?: true;
+  /**
+   * `person`: `${peer.api_key}` is the key of the person who made the connection (`Bridge.person`), their own key
+   * for the other app from their vault (`lib/vault/keys.ts`), made on first need or pasted.
+   */
+  key?: 'person';
 }
 
 /** An outside host the app may call through the UI gateway; each user grants it. */
@@ -390,8 +420,25 @@ export interface AppDetail {
 export interface ApiSpec {
   base?: string;
   spec?: string;
-  auth?: { id: string; principal: string; scheme: string; provision: string }[];
+  /** `principal`, `scheme` and `provision` are free text in a frozen copy; see `API_AUTH` (app-format/schema.ts). */
+  auth?: { id: string; principal: string; scheme: string; provision: string; hint?: string; check?: string }[];
   identity?: string;
+  /** Tools an AI agent may call in the app as the person (docs/app-manifest.md, "Tools for AI agents"). */
+  tools?: ApiToolSpec[];
+  /** The app's own MCP server. */
+  mcp?: { path: string; container?: string; port?: number };
+}
+
+/** One `api.tools[]` entry. */
+export interface ApiToolSpec {
+  name: string;
+  description: string;
+  access: 'read' | 'change';
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  path: string;
+  query?: Record<string, string>;
+  body?: Record<string, unknown>;
+  input?: Record<string, { type: 'string' | 'integer' | 'number' | 'boolean'; in: 'path' | 'query' | 'body'; description: string; required?: boolean }>;
 }
 
 /** A parsed `youeye.setup.v1` file. Run by the setup runner (`setup-runner.ts`). */
@@ -480,7 +527,11 @@ export interface AppManifest {
   sso?: SSOConfig;
   backup?: BackupSpec;
   detail?: AppDetail;
+  /** File handlers exposed to Drive after admission. */
+  opens?: AppDocument['opens'];
   api?: ApiSpec;
+  /** Manifest `drive:`: the person's own files in the app, shown in Drive (none when a frozen copy breaks a rule). */
+  drive?: DriveDeclaration;
   /** Setup files, run by the setup runner. */
   setups: SetupFile[];
   /** The source this model was compiled from; stored as the installed app's frozen copy. */
@@ -560,6 +611,8 @@ export interface InstallConfig {
   youeyeSignInClosedGate?: boolean;
   /** Internal: that close also made a kept "everyone" nobody chose "Only me". */
   youeyeSignInOnlyMe?: boolean;
+  /** Internal: the household folders the install resolved (household-folders.ts), for its install record. */
+  householdFolders?: InstallMetadata['householdFolders'];
   admissionInstallationId?: string;
   admissionDataOwnerId?: string;
   admissionResourceOwners?: Record<string, string>;
@@ -667,10 +720,17 @@ export interface InstallConfig {
   /** The owner's USB picks: slot name → a choice value from `usbChoices` (`usb-devices.ts`). */
   usb?: Record<string, string>;
   /**
-   * The owner's values for the manifest's `inputs:` by name. In memory only: written to the app's private store
-   * (`app-inputs.ts`), never to metadata, events or logs.
+   * The owner's values for the manifest's `inputs:` by name. A queued install keeps them in its private job request
+   * until it ends. Install writes them to the app's private store (`app-inputs.ts`), outside metadata, events and logs.
    */
   inputs?: Record<string, string>;
+  /**
+   * The sign-in the owner chose (`credentials[].choose`) by entry id: a user name and a password, either optional (an
+   * empty one keeps the generated or default value). Like `inputs`, a queued install keeps them in its private job
+   * request until it ends. The password goes to the app's secret file, the user name to its sign-in store
+   * (`app-sign-in.ts`), outside metadata, events and logs.
+   */
+  signIn?: Record<string, import('./app-format/sign-in').SignInValues>;
   /**
    * "Uses the GPU", for an app whose manifest has `gpu:` (`gpu.ts`). Undefined = on when the box has a GPU.
    */
@@ -696,6 +756,11 @@ export interface InstallConfig {
    * fails stays a suggestion and never fails the install. Undefined (the CLI, an older dialog): none is made.
    */
   connections?: Array<{ from: string; to: string }>;
+  /**
+   * Server-set only: the YouEye ID person who asked for the install (`sessionPerson`): the connections it makes are
+   * theirs (`Bridge.person`), so one that carries a person's key uses their key. Never accepted from a request.
+   */
+  connectionsPerson?: string;
   /**
    * Server-set only: a bundle installs this app with `members` and wires `connections` itself. Those are not left "to
    * approve", nor waited for ("1 more when …"); the app's other suggestions are.
@@ -773,8 +838,11 @@ export interface ContainerMeta {
 
 export interface CredentialMeta {
   label: string;
+  /** The manifest's user name; a chosen one is in the app's sign-in store (`app-sign-in.ts`), never here. */
   username: string;
   passwordSecret: string;
+  id?: string;
+  choose?: import('./app-format/sign-in').SignInChoice;
 }
 
 export interface StorageVolumeMeta {
@@ -792,7 +860,7 @@ export interface StorageVolumeMeta {
   sourcePath?: string;
   attachmentOnly?: boolean;
   readOnly: boolean;
-  backup: true;
+  backup: boolean;
 }
 
 /**
@@ -810,6 +878,12 @@ export interface InstallMetadata {
   installationId?: string;
   /** Shared folders (`shared:` groups) the owner approved by installing the app. */
   sharedFolders?: string[];
+  /**
+   * The household folders the app uses (manifest `folders:` and the kinds inside a whole `shared:` space): per
+   * container, the kind, how (read, write, whole) and the place it resolved to (household-folders.ts).
+   */
+  householdFolders?: Array<{ kind: string; container: string; access: 'read' | 'write' | 'whole'; space: string; at?: string;
+    parts?: Array<{ id: string; at: string }>; private?: true }>;
   /** Set when an uninstall or cleanup could not remove everything; the next one retries. */
   cleanupPending?: boolean;
   /** The box's address changed while the app was stopped: its url-change (and sso) setup runs at the next start. */
@@ -817,10 +891,16 @@ export interface InstallMetadata {
   /** Last time the record was written (installedAt is when it was created). */
   updatedAt?: string;
   admissionOwnerId?: string;
+  /** Isolated roots while a failed update is being removed. Only a keep publishes them for adoption. */
+  removalRoots?: { operationId: string; map: NonNullable<InstallMetadata['retainedRoots']> };
+  /** Confirmed losses. Only surviving resources are listed in storageVolumes. */
+  missingData?: import('./missing-data').MissingAppData;
   /** Offline root copies; original data owners remain independent of administration. */
   retainedRoots?: {
     schemaVersion: 1;
-    state: 'preparing' | 'ready' | 'adopted';
+    /** A byte-matched generated file whose repair may have stopped after removal. */
+    scriptRepairs?: string[];
+    state: 'preparing' | 'ready' | 'incomplete' | 'adopted';
     roots: Array<{ sourceName: string; retainedName: string; ownerId: string; pool: string }>;
   };
   /** Durable lifecycle marker. `installing` is the restart-recovery map; `active` is user-visible state. */
@@ -895,6 +975,8 @@ export interface InstallMetadata {
   autoRestart?: boolean;
   disabledAt?: string;
   disabledBy?: string;
+  /** YouEye turned the app off because this folder's place is a link or a file; the next start or stop clears it. */
+  refusedPlace?: import('./household-folders').RefusedPlace;
   lastPowerAction?: 'start' | 'stop' | 'restart';
   /** Crash-safe lifecycle intent and per-container convergence record. */
   lifecycleOperation?: {
@@ -1105,7 +1187,7 @@ export interface AppStatusInfo {
 
 /** Why an installed app gets no updates (`InstalledApp.updateBlocked`). `message` is safe to show. */
 export interface UpdateBlocked {
-  code: 'source-changed' | 'source-unavailable' | 'source-not-accepted' | 'requires-newer-youeye' | 'not-in-market';
+  code: 'source-changed' | 'source-unavailable' | 'source-not-accepted' | 'requires-newer-youeye' | 'not-in-market' | 'draft-needs-request';
   message: string;
   /** With `requires-newer-youeye`, when known: the YouEye line (X.Y.Z) the new version needs. */
   needsYouEye?: string;
@@ -1215,6 +1297,8 @@ export interface VariableContext {
   secret: Record<string, string>;
   /** The owner's values (`inputs:`): every declared input, an optional one without a value as its default or ''. */
   input: Record<string, string>;
+  /** The credentials entries with an `id`: the chosen user name, else the entry's (`${credential.<id>.username}`). */
+  credential?: Record<string, { username: string }>;
   database: {
     url: string;
     host: string;
@@ -1261,6 +1345,8 @@ export interface VariableContext {
   };
   /** Apps with `exec:` only: the Docker API stand-in on the app's gateway. */
   exec?: { docker_host: string };
+  /** Office apps (`opens.wopi`) only: where the app's server reaches Drive, on its own network's gateway. */
+  opens?: { wopi_host: string };
   /** Setup files of apps with `gpu:` only: the GPU the app uses now (`gpu.ts` gpuVariables). */
   gpu?: { vendor: 'amd' | 'intel' | 'none'; render: string; on: 'true' | 'false' };
   /** Apps with `gate_bypass:` only (manifest, not setup files): whether the app signs in with YouEye only now. */
@@ -1367,6 +1453,8 @@ export interface MarketApp {
   usb?: { name: string; container: string; kind: 'serial' | 'raw'; label: string; match: { vendorid: string; productid?: string }[] }[];
   /** The values the owner types at install (`inputs:`): what the dialog asks for. */
   inputs?: import('./app-format/inputs').InputPrompt[];
+  /** The sign-in the owner may choose at install (`credentials[].choose`): label, default user name, rules; no value. */
+  signIn?: import('./app-format/sign-in').SignInPrompt[];
   /** Host ports the app opens on the box (manifest `ports:`): the install dialog lists them. */
   ports?: { name: string; container: string; protocol: 'tcp' | 'udp' | 'both'; containerPort: number; host: number; flexible?: true; description?: string }[];
   /** The app has no web page (no `port`): devices connect to its ports; no sign-in or public access choices. */
@@ -1416,6 +1504,10 @@ export interface MarketApp {
 // ─── Restore Options ─────────────────────────────────────
 
 export interface RestoreOptions {
+  /** The household folders of the restored install record: a kind the box has no record of keeps its place. */
+  keptHouseholdFolders?: InstallMetadata['householdFolders'];
+  /** The spaces the restored install record mounted whole: kept, whatever its market grants now. */
+  keptWholeSpaces?: string[];
   skipSecrets: boolean;
   skipDatabase: boolean;
   skipConfigFiles: boolean;
@@ -1423,6 +1515,8 @@ export interface RestoreOptions {
   deferServiceCredentialReadiness?: boolean;
   /** Validated archived identity and runtime intent; not accepted from HTTP input. */
   restoredIdentity?: { installationId: string; ownerId: string };
+  /** Existing installation identity verified when its retained data is adopted. */
+  keptInstallationId?: string;
   /** Authenticated paired backup binding; reuse only after live Pointer validation. */
   restoredManagedAI?: NonNullable<InstallMetadata['aiConnection']>;
   desiredState?: 'running' | 'stopped';

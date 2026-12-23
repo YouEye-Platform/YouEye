@@ -29,6 +29,11 @@ export interface AppConnection {
   settingUp?: boolean;
   /** How its connect file went the last time it ran; absent when not known. */
   lastWiring?: { state: "ok" | "failed"; at: string; step?: string; reason?: string };
+  /**
+   * Its connect file needed its person's own key for this app and had none that works (`GET /api/bridges`):
+   * `mine` when the person reading may add it (Add your key).
+   */
+  keyNeeded?: { app: string; name: string; hint?: string; mine: boolean; anyone?: boolean };
 }
 
 /**
@@ -58,6 +63,11 @@ export function connectionState(connection: AppConnection): ConnectionState {
   if (!connection.active) return { kind: "waiting-install", app: connection.to };
   if (failed) return failed;
   return { kind: connection.direction === "both-ways" ? "both-ways" : "one-way" };
+}
+
+/** Both apps run and the box sets it up by itself: what the row says is no longer so in a moment. */
+export function setUpSoon(connection: AppConnection): boolean {
+  return Boolean(connection.rewirePending && !connection.waitingFor);
 }
 
 /** An internet grant, as `GET /api/internet-grants?appId=` lists it (lib/bridges/internet-store.ts). */

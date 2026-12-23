@@ -1,72 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { DB, VOLUME, movingApp } from './fixtures/moving-app';
 import { ownDatabaseApp } from './fixtures/update-provider-app';
-import { fakePostgres, type EngineScript } from './fixtures/fake-postgres';
+import type { EngineScript } from './fixtures/fake-postgres';
 import {
   DATABASE_MOVE_STAGES, DATABASE_MOVE_STAGING_DEVICE, databaseMoveReserveBytes, databaseMoveStagingVolume,
   contentScript, emptyScript, majorOf, missingExtensions, moveDifferences, moveIdentifier, movePath, onDatabaseVolume,
-  parseContent, parseImage, parseInspection, restoreScript, type DatabaseMoveStage,
+  parseContent, parseImage, parseInspection, restoreScript,
 } from '../src/lib/market/update-database-move';
-import * as imageVolumes from '../src/lib/incus/oci-image-volumes';
 import { ociImageMetadata } from './fixtures/update-provider-harness';
 
 const preflight = (code: string) => (error: any) => error?.name === 'AppUpdatePreflightError' && error.code === code;
-const DB = 'app-fixture-postgres';
-const VOLUME = 'ye-fixture-postgres-data';
-
-/**
- * The own-database app, updating to a version whose database sidecar runs PostgreSQL 18 and declares
- * `engine_upgrade: dump-restore`; its restore point is taken (every container stopped, copies and snapshots).
- */
-async function movingApp(engineOptions: Parameters<typeof fakePostgres>[1] = {}) {
-  let engine!: ReturnType<typeof fakePostgres>;
-  const f = ownDatabaseApp({ stubs: (incus) => {
-    engine = fakePostgres(incus, engineOptions);
-    return {
-      '@/lib/incus/server': { incusRequest: incus.incusRequest, execShell: engine.execShell },
-      '@/lib/infrastructure/oci-network-files': { replaceSymlinkedNetworkFiles: async () => {} },
-      // The new image declares `VOLUME /var/lib/postgresql`, as PostgreSQL 18's does.
-      '@/lib/incus/oci-image-volumes': { ...imageVolumes,
-        applyImageVolumeDevices: (name: string, image: string, deps: Parameters<typeof imageVolumes.applyImageVolumeDevices>[2]) =>
-          imageVolumes.applyImageVolumeDevices(name, image, { ...deps!, read: async () => ['/var/lib/postgresql'] }) },
-      './platform-env': { platformVariables: async () => ({}), withPlatformVariables: (env: Record<string, string>) => env },
-      './update-configuration': {
-        updateEnvironment: (_old: unknown, declared: Record<string, string>, installed: Record<string, string> = {}) =>
-          ({ ...installed, ...declared }),
-        resolveUpdateTemplate: (value: string) => value,
-      },
-      './config-writer': { writeAllConfigFiles: async () => {} },
-    };
-  } });
-  const target = structuredClone(f.plan.manifest) as any;
-  target.version = '2.0.0';
-  target.database.engineUpgrade = 'dump-restore';
-  target.containers[3].image = 'postgres:18-vector';
-  target.containers[3].environment = { POSTGRES_USER: 'postgres', PGDATA: '/var/lib/postgresql/data' };
-  target.configFiles = [];
-  (f.plan as any).databaseMove = { container: DB, spec: 'postgres', pool: 'default', volume: VOLUME,
-    dataPath: '/var/lib/postgresql/data', adminUser: 'postgres', reservedBytes: databaseMoveReserveBytes(1 << 30) };
-  await f.prepare();
-  // The engine's data volume, mounted below the new image's `VOLUME /var/lib/postgresql`.
-  const db = f.incus.instances.get(DB)!;
-  db.devices.pgdata = { type: 'disk', pool: 'default', source: VOLUME, path: '/var/lib/postgresql/data' };
-  db.expanded_devices = structuredClone(db.devices);
-  f.record.phase = 'applying';
-  f.events.length = 0;
-  // Each stage is one step of the apply phase, recorded before it runs (transaction.mutate).
-  const stage = async (name: DatabaseMoveStage) => {
-    const step = { id: `database-move-${name}`, phase: 'applying', state: 'intent' };
-    f.record.steps.push(step);
-    const result = await f.provider.moveOwnDatabase(f.record, name, { image: 'postgres:18-vector',
-      local: { fingerprint: 'pg18-fingerprint', reference: 'postgres:18-vector' }, target, context: {},
-      // The new image's own variables; Incus's rebuild keeps the old image's.
-      imageEnv: { PATH: '/usr/bin:/usr/lib/postgresql/18/bin', PG_MAJOR: '18', PGDATA: '/var/lib/postgresql/18/docker' } });
-    step.state = 'completed';
-    return result;
-  };
-  const staging = databaseMoveStagingVolume(VOLUME, f.record.id);
-  return { ...f, engine, target, stage, staging };
-}
 
 /** Roll the update back as the transaction does (also after a restart), then finish it. */
 async function rollBack(f: Awaited<ReturnType<typeof movingApp>>) {
@@ -253,6 +197,13 @@ test('the preflight reads where the database keeps its files and reserves the du
     container: DB, spec: 'postgres', pool: 'default', volume: VOLUME, dataPath: '/var/lib/postgresql/data',
     adminUser: 'fixture', reservedBytes: databaseMoveReserveBytes(10 * 1024 ** 3),
   });
+  const pgdata = f.plan.metadata.storageVolumes[2] as any;
+  for (const [key, value] of [['backup', false], ['installationId', 'other'], ['dataOwnerId', undefined]] as const) {
+    const saved = pgdata[key];
+    pgdata[key] = value;
+    await assert.rejects(f.planDatabaseMove(f.plan.metadata, target, f.plan.instances), preflight('database-move-unsupported'));
+    pgdata[key] = saved;
+  }
   // A new superuser, PGDATA moved off the data volume, or PGDATA on no volume of the database's own: refused.
   target.containers[3].environment = { POSTGRES_USER: 'postgres' };
   await assert.rejects(f.planDatabaseMove(f.plan.metadata, target, f.plan.instances), preflight('database-move-unsupported'));
@@ -261,7 +212,7 @@ test('the preflight reads where the database keeps its files and reserves the du
   delete target.containers[3].environment.PGDATA;
   instance.config['environment.PGDATA'] = '/var/lib/postgresql/data/pgdata';
   await assert.rejects(f.planDatabaseMove(f.plan.metadata, target, f.plan.instances),
-    (error: any) => preflight('database-move-unsupported')(error) && /PGDATA \(\/var\/lib\/postgresql\/data\/pgdata\)/.test(error.message));
+    (error: any) => preflight('database-move-unsupported')(error) && /backed-up data volume at \/var\/lib\/postgresql\/data\/pgdata/.test(error.message));
 });
 
 test('the move scripts and what they print', () => {

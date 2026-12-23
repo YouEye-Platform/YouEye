@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fakeIncus, loadSource, loadUpdateProvider } from './fixtures/update-provider-harness';
 import * as imageVolumes from '../src/lib/incus/oci-image-volumes';
+import * as connectionEnvironment from '../src/lib/bridges/environment';
+import type { Bridge } from '../src/lib/bridges/store';
 
 // Every app container holds the platform variables from its first start, not only after the next settings change:
 // a fresh install, a reinstall (from kept data or a backup: the same container loop) and an update.
@@ -70,7 +72,7 @@ test('install: a native container gets the keys in its instance environment, the
 });
 
 /** The real update provider's configuration step over a fake Incus, for one OCI app and one native app. */
-function updateProvider() {
+function updateProvider(bridges: Bridge[] = []) {
   const incus = fakeIncus();
   // Installed before it got the platform variables, with one stale value and one of its own.
   incus.addInstance('app-memos', 'Stopped', { config: { 'environment.MEMOS_PORT': '5230',
@@ -102,6 +104,8 @@ function updateProvider() {
     './platform-env': { ...platformEnv(), platformVariables: async () => PLATFORM },
     './update-configuration': loadSource('lib/market/update-configuration.ts', (name) => name === './variables' ? variables : {}),
     './config-writer': { writeAllConfigFiles: async () => undefined },
+    '../bridges/store': { getBridgesForApp: async () => bridges },
+    '../bridges/environment': connectionEnvironment,
     '@/lib/incus/oci-image-volumes': imageVolumes,
     '@/lib/incus/server': { incusRequest: incus.incusRequest,
       incusDownloadFile: async () => Buffer.from('PORT=3000\n'),
@@ -136,6 +140,58 @@ test('update: a rebuilt container takes its new image\'s variables; the manifest
   assert.equal(main['environment.YOUEYE_SITE_NAME'], 'Cabin', 'a platform variable');
   // A container whose image gives nothing keeps its environment.
   assert.equal(f.incus.instances.get('app-memos-worker')!.config['environment.QUEUE'], 'on');
+});
+
+test('update: only active outgoing connection values survive a render over new image and manifest values', async () => {
+  const outgoing: Bridge = {
+    id: 'memos-to-search', from: 'memos', to: 'search',
+    active: true, approved: true, approvedBy: 'admin', approvedAt: '2026-01-01T00:00:00Z', direction: 'one-way',
+    envMappings: [
+      { container: 'main', key: 'SEARCH_URL', template: 'x', resolved: 'https://search.example.test' },
+      { container: 'main', key: 'MEMOS_PORT', template: 'x', resolved: '1980' },
+    ],
+  };
+  const inactive = { ...outgoing, active: false, envMappings: [
+    { container: 'main', key: 'REMOVED_URL', template: 'x', resolved: 'https://removed.example.test' },
+  ] };
+  const incoming = { ...outgoing, from: 'search', to: 'memos', envMappings: [
+    { container: 'main', key: 'OTHER_URL', template: 'x', resolved: 'https://other.example.test' },
+  ] };
+  const f = updateProvider([outgoing, inactive, incoming]);
+  await f.provider.applyConfiguration(f.record('memos'), f.memos.manifest, {}, {
+    main: { SEARCH_URL: 'http://image-default', MEMOS_PORT: '8080' },
+  });
+  const main = f.incus.instances.get('app-memos')!.config;
+  assert.equal(main['environment.SEARCH_URL'], 'https://search.example.test');
+  assert.equal(main['environment.MEMOS_PORT'], '1980');
+  assert.equal(main['user.youeye.bridge-env-base.MEMOS_PORT'], '"5230"');
+  assert.equal(main['user.youeye.bridge-env-base.SEARCH_URL'], '"http://image-default"');
+  assert.equal(main['environment.REMOVED_URL'], undefined);
+  assert.equal(main['environment.OTHER_URL'], undefined);
+  assert.equal(f.incus.instances.get('app-memos-worker')!.config['environment.SEARCH_URL'], undefined);
+
+  const disconnected = updateProvider([{ ...outgoing, active: false }]);
+  await disconnected.provider.applyConfiguration(disconnected.record('memos'), disconnected.memos.manifest, {});
+  const config = disconnected.incus.instances.get('app-memos')!.config;
+  assert.equal(config['environment.SEARCH_URL'], undefined);
+  assert.equal(config['environment.MEMOS_PORT'], '5230');
+});
+
+test('update that gives the app sign-in: each OCI container\'s CA variables point at the bundle, unless the manifest sets them', async () => {
+  const f = updateProvider();
+  f.memos.manifest.containers[1].environment = { ...f.memos.manifest.containers[1].environment, NODE_EXTRA_CA_CERTS: '/own.pem' };
+  await f.provider.applyConfiguration(f.record('memos'), f.memos.manifest, {}, {}, { trustBundle: '/etc/youeye/trust/ca-bundle.crt' });
+  const main = f.incus.instances.get('app-memos')!.config;
+  for (const key of ['SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS']) {
+    assert.equal(main[`environment.${key}`], '/etc/youeye/trust/ca-bundle.crt', key);
+  }
+  const worker = f.incus.instances.get('app-memos-worker')!.config;
+  assert.equal(worker['environment.NODE_EXTRA_CA_CERTS'], '/own.pem', 'the manifest\'s own value');
+  assert.equal(worker['environment.SSL_CERT_FILE'], '/etc/youeye/trust/ca-bundle.crt');
+  // Without the option (any other update): none added.
+  const plain = updateProvider();
+  await plain.provider.applyConfiguration(plain.record('memos'), plain.memos.manifest, {});
+  assert.equal(plain.incus.instances.get('app-memos')!.config['environment.SSL_CERT_FILE'], undefined);
 });
 
 test('update: a native runtime gets them in its instance environment, its env file stays the app\'s own', async () => {
@@ -186,6 +242,8 @@ test('the platform zone is the box\'s, read through one helper; a zone written s
 
 test('a reconfigure renders the zone through the same platform context', () => {
   const source = readFileSync(join(import.meta.dirname, '../src/lib/reconfigure/index.ts'), 'utf8');
-  assert.match(source, /timezone = \(await getPlatformContext\(\)\)\.timezone \|\| 'UTC';/);
+  // The install's own context (`buildCanonicalContext`, which reads `getPlatformContext`), read fresh.
+  assert.match(source, /clearPlatformContextCache\(\);\n\s+const canonical = await buildCanonicalContext\(manifest,/);
+  assert.match(readFileSync(join(import.meta.dirname, '../src/lib/market/app-inputs-settings.ts'), 'utf8'), /await buildCanonicalContext\(manifest,/);
   assert.doesNotMatch(readFileSync(join(import.meta.dirname, '../src/lib/market/platform-env.ts'), 'utf8'), /\/etc\/timezone'/);
 });

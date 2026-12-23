@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -702,10 +703,24 @@ func TestRuntimeSpecVolumes(t *testing.T) {
 	if err := json.Unmarshal(data, &spec); err != nil {
 		t.Fatal(err)
 	}
-	if len(spec.Mounts) != 2 || spec.Mounts[0].Destination != "/cache" || spec.Mounts[1].Destination != "/var/lib/postgresql" {
-		t.Fatalf("mounts = %+v, want /cache and /var/lib/postgresql in order", spec.Mounts)
+	// umoci's defaults first, as in an image Incus pulls itself (/dev/shm among them), then each volume.
+	defaults := []string{"/proc", "/dev", "/dev/pts", "/dev/shm", "/dev/mqueue", "/sys", "/sys/fs/cgroup"}
+	if len(spec.Mounts) != len(defaults)+2 {
+		t.Fatalf("mounts = %+v, want umoci's defaults, /cache and /var/lib/postgresql", spec.Mounts)
 	}
-	for _, mount := range spec.Mounts {
+	for i, destination := range defaults {
+		if spec.Mounts[i].Destination != destination || spec.Mounts[i].Source == "none" {
+			t.Errorf("mount %d = %+v, want umoci's %s", i, spec.Mounts[i], destination)
+		}
+	}
+	if shm := spec.Mounts[3]; shm.Type != "tmpfs" || !slices.Contains(shm.Options, "mode=1777") {
+		t.Errorf("/dev/shm = %+v", shm)
+	}
+	volumes := spec.Mounts[len(defaults):]
+	if volumes[0].Destination != "/cache" || volumes[1].Destination != "/var/lib/postgresql" {
+		t.Fatalf("volumes = %+v, want /cache and /var/lib/postgresql in order", volumes)
+	}
+	for _, mount := range volumes {
 		if mount.Type != "tmpfs" || mount.Source != "none" || len(mount.Options) == 0 {
 			t.Errorf("mount %+v is not an empty tmpfs", mount)
 		}
@@ -716,7 +731,7 @@ func TestRuntimeSpecVolumes(t *testing.T) {
 	}
 	config.Config.Volumes = nil
 	data, err = runtimeSpec(config, accountFiles{})
-	if err != nil || strings.Contains(string(data), "mounts") {
-		t.Errorf("an image without volumes has mounts: %s %v", data, err)
+	if err != nil || strings.Contains(string(data), `"source": "none"`) || !strings.Contains(string(data), `"/dev/shm"`) {
+		t.Errorf("an image without volumes: %s %v", data, err)
 	}
 }

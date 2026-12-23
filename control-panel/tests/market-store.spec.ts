@@ -723,3 +723,30 @@ test('a preview reads a market and writes nothing', withStore(async (directory) 
   assert.deepEqual(readdirSync(directory), []);
   await assert.rejects(previewMarket('https://markets.example.org/nothing/', hosts.deps), refused(/market\.json: HTTP 404/));
 }));
+
+test('the official Market read again renames the box\'s household folders, and never moves them; another market does not', withStore(async (directory) => {
+  const names = (en: string) => ({ en, ru: en, es: en, de: en, fr: en });
+  const file = path.join(directory, 'household-folders.json');
+  const record = {
+    schema: 'youeye.household-folders.v1',
+    spaces: { media: { names: names('Media'), firstSeen: 'then' } },
+    folders: { movies: { space: 'media', at: 'media/movies', names: names('Movies'), icon: 'film', firstSeen: 'then', firstApp: 'jellyfin' } },
+  };
+  writeFileSync(file, JSON.stringify(record));
+  const previous = process.env.YOUEYE_HOUSEHOLD_FOLDERS_PATH;
+  process.env.YOUEYE_HOUSEHOLD_FOLDERS_PATH = file;
+  const dictionary = { spaces: { media: { names: names('Media') } },
+    folders: { movies: { names: names('Films'), icon: 'clapperboard', space: 'media', at: 'films' } } };
+  try {
+    const other = fakeMarketHosts({ [ADDRESS]: buildFixtureMarket(one(dictionary)).files });
+    await refreshMarket(custom, { deps: other.deps });
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), record);
+
+    const hosts = fakeMarketHosts({ [OFFICIAL_MARKET_ADDRESSES.main]: buildFixtureMarket(one(dictionary)).files });
+    await refreshMarket(official, { deps: hosts.deps });
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).folders.movies,
+      { ...record.folders.movies, names: names('Films'), icon: 'clapperboard' });
+  } finally {
+    if (previous === undefined) delete process.env.YOUEYE_HOUSEHOLD_FOLDERS_PATH; else process.env.YOUEYE_HOUSEHOLD_FOLDERS_PATH = previous;
+  }
+}));

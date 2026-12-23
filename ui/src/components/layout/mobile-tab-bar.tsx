@@ -54,6 +54,17 @@ export function MobileTabBar({ username, email, isAdmin }: { username: string; e
     return () => window.removeEventListener(HOME_EDITING_EVENT, onState);
   }, []);
 
+  const [guiding, setGuiding] = useState(false);
+  useEffect(() => {
+    const onLayer = (event: Event) => {
+      const open = (event as CustomEvent).detail.layer === "apps" && !!bar.current?.offsetWidth;
+      setGuiding(open);
+      setApps(open ? "drawer" : null);
+    };
+    window.addEventListener("youeye:walkthrough-layer", onLayer);
+    return () => window.removeEventListener("youeye:walkthrough-layer", onLayer);
+  }, []);
+
   const openAllApps = () => {
     setMode(getCurrentThemeMode());
     setApps("all");
@@ -64,8 +75,8 @@ export function MobileTabBar({ username, email, isAdmin }: { username: string; e
   return (
     <nav ref={bar} aria-label={t("navLabel")} className={FLOATING_BAR_CLASS}>
       <BarTab href="/" active={onHome && !apps} label={t("home")} Icon={Home} />
-      <BarTab onClick={() => setApps("search")} expanded={apps === "search"} active={apps === "search"} label={t("search")} Icon={Search} />
-      <BarTab onClick={openAllApps} expanded={apps === "all"} active={apps === "all"} label={t("allApps")} Icon={LayoutGrid} />
+      <BarTab walkthrough="search" onClick={() => setApps("search")} expanded={apps === "search"} active={apps === "search"} label={t("search")} Icon={Search} />
+      <BarTab walkthrough="all" onClick={openAllApps} expanded={apps === "all"} active={apps === "all"} label={t("allApps")} Icon={LayoutGrid} />
       <BarTab href="/timeline" active={pathname.startsWith("/timeline") && !apps} label={t("timeline")} Icon={Clock} />
       <YouEyeButton
         username={username}
@@ -75,7 +86,7 @@ export function MobileTabBar({ username, email, isAdmin }: { username: string; e
         onEditHome={onHome ? () => window.dispatchEvent(new CustomEvent(EDIT_HOME_EVENT)) : undefined}
       />
 
-      <BottomSheet open={apps === "drawer" || apps === "search"} onClose={() => setApps(null)} title={t("apps")} closeLabel={t("close")} tall>
+      <BottomSheet dim={!guiding} open={apps === "drawer" || apps === "search"} onClose={() => setApps(null)} title={t("apps")} closeLabel={t("close")} tall>
         <AppDrawer
           embedded
           layout="sheet"

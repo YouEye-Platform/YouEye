@@ -21,6 +21,9 @@ func installAppliance(cfg installConfig, ch chan<- engineMsg) {
 }
 
 func installApplianceWithRunner(cfg installConfig, ch chan<- engineMsg, runner applianceCommandRunner) {
+	if cfg.wifiInterface != "" {
+		defer resetLive()
+	}
 	send(ch, "Checking the installation files", "Making sure the installation files are complete and unchanged", 0.05)
 	bundle, err := verifyApplianceBundle(cfg.ApplianceManifestPath)
 	if err != nil {
@@ -83,6 +86,13 @@ func installApplianceWithRunner(cfg installConfig, ch chan<- engineMsg, runner a
 			return
 		}
 	}
+	if input.ReleaseCacheSHA256 == "" {
+		input.Offline, err = readOfflineRelease(cfg.OfflineDir, bundle)
+		if err != nil {
+			sendErr(ch, err)
+			return
+		}
+	}
 	ctx, cancelSelection := context.WithTimeout(context.Background(), 2*time.Minute)
 	input, err = prepareCoreInstallInput(ctx, input, bundle, applianceHTTPClient(), markerErr == nil)
 	cancelSelection()
@@ -119,6 +129,13 @@ func installApplianceWithRunner(cfg installConfig, ch chan<- engineMsg, runner a
 		sendDone(ch, "appliance-plan-only")
 		return
 	}
+	if input.Offline != nil {
+		send(ch, "Checking the offline files", "Making sure the files YouEye sets itself up from are complete and unchanged", 0.47)
+		if err := verifyOfflineFiles(input.Offline); err != nil {
+			sendErr(ch, err)
+			return
+		}
+	}
 	answerPath := input.AnswerPath
 	if answerPath == "" {
 		answerPath, err = writeRuntimeApplianceAnswer(input, targetDisk)
@@ -142,6 +159,12 @@ func installApplianceWithRunner(cfg installConfig, ch chan<- engineMsg, runner a
 		Network:         input.Network,
 		AnswerPath:      answerPath,
 		AuthorizedKeys:  input.AuthorizedKeys,
+	}
+	if input.Offline != nil {
+		assets.OfflineDir = input.Offline.dir
+	}
+	if cfg.wifiInterface != "" {
+		assets.WiFiPath = liveWiFi
 	}
 	if preserving {
 		assets.Operation = "preserve-reinstall"
@@ -193,6 +216,12 @@ func installApplianceWithRunner(cfg installConfig, ch chan<- engineMsg, runner a
 			return
 		}
 	}
+	if cfg.wifiInterface != "" {
+		if err := validateLiveCandidate(cfg, input, bundle); err != nil {
+			sendErr(ch, err)
+			return
+		}
+	}
 	detail := "Erasing the drive and writing YouEye"
 	if preserving {
 		detail = "Replacing the system and Recovery; your settings, apps and files stay"
@@ -228,6 +257,9 @@ type applianceInstallInput struct {
 	AnswerPath         string
 	ManifestSHA256     string
 	Description        string
+	// Offline: the offline installer's own release (nil for an ordinary
+	// installer, or when answer media bring their own files).
+	Offline *offlineRelease
 }
 
 func loadApplianceInstallInput(cfg installConfig) (applianceInstallInput, error) {
@@ -403,6 +435,8 @@ func applianceStageProgress(stage applianceWriteStage) float64 {
 		return 0.89
 	case stageInitializeState:
 		return 0.92
+	case stageCopyOfflineFiles:
+		return 0.93
 	case stageInstallBootAssets:
 		return 0.95
 	case stageActivateSystemBoot:

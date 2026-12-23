@@ -383,7 +383,7 @@ test("the app drawer", { skip, timeout: 240_000 }, async (t) => {
       const { page, errors } = await fresh({}, []);
       const panel = page.locator("[data-app-drawer]");
       assert.match(await panel.textContent(), /Pin the apps you use most/);
-      assert.match(await panel.textContent(), /Most used in this household/);
+      assert.match(await panel.textContent(), /Suggested apps/);
       const rows = () => page.locator("[data-drawer-row]").evaluateAll((els) => els.map((el) => el.dataset.drawerRow));
       assert.deepEqual(await rows(), SUGGESTIONS);
       await shot(page, "06-empty");

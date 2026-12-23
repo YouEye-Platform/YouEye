@@ -177,6 +177,30 @@ export function accessSwitchState(
   };
 }
 
+/** What a policy says of who may enter: not its state and revision, which stopping and starting the app change too. In any order. */
+export const entryChoices = (policy: AdmissionPolicy) => JSON.stringify([policy.installationId, policy.ownerId, policy.mode,
+  [...policy.userIds].sort(), [...policy.groupIds].sort()]);
+
+/**
+ * The Access form after the app was started, stopped or restarted, with the answer read since: choices not saved yet
+ * stay, on the new revision. When somebody else changed who may enter meanwhile, the form shows that instead, so a
+ * save never goes over a change that was not seen. `saved` are this form's own saves whose answer never came
+ * (`entryChoices`): one of them found made is no change of somebody else's.
+ */
+export function accessAfterPowerChange<T extends { policy: AdmissionPolicy | null }>(
+  form: { data: T | null; draft: AdmissionPolicy | null },
+  current: T,
+  saved: readonly string[] = [],
+): { data: T; draft: AdmissionPolicy | null } {
+  const { data, draft } = form;
+  if (!data?.policy || !draft || !current.policy) return { data: current, draft: current.policy };
+  if (current.policy.revision < data.policy.revision) return { data, draft };
+  const has = entryChoices(current.policy);
+  if (has !== entryChoices(data.policy) && !saved.includes(has)) return { data: current, draft: current.policy };
+  const { publicAccess, revision, state } = current.policy;
+  return { data: current, draft: { ...draft, publicAccess, revision, state } };
+}
+
 /** The Access route's PUT body that sets the switch on `policy` as read (its revision is the expected one). */
 export function onlyUsersRequest(policy: AdmissionPolicy, onlyUsers: boolean) {
   return { policy: { ...policy, publicAccess: !onlyUsers }, expectedRevision: policy.revision };

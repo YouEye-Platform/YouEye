@@ -6,7 +6,7 @@
  * configured identity provider.
  */
 
-import { eq } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { db, ensureSchema } from "@/db";
 import { users, identityDeletions } from "@/db/schema";
 import { isUuid } from '../../../../../shared/admission';
@@ -232,4 +232,18 @@ export async function updateUserProfile(
     .where(eq(users.id, userId))
     .returning();
   return updated;
+}
+
+export async function walkthroughSeen(userId: string): Promise<boolean> {
+  await ensureSchema();
+  const [person] = await db.select({ seenAt: users.walkthroughSeenAt }).from(users).where(eq(users.id, userId));
+  return person?.seenAt !== null;
+}
+
+/** Only one of two devices opening Home together gets the automatic welcome. */
+export async function markWalkthroughSeen(userId: string): Promise<boolean> {
+  await ensureSchema();
+  const marked = await db.update(users).set({ walkthroughSeenAt: sql`now()` })
+    .where(and(eq(users.id, userId), isNull(users.walkthroughSeenAt))).returning({ id: users.id });
+  return marked.length > 0;
 }

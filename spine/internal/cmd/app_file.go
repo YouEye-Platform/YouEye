@@ -12,11 +12,12 @@ import (
 )
 
 var (
-	appFileTrusted    bool
-	appFileAllowSetup bool
-	appFilePublic     bool
-	appFileSets       []string
-	appFilePorts      []string
+	appFileTrusted      bool
+	appFileAllowSetup   bool
+	appFileAllowFolders bool
+	appFilePublic       bool
+	appFileSets         []string
+	appFilePorts        []string
 )
 
 // appInstallFileCmd installs an app from a .youeye-app file, or updates the app it holds when that app is installed
@@ -92,7 +93,11 @@ has any. An app installed from a market or an address is updated from a file onl
 				output.Warn("--set, --port and --public-access apply to an install; the update keeps the app's settings")
 			}
 			output.Info("Updating " + appID + " from the file...")
-			return runAppUpdate(appID, map[string]interface{}{"allowSetup": appFileAllowSetup})
+			body := map[string]interface{}{"allowSetup": appFileAllowSetup}
+			if appFileAllowFolders {
+				body["allowFolders"] = true
+			}
+			return runAppUpdate(appID, body)
 		}
 		output.Info("Installing " + appID + " from the file...")
 		body := withInputs(map[string]interface{}{
@@ -126,6 +131,7 @@ func setupNames(preview map[string]interface{}) []string {
 func init() {
 	appInstallFileCmd.Flags().BoolVar(&appFileTrusted, "i-trust-this-file", false, "Confirm you trust whoever made this file (required)")
 	appInstallFileCmd.Flags().BoolVar(&appFileAllowSetup, "allow-setup", false, "Allow the app's setup files to run (required when it has any)")
+	appInstallFileCmd.Flags().BoolVar(&appFileAllowFolders, "allow-folders", false, "Allow an update that sees or changes more of the household folders (it is refused without it)")
 	appInstallFileCmd.Flags().BoolVar(&appFilePublic, "public-access", false, "Open the app to anyone who can reach its address (default: off for an app from a file)")
 	appInstallFileCmd.Flags().StringArrayVar(&appFileSets, "set", nil, "A value the app asks for, name=value (repeat for each; name=- types it without echo)")
 	appInstallFileCmd.Flags().StringArrayVar(&appFilePorts, "port", nil, "Choose a port's number on the box, or leave it closed: <name>=<number> or <name>=closed (repeatable)")

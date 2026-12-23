@@ -198,3 +198,17 @@ test('the YouEye ID sign-in POST checks its origin before it reads the form or s
   }
   assert.match(handler.slice(check, check + 400), /, 403\);/);
 });
+
+test('YouEye ID\'s form pages let the browser send Origin: no page says no-referrer, the agent consent says same-origin', () => {
+  // A form post from a no-referrer page carries "Origin: null", which isSameOriginFormPost refuses: Allow would fail.
+  for (const file of ['src/lib/identity/agent-consent.ts', 'src/app/identity/login/route.ts', 'src/app/application/o/authorize/route.ts',
+    'src/lib/identity/end-session-confirm.ts']) {
+    assert.doesNotMatch(read(file), /name="referrer" content="no-referrer"/, file);
+  }
+  assert.match(read('src/lib/identity/agent-consent.ts'), /<meta name="referrer" content="same-origin" \/>/);
+  assert.match(read('src/app/oauth/agent/authorize/route.ts'), /export async function POST[^]*?if \(!isSameOriginFormPost\(request\)\) return NextResponse\.json\(\{ error: 'cross_origin_request_refused' \}, \{ status: 403 \}\)/);
+  // What the browser sends from such a page is refused.
+  const identity = { host: 'id.example.test', 'x-forwarded-proto': 'https' };
+  assert.equal(isSameOriginFormPost(req({ ...identity, origin: 'null' }, 'http://10.23.221.16:3000/oauth/agent/authorize')), false);
+  assert.equal(isSameOriginFormPost(req({ ...identity, origin: 'https://id.example.test' }, 'http://10.23.221.16:3000/oauth/agent/authorize')), true);
+});

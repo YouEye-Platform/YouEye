@@ -108,7 +108,7 @@ test('the updater generates missing secrets inside the transaction before render
   assert.equal(engine.match(/credentials: credentialRecords\(manifest\),/g)?.length, 2);
   // The rollback restores the shown credentials and deletes the generated secrets before comparing security state.
   const provider = readFileSync(new URL('../src/lib/market/update-provider.ts', import.meta.url), 'utf8');
-  assert.match(provider, /'nativeArtifacts', 'containers', 'credentials', 'lateSecrets',\s+'lan', 'usbDevices', 'gpu', 'execSidecars', 'ports',\s+'jobContainers', 'jobImages', 'routes', 'storageVolumes', 'sharedFolders'\] as const/);
+  assert.match(provider, /'nativeArtifacts', 'containers', 'credentials', 'lateSecrets',\s+'lan', 'usbDevices', 'gpu', 'execSidecars', 'ports',\s+'jobContainers', 'jobImages', 'routes', 'storageVolumes', 'sharedFolders', 'householdFolders'\] as const/);
   assert.ok(provider.indexOf('await removeGeneratedSecrets(record)') < provider.indexOf('await this.securityChanges(record)'));
 });
 
@@ -369,6 +369,8 @@ function credentialsRoute(metadata: Record<string, unknown>) {
       isAppSecretName: (name: string) => /^[a-z0-9_]+$/.test(name),
       readAppSecret: async (_appId: string, name: string) => { reads.push(name); return `value-of-${name}`; },
     },
+    '@/lib/market/app-format/sign-in': { signInPrompt: () => null },
+    '@/lib/market/app-sign-in': { signInUsername: async (_appId: string, entry: { username: string }) => entry.username },
   };
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
     .outputText, { exports, Response, URL, require: (name: string) => mocks[name] });

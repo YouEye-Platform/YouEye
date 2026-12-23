@@ -133,6 +133,12 @@ func (m CoreManager) PrepareIndependentCopyRuntimeAuthority(ctx context.Context,
 		if err = removeInheritedCopyJournals(filepath.Join(p.DataRoot, "state", "independent-copies")); err != nil {
 			return err
 		}
+		// youeye-api's keys (its own two and their copies at YouEye ID and the dashboard) are the source box's: drop
+		// them, and Spine makes new ones before it starts youeye-api on this box. They are optional (a box made
+		// before youeye-api has none), so they are not copy authority targets.
+		if err = removeCopyAgentServerKeys(); err != nil {
+			return err
+		}
 	}
 	j.Prepared = true
 	raw, err = json.Marshal(j)
@@ -140,6 +146,27 @@ func (m CoreManager) PrepareIndependentCopyRuntimeAuthority(ctx context.Context,
 		return err
 	}
 	return atomicWrite(journalPath, raw, 0600)
+}
+
+// copyAgentServerKeys are youeye-api's keys (spine/internal/apihost).
+func copyAgentServerKeys() []string {
+	return []string{
+		filepath.Join(corepart.APIEtc(), "identity-token"),
+		filepath.Join(corepart.APIEtc(), "ui-token"),
+		filepath.Join(corepart.IdentityEtc(), "api-token"),
+		filepath.Join(corepart.UIEtc(), "agent-bridge-token"),
+		filepath.Join(corepart.APIEtc(), "control-token"),
+		filepath.Join(corepart.ControlEtc(), "agent-door-token"),
+	}
+}
+
+func removeCopyAgentServerKeys() error {
+	for _, path := range copyAgentServerKeys() {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove the source box's youeye-api key: %w", err)
+		}
+	}
+	return nil
 }
 
 func removeInheritedCopyJournals(directory string) error {

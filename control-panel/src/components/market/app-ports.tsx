@@ -14,13 +14,14 @@
 
 import Link from 'next/link';
 import { useTranslations } from 'next-intl';
-import { useCallback, useEffect, useId, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ChevronRight, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { AppSection, groupClass, selectClass } from '@/components/settings-shell/app-section';
+import { UNREAD, useLostAnswer, useReads, useWhileWaiting } from '@/components/settings-shell/section-reads';
 import { authenticatedFetch } from '@/lib/api-client';
 import { holderOf, installPortProblem, typedPort, type PortChoices } from '@/lib/market/port-choices';
 import type { AppPortsStatus, BoxOpenPorts } from '@/lib/market/app-ports';
@@ -131,8 +132,20 @@ function useRefusalText() {
   };
 }
 
+type PortChange =
+  | { action: 'open' | 'close'; name: string; host?: number }
+  | { action: 'add'; container: string; protocol: Protocol; containerPort: number; host: number; name?: string };
+
+/** The box has what the change asked for. */
+function portChanged(now: AppPortsStatus, change: PortChange): boolean {
+  // (A port the admin added leaves the list when it is closed.)
+  if (change.action === 'close') return !now.ports.some((port) => port.name === change.name && port.open);
+  return now.ports.some((port) => port.open && (change.host === undefined || port.host === change.host)
+      && (change.action === 'add' ? port.containerPort === change.containerPort && port.protocol === change.protocol : port.name === change.name));
+}
+
 /** The app's Ports section (Settings → Apps → app; administrators). */
-export function AppPorts({ appId, appName }: { appId: string; appName: string }) {
+export function AppPorts({ appId, appName, again = 0 }: { appId: string; appName: string; again?: number }) {
   const t = useTranslations('marketStore');
   const protocolText = useProtocolText();
   const refusal = useRefusalText();
@@ -140,35 +153,53 @@ export function AppPorts({ appId, appName }: { appId: string; appName: string })
   const [status, setStatus] = useState<AppPortsStatus | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [pending, setPending] = useState<string | null>(null);
-  const [error, setError] = useState('');
   const [editing, setEditing] = useState<{ name: string; value: string } | null>(null);
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState({ container: '', protocol: 'tcp' as Protocol, containerPort: '', host: '', name: '' });
 
+  const reads = useReads();
+  const [lost, { error, unsure }] = useLostAnswer<AppPortsStatus>();
+  // What the forms say now, for an answer that comes later.
+  const forms = useRef({ editing, draft });
+  useEffect(() => { forms.current = { editing, draft }; }, [editing, draft]);
   const load = useCallback(() => {
+    const read = reads.begin();
     authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/ports`)
       .then(async (response) => {
         if (!response.ok) throw new Error('unavailable');
-        setStatus(await response.json());
-        setLoadFailed(false);
+        const value = await response.json() as AppPortsStatus;
+        if (!read.counts()) return;
+        setStatus(value);
+        lost.seen(value);
       })
-      .catch(() => setLoadFailed(true));
-  }, [appId]);
-  useEffect(load, [load]);
+      .catch(() => { if (read.failed()) setLoadFailed(true); });
+  }, [appId, reads, lost]);
+  useEffect(load, [load, again]);
+  useWhileWaiting(((loadFailed && !status) || unsure) && pending === null, load, { ...UNREAD, again });
 
-  const change = async (key: string, body: Record<string, unknown>, port: number | string): Promise<boolean> => {
+  const change = async (key: string, body: PortChange, port: number | string): Promise<boolean> => {
     setPending(key);
-    setError('');
+    lost.begin(key);
+    let response: Response | null = null;
     try {
-      const response = await authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/ports`, {
+      response = await authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/ports`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(refusal(payload, port));
+      reads.changed();
       setStatus(payload as AppPortsStatus);
       return true;
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure));
+      lost.failed({ key, error: failure instanceof Error ? failure.message : String(failure), answer: response, made: (now) => portChanged(now, body),
+        turned: (made) => {
+          const form = forms.current;
+          if (!made) return;
+          if (body.action === 'add') {
+            if (form.draft.containerPort === String(body.containerPort)) setAdding(false);
+          } else if (form.editing?.name === body.name && (body.host === undefined || form.editing.value === String(body.host))) setEditing(null);
+        } });
+      load();
       return false;
     } finally {
       setPending(null);
@@ -211,7 +242,7 @@ export function AppPorts({ appId, appName }: { appId: string; appName: string })
                   <div className="flex shrink-0 items-center gap-2">
                     {port.open && editing?.name !== port.name && (
                       <Button type="button" variant="ghost" size="sm" disabled={pending !== null}
-                        onClick={() => setEditing({ name: port.name, value: String(port.host) })}>{t('ports.change')}</Button>
+                        onClick={() => { lost.quiet(); setEditing({ name: port.name, value: String(port.host) }); }}>{t('ports.change')}</Button>
                     )}
                     <Switch checked={port.open} disabled={pending !== null} aria-label={t('ports.openLabel', { port: label })}
                       onCheckedChange={(on) => void change(port.name, on ? { action: 'open', name: port.name } : { action: 'close', name: port.name }, port.host)} />
@@ -228,7 +259,7 @@ export function AppPorts({ appId, appName }: { appId: string; appName: string })
                       aria-invalid={editValue === null ? true : undefined}
                       onChange={(event) => setEditing({ name: port.name, value: event.target.value })} />
                     <Button type="submit" size="sm" disabled={editValue === null || pending !== null}>{t('ports.save')}</Button>
-                    <Button type="button" variant="ghost" size="sm" onClick={() => setEditing(null)}>{t('ports.cancel')}</Button>
+                    <Button type="button" variant="ghost" size="sm" onClick={() => { lost.quiet(); setEditing(null); }}>{t('ports.cancel')}</Button>
                     {editValue === null && <p className="basis-full text-[13px] text-destructive">{t('ports.invalid')}</p>}
                   </form>
                 )}
@@ -244,7 +275,7 @@ export function AppPorts({ appId, appName }: { appId: string; appName: string })
       )}
 
       {!adding ? (
-        <Button type="button" variant="outline" size="sm" onClick={() => { setAdding(true); setDraft((current) => ({ ...current, container: containers[0] })); }}>
+        <Button type="button" variant="outline" size="sm" onClick={() => { lost.quiet(); setAdding(true); setDraft((current) => ({ ...current, container: containers[0] })); }}>
           {t('ports.add')}
         </Button>
       ) : (
@@ -297,7 +328,7 @@ export function AppPorts({ appId, appName }: { appId: string; appName: string })
             <Button type="submit" size="sm" disabled={!addReady || pending !== null}>
               {pending === 'add' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}{t('ports.open')}
             </Button>
-            <Button type="button" variant="ghost" size="sm" onClick={() => setAdding(false)}>{t('ports.cancel')}</Button>
+            <Button type="button" variant="ghost" size="sm" onClick={() => { lost.quiet(); setAdding(false); }}>{t('ports.cancel')}</Button>
           </div>
         </form>
       )}

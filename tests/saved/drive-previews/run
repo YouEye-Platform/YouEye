@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Drive previews: their saved tests (cases.md). The register of third-party notices, the Go tests of the thumbnails
+# (with the real time limits), then the viewer and player in a real browser (the lockfile's Playwright Chromium).
+# About a minute. From the repository root:
+#   tests/saved/drive-previews/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+node "$top/legal/third-party-assets.test.mjs"
+(cd "$top/api" && YOUEYE_SLOW_TESTS=1 go test ./internal/drive -count=1 -run 'Preview|TestThumbnail')
+
+cd "$top/control-panel"
+YOUEYE_BROWSER_TEST=1 node --test tests/drive-viewer.browser.mjs

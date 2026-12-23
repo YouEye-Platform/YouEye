@@ -1,0 +1,7 @@
+# Connections that carry a person's key: saved cases
+
+| Round | Counterexample | Test |
+|---|---|---|
+| Range review round 1 | A working connection whose file sends the person's key (ImmichFrame → Immich, connected) kept the old key after the person made a new one, replaced or removed theirs: only connections waiting with `needsKey` ran again, so the frame held a key Immich had deleted and the row still said Connected | connection-person-bridges.spec.ts "a key made new, replaced or removed sets up again every connection…"; connection-person-keys.spec.ts "which connections carry their person's key…"; app-keys-page.spec.ts "routes: the signed-in person makes, adds and removes their own key" (Remove sets them up again too) |
+| Range review round 1 | A person removed for good left their connections holding the deleted key | person-removal.spec.ts "the removal becomes final 7 days later…" (their connections run again) |
+| Range review round 1 | A connection whose person was removed (or turned off) could not be taken over: Try again said "This person has no app keys" with no Add key, and an admin adding their key got 403 `not_yours`; a provider switch kept the gone person | connection-person-keys.spec.ts "key: person without a person or without a key…" (needsKey and a reason naming taking it over or connecting again); connection-person-bridges.spec.ts "a connection whose person is gone…can be taken over…", "a provider switch keeps the connection's person…" |

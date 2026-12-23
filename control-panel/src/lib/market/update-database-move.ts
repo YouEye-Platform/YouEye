@@ -199,6 +199,24 @@ export function readyScript(user: string): string {
   return `pg_isready -q -h 127.0.0.1 -p 5432 -U ${moveIdentifier(user, 'administrator')}`;
 }
 
+// Check the cluster before the image entrypoint can run initdb. Some
+// images keep it in a versioned directory below the mounted PGDATA.
+export function savedClustersScript(directory: string): string {
+  const path = movePath(directory);
+  if (path === '/') throw new Error('The database volume cannot be the root');
+  return `set -e
+for d in '${path}' '${path}'/* '${path}'/*/*; do
+  if [ -s "$d/PG_VERSION" ] && [ -s "$d/global/pg_control" ]; then
+    id=$(LC_ALL=C pg_controldata "$d" | sed -n 's/^Database system identifier: *//p')
+    printf '%s|%s|%s\\n' "$d" "$(cat "$d/PG_VERSION")" "$id"
+  fi
+done`;
+}
+
+export function clusterIdentifierScript(user: string): string {
+  return `${psql(user)} -c 'SELECT system_identifier FROM pg_catalog.pg_control_system()'`;
+}
+
 /** The new engine, initialised: where it keeps its files, its version, the extensions it offers, its databases. */
 export function initializedScript(user: string): string {
   const q = psql(user);

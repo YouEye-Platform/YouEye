@@ -10,13 +10,13 @@
  * - The CP orchestrates everything except its own restart. After all changes are
  *   applied, it schedules a delayed restart via Spine (restartControl), so the SSE
  *   stream completes before the process dies.
- * - App propagation uses exact string replacement of the old domain in existing
- *   env files / container env config / rendered config files. A URL change keeps
- *   every subdomain and secret identical, so replacement is semantically exact,
- *   never rotates credentials, and works even when the Market catalog is
- *   unreachable. Manifest templates are only rendered for config files that do
- *   not exist yet (e.g. a manifest gained a configFile after the app was
- *   installed).
+ * - An app is rendered again for the new names, as an app update renders it: the
+ *   context of the box as it is now (domain, site name, YouEye ID's address) with
+ *   the app's stored values (secrets, chosen sign-in, inputs, the credentials its
+ *   environment holds; never minted or changed), every env value and config file
+ *   from its installed manifest's template, its sign-in callbacks from the same
+ *   context. Only an app whose installed manifest is gone (and that has no chosen
+ *   sign-in) gets the old domain replaced in its environment instead.
  * - TLS follows an explicit target: selfsigned (internal CA re-issues for the new
  *   name), provider (existing BYO DNS provider re-issues via ACME DNS-01), or a
  *   names/BYO bundle applied by the post-setup import endpoints.
@@ -50,26 +50,23 @@ import { boxWaitingMessage, namesChangeProbes, waitForBoxReady } from '@/lib/hea
 import { settingsService } from '@/lib/settings';
 import { spineClient } from '@/lib/spine/client';
 import * as caddy from '@/lib/caddy/client';
-import { setDomainDNS } from '@/lib/apps/pihole-api';
+import { writeBoxNamesDns } from '@/lib/apps/box-names-dns';
 import { listInstalledApps, saveInstallMetadata } from '@/lib/market/metadata';
 import { getContainerIP } from '@/lib/incus/container-ip';
 import { resolveVariables } from '@/lib/market/variables';
 import {
-  enforceConfigFilePermissions,
-  readConfigFile,
-  writeConfigFileToStorage,
+  checkStoredConfigFolders, enforceConfigFilePermissions, readConfigFile, writeAllConfigFiles,
 } from '@/lib/market/config-writer';
+import type { InputRender, InputSettingsDeps } from '@/lib/market/app-inputs-settings';
 import { incusRequest, execShell } from '@/lib/incus/server';
 import { containerState } from '@/lib/incus/snapshot';
 import { getContainerName } from '@/lib/market/engine-helpers';
-import { routeVariables } from '@/lib/market/app-routes';
 import { restartContainerAndWait } from '@/lib/infrastructure/oci-deployer';
 import { withSystemContainerLock } from '@/lib/infrastructure/system-container-lock';
 import { containerRole } from '@/lib/apps/container-order';
-import { APP_EXEC_PORT, CONTAINER_DOMAIN } from '@/lib/market/constants';
-import type { InstallMetadata, AppManifest, ConfigFileSpec, StorageVolumeMeta, VariableContext } from '@/lib/market/types';
+import type { InstallMetadata, AppManifest, ConfigFileSpec, VariableContext } from '@/lib/market/types';
 import { runSetup, setupFor } from '@/lib/market/setup-runner';
-import { logOperationFailure } from '@/lib/market/install-tracker';
+import { getAllActiveInstalls, logOperationFailure } from '@/lib/market/install-tracker';
 import { installedSetupVariables, setupContainers } from '@/lib/market/setup-context';
 import {
   configureControlPanelIdentitySSO,
@@ -85,7 +82,7 @@ import {
   clearByoDnsProviderConfig,
   createConnectionId,
 } from '@/lib/dns-providers/config';
-import { managedAddressNames, isPrivateIPv4 } from '@/lib/dns-providers/domain';
+import { managedAddressNames, isPrivateIPv4, normalizeDomainInput } from '@/lib/dns-providers/domain';
 import { readProviderToken, writeProviderToken, deleteProviderToken } from '@/lib/dns-providers/secrets';
 import { syncByoDomainDns } from '@/lib/dns-providers/sync';
 import { validateDnsProvider } from '@/lib/dns-providers/validation';
@@ -114,7 +111,7 @@ import { identityConfigFromSettings } from '@/lib/identity/config';
 import { withAppLifecycle, withContainerLifecycle } from '@/lib/market/update-admission';
 import { changePointerIdentity, IdentityRecoveryIncompleteError } from '@/lib/pointer/identity-rename';
 import { transitionPointerIdentity } from '@/lib/pointer/identity-transition';
-import { IDENTITY_CONTAINER, IDENTITY_PORT, identityContainer } from '@/lib/identity/location';
+import { IDENTITY_PORT, identityContainer } from '@/lib/identity/location';
 
 /**
  * TLS target for the new domain.
@@ -161,7 +158,8 @@ export interface ReconfigureRequest {
 const SAVED_REQUEST_FIELDS = ['site_name', 'domain', 'subdomains', 'site_name_style', 'identity_name', 'tls', 'namesBundle', 'byoBundle'] as const;
 
 /** The refusals a client can act on: the error event carries their code. */
-const REFUSAL_EVENT_CODES = new Set(['box_starting', 'box_part_stopped', 'names_unreachable', 'rename_restore_pending', 'rename_unfinished', 'rename_running']);
+const REFUSAL_EVENT_CODES = new Set(['box_starting', 'box_part_stopped', 'names_unreachable', 'rename_restore_pending', 'rename_unfinished', 'rename_running',
+  'rename_apps_refused', 'restart_owed']);
 
 /**
  * A progress stream's last event for a failed change: its message, and a code for the refusals a client can act on,
@@ -188,7 +186,37 @@ export function refusalParts(error: unknown): string[] | undefined {
 }
 
 /** Refusals that leave nothing behind to settle. */
-const REFUSAL_CODES = new Set(['box_starting', 'box_part_stopped', 'names_unreachable', 'rename_unfinished', 'rename_running', 'rename_nothing_left']);
+const REFUSAL_CODES = new Set(['box_starting', 'box_part_stopped', 'names_unreachable', 'rename_unfinished', 'rename_running', 'rename_nothing_left',
+  'rename_apps_refused', 'restart_owed']);
+
+/**
+ * A Control Panel restart is owed (asked for by the last change, a restore or new YouEye ID clients, and held by Spine
+ * until app work has ended, or being made now): it would stop this process, and a change with it, part-way. The
+ * change is refused before anything moves; it can be made once the restart is done.
+ */
+export class RestartOwedError extends Error {
+  readonly code = 'restart_owed';
+  constructor() {
+    super('YouEye is finishing the last change; try again in a minute.');
+    this.name = 'RestartOwedError';
+  }
+}
+
+/**
+ * Refuses a change while Spine owes the Control Panel a restart (`GET /api/control/restart`: one waits, or is being
+ * made). A Spine that does not answer within 5 seconds refuses nothing here: the change's own steps say what is wrong.
+ * The box's own resume of an unfinished change is refused the same way and tried again on its back-off (recovery.ts),
+ * as while a part of the box still starts: the owed restart starts the Control Panel again, and it resumes the change.
+ */
+async function refuseWhileRestartOwed(): Promise<void> {
+  let status: Awaited<ReturnType<typeof spineClient.controlRestartStatus>>;
+  try {
+    status = await spineClient.controlRestartStatus(5_000);
+  } catch {
+    return;
+  }
+  if (status?.waiting === true || status?.restarting === true) throw new RestartOwedError();
+}
 
 /** The resumed change found its journal gone (finished or put back meanwhile): nothing to run. */
 class NothingLeftToResume extends Error {
@@ -335,30 +363,58 @@ async function updateCaddyDomain(
 // ─── Homegrown identity_clients re-sync ───────────────────
 
 /**
- * Re-sync an installed app's homegrown OAuth client (`identity_clients`) to a new
- * domain by domain-replacing its stored `redirect_uris`, PRESERVING the client_secret.
- * (The back-channel is internal/domain-free; only redirect_uris carry the domain.)
- * Non-domain callbacks like `app://oauth` pass through unchanged. No-op if the
- * client doesn't exist. Used for env-OIDC apps; integration apps are additionally re-applied.
+ * Move the app's OAuth client to the new address, keeping its client secret and issuer kind. `rendered`: the app's
+ * callbacks from its rename's render context (`renameRender`): they and the two logout destinations are registered as
+ * an install registers them, and the back-channel logout address from its declared path. Without them (the installed
+ * manifest is gone) the addresses on the app's old origin move to its new one and app-scheme callbacks stay.
  */
 async function resyncClientRedirectUris(
   clientId: string,
   oldDomain: string,
   newDomain: string,
+  subdomain: string,
+  rendered?: { callbacks: string[]; backchannelPath?: string },
 ): Promise<void> {
   const existing = await getClient(clientId);
   if (!existing) return;
-  const newRedirectUris = (existing.redirect_uris || []).map((uri) => replaceAll(uri, oldDomain, newDomain));
+  const oldAppUrl = `https://${subdomain}.${oldDomain}`;
+  const newAppUrl = `https://${subdomain}.${newDomain}`;
+  const oldBoxRoot = `https://${oldDomain}/`;
+  const newBoxRoot = `https://${newDomain}/`;
+  const rewrite = (uri: string) => replaceOrigin(uri, newAppUrl, oldAppUrl);
+  const redirects = existing.redirect_uris || [];
+  const logout = existing.post_logout_redirect_uris;
+  let redirectUris: string[];
+  let postLogoutRedirectUris: string[];
+  let backchannelLogoutUri: string | null;
+  if (rendered?.callbacks.length) {
+    redirectUris = rendered.callbacks;
+    postLogoutRedirectUris = [newBoxRoot, `${newAppUrl}/`];
+    backchannelLogoutUri = rendered.backchannelPath ? `${newAppUrl}${rendered.backchannelPath}`
+      : existing.backchannel_logout_uri ? rewrite(existing.backchannel_logout_uri) : null;
+  } else {
+    const hasOldPair = logout.includes(oldBoxRoot) && logout.includes(`${oldAppUrl}/`);
+    const hasNewPair = logout.includes(newBoxRoot) && logout.includes(`${newAppUrl}/`);
+    const callbacksMoved = redirects.some(uri => replaceOrigin(uri, '', newAppUrl) !== uri)
+      && redirects.every(uri => rewrite(uri) === uri);
+    redirectUris = redirects.map(rewrite);
+    // One destination can have the same address as the other destination before the change. Move both as a pair.
+    postLogoutRedirectUris = !hasNewPair && (hasOldPair || !callbacksMoved)
+      ? logout.map(uri => uri === oldBoxRoot ? newBoxRoot : rewrite(uri))
+      : logout;
+    backchannelLogoutUri = existing.backchannel_logout_uri ? rewrite(existing.backchannel_logout_uri) : null;
+  }
   await createOAuthClient({
     clientId: existing.client_id,
     name: existing.name,
-    redirectUris: newRedirectUris,
-    postLogoutRedirectUris: existing.post_logout_redirect_uris.map((uri) => replaceAll(uri, oldDomain, newDomain)),
+    redirectUris,
+    postLogoutRedirectUris,
     scopes: existing.scopes,
     roleClaim: existing.role_claim,
+    // The issuer kind stays; a public issuer is on the identity host, so it moves with the domain (`issuer.ts`).
+    publicIssuer: existing.public_issuer === true,
     clientSecret: existing.client_secret, // preserve — no secret rotation on a domain change
-    backchannelLogoutUri: existing.backchannel_logout_uri
-      ? replaceAll(existing.backchannel_logout_uri, oldDomain, newDomain) : null,
+    backchannelLogoutUri,
   });
 }
 
@@ -389,10 +445,15 @@ function containerEntries(meta: InstallMetadata): Array<{ containerName: string;
     .filter((c) => !!c.containerName);
 }
 
+function replaceOrigin(value: string, to: string, from: string): string {
+  if (!value.startsWith(from)) return value;
+  const path = value.slice(from.length);
+  return /^(?:[/?#]|$)/.test(path) ? to + path : value;
+}
+
 /**
- * Replace the old domain in a container's env file (/etc/<container>.env).
- * This is how the install engine provisions LXD (native) app env — IDENTITY_URL,
- * APP_URL, <APP>_EXTERNAL_URL etc. all live here. Returns true when changed.
+ * Replace the old domain in a container's env file (/etc/<container>.env): only for an app whose installed manifest is
+ * gone (`renameRender` renders every other app's environment again). Returns true when changed.
  * `beforeWrite` runs once a rewrite is needed, before the file changes (the caller marks the container as waiting for
  * its restart there): when it throws, the file is left as it was, so a changed file never lacks its mark.
  */
@@ -414,6 +475,7 @@ export async function updateContainerEnvFile(
   }
   if (!content.includes(oldDomain) && !content.includes(identityOrigins?.[0] || '\0')) return false;
   const next = replacePlatformUrls(content, oldDomain, newDomain, identityOrigins);
+  if (content === next) return false;
   const b64 = Buffer.from(next).toString('base64');
   await beforeWrite?.();
   const write = await execShell(containerName, `echo '${b64}' | base64 -d > ${envPath}`, { timeout: 10_000 });
@@ -424,8 +486,8 @@ export async function updateContainerEnvFile(
 }
 
 /**
- * Replace the old domain in a container's Incus `environment.*` config keys.
- * This is how OCI (market) app env is provisioned. Returns true when changed.
+ * Replace the old domain in a container's Incus `environment.*` config keys: only for an app whose installed manifest
+ * is gone, as `updateContainerEnvFile`. Returns true when changed.
  */
 async function updateContainerEnvConfig(
   containerName: string,
@@ -440,7 +502,8 @@ async function updateContainerEnvConfig(
 
   for (const [key, value] of Object.entries(config)) {
     if (key.startsWith('environment.') && typeof value === 'string' && (value.includes(oldDomain) || value.includes(identityOrigins?.[0] || '\0'))) {
-      updates[key] = replacePlatformUrls(value, oldDomain, newDomain, identityOrigins);
+      const next = replacePlatformUrls(value, oldDomain, newDomain, identityOrigins);
+      if (next !== value) updates[key] = next;
     }
   }
 
@@ -454,174 +517,244 @@ async function updateContainerEnvConfig(
   return true;
 }
 
+/** Context values that follow the box's names: rendered fresh for the new ones, never taken from the environment. */
+const RENAMED_PATH = /^(?:identity\.(?:external_url|name)|sso\.(?:callback_url|authorize_url|logout_url))$/;
+
+/** What a rename writes for one app, every value resolved before the first write. */
+interface AppRename {
+  ctx: Partial<VariableContext>;
+  /** Each container's env values, entrypoint and config files, from the installed manifest's templates. */
+  renders: InputRender[];
+  /** The app's sign-in callbacks as an install registers them (manifest order), on the new address. */
+  callbacks: string[];
+  /** Writes a container's share as a change of the app's values does (marked as waiting for its restart). */
+  writer: InputSettingsDeps;
+}
+
+/** What `renameRender` renders: every template (a rename), or only those `uses` picks, with the language `locale`. */
+interface RenderOptions {
+  /** The language to render (a language change renders it before or while the box's settings save it). */
+  locale?: string;
+  /** Only the env values, commands and config files whose template this picks; every one when absent. */
+  uses?: (template: string | undefined) => boolean;
+}
+
+/** A template that uses a credential the box hands the app (`updateConfigurationContext`'s protected values). */
+const PROTECTED_REFERENCE = /\$\{\s*(?:database|sso|identity|youeye|ai)\./;
+
 /**
- * Build a best-effort variable context for rendering config files that don't
- * exist yet (a manifest gained a configFile after this app was installed).
- * Existing rendered files are updated via string replacement instead and never
- * need this context.
+ * A rename renders the app again, as an app update does: the render context of the box as it is now (its settings
+ * already hold the new domain, site name and YouEye ID address) with the app's stored values, never minted or changed:
+ * its secrets, chosen sign-in and inputs from their stores, its OAuth client, database password, gateway token and
+ * YouEye AI key as an install or an update gives them, and the credentials its environment holds
+ * (`updateConfigurationContext`). Every env value, entrypoint and config file then comes from its template, so an
+ * owner's edit to a templated file is replaced, as by every update; a value for a feature the app has off (a key its
+ * containers do not hold whose template uses such a credential) stays off, as an update keeps it. A value that cannot
+ * be rendered refuses the app before anything is written, and the same context renders the same values on a retry.
+ * A language change renders the app the same way, only what uses the language (`applyLanguageToApp`).
  */
-async function buildRenderContext(
-  manifest: AppManifest,
-  meta: InstallMetadata,
-  newDomain: string,
-): Promise<Record<string, unknown>> {
-  const fqdn = `${meta.subdomain}.${newDomain}`;
-  const appUrl = `https://${fqdn}`;
-
-  // Secrets from disk (never regenerated here)
-  const secrets: Record<string, string> = {};
+export async function renameRender(
+  meta: InstallMetadata, manifest: AppManifest, newDomain: string, identityOrigin?: string, options: RenderOptions = {},
+): Promise<AppRename> {
+  const { installedEnvironments, serverDeps, templateRenders } = await import('@/lib/market/app-inputs-settings');
+  const { readAppInputs } = await import('@/lib/market/app-inputs');
+  const { updateConfigurationContext, withSignInOff } = await import('@/lib/market/update-configuration');
+  const { buildCanonicalContext, clearPlatformContextCache } = await import('@/lib/market/platform-env');
   const { readAppSecret } = await import('@/lib/infrastructure/secrets');
-  for (const sec of manifest.secrets || []) {
-    // A missing secret is left unresolved; rendering is wrapped in try/catch.
-    const value = await readAppSecret(meta.appId, sec.name).catch(() => null);
-    if (value) secrets[sec.name] = value;
+  const { secretsInUse } = await import('@/lib/market/manifest-secrets');
+  const appId = meta.appId;
+  // The app's own credentials as the install made them: its OAuth client, database password and gateway token.
+  const clientId = meta.ssoClientId || meta.ssoSlug;
+  const client = clientId && (meta.hasSSO ?? meta.enableSSO) ? await getClient(clientId) : null;
+  const sso = clientId && client?.client_secret ? { clientId, clientSecret: client.client_secret, slug: meta.ssoSlug || clientId,
+    publicIssuer: client.public_issuer === true } : undefined;
+  const dbPassword = manifest.database ? await readAppSecret(appId, 'db_password') ?? undefined : undefined;
+  const templates = JSON.stringify([manifest.env_mapping, manifest.containers.map((c) => [c.environment, c.command]),
+    (manifest.configFiles ?? []).map((file) => file.template)]);
+  let appToken: string | undefined;
+  if (/\$\{\s*youeye\.app_token\s*\}/.test(templates)) {
+    const { appServiceCredentials } = await import('@/lib/apps/service-credential-store');
+    // Not ready: the token its environment holds renders a value that is exactly it; anything else refuses.
+    appToken = await appServiceCredentials.runtimeSecret(appId).catch(() => undefined);
   }
-
-  // Sidecars (internal DNS names are domain-free)
-  const sidecar: Record<string, { host: string; url?: string }> = {};
-  for (const c of manifest.containers) {
-    if (c.primary || manifest.containers.length === 1) continue;
-    const host = `${getContainerName(meta.appId, c.name, manifest.containers.length)}.${CONTAINER_DOMAIN}`;
-    sidecar[c.name] = { host, url: c.port ? `http://${host}:${c.port}` : undefined };
+  // YouEye AI on: the values the app got when it was turned on (managed-ai.ts), with the key it holds.
+  const aiKey = meta.aiConnection ? await readAppSecret(appId, 'pointer_api_key') : null;
+  clearPlatformContextCache();
+  const canonical = await buildCanonicalContext(manifest,
+    { appId, subdomain: meta.subdomain, domain: newDomain, ...(aiKey ? { aiSettings: { enabled: true, runtimeCredential: aiKey } } : {}) },
+    sso, dbPassword, appToken, meta.usePerAppBridge === true);
+  if (canonical.platform?.domain !== newDomain || (identityOrigin && canonical.identity?.external_url !== identityOrigin)) {
+    throw new Error(options.locale
+      ? `${appId}: an address change has not reached this app yet`
+      : `${appId}: the box's settings do not hold the new address yet. Retry the URL change.`);
   }
-
-  // Platform context — read fresh settings (the domain was already persisted)
-  let locale = 'en';
-  let timezone = 'UTC';
-  let siteName = 'YouEye';
-  try {
-    const raw = await settingsService.getRaw() as Record<string, unknown>;
-    locale = (raw.language as string) || 'en';
-    siteName = (raw.site_name as string) || 'YouEye';
-  } catch { /* defaults */ }
-  // The zone apps get: the box's (youeye.yaml `timezone`), as at install (`readPlatformTimezone`).
-  try {
-    const { getPlatformContext } = await import('@/lib/market/platform-env');
-    timezone = (await getPlatformContext()).timezone || 'UTC';
-  } catch { /* UTC */ }
-
-  // SSO client (existing credentials, never rotated here)
-  let ssoClientSecret = '';
-  const ssoClientId = meta.ssoClientId || meta.ssoSlug || '';
-  if (ssoClientId) {
-    try {
-      const client = await getClient(ssoClientId);
-      ssoClientSecret = client?.client_secret || '';
-    } catch { /* best-effort */ }
+  if (options.locale && canonical.platform) canonical.platform = { ...canonical.platform, locale: options.locale };
+  // A secret is rendered from its store, never from what a container holds: one the app uses that cannot be read
+  // changes nothing. "Uses" is the update's own measure (manifest-secrets.ts `secretsInUse`: templates, jobs, routes,
+  // setup files other than the install's), so a secret no YouEye wrote that only an install setup used
+  // (`neverWrittenSecrets`) is not needed, and one the running app may use elsewhere still refuses, as an update does.
+  const used = secretsInUse(manifest);
+  const secret: Record<string, string> = {};
+  const missing: string[] = [];
+  for (const spec of (manifest.secrets ?? []).filter((declared) => used.has(declared.name))) {
+    const value = await readAppSecret(appId, spec.name).catch(() => null);
+    if (value) secret[spec.name] = value;
+    else missing.push(spec.name);
   }
+  if (missing.length) throw new Error(`${appId}: the box cannot read a secret it uses, ${missing.join(', ')}`);
+  const environments = await installedEnvironments(meta, manifest);
+  let ctx = updateConfigurationContext(manifest, environments, { ...canonical, secret },
+    (path, value) => RENAMED_PATH.test(path) ? null : value);
+  // The owner's values (`inputs:`), kept beside the secrets.
+  ctx = { ...ctx, input: await readAppInputs(meta.appId, manifest) };
+  const appUrl = `https://${meta.subdomain}.${newDomain}`;
+  const declared = manifest.sso ? [manifest.sso.callback_path, ...(manifest.sso.additional_callbacks ?? [])] : [];
+  // As an install registers them: a path on the app, or an app's own custom-scheme address as written.
+  const rendered = declared.map((callback) => callback.startsWith('/') ? `${appUrl}${resolveVariables(callback, ctx)}` : callback);
+  if (manifest.sso && ctx.sso) ctx.sso.callback_url = rendered[0];
+  if (!meta.enableSSO) ctx = withSignInOff(ctx);
+  const renders = templateRenders(manifest, meta, ctx, options.uses ?? (() => true));
+  for (const render of renders) {
+    const name = meta.containers.find((container) => container.containerName === render.containerName)?.name ?? '';
+    const spec = manifest.containers.find((container) => container.name === name);
+    const declarations = { ...(spec?.primary ? manifest.env_mapping : {}), ...spec?.environment };
+    for (const key of Object.keys(render.env)) {
+      if (PROTECTED_REFERENCE.test(declarations[key] ?? '') && !Object.hasOwn(environments[name] ?? {}, key)) delete render.env[key];
+    }
+  }
+  return { ctx, renders, callbacks: meta.enableSSO ? rendered : [], writer: await serverDeps() };
+}
 
-  // No lease (or no answer): ${app.network_cidr} stays unset, so a template that uses it fails to render.
-  const lease = await import('@/lib/incus/app-network')
-    .then(({ getAppNetworkLease }) => getAppNetworkLease(meta.appId)).catch(() => null);
-  const networkCidr = lease?.cidr || undefined;
-  // The Docker API stand-in on the app's gateway (manifest `exec:`); unset without a lease, like the CIDR.
-  const exec = manifest.exec?.length && lease?.gateway ? { docker_host: `tcp://${lease.gateway}:${APP_EXEC_PORT}` } : undefined;
-  return {
-    platform: {
-      domain: newDomain,
-      locale,
-      timezone,
-      site_name: siteName,
-    },
-    app: {
-      id: meta.appId,
-      name: manifest.metadata?.name || meta.appId,
-      subdomain: meta.subdomain,
-      fqdn,
-      url: appUrl,
-      internal_url: '',
-      ...(networkCidr ? { network_cidr: networkCidr } : {}),
-    },
-    sidecar,
-    // The app's other web addresses follow the domain like its own.
-    ...(manifest.routes?.length ? { route: routeVariables(manifest, meta.subdomain, newDomain) } : {}),
-    secret: secrets,
-    // The owner's values (`inputs:`), kept beside the secrets.
-    input: await import('@/lib/market/app-inputs').then(({ readAppInputs }) => readAppInputs(meta.appId, manifest)).catch(() => ({})),
-    sso: {
-      slug: meta.ssoSlug || '',
-      client_id: ssoClientId,
-      client_secret: ssoClientSecret,
-    },
-    ...(exec ? { exec } : {}),
-  };
+/** An app with a chosen sign-in is never changed without its installed manifest (its credentials' templates). */
+function manifestUnavailable(appId: string): string {
+  return `${appId}'s installed manifest could not be read, and its chosen sign-in needs it`;
 }
 
 /**
- * Refresh manifest-declared config files for the new domain.
- * - Rendered file exists → exact string replacement (secrets untouched).
- * - Rendered file missing → render fresh from the manifest template (covers
- *   manifests that gained a configFile after this app was installed, e.g. the
- *   Nextcloud trusted-domains file).
+ * An app whose install record says it is being installed (its installed manifest comes at the install's end): while
+ * its install runs, that is the reason; an install that stopped (an interrupted restore keeps its record until the
+ * owner restores or removes the app) never finishes by itself.
  */
-/** A config file rewritten for a domain change, and the volumes it lives on (its host-side check). */
-type RefreshedConfigFile = {
-  containerName: string;
-  spec: ConfigFileSpec;
-  context: Record<string, unknown>;
-  volumes?: StorageVolumeMeta[];
-};
+function installingReason(appId: string, change = 'the address change'): string | null {
+  const running = installRunning(appId);
+  if (running === null) return null; // The installs cannot be read (a damaged record): the render's own reason stands.
+  return running ? `it is still being installed; try ${change} again when it has finished`
+    : `its install did not finish; finish or remove the app, then try ${change} again`;
+}
 
-async function refreshConfigFiles(
-  manifest: AppManifest,
-  meta: InstallMetadata,
-  oldDomain: string,
-  newDomain: string,
-  warn: (message: string) => void,
-  identityOrigins?: [string, string],
-): Promise<RefreshedConfigFile[]> {
-  const configFiles: ConfigFileSpec[] = manifest.configFiles || [];
-  if (configFiles.length === 0) return [];
+/** Whether an install of the app runs now; null when the installs cannot be read. */
+function installRunning(appId: string): boolean | null {
+  try {
+    return getAllActiveInstalls().some(operation => operation.appId === appId);
+  } catch {
+    return null;
+  }
+}
 
-  const refreshed: RefreshedConfigFile[] = [];
-  const ctx = await buildRenderContext(manifest, meta, newDomain);
-  for (const cf of configFiles) {
-    const target = meta.containers.find((container) => container.name === cf.container);
-    if (!target) {
-      warn(`${meta.appId}: config file targets unknown container ${cf.container}`);
-      continue;
-    }
-    let resolvedPath: string;
-    try {
-      resolvedPath = resolveVariables(cf.path, ctx);
-    } catch {
-      resolvedPath = cf.path.split('${app.id}').join(meta.appId);
-    }
-
-    const volumes = target.type === 'oci'
-      ? meta.storageVolumes?.filter((volume) => volume.containerName === target.containerName)
-      : undefined;
-    refreshed.push({ containerName: target.containerName, spec: cf, context: ctx, volumes });
-    let existing: string | null = null;
-    try {
-      existing = (await readConfigFile(target.containerName, cf, ctx, volumes)).toString('utf8');
-    } catch {
-      existing = null;
-    }
-
-    if (existing !== null) {
-      if (existing.includes(oldDomain) || existing.includes(identityOrigins?.[0] || '\0')) {
-        try {
-          await writeConfigFileToStorage(
-            target.containerName,
-            cf,
-            ctx,
-            volumes,
-            Buffer.from(replacePlatformUrls(existing, oldDomain, newDomain, identityOrigins), 'utf8'),
-          );
-        } catch (err) {
-          throw new Error(`${meta.appId}: failed to update config file ${resolvedPath}: ${err}`);
-        }
+/**
+ * The files the change writes again on the app's volumes (step 2 of `updateInstalledAppLocked`, `writeAllConfigFiles`),
+ * checked as an update checks them up front (`checkStoredConfigFolders`): the writer cannot change the mode of a file
+ * or folder that is already there, so one whose mode is not the manifest's would stop the change past its first stage,
+ * where it can only be retried and fails the same way every time. Refused here, naming the app and the folder.
+ */
+async function renameStoredFilesCheck(rename: AppRename): Promise<void> {
+  const { checkStoredConfigFolders, configVolumeTarget } = await import('@/lib/market/config-writer');
+  for (const render of rename.renders) {
+    if (!render.volumes) continue;
+    for (const file of render.files) {
+      const folder = file.path.slice(0, file.path.lastIndexOf('/')) || '/';
+      if (configVolumeTarget(file, render.volumes, rename.ctx).readOnly) {
+        throw new Error(`its file in ${folder} is on storage the app cannot write`);
       }
-    } else {
       try {
-        await writeConfigFileToStorage(target.containerName, cf, ctx, volumes);
-      } catch (err) {
-        warn(`${meta.appId}: failed to render config file ${cf.path}: ${err}`);
+        await checkStoredConfigFolders(file, rename.ctx, render.volumes, () => undefined);
+      } catch (error) {
+        // Its mode message ("The app file in … has mode …") becomes a reason inside the refusal's list; any other
+        // error (Incus's own) is passed on as it is.
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(message.replace(/^The app (file|folder) /, 'the app $1 '));
       }
     }
   }
-  return refreshed;
+}
+
+/**
+ * The apps being installed now: the app queue's running install or bundle (each member app: a bundle reads the domain
+ * once, at its start, and its members are never tracked) and every install the tracker follows (a restore's too).
+ */
+async function runningInstalls(): Promise<string[]> {
+  const apps: string[] = [];
+  try {
+    const { runningAppJob } = await import('@/lib/market/app-queue');
+    const job = runningAppJob();
+    if (job && (job.kind === 'install' || job.kind === 'bundle')) apps.push(...job.apps);
+  } catch {
+    // The queue cannot be read here: the tracker and the apps' own records decide.
+  }
+  try {
+    apps.push(...getAllActiveInstalls().map(install => install.appId));
+  } catch {
+    // The installs cannot be read (a damaged record): the apps' own records decide.
+  }
+  return apps;
+}
+
+/** Apps a new change cannot render, found before it moves anything (`renamePreflight`): a refusal, nothing to settle. */
+class RenameAppsRefusedError extends Error {
+  readonly code = 'rename_apps_refused';
+  constructor(readonly apps: string[], reasons: string[]) {
+    super(`The address change did not start. ${apps.length === 1 ? 'An app cannot' : 'Apps cannot'} follow the new address: `
+      + `${reasons.join('; ')}.`);
+  }
+}
+
+/**
+ * Every app is rendered, with the box's names as they are, before a change moves anything (`renameRender`, the same
+ * render the change runs for each app): a stored value an app cannot be rendered without (a secret its templates use
+ * that the box cannot read, its OAuth client, a gateway token in a composed value) or a missing installed manifest for
+ * an app with a chosen sign-in refuses the change here, each app named in the progress, and nothing moves. What a
+ * render can refuse on comes from the app's stored values, never from the names, so the change finds the same.
+ */
+async function renamePreflight(
+  apps: InstallMetadata[], domain: string, installedManifests: ReadonlyMap<string, AppManifest> | undefined,
+  onEvent: ReconfigureEventCallback, runningBefore: string[] = [],
+): Promise<void> {
+  const refused: string[] = [];
+  const reasons: string[] = [];
+  for (const meta of apps) {
+    try {
+      // An app being installed refuses the change whatever it holds yet: its install would finish on the old names.
+      const installing = meta.lifecycleState === 'installing' ? installingReason(meta.appId) : null;
+      if (installing) throw new Error(installing);
+      const manifest = installedManifests?.get(meta.appId) ?? await fetchAppManifest(meta.appId);
+      if (manifest) await renameStoredFilesCheck(await renameRender(meta, manifest, domain));
+      else if (meta.credentials?.some(entry => entry.choose)) throw new Error(manifestUnavailable(meta.appId));
+    } catch (error) {
+      // The reason without the app's name in front (renameRender's messages start with it). An app whose install has
+      // not finished has no installed manifest or stored values yet: that is the reason, not what is missing.
+      const reason = (meta.lifecycleState === 'installing' ? installingReason(meta.appId) : null)
+        ?? (error instanceof Error ? error.message : String(error)).replace(new RegExp(`^${meta.appId}: `), '');
+      refused.push(meta.appId);
+      reasons.push(`${meta.appId}: ${reason}`);
+      console.warn(`[Reconfigure] ${meta.appId} cannot follow the new address: ${reason}`);
+      // The step names the app already (Settings, `youeye domain set`).
+      onEvent({ step: `app_${meta.appId}`, status: 'error', message: `cannot follow the new address: ${reason}` });
+    }
+  }
+  // An install reads the box's domain when its turn in the app queue comes, and saves its install record only after
+  // its first steps (the image and artifact downloads, its network and storage): until then it is in no list above,
+  // and it would finish on the old names. The installs running before the apps were listed (`runningBefore`: one that
+  // ended since is in neither list) and now refuse the change. A job that waits its turn starts only once the change
+  // has ended (the queue waits while one runs, app-queue.ts).
+  for (const install of [...runningBefore, ...await runningInstalls()].map(appId => ({ appId }))) {
+    if (refused.includes(install.appId)) continue;
+    const reason = 'it is still being installed; try the address change again when it has finished';
+    refused.push(install.appId);
+    reasons.push(`${install.appId}: ${reason}`);
+    console.warn(`[Reconfigure] ${install.appId} cannot follow the new address: ${reason}`);
+    onEvent({ step: `app_${install.appId}`, status: 'error', message: `cannot follow the new address: ${reason}` });
+  }
+  if (refused.length) throw new RenameAppsRefusedError(refused, reasons);
 }
 
 /**
@@ -658,12 +791,14 @@ async function updateInstalledAppLocked(
   const appId = meta.appId;
   const containers = containerEntries(meta);
   const containerNames = containers.map((c) => c.containerName);
+  const manifest = installedManifest ?? await fetchAppManifest(appId);
+  if (!manifest && meta.credentials?.some(entry => entry.choose)) throw new Error(manifestUnavailable(appId));
+  // Everything the app gets is rendered before the first write: a value that cannot be rendered changes nothing.
+  const rename = manifest ? await renameRender(meta, manifest, newDomain, identityOrigins?.[1]) : undefined;
 
-  // 1. Propagate the new domain into container environments.
-  //    Exact string replacement: subdomains and secrets are untouched, and this
-  //    works even when the Market catalog is unreachable. Both mechanisms are
-  //    attempted for every container — LXD apps use /etc/<name>.env, OCI apps
-  //    use Incus environment.* config; the other path is a cheap no-op.
+  // 1. The new names in the containers' environments: rendered from the manifest (`renameRender`), or with the old
+  //    domain replaced when the installed manifest is gone. Each written container is marked as waiting for its
+  //    restart in the same write (an env file: before it changes).
   // A platform key the manifest declares for a container keeps the app's value there, as at install and in the
   // propagation step after this one.
   let platformEnvFor: ((containerName: string) => Record<string, string>) | undefined;
@@ -675,19 +810,30 @@ async function updateInstalledAppLocked(
     }
   }
   for (const { containerName } of containers) {
-    try {
-      // Marked before the file changes: a mark that can't be set leaves the file as it was.
-      await updateContainerEnvFile(containerName, oldDomain, newDomain, identityOrigins, async () => {
-        const { markEnvRestartPending } = await import('@/lib/market/propagation');
-        await markEnvRestartPending(containerName);
-      });
-    } catch (err) {
-      warn(`${appId}: env file update failed for ${containerName}: ${err}`);
-    }
-    try {
-      await updateContainerEnvConfig(containerName, oldDomain, newDomain, identityOrigins);
-    } catch (err) {
-      warn(`${appId}: env config update failed for ${containerName}: ${err}`);
+    if (rename) {
+      const render = rename.renders.find(candidate => candidate.containerName === containerName);
+      if (render && (Object.keys(render.env).length || render.entrypoint)) {
+        try {
+          await rename.writer.writeContainer(render);
+        } catch (err) {
+          warn(`${appId}: env update failed for ${containerName}: ${err}`);
+        }
+      }
+    } else {
+      try {
+        // Marked before the file changes: a mark that can't be set leaves the file as it was.
+        await updateContainerEnvFile(containerName, oldDomain, newDomain, identityOrigins, async () => {
+          const { markEnvRestartPending } = await import('@/lib/market/propagation');
+          await markEnvRestartPending(containerName);
+        });
+      } catch (err) {
+        warn(`${appId}: env file update failed for ${containerName}: ${err}`);
+      }
+      try {
+        await updateContainerEnvConfig(containerName, oldDomain, newDomain, identityOrigins);
+      } catch (err) {
+        warn(`${appId}: env config update failed for ${containerName}: ${err}`);
+      }
     }
     // The platform keys (site name, timezone, locale, version) ride on this restart: the propagation step after
     // the URL change then finds them in place and does not restart the app a second time.
@@ -702,12 +848,17 @@ async function updateInstalledAppLocked(
     }
   }
 
-  // 2. Refresh manifest-declared config files (SearXNG settings.yml,
-  //    Nextcloud trusted-domains file, ...).
-  const manifest = installedManifest ?? await fetchAppManifest(appId);
-  let refreshedConfigFiles: RefreshedConfigFile[] = [];
-  if (manifest) {
-    refreshedConfigFiles = await refreshConfigFiles(manifest, meta, oldDomain, newDomain, warn, identityOrigins);
+  // 2. The manifest's config files (SearXNG settings.yml, Nextcloud trusted-domains file, ...), rendered again as an
+  //    app update writes them.
+  if (rename) {
+    for (const render of rename.renders.filter(candidate => candidate.files.length)) {
+      const name = meta.containers.find(container => container.containerName === render.containerName)!.name;
+      try {
+        await writeAllConfigFiles(render.files, name, render.containerName, rename.ctx, render.volumes);
+      } catch (err) {
+        throw new Error(`${appId}: config files of ${render.containerName} could not be written: ${err}`);
+      }
+    }
   } else {
     warn(`${appId}: manifest unavailable — config file refresh skipped (env updated)`);
   }
@@ -721,8 +872,8 @@ async function updateInstalledAppLocked(
       await envRestartDone(appId, container.containerName);
     }
 
-    for (const configFile of refreshedConfigFiles) {
-      await enforceConfigFilePermissions(configFile.containerName, configFile.spec, configFile.context, configFile.volumes);
+    for (const render of rename?.renders ?? []) {
+      for (const file of render.files) await enforceConfigFilePermissions(render.containerName, file, rename!.ctx, render.volumes);
     }
 
     // Wait for the primary container to be ready before running SSO steps
@@ -733,10 +884,12 @@ async function updateInstalledAppLocked(
     // discovery document). Runs AFTER restart so it hits the fresh process.
     if (manifest) {
       try {
+        const variables = await installedSetupVariables(manifest, meta, { domain: newDomain });
+        if (variables.sso && rename?.callbacks.length) variables.sso.callback_url = rename.callbacks[0];
         await runSetup(manifest, 'url-change', {
           appId,
           containers: setupContainers(manifest, meta),
-          variables: await installedSetupVariables(manifest, meta, { domain: newDomain }),
+          variables,
         });
       } catch (err) {
         logOperationFailure(`url-change setup of ${appId}`, err);
@@ -777,11 +930,12 @@ async function updateInstalledAppLocked(
 
   // 5. Re-sync the homegrown OIDC client(s) to the new domain.
   if (meta.enableSSO) {
-    // (a) Base app client: domain-replace its redirect_uris, PRESERVING the secret.
     const baseClientId = meta.ssoClientId || meta.ssoSlug;
+    // (a) Base app client: domain-replace its redirect_uris, PRESERVING the secret.
     if (baseClientId) {
       try {
-        await resyncClientRedirectUris(baseClientId, oldDomain, newDomain);
+        await resyncClientRedirectUris(baseClientId, oldDomain, newDomain, meta.subdomain, rename && manifest?.sso
+          ? { callbacks: rename.callbacks, backchannelPath: manifest.sso.backchannel_logout_path } : undefined);
       } catch (err) {
         warn(`${appId}: failed to re-sync redirect_uris: ${err}`);
       }
@@ -853,6 +1007,7 @@ async function waitForPrimary(appId: string, manifest: AppManifest): Promise<voi
       const ip = await getContainerIP(primaryContainerName);
       if (!ip) continue;
       const res = await fetch(`http://${ip}:${primaryPort}/`, {
+        redirect: 'manual',
         signal: AbortSignal.timeout(3000),
       });
       // Only the status counts; an unread body would keep its connection paused.
@@ -897,6 +1052,217 @@ export async function runPendingUrlChangeSetup(meta: InstallMetadata): Promise<v
     delete meta.urlChangeSetupPending;
     await saveInstallMetadata(meta);
   }
+}
+
+// ─── Language Change ──────────────────────────────────────
+
+const USES_LOCALE = /\$\{\s*platform\.locale\s*\}/;
+const usesLocale = (template: string | undefined) => typeof template === 'string' && USES_LOCALE.test(template);
+
+/**
+ * Whether the app's installed manifest gives it anything from the box language (`${platform.locale}`): an env value
+ * of any container, an OCI container's command, or a config file (SearXNG's settings.yml `default_lang`).
+ */
+export function manifestUsesLocale(manifest: AppManifest): boolean {
+  return Object.values(manifest.env_mapping ?? {}).some(usesLocale)
+    || manifest.containers.some((spec) => Object.values(spec.environment ?? {}).some(usesLocale)
+      || (spec.type === 'oci' && usesLocale(spec.command)))
+    || (manifest.configFiles ?? []).some((file) => usesLocale(file.template));
+}
+
+/** The env values (and entrypoint) a container holds now, and whether it still owes a restart after an earlier write. */
+async function heldEnvironment(render: InputRender): Promise<{ env: Record<string, string>; entrypoint?: string; pending: boolean }> {
+  const { ENV_RESTART_PENDING } = await import('@/lib/market/propagation');
+  const instance = await incusRequest<{ config?: Record<string, string> }>('GET', `/1.0/instances/${encodeURIComponent(render.containerName)}`);
+  if (instance.type === 'error') throw new Error(`${render.containerName}: ${instance.error || instance.status}`);
+  const config = instance.metadata?.config ?? {};
+  let env: Record<string, string>;
+  if (render.type === 'oci') {
+    env = Object.fromEntries(Object.entries(config).filter(([key]) => key.startsWith('environment.'))
+      .map(([key, value]) => [key.slice('environment.'.length), value]));
+  } else {
+    const { parseEnvFile } = await import('@/lib/market/app-inputs-settings');
+    const { incusDownloadFile } = await import('@/lib/incus/server');
+    // Never taken for empty: the write keeps every line it does not set, so the file must be there to compare with.
+    const file = `/etc/${render.containerName}.env`;
+    env = parseEnvFile((await incusDownloadFile(render.containerName, file).catch((error: unknown) => {
+      throw new Error(`${render.containerName}: its environment file could not be read: ${error instanceof Error ? error.message : String(error)}`);
+    })).toString('utf8'));
+  }
+  return { env, entrypoint: config['oci.entrypoint'], pending: config[ENV_RESTART_PENDING] === '1' };
+}
+
+/** A config file as the app holds it, or null when it cannot be read (not written yet, say). */
+async function heldFile(render: InputRender, file: ConfigFileSpec, ctx: Partial<VariableContext>): Promise<Buffer | null> {
+  try {
+    return await readConfigFile(render.containerName, file, ctx, render.volumes);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The containers a language change stopped and could not start again, in this process: its retry reports them while
+ * they stay stopped, instead of taking the change for done. Kept on a global, as more than one bundle may load this.
+ */
+function languageLeftDown(): Set<string> {
+  const holder = globalThis as unknown as Record<symbol, Set<string> | undefined>;
+  return holder[Symbol.for('youeye.language.left-down')] ??= new Set<string>();
+}
+
+/**
+ * A language change for one app (lib/language/service.ts), as the address change renders it (`renameRender`: the
+ * app's secrets, its address, its sidecars and its config files on the app's volume): every env value, command and
+ * config file whose template uses `${platform.locale}`, rendered whole with `locale` (`${app.url}/?lang=…` keeps its
+ * address, SearXNG's settings.yml its secret key), under the app's lock. Only what differs from what the app holds
+ * is written, a config file after the same mode checks an update makes (a file or folder whose mode changed refuses
+ * the app before anything is written); each running container written, or still owing a restart, is restarted once
+ * (the app's stop order, then its start order; what a failed restart stopped is started again), and its files' modes
+ * are checked again after its start (one that fails owes its restart again). A stopped container reads them at its
+ * next start and is never started by it. An app with nothing from the language, or that holds it all already, is left
+ * alone. The platform's `YOUEYE_LOCALE` rides on a container written or restarted anyway. Setup files are not run
+ * again (an app update does not run them either). Throws what went wrong (another operation holding the app too);
+ * true: it was written or restarted.
+ */
+export async function applyLanguageToApp(appId: string, locale: string): Promise<boolean> {
+  return withAppLifecycle(appId, async () => {
+    const { readInstallMetadata } = await import('@/lib/market/metadata');
+    const meta = await readInstallMetadata(appId);
+    if (!meta) return false; // Removed since the change listed it.
+    if (meta.lifecycleState === 'installing') {
+      // One that stopped (an interrupted restore keeps its record) never finishes by itself. One still running renders
+      // the language it read at its own start: the language change tries the app again once it has ended.
+      const stopped = installRunning(appId) === false && installingReason(appId, 'the language change');
+      if (stopped) throw new Error(stopped);
+      throw Object.assign(new Error('it is still being installed'), { name: 'AppInstallRunningError' });
+    }
+    const { readFrozenUpdateManifest } = await import('@/lib/market/frozen-manifest');
+    const manifest = await readFrozenUpdateManifest(appId).catch((error: unknown) => {
+      throw new Error(`its installed manifest could not be read: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    if (!manifestUsesLocale(manifest)) return false;
+    // Everything is rendered, and every file checked, before the first write.
+    const { ctx, renders, writer } = await renameRender(meta, manifest, meta.domain, undefined, { locale, uses: usesLocale });
+    const owed = new Set<string>();
+    const envWrites: InputRender[] = [];
+    const fileWrites: Array<{ render: InputRender; file: ConfigFileSpec }> = [];
+    const heldLocale = new Map<string, string | undefined>();
+    for (const render of renders) {
+      const held = await heldEnvironment(render);
+      heldLocale.set(render.containerName, held.env.YOUEYE_LOCALE);
+      if (Object.entries(render.env).some(([key, value]) => held.env[key] !== value)
+        || (render.entrypoint !== undefined && held.entrypoint !== render.entrypoint)) {
+        envWrites.push(render);
+        owed.add(render.containerName);
+      }
+      if (held.pending) owed.add(render.containerName);
+      for (const file of render.files) {
+        const content = Buffer.from(resolveVariables(file.template, ctx), 'utf8');
+        if ((await heldFile(render, file, ctx))?.equals(content)) continue;
+        if (render.volumes) await checkStoredConfigFolders(file, ctx, render.volumes, () => undefined);
+        fileWrites.push({ render, file });
+        owed.add(render.containerName);
+      }
+    }
+    // The platform's `YOUEYE_LOCALE` (every container's, unless the manifest declares it) rides on the write of a
+    // container that is written or restarted anyway; one that owes nothing is not restarted for it alone (the next
+    // settings propagation writes it).
+    const { getsPlatformKey } = await import('@/lib/market/propagation');
+    for (const [index, render] of renders.entries()) {
+      const held = heldLocale.get(render.containerName);
+      // A native container holds them in its instance config, not its env file (which the write sets): skipped.
+      if (render.type !== 'oci' || !owed.has(render.containerName) || held === undefined || held === locale
+        || !getsPlatformKey(meta, manifest, render.containerName, 'YOUEYE_LOCALE')) continue;
+      const withKey = { ...render, env: { ...render.env, YOUEYE_LOCALE: locale } };
+      renders[index] = withKey;
+      const written = envWrites.indexOf(render);
+      if (written >= 0) envWrites[written] = withKey; else envWrites.push(withKey);
+      for (const write of fileWrites) if (write.render === render) write.render = withKey;
+    }
+    // A container a failed restart left down that owes nothing now was started since (its mark cleared), or the app
+    // was installed again: no longer down.
+    const leftDown = languageLeftDown();
+    for (const { containerName } of meta.containers) if (!owed.has(containerName)) leftDown.delete(containerName);
+    if (owed.size === 0) return false;
+    for (const render of envWrites) await writer.writeContainer(render);
+    for (const { render, file } of fileWrites) {
+      // A file the container reads at its start: a written one waits for its restart like a written value.
+      if (!envWrites.includes(render)) {
+        const { markEnvRestartPending } = await import('@/lib/market/propagation');
+        await markEnvRestartPending(render.containerName);
+      }
+      await writer.writeFile(render, file, ctx);
+    }
+    // Only what runs is restarted, as a change of the app's values does. A stopped container reads them at its next
+    // start, whoever starts it (the owner, the app's own start, a repair), so it owes no restart; a Frozen one, or one
+    // whose state can't be read, keeps its mark for the next settings propagation. One that an earlier try of this
+    // process stopped and could not start again (`languageLeftDown`), of an app that should run, is reported, never taken
+    // for done while it is down: it keeps its mark.
+    const shouldRun = meta.desiredState !== 'stopped' && meta.enabled !== false;
+    const restarting: string[] = [];
+    const down: string[] = [];
+    for (const containerName of owed) {
+      const state = await containerState(containerName);
+      if (state === 'Running') restarting.push(containerName);
+      else if (state === 'Stopped' && shouldRun && leftDown.has(containerName)) down.push(containerName);
+      else if (state === 'Stopped') await envRestartDone(appId, containerName);
+    }
+    // One started since (by its owner, a repair) is no longer down.
+    for (const containerName of [...leftDown]) {
+      if (meta.containers.some((c) => c.containerName === containerName) && !down.includes(containerName)) leftDown.delete(containerName);
+    }
+    const reportDown = () => {
+      if (down.length) {
+        throw new Error(`${down.join(', ')} ${down.length === 1 ? 'is' : 'are'} stopped (an earlier restart could not start ${down.length === 1 ? 'it' : 'them'} again); ${down.length === 1 ? 'it reads' : 'they read'} the language at the next start`);
+      }
+    };
+    if (!restarting.length) {
+      reportDown();
+      return envWrites.length > 0 || fileWrites.length > 0;
+    }
+    try {
+      await writer.restart(meta, restarting);
+    } catch (error) {
+      // A stop or a start failed halfway: what it stopped is started again, so the app is not left down by a
+      // language change. Every container of the restart owes it again (a mark is cleared after each start, before
+      // the files' modes are checked): the retry restarts them and checks their files.
+      const { startContainer, waitForRunning } = await import('@/lib/incus/snapshot');
+      const { containerTargets, orderContainers } = await import('@/lib/apps/container-order');
+      const { markEnvRestartPending } = await import('@/lib/market/propagation');
+      for (const containerName of restarting) await markEnvRestartPending(containerName).catch(() => undefined);
+      const stopped = orderContainers(containerTargets(meta.containers).filter(({ name }) => restarting.includes(name)), 'start');
+      const notStarted: string[] = [];
+      for (const { name: containerName } of stopped) {
+        if (await containerState(containerName).catch(() => '') !== 'Stopped') continue;
+        await startContainer(containerName, { reason: 'language change' }).then(() => waitForRunning(containerName, 60))
+          .catch((startError: unknown) => {
+            notStarted.push(containerName);
+            console.warn(`[Reconfigure] ${appId}: ${containerName} could not be started again:`, startError);
+          });
+      }
+      for (const containerName of notStarted) leftDown.add(containerName);
+      if (notStarted.length) {
+        const said = error instanceof Error ? error.message : String(error);
+        throw new Error(`${said}; ${notStarted.join(', ')} could not be started again`);
+      }
+      throw error;
+    }
+    // Each restarted container's files that use the language, as an update checks them after its start.
+    for (const render of renders.filter((candidate) => restarting.includes(candidate.containerName))) {
+      for (const file of render.files) {
+        try {
+          await writer.enforceFile(render, file, ctx);
+        } catch (error) {
+          // Owed again: a retry restarts the container and checks the file once more, instead of finding it all done.
+          const { markEnvRestartPending } = await import('@/lib/market/propagation');
+          await markEnvRestartPending(render.containerName).catch(() => undefined);
+          throw error;
+        }
+      }
+    }
+    reportDown();
+    return true;
+  });
 }
 
 // ─── TLS Target Handling ──────────────────────────────────
@@ -1206,12 +1572,16 @@ export async function reconfigure(req: ReconfigureRequest, onEvent: ReconfigureE
   // for the Names service (its certificate step, past the first stage, calls it; right after a boot the box's way out
   // can lag), then refuses with NamesUnreachableError.
   if (await changeMovesAddress(req)) {
+    await refuseWhileRestartOwed();
     let waited = false;
     await waitForBoxReady({
       ...(req.tls === 'names-bundle' ? { probes: namesChangeProbes } : {}),
       onWaiting: (parts) => { waited = true; report({ step: 'ready', status: 'running', message: boxWaitingMessage(parts) }); },
     });
-    if (waited) report({ step: 'ready', status: 'done', message: 'The box has finished starting' });
+    if (waited) {
+      report({ step: 'ready', status: 'done', message: 'The box has finished starting' });
+      await refuseWhileRestartOwed();
+    }
   }
   try {
     return await renameExclusive(() => reconfigureLocked(req, report));
@@ -1408,6 +1778,18 @@ async function reconfigureLocked(
     const providerConfig = await getByoDnsProviderConfig();
     tlsTarget = providerConfig?.mode === 'byo-provider' ? 'provider' : 'selfsigned';
   }
+  // A DNS provider takes fewer names than the box does (lib/dns-providers/domain.ts: a top label of letters only).
+  // Its own check runs here, before a new change moves anything: the TLS step asks the provider past the first stage,
+  // and would refuse the name there on every run.
+  if (domainChanged && !pending && tlsTarget === 'provider') {
+    try {
+      normalizeDomainInput(newDomain);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`The address change did not start. The connected DNS provider cannot take ${newDomain} (${reason}). `
+        + 'Choose a self-signed certificate for it, or another name.');
+    }
+  }
 
   // 1b. Preflight — does the new name resolve to this server? Warn, never block:
   // the local Pi-Hole rewrite is updated below, but external clients need the
@@ -1433,8 +1815,22 @@ async function reconfigureLocked(
 
   // 2. Enumerate installed apps
   onEvent({ step: 'apps', status: 'running', message: 'Enumerating installed apps...' });
+  // Read first: no new job starts while this change runs, and one that ends while the apps are listed is then known.
+  const installsBefore = reconcileRequired && !pending ? await runningInstalls() : [];
   const installedApps = await listInstalledApps();
   if(req.installedManifests&&(req.installedManifests.size!==installedApps.length||installedApps.some(app=>!req.installedManifests?.has(app.appId))))throw new Error('Native copy installed manifest inventory changed');
+  // A new change starts only when every app can be rendered for it. An unfinished one (its journal at stage `apps`) goes
+  // on: DNS, the certificate and the other apps still move, and an app that cannot be rendered fails in step 11, as
+  // it would have before, leaving the change for the box to run again.
+  if (reconcileRequired && !pending) {
+    try {
+      await renamePreflight(installedApps, currentConfig.domain, req.installedManifests, onEvent, installsBefore);
+    } catch (error) {
+      // The step ends with the refusal (Settings shows no step still running); each app's line says why.
+      onEvent({ step: 'apps', status: 'error', message: 'Some apps cannot follow the new address' });
+      throw error;
+    }
+  }
   onEvent({ step: 'apps', status: 'done', message: `Found ${installedApps.length} installed app(s)` });
 
   // 3. Update youeye.yaml
@@ -1546,7 +1942,7 @@ async function reconfigureLocked(
     onEvent({ step: 'dns', status: 'running', message: 'Updating DNS configuration...' });
     if (hostIP) {
       try {
-        await setDomainDNS(newDomain, hostIP, oldDomain);
+        await writeBoxNamesDns(newDomain, hostIP, { oldDomain });
         onEvent({ step: 'dns', status: 'done', message: `DNS updated: *.${newDomain} → ${hostIP}` });
       } catch (err) {
         console.error('[Reconfigure] DNS update failed:', err);
@@ -1714,18 +2110,9 @@ async function reconfigureLocked(
     }
   }
 
-  // 11b. Propagate system language to installed Market-installed apps
-  if (installedApps.length > 0) {
-    try {
-      const config = await settingsService.getRaw();
-      const systemLang = config.language || 'en';
-      for (const app of installedApps) {
-        await propagateLanguageToApp(app, systemLang);
-      }
-    } catch {
-      // Language propagation is best-effort — don't fail reconfigure
-    }
-  }
+  // No language step here: the language is no part of this change (a language change in Settings reaches the apps
+  // itself), and step 11 renders each app's values with the current locale. A step that wrote the bare locale over the
+  // first value naming it broke a value holding it among other text (`--language ${platform.locale}`).
 
   // 11c. Propagate platform env vars (site name, timezone, locale) to all installed apps. Only an app that does
   //      not hold them yet is written and restarted: none after a reconfigure that changed none of them, and
@@ -1828,32 +2215,3 @@ async function getExistingUISecrets(): Promise<{
   }
 }
 
-// ─── Helper: Propagate language env var to a Market-installed app ──
-
-/**
- * Read the app's frozen manifest, check if it has a language config,
- * and if so, update the container's environment variable via incus config set.
- */
-async function propagateLanguageToApp(
-  app: InstallMetadata,
-  systemLang: string
-): Promise<void> {
-  try {
-    // Language reaches the app via env_mapping with ${platform.locale}; the env mapping goes
-    // to the main container only. The installed app's frozen copy, never the live catalog.
-    const manifest = await fetchAppManifest(app.appId);
-    const envMapping = manifest?.env_mapping ?? {};
-    const localeEntry = Object.entries(envMapping).find(([, v]) => v.includes('${platform.locale'));
-    if (!manifest || !localeEntry) return;
-
-    const [envVar] = localeEntry;
-    const main = manifest.containers.find((c) => c.primary) ?? manifest.containers[0];
-    const containerName = getContainerName(app.appId, main.name, manifest.containers.length);
-    const patched = await incusRequest('PATCH', `/1.0/instances/${encodeURIComponent(containerName)}`, {
-      config: { [`environment.${envVar}`]: systemLang },
-    });
-    if (patched.type === 'error') throw new Error(patched.error || 'Incus refused');
-  } catch {
-    // Best-effort — app may not be running or manifest may not be available
-  }
-}

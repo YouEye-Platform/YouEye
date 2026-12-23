@@ -3,7 +3,7 @@
 // every reject before any allow), and an app installed before the switch keeps its rule list exactly.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { appEgressRuleList, appNatWanted, appReachOf, HOME_NETWORK_RANGES } from '../src/lib/incus/app-network';
+import { appEgressRuleList, appNatWanted, appReachOf, isOfficeApp, HOME_NETWORK_RANGES } from '../src/lib/incus/app-network';
 import { cidrContains, cidrOverlaps, cidrSubtract, parseCIDR } from '../src/lib/incus/app-network-ipam';
 
 const input = {
@@ -142,4 +142,28 @@ test('connections work with the home network off on both sides', async () => {
   const callback = '10.76.0.9/32';
   assert.ok(target.some((rule) => rule.action === 'allow' && cidrContains(rule.destination, callback)));
   assert.ok(!rejects(target).some((rule) => covers(rule, callback)));
+});
+
+test('an office app whose manifest can\'t be read now keeps its rule for Drive; one that is not installed has none', async () => {
+  const withDrive = { ...input, core: { ...input.core, drive: '10.75.26.20' } };
+  const office = appEgressRuleList(withDrive, { ...needs, opensWopi: true });
+  const unreadable = async () => { throw new Error('The installed app manifest could not be read.'); };
+  assert.equal(await isOfficeApp('office', office, unreadable), true);
+  assert.equal(await isOfficeApp('notes', appEgressRuleList(withDrive, needs), unreadable), false);
+  assert.equal(await isOfficeApp('office', [], unreadable), false, 'its first rules');
+  assert.equal(await isOfficeApp('office', office, async () => null), false, 'not installed');
+  assert.equal(await isOfficeApp('office', office, async () => ({ wopi: false })), false, 'its manifest says so now');
+  assert.equal(await isOfficeApp('office', [], async () => ({ wopi: true })), true);
+});
+
+test('only an office app gets a rule for Drive, whatever its other choices; no other app\'s list changes', () => {
+  const withDrive = { ...input, core: { ...input.core, drive: '10.75.26.20' } };
+  assert.deepEqual(appEgressRuleList(withDrive, needs), TODAY);
+  assert.deepEqual(appEgressRuleList(input, { ...needs, opensWopi: true }), TODAY, 'no Drive on the box');
+  for (const reach of [{}, { lanAccess: false, internet: false }, { lanAccess: false, internet: true }, { lanAccess: true, internet: false }]) {
+    const rules = appEgressRuleList(withDrive, { ...needs, ...reach, opensWopi: true });
+    const drive = rules.filter((rule) => rule.destination === '10.75.26.20/32');
+    assert.deepEqual(drive.map(({ action, protocol, destination_port }) => [action, protocol, destination_port]), [['allow', 'tcp', '8093']]);
+    for (const rule of rejects(rules)) assert.equal(covers(rule, '10.75.26.20/32'), false, `${rule.destination} would shadow it`);
+  }
 });

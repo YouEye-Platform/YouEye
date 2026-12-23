@@ -7,6 +7,7 @@ import { requireIdentityUsername } from './username-policy';
 import { ADMISSION_COPY_SCHEMA_SQL } from '@/lib/copy/admission-schema';
 import { ADMISSION_SCHEMA_SQL } from '@/lib/admission/schema';
 import { IDENTITY_HELD_NAMES_SQL, IDENTITY_REMOVAL_COLUMNS_SQL } from './removal-sql';
+import { AGENT_SCHEMA_SQL } from './agents-schema';
 
 
 export interface IdentityUser {
@@ -49,6 +50,11 @@ export interface IdentityClient {
   scopes: string[];
   /** Per-app role claim (manifest `sso.role_claim`), added to tokens and userinfo when requested as a scope. */
   role_claim: IdentityRoleClaim | null;
+  /**
+   * A Market app's client whose issuer is the public https one (manifest `sso.public_issuer`), not the internal
+   * `http://id.youeye:3002` one (`issuer.ts`). False for every other client.
+   */
+  public_issuer: boolean;
 }
 
 export interface IdentityRoleClaim { claim: string; admin_value: string | string[]; default_value: string | string[] }
@@ -122,6 +128,19 @@ export async function identityStatementRows<T>(ctes: string, outputSelect: strin
 }
 
 const psql = identityDatabaseCommand;
+
+/**
+ * identityStatementRows inside a transaction that first takes the advisory lock `lock`: statements that count and then
+ * write (a limit) see each other's rows.
+ */
+export async function identityLockedStatementRows<T>(lock: string, ctes: string, outputSelect: string): Promise<T[]> {
+  return queryCommandRows<T>(`BEGIN;
+    SELECT pg_advisory_xact_lock(hashtext(${sql(lock)}));
+    WITH ${ctes},
+    identity_result AS (${outputSelect})
+    SELECT COALESCE(json_agg(row_to_json(identity_result)), '[]'::json)::text FROM identity_result;
+    COMMIT;`);
+}
 
 async function queryRows<T>(selectSql: string): Promise<T[]> {
   const out = await psql(`WITH t AS (${selectSql}) SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM t`);
@@ -223,6 +242,7 @@ export const IDENTITY_SCHEMA_SQL = `
     ALTER TABLE identity_clients ADD COLUMN IF NOT EXISTS post_logout_redirect_uris jsonb NOT NULL DEFAULT '[]'::jsonb;
     ALTER TABLE identity_clients ADD COLUMN IF NOT EXISTS backchannel_logout_uri text;
     ALTER TABLE identity_clients ADD COLUMN IF NOT EXISTS role_claim jsonb;
+    ALTER TABLE identity_clients ADD COLUMN IF NOT EXISTS public_issuer boolean NOT NULL DEFAULT false;
     CREATE TABLE IF NOT EXISTS identity_auth_codes (
       code text PRIMARY KEY,
       client_id text NOT NULL REFERENCES identity_clients(client_id) ON DELETE CASCADE,
@@ -385,6 +405,8 @@ export const IDENTITY_SCHEMA_SQL = `
     ON CONFLICT (singleton) DO NOTHING;
     ${ADMISSION_SCHEMA_SQL}
     ${ADMISSION_COPY_SCHEMA_SQL}
+    -- AI agents and personal keys (lib/identity/agents.ts).
+    ${AGENT_SCHEMA_SQL}
     COMMIT;
   `;
 
@@ -999,6 +1021,8 @@ export function isIdentityDispositionError(error: unknown): boolean {
     || /Owned application or private data requires explicit disposition/.test(error.message));
 }
 
+const CLIENT_COLUMNS = 'client_id, client_secret, name, redirect_uris, post_logout_redirect_uris, backchannel_logout_uri, scopes, role_claim, public_issuer';
+
 async function ensureClientHere(input: {
   clientId: string;
   clientSecret: string;
@@ -1008,11 +1032,14 @@ async function ensureClientHere(input: {
   backchannelLogoutUri?: string | null;
   scopes: string[];
   roleClaim?: IdentityRoleClaim | null;
+  /** `public_issuer`; omitted: false for a new client, and an existing one keeps its own. */
+  publicIssuer?: boolean;
 }): Promise<IdentityClient> {
   await ensureIdentitySchema();
+  if (input.publicIssuer !== undefined && typeof input.publicIssuer !== 'boolean') throw new Error('Invalid public issuer flag');
   const rows = await queryRows<IdentityClient>(`
-    INSERT INTO identity_clients (client_id, client_secret, name, redirect_uris, post_logout_redirect_uris, backchannel_logout_uri, scopes, role_claim)
-    VALUES (${sql(input.clientId)}, ${sql(input.clientSecret)}, ${sql(input.name)}, ${sqlJson(input.redirectUris)}, ${sqlJson(input.postLogoutRedirectUris || [])}, ${sql(input.backchannelLogoutUri ?? null)}, ${sqlJson(input.scopes)}, ${input.roleClaim ? sqlJson(input.roleClaim) : 'NULL'})
+    INSERT INTO identity_clients (client_id, client_secret, name, redirect_uris, post_logout_redirect_uris, backchannel_logout_uri, scopes, role_claim, public_issuer)
+    VALUES (${sql(input.clientId)}, ${sql(input.clientSecret)}, ${sql(input.name)}, ${sqlJson(input.redirectUris)}, ${sqlJson(input.postLogoutRedirectUris || [])}, ${sql(input.backchannelLogoutUri ?? null)}, ${sqlJson(input.scopes)}, ${input.roleClaim ? sqlJson(input.roleClaim) : 'NULL'}, ${input.publicIssuer === true ? 'true' : 'false'})
     ON CONFLICT (client_id) DO UPDATE SET
       client_secret = EXCLUDED.client_secret,
       name = EXCLUDED.name,
@@ -1021,10 +1048,11 @@ async function ensureClientHere(input: {
       backchannel_logout_uri = ${sql(input.backchannelLogoutUri ?? null)},
       scopes = EXCLUDED.scopes,
       role_claim = EXCLUDED.role_claim,
+      public_issuer = ${input.publicIssuer === undefined ? 'identity_clients.public_issuer' : 'EXCLUDED.public_issuer'},
       updated_at = now()
-    RETURNING client_id, client_secret, name, redirect_uris, post_logout_redirect_uris, backchannel_logout_uri, scopes, role_claim
+    RETURNING ${CLIENT_COLUMNS}
   `);
-  if (input.clientId === 'youeye-ui' || input.clientId === 'youeye-control') {
+  if (input.clientId === 'youeye-ui' || input.clientId === 'youeye-control' || input.clientId === 'youeye-drive') {
     await psql(`INSERT INTO admission_clients (client_id, platform_access)
       VALUES (${sql(input.clientId)}, true) ON CONFLICT (client_id) DO NOTHING`);
   }
@@ -1034,12 +1062,20 @@ async function ensureClientHere(input: {
 async function getClientHere(clientId: string): Promise<IdentityClient | null> {
   await ensureIdentitySchema();
   const rows = await queryRows<IdentityClient>(`
-    SELECT client_id, client_secret, name, redirect_uris, post_logout_redirect_uris, backchannel_logout_uri, scopes, role_claim
+    SELECT ${CLIENT_COLUMNS}
     FROM identity_clients
     WHERE client_id = ${sql(clientId)}
     LIMIT 1
   `);
   return rows[0] || null;
+}
+
+/** Only the client's issuer kind (`public_issuer`): an app update whose release sets or clears it, and its rollback. */
+async function setClientPublicIssuerHere(clientId: string, publicIssuer: boolean): Promise<void> {
+  if (typeof publicIssuer !== 'boolean') throw new Error('Invalid public issuer flag');
+  await ensureIdentitySchema();
+  await psql(`UPDATE identity_clients SET public_issuer = ${publicIssuer ? 'true' : 'false'}, updated_at = now()
+    WHERE client_id = ${sql(clientId)}`);
 }
 
 /** Only the back-channel logout URI (`identity/provider.ts` checks it); waiting deliveries to the old one are dropped. */
@@ -1507,6 +1543,7 @@ export const releaseHeldNames = identityOperation('identity.releaseHeldNames', r
 export const assertIdentityDisposition = identityOperation('identity.assertIdentityDisposition', assertIdentityDispositionHere);
 export const ensureClient = identityOperation('identity.ensureClient', ensureClientHere);
 export const getClient = identityOperation('identity.getClient', getClientHere);
+export const setClientPublicIssuer = identityOperation('identity.setClientPublicIssuer', setClientPublicIssuerHere);
 export const setClientBackchannelLogoutUri = identityOperation('identity.setClientBackchannelLogoutUri', setClientBackchannelLogoutUriHere);
 export const removeClient = identityOperation('identity.removeClient', removeClientHere);
 export const createAuthCode = identityOperation('identity.createAuthCode', createAuthCodeHere);

@@ -71,9 +71,22 @@ require_text "$build" 'LANG=C.UTF-8'
 require_text "$build" 'AMD64UCODE_INITRAMFS=early'
 require_text "$build" 'IUCODE_TOOL_SCANCPUS=no'
 require_text "$build" 'kernel/x86/microcode/AuthenticAMD.bin kernel/x86/microcode/GenuineIntel.bin'
-if grep -q 'firmware-nvidia-graphics\|firmware-iwlwifi' <(grep '^hardware_packages=' "$build"); then
-    fail 'the image leaves out the large NVIDIA and Wi-Fi-only firmware'
+if grep -q 'firmware-nvidia-graphics' <(grep '^hardware_packages=' "$build"); then
+    fail 'the image leaves out the large NVIDIA firmware'
 fi
+
+# Wi-Fi and Bluetooth firmware for every maker the docs name, on the System
+# and on the ISO's live system, and the built System refuses to lack it.
+for package in firmware-iwlwifi firmware-realtek firmware-atheros firmware-mediatek firmware-brcm80211 firmware-libertas firmware-ti-connectivity firmware-ath9k-htc firmware-carl9170 wireless-regdb wpasupplicant iw rfkill ethtool iproute2 systemd-resolved; do
+    grep -E '^(base|hardware)_packages=' "$build" | grep -F "$package" >/dev/null || fail "missing System package $package"
+    sed -n '/cat > config\/package-lists\/youeye.list.chroot/,/^EOF/p' "$build" | grep -Fx "$package" >/dev/null || fail "missing ISO package $package"
+done
+for pattern in 'iwlwifi-\*.ucode' 'rtw89/\*' 'ath9k_htc/htc_9271-\*.fw' 'carl9170-1.fw' 'ath10k/QCA6174/\*' 'ath11k/WCN6855/\*' \
+    'ath12k/WCN7850/\*' 'qca/\*' 'mediatek/WIFI_RAM_CODE_MT79\*' 'brcm/brcmfmac\*-pcie.bin' 'mrvl/pcie\*uapsta\*.bin' \
+    'ti-connectivity/wl18xx-fw-\*.bin'; do
+    sed -n '/^wifi_firmware_patterns=(/,/^)/p' "$build" | grep -q "'$pattern'" || fail "the built System is not refused without $pattern"
+done
+require_text "$build" 'for pattern in "${wifi_firmware_patterns[@]}"; do'
 
 for default in \
 	'build_inputs="${BUILD_INPUTS_PATH:-$source_dir/appliance/build-inputs.json}"' \
@@ -89,6 +102,25 @@ require_text "$build" '. "$script_dir/image-fill.sh"'
 require_text "$build" 'make_ext4_image "$artifacts/system-root.img" 6G YE-SYSTEM-IMAGE "$system_uuid" '"'System image'"
 require_text "$build" 'make_ext4_image "$artifacts/internal-recovery.img" 4G YE-RECOVERY-IMG "$recovery_uuid" '"'Recovery image'"
 require_text "$build" 'image_fill:{system:$system_image_fill,recovery:$recovery_image_fill},'
+# The ISO is a release file and stays under 2 GiB: refused 32 MiB short of it,
+# kept small by level 19 images, 1 MiB squashfs blocks and firmware no PC (or,
+# for Bluetooth, no installer) uses left out.
+require_text "$build" 'iso_limit=$((2048 * 1024 * 1024 - 32 * 1024 * 1024))'
+require_text "$build" 'if ((iso_size >= iso_limit)); then'
+# One image compresses at a time, so the image build stays within its memory
+# share on the builder.
+require_text "$build" 'zstd -q -T4 -19 --long=27 -f "$artifacts/system-root.img" -o "$artifacts/system-root.img.zst"'
+require_text "$build" 'zstd -q -T4 -19 --long=27 -f "$artifacts/internal-recovery.img" -o "$artifacts/internal-recovery.img.zst"'
+if grep -Eq 'zstd .*-o "\$artifacts/(system-root|internal-recovery)\.img\.zst".*(&|\|\||\\)[[:space:]]*$' "$build"; then
+    fail 'the System and Recovery images compress one after the other'
+fi
+require_text "$build" 'for firmware in ath11k/IPQ8074 ath11k/WCN6750 ath10k/WCN3990 mediatek/mt7986_wm.bin mediatek/mt8195; do'
+require_text "$build" "MKSQUASHFS_OPTIONS='-b 1M' lb build"
+require_text "$build" '"${soc_firmware_dpkgopts[@]}" \'
+require_text "$build" '} > config/includes.chroot_before_packages/etc/dpkg/dpkg.cfg.d/youeye-installer-firmware'
+for exclude in "'/usr/lib/firmware/ath11k/IPQ*'" "'/usr/lib/firmware/mediatek/mt798*'" "'qca/*'" "'rtl_bt/*'" "'intel/ibt-*'"; do
+    require_text "$build" "$exclude"
+done
 require_text "$build" 'xorriso -osirrox on -indev "$live_iso" -extract / "$hybrid_tree" >"$extract_log" 2>&1 || extract_status=$?'
 require_text "$build" 'tail -n 30 -- "$extract_log" >&2'
 require_text "$build" '-d - "$image" || pipe_status=("${PIPESTATUS[@]}")'
@@ -361,9 +393,10 @@ require_text "$root/appliance/systemd/youeye-setup-page.service" 'ConditionPathE
 require_text "$root/appliance/systemd/youeye-mdns.service" 'ExecStart=/usr/local/bin/youeye mdns run'
 require_text "$root/appliance/systemd/resolved.conf.d/20-youeye-appliance.conf" 'MulticastDNS=no'
 require_text "$root/appliance/systemd/resolved.conf.d/20-youeye-appliance.conf" 'LLMNR=no'
-require_text "$build" 'qemu-guest-agent,avahi-daemon'
+require_text "$build" 'qemu-guest-agent,avahi-daemon,avahi-utils'
 require_text "$build" 'youeye-setup-page.service youeye-mdns.service youeye.service'
 require_text "$build" 'avahi-daemon.service avahi-daemon.socket'
+require_text "$build" 'ln -s /run/youeye/avahi-services'
 require_text "$root/appliance/initramfs/youeye-state" '/root/etc/machine-id'
 require_text "$root/appliance/initramfs/youeye-state" '/root/etc/hostid'
 require_text "$root/appliance/initramfs/youeye-state" '/root/etc/ssh'

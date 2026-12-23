@@ -13,6 +13,7 @@ import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { isReservedSetupDomain, RESERVED_SETUP_DOMAIN_ERROR } from '@/lib/auth/setup-names';
 import { reconfigure, reconfigureErrorEvent } from '@/lib/reconfigure';
 import { siteNameProblem } from '@/lib/ui/site-name';
+import { normalizeDomainName, domainNameProblem } from '@/lib/domain-name';
 import { identityNameProblem } from '@/lib/identity/name';
 import type { ReconfigureRequest, ReconfigureTlsTarget } from '@/lib/reconfigure';
 
@@ -36,7 +37,7 @@ export async function POST(request: NextRequest) {
   // the bundle credentials before reconfiguring.
   const body: ReconfigureRequest = {
     site_name: typeof raw.site_name === 'string' ? raw.site_name : undefined,
-    domain: typeof raw.domain === 'string' ? raw.domain.trim().toLowerCase() : undefined,
+    domain: typeof raw.domain === 'string' ? normalizeDomainName(raw.domain) || undefined : undefined,
     subdomains: raw.subdomains && typeof raw.subdomains === 'object' ? raw.subdomains : undefined,
     site_name_style: raw.site_name_style && typeof raw.site_name_style === 'object' ? raw.site_name_style : undefined,
     identity_name: typeof raw.identity_name === 'string' ? raw.identity_name.trim() : undefined,
@@ -71,9 +72,9 @@ export async function POST(request: NextRequest) {
 
   // Validate domain format if provided
   if (body.domain) {
-    const domainRegex = /^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z]{2,})+$/;
-    if (!domainRegex.test(body.domain)) {
-      return new Response(JSON.stringify({ error: 'Invalid domain format' }), {
+    const domainProblem = domainNameProblem(body.domain);
+    if (domainProblem) {
+      return new Response(JSON.stringify({ error: domainProblem }), {
         status: 400,
         headers: { 'Content-Type': 'application/json' },
       });

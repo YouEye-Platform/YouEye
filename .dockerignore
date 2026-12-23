@@ -1,0 +1,7 @@
+# The build uses the commit and tree supplied by the caller.
+.git
+**/node_modules
+**/.next
+**/.env
+**/.env.*
+!**/.env.example

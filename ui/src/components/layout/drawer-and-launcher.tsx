@@ -23,7 +23,7 @@ export function DrawerAndLauncher({ isAdmin = false }: { isAdmin?: boolean }) {
   const [overlay, setOverlay] = useState<PlatformOverlayKind | null>(null);
   const [mode, setMode] = useState<"light" | "dark">("light");
   const [prewarm, setPrewarm] = useState(false);
-  const [focusSearch, setFocusSearch] = useState(false);
+  const [focus, setFocus] = useState<"search" | "none">();
   const t = useTranslations("appDrawer");
 
   const warmOverlays = useCallback(() => {
@@ -47,8 +47,21 @@ export function DrawerAndLauncher({ isAdmin = false }: { isAdmin?: boolean }) {
 
   const openOverlay = useCallback((nextOverlay: PlatformOverlayKind, search = false) => {
     warmOverlays();
-    setFocusSearch(search);
+    setFocus(search ? "search" : undefined);
     setOverlay(nextOverlay);
+  }, [warmOverlays]);
+
+  useEffect(() => {
+    const onLayer = (event: Event) => {
+      const trigger = document.querySelector<HTMLElement>('[data-walkthrough="dots"]');
+      if ((event as CustomEvent).detail.layer === "apps" && trigger?.offsetWidth) {
+        warmOverlays();
+        setFocus("none");
+        setOverlay("drawer");
+      } else setOverlay(null);
+    };
+    window.addEventListener("youeye:walkthrough-layer", onLayer);
+    return () => window.removeEventListener("youeye:walkthrough-layer", onLayer);
   }, [warmOverlays]);
 
   // Ctrl+K (Cmd+K on a Mac) anywhere on the page opens the drawer with the cursor in its search.
@@ -71,6 +84,7 @@ export function DrawerAndLauncher({ isAdmin = false }: { isAdmin?: boolean }) {
         aria-label={t("title")}
         onPointerEnter={warmOverlays}
         onFocus={warmOverlays}
+        data-walkthrough="dots"
         aria-keyshortcuts="Control+K Meta+K"
         onClick={() => openOverlay("drawer")}
       >
@@ -83,7 +97,7 @@ export function DrawerAndLauncher({ isAdmin = false }: { isAdmin?: boolean }) {
         preload={prewarm}
         mode={mode}
         isAdmin={isAdmin}
-        focus={focusSearch ? "search" : undefined}
+        focus={focus}
         onClose={() => setOverlay(null)}
         onOpenLauncher={() => setOverlay("launcher")}
         onOpenDrawerSearch={() => openOverlay("drawer", true)}

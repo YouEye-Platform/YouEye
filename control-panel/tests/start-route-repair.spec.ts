@@ -229,6 +229,13 @@ test("the owner's start and restart repair the route of each container they star
   // app-memos already ran: only the database started.
   assert.deepEqual(f.repairs, ['app-memos-db:app start']);
   f.repairs.length = 0;
-  await lifecycle.controlInstalledApp('memos', 'restart', 'owner');
+  const restarted = await lifecycle.controlInstalledApp('memos', 'restart', 'owner');
   assert.deepEqual(f.repairs, ['app-memos-db:app restart', 'app-memos:app restart']);
+  assert.equal(restarted.success, true);
+  assert.equal('error' in restarted, false);
+  // One that did not work says why: the page shows it.
+  f.incus.instances.delete('app-memos-db');
+  const failed = await lifecycle.controlInstalledApp('memos', 'start', 'owner');
+  assert.equal(failed.success, false);
+  assert.match(failed.error, /app-memos-db/);
 });

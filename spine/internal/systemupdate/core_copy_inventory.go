@@ -35,7 +35,8 @@ func (p NativeCoreCheckpoint) InspectCopyResources(ctx context.Context, supporte
 	if err != nil {
 		return result, err
 	}
-	expected := map[string]bool{"youeye-control": true, "youeye-id": true, "youeye-ui": true, "youeye-postgres": true, "youeye-caddy": true, "youeye-pihole": true, "youeye-pointer": true}
+	expected := map[string]bool{"youeye-control": true, "youeye-id": true, "youeye-ui": true, "youeye-postgres": true, "youeye-caddy": true, "youeye-pihole": true, "youeye-pointer": true,
+		"youeye-api": true, "youeye-drive": true}
 	for _, name := range supportedContainers {
 		if !coreContainerName.MatchString(name) || expected[name] {
 			return result, fmt.Errorf("ambiguous native copy container inventory")
@@ -179,6 +180,9 @@ func validateCopyContainerDevices(raw []byte, dataRoot string) error {
 					root = true
 					continue
 				}
+				if c.Name == corepart.AgentServer {
+					return fmt.Errorf("copy workload %s has an unhandled host mount", c.Name)
+				}
 				if d["pool"] != "" {
 					if d["pool"] != "default" || !coreContainerName.MatchString(d["source"]) {
 						return fmt.Errorf("copy workload %s has external volume storage", c.Name)
@@ -232,6 +236,11 @@ func validateCopyNetworks(instances, networks []byte) error {
 // sockets in the part's small tmpfs, that tmpfs, the host's memory and route files the Control Panel reads, and the
 // parts' read-only folders on State.
 func copyCorePartDevice(name string, d map[string]string) bool {
+	if name == corepart.AgentServer {
+		// youeye-api has only its own folder and the people's app keys, both read-only (corepart.APISpec).
+		return d["type"] == "disk" && d["readonly"] == "true" &&
+			((d["source"] == corepart.APIEtc() && d["path"] == "/etc/youeye-api") || (d["source"] == corepart.VaultDir && d["path"] == corepart.APIVault))
+	}
 	if !isCorePart(name) {
 		return false
 	}

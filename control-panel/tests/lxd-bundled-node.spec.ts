@@ -14,7 +14,7 @@ const root = process.env.CONTROL_PANEL_ROOT || process.cwd();
 const RUNTIME_SHA = 'b'.repeat(64);
 const ARTIFACT_SHA = 'a'.repeat(64);
 const FLAG = '--network-family-autoselection-attempt-timeout=2000';
-const RUNTIME_MANIFEST = JSON.stringify({ schema: 'youeye.node-runtime.v1', version: '26.15.0', binarySHA256: RUNTIME_SHA }, null, 2);
+const RUNTIME_MANIFEST = JSON.stringify({ schema: 'youeye.node-runtime.v1', version: '26.15.1', binarySHA256: RUNTIME_SHA }, null, 2);
 
 function load(file: string, mocks: Record<string, any>, extra = ''): any {
   const exports: any = {};
@@ -43,7 +43,7 @@ function deployer(options: { manifest?: string | null; check?: Answer; answers?:
     }
     if (options.check && command.includes('carries no Node.js runtime')) return options.check;
     if (command.startsWith('cat ')) return { exitCode: 0, stdout: ARTIFACT_SHA, stderr: '' };
-    return { exitCode: 0, stdout: 'v26.15.0', stderr: '' };
+    return { exitCode: 0, stdout: 'v26.15.1', stderr: '' };
   };
   const incusUploadFile = async (_container: string, file: string, body: Buffer) => {
     commands.push(`upload ${file}`);
@@ -169,7 +169,7 @@ test('the bundled-runtime check of a native app passes only bytes with the manif
   mkdirSync(path.join(dir, 'app/.youeye-runtime'), { recursive: true });
   mkdirSync(path.join(dir, 'bin'));
   const runtime = path.join(dir, 'app/.youeye-runtime/node');
-  const body = '#!/bin/sh\necho v26.15.0\n';
+  const body = '#!/bin/sh\necho v26.15.1\n';
   writeFileSync(runtime, body);
   chmodSync(runtime, 0o755);
   const sha = crypto.createHash('sha256').update(body).digest('hex');
@@ -179,7 +179,7 @@ test('the bundled-runtime check of a native app passes only bytes with the manif
   };
   // The native check runs the runtime where it is and copies nothing.
   writeFileSync(path.join(dir, 'bin/node'), 'old');
-  assert.equal(sh(nodeUnit.bundledNodeCheckShell(path.join(dir, 'app'), sha)).trim(), 'v26.15.0');
+  assert.equal(sh(nodeUnit.bundledNodeCheckShell(path.join(dir, 'app'), sha)).trim(), 'v26.15.1');
   assert.equal(readFileSync(path.join(dir, 'bin/node'), 'utf8'), 'old');
   assert.match(failure(nodeUnit.bundledNodeCheckShell(path.join(dir, 'app'), '0'.repeat(64))), /ERROR: the bundled Node runtime has sha256 [0-9a-f]{64}, its manifest says 0{64}/);
   // No runtime, a link in its place, or a file that cannot run: the package carries none.

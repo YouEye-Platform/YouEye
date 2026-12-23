@@ -50,6 +50,19 @@ async function prepareIndependentIdentityHere(input:IndependentIdentityRequest){
         UPDATE identity_appliance_claim SET operation_session_id=NULL,operation_expires_at=NULL;
         -- Never send inherited back-channel requests to the source's clients.
         UPDATE identity_logout_deliveries SET delivered_at=COALESCE(delivered_at,now());
+        -- AI agents and personal keys connected to the source do not reach the copy (tables made on first use).
+        IF to_regclass('identity_agent_grants') IS NOT NULL THEN
+          UPDATE identity_agent_grants SET revoked_at=COALESCE(revoked_at,now()),updated_at=now() WHERE revoked_at IS NULL;
+          UPDATE identity_agent_refresh_tokens SET revoked_at=COALESCE(revoked_at,now());
+          UPDATE identity_agent_codes SET used_at=COALESCE(used_at,now());
+        END IF;
+        -- Nor their timeline keys: what was given, and every seal key (made in the same release as the table).
+        IF to_regclass('identity_agent_timeline') IS NOT NULL THEN
+          DELETE FROM identity_agent_timeline;
+          UPDATE identity_agent_grants SET seal=NULL WHERE seal IS NOT NULL;
+          UPDATE identity_agent_refresh_tokens SET seal=NULL WHERE seal IS NOT NULL;
+          UPDATE identity_agent_codes SET seal=NULL WHERE seal IS NOT NULL;
+        END IF;
         INSERT INTO identity_revoked_before(user_id,revoked_before) SELECT id,now() FROM identity_users
           ON CONFLICT(user_id) DO UPDATE SET revoked_before=GREATEST(identity_revoked_before.revoked_before,EXCLUDED.revoked_before);
         DELETE FROM identity_secrets WHERE purpose LIKE 'oauth-rs256-retired:%';

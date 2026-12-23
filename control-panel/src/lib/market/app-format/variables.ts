@@ -12,12 +12,15 @@ export type VariableAvailability =
   | 'smtp'        // only when `smtp:` is set
   | 'ai'          // only when `ai:` is set
   | 'exec'        // only when `exec:` is set
+  | 'opens_wopi'  // only when `opens.wopi` is set (the manifest only)
   | 'gate_bypass' // only when `gate_bypass:` is set (the manifest only)
   | 'remote_access' // only when `remote_access:` is set (the manifest only)
   | 'gpu'         // only in the `gpu` setup file of an app with `gpu:` (on the app or a sidecar)
   | 'input'       // only for an input the app declares (`inputs:`)
+  | 'credential'  // only for a credentials entry the app declares with an `id`
   | 'routes'      // only for a route the app declares (`routes:`)
   | 'setup'       // only in setup files
+  | 'api-user'    // only in the `api-user` setup file (a person's key, run as that person)
   | 'connect'     // only in connect files (`connect:<app>`, `connect-type:<type>`)
   | 'page';       // only in the connect file of a `type: page` entry
 
@@ -59,6 +62,8 @@ export const APP_VARIABLES: readonly VariableDefinition[] = [
   define('secret.<name>', 'a generated secret', 'always', /^secret\.([a-z0-9_]{1,40})$/),
   define('input.<name>', 'a value the owner typed (`inputs:`); an optional one without a value is its default or empty', 'input',
     /^input\.([a-z][a-z0-9_]{0,39})$/),
+  define('credential.<id>.username', 'the user name of a credentials entry: the one the owner chose (`choose:`), else the entry\'s `username`',
+    'credential', /^credential\.([a-z][a-z0-9_]{0,39})\.username$/),
   define('database.url', 'postgresql://user:password@host:port/name', 'database'),
   define('database.host', 'database host', 'database'),
   define('database.port', 'database port', 'database'),
@@ -90,6 +95,7 @@ export const APP_VARIABLES: readonly VariableDefinition[] = [
   define('ai.default_model', 'default model chosen by the owner', 'ai'),
   define('ai.utility_model', 'utility model chosen by the owner', 'ai'),
   define('exec.docker_host', "the app's Docker API stand-in (DOCKER_HOST), for main only", 'exec'),
+  define('opens.wopi_host', "the address an office app's server reaches Drive at (its network's gateway), port 3004", 'opens_wopi'),
   define('gpu.vendor', 'the GPU the app uses now: amd, intel, or none (no GPU, or the switch is off)', 'gpu'),
   define('gpu.render', "the GPU's render node in the container (/dev/dri/renderD128)", 'gpu'),
   define('gpu.on', 'true while the app uses the GPU, else false', 'gpu'),
@@ -101,6 +107,12 @@ export const APP_VARIABLES: readonly VariableDefinition[] = [
   define('youeye.app_token', "the app's gateway token", 'always'),
   define('vars.<name>…', 'a value saved by an earlier step', 'setup', new RegExp(`^vars\\.${SEGMENT}(\\.${SEGMENT})*$`)),
   define('item.<field>', 'the current item of a for_each step', 'setup', new RegExp(`^item\\.${SEGMENT}(\\.${SEGMENT})*$`)),
+  define('person.sub', "the person's YouEye ID (a UUID): the `sub` of their sign-in, which an app that signs in with YouEye ID keeps", 'api-user'),
+  define('person.username', "the person's user name", 'api-user'),
+  define('person.email', "the person's email address (empty when they have none)", 'api-user'),
+  define('person.name', "the person's display name", 'api-user'),
+  define('vault.<name>', "a value kept in the person's vault entry for the app by an earlier run (`keep: { into: vault }`)", 'api-user',
+    /^vault\.([a-z0-9_]{1,40})$/),
   define('peer.id', 'the connected app id', 'connect'),
   define('peer.host', 'the connected app host', 'connect'),
   define('peer.url', 'the connected app URL', 'connect'),
@@ -138,6 +150,8 @@ export interface VariableScope {
   smtp: boolean;
   ai: boolean;
   exec: boolean;
+  /** The app is an office app (`opens.wopi`). */
+  opensWopi?: boolean;
   /** The app lists `gate_bypass:`. */
   gateBypass?: boolean;
   /** The app says `remote_access:`; `exitNode` when it says `exit_node: true`. */
@@ -148,6 +162,8 @@ export interface VariableScope {
   inputs?: ReadonlySet<string>;
   /** The names under `routes:`. */
   routes?: ReadonlySet<string>;
+  /** The `id`s of the `credentials:` entries. */
+  credentials?: ReadonlySet<string>;
   /** `undefined` for the manifest itself; the setup file's `for:` otherwise. */
   setupFor?: string;
   /** A connect file: the `connects` entry that names it (a link has no network path; `type` of a type entry). */
@@ -164,11 +180,11 @@ export const NOT_IN_LINK = /^(peer|self)\.(host|url|api_key)$/;
 
 /**
  * Names no setup file gets: re-runs (url-change, the sign-in toggle) have no gateway token and no Pointer key, the
- * Docker API stand-in answers the app's main container only, never a setup step, and the YouEye sign-in switch
+ * Docker API stand-in and Drive's doorway answer the app's own server, never a setup step, and the YouEye sign-in switch
  * renders env, command and files again but runs no setup file. The box's home-network values and the away-from-home
  * switches change after install and are rendered again the same way, so no setup file reads them either.
  */
-const NOT_IN_SETUP = /^(youeye\.app_token|ai\.|exec\.|access\.|remote_access\.|platform\.lan_)/;
+const NOT_IN_SETUP = /^(youeye\.app_token|ai\.|exec\.|opens\.|access\.|remote_access\.|platform\.lan_)/;
 /**
  * Besides vars, item, peer and self, a connect:<app> file gets only the consumer's own identity and secrets (never an
  * input: the owner's values stay with the app they were given to).
@@ -204,6 +220,8 @@ export function checkVariable(name: string, scope: VariableScope): string | null
     case 'ai':
     case 'exec':
       return scope[definition.available] ? null : `\${${name}} needs \`${definition.available}:\` in the manifest`;
+    case 'opens_wopi':
+      return scope.opensWopi ? null : `\${${name}} needs \`opens.wopi\` in the manifest`;
     case 'gate_bypass':
       return scope.gateBypass ? null : `\${${name}} needs \`gate_bypass:\` in the manifest`;
     case 'remote_access':
@@ -217,10 +235,14 @@ export function checkVariable(name: string, scope: VariableScope): string | null
       return scope.gpu ? null : `\${${name}} needs \`gpu:\` in the manifest`;
     case 'input':
       return scope.inputs?.has(match[1]) ? null : `\${${name}} names an input the app does not declare under inputs:`;
+    case 'credential':
+      return scope.credentials?.has(match[1]) ? null : `\${${name}} names a credentials entry the app does not declare with that id`;
     case 'routes':
       return scope.routes?.has(match[1]) ? null : `\${${name}} names a route the app does not declare under routes:`;
     case 'setup':
       return scope.setupFor ? null : `\${${name}} is only available in setup files`;
+    case 'api-user':
+      return scope.setupFor === 'api-user' ? null : `\${${name}} is only available in the api-user setup file (setup/api-user.yaml)`;
     case 'connect':
       return connect ? null : `\${${name}} is only available in connect files (connect:<app>, connect-type:<type>)`;
     case 'page':

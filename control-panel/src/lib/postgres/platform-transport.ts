@@ -87,9 +87,11 @@ export function createPlatformDatabase(
         username: credentials.user, password: credentials.password, database: credentials.database,
         max: 1, idle_timeout: 300, connect_timeout: 10, max_lifetime: 1800,
         prepare: false, onnotice: () => {},
+        // No JIT: the platform's tables are small, and compiling a statement whose estimate passes jit_above_cost took
+        // longer than running it (the admission snapshot of every app, read every 20 s: ~350 ms compiled, ~20 ms not).
         connection: {
           application_name: 'youeye-platform', statement_timeout: 15000,
-          idle_in_transaction_session_timeout: 15000, standard_conforming_strings: 'on',
+          idle_in_transaction_session_timeout: 15000, standard_conforming_strings: 'on', jit: 'off',
         },
       }));
       state.pool = pending;
@@ -119,7 +121,8 @@ export function createPlatformDatabase(
       return sets.flatMap(set => Array.from(set, row => row.map(value => value?.toString() ?? '').join('|'))).join('\n').trim();
     } catch (error) {
       const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : '';
-      const disconnected = !/^[0-9A-Z]{5}$/.test(code) || /^(08|28|57)/.test(code);
+      // A broken socket can also have a five-letter code. It is not a SQLSTATE.
+      const disconnected = code === 'EPIPE' || !/^[0-9A-Z]{5}$/.test(code) || /^(08|28|57)/.test(code);
       if (database && !disconnected) {
         try { await database.unsafe('ROLLBACK').simple(); } catch { /* disconnected */ }
       }

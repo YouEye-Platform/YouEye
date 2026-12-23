@@ -52,6 +52,10 @@ var containerMgmtListCmd = &cobra.Command{
 				rows = append(rows, []string{name, status, ip, category, appID})
 			}
 		}
+		// The box's own containers that are not apps (youeye-api, youeye-drive), their state from Incus
+		for _, c := range systemContainers(getIncusContainers()) {
+			rows = append(rows, []string{c.Name, c.Status, c.IP, "system", "—"})
+		}
 		// Cross-reference with Incus to find untracked containers
 		tracked := trackedContainerNames(appsRaw)
 		untracked := untrackedContainers(tracked)

@@ -6,6 +6,15 @@
 import { pageFetch, psql, box, USERS, appUrl } from './lib.mjs';
 
 export const apps = {
+  tailscale: {
+    skip: 'VPN enrollment uses the Tailscale control server. The client has no web page or YouEye ID sign-in.',
+  },
+  netbird: {
+    skip: 'VPN enrollment uses a NetBird setup key. The client has no web page or YouEye ID sign-in.',
+  },
+  pangolin: {
+    skip: 'VPN enrollment uses a Pangolin site ID and secret. Newt has no web page or YouEye ID sign-in.',
+  },
   'actual-budget': {
     sub: 'actual-budget',
     // Known limit: the FIRST person to sign in becomes the owner (ADMIN), whatever their YouEye role (Actual reads
@@ -453,6 +462,19 @@ export const apps = {
       return { username: u.username, admin: Boolean(u.is_admin ?? u.isAdmin), keys: Object.keys(u).join(','), status: r.status };
     },
   },
+  opengym: {
+    sub: 'opengym',
+    start: { path: '/api/oidc/start' },
+    // /api/me exposes the display name, not the login. Check the linked YouEye ID email for just this profile.
+    whoami: async ({ page }) => {
+      const r = await pageFetch(page, '/api/me');
+      const u = r.body?.user;
+      if (r.status !== 200 || !u?.oidc || !/^[\w-]+$/.test(u.id ?? '')) return { status: r.status, oidc: u?.oidc };
+      const username = box(`incus exec app-opengym-api -- node -e 'const db = require("/data/db.json"); const user = db.users.find(u => u.id === process.argv[1]); console.log((user?.oidc?.email ?? "").split("@")[0])' ${u.id}`);
+      if (username == null) return { skipped: 'BOX_SSH not set' };
+      return { username, name: u.name, admin: u.admin === true, oidc: true, status: r.status };
+    },
+  },
   homebox: {
     sub: 'homebox',
     // Homebox has no admin role (each person owns their collections): "no mapping", so admin=false is expected.
@@ -572,6 +594,61 @@ export const apps = {
       const u = r.body?.user ?? {};
       return { username: u.username, admin: u.role === 'admin', role: u.role, status: r.status };
     },
+  },
+  litellm: {
+    sub: 'litellm',
+    // LiteLLM's generic OIDC ("Login with SSO", /sso/key/generate). YouEye admins get proxy_admin from the groups
+    // claim (GENERIC_ROLE_MAPPINGS_*), everyone else upstream's default role. The UI keeps a JWT with user_role in a
+    // cookie.
+    start: { path: '/sso/key/generate' },
+    settle: 5000,
+    whoami: async ({ context }) => {
+      for (const c of await context.cookies()) {
+        const parts = c.value.split('.');
+        if (parts.length !== 3) continue;
+        try {
+          const p = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
+          if (p.user_role) return { username: p.user_email, admin: p.user_role === 'proxy_admin', role: p.user_role, login: p.login_method };
+        } catch { /* not a JWT */ }
+      }
+      return { error: 'no LiteLLM UI token cookie' };
+    },
+  },
+  localai: {
+    sub: 'localai',
+    // LocalAI's OIDC login (LOCALAI_OIDC_*). It maps no YouEye admins: its admin is the person whose YouEye email the
+    // owner gave as "Admin email" at install (the test boxes give the admin's), everyone else signs in as a user.
+    // /api/auth/status: { authEnabled, user: { email, role } }.
+    start: { path: '/api/auth/oidc/login' },
+    settle: 4000,
+    whoami: async ({ page }) => {
+      const r = await pageFetch(page, '/api/auth/status');
+      const u = r.body?.user ?? {};
+      return { username: u.email, admin: u.role === 'admin', role: u.role, provider: u.provider, status: r.status };
+    },
+  },
+  siyuan: {
+    sub: 'siyuan',
+    // SiYuan's OIDC (custom provider, sso.public_issuer: it accepts only an https issuer). SiYuan has no accounts or
+    // roles: everyone who gets in has full use of the workspace, so the standard user is an "admin" there too.
+    expect: { user: { admin: true } },
+    start: { path: '/check-auth', click: /^Sign in with OIDC$/i },
+    settle: 3000,
+    // SiYuan keeps no username: getConf answers code 0 only to a signed-in session, and the code its callback got
+    // names the YouEye account in YouEye ID's database (used once exchanged; needs BOX_SSH).
+    whoami: async ({ page, signin }) => {
+      const r = await pageFetch(page, '/api/system/getConf', { method: 'POST', body: '{}' });
+      const code = signin.urls.map((u) => new URL(u)).filter((u) => u.pathname === '/api/system/oidc/callback')
+        .map((u) => u.searchParams.get('code')).find(Boolean) ?? '';
+      const rows = psql('youeye-postgres', 'youeye', 'youeye_id', `select u.username from identity_auth_codes c join identity_users u on u.id = c.user_id where c.client_id = 'youeye-app-siyuan' and c.used_at is not null and c.code = '${code.replace(/[^A-Za-z0-9_-]/g, '')}'`);
+      if (rows == null) return { skipped: 'BOX_SSH not set' };
+      const signedIn = r.status === 200 && r.body?.code === 0;
+      return { username: signedIn ? rows[0]?.[0] : undefined, admin: signedIn, status: r.status, code: r.body?.code };
+    },
+  },
+  webtop: {
+    sub: 'webtop',
+    skip: 'The shared desktop uses the YouEye admission gate, with no app-level OIDC or user roles.',
   },
   // Native apps (YouEye-Canvas): opening the app without a session redirects to /api/auth/sso and YouEye ID.
   // The app's own session is a signed JWT cookie `ye-<id>-session` carrying username and isAdmin

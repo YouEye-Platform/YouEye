@@ -53,6 +53,9 @@ export interface FixtureMarket {
   categories?: Array<{ id: string; label: string; order?: number }>;
   /** Raw entries appended to the index's `apps` (malformed ones, to be skipped by the reader). */
   rawApps?: unknown[];
+  /** The household folders dictionary (index `spaces` and `folders`). */
+  spaces?: Record<string, unknown>;
+  folders?: Record<string, unknown>;
 }
 
 export interface BuiltFixture {
@@ -108,6 +111,8 @@ export function buildFixtureMarket(market: FixtureMarket): BuiltFixture {
       definition: stringify({ schema: 'youeye.bundle.v1', id: bundle.id, name: bundle.id, description: 'd', members: bundle.members }),
     })),
     apps: [...apps, ...(market.rawApps ?? [])],
+    ...(market.spaces ? { spaces: market.spaces } : {}),
+    ...(market.folders ? { folders: market.folders } : {}),
   });
   const indexSha = sha256Hex(index);
   files.set(indexPath(indexSha), index);

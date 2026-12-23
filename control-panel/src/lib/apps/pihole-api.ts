@@ -4,7 +4,7 @@
  * Handles session-based authentication and API requests for Pi-Hole FTL v6+.
  * The new FTL API uses:
  * - POST /api/auth with JSON {"password": "xxx"} to get a session ID (SID)
- * - Include SID in Cookie header or sid query param for authenticated requests
+ * - Send X-FTL-SID on authenticated requests and sign out when idle
  *
  * API endpoints:
  * - /api/stats/summary - Dashboard stats
@@ -25,15 +25,20 @@ const CONTAINER_NAME = PIHOLE_MANIFEST.containerName;
 interface PiholeSession {
   sid: string;
   csrf: string;
-  validity: number;
-  createdAt: number;
 }
 
-// Cache session to avoid re-authenticating on every request
-let cachedSession: PiholeSession | null = null;
-
-// Lock to prevent parallel authentication attempts (Pi-Hole rate-limits auth to avoid 429)
-let authPromise: Promise<PiholeSession> | null = null;
+// Instrumentation and route bundles share one login. Pi-hole keeps sessions
+// for half an hour, even through a restart. A series of Control Panel restarts
+// would otherwise exhaust its 16 seats and block the next install's DNS check.
+type Login = {
+  session?: PiholeSession;
+  pending?: Promise<PiholeSession>;
+  idle?: ReturnType<typeof setTimeout>;
+  users: number;
+};
+const loginKey = Symbol.for('youeye.pihole.login');
+const shared = globalThis as typeof globalThis & { [loginKey]?: Login };
+const login: Login = shared[loginKey] ??= { users: 0 };
 
 /**
  * Get Pi-Hole container IP
@@ -92,6 +97,10 @@ async function authenticate(retried = false): Promise<PiholeSession> {
     );
   }
 
+  if (response.status === 429) {
+    await response.body?.cancel();
+    throw Object.assign(new Error('Pi-hole is busy'), { name: 'PiholeBusyError' });
+  }
   if (!response.ok) {
     throw new Error(`Authentication failed: ${response.status}`);
   }
@@ -102,8 +111,6 @@ async function authenticate(retried = false): Promise<PiholeSession> {
   return {
     sid: session.sid as string,
     csrf: session.csrf as string,
-    validity: session.validity as number,
-    createdAt: Date.now(),
   };
 }
 
@@ -165,63 +172,53 @@ async function resyncPiholePassword(ip: string, password: string): Promise<void>
   console.log('[PiHole] Password re-synced via pihole setpassword');
 }
 
-/**
- * Get valid session (cached or new)
- * Uses a lock to prevent parallel authenticate() calls that trigger Pi-Hole 429 rate-limiting
- */
-async function getSession(): Promise<PiholeSession> {
-  // Check if cached session is still valid (with 60s buffer)
-  if (cachedSession) {
-    const elapsed = (Date.now() - cachedSession.createdAt) / 1000;
-    if (elapsed < cachedSession.validity - 60) {
-      return cachedSession;
+function getSession(): Promise<PiholeSession> {
+  if (login.session) return Promise.resolve(login.session);
+  return login.pending ??= authenticate().then(session => login.session = session)
+    .finally(() => { login.pending = undefined; });
+}
+
+async function signOut(ip: string, session: PiholeSession) {
+  try {
+    const response = await fetch(`http://${ip}:80/api/auth`, {
+      method: 'DELETE', signal: AbortSignal.timeout(3000), redirect: 'error',
+      headers: { 'X-FTL-SID': session.sid, 'X-FTL-CSRF': session.csrf },
+    });
+    await response.body?.cancel();
+    if (!response.ok && response.status !== 401) console.warn('[PiHole] Could not release the API session');
+  } catch {
+    // The server may be restarting. Its session will expire on its own.
+    console.warn('[PiHole] Could not release the API session');
+  }
+}
+
+export async function piholeRequest<T = unknown>(endpoint: string, options: RequestInit = {}): Promise<T> {
+  const ip = await getPiholeIP();
+  if (login.idle) clearTimeout(login.idle);
+  login.users++;
+  try {
+    return await sendRequest<T>(ip, endpoint, options, true);
+  } finally {
+    if (--login.users === 0 && login.session) {
+      const session = login.session;
+      // Reuse the login across a burst of reads and writes. Detach before
+      // sending DELETE so a concurrent caller never gets a closing session.
+      login.idle = setTimeout(() => {
+        if (login.users || login.session !== session) return;
+        login.session = undefined;
+        void signOut(ip, session);
+      }, 1000);
+      login.idle?.unref();
     }
   }
-
-  // If another request is already authenticating, wait for it
-  if (authPromise) {
-    return authPromise;
-  }
-
-  // Authenticate with lock to prevent parallel calls
-  authPromise = authenticate().then(session => {
-    cachedSession = session;
-    authPromise = null;
-    return session;
-  }).catch(err => {
-    authPromise = null;
-    throw err;
-  });
-
-  return authPromise;
 }
 
-/**
- * Clear cached session (e.g., after password change)
- */
-export function clearPiholeSession(): void {
-  cachedSession = null;
-}
-
-/**
- * Make authenticated request to Pi-Hole API
- * Note: Pi-Hole FTL v6 requires SID as URL parameter, NOT Cookie header
- */
-export async function piholeRequest<T = unknown>(
-  endpoint: string,
-  options: RequestInit = {}
-): Promise<T> {
-  const ip = await getPiholeIP();
+async function sendRequest<T>(ip: string, endpoint: string, options: RequestInit, retry: boolean): Promise<T> {
   const session = await getSession();
-
-  // Pi-Hole FTL v6 requires SID in URL parameter, not Cookie
-  const urlWithSid = endpoint.includes('?')
-    ? `http://${ip}:80${endpoint}&sid=${session.sid}`
-    : `http://${ip}:80${endpoint}?sid=${session.sid}`;
-  
   const headers: Record<string, string> = {
     Accept: 'application/json',
     ...(options.headers as Record<string, string>),
+    'X-FTL-SID': session.sid,
   };
 
   // Add CSRF token for POST/PUT/DELETE
@@ -235,16 +232,19 @@ export async function piholeRequest<T = unknown>(
     }
   }
 
-  const response = await fetch(urlWithSid, {
-    ...options,
+  const response = await fetch(`http://${ip}:80${endpoint}`, {
+    ...options, redirect: 'error',
     headers,
   });
 
   if (!response.ok) {
     // If unauthorized, clear session and retry once
-    if (response.status === 401 && cachedSession) {
-      cachedSession = null;
-      return piholeRequest<T>(endpoint, options);
+    if (response.status === 401) {
+      if (login.session === session) login.session = undefined;
+      if (retry) {
+        await response.body?.cancel();
+        return sendRequest<T>(ip, endpoint, options, false);
+      }
     }
 
     const errorData = await response.json().catch(() => ({}));
@@ -541,6 +541,44 @@ async function getDnsmasqLines(): Promise<string[]> {
   return data.config?.misc?.dnsmasq_lines || [];
 }
 
+const IPV4_ADDRESS = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+
+/**
+ * The address Pi-hole gives each of `names` (YouEye's `address=/<name>/<ip>` line for it), in the order asked; a name
+ * without such a line is left out. App bridges answer the box's names with the same address (`box-names-dns.ts`).
+ * Throws when Pi-hole can't be read.
+ */
+export async function getNameAddresses(names: readonly string[]): Promise<Array<{ name: string; ip: string }>> {
+  const lines = await getDnsmasqLines();
+  const found: Array<{ name: string; ip: string }> = [];
+  for (const name of new Set(names)) {
+    const prefix = `address=/${name.toLowerCase()}/`;
+    const line = lines.find((candidate) => candidate.toLowerCase().startsWith(prefix));
+    const ip = line?.slice(prefix.length);
+    // Only a well-formed IPv4 address: a bad line is left out rather than written to every app bridge (whose writer
+    // refuses it, and would stop the network pass of every app).
+    if (ip && IPV4_ADDRESS.test(ip)) found.push({ name, ip });
+  }
+  return found;
+}
+
+/**
+ * One read and write of the dnsmasq lines at a time: the Control Panel is their only writer, and two changes at once
+ * (a domain change while the health pass writes the host records) would otherwise drop one of them. One queue per
+ * process, on `globalThis`: Next.js loads this module more than once (instrumentation, where the health pass runs,
+ * and each route bundle, where a domain or address change runs), and two module-local queues would not wait for
+ * each other.
+ */
+const dnsmasqLinesKey = Symbol.for('youeye.pihole-dnsmasq-lines');
+const dnsmasqLinesGlobal = globalThis as typeof globalThis & { [dnsmasqLinesKey]?: { tail: Promise<unknown> } };
+const dnsmasqLinesQueue = dnsmasqLinesGlobal[dnsmasqLinesKey] ??= { tail: Promise.resolve() };
+
+function withDnsmasqLines<T>(work: () => Promise<T>): Promise<T> {
+  const run = dnsmasqLinesQueue.tail.then(work, work);
+  dnsmasqLinesQueue.tail = run.catch(() => undefined);
+  return run;
+}
+
 /** How long FTL may take to load a `pihole-FTL --config` change before the write counts as failed. */
 const DNSMASQ_LINES_APPLY_MS = 15_000;
 
@@ -579,51 +617,94 @@ export async function setDomainDNS(
   serverIP: string,
   oldDomain?: string
 ): Promise<void> {
-  const lines = await getDnsmasqLines();
+  return withDnsmasqLines(async () => {
+    const lines = await getDnsmasqLines();
 
-  // Domains to clean up
-  const domainsToRemove = new Set([domain]);
-  if (oldDomain && oldDomain !== domain) {
-    domainsToRemove.add(oldDomain);
-  }
-
-  // Filter out old YouEye address= entries for these domains
-  const filtered = lines.filter((line) => {
-    for (const d of domainsToRemove) {
-      if (line.startsWith(`address=/${d}/`)) {
-        return false;
-      }
+    // Domains to clean up
+    const domainsToRemove = new Set([domain]);
+    if (oldDomain && oldDomain !== domain) {
+      domainsToRemove.add(oldDomain);
     }
-    return true;
+
+    // Filter out old YouEye address= entries for these domains
+    const filtered = lines.filter((line) => {
+      for (const d of domainsToRemove) {
+        if (line.startsWith(`address=/${d}/`)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    // Add new entry: address=/domain.com/IP resolves domain.com AND *.domain.com
+    filtered.push(`address=/${domain}/${serverIP}`);
+
+    await setDnsmasqLines(filtered);
   });
-
-  // Add new entry: address=/domain.com/IP resolves domain.com AND *.domain.com
-  filtered.push(`address=/${domain}/${serverIP}`);
-
-  await setDnsmasqLines(filtered);
 }
 
 /** Keep the portable OIDC authority pointed at this appliance after a site rename or restore. */
 export async function setIdentityHostDNS(hostname: string, serverIP: string): Promise<void> {
   if (!/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(hostname)) throw new Error('Invalid identity hostname');
-  const lines = await getDnsmasqLines();
-  const entry = `address=/${hostname}/${serverIP}`;
-  const filtered = lines.filter(line => !line.startsWith(`address=/${hostname}/`));
-  filtered.push(entry);
-  if (filtered.join('\n') !== lines.join('\n')) await setDnsmasqLines(filtered);
+  return withDnsmasqLines(async () => {
+    const lines = await getDnsmasqLines();
+    const entry = `address=/${hostname}/${serverIP}`;
+    const filtered = lines.filter(line => !line.startsWith(`address=/${hostname}/`));
+    filtered.push(entry);
+    if (filtered.join('\n') !== lines.join('\n')) await setDnsmasqLines(filtered);
+  });
+}
+
+const BOX_HOST_RECORD_MARK = ' # YouEye box host record';
+const BOX_HOST_RECORD = /^host-record=[a-z0-9.-]+,[0-9.]+ # YouEye box host record$/;
+
+/**
+ * Pi-hole's `host-record=<name>,<ip>` lines for the box's own names (box-names-dns.ts `syncBoxHostRecords`). With
+ * only the wildcard `address=` line, Pi-hole sends a name's AAAA question upstream, whose NXDOMAIN makes musl-based
+ * programs (Alpine images) give up on the name; with a host record it answers no data (NOERROR) itself. A, every other
+ * name and `_acme-challenge.*` are answered as before; other types of these exact names (TXT, MX, NS) are answered
+ * empty, so a zone's own name never gets one.
+ *
+ * The comment marks lines YouEye owns across restarts, renames and restores. Owner records (including aliases) take
+ * precedence. Written only when the managed set changes (each write reloads Pi-hole's DNS).
+ */
+export async function setBoxHostRecords(records: ReadonlyArray<{ name: string; ip: string }>): Promise<boolean> {
+  const normalized = records.map(({ name, ip }) => {
+    const host = name.toLowerCase();
+    if (!/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(host) || !IPV4_ADDRESS.test(ip)) {
+      throw new Error(`Invalid host record for Pi-hole: ${name}`);
+    }
+    return { host, line: `host-record=${host},${ip}${BOX_HOST_RECORD_MARK}` };
+  });
+  return withDnsmasqLines(async () => {
+    const lines = await getDnsmasqLines();
+    const ours = (line: string) => BOX_HOST_RECORD.test(line);
+    const other = lines.filter(line => !ours(line));
+    const occupied = new Set(other.flatMap(line => {
+      const record = /^\s*host-record\s*=\s*([^#]+)/.exec(line)?.[1];
+      return record?.split(',').map(field => field.trim().toLowerCase().replace(/\.$/, '')) ?? [];
+    }));
+    const wanted = [...new Set(normalized.filter(({ host }) => !occupied.has(host)).map(({ line }) => line))].sort();
+    const current = lines.filter(ours).sort();
+    if (current.length === wanted.length && current.every((line, i) => line === wanted[i])) return false;
+    await setDnsmasqLines([...other, ...wanted]);
+    return true;
+  });
 }
 
 /**
  * Remove all DNS address= entries for a domain
  */
 export async function removeDomainDNS(domain: string): Promise<void> {
-  const lines = await getDnsmasqLines();
-  const filtered = lines.filter(
-    (line) => !line.startsWith(`address=/${domain}/`)
-  );
-  if (filtered.length !== lines.length) {
-    await setDnsmasqLines(filtered);
-  }
+  return withDnsmasqLines(async () => {
+    const lines = await getDnsmasqLines();
+    const filtered = lines.filter(
+      (line) => !line.startsWith(`address=/${domain}/`)
+    );
+    if (filtered.length !== lines.length) {
+      await setDnsmasqLines(filtered);
+    }
+  });
 }
 
 // ─── Domain lists ────────────────────────────────────────────────────────────

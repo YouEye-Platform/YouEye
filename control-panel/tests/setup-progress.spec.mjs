@@ -275,6 +275,10 @@ test('post-completion readiness failure retries only the existing handoff, never
   const context = {
     tlsChoice: 'youeye-names', setupComplete: true, setupStatusOnlyRetry: false,
     SETUP_COMPLETE_PATH: '/setup-complete',
+    resumeReadyPicker: { current: false },
+    afterSetupCompletes: (choice) => choice === 'upload' ? 'show-continue' : 'wait-for-control-panel',
+    setServerReady() { assert.fail('an unavailable Control Panel never shows Continue'); },
+    retryPickerList() {},
     setSetupError: value => { state.error = value; },
     setSetupRestarting: value => { state.restarting = value; },
     setSetupStatusOnlyRetry: value => { state.statusOnly = value; },

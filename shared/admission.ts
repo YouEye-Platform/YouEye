@@ -88,9 +88,25 @@ export interface AdmissionProjection {
   issuedAt: number;
   expiresAt: number;
 }
+/**
+ * A lease renewed without its policy and people (the UI's `/api/ui-bridge/admission/renew`): for the projection the UI
+ * holds now, of the same installation and revision, whose policy and people hash to `digest` (`admissionProjectionDigest`
+ * in admission-digest.ts, over the projection as the UI applied it). Anything else is sent again in full.
+ */
+export interface AdmissionLeaseRenewal {
+  appId: string;
+  installationId: string;
+  revision: number;
+  digest: string;
+  sequence: number;
+  issuedAt: number;
+  expiresAt: number;
+}
 interface Lease {
   projection: AdmissionProjection;
   deadline: number;
+  /** The digest of the policy and people as applied (with the UI's account mapping); renewals must name it. */
+  digest: string | null;
 }
 /**
  * A process-local challenge prevents persisted or delayed pre-restart leases
@@ -103,7 +119,7 @@ export class AdmissionLeaseStore {
     private readonly monotonicNow: () => number,
     private readonly wallNow: () => number = Date.now,
   ) {}
-  apply(value: unknown): boolean {
+  apply(value: unknown, digest: string | null = null): boolean {
     if (!value || typeof value !== 'object') return false;
     const p = value as AdmissionProjection;
     const now = this.wallNow();
@@ -123,7 +139,34 @@ export class AdmissionLeaseStore {
     // Clone so callers cannot mutate accepted state after validation.
     const projection = structuredClone(p);
     this.leases.set(p.policy.appId, {
-      projection, deadline: this.monotonicNow() + Math.min(MAX_ADMISSION_LEASE_MS, p.expiresAt - now),
+      projection, deadline: this.monotonicNow() + Math.min(MAX_ADMISSION_LEASE_MS, p.expiresAt - now), digest,
+    });
+    return true;
+  }
+  /**
+   * Extends the lease of a projection this store still holds, unchanged: the same challenge, installation, revision and
+   * digest, a newer sequence and the same limits on its times as `apply`. A lease already expired, or one applied without
+   * a digest, is never renewed: its projection must be sent again in full.
+   */
+  renew(challenge: unknown, value: unknown): boolean {
+    if (challenge !== this.challenge || !value || typeof value !== 'object') return false;
+    const r = value as AdmissionLeaseRenewal;
+    const now = this.wallNow();
+    if (typeof r.appId !== 'string' || typeof r.installationId !== 'string' || typeof r.digest !== 'string'
+      || !Number.isSafeInteger(r.revision) || !Number.isSafeInteger(r.sequence) || r.sequence < 1
+      || !Number.isSafeInteger(r.issuedAt) || !Number.isSafeInteger(r.expiresAt)
+      || r.issuedAt > now || r.expiresAt <= now || r.expiresAt <= r.issuedAt
+      || r.expiresAt - r.issuedAt > MAX_ADMISSION_LEASE_MS) return false;
+    const previous = this.leases.get(r.appId);
+    if (!previous || this.monotonicNow() >= previous.deadline || now >= previous.projection.expiresAt
+      || previous.digest === null || previous.digest !== r.digest
+      || previous.projection.policy.installationId !== r.installationId
+      || previous.projection.policy.revision !== r.revision
+      || r.sequence <= previous.projection.sequence) return false;
+    this.leases.set(r.appId, {
+      projection: { ...previous.projection, sequence: r.sequence, issuedAt: r.issuedAt, expiresAt: r.expiresAt },
+      deadline: this.monotonicNow() + Math.min(MAX_ADMISSION_LEASE_MS, r.expiresAt - now),
+      digest: previous.digest,
     });
     return true;
   }

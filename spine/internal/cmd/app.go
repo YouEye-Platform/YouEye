@@ -121,6 +121,7 @@ var (
 	appInstallPublic      bool
 	appInstallSource      string
 	appInstallSets        []string
+	appInstallSignIn      []string
 	appInstallHomeNetwork bool
 )
 
@@ -145,6 +146,10 @@ var appInstallCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		signIn, err := parseSignInSets(appInstallSignIn, stdinSet(appInstallSets))
+		if err != nil {
+			return err
+		}
 		ports, err := installPortChoices(appInstallPorts)
 		if err != nil {
 			return err
@@ -163,7 +168,7 @@ var appInstallCmd = &cobra.Command{
 			output.Info("Installing from URL: " + appInstallURL)
 			// A stream that drops is followed by its job in the app queue (the app's id is in the manifest the
 			// Control Panel reads, so the CLI can't name the app itself).
-			body := withInputs(installAccessFields(cmd, urlInstallRequest(appInstallURL, appInstallAllowSet, appInstallHomeNetwork)), inputs)
+			body := withSignIn(withInputs(installAccessFields(cmd, urlInstallRequest(appInstallURL, appInstallAllowSet, appInstallHomeNetwork)), inputs), signIn)
 			if ports != nil {
 				body["ports"] = ports
 			}
@@ -171,7 +176,10 @@ var appInstallCmd = &cobra.Command{
 		}
 
 		output.Info("Installing " + args[0] + "...")
-		body := withInputs(installRequest(cmd, args[0], appInstallSource), inputs)
+		body := withSignIn(withInputs(installRequest(cmd, args[0], appInstallSource), inputs), signIn)
+		if appInstallTrusted {
+			body["acceptUnverifiedPublisher"] = true
+		}
 		if ports != nil {
 			body["ports"] = ports
 		}
@@ -202,6 +210,14 @@ func withInputs(body map[string]interface{}, inputs map[string]interface{}) map[
 	return body
 }
 
+// withSignIn adds the sign-in chosen with --sign-in (`signIn`) to a request body; none, nothing.
+func withSignIn(body map[string]interface{}, signIn map[string]interface{}) map[string]interface{} {
+	if len(signIn) > 0 {
+		body["signIn"] = signIn
+	}
+	return body
+}
+
 // installRequest is the body of a Market install. Without --source the Control Panel installs from the official
 // Market; a market named by --source must have been accepted by the owner (youeye market accept <id>).
 func installRequest(cmd *cobra.Command, appID, source string) map[string]interface{} {
@@ -216,8 +232,11 @@ func installRequest(cmd *cobra.Command, appID, source string) map[string]interfa
 // with --url (the URL wins), the URL-only flags without --url, and --source with --url.
 func validateAppInstallArgs(args []string, url string, trusted, allowSetup bool, source string) error {
 	if url == "" {
-		if allowSetup || trusted {
-			return fmt.Errorf("--allow-setup, --home-network and --i-trust-this-publisher apply only to --url installs")
+		if allowSetup {
+			return fmt.Errorf("--allow-setup and --home-network apply only to --url installs")
+		}
+		if trusted && (len(args) != 1 || source != "file:"+args[0]) {
+			return fmt.Errorf("--i-trust-this-publisher requires --url or the app's own file source")
 		}
 		if len(args) == 0 {
 			return fmt.Errorf("specify an app name or use --url")
@@ -236,13 +255,15 @@ func validateAppInstallArgs(args []string, url string, trusted, allowSetup bool,
 var appUpdateAll bool
 var appUpdateAssumeYes bool
 var appUpdateAllowSetup bool
+var appUpdateAllowFolders bool
 var appUpdateSets []string
 
 // appUpdatePayload is the body of a single app update: -y confirms a channel switch or downgrade, --allow-setup
-// allows the changed setup files of an app added by URL (the Control Panel refuses such an update without it), and
+// allows the changed setup files of an app added by URL (the Control Panel refuses such an update without it),
+// --allow-folders allows a version that sees or changes more of the household folders (refused without it), and
 // inputs are the values given with --set for inputs the new version adds.
-func appUpdatePayload(assumeYes, allowSetup bool, inputs map[string]interface{}) interface{} {
-	if !assumeYes && !allowSetup && len(inputs) == 0 {
+func appUpdatePayload(assumeYes, allowSetup, allowFolders bool, inputs map[string]interface{}) interface{} {
+	if !assumeYes && !allowSetup && !allowFolders && len(inputs) == 0 {
 		return nil
 	}
 	payload := map[string]interface{}{}
@@ -252,14 +273,20 @@ func appUpdatePayload(assumeYes, allowSetup bool, inputs map[string]interface{})
 	if allowSetup {
 		payload["allowSetup"] = true
 	}
+	if allowFolders {
+		payload["allowFolders"] = true
+	}
 	return withInputs(payload, inputs)
 }
 
-// validateAppUpdateArgs refuses --allow-setup and --set for --all: changed setup steps are allowed, and values given,
-// per app.
+// validateAppUpdateArgs refuses --allow-setup, --allow-folders and --set for --all: changed setup steps and wider
+// folders are allowed, and values given, per app.
 func validateAppUpdateArgs(args []string, all, allowSetup bool, sets int) error {
 	if all && allowSetup {
 		return fmt.Errorf("--allow-setup applies to one named app, not --all")
+	}
+	if all && appUpdateAllowFolders {
+		return fmt.Errorf("--allow-folders applies to one named app, not --all")
 	}
 	if all && sets > 0 {
 		return fmt.Errorf("--set applies to one named app, not --all")
@@ -293,7 +320,7 @@ var appUpdateCmd = &cobra.Command{
 		output.Info("Updating " + args[0] + "...")
 		// Canonical CP route; /api/market/update remains as a CP-side alias for
 		// older CLIs.
-		return runAppUpdate(args[0], appUpdatePayload(appUpdateAssumeYes, appUpdateAllowSetup, inputs))
+		return runAppUpdate(args[0], appUpdatePayload(appUpdateAssumeYes, appUpdateAllowSetup, appUpdateAllowFolders, inputs))
 	},
 }
 
@@ -333,7 +360,7 @@ func updateAllApps() error {
 	return nil
 }
 
-var appRemoveKeepData bool
+var appRemoveKeepData, appRemoveDeleteData bool
 var appRemoveForce bool
 
 var appRemoveCmd = &cobra.Command{
@@ -345,7 +372,7 @@ var appRemoveCmd = &cobra.Command{
 			return err
 		}
 		output.Info("Removing " + args[0] + "...")
-		payload := map[string]interface{}{"appId": args[0], "keepData": appRemoveKeepData}
+		payload := map[string]interface{}{"appId": args[0], "keepData": appRemoveKeepData && !appRemoveDeleteData}
 		if appRemoveForce {
 			payload["force"] = true
 		}
@@ -372,10 +399,10 @@ var appRemoveCmd = &cobra.Command{
 
 // appRemoveFailure shows a refused removal. Busy (another operation on the app): the Control Panel's own words,
 // which for --keep-data say whether the keep was recorded, and no --force hint (nothing is broken).
-// Otherwise the answer, with the --force hint for a removal that was not forced.
+// Only suggest --force when the server identifies a broken install.
 func appRemoveFailure(appName string, force bool, err error) error {
 	var answer *controlapi.HTTPError
-	if errors.As(err, &answer) && answer.Field("code") == "operation_in_progress" {
+	if errors.As(err, &answer) && (answer.Field("code") == "operation_in_progress" || answer.Field("code") == "recovery_required") {
 		var body struct {
 			Errors []interface{} `json:"errors"`
 		}
@@ -391,11 +418,11 @@ func appRemoveFailure(appName string, force bool, err error) error {
 	// A keep request (--keep-data) came in while this delete-data removal ran: it left what it had not deleted yet.
 	// The next step keeps the data; --force would be the wrong advice.
 	if errors.As(err, &answer) && answer.Field("code") == "kept_during_removal" {
-		return fmt.Errorf("the removal of %s stopped before deleting its data: a request to keep the data came in while it ran\n"+
-			"If that request has not finished the removal, finish it keeping the data: youeye app remove %s --keep-data", appName, appName)
+		return fmt.Errorf("a keep request stopped further deletion of %s. Some data may already be gone.\n"+
+			"If that request has not finished the removal, keep what remains with: youeye app remove %s --keep-data", appName, appName)
 	}
 	err = cleanServerError(err)
-	if !force {
+	if !force && answer != nil && answer.Field("code") == "broken_install" {
 		return fmt.Errorf("%w\nIf the app's install is broken (a container or record missing), 'youeye app remove %s --force' removes what carries its id", err, appName)
 	}
 	return err
@@ -474,7 +501,7 @@ func newAppControlCmd(action string) *cobra.Command {
 				"action": action,
 			})
 			if err != nil {
-				return cleanServerError(err)
+				return cpPlainError(err)
 			}
 			if msg := terminalText(str(result, "message"), true); msg != "" {
 				output.Success(msg)
@@ -510,9 +537,22 @@ var appCredentialsCmd = &cobra.Command{
 				continue
 			}
 			output.StatusLine(terminalText(entry.Label, false), printableSecret(entry.Username)+"  "+printableSecret(entry.Password), "")
+			if line := credentialChangeLine(args[0], entry); line != "" {
+				output.Info(line)
+			}
 		}
 		return nil
 	},
+}
+
+func appRecoveryFailure(appID string, err error) error {
+	var response *controlapi.HTTPError
+	if errors.As(err, &response) && response.Field("code") == "recovery_failed" {
+		if message := terminalText(response.Field("error"), true); message != "" {
+			return errors.New(message)
+		}
+	}
+	return fmt.Errorf("recovery of %s did not finish: %w", appID, cleanServerError(err))
 }
 
 var appRecoverCmd = &cobra.Command{
@@ -542,7 +582,7 @@ removed; an uncommitted one is rolled back to the previous version. Prints the c
 		if _, err := controlClient.PostLong("/api/market/update/recovery", map[string]interface{}{
 			"appId": appID, "id": operation["id"],
 		}); err != nil {
-			return fmt.Errorf("recovery of %s did not finish: %w", appID, err)
+			return appRecoveryFailure(appID, err)
 		}
 		after, err := controlClient.Get("/api/market/update/status?appId=" + url.QueryEscape(appID))
 		if err != nil {
@@ -568,12 +608,21 @@ func appCredentialsPath(appID string) string {
 
 type appCredentialEntry struct {
 	Label, Username, Password string
+	// ID names an entry whose sign-in the owner chose (`credentials[].choose`); CanChange: `youeye app sign-in`
+	// changes it (the app takes a new one on a restart).
+	ID        string
+	CanChange bool
+	// Change is the entry's `choose.change`: "restart" (changed here) or "none" (in the app itself).
+	Change string
+	// ChooseUsername, ChoosePassword: which of the two may be chosen (the change hint names only those).
+	ChooseUsername, ChoosePassword bool
 	// NotSetUp: the account was never made on this box (its password was generated by an update, and only a new
 	// install makes it); there is no password to show.
 	NotSetUp bool
 }
 
-// appCredentialEntries reads the route's `{"credentials":[{label,username,password,notSetUp?}]}` answer.
+// appCredentialEntries reads the route's `{"credentials":[{label,username,password,notSetUp?,id?,canChange?}]}` answer:
+// the user name is the one chosen when the owner chose one.
 func appCredentialEntries(data map[string]interface{}) []appCredentialEntry {
 	list, _ := data["credentials"].([]interface{})
 	entries := make([]appCredentialEntry, 0, len(list))
@@ -585,9 +634,37 @@ func appCredentialEntries(data map[string]interface{}) []appCredentialEntry {
 		entries = append(entries, appCredentialEntry{
 			Label: fmt.Sprint(fields["label"]), Username: fmt.Sprint(fields["username"]), Password: fmt.Sprint(fields["password"]),
 			NotSetUp: fields["notSetUp"] == true,
+			ID:       textOf(fields, "id"), CanChange: fields["canChange"] == true,
 		})
+		if choose, ok := fields["choose"].(map[string]interface{}); ok {
+			entries[len(entries)-1].Change = textOf(choose, "change")
+			entries[len(entries)-1].ChooseUsername = textOf(choose, "username") != ""
+			entries[len(entries)-1].ChoosePassword = choose["password"] == true
+		}
 	}
 	return entries
+}
+
+// credentialChangeLine says how a sign-in the owner chose is changed: with `youeye app sign-in`, or in the app itself
+// when the app keeps it in its own data. "" for an entry the owner did not choose.
+func credentialChangeLine(app string, entry appCredentialEntry) string {
+	if entry.ID == "" || !inputName.MatchString(entry.ID) {
+		return ""
+	}
+	if entry.CanChange {
+		flags := []string{}
+		if entry.ChooseUsername {
+			flags = append(flags, "[--username <name>]")
+		}
+		if entry.ChoosePassword {
+			flags = append(flags, "[--password -]")
+		}
+		return "  change it: youeye app sign-in " + terminalText(app, false) + " " + entry.ID + " " + strings.Join(flags, " ")
+	}
+	if entry.Change == "none" {
+		return "  chosen at install; change it in the app's own settings"
+	}
+	return ""
 }
 
 // printableSecret is a user name or password as it must be typed. It is printed exactly; one that holds control
@@ -702,7 +779,7 @@ var appCheckUpdatesCmd = &cobra.Command{
 
 func init() {
 	appInstallCmd.Flags().StringVar(&appInstallURL, "url", "", "Install the youeye-app.yaml at this HTTPS URL")
-	appInstallCmd.Flags().BoolVar(&appInstallTrusted, "i-trust-this-publisher", false, "Confirm you trust the publisher of a --url app (required with --url)")
+	appInstallCmd.Flags().BoolVar(&appInstallTrusted, "i-trust-this-publisher", false, "Confirm you trust the publisher of a URL or file app")
 	appInstallCmd.Flags().BoolVar(&appInstallAllowSet, "allow-setup", false, "Allow the --url app's setup files to run (required when it has any)")
 	appInstallCmd.Flags().BoolVar(&appInstallHomeNetwork, "home-network", false, "The --url address is on your home network or VPN: allow its private address (never this box's own); remembered for its updates")
 	appInstallCmd.Flags().StringVar(&appInstallSource, "source", "", "Install from this market (an id from 'youeye market list'); default: the official Market")
@@ -713,7 +790,10 @@ func init() {
 	appUpdateCmd.Flags().BoolVar(&appUpdateAll, "all", false, "Update all apps with available updates")
 	appUpdateCmd.Flags().BoolVarP(&appUpdateAssumeYes, "yes", "y", false, "confirm channel switch / downgrade without prompting")
 	appUpdateCmd.Flags().BoolVar(&appUpdateAllowSetup, "allow-setup", false, "Allow the changed setup files of an app added by URL (the update is refused without it when they changed)")
-	appRemoveCmd.Flags().BoolVar(&appRemoveKeepData, "keep-data", false, "Preserve app data volumes")
+	appUpdateCmd.Flags().BoolVar(&appUpdateAllowFolders, "allow-folders", false, "Allow a version that sees or changes more of the household folders (the update is refused without it)")
+	appRemoveCmd.Flags().BoolVar(&appRemoveKeepData, "keep-data", true, "Preserve app data volumes")
+	appRemoveCmd.Flags().BoolVar(&appRemoveDeleteData, "delete-data", false, "Delete this app's data along with the app")
+	appRemoveCmd.MarkFlagsMutuallyExclusive("keep-data", "delete-data")
 	appRemoveCmd.Flags().BoolVar(&appRemoveForce, "force", false, "remove what the normal removal refuses (a broken install record): everything that carries this app's id and installation id")
 
 	appCmd.AddCommand(appListCmd)

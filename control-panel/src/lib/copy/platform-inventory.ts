@@ -14,7 +14,7 @@ const inventorySchema=z.object({
   database:z.object({name:z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,62}$/),role:z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,62}$/)}).strict().optional(),
   serviceCredential:z.object({installationId:z.string().uuid(),revision:z.number().int().positive()}).strict(),
  }).strict()).max(6),
- clientIds:z.array(z.string().min(1).max(128)).max(8),
+ clientIds:z.array(z.string().min(1).max(128)).max(16),
  pointer:z.literal('local-data-without-provider-authority'),
  names:z.object({fingerprint:z.string().min(1).max(128),fqdn:z.string().max(253).nullable()}).strict().nullable(),
  sha256:digest,

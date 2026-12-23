@@ -52,6 +52,7 @@ function coreBackup(staging: string, freeBytes = 2 ** 40) {
     './retained-apps': { stageRetainedApps: async () => ({ paths: [], runtimes: [], volumes: [] }) },
     './admission': { runWithBackupAdmission: (work: () => unknown, gate: (w: () => unknown) => unknown) => gate(work) },
     './market-state': { stageMarketState: async () => [], stageFileAppStore: async () => false },
+    './vault-backup': { stageVault: async () => 0 },
   };
   const node = (name: string) => {
     // eslint-disable-next-line @typescript-eslint/no-require-imports

@@ -294,7 +294,7 @@ func cookieNameByte(c byte) bool {
 // cookieValues removes the values of a Cookie or Set-Cookie header written into a line (Cookie: a=b; youeye_session=…,
 // set-cookie youeye_session=…; Path=/), whatever the cookies are called; the attributes (Path=, Max-Age=) stay.
 func (r *Redactor) cookieValues(s string) string {
-	lower := strings.ToLower(s)
+	lower := asciiLower(s)
 	var b strings.Builder
 	last := 0
 	for from := 0; ; {

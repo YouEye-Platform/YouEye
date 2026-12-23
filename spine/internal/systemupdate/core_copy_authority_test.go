@@ -142,6 +142,15 @@ func copyRuntimeAuthorityFixture(t *testing.T) (string, []copyAuthorityFile) {
 	if err = atomicWrite(filepath.Join(m.Root, "copy-source.json"), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
+	// youeye-api's keys are the source box's too: the destination drops them and Spine makes new ones.
+	for _, path := range copyAgentServerKeys() {
+		if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(path, []byte(strings.Repeat("a", 64)+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	actual = request.DestinationHardware
 	if err = b.BeginCopy(request, "destination", observe); err != nil {
 		t.Fatal(err)
@@ -160,6 +169,15 @@ func copyRuntimeAuthorityFixture(t *testing.T) (string, []copyAuthorityFile) {
 	if _, err = os.Lstat(privateJournal); !os.IsNotExist(err) {
 		t.Fatal("inherited private copy journal survived", err)
 	}
+	for _, path := range copyAgentServerKeys() {
+		if _, err = os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatal("the source box's youeye-api key survived", path, err)
+		}
+		// Spine's new key, made after the host phase, survives a repeated host phase.
+		if err = os.WriteFile(path, []byte("destination key\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Later destination platform journals must survive a repeated host phase.
 	if err = os.MkdirAll(filepath.Dir(privateJournal), 0700); err != nil {
 		t.Fatal(err)
@@ -172,6 +190,11 @@ func copyRuntimeAuthorityFixture(t *testing.T) (string, []copyAuthorityFile) {
 	}
 	if raw, err := os.ReadFile(privateJournal); err != nil || string(raw) != "current destination journal" {
 		t.Fatal("retry removed current journal", err)
+	}
+	for _, path := range copyAgentServerKeys() {
+		if raw, err := os.ReadFile(path); err != nil || string(raw) != "destination key\n" {
+			t.Fatal("retry removed the destination's youeye-api key", path, err)
+		}
 	}
 	if string(first) != string(second) || string(second) == original[filepath.Join(dataRoot, "config/cli-token")] {
 		t.Fatal("retry regenerated or retained inherited authority")

@@ -625,6 +625,20 @@ DO $clear$ DECLARE o record; r record; BEGIN
 END $clear$;`;
 
   const provider = {
+    /** A successful maintenance query distinguishes an absent database
+     * from an unreachable server. Never connect to a missing target. */
+    async checkRemovalWriters(exists: boolean, fence: boolean) {
+      requireOperation();
+      const r = await runtime(true);
+      if (!!await databaseState(true) !== exists) fail('database-identity-changed');
+      if (exists && !fence) await catalog(r, true);
+      if (exists && fence) {
+        await ensureFenced(r, true);
+        await withMaintenance(async () => { await catalog(r, true); });
+        await requireClosed();
+      }
+    },
+
     /** Parent must add this reservation on the engine's /tmp filesystem. */
     stagingCapacity,
 

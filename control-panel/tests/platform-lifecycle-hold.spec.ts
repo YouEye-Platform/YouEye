@@ -256,6 +256,10 @@ function restoreRoute(directory: string, moments: {
       parseSharedFolderSelection: () => [], restorableSharedFolders: () => [], prepareSharedFolderCopies: async () => [],
       restoreSharedFolders: async () => {}, discardSharedFolderCopies: async () => {},
     },
+    '@/lib/backup/home-restore': {
+      parseHomeFolderSelection: () => [], restorableHomeFolders: () => [], prepareHomeFolderCopies: async () => [],
+      restoreHomeFolders: async () => {}, discardHomeFolderCopies: async () => {},
+    },
   });
 }
 

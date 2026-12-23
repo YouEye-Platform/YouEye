@@ -10,7 +10,8 @@ const sharedFoldersFixture = `{"folders":[
 	{"name":"media","pool":"default","volume":"ye-shared-media","sizeBytes":5368709120,"apps":["jellyfin","qbittorrent"],"keptBy":[],"mountedBy":[],
 	 "householdAccess":{"state":"running","files":1200}},
 	{"name":"books","pool":"default","volume":"ye-shared-books","sizeBytes":null,"apps":[],"keptBy":["calibre"],"mountedBy":[],
-	 "householdAccess":{"state":"waiting"}}]}`
+	 "householdAccess":{"state":"waiting"}},
+	{"name":"archive","pool":"usb","volume":"ye-shared-archive","sizeBytes":null,"apps":[],"keptBy":[],"mountedBy":[],"available":false}]}`
 
 func TestSharedFoldersList(t *testing.T) {
 	useFakeControlPanel(t, map[string]func(string) (int, string){"GET /api/shared-folders": answer(200, sharedFoldersFixture)})
@@ -20,7 +21,7 @@ func TestSharedFoldersList(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"media", "5.0 GB", "jellyfin, qbittorrent", "books", "size unknown", "calibre", "HOUSEHOLD ACCESS",
-		"being set up (1200 files so far)", "waiting for an app that uses it to run"} {
+		"being set up (1200 files so far)", "waiting for an app that uses it to run", "archive", "not connected"} {
 		if !strings.Contains(printed, want) {
 			t.Fatalf("missing %q in:\n%s", want, printed)
 		}

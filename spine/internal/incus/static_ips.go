@@ -1,6 +1,6 @@
 // Package incus — static IP management for system containers on incusbr0.
 //
-// System containers get deterministic IPs in the .10–.19 range of whatever
+// System containers get deterministic IPs in the .10–.29 range of whatever
 // /24 subnet Incus auto-assigns to incusbr0. DHCP is restricted to .100–.254
 // so app containers never collide with the static range.
 //
@@ -28,6 +28,8 @@ var SystemContainerIPOffsets = map[string]int{
 	"youeye-control":  16,
 	"youeye-pointer":  17,
 	"youeye-id":       18,
+	"youeye-api":      19,
+	"youeye-drive":    20,
 }
 
 // GetSubnetBase reads the incusbr0 bridge configuration and returns the subnet
@@ -77,7 +79,7 @@ func ConfigureSystemDHCP() error {
 		return fmt.Errorf("failed to set DHCP range: %w", err)
 	}
 
-	fmt.Printf("✓ DHCP range restricted to %s (static IPs: %s.10–%s.19)\n", dhcpRange, base, base)
+	fmt.Printf("✓ DHCP range restricted to %s (static IPs: %s.10–%s.29)\n", dhcpRange, base, base)
 	return nil
 }
 

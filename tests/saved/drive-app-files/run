@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Apps' files in Drive: their saved tests (cases.md). The Go tests of the apps folder (the pages, WebDAV, SMB),
+# then the Control Panel specs of the pages, the manifest's `drive:` and the door for the keys.
+# From the repository root:
+#   tests/saved/drive-app-files/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+(cd "$top/api" && go test ./internal/drive -count=1 \
+  -run 'TestApps|TestFuseReader|TestFuseWriter|TestSmbUser|TestFileAttrs|TestChildren|NotPassedOn')
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+node --import tsx --test tests/drive-web-appfiles.spec.ts tests/drive-web-appids.spec.ts \
+  tests/app-drive-format.spec.ts tests/drive-door.spec.ts tests/drive-web-upload.spec.ts \
+  tests/drive-installed-apps.spec.ts

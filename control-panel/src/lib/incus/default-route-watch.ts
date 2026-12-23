@@ -17,6 +17,7 @@ const PERIODIC_MS = 60_000;
 export interface WatchDeps extends GuardDeps {
   open(onReady: () => void): Duplex;
   waitForIncus(): Promise<void>;
+  onInstanceStarted?(name: string): void;
   /** Before each sweep: `yelan` back on the box's wired interface when its own is gone. */
   homeNetwork?(): Promise<void>;
 }
@@ -52,6 +53,7 @@ export function runDefaultRouteWatch(
     // Incus's own restart after a crash (no requestor): the watchdog counts it toward "keeps crashing".
     if (event.action === 'instance-restarted' && !event.requested) noteIncusRestart(name);
     void guard.schedule(name, event.action);
+    deps.onInstanceStarted?.(name);
   };
   // Each opened stream gets a generation; its follow-up sweeps stop once it closed.
   let generation = 0;
@@ -145,6 +147,16 @@ async function serverDeps(): Promise<WatchDeps> {
     log: (message) => console.log(`[default-route] ${message}`),
     open: (onReady) => openIncusConnection(onReady),
     waitForIncus: () => waitForIncusReady(),
+    onInstanceStarted: (name) => {
+      if (name !== 'youeye-pointer') return;
+      // The Incus event precedes database migration and the listeners. A separate app update also asks for
+      // a pass at commit, since it may finish before this watcher connects.
+      void import('@/lib/pointer/lifecycle').then(async ({ waitForPointer }) => {
+        await waitForPointer();
+        const { reconcileAppProvidersAfterLifecycle } = await import('@/lib/pointer/app-providers');
+        await reconcileAppProvidersAfterLifecycle('pointer');
+      }).catch(() => undefined);
+    },
     busy: (instance) => {
       const appId = instance.config?.['user.youeye.app_id'];
       return Boolean(appId && isAppHeld(appId));

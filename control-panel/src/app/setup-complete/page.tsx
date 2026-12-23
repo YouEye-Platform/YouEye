@@ -5,6 +5,7 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 import { useState, useEffect } from 'react';
 import { FirstRunFrame, FirstRunLoading, SETUP_JOURNEY } from '@/components/first-run/first-run';
 import SetupDnsExplainer from '@/components/setup/SetupDnsExplainer';
+import SetupInstallNext from '@/components/setup/SetupInstallNext';
 import type { TlsChoice } from '@/components/setup/SetupServerName';
 
 interface SetupConfig {
@@ -110,6 +111,7 @@ export default function SetupCompletePage() {
         onContinue={continueToServer}
         continuing={continuing}
         continueError={continueError}
+        notice={<SetupInstallNext />}
       />
     </FirstRunFrame>
   );

@@ -38,6 +38,9 @@ export interface FieldSince {
 }
 
 export const FIELDS_SINCE: readonly FieldSince[] = [
+  { document: 'app', field: 'opens', since: '0.11.0' },
+  { document: 'app', field: 'data[].backup', since: '0.11.0' },
+  { document: 'app', field: 'sidecars[].data[].backup', since: '0.11.0' },
   // Stable 0.6.3 is build 0.6.3-dev.20, before the field; the first stable release that reads it is 0.6.4.
   { document: 'app', field: 'public_access', since: '0.6.4' },
   { document: 'setup', field: 'steps[].http.form', since: '0.6.9' },
@@ -90,6 +93,8 @@ export const FIELDS_SINCE: readonly FieldSince[] = [
   // a file the box downloads and loads (`image_file`).
   { document: 'app', field: 'platform', since: '0.8.0' },
   { document: 'app', field: 'image_file', since: '0.8.0' },
+  // A YouEye ID client with the public https issuer, for OIDC clients that refuse an http one (SiYuan, Hermes).
+  { document: 'app', field: 'sso.public_issuer', since: '0.11.0' },
   // Apps that sign in with YouEye only: the paths the gate lets through on the app's own API key.
   { document: 'app', field: 'gate_bypass', since: '0.9.0' },
   // A sidecar mounts a household shared folder itself (main's `shared:` is in the first format).
@@ -100,6 +105,29 @@ export const FIELDS_SINCE: readonly FieldSince[] = [
   { document: 'app', field: 'provides[].type', value: 'ai-models', since: '0.10.0' },
   // Away-from-home apps (Tailscale, NetBird, Pangolin): no web page, a status command, the box's own address.
   { document: 'app', field: 'remote_access', since: '0.10.0' },
+  // A sign-in the owner chooses: `credentials[].id` also covers `${credential.<id>.username}`, which needs a declared id.
+  { document: 'app', field: 'credentials[].id', since: '0.11.0' },
+  { document: 'app', field: 'credentials[].choose', since: '0.11.0' },
+  { document: 'setup', field: 'steps[].http.timeout', since: '0.11.0' },
+  { document: 'setup', field: 'remove[].http.timeout', since: '0.11.0' },
+  // App keys: YouEye makes each person's key through the app's API (`setup/api-user.yaml`, whose `keep` step keeps it in the
+  // person's vault entry) or the person pastes one; `hint` says where to find it, `check` tries a key.
+  { document: 'app', field: 'api.auth[].hint', since: '0.11.0' },
+  { document: 'app', field: 'api.auth[].check', since: '0.11.0' },
+  // The person's own files in the app, shown in Drive.
+  { document: 'app', field: 'drive', since: '0.11.0' },
+  { document: 'setup', field: 'steps[].keep', since: '0.11.0' },
+  { document: 'setup', field: 'steps[].exec.save', since: '0.11.0' },
+  { document: 'setup', field: 'remove[].exec.save', since: '0.11.0' },
+  { document: 'setup', field: 'for', value: 'api-user', since: '0.11.0' },
+  // Agents use apps as the person: tools the app lists, and the app's own MCP server.
+  { document: 'app', field: 'api.tools', since: '0.11.0' },
+  { document: 'app', field: 'api.mcp', since: '0.11.0' },
+  // A connection that carries the person's own key for the other app (`${peer.api_key}` from their vault).
+  { document: 'app', field: 'connects[].key', since: '0.11.0' },
+  // Household folders: the kinds an app uses (`movies`, `photos`), mounted alone or as places inside a whole space.
+  { document: 'app', field: 'folders', since: '0.11.0' },
+  { document: 'app', field: 'sidecars[].folders', since: '0.11.0' },
 ];
 
 /**
@@ -123,6 +151,11 @@ export const VARIABLES_SINCE: readonly { variable: string; since: string }[] = [
   { variable: 'platform.lan_cidr', since: '0.10.0' },
   { variable: 'remote_access.routes', since: '0.10.0' },
   { variable: 'remote_access.exit_node', since: '0.10.0' },
+  { variable: 'person.sub', since: '0.11.0' },
+  { variable: 'person.username', since: '0.11.0' },
+  { variable: 'person.email', since: '0.11.0' },
+  { variable: 'person.name', since: '0.11.0' },
+  { variable: 'opens.wopi_host', since: '0.11.0' },
 ];
 
 export interface FieldUse extends FieldSince {

@@ -90,6 +90,10 @@ func TestNetworkChangeAPI(t *testing.T) {
 	if response := call(http.MethodPut, "/api/appliance/network", `{"ipv4":{"mode":"dhcp"}} {}`); response.Code != http.StatusBadRequest {
 		t.Fatalf("trailing JSON: %d", response.Code)
 	}
+	response = call(http.MethodPut, "/api/appliance/network", `{"ipv4":{"mode":"dhcp"},"wifi":{"ssid":"Home","password":"fixture-only"}}`)
+	if response.Code != 202 || strings.Contains(response.Body.String(), "fixture-only") || len(service.started) != 2 || service.started[1].WiFi == nil {
+		t.Fatal("wireless request or response")
+	}
 	service.err = &networkchange.FieldError{Field: "gateway", Message: "The gateway must be an address in the box's own subnet."}
 	if response := call(http.MethodPut, "/api/appliance/network", `{"ipv4":{"mode":"static"}}`); response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), `"field":"gateway"`) {
 		t.Fatalf("field error: %d %s", response.Code, response.Body)

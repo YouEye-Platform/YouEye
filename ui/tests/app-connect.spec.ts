@@ -141,3 +141,9 @@ test('the connect page shows the away-from-home steps for such an app, and asks 
   assert.match(page, /t\("away\.ask"/);
   assert.match(page, /#away-from-home/);
 });
+
+test('All apps names its connection instructions for an app without a web page', () => {
+  const launcher = read('src/components/layout/launcher.tsx');
+  assert.match(launcher, /const instructions = app\.connect\?\.noWebPage;/);
+  assert.match(launcher, /instructions \? connectText\("pageTitle", \{ app: app\.name \}\) : t\("menu\.open"\)/);
+});

@@ -178,3 +178,23 @@ test('corrupt or insecure installed store is never reset by a writer', () =>
     await assert.rejects(child(directory, `await apps.removeInstalledApp('fixture');`), /corrupt or insecure/);
     assert.equal(readFileSync(file, 'utf8'), JSON.stringify({ apps: {}, nextId: 1 }));
   }));
+
+test('an unchanged probe state writes nothing; a changed one is written', () =>
+  temporary(async directory => {
+    await child(directory, `
+      const assert = require('node:assert/strict');
+      const fs = require('node:fs');
+      const file = ${JSON.stringify(path.join(directory, 'installed-apps.json'))};
+      await apps.upsertInstalledApp({ appId: 'fixture', type: 'market', installedVersion: '1.0.0', subdomain: 'fixture' });
+      const healthy = { failures: 0, backoffMs: 10000, capCycles: 0, lastRestartAt: 0, healthySince: 1000 };
+      await apps.updateHealthProbeState('fixture', healthy);
+      const written = fs.statSync(file).ino;
+      for (let i = 0; i < 3; i++) await apps.updateHealthProbeState('fixture', { ...healthy });
+      assert.equal(fs.statSync(file).ino, written, 'a steady healthy app: the store is not rewritten');
+      await apps.updateHealthProbeState('fixture', { ...healthy, failures: 1 });
+      assert.notEqual(fs.statSync(file).ino, written);
+      assert.equal((await apps.getInstalledApp('fixture')).healthProbeState.failures, 1);
+      await apps.updateHealthProbeState('missing', healthy);
+      assert.equal(await apps.getInstalledApp('missing'), null);
+    `);
+  }));

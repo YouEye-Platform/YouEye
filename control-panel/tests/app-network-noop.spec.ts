@@ -14,7 +14,11 @@ import { spineClient } from '../src/lib/spine/client';
 import { withRealOperations } from './fixtures/update-provider-harness';
 const require = createRequire(import.meta.url);
 
-function fixture(count = 1, options: { stopped?: boolean; exec?: boolean; reach?: { lanAccess?: boolean; internet?: boolean }; nat?: string } = {}) {
+function fixture(count = 1, options: { stopped?: boolean; stoppedAnswers?: boolean[]; exec?: boolean; reach?: { lanAccess?: boolean; internet?: boolean }; nat?: string;
+  /** The box's names as Pi-hole answers them (`readBoxNameAddresses`); null: Pi-hole unreadable. None by default. */
+  boxNames?: Array<{ name: string; ip: string; local?: boolean }> | null } = {}) {
+  const box: { names: Array<{ name: string; ip: string; local?: boolean }> | null; duringRead?: () => Promise<unknown> } = {
+    names: options.boxNames === undefined ? [] : options.boxNames };
   const lease = { appId: 'example', bridgeId: 1, bridgeName: 'yeapp1', cidr: '10.76.0.0/27', gateway: '10.76.0.1', state: 'active', operationId: 'fixture-operation' };
   const network = { name: 'yeapp1', config: { 'ipv4.address': '10.76.0.1/27', 'raw.dnsmasq': 'server=192.0.2.14\naddress=/id.youeye/10.76.0.1\nlocal=/id.youeye/', 'user.youeye.kind': 'app-network', 'user.youeye.app_id': 'example', 'user.youeye.cidr': lease.cidr, 'user.youeye.operation_id': lease.operationId } };
   const instances: Record<string, any> = {
@@ -82,7 +86,9 @@ function fixture(count = 1, options: { stopped?: boolean; exec?: boolean; reach?
     // The background route check after a network gains its route line logs its failure with it.
     '@/lib/identity/location': { CONTROL_CONTAINER: 'youeye-control', IDENTITY_CONTAINER: 'youeye-id', IDENTITY_PORT: 3001, identityContainer: async () => 'youeye-control' },
     '@/lib/market/install-tracker': { describeErrorChainForLog: String },
-    '../market/app-prober': { shouldSuppressAppRecovery: () => !!options.stopped },
+    '../market/app-prober': { shouldSuppressAppRecovery: () => options.stoppedAnswers?.length ? options.stoppedAnswers.shift()! : !!options.stopped },
+    // `duringRead`: something that happens after Pi-hole answered and before the pass writes (a domain change).
+    '../apps/box-names-dns': { readBoxNameAddresses: async () => { const names = structuredClone(box.names); await box.duringRead?.(); return names; } },
     '../market/metadata': { readInstallMetadata: async (appId: string) => (options.exec
       ? { appId, installationId: 'inst-example', lifecycleState: 'installed', containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci', primary: true }, { name: 'ws', containerName: `app-${appId}-ws`, type: 'oci' }], execSidecars: ['ws'], databaseMode: 'none', hasSSO: false }
       : { appId, lifecycleState: 'installed', containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci' }], databaseMode: 'none', hasSSO: false, ...options.reach }) },
@@ -92,7 +98,7 @@ function fixture(count = 1, options: { stopped?: boolean; exec?: boolean; reach?
     exports, structuredClone, process: { env: { HOST_IP: '198.51.100.20' } }, console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout,
     require: withRealOperations((name: string) => { if (name in mocks) return mocks[name]; if (['crypto', 'path', 'node:async_hooks'].includes(name)) return require(name); return {}; }),
   });
-  return { reconcile: exports.reconcileAppNetworks, issues, instances, writes, reads, networks, get acl() { return acls['ye-app-example-egress']; }, disconnect() { failNextAclRead = true; }, race() { advanceAtAudit = true; networkReads = 0; acls['ye-app-example-egress'].description = 'racing drift'; }, raced: () => raced, inventories: () => inventories, admitted: () => admitted, deny() { deny = true; }, advance() { advance = true; } };
+  return { reconcile: exports.reconcileAppNetworks, writeBoxNames: exports.writeBoxNamesToAppBridges, box, issues, instances, writes, reads, networks, get acl() { return acls['ye-app-example-egress']; }, disconnect() { failNextAclRead = true; }, race() { advanceAtAudit = true; networkReads = 0; acls['ye-app-example-egress'].description = 'racing drift'; }, raced: () => raced, inventories: () => inventories, admitted: () => admitted, deny() { deny = true; }, advance() { advance = true; }, moveOn() { leases[0].operationId = 'new-operation'; networks[0].config['user.youeye.operation_id'] = 'new-operation'; } };
 }
 
 test('real network reconciler converges then performs zero unchanged writes with one full inventory per pass', async () => {
@@ -112,6 +118,85 @@ test('real network reconciler converges then performs zero unchanged writes with
   assert.equal(f.inventories() - before, 1, 'unchanged audit never enters full mutation observation');
   assert.equal(f.instances['app-example'].status, 'Stopped');
   assert.equal(f.instances['youeye-ui'].devices.unrelated.path, '/unrelated');
+});
+
+const CADDY_LINES = '\ndhcp-name-match=set:ye-connection,youeye-caddy\ndhcp-option=tag:ye-connection,6';
+
+test('a bridge from before gains the box\'s names at the first pass, keeps them, and follows Pi-hole\'s', async () => {
+  const f = fixture(1, { boxNames: [{ name: 'box.example.test', ip: '192.0.2.20' }, { name: 'id.box.example.test', ip: '192.0.2.20', local: true }] });
+  assert.equal((await f.reconcile()).unresolved.length, 0);
+  assert.equal(f.writes.filter((write) => write === 'PATCH /1.0/networks/yeapp1').length, 1, 'one write for every new line');
+  assert.equal(f.networks[0].config['raw.dnsmasq'], 'server=192.0.2.14\naddress=/id.youeye/10.76.0.1\nlocal=/id.youeye/'
+    + `${CADDY_LINES}\ndhcp-option=tag:ye-connection,121,10.76.0.1/32,0.0.0.0`
+    + '\naddress=/box.example.test/192.0.2.20\naddress=/id.box.example.test/192.0.2.20\nlocal=/id.box.example.test/');
+  f.writes.length = 0;
+  const unchanged = await f.reconcile();
+  assert.equal(unchanged.unresolved.length, 0);
+  assert.equal(unchanged.observedNetworks.length, 1);
+  assert.deepEqual(f.writes, []);
+  // A rename the pass sees in Pi-hole (a domain change whose bridge write failed): the old lines go.
+  f.box.names = [{ name: 'home.example.test', ip: '192.0.2.21' }, { name: 'id.home.example.test', ip: '192.0.2.21', local: true }];
+  await f.reconcile();
+  assert.match(f.networks[0].config['raw.dnsmasq'], /\naddress=\/home\.example\.test\/192\.0\.2\.21\naddress=\/id\.home\.example\.test\/192\.0\.2\.21\nlocal=\/id\.home\.example\.test\/$/);
+  assert.doesNotMatch(f.networks[0].config['raw.dnsmasq'], /box\.example\.test/);
+  assert.match(f.networks[0].config['raw.dnsmasq'], /^server=192\.0\.2\.14\naddress=\/id\.youeye\/10\.76\.0\.1\nlocal=\/id\.youeye\//);
+});
+
+test('a pass that read the names before a domain change leaves the bridges as the change wrote them', async () => {
+  // The bridge has no box names yet (setup has just given the box its domain), so the pass has a repair to make.
+  const f = fixture(1, { boxNames: [] });
+  await f.reconcile();
+  f.box.names = [{ name: 'box.example.test', ip: '192.0.2.20' }];
+  const renamed = [{ name: 'home.example.test', ip: '192.0.2.20' }, { name: 'id.home.example.test', ip: '192.0.2.20', local: true }];
+  // The domain changes while the next pass holds the old names: the change writes the bridges at once.
+  f.box.duringRead = async () => { f.box.duringRead = undefined; f.box.names = renamed; await f.writeBoxNames(renamed); };
+  await f.reconcile();
+  const dns = f.networks[0].config['raw.dnsmasq'];
+  assert.match(dns, /\naddress=\/home\.example\.test\/192\.0\.2\.20\naddress=\/id\.home\.example\.test\/192\.0\.2\.20\nlocal=\/id\.home\.example\.test\/$/);
+  assert.doesNotMatch(dns, /box\.example\.test/, 'the old names were not put back');
+  // The next pass reads the new names and changes nothing.
+  f.writes.length = 0;
+  await f.reconcile();
+  assert.equal(f.networks[0].config['raw.dnsmasq'], dns);
+  assert.deepEqual(f.writes, []);
+});
+
+test('Pi-hole unreadable: every bridge keeps the names it has, and the pass says so', async () => {
+  const f = fixture(1, { boxNames: [{ name: 'box.example.test', ip: '192.0.2.20' }] });
+  await f.reconcile();
+  const before = f.networks[0].config['raw.dnsmasq'];
+  f.box.names = null; f.writes.length = 0;
+  const result = await f.reconcile();
+  assert.equal(JSON.stringify(result.unresolved), JSON.stringify(['app-network-box-names:Pi-hole could not be read']));
+  assert.equal(f.networks[0].config['raw.dnsmasq'], before);
+  assert.deepEqual(f.writes, []);
+  // An old bridge gets its other lines and no box names while Pi-hole is unreadable.
+  const old = fixture(1, { boxNames: null });
+  await old.reconcile();
+  assert.doesNotMatch(old.networks[0].config['raw.dnsmasq'], /box\.example|address=\/(?!id\.youeye)/);
+  assert.match(old.networks[0].config['raw.dnsmasq'], /youeye-caddy/);
+});
+
+test('a domain change: every active bridge follows at once, and a bridge already right is not written', async () => {
+  const f = fixture(3, { boxNames: [{ name: 'box.example.test', ip: '192.0.2.20' }] });
+  await f.reconcile(); f.writes.length = 0;
+  const names = [{ name: 'home.example.test', ip: '192.0.2.20' }, { name: 'id.old.example.test', ip: '192.0.2.20', local: true }];
+  assert.equal(JSON.stringify(await f.writeBoxNames(names)), JSON.stringify({ changed: ['example', 'example2', 'example3'], failed: [] }));
+  for (const network of f.networks) {
+    const lines = network.config['raw.dnsmasq'].split('\n');
+    assert.deepEqual(lines.slice(-3), ['address=/home.example.test/192.0.2.20',
+      'address=/id.old.example.test/192.0.2.20', 'local=/id.old.example.test/'], network.name);
+    assert.ok(lines.includes(`address=/id.youeye/${network.config['ipv4.address'].split('/')[0]}`));
+    assert.ok(!lines.some((line) => line.includes('box.example.test')));
+  }
+  f.writes.length = 0;
+  assert.equal(JSON.stringify(await f.writeBoxNames(names)), JSON.stringify({ changed: [], failed: [] }));
+  assert.deepEqual(f.writes.filter((write) => write.startsWith('PATCH')), []);
+  // An app busy with its own work is not waited for: its bridge is left for the health pass.
+  f.deny(); f.writes.length = 0;
+  assert.equal(JSON.stringify(await f.writeBoxNames([{ name: 'other.example.test', ip: '192.0.2.20' }])),
+    JSON.stringify({ changed: [], failed: ['example', 'example2', 'example3'] }));
+  assert.deepEqual(f.writes.filter((write) => write.startsWith('PATCH')), []);
 });
 
 test('real ACL and device drift are repaired once; the next pass is read-only', async () => {
@@ -168,6 +253,34 @@ test('a stopped app\'s network is audited every 10 minutes, a running one every 
   const running = fixture(1); await running.reconcile(); await running.reconcile(); running.reads.length = 0;
   await running.reconcile();
   assert.ok(running.reads.includes('/1.0/network-acls/ye-app-example-egress'), 'a running app is audited every pass');
+});
+
+test('a pass reads only the bridges of apps that run, or whose audit is due: a stopped app\'s read is kept', async () => {
+  const bridgeReads = (reads: string[]) => reads.filter((url) => /^\/1\.0\/networks\/yeapp\d+$/.test(url)).length;
+  // Twenty apps stopped on purpose: the first passes converge and audit, the next ones read no bridge at all.
+  const f = fixture(20, { stopped: true }); await f.reconcile(); await f.reconcile(); f.reads.length = 0;
+  for (let i = 0; i < 3; i++) assert.equal((await f.reconcile()).unresolved.length, 0);
+  assert.equal(bridgeReads(f.reads), 0, 'no bridge read for 20 stopped apps');
+  assert.equal(f.reads.filter((url) => url === '/1.0/networks').length, 3, 'the name list is still read every pass');
+  // A stopped app updated meanwhile (its bridge's ownership moved on): the kept read no longer matches the allocator, so
+  // the pass looks again with every bridge read, and raises nothing.
+  f.moveOn();
+  f.reads.length = 0;
+  const changed = await f.reconcile();
+  assert.equal(changed.unresolved.length, 0, changed.unresolved.join('; '));
+  assert.deepEqual(f.issues, []);
+  assert.equal(bridgeReads(f.reads), 20, 'one fresh look, every bridge read once');
+  // Started while the pass ran (stopped when it observed, running when it audits): its audit reads the bridge now.
+  const started = { stopped: true, stoppedAnswers: [] as boolean[] };
+  const s = fixture(1, started); await s.reconcile(); await s.reconcile(); s.reads.length = 0;
+  started.stoppedAnswers.push(true, false);
+  started.stopped = false;
+  assert.equal((await s.reconcile()).unresolved.length, 0);
+  assert.equal(bridgeReads(s.reads), 1, 'the started app\'s bridge was read for its audit');
+  // Running apps: every bridge is read every pass, as before.
+  const running = fixture(3); await running.reconcile(); running.reads.length = 0;
+  await running.reconcile();
+  assert.equal(bridgeReads(running.reads), 3);
 });
 
 test('a provider disconnect cannot authorize a cached repair and the next live read recovers', async () => {

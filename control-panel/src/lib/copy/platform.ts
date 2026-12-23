@@ -2,6 +2,8 @@ import {createHash} from 'node:crypto';
 import {verifyIndependentPlatformServices} from './verify';
 import {retainIndependentSourceHistory} from './source-history';
 import {lstat,unlink} from 'node:fs/promises';
+import {join} from 'node:path';
+import {DRIVE_CLIENT_SECRET_FILE,DRIVE_CLIENT_SECRET_PATH,DRIVE_STATE_DIR} from '../drive/constants';
 import {withIndependentCopyLifecycle} from '../market/update-admission';
 import {withCopyJournal} from './journal';
 import {independentIdentityRequest} from './request';
@@ -73,7 +75,7 @@ export async function prepareIndependentPlatform(native:NativeRequest,inventoryI
     // revoking the source registration. No ordinary source data is removed.
     await removeExternalCert();await tlsStorage.revertToInternal();
     await settingsService.setRaw({tls_acme_account_key_file:''});
-    for(const path of ['/var/lib/youeye/config/tls/acme-account-key.enc','/var/lib/youeye/config/tls/external-cert.pem','/var/lib/youeye/config/tls/external-key.enc',NAMES_LIFECYCLE_FILE_PATH,NAMES_FALLBACK_FILE_PATH,NAMES_IMPORT_FILE_PATH])await removeCopiedAuthorityFile(path);
+    for(const path of ['/var/lib/youeye/config/tls/acme-account-key.enc','/var/lib/youeye/config/tls/external-cert.pem','/var/lib/youeye/config/tls/external-key.enc','/var/lib/youeye/config/tls/names-kept.json',NAMES_LIFECYCLE_FILE_PATH,NAMES_FALLBACK_FILE_PATH,NAMES_IMPORT_FILE_PATH,DRIVE_CLIENT_SECRET_PATH,join(DRIVE_STATE_DIR,DRIVE_CLIENT_SECRET_FILE)])await removeCopiedAuthorityFile(path);
     await applyBundleIdentity(bundle);
     record.sourceAuthorityRemoved=true;await journal.write(record);
    }

@@ -122,14 +122,31 @@ async function holdsCopy(stagingDir: string, source: SharedFolderSource): Promis
     && listed.some(volume => volume?.sharedGroup === source.group && volume?.name === volumeName);
 }
 
-/** Why a folder's restore was refused before anything changed: no room on Data, or no copy of it in the set. */
+/** Why a folder's restore was refused before anything changed: no room on Data, no copy of it in the set, or the folder
+ * is on storage that isn't connected. */
 export class SharedFolderRestoreRefusedError extends Error {
-  constructor(readonly code: 'no-space' | 'no-copy', message: string) { super(message); this.name = 'SharedFolderRestoreRefusedError'; }
+  constructor(readonly code: 'no-space' | 'no-copy' | 'not-connected', message: string) { super(message); this.name = 'SharedFolderRestoreRefusedError'; }
+}
+
+/**
+ * The box's shared folder and the storage location its copy goes to: the folder's own, internal storage when the box has
+ * none of this name. Refused while the folder's location isn't connected (a copy elsewhere would be a second folder of
+ * the same name), and when the box can't tell where it is.
+ */
+async function sharedFolderPlace(group: string) {
+  const { listSharedFolderVolumes } = await import('@/lib/market/storage');
+  const live = (await listSharedFolderVolumes({ sizes: false })).filter(volume => volume.group === group);
+  if (live.length > 1) throw new Error(`${group} is on more than one storage location`);
+  if (live[0]?.available === false) {
+    throw new SharedFolderRestoreRefusedError('not-connected', `The shared folder ${group} is on storage that isn't connected; connect it first`);
+  }
+  if (!live[0]) await (await import('@/lib/storage-places')).readStoragePlaces();
+  return { folder: live[0] ?? null, pool: live[0]?.pool ?? 'default' };
 }
 
 /**
  * Decrypts the copy of each picked folder and checks it, before the restore changes anything. Refuses, naming the
- * folder, when the set holds no copy of one. The caller removes the returned staging (discardSharedFolderCopies).
+ * folder, when the set holds no copy of one or while it is on storage that isn't connected. The caller removes the returned staging (discardSharedFolderCopies).
  */
 export async function prepareSharedFolderCopies(
   config: { backupPath: string; passphrase: string; groups: string[]; installed: InstallMetadata[] },
@@ -140,6 +157,7 @@ export async function prepareSharedFolderCopies(
   const prepared: PreparedSharedFolder[] = [];
   try {
     for (const group of config.groups) {
+      await sharedFolderPlace(group);
       let found: PreparedSharedFolder | null = null;
       for (const source of await sharedFolderSources(config.backupPath, group, config.installed)) {
         onEvent({ step: 0, totalSteps: 1, status: 'progress', stage: 'shared-folder',
@@ -275,19 +293,21 @@ class SharedFolderNotInPlaceError extends Error {
   constructor(message: string, readonly notStarted: string[]) { super(message); }
 }
 
-/** Whether the instance has a disk device on the folder (a failed swap may have left it without). */
-async function mountsFolder(name: string, pool: string, group: string): Promise<boolean> {
+/** The instance's disk devices on the folder, as `name=source` (a failed swap may leave it without one). */
+async function devicesOnFolder(name: string, pool: string, group: string): Promise<string[]> {
   const { incusRequest } = await import('@/lib/incus/server');
   const response = await incusRequest<{ devices?: Record<string, Record<string, string>> }>('GET', `/1.0/instances/${encodeURIComponent(name)}`);
-  if (response.type === 'error') return false;
-  return Object.values(response.metadata?.devices ?? {})
-    .some(device => device.type === 'disk' && device.source === `ye-shared-${group}` && (device.pool ?? 'default') === pool);
+  if (response.type === 'error') throw new Error(`${name} could not be read`);
+  return Object.entries(response.metadata?.devices ?? {})
+    // The source is the volume, or the volume and one folder in it (`ye-shared-media/media/movies`).
+    .filter(([, device]) => device.type === 'disk' && device.source?.split('/')[0] === `ye-shared-${group}` && (device.pool ?? 'default') === pool)
+    .map(([deviceName, device]) => `${deviceName}=${device.source}`);
 }
 
 /** Restores one folder; returns the instances that did not start again after it. */
 async function restoreOneSharedFolder(copy: PreparedSharedFolder, onEvent: BackupEventCallback): Promise<string[]> {
   const { listInstalledApps } = await import('@/lib/market/metadata');
-  const { bindSharedVolumeOwnership, listSharedFolderVolumes } = await import('@/lib/market/storage');
+  const { bindSharedVolumeOwnership } = await import('@/lib/market/storage');
   const { sharedFolderContainers } = await import('./shared-backup');
   const { withContainerMaintenance } = await import('@/lib/maintenance/container-maintenance');
   const { startContainer, stopContainer } = await import('@/lib/incus/snapshot');
@@ -295,15 +315,17 @@ async function restoreOneSharedFolder(copy: PreparedSharedFolder, onEvent: Backu
 
   const installed = await listInstalledApps();
   const apps = appsOn(installed, copy.group);
-  const live = (await listSharedFolderVolumes()).filter(volume => volume.group === copy.group);
-  if (live.length > 1) throw new Error(`${copy.group} is on more than one storage location`);
-  const pool = live[0]?.pool ?? 'default';
-  const containers = sharedFolderContainers(live[0] ?? { group: copy.group, usedBy: [] }, installed);
+  const { folder, pool } = await sharedFolderPlace(copy.group);
+  const containers = sharedFolderContainers(folder ?? { group: copy.group, usedBy: [] }, installed);
   const identity = await currentShareIdentity(copy.group);
 
   const { appUpdateJournalStore } = await import('@/lib/market/update-admission');
   const store = appUpdateJournalStore();
-  return withAppLifecycles(apps, () => withContainerMaintenance(containers, async () => {
+  // Drive mounts every shared folder: held under its lock first, so a keeper pass can't mount or start it meanwhile.
+  const { holdDrive } = await import('@/lib/drive/keeper');
+  const releaseDrive = await holdDrive();
+  try {
+  return await withAppLifecycles(apps, () => withContainerMaintenance(containers, async () => {
     // The apps' own locks keep their updates out; an unfinished update that reserved the folder itself refuses it.
     const reserved = () => store.withAdmission(() => store.isReserved({ kind: 'volume', scope: pool,
       name: `ye-shared-${copy.group}`, ownerAppId: 'shared-folders', mutable: true }));
@@ -319,6 +341,9 @@ async function restoreOneSharedFolder(copy: PreparedSharedFolder, onEvent: Backu
     }
     const running = await runningContainers(containers);
     if (running.length) emit(`Stopping ${apps.join(', ') || running.join(', ')} while the shared folder ${copy.group} is restored`);
+    // An app may mount several folders of the space: after a failure each of them must be back before it starts.
+    const mounted = new Map<string, string[]>();
+    for (const name of running) mounted.set(name, await devicesOnFolder(name, pool, copy.group));
     let failure: unknown = null;
     try {
       for (const name of running) await stopContainer(name);
@@ -338,13 +363,36 @@ async function restoreOneSharedFolder(copy: PreparedSharedFolder, onEvent: Backu
     }
     const notStarted: string[] = [];
     const notInPlace: string[] = [];
+    // The copy may lack a household folder an app mounts now (made after the backup): made before the app starts, or
+    // Incus makes it closed to the household. An app whose folder can't be made stays off, with the reason.
+    const placeless = new Map<string, string>();
+    for (const meta of installed) {
+      const names = meta.containers.map(container => container.containerName).filter(name => running.includes(name));
+      const folders = (meta.householdFolders ?? []).filter(folder => folder.space === copy.group);
+      if (!names.length || !folders.length) continue;
+      try {
+        const { makeHouseholdPlaces } = await import('@/lib/market/household-folders');
+        await makeHouseholdPlaces(folders, [{ pool, name: `ye-shared-${copy.group}`, sharedGroup: copy.group } as StorageVolumeMeta]);
+      } catch (error) {
+        // After a failure the folder may not be there, or Spine may not answer: only a place that can't be one counts.
+        if (failure && !(error instanceof Error && error.name === 'HouseholdPlaceRefusedError')) continue;
+        for (const name of names) placeless.set(name, error instanceof Error ? error.message : String(error));
+      }
+    }
     for (const name of running) {
-      // After a failure, an app whose folder Spine could not put back stays off rather than start on an empty one.
-      if (failure && !(await mountsFolder(name, pool, copy.group).catch(() => false))) { notInPlace.push(name); continue; }
+      // After a failure, an app whose folders Spine could not all put back stays off rather than start on an empty one.
+      if (failure) {
+        const now = await devicesOnFolder(name, pool, copy.group).catch(() => null);
+        if (!now || mounted.get(name)!.some(device => !now.includes(device))) { notInPlace.push(name); continue; }
+      }
+      if (placeless.has(name)) { notStarted.push(`${name} (${placeless.get(name)})`); continue; }
       try { await startContainer(name); } catch { notStarted.push(name); }
     }
     if (failure && notInPlace.length) {
       throw new SharedFolderNotInPlaceError(failure instanceof Error ? failure.message : String(failure), notInPlace);
+    }
+    if (failure && notStarted.length) {
+      throw new Error(`${failure instanceof Error ? failure.message : String(failure)}; ${notStarted.join(', ')} did not start again`);
     }
     if (failure) throw failure;
     // Another volume holds the folder now: household access is given to its files again, once its apps run (it is
@@ -354,4 +402,7 @@ async function restoreOneSharedFolder(copy: PreparedSharedFolder, onEvent: Backu
     emit(`The shared folder ${copy.group} was restored`);
     return notStarted;
   }, { operation: `shared-folder-restore:${copy.group}` }));
+  } finally {
+    releaseDrive();
+  }
 }

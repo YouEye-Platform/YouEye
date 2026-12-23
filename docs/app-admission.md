@@ -273,16 +273,38 @@ with no active leases.
 A mutation returns pending until UI acknowledges the desired revision. The
 authoritative gateway denies pending admission while an older internal UI lease
 can last for its remaining bounded lifetime. Expired and unknown UI policies
-deny locally. Unrelated applications keep independent leases. The CP renewal
-loop pushes every 20 seconds; UI does not poll CP for permission.
+deny locally. Unrelated applications keep independent leases. The CP loop runs
+every 20 seconds; UI does not poll CP for permission.
 
-An idle box writes only the leases: each round renews every app's lease in
-`admission_outbox` (one row per app) and nothing else. A principal mapping is
-written once, when the person is first mapped; the acknowledgement only when it
-changes (a new revision, or an error cleared); the pending error once; and the
-UI's `admission_projections` receipt only when the projection itself changed
-(installation, revision, policy or people), never for the lease fields alone,
-which the UI keeps in memory.
+Each round reads every app's policy and people in one statement
+(`admission.getAdmissionSnapshots` in YouEye ID) and sends in full only what
+the dashboard does not hold as it is: an app it has not been sent since this
+Control Panel started, an app not acknowledged at its revision, or one whose
+challenge, installation, revision or digest changed. The digest
+(`admissionProjectionDigest` in `shared/admission-digest.ts`) is a SHA-256 over
+the policy and people as the dashboard applied them, with its own account
+mapping. Every other app's lease is renewed when less than 45 seconds of it
+are left, all of them in one call: one batched `admission_outbox` update
+(`admission.reserveProjectionLeases`) and one
+`POST /api/ui-bridge/admission/renew` with the new sequence and times. The
+dashboard renews a lease only for the same challenge, installation, revision
+and digest, while that lease still holds, with a newer sequence and the same
+60-second limit (`AdmissionLeaseStore.renew`), and only while every person in
+it keeps the dashboard account it was applied with and has no deletion
+recorded since (`grantRenewals` in `ui/src/lib/admission/renewals.ts`; a first
+sign-in, an account made again or removed). A lease it refuses, an expired one
+included, is sent in full in the same round, which maps the accounts again or
+refuses. Changed apps are sent before the renewals. An older YouEye ID (no
+snapshots operation) or an older dashboard (no renew route) gets the full
+projection of every app each round, as before.
+
+An idle box writes only the leases: every round (20 seconds) one statement
+renews the leases of every app in `admission_outbox` and nothing else. A
+principal mapping is written once, when the person is first mapped; the
+acknowledgement only when it changes (a new revision, or an error cleared); the
+pending error once; and the UI's `admission_projections` receipt only when the
+projection itself changed (installation, revision, policy or people), never for
+the lease fields alone, which the UI keeps in memory.
 
 **At start** (`reconcileInstalledAdmission` in `lib/admission/lifecycle.ts`,
 from `instrumentation.ts`), a Control Panel process sets every app's

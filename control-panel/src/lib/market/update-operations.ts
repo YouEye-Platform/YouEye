@@ -1,3 +1,4 @@
+import { transient } from './startup-failure';
 import { logOperationFailure } from './install-tracker';
 import { PointerReleaseMetadataProvider } from '../pointer/release-metadata';
 import { appUpdateJournalStore, withAppLifecycle } from './update-admission';
@@ -16,9 +17,36 @@ export function getAppUpdateOperation(appId: string) {
     id: record.id, appId: record.appId, phase: record.phase, updatedAt: record.updatedAt,
     committed: !!record.commit, rolledBack: !!record.rollbackVerifiedAt,
     cleanupComplete: record.cleanupComplete, recoveryRequired: record.phase === 'recovery_required',
+    recoveryFailed: !record.cleanupComplete && !!record.recoveryFailures?.length,
+    removalPending: !record.cleanupComplete && !!record.removalRequestedAt,
     pending: !record.cleanupComplete, errorCode: record.errorCode,
     reopened: record.steps.some(s => s.id === 'reopen-compatible-app' && s.state === 'completed'),
   };
+}
+
+export function recoveryMessage(record: AppUpdateRecord): string {
+  const app = record.appId;
+  if (record.removalRequestedAt && record.steps.some(s => ['keep-postgres', 'delete-postgres', 'detach-move-staging'].includes(s.id))) {
+    return `Removal of ${app} did not finish. YouEye is keeping its recovery files. Check PostgreSQL and the app containers, then retry with youeye app remove ${app} --keep-data. Data already deleted needs an earlier backup.`;
+  }
+  if (record.removalRequestedAt) return `Removal of ${app} did not finish. Run youeye app remove ${app} --keep-data to finish and keep what remains. Data already deleted can only be recovered from an earlier backup.`;
+  const cause = record.recoveryFailures?.at(-1)?.cause;
+  if (!cause) return 'An interrupted app update could not be verified. Retry recovery from Market.';
+  const why = {
+    start: `${app} could not be started from its state before the update either.`,
+    restore: `The saved state of ${app} could not be restored.`,
+    cleanup: `The update of ${app} could not finish reopening the app or cleaning up its recovery points.`,
+    fence: `YouEye could not confirm that ${app} stopped safely during recovery.`,
+  }[cause];
+  return `${why} You can remove it and keep its data (youeye app remove ${app} --keep-data), then open Market, install the same version and choose to use its kept data.`;
+}
+
+export async function reportRecoveryFailure(record: AppUpdateRecord) {
+  await observeIssue({
+    id: `app.${record.appId}.update-recovery`, severity: 'critical', source: 'market-updater',
+    title: `${record.appId} update recovery requires attention`, body: recoveryMessage(record),
+    fixable: false, debounce: 1,
+  });
 }
 
 export async function recoverAppUpdateOperation(appId: string, operationId: string): Promise<void> {
@@ -31,7 +59,7 @@ export async function recoverAppUpdateOperation(appId: string, operationId: stri
     const records = store.list(appId).filter(r => r.appId === appId);
     const latest = records.sort((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1);
     if (latest?.id !== operationId || records.some(r => !r.cleanupComplete)
-      || (!record.commit && !record.rollbackVerifiedAt)) {
+      || (!record.commit && !record.rollbackVerifiedAt && !record.endedByRemovalAt)) {
       throw new Error('Application recovery is not verified complete');
     }
     await resolveIssue(`app.${appId}.update-recovery`);
@@ -39,13 +67,28 @@ export async function recoverAppUpdateOperation(appId: string, operationId: stri
   }
   await withAppLifecycle(appId, async () => {
     await store.withExecutor(operationId, async lease => {
+      if (lease.snapshot().endedByRemovalAt) return lease.finishCleanup();
+      if (lease.snapshot().verifiedRemoval) {
+        const { finishVerifiedRemoval } = await import('./update-removal');
+        return finishVerifiedRemoval(lease);
+      }
       const provider = record.operationKind === 'release-metadata'
         ? new ReleaseMetadataUpdateProvider(store.directory) : record.operationKind === 'pointer-release-metadata'
           ? new PointerReleaseMetadataProvider(store.directory) : new IncusAppUpdateProvider();
-      await new AppUpdateTransaction(lease, provider).recover();
+      try {
+        await new AppUpdateTransaction(lease, provider).recover();
+      } catch (error) {
+        const failed = lease.snapshot();
+        await reportRecoveryFailure(failed).catch(e => logOperationFailure('Recording failed recovery', e));
+        throw new AppRecoveryError(recoveryMessage(failed), { cause: error });
+      }
     });
     await resolveIssue(`app.${appId}.update-recovery`);
   }, { store, recoveryOperationId: operationId });
+}
+
+export class AppRecoveryError extends Error {
+  readonly name = 'AppRecoveryError';
 }
 
 /** Await before watchdogs/queues start; unfinished receipts remain exclusion evidence. */
@@ -81,12 +124,8 @@ export async function reconcileAppUpdateOperations(): Promise<void> {
       await recoverAppUpdateOperation(record.appId, record.id);
     } catch (error) {
       logOperationFailure(`Recovery of the ${record.appId} update ${record.id} at start`, error);
-      await observeIssue({
-        id: `app.${record.appId}.update-recovery`, severity: 'critical', source: 'market-updater',
-        title: `${record.appId} update recovery requires attention`,
-        body: 'An interrupted application update could not be verified. Maintenance remains active and its recovery points are retained. Retry recovery from Market.',
-        fixable: false, debounce: 1,
-      });
+      if (transient(error)) throw error;
+      if (!(error instanceof AppRecoveryError)) await reportRecoveryFailure(appUpdateJournalStore().read(record.id));
     }
   }
   // Operations finished by builds before 0.6.9 left their recovery labels on restored app containers, which blocks
@@ -107,7 +146,7 @@ export async function reconcileAppUpdateOperations(): Promise<void> {
   }
   pruneFinishedOperations(records, latest, labelsCleared);
   for (const record of latest.values()) {
-    if (record.cleanupComplete && (record.commit || record.rollbackVerifiedAt)) {
+    if (record.cleanupComplete && (record.commit || record.rollbackVerifiedAt || record.endedByRemovalAt)) {
       await recoverAppUpdateOperation(record.appId, record.id);
     }
   }

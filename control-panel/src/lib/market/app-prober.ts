@@ -1,6 +1,8 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { getAllInstalledApps, updateHealthProbeState, updateHealthStatus } from './installed-apps';
 import { readInstallMetadata } from './metadata';
 import { getContainerIP } from '@/lib/infrastructure/oci-deployer';
+import { forgetLeasesExcept, runningInstanceAddress, type InstanceRecord } from '@/lib/incus/container-ip';
 import { tcpAccepts } from './health';
 import { incusRequest, execShell } from '@/lib/incus/server';
 import { observeIssue, resolveIssue } from '@/lib/health/issues';
@@ -47,6 +49,23 @@ const serviceChecks = new Map<string, { at: number; started: string }>();
 const states = new Map<string, ProbeState>();
 const results = new Map<string, AppProbeResult>();
 
+/**
+ * A round reads every instance at once (`GET /1.0/instances?recursion=1`), when its first running app is checked, and
+ * again when the list is older than ROUND_LIST_FRESH_MS (a slow check in between): no read per app, and none at all
+ * while every app is stopped on purpose. The list only answers "running": a container it does not show running is read
+ * on its own before that counts, as is every container of a probe outside a round (a restore's check).
+ */
+export const ROUND_LIST_FRESH_MS = 5_000;
+type ListedInstance = InstanceRecord & { name: string };
+interface RoundInstances { at: number; records: Map<string, ListedInstance> | null; read: boolean }
+const round = new AsyncLocalStorage<RoundInstances>();
+/** The containers' starts (`last_used_at`) the last round listed: the dashboard's tells a status push it restarted. */
+let lastListedStarts = new Map<string, string>();
+
+export function lastListedStart(name: string): string | null {
+  return lastListedStarts.get(name) ?? null;
+}
+
 export function getAppProbeResults(): Record<string, AppProbeResult> {
   return Object.fromEntries(results);
 }
@@ -54,8 +73,9 @@ export function getAppProbeResults(): Record<string, AppProbeResult> {
 export async function probeInstalledApps(): Promise<AppProbeResult[]> {
   const apps = await getAllInstalledApps();
   const output: AppProbeResult[] = [];
+  const instances: RoundInstances = { at: 0, records: null, read: false };
   for (const app of apps) {
-    const result = await probeInstalledApp(app.appId, app.healthProbeState).catch(async (err) => {
+    const result = await round.run(instances, () => probeInstalledApp(app.appId, app.healthProbeState)).catch(async (err) => {
       const detail = err instanceof Error ? err.message : String(err);
       console.error(`[app-prober] ${app.appId} probe failed:`, err);
       await updateHealthStatus(app.appId, 'unknown', { appHealthState: 'unknown', healthDetail: detail });
@@ -73,7 +93,34 @@ export async function probeInstalledApps(): Promise<AppProbeResult[]> {
     results.set(app.appId, result);
     output.push(result);
   }
+  if (instances.records) {
+    forgetLeasesExcept(new Set(instances.records.keys()));
+    lastListedStarts = new Map([...instances.records].map(([name, record]) => [name, record.last_used_at ?? '']));
+  }
   return output;
+}
+
+/** The round's record of `name` (undefined outside a round, or when Incus could not list). */
+async function listedInstance(name: string): Promise<ListedInstance | undefined> {
+  const instances = round.getStore();
+  if (!instances) return undefined;
+  const now = Date.now();
+  if (!instances.read || now - instances.at > ROUND_LIST_FRESH_MS || now < instances.at) {
+    instances.read = true;
+    instances.at = now;
+    instances.records = null;
+    try {
+      const resp = await incusRequest<ListedInstance[]>('GET', '/1.0/instances?recursion=1');
+      if (resp.type !== 'error' && Array.isArray(resp.metadata)) {
+        instances.records = new Map(resp.metadata
+          .filter((record) => record && typeof record.name === 'string')
+          .map((record) => [record.name, record]));
+      }
+    } catch {
+      // Each container is read on its own this round, as before.
+    }
+  }
+  return instances.records?.get(name);
 }
 
 /**
@@ -326,9 +373,14 @@ async function checkDependencyFailure(
 
 /**
  * The instance record carries the status. `/state` would also make Incus measure disk usage (a `zfs get` per call),
- * which the prober never reads. A missing instance or an unreachable Incus reads as not running, as before.
+ * which the prober never reads. A missing instance or an unreachable Incus reads as not running, as before. In a round,
+ * a container the round's list shows running is running; any other is read on its own first.
  */
 async function instanceStatus(name: string): Promise<{ running: boolean; started: string }> {
+  const listed = await listedInstance(name);
+  if (listed?.status === 'Running') {
+    return { running: true, started: typeof listed.last_used_at === 'string' ? listed.last_used_at : '' };
+  }
   try {
     const resp = await incusRequest<{ status?: unknown; last_used_at?: unknown }>('GET', `/1.0/instances/${encodeURIComponent(name)}`);
     if (resp.type === 'error') return { running: false, started: '' };
@@ -376,31 +428,54 @@ function forgetServiceChecks(containers: string[]): void {
   }
 }
 
+/**
+ * A check on a container's address. In a round the address of a running container comes from its listed record and a
+ * lease kept for its start (`runningInstanceAddress`); a check that fails on a kept address reads the lease again and,
+ * when it changed, checks once more on the new one.
+ */
+async function onAddress(
+  containerName: string,
+  check: (ip: string) => Promise<{ ok: boolean; detail: string }>,
+): Promise<{ ok: boolean; detail: string }> {
+  const listed = await listedInstance(containerName);
+  const first = listed?.status === 'Running'
+    ? await runningInstanceAddress(listed)
+    : { address: await getContainerIP(containerName), kept: false };
+  if (!first.address) return { ok: false, detail: 'container has no IP address' };
+  const result = await check(first.address);
+  if (result.ok || !first.kept || !listed) return result;
+  const fresh = await runningInstanceAddress(listed, { fresh: true });
+  if (!fresh.address || fresh.address === first.address) return result;
+  return await check(fresh.address);
+}
+
 async function probeHTTP(containerName: string, healthcheck: any, fallbackPort?: number): Promise<{ ok: boolean; detail: string }> {
-  const ip = await getContainerIP(containerName);
-  if (!ip) return { ok: false, detail: 'container has no IP address' };
-  const port = Number(healthcheck?.port ?? fallbackPort ?? 3000);
-  const path = String(healthcheck?.path ?? '/');
-  const timeoutMs = Number(healthcheck?.timeoutMs ?? healthcheck?.timeout ?? 5000);
-  try {
-    const res = await fetch(`http://${ip}:${port}${path}`, { signal: AbortSignal.timeout(timeoutMs) });
-    // Only the status counts: let the body go, or the idle connection ends later under a paused body and Node's HTTP
-    // client throws an uncaught assertion (`assert(!this.paused)`), as waitForAppHealth did.
-    await res.body?.cancel().catch(() => undefined);
-    if (res.ok || res.status === 401 || res.status === 403) return { ok: true, detail: `HTTP ${res.status}` };
-    return { ok: false, detail: `HTTP ${res.status} from ${path}` };
-  } catch (err) {
-    return { ok: false, detail: err instanceof Error ? err.message : String(err) };
-  }
+  return await onAddress(containerName, async (ip) => {
+    const port = Number(healthcheck?.port ?? fallbackPort ?? 3000);
+    const path = String(healthcheck?.path ?? '/');
+    const timeoutMs = Number(healthcheck?.timeoutMs ?? healthcheck?.timeout ?? 5000);
+    try {
+      const res = await fetch(`http://${ip}:${port}${path}`, { redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
+      // Only the status counts: let the body go, or the idle connection ends later under a paused body and Node's HTTP
+      // client throws an uncaught assertion (`assert(!this.paused)`), as waitForAppHealth did.
+      await res.body?.cancel().catch(() => undefined);
+      if ((res.status >= 200 && res.status < 400) || res.status === 401 || res.status === 403) {
+        return { ok: true, detail: `HTTP ${res.status}` };
+      }
+      return { ok: false, detail: `HTTP ${res.status} from ${path}` };
+    } catch (err) {
+      return { ok: false, detail: err instanceof Error ? err.message : String(err) };
+    }
+  });
 }
 
 async function probeTCP(containerName: string, healthcheck: { port?: unknown; timeout?: unknown }): Promise<{ ok: boolean; detail: string }> {
-  const ip = await getContainerIP(containerName);
-  if (!ip) return { ok: false, detail: 'container has no IP address' };
-  const port = Number(healthcheck.port);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, detail: 'the TCP health check names no port' };
-  const ok = await tcpAccepts(ip, port, Math.min(Number(healthcheck.timeout) || 5000, 5000));
-  return ok ? { ok: true, detail: `TCP ${port} accepts` } : { ok: false, detail: `TCP ${port} does not accept connections` };
+  return await onAddress(containerName, async (ip) => {
+    const port = Number(healthcheck.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, detail: 'the TCP health check names no port' };
+    const ok = await tcpAccepts(ip, port, Math.min(Number(healthcheck.timeout) || 5000, 5000));
+    return ok ? { ok: true, detail: `TCP ${port} accepts` } : { ok: false, detail: `TCP ${port} does not accept connections` };
+  });
 }
 
 async function logExcerpt(containerName: string): Promise<string> {

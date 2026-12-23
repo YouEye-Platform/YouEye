@@ -3,6 +3,7 @@
 import { OpenPorts } from "@/components/market/app-ports";
 import { PageHeader } from "./page-header";
 import { AwayFromHomePanel } from "./away-from-home-panel";
+import { GetYouEyeName } from "./get-youeye-name";
 import { networkTabFromParam, type NetworkTab } from "./network-tabs";
 
 import { useLocale } from "next-intl";
@@ -11,7 +12,7 @@ import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } fr
 import {
   Shield, ShieldOff, Plus, Trash2, Loader2, RefreshCw,
   Check, X, AlertTriangle, ChevronRight, Cloud, KeyRound,
-  Download,
+  Download, ShieldCheck,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -65,6 +66,11 @@ interface NamesStatus {
   /** Whether the home network's DNS answers the name (the box asks with each heartbeat); null before the first. */
   dnsCheck?: DnsCheckSummary | null;
   certificateMatches: boolean;
+  /** A name got here for a box on another address: its certificate is on its way or kept for the Move. */
+  awaitingMove?: boolean;
+  apart?: boolean;
+  /** Its certificate is kept and the box can move to it now. */
+  moveReady?: boolean;
   serviceReachable: boolean;
   readiness: null | {
     installation: { canProceedNow: boolean; state: "ready" | "challenge" | "degraded" | "paused" | "blocked"; reasonCodes: string[] };
@@ -605,6 +611,8 @@ function stepLabel(step: string): string {
     if (code === "rename_restore_pending") return t("rename.restorePending");
     if (code === "rename_unfinished") return t("rename.earlierUnfinished");
     if (code === "rename_running") return t("rename.running");
+    if (code === "rename_apps_refused") return t("rename.appsRefused");
+    if (code === "restart_owed") return t("rename.restartOwed");
     return null;
   }
 
@@ -627,6 +635,17 @@ function stepLabel(step: string): string {
     setLoading(false);
   }, []);
   useEffect(() => { load(); }, [load]);
+  // While a name got in Settings waits for its certificate, follow it.
+  const namesWaiting = Boolean(domain && names?.awaitingMove && names.state?.status === "provisioning" && names.state.fqdn !== domain);
+  useEffect(() => {
+    if (!namesWaiting) return;
+    const timer = setInterval(async () => {
+      const response = await fetch("/api/tls/youeye-names/status", { cache: "no-store" }).catch(() => null);
+      const status = response?.ok ? await response.json().catch(() => null) : null;
+      if (status) setNames(status);
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, [namesWaiting]);
 
   /**
    * Full server-URL change: streams the reconfigure engine's SSE progress.
@@ -1102,6 +1121,30 @@ function stepLabel(step: string): string {
       {/* Ports apps open on the box's address */}
       <OpenPorts />
 
+      {/* A YouEye Name for a box set up with another address: get one, then move the box to it. */}
+      {domain && names && (!names.state || names.state.status === "released") && !changeRunning && (
+        <GetYouEyeName onStarted={() => { setSaved(t("getName.started")); void load(); }} />
+      )}
+      {domain && names?.state && names.awaitingMove && names.state.status !== "released" && names.state.fqdn !== domain && (
+        <section className="py-7 first:pt-0 last:pb-0" aria-labelledby="move-to-youeye-name">
+          <h2 id="move-to-youeye-name" className="text-[15px] font-semibold">{t("getName.moveTitle", { fqdn: names.state.fqdn })}</h2>
+          {names.moveReady ? (
+            <>
+              <p className="mt-1 max-w-[65ch] text-sm text-muted-foreground">{t("getName.moveLead", { fqdn: names.state.fqdn, domain })}</p>
+              <Button type="button" className="mt-3 gap-2" disabled={changeRunning} onClick={() => void runSse("/api/tls/youeye-names/move", {})}>
+                <ShieldCheck className="h-4 w-4" /> {t("getName.move", { fqdn: names.state.fqdn })}
+              </Button>
+            </>
+          ) : (
+            <p role="status" className="mt-1 flex items-center gap-2 text-sm text-muted-foreground">
+              {names.state.lastError
+                ? t("getName.attention")
+                : <><Loader2 aria-hidden="true" className="h-4 w-4 animate-spin motion-reduce:animate-none" />{t("getName.waiting")}</>}
+            </p>
+          )}
+        </section>
+      )}
+
       {/* YouEye Names lifecycle */}
       {names?.state && (
         <section className="py-7 first:pt-0 last:pb-0">
@@ -1182,7 +1225,7 @@ function stepLabel(step: string): string {
                 <Button size="sm" variant="outline" className="h-8" disabled={!!namesBusy || !namesNoticeAccepted || !names.currentTerms} onClick={() => namesAction("accept-current-terms")}>
                   <Shield className="h-3.5 w-3.5" />{translateInterface("m8839f06e85b7")}</Button>
               )}
-              {names.state.certificate && (
+              {names.state.certificate && !names.apart && (
                 <Button size="sm" variant="outline" className="h-8" disabled={!!namesBusy} onClick={() => namesFallback(!names.fallback?.on)}>
                   {namesBusy === "fallback" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Shield className="h-3.5 w-3.5" />}
                   {names.fallback?.on ? translateInterface("m668f75978825") : translateInterface("m2b341925e766")}</Button>

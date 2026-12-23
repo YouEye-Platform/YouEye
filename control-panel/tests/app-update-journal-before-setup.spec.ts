@@ -4,19 +4,20 @@
  * succeeded, but closing the damaged-receipt alarm in the health registry (PostgreSQL) threw, and the start stopped
  * before the maintenance loops, the app reconciler and the health monitor.
  */
+import { transient } from '../src/lib/market/startup-failure';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import test from 'node:test';
-import { load, root } from './fixtures/market-world';
+import { load } from './fixtures/market-world';
 
-function operations(state: { records?: any[]; damaged?: any[]; resolve: () => Promise<void> }) {
+function operations(state: { recoveryError?: Error; records?: any[]; damaged?: any[]; resolve: () => Promise<void> }) {
   const observed: string[] = [];
   const mod = load('src/lib/market/update-operations.ts', {
+    './startup-failure': { transient },
     './install-tracker': { logOperationFailure: () => {} },
     './update-admission': {
-      appUpdateJournalStore: () => ({ scan: () => ({ records: state.records ?? [], damaged: state.damaged ?? [] }), prune: () => false }),
-      withAppLifecycle: () => { throw new Error('no recovery expected'); },
+      appUpdateJournalStore: () => ({ read: () => state.records?.[0],
+        scan: () => ({ records: state.records ?? [], damaged: state.damaged ?? [] }), prune: () => false }),
+      withAppLifecycle: () => { throw state.recoveryError ?? new Error('no recovery expected'); },
     },
     './update-transaction': {}, './update-provider': {}, '../pointer/release-metadata': {}, './update-release-metadata': {},
     '@/lib/health/issues': {
@@ -60,12 +61,8 @@ test('a damaged receipt still fails closed without the registry: its alarm can n
     /names no app is damaged/);
 });
 
-test('the start logs why the journal could not be inspected, stops the app queue, and goes no further', () => {
-  const instrumentation = readFileSync(join(root, 'src/instrumentation.ts'), 'utf8');
-  const gaveUp = instrumentation.match(/\} catch \(error\) \{\n\s+console\.error\("\[instrumentation\] app-update journals could not be inspected; platform reconciliation remains stopped:", error\);\n([\s\S]*?)\n\s+return;\n/);
-  assert.ok(gaveUp, 'the journal catch logs and returns');
-  // Nothing would ever start the queue after this return: installs and updates are refused with the reason instead.
-  assert.match(gaveUp[1], /\.stopAppQueue\(\)/);
-  // The queue's own start failing stops it too.
-  assert.match(instrumentation, /the app queue could not start; installs and updates are refused until the Control Panel restarts:", error\);\n\s+try \{\n\s+const \{ APP_QUEUE_START_FAILED_MESSAGE, stopAppQueue \} = await import\("@\/lib\/market\/app-queue"\);\n\s+stopAppQueue\(APP_QUEUE_START_FAILED_MESSAGE\);/);
+test('a transport failure during per-app recovery reaches the startup retry loop', async () => {
+  const error = new Error('recovery', { cause: Object.assign(new Error('offline'), { name: 'SpineTransportError' }) });
+  await assert.rejects(operations({ records: [{ appId: 'wiki', id: 'one' }], recoveryError: error,
+    resolve: async () => {} }).reconcile(), e => e === error);
 });

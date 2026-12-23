@@ -6,16 +6,19 @@
  * kept and never read. Free-form maps (env, headers, bodies) are not objects of this kind.
  */
 
+import { combinedPinProblem, unprotectedConfigPath } from './oci';
 import { z } from 'zod/v4';
 import { RESERVED_ROLE_CLAIMS } from '@/lib/identity/reserved-claims';
 import { INPUT_HELP_VARIABLES, InputValueError, isInputName, MAX_INPUTS, checkInputValue } from './inputs';
-import { reservedHostPortReason } from './reserved-ports';
+import { checkSignInValue, isCredentialId, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH, SignInValueError } from './sign-in';
+import { isRecordableHostPort, reservedHostPortReason } from './reserved-ports';
 import { GATE_BYPASS_METHODS, MAX_GATE_BYPASS_PATHS, gateBypassPatternProblem } from '@/lib/admission/gate-bypass';
+import { FOLDER_ID, ICON_NAME, folderNameProblem, overlappingPlaces, placeProblem } from '../household-dictionary';
 
 // ─── Helpers ──────────────────────────────────────────────
 
 /** A strict object that keeps (and ignores) `x-` keys. */
-function xobject<T extends z.ZodRawShape>(shape: T) {
+export function xobject<T extends z.ZodRawShape>(shape: T) {
   return z.looseObject(shape).superRefine((value, ctx) => {
     for (const key of Object.keys(value as Record<string, unknown>)) {
       if (!Object.hasOwn(shape, key) && !key.startsWith('x-')) {
@@ -37,7 +40,11 @@ const EnvName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/, 'environment 
 const Text = z.string().min(1);
 const Url = z.url({ protocol: /^https?$/ });
 /** An OCI image reference; strict parsing additionally requires `@sha256:<64 hex>`. */
-export const ImageRef = z.string().regex(/^[a-z0-9][a-z0-9._/:-]*(@sha256:[0-9a-f]{64})?$/, 'image must be an OCI image reference');
+export const ImageRef = z.string().regex(/^[a-z0-9][a-z0-9._/:-]*(@sha256:[0-9a-f]{64})?$/, 'image must be an OCI image reference')
+  .superRefine((image, ctx) => {
+    const message = combinedPinProblem(image);
+    if (message) ctx.addIssue({ code: 'custom', message });
+  });
 export const PINNED_IMAGE = /@sha256:[0-9a-f]{64}$/;
 
 const scalarString = z.union([z.string(), z.number(), z.boolean()]).transform(String);
@@ -98,7 +105,59 @@ const SetupRef = z.string().regex(/^setup\/[a-z0-9][a-z0-9-]{0,62}\.yaml$/, 'mus
 
 const Seconds = z.number().int().positive().max(3600);
 const Port = z.number().int().min(1).max(65535);
+
+/** `api.auth[]` values the strict parser takes (docs/app-manifest.md, "App keys"). */
+export const API_AUTH = {
+  principal: ['user', 'admin'],
+  provision: ['setup', 'manual', 'identity'],
+  /** `bearer`, `basic` (the person's user name with the key as password) or `header:<Name>`. */
+  scheme: /^(bearer|basic|token|header:[A-Za-z0-9-]{1,64})$/,
+} as const;
+export const MAX_AUTH_HINT = 400;
 const Methods = z.array(z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'])).min(1);
+
+/** `api.tools[]` (docs/app-manifest.md, "Tools for AI agents"): what an agent may call in the app as the person. */
+export const MAX_API_TOOLS = 32;
+/** `api.tools` as JSON at most: the app's catalog entry in YouEye ID (64 KiB with its name, address and sign-in) holds them. */
+export const MAX_API_TOOLS_BYTES = 48 * 1024;
+export const API_TOOL_NAME = /^[a-z][a-z0-9_]{0,39}$/;
+export const API_TOOL_PARAM = /^[a-z][a-z0-9_]{0,39}$/;
+/** PUT, PATCH and DELETE change things: a tool that uses one is `access: change`. */
+export const API_TOOL_CHANGE_METHODS: ReadonlySet<string> = new Set(['PUT', 'PATCH', 'DELETE']);
+/** An agent sees a tool as `<app id>__<name>`; agents take names of at most this many characters. */
+export const MAX_AGENT_TOOL_NAME = 64;
+/** A path on the app with `{name}` places for `in: path` inputs. */
+export function isApiToolPath(value: string): boolean {
+  return isRelativeHttpPath(value.replace(/\{[a-z][a-z0-9_]{0,39}\}/g, 'x')) && !/[?#{}]/.test(value.replace(/\{[a-z][a-z0-9_]{0,39}\}/g, 'x'));
+}
+const ApiToolInput = xobject({
+  type: z.enum(['string', 'integer', 'number', 'boolean']),
+  in: z.enum(['path', 'query', 'body']),
+  description: z.string().trim().min(1).max(300),
+  required: z.boolean().optional(),
+});
+const ApiTool = xobject({
+  name: z.string().regex(API_TOOL_NAME, 'a tool name is 1–40 chars of [a-z0-9_], starting with a letter'),
+  description: z.string().trim().min(1).max(500),
+  /** `read` tools only look; `change` tools may change the person's things, offered only when the person allows it. */
+  access: z.enum(['read', 'change']),
+  method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
+  path: z.string().max(500).refine(isApiToolPath, 'path must be a path on the app with {name} places only, no query'),
+  /** Fixed query values sent with every call. */
+  query: z.record(z.string().regex(/^[A-Za-z0-9_.\-[\]]{1,64}$/), z.string().max(500)).optional(),
+  /** Fixed JSON body fields sent with every call (POST, PUT, PATCH, DELETE). */
+  body: z.record(z.string().regex(/^[A-Za-z0-9_.-]{1,64}$/), z.unknown()).optional(),
+  /** What the agent fills in: name → type, where it goes and what it means. */
+  input: z.record(z.string().regex(API_TOOL_PARAM, 'an input name is 1–40 chars of [a-z0-9_], starting with a letter'), ApiToolInput).optional(),
+});
+/** `api.mcp`: the app's own MCP server (Streamable HTTP), called with the person's key. */
+const ApiMcp = xobject({
+  path: HttpPath,
+  /** The container that serves it (`main` or a sidecar's name; default main). */
+  container: ContainerName.optional(),
+  /** Its port in that container (default the app's web port). */
+  port: Port.optional(),
+});
 const Scope = z.enum(['user', 'service']);
 
 const Health = z.union([HttpPath, xobject({ path: HttpPath, timeout: Seconds.optional() })]);
@@ -115,14 +174,36 @@ export function isCustomSchemeUri(value: string): boolean {
   return Boolean(match) && !['http', 'https', 'javascript', 'data', 'file', 'vbscript'].includes(match![1].toLowerCase());
 }
 const DataKind = z.enum(['data', 'config', 'media', 'cache']);
-const DataList = z.array(z.union([AbsPath, xobject({ path: AbsPath, kind: DataKind.optional() })]));
+const OwnFolder = xobject({ path: AbsPath, kind: DataKind.optional(), backup: z.boolean().optional() })
+  .refine(folder => folder.kind !== 'cache' || folder.backup === undefined,
+    'A cache is temporary. Only an app’s own persistent folders can specify backup.');
+const DataList = z.array(z.union([AbsPath, OwnFolder]));
+const SharedFolder = z.preprocess((value, ctx) => {
+  if (value && typeof value === 'object' && 'backup' in value) {
+    ctx.addIssue({ code: 'custom', message: 'A shared folder has its own backup settings. Give only its path.' });
+    return z.NEVER;
+  }
+  return value;
+}, AbsPath);
+/** A household folder kind (`movies`): an id of the Market's dictionary (catalog.yaml `folders:`). */
+const FolderKind = z.string().regex(FOLDER_ID, 'a folder kind is 1–32 chars of [a-z0-9-] and starts with a letter');
+/**
+ * `folders: { <kind>: <path> | { path?, write? } }`: the household folders this container uses (docs/app-manifest.md,
+ * "Household folders"). With `path` the folder alone is mounted there, read-only unless `write: true`; without, the
+ * container mounts the kind's space whole (`shared:`) and the folder is its place inside that mount.
+ */
+const HouseholdFolder = z.union([AbsPath, xobject({ path: AbsPath.optional(), write: z.boolean().optional() })
+  .refine(folder => folder.path !== undefined || folder.write === undefined,
+    'write is for a folder mounted alone (path): inside a whole space the folder is writable like the rest of it')]);
+const HouseholdFolders = z.record(FolderKind, HouseholdFolder);
 /** A sidecar's data may also mount one of main's data volumes: `{ path, from: main }` (`main_path` when main mounts it
  * elsewhere). */
 const SidecarDataList = z.array(z.union([
   AbsPath,
-  xobject({ path: AbsPath, kind: DataKind.optional() }),
-  xobject({ path: AbsPath, from: z.literal('main'), main_path: AbsPath.optional() }),
-]));
+  OwnFolder,
+  xobject({ path: AbsPath, from: z.literal('main'), main_path: AbsPath.optional(), backup: z.boolean().optional() }),
+]).refine(folder => typeof folder === 'string' || !('from' in folder) || folder.backup === undefined,
+  'A folder mounted from main follows its backup setting. Set backup on main.'));
 /** A command's argv. Any text reaches the process (compile.ts quoteArgv); only NUL, which no argv can hold, is refused. */
 const Argv = z.array(z.string().refine((arg) => !arg.includes('\0'), 'a command argument cannot hold the NUL character (U+0000)')).min(1);
 /**
@@ -200,7 +281,8 @@ const PortList = z.array(xobject({
   flexible: z.boolean().optional(),
   description: Text.optional(),
 }).superRefine((port, ctx) => {
-  const reason = reservedHostPortReason(port.host);
+  // This schema also reads installed copies. The strict reader checks newly reserved ports below.
+  const reason = !isRecordableHostPort(port.host) && reservedHostPortReason(port.host);
   if (reason) ctx.addIssue({ code: 'custom', path: ['host'], message: reason });
 })).min(1).max(MAX_APP_PORTS);
 
@@ -267,6 +349,12 @@ const Sso = xobject({
       'role_claim admin_value and default_value are both strings or both lists')
     .optional(),
   env: EnvMap.optional(),
+  /**
+   * The app's client gets the public https issuer (`https://id.<box>/application/o/<slug>/`) instead of the internal
+   * one: for OIDC clients that refuse an http issuer (go-oidc, Python libraries that insist on https). Its
+   * `${sso.issuer}` and `${sso.discovery_url}` are then the https ones, and so is `iss` in its tokens.
+   */
+  public_issuer: z.boolean().optional(),
 }).refine((value) => !(value.admin_group && value.role_claim), 'sso has admin_group or role_claim, not both');
 
 /**
@@ -293,7 +381,9 @@ const Sidecar = xobject({
   ports: PortList.optional(),
   gpu: Gpu.optional(),
   /** Household shared folders (group → path) this sidecar mounts, as main's `shared:` (since 0.9.0). */
-  shared: z.record(GroupName, AbsPath).optional(),
+  shared: z.record(GroupName, SharedFolder).optional(),
+  /** Household folders (kind → path) this sidecar uses, as main's `folders:`. */
+  folders: HouseholdFolders.optional(),
 });
 
 /**
@@ -353,6 +443,45 @@ const Surface = xobject({
 });
 
 /**
+ * `credentials:` the sign-in YouEye makes for the app, shown to admins. An entry with `id` and `choose` lets the owner
+ * choose its user name and password at install (and change them later with `change: restart`); docs/app-manifest.md,
+ * "Credentials".
+ */
+const Choose = xobject({
+  username: z.enum(['name', 'email']).optional(),
+  password: z.literal(true).optional(),
+  change: z.enum(['restart', 'none']).optional(),
+  password_chars: z.enum(['url-safe']).optional(),
+  min_length: z.number().int().min(MIN_PASSWORD_LENGTH).max(MAX_PASSWORD_LENGTH).optional(),
+}).superRefine((choose, ctx) => {
+  if (!choose.username && !choose.password) ctx.addIssue({ code: 'custom', path: [], message: 'choose names username, password or both' });
+  if (!choose.password && (choose.password_chars || choose.min_length !== undefined)) {
+    ctx.addIssue({ code: 'custom', path: [], message: 'password_chars and min_length need password: true' });
+  }
+});
+const Credential = xobject({
+  label: Text,
+  username: Text,
+  password: SecretName,
+  id: z.string().optional(),
+  choose: Choose.optional(),
+}).superRefine((entry, ctx) => {
+  if (entry.id !== undefined && !isCredentialId(entry.id)) {
+    ctx.addIssue({ code: 'custom', path: ['id'], message: 'an id is 1–40 chars of [a-z0-9_], starts with a letter and is not "constructor"' });
+  }
+  if (entry.choose && entry.id === undefined) ctx.addIssue({ code: 'custom', path: ['choose'], message: 'an entry with choose: has an id' });
+  // The user name offered in the dialog must be one the owner could type.
+  if (entry.choose?.username) {
+    try {
+      checkSignInValue({ username: entry.choose.username, change: 'none', minLength: MIN_PASSWORD_LENGTH }, 'username', entry.username, 'username');
+    } catch (error) {
+      if (!(error instanceof SignInValueError)) throw error;
+      ctx.addIssue({ code: 'custom', path: ['username'], message: `with choose.username, the default ${error.message.replace(/^username user name: /, '')}` });
+    }
+  }
+});
+
+/**
  * `inputs:` values the owner types (API keys, client IDs and secrets only they have), asked at install and changed in
  * Settings → Apps; `${input.<name>}` in env, command, files and setup files.
  */
@@ -398,11 +527,17 @@ const Connect = xobject({
   link: z.boolean().optional(),
   /** A connection by type that takes every installed provider of the type (one approval each), not just one. */
   many: z.boolean().optional(),
+  /**
+   * `person`: the connection carries the key of the person who made it (their own key for the other app, from their
+   * vault), as `${peer.api_key}`, so the consumer sees what that person sees there. Any text here (a frozen copy is
+   * read as it is); the strict parser takes only `person`.
+   */
+  key: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/).optional(),
 }).superRefine((value, ctx) => {
   const issue = (path: string[], message: string) => ctx.addIssue({ code: 'custom', path, message });
   if (Boolean(value.app) === Boolean(value.type)) issue([], 'a connection names exactly one of app or type');
   if (value.link) {
-    for (const field of ['scope', 'port', 'proxy', 'many'] as const) {
+    for (const field of ['scope', 'port', 'proxy', 'many', 'key'] as const) {
       if (value[field] !== undefined) issue([field], `a link (link: true) has no ${field}: it makes no network path and needs no approval`);
     }
   }
@@ -432,7 +567,63 @@ const PageSpec = xobject({
   audience: z.enum(['admins', 'everyone']).optional(),
 });
 
-export const AppSchema = xobject({
+/** Drive fills these values only after the person has chosen a file. Nothing here is an install-time variable. */
+function messageBlock(load = false) {
+  return z.record(z.string().refine(key => !key.includes('${')), z.json()).superRefine((block, ctx) => {
+    const json = JSON.stringify(block);
+    if (!Object.keys(block).length || new TextEncoder().encode(json).length > 4096) {
+      ctx.addIssue({ code: 'custom', message: 'a message must be a nonempty JSON object of at most 4096 bytes' });
+    }
+    const inspect = (value: unknown): boolean => {
+      if (typeof value === 'string') return !value.includes('${') || (load && /^\$\{open\.(text|dataurl|name|type|readonly)\}$/.test(value));
+      return !value || typeof value !== 'object'
+        || Object.entries(value).every(([key, item]) => !key.includes('${') && inspect(item));
+    };
+    if (!inspect(block)) ctx.addIssue({ code: 'custom', message: 'only load values may use whole Drive placeholders' });
+  });
+}
+
+const MessageExchange = xobject({
+  ready: messageBlock(),
+  load: messageBlock(true),
+  save: z.array(xobject({
+    match: messageBlock(),
+    field: Text.refine(key => !key.includes('${')),
+  })).max(4).optional(),
+  saved: messageBlock().optional(),
+  close: messageBlock().optional(),
+  encoding: z.enum(['json-text', 'object']).default('json-text'),
+});
+
+const FileHandler = xobject({
+  types: z.array(z.string().regex(/^[a-z0-9][a-z0-9_+-]{0,31}$/, 'use a lowercase file ending of up to 32 characters, without the dot')).min(1).max(32),
+  name: Text.refine(name => !name.includes('${')).optional(),
+  url: AppPathTemplate('url').refine(value => !value.includes('#') && !/\p{Cc}/u.test(value), 'use a path and optional query'),
+  write: z.boolean().default(false),
+  by: z.enum(['link', 'message']).default('link'),
+  message: MessageExchange.optional(),
+}).superRefine((handler, ctx) => {
+  const messages = handler.by === 'message';
+  if (messages !== !!handler.message) {
+    ctx.addIssue({ code: 'custom', path: ['message'], message: 'by: message and message must be used together' });
+  }
+  const allowed = ['name', 'type'];
+  if (!messages) allowed.push('read');
+  if (!messages && handler.write) allowed.push('save');
+  const rest = handler.url.replace(/\$\{open\.([a-z]+)\}/g, (token, name) => allowed.includes(name) ? '' : token);
+  if (rest.includes('${')) {
+    ctx.addIssue({ code: 'custom', path: ['url'], message: 'unknown or unavailable Drive variable for this handler' });
+  }
+});
+
+const Opens = xobject({
+  wopi: xobject({
+    discovery: HttpPath.refine(path => !/[?#]|\p{Cc}|\$\{|%(?![0-9a-f]{2})/iu.test(path), 'use only the discovery path'),
+  }).optional(),
+  files: z.array(FileHandler).min(1).max(8).optional(),
+}).refine(value => value.wopi || value.files, 'opens needs wopi or files');
+
+export const FrozenAppSchema = xobject({
   schema: z.literal('youeye.app.v1'),
   id: AppId,
   version: Version,
@@ -482,14 +673,22 @@ export const AppSchema = xobject({
 
   database: Database.optional(),
   data: DataList.optional(),
-  shared: z.record(GroupName, AbsPath).optional(),
+  shared: z.record(GroupName, SharedFolder).optional(),
+  folders: HouseholdFolders.optional(),
 
   env: EnvMap.optional(),
   secrets: z.record(SecretName, z.union([
     z.null(),
     xobject({ kind: z.enum(['password', 'key', 'hex']).optional(), length: z.number().int().min(8).max(256).optional() }),
   ])).optional(),
-  credentials: z.array(xobject({ label: Text, username: Text, password: SecretName })).optional(),
+  credentials: z.array(Credential).superRefine((entries, ctx) => {
+    const seen = new Set<string>();
+    entries.forEach((entry, index) => {
+      if (!entry.id) return;
+      if (seen.has(entry.id)) ctx.addIssue({ code: 'custom', path: [index, 'id'], message: `id "${entry.id}" is used by another credentials entry` });
+      seen.add(entry.id);
+    });
+  }).optional(),
   inputs: z.record(z.string(), Input).superRefine((inputs, ctx) => {
     for (const name of Object.keys(inputs)) {
       if (!isInputName(name)) ctx.addIssue({ code: 'custom', path: [name], message: 'an input name is 1–40 chars of [a-z0-9_], starts with a letter and is not "constructor"' });
@@ -545,15 +744,39 @@ export const AppSchema = xobject({
     /** `type: page` only: the app's page as another app shows it. */
     page: PageSpec.optional(),
   }).refine((value) => value.page === undefined || value.type === 'page', { path: ['page'], message: 'page: is for type: page' })).optional(),
+  opens: Opens.optional(),
   connects: z.array(Connect).optional(),
   /** The secret that holds this app's API key (`${peer.api_key}`/`${self.api_key}` in connect files). */
   api_key: xobject({ secret: SecretName }).optional(),
   api: xobject({
     base: HttpPath.optional(),
     spec: z.union([z.literal('none'), HttpPath]).optional(),
-    auth: z.array(xobject({ id: z.string().regex(/^[a-z0-9-]{1,40}$/), principal: Text, scheme: Text, provision: Text })).optional(),
+    /**
+     * How the app's API takes a key (docs/app-manifest.md, "App keys"). Free text in the first format; the strict
+     * parser takes only the values in `API_AUTH` (an installed app's frozen copy is read as it is).
+     */
+    auth: z.array(xobject({
+      id: z.string().regex(/^[a-z0-9-]{1,40}$/),
+      principal: Text,
+      scheme: Text,
+      provision: Text,
+      /** Where a person finds their own key in the app (Settings → Keys and access, "Add key"). */
+      hint: z.string().min(1).max(MAX_AUTH_HINT).optional(),
+      /** A GET on the app that answers 2xx with a working key, and 401 or 403 with one the app refuses. */
+      check: HttpPath.optional(),
+    })).optional(),
     identity: Text.optional(),
+    /** Tools an AI agent may call in the app as the person (YouEye 0.11.0+). */
+    tools: z.array(ApiTool).min(1).max(MAX_API_TOOLS).optional(),
+    /** The app's own MCP server, whose tools an agent may call as the person (YouEye 0.11.0+). */
+    mcp: ApiMcp.optional(),
   }).optional(),
+  /**
+   * The person's own files in the app, shown in Drive (YouEye 0.11.0+; docs/app-manifest.md, "Files in Drive"). Its
+   * shape and rules are in `./drive.ts`: the strict parser checks them, a frozen copy that breaks one only loses its
+   * folder in Drive.
+   */
+  drive: z.unknown().optional(),
 
   data_ownership: xobject({ per_user: z.literal('identity_uuid') }).optional(),
   capabilities: xobject({
@@ -644,6 +867,36 @@ export const AppSchema = xobject({
     if (file.container && file.container !== 'main' && !sidecars.has(file.container)) {
       issue(['files', index, 'container'], `unknown container "${file.container}"`);
     }
+    const folders = !file.container || file.container === 'main'
+      ? app.data : app.sidecars?.find(c => c.name === file.container)?.data;
+    const mounts = (folders ?? []).map(v => {
+      const path = typeof v === 'string' ? v : v.path;
+      const owner = typeof v !== 'string' && 'from' in v
+        ? app.data?.find(main => typeof main !== 'string' && main.path === (v.main_path ?? path)) : v;
+      return { path, excluded: typeof owner === 'object' && owner.backup === false };
+    });
+    if (unprotectedConfigPath(file.path, app.id, mounts)) {
+      issue(['files', index, 'path'], 'Generated files need a backed-up folder for restore and rollback. Move this file or remove backup: false.');
+    }
+  }
+  // Household folders mounted alone (`folders:` with a path): neither the same as, inside nor above another mount of
+  // the container (its data, its shared folders, its other folders). Two folders may sit side by side.
+  const overlaps = (a: string, b: string) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+  const foldersOf = (where: (string | number)[], data: Array<string | { path: string }> | undefined,
+    shared: Record<string, string> | undefined, folders: z.infer<typeof HouseholdFolders> | undefined) => {
+    const mounts = [...(data ?? []).map(v => typeof v === 'string' ? v : v.path), ...Object.values(shared ?? {})];
+    const own: string[] = [];
+    for (const [kind, folder] of Object.entries(folders ?? {})) {
+      const path = typeof folder === 'string' ? folder : folder.path;
+      if (path === undefined) continue;
+      const clash = [...mounts, ...own].find(other => overlaps(other, path));
+      if (clash) issue([...where, kind], `${path} is ${clash === path ? 'the same as' : 'inside or above'} ${clash}, another mount of the container`);
+      own.push(path);
+    }
+  };
+  foldersOf(['folders'], app.data, app.shared, app.folders);
+  for (const [index, sidecar] of (app.sidecars ?? []).entries()) {
+    foldersOf(['sidecars', index, 'folders'], sidecar.data, sidecar.shared, sidecar.folders);
   }
   const execNames = new Set<string>();
   for (const [index, name] of (app.exec ?? []).entries()) {
@@ -681,6 +934,7 @@ export const AppSchema = xobject({
     if (app.lan_access) issue(['lan_access'], 'an app with remote_access: reaches the home network by its "Your whole home network" switch: leave out lan_access:');
   }
   if (app.port === undefined) {
+    if (app.opens) issue(['opens'], 'a file handler needs the app’s web port');
     if (declaredPorts.length === 0 && !app.remote_access) {
       issue(['port'], 'port is required: the app\'s web page, or ports: or remote_access: for an app with no web page');
     }
@@ -720,6 +974,13 @@ export const AppSchema = xobject({
   if (ownDatabase && !sidecars.has(ownDatabase)) issue(['database', 'sidecar'], `unknown sidecar "${ownDatabase}"`);
   // The app's own database keeps its image across every update and restore: it never takes the GPU.
   for (const [index, sidecar] of (app.sidecars ?? []).entries()) {
+    if (sidecar.name === ownDatabase && sidecar.data?.some(v => {
+      if (typeof v === 'string') return false;
+      if (!('from' in v)) return v.backup === false;
+      return app.data?.some(main => typeof main !== 'string' && main.path === (v.main_path ?? v.path) && main.backup === false);
+    })) {
+      issue(['sidecars', index, 'data'], 'The database needs its data for rollback. Keep its folders in backups.');
+    }
     if (sidecar.name === ownDatabase && sidecar.gpu) issue(['sidecars', index, 'gpu'], 'the app\'s own database sidecar does not use the GPU');
   }
   const engineUpgrade = app.database && typeof app.database === 'object' ? app.database.engine_upgrade : undefined;
@@ -761,6 +1022,19 @@ export const AppSchema = xobject({
   }
 });
 
+export const AppSchema = FrozenAppSchema.superRefine((app, ctx) => {
+  const check = (ports: typeof app.ports, path: (string | number)[]) => {
+    ports?.forEach((port, i) => {
+      const reason = reservedHostPortReason(port.host);
+      if (reason && isRecordableHostPort(port.host)) {
+        ctx.addIssue({ code: 'custom', path: [...path, 'ports', i, 'host'], message: reason });
+      }
+    });
+  };
+  check(app.ports, []);
+  app.sidecars?.forEach((sidecar, i) => check(sidecar.ports, ['sidecars', i]));
+});
+
 export type AppDocument = z.infer<typeof AppSchema>;
 
 // ─── Setup file ───────────────────────────────────────────
@@ -786,9 +1060,24 @@ const ResponsePath = z.string().regex(/^(\$|[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+|\[\d
 
 const StepContainer = ContainerName.optional();
 
+/**
+ * A `keep` step: `value` (interpolated, e.g. `${vars.api_key}` an earlier step saved) kept after the run, when `if:`
+ * holds. `into: secret` writes the app's secret `name` (one the manifest declares); `into: vault` writes `name` into
+ * the person's vault entry for the app, in a `for: api-user` file only (`key` is the key itself). One line of text.
+ * A run keeps its values only once every step has succeeded.
+ */
+const KeepStep = xobject({
+  into: z.enum(['secret', 'vault']),
+  name: z.string().regex(/^[a-z0-9_]{1,40}$/, 'a kept value\'s name is 1–40 chars of [a-z0-9_]'),
+  value: z.string().min(1),
+  if: Condition.optional(),
+});
+export type KeepSpec = z.infer<typeof KeepStep>;
+
 const HttpStep = xobject({
   method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']).optional(),
   path: HttpPath,
+  timeout: z.number().int().min(1).max(20 * 60).optional(),
   container: StepContainer,
   target: z.literal('peer').optional(),
   headers: z.record(z.string().regex(/^[A-Za-z0-9-]{1,64}$/), z.string()).optional(),
@@ -823,6 +1112,12 @@ const ExecStep = xobject({
   run: Argv,
   timeout: Seconds.optional(),
   allow_failure: z.boolean().optional(),
+  /**
+   * Values of what the command printed on stdout, into `${vars.<name>}` like an http step's `save:`: the output
+   * (trimmed) as JSON when it is a JSON object, array or string, else its last non-empty line, as JSON when it is,
+   * else `$` is that line's text, trimmed (`commandOutput` in setup-runner.ts).
+   */
+  save: z.record(VarName, ResponsePath).optional(),
 });
 
 const WaitStep = xobject({ http: HttpPath, container: StepContainer, timeout: Seconds.optional() });
@@ -832,6 +1127,7 @@ const STEP_SCHEMAS = {
   http: HttpStep,
   file: FileStep,
   exec: ExecStep,
+  keep: KeepStep,
   restart: ContainerName,
   sleep: z.number().int().min(1).max(600),
 } as const;
@@ -841,6 +1137,7 @@ export type SetupStep =
   | { http: z.infer<typeof HttpStep> }
   | { file: z.infer<typeof FileStep> }
   | { exec: z.infer<typeof ExecStep> }
+  | { keep: KeepSpec }
   | { restart: string }
   | { sleep: number };
 
@@ -860,11 +1157,11 @@ const Step = z.record(z.string(), z.unknown()).transform((value, ctx): SetupStep
   return { [kind]: parsed.data } as SetupStep;
 });
 
-export const SETUP_FOR = /^(sso|install|url-change|gpu|connect:[a-z][a-z0-9-]{0,31}|connect-type:[a-z0-9-]{1,40})$/;
+export const SETUP_FOR = /^(sso|install|url-change|gpu|api-user|connect:[a-z][a-z0-9-]{0,31}|connect-type:[a-z0-9-]{1,40})$/;
 
 export const SetupSchema = xobject({
   schema: z.literal('youeye.setup.v1'),
-  for: z.string().regex(SETUP_FOR, 'for is sso, install, url-change, gpu, connect:<app> or connect-type:<type>'),
+  for: z.string().regex(SETUP_FOR, 'for is sso, install, url-change, gpu, api-user, connect:<app> or connect-type:<type>'),
   steps: z.array(Step).min(1),
   remove: z.array(Step).optional(),
 });
@@ -888,8 +1185,44 @@ export const BundleSchema = xobject({
 
 export type BundleDocument = z.infer<typeof BundleSchema>;
 
+/** A name people see for a household folder or space (it becomes a folder name in Drive and over SMB). */
+const FolderName = z.string().superRefine((name, ctx) => {
+  const problem = folderNameProblem(name);
+  if (problem) ctx.addIssue({ code: 'custom', message: problem });
+});
+const FolderNames = xobject({ en: FolderName, ru: FolderName, es: FolderName, de: FolderName, fr: FolderName });
+const Place = z.string().superRefine((at, ctx) => {
+  const problem = placeProblem(at);
+  if (problem) ctx.addIssue({ code: 'custom', message: problem });
+});
+/** `spaces.<id>`: a household space, a shared folder group (`media` is ye-shared-media). */
+const CatalogSpace = xobject({
+  names: FolderNames,
+  private: z.boolean().optional(),
+  whole: z.array(AppId).optional(),
+}).refine(space => !(space.private && space.whole?.length), { message: 'a private space is never mounted whole: no whole list', path: ['whole'] });
+/** `folders.<kind>`: a folder kind, a place in a space (`at`) or several (`parts`). */
+const CatalogFolder = xobject({
+  names: FolderNames,
+  icon: z.string().regex(ICON_NAME, 'icon is a Lucide icon name such as film'),
+  space: GroupName,
+  at: Place.optional(),
+  parts: z.record(FolderKind, xobject({ names: FolderNames, at: Place })).optional(),
+  people: z.enum(['read', 'edit']).optional(),
+  working: z.boolean().optional(),
+}).superRefine((folder, ctx) => {
+  if ((folder.at === undefined) === (folder.parts === undefined)) {
+    ctx.addIssue({ code: 'custom', message: 'a folder has exactly one of at (its place) or parts (several places)' });
+  }
+  if (folder.parts && Object.keys(folder.parts).length === 0) ctx.addIssue({ code: 'custom', path: ['parts'], message: 'parts has at least one part' });
+});
+
 export const CatalogSchema = xobject({
   schema: z.literal('youeye.catalog.v1'),
+  /** Household spaces (docs/market-format.md, "Household folders"). */
+  spaces: z.record(GroupName, CatalogSpace).optional(),
+  /** Household folder kinds. */
+  folders: z.record(FolderKind, CatalogFolder).optional(),
   categories: z.array(xobject({
     id: z.string().regex(/^[a-z0-9-]{1,40}$/),
     label: Text,
@@ -907,6 +1240,12 @@ export const CatalogSchema = xobject({
   if (catalog.native !== undefined) {
     ctx.addIssue({ code: 'custom', path: ['native'], message: 'native: is gone; a native app is an apps/<id>/ folder whose manifest has source.package' });
   }
+  for (const [id, folder] of Object.entries(catalog.folders ?? {})) {
+    if (!catalog.spaces?.[folder.space]) {
+      ctx.addIssue({ code: 'custom', path: ['folders', id, 'space'], message: `space "${folder.space}" is not in spaces` });
+    }
+  }
+  for (const problem of overlappingPlaces(catalog.folders ?? {})) ctx.addIssue({ code: 'custom', path: ['folders'], message: problem });
 });
 
 export type CatalogDocument = z.infer<typeof CatalogSchema>;

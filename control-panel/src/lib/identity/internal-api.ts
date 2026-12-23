@@ -24,6 +24,19 @@ export const CONTROL_SERVICE_TOKEN_PATH = '/var/lib/youeye/config/identity-servi
 /** Its copy in youeye-id, and youeye-control's address there (spine/internal/identityhost). */
 export const IDENTITY_SERVICE_TOKEN_PATH = '/etc/youeye-id/service-token';
 export const IDENTITY_CONTROL_ADDRESS_PATH = '/etc/youeye-id/control-address';
+/**
+ * youeye-api's own token in youeye-id and youeye-api's address (spine/internal/apihost): with them youeye-api may call
+ * only API_OPERATIONS, never the Control Panel's.
+ */
+export const IDENTITY_API_TOKEN_PATH = '/etc/youeye-id/api-token';
+export const IDENTITY_API_ADDRESS_PATH = '/etc/youeye-id/api-address';
+/**
+ * What youeye-api may ask: who stands behind a credential, one activity line, the box's addresses, the apps it may use
+ * and what it may read of the person's timeline entries (lib/identity/agent-timeline.ts).
+ */
+export const API_OPERATIONS: ReadonlySet<string> = new Set([
+  'agents.check', 'agents.record', 'agents.site', 'agents.apps', 'agents.timeline', 'agents.timelineForget',
+]);
 
 const NAME = /^[a-z][A-Za-z]*\.[a-z][A-Za-z]*$/;
 const MAX_BODY = 4 << 20;
@@ -41,6 +54,18 @@ export class IdentityUnavailableError extends Error {
     super('YouEye ID is not answering');
     this.name = 'IdentityUnavailableError';
     if (detail) this.cause = detail;
+  }
+}
+
+/**
+ * YouEye ID answered that it has no operation of this name: an older YouEye ID beside a newer Control Panel (the two are
+ * replaced one after the other in a System update). An answer, not YouEye ID being away; a caller with an older way
+ * takes it.
+ */
+export class IdentityOperationMissingError extends Error {
+  constructor(operation: string) {
+    super(`YouEye ID has no operation ${operation}`);
+    this.name = 'IdentityOperationMissingError';
   }
 }
 
@@ -195,6 +220,7 @@ async function askIdentity(name: string, args: unknown[]): Promise<unknown> {
   try { body = await response.json(); } catch { body = null; }
   if (response.ok && body && 'result' in body) return body.result;
   if (body?.error && response.status === 422) throw errorFromWire(body.error);
+  if (response.status === 404 && body?.error?.message === 'No such operation') throw new IdentityOperationMissingError(name);
   if (response.status === 401 || response.status === 403) {
     controlToken = null; // Spine may have made a new one (a restored data folder): read it again next time.
   }
@@ -208,20 +234,34 @@ function sameSecret(a: string, b: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-/** Whether the request may call the API: the token, and youeye-control's address. */
+/**
+ * Whether the request may call the API: the Control Panel's token from youeye-control's address ('ok'), or youeye-api's
+ * own token from youeye-api's address ('api': API_OPERATIONS only, the route checks the name).
+ */
 export async function internalCallAllowed(headers: Pick<Headers, 'get'>, env: NodeJS.ProcessEnv = process.env,
-  read: (path: string) => Promise<string> = readSmallFile): Promise<'ok' | 'unauthorized' | 'forbidden'> {
+  read: (path: string) => Promise<string> = readSmallFile): Promise<'ok' | 'api' | 'unauthorized' | 'forbidden'> {
   const where = identityProcess(env);
   if (where === 'control-panel') return 'forbidden';
-  const expected = await read(IDENTITY_SERVICE_TOKEN_PATH).catch(() => '');
   const given = /^Bearer ([0-9a-f]{64})$/.exec(headers.get('authorization') ?? '')?.[1] ?? '';
-  if (!/^[0-9a-f]{64}$/.test(expected) || !given || !sameSecret(given, expected)) return 'unauthorized';
+  if (!given) return 'unauthorized';
+  const expected = await read(IDENTITY_SERVICE_TOKEN_PATH).catch(() => '');
+  let caller: 'ok' | 'api';
+  let addressPath: string;
+  if (/^[0-9a-f]{64}$/.test(expected) && sameSecret(given, expected)) {
+    caller = 'ok';
+    addressPath = IDENTITY_CONTROL_ADDRESS_PATH;
+  } else {
+    const api = await read(IDENTITY_API_TOKEN_PATH).catch(() => '');
+    if (!/^[0-9a-f]{64}$/.test(api) || !sameSecret(given, api)) return 'unauthorized';
+    caller = 'api';
+    addressPath = IDENTITY_API_ADDRESS_PATH;
+  }
   const { PEER_HEADER, PEER_HEADER_FLAG, normalizeAddress } = await import('@/lib/auth/peer');
-  if (env[PEER_HEADER_FLAG] !== '1') return env.NODE_ENV === 'production' ? 'forbidden' : 'ok';
+  if (env[PEER_HEADER_FLAG] !== '1') return env.NODE_ENV === 'production' ? 'forbidden' : caller;
   const peer = normalizeAddress(headers.get(PEER_HEADER));
   if (!peer) return 'forbidden';
-  const control = normalizeAddress(await read(IDENTITY_CONTROL_ADDRESS_PATH).catch(() => ''));
-  return control && peer === control ? 'ok' : 'forbidden';
+  const address = normalizeAddress(await read(addressPath).catch(() => ''));
+  return address && peer === address ? caller : 'forbidden';
 }
 
 /**

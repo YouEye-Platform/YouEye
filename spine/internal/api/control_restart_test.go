@@ -831,7 +831,7 @@ func TestCommandRestartIsMadeByServeAfterTheCommandStopsWaiting(t *testing.T) {
 	if restarts, _, _ := recorder.counts(); restarts != 0 {
 		t.Fatal("the Control Panel was restarted while an install held the lifecycle")
 	}
-	if !ControlRestartAsked(socket) {
+	if !ControlRestartComing(socket) {
 		t.Fatal("the restart is not asked for after the command stopped waiting")
 	}
 	if ownRestarter != nil {
@@ -839,7 +839,7 @@ func TestCommandRestartIsMadeByServeAfterTheCommandStopsWaiting(t *testing.T) {
 	}
 	install()
 	waitFor(t, "`api serve` to make the restart", func() bool { restarts, _, _ := recorder.counts(); return restarts == 1 })
-	waitFor(t, "the restart to be made", func() bool { return !ControlRestartAsked(socket) })
+	waitFor(t, "the restart to be made", func() bool { return !ControlRestartComing(socket) })
 }
 
 // A command that waits returns once `api serve` has made the restart, after the install.
@@ -877,7 +877,7 @@ func TestCommandRestartSaysWhenServeGaveUp(t *testing.T) {
 	if _, err := os.Stat(restartPendingFile); err != nil {
 		t.Fatalf("the record for the next `api serve` is gone: %v", err)
 	}
-	if ControlRestartAsked(socket) {
+	if ControlRestartComing(socket) {
 		t.Fatal("a given-up restart counts as coming: the CLI would wait for it")
 	}
 	if !ControlRestartOwed(socket) {
@@ -885,7 +885,7 @@ func TestCommandRestartSaysWhenServeGaveUp(t *testing.T) {
 	}
 }
 
-// Without `api serve` (a first deploy) the record alone says a restart is asked for; asking without waiting leaves it.
+// Without `api serve` (a first deploy) the record alone says a restart is owed; asking without waiting leaves it.
 func TestRestartAskedWithoutServe(t *testing.T) {
 	saved := serveRestarter()
 	setProcessRestarter(nil)
@@ -893,13 +893,13 @@ func TestRestartAskedWithoutServe(t *testing.T) {
 	restartPendingFile = filepath.Join(t.TempDir(), "control", ".restart-pending")
 	t.Cleanup(func() { setProcessRestarter(saved); restartPendingFile = savedPending })
 	socket := filepath.Join(t.TempDir(), "none.sock")
-	if ControlRestartAsked(socket) {
-		t.Fatal("asked for with no record")
+	if ControlRestartOwed(socket) {
+		t.Fatal("owed with no record")
 	}
 	if err := AskControlPanelRestart(socket); err != nil {
 		t.Fatal(err)
 	}
-	if !ControlRestartAsked(socket) {
+	if !ControlRestartOwed(socket) {
 		t.Fatal("the asked restart left no record for the next `api serve`")
 	}
 }
@@ -1073,5 +1073,47 @@ func TestCommandRestartAsksAgainAfterAFailedAsk(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&pollsAfter); got < 3 {
 		t.Fatalf("went on after %d polls of the second ask, before the restart was made", got)
+	}
+}
+
+// Without `api serve` nothing makes a restart: its record alone does not keep an address change waiting
+// (ControlRestartComing), though it still counts as owed (ControlRestartOwed: the host check asks for it again).
+func TestRestartComingOnlyWhenServeSaysSo(t *testing.T) {
+	saved := serveRestarter()
+	setProcessRestarter(nil)
+	savedPending := restartPendingFile
+	restartPendingFile = filepath.Join(t.TempDir(), "control", ".restart-pending")
+	t.Cleanup(func() { setProcessRestarter(saved); restartPendingFile = savedPending })
+	socket := filepath.Join(t.TempDir(), "none.sock")
+	if err := AskControlPanelRestart(socket); err != nil {
+		t.Fatal(err)
+	}
+	if !ControlRestartOwed(socket) {
+		t.Fatal("the record does not count as owed")
+	}
+	if ControlRestartComing(socket) {
+		t.Fatal("a record nobody serves counts as coming: `youeye domain set` would wait its whole limit")
+	}
+}
+
+// Served, the restart that waits for app work is coming, and no longer once it is made.
+func TestRestartComingWhileServeHoldsIt(t *testing.T) {
+	barrier := systemupdate.CoreLifecycleBarrier{Root: lifecycleRoot(t)}
+	install, err := barrier.AdmitOrdinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &restartRecorder{}
+	socket := serveOnSocket(t, testRestarter(t, barrier, recorder, nil))
+	if err := AskControlPanelRestart(socket); err != nil {
+		t.Fatal(err)
+	}
+	if !ControlRestartComing(socket) {
+		t.Fatal("the restart held by an install is not coming")
+	}
+	install()
+	waitFor(t, "the restart to be made", func() bool { return !ControlRestartComing(socket) })
+	if restarts, _, _ := recorder.counts(); restarts != 1 {
+		t.Fatalf("restarts %d, want 1", restarts)
 	}
 }

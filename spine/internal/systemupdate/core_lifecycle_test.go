@@ -161,3 +161,35 @@ func TestCoreLifecycleRejectsInterruptedSetupOrRestore(t *testing.T) {
 		t.Fatal("settled setup did not reopen System admission", err)
 	}
 }
+
+func TestActivationAfterInterruptedAppRemoval(t *testing.T) {
+	b := CoreLifecycleBarrier{Root: t.TempDir()}
+	if err := os.Chmod(b.Root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(b.Root, "operations")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		outcome string
+		ready   bool
+	}{
+		{`"phase":"recovery_required","removalRequestedAt":"fixture","cleanupComplete":false`, false},
+		{`"phase":"cleanup","removalRequestedAt":"fixture","commit":{"verifiedAt":"old"},"cleanupComplete":false`, false},
+		{`"phase":"cleanup","removalRequestedAt":"fixture","rollbackVerifiedAt":"old","verifiedRemoval":{"keepData":false},"cleanupComplete":false`, false},
+		{`"phase":"cleanup","removalRequestedAt":"fixture","verifiedRemoval":{"keepData":true,"missingData":{"volumes":["a"]}},"endedByRemovalAt":"fixture","cleanupComplete":true`, true},
+		{`"phase":"recovery_required","verifiedRemoval":{"keepData":true},"cleanupComplete":false`, false},
+		{`"phase":"cleanup","verifiedRemoval":{"keepData":true},"endedByRemovalAt":"fixture","cleanupComplete":true`, true},
+		{`"phase":"cleanup","verifiedRemoval":{"keepData":false},"endedByRemovalAt":"fixture","cleanupComplete":true`, true},
+		{`"phase":"cleanup","endedByRemovalAt":"fixture","cleanupComplete":false`, false},
+		{`"phase":"cleanup","endedByRemovalAt":"fixture","cleanupComplete":true`, true},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "fixture.json"), []byte(`{"schema":"youeye.app-update.v1",`+test.outcome+`}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Quiescent(); (err == nil) != test.ready {
+			t.Fatalf("outcome %s, expected activation %t, got %v", test.outcome, test.ready, err)
+		}
+	}
+}

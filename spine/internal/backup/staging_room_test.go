@@ -1,7 +1,9 @@
 package backup
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -107,5 +109,47 @@ func TestFolderBytes(t *testing.T) {
 	size, onDisk := folderBytes(dir)
 	if size != 15+64<<20 || onDisk >= 64<<20 || onDisk == 0 {
 		t.Fatalf("folder: %d %d", size, onDisk)
+	}
+}
+
+// A shared folder on another storage location, with older versions: its export holds only what is there now, so
+// Incus's number, which counts the volume's snapshots in, is not used on ZFS. Elsewhere it is all there is.
+func TestIncusVolumeUsedLeavesSnapshotsOut(t *testing.T) {
+	oldDataset, oldQuery := datasetBytes, roomQuery
+	t.Cleanup(func() { datasetBytes, roomQuery = oldDataset, oldQuery })
+	const gib = uint64(1) << 30
+	answers := map[string]string{
+		"/1.0/storage-pools/other": `{"driver":"zfs","config":{"zfs.pool_name":"tank/youeye"}}`,
+		"/1.0/storage-pools/card":  `{"driver":"dir","config":{"source":"/mnt/card"}}`,
+	}
+	for _, pool := range []string{"other", "card", "gone"} {
+		answers["/1.0/storage-pools/"+pool+"/volumes/custom/ye-shared-media/state"] = fmt.Sprintf(`{"usage":{"used":%d}}`, 50*gib)
+	}
+	roomQuery = func(path string, into any) bool {
+		answer, ok := answers[path]
+		return ok && json.Unmarshal([]byte(answer), into) == nil
+	}
+	referenced := 10 * gib
+	datasetBytes = func(dataset string) uint64 {
+		if dataset != "tank/youeye/custom/default_ye-shared-media" {
+			t.Fatalf("asked for %s", dataset)
+		}
+		return referenced
+	}
+	used := func(pool string) uint64 {
+		return incusVolumeUsed(IncusVolumeRef{Pool: pool, Name: "ye-shared-media"}) / gib
+	}
+	if got := used("other"); got != 10 {
+		t.Fatalf("on ZFS: %d GiB, want the 10 it holds now", got)
+	}
+	for _, pool := range []string{"card", "gone"} {
+		if got := used(pool); got != 50 {
+			t.Fatalf("on %s: %d GiB, want Incus's 50", pool, got)
+		}
+	}
+	// A dataset that can't be read: Incus's number, rather than none.
+	referenced = 0
+	if got := used("other"); got != 50 {
+		t.Fatalf("unreadable dataset: %d GiB, want Incus's 50", got)
 	}
 }

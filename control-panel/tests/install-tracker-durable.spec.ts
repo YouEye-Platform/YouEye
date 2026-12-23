@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
+import { SetupHttpFailure, SetupStepError } from '../src/lib/market/setup-output';
 
 let root: string;
 let tracker: typeof import('../src/lib/market/install-tracker');
@@ -68,6 +69,29 @@ test('public install failures expose actionable network capacity but hide arbitr
     tracker.sensitivitySafeInstallError(new Error('install failed', { cause: packagePolicy })),
     /symbolic link that leaves the package/,
   );
+
+  const folders = new Error('Only apps the Market lets change all of Media may use it whole');
+  folders.name = 'HouseholdFoldersRefusedError';
+  assert.equal(tracker.sensitivitySafeInstallError(new Error('install failed', { cause: folders })), folders.message);
+});
+
+test('the terminal install record keeps a setup HTTP reason and withholds the response body', async () => {
+  const failure = new SetupHttpFailure('POST', 'POST /signup returned HTTP 500', 500, 'private response body');
+  const error = new SetupStepError('setup/install.yaml', 2, 'http', failure.message, failure.output, failure);
+  const message = 'setup/install.yaml step 2 (http): POST /signup returned HTTP 500';
+  tracker.startTracking('setup-failure', 'Setup Failure');
+  tracker.trackEvent('setup-failure', {
+    step: 2, totalSteps: 2, status: 'error', message: tracker.sensitivitySafeInstallError(error),
+    detail: error.message, errorContext: { method: failure.method, statusCode: failure.statusCode },
+  });
+  tracker.finishTracking('setup-failure', new Error('install failed', { cause: error }));
+  const record = await readFile(path.join(root, 'setup-failure.json'), 'utf8');
+  assert.doesNotMatch(record, /private response body/);
+  const saved = JSON.parse(record);
+  assert.equal(saved.error, message);
+  assert.equal(saved.events[0].message, message);
+  assert.equal(saved.events[0].errorContext.statusCode, 500);
+  assert.match(saved.events[0].detail, /withheld/);
 });
 
 test('startup recovery closes interrupted records and preserves the durable history', async () => {

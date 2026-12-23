@@ -357,7 +357,8 @@ export function isUnfinishedFreshInstall(metadata: InstallMetadata): boolean {
   return metadata.lifecycleState === 'installing' && metadata.recoveryPreserveData !== true;
 }
 
-export async function verifyAdmissionCleanup(metadata: InstallMetadata, keepData: boolean, restoreReplacement = false) {
+export async function verifyAdmissionCleanup(metadata: InstallMetadata, keepData: boolean, restoreReplacement = false,
+  missingRoots?: ReadonlyMap<string, string>) {
   const policy = await getAdmissionPolicy(metadata.appId);
   if (isUnfinishedFreshInstall(metadata)) {
     // Identity must still match exactly: the recorded installation id, the policy (if it was created) and the app
@@ -384,7 +385,21 @@ export async function verifyAdmissionCleanup(metadata: InstallMetadata, keepData
     const resource = resources.find(r => r.resource_id === `runtime:${container.containerName}`);
     if (!resource) throw new Error('Cleanup runtime has unresolved data ownership');
     const { runtimeExists } = await import('./retained-runtime');
-    if (keepData && !await runtimeExists(container.containerName)) {
+    const checkpoint = missingRoots?.get(container.containerName);
+    if (checkpoint) {
+      if (await runtimeExists(container.containerName)) throw new Error('Runtime changed during recovery');
+      await verifyRuntimeOwnership({ appId: metadata.appId, installationId: policy.installationId,
+        ownerId: resource.owner_id, name: checkpoint });
+    } else if (keepData && !await runtimeExists(container.containerName)) {
+      if (metadata.removalRoots?.map.state === 'ready') {
+        const { retainedBinding, validateRetainedMetadata } = await import('./retained-data');
+        const { verifyRetainedRuntime } = await import('./retained-runtime');
+        validateRetainedMetadata({ ...metadata, retainedRoots: metadata.removalRoots.map });
+        const root = metadata.removalRoots.map.roots.find(r => r.sourceName === container.containerName);
+        if (!root || root.ownerId !== resource.owner_id) throw new Error('Removal root ownership changed');
+        await verifyRetainedRuntime(retainedBinding(metadata, root));
+        continue;
+      }
       const { verifyPreviouslyRetainedRoot } = await import('./retained-data');
       // A keep-data retry whose containers are missing (a delete-data attempt deleted them, or they were lost):
       // there is no copy of them to keep, only the volumes. Say how to finish instead of "Missing retained root
@@ -414,6 +429,13 @@ export async function verifyAdmissionCleanup(metadata: InstallMetadata, keepData
   }
   const { verifyAppStorageOwnership } = await import('@/lib/market/storage');
   await verifyAppStorageOwnership(metadata.storageVolumes || []);
+  if ((missingRoots || keepData) && metadata.databaseMode === 'shared') {
+    const database = resources.find(r => r.resource_id === `database:${metadata.databaseName}`);
+    if (!database || database.declaration?.installationId !== policy.installationId
+      || database.declaration.appId !== metadata.appId || database.owner_id !== database.declaration.ownerId) {
+      throw new Error('Cleanup database has unknown or foreign data ownership');
+    }
+  }
 }
 
 // ─── YouEye ID's rows (lib/identity/internal-api.ts): each runs in YouEye ID. Caddy, Incus, the install records and

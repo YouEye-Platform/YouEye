@@ -1,9 +1,12 @@
 package networkstatus
 
 import (
+	"encoding/json"
+	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -78,5 +81,64 @@ func TestStatusShowsLiveSettingSavedSettingAndChange(t *testing.T) {
 	}
 	if status.Change == nil || status.Change.Phase != "waiting_keep" || status.Change.AbsentFiles != nil {
 		t.Fatalf("change: %+v", status.Change)
+	}
+}
+
+func TestWiFiStatusAcrossSlotsAndNewLease(t *testing.T) {
+	root := t.TempDir()
+	for file, body := range map[string]string{
+		"network-profile.json": `{"schema":"youeye.network-profile.v1","id":"primary","kind":"ethernet","adapter_mac":"02:00:00:00:00:01","ipv4":{"mode":"dhcp"}}`,
+		"network-status.json":  `{"schema":"youeye.bootstrap-network.v1","phase":"ready","interface":"eth0","kind":"ethernet","ipv4_mode":"dhcp","attempt":1,"percent":100}`,
+		"wifi.json":            `{"schema":"youeye.wifi.v1","adapter_mac":"02:00:00:00:00:02","ssid":"Garden","password":"fixture-only"}`,
+		"route":                "Iface Destination Gateway\nwlan1 00000000 010200C0\n",
+	} {
+		if err := os.WriteFile(filepath.Join(root, file), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var lease string
+	m := Manager{Root: root, RouteFile: root + "/route", Addresses: func(name string) ([]net.Addr, error) {
+		if name == "eth0" {
+			return []net.Addr{testAddress("192.0.2.10/24")}, nil
+		}
+		if lease == "" {
+			return nil, nil
+		}
+		return []net.Addr{testAddress(lease + "/24")}, nil
+	}}
+	for _, supported := range []bool{false, true, true, false} {
+		m.Radio = nil
+		if supported {
+			m.Radio = func(mac string) wifi.Result {
+				if mac != "" && mac != "02:00:00:00:00:02" {
+					t.Fatal("wrong MAC")
+				}
+				return wifi.Result{Adapter: "wlan1", State: "ready"}
+			}
+		}
+		lease = ""
+		status, err := m.Status()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !supported {
+			if status.Kind != "ethernet" || status.WiFiSupported || status.IPv4Address != "192.0.2.10" {
+				t.Fatal("fallback")
+			}
+			continue
+		}
+		if status.Phase != "needs_attention" {
+			t.Fatal("no lease")
+		}
+		for _, lease = range []string{"192.0.2.20", "192.0.2.30"} {
+			status, err = m.Status()
+			if err != nil || status.Phase != "ready" || status.IPv4Address != lease || status.Kind != "wifi" || status.SSID != "Garden" {
+				t.Fatal("wireless lease")
+			}
+			raw, _ := json.Marshal(status)
+			if strings.Contains(string(raw), "fixture-only") {
+				t.Fatal("secret in status")
+			}
+		}
 	}
 }

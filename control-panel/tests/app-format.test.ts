@@ -164,6 +164,15 @@ test('setup http paths must be relative paths on the app itself', () => {
   assert.ok(parseSetup(setup({ steps: [{ http: { method: 'DELETE', path: '/api/v3/client/${item.id}', for_each: { path: '/api/v3/client' } } }] })));
 });
 
+test('setup HTTP timeouts are whole seconds up to the file limit', () => {
+  const withTimeout = (timeout: unknown) => setup({ steps: [{ http: { method: 'POST', path: '/signup', timeout } }] });
+  assert.deepEqual(parseSetup(withTimeout(90)).steps, [{ http: { method: 'POST', path: '/signup', timeout: 90 } }]);
+  assert.doesNotThrow(() => parseSetup(withTimeout(1200)));
+  for (const invalid of [0, -1, 0.5, '90', 1201]) {
+    rejects(() => parseSetup(withTimeout(invalid)), /http\.timeout/);
+  }
+});
+
 test('form: is a field map, exclusive with body; a text body may not interpolate (frozen copies still load)', () => {
   assert.ok(parseSetup(setup({ steps: [{ http: { method: 'POST', path: '/settings', form: { apikey: '${secret.admin_password}' } } }] })));
   rejects(() => parseSetup(setup({ steps: [{ http: { method: 'POST', path: '/s', form: { a: 'b' }, body: { a: 1 } } }] })), /form or body/);
@@ -181,7 +190,7 @@ test('exec runs argv only and file steps write absolute paths', () => {
   rejects(() => parseSetup(setup({ steps: [{ file: { path: '/x', text: 'a', json: {} } }] })), /exactly one of json, yaml, ini or text/);
   rejects(() => parseSetup(setup({ steps: [{ wait: { http: '/' }, exec: { run: ['ls'] } }] })), /exactly one of/);
   rejects(() => parseSetup(setup({ for: 'everything' })), /for is sso/);
-  rejects(() => parseSetup(setup({ for: 'ai' })), /for is sso, install, url-change, gpu, connect:<app> or connect-type:<type>/);
+  rejects(() => parseSetup(setup({ for: 'ai' })), /for is sso, install, url-change, gpu, api-user, connect:<app> or connect-type:<type>/);
 });
 
 test('set and save keys never reach the prototype chain', () => {
@@ -244,6 +253,15 @@ test('an unknown or removed variable is refused', () => {
   for (const name of ['secrets.admin_password', 'containers.redis.internal_host', 'integration.app_token',
     'install.url', 'container.ip', 'wire.to.host', 'installParams.x', 'identity.externalUrl', 'ai.apiKey', 'nope.x']) {
     rejects(() => parseApp(appYAML({ env: { X: `\${${name}}` } })), /unknown variable/);
+  }
+});
+
+test('sso.public_issuer: a boolean, compiled onto the sso config only when true', () => {
+  assert.equal(loadApp({ manifest: appYAML({ sso: { ...sso, public_issuer: true } }) }).sso?.public_issuer, true);
+  assert.equal('public_issuer' in loadApp({ manifest: appYAML({ sso: { ...sso, public_issuer: false } }) }).sso!, false);
+  assert.equal('public_issuer' in loadApp({ manifest: appYAML({ sso }) }).sso!, false);
+  for (const value of ['yes', 1, 'true', null]) {
+    rejects(() => parseApp(appYAML({ sso: { ...sso, public_issuer: value } })), /sso\.public_issuer/);
   }
 });
 
@@ -705,6 +723,44 @@ test('a sidecar mounts main\'s data volume with from: main (not a cache path or 
     /main's shared folder media; a sidecar mounts a shared folder itself \(shared: \{ media: \/srv\/books \} on the sidecar\)/);
   // from: is for sidecars only.
   rejects(() => parseApp(stringify(appDocument({ data: [{ path: '/x', from: 'main' }] }))), /data/);
+});
+
+test('folders: a path folder is a read-only volume of its kind unless it writes; a whole-space folder is no volume', () => {
+  const manifest = loadApp({ manifest: stringify(appDocument({
+    data: ['/config'],
+    folders: { movies: '/data/media/movies', tv: { path: '/data/media/tv' }, music: { path: '/music', write: true } },
+    sidecars: [{ name: 'mover', image: `redis${PIN}`, shared: { media: '/data' }, folders: { downloads: {} } }],
+  })) });
+  const main = manifest.containers.find(c => c.name === 'main')!;
+  assert.deepEqual(main.volumes.filter(v => v.householdFolder).map(v => [v.householdFolder, v.container, v.type, v.read_only, v.storageGroup, v.sourcePath]),
+    [['movies', '/data/media/movies', 'media', true, undefined, undefined], ['tv', '/data/media/tv', 'media', true, undefined, undefined],
+      ['music', '/music', 'media', false, undefined, undefined]]);
+  // The other volumes keep their names: folders come last and take names of their own.
+  assert.equal(main.volumes[0].container, '/config');
+  assert.equal(new Set(main.volumes.map(v => v.name)).size, main.volumes.length);
+  assert.deepEqual(main.folders, [{ kind: 'movies', path: '/data/media/movies', write: false }, { kind: 'tv', path: '/data/media/tv', write: false },
+    { kind: 'music', path: '/music', write: true }]);
+  const mover = manifest.containers.find(c => c.name === 'mover')!;
+  assert.deepEqual(mover.folders, [{ kind: 'downloads', write: false }]);
+  assert.equal(mover.volumes.some(v => v.householdFolder), false);
+
+  // Refused: a path inside or above another mount, write without a path, a relative path, an unknown key, a bad kind.
+  rejects(() => loadApp({ manifest: stringify(appDocument({ data: ['/data'], folders: { movies: '/data/movies' } })) }),
+    /folders\.movies: \/data\/movies is inside or above \/data, another mount of the container/);
+  rejects(() => loadApp({ manifest: stringify(appDocument({ shared: { media: '/data' }, folders: { movies: '/data/media/movies' } })) }),
+    /folders\.movies: \/data\/media\/movies is inside or above \/data/);
+  rejects(() => loadApp({ manifest: stringify(appDocument({ folders: { movies: '/media', tv: '/media/tv' } })) }), /folders\.tv: \/media\/tv is inside or above \/media/);
+  rejects(() => loadApp({ manifest: stringify(appDocument({ folders: { movies: '/media', tv: '/media' } })) }), /folders\.tv: \/media is the same as \/media, another mount/);
+  rejects(() => loadApp({ manifest: stringify(appDocument({ folders: { movies: { write: true } } })) }), /write is for a folder mounted alone/);
+  rejects(() => loadApp({ manifest: stringify(appDocument({ folders: { movies: 'movies' } })) }), /folders\.movies/);
+  rejects(() => loadApp({ manifest: stringify(appDocument({ folders: { movies: { path: '/m', read_only: true } } })) }), /folders\.movies/);
+  rejects(() => loadApp({ manifest: stringify(appDocument({ folders: { Movies: '/m' } })) }), /folders\.Movies/);
+  rejects(() => loadApp({ manifest: stringify(appDocument({ sidecars: [{ name: 'w', image: `redis${PIN}`, data: ['/w'], folders: { movies: '/w/movies' } }] })) }),
+    /sidecars\.0\.folders\.movies: \/w\/movies is inside or above \/w/);
+  // A sidecar never takes main's folder with from: main; it declares the folder itself.
+  rejects(() => loadApp({ manifest: stringify(appDocument({ folders: { movies: '/movies' },
+    sidecars: [{ name: 'w', image: `redis${PIN}`, data: [{ path: '/movies', from: 'main' }] }] })) }),
+    /main's household folder movies; a sidecar declares a household folder itself/);
 });
 
 test('a sidecar mounts a shared folder with its own shared: (Kavita in a sidecar, main a web server)', () => {
@@ -1211,4 +1267,214 @@ test('routes: other web addresses compile with main as the default container; un
   // A variable of a route the app does not declare is refused.
   rejects(() => parseApp(appYAML({ env: { X: '${route.docs.url}' } })), /route\.docs\.url/);
   rejects(() => parseApp(appYAML({ routes: [{ name: 'docs', port: 8081 }], env: { X: '${route.other.url}' } })), /route\.other\.url/);
+});
+
+// ─── credentials[].choose: a sign-in the owner chooses ───
+
+/** A Hermes-shaped app: basic auth whose user name and password come from env and may be chosen and changed. */
+const hermesCredentials = [{
+  label: 'Dashboard', username: 'admin', password: 'admin_password', id: 'signin',
+  choose: { username: 'name', password: true, change: 'restart' },
+}];
+const hermesEnv = { DASHBOARD_USER: '${credential.signin.username}', DASHBOARD_PASSWORD: '${secret.admin_password}' };
+
+test('credentials: a Hermes-shaped entry parses and compiles; ${credential.<id>.username} renders the chosen user name', () => {
+  const manifest = loadApp({ manifest: appYAML({ requires: { youeye: '>=0.10.0' }, credentials: hermesCredentials, env: hermesEnv }) });
+  assert.deepEqual(manifest.credentials, [{
+    label: 'Dashboard', username: 'admin', passwordSecret: 'admin_password', id: 'signin',
+    choose: { username: 'name', password: true, change: 'restart', minLength: 8 },
+  }]);
+  // An entry without id or choose compiles as it always did.
+  const plain = loadApp({ manifest: appYAML({ credentials: [{ label: 'Admin', username: 'admin', password: 'admin_password' }] }) });
+  assert.deepEqual(plain.credentials, [{ label: 'Admin', username: 'admin', passwordSecret: 'admin_password' }]);
+  // Password-only, install-only, url-safe with a longer minimum.
+  const only = loadApp({ manifest: appYAML({
+    credentials: [{ label: 'Admin', username: 'admin', password: 'pw', id: 'admin', choose: { password: true, password_chars: 'url-safe', min_length: 12 } }],
+  }) });
+  assert.deepEqual(only.credentials[0].choose, { password: true, change: 'none', passwordChars: 'url-safe', minLength: 12 });
+  assert.equal(resolveVariables('${credential.signin.username}', { credential: { signin: { username: 'maria' } } }), 'maria');
+  // Usable in command, files and setup files too.
+  const install = stringify({ schema: 'youeye.setup.v1', for: 'install', steps: [
+    { http: { method: 'POST', path: '/setup', body: { user: '${credential.signin.username}', pass: '${secret.admin_password}' } } },
+  ] });
+  loadApp({ manifest: appYAML({
+    credentials: [{ ...hermesCredentials[0], username: 'admin@example.com', choose: { username: 'email', password: true } }],
+    command: ['server', '--user', '${credential.signin.username}'],
+    files: [{ path: '/config/users', template: '${credential.signin.username}:${secret.admin_password}\n' }],
+  }), setups: { 'setup/install.yaml': install } });
+});
+
+test('credentials: id, choose and their places are checked', () => {
+  const entry = (changes: Record<string, unknown>) => [{ ...hermesCredentials[0], ...changes }];
+  rejects(() => parseApp(appYAML({ credentials: entry({ id: undefined }), env: hermesEnv })), /an entry with choose: has an id/);
+  rejects(() => parseApp(appYAML({ credentials: entry({ id: 'Sign-in' }), env: hermesEnv })), /credentials\.0\.id: an id is/);
+  rejects(() => parseApp(appYAML({ credentials: entry({ id: 'constructor' }), env: hermesEnv })), /an id is/);
+  rejects(() => parseApp(appYAML({ credentials: [...hermesCredentials, { label: 'B', username: 'b', password: 'b', id: 'signin' }], env: hermesEnv })),
+    /id "signin" is used by another credentials entry/);
+  rejects(() => parseApp(appYAML({ credentials: entry({ choose: { change: 'restart' } }), env: hermesEnv })), /choose names username, password or both/);
+  rejects(() => parseApp(appYAML({ credentials: entry({ choose: { username: 'name', min_length: 10 } }), env: hermesEnv })), /need password: true/);
+  rejects(() => parseApp(appYAML({ credentials: entry({ choose: { password: true, min_length: 7 } }), env: hermesEnv })), /min_length/);
+  rejects(() => parseApp(appYAML({ credentials: entry({ choose: { password: true, min_length: 129 } }), env: hermesEnv })), /min_length/);
+  rejects(() => parseApp(appYAML({ credentials: entry({ choose: { username: 'handle' } }), env: hermesEnv })), /choose\.username/);
+  rejects(() => parseApp(appYAML({ credentials: entry({ choose: { password: true, change: 'later' } }), env: hermesEnv })), /choose\.change/);
+  rejects(() => parseApp(appYAML({ credentials: entry({ choose: { password: true, extra: 1 } }), env: hermesEnv })), /unknown field "extra"/);
+  // The default user name must be one the owner could type.
+  rejects(() => parseApp(appYAML({ credentials: entry({ username: 'admin user' }), env: hermesEnv })), /with choose\.username, the default must be/);
+  rejects(() => parseApp(appYAML({ credentials: entry({ username: 'admin', choose: { username: 'email' } }), env: hermesEnv })), /the default must be an email/);
+  // ${credential.<id>.username} needs a declared id, never in connect files, only where a change renders again.
+  rejects(() => parseApp(appYAML({ env: { U: '${credential.signin.username}' } })), /names a credentials entry the app does not declare/);
+  rejects(() => parseApp(appYAML({ credentials: hermesCredentials, env: { ...hermesEnv, X: '${credential.other.username}' } })), /does not declare/);
+  rejects(() => parseApp(appYAML({ credentials: hermesCredentials, env: hermesEnv, health: { path: '/${credential.signin.username}' } })),
+    /works only in env, command and files\[\]\.template/);
+  const connects = [{ app: 'prowlarr', name: 'Indexers', setup: 'setup/connect-prowlarr.yaml' }];
+  const connect = stringify({ schema: 'youeye.setup.v1', for: 'connect:prowlarr', steps: [
+    { http: { target: 'peer', method: 'POST', path: '/api', body: { user: '${credential.signin.username}' } } },
+  ] });
+  rejects(() => parseAppSource({ manifest: appYAML({ credentials: hermesCredentials, env: hermesEnv, connects }), setups: { 'setup/connect-prowlarr.yaml': connect } }),
+    /\$\{credential\.signin\.username\} is not available in connect files/);
+});
+
+test('credentials: a chosen user name on an API key, an unused one and a restart that changes nothing are refused', () => {
+  // qBittorrent: the password is the API key connected apps sign in with, as the fixed user name.
+  const qbit = [{ label: 'Web UI', username: 'admin', password: 'admin_password', id: 'webui', choose: { username: 'name', password: true, change: 'restart' } }];
+  rejects(() => parseApp(appYAML({ credentials: qbit, api_key: { secret: 'admin_password' }, env: { U: '${credential.webui.username}', P: '${secret.admin_password}' } })),
+    /only the password may be chosen/);
+  parseApp(appYAML({ credentials: [{ ...qbit[0], choose: { password: true, change: 'restart' } }], api_key: { secret: 'admin_password' },
+    env: { P: '${secret.admin_password}' } }));
+  // change: restart with the password only in a setup file (an account in the app's database).
+  rejects(() => parseApp(appYAML({ credentials: [{ label: 'A', username: 'admin', password: 'pw', id: 'a', choose: { password: true, change: 'restart' } }] })),
+    /\$\{secret\.pw\} is in no env value, command or files\[\]\.template/);
+  rejects(() => parseApp(appYAML({ credentials: hermesCredentials, env: { P: '${secret.admin_password}' } })),
+    /\$\{credential\.signin\.username\} is in no env value/);
+  // change: none may keep both in a setup file; a chosen user name must still reach the app somewhere.
+  const install = stringify({ schema: 'youeye.setup.v1', for: 'install', steps: [
+    { http: { method: 'POST', path: '/setup', form: { user: '${credential.a.username}', pass: '${secret.pw}' } } },
+  ] });
+  const db = [{ label: 'A', username: 'admin', password: 'pw', id: 'a', choose: { username: 'name', password: true } }];
+  parseAppSource({ manifest: appYAML({ credentials: db }), setups: { 'setup/install.yaml': install } });
+  rejects(() => parseAppSource({ manifest: appYAML({ credentials: db }), setups: {} }), /\$\{credential\.a\.username\} is used nowhere/);
+  // A job runs once: a password only in a job's env is not applied by a restart.
+  const restart = [{ label: 'A', username: 'admin', password: 'pw', id: 'a', choose: { password: true, change: 'restart' } }];
+  rejects(() => parseApp(appYAML({ credentials: restart, data: ['/data'],
+    jobs: [{ name: 'admin', image: `ghcr.io/example/admin${PIN}`, env: { P: '${secret.pw}' } }] })),
+  /\$\{secret\.pw\} is in no env value, command or files\[\]\.template/);
+  // The database's own password is never an account the owner chooses.
+  rejects(() => parseApp(appYAML({ database: 'postgres', credentials: [{ ...restart[0], password: 'db_password' }],
+    env: { P: '${secret.db_password}', DB: '${database.url}' } })), /db_password is the app database's own password/);
+  // One secret, two entries: both choose it the same way, or neither may.
+  const shared = [restart[0], { label: 'B', username: 'root', password: 'pw' }];
+  rejects(() => parseApp(appYAML({ credentials: shared, env: { P: '${secret.pw}' } })), /credentials\[1\] uses the same secret \(pw\)/);
+  parseApp(appYAML({ credentials: [restart[0], { ...restart[0], label: 'B', id: 'b' }], env: { P: '${secret.pw}' } }));
+});
+
+test('credentials: checkSignInValue and readSignInRequest', async () => {
+  const { checkSignInValue, readSignInRequest, SignInValueError } = await import('../src/lib/market/app-format/sign-in');
+  const both = { username: 'name' as const, password: true, change: 'restart' as const, minLength: 8 };
+  const refused = (run: () => unknown, pattern: RegExp) => assert.throws(run, (error: unknown) => {
+    assert.ok(error instanceof SignInValueError);
+    assert.equal(error.code, 'sign-in-invalid');
+    assert.match(error.message, pattern);
+    return true;
+  });
+  assert.equal(checkSignInValue(both, 'password', 'Corr3ct-horse!', 'signin'), 'Corr3ct-horse!');
+  assert.equal(checkSignInValue(both, 'username', '  maria.k_1 ', 'signin'), 'maria.k_1');
+  refused(() => checkSignInValue(both, 'password', 'seven77', 'signin'), /^signin password: must be 8–128 characters/);
+  refused(() => checkSignInValue(both, 'password', "it's-a-pass", 'signin'), /no spaces, quotes, \$ or backslash/);
+  refused(() => checkSignInValue(both, 'password', 'pa$$word123', 'signin'), /password/);
+  refused(() => checkSignInValue(both, 'password', 'pass word 1', 'signin'), /password/);
+  refused(() => checkSignInValue(both, 'password', 'back\\slash1', 'signin'), /password/);
+  refused(() => checkSignInValue(both, 'password', 'x'.repeat(129), 'signin'), /password/);
+  refused(() => checkSignInValue({ ...both, passwordChars: 'url-safe' }, 'password', 'mail@example', 'signin'), /letters, digits, dashes/);
+  assert.equal(checkSignInValue({ ...both, passwordChars: 'url-safe' }, 'password', 'a-b_c.d~e9', 'signin'), 'a-b_c.d~e9');
+  refused(() => checkSignInValue({ ...both, minLength: 12 }, 'password', 'elevenchars', 'signin'), /12–128/);
+  refused(() => checkSignInValue(both, 'username', 'a:b', 'signin'), /^signin user name: must be/);
+  refused(() => checkSignInValue(both, 'username', '.hidden', 'signin'), /user name/);
+  refused(() => checkSignInValue(both, 'username', 'x'.repeat(65), 'signin'), /user name/);
+  refused(() => checkSignInValue({ ...both, username: 'email' }, 'username', 'maria.example.com', 'signin'), /an email address/);
+  refused(() => checkSignInValue({ ...both, username: 'email' }, 'username', 'maria@example', 'signin'), /an email address/);
+  refused(() => checkSignInValue({ ...both, username: 'email' }, 'username', 'a:b@example.com', 'signin'), /an email address/);
+  for (const unsafe of ["o'brien@example.com", 'a"b@example.com', '$(id)@example.com', 'a`id`@example.com', 'a\\b@example.com', 'a;b|c@example.com', '${secret.x}@example.com']) {
+    refused(() => checkSignInValue({ ...both, username: 'email' }, 'username', unsafe, 'signin'), /an email address/);
+  }
+  assert.equal(checkSignInValue({ ...both, username: 'email' }, 'username', 'maria.k+box@mail.example.org', 'signin'), 'maria.k+box@mail.example.org');
+  assert.equal(checkSignInValue({ ...both, username: 'email' }, 'username', 'maria@example.com', 'signin'), 'maria@example.com');
+  refused(() => checkSignInValue({ password: true, change: 'restart', minLength: 8 }, 'username', 'maria', 'signin'), /cannot be chosen/);
+  refused(() => checkSignInValue(both, 'password', 12345678, 'signin'), /must be text/);
+  // The request's shape: entries by id, empty values dropped, nothing else.
+  assert.deepEqual(readSignInRequest({ signin: { username: 'maria', password: '' }, other: { username: '' } }), { signin: { username: 'maria' } });
+  assert.deepEqual(readSignInRequest(undefined), {});
+  refused(() => readSignInRequest([]), /must be an object/);
+  refused(() => readSignInRequest({ 'Bad-Id': { username: 'x' } }), /an entry id is/);
+  refused(() => readSignInRequest({ signin: 'maria' }), /must be an object with username and password/);
+  refused(() => readSignInRequest({ signin: { email: 'x' } }), /unknown field "email"/);
+  refused(() => readSignInRequest({ signin: { password: 5 } }), /must be text/);
+  // A refusal never holds the value.
+  try { checkSignInValue(both, 'password', 'secret$value', 'signin'); } catch (error) { assert.doesNotMatch(String(error), /secret\$value/); }
+});
+
+test('persistent private folders opt out of backup, aliases and caches do not', () => {
+  const excluded = { path: '/models', kind: 'config', backup: false };
+  const file = { path: '/models/start.sh', mode: '0755', dir_mode: '0755', template: 'exec v2' };
+  rejects(() => parseApp(appYAML({ data: [excluded], files: [file] })), /backed-up folder/);
+  rejects(() => parseApp(appYAML({ data: [excluded], sidecars: [{ name: 'worker', image: `worker${PIN}`,
+    data: [{ path: '/alias', from: 'main', main_path: '/models' }] }],
+    files: [{ ...file, container: 'worker', path: '/alias/start.sh' }] })), /backed-up folder/);
+  rejects(() => parseApp(appYAML({ sidecars: [{ name: 'worker', image: `worker${PIN}`, data: [excluded] }],
+    files: [{ ...file, container: 'worker' }] })), /backed-up folder/);
+  const nested = { ...excluded, path: '/data/demo' };
+  const dynamic = { ...file, path: '/data/${app.id}/start.sh' };
+  rejects(() => parseApp(appYAML({ id: 'demo', data: ['/data', nested], files: [dynamic] })), /backed-up folder/);
+  rejects(() => parseApp(appYAML({ id: 'demo', data: [nested], sidecars: [{ name: 'worker', image: `worker${PIN}`,
+    data: ['/data', { path: '/data/demo', from: 'main' }] }],
+    files: [{ ...dynamic, container: 'worker' }] })), /backed-up folder/);
+  assert.doesNotThrow(() => parseApp(appYAML({ id: 'demo', data: ['/data', excluded], files: [dynamic] })));
+  for (const kind of ['config', 'data', 'media']) {
+    const app = loadApp({ manifest: appYAML({ data: [{ path: '/models', kind, backup: false }] }) });
+    assert.equal(app.containers[0].volumes[0].backup, false);
+  }
+  rejects(() => parseApp(appYAML({ data: [{ path: '/tmp', kind: 'cache', backup: false }] })), /cache/);
+  rejects(() => parseApp(appYAML({ shared: { media: { path: '/media', backup: false } } })), /shared folder/);
+  rejects(() => parseApp(appYAML({ sidecars: [{ name: 'worker', image: `worker${PIN}`,
+    data: [{ path: '/models', from: 'main', backup: false }] }] })), /main/);
+});
+
+test('registry ports are preserved, a combined sidecar pin gives its digest-only replacement', async () => {
+  const { freezeUpdateOCIImage } = await import('../src/lib/market/update-oci');
+  const image = 'registry.example.org:5000/example/worker';
+  const bad = image + ':3.106.0' + PIN;
+  const replacement = new RegExp(image + PIN);
+  rejects(() => parseApp(appYAML({ sidecars: [{ name: 'worker', image: bad }] })), replacement);
+  await assert.rejects(freezeUpdateOCIImage(bad), replacement);
+  assert.equal(parseApp(appYAML({ image: image + PIN })).image, image + PIN);
+  const frozen = await freezeUpdateOCIImage(image + ':3.106.0', async () => new Response('{}'));
+  assert.match(frozen.image, /^registry.example.org:5000\/example\/worker@sha256:[a-f0-9]{64}$/);
+});
+
+test('a helper update keeps the version in a comment and the same sidecar identity', async () => {
+  const { createHash } = await import('node:crypto');
+  const { addedSharedFolders } = await import('../src/lib/market/update-inventory');
+  const { freezeUpdateOCIImage } = await import('../src/lib/market/update-oci');
+  const repo = 'docker.io/ghostfolio/ghostfolio';
+  const digest = createHash('sha256').update('{}').digest('hex');
+  const pin = repo + '@sha256:' + digest;
+  const manifest = (image: string, version: string) => loadApp({ manifest: appYAML({
+    version, sidecars: [{ name: 'ghostfolio', image }],
+  }).replace('    image:', '    # ' + version + '\n    image:') }, { market: true });
+  rejects(() => manifest(repo + ':3.106.0@sha256:' + digest, '3.106.0'), new RegExp(pin));
+  const before = manifest(repo + PIN, '3.105.0');
+  const after = manifest(pin, '3.106.0');
+  assert.deepEqual(addedSharedFolders(before, after), []);
+  const helper = after.containers.find(c => c.name === 'ghostfolio')!;
+  assert.equal((await freezeUpdateOCIImage(helper.image!, async () => new Response('{}'))).image, pin);
+});
+
+test('root-owned files are checked for the actual process user before start', async () => {
+  const { checkConfigAccess } = await import('../src/lib/market/app-format/oci');
+  const app = loadApp({ manifest: appYAML({ data: ['/youeye'], files: [{ path: '/youeye/start.sh', template: 'run' }] }) });
+  assert.throws(() => checkConfigAccess(app, 'main', '65532'), /\/youeye.*65532.*0700/);
+  for (const user of ['0:65532', 'root', undefined]) checkConfigAccess(app, 'main', user);
+  app.configFiles[0].directoryPermission = '0o755';
+  checkConfigAccess(app, 'main', '65532');
+  app.configFiles[0].permission = '0o600';
+  assert.throws(() => checkConfigAccess(app, 'main', 'app:app'), /file mode is 0600/);
 });

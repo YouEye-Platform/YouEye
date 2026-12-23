@@ -92,6 +92,41 @@ test('lease expiry, restart, clock changes, delayed delivery and app independenc
   assert.equal(restarted.apply(projection()), false);
   assert.equal(restarted.evaluate('app-a', owner).allowed, false);
 });
+test('a renewal extends only the unchanged projection held now, never content, an expired lease or another boot', () => {
+  let wall = 10_000;
+  let mono = 0;
+  const leases = new AdmissionLeaseStore('boot-1', () => mono, () => wall);
+  const projection: AdmissionProjection = {
+    schemaVersion: 1, challenge: 'boot-1', policy: policy({ mode: 'users', userIds: [allowed] }),
+    principals: [principal(owner), principal(allowed)], sequence: 1, issuedAt: 10_000, expiresAt: 70_000,
+  };
+  const renewal = (changes: Record<string, unknown> = {}) => ({ appId: 'app-a', installationId: installation,
+    revision: 1, digest: 'digest-1', sequence: 2, issuedAt: 30_000, expiresAt: 90_000, ...changes });
+  assert.equal(leases.renew('boot-1', renewal()), false, 'nothing held: nothing to renew');
+  assert.equal(leases.apply(projection), true);
+  assert.equal(leases.renew('boot-1', renewal()), false, 'applied without a digest: only in full');
+  assert.equal(leases.apply({ ...projection, sequence: 2 }, 'digest-1'), true);
+  wall = 30_000;
+  mono = 20_000;
+  for (const [changes, why] of [
+    [{ digest: 'digest-2' }, 'other people or policy'], [{ revision: 2 }, 'another revision'],
+    [{ installationId: '30000000-0000-4000-8000-000000000002' }, 'another installation'],
+    [{ sequence: 2 }, 'a sequence already used'], [{ expiresAt: 90_001 }, 'an overlong lease'],
+    [{ issuedAt: 30_001 }, 'issued in the future'], [{ expiresAt: 30_000, issuedAt: 20_000 }, 'already over'],
+  ] as const) assert.equal(leases.renew('boot-1', renewal(changes)), false, why);
+  assert.equal(leases.renew('boot-2', renewal({ sequence: 3 })), false, 'another boot of the dashboard');
+  assert.equal(leases.renew('boot-1', renewal({ sequence: 3 })), true);
+  assert.equal(leases.snapshot('app-a')?.sequence, 3);
+  assert.deepEqual(leases.snapshot('app-a')?.principals, projection.principals, 'the people stay as applied');
+  mono = 75_000;
+  wall = 85_000;
+  assert.equal(leases.evaluate('app-a', allowed).allowed, true, 'the renewed lease runs past the first one');
+  mono = 80_001;
+  assert.equal(leases.evaluate('app-a', allowed).allowed, false, 'and ends at its own deadline');
+  wall = 86_000;
+  assert.equal(leases.renew('boot-1', renewal({ sequence: 4, issuedAt: 86_000, expiresAt: 140_000 })), false,
+    'an expired lease is sent again in full');
+});
 test('tombstones and payload aliasing cannot resurrect deleted principals', () => {
   const leases = new AdmissionLeaseStore('boot', () => 0, () => 1);
   const p: AdmissionProjection = {

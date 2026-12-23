@@ -26,11 +26,14 @@ type BackupConfig struct {
 	IncusVolumes        []IncusVolumeRef  `json:"incus_volumes"`
 	StagingDir          string            `json:"staging_dir"` // shared YE-DATA staging directory
 	Hostname            string            `json:"hostname"`
-	BackupType          string            `json:"backup_type"` // "app", "core" or "shared"
+	BackupType          string            `json:"backup_type"` // "app", "core", "shared" or "home"
 	AppID               string            `json:"app_id"`      // for per-app backups
 	// SharedGroup names the shared folder (`ye-shared-<group>`) of a "shared" backup: one copy of a folder several
 	// apps use, kept apart from every app's archive.
 	SharedGroup string `json:"shared_group,omitempty"`
+	// HomePerson names the person (`ye-home-<person>`) of a "home" backup: one copy of their Home, which only Drive
+	// mounts, kept apart from every other archive.
+	HomePerson string `json:"home_person,omitempty"`
 }
 
 // ValidateSharedBackup checks a "shared" backup's plan: one valid group, its one volume, no app runtime.
@@ -43,6 +46,20 @@ func ValidateSharedBackup(cfg BackupConfig) error {
 	}
 	if len(cfg.IncusVolumes) != 1 || cfg.IncusVolumes[0].Name != "ye-shared-"+cfg.SharedGroup {
 		return fmt.Errorf("a shared folder backup holds exactly its own volume")
+	}
+	return nil
+}
+
+// ValidateHomeBackup checks a "home" backup's plan: one valid person, their one volume, no app runtime.
+func ValidateHomeBackup(cfg BackupConfig) error {
+	if !personPattern.MatchString(cfg.HomePerson) {
+		return fmt.Errorf("home_person is invalid")
+	}
+	if cfg.AppID != "" || cfg.SharedGroup != "" || len(cfg.IncusRuntimes) > 0 || len(cfg.VolumeMapping) > 0 {
+		return fmt.Errorf("a Home backup holds only the Home")
+	}
+	if len(cfg.IncusVolumes) != 1 || cfg.IncusVolumes[0].Name != "ye-home-"+cfg.HomePerson {
+		return fmt.Errorf("a Home backup holds exactly its own volume")
 	}
 	return nil
 }
@@ -87,6 +104,12 @@ func Run(ctx context.Context, cfg BackupConfig) (string, error) {
 		}
 		name = cfg.SharedGroup
 	}
+	if cfg.BackupType == "home" {
+		if err := ValidateHomeBackup(cfg); err != nil {
+			return "", err
+		}
+		name = cfg.HomePerson
+	}
 	targetPath := resolveTargetPath(cfg.TargetPath, cfg.BackupType, name)
 	cfg.TargetPath = targetPath
 
@@ -123,10 +146,13 @@ func Run(ctx context.Context, cfg BackupConfig) (string, error) {
 // Per-app: {target}/youeye/apps/{appId}/
 // Core:    {target}/youeye/core/
 // Shared:  {target}/youeye/shared/{group}/
+// Home:    {target}/youeye/home/{person}/
 func resolveTargetPath(basePath, backupType, appID string) string {
 	switch backupType {
 	case "shared":
 		return filepath.Join(basePath, "youeye", "shared", appID)
+	case "home":
+		return filepath.Join(basePath, "youeye", "home", appID)
 	case "app":
 		if appID != "" {
 			return filepath.Join(basePath, "youeye", "apps", appID)
@@ -139,10 +165,13 @@ func resolveTargetPath(basePath, backupType, appID string) string {
 	}
 }
 
-// archiveSubject is what an archive is named after: the app, or a shared backup's group.
+// archiveSubject is what an archive is named after: the app, a shared backup's group, or a Home backup's person.
 func archiveSubject(cfg BackupConfig) string {
 	if cfg.BackupType == "shared" {
 		return cfg.SharedGroup
+	}
+	if cfg.BackupType == "home" {
+		return cfg.HomePerson
 	}
 	return cfg.AppID
 }
@@ -152,6 +181,8 @@ func resolveArchiveName(backupType, appID, timestamp string) string {
 	switch backupType {
 	case "shared":
 		return fmt.Sprintf("shared-%s-%s.tar", appID, timestamp)
+	case "home":
+		return fmt.Sprintf("home-%s-%s.tar", appID, timestamp)
 	case "app":
 		if appID != "" {
 			return fmt.Sprintf("%s-%s.tar", appID, timestamp)
@@ -228,8 +259,8 @@ func runPipeline(backupID string, cfg BackupConfig, stages []string) {
 			}
 		}
 		// The old form (containers with no runtime list) snapshots the containers; a shared folder's backup only
-		// freezes the apps that mount it while its volume is snapshotted.
-		if len(cfg.IncusRuntimes) == 0 && driver == "zfs" && cfg.BackupType != "shared" {
+		// freezes the apps that mount it while its volume is snapshotted, and a Home's backup Drive.
+		if len(cfg.IncusRuntimes) == 0 && driver == "zfs" && cfg.BackupType != "shared" && cfg.BackupType != "home" {
 			snapshotTargets = append(snapshotTargets, cfg.Containers...)
 		}
 		for _, c := range snapshotTargets {

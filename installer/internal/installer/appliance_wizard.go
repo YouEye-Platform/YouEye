@@ -34,6 +34,7 @@ const (
 
 type applianceWizardLoadedMsg struct {
 	bundle           verifiedApplianceBundle
+	offline          *offlineRelease
 	disks            []applianceDisk
 	adapters         []applianceNetworkAdapter
 	installed        map[string]installedApplianceIdentity
@@ -42,13 +43,18 @@ type applianceWizardLoadedMsg struct {
 }
 
 type applianceWizardModel struct {
+	link          *liveLink
+	wireless      wifiForm
 	width, height int
 	config        installConfig
 	runner        applianceCommandRunner
 	answerPath    string
 
-	stage    applianceWizardStage
-	bundle   verifiedApplianceBundle
+	stage  applianceWizardStage
+	bundle verifiedApplianceBundle
+	// offline: the offline installer's own release; the Software step then
+	// offers no choice.
+	offline  *offlineRelease
 	disks    []applianceDisk
 	adapters []applianceNetworkAdapter
 
@@ -133,15 +139,19 @@ func styleTextInput(input *textinput.Model) {
 
 func (w applianceWizardModel) Init() tea.Cmd {
 	return func() tea.Msg {
-		return loadApplianceWizardInventory(w.config.ApplianceManifestPath, w.runner)
+		return loadApplianceWizardInventory(w.config.ApplianceManifestPath, w.config.OfflineDir, w.runner)
 	}
 }
 
 // loadApplianceWizardInventory verifies the media's release and discovers the
 // drives, wired adapters and existing installations. The text wizard and the
 // web installer (serve) both start from it.
-func loadApplianceWizardInventory(manifestPath string, runner applianceCommandRunner) applianceWizardLoadedMsg {
+func loadApplianceWizardInventory(manifestPath, offlineDir string, runner applianceCommandRunner) applianceWizardLoadedMsg {
 	bundle, err := verifyApplianceBundle(manifestPath)
+	if err != nil {
+		return applianceWizardLoadedMsg{err: err}
+	}
+	offline, err := readOfflineRelease(offlineDir, bundle)
 	if err != nil {
 		return applianceWizardLoadedMsg{err: err}
 	}
@@ -176,7 +186,7 @@ func loadApplianceWizardInventory(manifestPath string, runner applianceCommandRu
 			installed[disk.Path] = *identity
 		}
 	}
-	return applianceWizardLoadedMsg{bundle: bundle, disks: disks, adapters: adapters, installed: installed, identityWarnings: warnings}
+	return applianceWizardLoadedMsg{bundle: bundle, offline: offline, disks: disks, adapters: adapters, installed: installed, identityWarnings: warnings}
 }
 
 func (w applianceWizardModel) Update(msg tea.Msg) (applianceWizardModel, tea.Cmd) {
@@ -189,7 +199,8 @@ func (w applianceWizardModel) Update(msg tea.Msg) (applianceWizardModel, tea.Cmd
 		if msg.err != nil {
 			return w, nil
 		}
-		w.bundle, w.disks, w.adapters = msg.bundle, msg.disks, msg.adapters
+		w.link = newLiveLink(msg.bundle, msg.offline)
+		w.bundle, w.offline, w.disks, w.adapters = msg.bundle, msg.offline, msg.disks, msg.adapters
 		w.installed, w.identityWarnings = msg.installed, msg.identityWarnings
 		w.stage = applianceWizardTarget
 		w.targetCur = w.firstValidDisk()
@@ -198,7 +209,14 @@ func (w applianceWizardModel) Update(msg tea.Msg) (applianceWizardModel, tea.Cmd
 			w.inputErr = "No supported installation drive is available."
 		}
 		return w, nil
+	case wifiReply:
+		return w.wifiResult(msg)
+	case wifiTick:
+		return w.wifiProgress(msg)
 	case tea.KeyMsg:
+		if w.wireless.busy || (w.stage == applianceWizardNetwork && w.networkCur == 2) {
+			return w.wifiKey(msg)
+		}
 		return w.handleKey(msg)
 	}
 	return w, nil
@@ -290,6 +308,11 @@ func (w applianceWizardModel) handleDiskKey(key string) (applianceWizardModel, t
 func (w applianceWizardModel) handleNetworkKey(msg tea.KeyMsg) (applianceWizardModel, tea.Cmd) {
 	key := msg.String()
 	switch key {
+	case "w":
+		if w.link != nil && w.networkCur != 1 {
+			w.networkCur = 2
+			return w.wifiStart(wifiAction{Action: "scan"})
+		}
 	case "a":
 		if len(w.adapters) > 1 {
 			w.networkAdapter = (w.networkAdapter + 1) % len(w.adapters)
@@ -345,6 +368,10 @@ func (w applianceWizardModel) releaseInputKeys() []string {
 func (w applianceWizardModel) handleReleaseKey(msg tea.KeyMsg) (applianceWizardModel, tea.Cmd) {
 	key := msg.String()
 	inputKeys := w.releaseInputKeys()
+	if w.offline != nil && key != "esc" && key != "enter" {
+		// The offline installer installs its own release: nothing to choose.
+		return w, nil
+	}
 	switch key {
 	case "up", "k":
 		offered := len(w.offeredChannels())
@@ -393,6 +420,9 @@ func (w applianceWizardModel) handleReleaseKey(msg tea.KeyMsg) (applianceWizardM
 	case "esc":
 		w.blurReleaseInputs()
 		w.stage = applianceWizardNetwork
+		if w.networkCur == 2 {
+			return w.cancelWiFi()
+		}
 		w.inputErr = ""
 	case "enter":
 		if w.releaseProvider != defaultApplianceProvider && strings.TrimSpace(w.releaseInputs["api"].Value()) == "" {
@@ -404,6 +434,9 @@ func (w applianceWizardModel) handleReleaseKey(msg tea.KeyMsg) (applianceWizardM
 			return w, nil
 		}
 		w.blurReleaseInputs()
+		if w.networkCur == 2 {
+			return w.wifiStart(wifiAction{Action: "check", Choices: w.choices()})
+		}
 		w.stage = applianceWizardSSH
 		w.inputErr = ""
 	default:
@@ -659,7 +692,10 @@ type applianceChoices struct {
 	// Disk is the installation drive's device path.
 	Disk       string `json:"disk"`
 	AdapterMAC string `json:"adapter_mac"`
-	// Network is "dhcp" or "static"; the static fields are ignored for DHCP.
+	// The interactive Wi-Fi selection identifies a join. It never enters the answer.
+	WiFiSSID     string `json:"wifi_ssid,omitempty"`
+	WiFiSecurity string `json:"wifi_security,omitempty"`
+	// Network is "dhcp", "static" or "wifi".
 	Network string `json:"network"`
 	Address string `json:"address"`
 	Gateway string `json:"gateway"`
@@ -676,6 +712,10 @@ const customRepositoryRequired = "Enter the repository URL, or choose the offici
 // choices reads the text wizard's widgets.
 func (w applianceWizardModel) choices() applianceChoices {
 	c := applianceChoices{Network: "dhcp", Channel: w.channel()}
+	if w.networkCur == 2 {
+		c.Network = "wifi"
+		c.WiFiSSID, c.WiFiSecurity = w.wireless.ssid.Value(), w.wireless.security
+	}
 	if w.targetCur >= 0 && w.targetCur < len(w.disks) {
 		c.Disk = w.disks[w.targetCur].Path
 	}
@@ -779,6 +819,9 @@ func (w applianceWizardModel) answerFor(c applianceChoices, console consoleAcces
 			w.targetCur = index
 		}
 	}
+	if c.Network != "" && c.Network != "dhcp" && c.Network != "wifi" && c.Network != "static" {
+		return applianceAnswer{}, fmt.Errorf("Choose Ethernet or Wi-Fi.")
+	}
 	target, err := w.selectedDisk()
 	if err != nil {
 		return applianceAnswer{}, err
@@ -790,6 +833,10 @@ func (w applianceWizardModel) answerFor(c applianceChoices, console consoleAcces
 	}
 	if key := strings.TrimSpace(c.SSHKey); key != "" {
 		answer.AuthorizedKeys = []string{key}
+	}
+	if w.offline != nil {
+		// The offline installer's own release, whatever channel was sent.
+		answer.ReleasePolicy, answer.CoreRelease = w.offline.policy(), w.offline.selection()
 	}
 	if err := validateApplianceAnswer(answer); err != nil {
 		return applianceAnswer{}, err
@@ -813,6 +860,10 @@ func (w applianceWizardModel) finish() (applianceWizardModel, tea.Cmd) {
 	}
 	answer, err := w.currentAnswer(true, transactionID)
 	if err != nil {
+		w.inputErr = err.Error()
+		return w, nil
+	}
+	if err := w.link.bind(w.choices(), &w.config, &answer); err != nil {
 		w.inputErr = err.Error()
 		return w, nil
 	}
@@ -885,10 +936,22 @@ func (w applianceWizardModel) View() string {
 		title, step = "Network", wizardStep(2)
 		body = w.networkView()
 		hint = "A adapter · Up/Down mode · Tab fields · Enter continue · Esc back"
+		if w.networkCur == 2 {
+			body = w.wireless.view()
+			hint = "Esc return to Ethernet"
+		} else if w.link != nil {
+			body += "\n  W  Wi-Fi (WPA2 or WPA3 Personal)"
+		}
 	case w.stage == applianceWizardRelease:
 		title, step = "Software", wizardStep(3)
 		body = w.releaseView()
+		if w.wireless.busy {
+			body = w.wireless.view()
+		}
 		hint = "Up/Down track · Left/Right source · Tab fields · Enter continue · Esc back"
+		if w.offline != nil {
+			hint = "Enter continue · Esc back"
+		}
 	case w.stage == applianceWizardSSH:
 		title, step = "SSH access", wizardStep(4)
 		body = w.sshView()
@@ -1017,6 +1080,9 @@ func (w applianceWizardModel) networkView() string {
 }
 
 func (w applianceWizardModel) releaseView() string {
+	if w.offline != nil {
+		return strings.Join(wrapText(offlineReleaseText(w.offline), wizardWidth), "\n")
+	}
 	rows := []string{
 		fmt.Sprintf("  Release source  %s  %s", theme.Key.Render("‹ "+releaseProviderLabel(w.releaseProvider)+" ›"), theme.Dim.Render("(Left/Right)")), "",
 	}
@@ -1108,6 +1174,9 @@ func reviewRow(label, value string) string {
 func (w applianceWizardModel) reviewView() string {
 	target, _ := w.selectedDisk()
 	network := "Wired DHCP"
+	if w.networkCur == 2 {
+		network = "Wi-Fi (" + w.wireless.ssid.Value() + ")"
+	}
 	if w.networkCur == 1 {
 		network = "Static IPv4 " + w.networkInputs[0].Value()
 	}
@@ -1123,13 +1192,18 @@ func (w applianceWizardModel) reviewView() string {
 		reviewRow("Layout", "1 GiB ESP, 4 GiB Recovery, 6 GiB A, 6 GiB B, 4 GiB State"),
 		reviewRow("", "YE-DATA uses the remaining drive capacity"),
 		reviewRow("Network", network),
-		reviewRow("Software", fmt.Sprintf("%s · %s", releaseProviderLabel(w.releaseProvider), w.releasePolicySummary())),
+		reviewRow("Software", w.softwareSummary()),
 		reviewRow("SSH", ssh),
 		reviewRow("Console", console),
 	}
 	if w.networkAdapter >= 0 && w.networkAdapter < len(w.adapters) {
 		selected := w.adapters[w.networkAdapter]
-		rows = append(rows, reviewRow("Adapter", fmt.Sprintf("%s · %s", selected.Name, selected.MAC)))
+		label := "Adapter"
+		if w.networkCur == 2 {
+			label = "Fallback"
+			selected.Name = "Ethernet " + selected.Name
+		}
+		rows = append(rows, reviewRow(label, fmt.Sprintf("%s (%s)", selected.Name, selected.MAC)))
 	}
 	if installed, ok := w.installed[target.Path]; ok {
 		rows = append(rows, reviewRow("Existing", installed.label("YouEye", " ")+", erased"))
@@ -1141,7 +1215,24 @@ func (w applianceWizardModel) reviewView() string {
 }
 
 func (w applianceWizardModel) releasePolicySummary() string {
+	if w.offline != nil {
+		return channelTitle(w.offline.bundle.Channel)
+	}
 	return strings.Title(w.releasePolicyAnswer().Channel)
+}
+
+// softwareSummary is the review's Software row.
+func (w applianceWizardModel) softwareSummary() string {
+	if w.offline != nil {
+		return w.offline.title() + " · offline installer"
+	}
+	return fmt.Sprintf("%s · %s", releaseProviderLabel(w.releaseProvider), w.releasePolicySummary())
+}
+
+// offlineReleaseText is the Software step of an offline installer, in the
+// text wizard and the graphical installer alike.
+func offlineReleaseText(o *offlineRelease) string {
+	return "This installer holds " + o.title() + ". It installs without the internet; once online, the box updates itself like any other."
 }
 
 func (w applianceWizardModel) eraseView() string {

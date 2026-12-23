@@ -80,7 +80,7 @@ func supportSections() []supportreport.Section {
 		{Path: "logs/ui-warnings.txt", Title: "YouEye UI (the dashboard): warnings and errors in its console output", Kind: supportreport.KindText, Cap: 1 << 20, KeepTail: true, Collect: supportCoreConsole(true, supportUIName)},
 		{Path: "logs/ui-recent.txt", Title: "YouEye UI (the dashboard): last 500 lines", Kind: supportreport.KindText, Cap: 1 << 20, KeepTail: true, Collect: supportCoreConsole(false, supportUIName)},
 		{Path: "logs/system-warnings.txt", Title: "Kernel, Incus and other host services: warnings and errors, last 7 days", Kind: supportreport.KindText, Cap: 2 << 20, KeepTail: true, Collect: supportSystemJournal},
-		{Path: "logs/platform-consoles.txt", Title: "Caddy and PostgreSQL console output: last 200 lines each", Kind: supportreport.KindText, Cap: 1 << 20, Collect: supportPlatformConsoles},
+		{Path: "logs/platform-consoles.txt", Title: "Caddy, PostgreSQL, the agent server and the drive server: console output, last 200 lines each", Kind: supportreport.KindText, Cap: 1 << 20, Collect: supportPlatformConsoles},
 	}
 }
 
@@ -468,7 +468,13 @@ var supportWarningLine = regexp.MustCompile(`(?i)\b(warn(ing)?|error|fatal|unhan
 
 func supportPlatformConsoles(ctx context.Context) ([]byte, error) {
 	var out strings.Builder
-	for _, name := range []string{"youeye-caddy", "youeye-postgres"} {
+	for _, name := range []string{"youeye-caddy", "youeye-postgres", "youeye-api", "youeye-drive"} {
+		if name == "youeye-api" || name == "youeye-drive" {
+			// Made after an update commits: a box may not have them yet.
+			if _, err := os.Stat(filepath.Join("/var/log/incus", name, "console.log")); err != nil {
+				continue
+			}
+		}
 		fmt.Fprintf(&out, "== %s (last 200 lines)\n", name)
 		data, err := supportRun(ctx, 512<<10, true, nil, "tail", "-n", "200", filepath.Join("/var/log/incus", name, "console.log"))
 		out.Write(data)

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# The address change's saved tests: every counterexample its reviews found (cases.md) and the specs of the parts it
+# works on (the rename, its recovery, sign-in, inputs, update configuration). From the repository root:
+#   tests/saved/<plan>/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$(git -C "$here" rev-parse --show-toplevel)/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+exec node --import tsx --test "$here"/*.spec.ts \
+  tests/rename-render.spec.ts tests/rename-recovery.spec.ts \
+  tests/url-change.spec.ts tests/url-change-behavior.spec.ts tests/url-change-route-repair.spec.ts \
+  tests/settings-propagation.spec.ts tests/platform-variables.spec.ts tests/pointer-identity-rename.spec.ts \
+  tests/app-sign-in.spec.ts tests/app-update-sign-in.spec.ts tests/market-credentials-route.spec.ts \
+  tests/update-secrets-credentials.spec.ts tests/app-inputs-settings.spec.ts tests/app-update-configuration.spec.ts \
+  tests/app-format-since.spec.ts tests/language-service.spec.ts

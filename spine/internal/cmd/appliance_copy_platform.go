@@ -87,6 +87,16 @@ var applianceCopyStartCommand = &cobra.Command{Use: "start-core", Args: cobra.No
 			return err
 		}
 	}
+	// Parts made after an update commits, which a box may not have yet: started when present (Spine makes a missing
+	// one once the copy is done).
+	for _, name := range []string{"youeye-api", "youeye-drive"} {
+		if state, stateErr := containerState(name); stateErr != nil || state == "" {
+			continue
+		}
+		if err = ensureContainerRunning(name, 60*time.Second); err != nil {
+			return err
+		}
+	}
 	stored, err := util.ReadStoredHostIP()
 	if err != nil {
 		return err

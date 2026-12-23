@@ -379,6 +379,12 @@ async function afterRebuild(plan: SystemUpdatePlan): Promise<void> {
   if (plan.id === 'pihole') {
     await import('./pihole-update-check').then(m => m.turnOffPiholeUpdateCheck(plan.containerName))
       .catch(error => console.warn('[SystemUpdater] Pi-hole update check left as it is:', error));
+    // A first start the update came upon before it ended (or never had) works with no internet here too.
+    await import('./pihole-first-gravity').then(m => m.prepareFirstGravity(plan.containerName))
+      .catch(error => console.warn('[SystemUpdater] Pi-hole first blocklist run left as it is:', error));
+    // Lists that still wait for the internet (a box installed offline) keep their hourly download in the new crontab.
+    await import('./pihole-first-gravity').then(m => m.prepareHourlyGravity(plan.containerName))
+      .catch(error => console.warn('[SystemUpdater] Pi-hole hourly blocklist line left out:', error));
     // The rebuild keeps the old config (New York on boxes made before Pi-hole followed the box's zone): the box's zone
     // goes in before the first start, so no restart is owed for it. A failed write never stops the update either; the
     // update window moves it (pihole-timezone.ts).

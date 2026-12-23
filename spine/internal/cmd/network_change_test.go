@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -124,5 +125,26 @@ func TestMigrateForNetworkChangeWaitsForARunningMove(t *testing.T) {
 	}
 	if networkChangeUnitLimit() <= networkChangeMoveWait+controlRestartWait {
 		t.Fatal("the unit limit must cover the move's wait and the restart's wait")
+	}
+}
+
+// A network change runs the boot network step as a change: the offline
+// installer's files then excuse no internet only on a box that does not reach
+// the release source just before the change. The rest of the environment is
+// kept.
+func TestNetworkChangeStepRunsAsChange(t *testing.T) {
+	t.Setenv("YOUEYE_NETWORK_STEP_TEST", "kept")
+	run, err := networkChangeStepCommand(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(run.Env, "YOUEYE_NETWORK_RUN=change") {
+		t.Fatalf("the network change's step does not run as a change: %q", run.Env)
+	}
+	if !slices.Contains(run.Env, "YOUEYE_NETWORK_STEP_TEST=kept") {
+		t.Fatal("the network change's step lost the environment")
+	}
+	if len(run.Args) < 3 || run.Args[1] != "-c" || !strings.Contains(run.Args[2], "network_run=${YOUEYE_NETWORK_RUN:-}") {
+		t.Fatalf("not the boot network step: %q", run.Args)
 	}
 }

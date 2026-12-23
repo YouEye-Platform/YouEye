@@ -10,8 +10,8 @@ owner first, with alternatives ([naming rule](#naming-rule)).
 | Tool | Version | Why it is exact |
 |---|---|---|
 | Go | toolchain `go1.27.5` (`spine/go.mod`, `installer/go.mod`; language `1.26.0`, the lowest the `golang.org/x` modules take) | Go downloads it automatically when the local Go is older |
-| Node | **exactly `v26.15.0`** (`.node-version`) | `scripts/bundle-node-runtime.mjs` (in `control-panel/`, `ui/` and the YouEye-Canvas app template, which pins its own in its `.node-version`) copies the running `node` binary into the package and checks its SHA-256; the build server builds each commit with the Node its `.node-version` names |
-| pnpm | **exactly `12.29.0`** (`packageManager`; pnpm 11 and later read their settings only from `pnpm-workspace.yaml`) | Node builds run `pnpm install --frozen-lockfile --offline` against `YOUEYE_PNPM_STORE_DIR`; fill that store once online with `pnpm fetch --store-dir <dir>` |
+| Node | **exactly `v26.15.1`** (`.node-version`) | `scripts/bundle-node-runtime.mjs` (in `control-panel/`, `ui/` and the YouEye-Canvas app template, which pins its own in its `.node-version`) copies the running `node` binary into the package and checks its SHA-256; the build server builds each commit with the Node its `.node-version` names |
+| pnpm | **exactly `12.30.1`** (`packageManager`; pnpm 11 and later read their settings only from `pnpm-workspace.yaml`) | Node builds run `pnpm install --frozen-lockfile --offline` against `YOUEYE_PNPM_STORE_DIR`; fill that store once online with `pnpm fetch --store-dir <dir>` |
 
 ## Building
 
@@ -106,6 +106,23 @@ each part's paths and reuses the earlier release's files when the fingerprint is
 every box into the other slot. Spine (`spine/`, plus `releasecache/` and `appliance/ordering`), the Control Panel and
 the UI each have their own inputs and update without a reboot.
 
+### Build the web apps with Docker
+
+Run these commands from the root of a clean checkout. The Dockerfiles read the release line from `VERSION`
+and use the commit and tree passed by the caller. The bundled Node runtime targets Linux on x86-64.
+
+```sh
+source_commit=$(git rev-parse HEAD)
+source_tree=$(git rev-parse 'HEAD^{tree}')
+
+docker build --platform linux/amd64 -f control-panel/Dockerfile \
+  --build-arg YOUEYE_SOURCE_COMMIT="$source_commit" \
+  --build-arg YOUEYE_SOURCE_TREE="$source_tree" -t youeye-control-panel .
+docker build --platform linux/amd64 -f ui/Dockerfile \
+  --build-arg YOUEYE_SOURCE_COMMIT="$source_commit" \
+  --build-arg YOUEYE_SOURCE_TREE="$source_tree" -t youeye-ui .
+```
+
 ## Publishing a System release
 
 1. Put the 15 build outputs in one directory under their asset names:
@@ -183,7 +200,7 @@ box in minutes:
 | Suite | Command |
 |---|---|
 | Go | `umask 022` first, then `go vet ./... && go test ./...` in `releasecache`, `spine`, `installer` and `appliance/ordering`. With a group-writable umask (0002) some Spine tests fail with "unsafe … directory". |
-| Control Panel | each spec file with `node --import tsx --test <file>` from `control-panel/`, using Node 26.15.0, plus `tsc --noEmit` |
+| Control Panel | each spec file with `node --import tsx --test <file>` from `control-panel/`, using Node 26.15.1, plus `tsc --noEmit` |
 | UI | `pnpm --dir ui run typecheck` |
 | Motion (`packages/motion`, the one motion system of the dashboard and the Control Panel) | `pnpm --dir packages/motion test`; in a browser (the lockfile's Playwright Chromium) `pnpm --dir packages/motion run test:browser` |
 

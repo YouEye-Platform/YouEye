@@ -11,6 +11,7 @@ import {
   incusAcceptsNicIpv6None,
   isOciInstance,
   nicIpv6Gate,
+  NETWORKS_TTL_MS,
   resetNicIpv6Gate,
   withNicIpv6,
   type NicIpv6Gate,
@@ -327,4 +328,53 @@ test('a container that never comes up at boot ends the wait once nothing moves, 
   const result = await waitForAutostartSettled({ pollMs: 2_000, stallMs: 30_000, maxMs: 60_000 }, slow);
   assert.equal(result.settled, false);
   assert.equal(slow.now(), 60_000);
+});
+
+test('the networks without IPv6 are read again only after NETWORKS_TTL_MS, on refresh, or when the gate opens again', async () => {
+  resetNicIpv6Gate();
+  let unfinished = false;
+  const { dependencies, calls, clock } = gateDependencies({ coreUpdateUnfinished: async () => unfinished });
+  await nicIpv6Gate({}, dependencies);
+  for (let at = 31_000; at < NETWORKS_TTL_MS; at += 31_000) {
+    clock.now = at;
+    const gate = await nicIpv6Gate({}, dependencies);
+    assert.deepEqual([...gate.noIpv6Networks].sort(), ['incusbr0', 'yeapp1']);
+  }
+  assert.ok(calls.version > 10, 'the gate itself is still asked every 30 s');
+  assert.equal(calls.networks, 1, 'the networks once in 10 minutes');
+  clock.now = NETWORKS_TTL_MS + 31_000;
+  await nicIpv6Gate({}, dependencies);
+  assert.equal(calls.networks, 2);
+  clock.now += 1_000;
+  await nicIpv6Gate({ refresh: true }, dependencies);
+  assert.equal(calls.networks, 3, 'an install asks again');
+  unfinished = true;
+  clock.now += 31_000;
+  assert.equal((await nicIpv6Gate({}, dependencies)).allowed, false);
+  unfinished = false;
+  clock.now += 31_000;
+  assert.equal((await nicIpv6Gate({}, dependencies)).allowed, true);
+  assert.equal(calls.networks, 4, 'a gate that opens again reads them again');
+  resetNicIpv6Gate();
+});
+
+test('a slow older read of the networks never replaces the newer answer an install read meanwhile', async () => {
+  resetNicIpv6Gate();
+  const answers: Array<(networks: Set<string>) => void> = [];
+  const { dependencies, calls, clock } = gateDependencies({
+    noIpv6Networks: () => { calls.networks++; return new Promise((resolve) => { answers.push(resolve); }); },
+  });
+  const slow = nicIpv6Gate({}, dependencies);
+  clock.now = 1_000;
+  const install = nicIpv6Gate({ refresh: true }, dependencies);
+  for (let i = 0; i < 20 && answers.length < 2; i++) await new Promise((resolve) => setImmediate(resolve));
+  answers[1](new Set(['incusbr0', 'yeapp1', 'yeapp2']));
+  assert.deepEqual([...(await install).noIpv6Networks].sort(), ['incusbr0', 'yeapp1', 'yeapp2']);
+  answers[0](new Set(['incusbr0', 'yeapp1']));
+  assert.deepEqual([...(await slow).noIpv6Networks].sort(), ['incusbr0', 'yeapp1'], 'the old read still answers its own gate');
+  clock.now = 40_000;
+  const later = await nicIpv6Gate({}, dependencies);
+  assert.equal(calls.networks, 2, 'kept, not read again');
+  assert.deepEqual([...later.noIpv6Networks].sort(), ['incusbr0', 'yeapp1', 'yeapp2'], 'the install\'s answer is the one kept');
+  resetNicIpv6Gate();
 });

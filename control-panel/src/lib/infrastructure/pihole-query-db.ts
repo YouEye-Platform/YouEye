@@ -3,10 +3,10 @@
  *
  * A newer FTL migrates `/etc/pihole/pihole-FTL.db` (on the box's Pi-hole volume, so it outlives the container) the
  * moment it starts, and the older FTL refuses the migrated file ("Expected query database version 21 but found 22,
- * database not available": 2026.11.0 back to 2026.05.0). DNS keeps working, but the query log and the statistics stay
- * off until the file is fixed by hand. So before the container stops for the rebuild, the updater copies the database
- * with SQLite's online backup (consistent while FTL writes), and an update that goes back puts the copy in place in
- * the rebuilt older container and restarts it. An update that holds removes the copy.
+ * database not available", seen going back from 2026.11.0 to 2026.05.0). DNS keeps working, but the query log and the
+ * statistics stay off until the file is fixed by hand. So before the container stops for the rebuild, the updater
+ * copies the database with SQLite's online backup (consistent while FTL writes), and an update that goes back puts the
+ * copy in place in the rebuilt older container and restarts it. An update that holds removes the copy.
  *
  * None of this stops an update or its way back: Pi-hole is the LAN's DNS, and the query log is not worth a DNS outage.
  */

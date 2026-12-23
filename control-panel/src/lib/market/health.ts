@@ -30,6 +30,7 @@ export async function waitForAppHealth(
     if (ip) {
       try {
         const resp = await fetch(`http://${ip}:${port}${path}`, {
+          redirect: 'manual',
           signal: AbortSignal.timeout(3000),
         });
         // Only the status counts: the body is let go at once. Left unread, each probe kept its connection with a

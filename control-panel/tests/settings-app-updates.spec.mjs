@@ -62,7 +62,8 @@ test('an update that waits its turn shows after which app, with Cancel, in Setti
   assert.match(embed, /if \(res\.status === 202\) \{/);
   assert.match(embed, /ownJobs\.current\.set\(body\.job\.id, appId\)/);
   assert.match(embed, /if \(code === "setup-changed"\) setSetupChangedId\(appId\);/);
-  assert.match(embed, /else if \(code === "input-required"\) setInputsNeededId\(appId\);/);
+  assert.match(embed, /else if \(code === "input-required"\) setInputsNeeded\(\{ appId, kind: "inputs" \}\);/);
+  assert.match(embed, /else if \(code === "folders-widened"\) setInputsNeeded\(\{ appId, kind: "folders" \}\);/);
   assert.match(embed, /const job = useAppJob\(isUserApp \? app\.id : null, \["update"\]\);/);
   assert.match(embed, /\{job\?\.state === "waiting" && \(/);
   assert.match(embed, /cancelJob\(job\)/);

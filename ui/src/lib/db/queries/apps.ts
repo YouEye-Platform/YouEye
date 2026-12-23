@@ -4,7 +4,7 @@ import { validateStudioStyle } from "@/lib/studio-style";
  *
  * Reads the person's apps (the registered apps they may use, plus Market and Settings) with their own name, icon
  * and place in All apps (`user_app_config`, `user_launcher_folders`), their drawer pins (`user_drawer_pins`) and,
- * for an empty drawer, the household's most opened apps (`user_app_opens`). The rules are in
+ * for an empty drawer, Drive and the household's most opened apps (`user_app_opens`). The rules are in
  * `lib/apps/arrangement.ts`.
  */
 
@@ -24,6 +24,7 @@ import {
 } from "@/lib/apps/arrangement";
 
 import type { SiteNameStyle } from "@/lib/db/queries/branding";
+import { DRIVE_APP_ICON, DRIVE_APP_ID } from "@/lib/apps/drive-app";
 
 export interface AppWithConfig {
   id: string;
@@ -89,7 +90,13 @@ export const PLATFORM_APPS = [
 const PLATFORM_ORDER = 1000;
 
 export function isPlatformApp(appId: string): boolean {
-  return PLATFORM_APPS.some((platform) => platform.id === appId);
+  return appId === DRIVE_APP_ID || PLATFORM_APPS.some((platform) => platform.id === appId);
+}
+
+/** Drive's address for this person (YouEye ID), or null while Drive's pages are not set up or not theirs. */
+async function driveFor(identityId: string | null | undefined): Promise<string | null> {
+  const [{ getDrivePages }, { driveUrlFor }] = await Promise.all([import("./drive-pages"), import("@/lib/drive-pages")]);
+  return driveUrlFor(await getDrivePages().catch(() => null), identityId);
 }
 
 type DbOrTx = Pick<typeof db, "select" | "insert" | "update" | "delete" | "execute">;
@@ -100,20 +107,24 @@ async function lockArrangement(tx: DbOrTx, userId: string) {
 }
 
 /** The registered apps this person may use (enabled and admitted), and when the person was created. */
-async function usableApps(userId: string): Promise<{ usable: AppRow[]; userCreatedAt: Date | null }> {
-  const [allApps, [person]] = await Promise.all([
-    db.select().from(apps).where(eq(apps.enabled, true)),
-    db.select({ identityId: users.identityId, createdAt: users.createdAt }).from(users).where(eq(users.id, userId)).limit(1),
-  ]);
-  const { evaluateLocalAdmission } = await import("@/lib/admission/store");
-  const identityId = person?.identityId ?? "";
-  return {
-    usable: allApps.filter((app) => evaluateLocalAdmission(app.id, identityId).allowed),
-    userCreatedAt: person?.createdAt ?? null,
-  };
+async function usableApps(userId: string): Promise<{ usable: AppRow[]; userCreatedAt: Date | null; drive: string | null }> {
+  const [person] = await db.select({ identityId: users.identityId, createdAt: users.createdAt }).from(users).where(eq(users.id, userId)).limit(1);
+  const [usable, drive] = await Promise.all([usableAppsForIdentity(person?.identityId ?? ""), driveFor(person?.identityId)]);
+  return { usable, userCreatedAt: person?.createdAt ?? null, drive };
 }
 
-type AppRow = typeof apps.$inferSelect;
+/**
+ * The registered apps a person (by YouEye ID) may use: enabled and admitted. Reads only, so it also serves a person
+ * who has never opened the dashboard (the agent bridge).
+ */
+export async function usableAppsForIdentity(identityId: string): Promise<AppRow[]> {
+  await ensureSchema();
+  const allApps = await db.select().from(apps).where(eq(apps.enabled, true));
+  const { evaluateLocalAdmission } = await import("@/lib/admission/store");
+  return allApps.filter((app) => evaluateLocalAdmission(app.id, identityId).allowed);
+}
+
+export type AppRow = typeof apps.$inferSelect;
 type ConfigRow = typeof userAppConfig.$inferSelect;
 
 /** A fresh install this person has no place for yet; only people who existed when it was installed get one. */
@@ -128,7 +139,7 @@ function isPending(app: AppRow, config: ConfigRow | undefined, userCreatedAt: Da
  * with a New dot), in one transaction under the person's arrangement lock. Admission is the person's now, so an app
  * someone is admitted to later arrives the same way.
  */
-async function placePendingApps(userId: string, usable: AppRow[], userCreatedAt: Date | null): Promise<void> {
+async function placePendingApps(userId: string, usable: AppRow[], userCreatedAt: Date | null, drive: boolean): Promise<void> {
   await db.transaction(async (tx) => {
     await lockArrangement(tx, userId);
     const [rows, folders] = await Promise.all([
@@ -151,12 +162,13 @@ async function placePendingApps(userId: string, usable: AppRow[], userCreatedAt:
           registeredAt: app.createdAt?.getTime() ?? 0,
         };
       }),
-      ...PLATFORM_APPS.map((platform) => {
+      ...[...(drive ? [{ id: DRIVE_APP_ID, order: PLATFORM_ORDER - 1 }] : []),
+        ...PLATFORM_APPS.map((platform) => ({ id: platform.id, order: PLATFORM_ORDER }))].map((platform) => {
         const row = byApp.get(platform.id);
         return {
           id: platform.id,
-          row: row ? { order: row.displayOrder ?? PLATFORM_ORDER, folderId: inFolder(row.folderId), isNew: false } : null,
-          defaultOrder: PLATFORM_ORDER,
+          row: row ? { order: row.displayOrder ?? platform.order, folderId: inFolder(row.folderId), isNew: false } : null,
+          defaultOrder: platform.order,
           pending: false,
           bundleId: null,
           bundleName: null,
@@ -199,11 +211,11 @@ async function placePendingApps(userId: string, usable: AppRow[], userCreatedAt:
 export async function getUserAppsWithConfig(userId: string): Promise<UserApps> {
   await ensureSchema();
 
-  const { usable, userCreatedAt } = await usableApps(userId);
+  const { usable, userCreatedAt, drive } = await usableApps(userId);
 
   let configs = await db.select().from(userAppConfig).where(eq(userAppConfig.userId, userId));
   if (usable.some((app) => isPending(app, configs.find((row) => row.appId === app.id), userCreatedAt))) {
-    await placePendingApps(userId, usable, userCreatedAt);
+    await placePendingApps(userId, usable, userCreatedAt, drive !== null);
     configs = await db.select().from(userAppConfig).where(eq(userAppConfig.userId, userId));
   }
 
@@ -249,7 +261,13 @@ export async function getUserAppsWithConfig(userId: string): Promise<UserApps> {
     };
   });
 
-  for (const platform of PLATFORM_APPS) {
+  // Drive, while its pages are set up and this person may use them: in All apps from the start (just before Market
+  // and Settings), pinnable, found by search; an old pin is left out while it is gone.
+  const platforms: Array<{ id: string; name: string; icon: string; containerUrl: string; shown: boolean; order: number }> = [
+    ...(drive ? [{ id: DRIVE_APP_ID, name: "Drive", icon: DRIVE_APP_ICON, containerUrl: drive, shown: true, order: PLATFORM_ORDER - 1 }] : []),
+    ...PLATFORM_APPS.map((platform) => ({ ...platform, shown: false, order: PLATFORM_ORDER })),
+  ];
+  for (const { shown, order, ...platform } of platforms) {
     const config = configMap.get(platform.id);
     mergedApps.push({
       ...platform,
@@ -261,9 +279,9 @@ export async function getUserAppsWithConfig(userId: string): Promise<UserApps> {
       manifest: null,
       customName: config?.customName ?? null,
       customIconUrl: config?.customIconUrl ?? null,
-      launcherVisible: config?.launcherVisible ?? false,
+      launcherVisible: config?.launcherVisible ?? shown,
       platform: true,
-      displayOrder: config?.displayOrder ?? PLATFORM_ORDER,
+      displayOrder: config?.displayOrder ?? order,
       folderId: config?.folderId ?? null,
       pinned: false,
       pinPosition: null,
@@ -309,7 +327,7 @@ export async function getUserAppsWithConfig(userId: string): Promise<UserApps> {
     const inOrder = appsInGridOrder(placed, folders.map((folder) => ({ id: folder.folderId, order: folder.displayOrder })));
     const byId = new Map(mergedApps.map((app) => [app.id, app]));
     suggestions = suggestPins({
-      usable: inOrder.map((id) => byId.get(id)!).filter((app) => app && !app.platform)
+      usable: inOrder.map((id) => byId.get(id)!).filter((app) => app && (!app.platform || app.id === DRIVE_APP_ID))
         .map((app) => ({ id: app.id, name: app.customName ?? app.name })),
       pinned: new Set(),
       opens,

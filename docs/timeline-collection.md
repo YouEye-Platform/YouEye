@@ -48,14 +48,27 @@ refused.
   normalisation. Length is 4 to 1,024 UTF-16 code units (an emoji can count as two). Lone surrogates are refused,
   so two different inputs never become the same bytes. Old numeric PINs keep working.
 - Every key row has an RSA key pair, checked after each unlock. Damaged RSA material fails and is not replaced.
-- Changing the secret re-encrypts the symmetric entries, re-wraps the private key and ends old viewing sessions in
+- An entry's own time is encrypted too; only when it was added is in clear. So that a read does not open every entry,
+  `timeline_index` keeps one row per person with each entry's time, app and type, encrypted with the same symmetric key
+  (`ui/src/lib/db/queries/timeline-index.ts`). A read filters and sorts by it and opens only the entries it answers
+  (a `tag` filter also opens those it looks into). It is brought up to date by reads and when the person types the
+  secret for an AI agent; a line of a deleted entry goes at the next read. It is only a shortcut: missing or
+  unreadable, it is made again.
+- Changing the secret re-encrypts the symmetric entries and the index, re-wraps the private key and ends old viewing sessions in
   one transaction. Any decryption failure aborts the change and leaves the old key and data in place. Creating a
   secret twice with the same input keeps the first RSA identity.
 - The server can read an unlocked account's history, and a forgotten secret cannot be recovered.
+- A person can let an AI agent read their entries: they type the secret once and the key is wrapped to the agent's
+  own credential, for one read, a set time or until they take it back. A new secret ends it
+  ([youeye-id.md](youeye-id.md#timeline-entries-for-agents)).
 
 ## Tests
 
 - `ui/tests/timeline-secret.spec.ts`: exact encoding, limits and compatibility.
+- `ui/tests/agent-timeline-database.spec.ts` (opt-in, its own database): an agent's wrapped key, the wrong-PIN wait,
+  reading entries with it and a new secret ending it.
+- `ui/tests/timeline-index-database.spec.ts` (opt-in, the same kind of database): how many entries a read opens, every
+  filter and order against opening them all, and the index after changes and a new secret.
 - `ui/tests/integration/` (opt-in): runs the real queries against a temporary schema in a PostgreSQL database you
   choose. It creates fixture users, tests consent and onboarding rollback, lock contention, stale intervals, retries
   and key rotation rollback, then drops its schema. Never point it at an installed box's database or print the

@@ -5,12 +5,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/youeye-platform/YouEye/spine/internal/api"
 	"github.com/youeye-platform/YouEye/spine/internal/controlapi"
 )
 
@@ -206,5 +208,109 @@ func TestAppInstallAlreadyQueuedElsewhereIsRefused(t *testing.T) {
 	})
 	if err == nil || strings.Contains(printed, "following it") || fake.reads != 0 {
 		t.Fatalf("err %v reads %d, printed:\n%s", err, fake.reads, printed)
+	}
+}
+
+// changeFake answers ping and an address change's stream, and records when the change arrived.
+type changeFake struct {
+	mu   sync.Mutex
+	sent []time.Time
+}
+
+func (f *changeFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.URL.Path == "/api/ping":
+		_, _ = w.Write([]byte(`{}`))
+	case r.Method == http.MethodPost && r.URL.Path == "/api/setup/reconfigure":
+		f.mu.Lock()
+		f.sent = append(f.sent, time.Now())
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"step\":\"config\",\"status\":\"done\",\"message\":\"Configuration loaded\"}\n\n" +
+			"data: {\"complete\":true,\"newUrl\":\"https://b.example.test\"}\n\ndata: [DONE]\n\n"))
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+// useOwedRestart makes the restart the last change asked for owed until `until` (Spine holds it for app work).
+func useOwedRestart(t *testing.T, until time.Time) {
+	t.Helper()
+	old := cpRestartOwed
+	cpRestartOwed = func() bool { return time.Now().Before(until) }
+	t.Cleanup(func() { cpRestartOwed = old })
+}
+
+// `youeye domain set B` right after A and an app install: the restart A asked for is still owed. The CLI waits for it
+// (saying so once), then sends B, which the restart can no longer cut off.
+func TestAddressChangeWaitsForTheOwedRestart(t *testing.T) {
+	fake := &changeFake{}
+	useRestartingFake(t, 0, fake)
+	made := time.Now().Add(300 * time.Millisecond)
+	useOwedRestart(t, made)
+	var err error
+	printed := captureStdout(t, func() {
+		if err = requireCP(); err == nil {
+			err = streamURLChange("/api/setup/reconfigure", map[string]interface{}{"domain": "b.example.test"})
+		}
+	})
+	if err != nil {
+		t.Fatalf("change: %v\n%s", err, printed)
+	}
+	if len(fake.sent) != 1 || fake.sent[0].Before(made) {
+		t.Fatalf("sent %v, restart made at %v", fake.sent, made)
+	}
+	if strings.Count(printed, controlapi.RestartWaitLine) != 1 || !strings.Contains(printed, "Configuration applied for https://b.example.test") {
+		t.Fatalf("printed:\n%s", printed)
+	}
+}
+
+// No restart owed: the change goes at once, without a word about waiting.
+func TestAddressChangeWithoutAnOwedRestartGoesAtOnce(t *testing.T) {
+	fake := &changeFake{}
+	useRestartingFake(t, 0, fake)
+	asked := 0
+	old := cpRestartOwed
+	cpRestartOwed = func() bool { asked++; return false }
+	t.Cleanup(func() { cpRestartOwed = old })
+	started := time.Now()
+	var err error
+	printed := captureStdout(t, func() {
+		if err = requireCP(); err == nil {
+			err = streamURLChange("/api/setup/reconfigure", map[string]interface{}{"domain": "b.example.test"})
+		}
+	})
+	if err != nil || len(fake.sent) != 1 || strings.Contains(printed, controlapi.RestartWaitLine) || time.Since(started) > time.Second {
+		t.Fatalf("err %v sent %d after %s, printed:\n%s", err, len(fake.sent), time.Since(started), printed)
+	}
+	if asked == 0 {
+		t.Fatal("the change went without asking whether a restart is owed")
+	}
+}
+
+// Still owed at the limit (a long app install holds it): the change is sent all the same, and the Control Panel's
+// own refusal (it refuses a change while its restart is owed, before anything moves) is what the owner reads.
+func TestAddressChangeSentAtTheLimitWhileTheRestartIsStillOwed(t *testing.T) {
+	fake := &changeFake{}
+	useRestartingFake(t, 0, fake)
+	cpRestartWaitLimit = 200 * time.Millisecond
+	useOwedRestart(t, time.Now().Add(time.Hour))
+	started := time.Now()
+	var err error
+	printed := captureStdout(t, func() {
+		if err = requireCP(); err == nil {
+			err = streamURLChange("/api/setup/reconfigure", map[string]interface{}{"domain": "b.example.test"})
+		}
+	})
+	if err != nil || len(fake.sent) != 1 || time.Since(started) < 200*time.Millisecond || time.Since(started) > 2*time.Second {
+		t.Fatalf("err %v sent %d after %s, printed:\n%s", err, len(fake.sent), time.Since(started), printed)
+	}
+}
+
+// The CLI's waits ask Spine's API service, never its record alone: a record nobody serves makes no restart, and
+// waiting for it would hold `youeye domain set` (and every command whose Control Panel does not answer) for the limit.
+func TestRestartWaitsAskTheServedStatus(t *testing.T) {
+	if reflect.ValueOf(restartComing).Pointer() != reflect.ValueOf(api.ControlRestartComing).Pointer() {
+		t.Fatal("the CLI's restart waits do not use api.ControlRestartComing")
 	}
 }

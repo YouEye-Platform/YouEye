@@ -73,8 +73,13 @@ func TestReadStatusNetwork(t *testing.T) {
 		t.Fatalf("link down: %+v", got)
 	}
 	writeState(t, root, "bootstrap/network-status.json", `{"phase":"ready"}`)
-	if got := ReadStatus(root, nil).Network; !got.Online || !got.DNS || got.Problem != "" {
+	if got := ReadStatus(root, nil).Network; !got.Online || !got.DNS || got.Problem != "" || got.NoInternet {
 		t.Fatalf("ready: %+v", got)
+	}
+	// An offline installer's box: ready with no internet, which is no problem.
+	writeState(t, root, "bootstrap/network-status.json", `{"phase":"ready","internet":false,"detail":"No internet (DNS cannot resolve the selected release source); YouEye sets itself up from the installer's files"}`)
+	if got := ReadStatus(root, nil).Network; !got.Online || !got.DNS || got.Problem != "" || !got.NoInternet {
+		t.Fatalf("ready offline: %+v", got)
 	}
 }
 

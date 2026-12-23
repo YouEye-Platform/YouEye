@@ -310,6 +310,7 @@ test('an app preview reads the manifest and its setup files and adds nothing', w
   // What it asks of the box; this app asks for neither.
   assert.equal(body.home_network, null);
   assert.deepEqual(body.usb, []);
+  assert.deepEqual(body.sign_in, [], 'no sign-in the owner chooses');
   assert.equal(body.already_added, null);
   assert.equal(f.saves, 0, 'saveDirectMarketApp is never called by a preview');
   assert.deepEqual(snapshot(f.directDirectory), {}, 'the Added-app store is untouched');

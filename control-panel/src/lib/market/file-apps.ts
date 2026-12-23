@@ -12,6 +12,11 @@
  *
  * The upload itself is staged in a folder of its own (`stageAppFileUpload`) until the owner agrees or an hour has
  * passed: nothing of a file is used before that.
+ *
+ * A draft (`saveDraftApp`) is an entry without an image: an app's source an admin's AI agent is writing
+ * (`try_app_manifest`), its images pulled from their registries as for an Added app. It stands where a file of the
+ * app stands, so it installs and updates the same way (and a newer draft is offered as an update), and it is shown as
+ * a draft.
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
@@ -56,7 +61,10 @@ export interface FileMarketApp {
   fileName: string;
   manifestDigest: string;
   manifest: AppManifest;
-  image: FileAppImage;
+  /** The image the file carried; none for a draft. */
+  image?: FileAppImage;
+  /** A draft an admin's AI agent saved (`saveDraftApp`), not a file. */
+  draft?: true;
   /** The image digests of the files of this app added before (the newest first, a few): an installed one among them. */
   earlierImages: string[];
   addedAt: string;
@@ -85,7 +93,7 @@ async function loadStore(path = STORE_PATH): Promise<FileMarketAppStore> {
  * The model of an app from a file: as its manifest says, with the icon it carried and its image marked as loaded
  * from the file (every container and job running that image takes the loaded one, never a registry's).
  */
-export function fileAppManifest(source: { manifest: string; setups: Record<string, string> }, image: FileAppImage, appId: string, icon?: string,
+export function fileAppManifest(source: { manifest: string; setups: Record<string, string> }, image: FileAppImage | undefined, appId: string, icon?: string,
   earlier: string[] = []): AppManifest {
   const manifest = loadApp(source, { market: true });
   manifest.metadata.iconUrl = icon;
@@ -97,12 +105,12 @@ export function fileAppManifest(source: { manifest: string; setups: Record<strin
  * digests): they take it from the image store, where it was loaded, and never from a registry (`imageFile` with a
  * `file:` address). The other images (a database sidecar's, say) come from their registries as for any app.
  */
-export function markFileImages(manifest: AppManifest, appId: string, image: FileAppImage, earlier: string[] = []): AppManifest {
+export function markFileImages(manifest: AppManifest, appId: string, image: FileAppImage | undefined, earlier: string[] = []): AppManifest {
   for (const container of manifest.containers) {
     if (container.type !== 'oci' || !container.image) continue;
     const digest = /@(sha256:[a-f0-9]{64})$/.exec(container.image)?.[1];
-    if (!digest || (digest !== image.digest && !earlier.includes(digest))) continue;
-    container.imageFile = digest === image.digest
+    if (!digest || (digest !== image?.digest && !earlier.includes(digest))) continue;
+    container.imageFile = image && digest === image.digest
       ? { url: `${FILE_SOURCE_PREFIX}${appId}`, sha256: image.sha256, size: image.size }
       : { url: `${FILE_SOURCE_PREFIX}${appId}`, sha256: '', size: 0 };
   }
@@ -147,12 +155,33 @@ export async function fileAppImageDigests(): Promise<string[]> {
   return Object.values((await loadStore()).entries).map((entry) => entry.image?.digest).filter((digest): digest is string => typeof digest === 'string');
 }
 
+/**
+ * A draft moves an installed app on only to the manifest the person allowed: an agent saves drafts on its own, so a
+ * newer one is never offered as an update (Settings, the nightly updates) and an update of a draft runs only with the
+ * digest of an allowed request (update_app's request; the job checks it again). An app from a person's own file
+ * updates to the newest file they added, as before.
+ */
+export const DRAFT_NEEDS_REQUEST = {
+  code: 'draft-needs-request',
+  message: 'A newer draft of this app was saved. It is installed only when its AI agent asks to update it and you allow it on the box (Settings → Keys and access).',
+} as const;
+
+export function draftUpdateNeedsRequest(entry: { draft?: boolean; manifestDigest: string } | null | undefined,
+  expectManifestDigest?: string): boolean {
+  return entry?.draft === true && (!expectManifestDigest || expectManifestDigest !== entry.manifestDigest);
+}
+
+/** The source name an entry is shown with: a draft, or a file. */
+export function fileAppSourceName(entry: Pick<FileMarketApp, 'draft'>): string {
+  return entry.draft ? 'Draft' : 'From a file';
+}
+
 export function fileMarketAppToMarketApp(entry: FileMarketApp): MarketApp {
   return {
     ...manifestToMarketApp(entry.manifest),
     catalogKey: `${entry.sourceId}:app:${entry.appId}`,
     sourceId: entry.sourceId,
-    sourceName: 'From a file',
+    sourceName: fileAppSourceName(entry),
     manifestDigest: entry.manifestDigest,
     images: entry.manifest.containers.filter((container) => container.type === 'oci').flatMap((container) => [
       container.image,
@@ -163,6 +192,65 @@ export function fileMarketAppToMarketApp(entry: FileMarketApp): MarketApp {
 
 export async function listFileMarketAppViews(): Promise<MarketApp[]> {
   return (await listFileMarketApps()).map(fileMarketAppToMarketApp);
+}
+
+// ─── Drafts ──────────────────────────────────────────────
+
+/** The most a draft's manifest and each of its setup files may hold, and how many setup files it may have. */
+export const DRAFT_LIMITS = { text: 256 * 1024, setups: 20 } as const;
+
+export class DraftAppError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DraftAppError';
+  }
+}
+
+/**
+ * Save an app's draft source (`try_app_manifest`): it must pass the strict parser (as a market's app), and it replaces
+ * the app's earlier draft (its images are kept as earlier ones: an installed copy may still run one), never a file
+ * a person added (refused). `by`:
+ * who saved it, shown as its file name ("Draft from Claude Code"). Nothing is installed here.
+ */
+export async function saveDraftApp(input: { manifest: string; setups?: Record<string, string>; by: string },
+  storePath = STORE_PATH): Promise<FileMarketApp> {
+  if (typeof input.manifest !== 'string' || !input.manifest.trim()) throw new DraftAppError('The draft has no manifest');
+  const setups = input.setups ?? {};
+  if (typeof setups !== 'object' || Array.isArray(setups) || Object.values(setups).some((text) => typeof text !== 'string')) {
+    throw new DraftAppError('setups maps setup file names to their text');
+  }
+  if (Object.keys(setups).length > DRAFT_LIMITS.setups) throw new DraftAppError(`A draft has at most ${DRAFT_LIMITS.setups} setup files`);
+  for (const [name, text] of [['youeye-app.yaml', input.manifest], ...Object.entries(setups)] as Array<[string, string]>) {
+    if (Buffer.byteLength(text, 'utf8') > DRAFT_LIMITS.text) throw new DraftAppError(`${name} is larger than ${DRAFT_LIMITS.text} bytes`);
+  }
+  const source = { manifest: input.manifest, setups: { ...setups } };
+  const manifest = loadApp(source, { market: true });
+  const appId = manifest.metadata.id;
+  const store = await loadStore(storePath);
+  const sourceId = fileSourceIdFor(appId);
+  const existing = store.entries[sourceId];
+  // A person's own app file is never replaced by a draft: its image was loaded from the file, which is not kept.
+  if (existing && !existing.draft) {
+    throw new DraftAppError(`${appId} was added from a file by a person; give the draft another app id`);
+  }
+  const now = new Date().toISOString();
+  const earlierImages = [existing?.image?.digest, ...(existing?.earlierImages ?? [])]
+    .filter((digest, index, all): digest is string => typeof digest === 'string' && all.indexOf(digest) === index)
+    .slice(0, EARLIER_IMAGES_KEPT);
+  const entry: StoredFileMarketApp = {
+    sourceId,
+    appId,
+    fileName: cleanFileName(`Draft from ${input.by || 'an AI agent'}`),
+    manifestDigest: manifest.frozen!.digest,
+    draft: true,
+    earlierImages,
+    source,
+    addedAt: existing?.addedAt ?? now,
+    updatedAt: now,
+  };
+  store.entries[sourceId] = entry;
+  await writeJSON(storePath, store);
+  return compileEntry(entry)!;
 }
 
 // ─── Uploads ─────────────────────────────────────────────

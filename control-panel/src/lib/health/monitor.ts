@@ -700,6 +700,38 @@ async function checkAppUpdates(): Promise<void> {
   }
 }
 
+// ─── Core Container Routes ────────────────────────────────────
+
+let coreRouteFailure = '';
+let coreRouteRetryAt = 0;
+/** After a failed reconciliation (it wrote and rolled back): the next try waits this long, not a minute. */
+const CORE_ROUTE_RETRY_MS = 10 * 60_000;
+
+/**
+ * AI agents' /mcp and Drive's WebDAV are routed once youeye-api and youeye-drive exist: both are made after an update
+ * commits, after this Control Panel's start-up pass left their routes out (ensureCoreContainerRoutes). Not while the
+ * start-up pass runs or a server address change is unfinished: they write the routes of the box's address themselves.
+ */
+async function checkCoreContainerRoutes(): Promise<void> {
+  try {
+    const [{ startupReconciliationSettled }, { addressChangeUnfinished }] = await Promise.all([
+      import('@/lib/incus/startup-reconciliation'), import('@/lib/reconfigure/journal')]);
+    if (Date.now() < coreRouteRetryAt || !startupReconciliationSettled() || addressChangeUnfinished()) return;
+    const raw = await (await import('@/lib/settings')).settingsService.getRaw();
+    if (!raw.setup_completed || !raw.domain) return;
+    if (await (await import('@/lib/caddy/client')).ensureCoreContainerRoutes(raw.domain)) {
+      console.log('[health-monitor] the routes of AI agents and Drive were put in once their containers were made');
+    }
+    coreRouteFailure = '';
+  } catch (error) {
+    // Said once per distinct failure; tried again in 10 minutes.
+    const message = error instanceof Error ? error.message : String(error);
+    if (message !== coreRouteFailure) console.warn('[health-monitor] the routes of AI agents and Drive:', message);
+    coreRouteFailure = message;
+    coreRouteRetryAt = Date.now() + CORE_ROUTE_RETRY_MS;
+  }
+}
+
 // ─── Main Check Loop ──────────────────────────────────────────
 
 async function runHealthChecks(): Promise<void> {
@@ -709,12 +741,15 @@ async function runHealthChecks(): Promise<void> {
   try {
     tickCount++;
     await syncStartupReconciliationIssue();
+    await (await import('./incomplete-data')).syncIncompleteDataIssues()
+      .catch(error => console.warn('[health-monitor] Kept app data check failed', error));
 
     // Every tick: service health + container watchdog
     await checkServiceHealth();
     await checkContainerWatchdog();
     // Caddy's proxy devices never send PROXY headers to a server without the wrappers.
     await (await import('@/lib/caddy/client-address')).checkClientAddressDevices();
+    await checkCoreContainerRoutes();
     await (await import('./disk-health')).checkDiskHealth(); // the disk's health: at start, then hourly
 
     // Every 5 ticks: disk + memory

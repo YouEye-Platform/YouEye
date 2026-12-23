@@ -39,6 +39,7 @@
     consoleSummary: '',
     progress: { stage: 'Starting the installation', detail: '', percent: 0 },
     busy: false,
+    navigation: 0,
     events: null,
     dialog: null,
     rendered: '',
@@ -337,11 +338,11 @@
   }
 
   // ---- Server ------------------------------------------------------------------
-  async function api(path, body) {
+  async function api(path, body, signal) {
     const init = body === undefined ? {} : {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     };
-    const response = await fetch(path, init);
+    const response = await fetch(path, { ...init, signal });
     let data = {};
     try { data = await response.json(); } catch (_) { /* empty */ }
     if (!response.ok) throw new Error(data.error || `The installer answered ${response.status}.`);
@@ -375,6 +376,15 @@
       if (state.progress) ui.progress = state.progress;
       return go('failed');
     }
+    // A new kiosk has no credentials or selection. Retire the previous
+    // page's join (including an in-flight attempt) before offering DHCP.
+    if (state.wifi && ui.screen === 'loading') {
+      if (!await wifiAction('ethernet')) {
+        ui.error = 'Could not restore Ethernet. Retry before continuing.';
+        return go('resetFailed');
+      }
+      ui.choices.network = 'dhcp';
+    }
     if (!ui.choices.disk) ui.choices.disk = state.default_disk || (state.disks[0] && state.disks[0].path) || '';
     if (!ui.choices.adapter_mac && state.adapters.length) ui.choices.adapter_mac = state.adapters[0].mac;
     if (!state.default_disk) ui.error = 'No supported installation drive is available.';
@@ -387,10 +397,101 @@
 
   function choices() {
     const c = { ...ui.choices };
+    if (c.network === 'wifi') {
+      c.wifi_ssid = wifi.ssid;
+      c.wifi_security = wifi.security;
+    }
     c.repository = ui.customSource ? c.repository : '';
     c.ssh_key = ui.sshPaste ? c.ssh_key : '';
     if (c.network !== 'static') { c.address = ''; c.gateway = ''; c.dns = ''; }
     return c;
+  }
+
+  const wifi = { serial: 0, networks: [], ssid: '', security: '', phase: '', controller: null };
+  const wifiSteps = {
+    scanning: 'Looking for networks…', joining: 'Joining Wi-Fi…', association: 'Joining Wi-Fi…',
+    dhcp: 'Getting an IPv4 address…', route: 'Checking the route…',
+    checking: 'Checking the selected release over Wi-Fi…', resetting: 'Switching to Ethernet…',
+  };
+
+  async function wifiAction(action, data = {}) {
+    const serial = ++wifi.serial;
+    if (wifi.controller) wifi.controller.abort();
+    wifi.controller = new AbortController();
+    wifi.phase = ({ scan: 'scanning', join: 'joining', check: 'checking', ethernet: 'resetting' })[action];
+    ui.error = '';
+    render();
+    const timer = setInterval(async () => {
+      try {
+        const result = await api('/api/wifi', { action: 'status' });
+        if (serial === wifi.serial && wifi.phase && result.phase && result.phase !== wifi.phase) {
+          wifi.phase = result.phase;
+          render();
+        }
+      } catch (_) { /* The operation itself reports failures. */ }
+    }, 500);
+    try {
+      const result = await api('/api/wifi', { action, ...data }, wifi.controller.signal);
+      if (serial !== wifi.serial) return false;
+      if (action === 'scan') {
+        wifi.networks = result.networks || [];
+        if (wifi.security && !wifi.networks.some((n) => n.ssid === wifi.ssid && n.security === wifi.security)) {
+          wifi.ssid = '';
+          wifi.security = '';
+        }
+        ui.error = ({ blocked: 'Wi-Fi is blocked. Check the wireless switch.', 'no-radio': 'No Wi-Fi adapter found.',
+          'scan-failed': 'Scan failed. Try again or use Ethernet.', 'no-networks': 'No networks found. Rescan or enter a hidden name.' })[result.state] || '';
+      }
+      return true;
+    } catch (error) {
+      if (serial !== wifi.serial) return false;
+      if (action === 'check') go('network');
+      if (action === 'ethernet') ui.choices.network = 'wifi';
+      ui.error = error.message + ' Retry or choose Ethernet.';
+      return false;
+    } finally {
+      clearInterval(timer);
+      if (serial === wifi.serial) { wifi.phase = ''; wifi.controller = null; render(); }
+    }
+  }
+
+  function invalidateNavigation() {
+    ui.navigation++;
+    ui.busy = false;
+  }
+
+  function chooseTransport(value) {
+    invalidateNavigation();
+    const previous = ui.choices.network;
+    ui.choices.network = value;
+    if (value === 'wifi') void wifiAction('scan');
+    else if (previous === 'wifi') void wifiAction('ethernet');
+    else render();
+  }
+
+  function wifiFields() {
+    if (wifi.phase) return el('p', { role: 'status', text: wifiSteps[wifi.phase] });
+    // The join is followed by /api/check. Keep the picker and Rescan
+    // unavailable until both have finished. Ignore queued edits as well.
+    if (ui.busy) return el('p', { role: 'status', text: 'Checking the network…' });
+    return [
+      el('div', { class: 'actions' },
+        el('label', { for: 'wifi-list', text: 'WPA2 or WPA3 Personal' }),
+        el('button', { type: 'button', text: 'Rescan', onclick: () => { invalidateNavigation(); return wifiAction('scan'); } })),
+      el('div', { class: 'fields' },
+        el('label', { for: 'wifi-list', text: 'Network' }),
+        el('select', { id: 'wifi-list', onchange: (event) => {
+          invalidateNavigation();
+          const n = wifi.networks[Number(event.target.value)];
+          wifi.ssid = n ? n.ssid : '';
+          wifi.security = n ? n.security : '';
+          render();
+        } }, el('option', { value: '-1', text: 'Enter a hidden network' }),
+          wifi.networks.map((n, index) => el('option', { value: index, selected: n.ssid === wifi.ssid && n.security === wifi.security,
+            text: `${n.ssid} (${n.security}, ${n.signal} dBm)` }))),
+        !wifi.security && textField('wifi-name', 'Network name', wifi.ssid, '', (value) => { invalidateNavigation(); wifi.ssid = value; }),
+        textField('wifi-password', 'Password', '', '', () => {}, 'password')),
+    ];
   }
 
   // ---- Screens -----------------------------------------------------------------
@@ -427,6 +528,9 @@
     const sameScreen = ui.rendered === ui.screen;
     const view = SCREENS[ui.screen]();
     app.replaceChildren(view.node);
+    if (ui.screen === 'software' && wifi.phase === 'checking') {
+      for (const input of app.querySelectorAll('input')) input.disabled = true;
+    }
     hint(view.hint);
     if (ui.dialog) app.append(ui.dialog.node);
     ui.rendered = ui.screen;
@@ -469,6 +573,20 @@
       focus: '#next',
     }),
 
+    resetFailed: () => ({
+      node: card(0, 'Check the network connection', [
+        el('p', { text: 'No drive has been changed.' }),
+      ], [
+        el('button', { type: 'button', onclick: askPowerOff, text: 'Turn off' }),
+        el('button', { type: 'button', class: 'primary', 'data-focus': true, text: 'Retry', onclick: () => {
+          ui.error = '';
+          go('loading');
+          void refresh();
+        } }),
+      ]),
+      hint: 'Enter retry',
+    }),
+
     preflight: () => ({
       node: card(0, 'The installer cannot start', [
         el('p', { class: 'notice', text: ui.server.error }),
@@ -506,19 +624,29 @@
         textField('dns', 'DNS', ui.choices.dns, '192.0.2.53', (value) => { ui.choices.dns = value; })) : null;
       return {
         node: card(2, 'Network', [
-          adapterBlock,
-          el('h2', { text: 'Address' }),
+          ui.choices.network !== 'wifi' && adapterBlock,
           el('div', { class: 'options', role: 'radiogroup' },
-            option('network', 'dhcp', ui.choices.network === 'dhcp', 'Wired DHCP', ['Recommended; configure automatically'], (value) => { ui.choices.network = value; render(); }),
-            option('network', 'static', ui.choices.network === 'static', 'Static IPv4', ['Set address, gateway, and DNS'], (value) => { ui.choices.network = value; render(); })),
+            option('network', 'dhcp', ui.choices.network === 'dhcp', 'Wired DHCP', ['Recommended; configure automatically'], chooseTransport),
+            option('network', 'static', ui.choices.network === 'static', 'Static IPv4', ['Set address, gateway, and DNS'], chooseTransport),
+            ui.server.wifi && option('network', 'wifi', ui.choices.network === 'wifi', 'Wi-Fi', ['Automatic IPv4'], chooseTransport)),
+          ui.choices.network === 'wifi' && wifiFields(),
           staticFields,
         ], navButtons('Back', 'Continue')),
         hint: '↑/↓ select · Tab next field · Enter continue · Esc back',
       };
     },
 
-    software: () => ({
+    // An offline installer installs its own release: nothing to choose.
+    software: () => (ui.server.offline ? {
       node: card(3, 'Software', [
+        wifi.phase && el('p', { role: 'status', text: wifiSteps[wifi.phase] }),
+        el('h2', { text: ui.server.offline.release }),
+        el('p', { text: ui.server.offline.text }),
+      ], navButtons('Back', 'Continue')),
+      hint: 'Enter continue · Esc back',
+    } : {
+      node: card(3, 'Software', [
+        wifi.phase && el('p', { role: 'status', text: wifiSteps[wifi.phase] }),
         el('h2', { text: 'Release source' }),
         el('div', { class: 'options', role: 'radiogroup' },
           option('source', 'official', !ui.customSource, 'Official releases', ['The public YouEye repository'], () => { chooseSource(false); }),
@@ -577,14 +705,14 @@
       const adapter = (ui.server.adapters || []).find((entry) => entry.mac === c.adapter_mac);
       const rows = [
         ['Drive', [`${disk.model || 'Unknown model'} · ${friendlySize(disk.size)}`, el('span', { class: 'mono', text: disk.path })]],
-        ['Network', c.network === 'static' ? `Static IPv4 ${c.address}` : 'Wired DHCP'],
-        ['Software', `${channel ? channel.title : c.channel} · ${ui.customSource ? 'Repository URL' : 'Official releases'}`],
+        ['Network', c.network === 'wifi' ? `Wi-Fi (${wifi.ssid})` : c.network === 'static' ? `Static IPv4 ${c.address}` : 'Wired DHCP'],
+        ['Software', ui.server.offline ? `${ui.server.offline.release} · offline installer` : `${channel ? channel.title : c.channel} · ${ui.customSource ? 'Repository URL' : 'Official releases'}`],
         ['SSH', c.ssh_key ? `Public key ${c.ssh_key.trim().slice(0, 32)}…` : 'No SSH key'],
         ['Console', ui.consoleSummary],
       ];
       const technical = [
         ['Drive', `${disk.path} · ${disk.size} · serial ${disk.serial}`, 'mono'],
-        adapter ? ['Adapter', `${adapter.name} · ${adapter.mac}`, 'mono'] : null,
+        adapter ? [c.network === 'wifi' ? 'Ethernet fallback' : 'Adapter', `${adapter.name} (${adapter.mac})`, 'mono'] : null,
         ui.customSource ? ['Repository', c.repository, 'mono'] : null,
         ['Source tree', ui.server.source_tree, 'mono'],
         ['Layout', '1 GiB ESP · 4 GiB Recovery · 6 GiB System A · 6 GiB System B · 4 GiB State; YE-DATA uses the rest'],
@@ -657,7 +785,11 @@
   }
 
   async function next() {
-    if (ui.busy || ui.dialog) return;
+    if (ui.busy || ui.dialog || wifi.phase) return;
+    const ticket = ++ui.navigation;
+    const screen = ui.screen;
+    const selection = JSON.stringify(choices());
+    const current = () => ticket === ui.navigation && ui.screen === screen && selection === JSON.stringify(choices());
     ui.busy = true;
     ui.error = '';
     try {
@@ -670,11 +802,19 @@
           await check();
           break;
         case 'network':
+          if (ui.choices.network === 'wifi') {
+            const input = document.getElementById('wifi-password');
+            const credentials = { ssid: wifi.ssid, security: wifi.security, password: input.value };
+            input.value = '';
+            if (!await wifiAction('join', { credentials }) || !current()) return;
+          }
           await check();
           break;
         case 'software':
           if (ui.customSource && !ui.choices.repository.trim()) throw new Error(CUSTOM_REPOSITORY_REQUIRED);
           await check();
+          if (!current()) return;
+          if (ui.choices.network === 'wifi' && !await wifiAction('check', { choices: choices() })) return;
           break;
         case 'ssh':
           if (ui.sshPaste && !ui.choices.ssh_key.trim()) throw new Error('Paste a public SSH key, or select No SSH key.');
@@ -705,16 +845,27 @@
         default:
           return;
       }
-      ui.busy = false;
-      go(screenAfter(ui.screen));
+      if (current()) go(screenAfter(screen));
     } catch (error) {
-      ui.busy = false;
+      if (!current()) return;
       ui.error = error.message;
       showError();
+    } finally {
+      if (ticket === ui.navigation) {
+        ui.busy = false;
+        if (ui.screen === 'network' && ui.choices.network === 'wifi') render();
+      }
     }
   }
 
   function back() {
+    if (ui.screen === 'network' || ui.screen === 'software') invalidateNavigation();
+    if ((ui.screen === 'network' || ui.screen === 'software') && ui.choices.network === 'wifi') {
+      ui.busy = false;
+      if (ui.screen === 'software') go('network');
+      chooseTransport('dhcp');
+      return;
+    }
     if (ui.busy) return;
     ui.error = '';
     if (ui.screen === 'welcome') return askPowerOff();

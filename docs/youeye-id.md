@@ -99,12 +99,18 @@ app installed before a change may keep showing the old name; the field's hint sa
   (`identityOperation` in `lib/identity/internal-api.ts`; `lib/identity/operations.ts` lists the modules). In the
   Control Panel the call is a `POST /internal/v1/<name>` with the arguments as JSON; YouEye ID answers with the
   result, or with the error (its name, message, code and details: 422), so callers tell a refusal from a failure as
-  before; 503 when its database could not run the call (below). There is no operation that runs SQL it is given, and none that hands out a signing key.
+  before; 503 when its database could not run the call (below). An operation this YouEye ID does not have (an older
+  one beside a newer Control Panel) answers 404 "No such operation": the caller gets `IdentityOperationMissingError`,
+  an answer and not "not answering", and uses the older operations instead (the admission loop does). There is no
+  operation that runs SQL it is given, and none that hands out a signing key.
 - A call carries the service token Spine makes (`/var/lib/youeye/config/identity-service-token` in the Control
   Panel, its copy `/etc/youeye-id/service-token` in youeye-id) and must come from youeye-control's address. Any
   other process with the code (the Control Panel itself) refuses the calls. Caddy's routes never forward `/internal/`, and the Control Panel's own
   server answers it with 404.
 - The session check is a call too, kept for 5 seconds per session (`lib/auth/session.ts`).
+- **youeye-api** ([youeye-api.md](youeye-api.md)) uses the same door for four operations only (`API_OPERATIONS`:
+  `agents.apps`, `agents.check`, `agents.record`, `agents.site`), with its own key (`/etc/youeye-id/api-token`) and only from the
+  address in `/etc/youeye-id/api-address`. Both are read at each call; any other operation from it is refused.
 
 ## When it does not answer
 
@@ -169,6 +175,9 @@ operation refused.
     nothing changed. If it stops between YouEye ID's commit and its own step, the person is restored and the 409 says
     so; saving them in Manage enables them in YouEye AI again. For a person an older release enabled, the mark is
     cleared only once YouEye AI has taken them back (the loop tries again an hour later).
+  - **Drive.** The removal dialog also asks whether the person's Drive Home is deleted when the removal is final
+    (`?deleteHome=true`; unticked, the Home stays until an admin deletes it); each removal asks again, and Restore
+    unmarks it. Their Drive connections end at once and their device passwords wait for a Restore ([Drive](drive.md)).
   - Enabling a removed person through Manage or `PATCH` is refused (409 `disposition_required`): Restore is the way.
     A Restore tried again after a failure counts an app whose data it already handed back as restored, not lost.
   - Reinstalling an app that kept its data while a person with data in it is removed adopts the data; that person's
@@ -178,7 +187,10 @@ operation refused.
     by the administrator who removed them while still one, else the appliance owner. A refusal is kept in
     `removal_error` (People shows "Removal waiting"), logged once and tried again an hour later. **Remove now**
     (`?now=true`, `youeye user delete <user> --now --yes`, or on the removed person in People) makes it final at
-    once; it destroys no data. A removed person's username stays taken until the removal is final: creating it
+    once; it destroys no data. Their app keys (the vault, docs/app-manifest.md "App keys") stay through the 7 days but
+    are never handed out while they are removed; when the removal is final each key YouEye made is removed in its app
+    (the app's api-user `remove:` steps, best effort) and their vault entries go. An hourly pass removes any entry of a
+    person YouEye ID no longer has. A removed person's username stays taken until the removal is final: creating it
     answers 409 `username_held` with the date (a taken one, 409 `username_taken`). Their email is held too: creating a
     person with it, or changing someone's email to it, answers 409 `name_held` (`field: email`, "<email> belongs to a
     person removed until <date>: restore them, or choose another").
@@ -312,6 +324,35 @@ Rules (`application/o/authorize/route.ts`, `token/route.ts`):
   there); `token`, `userinfo`, `jwks` and `revoke` use `id.youeye:3002`. An app that reads discovery through the
   public host gets public back-channel endpoints instead; the issuer stays the same.
 - The core clients use the public issuer `https://<identity host>/application/o/<clientId>/`.
+- **An app client on the public issuer** (manifest `sso.public_issuer`, 0.11.0+; the `public_issuer` column of
+  `identity_clients`): for OIDC clients that refuse an http issuer (SiYuan's go-oidc, several Python libraries).
+  Its discovery, ID tokens and logout tokens carry `https://<identity host>/application/o/<clientId>/`
+  (`usesInternalIssuer` in `issuer.ts`), and its `${sso.issuer}` and `${sso.discovery_url}` are the https ones. The
+  app reaches the identity host through the box's own address (its egress rule allows it) and trusts its certificate
+  through the box's CA bundle mounted in every app with `sso:`. Turning the field on or off in a release changes the
+  installed client's issuer at the update (`set-sso-issuer`, undone by a rollback); an app that signs in through
+  `setup/sso.yaml` keeps its issuer kind until sign-in is turned off and on again, so its setup file and its client
+  always agree.
+- **A domain rename changes a public issuer.** The issuer of such a client follows the identity host, so after a
+  rename it is `https://<new identity host>/application/o/<clientId>/` (the app's `${sso.issuer}` and
+  `${sso.discovery_url}` follow at the rename). An app that keys its people by issuer and subject, rather than by
+  e-mail or username, may then see them as new people and make new accounts for them. Clients on the internal issuer
+  keep `http://id.youeye:3002/…` through a rename.
+- **The box's names inside app networks.** Each app bridge answers the box's names itself, with the address Pi-hole
+  gives them (`appBoxNamesDnsConfig` in `lib/incus/app-network.ts`): `address=/<domain>/<ip>` for the domain and every
+  name under it, and `address=` plus `local=` for the identity host alone, so the bridge answers its AAAA with no data
+  instead of passing it on. Pi-hole has a host record for the identity host, the Control Panel, Pi-hole's own page, the
+  dashboard when it has a name of its own, and every installed app's web address (`syncBoxHostRecords` in
+  `lib/apps/box-names-dns.ts`), so their AAAA get no data too, on the bridges and for the household. Without that the
+  upstream answered NXDOMAIN for a name under a local domain, and musl-based programs (Alpine-based images) gave up on
+  the name although its A record exists. The domain itself gets no host record and no `local=`, so its MX, TXT and NS
+  (the certificate's DNS check) still come from its name servers. A domain or address change writes Pi-hole and every
+  bridge at once; a bridge whose app is busy (an update, a removal) and host records that could not be written then
+  follow at the health pass, which never writes names older than the last change. Host records that can't be written are
+  removed meanwhile, so the names answer from the wildcard line at the new address.
+- **CORS on an app's own documents.** A browser-side OIDC client (Grimmory's web app reads the per-app discovery
+  document) gets `Access-Control-Allow-Origin` for the app's own address: the request's `Origin` when it is one of the
+  client's redirect origins, never `*` and never with credentials (`client-cors.ts`).
 
 ## Tokens and claims
 
@@ -464,7 +505,7 @@ The Market does the wiring from the manifest; see [market.md](market.md) (Sign-i
   app's Access settings.
 
 An app with `sso:` gets an Incus proxy device to YouEye ID (gateway port 3002), egress to it, and the Caddy root CA
-in its OCI containers. The first time a user opens an app client, YouEye ID shows a consent page with the scopes
+in its OCI containers (an update that adds `sso:` gives an installed app the same; market.md, "Updates"). The first time a user opens an app client, YouEye ID shows a consent page with the scopes
 and any runtime permissions. Consent is stored per user and client and asked again only for new scopes. The page's
 answer (`POST /application/o/authorize`) counts only with an `Origin` equal to the page's own: apps are same-site
 with `id.<domain>`, so the `SameSite=lax` ID cookie alone would let an app's page post an approval.
@@ -494,6 +535,144 @@ the bare domain, with no credentials or fragment. Anything else falls back to th
 open redirect. The identity host's `/` also goes to the dashboard. Sign-in pages are sent with
 `Cache-Control: no-store`. When debugging a failed return, record paths and whether the return field was present;
 never record passwords, cookies, OAuth state or codes.
+
+## AI agents
+
+An AI agent signs in with the person's YouEye account to the box's `/mcp` (served by youeye-api,
+[youeye-api.md](youeye-api.md)), or the person gives a script a personal key. All of it is in `lib/identity/agents.ts`,
+its tables in `agents-schema.ts` (part of YouEye ID's schema).
+
+- **Registration** (`POST /oauth/register`, RFC 7591): public clients only (`token_endpoint_auth_method` `none`),
+  `client_id` `youeye-agent-<uuid>`, return addresses on the person's computer (`http://127.0.0.1`, `localhost` or
+  `[::1]`, any port at use: RFC 8252), a reverse-DNS app scheme (`com.example.app:/…`, RFC 8252 7.1) or a known
+  agent's own word (`cursor`, `vscode`, `vscode-insiders`, `windsurf`, `zed`); never a web site and no other one-word
+  scheme, since browsers' own (`microsoft-edge:https://…`, `googlechrome://…`, `x-safari-https://…`,
+  `view-source:…`) would open a web site with the code. Of a list, those allowed are registered and the rest dropped
+  (VS Code sends a web address beside its loopback one); none allowed is refused. The consent page checks a return
+  address by these rules again, so an agent registered before them cannot use one they refuse. At most 10
+  registrations an hour from one address (the client address of `lib/auth/client-address.ts`, an IPv6 one by its
+  /64; those whose address is not known share 100), 1000 in all, counted under one lock, so one computer cannot keep
+  the others from registering. Registered agents no grant names go
+  after a day.
+- **Consent** (`/oauth/agent/authorize`): PKCE S256 and `resource=https://<domain>/mcp` (RFC 8707; the only resource)
+  are required. The page names the agent and the person, says where the answer goes (a program on this computer,
+  `localhost:<port>`, or the app that opens `<scheme>://<host>`), ticks what it asked for of what is offered, lists the
+  apps the agent may use as the person (none ticked unless the grant had them; "Also make changes" under an app that
+  offers it), and posts
+  back only from its own origin (its referrer policy is `same-origin`, so the browser sends `Origin`; a post with
+  `Origin: null` is refused). A refusal goes back to the agent as `access_denied`, `invalid_scope`, `invalid_target`,
+  `unauthorized_client` or `invalid_request`. Allowing makes or updates the person's one grant for that agent (`identity_agent_grants`,
+  kind `agent`: scopes, per-app access, an expiry) and a code (10 minutes, once). The answer carries `iss` (RFC 9207).
+- **Tokens** (`/oauth/agent/token`): `authorization_code` with the verifier, and `refresh_token`. The access token is
+  an RS256 JWT of YouEye ID's key, an hour, audience `https://<domain>/mcp`, with the grant's id (`gid`) and its
+  refresh family (`fid`); the refresh token is random, kept as its SHA-256, 30 days, rotated at each use. A used
+  refresh token presented again revokes its family: the family gets no new token, and the check refuses the access
+  tokens it gave from the next call (its revoked rows are kept while any token of it could still be used). A code
+  presented again with its verifier and return address does the same to the family its first use began (RFC 6749
+  4.1.2); the code alone ends nothing, so one seen in a log cannot sign the agent out. Every new token carries the
+  grant's scopes as they are then; a `resource` other than the box's `/mcp` is `invalid_target` (RFC 8707) before
+  the code or refresh token is used. A used token goes a day after its own end, also while its family lives.
+- **Personal keys** (`yek_…`, Settings): a grant of kind `key` with a name, scopes and a lifetime (30, 90 or 365 days,
+  or none); YouEye keeps its SHA-256 and its last four characters. 50 that still work at most per person (expired
+  ones do not count); the 51st is refused with `key_limit`, and Settings says to revoke one.
+- **The check** (`agents.check`, youeye-api at every call): the credential and the resource youeye-api serves; the
+  grant is read each time and must be live (not removed, not expired, its person active); its scopes as they are now
+  decide, so a scope added or taken away in Settings holds from the next call. `box:manage` counts only
+  for an admin, read at the call; it is offered to an admin's agents only, never to a personal key
+  (`grantableAgentScopes(admin, kind)`). `agents.grantHolds` (the Control Panel only) answers whether a grant still
+  holds a scope for its person, as the check would: an agent's waiting request is allowed only then
+  ([youeye-api.md](youeye-api.md#managing-the-box)). `agents.record` writes one activity line per tool call (`identity_agent_activity`,
+  kept 90 days).
+- **Apps, as the person** (`lib/identity/agent-apps.ts`). The Control Panel sends the whole list of installed apps
+  that offer agents tools (`agents.syncApps`, `lib/agents/app-catalog.ts`: at its start, after every app change and
+  every 10 minutes; an app being updated or whose manifest cannot be read keeps its last entry) into
+  `identity_agent_apps` (app id, entry: name, address, sign-in, tools, MCP server address). `agents.offeredApps` is
+  the apps a person may open now (admission), for the consent page and Settings. A grant's `apps` (app id → `read` or
+  `change`) are narrowed when kept: only offered apps, `change` only where the app has a change tool or an MCP
+  server. A save on the consent page or in Settings changes only the apps offered now: a tick for an app that is
+  away (being updated, removed for a while, not open to the person for now) stays, and works again when it is back.
+  The consent page and Settings → Details post the apps they showed, and only those change: an app that came back
+  while the page was open keeps its tick, and when the page could not read the apps, Allow changes none (the agent
+  connects with the apps it had). `agents.apps` (youeye-api, at every call) checks the credential again (as `agents.check`) and answers the
+  grant's apps that are still listed and that the person may open now; with `token: true` and one app that signs in
+  with YouEye ID (`provision: identity`), a 5-minute access token for the app's own client (`client_id` the app's,
+  scope `openid profile email`, the person as `sub`).
+- **Settings** (the person's own, through the internal API): `agents.list`, `agents.update` (scopes, apps, name; a scope
+  the grant holds that the person can no longer give, an admin's after they stopped being one, may be kept or taken
+  away, never added again),
+  `agents.revoke` (the grant, its refresh tokens, codes and timeline access at once), `agents.createKey` (scopes and apps),
+  `agents.activity`;
+  `agents.allActivity` reads every person's lines, for an admins' view. Removed and expired grants go after 90 days.
+- **Backups and copies.** The tables are in `youeye_id`, so a backup and a restore carry the grants and keys. An
+  independent copy removes them all with their tokens: agents connected to the source do not reach the copy.
+
+### Timeline entries for agents
+
+A person's timeline entries are encrypted with a key only their timeline PIN makes ([timeline-collection.md](timeline-collection.md#encryption)).
+An agent with `timeline:read` reads only how many entries each part holds until the person lets it read the entries.
+They do that with the PIN, once, and the agent's own credential is then the only thing that opens the key: neither
+YouEye ID nor the dashboard alone can read the entries for it. Source: `shared/agent-timeline-seal.ts` (the
+cryptography), `lib/identity/agent-timeline.ts` and `agents.ts` (YouEye ID), `lib/identity/agent-timeline-dashboard.ts`
+(YouEye ID asking the dashboard), `ui/src/app/api/agent-timeline/` and `ui/src/lib/agents/timeline-read.ts` (the
+dashboard).
+
+- **Seal keys.** Each sign-in of an agent (its refresh family) and each personal key has an X25519 key pair. The public
+  half is kept in clear. The private half is kept only sealed (AES-256-GCM under a key HKDF makes from the secret)
+  under the code, then under each refresh token (sealed again at each rotation), or under the personal key. A spent
+  code or refresh token keeps only the seal key's id and public half (the sealed private half goes as it is used); a
+  burned sign-in, a removed grant and a copy of the box to new hardware keep none of it. Access tokens carry the private half in clear (claim `tsk`; signed, not encrypted), so youeye-api has it for
+  the call it makes: whoever holds an agent's access token (or a copy of YouEye ID's database together with the
+  agent's refresh token) holds its seal key, as they already hold its access. YouEye ID's database without the agent's
+  credential holds nothing that opens it. A sign-in from before seal keys gets one at its next refresh; until then
+  Settings says to connect the agent again.
+- **Allowing.** On the consent page (under the timeline row, "Also read the entries", with the PIN and how long) or later
+  in Settings → Keys and access (an agent's Details, or under a personal key that holds `timeline:read`). The modes: **one-time** (the next read, within a day),
+  **for a while** (an hour, a day, 7 days or 30 days) or **until revoked**. YouEye ID sends the PIN and the
+  sign-in's public seal key to the dashboard (below); the dashboard checks the PIN, derives the timeline key and
+  wraps it to the seal key (ECIES: X25519, HKDF-SHA256 with the context `youeye timeline agent key v1|<identity>|<key
+  id>`, AES-256-GCM). YouEye ID keeps the wrapped key in `identity_agent_timeline` (one row per grant: the mode, its
+  end, the PIN's epoch, a wrapped key per seal key). From Settings it is wrapped to the agent's 20 newest live
+  sign-ins (older ones connect again). The PIN is never kept. The consent page says that what the agent reads goes to
+  the AI service behind it. A wrong PIN shows the page again with the choice kept; after 5 wrong PINs in 10 minutes
+  the dashboard answers "wait" (PIN checks running at the same moment count against those 5 until they finish).
+- **Reading** (`agents.timeline`, youeye-api at each call of `list_my_timeline` or `get_timeline_entry`): the
+  credential is checked as in `agents.check`; with a live row and a wrapped key for this credential's seal key, YouEye
+  ID answers the wrapped key and the private half the token carries (a one-time row is deleted by the same statement,
+  so of two calls at once only one reads). youeye-api posts both to the dashboard's agent bridge
+  (`/api/agent-bridge/timeline/entries|entry`), which unwraps the key for that request only, checks that it is still
+  the person's key and answers the entries (and the hybrid ones, with the private RSA key it opens). It opens only
+  those it answers: typing the PIN also brings the person's timeline index up to date
+  ([timeline-collection.md](timeline-collection.md#encryption)); youeye-api waits up to a minute for a list, for a
+  timeline with thousands of entries added since. Filters: `part`,
+  `app`, `type`, `from` and `to` (an ISO 8601 time with its zone, or a date: youeye-api makes it a whole day in UTC),
+  `sort`, `limit` (1–50) and `offset`; the dashboard answers 400 to one it cannot use rather than dropping it.
+  Otherwise the answer is the counts with a hint: ask the person in Settings, or connect again (allowed for another
+  sign-in).
+- **What ends it.** Removing the agent or key, taking away `timeline:read`, Stop reading entries in Settings, the
+  mode's end (a one-time read is used up when it is taken, also when the read then fails) and a new PIN. After a new
+  PIN the old key opens nothing: at the next read the dashboard answers `409 stale` and youeye-api has YouEye ID forget
+  that wrapped key (`agents.timelineForget`, only the key it was given), and Settings' list compares each row's
+  epoch with the dashboard's and deletes the old ones. A refresh token used twice burns its sign-in (as above), and
+  the key wrapped to that sign-in's seal key goes with it. The daily prune takes ended rows and rows of removed grants
+  or grants without `timeline:read`. A copy of the box to new hardware takes none of them.
+- **Every read in the activity.** The activity line of a read names its entries (`entries` on
+  `identity_agent_activity`: id, part, when added; at most 50), and Settings lists them under Lately (the newest 20
+  calls, then older ones with Show older, as long as the activity is kept): in the agent's
+  Details, and under a personal key that holds `timeline:read`. A personal key made before seal keys is told to make
+  a new key, since it can never be given the entries.
+- **YouEye ID and the dashboard.** YouEye ID asks the dashboard on its own port (`POST
+  http://youeye-ui.<container domain>:3000/api/agent-timeline/wrap|status`), which its network rules already allow.
+  Each request is an RS256 JWT of YouEye ID's OAuth key: issuer the dashboard's client issuer, audience
+  `youeye-ui-agent-timeline`, type `youeye-agent-timeline+jwt`, `sub` the person, `bh` the SHA-256 of the body, `act`
+  the action (`wrap` or `status`), a minute, used once; a body over 16 KiB is refused unread. The dashboard checks it with YouEye ID's keys (discovery and `/oauth/jwks` on its internal
+  address, as for its sign-in), answers and keeps nothing of the request: `wrap` → `ok` with the wrapped keys and the epoch, or
+  `wrong-pin`, `no-pin`, `wait`; `status` → whether the person has a PIN, and its epoch (a hash of the PIN's salt,
+  new with every PIN).
+- **Internal API** (Settings, through `PUT` and `DELETE /settings/api/agents/<id>/timeline`): `agents.timelineAllow`
+  (grant, PIN, mode, hours) and `agents.timelineStop`; `agents.list`
+  shows each grant's `timeline` (mode and end) and `timelineReady` (whether it has a seal key to wrap to).
+- **Older YouEye.** New tables and columns only. An older YouEye ID (after a System rollback) ignores them: its agents
+  read counts only, and the next newer YouEye ID's prune removes rows it left for removed grants or scopes.
 
 ## Admin and test endpoints
 

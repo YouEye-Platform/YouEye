@@ -123,6 +123,24 @@ func openObject(root, source string, media bool) (*os.File, int64, error) {
 	return f, n, nil
 }
 
+// openCached looks in the host's release cache, then in the box's offline
+// bundle (OfflineRoot). A URL in neither is os.ErrNotExist. The offline
+// bundle only ever adds files: one it can't give whole and unchanged (a file
+// list or an object damaged or half removed) is a miss, so the file comes from
+// the network as on any other box.
+func openCached(source string) (*os.File, int64, error) {
+	f, n, e := Open(Root(), source)
+	if os.IsNotExist(e) {
+		if root := OfflineRoot(); root != "" {
+			if f, n, e := Open(root, source); e == nil {
+				return f, n, nil
+			}
+		}
+		return nil, 0, os.ErrNotExist
+	}
+	return f, n, e
+}
+
 type transport struct{ next http.RoundTripper }
 
 type liveDiscoveryKey struct{}
@@ -148,7 +166,7 @@ func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	var n int64
 	e := error(os.ErrNotExist)
 	if live, _ := req.Context().Value(liveDiscoveryKey{}).(bool); !live && !uncachedVerification(req.Context()) {
-		f, n, e = Open(Root(), req.URL.String())
+		f, n, e = openCached(req.URL.String())
 	}
 	if os.IsNotExist(e) {
 		return roundTripRetryingConnect(t.next, req)

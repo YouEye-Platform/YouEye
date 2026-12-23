@@ -1,16 +1,18 @@
 "use client";
 
 import { useLocale, useTranslations as useInterfaceTranslations } from "next-intl";
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { AlertCircle, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { AppSection, groupClass, rowClass } from "./app-section";
+import { UNREAD, useLostAnswer, useReads, useWhileWaiting } from "./section-reads";
 import {
-  type AppConnection, type AppLink, type ConnectionSuggestion, type InternetGrant, type ProviderChoice, connectionState, grantHosts,
-  linkState, linkTitle, pendingSuggestionsFor, shownLinks, suggestionNames, switchTargets,
+  type AppConnection, type AppLink, type ConnectionSuggestion, type InternetGrant, type ProviderChoice, approvableCount, connectionState, grantHosts,
+  linkState, linkTitle, setUpSoon, pendingSuggestionsFor, shownLinks, suggestionNames, switchTargets,
 } from "./app-connections-model";
 import { connectionSuggestions } from "./connection-suggestions-store";
+import { ConnectionKeyForm } from "@/components/connections/connection-key-form";
 
 async function csrfToken(): Promise<string> {
   const res = await fetch("/settings/api/auth/csrf", { cache: "no-store" });
@@ -91,18 +93,23 @@ type Confirming =
  * (`POST /api/bridges/links`): off undoes what the app's file set up, on runs it again; a failed run says why, and
  * Try again repeats the same request.
  */
-export function AppConnections({ appId, appName, nameOf }: {
+export function AppConnections({ appId, appName, nameOf, onWaitingChange, again = 0 }: {
   appId: string;
   appName: string;
   /** An installed app's display name, `undefined` for an app that is not installed. */
   nameOf: (id: string) => string | undefined;
+  onWaitingChange?: (count: number) => void;
+  /** Changes when the app was started, stopped or restarted, or the tab was opened: what is shown is read again then. */
+  again?: number;
 }) {
   const translateInterface = useInterfaceTranslations("interface");
+  const keyText = useInterfaceTranslations("connectionKey");
   const locale = useLocale();
   const lastTried = (at: string) => {
     const when = new Date(at);
     return Number.isNaN(when.getTime()) ? "" : when.toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" });
   };
+  const there = useRef(false);
   const [connections, setConnections] = useState<AppConnection[]>([]);
   const [suggestions, setSuggestions] = useState<ConnectionSuggestion[]>([]);
   const [grants, setGrants] = useState<InternetGrant[]>([]);
@@ -111,47 +118,68 @@ export function AppConnections({ appId, appName, nameOf }: {
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState<Busy | null>(null);
-  // A failed change stays beside its row: our sentence, and the server's own words under it when it gave them.
-  const [rowError, setRowError] = useState<{ id: string; detail: string; partial?: boolean } | null>(null);
   // Apps an approval restarted to finish it (an app whose image has no DHCP client), said beside the new connection.
   const [restartNotice, setRestartNotice] = useState<{ id: string; apps: string[] } | null>(null);
   const rowIds = useId();
   const [confirm, setConfirm] = useState<Confirming | null>(null);
+  // The connection whose Add your key form is open.
+  const [addingKey, setAddingKey] = useState<string | null>(null);
 
-  const show = useCallback((read: Awaited<ReturnType<typeof readConnections>>) => {
-    if (read) {
+  // What is shown stays when a read fails (a key may be half typed), except after a change made here (`load`): then it
+  // is not known any more.
+  const reads = useReads();
+  // A failed change stays beside its row: our sentence, and the server's own words under it when it gave them.
+  const [lost, { errors, unsure }] = useLostAnswer<ConnectionsRead, { detail: string; partial?: boolean }>();
+  const load = useCallback(async (quiet = false) => {
+    const turn = reads.begin();
+    const read = await readConnections(appId);
+    if (!read) {
+      if (turn.failed()) setLoadFailed((already) => already || !quiet || !there.current);
+      setLoading(false);
+      return;
+    }
+    if (turn.counts()) {
+      there.current = true;
       setConnections(read.connections);
       setSuggestions(read.suggestions);
+      onWaitingChange?.(approvableCount(appId, read.suggestions));
       setGrants(read.grants);
       setChoices(read.choices);
       setLinks(read.links);
+      setLoadFailed(false);
+      lost.seen(read);
     }
-    setLoadFailed(!read);
     setLoading(false);
-  }, []);
-  const load = useCallback(async () => show(await readConnections(appId)), [appId, show]);
-
-  useEffect(() => {
-    let live = true;
-    void readConnections(appId).then((read) => { if (live) show(read); });
-    return () => { live = false; };
-  }, [appId, show]);
+  }, [appId, onWaitingChange, reads, lost]);
+  useEffect(() => { void load(true); }, [load, again]);
+  // A start only asks for the setup of its connections: the box runs it a moment later, by itself.
+  const settingUp = busy === null && (connections.some(setUpSoon) || links.some((link) => link.pending !== undefined));
+  const ask = useCallback(() => void load(true), [load]);
+  useWhileWaiting(settingUp, ask, { every: 4000, times: 45, again });
+  useWhileWaiting((loadFailed || unsure) && busy === null, ask, { ...UNREAD, again });
 
   const fallback = translateInterface("m5b2cc4b8f41d");
-  async function run(target: Busy, request: (csrf: string) => Promise<Response>, done?: (res: Response) => Promise<void>) {
+  /** `made`: a later answer has the change (`useLostAnswer`): most take their row away. */
+  async function run(target: Busy, request: (csrf: string) => Promise<Response>, { done, made = (now) => ![...now.connections, ...now.suggestions, ...now.grants].some((row) => row.id === target.id) }: {
+    done?: (res: Response) => Promise<void>; made?: (now: ConnectionsRead) => boolean;
+  } = {}) {
     if (busy) return;
     setBusy(target);
-    setRowError(null);
     setRestartNotice(null);
+    lost.begin(target.id);
+    let res: Response | null = null;
     try {
-      const res = await request(await csrfToken());
-      if (!res.ok) setRowError({ id: target.id, ...(await failureReason(res)) });
-      else await done?.(res);
+      res = await request(await csrfToken());
+      reads.changed();
+      if (!res.ok) {
+        lost.failed({ key: target.id, error: await failureReason(res), answer: res, made });
+      } else await done?.(res);
       // Read the lists again even after a failure: the change may have been made elsewhere (the CLI, another
       // admin), or half made (a connection created whose activation failed).
       await load();
     } catch {
-      setRowError({ id: target.id, detail: "" });
+      lost.failed({ key: target.id, error: { detail: "" }, answer: res, made });
+      await load(true);
     } finally {
       setBusy(null);
     }
@@ -161,11 +189,11 @@ export function AppConnections({ appId, appName, nameOf }: {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
     body: JSON.stringify({ action: "approve", id: s.id }),
-  }), async (res) => {
+  }), { done: async (res) => {
     const answer = await res.clone().json().catch(() => null) as { bridgeId?: unknown; restarted?: unknown } | null;
     const apps = Array.isArray(answer?.restarted) ? answer.restarted.filter((app): app is string => typeof app === "string") : [];
     if (typeof answer?.bridgeId === "string" && apps.length > 0) setRestartNotice({ id: answer.bridgeId, apps });
-  });
+  } });
   const dismiss = (s: ConnectionSuggestion) => run({ id: s.id, action: "dismiss" }, (csrf) => fetch("/api/suggestions", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
@@ -184,7 +212,7 @@ export function AppConnections({ appId, appName, nameOf }: {
     method: "PATCH",
     headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
     body: JSON.stringify({ action: "activate" }),
-  }));
+  }), { made: (now) => now.connections.some((row) => row.id === c.id && row.active && !row.rewirePending && row.lastWiring?.state !== "failed") });
 
   const switchTo = (c: AppConnection, to: string) => run({ id: c.id, action: "switch", to }, (csrf) => fetch("/api/bridges/switch", {
     method: "POST",
@@ -192,23 +220,31 @@ export function AppConnections({ appId, appName, nameOf }: {
     body: JSON.stringify({ from: c.from, replaces: c.to, to }),
   }));
 
+  // Add your key: the person's own key for a connection whose file needed it, checked, kept, and the file run again.
+  const sendKey = async (bridgeId: string, key: string) => fetch(`/api/bridges/${encodeURIComponent(bridgeId)}/key`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "X-CSRF-Token": await csrfToken() },
+    body: JSON.stringify({ key }),
+  });
+
   const turn = (l: AppLink, on: boolean, action: Busy["action"]) => run({ id: l.id, action }, (csrf) => fetch("/api/bridges/links", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
     body: JSON.stringify({ from: l.from, to: l.to, entry: l.entry, on }),
-  }));
+  }), { made: (now) => now.links.some((row) => row.id === l.id && row.on === on && (action !== "retry" || linkState(row).kind === "ok" || linkState(row).kind === "off")) });
 
   const label = (id: string) => nameOf(id) ?? choices.flatMap((ch) => ch.providers).find((p) => p.appId === id)?.name ?? id;
-  const errorFor = (id: string) => rowError?.id === id
-    ? (
+  const errorFor = (id: string) => {
+    const rowError = errors[id];
+    return rowError ? (
       <div role="alert" className="mt-1 text-[13px] text-destructive">
         {!(rowError.partial && rowError.detail) && (
           <p className="flex items-center gap-1.5"><AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden />{fallback}</p>
         )}
         {rowError.detail && <p className="mt-0.5 text-muted-foreground [overflow-wrap:anywhere]">{rowError.detail}</p>}
       </div>
-    )
-    : null;
+    ) : null;
+  };
   const restartedFor = (id: string) => restartNotice?.id === id
     ? restartNotice.apps.map((app) => (
       <p key={app} role="status" className="mt-1 text-[13px] text-muted-foreground">
@@ -309,14 +345,26 @@ export function AppConnections({ appId, appName, nameOf }: {
                       <p className="mt-0.5 text-muted-foreground">{translateInterface("m8d4437d19b9e", { from: label(c.from), to: label(c.to) })}</p>
                       {/* When it last ran: a Try again that fails the same way still shows it ran. */}
                       {lastTried(shown.at) && <p className="mt-0.5 text-muted-foreground tabular-nums">{translateInterface("m003250c66ea6", { time: lastTried(shown.at) })}</p>}
+                      {c.keyNeeded && !c.keyNeeded.mine && <p className="mt-0.5 text-muted-foreground">{c.keyNeeded.anyone ? keyText("noPersonError") : keyText("notMine", { app: c.keyNeeded.name })}</p>}
                     </div>
                   ) : (
                     <p className="mt-0.5 text-[13px] leading-relaxed text-muted-foreground">{state}</p>
                   )}
                   {restartedFor(c.id)}
                   {errorFor(c.id)}
+                  {addingKey === c.id && c.keyNeeded?.mine && (
+                    <div className="settings-panel mt-3">
+                      <ConnectionKeyForm connection={{ ...c, keyNeeded: c.keyNeeded }} fromName={label(c.from)} send={sendKey} autoFocus
+                        onSkip={() => setAddingKey(null)} onDone={() => load()} />
+                    </div>
+                  )}
                 </div>
                 <div className="flex shrink-0 flex-wrap items-center gap-2 self-start sm:self-center">
+                  {shown.kind === "setup-failed" && c.keyNeeded?.mine && addingKey !== c.id && (
+                    <Button size="sm" onClick={() => setAddingKey(c.id)} disabled={busy !== null} aria-describedby={titleId(c.id)}>
+                      {keyText("addKey")}
+                    </Button>
+                  )}
                   {shown.kind === "setup-failed" && (
                     <Button size="sm" onClick={() => void retry(c)} disabled={busy !== null} aria-describedby={titleId(c.id)} aria-busy={mine && busy?.action === "retry"}>
                       {mine && busy?.action === "retry" && spinner}{translateInterface("md8b8392e2c54")}

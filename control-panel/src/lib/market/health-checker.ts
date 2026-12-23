@@ -6,10 +6,10 @@
  * app reconcile queue.
  */
 
-import { APP_PROBER_DEFAULT_PERIOD_MS, getAppProbeResults, probeInstalledApps, resetHealthyBackoff } from './app-prober';
+import { APP_PROBER_DEFAULT_PERIOD_MS, getAppProbeResults, lastListedStart, probeInstalledApps, resetHealthyBackoff } from './app-prober';
 import { reconcileApps } from './reconciler';
 import { startJitteredLoop } from '@/lib/health/jittered-timer';
-import { pushProbeStatusToUI } from '@/lib/ui/app-status';
+import { observeUIStart, pushProbeStatusToUI } from '@/lib/ui/app-status';
 
 /** Whether a check is currently running */
 let isChecking = false;
@@ -78,6 +78,8 @@ export async function refreshHealthCheck(): Promise<void> {
 }
 
 async function pushProbeStatuses(probeResults: Array<{ appId: string; state: string }>): Promise<void> {
+  // Only a change is sent; a dashboard that restarted since the last round gets every status again.
+  observeUIStart(lastListedStart('youeye-ui'));
   await Promise.all(probeResults.map((result) => pushProbeStatusToUI(result.appId, result.state).catch((err) => {
     console.warn(`[health-checker] UI status push failed for ${result.appId}:`, err);
   })));

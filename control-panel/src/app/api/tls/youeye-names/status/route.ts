@@ -5,6 +5,8 @@ import { getCertificateTerms, getNamesReadiness, namesErrorMessage } from '@/lib
 import { runNamesMaintenance } from '@/lib/youeye-names/maintenance';
 import { peekDnsCheck, refreshDnsCheck } from '@/lib/setup/dns-check';
 import { namesFallbackFor } from '@/lib/youeye-names/fallback';
+import { keptForMove } from '@/lib/youeye-names/kept';
+import { settingsService } from '@/lib/settings';
 import {
   readNamesLifecycleState,
   updateNamesLifecycleState,
@@ -65,13 +67,23 @@ export async function GET() {
         since: current.state.since,
       } : null).catch(() => null)
       : null;
+    // A name got in Settings for a box on another address: its certificate is on its way or kept for the Move.
+    // A name the box was set up on and later moved away from is not offered again.
+    const settings = state && state.status !== 'released' ? await settingsService.getRaw() : null;
+    const apart = !!settings && settings.setup_completed === true && settings.domain !== state!.fqdn;
+    const kept = apart ? await keptForMove(state!.fqdn).catch(() => null) : null;
+    const awaitingMove = !!kept || (apart && state!.status === 'provisioning');
     return NextResponse.json(
       {
         active: !!state && state.status !== 'released',
         fallback,
         state: lifecycleStatus(state),
         certificateMatches:
-          !!state && !!certificate && certificate.domains.includes(state.fqdn),
+          !!state && (!!kept || (!!certificate && certificate.domains.includes(state.fqdn))),
+        awaitingMove,
+        // Not the box's address: "use the box certificate" does not apply (the box serves its own anyway).
+        apart,
+        moveReady: !!kept && state!.status !== 'provisioning' && state!.status !== 'renewing' && !!state!.certificate,
         currentTerms,
         serviceReachable: readiness !== null,
         readiness,

@@ -1,0 +1,21 @@
+{
+  "schema": "youeye.drive-versions.v1",
+  "root": "/var/lib/youeye/drive-versions",
+  "mounted": [
+    {
+      "pool": "default",
+      "volume": "ye-home-ada",
+      "snapshots": [
+        "drive-20261221-0900",
+        "drive-20261221-1000"
+      ]
+    },
+    {
+      "pool": "default",
+      "volume": "ye-shared-media",
+      "snapshots": [
+        "drive-20261221-1000"
+      ]
+    }
+  ]
+}

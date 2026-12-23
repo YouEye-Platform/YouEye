@@ -4,8 +4,9 @@ import path from 'node:path';
 import test from 'node:test';
 
 test('explicit integration lifecycle is locked, sensitivity-safe, and read-back verified', async () => {
-  const [manager, store, caddy, network] = await Promise.all([
+  const [manager, environment, store, caddy, network] = await Promise.all([
     readFile(path.join(process.cwd(), 'src/lib/bridges/manager.ts'), 'utf8'),
+    readFile(path.join(process.cwd(), 'src/lib/bridges/environment.ts'), 'utf8'),
     readFile(path.join(process.cwd(), 'src/lib/bridges/store.ts'), 'utf8'),
     readFile(path.join(process.cwd(), 'src/lib/caddy/client.ts'), 'utf8'),
     readFile(path.join(process.cwd(), 'src/lib/incus/app-network.ts'), 'utf8'),
@@ -26,10 +27,16 @@ test('explicit integration lifecycle is locked, sensitivity-safe, and read-back 
   }
   assert.match(manager, /runConnectionWiring\(bridge\.from, bridge\.to, undefined, \{ remove: true, leaving \}\)/);
   assert.match(manager, /withAppLifecycle\(appIds\[index\]/);
-  assert.match(manager, /incusDownloadFile\(fromContainer/);
-  assert.match(manager, /writeContainerFileExact/);
+  assert.match(manager, /await readConnectionAppToken\(fromContainer, oci\)/);
+  assert.match(manager, /await prepareConnectionEnvironment\(fromContainer, oci, bridge\.envMappings\);\s*if \(environment\) \{\s*await environment\.apply\(\);/);
+  // Both runtime kinds send values through the Incus API and check what was actually stored.
+  assert.match(environment, /file: await incusDownloadFile\(container, envPath\(container\)\)/);
+  assert.match(environment, /await incusUploadFile\(container, envPath\(container\), file,.*\);\s*if \(file\.equals\(await incusDownloadFile\(container, envPath\(container\)\)\)\) return;/);
+  assert.match(environment, /incusRequest\('PATCH', instancePath\(container\), \{ config: changes \}\)/);
+  assert.match(environment, /await waitForIncusOperation\(response, 30, 'Connection environment write'\);\s*const current = await readEnvironment\(container, true\);/);
+  assert.match(environment, /Object\.entries\(changes\)\.every\(\(\[key, value\]\) => \(current\.config\[key\] \?\? ''\) === value\)/);
   assert.match(manager, /rollbackErrors\.push\('environment'\)/);
-  assert.doesNotMatch(manager, /YOUEYE_ENV_PAYLOAD|awk -F=/);
+  assert.doesNotMatch(manager + environment, /YOUEYE_ENV_PAYLOAD|awk -F=/);
   assert.match(store, /withAppNetworkOperationLock\('bridge-store'/);
   assert.match(store, /Bridge store is corrupt or insecure/);
   assert.match(caddy, /Scoped app grant did not read back after creation/);

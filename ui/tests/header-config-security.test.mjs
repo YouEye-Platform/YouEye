@@ -32,3 +32,19 @@ test('ui settings bridge returns absolute avatar URLs to cross-origin native app
   assert.match(r, /image: normalizeAvatarUrl\(user\.image, uiBaseUrl\)/);
   assert.match(r, /avatar_url: avatarUrl/);
 });
+
+// Drive's own server (lib/drive-pages.ts; the key checks are in drive-pages.spec.ts).
+test("header config and the unread count answer Drive's server only through its key, without the app list", () => {
+  const config = read("src/app/api/v1/header/config/route.ts");
+  assert.match(config, /const driveCall = claimsDrive\(request\.headers\);/);
+  assert.match(config, /const session = driveCall \? null : await getSession/);
+  assert.match(config, /if \(!user\) return NextResponse\.json\(\{ error: "Drive's key and a person who may use Drive required" \}, \{ status: 403 \}\)/);
+  assert.match(config, /driveCall \? \{ apps: \[\], pins: \[\] \} : getUserAppsWithConfig\(userId\)/);
+  // A native app's token never reaches Drive's branch: it is Drive's only when X-YouEye-App says drive.
+  assert.match(config, /isServiceCall \? \{\} : \{ apps, pins: appsData\.pins \}/);
+  const notifications = read("src/app/api/v1/notifications/route.ts");
+  assert.match(notifications, /if \(claimsDrive\(request\.headers\)\) \{[\s\S]*?return NextResponse\.json\(\{ unread_count: unread \}/);
+  assert.match(notifications, /status: 403/);
+  const bridge = read("src/app/api/ui-bridge/drive/route.ts");
+  assert.match(bridge, /if \(!verifyBridgeToken\(request\)\) return NextResponse\.json\(\{ error: "Unauthorized" \}, \{ status: 401 \}\)/);
+});

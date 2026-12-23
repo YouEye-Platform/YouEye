@@ -14,6 +14,7 @@ import { readInstallMetadata, saveInstallMetadata, removeInstallMetadata, remove
 import { getInstalledApp, removeInstalledApp } from './installed-apps';
 import { removeForwardAuth, removeOAuthClient } from '@/lib/identity/provider';
 import { cleanupAppByScan, clearInstallBlock, isAppRegisteredWithUI, keptDataRefusal } from './reconciler';
+import { incompleteDataMessage, type MissingAppData } from './missing-data';
 import type { StorageVolumeMeta, UninstallVerification } from './types';
 import {
   deleteAppNetwork,
@@ -74,6 +75,8 @@ export interface UninstallResult {
   verification: UninstallVerification;
   /** A keep request came in while this delete-data removal ran: it left what it had not deleted yet. */
   keptForKeepRequest?: true;
+  missingData?: MissingAppData;
+  message?: string;
 }
 
 /** A cleanup or verification step failed: the result keeps the fixed message, the journal gets the cause chain. */
@@ -84,12 +87,7 @@ function cleanupFailure(appId: string, message: string, error: unknown): string 
 
 export async function uninstallApp(
   appId: string,
-  options: {
-    keepData?: boolean;
-    preserveAdmission?: boolean;
-    /** Internal paired restore only; validated before any runtime deletion. */
-    preserveManagedAI?: RestoredManagedAI;
-  } = {}
+  options: UninstallOptions = {}
 ): Promise<UninstallResult> {
   // A keep-data request records its mode before it waits for the locks: even when it is refused (the app is busy),
   // the reconcile pass must not finish an earlier attempt as delete-data. A delete-data request records its mode only
@@ -102,11 +100,24 @@ export async function uninstallApp(
     const keep = (options.keepData ?? true) && !options.preserveAdmission;
     const recorded = keep ? await recordRemovalMode(appId, true).catch(() => false) : undefined;
     try {
-      const result = await withAppInventory(() => withAppLifecycle(appId, () =>
-        withAppNetworkOperationLock(appId, 'remove', () => uninstallAppLocked(appId, options, requestedAt))));
+      const run = (options: UninstallOptions) =>
+        withAppNetworkOperationLock(appId, 'remove', () => uninstallAppLocked(appId, options, requestedAt));
+      // Record the keep above, before even the recovery executor waits for the inventory.
+      const result = options.recoveryId
+        ? await (await import('./update-removal')).removeAfterFailedRecovery(appId, options.recoveryId,
+          recovery => run({ ...options, recovery }))
+        : await withAppInventory(() => withAppLifecycle(appId, () => run(options)));
       if (result.success && result.verification.dataRemoved === true && !options.preserveAdmission) {
         forgetRemovedAppState(appId);
       }
+      // "Off" under Open with was a choice about this install: installing the app again offers it again. A restore, which
+      // removes the app to put its backup in place, keeps the choice.
+      if (result.success && !options.keepVault && !options.preserveAdmission) {
+        await import('@/lib/drive/service').then(({ forgetOpenWith }) => forgetOpenWith(appId))
+          .catch((error: Error) => console.warn(`[Market] Removal of ${appId}: Drive's setting for it stays: ${error.message}`));
+      }
+      // Drive's Apps page and the folders it mounts follow at once, not at its next pass.
+      void import('@/lib/drive/keeper').then(({ requestDriveReconcile }) => requestDriveReconcile()).catch(() => undefined);
       return result;
     } catch (error) {
       if (recorded !== undefined) noteKeepRecorded(error, recorded);
@@ -135,9 +146,14 @@ function forgetRemovedAppState(appId: string): void {
 }
 
 type UninstallOptions = {
+  recoveryId?: string;
+  recovery?: import('./update-removal').RemovalRecovery;
   keepData?: boolean;
   preserveAdmission?: boolean;
+  /** Internal paired restore only, validated before any runtime deletion. */
   preserveManagedAI?: RestoredManagedAI;
+  /** An app restore clears the app and puts it back: each person's key for it (the vault) stays. */
+  keepVault?: boolean;
 };
 
 /**
@@ -160,6 +176,10 @@ async function uninstallAppLocked(appId: string, options: UninstallOptions, requ
   if (result.success && !options.preserveAdmission) requestImagePrune(`the removal of ${appId}`);
   // Nothing of the app is left: an earlier failed or interrupted install no longer blocks the next one.
   if (result.success && !options.preserveAdmission) await clearInstallBlock(appId);
+  // Pi-hole's host records lose the app's names (box-names-dns.ts): best effort, the health pass does it too.
+  if (result.success) {
+    await import('../apps/box-names-dns').then((dns) => dns.refreshBoxHostRecords(`the removal of ${appId}`)).catch(() => undefined);
+  }
   return result;
 }
 
@@ -185,7 +205,26 @@ async function uninstallAppSteps(
   const startedAt = requestedAt;
   const warnings: string[] = [];
   const connectionsLeft: UninstallResult['connectionsLeft'] = [];
+  const outcome = (missingData?: MissingAppData) => missingData
+    ? { missingData, message: `${appId} removed. ${incompleteDataMessage(appId, missingData)}` } : {};
+  const proof = options.recovery?.verified;
+  if (proof) {
+    // All effects except retiring the record were already checked. Never
+    // substitute the retry's mode for the one that actually completed.
+    return { success: true, ...outcome(proof.missingData),
+      ...(!proof.keepData && options.keepData !== false ? { message: `${appId} removed. Deletion was already confirmed. Restore an earlier backup to recover its data.` } : {}),
+      errors: [], warnings, connectionsLeft, verification: {
+      containerRemoved: true, networkRemoved: true, leaseReleased: true, caddyRouteRemoved: true,
+      identityClientRemoved: true, dnsRemoved: true, databaseDropped: proof.droppedDb ? true : null,
+      dataRemoved: proof.keepData ? null : true, warnings: [],
+    } };
+  }
+  let missingData: MissingAppData | undefined;
+  let databaseExists = false;
+  let roleExists = false;
+  let missingRoots: Map<string, string> | undefined;
   const metadata = await readInstallMetadata(appId);
+  if (options.recovery && !metadata) throw new Error('Cannot verify the interrupted removal without its installation record');
   const aiExternalInstallationId = metadata?.aiConnection?.externalInstallationId
     || metadata?.aiConnectionPending?.externalInstallationId;
   if (options.preserveManagedAI && aiExternalInstallationId) {
@@ -226,8 +265,25 @@ async function uninstallAppSteps(
     // A keep asked after this request started stays (`since`): the data steps then skip.
     if (!keepData || options.preserveAdmission) await recordRemovalMode(appId, keepData, { since: startedAt });
     const { verifyAdmissionCleanup } = await import('@/lib/admission/lifecycle');
-    await verifyAdmissionCleanup(metadata, keepData, options.preserveAdmission === true);
+    if (metadata.removalRoots && metadata.removalRoots.operationId !== options.recovery?.id) {
+      throw new Error('Removal roots belong to another update');
+    }
+    if (options.recovery) {
+      if (!metadata.installationId) throw new Error('Missing recovery installation identity');
+      missingRoots = await options.recovery.missingRoots(metadata.installationId);
+    }
+    await verifyAdmissionCleanup(metadata, keepData, options.preserveAdmission === true, missingRoots);
+    if (options.recovery || keepData) {
+      const { inspectRemovalInventory } = await import('./removal-inventory');
+      const missing = await inspectRemovalInventory(metadata);
+      databaseExists = !missing?.database;
+      roleExists = !missing?.role;
+      if (keepData) missingData = missing;
+    }
     if (keepData && dropDb) throw new Error('Keep-data uninstall cannot drop the app database');
+    // A refusal above leaves recovery available. Once unwiring or revocation starts
+    // a later executor may only finish removal, never restart the app.
+    options.recovery?.begin(metadata.databaseMode);
     // The connect files' `remove:` steps call the other app with both apps' secrets and addresses: they run now,
     // while this app still runs and before anything is deleted (both ways: this app as the consumer, and as the app
     // another one connects to). A failure never blocks the uninstall; it is logged and reported in `warnings`.
@@ -242,6 +298,7 @@ async function uninstallAppSteps(
         connectionsLeft.push(leftover.appId ? { appId: leftover.appId, name: leftover.name } : {});
       }
     }
+    if (options.recovery) metadata.cleanupPending = true;
     metadata.serviceCredentialState = 'pending';
     metadata.enabled = false;
     metadata.desiredState = 'stopped';
@@ -283,13 +340,43 @@ async function uninstallAppSteps(
   }
 
   const errors: string[] = [];
+  if (options.recovery) {
+    if (metadata.databaseMode === 'own' || metadata.databaseMode === 'shared') {
+      if (metadata.jobContainers?.length) {
+        const { deleteLeftoverJobs } = await import('./app-jobs');
+        await deleteLeftoverJobs({ appId, installationId: metadata.installationId! });
+      }
+      // Both checks run under the lifecycle lock, with the app now stopped.
+      // A failed rollback may have left an empty database or none at all.
+      if (metadata.databaseMode === 'shared') {
+        await options.recovery.prepareDatabase(keepData || !dropDb, databaseExists, roleExists);
+      } else {
+        await options.recovery.prepareMove(metadata, keepData, missingRoots!);
+      }
+      if (keepData) {
+        const { inspectRemovalInventory } = await import('./removal-inventory');
+        missingData = await inspectRemovalInventory(metadata);
+      }
+    }
+    // No copied root may carry failed update maintenance tags into a reinstall.
+    const { clearRecoveryLabels } = await import('./update-provider');
+    await clearRecoveryLabels(options.recovery.id, metadata.containers.map(c => c.containerName));
+    if (!keepData) {
+      const { stageRemovalRoots } = await import('@/lib/admission/retained-data');
+      await stageRemovalRoots(metadata, options.recovery.id, missingRoots);
+    }
+  }
   if (keepData) {
     const { retainAdmissionOnUninstall } = await import('@/lib/admission/lifecycle');
     const { retainAppRoots } = await import('@/lib/admission/retained-data');
     // Close authoritative admission before stopping/copying. The durable map
     // and isolated copy readback must succeed before any original is deleted.
     await retainAdmissionOnUninstall(appId, true);
-    await retainAppRoots(metadata);
+    // Preserve the full pending declaration for retries. The retained record
+    // names only survivors, including aliases only when their source survived.
+    await retainAppRoots(missingData ? { ...metadata, missingData,
+      storageVolumes: metadata.storageVolumes?.filter(volume => !missingData.volumes.includes(volume.name)),
+    } : metadata, missingRoots);
   }
 
   if (aiExternalInstallationId && !options.preserveManagedAI) {
@@ -347,7 +434,7 @@ async function uninstallAppSteps(
     if (keptMidway) return true;
     if (keepData || options.preserveAdmission || !await keepAskedSince(appId, startedAt)) return false;
     keptMidway = true;
-    errors.push(cleanupFailure(appId, 'The app data is kept: a keep request came in during the removal',
+    errors.push(cleanupFailure(appId, 'A keep request stopped further deletion. Retry removal to keep what remains.',
       new Error(keptDuringRemoval(appId))));
     return true;
   };
@@ -356,7 +443,13 @@ async function uninstallAppSteps(
   // for each delete's real outcome; the data below goes only once every container is confirmed gone.
   let containersGone = true;
   if (await keepCameIn()) containersGone = false;
+  // Keep the update's checkpoints until the isolated retained copies have been verified.
+  if (containersGone) {
+    await options.recovery?.releaseCheckpoints(!keepData
+      ? { roots: missingRoots!, keep: keepCameIn } : undefined);
+  }
   for (const c of containersGone ? containers : []) {
+    if (options.recovery && await keepCameIn()) { containersGone = false; break; }
     try {
       await deleteOwnedInstance(c.containerName, owner);
     } catch (error) {
@@ -469,7 +562,8 @@ async function uninstallAppSteps(
     try {
       await dropSharedPostgresDatabase(
         metadata.databaseName || appId,
-        metadata.databaseUser || appId,
+        metadata.databaseUser || appId, keepCameIn,
+        options.recovery && { exists: databaseExists, beforeDrop: options.recovery.beforeDrop },
       );
     } catch (error) {
       errors.push(cleanupFailure(appId, 'Shared database cleanup or verification failed', error));
@@ -480,10 +574,12 @@ async function uninstallAppSteps(
   if (!keepData && !await keepCameIn()) {
     try {
       if (!containersGone) throw new Error('its data is kept until its containers are gone; remove it again to finish');
-      await deleteAppStorage(metadata.storageVolumes ?? []);
+      await deleteAppStorage(metadata.storageVolumes ?? [], { keep: keepCameIn });
       // The secrets go with the data, never before it: kept data with new secrets would not match.
       try {
-        await deleteAllAppSecrets(appId);
+        // For a journalled delete the final directory removal takes secrets
+        // and inputs only after the outcome is durable. A retry can still keep them.
+        if (!await keepCameIn() && !options.recovery) await deleteAllAppSecrets(appId, { keepVault: options.keepVault === true });
       } catch (error) {
         errors.push(cleanupFailure(appId, 'App secrets cleanup failed', error));
       }
@@ -495,13 +591,14 @@ async function uninstallAppSteps(
     try {
       const { cleanupAdoptedRetainedCopies } = await import('@/lib/admission/retained-data');
       const left: string[] = [];
-      await cleanupAdoptedRetainedCopies(appId, { left });
+      if (!await keepCameIn()) await cleanupAdoptedRetainedCopies(appId, { left });
       for (const name of left) warnings.push(`A stale copy of kept data (${name}) could not be removed; delete it by hand`);
     } catch (error) {
       errors.push(cleanupFailure(appId, 'Stale kept-data copy cleanup failed', error));
     }
   }
 
+  await keepCameIn();
   // 7. Remove from installed_apps so cleanup_pending is never presented as a
   // successful install. Install metadata remains the exact recovery map until
   // all cleanup postconditions pass.
@@ -521,6 +618,7 @@ async function uninstallAppSteps(
     errors.push(cleanupFailure(appId, 'Dashboard registration cleanup or verification failed', error));
   }
 
+  await keepCameIn();
   // 8. Delete and release the primary network only after every dependency is
   // absent. Any earlier failure deliberately retains cleanup_pending ownership.
   if (errors.length === 0) {
@@ -538,15 +636,19 @@ async function uninstallAppSteps(
     });
   }
 
+  if (options.recovery) await keepCameIn();
   // 9. Metadata is removed only after the network lease has been released.
   if (errors.length === 0) {
     try {
-      if (!options.preserveAdmission) {
+      // Keep the ownership fence until deletion is committed in the receipt.
+      if (!options.preserveAdmission && !options.recovery) {
         const { retainAdmissionOnUninstall } = await import('@/lib/admission/lifecycle');
         await retainAdmissionOnUninstall(appId, keepData);
       }
-      if (keepData) await removeInstallMetadataRecord(appId);
-      else await removeInstallMetadata(appId);
+      if (!options.recovery) {
+        if (keepData) await removeInstallMetadataRecord(appId);
+        else await removeInstallMetadata(appId);
+      }
     } catch (error) {
       errors.push('Install metadata cleanup or verification failed');
       await markAppNetworkCleanupPending(appId, removalStage('uninstall-metadata', keepData), error).catch(() => undefined);
@@ -583,7 +685,11 @@ async function uninstallAppSteps(
     || verification.warnings.length > 0) {
     errors.push(`Post-uninstall verification failed: ${verification.warnings.join('; ') || 'one or more cleanup postconditions are false'}`);
   }
+  // The proof commits deletion of staged roots and secrets on restart.
+  // Do not cross this boundary on a superseded request.
+  if (options.recovery) await keepCameIn();
   if (errors.length > 0) await markCleanupPending(appId, errors);
+  else options.recovery?.verify({ installationId: metadata.installationId!, keepData, droppedDb: dropDb, ...(missingData ? { missingData } : {}) });
 
   return {
     success: errors.length === 0,
@@ -591,6 +697,7 @@ async function uninstallAppSteps(
     warnings,
     connectionsLeft,
     verification,
+    ...(errors.length ? {} : outcome(missingData)),
     ...(keptMidway ? { keptForKeepRequest: true as const } : {}),
   };
 }
@@ -670,7 +777,8 @@ async function removePiholeDNSForApp(subdomain: string, domain: string): Promise
 
 // ─── Shared PostgreSQL ────────────────────────────────────
 
-async function dropSharedPostgresDatabase(databaseName: string, databaseUser: string): Promise<void> {
+async function dropSharedPostgresDatabase(databaseName: string, databaseUser: string, keep: () => Promise<boolean>,
+  recovery?: { exists: boolean; beforeDrop: NonNullable<UninstallOptions['recovery']>['beforeDrop'] }): Promise<void> {
   const { execCommand } = await import('../incus/server');
   const identifierPattern = /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/;
   if (!identifierPattern.test(databaseName) || !identifierPattern.test(databaseUser)) {
@@ -684,17 +792,20 @@ async function dropSharedPostgresDatabase(databaseName: string, databaseUser: st
   const database = `"${databaseName}"`;
   const role = `"${databaseUser}"`;
 
-  const cleanup = await execCommand(
-    POSTGRES_CONTAINER,
-    [
-      '/usr/local/bin/psql', '-v', 'ON_ERROR_STOP=1', '-U', 'youeye', '-d', 'postgres',
-      // FORCE ends open sessions under the drop's lock; no reconnect can slip in between.
-      '-c', `DROP DATABASE IF EXISTS ${database} WITH (FORCE)`,
-      '-c', `DROP ROLE IF EXISTS ${role}`,
-    ],
-    { timeout: 15_000 },
-  );
-  if (cleanup.exitCode !== 0) throw new Error('database cleanup failed');
+  // Each statement commits independently. A newer keep can save the role
+  // even when the database deletion was already in flight.
+  for (const statement of [`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`, `DROP ROLE IF EXISTS ${role}`]) {
+    const droppingDatabase = statement.startsWith('DROP DATABASE');
+    // An absent target after rollback is still recoverable. Do not record
+    // an explicit DROP for it unless this attempt saw an owned database.
+    if (droppingDatabase && recovery && !recovery.exists) continue;
+    if (await keep()) return;
+    recovery?.beforeDrop(droppingDatabase ? 'database' : 'role');
+    const cleanup = await execCommand(POSTGRES_CONTAINER,
+      ['/usr/local/bin/psql', '-v', 'ON_ERROR_STOP=1', '-U', 'youeye', '-d', 'postgres', '-c', statement],
+      { timeout: 15_000 });
+    if (cleanup.exitCode !== 0) throw new Error('database cleanup failed');
+  }
   const verify = await execCommand(
     POSTGRES_CONTAINER,
     [
@@ -703,7 +814,7 @@ async function dropSharedPostgresDatabase(databaseName: string, databaseUser: st
     ],
     { timeout: 10_000 },
   );
-  if (verify.exitCode !== 0 || verify.stdout.trim() === '1') throw new Error('database resources remain after cleanup');
+  if (verify.exitCode !== 0 || verify.stdout.trim() !== '0') throw new Error('database resources remain after cleanup');
 }
 
 // ─── Post-Uninstall Verification ──────────────────────────

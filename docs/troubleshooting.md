@@ -593,6 +593,21 @@ What to check: the box's network cable and the router's DHCP (a full address poo
 A box with a fixed address (`youeye network show`) does not wait for DHCP. The journal has the step's line (`journalctl
 -u 'youeye-core-*'`), and `youeye update core status` shows `no network address` in the stopped step's evidence.
 
+## Wi-Fi is unavailable
+
+Check the wireless switch, router and password. A missing adapter may need a driver or firmware the image
+does not include. Try Ethernet. The box automatically rejoins a saved access point when it returns.
+If the router gives it another address, check the box screen and open the new address on the same LAN.
+
+Press **N** on the box before setup or use the root password when prompted. After setup an administrator can
+also sign in on **Ctrl+Alt+F2** and run `sudo youeye-installer network`. Choose **W** for Wi-Fi or connect
+the cable and choose **E** for saved Ethernet. **A** changes the Ethernet adapter or address. Confirm the
+working connection within five minutes. If first deployment stopped after repeated failures, keeping a
+working connection retries it. A failed check, timeout or restart before Keep restores the previous setting.
+
+An older fallback System slot uses the saved Ethernet settings. Leave Ethernet connected until both slots
+support Wi-Fi. If you start the older slot without a cable, reconnect it to reach the box.
+
 ## The box went back to its old network setting
 
 A change of the network setting (Settings → System → This machine → Host network → **Change**, or `youeye network set`) is kept
@@ -1159,6 +1174,11 @@ name another market or none (the official Market).
 files inside its containers, and nothing was changed. Read them (the update panel lists them), then update with
 `youeye app update <app> --allow-setup` or "Allow and update", only if you trust the publisher.
 
+"wants more of the household folders" (`folders-widened`) on an update: the new version would see a personal folder, change
+one it only read, or change a whole space such as Media. Nothing was changed. The message says which folders; if you agree, update
+with `youeye app update <app> --allow-folders` or "Allow and update".
+(`youeye app install-file` takes `--allow-folders` too.)
+
 `source-changed` on an update: the app's source id now points at another market address than the app was installed
 from, for example after the market's address was edited or a removed market's id was taken again. The message names
 both. Nothing was changed, and the update check offers this app nothing. If you want its updates from the new
@@ -1184,6 +1204,27 @@ its output; the Control Panel no longer records any (its commands run over webso
 minute pass run none at rest. A box at rest with a few apps sees a lifecycle event or two a minute: `timeout 60 incus
 monitor --type=lifecycle | grep -c '^location'`, and `journalctl -u incus --since -1h | grep -c "Failed to unmount
 instance"` is 0.
+
+Since 0.11 the background checks cost per running app, not per installed app. The app prober lists every instance
+once per round (nothing at all while every app is stopped on purpose) and keeps a running container's lease for its
+start; the network pass reads a stopped app's bridge only for its 10-minute audit (each bridge read makes Incus work
+out which instances use it); and the admission loop renews every unchanged app's lease in one batched call instead of
+sending every app's projection every 20 seconds. The reconcile pass's audit of each app's connection list takes the
+addresses it shows from one instance list per pass, not one read per app and provider; the Control Panel's and YouEye
+ID's database connections run without PostgreSQL's JIT, which cost more to compile the admission snapshot than to run
+it. The pass's check of the platform containers' IPv6 setting reads the networks with no IPv6 once in 10 minutes (and at
+each install), not every 30 seconds. Nothing in the Control Panel or Spine's door for YouEye ID asks for `GET
+/1.0/networks?recursion=1` any more: it makes Incus work out every network's users, about a second of its CPU with
+fifty apps installed. They list the network names (`GET /1.0/networks`, cheap) and read each network on its own once,
+keeping it 10 minutes (`lib/incus/kept-networks.ts`); a network the Control Panel creates, changes or deletes is read
+again at once. Sign-in's peer roles (which address is Caddy, which is the host's own) answer from what they keep and
+are refreshed behind the request. A sign-in waits for them only for the first load after a start (made at start, and tried again
+for up to two minutes until Incus or Spine's door answers),
+after a network or Caddy change (an app install or removal), when they are over 5 minutes old, or for a peer no role
+knows (at most every 5 seconds); each of those reads Caddy, the list of names and any network not read before, the
+last for at most 3 seconds (the rest go on being read, once each, and count from the next refresh). To count the Control Panel's Incus requests by kind: `timeout 60
+incus monitor --type=logging --pretty --loglevel=debug | grep 'Handling API request' | grep -o 'url=[^ ]*' | sed -E
+'s#(instances|networks)/[^/? ]+#\1/X#' | sort | uniq -c | sort -rn`.
 
 ## Health: "YouEye's own storage is filling up" or "Disk space is running low"
 
@@ -1213,6 +1254,13 @@ them, and refuses an image over 90% (`Refusing appliance image: System image is 
 is a smaller image: drop a package, firmware or file it does not need. The numbers of every build are in its
 `system-update-manifest.json` (`image_fill`). When extracting the live-build ISO fails, the build prints xorriso's
 last 30 lines and the free space where it writes.
+
+The installer ISO is a release file, and release files must stay under 2 GiB. The build prints `Installer ISO: <n>
+bytes, limit <n>.` and refuses an ISO of 2 GiB less 32 MiB or more (`Refusing appliance image: the installer ISO is
+<n> bytes, over the <n>-byte limit …`). The ISO holds the System and Recovery images (both made from the same
+files) and its own live system, so a package added to the System counts twice, and three times when the live system
+has it too: leave out what no box can use (as with the router and ARM board firmware in
+`appliance/build/build-appliance.sh`) before raising anything.
 
 ## Disk use after updates
 

@@ -79,7 +79,7 @@ the start of its sha256. `youeye channel get` prints only the repository and cha
 0.6.13, its build name before; a 0.6.11 Spine compares it during a Spine trial of 0.6.12), the installed `release`
 (what callers show and compare) and the binary's `source_tree`. `GET /api/releases/channel` no longer has `installed_build`.
 
-Other commands people use on a box: `youeye status`, `youeye doctor`, `youeye logs [control|id|ui|<app>]`,
+Other commands people use on a box: `youeye status`, `youeye doctor`, `youeye logs [control|id|ui|api|<app>]`,
 `youeye support report` (the diagnostics report, [diagnostics.md](diagnostics.md)),
 `youeye updates …` (automatic updates, [below](#automatic-updates)), `youeye network refresh|dns-check` (`dns-check`: does the home network's DNS answer the box's name,
 [youeye-names.md](youeye-names.md#routers-that-block-private-answers)), `youeye network show [--json]|set dhcp|set
@@ -89,9 +89,14 @@ turns off, [install.md](install.md#the-console-tty1)), `youeye tls status|fallba
 certificate, and where a YouEye Names name stands; the box certificate for it,
 [youeye-names.md](youeye-names.md#the-box-certificate)), `youeye channel get|set`, `youeye update core …` (see [core-release-contract.md](core-release-contract.md)),
 `youeye appliance health|ssh-key`, `youeye app …` (for example `app install <id> [--source <id>]`,
-`app update <id> [--allow-setup] [--set name=value]`, `app auto-update <id> [on|off]` (whether the nightly job updates the app,
+`app update <id> [--allow-setup] [--allow-folders] [--set name=value]`, `app auto-update <id> [on|off]` (whether the nightly job updates the app,
 [market.md](market.md#automatic-app-updates)), `app inputs <id> [--set name=value]` (the values an app asked
 for at install; `name=-` types one without echo, [app-manifest.md](app-manifest.md#values-the-owner-types-inputs)),
+`app install <id> --sign-in <entry id>.username=<name> --sign-in <entry id>.password=-` and `app sign-in <id> <entry
+id> [--username <name>] [--password -]` (the sign-in the owner chooses for an app: at install, and changed later for
+an entry the app takes again on a restart; a password is read only from standard input, hidden on a terminal, and
+one given on the command line is refused; `market info <id>` names the entry ids,
+[app-manifest.md](app-manifest.md#a-sign-in-the-owner-chooses-credentialschoose)),
 `app secret generate <id> <name> --yes` (a secret an update stopped on, `installed-secret-missing`; it never replaces
 one and never prints it, [market.md](market.md#updates)),
 `app usb [<id>]`: the box's USB devices and whether it can put apps on the home
@@ -136,12 +141,17 @@ groups are:
 | `/api/appliance/images/load` (POST `{path, expect}`; sealed appliances only) | load an OCI image file below `/var/lib/youeye` into Incus ([Images from files](#images-from-files)): `{digest, fingerprint, reused}`; refusals `{code, error}`: 400 `invalid_request` (also a path outside `/var/lib/youeye`, links included), 409 `digest_mismatch`, 422 `invalid_archive`, 507 `no_space` |
 | `/api/core/ui` (POST `{start, restart}`) | make `youeye-ui` from the installed release's dashboard image, or start or restart the one there (its folder changed: the bridge token, the env file the Control Panel or the sign-in settings wrote); `start: false` leaves a new one stopped (a fresh install's dashboard waits for its database) ([Core containers](#core-containers)) |
 | `/api/core/identity/restart` (POST) | restart `youeye-id` and answer once YouEye ID serves its signing keys again (after the box's address changed) |
+| `/api/appliance/lan-announce` (PUT) | Drive sends `{"smb":true,"time_machine":"Time Machine"}` after a keeper pass. Use `null` for no backup disk and `false` for no SMB. Spine saves the last choice in State and follows setup, LAN address and site name changes. Before the first call it advertises no shares. Older releases return 404. |
 | `/api/appliance/usb`, `/api/appliance/lan` (GET) | the host's USB devices and serial ports; the wired interface apps join the home network on, with the box's address and its `prefix` (the home network's prefix length, from 0.10.0) |
 | `/api/appliance/disk` (GET) | the pool's and the disks' health ([Disk care](#disk-care-api-service)); 503 `not_read_yet` before the first read, no such route (404) on a Spine older than it |
 | `/api/appliance/space` (GET) | the room left on State, the running System image and Data ([Disk space](#disk-space)); no such route (404) on a Spine older than it |
 | `/api/appliance/free-space?path=` (GET) | `{path, free_bytes}`: the space staging may use at a path under `/var/lib/youeye`, without the system reserve ([The system reserve](#the-system-reserve)); 400 for any other path, 404 on a Spine older than it |
 | `/api/appliance/shared-folders/access` (GET `?pool=&volume=`, POST `{pool, volume, remove}`) | household access of a shared folder (`ye-shared-<name>`, only a volume Incus marks `user.youeye.kind=shared`; its path is worked out by Spine, never taken from the caller): POST starts the pass that gives the household group (1000) read and write on every file (`remove`: the one that takes it off and puts back each file's own permissions) and answers at once with the status; GET is the status: `{state: none \| running \| done \| failed \| waiting, remove, files, changed, errors, error, volume_created_at, started_at, ended_at}`. One pass at a time on the box, at the lowest CPU and I/O priority; a folder not mounted (no app on it runs) is `waiting`, and a running pass stops as `waiting` when the last app on it stops. Kept in `/var/lib/youeye/shared-access/<pool>_<volume>.json`; a Spine that restarts starts a running pass over; a shared folder restore stops and forgets it. 400 for a name that is not a shared folder; no such route (404) on a Spine older than it ([market.md](market.md#household-access)) |
+| `/api/appliance/drive-versions` (GET; PUT the wanted state), `/api/appliance/drive-versions/release` (POST `{pool, volume, snapshots?}`) | Drive's older versions: the Homes' and shared folders' Drive snapshots mounted read-only for `youeye-drive` ([Drive's older versions](#drives-older-versions)); no such route (404) on a Spine older than it |
+| `/api/appliance/storage/snapshot-use` (GET) | how much room each custom volume's snapshots take ([Drive's older versions](#drives-older-versions)); no such route (404) on a Spine older than it |
+| `/api/appliance/shared-folders/places` (POST `{pool, volume, places: ["media/movies", …]}`) | makes the places of household folders in a shared folder (only a volume Incus marks `user.youeye.kind=shared`; its path is worked out by Spine). Each part of each place is opened without following a link, or made 2775 with group 1000 and the household's default ACL; a folder with nothing but folders in it that Incus made because it was missing, or that an interrupted call left (root, 0711), is given the same, any other existing folder is left as it is. Answers `{made: [places it made or repaired]}`. A volume Incus has not mounted is mounted at a private path for the call. 409 naming a part that is a link or not a folder (nothing is made), 400 for a name that is not a shared folder; no such route (404) on a Spine older than it ([market.md](market.md#household-folders)) |
 | `/api/backup/*` | backups and restore |
+| `/api/apps/logs?app=&lines=` (GET) | an installed app's last lines (100 by default, 500 at most) per container, without the app's stored secrets (`app-<id>/secrets/*`, the `inputs/*` its installed manifest's frozen copy marks secret, its sign-in client's secret; 6 characters or more, removed by value in their usual encodings; a 500 that says so when YouEye ID does not give the client's secret), redacted as the support report is, then again for secrets an app prints in words ("password is …", `key=…`, credentials, `SECRET_KEY_BASE …`) (`{app, lines, redacted, containers: [{container, role, text, error}]}`; 404 for no such app): what an admin's AI agent reads with `app_logs` ([youeye-api.md](youeye-api.md#managing-the-box)) |
 | `/api/support/report`, `/api/support/report/<id>` | the diagnostics report ([diagnostics.md](diagnostics.md)) |
 | `/api/app-exec`, `/api/app-exec/<app>` (`GET`, `PUT`, `DELETE`) | the apps' Docker API stand-ins for manifest `exec:` ([architecture.md](architecture.md#app-doorways)) |
 
@@ -206,12 +216,16 @@ nothing is left `creating`, no half set lists as a recovery point and nothing go
 lock is released; a scheduled backup records the reason (`lastError`), no `last_run`, and is tried again 30 minutes
 later, or 30 s after the Control Panel restarts (`lib/backup/scheduler.ts`;
 `control-panel/tests/backup-set-refused-archive.spec.ts`). The Control Panel waits 150 s for the start of a backup
-archive (`ARCHIVE_STEP_TIMEOUT_MS`; the archive is then made in the background and polled). Seven steps are
+archive (`ARCHIVE_STEP_TIMEOUT_MS`; the archive is then made in the background and polled). Eight steps are
 different: Spine does the whole work before it answers. They are the archive restore (`/api/backup/restore`:
 verify, decrypt, extract), the volume restore (`/api/backup/apply-volumes`), the Incus prepare and instance import
 (`/api/backup/incus/prepare`, `/api/backup/incus/import-instance`), a shared folder's restore
 (`/api/backup/shared/restore`, see [control-panel.md](control-panel.md#backups); a swap a stopped Spine left
-halfway is put right when `api serve` starts, tried again every 30 s while Incus is not answering) and the drive
+halfway is put right when `api serve` starts, tried again every 30 s while Incus is not answering), a Home's
+restore (`/api/backup/home/restore`, the same swap for a person's Home, with its own record in
+`/var/lib/youeye/backups/.home-restore/`; at start Spine also deletes any one-use `ye-restore-<16 hex>` volume marked
+as a Home that an import cut off before its record left on any pool; a server restore's one-use imports are not
+Homes and stay) and the drive
 store and import
 (`/api/backup/repository/store`, `/api/backup/repository/import`). Their time grows with the data, and the Control
 Panel holds the lifecycle lock and the backup operation lock while it waits.
@@ -257,13 +271,44 @@ What a stopped step leaves is never read as whole by a later run:
   never taken for a restored one. "Was free" means incus answered "not found": an incus that merely failed to
   answer is never a reason to delete;
 - drive store: a snapshot exists only when `restic backup` ended well, and the drive's catalog
-  (`YOUEYE-RECOVERY.json`) lists the set only after `restic check` (and, for a scheduled set, the retention)
+  (`YOUEYE-RECOVERY.json`, below) lists the set only after `restic check` (and, for a scheduled set, the retention)
   passed; a stopped `forget --prune` is finished by the next one. A restic that was killed outright (power cut,
   no answer to SIGTERM) leaves its repository lock, with which `check` and `prune` refuse to run: before a store
   or an import Spine runs `restic unlock`, which removes only the locks of processes that are gone;
 - drive import: restic restores into `.importing-*`, removed on every way out; the set gets its name by one rename.
 
 If Spine stops, its socket closes and the wait ends with an error.
+
+**The drive's list of recovery points** (`YOUEYE-RECOVERY.json`, `spine/internal/backup/catalog.go`) is what Settings →
+Backup lists and what a new box's setup restore offers. It is written to a temporary file that is fsynced, renamed
+over the old list, and the drive's top folder fsynced; a store then syncs the whole drive (`syncfs`) before it answers,
+so a power cut or a pulled drive right after a backup leaves the old list or the new one, and what the person was told
+is on the drive is. A failed sync fails the store. Before 0.11.0 the list was renamed into place
+unsynced, and a hard stop could leave it empty while the repository held every point.
+
+A list that can't be read (empty, cut off, or not `youeye.recovery.catalog.v1`) is never written back as it is, and
+never shortened to the newest point. A store with the recovery key lists the repository's `youeye-v1` snapshots and
+brings the list in line with them: a point whose snapshot retention removed goes, and every snapshot the list lacks
+(all of them after a lost list, or one whose store was cut off between the snapshot and the list) is read back from the
+set record it holds (`restic dump <snapshot> /<backup-id>/backup-set.json`: apps, shared folders, Homes, size, created time,
+source identity), with `rebuilt_at` set and the check's time as `verified_at`. A snapshot whose record can't be read
+is still listed, with its snapshot time and reason and no apps; one the drive failed to read is marked
+`record_unread` and read again by the next store or rebuild. A
+snapshot whose own store stopped after `backup` (its check or retention failed) is listed by the next store, whose
+check covers the whole repository. The damaged file is kept beside the list as `YOUEYE-RECOVERY.json.damaged-<time>`.
+When the repository can't be listed either, the store keeps the damaged file aside and fails with the reason (the new
+snapshot stays in the repository; the next store or a rebuild lists it). Each aligned list records the repository's
+snapshot IDs (`repository_snapshots`, the file names in `snapshots/`, read without the key before the snapshots are
+listed). `GET /api/backup/repository/catalog` answers `catalog: "unreadable"` while the repository holds snapshots and
+the list is lost or damaged, or when it holds a snapshot the list was not aligned with (a store that stopped after its
+snapshot, also after retention removed others; a list without the IDs, written by an older Spine that shortened it to
+its newest point, when there are more snapshots than points); the points the list has are answered with it. While a
+store runs on the drive, its own new snapshot does not count. A drive with no snapshots answers `"ok"`, whatever its
+list; one whose `snapshots/` folder can't be read answers `"ok"` only for a readable list. `POST /api/backup/repository/catalog/rebuild`
+(`media_id`, `passphrase` or `use_stored_passphrase`) does the same read-back without a store, writes the list and
+answers its points (no `restic check`: rebuilt points have no `verified_at` until the next store gives them one); with
+no repository it keeps a damaged list aside and answers none. A key that does
+not open the repository (restic's exit code 12) answers 422.
 
 For a Control Panel restart, Spine takes
 the lifecycle lock, the admission gate and the backup operation lock exclusively, and checks that no System update
@@ -382,7 +427,8 @@ into Incus (`spine/internal/ociimage`):
 - **What Incus gets.** The layers are merged as an overlay mount would merge them (an upper entry replaces the same
   path; `.wh.NAME` removes NAME from the layers below; `.wh..wh..opq` hides what lower layers have in that folder)
   into one root filesystem tar, plus a metadata tar with `config.json` (the command, environment, working folder and
-  the user as numbers, resolved in the image's own `/etc/passwd` and `/etc/group`) and `metadata.yaml` (properties
+  the user as numbers, resolved in the image's own `/etc/passwd` and `/etc/group`; the mounts umoci writes for every
+  image, `/dev/shm` and `/dev/mqueue` among them, then each `VOLUME` as an empty tmpfs) and `metadata.yaml` (properties
   `type: oci`, `description`, `youeye.oci.digest`, and the image's `org.opencontainers.image.*` labels as `oci.*`).
   That is the shape Incus itself makes for an image it pulls from a registry: an instance from it is an application
   container. Every property is in `metadata.yaml`: Incus 7.0.2's daemon crashes when properties come on the
@@ -415,7 +461,13 @@ made from (`user.youeye.core.image`). The System update and `youeye appliance he
   never lets an env file override a variable already set, so the images set only `NODE_ENV` and `HOSTNAME` (the same
   in every env file) and no `PORT`: each part's env file gives its own (YouEye ID 3001; `server.js` takes 3000 when
   none is set).
-- **Logs.** The console output (`youeye logs control|id|ui`, the support report); there is no journald inside.
+- **Logs.** The console output (`youeye logs control|id|ui|api`, the support report); there is no journald inside.
+- **youeye-api** (AI agents' `/mcp`, [youeye-api.md](youeye-api.md)) is made from youeye-id's image, not from a
+  release file: Spine's loop (`spine/internal/apihost/`, every minute under the lifecycle lock) makes, replaces,
+  restarts or starts it to follow youeye-id, and a fresh install makes it right after YouEye ID. It is never part of
+  a System update (the checkpoint owns it as optional), and a failure only warns (`GET /api/core/api`,
+  `youeye doctor`). Its keys: YouEye ID's, the dashboard's and the Control Panel's agent door's (`control-token`, its
+  copy `agent-door-token` in the Control Panel's folder); its ACL lets it out only to those three ports.
 - **First deployment** makes `youeye-control` (`youeye deploy`), then `youeye-id` once the Control Panel has made its
   database; the dashboard when the Control Panel asks (`POST /api/core/ui`). First boot's resume check reads
   `user.youeye.core.image` of `youeye-control` and `youeye-id`.
@@ -582,6 +634,43 @@ the answer is still 200. `/api/metrics`' `disk` (the Disk card on Settings → S
 read it, else `df /` (whole GiB, rounded up as `df -BG`). `df /var/lib/youeye-state /` shows the same Size, Used and
 Avail (Avail is about 5% below `free_bytes`, which counts root's reserve), and `zfs list default` the same Data.
 
+## Drive's older versions
+
+Drive keeps older versions of the Homes and household spaces as Incus snapshots the Control Panel makes and deletes
+(`drive-YYYYMMDD-HHMM`, described `youeye-drive-version`; [drive.md](drive.md#older-versions)). A volume's own `.zfs`
+folder can't show them inside `youeye-drive` (ZFS does not mount a snapshot from inside a container, and its files
+would show as nobody's), so Spine mounts them (`internal/driveversions`):
+
+- Each wanted snapshot is mounted read-only at `/var/lib/youeye/drive-versions/<pool>/<volume>/<snapshot>`,
+  idmapped with `youeye-drive`'s own id map (`volatile.idmap.current`), so files keep their real owners as on the
+  volume's shifted mount. A plain mount of the snapshot is made under `/run/youeye/drive-versions-raw` for the moment
+  the idmapped one is made, then let go, also when the request was cut off; one left there (a Spine stopped in
+  between) is let go at the next `PUT`. A change runs to its end (up to 15 minutes) when the Control Panel stops
+  waiting for it.
+- `youeye-drive` has the folder as one disk device (`versions`, at `/drive/versions`, `propagation=rslave`,
+  `recursive=true`), so a mount made or let go here reaches the running Drive at once, also after a reboot (the
+  folder is on Data; the mounts are made again by the Control Panel's next pass).
+- `PUT /api/appliance/drive-versions` takes the whole wanted state (`{schema: "youeye.drive-versions.v1", volumes:
+  [{pool, volume, snapshots, keep?}]}`, at most 512 volumes of 256 snapshots; `keep: true` leaves a volume's mounts as
+  they are, for one whose snapshots the Control Panel could not read) and answers what is mounted (`{schema, root,
+  mounted: [{pool, volume, snapshots}], problems?}`, `contracts/spine-cp/drive-versions.json`). Only a volume Incus
+  has as a Home (`user.youeye.kind=home` and its person) or a shared folder (`kind=shared` and its group) on a ZFS pool
+  is mounted, and of it only the snapshots that carry Drive's description and don't expire within 15 minutes (so
+  Incus's own expiry finds them free). Everything mounted that the request doesn't name is let go; a volume whose
+  snapshots, volume or pool Incus can't answer about keeps its mounts. Mounts made with another id map are all made again. 400 for a request
+  Spine refuses (schema, names); `problems` says what could not be done.
+- A mounted snapshot can't be destroyed (ZFS: dataset is busy), so whatever deletes one lets go first: the Control
+  Panel through `PUT` without it or `POST /api/appliance/drive-versions/release` (before it deletes a Home, a shared
+  folder or a snapshot), a Home or shared folder restore by itself before the swap (it also keeps the volume from
+  being mounted again until the swap is over). A mount in use is let go lazily: Drive no longer sees it, and the
+  snapshot can be deleted once the last file in it is closed.
+
+`GET /api/appliance/storage/snapshot-use` (schema `youeye.snapshot-use.v1`, `contracts/spine-cp/snapshot-use.json`)
+reads, when asked, `zfs list -Hp -o name,usedbysnapshots -d 1 <pool>/custom` for each ZFS pool: `{schema, read_at,
+volumes: [{pool, volume, snapshot_bytes}], problems?}`, the room deleting all of a custom volume's snapshots would
+free. Settings → Drive shows it as the room older versions take, and the free-space guard goes by it
+([drive.md](drive.md#older-versions)).
+
 ## Automatic updates
 
 `youeye api serve` also runs the nightly System job (`internal/cmd/system_auto_update.go`): once a minute, inside
@@ -665,6 +754,27 @@ what a newer one wrote. So every record on State and Data follows one rule (`int
 
 ## Network changes
 
+An administrator can choose **Join Wi-Fi** under Settings → System → This machine → Host network.
+The running System must have the wireless service and an adapter. An update alone leaves Ethernet selected.
+The network status includes `wifi_supported`, the transport (`kind`), and the network name (`ssid`) on Wi-Fi.
+`POST /api/appliance/network/scan` lists nearby Personal networks. A Wi-Fi change sends `wifi` with
+`ssid`, `password` and optional `security` alongside the DHCP setting to Spine. Passwords are write-only.
+Changes involving Wi-Fi require Keep. The dashboard and proxied apps use the new address.
+Direct LAN attachment for Market apps (macvlan) requires Ethernet.
+
+Both System slots share the root-only `bootstrap/wifi.json` on State. Its presence selects Wi-Fi.
+The early boot service restores any interrupted change before DHCP and finds the radio by permanent MAC.
+It generates the supplicant configuration under `/run/youeye-wifi` and networkd policy under
+`/run/systemd/network`. Only the selected transport supplies a default route. The existing
+`youeye.network-profile.v1` and Ethernet networkd file remain usable by an older slot.
+A change saves the confirmed transport privately in `bootstrap/wifi.json.rollback` until Keep or Undo.
+An older System can mark a change undone without knowing about Wi-Fi. On the next supported boot,
+only a matching Keep lets the new transport replace the saved one. Spine stages the new record in
+`bootstrap/wifi-keep.pending` and writes the change ID to `bootstrap/wifi-keep`. Renaming the staged
+record to `network-change.json` publishes Keep and removes the pending marker in one step. The ID then
+prevents recovery from restoring retired credentials even if an older slot replaces the shared record. Keeping Ethernet removes it.
+Use Ethernet DHCP before making an independent copy. Wi-Fi credentials stay out of backups and support reports.
+
 The box's IPv4 setting (automatic DHCP, or a fixed address with its gateway and one DNS server) changes after the
 install through `PUT /api/appliance/network` (Settings) or `youeye network set` (`internal/networkchange`):
 
@@ -675,14 +785,18 @@ install through `PUT /api/appliance/network` (Settings) or `youeye network set` 
    `update_pending` (a System update is staged and waits to be installed or cancelled; it never clears by itself),
    `app_work` (apps are being installed or updated, or a backup runs: the move restarts the Control Panel, which waits
    for that work), or `unchanged`.
-2. **Apply:** the four files a change replaces (the saved profile `bootstrap/network-profile.json`, the network file
+2. **Apply:** the wired files a change replaces (the saved profile `bootstrap/network-profile.json`, the network file
    `/etc/systemd/network/20-youeye.network`, and the boot network step's two last-good files) are copied to
    `bootstrap/network-change/`, the new setting is saved, and the change runs in the transient unit
    `youeye-network-change` (`youeye network change-run <id>`): the Control Panel restarts while the box's services
    move. The answer is 202 `{change}`.
 3. **Check:** `youeye boot network` applies it and checks link, address, gateway, DNS and the release source. A fixed
    address is written with `DuplicateAddressDetection=ipv4`, so an address another device uses is never taken
-   (`address_unavailable`). A failed check puts the four files back and applies them again: phase `failed`, with the
+   (`address_unavailable`). The step runs as a change (`YOUEYE_NETWORK_RUN=change`): the offline installer's files
+   excuse no internet only when the box does not reach the release source on the setting in use just before the
+   change (one fetch of the channel index, [install.md](install.md#the-offline-installer)), so a box with internet is
+   never moved to a setting without it, and an offline box can still change its address.
+   A failed check puts the previous files back and applies them again: phase `failed`, with the
    step's `error_code` and a plain `detail`.
 4. **Move:** the host-IP migration (`youeye network refresh`) moves Pi-hole's binding, the Control Panel's
    `HOST_IP`, the DNS rewrites and the YouEye Names address. A failed move undoes the change (`move_failed`). The

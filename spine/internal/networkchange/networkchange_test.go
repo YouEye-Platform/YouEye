@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
 	"os"
 	"path/filepath"
 	"strings"
@@ -550,5 +551,380 @@ func TestSavedProfileWithTwoDNSIsNotTheSame(t *testing.T) {
 	f.write("network-profile.json", two)
 	if _, err := f.manager.Start(Request{IPv4: static}, "cli"); err != nil {
 		t.Fatalf("one DNS over a saved two is a change: %v", err)
+	}
+}
+
+func TestWiFiChange(t *testing.T) {
+	for _, how := range []string{"keep", "undo", "timeout", "restart", "first-boot", "failed", "ethernet"} {
+		t.Run(how, func(t *testing.T) {
+			f := newFixture(t)
+			m := f.manager
+			m.NewWiFi = func(c wifi.Credentials) (wifi.Profile, error) {
+				return wifi.Profile{Schema: "youeye.wifi.v1", MAC: "02:00:00:00:00:01", Credentials: c}, c.Validate()
+			}
+			prior := `{"schema":"youeye.wifi.v1","adapter_mac":"02:00:00:00:00:01","ssid":"prior","password":"prior-secret"}`
+			f.write(wifi.ProfileName, prior)
+			req := Request{IPv4: IPv4{Mode: "dhcp"}, WiFi: &wifi.Credentials{SSID: "next", Password: "next-secret"}}
+			if how == "ethernet" {
+				req.WiFi = nil
+			}
+			by := "settings"
+			if how == "first-boot" {
+				m.SetUp = func() bool { return false }
+				by = "console"
+			}
+			r, err := m.Start(req, by)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.Start(req, "settings"); err == nil {
+				t.Fatal("accepted duplicate")
+			}
+			if err := Pending(f.root); err == nil {
+				t.Fatal("admitted update")
+			}
+			if raw, _ := os.ReadFile(RecordPath(f.root)); bytes.Contains(raw, []byte("secret")) {
+				t.Fatal("credential in record")
+			}
+			if raw, _ := os.ReadFile(filepath.Join(f.root, "network-profile.json")); how != "ethernet" && string(raw) != dhcpProfile {
+				t.Fatal("changed Ethernet")
+			}
+			if how == "failed" {
+				f.stepErr = errors.New("association failed")
+				if err = m.Run(context.Background(), r.ID); err != nil {
+					t.Fatal(err)
+				}
+			} else if how == "restart" || how == "first-boot" {
+				if err = m.RestoreBeforeDHCP(); err != nil {
+					t.Fatal(err)
+				}
+				if how == "first-boot" && Pending(f.root) != nil {
+					t.Fatal("interrupted console change blocks first deployment")
+				}
+				if err = m.RecoverAtStart(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				done := f.runUntil(r.ID, PhaseWaitingKeep)
+				switch how {
+				case "keep", "ethernet":
+					_, err = m.Keep()
+				case "undo":
+					_, err = m.Undo()
+				case "timeout":
+					f.advance(KeepWindow + time.Second)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				wait(t, done)
+			}
+			p, err := wifi.Load(f.root)
+			if how == "ethernet" {
+				if !os.IsNotExist(err) {
+					t.Fatal("retained credentials")
+				}
+			} else if err != nil || (how == "keep") != (p.SSID == "next") {
+				t.Fatal("wrong profile")
+			}
+			if _, err := os.Stat(filepath.Join(f.root, wifiRollback)); !os.IsNotExist(err) {
+				t.Fatal("stale copy")
+			}
+		})
+	}
+}
+
+func TestMissingRequiredWiFiSnapshotBlocksRecovery(t *testing.T) {
+	f := newFixture(t)
+	f.manager.NewWiFi = wifi.New
+	f.write(wifi.ProfileName, `{"schema":"youeye.wifi.v1","password":"previous"}`)
+	if _, err := f.manager.Start(Request{IPv4: IPv4{Mode: "dhcp"}}, "settings"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(f.root, wifiRollback)); err != nil {
+		t.Fatal(err)
+	}
+	if f.manager.RestoreBeforeDHCP() == nil || f.manager.RecoverAtStart(context.Background()) == nil || Pending(f.root) == nil {
+		t.Fatal("missing credential snapshot was ignored")
+	}
+}
+
+func TestOlderSystemWiredChangeLeavesWiFiAlone(t *testing.T) {
+	f := newFixture(t)
+	f.write(wifi.ProfileName, "saved")
+	r, err := f.manager.Start(Request{IPv4: static, Keep: true}, "cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.manager.Run(context.Background(), r.ID); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(f.root, wifi.ProfileName)); err != nil || string(data) != "saved" {
+		t.Fatal("future profile changed")
+	}
+}
+
+// An older manager drops unknown fields, and can even replace the wired
+// snapshots and record again before the Wi-Fi capable slot returns.
+func TestOlderSlotFinalizedInterruptedChange(t *testing.T) {
+	for _, wasWireless := range []bool{true, false} {
+		f := newFixture(t)
+		m := f.manager
+		m.NewWiFi = func(c wifi.Credentials) (wifi.Profile, error) {
+			return wifi.Profile{Schema: "youeye.wifi.v1", MAC: "02:00:00:00:00:01", Credentials: c}, c.Validate()
+		}
+		req := Request{IPv4: IPv4{Mode: "dhcp"}}
+		prior := `{"schema":"youeye.wifi.v1","adapter_mac":"02:00:00:00:00:01","ssid":"prior","password":"prior-secret"}`
+		if wasWireless {
+			f.write(wifi.ProfileName, prior)
+		} else {
+			req.WiFi = &wifi.Credentials{SSID: "next", Password: "next-secret"}
+		}
+		r, err := m.Start(req, "settings")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info, err := os.Stat(filepath.Join(f.root, wifiRollback)); err != nil || info.Mode().Perm() != 0600 {
+			t.Fatal("rollback permissions")
+		}
+		old, _ := json.Marshal(Record{ID: r.ID, Schema: Schema, Phase: PhaseUndone})
+		f.write(recordName, string(old))
+		if err := os.RemoveAll(filepath.Join(f.root, copiesName)); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.RestoreBeforeDHCP(); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(f.root, wifi.ProfileName))
+		if wasWireless && string(data) != prior || !wasWireless && !os.IsNotExist(err) {
+			t.Fatal("lost confirmed transport")
+		}
+		if _, err := os.Stat(filepath.Join(f.root, wifiRollback)); !os.IsNotExist(err) {
+			t.Fatal("rollback file retained")
+		}
+	}
+}
+
+func TestSecretTemporaryCleanup(t *testing.T) {
+	for _, stage := range []string{"no-record", "startup", "boot", "keep"} {
+		t.Run(stage, func(t *testing.T) {
+			f := newFixture(t)
+			m := f.manager
+			if stage != "no-record" {
+				m.NewWiFi = wifi.New
+				f.write(wifi.ProfileName, `{"password":"previous"}`)
+				r, err := m.Start(Request{IPv4: IPv4{Mode: "dhcp"}}, "settings")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if stage == "keep" {
+					r.Phase = PhaseWaitingKeep
+					r.KeepBy = f.now.Add(KeepWindow).Format(time.RFC3339)
+					if err := m.write(r); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := os.MkdirAll(filepath.Join(f.root, copiesName), 0700); err != nil {
+				t.Fatal(err)
+			}
+			names := []string{".wifi.json.123456", ".wifi.json.rollback.123", "network-change/.wifi.json.123456", "wifi.json.tmp"}
+			for _, name := range names {
+				f.write(name, "secret")
+			}
+			f.write("wifi-status.json", "status")
+			var err error
+			switch stage {
+			case "boot":
+				err = m.RestoreBeforeDHCP()
+			case "keep":
+				_, err = m.Keep()
+			default:
+				err = m.RecoverAtStart(context.Background())
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range names {
+				if _, err := os.Stat(filepath.Join(f.root, name)); !os.IsNotExist(err) {
+					t.Fatal(name)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(f.root, "wifi-status.json")); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestCleanupFailureDoesNotReverseKeep(t *testing.T) {
+	f := newFixture(t)
+	m := f.manager
+	r, err := m.Start(Request{IPv4: static}, "settings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Phase = PhaseWaitingKeep
+	r.KeepBy = f.now.Add(KeepWindow).Format(time.RFC3339)
+	if err := m.write(r); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(f.root, ".wifi.json.abandoned")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.write(".wifi.json.abandoned/content", "fixture")
+	logged := false
+	m.Log = func(string, ...any) { logged = true }
+	if kept, err := m.Keep(); err != nil || kept.Phase != PhaseKept || !logged {
+		t.Fatal("cleanup failure masked durable Keep", err)
+	}
+	if err := os.Remove(filepath.Join(dir, "content")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RecoverAtStart(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("no cleanup retry")
+	}
+}
+
+func TestRestoreOriginalTransportSnapshot(t *testing.T) {
+	f := newFixture(t)
+	if err := os.Mkdir(filepath.Join(f.root, copiesName), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.write(filepath.Join(copiesName, wifi.ProfileName), "previous")
+	if err := f.manager.restoreTransport(Record{Phase: PhaseApplying, PreviousWiFi: true}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(f.root, wifi.ProfileName)); err != nil || string(b) != "previous" {
+		t.Fatal("previous snapshot")
+	}
+	if err := f.manager.restoreTransport(Record{Phase: PhaseApplying, WiFi: true, AbsentFiles: []string{wifi.ProfileName}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, wifi.ProfileName)); !os.IsNotExist(err) {
+		t.Fatal("previous Ethernet")
+	}
+}
+
+// The old System knows only Ethernet. A later wired edit can replace both
+// the change record and its copies before a capable System boots again.
+func replaceWithOldWiredEdit(t *testing.T, f *fixture) {
+	t.Helper()
+	if err := os.RemoveAll(filepath.Join(f.root, copiesName)); err != nil {
+		t.Fatal(err)
+	}
+	f.write("network-profile.json", `{"schema":"youeye.network-profile.v1","id":"primary","kind":"ethernet","ipv4":{"mode":"static","address":"192.0.2.50/24","gateway":"192.0.2.1","dns":["192.0.2.1"]}}`)
+	raw, _ := json.Marshal(Record{Schema: Schema, ID: "wired-edit", Phase: PhaseKept, Requested: static})
+	f.write(recordName, string(raw))
+}
+
+func TestTransportSurvivesOlderSlotEdit(t *testing.T) {
+	for _, tc := range []struct{ from, to string }{
+		{"prior", ""}, {"", "next"}, {"prior", "next"},
+	} {
+		for _, decision := range []string{"interrupted", "staged", "kept"} {
+			t.Run(tc.from+"-to-"+tc.to+"/"+decision, func(t *testing.T) {
+				f := newFixture(t)
+				m := f.manager
+				m.NewWiFi = func(c wifi.Credentials) (wifi.Profile, error) {
+					return wifi.Profile{Schema: "youeye.wifi.v1", MAC: "02:00:00:00:00:01", Credentials: c}, c.Validate()
+				}
+				if tc.from != "" {
+					p, _ := m.NewWiFi(wifi.Credentials{SSID: tc.from, Password: "prior-secret"})
+					raw, _ := json.Marshal(p)
+					f.write(wifi.ProfileName, string(raw))
+				}
+				req := Request{IPv4: IPv4{Mode: "dhcp"}}
+				if tc.to != "" {
+					req.WiFi = &wifi.Credentials{SSID: tc.to, Password: "next-secret"}
+				}
+				r, err := m.Start(req, "settings")
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Phase = PhaseWaitingKeep
+				r.KeepBy = f.now.Add(KeepWindow).Format(time.RFC3339)
+				if err := m.write(r); err != nil {
+					t.Fatal(err)
+				}
+				want := tc.from
+				if decision == "staged" {
+					// The user chose Keep but the atomic rename has not happened.
+					f.write(wifiStage, "staged")
+					f.write(wifiKeep, r.ID)
+				}
+				if decision == "kept" {
+					// Simulate a stop between publishing Keep and unlinking
+					// the old snapshot by putting those same bytes back.
+					raw, err := os.ReadFile(filepath.Join(f.root, wifiRollback))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := m.Keep(); err != nil {
+						t.Fatal(err)
+					}
+					f.write(wifiRollback, string(raw))
+					want = tc.to
+				}
+				replaceWithOldWiredEdit(t, f)
+				if err := m.RestoreBeforeDHCP(); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.RecoverAtStart(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				got, err := wifi.Load(f.root)
+				if want == "" && !os.IsNotExist(err) || want != "" && (err != nil || got.SSID != want) {
+					t.Fatalf("wanted %q, got %q (%v)", want, got.SSID, err)
+				}
+				if _, saved, err := m.savedProfile(); err != nil || !same(saved, static) {
+					t.Fatal("lost later Ethernet edit", err)
+				}
+				if _, err := os.Stat(filepath.Join(f.root, wifiRollback)); !os.IsNotExist(err) {
+					t.Fatal("rollback retained")
+				}
+			})
+		}
+	}
+}
+
+func TestFailedKeepPublicationIsNotConfirmed(t *testing.T) {
+	f := newFixture(t)
+	m := f.manager
+	m.NewWiFi = wifi.New
+	f.write(wifi.ProfileName, `{"password":"previous"}`)
+	r, err := m.Start(Request{IPv4: IPv4{Mode: "dhcp"}}, "settings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Phase = PhaseWaitingKeep
+	r.KeepBy = f.now.Add(KeepWindow).Format(time.RFC3339)
+	if err := m.write(r); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(f.root, wifiKeep), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Keep(); err == nil {
+		t.Fatal("reported success without publishing Keep")
+	}
+	if current, err := ReadRecord(f.root); err != nil || current.Phase != PhaseWaitingKeep {
+		t.Fatal(current, err)
+	}
+	if err := os.Remove(filepath.Join(f.root, wifiKeep)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Keep(); err != nil {
+		t.Fatal(err)
+	}
+	if current, err := ReadRecord(f.root); err != nil || current.Phase != PhaseKept {
+		t.Fatal(current, err)
+	}
+	if kept, err := m.transportKept(r.ID); err != nil || !kept {
+		t.Fatal("Keep retry missing", err)
 	}
 }

@@ -5,6 +5,8 @@ import { useCallback, useEffect, useState } from "react";
 import { Loader2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { nameIn, namesIn } from "@/lib/market/household-lines";
+import type { FolderNames } from "@/lib/market/household-dictionary";
 import { AppSection, groupClass } from "./app-section";
 
 interface HouseholdAccess {
@@ -20,6 +22,10 @@ interface SharedFolder {
   keptBy: string[];
   mountedBy: string[];
   householdAccess?: HouseholdAccess;
+  /** false: on storage that isn't connected; its size is not known then and it can't be deleted. */
+  available?: boolean;
+  /** A space of the household folders (Media, Personal), with its folders; absent for a plain shared folder. */
+  space?: { names: FolderNames; folders: { kind: string; names: FolderNames }[] };
 }
 
 /** While a household access pass runs, the list is read again this often. */
@@ -34,10 +40,12 @@ async function fetchSharedFolders(): Promise<SharedFolder[]> {
 /**
  * Settings → Apps → Shared folders (admins): the folders several apps use, such as the household's media. Removing
  * an app never deletes one; here one no app uses can be deleted, with all its files, after a confirmation. Each shows
- * its household access: whether every app that uses it can change all its files yet.
+ * its household access: whether every app that uses it can change all its files yet. A space of the household folders
+ * goes by its name in the reader's language and lists its folders, which a delete takes with it.
  */
 export function SharedFoldersSection() {
   const t = useTranslations("settingsApps.sharedFolders");
+  const householdText = useTranslations("householdFolders");
   const locale = useLocale();
   const [folders, setFolders] = useState<SharedFolder[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -62,9 +70,13 @@ export function SharedFoldersSection() {
     return () => clearTimeout(timer);
   }, [passRunning, folders, load]);
 
-  const access = (value: HouseholdAccess | undefined) => {
+  const shownName = (folder: SharedFolder) => folder.space ? nameIn(folder.space.names, locale) : folder.name;
+  const folderNames = (folder: SharedFolder) => folder.space?.folders.length
+    ? namesIn(folder.space.folders.map(entry => entry.names), locale) : "";
+
+  const access = (value: HouseholdAccess | undefined, space: boolean) => {
     switch (value?.state) {
-      case "ready": return t("householdReady");
+      case "ready": return t(space ? "householdReadySpace" : "householdReady");
       case "running": return t("householdRunning", { files: value.files ?? 0 });
       case "removing": return t("householdRemoving", { files: value.files ?? 0 });
       case "pending": return t("householdPending");
@@ -98,7 +110,7 @@ export function SharedFoldersSection() {
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(typeof body.error === "string" ? body.error : "");
-      setMessage(t("deleted", { name: folder.name }));
+      setMessage(t("deleted", { name: shownName(folder) }));
     } catch (deleteError) {
       setError(deleteError instanceof Error && deleteError.message ? deleteError.message : t("deleteFailed"));
     } finally {
@@ -114,20 +126,24 @@ export function SharedFoldersSection() {
       <ul className={groupClass}>
         {folders.map(folder => {
           const users = [...folder.apps, ...folder.mountedBy];
-          const unused = users.length === 0 && folder.keptBy.length === 0;
+          const away = folder.available === false;
+          const use = users.length ? t("usedBy", { apps: users.join(", ") })
+            : folder.keptBy.length ? t("keptBy", { apps: folder.keptBy.join(", ") }) : t("unused");
+          const unused = !away && users.length === 0 && folder.keptBy.length === 0;
           return (
             <li key={folder.name} className="flex min-w-0 items-center gap-3 px-4 py-3">
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm font-medium">{folder.name}</span>
-                <span className="block text-xs text-muted-foreground">
-                  <span className="tabular-nums">{size(folder.sizeBytes)}</span>
-                  {" · "}
-                  {users.length ? t("usedBy", { apps: users.join(", ") })
-                    : folder.keptBy.length ? t("keptBy", { apps: folder.keptBy.join(", ") }) : t("unused")}
+                <span className="block truncate text-sm font-medium">{shownName(folder)}</span>
+                {folderNames(folder) && (
+                  <span className="block text-xs text-muted-foreground [overflow-wrap:anywhere]">{householdText("spaceFolders", { folders: folderNames(folder) })}</span>
+                )}
+                <span className="block text-xs text-muted-foreground tabular-nums">
+                  {away ? use : t("sizeAndUse", { size: size(folder.sizeBytes), use })}
                 </span>
-                {access(folder.householdAccess) && (
+                {away && <span className="block text-xs text-destructive">{t("notConnected")}</span>}
+                {access(folder.householdAccess, Boolean(folder.space)) && (
                   <span className={`block text-xs ${folder.householdAccess?.state === "failed" ? "text-destructive" : "text-muted-foreground"}`}>
-                    {access(folder.householdAccess)}
+                    {access(folder.householdAccess, Boolean(folder.space))}
                   </span>
                 )}
               </span>
@@ -144,8 +160,9 @@ export function SharedFoldersSection() {
       {message && <p role="status" className="text-sm text-muted-foreground">{message}</p>}
       <ConfirmDialog
         open={Boolean(target)}
-        title={t("confirmTitle", { name: target?.name ?? "" })}
-        description={target ? t("confirmDescription", { name: target.name, size: size(target.sizeBytes) }) : undefined}
+        title={t("confirmTitle", { name: target ? shownName(target) : "" })}
+        description={target ? [t("confirmDescription", { name: shownName(target), size: size(target.sizeBytes) }),
+          ...(folderNames(target) ? [householdText("deleteFolders", { folders: folderNames(target) })] : [])].join(" ") : undefined}
         confirmLabel={t("delete")}
         cancelLabel={t("cancel")}
         destructive

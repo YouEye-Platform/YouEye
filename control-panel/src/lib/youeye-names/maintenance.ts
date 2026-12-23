@@ -24,6 +24,7 @@ import {
   type NamesLifecycleState,
 } from './state';
 import { followNamesJob, markNamesFailure } from './provision';
+import { keptForMove, namesCertificateFor, storeNamesCertificate } from './kept';
 import {
   applyNamesFallback,
   defaultFallbackCaddy,
@@ -55,8 +56,11 @@ const CERTIFICATE_WAIT_MS = 10 * 60_000;
 /** Everything maintenance does outside lifecycle.json and names-fallback.json; tests replace it. */
 export interface NamesMaintenanceIO {
   now(): number;
+  /** The name's certificate: the box's own, or the one kept apart while the name waits for the owner's Move. */
   storedCertificate(): Promise<StoredCert | null>;
   store(cert: StoredCert): Promise<void>;
+  /** The name waits for the Move (kept.ts): a renewal is kept apart too and never loaded into Caddy. */
+  awaitingMove(fqdn: string): Promise<boolean>;
   validate(input: { certificateChain: string; privateKeyPem: string; fqdn: string; allowExpired?: boolean }): ValidatedCertificate;
   currentIp(): Promise<string>;
   caddyHealthy(): Promise<boolean>;
@@ -76,8 +80,12 @@ export interface NamesMaintenanceIO {
 
 export const defaultNamesMaintenanceIO: NamesMaintenanceIO = {
   now: () => Date.now(),
-  storedCertificate: () => tlsStorage.getCert(),
-  store: (cert) => tlsStorage.storeCert(cert),
+  storedCertificate: async () => {
+    const state = await readNamesLifecycleState();
+    return state ? namesCertificateFor(state.fqdn) : tlsStorage.getCert();
+  },
+  store: (cert) => storeNamesCertificate(cert),
+  awaitingMove: async (fqdn) => (await keptForMove(fqdn)) !== null,
   validate: (input) => validateCertificateMaterial(input),
   currentIp: async () => (await spineClient.getMetrics()).primary_ip,
   caddyHealthy: () => caddy.checkHealth(),
@@ -196,7 +204,10 @@ async function afterFailure(state: NamesLifecycleState, io: NamesMaintenanceIO):
   });
 }
 
-/** After a renewal: load the new certificate unless the owner keeps the box certificate; end an automatic fallback. */
+/**
+ * After a renewal: load the new certificate unless the owner keeps the box certificate; end an automatic fallback.
+ * A name that waits for its Move only has its kept certificate replaced.
+ */
 async function activateRenewed(
   fqdn: string,
   certificate: { certPem: string; keyPem: string; domains: string[] },
@@ -204,6 +215,11 @@ async function activateRenewed(
   stored: StoredCert,
   io: NamesMaintenanceIO,
 ): Promise<void> {
+  // Not the box's address yet: the renewal is kept apart, and Caddy keeps the box's own certificate.
+  if (await io.awaitingMove(fqdn)) {
+    await io.store(stored);
+    return;
+  }
   const current = await namesFallbackFor();
   const fallback = current?.fqdn === fqdn ? current.state : null;
   const held = !!fallback?.on && fallback.reason === 'owner';

@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 
@@ -32,6 +31,14 @@ type RecoveryPoint struct {
 	// SharedFolders lists the shared folders the point holds (its youeye/shared/<group>/ entries). Null on a
 	// point made before shared folders had their own entry: the Control Panel tells the two apart.
 	SharedFolders []string `json:"shared_folders"`
+	// HomeFolders lists the people whose Home the point holds (its youeye/home/<person>/ entries). Null on a point
+	// made before Homes were backed up, or that holds none (the Control Panel leaves the field out then).
+	HomeFolders []string `json:"home_folders"`
+	// RebuiltAt is set on a point read back from the drive's repository after the list was lost or lacked it
+	// (RebuildRecoveryCatalog): the Control Panel says it was found on the drive.
+	RebuiltAt string `json:"rebuilt_at,omitempty"`
+	// RecordUnread: the drive failed to read this rebuilt point's set record; the next store or rebuild reads it again.
+	RecordUnread bool `json:"record_unread,omitempty"`
 }
 
 // BackupSourceIdentity says what made a backup. The Control Panel writes it
@@ -93,6 +100,14 @@ type recoveryCatalog struct {
 	Schema    string          `json:"schema"`
 	UpdatedAt string          `json:"updated_at"`
 	Backups   []RecoveryPoint `json:"backups"`
+	// RepositorySnapshots are the repository's snapshot IDs (its snapshot files) when the list was last aligned with
+	// it. A snapshot file not among them is a point the list may lack (a list an older Spine shortened, a set whose
+	// own store stopped after its snapshot): the list is then read back like a lost one. Absent from older lists.
+	RepositorySnapshots []string `json:"repository_snapshots,omitempty"`
+	// HomeFoldersListed says the points' home_folders are this Spine's: an older Spine (a box fallen back to its
+	// previous slot) drops them, and this field with them, when it writes the list. Without it, the next alignment
+	// reads every point's Homes back from its set's own record.
+	HomeFoldersListed bool `json:"home_folders_listed,omitempty"`
 }
 
 type RepositoryStoreRequest struct {
@@ -107,6 +122,9 @@ type RepositoryStoreRequest struct {
 	Source              BackupSourceIdentity `json:"source"`
 	// SharedFolders: see RecoveryPoint. A Control Panel of this release always sends it (empty when none).
 	SharedFolders []string `json:"shared_folders,omitempty"`
+	// HomeFolders: see RecoveryPoint. Sent only when the set holds a Home, so a set without one stores on a Spine
+	// from before Homes were backed up too.
+	HomeFolders []string `json:"home_folders,omitempty"`
 }
 
 type RepositoryImportRequest struct {
@@ -114,57 +132,6 @@ type RepositoryImportRequest struct {
 	BackupID            string `json:"backup_id"`
 	Passphrase          string `json:"passphrase"`
 	UseStoredPassphrase bool   `json:"use_stored_passphrase"`
-}
-
-func catalogPath(mountpoint string) string {
-	return filepath.Join(mountpoint, "YOUEYE-RECOVERY.json")
-}
-
-func readCatalog(mountpoint string) recoveryCatalog {
-	catalog := recoveryCatalog{Schema: "youeye.recovery.catalog.v1", Backups: []RecoveryPoint{}}
-	raw, err := os.ReadFile(catalogPath(mountpoint))
-	if err == nil {
-		var parsed recoveryCatalog
-		if json.Unmarshal(raw, &parsed) == nil && parsed.Schema == catalog.Schema {
-			catalog = parsed
-		}
-	}
-	return catalog
-}
-
-func catalogBackupIDs(mountpoint string) []string {
-	catalog := readCatalog(mountpoint)
-	ids := make([]string, 0, len(catalog.Backups))
-	for _, point := range catalog.Backups {
-		ids = append(ids, point.BackupID)
-	}
-	return ids
-}
-
-func RecoveryPoints(mediaID string) ([]RecoveryPoint, error) {
-	media, err := MountMedia(mediaID)
-	if err != nil {
-		return nil, err
-	}
-	return readCatalog(media.Mountpoint).Backups, nil
-}
-
-func writeCatalog(mountpoint string, catalog recoveryCatalog) error {
-	catalog.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	sort.Slice(catalog.Backups, func(i, j int) bool { return catalog.Backups[i].CreatedAt > catalog.Backups[j].CreatedAt })
-	raw, err := json.MarshalIndent(catalog, "", "  ")
-	if err != nil {
-		return err
-	}
-	temporary := catalogPath(mountpoint) + fmt.Sprintf(".%d.tmp", os.Getpid())
-	if err := os.WriteFile(temporary, append(raw, '\n'), 0600); err != nil {
-		return err
-	}
-	if err := os.Rename(temporary, catalogPath(mountpoint)); err != nil {
-		_ = os.Remove(temporary)
-		return err
-	}
-	return nil
 }
 
 // resticCommand is a restic command that ends with ctx (stepCommand): SIGTERM first, on which restic removes its
@@ -190,7 +157,7 @@ func unlockRepository(ctx context.Context, repository, passphrase string) {
 }
 
 func ensureRepository(ctx context.Context, repository, passphrase string) error {
-	if _, err := os.Stat(filepath.Join(repository, "config")); err == nil {
+	if repositoryExists(repository) {
 		unlockRepository(ctx, repository, passphrase)
 		return stepEnded(ctx)
 	}
@@ -201,28 +168,6 @@ func ensureRepository(ctx context.Context, repository, passphrase string) error 
 		return fmt.Errorf("initialize encrypted repository: %w: %s", err, strings.TrimSpace(string(output)))
 	}
 	return nil
-}
-
-func repositoryBackupIDs(ctx context.Context, repository, passphrase string) (map[string]bool, error) {
-	output, err := stepOutput(ctx, resticCommand(ctx, repository, passphrase, "snapshots", "--json", "--tag", "youeye-v1"), true)
-	if err != nil {
-		return nil, fmt.Errorf("list encrypted recovery points: %w", err)
-	}
-	var snapshots []struct {
-		Tags []string `json:"tags"`
-	}
-	if err := json.Unmarshal(output, &snapshots); err != nil {
-		return nil, fmt.Errorf("decode recovery-point inventory: %w", err)
-	}
-	ids := make(map[string]bool)
-	for _, snapshot := range snapshots {
-		for _, tag := range snapshot.Tags {
-			if strings.HasPrefix(tag, "backup-id:") && validBackupID(strings.TrimPrefix(tag, "backup-id:")) {
-				ids[strings.TrimPrefix(tag, "backup-id:")] = true
-			}
-		}
-	}
-	return ids, nil
 }
 
 func validBackupID(id string) bool {
@@ -264,7 +209,8 @@ func validateBackupSource(source BackupSourceIdentity) error {
 // StoreBackupSet writes a completed local set to the drive's repository, checks the repository and lists the set
 // in the drive's catalog. restic ends with ctx or at StepCeiling. A restic that is stopped leaves nothing a later
 // run trusts: a snapshot exists only once "backup" has ended well, the catalog lists the set only after "check"
-// (and, for a scheduled set, the retention) passed, and a stopped "forget --prune" is finished by the next one.
+// (and, for a scheduled set, the retention) passed, and a stopped "forget --prune" is finished by the next one. A
+// snapshot whose own store stopped after "backup" is listed by the next store, whose "check" covers it too.
 func StoreBackupSet(ctx context.Context, request RepositoryStoreRequest) error {
 	if !validBackupID(request.BackupID) {
 		return fmt.Errorf("invalid backup identifier")
@@ -283,6 +229,14 @@ func StoreBackupSet(ctx context.Context, request RepositoryStoreRequest) error {
 			return fmt.Errorf("invalid shared folder name")
 		}
 	}
+	if len(request.HomeFolders) > 1000 {
+		return fmt.Errorf("too many Home folders")
+	}
+	for _, person := range request.HomeFolders {
+		if !personPattern.MatchString(person) {
+			return fmt.Errorf("invalid Home folder name")
+		}
+	}
 	source := filepath.Join(backupSetsRoot, request.BackupID)
 	if !pathWithin(backupSetsRoot, source) {
 		return fmt.Errorf("backup source escaped protected set directory")
@@ -297,7 +251,8 @@ func StoreBackupSet(ctx context.Context, request RepositoryStoreRequest) error {
 	if err != nil {
 		return err
 	}
-	repository := filepath.Join(media.Mountpoint, ".youeye", "repository")
+	repository := repositoryPath(media.Mountpoint)
+	defer markStoreRunning(media.Mountpoint)()
 	if err := ensureRepository(ctx, repository, request.Passphrase); err != nil {
 		return err
 	}
@@ -318,22 +273,50 @@ func StoreBackupSet(ctx context.Context, request RepositoryStoreRequest) error {
 			return fmt.Errorf("apply recovery-point retention: %w: %s", err, strings.TrimSpace(string(output)))
 		}
 	}
-	catalog := readCatalog(media.Mountpoint)
-	if retained, inventoryErr := repositoryBackupIDs(ctx, repository, request.Passphrase); inventoryErr == nil {
-		filtered := catalog.Backups[:0]
-		for _, existing := range catalog.Backups {
-			if retained[existing.BackupID] {
-				filtered = append(filtered, existing)
+	return listStoredPoint(ctx, media.Mountpoint, repository, request, reason)
+}
+
+// listStoredPoint lists a stored and checked set in the drive's list, and flushes the drive. A list that was lost or
+// can't be read is rebuilt from the repository first, so a backup never leaves a list of only its own point; when the
+// repository can't be listed then, the damaged list is kept aside and the step fails with the reason (the new point
+// stays in the repository, and the next backup or a rebuild lists it).
+func listStoredPoint(ctx context.Context, mountpoint, repository string, request RepositoryStoreRequest, reason string) error {
+	catalogMu.Lock()
+	defer catalogMu.Unlock()
+	catalog, state := readCatalogState(mountpoint)
+	verifiedAt := time.Now().UTC().Format(time.RFC3339)
+	files, filesOK := snapshotFiles(repository)
+	snapshots, inventoryErr := repositorySnapshots(ctx, repository, request.Passphrase)
+	switch {
+	case inventoryErr == nil:
+		if state != catalogReadable {
+			catalog = emptyCatalog()
+		}
+		if err := alignCatalog(ctx, repository, request.Passphrase, &catalog, snapshots, request.BackupID, verifiedAt); err != nil {
+			return err
+		}
+		if state == catalogDamaged {
+			if _, err := keepDamagedCatalog(mountpoint); err != nil {
+				return err
 			}
 		}
-		catalog.Backups = filtered
+	case state == catalogReadable:
+		// The list is whole: it keeps every point, and gains this one. Its snapshot IDs are dropped, so a
+		// repository that holds more points than the list still reads as one to align.
+		catalog.RepositorySnapshots = nil
+	default:
+		if state == catalogDamaged {
+			if _, err := keepDamagedCatalog(mountpoint); err != nil {
+				return fmt.Errorf("the recovery point was written, but the drive's list of recovery points can't be read and could not be read back from the drive (%v); %w", inventoryErr, err)
+			}
+		}
+		return fmt.Errorf("the recovery point was written, but the drive's list of recovery points was lost and could not be read back from the drive: %w", inventoryErr)
 	}
-	verifiedAt := time.Now().UTC().Format(time.RFC3339)
 	sourceIdentity := request.Source
 	point := RecoveryPoint{
 		BackupID: request.BackupID, CreatedAt: request.CreatedAt, Apps: append([]string{}, request.Apps...),
 		SizeBytes: request.SizeBytes, Reason: reason, VerifiedAt: verifiedAt, Source: &sourceIdentity,
-		SharedFolders: request.SharedFolders,
+		SharedFolders: request.SharedFolders, HomeFolders: request.HomeFolders,
 	}
 	replaced := false
 	for index := range catalog.Backups {
@@ -345,7 +328,16 @@ func StoreBackupSet(ctx context.Context, request RepositoryStoreRequest) error {
 	if !replaced {
 		catalog.Backups = append(catalog.Backups, point)
 	}
-	return writeCatalog(media.Mountpoint, catalog)
+	if inventoryErr == nil {
+		catalog.RepositorySnapshots = nil
+		if filesOK {
+			catalog.RepositorySnapshots = files
+		}
+	}
+	if err := writeCatalog(mountpoint, catalog); err != nil {
+		return err
+	}
+	return flushMedia(mountpoint)
 }
 
 // ImportBackupSet reads a set from the drive's repository into the backup directory. restic ends with ctx or at
@@ -362,7 +354,7 @@ func ImportBackupSet(ctx context.Context, request RepositoryImportRequest) (stri
 	if err != nil {
 		return "", err
 	}
-	repository := filepath.Join(media.Mountpoint, ".youeye", "repository")
+	repository := repositoryPath(media.Mountpoint)
 	parent := backupRoot
 	temporary, err := os.MkdirTemp(parent, ".importing-")
 	if err != nil {

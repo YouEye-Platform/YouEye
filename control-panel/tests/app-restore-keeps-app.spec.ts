@@ -21,7 +21,7 @@ const systemParts = {
   } },
 };
 function loadModule(file: string, mocks: Record<string, unknown>, globals: Record<string, unknown> = {}) {
-  if (file === 'backup/app-restore.ts') mocks = { ...systemParts, ...mocks };
+  if (file === 'backup/app-restore.ts') mocks = { './storage-connected': { assertStorageConnected: async () => {} }, ...systemParts, ...mocks };
   const exports: Record<string, any> = {};
   vm.runInNewContext(ts.transpileModule(readFileSync(path.join(process.cwd(), 'src/lib', file), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -74,13 +74,23 @@ interface Script {
   pointerDown?: boolean;
   /** YouEye AI answers, but the backup's model group is gone. */
   aiGroupGone?: boolean;
+  /** The box can't give the backup's app its household folders. */
+  foldersRefused?: boolean;
   /** The app was stopped when it was backed up: it comes back stopped. */
   stopped?: boolean;
+  /** The box has a connection of the app with its person before the restore (gone once the app is removed). */
+  connectionPerson?: string;
+  /** The connections.json of the backup being restored, then of the rollback point (no person in either). */
+  backupConnections?: Array<{ from: string; to: string; approvedBy: string }>;
+  rollbackConnections?: Array<{ from: string; to: string; approvedBy: string }>;
   /** Opening an archive fails from this call on (1 = the restore's own, 2 = the first rollback attempt's). */
   decryptFailsFrom?: number;
 }
 
 function box(script: Script, openIssues: Issue[] = []) {
+  let approvedCalls = 0;
+  let backupReads = 0;
+  const restoredConnections: unknown[][] = [];
   let installed: Record<string, any> | null = record();
   let installCalls = 0;
   let decrypts = 0;
@@ -228,14 +238,34 @@ function box(script: Script, openIssues: Issue[] = []) {
     '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => script.managedAI
       ? { modelGroupId: 'group-1', ownerUserId: 'owner-1', externalInstallationId: `market:${APP}:fixture` } : undefined },
     '@/lib/market/app-reach': { restoredReachOf: () => undefined },
+    '@/lib/market/household-folders': { assertHouseholdFoldersFit: async () => {
+        effects.push('folders-check');
+        if (script.foldersRefused) throw new Error('No app may change all of Personal');
+      }, keptHouseholdFolders: () => undefined, keptWholeSpaces: () => undefined },
     '@/lib/market/remote-access': { keptRemoteAccessOf: () => null },
     '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
-    './app-connections': { approvedConnectionsOf: async () => [], readBackupConnections: () => [],
-      mergeConnections: (...lists: unknown[][]) => lists.flat(), restoreAppConnections: async () => [] },
+    './app-connections': {
+      approvedConnectionsOf: async () => (script.connectionPerson && approvedCalls++ === 0
+        ? [{ from: 'immichframe', to: APP, approvedBy: 'settings', person: script.connectionPerson }] : []),
+      readBackupConnections: () => (backupReads++ === 0 ? script.backupConnections : script.rollbackConnections) ?? [],
+      // One entry per pair, the first list's first, a later list's person kept (as app-connections.ts merges).
+      mergeConnections: (...lists: Array<Array<{ from: string; to: string; person?: string }>>) => {
+        const seen = new Map<string, { from: string; to: string; person?: string }>();
+        for (const entry of lists.flat()) {
+          const key = `${entry.from}>${entry.to}`;
+          const first = seen.get(key);
+          if (!first) seen.set(key, entry);
+          else if (!first.person && entry.person) seen.set(key, { ...first, person: entry.person });
+        }
+        return [...seen.values()];
+      },
+      restoreAppConnections: async (_appId: string, list: unknown[]) => { restoredConnections.push(list); return []; },
+    },
     '@/lib/market/frozen-manifest': { appFromFrozenRegistration: () => manifest({ native: script.native }) },
   });
   const events: string[] = [];
   return {
+    restoredConnections,
     restore: () => restore.restoreApp({ appId: APP, archivePath: '/media/backup/immich.tar.enc', passphrase: 'fixture-only' },
       (event: { message: string }) => { events.push(event.message); }) as Promise<void>,
     restoreModule: restore, effects, installOptions, waits, probes, observed, events,
@@ -361,6 +391,25 @@ test('the first rollback attempt fails before the reinstall and the second one r
   assert.deepEqual(f.observed, []);
 });
 
+test("a rollback puts the app's connections back with their person, which only the failed restore had noted", async () => {
+  // The backup being restored still has a connection the household removed since (Immich Kiosk); the rollback point
+  // has the box's connection, without its person (a backup carries none).
+  const f = box({ installs: ['ok', 'ok'], healthy: (_name, install) => install !== 1, ownDump: false, connectionPerson: 'anna-id',
+    backupConnections: [{ from: 'immich-kiosk', to: 'immich', approvedBy: 'settings' }],
+    rollbackConnections: [{ from: 'immichframe', to: 'immich', approvedBy: 'settings' }] });
+  await assert.rejects(f.restore(), /^Error: Restore failed and immich was returned to its previous state/);
+  // The box's own connection comes back with its person (the failed restore's notes); the backup-only one does not.
+  // (As plain data: the restore makes the entry inside the module's own context.)
+  assert.deepEqual(JSON.parse(JSON.stringify(f.restoredConnections)), [[{ from: 'immichframe', to: 'immich', approvedBy: 'settings', person: 'anna-id' }]]);
+});
+
+test('a rollback adds no connection of its own: notes for a pair the rollback point lacks give nothing', async () => {
+  const f = box({ installs: ['ok', 'ok'], healthy: (_name, install) => install !== 1, ownDump: false, connectionPerson: 'anna-id',
+    backupConnections: [{ from: 'immich-kiosk', to: 'immich', approvedBy: 'settings' }], rollbackConnections: [] });
+  await assert.rejects(f.restore(), /^Error: Restore failed and immich was returned to its previous state/);
+  assert.deepEqual(f.restoredConnections, [[]]);
+});
+
 test('when both rollback attempts fail before the app is back, a Health issue says how to restore it', async () => {
   const f = box({ installs: ['ok', 'fail', 'fail'], healthy: (_name, install) => install !== 1, ownDump: false });
   await assert.rejects(f.restore(), /rollback also failed \((Error: )?installer failed\)\. immich is not installed: its state from before the restore is kept in \/var\/lib\/youeye\/backups\/\.rollback\/.*Restore it again from a recovery point in Settings → Backup\./);
@@ -392,6 +441,14 @@ test('an app with managed AI is refused before it is removed when Pointer does n
   const ok = box({ installs: ['ok'], healthy: always, ownDump: false, managedAI: true });
   await ok.restore();
   assert.ok(ok.effects.indexOf('ai-check') < ok.effects.indexOf('uninstall'), 'asked before the removal');
+});
+
+test('an app whose household folders this box can\'t give is refused before it is removed', async () => {
+  const f = box({ installs: [], healthy: always, ownDump: false, foldersRefused: true });
+  await assert.rejects(f.restore(), /No app may change all of Personal/);
+  assert.ok(f.effects.includes('folders-check'));
+  for (const effect of ['rollback-point', 'uninstall', 'install']) assert.ok(!f.effects.includes(effect), `no ${effect}`);
+  assert.ok(f.installed(), 'the app is still installed');
 });
 
 test('a restore whose AI model group is gone says so in a restore\'s words, before it removes anything', async () => {

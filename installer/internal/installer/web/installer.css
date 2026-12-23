@@ -151,7 +151,8 @@ input:disabled { border-color: var(--line); }
 
 .fields { display: grid; grid-template-columns: max-content 1fr; gap: 0.6rem 1rem; align-items: center; margin: 0.7rem 0 0.6rem 2.3rem; }
 .fields label { color: var(--muted); }
-input[type="text"], input[type="password"] {
+select, input[type="text"], input[type="password"] {
+  min-width: 0;
   font: inherit;
   width: 100%;
   min-height: 3rem;
@@ -163,7 +164,7 @@ input[type="text"], input[type="password"] {
 }
 input[type="text"] { font-family: var(--mono); font-size: 0.95rem; }
 input::placeholder { color: var(--quiet); }
-input[type="text"]:focus, input[type="password"]:focus { border-color: var(--mint-ring); outline: none; box-shadow: var(--ring); }
+select:focus, input[type="text"]:focus, input[type="password"]:focus { border-color: var(--mint-ring); outline: none; box-shadow: var(--ring); }
 
 /* ---- Review ------------------------------------------------------------------- */
 .review { display: grid; grid-template-columns: max-content 1fr; gap: 0.55rem 1.6rem; margin: 0 0 1rem; }

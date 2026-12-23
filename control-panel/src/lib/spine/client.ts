@@ -150,7 +150,13 @@ export type SpineIpv4Request = { mode: 'dhcp' } | { mode: 'static'; address: str
  * (until `keep_by`); `kept`, `undone` and `failed` are final (`failed`: the new setting failed its checks and the
  * previous one is back; `undone`: not kept in time, Undo pressed, the move failed or the box restarted before Keep).
  */
+export type WiFiNetwork = { ssid: string; security: string; signal: number };
+export type WiFiJoin = { ssid: string; security: string; password: string };
+export type WiFiScan = { state: "ready" | "blocked" | "scan-failed" | "no-networks" | "no-radio"; networks?: WiFiNetwork[] };
+
 export interface SpineNetworkChange {
+  wifi?: boolean;
+  wifi_both_slots?: boolean;
   schema: 'youeye.network-change.v1';
   id: string;
   phase: 'applying' | 'checking' | 'moving' | 'waiting_keep' | 'kept' | 'undoing' | 'undone' | 'failed';
@@ -174,13 +180,14 @@ export interface SpineHostNetworkStatus {
   schema: 'youeye.host-network-status.v1';
   phase: 'starting' | 'checking' | 'ready' | 'needs_attention';
   adapter?: string;
-  kind: 'ethernet';
+  kind: 'ethernet' | 'wifi';
+  ssid?: string;
   ipv4_mode: 'dhcp' | 'static';
   ipv4_address?: string;
   error_code?: string;
   detail?: string;
   updated_at?: string;
-  wifi_supported: false;
+  wifi_supported: boolean;
   can_configure_locally: boolean;
   /** Live prefix length of the box's address (24). The fields below are left out by a Spine that can't change it. */
   ipv4_prefix?: number;
@@ -293,6 +300,31 @@ export interface SpineHostSpace {
   schema: 'youeye.host-space.v1';
   read_at: string;
   areas: SpineHostSpaceArea[];
+}
+
+/** Drive's older versions mounted for youeye-drive (Spine `/api/appliance/drive-versions`, contracts/spine-cp/drive-versions.json). */
+export interface SpineDriveVersionsVolume {
+  pool: string;
+  volume: string;
+  snapshots: string[];
+  /** In a request: the volume's mounts stay as they are (its snapshots could not be read just now). */
+  keep?: true;
+}
+
+export interface SpineDriveVersions {
+  schema: 'youeye.drive-versions.v1';
+  /** The host folder youeye-drive has as its `versions` device. */
+  root: string;
+  mounted: SpineDriveVersionsVolume[];
+  problems?: string[];
+}
+
+/** How much room each custom volume's snapshots take (Spine `GET /api/appliance/storage/snapshot-use`). */
+export interface SpineSnapshotUse {
+  schema: 'youeye.snapshot-use.v1';
+  read_at: string;
+  volumes: Array<{ pool: string; volume: string; snapshot_bytes: number }>;
+  problems?: string[];
 }
 
 export interface SpineDiskHealth {
@@ -491,6 +523,13 @@ export interface CoreUpdateStatus {
      * `no_host_address` (with `minutes`, a whole number as text) when the box had no network address after the
      * update's restart. */
     stopped_step?: { name: string; state: string; evidence?: string; code?: string; minutes?: string } };
+}
+
+export interface SpineAppLogs {
+  app: string;
+  lines: number;
+  redacted: true;
+  containers: { container: string; role: string; text: string; error?: string }[];
 }
 
 export interface CoreUpdateCandidate {
@@ -774,8 +813,8 @@ export class SpineClient {
   /**
    * Health check
    */
-  async health(): Promise<{ status: string }> {
-    return this.request('/api/health');
+  async health(timeoutMs?: number): Promise<{ status: string }> {
+    return this.request('/api/health', 'GET', undefined, timeoutMs);
   }
 
   /**
@@ -867,6 +906,14 @@ export class SpineClient {
     return this.request('/api/console/owner-reset', 'POST', { code }, CONSOLE_TIMEOUT_MS);
   }
 
+  async scanHostWiFi(): Promise<WiFiScan> {
+    return this.request('/api/appliance/network/scan', 'POST', {}, 20_000);
+  }
+
+  async joinHostWiFi(wifi: WiFiJoin): Promise<{ change: SpineNetworkChange }> {
+    return this.request('/api/appliance/network', 'PUT', { ipv4: { mode: 'dhcp' }, wifi }, NETWORK_CHANGE_TIMEOUT_MS);
+  }
+
   async getHostNetworkStatus(): Promise<SpineHostNetworkStatus> {
     return this.request('/api/appliance/network');
   }
@@ -927,6 +974,23 @@ export class SpineClient {
   }
 
   /**
+   * Mount exactly these Drive snapshots for youeye-drive (and let go of every other one). A Spine before it answers 404.
+   */
+  async syncDriveVersions(volumes: SpineDriveVersionsVolume[]): Promise<SpineDriveVersions> {
+    return this.request('/api/appliance/drive-versions', 'PUT', { schema: 'youeye.drive-versions.v1', volumes }, 120_000);
+  }
+
+  /** Let go of a volume's Drive version mounts (or only the snapshots named) before they or it are deleted. */
+  async releaseDriveVersions(pool: string, volume: string, snapshots?: string[]): Promise<SpineDriveVersions> {
+    return this.request('/api/appliance/drive-versions/release', 'POST',
+      { pool, volume, ...(snapshots ? { snapshots } : {}) }, 60_000);
+  }
+
+  async snapshotUse(): Promise<SpineSnapshotUse> {
+    return this.request('/api/appliance/storage/snapshot-use', 'GET', undefined, 30_000);
+  }
+
+  /**
    * The space YouEye's own staging may use at a path under /var/lib/youeye: free space without the system reserve,
    * which the Control Panel's statfs counts as free. A Spine before it answers 404 (it keeps no reserve then).
    */
@@ -936,6 +1000,14 @@ export class SpineClient {
 
   async getUsbDevices(): Promise<SpineUsbDevices> {
     return this.request('/api/appliance/usb');
+  }
+
+  async announceDrive(smb: boolean, backup: boolean): Promise<void> {
+    try {
+      await this.request('/api/appliance/lan-announce', 'PUT', { smb, time_machine: smb && backup ? 'Time Machine' : null }, 5000);
+    } catch (error) {
+      if (!(error instanceof SpineAPIError && error.statusCode === 404)) throw error;
+    }
   }
 
   async getLanParent(): Promise<SpineLanParent> {
@@ -948,6 +1020,11 @@ export class SpineClient {
    */
   async getDnsCheck(fresh = false): Promise<SpineDnsCheck> {
     return this.request(`/api/appliance/dns-check${fresh ? '?fresh=1' : ''}`, 'GET', undefined, DNS_CHECK_TIMEOUT_MS);
+  }
+
+  /** An app's newest log lines per container, redacted by Spine as the diagnostics report is (an admin's agent reads them). */
+  async getAppLogs(appId: string, lines: number): Promise<SpineAppLogs> {
+    return this.request(`/api/apps/logs?app=${encodeURIComponent(appId)}&lines=${encodeURIComponent(String(lines))}`);
   }
 
   async getCoreUpdateStatus(): Promise<CoreUpdateStatus> {
@@ -1003,7 +1080,7 @@ export class SpineClient {
    * YouEye ID's narrow door (identity in its own container; Spine's identity_door.go): Caddy's addresses and the
    * host's bridge addresses, for per-address sign-in limits.
    */
-  async identityPeers(): Promise<{ caddy: string[]; shared: string[] }> {
+  async identityPeers(): Promise<{ caddy: string[]; shared: string[]; partial?: boolean }> {
     return this.request('/api/identity/peers', 'GET', undefined, 10_000);
   }
 
@@ -1108,6 +1185,14 @@ export class SpineClient {
     return this.request('/api/core/ui', 'POST', options, 11 * 60_000);
   }
 
+  /**
+   * youeye-api (AI agents' /mcp): whether Spine has it running, or is retrying to make it (and why). An older Spine
+   * has no such endpoint: the caller treats that as unknown.
+   */
+  async agentServerStatus(): Promise<SpineAgentServerStatus> {
+    return this.request('/api/core/api', 'GET', undefined, 10_000);
+  }
+
   /** Restart YouEye ID's container; answers once it serves its signing keys again. */
   async restartIdentity(): Promise<{ status: string }> {
     return this.request('/api/core/identity/restart', 'POST', undefined, 5 * 60_000);
@@ -1162,10 +1247,11 @@ export class SpineClient {
 
   /**
    * Whether a Control Panel restart waits, since when, and since when it is known to wait past its longest wait
-   * under a platform backup or restore (lib/health/control-restart-held.ts).
+   * under a platform backup or restore (lib/health/control-restart-held.ts); whether it is being made now, and why the
+   * last one was given up. `timeoutMs` for a caller that goes on without the answer (60 s by default).
    */
-  async controlRestartStatus(): Promise<{ waiting?: boolean; waiting_since?: string; backup_held_since?: string }> {
-    return this.request('/api/control/restart', 'GET');
+  async controlRestartStatus(timeoutMs?: number): Promise<{ waiting?: boolean; waiting_since?: string; backup_held_since?: string; restarting?: boolean; failed?: string }> {
+    return this.request('/api/control/restart', 'GET', undefined, timeoutMs);
   }
 
   /**
@@ -1182,10 +1268,12 @@ export class SpineClient {
     incus_volumes?: Array<{ pool: string; name: string }>;
     staging_dir: string;
     hostname: string;
-    backup_type: 'core' | 'app' | 'shared';
+    backup_type: 'core' | 'app' | 'shared' | 'home';
     app_id?: string;
     /** The group of a `shared` backup (`ye-shared-<group>`). */
     shared_group?: string;
+    /** The person of a `home` backup (`ye-home-<person>`). */
+    home_person?: string;
   }): Promise<{ status: string; backup_id: string }> {
     return this.request('/api/backup/run', 'POST', params, ARCHIVE_STEP_TIMEOUT_MS);
   }
@@ -1236,6 +1324,20 @@ export class SpineClient {
     return this.request('/api/backup/shared/restore', 'POST', params, BACKUP_STEP_TIMEOUT_MS);
   }
 
+  /**
+   * Puts a person's Home's decrypted copy in place of their live Home; Drive is stopped by the caller. The copy keeps
+   * its own settings except its owner uid, which is `drive_uid` (Drive gives the files to it at its next start). A
+   * failure leaves the live Home as it was.
+   */
+  async restoreHomeFolder(params: {
+    staging_dir: string;
+    pool: string;
+    person: string;
+    drive_uid: string;
+  }): Promise<{ status: 'restored'; volume: string; replaced: boolean; instances: string[]; leftover?: string }> {
+    return this.request('/api/backup/home/restore', 'POST', params, BACKUP_STEP_TIMEOUT_MS);
+  }
+
   /** The household access pass of a shared folder (state none: never asked). A Spine before it answers 404. */
   async sharedFolderAccess(pool: string, volume: string): Promise<SharedFolderAccessStatus> {
     return this.request(`/api/appliance/shared-folders/access?pool=${encodeURIComponent(pool)}&volume=${encodeURIComponent(volume)}`,
@@ -1248,6 +1350,17 @@ export class SpineClient {
    */
   async startSharedFolderAccess(pool: string, volume: string, remove = false): Promise<SharedFolderAccessStatus> {
     return this.request('/api/appliance/shared-folders/access', 'POST', { pool, volume, remove }, 30_000);
+  }
+
+  /**
+   * Makes household folder places in a shared folder's volume (`media/movies`): each part opened, or made 2775 with
+   * the household group and its default ACL, never through a link (409 names a part that is a link or not a
+   * folder). A Spine before it answers 404.
+   */
+  async makeSharedFolderPlaces(pool: string, volume: string, places: string[]): Promise<{ made: string[] }> {
+    const response = await this.request<{ made?: string[] | null }>('/api/appliance/shared-folders/places', 'POST',
+      { pool, volume, places }, 60_000);
+    return { made: Array.isArray(response?.made) ? response.made : [] };
   }
 
   async applyBackupVolumes(stagingDir: string): Promise<{ status: string; restored: number }> {
@@ -1362,12 +1475,38 @@ export class SpineClient {
     return this.request('/api/backup/repository/import', 'POST', params, BACKUP_STEP_TIMEOUT_MS);
   }
 
-  async getExternalRecoveryPoints(mediaId: string): Promise<{ recovery_points: import('@/lib/backup/types').ExternalRecoveryPoint[] }> {
-    const catalog = await this.request<{ recovery_points: import('@/lib/backup/types').ExternalRecoveryPoint[] | null }>(`/api/backup/repository/catalog?media_id=${encodeURIComponent(mediaId)}`);
+  /**
+   * A drive's recovery points. `catalog` is 'unreadable' when the drive's list was lost or damaged: the points are
+   * then read back from the drive with the recovery key (`rebuildRecoveryCatalog`), and the empty list is not the
+   * drive's answer. An older Spine does not say; its list counts as readable.
+   */
+  async getExternalRecoveryPoints(mediaId: string): Promise<{ recovery_points: import('@/lib/backup/types').ExternalRecoveryPoint[]; catalog: 'ok' | 'unreadable' }> {
+    const catalog = await this.request<{ recovery_points: import('@/lib/backup/types').ExternalRecoveryPoint[] | null; catalog?: string }>(`/api/backup/repository/catalog?media_id=${encodeURIComponent(mediaId)}`);
     // A recovery point without apps may list them as null (written by an older Spine).
+    return {
+      recovery_points: (catalog.recovery_points ?? []).map(point => ({ ...point, apps: point.apps ?? [] })),
+      catalog: catalog.catalog === 'unreadable' ? 'unreadable' : 'ok',
+    };
+  }
+
+  /**
+   * Reads a drive's recovery points back from its repository with the recovery key and writes the drive's list
+   * again. A key that does not open the drive answers 422.
+   */
+  async rebuildRecoveryCatalog(params: { media_id: string; passphrase?: string; use_stored_passphrase?: boolean }): Promise<{ recovery_points: import('@/lib/backup/types').ExternalRecoveryPoint[] }> {
+    const catalog = await this.request<{ recovery_points: import('@/lib/backup/types').ExternalRecoveryPoint[] | null }>('/api/backup/repository/catalog/rebuild', 'POST', params, BACKUP_STEP_TIMEOUT_MS);
     return { recovery_points: (catalog.recovery_points ?? []).map(point => ({ ...point, apps: point.apps ?? [] })) };
   }
 }
 
 // Export singleton instance
 export const spineClient = new SpineClient();
+
+/** Spine's youeye-api ensure (spine/internal/apihost): running, being made, or failing and retried. */
+export interface SpineAgentServerStatus {
+  state: 'running' | 'starting' | 'retrying' | 'absent';
+  /** The last failure, while retrying. */
+  error?: string;
+  /** When the state began (RFC 3339). */
+  since?: string;
+}

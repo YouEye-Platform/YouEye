@@ -14,6 +14,7 @@ import type { Duplex } from 'stream';
 import { createIncusTransport, type IncusRequestOptions } from './http-transport';
 import { connectWebSocket, type WebSocketStream } from './websocket';
 import { stopConnectionDhcpClients } from './app-network-caddy-nic';
+import { announceIncusChange, networkChangedBy } from './network-changes';
 
 // ─── Incus transport ────────────────────────────────────────
 // Default: Unix socket (forwarded into this container by the incus-socket proxy
@@ -310,6 +311,7 @@ export async function incusDownloadVolumeFile(
 export interface IncusVolumeFileInfo {
   type: 'file' | 'directory' | 'symlink';
   mode: string;
+  size?: number;
 }
 
 /** Inspect exact file type and mode directly on a custom filesystem volume. */
@@ -328,7 +330,14 @@ export async function incusInspectVolumeFile(
   if ((type !== 'file' && type !== 'directory' && type !== 'symlink') || !/^0[0-7]{3,4}$/.test(mode ?? '')) {
     throw new Error('Incus volume file metadata is invalid');
   }
-  return { type, mode };
+  const size = Number(response.headers['content-length']);
+  return { type, mode, ...(Number.isSafeInteger(size) && size >= 0 ? { size } : {}) };
+}
+
+/** Remove one verified generated file on an app's own volume, never a folder. */
+export async function incusDeleteVolumeFile(pool: string, volume: string, remotePath: string): Promise<void> {
+  const response = await incusRawRequest('DELETE', incusVolumeFilePath(pool, volume, remotePath));
+  if (response.statusCode < 200 || response.statusCode >= 300) throw new Error('Incus volume file deletion failed');
 }
 
 /** Create one directory on a custom filesystem volume. Parents must exist. */
@@ -370,13 +379,19 @@ export async function incusRequest<T = unknown>(
   options?: IncusRequestOptions
 ): Promise<IncusResponse<T>> {
   const changed = instanceChangedBy(method, path, body);
-  if (changed === undefined) return transport.request<IncusResponse<T>>(method, path, body, options);
+  const network = networkChangedBy(method, path, body);
+  if (changed === undefined && network === undefined) return transport.request<IncusResponse<T>>(method, path, body, options);
   // Forget the exec PATH before and after: an exec that read the old instance meanwhile must not keep it.
-  forgetExecPath(changed ?? undefined);
+  if (changed !== undefined) forgetExecPath(changed ?? undefined);
   try {
     return await transport.request<IncusResponse<T>>(method, path, body, options);
   } finally {
-    forgetExecPath(changed ?? undefined);
+    if (changed !== undefined) forgetExecPath(changed ?? undefined);
+    // Kept network reads and the sign-in peer roles read again (network-changes.ts), also after a refused change.
+    announceIncusChange({
+      ...(network !== undefined ? { network } : {}),
+      ...(changed !== undefined ? { instance: changed } : {}),
+    });
   }
 }
 

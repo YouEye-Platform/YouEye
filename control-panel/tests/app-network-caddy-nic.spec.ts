@@ -352,8 +352,12 @@ test('the other clean stops and restarts end the clients before they ask Incus',
     "await restartContainer(containerName, { timeoutSec: 30, clean: true, reason: 'connection restart' })", "'GET'");
   before(await read('src/lib/incus/snapshot.ts'), 'export async function stopContainer(',
     'await endConnectionDhcpClients(name)', "action: 'stop'");
-  // The UI language reaching an app's environment: the settings propagation's restart, whose clean stops end them first.
-  before(await read('src/lib/language/service.ts'), 'async function defaultLanguageAppDeps', 'writeAppEnvironment', 'write: writeAppEnvironment');
+  // The UI language reaching an app: the reconfigure engine's render and restart (the app values' restart, whose
+  // clean stops end them first).
+  before(await read('src/lib/language/service.ts'), 'async function defaultLanguageAppDeps', 'applyLanguageToApp', 'write: (app, locale) => applyLanguageToApp(app.appId, locale)');
+  before(await read('src/lib/reconfigure/index.ts'), 'export async function applyLanguageToApp', 'await renameRender(', 'await writer.restart(meta, restarting)');
+  before(await read('src/lib/market/app-inputs-settings.ts'), 'restart: async (meta, originalRunning)',
+    'await stopContainerOrForce(name', 'await startContainer(name)');
   before(await read('src/lib/market/propagation.ts'), 'export async function writeAppEnvironment',
     'await stopContainerOrForce(name', 'await startContainer(name)');
   // Caddy's restart from Health and its repair (both through updateInstanceState): a clean stop or restart only.

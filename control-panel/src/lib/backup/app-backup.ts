@@ -48,7 +48,7 @@ export function appBackupVolumes(
   logicalDatabaseContainer: string | null,
 ): Array<{ pool: string; name: string }> {
   return [...new Map(volumes
-    .filter((volume) => !volume.attachmentOnly && !volume.sharedGroup && volume.containerName !== logicalDatabaseContainer)
+    .filter((volume) => volume.backup !== false && !volume.attachmentOnly && !volume.sharedGroup && volume.containerName !== logicalDatabaseContainer)
     .map((volume) => [`${volume.pool}/${volume.name}`, { pool: volume.pool, name: volume.name }])).values()];
 }
 
@@ -217,6 +217,7 @@ async function backupAppUnderLifecycle(
         serviceCredential: await appServiceCredentials.projection(appId),
         source: sourceIdentity,
         timestamp: new Date().toISOString(),
+        emptyOnRestore: emptyOnRestore(installMeta.storageVolumes ?? []),
         containers: backupMetaContainers(installMeta.containers),
         subdomain: installMeta.subdomain,
         domain: installMeta.domain,
@@ -360,4 +361,9 @@ async function backupAppUnderLifecycle(
 /** `containers` in `youeye.backup.app-meta.v1`: the installed containers' names, as plain strings. */
 export function backupMetaContainers(containers: ReadonlyArray<{ containerName: string }>): string[] {
   return containers.map((container) => container.containerName);
+}
+
+export function emptyOnRestore(volumes: StorageVolumeMeta[]) {
+  return volumes.filter(v => v.backup === false && !v.attachmentOnly && !v.sharedGroup)
+    .map(({ pool, name, containerPath }) => ({ pool, name, containerPath }));
 }

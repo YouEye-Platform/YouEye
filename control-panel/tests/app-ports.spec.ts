@@ -8,6 +8,7 @@ import {
   updatedAppPorts, withConnect, withPortReservation, type PortChange, type PortDeviceDeps, type PortSettingsDeps, type RegistryDeps,
 } from '../src/lib/market/app-ports';
 import { installPortChoices, keptOwnerPorts, keptPortChoices, type KeptPort } from '../src/lib/market/port-choices';
+import { FrozenAppSchema } from '../src/lib/market/app-format/schema';
 import { isReservedHostPort, reservedHostPortReason } from '../src/lib/market/app-format/reserved-ports';
 import type { AppManifest, AppPortRecord, ContainerSpec, InstallMetadata, PortSpec } from '../src/lib/market/types';
 
@@ -44,10 +45,10 @@ function registry(apps: InstallMetadata[]): RegistryDeps {
 }
 
 test('the reserved list: below 1024, the box services and the doorways; plain reasons', () => {
-  for (const reserved of [22, 80, 443, 1023, 3000, 3003, 5353, 5432, 8443, 47080, 47443, 0, 65536, 1.5]) {
+  for (const reserved of [22, 80, 443, 1023, 3000, 3003, 3004, 3702, 5353, 5357, 5432, 8443, 47080, 47443, 0, 65536, 1.5]) {
     assert.equal(isReservedHostPort(reserved), true, String(reserved));
   }
-  for (const free of [1024, 1883, 3004, 8080, 25565, 64738, 65535]) assert.equal(isReservedHostPort(free), false, String(free));
+  for (const free of [1024, 1883, 3005, 8080, 25565, 64738, 65535]) assert.equal(isReservedHostPort(free), false, String(free));
   assert.equal(reservedHostPortReason(80), 'ports below 1024 are kept for the box itself');
   assert.equal(reservedHostPortReason(5432), "port 5432 is kept for the box's own services");
   assert.equal(reservedHostPortReason(1883), null);
@@ -322,6 +323,26 @@ test('the Ports section: open, change the number, close, and open another port o
   assert.equal(status.boxAddress, '192.0.2.10');
 });
 
+test('a port opened before the box kept it for Windows discovery stays listed and can be closed, not chosen again', async () => {
+  const meta = installed('z2m', [record('tcp-5357', 5357, { source: 'owner' })]);
+  const { deps, applied } = settings(meta);
+  const status = await changeAppPorts('z2m', { action: 'open', name: 'mqtt' }, deps);
+  assert.deepEqual(status.ports.map((item) => [item.name, item.host, item.open]).sort(), [['mqtt', 1883, true], ['tcp-5357', 5357, true]]);
+  await changeAppPorts('z2m', { action: 'close', name: 'tcp-5357' }, deps);
+  assert.deepEqual(applied.at(-1)!.map((item) => item.host), [1883]);
+  await assert.rejects(changeAppPorts('z2m', { action: 'add', container: 'main', protocol: 'tcp', containerPort: 5357, host: 5357 }, deps),
+    (error: unknown) => error instanceof PortSettingsError && error.code === 'port-reserved');
+  assert.deepEqual(parsePortRecords([record('mdns', 5353)]), []);
+  // A restore, and a reinstall from kept data, leave it closed and say so.
+  const app = manifest('home', 'Home', [port('wsd', 'tcp', 5357, 1883)]);
+  const old = [record('wsd', 5357), record('udp-3702', 3702, { source: 'owner', protocol: 'udp' })];
+  for (const config of [{ restoredPorts: old }, { keptPorts: old }]) {
+    const plan = await planAppPorts(app, config, registry([]), { reserve: false });
+    assert.deepEqual(plan.ports, []);
+    assert.deepEqual(plan.warnings.map((warning) => /^Port (\d+) .* is kept for the box now: it stays closed/.exec(warning)?.[1]), ['5357', '3702']);
+  }
+});
+
 test('the Ports section refuses: reserved 409, taken 409 naming the holder, unknown port 404, unknown container 400', async () => {
   const meta = installed('z2m', [record('mqtt', 1883)]);
   const { deps, saved } = settings(meta, [installed('mosquitto', [record('mqtt', 2883)])]);
@@ -524,7 +545,7 @@ test('update, rollback, restore, reconciler, domain change and status know about
   assert.match(updater, /const ports = updatedAppPorts\(installMeta, manifest\);\n\s+if \(installMeta\.ports\?\.length\) \{\n\s+await transaction\.mutate\('apply-app-ports'/);
   assert.match(updater, /if \(ports\.length\) installMeta\.ports = ports;\n\s+else delete installMeta\.ports;/);
   assert.match(updater, /errorCode: 'web-page-changed'/);
-  assert.match(source('src/lib/market/update-provider.ts'), /'lan', 'usbDevices', 'gpu', 'execSidecars', 'ports',\s+'jobContainers', 'jobImages', 'routes', 'storageVolumes', 'sharedFolders'\] as const;/);
+  assert.match(source('src/lib/market/update-provider.ts'), /'lan', 'usbDevices', 'gpu', 'execSidecars', 'ports',\s+'jobContainers', 'jobImages', 'routes', 'storageVolumes', 'sharedFolders', 'householdFolders'\] as const;/);
   assert.match(source('src/lib/backup/app-restore.ts'), /restoredPorts: Array\.isArray\(backedUpInstallMeta\?\.ports\) \? backedUpInstallMeta\.ports : \[\],/);
   assert.match(source('src/lib/market/reconciler.ts'), /if \(meta\.noWebAddress \|\| routesPresent\(meta, routes\)\) continue;/);
   assert.match(source('src/lib/reconfigure/index.ts'), /if \(primaryPort <= 0 && primary\?\.healthCheck\?\.type === 'tcp'\)/);
@@ -542,4 +563,33 @@ test('update, rollback, restore, reconciler, domain change and status know about
   const sync = source('src/lib/market/ui-manifest-sync.ts');
   assert.match(sync, /body: JSON\.stringify\(\{ manifest: withConnect\(manifest as unknown as Record<string, unknown>, metadata\) \}\)/);
   assert.match(sync, /manifest = withConnect\(manifest, meta, ports \?\? meta\?\.ports\);/);
+});
+
+test('existing LAN mappings on the new Drive gateway port survive updates and restores', async () => {
+  const old = record('editor', 3004, { source: 'owner' });
+  assert.deepEqual(parsePortRecords([old]), [old]);
+  const app = manifest('demo', 'Demo', []);
+  assert.deepEqual(updatedAppPorts({ ports: [old] }, app), [old]);
+  const restored = await planAppPorts(app, { restoredPorts: [old] }, registry([]), { reserve: false });
+  assert.deepEqual(restored.ports, [old]);
+  assert.throws(() => checkPortChoices({ editor: 3004 }, [old]), /kept for the box/);
+});
+
+test('a declared port already open on 3004 is kept on main or a sidecar', async () => {
+  const editor = port('editor', 'tcp', 8080, 3004);
+  for (const container of ['main', 'broker']) {
+    const app = container === 'main' ? manifest('demo', 'Demo', [editor]) : manifest('demo', 'Demo', [], [editor]);
+    const old = record('editor', 3004, { container, containerPort: 8080 });
+    assert.deepEqual(updatedAppPorts({ ports: [old] }, app), [old]);
+    const plan = await planAppPorts(app, { restoredPorts: [old] }, registry([]), { reserve: false });
+    assert.deepEqual(plan.ports, [old]);
+  }
+});
+
+test('a manifest from before a port was reserved still loads where it is installed', () => {
+  const doc = (host: number) => ({ ports: [{ name: 'web', protocol: 'tcp', container: 80, host }] });
+  const refusals = (host: number) =>
+    (FrozenAppSchema.safeParse(doc(host)).error?.issues ?? []).filter(issue => issue.path.join('.') === 'ports.0.host').length;
+  for (const later of [3004, 3702, 5357]) assert.equal(refusals(later), 0, String(later));
+  for (const always of [3003, 5353]) assert.equal(refusals(always), 1, String(always));
 });

@@ -87,6 +87,7 @@ type serveAdapter struct {
 }
 
 type serveState struct {
+	WiFi            bool           `json:"wifi,omitempty"`
 	Phase           string         `json:"phase"`
 	Error           string         `json:"error,omitempty"`
 	SourceTree      string         `json:"source_tree,omitempty"`
@@ -100,6 +101,16 @@ type serveState struct {
 	// OfficialChannels are the channels the official source publishes; the
 	// page offers Alpha and Dev only with a repository URL.
 	OfficialChannels []string `json:"official_channels"`
+	// Offline: set when this is an offline installer; the page then offers
+	// no release choice.
+	Offline *serveOffline `json:"offline,omitempty"`
+}
+
+// serveOffline is the offline installer's own release, in words.
+type serveOffline struct {
+	Release string `json:"release"`
+	Text    string `json:"text"`
+	Channel string `json:"channel"`
 }
 
 type serveConsoleRequest struct {
@@ -186,7 +197,7 @@ func loopbackHost(host string) bool {
 }
 
 func (s *installerServer) load() {
-	loaded := loadApplianceWizardInventory(s.config.ApplianceManifestPath, s.runner)
+	loaded := loadApplianceWizardInventory(s.config.ApplianceManifestPath, s.config.OfflineDir, s.runner)
 	inventory := newApplianceWizardModel(s.config, s.runner)
 	inventory, _ = inventory.Update(loaded)
 	s.mu.Lock()
@@ -205,6 +216,7 @@ func (s *installerServer) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(static))
 	mux.HandleFunc("GET /api/state", s.handleState)
+	mux.HandleFunc("POST /api/wifi", s.handleWiFi)
 	mux.HandleFunc("POST /api/check", s.handleCheck)
 	mux.HandleFunc("POST /api/console", s.handleConsole)
 	mux.HandleFunc("POST /api/install", s.handleInstall)
@@ -285,9 +297,13 @@ func (s *installerServer) handleState(w http.ResponseWriter, _ *http.Request) {
 	default:
 		state.Phase = "choose"
 		inv := s.inventory
+		state.WiFi = inv.link != nil
 		// The image's own version is internal and never shown; the release to
 		// install is chosen from the channel when the installation starts.
 		state.SourceTree = inv.bundle.Manifest.SourceTree
+		if inv.offline != nil {
+			state.Offline = &serveOffline{Release: inv.offline.title(), Text: offlineReleaseText(inv.offline), Channel: inv.offline.bundle.Channel}
+		}
 		for index, disk := range inv.disks {
 			entry := serveDisk{
 				Path: disk.Path, Model: strings.TrimSpace(disk.Model), Serial: disk.Serial,
@@ -393,11 +409,15 @@ func (s *installerServer) handleInstall(w http.ResponseWriter, r *http.Request) 
 		writeServeError(w, http.StatusUnprocessableEntity, err)
 		return
 	}
+	config := s.config
+	if err := s.inventory.link.bind(request.Choices, &config, &answer); err != nil {
+		writeServeError(w, 422, err)
+		return
+	}
 	if err := writeApplianceAnswerFile(s.answerPath, answer); err != nil {
 		writeServeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	config := s.config
 	config.ApplianceAnswerPath = s.answerPath
 	install := &serveInstall{changed: make(chan struct{})}
 	install.events = []serveProgress{{Stage: "Starting the installation"}}

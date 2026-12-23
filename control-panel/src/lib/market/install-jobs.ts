@@ -36,6 +36,8 @@ import { getDirectMarketApp } from '@/lib/market/direct-apps';
 import { updateInstalledAppSource } from '@/lib/market/installed-apps';
 import { readInputValues } from '@/lib/market/app-format/inputs';
 import { installInputsRefusal } from '@/lib/market/app-inputs';
+import { readSignInRequest } from '@/lib/market/app-format/sign-in';
+import { installSignInRefusal } from '@/lib/market/app-sign-in';
 import { installPortRefusal, keptPortsOf } from '@/lib/market/app-ports';
 import { homeNetworkInstallRefusal } from '@/lib/market/remote-access';
 import { fetchBundle } from '@/lib/market/catalog';
@@ -111,6 +113,10 @@ export async function readInstallRequest(body: unknown, session: SessionPayload)
   delete config.restoredPorts;
   delete config.keptPorts;
   delete config.bundleWiring;
+  // Whose connections the install makes: the person asking now, never a name in the request.
+  delete config.connectionsPerson;
+  const person = connectionsPersonOf(session);
+  if (person) config.connectionsPerson = person;
   // Only the bundle installer says which bundle an app came with.
   delete config.bundle;
   if (config.allowInternet !== undefined && typeof config.allowInternet !== 'boolean') return refusal('Invalid internet choice', 400);
@@ -127,6 +133,13 @@ export async function readInstallRequest(body: unknown, session: SessionPayload)
     if (config.inputs !== undefined) config.inputs = readInputValues(config.inputs) as Record<string, string>;
   } catch (error) {
     return refusal(error instanceof Error ? error.message : 'Invalid values', 400, { code: 'input-invalid' });
+  }
+  // The sign-in the owner chose (`credentials[].choose`): user names and passwords by entry id; checked against the
+  // manifest later.
+  try {
+    if (config.signIn !== undefined) config.signIn = readSignInRequest(config.signIn);
+  } catch (error) {
+    return refusal(error instanceof Error ? error.message : 'Invalid sign-in', 400, { code: 'sign-in-invalid' });
   }
   if (!config.appId) return refusal('Missing required field: appId', 400);
   if (typeof config.appId !== 'string' || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(config.appId)) return refusal('Invalid app id', 400);
@@ -158,6 +171,16 @@ export async function readInstallRequest(body: unknown, session: SessionPayload)
     return refusal('Platform domain is not configured', 400);
   }
   return { config };
+}
+
+/**
+ * The YouEye ID person of a signed-in session, or none: the CLI, the local admin's door and the first-run setup have
+ * no person. Read from the session alone (every YouEye ID sign-in carries `identityId`), so an install never waits on
+ * YouEye ID; `sessionPerson` (Keys and access) also looks up a session from before `identityId` by its username.
+ */
+export function connectionsPersonOf(session: SessionPayload): string | undefined {
+  if (session.authMethod === 'pam' || session.authMethod === 'cli' || session.authMethod === 'setup') return undefined;
+  return session.identityId || undefined;
 }
 
 /** The YouEye ID account behind a request (none for the CLI): its AI Settings are the installing person's. */
@@ -200,14 +223,14 @@ export async function prepareInstall(config: InstallConfig, options: PrepareOpti
       config.manifestDigest = direct.manifestDigest;
     } else if (sourceId.startsWith('file:')) {
       // An app from a file: the same consent as an Added app; its image is the one loaded when the file was added.
-      const { getFileMarketApp } = await import('@/lib/market/file-apps');
+      const { fileAppSourceName, getFileMarketApp } = await import('@/lib/market/file-apps');
       const fromFile = await getFileMarketApp(sourceId, config.appId);
       if (!fromFile) throw new Error('This app\'s file is no longer added; add the file again (Market → Install from a file)');
       const consent = directAppRefusal(fromFile.manifest.setups, config);
       if (consent) throw consent;
       manifest = fromFile.manifest;
       config.catalogKey = `${fromFile.sourceId}:app:${fromFile.appId}`;
-      config.sourceName = 'From a file';
+      config.sourceName = fileAppSourceName(fromFile);
       config.manifestPath = `file:${fromFile.fileName}`;
       config.manifestDigest = fromFile.manifestDigest;
     } else {
@@ -296,6 +319,13 @@ export async function prepareInstall(config: InstallConfig, options: PrepareOpti
     return { refusal: { body, status: inputRefusal.status } };
   }
 
+  // The chosen sign-in: an entry that cannot be chosen, or a value it cannot take, before the install starts.
+  const signInRefusal = installSignInRefusal(manifest, config);
+  if (signInRefusal) {
+    const body = await signInRefusal.json().catch(() => ({ error: 'This sign-in cannot be used' })) as Record<string, unknown>;
+    return { refusal: { body, status: signInRefusal.status } };
+  }
+
   // The GPU: an app that needs one on a box without one is refused here, before anything starts (the engine decides
   // again before creating anything). Only for an app that uses the GPU, or a request that names it.
   if (!options.viaUrl && (config.gpu !== undefined || (manifest.containers ?? []).some((container) => container.gpu))) {
@@ -316,6 +346,11 @@ interface InstallJobRequest {
   aiUser: InstallAIUser | null;
   /** An app added by URL: its address, for the installed record and its rollback. */
   manifestUrl?: string;
+  /**
+   * The manifest the person allowed (an AI agent's request they answered on the box): at the job's turn the app's
+   * source must still give this one, else nothing is installed (`app_changed`).
+   */
+  expectManifestDigest?: string;
 }
 
 /** An install event for the job's followers and the tracker (`sanitiseInstallEvent`: no provider text). */
@@ -396,6 +431,9 @@ export async function runInstallJob(job: AppJobRecord, context: AppJobContext): 
     const code = typeof prepared.refusal.body.code === 'string' ? prepared.refusal.body.code : 'refused';
     return failedBefore(String(prepared.refusal.body.error ?? 'The install was refused'), code);
   }
+  if (typeof stored.expectManifestDigest === 'string' && config.manifestDigest !== stored.expectManifestDigest) {
+    return failedBefore(`${prepared.appName} changed since it was allowed; nothing was installed.`, 'app_changed');
+  }
   const { manifest, appName } = prepared;
 
   let abortController: AbortController;
@@ -453,7 +491,7 @@ export async function runInstallJob(job: AppJobRecord, context: AppJobContext): 
         onEvent({ step: 0, totalSteps: 0, status: 'warning', message: 'URL install rollback retained cleanup_pending resources' });
       }
     }
-    finishTracking(config.appId, errorMsg);
+    finishTracking(config.appId, err ?? errorMsg);
     const code = installErrorCode(err);
     const event = errorEvent(errorMsg, code);
     trackEvent(config.appId, event);
@@ -572,9 +610,11 @@ export function registerInstallJobs(): void {
   });
 }
 
-/** Queue a checked install (`readInstallRequest`; `prepareInstall` passed on a copy). */
-export function queueInstall(config: InstallConfig, appName: string, aiUser: InstallAIUser | null, manifestUrl?: string) {
-  const request: InstallJobRequest = { config, aiUser, ...(manifestUrl ? { manifestUrl } : {}) };
+/** Queue a checked install. The private job request carries any inputs and chosen sign-in until the job ends. */
+export function queueInstall(config: InstallConfig, appName: string, aiUser: InstallAIUser | null, manifestUrl?: string,
+  expectManifestDigest?: string) {
+  const request: InstallJobRequest = { config, aiUser, ...(manifestUrl ? { manifestUrl } : {}),
+    ...(expectManifestDigest ? { expectManifestDigest } : {}) };
   return enqueueAppJob({ kind: 'install', appId: config.appId, name: appName, origin: 'user',
     request: request as unknown as Record<string, unknown> });
 }
@@ -590,6 +630,7 @@ export function waitingText(job: AppJobView): string {
   if (job.blockedBy === 'backup') return 'Waiting: a backup or a restore runs';
   if (job.blockedBy === 'system') return 'Waiting: a System update runs first';
   if (job.blockedBy === 'starting') return 'Waiting: the box is still starting (Pi-hole does not answer yet)';
+  if (job.blockedBy === 'address') return 'Waiting: the box\'s address changes';
   return job.after ? `Waiting, after ${job.after.name}` : 'Waiting its turn';
 }
 

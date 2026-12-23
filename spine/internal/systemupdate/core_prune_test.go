@@ -475,3 +475,30 @@ func TestCoreLockLooksAgainAtAHeldLockWithoutAMark(t *testing.T) {
 		t.Fatalf("a coordinator's lock: %v", err)
 	}
 }
+
+// An offline installer's files are offered for removal with the installed
+// release's digest, after the cached files, and a failure is left for later.
+func TestCorePruneRemovesTheOfflineInstallerFiles(t *testing.T) {
+	w := newPruneWorld(t)
+	ctx := context.Background()
+	w.update(1, "committed")
+	receipt, err := w.m.ReadReceipt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var asked []string
+	w.r.RemoveOffline = func(installed string) (bool, error) {
+		asked = append(asked, installed)
+		return len(asked) == 1, nil
+	}
+	result := w.r.PruneFinished(ctx)
+	if fmt.Sprint(asked) != "["+receipt.ManifestSHA256+"]" || !result.OfflineInstaller || !result.Changed() ||
+		!strings.Contains(result.String(), "removed the offline installer's files") {
+		t.Fatalf("offline files: asked %v, %+v", asked, result)
+	}
+	w.r.RemoveOffline = func(string) (bool, error) { return false, errors.New("busy") }
+	result = w.r.PruneFinished(ctx)
+	if result.OfflineInstaller || !strings.Contains(strings.Join(result.Left, ";"), "the offline installer's files (busy)") {
+		t.Fatalf("a failed removal: %+v", result)
+	}
+}

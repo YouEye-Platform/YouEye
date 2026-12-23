@@ -17,7 +17,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslations } from "next-intl";
 import {
-  ArrowDownWideNarrow, ChevronLeft, Clock, ExternalLink, Folder as FolderIcon, FolderMinus, FolderOutput, FolderPlus,
+  ArrowDownWideNarrow, ChevronLeft, CircleHelp, Clock, ExternalLink, Folder as FolderIcon, FolderMinus, FolderOutput, FolderPlus,
   LayoutGrid, Pencil, Pin, PinOff, Search, Settings, X,
 } from "lucide-react";
 import { animate, fade, finished } from "@youeye/motion";
@@ -84,6 +84,7 @@ export function Launcher({ embedded = false, onClose, surface, onDrawerSearch }:
   surface?: "overlay" | "sheet";
 }) {
   const t = useTranslations("allApps");
+  const connectText = useTranslations("connect");
   const reduced = usePrefersReducedMotion();
   const phone = useMedia("(max-width: 640px)");
   const finePointer = useMedia("(hover: hover) and (pointer: fine)");
@@ -702,7 +703,15 @@ export function Launcher({ embedded = false, onClose, surface, onDrawerSearch }:
     const folders = arr.grid.filter(isFolderKey).map((key) => arr.folders[keyId(key)])
       .filter((folder) => folder && folder.id !== current?.id && isShown(arr, apps, folderKey(folder.id)));
     const entries: MenuEntry[] = [];
-    if (app.url) entries.push({ kind: "item", id: "open", label: t("menu.open"), icon: <ExternalLink />, onSelect: () => openApp(app) });
+    if (app.url) {
+      const instructions = app.connect?.noWebPage;
+      entries.push({
+        kind: "item", id: "open",
+        label: instructions ? connectText("pageTitle", { app: app.name }) : t("menu.open"),
+        icon: instructions ? <CircleHelp /> : <ExternalLink />,
+        onSelect: () => openApp(app),
+      });
+    }
     entries.push(
       { kind: "item", id: "pin", label: pinned ? t("menu.unpin") : t("menu.pin"), icon: pinned ? <PinOff /> : <Pin />, onSelect: () => togglePin("app", id) },
       { kind: "separator", id: "s1" },

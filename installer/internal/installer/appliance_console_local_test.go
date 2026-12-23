@@ -51,7 +51,7 @@ func TestConsoleShowsSetupAddressesAndQR(t *testing.T) {
 		t.Errorf("claimed view: %s", view)
 	}
 	model.snapshot.IPv4Address = ""
-	if view = model.View(); !strings.Contains(view, "waiting for wired IPv4") {
+	if view = model.View(); !strings.Contains(view, "waiting for IPv4") {
 		t.Errorf("no-address view: %s", view)
 	}
 }

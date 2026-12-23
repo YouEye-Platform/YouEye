@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import ts from 'typescript';
+import * as storagePlaces from '../src/lib/storage-places';
 
 // With the "Shared folders" choice on, a backup set holds one copy of each shared folder (`youeye/shared/<group>/`)
 // after the apps, and its record and the drive's catalog say which (`sharedFolders`, `shared_folders`). Off, and in
@@ -33,6 +34,10 @@ function load(file: string, mocks: Record<string, unknown>): Record<string, any>
     if (name.startsWith('node:')) return nodeRequire(name);
     // Spine's free space outside the system reserve: here, what statfs says.
     if (name === '@/lib/spine/free-space') return { stagingFreeBytes: statfsFreeBytes };
+    // Drive's keeper hold (taken under its lock while a folder Drive mounts is copied).
+    if (name === '@/lib/drive/keeper') return { holdDrive: async () => () => undefined };
+    // Where Homes and shared folders are; no record on this machine unless a test makes one.
+    if (/(^|\/)storage-places$/.test(name)) return storagePlaces;
     throw new Error(`Unexpected import: ${name}`);
   }, exports);
   return exports;
@@ -128,6 +133,19 @@ test('a folder Data has no room for is skipped with its reason; the set complete
   assert.ok(events.some(event => /Skipping the shared folder media/.test(event.message ?? '')));
   const saved = JSON.parse(await readFile(path.join(f.sets, record.id, 'backup-set.json'), 'utf8'));
   assert.equal(JSON.stringify(saved.skippedSharedFolders), JSON.stringify(record.skippedSharedFolders), 'the local record says it too');
+});
+
+test('a folder on storage that isn\'t connected is skipped with its reason, and a set left storing keeps its earlier copy', async t => {
+  const f = await fixture(t, { sharedFolders: true, folders: [BOOKS, { ...MEDIA, pool: 'usb', usedBy: [], sizeBytes: null, available: false }] });
+  const storing = 'backup-20261121T010203Z-0000aaaa';
+  await mkdir(path.join(f.sets, storing), { recursive: true });
+  await writeFile(path.join(f.sets, storing, 'backup-set.json'), JSON.stringify({ id: storing, status: 'completed', apps: ['qbittorrent'], sharedFolders: ['media'] }));
+  await writeFile(path.join(f.sets, `${storing}.storing`), '');
+  const record = await f.backup.createPlatformBackup({ passphrase: 'a recovery key of length', mediaId: 'drive-1' }, () => {});
+  assert.equal(record.status, 'completed');
+  assert.deepEqual(f.state.copied, ['books']);
+  assert.equal(JSON.stringify(record.skippedSharedFolders), JSON.stringify([{ name: 'media', reason: "its storage isn't connected" }]));
+  assert.ok((await readdir(f.sets)).includes(storing), 'the only copy of media is not cleaned up while its drive is away');
 });
 
 test('a set left storing that holds a shared folder is superseded only by a set that holds it too', async t => {

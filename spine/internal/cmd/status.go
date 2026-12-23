@@ -169,6 +169,15 @@ func runStatus() error {
 					fmt.Println()
 				}
 
+				// The box's own containers that are not apps (youeye-api, youeye-drive)
+				if system := systemContainers(getIncusContainers()); len(system) > 0 {
+					fmt.Println("System Containers:")
+					for _, c := range system {
+						fmt.Printf("  %-16s %s\n", c.Name, c.Status)
+					}
+					fmt.Println()
+				}
+
 				// Show untracked containers (security: nothing should be invisible)
 				tracked := trackedContainerNames(appsRaw)
 				untracked := untrackedContainers(tracked)

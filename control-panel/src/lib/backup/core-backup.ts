@@ -45,6 +45,7 @@ import { readCurrentBackupSourceIdentity } from './compatibility';
 import { stageRetainedApps } from './retained-apps';
 import { runWithBackupAdmission } from './admission';
 import { stageFileAppStore, stageMarketState } from './market-state';
+import { stageVault } from './vault-backup';
 
 const STAGING_BASE = path.join(BACKUP_STAGING_ROOT, 'create');
 const YOUEYE_DATA_DIR = '/var/lib/youeye';
@@ -253,6 +254,12 @@ async function backupCoreHoldingParts(config: CoreBackupConfig, onEvent: BackupE
     } catch (error) {
       throw new Error(`Could not back up the Market sources: ${error}`);
     }
+    // Each person's app keys (lib/vault/store.ts): restored with the people they belong to.
+    try {
+      await stageVault(stagingDir, YOUEYE_DATA_DIR);
+    } catch (error) {
+      throw new Error(`Could not back up the app keys: ${error}`);
+    }
 
     // ── Step 4: Stage Caddy config ─────────────────────────
     emit('stage-caddy', 'Staging Caddy configuration...');
@@ -315,6 +322,8 @@ async function backupCoreHoldingParts(config: CoreBackupConfig, onEvent: BackupE
         // The apps added from a file, under market/ too (false: the box had none). Recorded apart from marketFiles,
         // whose unknown names an older Control Panel refuses.
         fileApps,
+        // Each person's app keys under vault/ (a restore without it leaves the target's vault as it is).
+        vault: true,
         // Runtime authority is regenerated on restore; keep only provenance.
         serviceCredentials: await Promise.all((await listInstalledApps())
           .map(app => appServiceCredentials.projection(app.appId))),

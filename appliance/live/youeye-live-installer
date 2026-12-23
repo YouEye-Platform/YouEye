@@ -21,6 +21,9 @@ serial=${YOUEYE_LIVE_SERIAL:-/dev/ttyS0}
 tty=${YOUEYE_LIVE_TTY:-/dev/tty1}
 run_dir=${YOUEYE_LIVE_RUN_DIR:-/run/youeye-appliance}
 medium=${YOUEYE_LIVE_MEDIUM:-/run/live/medium/appliance}
+# An offline installer carries its release's files here (youeye-installer
+# looks for them at $run_dir/offline).
+offline_medium=${YOUEYE_LIVE_OFFLINE_MEDIUM:-/run/live/medium/offline}
 grace=${YOUEYE_LIVE_KIOSK_GRACE_SECONDS:-20}
 ready_seconds=${YOUEYE_LIVE_SERVE_READY_SECONDS:-15}
 # The page must report that it painted (POST /api/ui-ready) within this time,
@@ -161,6 +164,11 @@ main() {
     clear_console
     install -d -m 0755 "$run_dir"
     ln -sfn "$medium" "$run_dir/artifacts"
+    if [ -f "$offline_medium/bundle.json" ]; then
+        ln -sfn "$offline_medium" "$run_dir/offline"
+    else
+        rm -f "$run_dir/offline"
+    fi
 
     local answer="" answer_device status
     answer_device="$(findfs LABEL=YOUEYE_ANSWER 2>/dev/null || true)"

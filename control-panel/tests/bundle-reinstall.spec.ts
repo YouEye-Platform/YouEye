@@ -9,20 +9,32 @@ import path from 'node:path';
 import test from 'node:test';
 import { load, root } from './fixtures/market-world';
 import { freeLifecycle } from './fixtures/free-lifecycle';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { NextIntlClientProvider } from 'next-intl';
+import { BundleAdoption, type BundleAdoptionQuestion } from '../src/components/market/bundle-install';
+import type { BundleMemberFolders } from '../src/lib/market/household-folders';
 import * as queue from '../src/lib/market/app-queue';
 
 const OWNER = '7f2c1e4a-9b3d-4c5e-8f6a-1b2c3d4e5f60';
 const bundle = { id: 'smart-home', name: 'Smart home', description: 'd', members: ['mosquitto', 'home-assistant'],
   connections: [], storageGroups: [] };
 
-function installer(installs: Array<Record<string, unknown>>, forgotten: string[] = [], connected: Record<string, unknown> = { activated: true }) {
+function installer(installs: Array<Record<string, unknown>>, forgotten: string[] = [], connected: Record<string, unknown> = { activated: true },
+  folders: BundleMemberFolders[] = [], installed: string[] = [], asked: unknown[] = [], unread: Error[] = []) {
   return load('src/lib/market/bundle-installer.ts', {
+    './household-folders': { previewBundleFolders: async (members: Array<{ manifest: { metadata: { id: string } }; sourceId: string }>) => {
+      asked.push(members.map(({ manifest, sourceId }) => `${sourceId}:${manifest.metadata.id}`));
+      return folders;
+    } },
     './engine': { installApp: async (_manifest: unknown, config: Record<string, unknown>) => { installs.push(config); }, connectInstalledApp: async () => {} },
     './install-tracker': { logOperationFailure() {}, sanitiseInstallEvent: (event: unknown) => event, sensitivitySafeInstallError: () => 'failed' },
-    './catalog': { resolveCatalogApp: async (id: string) => ({
-      manifest: { metadata: { id, name: id } }, reference: { path: `apps/${id}`, repo: 'r', branch: 'main', digest: 'sha256:x' },
-      source: { id: 'official', name: 'YouEye Market', url: '' } }) },
-    './metadata': { listInstalledApps: async () => [] },
+    './catalog': { isMarketAppUnavailable: (error: Error) => error.name === 'MarketAppUnavailableError', resolveCatalogApp: async (id: string) => {
+      if (id === 'home-assistant' && unread.length) throw unread.shift();
+      return { manifest: { metadata: { id, name: id } }, reference: { path: `apps/${id}`, repo: 'r', branch: 'main', digest: 'sha256:x' },
+        source: { id: 'official', name: 'YouEye Market', url: '' } };
+    } },
+    './metadata': { listInstalledApps: async () => installed.map((appId) => ({ appId })) },
     '../bridges/manager': { connectApps: async () => connected },
     '../bridges/suggestions': { forgetBridgeSuggestion: async (from: string, to: string) => { forgotten.push(`${from}->${to}`); } },
     '../settings': { settingsService: { getRaw: async () => ({ domain: 'box.example.test' }) } },
@@ -108,8 +120,8 @@ test('the bundle route passes the administrator and the adoption answers, and re
   assert.equal((await post(handler, JSON.stringify({ adoptRetainedData: ['home-assistant'] }))).status, 200);
   assert.equal((await post(handler)).status, 200);
   assert.deepEqual(calls, [
-    { admissionActorId: OWNER, adoptRetainedData: ['home-assistant'] },
-    { admissionActorId: OWNER, adoptRetainedData: [] },
+    { admissionActorId: OWNER, adoptRetainedData: ['home-assistant'], person: OWNER },
+    { admissionActorId: OWNER, adoptRetainedData: [], person: OWNER },
   ]);
   for (const body of ['{', JSON.stringify({ adoptRetainedData: 'home-assistant' }), JSON.stringify({ adoptRetainedData: ['../x'] }),
     JSON.stringify({ adoptRetainedData: [1] })]) {
@@ -143,10 +155,10 @@ test('the Market asks the single install\'s adoption question before a bundle in
   }
   // Each member's retained data is read first; the bundle installs at once when none kept any.
   assert.match(page, /bundle\.members\.map\(async \(id\) => \{[\s\S]*?\/api\/market\/app\/\$\{encodeURIComponent\(id\)\}\/retained/);
-  assert.match(page, /if \(members\.length === 0\) return handleInstallBundle\(bundle\.id, bundle\.sourceId\);/);
+  assert.match(page, /if \(members\.length === 0 && folders\?\.length === 0\) return handleInstallBundle\(bundle\.id, bundle\.sourceId\);/);
   // The install dialog's words, and its rule: every member with kept data must be adoptable and adopted.
   for (const key of ['m9d7821eaa7d7', 'm502211a79754', 'mc6c504da789d', 'mb6d7676c3f6f']) assert.ok(page.includes(`"${key}"`), key);
-  assert.match(page, /disabled=\{adoption\.members\.some\(\(member\) => !member\.canAdopt \|\| !adoption\.adopt\.includes\(member\.id\)\)\}/);
+  assert.match(page, /disabled=\{foldersStop \|\| adoption\.members\.some\(\(member\) => !member\.canAdopt \|\| !adoption\.adopt\.includes\(member\.id\)\)\}/);
   assert.match(page, /body: JSON\.stringify\(\{ adoptRetainedData \}\)/);
 });
 
@@ -160,6 +172,7 @@ test('a bundle with a member that asks for values installs nothing and names the
         ...(id === 'home-assistant' ? { inputs: [{ name: 'token', label: 'Token', secret: true, required: true }] } : {}) },
       reference: { path: `apps/${id}`, repo: 'r', branch: 'main', digest: 'sha256:x' },
       source: { id: 'official', name: 'YouEye Market', url: '' } }) },
+    './household-folders': { previewBundleFolders: async () => [] },
     './metadata': { listInstalledApps: async () => [] },
     '../bridges/manager': { connectApps: async () => ({ activated: true }) },
     '../bridges/suggestions': { forgetBridgeSuggestion: async () => {} },
@@ -169,6 +182,83 @@ test('a bundle with a member that asks for values installs nothing and names the
     (error: Error & { code?: string }) => error.code === 'input-required' && /Home Assistant asks for values only you have/.test(error.message)
       && /on its own first/.test(error.message));
   assert.deepEqual(installs, [], 'nothing was installed');
+});
+
+// ─── The household folders of a bundle's members ───
+
+const names = (en: string, ru = en) => ({ en, ru, es: en, de: en, fr: en });
+const IMMICH: BundleMemberFolders = { appId: 'immich', name: 'Immich', internet: true, problems: [], refusals: [], view: { whole: [],
+  folders: [{ kind: 'photos', access: 'read', space: 'personal', names: names('Photos', 'Фото'), private: true }] } };
+const RADARR: BundleMemberFolders = { appId: 'radarr', name: 'Radarr', internet: true, problems: [], refusals: [], view: { whole: [],
+  folders: [{ kind: 'movies', access: 'write', space: 'media', names: names('Movies', 'Фильмы') }] } };
+const READER: BundleMemberFolders = { appId: 'reader', name: 'Reader', internet: false, view: { folders: [], whole: [] },
+  problems: ["Uses a folder the Market doesn't know yet: comics"], refusals: [{ code: 'unknown-folder', kind: 'comics' }] };
+
+test('a bundle with a member whose household folders are refused installs nothing and names it', async () => {
+  const installs: Array<Record<string, unknown>> = [];
+  await assert.rejects(installer(installs, [], undefined, [RADARR, READER]).installBundle(bundle, () => {}, undefined, { admissionActorId: OWNER }),
+    (error: Error) => error.name === 'BundleFoldersRefusedError'
+      && error.message === "Reader can't be installed on this box: Uses a folder the Market doesn't know yet: comics. Nothing was installed.");
+  assert.deepEqual(installs, []);
+  // The reason reaches the person: the tracker passes this error's words on, as the single install's.
+  assert.match(readFileSync(path.join(root, 'src/lib/market/install-tracker.ts'), 'utf8'),
+    /\['HouseholdFoldersRefusedError', 'BundleFoldersRefusedError', 'HouseholdPlaceRefusedError', 'NeedsNewerYouEyeError'\]\.includes\(current\.name\)/);
+  // Only seeing folders stops nothing.
+  await installer(installs, [], undefined, [RADARR]).installBundle(bundle, () => {}, undefined, { admissionActorId: OWNER });
+  assert.equal(installs.length, 2);
+});
+
+test('the folders question asks for the members the bundle would install, for an administrator only', async () => {
+  const asked: unknown[] = [];
+  const folders = (admin: boolean, found: unknown = bundle) => load('src/app/api/market/bundles/[id]/folders/route.ts', {
+    'next/server': { NextResponse: { json: (body: unknown, init?: ResponseInit) => Response.json(body, init) } },
+    '@/lib/auth/rbac': { requireAdmin: async () => admin ? { session: {} } : { error: Response.json({ error: 'Admin access required' }, { status: 403 }) } },
+    '@/lib/market/catalog': { fetchBundle: async () => found },
+    '@/lib/market/bundle-installer': installer([], [], undefined, [RADARR], ['mosquitto'], asked),
+    '@/lib/market/install-tracker': { logOperationFailure: () => 'rid' },
+    '@/lib/market/source': { usableMarketSource: async () => ({}), isMarketSourceConsentError: () => false },
+  }).GET({ nextUrl: new URL('https://cp.example.test/api/market/bundles/smart-home/folders') }, { params: Promise.resolve({ id: 'smart-home' }) }) as Promise<Response>;
+  assert.equal((await folders(false)).status, 403);
+  assert.deepEqual(asked, []);
+  assert.deepEqual(await (await folders(true)).json(), { apps: [RADARR] });
+  assert.deepEqual(asked, [['official:home-assistant']], 'one already on the box is not asked about');
+  assert.equal((await folders(true, null)).status, 404);
+});
+
+test('a member that can\'t be read now is never installed unsaid: the question fails, and the install does not read it again', async () => {
+  const away = () => [new Error('fetch failed')];
+  await assert.rejects(installer([], [], undefined, [], [], [], away()).bundleFolders(bundle), /fetch failed/);
+  const installs: Array<Record<string, unknown>> = [];
+  const result = await installer(installs, [], undefined, [], [], [], away()).installBundle(bundle, () => {}, undefined, { admissionActorId: OWNER });
+  assert.deepEqual(installs.map((config) => config.appId), ['mosquitto']);
+  assert.deepEqual(result.members.map((member: { status: string }) => member.status), ['installed', 'failed']);
+  // One the market doesn't offer this box can't be installed at all: the others' folders are still said.
+  const needsNewer = [Object.assign(new Error('needs a newer YouEye'), { name: 'MarketAppUnavailableError' })];
+  assert.deepEqual(await installer([], [], undefined, [RADARR], [], [], needsNewer).bundleFolders(bundle), [RADARR]);
+});
+
+test('before a bundle installs the Market shows each member\'s household folders; a refusal or an unread answer holds Install', () => {
+  const render = (locale: string, question: Partial<BundleAdoptionQuestion>) => renderToStaticMarkup(createElement(NextIntlClientProvider,
+    { locale, timeZone: 'UTC', messages: JSON.parse(readFileSync(path.join(root, 'messages', `${locale}.json`), 'utf8')) },
+    createElement(BundleAdoption, { adoption: { bundleId: 'photos', adopt: [], folders: [], members: [], ...question }, onChange() {}, onInstall() {}, onCancel() {} })))
+    .replace(/&#x27;/g, "'");
+  const install = (html: string) => html.match(/<button[\s\S]*?<\/button>/g)!.find((button) => button.includes('Install'))!;
+  const shown = render('en', { folders: [RADARR, IMMICH] });
+  for (const line of ['Household folders', 'Radarr can change Movies', "Immich will see Photos (can't change it)", 'Immich can see Photos and can reach the internet']) {
+    assert.ok(shown.includes(line), `${line}: ${shown}`);
+  }
+  assert.ok(!shown.includes('Radarr can see'), 'the warning is for a private space');
+  assert.doesNotMatch(install(shown), /disabled=""/);
+  assert.ok(render('ru', { folders: [RADARR] }).includes('Фильмы'));
+  const refused = render('en', { folders: [RADARR, READER] });
+  assert.ok(refused.includes("Reader can't be installed on this box: Uses a folder the Market doesn't know yet: comics."));
+  assert.match(install(refused), /disabled=""/);
+  const unread = render('en', { folders: null });
+  assert.match(unread, /could not be read, so nothing was installed/);
+  assert.match(install(unread), /disabled=""/);
+  // Kept data alone asks only its own question.
+  const kept = render('en', { members: [{ id: 'radarr', name: 'Radarr', canAdopt: true }] });
+  assert.ok(!kept.includes('Household folders'));
 });
 
 test('a connection whose setup failed is reported as setup-failed with its reason, never as wired', async () => {

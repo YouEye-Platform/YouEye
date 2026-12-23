@@ -4,6 +4,7 @@ import { admissionLeases, saveProjectionReceipt } from '@/lib/admission/store';
 import { db, ensureSchema } from '@/db';
 import { users, identityDeletions } from '@/db/schema';
 import { isAdmissionPolicy, isAdmissionPrincipal, type AdmissionProjection } from '../../../../../../shared/admission';
+import { admissionProjectionDigest } from '../../../../../../shared/admission-digest';
 
 export const dynamic = 'force-dynamic';
 function authenticated(request: NextRequest): boolean {
@@ -35,7 +36,9 @@ export async function POST(request: NextRequest) {
   payload.principals = payload.principals.map(principal => ({
     ...principal, uiUserId: mappings.find(user => user.identityId === principal.id)?.id ?? null,
   }));
-  if (!admissionLeases.apply(payload)) {
+  // The projection as applied, with this dashboard's accounts: once the Control Panel records the mappings answered
+  // below, its own copy hashes the same, and its renewals (renew/route.ts) name this digest.
+  if (!admissionLeases.apply(payload, admissionProjectionDigest(payload.policy, payload.principals))) {
     return NextResponse.json({ error: 'stale_or_invalid_lease', challenge: admissionLeases.challenge }, { status: 409 });
   }
   const deleted = payload.principals.filter(p => p.deleted).map(p => ({ identityId: p.id }));

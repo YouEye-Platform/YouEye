@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
 	"net/http"
 
 	"github.com/youeye-platform/YouEye/spine/internal/networkchange"
@@ -34,7 +35,7 @@ func (server *Server) SetNetworkChange(service networkChangeService) { server.ne
 func (server *Server) handleNetworkStatus(response http.ResponseWriter, request *http.Request) {
 	route := request.Method + " " + request.URL.Path
 	switch route {
-	case "GET /api/appliance/network", "PUT /api/appliance/network", "POST /api/appliance/network/keep", "POST /api/appliance/network/undo":
+	case "POST /api/appliance/network/scan", "GET /api/appliance/network", "PUT /api/appliance/network", "POST /api/appliance/network/keep", "POST /api/appliance/network/undo":
 	default:
 		errorResponse(response, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -53,6 +54,14 @@ func (server *Server) handleNetworkStatus(response http.ResponseWriter, request 
 	}
 	if server.networkChange == nil {
 		errorResponse(response, "this box can't change its network setting here", http.StatusNotImplemented)
+		return
+	}
+	if route == "POST /api/appliance/network/scan" {
+		if !wifi.Supported() {
+			errorResponse(response, "This System has no Wi-Fi support", http.StatusNotImplemented)
+			return
+		}
+		jsonResponse(response, wifi.Scan(request.Context()))
 		return
 	}
 	var (

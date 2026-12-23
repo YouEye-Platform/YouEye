@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
+import { gzipSync } from 'node:zlib';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -14,6 +15,7 @@ import {
   type SetupHttpRequest, type SetupPurpose, type SetupRunContext, type SetupTransport,
 } from '../src/lib/market/setup-runner';
 import { secretTerms, SETUP_OUTPUT_LIMITS, setupOutputTail } from '../src/lib/market/setup-output';
+import { sensitivitySafeInstallError } from '../src/lib/market/install-tracker';
 import { runConnectionWiring, type WiringDeps } from '../src/lib/market/wire-runner';
 import { connectionPort } from '../src/lib/market/connection-port';
 import { setupContainers } from '../src/lib/market/setup-context';
@@ -158,7 +160,7 @@ test('wait fails after its timeout', async () => {
   // The fake sleep returns at once; let the deadline pass for real.
   fake.sleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 300)));
   await assert.rejects(runSetup(manifestWith([{ wait: { http: '/health', timeout: 1 } }]), 'sso', context(fake)),
-    /was not ready in time \(HTTP 503\)/);
+    /was not ready in time \(GET \/health returned HTTP 503\)/);
 });
 
 test('http sends method, headers and an interpolated body; saves from the response', async () => {
@@ -518,11 +520,63 @@ test('redirects are never followed (real fetch against a local server)', async (
   try {
     const transport: SetupTransport = { ...fakeTransport(), address: async () => '127.0.0.1', fetch: cappedFetch };
     const manifest = (steps: unknown[]) => manifestWith(steps, { containers: [container('main', port)] });
-    await assert.rejects(runSetup(manifest([{ http: { path: '/start' } }]), 'sso', context(transport)),
+    await assert.rejects(runSetup(manifest([{ http: { path: '/start#client-only' } }]), 'sso', context(transport)),
       /GET \/start returned HTTP 302 \(redirects are not followed\)/);
     await assert.rejects(runSetup(manifest([{ http: { path: '/local' } }]), 'sso', context(transport)), /HTTP 301/);
     assert.equal(await runSetup(manifest([{ http: { path: '/start', ok: [302] } }]), 'sso', context(transport)), true);
     assert.deepEqual(hits, ['/start', '/local', '/start']);
+  } finally {
+    server.close();
+  }
+});
+
+test('an HTTP 421 response never resends a POST', async () => {
+  let calls = 0;
+  const { server, port } = await localServer(() => ({ status: ++calls === 1 ? 421 : 201 }));
+  try {
+    const transport = { ...fakeTransport(), address: async () => '127.0.0.1', fetch: cappedFetch };
+    const manifest = manifestWith([{ http: { method: 'POST', path: '/signup', body: 'test' } }],
+      { containers: [container('main', port)] });
+    await assert.rejects(runSetup(manifest, 'sso', context(transport)), /POST \/signup returned HTTP 421/);
+    assert.equal(calls, 1);
+  } finally {
+    server.close();
+  }
+});
+
+test('an app that closes the connection before it answers is named so, and the POST is not sent again', async () => {
+  let calls = 0;
+  const server = createServer((request) => {
+    calls += 1;
+    // Read the whole POST, then drop the connection without an answer.
+    request.resume();
+    request.on('end', () => request.socket.destroy());
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const port = (server.address() as AddressInfo).port;
+    const transport = { ...fakeTransport(), address: async () => '127.0.0.1', fetch: cappedFetch };
+    const manifest = manifestWith([{ http: { method: 'POST', path: '/signup', body: 'test' } }],
+      { containers: [container('main', port)] });
+    await assert.rejects(runSetup(manifest, 'sso', context(transport)),
+      /POST \/signup: the app closed the connection before it answered/);
+    assert.equal(calls, 1);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('a compressed response is decoded within the same size cap', async () => {
+  const { server, port } = await localServer(() => ({
+    status: 200, headers: { 'Content-Encoding': 'gzip' }, body: gzipSync('a'.repeat(1024)),
+  }));
+  try {
+    const url = `http://127.0.0.1:${port}/`;
+    const req = { method: 'GET', headers: {}, timeoutMs: 1000, maxBytes: 1024 };
+    assert.equal((await cappedFetch(url, req)).body, 'a'.repeat(1024));
+    await assert.rejects(cappedFetch(url, { ...req, maxBytes: 100 }), /response is larger than 100 bytes/);
   } finally {
     server.close();
   }
@@ -664,6 +718,127 @@ function clockedTransport(respond: Responder = () => undefined, requestMs = 0) {
 async function deadlineRun(steps: unknown[], transport: SetupTransport) {
   return runSetup(manifestWith(steps), 'sso', context(transport));
 }
+
+test('a 90 second HTTP step can complete a request that takes more than 30 seconds', async () => {
+  const { fake, timeouts } = clockedTransport(undefined, 45_000);
+  await deadlineRun([{ http: { method: 'POST', path: '/signup', timeout: 90 } }], fake);
+  assert.deepEqual(timeouts, [90_000]);
+  assert.equal(fake.http.length, 1);
+});
+
+test('a custom HTTP step deadline covers the list request and every item', async () => {
+  const { fake, timeouts } = clockedTransport(
+    (call) => call.path === '/list' ? { body: [{ id: 1 }, { id: 2 }] } : { status: 204 }, 20_000,
+  );
+  await deadlineRun([{ http: { method: 'DELETE', path: '/items/${item.id}', timeout: 90, for_each: { path: '/list' } } }], fake);
+  assert.deepEqual(timeouts, [90_000, 70_000, 50_000]);
+});
+
+test('a refused connection is retried within the HTTP step limit', async () => {
+  const refused = new Error('fetch failed', { cause: Object.assign(new Error('private network details'), { code: 'ECONNREFUSED' }) });
+  const post = { http: { method: 'POST', path: '/signup/${secret.admin_password}?key=private-query', timeout: 5 } };
+  const { fake, timeouts } = clockedTransport(() => {
+    if (timeouts.length === 1) throw refused;
+    return { status: 201 };
+  });
+  await deadlineRun([post], fake);
+  assert.deepEqual(timeouts, [5000, 3000]);
+  assert.deepEqual(fake.sleeps, [2000]);
+
+  const never = clockedTransport(() => { throw refused; });
+  await assert.rejects(deadlineRun([post], never.fake), (error) => {
+    assert.ok(error instanceof SetupStepError);
+    assert.equal(sensitivitySafeInstallError(error),
+      'setup/test.yaml step 1 (http): POST /signup/${secret.admin_password}: the connection was refused');
+    return true;
+  });
+  assert.deepEqual(never.timeouts, [5000, 3000, 1000]);
+});
+
+for (const stalledBody of [false, true]) {
+  test(`a timed-out POST ${stalledBody ? 'with a stalled response body' : 'without a response'} is sent once`, async () => {
+    let requests = 0;
+    const server = createServer((_request, response) => {
+      requests++;
+      if (stalledBody) response.writeHead(503).write('private response content');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const transport: SetupTransport = {
+        ...fakeTransport(),
+        address: async () => '127.0.0.1',
+        fetch(url, request) {
+          assert.equal(request.timeoutMs > 29_000 && request.timeoutMs <= 30_000, true);
+          return cappedFetch(url, { ...request, timeoutMs: 200 });
+        },
+      };
+      const manifest = manifestWith(
+        [{ http: { method: 'POST', path: '/signup/${secret.admin_password}?key=private-query', body: '${secret.admin_password}' } }],
+        { containers: [container('main', (server.address() as AddressInfo).port)] },
+      );
+      await assert.rejects(runSetup(manifest, 'sso', context(transport)), (error) => {
+        assert.ok(error instanceof SetupStepError);
+        const reason = stalledBody
+          ? 'POST /signup/${secret.admin_password} returned HTTP 503, but the response did not finish within 30 s'
+          : 'no answer from POST /signup/${secret.admin_password} within 30 s';
+        assert.equal(sensitivitySafeInstallError(error), `setup/test.yaml step 1 (http): ${reason}`);
+        assert.equal(error.httpFailure?.statusCode, stalledBody ? 503 : undefined);
+        return true;
+      });
+      assert.equal(requests, 1);
+    } finally {
+      server.close();
+      server.closeAllConnections();
+    }
+  });
+}
+
+test('a step cut at the setup file\'s deadline ends the file, also when its timer ends a moment before the clock says so', async () => {
+  const transport = fakeTransport();
+  transport.address = () => new Promise(() => {});
+  const begun = Date.now();
+  // (A timer may end a few milliseconds early by the clock.)
+  transport.now = () => begun + Math.min(Date.now() - begun, 30);
+  const manifest = manifestWith([{ http: { method: 'POST', path: '/signup', timeout: 90, allow_failure: true } }]);
+  await assert.rejects(runSetup(manifest, 'sso', context(transport, { deadlineMs: 50 })), /finding the app address timed out/);
+});
+
+test('a slow address lookup is bounded by the time left for the setup file', async () => {
+  const transport = fakeTransport();
+  transport.address = () => new Promise(() => {});
+  const manifest = manifestWith([{ http: { method: 'POST', path: '/signup', timeout: 90, allow_failure: true } }]);
+  await assert.rejects(runSetup(manifest, 'sso', context(transport, { deadlineMs: 50 })), (error) => {
+    assert.equal(sensitivitySafeInstallError(error), 'setup/test.yaml step 1 (http): POST /signup: finding the app address timed out');
+    return true;
+  });
+  assert.equal(transport.http.length, 0);
+});
+
+test('a connection lost after a request starts never resends a POST', async () => {
+  const { fake } = clockedTransport(() => {
+    throw new Error('private dependency error', { cause: Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }) });
+  });
+  await assert.rejects(deadlineRun([{ http: { method: 'POST', path: '/signup' } }], fake), (error) => {
+    assert.equal(sensitivitySafeInstallError(error), 'setup/test.yaml step 1 (http): POST /signup: the app closed the connection before it answered');
+    return true;
+  });
+  assert.equal(fake.http.length, 1);
+});
+
+test('HTTP and wait failures report the status without the response body or expanded path', async () => {
+  const path = '/health/${secret.admin_password}?key=private-query';
+  for (const step of [{ http: { path } }, { wait: { http: path, timeout: 1 } }]) {
+    const { fake } = clockedTransport(() => ({ status: 500, body: 'private response content' }));
+    await assert.rejects(deadlineRun([step], fake), (error) => {
+      assert.ok(error instanceof SetupStepError);
+      assert.equal(error.httpFailure?.statusCode, 500);
+      assert.match(sensitivitySafeInstallError(error), /GET \/health\/\$\{secret\.admin_password\} returned HTTP 500/);
+      assert.doesNotMatch(sensitivitySafeInstallError(error), /private response|pw-secret|private-query/);
+      return true;
+    });
+  }
+});
 
 test('a setup file has one deadline for all its steps', async () => {
   assert.equal(SETUP_LIMITS.fileMs, 20 * 60_000);
@@ -967,11 +1142,14 @@ test('an allowed step failure is passed to onAllowedFailure with the app it ran 
 });
 
 test('a wiring failure keeps its error fixed and says which step failed and why', async () => {
-  const { deps, transport } = wiringFixture(true);
-  transport.fetch = async () => { throw new Error('connect ECONNREFUSED 10.20.0.2:9696'); };
+  const { deps } = wiringFixture(true);
+  deps.transport = clockedTransport(() => {
+    throw Object.assign(new Error('connect ECONNREFUSED 10.20.0.2:9696'), { code: 'ECONNREFUSED' });
+  }).fake;
   const result = await runConnectionWiring('demo', 'peer', deps);
   assert.deepEqual(result, {
-    ran: false, error: 'Could not wire demo → peer', step: 'setup/connect-peer.yaml step 1 (http)', reason: 'connect ECONNREFUSED 10.20.0.2:9696',
+    ran: false, error: 'Could not wire demo → peer', step: 'setup/connect-peer.yaml step 1 (http)',
+    reason: 'POST /api/v1/applications: the connection was refused',
   });
 });
 

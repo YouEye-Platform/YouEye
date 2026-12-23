@@ -43,6 +43,7 @@ async function platformFixture(t: { after: (work: () => Promise<void>) => void }
 }
 
 type SharedFolderResult = { restored: string[]; notRestored: Array<{ group: string; reason: 'no-space' | 'no-copy' | 'failed' }> };
+type HomeFolderResult = { restored: string[]; notRestored: Array<{ person: string; reason: 'no-space' | 'no-copy' | 'failed' }> };
 
 async function fixture(t: { after: (work: () => Promise<void>) => void }) {
   const f = await platformFixture(t);
@@ -56,6 +57,10 @@ async function fixture(t: { after: (work: () => Promise<void>) => void }) {
     shared: [] as string[],
     sharedFolders: async (_config: { backupPath: string; passphrase: string }): Promise<SharedFolderResult> =>
       ({ restored: [], notRestored: [] }),
+    homes: [] as string[],
+    homeFolders: async (_config: { backupPath: string; passphrase: string }): Promise<HomeFolderResult> =>
+      ({ restored: [], notRestored: [] }),
+    driveHeld: 0,
     patch: async () => {}, restart: async () => {}, importBackup: async () => '/protected/input',
   };
   class SpineAPIError extends Error {}
@@ -94,7 +99,20 @@ async function fixture(t: { after: (work: () => Promise<void>) => void }) {
         return state.sharedFolders(config);
       },
     },
+    '@/lib/backup/home-restore': {
+      holdDriveForSetup: async () => {
+        state.driveHeld++;
+        let released = false;
+        return () => { if (!released) { released = true; state.driveHeld--; } };
+      },
+      restoreSetHomeFolders: async (config: { backupPath: string; passphrase: string }) => {
+        state.homes.push(`after ${state.restores} restore(s) and ${state.shared.length} shared folder step(s), Drive held ${state.driveHeld}`);
+        return state.homeFolders(config);
+      },
+    },
     '@/lib/backup/platform-backup': f.platform,
+    '@/lib/backup/drive-recovery-list': { readDriveRecoveryLists: async () => [], unreadableDrives: () => [] },
+    '@/lib/setup/restore-points': { setupRecoveryPoint: () => ({}) },
     '@/lib/setup/restore-recovery': { ...recovery, SetupRestoreStore: BoundStore },
     '@/lib/setup/restore-source': {
       importFreshSetupRestoreSource: async (options: { expectedSource?: string; importBackup(): Promise<string> }) => {
@@ -297,4 +315,33 @@ test('a shared folders step stopped by something else (not one folder) runs agai
   assert.deepEqual(f.state.shared, ['after 1 restore(s)', 'after 2 restore(s)']);
   assert.equal(attempts, 2);
   assert.deepEqual((await (await f.get()).json()).sharedFoldersNotRestored, []);
+});
+
+test('the set\'s Homes come back after the shared folders, with Drive held from the people\'s restore on', async t => {
+  const f = await fixture(t);
+  const kept = '0b6d3c1e-4a2f-4e8b-9c1d-2f3e4a5b6c7d';
+  const missing = '0b6d3c1e-4a2f-4e8b-9c1d-2f3e4a5b6c7e';
+  let heldDuringRestore = -1;
+  f.state.restore = async () => { heldDuringRestore = f.state.driveHeld; };
+  f.state.homeFolders = async config => {
+    assert.equal(config.backupPath, '/protected/input');
+    assert.equal(config.passphrase, body.passphrase);
+    return { restored: [kept], notRestored: [{ person: missing, reason: 'no-copy' }] };
+  };
+  assert.match(await (await f.post()).text(), /"complete":true/);
+  assert.equal(heldDuringRestore, 1, 'the keeper makes no Home while the people come back');
+  assert.deepEqual(f.state.homes, ['after 1 restore(s) and 1 shared folder step(s), Drive held 1']);
+  assert.equal(f.state.driveHeld, 0, 'Drive is let go after the restore');
+  const status = await (await f.get()).json();
+  assert.equal(status.status, 'completed');
+  assert.deepEqual(status.sharedFoldersNotRestored, []);
+  assert.deepEqual(status.homeFoldersNotRestored, [{ person: missing, reason: 'no-copy' }]);
+});
+
+test('a failed setup restore lets Drive go too', async t => {
+  const f = await fixture(t);
+  f.state.restore = async () => { throw new Error('fixture failure'); };
+  assert.match(await (await f.post()).text(), /"code":"restore-failed"/);
+  assert.equal(f.state.driveHeld, 0);
+  assert.deepEqual(f.state.homes, []);
 });

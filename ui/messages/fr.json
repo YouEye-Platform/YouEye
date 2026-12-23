@@ -1,4 +1,45 @@
 {
+  "walkthrough": {
+    "welcome": "Bienvenue, {name}",
+    "intro": "Découvrez où se trouve chaque chose en {count} étapes.",
+    "introPending": "Découvrez où se trouve chaque chose.",
+    "show": "Commencer",
+    "later": "Plus tard",
+    "skip": "Passer",
+    "back": "Retour",
+    "next": "Suivant",
+    "done": "Terminé",
+    "progress": "Étape {n} sur {count}",
+    "note": "Envie de revoir la visite ? Touchez votre photo, puis « Faire le tour ».",
+    "ok": "OK",
+    "drawerTitle": "Vos applications",
+    "appsTitle": "Vos applications",
+    "drawerText": "Les neuf points ouvrent vos applications. Tapez un nom pour en trouver une.",
+    "searchTitle": "Recherche",
+    "allTitle": "Toutes les apps",
+    "searchText": "La recherche trouve une application par son nom.",
+    "allText": "Vous y trouverez toutes vos applications.",
+    "appsText": "Recherchez par nom ou ouvrez la liste dans « Toutes les apps ».",
+    "driveTitle": "Drive",
+    "driveText": "Vos fichiers sont sur votre serveur.",
+    "moreTitle": "Market et réglages",
+    "moreText": "Ajoutez des applications dans le Market. Configurez l’IA dans les réglages.",
+    "marketTitle": "Market",
+    "marketText": "Ajoutez des applications dans le Market.",
+    "settingsTitle": "Réglages",
+    "settingsText": "Votre nom, votre photo et votre mot de passe.",
+    "settingsPhoneText": "Votre nom, votre photo et votre mot de passe. La recherche ouvre ce menu.",
+    "marketPhoneText": "Ajoutez des applications dans le Market. La recherche ouvre ce menu.",
+    "morePhoneText": "Ajoutez des applications dans le Market. Configurez l’IA dans les réglages. La recherche ouvre ce menu.",
+    "accountTitle": "Notifications et compte",
+    "bellTitle": "Notifications",
+    "bellText": "La cloche affiche les nouvelles de vos applications.",
+    "youTitle": "Vous",
+    "pictureTitle": "Vous",
+    "pictureText": "« Faire le tour » se trouve sous votre photo.",
+    "accountText": "La cloche affiche les nouvelles de vos applications. « Faire le tour » se trouve sous votre photo.",
+    "youText": "Notifications, réglages et compte. Vous y trouverez aussi « Faire le tour »."
+  },
   "common": {
     "save": "Enregistrer",
     "cancel": "Annuler",
@@ -57,7 +98,14 @@
     "search": "Recherche",
     "timeline": "Aperçu chronologie",
     "app": "App",
-    "unknown": "Widget inconnu : {type}"
+    "unknown": "Widget inconnu : {type}",
+    "drive": {
+      "title": "Drive",
+      "open": "Ouvrir vos fichiers",
+      "usedOf": "{used} utilisés sur {limit}",
+      "used": "{used} utilisés",
+      "off": "Drive n’est pas encore configuré sur ce serveur."
+    }
   },
   "settings": {
     "sections": {
@@ -322,7 +370,7 @@
     "saveFailed": "Impossible d'enregistrer votre tiroir. Il affiche ce qui est enregistré.",
     "emptyTitle": "Épinglez les apps que vous utilisez le plus",
     "emptyNote": "Votre tiroir ne montre que ce que vous épinglez. Toutes les apps restent dans Toutes les apps.",
-    "suggestionsLabel": "Les plus utilisées dans ce foyer",
+    "suggestionsLabel": "Applications suggérées",
     "noAppsInstalled": "Pas encore d'apps",
     "noAppsAdmin": "Les apps que vous installez depuis le Market apparaissent ici.",
     "noAppsPerson": "Les apps apparaissent ici une fois installées.",
@@ -1021,5 +1069,29 @@
       "large": "Grand",
       "strip": "Bandeau"
     }
+  },
+  "installRow": {
+    "title": "Vos apps",
+    "installing": "Installation de {name}.",
+    "then": "Ensuite : {names}.",
+    "next": "À suivre : {names}.",
+    "count": "{ready} sur {total} prêtes.",
+    "blocked": {
+      "backup": "En attente de la fin de la sauvegarde.",
+      "system": "En attente de la fin de la mise à jour du système.",
+      "starting": "En attente de la fin du démarrage du serveur.",
+      "address": "En attente de la fin du changement d'adresse."
+    },
+    "state": {
+      "waiting": "En attente",
+      "running": "Installation",
+      "open": "Ouvrir",
+      "ready": "Prête",
+      "failed": "Non installée"
+    },
+    "failed": "Impossible d'installer {name} : {reason}",
+    "failedNoReason": "Impossible d'installer {name}.",
+    "inMarket": "La voir dans le Market",
+    "dismiss": "Fermer le message sur {name}"
   }
 }

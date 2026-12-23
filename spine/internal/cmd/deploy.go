@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/youeye-platform/YouEye/releasecache"
 	"github.com/youeye-platform/YouEye/spine/internal/api"
 	"github.com/youeye-platform/YouEye/spine/internal/boxca"
 	"github.com/youeye-platform/YouEye/spine/internal/container"
@@ -103,6 +104,9 @@ func runDeploy() error {
 			if err := prepareApplianceStorage(decision); err != nil {
 				return err
 			}
+			if err := moveOfflineFilesToData(); err != nil {
+				return err
+			}
 			deployStorageDecision = &decision
 			deployStoragePlan = &plan
 			deployStoragePolicy = &policy
@@ -158,6 +162,9 @@ func runDeploy() error {
 	}
 	fmt.Printf("Storage plan: %s — %s\n", decision.Kind, decision.Reason)
 	if err := prepareApplianceStorage(decision); err != nil {
+		return err
+	}
+	if err := moveOfflineFilesToData(); err != nil {
 		return err
 	}
 	// Cache the resolved decision so installIncus() reuses it instead of
@@ -243,6 +250,23 @@ func runDeploy() error {
 	fmt.Printf("Pi-Hole DNS:   %s:53\n", ip)
 	fmt.Println("")
 
+	return nil
+}
+
+// moveOfflineFilesToData moves an offline installer's files from State to the
+// data disk once it is ready, where the Control Panel reads them (it sees Data,
+// not State). A box installed otherwise has none: nothing to do. Interrupted,
+// the next attempt finishes the move. Damaged files are dropped: the box gets
+// what it needs over the network instead.
+func moveOfflineFilesToData() error {
+	err := releasecache.MoveOfflineToData()
+	if errors.Is(err, releasecache.ErrOfflineDamaged) {
+		fmt.Printf(logging.Prefix(slog.LevelWarn)+"Warning: %v; the box downloads its files instead\n", err)
+		err = releasecache.RemoveOfflineState()
+	}
+	if err != nil {
+		return fmt.Errorf("moving the offline installer's files to the data disk: %w", err)
+	}
 	return nil
 }
 

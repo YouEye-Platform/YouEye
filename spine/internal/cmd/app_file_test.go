@@ -13,7 +13,7 @@ func TestAppInstallFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte("FILE"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { appFileTrusted, appFileAllowSetup = false, false })
+	t.Cleanup(func() { appFileTrusted, appFileAllowSetup, appFileAllowFolders = false, false, false })
 	preview := `{"token":"11111111-2222-3333-4444-555555555555","mode":"install","app":{"id":"notes","name":"Notes","version":"1.0.0"},"setups":[]}`
 	fake := useFakeControlPanel(t, map[string]func(string) (int, string){
 		"POST /api/market/app-file/upload?name=notes-1.0.0.youeye-app":     answer(200, preview),
@@ -62,6 +62,18 @@ func TestAppInstallFile(t *testing.T) {
 		t.Fatalf("refusal: %v", err)
 	}
 	fake.take()
+
+	// An update that wants more of the household folders: --allow-folders goes with it.
+	fake.routes["POST /api/market/app-file/upload?name=notes-1.0.0.youeye-app"] = answer(200, strings.Replace(preview, `"install"`, `"update"`, 1))
+	fake.routes["POST /api/market/update"] = answer(409, `{"error":"stop here","code":"folders-widened"}`)
+	appFileAllowFolders = true
+	captureStdout(t, func() { err = appInstallFileCmd.RunE(appInstallFileCmd, []string{path}) })
+	if err == nil {
+		t.Fatal("the update went on")
+	}
+	if sent := strings.Join(fake.take(), "\n"); !strings.Contains(sent, `"allowFolders":true`) {
+		t.Fatalf("sent:\n%s", sent)
+	}
 
 	// A folder is not a file.
 	captureStdout(t, func() { err = appInstallFileCmd.RunE(appInstallFileCmd, []string{dir}) })

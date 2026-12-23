@@ -390,7 +390,7 @@ func (r *Redactor) line(s string, terms []string) string {
 // codeValues removes OAuth codes, states and session ids given as name=value (8 characters or more: systemd's
 // code=exited stays).
 func (r *Redactor) codeValues(s string) string {
-	lower := strings.ToLower(s)
+	lower := asciiLower(s)
 	var b strings.Builder
 	last := 0
 	for i := 0; i < len(lower); {
@@ -413,6 +413,9 @@ func (r *Redactor) codeValues(s string) string {
 			b.WriteString("<removed:code>")
 			last = end
 			r.count("url_code")
+			// Go on after the value: an "=" inside it (state=code=…) is part of what was removed.
+			i = end
+			continue
 		}
 		i = eq + 1
 	}
@@ -429,6 +432,18 @@ var codeNames = map[string]bool{"code": true, "state": true, "nonce": true, "cod
 // that says "session" or ends in "sid" (youeye_session, connect.sid, PHPSESSID, jsessionid).
 func codeName(name string) bool {
 	return codeNames[name] || strings.Contains(name, "session") || strings.HasSuffix(name, "sid")
+}
+
+// asciiLower lowers A–Z only, so its byte offsets are the line's own (strings.ToLower changes the length of some
+// letters, such as İ, and an offset found in it would cut the line elsewhere).
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }
 
 func isWordByte(c byte) bool {
